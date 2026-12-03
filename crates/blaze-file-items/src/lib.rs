@@ -392,8 +392,9 @@ pub fn outline_with_extensions<'a>(
 }
 
 /// Scans leading inner attributes (`#![blaze::uniq]`, `#![blaze::records]`,
-/// `#![blaze::error_unions]`) at the top of `text` before the first item, returning the combined
-/// [`Extensions`] set with zero allocations.
+/// `#![blaze::error_unions]`, `#![blaze::compute]`, `#![blaze::numeric]`,
+/// `#![blaze::schedule]`, and `#![blaze::edition = "2027"]`) at the top of `text` before the
+/// first item, returning the combined [`Extensions`] set with zero allocations.
 pub fn detect_blaze_extensions(text: &str) -> Extensions {
     let mut rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut ext = Extensions::NONE;
@@ -451,13 +452,25 @@ pub fn detect_blaze_extensions(text: &str) -> Extensions {
         if let Some(inner) = after.get(..end) {
             let trimmed = inner.trim();
             if let Some(after_blaze) = trimmed.strip_prefix("blaze")
-                && let Some(name) = after_blaze.trim_start().strip_prefix("::")
+                && let Some(after_colons) = after_blaze.trim_start().strip_prefix("::")
             {
-                match name.trim() {
+                let rest_attr = after_colons.trim();
+                match rest_attr {
                     "uniq" => ext = ext.with(Extensions::UNIQ),
                     "records" => ext = ext.with(Extensions::RECORDS),
                     "error_unions" => ext = ext.with(Extensions::ERROR_UNIONS),
-                    _ => {}
+                    "compute" => ext = ext.with(Extensions::COMPUTE),
+                    "numeric" => ext = ext.with(Extensions::NUMERIC),
+                    "schedule" => ext = ext.with(Extensions::SCHEDULE),
+                    _ => {
+                        if let Some(after_edition) = rest_attr.strip_prefix("edition")
+                            && let Some(rhs) = after_edition.trim_start().strip_prefix('=')
+                            && let Some(ver) = rhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            && let Some(ed) = parser::BlazeEdition::from_version(ver)
+                        {
+                            ext = ext.with(ed.default_extensions());
+                        }
+                    }
                 }
             }
         }
@@ -763,5 +776,70 @@ mod extensions_tests {
         let s_none = scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::NONE, alloc).surface();
         let s_uniq = scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::UNIQ, alloc).surface();
         assert_ne!(s_none, s_uniq, "extensions must participate in Outline::surface()");
+    }
+
+    #[test]
+    fn detect_compute_numeric_schedule_and_edition_2027_extensions() {
+        assert_eq!(detect_blaze_extensions("#![blaze::compute]\nfn f() {}\n"), Extensions::COMPUTE);
+        assert_eq!(detect_blaze_extensions("#![blaze::numeric]\nfn f() {}\n"), Extensions::NUMERIC);
+        assert_eq!(detect_blaze_extensions("#![blaze::schedule]\nfn f() {}\n"), Extensions::SCHEDULE);
+        assert_eq!(
+            detect_blaze_extensions("#![blaze::compute]\n#![blaze::numeric]\n#![blaze::schedule]\nfn f() {}\n"),
+            Extensions::COMPUTE.with(Extensions::NUMERIC).with(Extensions::SCHEDULE),
+        );
+        assert_eq!(detect_blaze_extensions("#![blaze::edition = \"2027\"]\nfn f() {}\n"), Extensions::BLAZE_2027);
+        assert_eq!(detect_blaze_extensions("#![blaze::edition=\"2027\"]\nfn f() {}\n"), Extensions::BLAZE_2027);
+        assert_eq!(
+            detect_blaze_extensions("//! doc\n#![no_std]\n#![blaze::edition = \"2027\"]\nfn f() {}\n"),
+            Extensions::BLAZE_2027,
+        );
+        assert_eq!(detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\nfn f() {}\n"), Extensions::NONE);
+        assert_eq!(
+            detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\n#![blaze::compute]\nfn f() {}\n"),
+            Extensions::COMPUTE,
+        );
+        assert_eq!(detect_blaze_extensions("#![blaze::edition = \"unknown\"]\nfn f() {}\n"), Extensions::NONE);
+        assert_eq!(detect_blaze_extensions("#![blaze::edition_extra = \"2027\"]\nfn f() {}\n"), Extensions::NONE);
+        assert_eq!(detect_blaze_extensions("#[blaze::compute]\nfn f() {}\n"), Extensions::NONE);
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let src = "#![blaze::edition = \"2027\"]\nfn kernel(x: &u32) {}\n";
+        let out = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped, alloc);
+        assert_eq!(out.extensions(), Extensions::BLAZE_2027);
+        assert!(out.errors().is_empty(), "expected zero syntax errors for edition 2027, got {:?}", out.errors());
+        assert_eq!(out.items().len(), 1);
+        assert_eq!(out.items()[0].name.map(|n| out.items()[0].text(src, n)), Some("kernel"));
+    }
+
+    #[test]
+    fn outline_surface_digest_changes_for_each_new_extension_bit() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let plain = "fn f(x: &u32) {}\n";
+        let sets = [
+            Extensions::NONE,
+            Extensions::UNIQ,
+            Extensions::ERROR_UNIONS,
+            Extensions::RECORDS,
+            Extensions::COMPUTE,
+            Extensions::NUMERIC,
+            Extensions::SCHEDULE,
+            Extensions::BLAZE_2027,
+        ];
+        let surfaces = sets.map(|ext| {
+            scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, ext, alloc).surface()
+        });
+        for i in 0..sets.len() {
+            for j in (i + 1)..sets.len() {
+                assert_ne!(
+                    surfaces[i], surfaces[j],
+                    "Outline::surface() must differ between {:?} and {:?}",
+                    sets[i], sets[j],
+                );
+            }
+        }
     }
 }

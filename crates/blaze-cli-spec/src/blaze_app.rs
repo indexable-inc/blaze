@@ -268,7 +268,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec {
         long: "opt-all",
-        help: "Optimize all functions with Sota in `--aot-experimental` (default optimizes hot/PGO paths only)",
+        help: "Optimize all functions with the optimizing backend in `--aot-experimental` (default optimizes hot/PGO paths only)",
         ..
     },
     FlagSpec {

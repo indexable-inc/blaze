@@ -2,7 +2,7 @@
 //! key ([`NativeModuleKey`]).
 //!
 //! Blaze compiles pure-Rust proc macros and pure-Rust `build.rs` scripts through its own
-//! `blaze-lir -> blaze-emit` native ARM64 JIT/SOTA pipeline and executes them via direct
+//! `blaze-lir -> blaze-emit` native ARM64 JIT/opt pipeline and executes them via direct
 //! in-process native function calls (`ExecTier::InProcessNative`) with zero Wasm, zero Wasmtime,
 //! zero Cranelift, zero LFI, and zero child-process IPC overhead.
 //!
@@ -24,7 +24,7 @@ pub const NATIVE_MODULE_KEY_DOMAIN: &str = "blaze v2 native macro module 1";
 /// Execution tier for a proc-macro crate or `build.rs` build script.
 ///
 /// Strictly 2 tiers:
-/// - [`ExecTier::InProcessNative`]: direct in-process native ARM64 JIT/SOTA function call via
+/// - [`ExecTier::InProcessNative`]: direct in-process native ARM64 JIT/opt function call via
 ///   `blaze-lir -> blaze-emit` with explicit host-ABI read-tracing callbacks.
 /// - [`ExecTier::MicroVm`]: hardware-isolated hypervisor micro-VM for `build.rs` scripts that
 ///   spawn host compilers/tools (`cc`, `clang`, `cmake`) or link native C libraries.
@@ -57,7 +57,7 @@ impl ExecTier {
         }
     }
 
-    /// Returns `true` if execution runs directly in-process via native ARM64 JIT/SOTA code.
+    /// Returns `true` if execution runs directly in-process via native ARM64 JIT/opt code.
     #[inline]
     pub const fn is_in_process(self) -> bool {
         match self {
@@ -245,7 +245,7 @@ impl MacroCrateFacts {
 
 /// Classifies a proc-macro crate or `build.rs` script into one of the two native execution tiers.
 ///
-/// - Every proc macro runs as [`ExecTier::InProcessNative`] (direct native ARM64 JIT/SOTA call).
+/// - Every proc macro runs as [`ExecTier::InProcessNative`] (direct native ARM64 JIT/opt call).
 /// - Every pure-Rust `build.rs` (no command spawn, no C linking, no `cc` build-dep) runs as
 ///   [`ExecTier::InProcessNative`].
 /// - Only `build.rs` scripts that spawn host commands or link native C route to

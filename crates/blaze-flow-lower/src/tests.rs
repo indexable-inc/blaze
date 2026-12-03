@@ -1810,7 +1810,7 @@ fn shared_index_of_immutable_static_returns_static() {
 }
 
 /// Regression test for the 1 GiB bump-frame OOM on large bodies with many closures (e.g.
-/// `emit_sota_a64_with_abi` with ~54k exprs and ~600 closures): lowering `K` nested closures inside
+/// `emit_opt_a64_with_abi` with ~54k exprs and ~600 closures): lowering `K` nested closures inside
 /// a large enclosing body must scale with each closure's own size (`O(K + E)`), not `O(K * E)`,
 /// and repeated calls/assignments must reuse scratch buffers rather than leaking into the frame.
 #[test]

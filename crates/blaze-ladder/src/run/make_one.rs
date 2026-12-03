@@ -41,7 +41,7 @@
 //!
 //! Allocators: cross-instance tables (`MakerState`'s `checked`, `ground`, `layouts`, `query_cache`,
 //! `answers`) use `Alloc<'static>` handed in by the caller. All per-function transient data
-//! (`blaze-build`'s `Built<Alloc<'f>>`, LIR optimization/verification passes, `blaze-emit`'s SOTA
+//! (`blaze-build`'s `Built<Alloc<'f>>`, LIR optimization/verification passes, `blaze-emit`'s opt
 //! `MFunc`/`MRA`/`msched`/record passes, `Reach`, `ReadList`, `vtable_rows`, and `make_entry_with_vtables`)
 //! allocates in `MakerState::fn_frame`, a dedicated per-worker resettable [`blaze_mem::Frame`]
 //! reset in O(1) after every function (copying only the final encoded entry bytes into the caller's
@@ -1532,7 +1532,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     // Check canonical layout-erased code record cache BEFORE lowering/building/emitting an
     // identical-layout generic instantiation (e.g. `f<*const u8>` vs `f<*const u64>`, `Option<&A>`
     // vs `Option<&B>`). `BuildSink::Lir` applies the exact same LIR-signature-invariant
-    // `rep_instance` canonicalization as `BuildSink::Entry` so Tier-1 SOTA `LowerAndOptimize`
+    // `rep_instance` canonicalization as `BuildSink::Entry` so Tier-1 opt `LowerAndOptimize`
     // emits the identical `Outside::Func` callee set declared by Tier-0 `-O0` (preventing
     // undeclared `G<T>` symbols / `Failure::Unresolved`).
     let poly_sink = match &*sink {
@@ -5391,7 +5391,7 @@ enum PolySink {
     /// `BuildSink::Entry` cache variant (`0` = no LIR capture, `1` = `EmitMode::Full`,
     /// `2` = `EmitMode::LirOnly`), backed by [`Work::poly_entries`].
     Entry(u8),
-    /// `BuildSink::Lir` (Tier-1 SOTA `LowerAndOptimize` / whole-program LTO): applies the
+    /// `BuildSink::Lir` (Tier-1 opt `LowerAndOptimize` / whole-program LTO): applies the
     /// exact same LIR-signature-invariant `rep_instance` canonicalization as `Entry`,
     /// without reading or writing [`Work::poly_entries`].
     Lir,

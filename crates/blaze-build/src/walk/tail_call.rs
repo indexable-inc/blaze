@@ -268,7 +268,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         // Whether the arguments fit the target's argument registers is the target's question,
         // answered by the emitter of the target the code is made for (blaze-emit pass.rs
-        // `tail_call`, "a stacked tail-call argument"; sota/x86_64.rs `check_x64_sig`): this
+        // `tail_call`, "a stacked tail-call argument"; opt/x86_64.rs `check_x64_sig`): this
         // LIR is target-neutral (its records are keyed without the machine, the emitted ones
         // with it), so no host `cfg!` decides it here.
         let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(passes.len(), self.alloc);

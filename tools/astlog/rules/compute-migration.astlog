@@ -1,0 +1,99 @@
+;; compute-migration: structural migration queries for compute/SIMD/GPU readiness across Rust
+;; sources:
+;;   1. compute-sequential-float-accum: `let mut acc = 0.0; ... for/while { acc += ...; }`
+;;      where IEEE-754 left-to-right serialization blocks SIMD/GPU tree reductions.
+;;   2. compute-assert-instead-of-refinement: top-level entry-guard `assert!(param > 0)` /
+;;      `assert!(param != 0)` / `assert!(param < bound)` / `assert!(param <= bound)` where a
+;;      zero-cost pattern/refinement type (`u32 is 1..`, `usize is 0..N`) or `where const { ... }`
+;;      eliminates runtime checks.
+;;   3. compute-indexed-slice-loop: manual `for i in 0..xs.len() { ... xs[i] ... }` scans that
+;;      pay per-element bounds checks and inhibit auto-vectorization.
+
+;; ---- 1. Sequential float accumulators -------------------------------------------------------
+
+(rule (fn-body f fbody)
+  (match rust "(function_item body: (block) @fbody) @f"))
+
+(rule (float-zero-let decl acc)
+  (match rust "
+    (let_declaration
+      (mutable_specifier)
+      pattern: (identifier) @acc
+      value: (float_literal) @lit) @decl")
+  (text-match lit "^0\\.0(_?f(32|64))?$"))
+
+(rule (loop-body lp body)
+  (match rust "(for_expression body: (block) @body) @lp"))
+
+(rule (loop-body lp body)
+  (match rust "(while_expression body: (block) @body) @lp"))
+
+(rule (float-plus-eq assign lhs)
+  (match rust "(compound_assignment_expr left: (identifier) @lhs) @assign")
+  (text-match assign "^[A-Za-z_][A-Za-z0-9_]*\\s*\\+="))
+
+(rule (compute-sequential-float-accum assign acc)
+  (float-zero-let decl acc)
+  (loop-body lp body)
+  (float-plus-eq assign lhs)
+  (ancestor body assign)
+  (same-text acc lhs)
+  (fn-body f fbody)
+  (ancestor fbody decl)
+  (ancestor fbody lp))
+
+(lint compute-sequential-float-accum warning
+  "sequential float accumulation on `{acc}` serializes IEEE-754 addition and blocks SIMD/GPU tree reductions: migrate to `gpu::worklist::reduce_tree` or `bstd::par::reduce` with `with numeric(reassociate)`")
+
+;; ---- 2. Entry-guard assertions replaceable by refinement types ------------------------------
+
+(rule (fn-param f fbody param)
+  (match rust "
+    (function_item
+      parameters: (parameters (parameter pattern: (identifier) @param))
+      body: (block) @fbody) @f")
+  (not (attached-sibling f "identifier" "test")))
+
+(rule (entry-guard-assert mac lhs)
+  (match rust "(macro_invocation macro: (identifier) @m (token_tree) @args) @mac")
+  (text m "assert")
+  (text-match args "^\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\s*(>\\s*0([ui](8|16|32|64|128|size))?|!=\\s*0([ui](8|16|32|64|128|size))?|<=?\\s*[A-Za-z0-9_:]+)\\s*(,.*)?\\)$")
+  (text-capture args "^\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?:>|!=|<=?)" lhs))
+
+(rule (compute-assert-instead-of-refinement mac param)
+  (entry-guard-assert mac lhs)
+  (parent stmt mac)
+  (parent fbody stmt)
+  (fn-param f fbody param)
+  (same-text param lhs))
+
+(lint compute-assert-instead-of-refinement warning
+  "entry-guard `assert!` checks parameter `{param}` at runtime: promote to a refinement/pattern type (`u32 is 1..`, `usize is 0..N`) or `where const { ... }`")
+
+;; ---- 3. Manual indexed slice loops ----------------------------------------------------------
+
+(rule (for-len-loop lp idx slice body)
+  (match rust "
+    (for_expression
+      pattern: (identifier) @idx
+      value: (range_expression
+        (integer_literal) @zero
+        (call_expression
+          function: (field_expression value: (_) @slice field: (field_identifier) @m)
+          arguments: (arguments)))
+      body: (block) @body) @lp")
+  (text zero "0")
+  (text m "len"))
+
+(rule (slice-index-expr ix recv var)
+  (match rust "(index_expression (_) @recv (identifier) @var) @ix"))
+
+(rule (compute-indexed-slice-loop lp slice)
+  (for-len-loop lp idx slice body)
+  (slice-index-expr ix recv var)
+  (ancestor body ix)
+  (same-text idx var)
+  (same-text slice recv))
+
+(lint compute-indexed-slice-loop warning
+  "manual indexed slice loop over `{slice}` pays per-element bounds checks and inhibits vectorization: migrate to `.iter()` / `.iter_mut()`, `.windows()`, or `bstd::iter::zip_exact()`")

@@ -1,0 +1,17 @@
+use bstd::search::memchr;
+use bstd::search::memmem::Finder;
+use bstd::unicode::{is_xid_start, is_xid_continue};
+use bstd::digest::{crc32c, crc32c_extend};
+use bstd::hex::encode_into;
+use crate::memchr::foo;
+use crate::hex::bar;
+use crate::{memchr::baz, unicode_ident::qux};
+
+fn clean(hay: &[u8], c: char) -> (Option<usize>, bool, u32) {
+    let _ = crate::memchr::foo(hay);
+    let _ = super::crc32c::crc32c(hay);
+    let a = bstd::search::memchr(b'a', hay);
+    let b = bstd::unicode::is_xid_start(c);
+    let h = bstd::digest::crc32c_extend(bstd::digest::crc32c(hay), b"x");
+    (a, b, h)
+}

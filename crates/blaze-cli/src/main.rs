@@ -620,7 +620,7 @@ pub(crate) struct Flags<'a> {
     pub(crate) jit: bool,
     /// `--aot-experimental`: opt-in experimental standalone AOT native executable export (`blaze build`).
     pub(crate) aot_experimental: bool,
-    /// `--opt-all`: optimize all functions with Sota in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
+    /// `--opt-all`: optimize all functions with the optimizing backend in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
     pub(crate) opt_all: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,

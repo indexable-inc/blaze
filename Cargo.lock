@@ -157,10 +157,12 @@ dependencies = [
  "blaze-fetch",
  "blaze-hex",
  "blaze-json",
+ "blaze-lint-defs",
  "blaze-manifest",
  "blaze-own",
  "blaze-semver",
  "blaze-sim",
+ "blaze-tab",
  "blaze-toml",
 ]
 
@@ -442,6 +444,14 @@ dependencies = [
  "blaze-alloc-count",
  "blaze-rng",
  "blaze-sys",
+]
+
+[[package]]
+name = "blaze-cir"
+version = "0.0.0"
+dependencies = [
+ "blaze-ids",
+ "blaze-own",
 ]
 
 [[package]]
@@ -1020,6 +1030,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-hw-probe"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-id"
 version = "0.0.0"
 dependencies = [
@@ -1250,6 +1267,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-layout-table"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-leb128"
 version = "0.0.0"
 dependencies = [
@@ -1278,6 +1302,7 @@ dependencies = [
  "blaze-file-items",
  "blaze-hash",
  "blaze-lex",
+ "blaze-lint-defs",
  "blaze-memchr",
  "blaze-own",
  "blaze-sim",

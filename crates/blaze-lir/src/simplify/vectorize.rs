@@ -13,8 +13,8 @@
 //!   extracts lanes `0..lanes` in exact left-to-right order into a scalar `Fadd` chain preserving
 //!   exact operand order, rounding, signed zeros, and NaN payloads bit-for-bit.
 //! - **Contiguous Adjacent 16-Byte Vector Loads & Stores** (`+0, +16, +32, +48`), fusing
-//!   directly into TWO 32-byte `ldp q, q` / `stp q, q` pairs in AArch64 `TierName::Sota` and
-//!   unrolled `movdqu`/`vmovdqu` pairs in x86-64 `TierName::Sota`.
+//!   directly into TWO 32-byte `ldp q, q` / `stp q, q` pairs in AArch64 `TierName::Optimizer` and
+//!   unrolled `movdqu`/`vmovdqu` pairs in x86-64 `TierName::Optimizer`.
 //! - **FMA & Integer Min/Max Elementwise Ops**: supports `Op::Fma`/`Op::Fmuladd` (e.g. `saxpy`,
 //!   `matmul` inner loops) and `Op::Smin`/`Smax`/`Umin`/`Umax` on `i8`/`i16`/`i32` (e.g. ReLU
 //!   clamp), with loop-invariant scalars and outer-loop pointers hoisted into `vec_pre`.
@@ -6280,7 +6280,7 @@ mod tests {
     #[test]
     fn vectorize_iv_div_loops_16wide_uadalp_matches_evaluator() {
         use crate::{
-            egraph::{RegBudget, sota_optimize_fixpoint},
+            egraph::{RegBudget, opt_optimize_fixpoint},
             eval::{self, Outcome, Val},
         };
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6312,7 +6312,7 @@ mod tests {
         b.ret(&[acc]);
         let func = b.finish_checked().unwrap();
 
-        let opt = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
+        let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
         let vec = vectorize_iv_div_loops(opt.func.view(), TestHeap).unwrap();
         assert_eq!(vec.stats.loops_vectorized, 1);
         let v = vec.func.view();
@@ -6334,7 +6334,7 @@ mod tests {
 
     #[test]
     fn auto_vectorizes_fma_dot_f32_4x_unrolled_and_verifies() {
-        use crate::egraph::{RegBudget, sota_optimize_fixpoint};
+        use crate::egraph::{RegBudget, opt_optimize_fixpoint};
 
         // 1. Contracted `fadd(acc, fmul(a, b))` -> `Op::Fma` via egraph -> 4x-unrolled vector FMA reduction.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6378,7 +6378,7 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_checked().unwrap();
 
-        let opt = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
+        let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
         assert!(
             (0..opt.func.view().len()).any(|idx| opt.func.view().op(idx) == Op::Fma),
             "expected egraph to contract fadd(fmul) into Op::Fma"
@@ -6397,7 +6397,7 @@ mod tests {
 
     #[test]
     fn auto_vectorizes_fma_saxpy_f32_and_matmul_inner_loop_and_verifies() {
-        use crate::egraph::{RegBudget, sota_optimize_fixpoint};
+        use crate::egraph::{RegBudget, opt_optimize_fixpoint};
 
         // 1. SAXPY: `y[i] = fma(alpha, x[i], y[i])` (in-place read-modify-write + invariant scalar).
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6520,7 +6520,7 @@ mod tests {
         m.ret(&[]);
         let matmul = m.finish_checked().unwrap();
 
-        let mat_opt = sota_optimize_fixpoint(matmul.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
+        let mat_opt = opt_optimize_fixpoint(matmul.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
         let mat_out = auto_vectorize_loops(mat_opt.func.view(), TestHeap).unwrap();
         verify(mat_out.func.view()).unwrap();
         assert_eq!(mat_out.stats.loops_vectorized, 1);

@@ -269,7 +269,7 @@ fn wire_protocol_canonical_round_trip() {
         let t_heads = make_task_spec(TaskKind::Heads, 100, d1, policy);
         let t_bodies = make_task_spec(TaskKind::Bodies, 200, d2, policy);
         let t_bzir = make_task_spec(TaskKind::Bzir01, 400, d1, policy);
-        let t_sota = make_task_spec(TaskKind::SotaScc, 800, d2, policy);
+        let t_opt = make_task_spec(TaskKind::OptScc, 800, d2, policy);
         assert_eq!(t_heads.task_content_id(), ContentId(t_heads.task_id));
         assert_eq!(t_heads.input_content_id(), ContentId(t_heads.input_root));
         assert_eq!(t_heads.policy_content_id(), ContentId(t_heads.policy_digest));
@@ -277,7 +277,7 @@ fn wire_protocol_canonical_round_trip() {
 
         let req = WireFrame::TaskSliceRequest(TaskSliceRequest {
             slice_id: 7,
-            tasks: vec_from_slice(&[t_heads, t_bodies, t_bzir, t_sota], &alloc),
+            tasks: vec_from_slice(&[t_heads, t_bodies, t_bzir, t_opt], &alloc),
         });
         let encoded_req = match req.encode(&alloc) {
             Ok(bytes) => bytes,
@@ -302,13 +302,13 @@ fn wire_protocol_canonical_round_trip() {
         req.drop_with(&alloc);
 
         // 5. SignedSliceResponse + ResponseVerifier + VerifiedSliceResponse proof type
-        let out_bytes = vec_from_slice(b"compiled-sota-scc-artifact", &alloc);
+        let out_bytes = vec_from_slice(b"compiled-opt-scc-artifact", &alloc);
         let out_digest = blaze_blake3::hash(out_bytes.as_slice());
         let mut records = UnmanagedVec::with_capacity_in(&alloc, 1);
         records.push(
             &alloc,
             TaskResultRecord {
-                task_id: t_sota.task_id,
+                task_id: t_opt.task_id,
                 output_digest: out_digest,
                 output_bytes: out_bytes,
                 worker_cpu_ns: 1_234_567,
@@ -670,7 +670,7 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
         };
         let max_cost = TaskSpec {
             task_id: [0xFF; DIGEST_LEN],
-            kind: TaskKind::SotaScc,
+            kind: TaskKind::OptScc,
             estimated_cost: 9_000,
             input_root: make_digest(5),
             policy_digest: policy,
@@ -1114,7 +1114,7 @@ fn scheduler_blob_deduplication_across_waves() {
             drop_vec_with(a, &alloc);
         }
 
-        let t3 = make_task_spec(TaskKind::SotaScc, 100, b3, policy);
+        let t3 = make_task_spec(TaskKind::OptScc, 100, b3, policy);
         let mut w3 = UnmanagedVec::with_capacity_in(&alloc, 1);
         w3.push(
             &alloc,
@@ -1716,7 +1716,7 @@ fn run_cluster_dst(
         }
 
         // 3. Generate 2 waves of deterministic tasks sharing Merkle blobs from `blob_digests`.
-        let kinds = [TaskKind::Heads, TaskKind::Bodies, TaskKind::Bzir01, TaskKind::SotaScc];
+        let kinds = [TaskKind::Heads, TaskKind::Bodies, TaskKind::Bzir01, TaskKind::OptScc];
         let policy = make_digest(77);
         let wave1_count = tape.int_in(2usize..=4usize, "wave1_tasks");
         let wave2_count = tape.int_in(1usize..=3usize, "wave2_tasks");

@@ -30,7 +30,7 @@
 //!
 //! Rust's own borrow checker statically verifies that `split_cache_metrics` borrows `config`
 //! shared in both views while borrowing `cache` and `metrics` uniquely and disjointly — zero
-//! `unsafe`, zero runtime cost (LLVM/Sota scalarizes view structs into direct field pointers in
+//! `unsafe`, zero runtime cost (LLVM/Optimizer scalarizes view structs into direct field pointers in
 //! registers).
 
 #![forbid(unsafe_code)]

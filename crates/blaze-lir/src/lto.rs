@@ -34,7 +34,7 @@ use crate::{
             sig_fingerprint,
         },
         eliminate_redundant_checks, if_convert, memopt::scalarize_small_memops, optimize_memory, propagate,
-        scalar_replace, schedule_dag, slp_vectorize, sota_optimize_fixpoint, speculative_devirt, superopt_a64,
+        scalar_replace, schedule_dag, slp_vectorize, opt_optimize_fixpoint, speculative_devirt, superopt_a64,
         tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops, vectorize_memchr_loops,
         IndirectTarget,
     },
@@ -1190,7 +1190,7 @@ pub fn advise_jit_tier_up<A: Allocator + Copy>(
 }
 
 /// Supplies PGO-observed indirect-call targets (`dyn Trait` / `using` / fn pointers) for each
-/// body in a module during [`lto_optimize_module_sota`].
+/// body in a module during [`lto_optimize_module_opt`].
 pub trait IndirectProfiles {
     /// Pre-resolved per-caller [`IndirectTarget`]s (with caller-local `RefId`s).
     fn targets(&self, _body: BodyId) -> &[IndirectTarget] {
@@ -1209,9 +1209,9 @@ pub trait IndirectProfiles {
 pub struct NoIndirectProfiles;
 impl IndirectProfiles for NoIndirectProfiles {}
 
-/// Configuration for [`lto_optimize_module_sota`].
+/// Configuration for [`lto_optimize_module_opt`].
 #[derive(Clone, Copy, Debug)]
-pub struct SotaLtoOpts {
+pub struct OptLtoOpts {
     pub reg_budget: RegBudget,
     pub max_aegraph_rounds: u32,
     pub min_devirt_hit_percent: u8,
@@ -1220,7 +1220,7 @@ pub struct SotaLtoOpts {
     pub superopt: Option<SuperoptOpts>,
 }
 
-impl Default for SotaLtoOpts {
+impl Default for OptLtoOpts {
     fn default() -> Self {
         Self {
             reg_budget: RegBudget::AARCH64,
@@ -1233,11 +1233,11 @@ impl Default for SotaLtoOpts {
     }
 }
 
-/// Runs the full cross-function post-inline SOTA pipeline on one body:
+/// Runs the full cross-function post-inline optimizer pipeline on one body:
 /// `SROA -> prop -> if_convert(4) -> thread_jumps -> prop -> DCE -> aegraph fixpoint -> BCE -> Loop Unswitching -> if_convert(32) -> Memory LICM/DSE -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Bounded E-Graph Superopt`.
-fn sota_optimize_body<A: Allocator + Copy>(
+fn opt_optimize_body<A: Allocator + Copy>(
     view: View<'_>,
-    opts: SotaLtoOpts,
+    opts: OptLtoOpts,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     let mut cur = scalar_replace(view, alloc)?;
@@ -1246,7 +1246,7 @@ fn sota_optimize_body<A: Allocator + Copy>(
     cur = thread_jumps(cur.view(), alloc)?;
     cur = propagate(cur.view(), alloc)?;
     cur = dead(cur.view(), alloc)?;
-    cur = sota_optimize_fixpoint(cur.view(), opts.reg_budget, opts.max_aegraph_rounds, |_| 1, alloc)?.func;
+    cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, opts.max_aegraph_rounds, |_| 1, alloc)?.func;
     let bce = eliminate_redundant_checks(cur.view(), alloc)?;
     cur = bce.func;
     let unsw = unswitch_loops(cur.view(), 2, alloc)?;
@@ -1254,7 +1254,7 @@ fn sota_optimize_body<A: Allocator + Copy>(
     let ifc = if_convert(cur.view(), 32, alloc)?;
     cur = ifc.func;
     if bce.stats.checks_eliminated > 0 || unsw.stats.loops_unswitched > 0 || ifc.stats.branches_converted > 0 {
-        cur = sota_optimize_fixpoint(cur.view(), opts.reg_budget, 2, |_| 1, alloc)?.func;
+        cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, 2, |_| 1, alloc)?.func;
     }
     cur = optimize_memory(cur.view(), alloc)?.func;
     let mut vectorized = false;
@@ -1327,7 +1327,7 @@ fn set_at<T>(s: &mut [T], i: usize, val: T) {
 
 /// Clones `callee` with entry parameter `param_idx` specialized to compile-time integer constant
 /// `const_val` (preserving the original C/Rust signature so callers keep an identical ABI) and runs
-/// the full SOTA pipeline (`SROA -> aegraph -> BCE -> unswitch -> ifconv -> SIMD -> superopt`)
+/// the full optimizer pipeline (`SROA -> aegraph -> BCE -> unswitch -> ifconv -> SIMD -> superopt`)
 /// over the specialized clone!
 ///
 /// Ideal for hot functions called with constant mode flags, enum tags, strides, or divisors that
@@ -1336,7 +1336,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
     callee: View<'_>,
     param_idx: usize,
     const_val: u64,
-    opts: SotaLtoOpts,
+    opts: OptLtoOpts,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     use crate::{
@@ -1515,7 +1515,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
     }
 
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    sota_optimize_body(func.view(), opts, alloc)
+    opt_optimize_body(func.view(), opts, alloc)
 }
 
 /// Telemetry from [`eliminate_self_tail_calls`].
@@ -3439,7 +3439,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
     Ok(cha_imports)
 }
 
-/// Full SOTA Cross-Function Bottom-Up ThinLTO:
+/// Full Optimizer Cross-Function Bottom-Up ThinLTO:
 ///
 /// 1. Runs whole-program CHA (direct unguarded single-implementer when closed-world proven,
 ///    guarded mono/bimorphic otherwise) and PGO `dyn Trait` / fn-pointer [`speculative_devirt`]
@@ -3449,16 +3449,16 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
 /// 3. For each SCC bottom-up: simplifies callees, runs PGO-guided multi-function inlining
 ///    (`inline_guided_with_cache`, splicing chains `a -> b -> c` and devirtualized `dyn` methods),
 ///    eliminates direct self-tail-calls into loops ([`eliminate_self_tail_calls`]), and runs the
-///    full cross-function SOTA pipeline (`SROA -> aegraph -> BCE -> Loop Unswitching -> Memory
+///    full cross-function optimizer pipeline (`SROA -> aegraph -> BCE -> Loop Unswitching -> Memory
 ///    LICM/DSE -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Superopt`) over the merged
 ///    multi-function body!
-pub fn lto_optimize_module_sota<A: Allocator + Copy>(
+pub fn lto_optimize_module_opt<A: Allocator + Copy>(
     mut module: OwnVec<ModuleBody<A>, A>,
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     indirect: &dyn IndirectProfiles,
     policy: InlinePolicy,
-    opts: SotaLtoOpts,
+    opts: OptLtoOpts,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
     // Phase 0: Whole-program CHA + PGO devirtualization BEFORE call-graph construction so newly
@@ -3512,7 +3512,7 @@ pub fn lto_optimize_module_sota<A: Allocator + Copy>(
         id_to_index.insert(ob.id, idx);
     }
 
-    // Phase 2: Self-tail-call elimination (TCE) + full cross-function SOTA optimization over every
+    // Phase 2: Self-tail-call elimination (TCE) + full cross-function optimizer over every
     // merged body so newly formed loops get full SROA/aegraph/BCE/unswitch/memory-LICM/SIMD/unroll/
     // superopt treatment!
     for idx in 0..lto.bodies.len() {
@@ -3530,7 +3530,7 @@ pub fn lto_optimize_module_sota<A: Allocator + Copy>(
             if let Some((tce_func, _)) = pre_tce {
                 ob.func = tce_func;
             }
-            ob.func = sota_optimize_body(ob.func.view(), opts, alloc)?;
+            ob.func = opt_optimize_body(ob.func.view(), opts, alloc)?;
         }
 
         let post_tce = if let Some(ob) = lto.bodies.get(idx) {
@@ -3545,7 +3545,7 @@ pub fn lto_optimize_module_sota<A: Allocator + Copy>(
         };
         if let Some(ob) = lto.bodies.get_mut(idx) {
             if let Some((tce_func, _)) = post_tce {
-                ob.func = sota_optimize_body(tce_func.view(), opts, alloc)?;
+                ob.func = opt_optimize_body(tce_func.view(), opts, alloc)?;
             }
             ob.summary = FnSummary::compute(ob.func.view(), &alloc);
             ob.summary_changed = ob.summary.summary_hash != ob.prev_summary.summary_hash;
@@ -3688,23 +3688,23 @@ mod tests {
             eval::run_calls_in(func.view(), self_id, &[Val::Int(25), Val::Int(100)], 100_000, &bank, alloc).unwrap()
         );
 
-        // Also verify `lto_optimize_module_sota` eliminates the self-tail-call end-to-end.
+        // Also verify `lto_optimize_module_opt` eliminates the self-tail-call end-to-end.
         let mut module = OwnVec::with_capacity_in(1, alloc);
         module.push(ModuleBody { id: self_id, func: func.view().to_func_in(alloc) });
-        let lto = lto_optimize_module_sota(
+        let lto = lto_optimize_module_opt(
             module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,
             InlinePolicy::default(),
-            SotaLtoOpts::default(),
+            OptLtoOpts::default(),
             alloc,
         )
         .unwrap();
         let lto_view = lto.bodies[0].func.view();
         verify(lto_view).unwrap();
         let lto_calls = (0..lto_view.len()).filter(|&i| lto_view.op(i) == Op::Call).count();
-        assert_eq!(lto_calls, 0, "expected lto_optimize_module_sota to eliminate self-tail-call");
+        assert_eq!(lto_calls, 0, "expected lto_optimize_module_opt to eliminate self-tail-call");
         let after_lto = eval::run_in(lto_view, &[Val::Int(25), Val::Int(100)], 100_000, alloc).unwrap();
         assert_eq!(
             after_lto,
@@ -4364,21 +4364,21 @@ mod tests {
         module.push(ModuleBody { id: dispatch_id, func: dispatch_func.view().to_func_in(alloc) });
         module.push(ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) });
 
-        let lto = lto_optimize_module_sota(
+        let lto = lto_optimize_module_opt(
             module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,
             InlinePolicy::default(),
-            SotaLtoOpts {
+            OptLtoOpts {
                 auto_vectorize: false,
                 scalar_unroll: false,
                 superopt: None,
-                ..SotaLtoOpts::default()
+                ..OptLtoOpts::default()
             },
             alloc,
         )
-        .expect("closed-world CHA lto_optimize_module_sota succeeds");
+        .expect("closed-world CHA lto_optimize_module_opt succeeds");
 
         let opt_root = &lto.bodies[0].func;
         let opt_dispatch = &lto.bodies[1].func;
@@ -4628,21 +4628,21 @@ mod tests {
         module.push(ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) });
         module.push(ModuleBody { id: impl_b_id, func: impl_b_func.view().to_func_in(alloc) });
 
-        let lto = lto_optimize_module_sota(
+        let lto = lto_optimize_module_opt(
             module,
             &bank,
             &pgo,
             &pgo,
             InlinePolicy::default(),
-            SotaLtoOpts {
+            OptLtoOpts {
                 auto_vectorize: false,
                 scalar_unroll: false,
                 superopt: None,
-                ..SotaLtoOpts::default()
+                ..OptLtoOpts::default()
             },
             alloc,
         )
-        .expect("BPG1 PIC lto_optimize_module_sota succeeds");
+        .expect("BPG1 PIC lto_optimize_module_opt succeeds");
 
         let opt_dispatch = &lto.bodies[1];
         let dv = opt_dispatch.func.view();

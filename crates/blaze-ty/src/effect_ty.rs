@@ -76,6 +76,11 @@ impl EffectSet {
     pub const HOST_ALL: EffectSet = EffectSet(0b0011_1111);
     /// Host-only effects forbidden inside `device` execution (`alloc | block | suspend`).
     pub const DEVICE_FORBIDDEN: EffectSet = EffectSet(Self::ALLOC.0 | Self::BLOCK.0 | Self::SUSPEND.0);
+    /// Host-domain effects permitted on a GPU/compute device in strict no-panic mode (`expect()`).
+    pub const DEVICE_STRICT: EffectSet = EffectSet::PURE;
+    /// Host-domain effects permitted on a GPU/compute device in trap-on-panic mode
+    /// (`expect(panic)`).
+    pub const DEVICE_TRAPPING: EffectSet = EffectSet::PANIC;
     /// All 8 effect bits (`0xff`), spanning both host effects ([`Self::HOST_ALL`]) and GPU device
     /// effects (`DEVICE | CONVERGENT`).
     ///
@@ -153,6 +158,13 @@ impl EffectSet {
     #[inline]
     pub const fn device_violations(self) -> EffectSet {
         if self.contains(Self::DEVICE) { self.intersection(Self::DEVICE_FORBIDDEN) } else { Self::PURE }
+    }
+
+    /// Returns `true` iff `self` contains no effects forbidden for GPU/compute device execution
+    /// under `mode` (see [`check_device_eligible`]).
+    #[inline]
+    pub const fn is_device_eligible(self, mode: DeviceMode) -> bool {
+        matches!(check_device_eligible(self, mode), Ok(_))
     }
 
     /// Set union (`self ∪ other`).
@@ -306,6 +318,25 @@ impl EffectRow {
                     Some(LoweringMode::MachineCoroutine)
                 } else {
                     None
+                }
+            }
+        }
+    }
+
+    /// Determines GPU/compute device eligibility if already fixed by `self`:
+    /// - `Some(true)` when concrete and eligible under `mode`,
+    /// - `Some(false)` when concrete and ineligible, OR when polymorphic with an ineligible `base`
+    ///   (monotone: instantiating `var` can only add effects, never remove a forbidden base effect),
+    /// - `None` when still polymorphic over an uninstantiated variable whose `base` is eligible.
+    #[inline]
+    pub const fn is_device_eligible(self, mode: DeviceMode) -> Option<bool> {
+        match self {
+            Self::Concrete(set) => Some(set.is_device_eligible(mode)),
+            Self::Poly { base, .. } => {
+                if base.is_device_eligible(mode) {
+                    None
+                } else {
+                    Some(false)
                 }
             }
         }
@@ -684,6 +715,138 @@ pub const fn fn_ptr_coerces(src: FnHeader, dst: FnHeader) -> Result<(), EffectEr
     Ok(())
 }
 
+/// GPU/compute device execution mode governing which effects are permitted inside a device kernel
+/// or device-callable function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum DeviceMode {
+    /// Strict no-panic device execution: only [`EffectSet::DEVICE_STRICT`] (`PURE`) plus GPU
+    /// domain markers (`DEVICE`, `CONVERGENT`) are permitted.
+    StrictNoPanic = 0,
+    /// Trapping device execution: panics lower to a device trap/abort
+    /// ([`EffectSet::DEVICE_TRAPPING`], i.e. `PANIC`, plus `DEVICE` and `CONVERGENT`); host
+    /// allocation, blocking, divergence, shared mutable host state, and suspension remain
+    /// forbidden.
+    TrapOnPanic = 1,
+}
+
+impl DeviceMode {
+    /// Host-domain effect budget permitted by this device mode (`DEVICE_STRICT` or
+    /// `DEVICE_TRAPPING`).
+    #[inline]
+    pub const fn allowed_effects(self) -> EffectSet {
+        match self {
+            Self::StrictNoPanic => EffectSet::DEVICE_STRICT,
+            Self::TrapOnPanic => EffectSet::DEVICE_TRAPPING,
+        }
+    }
+
+    /// Canonical display label for diagnostics.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrictNoPanic => "strict-no-panic",
+            Self::TrapOnPanic => "trap-on-panic",
+        }
+    }
+}
+
+impl fmt::Display for DeviceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reason why an [`EffectSet`] cannot be lowered for GPU/compute device execution under a given
+/// [`DeviceMode`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DeviceIneligibleReason {
+    /// The device execution mode that rejected the function.
+    pub mode: DeviceMode,
+    /// Non-empty set of effects present in the function that are forbidden in `mode`.
+    pub forbidden: EffectSet,
+}
+
+impl DeviceIneligibleReason {
+    /// The device mode that was checked.
+    #[inline]
+    pub const fn mode(self) -> DeviceMode {
+        self.mode
+    }
+
+    /// The non-empty subset of forbidden effects.
+    #[inline]
+    pub const fn forbidden(self) -> EffectSet {
+        self.forbidden
+    }
+
+    /// Returns `true` iff the only violation was `PANIC` in [`DeviceMode::StrictNoPanic`] (i.e.
+    /// the function would be eligible under [`DeviceMode::TrapOnPanic`]).
+    #[inline]
+    pub const fn is_panic_only_in_strict(self) -> bool {
+        matches!(self.mode, DeviceMode::StrictNoPanic)
+            && self.forbidden.bits() == EffectSet::PANIC.bits()
+    }
+}
+
+impl fmt::Display for DeviceIneligibleReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_panic_only_in_strict() {
+            write!(
+                f,
+                "effect '{}' is ineligible for {} device execution (panic forbidden in strict mode)",
+                self.forbidden, self.mode
+            )
+        } else {
+            write!(
+                f,
+                "effects '{}' are ineligible for {} device execution",
+                self.forbidden, self.mode
+            )
+        }
+    }
+}
+
+/// Proof token witnessing that a function's [`EffectSet`] has passed [`check_device_eligible`] for
+/// a specific [`DeviceMode`] (`verify-once`, Rule 74).
+///
+/// The `mode` field is private so downstream device lowering passes can rely on a `DeviceProof`
+/// without re-checking effect eligibility.
+#[must_use]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DeviceProof {
+    mode: DeviceMode,
+}
+
+impl DeviceProof {
+    /// The [`DeviceMode`] for which device eligibility was proved.
+    #[inline]
+    pub const fn mode(self) -> DeviceMode {
+        self.mode
+    }
+}
+
+/// Verifies that `effects` is eligible for GPU/compute device execution under `mode`, returning a
+/// [`DeviceProof`] token on success or [`DeviceIneligibleReason`] naming every forbidden effect.
+///
+/// Permits `mode.allowed_effects()` (`PURE` for [`DeviceMode::StrictNoPanic`], `PANIC` for
+/// [`DeviceMode::TrapOnPanic`]) together with GPU domain markers ([`EffectSet::DEVICE`] and
+/// [`EffectSet::CONVERGENT`]). Forbids `ALLOC`, `BLOCK`, `DIVERGE`, `STATE`, `SUSPEND`, and (in
+/// strict mode) `PANIC`.
+#[inline]
+pub const fn check_device_eligible(
+    effects: EffectSet,
+    mode: DeviceMode,
+) -> Result<DeviceProof, DeviceIneligibleReason> {
+    let allowed = mode.allowed_effects().union(EffectSet::DEVICE).union(EffectSet::CONVERGENT);
+    let forbidden = effects.difference(allowed);
+    if forbidden.is_pure() {
+        Ok(DeviceProof { mode })
+    } else {
+        Err(DeviceIneligibleReason { mode, forbidden })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::heap;
@@ -929,5 +1092,109 @@ mod tests {
             map_row.instantiate(e, EffectSet::SUSPEND),
             EffectRow::Concrete(EffectSet::ALLOC.union(EffectSet::SUSPEND))
         );
+    }
+
+    #[test]
+    fn device_eligibility_pure_panic_and_forbidden_effects() {
+        assert_eq!(EffectSet::DEVICE_STRICT, EffectSet::PURE);
+        assert_eq!(EffectSet::DEVICE_TRAPPING, EffectSet::PANIC);
+
+        // Pure and GPU-marked functions are eligible in both StrictNoPanic and TrapOnPanic.
+        for ok_set in [
+            EffectSet::PURE,
+            EffectSet::DEVICE,
+            EffectSet::DEVICE.union(EffectSet::CONVERGENT),
+        ] {
+            assert!(ok_set.is_device_eligible(DeviceMode::StrictNoPanic));
+            assert!(ok_set.is_device_eligible(DeviceMode::TrapOnPanic));
+            let strict_proof = check_device_eligible(ok_set, DeviceMode::StrictNoPanic)
+                .expect("eligible in strict mode");
+            assert_eq!(strict_proof.mode(), DeviceMode::StrictNoPanic);
+            let trap_proof = check_device_eligible(ok_set, DeviceMode::TrapOnPanic)
+                .expect("eligible in trap-on-panic mode");
+            assert_eq!(trap_proof.mode(), DeviceMode::TrapOnPanic);
+        }
+
+        // Panic-only: rejected in StrictNoPanic, accepted in TrapOnPanic.
+        assert!(!EffectSet::PANIC.is_device_eligible(DeviceMode::StrictNoPanic));
+        let panic_err = check_device_eligible(EffectSet::PANIC, DeviceMode::StrictNoPanic)
+            .expect_err("panic rejected in strict mode");
+        assert_eq!(panic_err.mode(), DeviceMode::StrictNoPanic);
+        assert_eq!(panic_err.forbidden(), EffectSet::PANIC);
+        assert!(panic_err.is_panic_only_in_strict());
+        let mut msg: blaze_own::FixedString<128> = blaze_own::FixedString::new();
+        core::fmt::Write::write_fmt(&mut msg, format_args!("{panic_err}")).expect("fits");
+        assert!(msg.as_str().contains("expect(panic)"));
+        assert!(msg.as_str().contains("strict-no-panic"));
+
+        assert!(EffectSet::PANIC.is_device_eligible(DeviceMode::TrapOnPanic));
+        let trap_proof = check_device_eligible(
+            EffectSet::DEVICE.union(EffectSet::PANIC),
+            DeviceMode::TrapOnPanic,
+        )
+        .expect("device + panic allowed in trap mode");
+        assert_eq!(trap_proof.mode(), DeviceMode::TrapOnPanic);
+
+        // Alloc, Block, Diverge, State, Suspend are rejected in both modes.
+        for forbidden in [
+            EffectSet::ALLOC,
+            EffectSet::BLOCK,
+            EffectSet::DIVERGE,
+            EffectSet::STATE,
+            EffectSet::SUSPEND,
+        ] {
+            for mode in [DeviceMode::StrictNoPanic, DeviceMode::TrapOnPanic] {
+                assert!(!forbidden.is_device_eligible(mode));
+                let err = check_device_eligible(forbidden, mode).expect_err("forbidden on device");
+                assert_eq!(err.mode(), mode);
+                assert_eq!(err.forbidden(), forbidden);
+                assert!(!err.is_panic_only_in_strict());
+            }
+        }
+
+        // Combined forbidden effects report the exact forbidden subset.
+        let combo = EffectSet::DEVICE.union(EffectSet::ALLOC).union(EffectSet::DIVERGE);
+        let err = check_device_eligible(combo, DeviceMode::TrapOnPanic).expect_err("forbidden");
+        assert_eq!(err.forbidden(), EffectSet::ALLOC.union(EffectSet::DIVERGE));
+        let mut combo_msg: blaze_own::FixedString<128> = blaze_own::FixedString::new();
+        core::fmt::Write::write_fmt(&mut combo_msg, format_args!("{err}")).expect("fits");
+        assert!(combo_msg.as_str().contains("expect(alloc, diverge)"));
+    }
+
+    #[test]
+    fn polymorphic_effect_row_device_eligibility() {
+        let e = EffectVar(0);
+
+        // Pure base + polymorphic var `e`: undetermined until `e` is instantiated.
+        let map_pure_base = EffectRow::poly(EffectSet::PURE, e);
+        assert_eq!(map_pure_base.is_device_eligible(DeviceMode::StrictNoPanic), None);
+        assert_eq!(map_pure_base.is_device_eligible(DeviceMode::TrapOnPanic), None);
+
+        // Instantiating `e = PURE` makes the row device-eligible in both modes.
+        let inst_pure = map_pure_base.instantiate(e, EffectSet::PURE);
+        assert_eq!(inst_pure.is_device_eligible(DeviceMode::StrictNoPanic), Some(true));
+        assert_eq!(inst_pure.is_device_eligible(DeviceMode::TrapOnPanic), Some(true));
+
+        // Instantiating `e = PANIC` is ineligible in StrictNoPanic, eligible in TrapOnPanic.
+        let inst_panic = map_pure_base.instantiate(e, EffectSet::PANIC);
+        assert_eq!(inst_panic.is_device_eligible(DeviceMode::StrictNoPanic), Some(false));
+        assert_eq!(inst_panic.is_device_eligible(DeviceMode::TrapOnPanic), Some(true));
+
+        // Instantiating `e = BLOCK` or `e = DIVERGE` is ineligible in both modes.
+        for bad in [EffectSet::ALLOC, EffectSet::BLOCK, EffectSet::DIVERGE] {
+            let inst_bad = map_pure_base.instantiate(e, bad);
+            assert_eq!(inst_bad.is_device_eligible(DeviceMode::StrictNoPanic), Some(false));
+            assert_eq!(inst_bad.is_device_eligible(DeviceMode::TrapOnPanic), Some(false));
+        }
+
+        // Base already contains `ALLOC`: permanently ineligible regardless of `e`.
+        let map_alloc_base = EffectRow::poly(EffectSet::ALLOC, e);
+        assert_eq!(map_alloc_base.is_device_eligible(DeviceMode::StrictNoPanic), Some(false));
+        assert_eq!(map_alloc_base.is_device_eligible(DeviceMode::TrapOnPanic), Some(false));
+
+        // Base already contains `PANIC`: ineligible in strict mode, undetermined in trap mode.
+        let map_panic_base = EffectRow::poly(EffectSet::PANIC, e);
+        assert_eq!(map_panic_base.is_device_eligible(DeviceMode::StrictNoPanic), Some(false));
+        assert_eq!(map_panic_base.is_device_eligible(DeviceMode::TrapOnPanic), None);
     }
 }

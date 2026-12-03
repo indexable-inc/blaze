@@ -68,16 +68,16 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             if let Some(t) = stack.last_mut() {
                 *t = f;
             }
-            for k in (0..f.n).rev() {
-                if memo.get(&f.kids[k]).is_none() {
-                    stack.push(Frame::new(f.kids[k].0, f.kids[k].1));
+            for &kid in f.kids[..f.n].iter().rev() {
+                if memo.get(&kid).is_none() {
+                    stack.push(Frame::new(kid.0, kid.1));
                 }
             }
             continue;
         }
         stack.pop();
         let mut vals = [0u32; 2];
-        for (v, kid) in vals.iter_mut().zip(top.kids[..top.n].iter()) {
+        for (v, kid) in core::iter::zip(&mut vals[..top.n], &top.kids[..top.n]) {
             // Every kid was pushed above this frame and lowered before it is popped again.
             let Some(kv) = memo.get(kid) else { unreachable!("a kid of a ready frame is lowered first") };
             *v = *kv;
@@ -250,8 +250,8 @@ fn shape(e: &mut Emit<'_>, s: &Shape, l: [u32; 3]) -> R {
         }
         Shape::Box { half, round } => {
             let mut q = [0u32; 3];
-            for (qi, (li, hi)) in q.iter_mut().zip(l.iter().zip(half.iter())) {
-                let a = e.un(Op::Abs, *li)?;
+            for (qi, (&li, &hi)) in core::iter::zip(&mut q, core::iter::zip(&l, &half)) {
+                let a = e.un(Op::Abs, li)?;
                 *qi = e.subk(a, m(hi - round))?;
             }
             let (ox, oy, oz) = (e.maxk(q[0], 0.0)?, e.maxk(q[1], 0.0)?, e.maxk(q[2], 0.0)?);
@@ -376,10 +376,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
             let a = affine_of(&key);
             let inv = a.inverse_linear();
             let t = (inv.apply(a.shift())).to_array();
-            let mut k = [[0.0; 4]; 3];
-            for (i, row) in k.iter_mut().enumerate() {
-                *row = [inv.rows[i][0], inv.rows[i][1], inv.rows[i][2], -t[i]];
-            }
+            let k: [[f64; 4]; 3] = core::array::from_fn(|i| [inv.rows[i][0], inv.rows[i][1], inv.rows[i][2], -t[i]]);
             let c = rows3(e, at, k)?;
             one(f, inner, c);
         }
@@ -457,12 +454,9 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
 
 /// The affine map a node's key holds.
 pub(crate) fn affine_of(key: &[i64; 12]) -> Affine3 {
-    let mut rows = [[0.0; 3]; 3];
-    for (i, row) in rows.iter_mut().enumerate() {
-        for (j, v) in row.iter_mut().enumerate() {
-            *v = key[i * 3 + j] as f64 * LINEAR_GRID;
-        }
-    }
+    let rows: [[f64; 3]; 3] = core::array::from_fn(|i| {
+        core::array::from_fn(|j| key[i * 3 + j] as f64 * LINEAR_GRID)
+    });
     let t = Vec3::new(m(key[9]), m(key[10]), m(key[11]));
     // The graph refused a singular map when it made the node.
     match Affine3::general(Mat3::new(rows), t) {
@@ -504,28 +498,29 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
             profile2d(g, e, profile, u, z)
         }
         Node::Loft { start, len, lipschitz_ppm } => {
-            let (z0, _) = g.station(start);
+            let (z0, p0) = g.station(start);
             let (zn, _) = g.station(start + len - 1);
             let zc = e.clampk(z, m(z0), m(zn))?;
-            let mut fields: [u32; 2] = [0, 0];
+            let mut prev_z = z0;
+            let mut prev_field = profile2d(g, e, p0, x, y)?;
             let mut acc = None;
-            for i in 0..len - 1 {
-                let (za, pa) = g.station(start + i);
-                let (zb, pb) = g.station(start + i + 1);
-                fields[0] = if i == 0 { profile2d(g, e, pa, x, y)? } else { fields[1] };
-                fields[1] = profile2d(g, e, pb, x, y)?;
-                let t = e.subk(zc, m(za))?;
-                let t = e.divk(t, m(zb - za))?;
-                let dfd = e.bin(Op::Sub, fields[1], fields[0])?;
+            for i in 1..len {
+                let (zb, pb) = g.station(start + i);
+                let next_field = profile2d(g, e, pb, x, y)?;
+                let t = e.subk(zc, m(prev_z))?;
+                let t = e.divk(t, m(zb - prev_z))?;
+                let dfd = e.bin(Op::Sub, next_field, prev_field)?;
                 let dt = e.bin(Op::Mul, dfd, t)?;
-                let b = e.bin(Op::Add, fields[0], dt)?;
+                let b = e.bin(Op::Add, prev_field, dt)?;
                 acc = Some(match acc {
                     None => b,
                     Some(prev) => {
-                        let ka = e.k(m(za))?;
+                        let ka = e.k(m(prev_z))?;
                         e.sel(zc, ka, prev, b)?
                     }
                 });
+                prev_z = zb;
+                prev_field = next_field;
             }
             let Some(v) = acc else { unreachable!("a loft has at least two stations") };
             let v = e.divk(v, lipschitz_ppm as f64 / 1e6)?;
@@ -668,14 +663,14 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
 /// Lowers a quantized piecewise-cubic spline at `z_reg` (already clamped to `[z_lo, z_hi]`)
 /// using only existing tape ops (`Const`, `Add`, `Sub`, `Mul`, `Div`, `Min`, `Max`, `Select`).
 fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z_hi: f64, default_val: f64) -> R {
-    if spans.is_empty() {
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
         return e.k(default_val);
+    };
+    if spans.len() == 1 && first.c_pp12[1] == 0 && first.c_pp12[2] == 0 && first.c_pp12[3] == 0 {
+        return e.k(first.c_pp12[0] as f64 / 1e12);
     }
-    if spans.len() == 1 && spans[0].c_pp12[1] == 0 && spans[0].c_pp12[2] == 0 && spans[0].c_pp12[3] == 0 {
-        return e.k(spans[0].c_pp12[0] as f64 / 1e12);
-    }
-    let rz0 = m(spans[0].z0_nm);
-    let rzn = m(spans[spans.len() - 1].z1_nm);
+    let rz0 = m(first.z0_nm);
+    let rzn = m(last.z1_nm);
     let zs = if rz0 <= z_lo && rzn >= z_hi {
         z_reg
     } else {
@@ -725,7 +720,7 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
 fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, id: NodeId, at: [u32; 3], idx: u32) -> R {
     let gl = *g.guided_loft_rec(idx);
     let [x, y, z] = at;
-    let (z0_nm, _) = g.station(gl.stations_start);
+    let (z0_nm, p0) = g.station(gl.stations_start);
     let (zn_nm, _) = g.station(gl.stations_start + gl.stations_len - 1);
     let (z0, zn) = (m(z0_nm), m(zn_nm));
     let zc = e.clampk(z, z0, zn)?;
@@ -777,15 +772,14 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
     let v = if gl.splines[1].1 == 0 { ry } else { e.bin(Op::Div, ry, sy)? };
 
     // Blend station profile fields across each span with requested continuity.
-    let mut fields: [u32; 2] = [0, 0];
+    let mut prev_z = z0_nm;
+    let mut prev_field = profile2d(g, e, p0, u, v)?;
     let mut acc = None;
-    for i in 0..gl.stations_len - 1 {
-        let (za, pa) = g.station(gl.stations_start + i);
-        let (zb, pb) = g.station(gl.stations_start + i + 1);
-        fields[0] = if i == 0 { profile2d(g, e, pa, u, v)? } else { fields[1] };
-        fields[1] = profile2d(g, e, pb, u, v)?;
-        let t = e.subk(zc, m(za))?;
-        let t = e.divk(t, m(zb - za))?;
+    for i in 1..gl.stations_len {
+        let (zb, pb) = g.station(gl.stations_start + i);
+        let next_field = profile2d(g, e, pb, u, v)?;
+        let t = e.subk(zc, m(prev_z))?;
+        let t = e.divk(t, m(zb - prev_z))?;
         let t = e.clampk(t, 0.0, 1.0)?;
         let w = match gl.continuity {
             LoftContinuity::Linear => t,
@@ -805,16 +799,18 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
                 e.bin(Op::Mul, t3, p)?
             }
         };
-        let dfd = e.bin(Op::Sub, fields[1], fields[0])?;
+        let dfd = e.bin(Op::Sub, next_field, prev_field)?;
         let dt = e.bin(Op::Mul, dfd, w)?;
-        let b = e.bin(Op::Add, fields[0], dt)?;
+        let b = e.bin(Op::Add, prev_field, dt)?;
         acc = Some(match acc {
             None => b,
             Some(prev) => {
-                let ka = e.k(m(za))?;
+                let ka = e.k(m(prev_z))?;
                 e.sel(zc, ka, prev, b)?
             }
         });
+        prev_z = zb;
+        prev_field = next_field;
     }
     let Some(d) = acc else { unreachable!("a guided loft has at least two stations") };
 
@@ -882,27 +878,30 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
             let (ux, uy, uz) = (ax / alen, ay / alen, az / alen);
             let s = e.row(at, [ux, uy, uz, -(ux * ox + uy * oy + uz * oz)])?;
             let stops = g.radius_stops_slice(start, len);
-            let sc = e.clampk(s, m(stops[0].0), m(stops[stops.len() - 1].0))?;
+            let (Some(&(first_at, _)), Some(&(last_at, _))) = (stops.first(), stops.last()) else {
+                unreachable!("curve profile has at least two stops");
+            };
+            let sc = e.clampk(s, m(first_at), m(last_at))?;
             let mut acc = None;
-            for i in 0..stops.len() - 1 {
-                let (at0, r0) = stops[i];
-                let (at1, r1) = stops[i + 1];
-                let t = e.subk(sc, m(at0))?;
-                let t = e.divk(t, m(at1 - at0))?;
-                let t = e.clampk(t, 0.0, 1.0)?;
-                let t2 = e.un(Op::Square, t)?;
-                let tw = e.mulk(t, -2.0)?;
-                let tw = e.addk(tw, 3.0)?;
-                let w = e.bin(Op::Mul, t2, tw)?;
-                let dr = e.mulk(w, m(r1 - r0))?;
-                let val = e.addk(dr, m(r0))?;
-                acc = Some(match acc {
-                    None => val,
-                    Some(prev) => {
-                        let ka = e.k(m(at0))?;
-                        e.sel(sc, ka, prev, val)?
-                    }
-                });
+            for pair in stops.windows(2) {
+                if let &[(at0, r0), (at1, r1)] = pair {
+                    let t = e.subk(sc, m(at0))?;
+                    let t = e.divk(t, m(at1 - at0))?;
+                    let t = e.clampk(t, 0.0, 1.0)?;
+                    let t2 = e.un(Op::Square, t)?;
+                    let tw = e.mulk(t, -2.0)?;
+                    let tw = e.addk(tw, 3.0)?;
+                    let w = e.bin(Op::Mul, t2, tw)?;
+                    let dr = e.mulk(w, m(r1 - r0))?;
+                    let val = e.addk(dr, m(r0))?;
+                    acc = Some(match acc {
+                        None => val,
+                        Some(prev) => {
+                            let ka = e.k(m(at0))?;
+                            e.sel(sc, ka, prev, val)?
+                        }
+                    });
+                }
             }
             let Some(res) = acc else { unreachable!("curve profile has at least two stops") };
             res
@@ -913,12 +912,15 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
         CanonSelect::All => prof_r,
         CanonSelect::Box { lo_nm, hi_nm, fade_nm } => {
             let mut q = [0u32; 3];
-            for i in 0..3 {
-                let c = 0.5 * (m(lo_nm[i]) + m(hi_nm[i]));
-                let h = 0.5 * (m(hi_nm[i]) - m(lo_nm[i]));
-                let d = e.subk(at[i], c)?;
+            for ((qi, &coord), (&lo, &hi)) in core::iter::zip(
+                core::iter::zip(&mut q, &at),
+                core::iter::zip(&lo_nm, &hi_nm),
+            ) {
+                let c = 0.5 * (m(lo) + m(hi));
+                let h = 0.5 * (m(hi) - m(lo));
+                let d = e.subk(coord, c)?;
                 let a = e.un(Op::Abs, d)?;
-                q[i] = e.subk(a, h)?;
+                *qi = e.subk(a, h)?;
             }
             let (ox, oy, oz) = (e.maxk(q[0], 0.0)?, e.maxk(q[1], 0.0)?, e.maxk(q[2], 0.0)?);
             let out = e.len3(ox, oy, oz)?;

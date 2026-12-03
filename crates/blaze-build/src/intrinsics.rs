@@ -479,6 +479,28 @@ pub struct Call<'c> {
     pub site: Option<(Site<'c>, PTy)>,
 }
 
+/// How a target represents `core::ffi::VaList` (`library/core/src/ffi/va_list.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VaListKind {
+    /// Single opaque pointer into the caller's stacked variadic area (Apple arm64, Windows).
+    Ptr,
+    /// AAPCS64 32-byte register-save-area struct `{ stack, gr_top, vr_top, gr_offs, vr_offs }`
+    /// (Linux AArch64, ARM IHI0055B Appendix B).
+    Aapcs64,
+}
+
+/// Classifies a `core::ffi::VaList` ground layout into a supported ABI representation.
+#[inline]
+pub fn va_list_kind(l: crate::layout::Layout) -> Option<VaListKind> {
+    if l.size == 8 && l.scalar.map(|s| s.prim) == Some(Prim::Ptr) {
+        Some(VaListKind::Ptr)
+    } else if l.size == 32 && l.align == 3 && l.scalar.is_none() {
+        Some(VaListKind::Aapcs64)
+    } else {
+        None
+    }
+}
+
 /// What [`build`] reads besides the call.
 pub struct IntrinsicCx<'c, 'g, 't, A: Allocator + Clone> {
     pub layouts: &'c mut Layouts<A>,
@@ -489,6 +511,8 @@ pub struct IntrinsicCx<'c, 'g, 't, A: Allocator + Clone> {
     pub ub_checks: crate::UbChecks,
     /// What `overflow_checks()` is in the code built ([`crate::Adts::overflow_checks`]).
     pub overflow_checks: crate::OverflowChecks,
+    /// Target `VaList` representation for `Which::VaArg`.
+    pub va_list: VaListKind,
 }
 
 /// Why an intrinsic call was not built.
@@ -658,22 +682,78 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
                 return Err(IntrinsicError::Unsupported { which: c.which, why: "an unpromoted or unsupported scalar `va_arg` type" });
             }
             let (tty, _) = lir(sc.prim);
-            let mut cur = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
-            let step = if l.size == 16 {
-                let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur);
-                let fifteen = s.b.iconst(Ty::I64, 15);
-                let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
-                let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
-                let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
-                cur = s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned);
-                16u128
-            } else {
-                8u128
+            let arg_ptr = match s.cx.va_list {
+                VaListKind::Ptr => {
+                    let mut cur = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
+                    let step = if l.size == 16 {
+                        let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur);
+                        let fifteen = s.b.iconst(Ty::I64, 15);
+                        let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
+                        let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
+                        let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
+                        cur = s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned);
+                        16u128
+                    } else {
+                        8u128
+                    };
+                    let step_val = s.b.iconst(Ty::I64, step);
+                    let next = s.b.ptr_add(Flags::NONE, cur, step_val);
+                    s.b.store(Flags::NONE, next, ap, 0, MemAttrs::aligned(3));
+                    cur
+                }
+                VaListKind::Aapcs64 => {
+                    // AAPCS64 Appendix B (`VaListInner` `{ stack: 0, gr_top: 8, vr_top: 16, gr_offs: 24, vr_offs: 28 }`),
+                    // branchless via `Op::Select`: reads from the GP/VR register save area while
+                    // `cur_offs < 0 && next_offs <= 0`, otherwise zeroes the exhausted register
+                    // offset and advances the overflow `stack` pointer.
+                    let is_fp = matches!(sc.prim, Prim::F64);
+                    let top_off: i32 = if is_fp { 16 } else { 8 };
+                    let offs_off: i32 = if is_fp { 28 } else { 24 };
+                    let reg_step: u128 = if is_fp || l.size == 16 { 16 } else { 8 };
+                    let stack_step: u128 = if l.size == 16 { 16 } else { 8 };
+
+                    let cur_offs = s.b.load(Ty::I32, Flags::NONE, ap, offs_off, MemAttrs::aligned(2));
+                    let aligned_offs = if !is_fp && l.size == 16 {
+                        let fifteen = s.b.iconst(Ty::I32, 15);
+                        let mask = s.b.iconst(Ty::I32, u128::from(!15u32));
+                        let bumped = s.b.binary(Op::Add, Flags::NONE, cur_offs, fifteen);
+                        s.b.binary(Op::And, Flags::NONE, bumped, mask)
+                    } else {
+                        cur_offs
+                    };
+                    let zero32 = s.b.iconst(Ty::I32, 0);
+                    let step32 = s.b.iconst(Ty::I32, reg_step);
+                    let next_offs = s.b.binary(Op::Add, Flags::NONE, aligned_offs, step32);
+                    let was_neg = s.b.icmp(IntCond::Slt, cur_offs, zero32);
+                    let fits_reg = s.b.icmp(IntCond::Sle, next_offs, zero32);
+                    let use_reg = s.b.binary(Op::And, Flags::NONE, was_neg, fits_reg);
+                    let new_offs = s.b.select(Flags::NONE, use_reg, next_offs, zero32);
+                    s.b.store(Flags::NONE, new_offs, ap, offs_off, MemAttrs::aligned(2));
+
+                    let top = s.b.load(Ty::PTR, Flags::NONE, ap, top_off, MemAttrs::aligned(3));
+                    let offs64 = s.b.convert(Op::Sext, Flags::NONE, Ty::I64, aligned_offs);
+                    let reg_ptr = s.b.ptr_add(Flags::NONE, top, offs64);
+
+                    let cur_stack = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
+                    let stack_ptr = if l.size == 16 {
+                        let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur_stack);
+                        let fifteen = s.b.iconst(Ty::I64, 15);
+                        let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
+                        let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
+                        let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
+                        s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned)
+                    } else {
+                        cur_stack
+                    };
+                    let step64 = s.b.iconst(Ty::I64, stack_step);
+                    let next_stack = s.b.ptr_add(Flags::NONE, stack_ptr, step64);
+                    let new_stack = s.b.select(Flags::NONE, use_reg, cur_stack, next_stack);
+                    s.b.store(Flags::NONE, new_stack, ap, 0, MemAttrs::aligned(3));
+
+                    s.b.select(Flags::NONE, use_reg, reg_ptr, stack_ptr)
+                }
             };
-            let step_val = s.b.iconst(Ty::I64, step);
-            let next = s.b.ptr_add(Flags::NONE, cur, step_val);
-            s.b.store(Flags::NONE, next, ap, 0, MemAttrs::aligned(3));
-            let val = s.b.load(tty, Flags::NONE, cur, 0, MemAttrs::aligned(l.align));
+            let val = s.b.load(tty, Flags::NONE, arg_ptr, 0, MemAttrs::aligned(l.align));
             Out::Scalar(val)
         }
         W::SizeOfVal | W::AlignOfVal => {

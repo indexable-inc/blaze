@@ -24,8 +24,8 @@ switches: [crates/blaze-build/src/walk.rs -> crates/blaze-body-build, crates/bla
   (`crates/blaze-launch-rt/src/sample.rs`, macOS and Linux halves), the loop-entry form
   (`crates/blaze-lir/src/loop_entry.rs`).
 - Not built: the LLVM optimizing tier's helper (LIR to LLVM IR, the named pipeline, the object
-  read back into a record). An experimental non-LLVM optimizing tier, `TierName::Sota`, lives in
-  `crates/blaze-emit/src/sota/` ([sota-a64-architecture.md](sota-a64-architecture.md)).
+  read back into a record). An experimental non-LLVM optimizing tier, `TierName::Optimizer`, lives in
+  `crates/blaze-emit/src/opt/` ([opt-a64-architecture.md](opt-a64-architecture.md)).
 - Not built: compact unwind encodings (`crates/blaze-code/src/unwind.rs` writes DWARF from
   platform-neutral rows; a compact writer would make its word from the same rows).
 - The one lowering (D119): pieces P1 to P6 are built as crates (`crates/blaze-body`,

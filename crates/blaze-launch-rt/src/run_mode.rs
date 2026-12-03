@@ -115,9 +115,9 @@ pub const ASK_BOUND: Nanos = Nanos(300_000_000_000);
 /// The reader thread's wait for the parent's bytes: each one that passes gives the control
 /// thread a tick, so its own wait is bounded by this.
 pub const TICK_MS: i32 = 5;
-/// Call count threshold at which a `-O0` JIT'd function queues a non-blocking SOTA tier-up.
+/// Call count threshold at which a `-O0` JIT'd function queues a non-blocking opt tier-up.
 pub const TIER_UP_CALL_THRESHOLD: u32 = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
-/// Hard bound on concurrent in-flight background SOTA tier-up requests (Rule 18).
+/// Hard bound on concurrent in-flight background opt tier-up requests (Rule 18).
 pub const MAX_INFLIGHT_TIERUP: usize = blaze_launch::wire::tier_up::MAX_INFLIGHT_TIERUP;
 /// Hard bound on hot slots deferred while `inflight == MAX_INFLIGHT_TIERUP` (Rule 18).
 const MAX_PENDING_TIERUP: usize = 256;
@@ -126,7 +126,7 @@ const MAX_COUNTED_SLOTS: usize = 16_384;
 /// Hard bound on pre-armed count stubs when `TierUpDown::Enable` arrives on a boot image.
 const MAX_PREARM_COUNT_STUBS: usize = 16_384;
 
-/// Per-symbol JIT tiering lifecycle state (`Cold -> Queued -> Sota | Skipped`).
+/// Per-symbol JIT tiering lifecycle state (`Cold -> Queued -> Opt | Skipped`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum TierState {
@@ -134,9 +134,9 @@ pub enum TierState {
     Cold = 0,
     /// Threshold reached; non-blocking `TierUpRequest` sent to parent.
     Queued = 1,
-    /// Promoted to SOTA optimized machine code; slot word atomically swapped.
-    Sota = 2,
-    /// Parent declined SOTA tier-up (`TierUpDown::Skip`); stays on `-O0` with inflight slot freed.
+    /// Promoted to opt optimized machine code; slot word atomically swapped.
+    Opt = 2,
+    /// Parent declined opt tier-up (`TierUpDown::Skip`); stays on `-O0` with inflight slot freed.
     Skipped = 3,
 }
 
@@ -145,7 +145,7 @@ impl TierState {
         match self {
             TierState::Cold => 0,
             TierState::Queued => 1,
-            TierState::Sota => 2,
+            TierState::Opt => 2,
             TierState::Skipped => 3,
         }
     }
@@ -153,7 +153,7 @@ impl TierState {
     const fn from_u8(raw: u8) -> TierState {
         match raw {
             1 => TierState::Queued,
-            2 => TierState::Sota,
+            2 => TierState::Opt,
             3 => TierState::Skipped,
             _ => TierState::Cold,
         }
@@ -821,7 +821,7 @@ impl<'a> Numbering<'a> {
     }
 }
 
-/// Bounded sans-IO tracker for per-slot JIT tiering (`Cold -> Queued -> Sota`).
+/// Bounded sans-IO tracker for per-slot JIT tiering (`Cold -> Queued -> Opt`).
 struct TierUpTracker<'a> {
     enabled: bool,
     config_dirty: bool,
@@ -902,12 +902,12 @@ impl<'a> TierUpTracker<'a> {
         }
     }
 
-    fn mark_sota(&mut self, slot: SlotId) -> TierState {
+    fn mark_opt(&mut self, slot: SlotId) -> TierState {
         self.ensure_slot(slot);
         let Some(cell) = self.states.get(slot.index()) else {
             return TierState::Cold;
         };
-        let prev = TierState::from_u8(cell.swap(TierState::Sota.as_u8(), Ordering::AcqRel));
+        let prev = TierState::from_u8(cell.swap(TierState::Opt.as_u8(), Ordering::AcqRel));
         if prev == TierState::Queued {
             self.inflight = self.inflight.saturating_sub(1);
         }
@@ -920,7 +920,7 @@ impl<'a> TierUpTracker<'a> {
             return TierState::Cold;
         };
         let cur = TierState::from_u8(cell.load(Ordering::Acquire));
-        if cur == TierState::Sota {
+        if cur == TierState::Opt {
             return cur;
         }
         let prev = TierState::from_u8(cell.swap(TierState::Skipped.as_u8(), Ordering::AcqRel));
@@ -993,7 +993,7 @@ struct PendingPatch<'a> {
     together: bool,
 }
 
-/// Verified SOTA `CodeRecord` bytes delivered via `TierUpDown::Ready`, held under `BYTES_HELD_MOST`.
+/// Verified opt `CodeRecord` bytes delivered via `TierUpDown::Ready`, held under `BYTES_HELD_MOST`.
 struct TierUpRecords<'a> {
     held: HashIndexMap<'a, AVec<'a, u8>>,
     counted: u64,
@@ -1070,9 +1070,9 @@ pub struct RunMode<'a> {
     /// The records the parent sent inline, assembled, checked and held for the run
     /// (run_mode/received.rs, which says where they live and when they are freed).
     received: received::Received<'a>,
-    /// Per-slot tiering state and bounded inflight queue for background SOTA tier-up.
+    /// Per-slot tiering state and bounded inflight queue for background opt tier-up.
     tier_up: TierUpTracker<'a>,
-    /// Verified SOTA `CodeRecord` bytes delivered inline via `TierUpDown::Ready`.
+    /// Verified opt `CodeRecord` bytes delivered inline via `TierUpDown::Ready`.
     tier_up_records: TierUpRecords<'a>,
     /// Per-local-slot live `FnSigHash` enforced on every `Down::PatchSlot` transaction.
     sig_hashes: AVec<'a, Option<FnSigHash>>,
@@ -1146,12 +1146,12 @@ impl<'a> RunMode<'a> {
         self.retired_code.len()
     }
 
-    /// Current tiering state of `slot` (`Cold`, `Queued`, or `Sota`).
+    /// Current tiering state of `slot` (`Cold`, `Queued`, or `Opt`).
     pub fn tier_state(&self, slot: SlotId) -> TierState {
         self.tier_up.state(slot)
     }
 
-    /// Number of currently in-flight background SOTA tier-up requests.
+    /// Number of currently in-flight background opt tier-up requests.
     pub fn inflight_tierup(&self) -> usize {
         self.tier_up.inflight
     }
@@ -1564,9 +1564,9 @@ impl<'a> RunMode<'a> {
         plant: Plant,
     ) -> Result<(), RunModeError> {
         self.lay(slot, record, source, memory, plant, Region::Hot)?;
-        let _ = self.tier_up.mark_sota(slot);
+        let _ = self.tier_up.mark_opt(slot);
         // Disarm any active `Count` stub even when a proactive PGO `TierUpDown::Ready` arrives
-        // on a `TierState::Cold` slot, so promoted SOTA calls pay zero countdown overhead.
+        // on a `TierState::Cold` slot, so promoted opt calls pay zero countdown overhead.
         if slot.0 < self.observe.len()
             && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
         {
@@ -1577,9 +1577,9 @@ impl<'a> RunMode<'a> {
 
     /// Marks `slot` hot when it crossed `TIER_UP_CALL_THRESHOLD`: transitions `Cold -> Queued`
     /// atomically (under `MAX_INFLIGHT_TIERUP`), removes any active `Count` stub so the function
-    /// pays zero counting overhead while waiting for SOTA, and enqueues a non-blocking
+    /// pays zero counting overhead while waiting for opt, and enqueues a non-blocking
     /// `TierUpUp::Request` onto the outbox. Returns `Ok(true)` if queued now, `Ok(false)` if
-    /// already queued/SOTA or deferred by the inflight cap.
+    /// already queued/opt or deferred by the inflight cap.
     pub fn notify_hot(&mut self, slot: SlotId, memory: &mut impl Memory) -> Result<bool, RunModeError> {
         if !self.tier_up.enabled || self.closed || self.stopped {
             return Ok(false);
@@ -1911,7 +1911,7 @@ impl<'a> RunMode<'a> {
     /// transaction (including the [`FnSigHash`] ABI safety gate) BEFORE mutating any live slot,
     /// places new machine code into fresh code-area pages (`Step::Copy -> Flush -> Register`),
     /// swaps slot words atomically (via a commit gate when `together && binds.len() > 1`),
-    /// retreats any SOTA caller that inlined an edited callee, pins retired body/gate addresses
+    /// retreats any opt caller that inlined an edited callee, pins retired body/gate addresses
     /// in the bounded generation ring, and emits [`HotPatchUp::HotPatchAck`] or
     /// [`HotPatchUp::HotPatchRefused`] without killing the running child process.
     pub fn apply_hot_patch(
@@ -4853,10 +4853,10 @@ mod boot_image_rt {
     const NONE_U32: u32 = u32::MAX;
     const FLAG_HAS_TLS: u32 = 1 << 0;
     const FLAG_CLOSED_PREFIX: u32 = 1 << 1;
-    const FLAG_SOTA_PROMOTED: u32 = 1 << 2;
-    const SLOT_FLAG_SOTA: u32 = 1 << 0;
+    const FLAG_OPT_PROMOTED: u32 = 1 << 2;
+    const SLOT_FLAG_OPT: u32 = 1 << 0;
     const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
-    const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP;
+    const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
 
     const MOST_IMAGE_BYTES: usize = 512 << 20;
     const MOST_OUTSIDE_TEXT: usize = 4 << 20;
@@ -4926,7 +4926,7 @@ mod boot_image_rt {
 
     pub(super) struct ParsedImage<'b> {
         pub(super) flags: u32,
-        pub(super) sota_slot_count: u32,
+        pub(super) opt_slot_count: u32,
         pub(super) area_start: usize,
         pub(super) personality_slot: u32,
         pub(super) tls_ender_slot: u32,
@@ -4962,7 +4962,7 @@ mod boot_image_rt {
             return Err(err("unsupported BZBI01 version"));
         }
         let flags = read_u32(bytes, 12)?;
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_SOTA_PROMOTED) != 0 {
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED) != 0 {
             return Err(err("unknown BZBI01 header flags"));
         }
         if bytes[48..80] != expected_entry.0 {
@@ -4993,15 +4993,15 @@ mod boot_image_rt {
         let statics = usize::try_from(read_u32(bytes, 164)?).map_err(|_| err("statics overflow"))?;
         let stubs = usize::try_from(read_u32(bytes, 168)?).map_err(|_| err("stubs overflow"))?;
         let thunks = usize::try_from(read_u32(bytes, 172)?).map_err(|_| err("thunks overflow"))?;
-        let sota_slot_count = read_u32(bytes, 176)?;
+        let opt_slot_count = read_u32(bytes, 176)?;
         if read_u32(bytes, 180)? != 0 || bytes[216..224] != [0u8; 8] {
             return Err(err("non-zero reserved BZBI01 header bytes"));
         }
-        if usize::try_from(sota_slot_count).unwrap_or(usize::MAX) > slot_count {
-            return Err(err("sota_slot_count exceeds slot_count"));
+        if usize::try_from(opt_slot_count).unwrap_or(usize::MAX) > slot_count {
+            return Err(err("opt_slot_count exceeds slot_count"));
         }
-        if ((flags & FLAG_SOTA_PROMOTED) != 0) != (sota_slot_count > 0) {
-            return Err(err("FLAG_SOTA_PROMOTED disagrees with sota_slot_count"));
+        if ((flags & FLAG_OPT_PROMOTED) != 0) != (opt_slot_count > 0) {
+            return Err(err("FLAG_OPT_PROMOTED disagrees with opt_slot_count"));
         }
 
         let expected_area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
@@ -5086,7 +5086,7 @@ mod boot_image_rt {
 
         Ok(ParsedImage {
             flags,
-            sota_slot_count,
+            opt_slot_count,
             area_start,
             personality_slot,
             tls_ender_slot,
@@ -5212,7 +5212,7 @@ mod boot_image_rt {
         let slot_count = img.slots.len() / SLOT_ROW_LEN;
         mode.slots.to_local.resize(slot_count, NONE);
         let mut any_stubbed = false;
-        let mut counted_sota_slots = 0u32;
+        let mut counted_opt_slots = 0u32;
         let mut dos: AVec<'_, Do> = Vec::new_in(mode.alloc);
         let mut obs_writes = empty_obs_writes(mode.alloc);
         for (i, row) in img.slots.chunks_exact(SLOT_ROW_LEN).enumerate() {
@@ -5271,11 +5271,11 @@ mod boot_image_rt {
 
                 obs_writes.clear();
                 mode.observe.publish(Slot(local.0), code_at, &mut obs_writes);
-                if (slot_flags & (SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP)) != 0 {
-                    let _ = mode.tier_up.mark_sota(local);
+                if (slot_flags & (SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP)) != 0 {
+                    let _ = mode.tier_up.mark_opt(local);
                 }
-                if (slot_flags & SLOT_FLAG_SOTA) != 0 {
-                    counted_sota_slots = counted_sota_slots.saturating_add(1);
+                if (slot_flags & SLOT_FLAG_OPT) != 0 {
+                    counted_opt_slots = counted_opt_slots.saturating_add(1);
                 }
 
                 memory.note(fault_report::Row::new(
@@ -5311,8 +5311,8 @@ mod boot_image_rt {
                 memory.code.store(memory.layout.words + i * 8, memory.at(stub_off)).map_err(RunModeError::Sys)?;
             }
         }
-        if counted_sota_slots != img.sota_slot_count {
-            return Err(err("BZBI01 sota_slot_count disagrees with slot rows"));
+        if counted_opt_slots != img.opt_slot_count {
+            return Err(err("BZBI01 opt_slot_count disagrees with slot rows"));
         }
 
         // 6. Personality routine slot (if present).
@@ -6025,9 +6025,9 @@ mod boot_image_native_tests {
         buf.extend_from_slice(&to_u32(layout.statics).to_le_bytes());
         buf.extend_from_slice(&to_u32(layout.stubs).to_le_bytes());
         buf.extend_from_slice(&to_u32(layout.thunks).to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // sota_slot_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // opt_slot_count
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
-        buf.extend_from_slice(&[0u8; 32]); // sota_digest
+        buf.extend_from_slice(&[0u8; 32]); // opt_digest
         buf.extend_from_slice(&[0u8; 8]); // reserved2
         assert_eq!(buf.len(), 224);
 
@@ -6351,7 +6351,7 @@ mod tier_up_tests {
     }
 
     #[test]
-    fn tier_up_transitions_cold_queued_sota_and_enforces_max_inflight() {
+    fn tier_up_transitions_cold_queued_opt_and_enforces_max_inflight() {
         let alloc = Alloc::global();
         let mut mode = RunMode::new(alloc);
         let mut acts = Vec::new_in(alloc);
@@ -6368,8 +6368,8 @@ mod tier_up_tests {
         // Declare and place MAX_INFLIGHT_TIERUP + 4 cold functions inline.
         let total_fns = MAX_INFLIGHT_TIERUP + 4;
         let (cold_id, cold_bytes) = ret_record(alloc, 0xd280_0000); // mov x0, #0
-        let (sota_id, sota_bytes) = ret_record(alloc, 0xd280_0020); // mov x0, #1
-        assert_ne!(cold_id, sota_id);
+        let (opt_id, opt_bytes) = ret_record(alloc, 0xd280_0020); // mov x0, #1
+        assert_ne!(cold_id, opt_id);
 
         let mut pairs = std::vec::Vec::new();
         for i in 0..total_fns {
@@ -6439,27 +6439,27 @@ mod tier_up_tests {
         assert_eq!(req_count, MAX_INFLIGHT_TIERUP);
         mode.sent();
 
-        // Deliver SOTA TierUpReady for slot 0: must place in hot region, swap slot word, and
-        // transition slot 0 Queued -> Sota while freeing 1 inflight slot for deferred slot 32.
+        // Deliver opt TierUpReady for slot 0: must place in hot region, swap slot word, and
+        // transition slot 0 Queued -> Opt while freeing 1 inflight slot for deferred slot 32.
         let mut ready_buf = Vec::new_in(alloc);
         TierUpDown::Ready(TierUpReady {
             slot: Slot(0),
             symbol: pairs[0].symbol,
-            record: sota_id,
-            code_record: sota_bytes.as_slice(),
+            record: opt_id,
+            code_record: opt_bytes.as_slice(),
             values: &[],
         })
         .encode(100, &mut ready_buf)
         .expect("encode ready");
         mode.on(Event::Frame(ready_buf.as_slice()), &mut acts).expect("ready frame");
-        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: sota_id }]);
-        mode.promote(SlotId(0), sota_id, &EmptySource, &mut mem, Plant::None).expect("promote");
+        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: opt_id }]);
+        mode.promote(SlotId(0), opt_id, &EmptySource, &mut mem, Plant::None).expect("promote");
         acts.clear();
 
-        assert_eq!(mode.tier_state(SlotId(0)), TierState::Sota);
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
         assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP - 1);
         let last_slot_store = mem.slot_words.iter().rev().find(|&&(s, _)| s == SlotId(0)).expect("slot 0 stored");
-        assert!(last_slot_store.1 >= 0x5000_0000, "SOTA code must be placed in hot region");
+        assert!(last_slot_store.1 >= 0x5000_0000, "opt code must be placed in hot region");
 
         // Next poll drains 1 deferred hot slot (slot 32) up to MAX_INFLIGHT_TIERUP again.
         let queued_next = mode.poll_hot_counters(&mut mem).expect("poll deferred");
@@ -6482,7 +6482,7 @@ mod tier_up_tests {
         mode.on(Event::Frame(enable_buf.as_slice()), &mut acts).expect("enable");
 
         let (cold_id, cold_bytes) = ret_record(alloc, 0xd280_0000);
-        let (sota_id, sota_bytes) = ret_record(alloc, 0xd280_0020);
+        let (opt_id, opt_bytes) = ret_record(alloc, 0xd280_0020);
 
         let pairs = [
             Declared { symbol: WireSymbol([1; 32]), slot: Slot(0) },
@@ -6517,27 +6517,27 @@ mod tier_up_tests {
         assert!(matches!(mode.observe.word(Slot(0)), Slotword::Stub { kind: ObserveKind::Count, .. }));
 
         // Proactive PGO `TierUpDown::Ready` arrives directly on Cold slot 0: promote MUST disarm
-        // the `Count` stub (`Slotword::Body(hot_addr)`), transition Cold -> Sota, and keep inflight == 0.
+        // the `Count` stub (`Slotword::Body(hot_addr)`), transition Cold -> Opt, and keep inflight == 0.
         let mut ready_buf = Vec::new_in(alloc);
         TierUpDown::Ready(TierUpReady {
             slot: Slot(0),
             symbol: pairs[0].symbol,
-            record: sota_id,
-            code_record: sota_bytes.as_slice(),
+            record: opt_id,
+            code_record: opt_bytes.as_slice(),
             values: &[],
         })
         .encode(50, &mut ready_buf)
         .expect("encode ready");
         mode.on(Event::Frame(ready_buf.as_slice()), &mut acts).expect("ready");
-        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: sota_id }]);
-        mode.promote(SlotId(0), sota_id, &EmptySource, &mut mem, Plant::None).expect("promote");
+        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: opt_id }]);
+        mode.promote(SlotId(0), opt_id, &EmptySource, &mut mem, Plant::None).expect("promote");
         acts.clear();
 
-        assert_eq!(mode.tier_state(SlotId(0)), TierState::Sota);
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
         assert_eq!(mode.inflight_tierup(), 0);
         assert!(
             matches!(mode.observe.word(Slot(0)), Slotword::Body(addr) if addr >= 0x5000_0000),
-            "proactive PGO promote must disarm Count stub and point slot word straight at SOTA code"
+            "proactive PGO promote must disarm Count stub and point slot word straight at opt code"
         );
 
         // Queue slots 1, 2, 3 with max_inflight = 2 -> slots 1 & 2 Queued, slot 3 deferred.
@@ -6564,13 +6564,13 @@ mod tier_up_tests {
         assert_eq!(mode.tier_state(SlotId(3)), TierState::Queued);
         assert_eq!(mode.inflight_tierup(), 2);
 
-        // A late `TierUpDown::Skip` on already-SOTA slot 0 is a safe no-op.
+        // A late `TierUpDown::Skip` on already-opt slot 0 is a safe no-op.
         skip_buf.clear();
         TierUpDown::Skip { slot: Slot(0), symbol: pairs[0].symbol }
             .encode(52, &mut skip_buf)
             .expect("encode late skip");
         mode.on(Event::Frame(skip_buf.as_slice()), &mut acts).expect("late skip");
-        assert_eq!(mode.tier_state(SlotId(0)), TierState::Sota);
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
         assert_eq!(mode.inflight_tierup(), 2);
     }
 }

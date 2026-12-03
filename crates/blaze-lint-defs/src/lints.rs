@@ -657,4 +657,18 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::collect_then_iter", Warn, "detects `.collect::<...>().into_iter()` / `.collect().into_iter()` / `.collect::<...>().iter()` allocating a temporary collection only to immediately iterate it, where chaining iterator adapters directly avoids allocation")
         .externally_loaded(),
+    l("blaze::prefer_bstd_battery", Warn, "detects third-party crates.io imports and qualified paths covered by audited first-party `bstd::*` batteries (registry in `blaze_lint_defs::batteries`), guiding users and agents to drop supply-chain risk without leaving `std`")
+        .externally_loaded(),
+    l("blaze::sequential_float_accum", Warn, "detects sequential floating-point accumulation (`let mut acc = 0.0; for/while { acc += ...; }`) where IEEE-754 left-to-right serialization blocks SIMD/GPU tree reductions; suggests `gpu::worklist::reduce_tree` or `bstd::par::reduce` with an explicit `NumericContract`")
+        .externally_loaded(),
+    l("blaze::assert_instead_of_refinement", Warn, "detects leading function-entry guard `assert!(param > 0)` / `!= 0` / `< bound` / `<= bound` assertions where a zero-cost pattern/refinement type (`u32 is 1..`, `usize is 0..N`) or `where const { ... }` moves the check to compile time")
+        .externally_loaded(),
+    l("blaze::raw_thread_math", Warn, "detects raw thread-index stride arithmetic (`global().x * ... + ...`, `local().x * ... + ...`, `thread_id * ...`) or raw `workgroup_barrier()` inside `#[gpu::kernel]` or `Thread`-taking functions where typed `gpu::Chunks`, `gpu::Tiles`, `gpu::layout::Layout`, and phased `SharedWrite::barrier()` belong")
+        .externally_loaded(),
+    l("blaze::branch_divergent_inner_loop", Warn, "detects unbounded or data-dependent `while` / `loop` constructs inside `#[gpu::kernel]` or `#[gpu::fragment]` shaders (allowing bounded `for` loops and `RayQuery::proceed()`) where warp/wavefront divergence suggests bounded loops, branchless selection, or `gpu::worklist::Worklist` wave compaction")
+        .externally_loaded(),
+    l("blaze::dyn_dispatch_in_hot_loop", Warn, "detects `dyn` trait objects (`&dyn`, `&mut dyn`, `&uniq dyn`, `Box<dyn>`) used or called inside `for`/`while`/`loop` bodies or GPU shaders (`#[gpu::kernel]`/`#[gpu::fragment]`/`#[gpu::vertex]`) where an `enum` + `VariantPatTy`, generic `<F: Fn(...)>`, or `for const` comptime dispatch enables inlining and vectorization")
+        .externally_loaded(),
+    l("blaze::aos_hot_traversal", Warn, "detects `for item in slice.iter()` / `for item in &slice` loops accessing only 1 distinct named `.field` on `item` with no whole-struct pass where `bstd::soa` / `bstd::rows` columnar storage improves CPU cache-line density and GPU coalesced loads")
+        .externally_loaded(),
 ];

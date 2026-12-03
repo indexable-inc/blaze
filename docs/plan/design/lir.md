@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "LIR, blaze's own low-level IR (Andrew's decisions, 2026-11-09), built in crates/blaze-lir and read by blaze-emit (the baseline/Sota tiers), blaze-llvm, and blaze-export's native host emitters. Keeps the decisions it rests on: defined by default, facts as promises, meanings and hints; exactly rustc's facts, no TBAA; the unwinding model; const eval not on LIR; a new IR, not lowered MIR. Still to build: LLVM's own allocations through blaze's allocator with a context per compile, the copy-and-patch stencil tier, kept LIR records; ranked risks."
+summary: "LIR, blaze's own low-level IR (Andrew's decisions, 2026-11-09), built in crates/blaze-lir and read by blaze-emit (the baseline/Optimizer tiers), blaze-llvm, and blaze-export's native host emitters. Keeps the decisions it rests on: defined by default, facts as promises, meanings and hints; exactly rustc's facts, no TBAA; the unwinding model; const eval not on LIR; a new IR, not lowered MIR. Still to build: LLVM's own allocations through blaze's allocator with a context per compile, the copy-and-patch stencil tier, kept LIR records; ranked risks."
 date: 2026-11-09
 ---
 # LIR: blaze's low-level IR

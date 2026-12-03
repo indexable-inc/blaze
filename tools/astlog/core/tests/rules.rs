@@ -37,7 +37,12 @@ impl Drop for TempDir {
 }
 
 /// Every rules file with a test below.
-const TESTED: &[&str] = &["expand-hand-extent", "rust-locks"];
+const TESTED: &[&str] = &[
+    "bstd-dropin-batteries",
+    "expand-hand-extent",
+    "rust-locks",
+    "std-to-core",
+];
 
 fn rules_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules")
@@ -122,6 +127,216 @@ fn expand_hand_extent() -> TestResult {
 #[test]
 fn rust_locks() -> TestResult {
     check("rust-locks")
+}
+
+#[test]
+fn std_to_core() -> TestResult {
+    check("std-to-core")
+}
+
+#[test]
+fn bstd_dropin_batteries() -> TestResult {
+    check("bstd-dropin-batteries")
+}
+
+fn analyze_inline(
+    rules_name: &str,
+    source: &str,
+) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
+    let rules = std::fs::read_to_string(rules_dir().join(format!("{rules_name}.astlog")))?;
+    let dir = TempDir::new()?;
+    let file = dir.path().join("sample.rs");
+    std::fs::write(&file, source)?;
+    let analysis = astlog_core::analyze(&rules, &[file])?;
+    Ok((dir, analysis))
+}
+
+#[test]
+fn std_to_core_covers_all_pure_core_modules_and_leaves_std_modules_untouched() -> TestResult {
+    let input = "\
+use std::any::Any;
+use std::array::from_fn;
+use std::ascii::escape_default;
+use std::cell::{Cell, RefCell};
+use std::char::from_u32;
+use std::clone::Clone;
+use std::cmp::{min, max};
+use std::convert::Infallible;
+use std::default::Default;
+use std::fmt::{self, Display};
+use std::future::Future;
+use std::hash::{Hash, Hasher};
+use std::hint::black_box;
+use std::iter::once;
+use std::marker::PhantomData;
+use std::mem::swap;
+use std::num::NonZeroU32;
+use std::ops::Range;
+use std::option::Option;
+use std::pin::Pin;
+use std::ptr::null_mut;
+use std::result::Result;
+use std::slice::from_ref;
+use std::str::from_utf8;
+use std::task::{Context, Poll};
+use std::fs::read;
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::collections::HashMap;
+use std::vec::Vec;
+use std::string::String;
+use std::env::var;
+use std::path::Path;
+use std::process::Command;
+use std::thread::spawn;
+use std::time::Instant;
+use std::hash::{Hash as H, RandomState};
+use std::fmt::{Display as D, format};
+use std::task::Wake;
+
+fn f() -> std::io::Result<()> {
+    let _ = std::ptr::null_mut::<u8>();
+    let x: std::option::Option<u32> = std::option::Option::None;
+    let _ = x;
+    Ok(())
+}
+";
+    let expected = "\
+use core::any::Any;
+use core::array::from_fn;
+use core::ascii::escape_default;
+use core::cell::{Cell, RefCell};
+use core::char::from_u32;
+use core::clone::Clone;
+use core::cmp::{min, max};
+use core::convert::Infallible;
+use core::default::Default;
+use core::fmt::{self, Display};
+use core::future::Future;
+use core::hash::{Hash, Hasher};
+use core::hint::black_box;
+use core::iter::once;
+use core::marker::PhantomData;
+use core::mem::swap;
+use core::num::NonZeroU32;
+use core::ops::Range;
+use core::option::Option;
+use core::pin::Pin;
+use core::ptr::null_mut;
+use core::result::Result;
+use core::slice::from_ref;
+use core::str::from_utf8;
+use core::task::{Context, Poll};
+use std::fs::read;
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::collections::HashMap;
+use std::vec::Vec;
+use std::string::String;
+use std::env::var;
+use std::path::Path;
+use std::process::Command;
+use std::thread::spawn;
+use std::time::Instant;
+use std::hash::{Hash as H, RandomState};
+use std::fmt::{Display as D, format};
+use std::task::Wake;
+
+fn f() -> std::io::Result<()> {
+    let _ = core::ptr::null_mut::<u8>();
+    let x: core::option::Option<u32> = core::option::Option::None;
+    let _ = x;
+    Ok(())
+}
+";
+    let (_dir, analysis) = analyze_inline("std-to-core", input)?;
+    let found = analysis.findings()?;
+    // 25 pure core `use` lines + 3 qualified sites in `f()` = 28 findings, all warnings.
+    assert_eq!(found.len(), 28, "unexpected findings: {found:?}");
+    assert!(found.iter().all(|f| f.rule == "std-to-core" && f.severity == astlog_core::Severity::Warning));
+    let [rewritten] = analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    assert_eq!(rewritten.content, expected);
+    Ok(())
+}
+
+#[test]
+fn bstd_dropin_batteries_rewrites_exact_dropins_and_guides_partial_and_lint_only() -> TestResult {
+    // 1. Exact drop-ins including `Memchr` type position, `memchr_iter`, `memchr3`, `memrchr2`,
+    //    `use ... as ...` aliases, `memmem::Finder`, `unicode_ident::UNICODE_VERSION`.
+    let dropin_input = "\
+use memchr::{memchr as find_b, memchr3, memrchr2, memchr_iter};
+use memchr::memmem::{find_iter, FindIter};
+use unicode_ident::UNICODE_VERSION;
+
+fn scan<'a>(hay: &'a [u8]) -> (memchr::Memchr<'a>, memchr::memmem::Finder<'static>) {
+    let _ = (find_b, memchr3, memrchr2, find_iter, UNICODE_VERSION);
+    let _: Option<FindIter<'_, '_>> = None;
+    (memchr_iter(b'x', hay), memchr::memmem::Finder::new(b\"abc\"))
+}
+";
+    let dropin_expected = "\
+use bstd::search::{memchr as find_b, memchr3, memrchr2, memchr_iter};
+use bstd::search::memmem::{find_iter, FindIter};
+use bstd::unicode::UNICODE_VERSION;
+
+fn scan<'a>(hay: &'a [u8]) -> (bstd::search::Memchr<'a>, bstd::search::memmem::Finder<'static>) {
+    let _ = (find_b, memchr3, memrchr2, find_iter, UNICODE_VERSION);
+    let _: Option<FindIter<'_, '_>> = None;
+    (memchr_iter(b'x', hay), bstd::search::memmem::Finder::new(b\"abc\"))
+}
+";
+    let (_dir, analysis) = analyze_inline("bstd-dropin-batteries", dropin_input)?;
+    let [rewritten] = analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    assert_eq!(rewritten.content, dropin_expected);
+
+    // 2. Lint-only batteries and non-drop-in imports emit warnings with ZERO edits.
+    let guided_input = "\
+use memchr::{memchr, memchr2_iter};
+use memchr::memmem::rfind;
+use crc32c::crc32c_append;
+use hex::encode;
+use base64::Engine;
+use semver::Version;
+use glob::Pattern;
+use blake3::Hasher;
+use sha2::Sha256;
+use crc32fast::Hasher as Crc;
+use bytemuck::Pod;
+use serde_json::Value;
+use toml::Table;
+use flate2::read::GzDecoder;
+use uuid::Uuid;
+";
+    let (_dir2, guided) = analyze_inline("bstd-dropin-batteries", guided_input)?;
+    assert!(
+        guided.edits.is_empty(),
+        "lint-only batteries and partial drop-ins must never produce edits: {}",
+        guided.diff()
+    );
+    let found = findings(&guided)?;
+    assert_eq!(
+        found,
+        vec![
+            "1:5 bstd-battery-memchr-manual",
+            "2:5 bstd-battery-memchr-manual",
+            "3:5 bstd-battery-crc32c-manual",
+            "4:5 bstd-battery-hex",
+            "5:5 bstd-battery-base64",
+            "6:5 bstd-battery-semver",
+            "7:5 bstd-battery-glob",
+            "8:5 bstd-battery-blake3",
+            "9:5 bstd-battery-sha2",
+            "10:5 bstd-battery-crc32fast",
+            "11:5 bstd-battery-bytemuck",
+            "12:5 bstd-battery-json",
+            "13:5 bstd-battery-toml",
+            "14:5 bstd-battery-compress",
+            "15:5 bstd-battery-text-id",
+        ]
+    );
+    Ok(())
 }
 
 #[test]

@@ -762,8 +762,8 @@ pub(crate) enum ToolchainRecordKind {
     BodyIr,
     /// Pre-LTO verified LIR payload (`BLZLIR02`).
     Lir,
-    /// Sealed SOTA `CodeRecord` (`ReservedTag::Code` readable via `blaze_code::CodeView::read`).
-    SotaCode,
+    /// Sealed opt `CodeRecord` (`ReservedTag::Code` readable via `blaze_code::CodeView::read`).
+    OptCode,
     /// Code entry / index record (`bzcent01` or `BLZOLT01`).
     CodeEntry,
     /// Proc-macro / macro expansion record (`ReservedTag::Expansion`).
@@ -779,7 +779,7 @@ pub(crate) struct ToolchainRecordCounts {
     pub typed: usize,
     pub body_ir: usize,
     pub lir: usize,
-    pub sota_code: usize,
+    pub opt_code: usize,
     pub code_entries: usize,
     pub expansions: usize,
     pub drive_other: usize,
@@ -788,14 +788,14 @@ pub(crate) struct ToolchainRecordCounts {
 #[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
 impl ToolchainRecordCounts {
     /// Returns `true` when any prebuilt `std` + `bstd` artifact (`Typed`, `BZIR01`, `BLZLIR02`,
-    /// SOTA `CodeRecord`, or `CodeEntry`) is present in the published set.
+    /// opt `CodeRecord`, or `CodeEntry`) is present in the published set.
     pub(crate) fn has_std_bstd_artifacts(self) -> bool {
-        self.typed > 0 || self.body_ir > 0 || self.lir > 0 || self.sota_code > 0 || self.code_entries > 0
+        self.typed > 0 || self.body_ir > 0 || self.lir > 0 || self.opt_code > 0 || self.code_entries > 0
     }
 }
 
 /// Classifies one walked toolchain record by its `(tag, bytes)` header so `blaze store publish`
-/// can account for `std` + `bstd` `Typed`, `BZIR01`, `BLZLIR02`, and SOTA `CodeRecord` coverage.
+/// can account for `std` + `bstd` `Typed`, `BZIR01`, `BLZLIR02`, and opt `CodeRecord` coverage.
 #[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
 pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainRecordKind {
     if ReservedTag::Expansion.is(tag) {
@@ -811,7 +811,7 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
             return ToolchainRecordKind::CodeEntry;
         }
         if blaze_code::record::CodeView::read(bytes).is_ok() {
-            return ToolchainRecordKind::SotaCode;
+            return ToolchainRecordKind::OptCode;
         }
         return ToolchainRecordKind::CodeEntry;
     }
@@ -838,7 +838,7 @@ pub(crate) fn summarize_toolchain_records(walked: &[Walked<'_>]) -> ToolchainRec
             ToolchainRecordKind::Typed => counts.typed += 1,
             ToolchainRecordKind::BodyIr => counts.body_ir += 1,
             ToolchainRecordKind::Lir => counts.lir += 1,
-            ToolchainRecordKind::SotaCode => counts.sota_code += 1,
+            ToolchainRecordKind::OptCode => counts.opt_code += 1,
             ToolchainRecordKind::CodeEntry => counts.code_entries += 1,
             ToolchainRecordKind::Expansion => counts.expansions += 1,
             ToolchainRecordKind::DriveOther => counts.drive_other += 1,
@@ -1466,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_toolchain_walks_std_bstd_typed_bzir_blzlir_and_sota_public_records() {
+    fn walk_toolchain_walks_std_bstd_typed_bzir_blzlir_and_opt_public_records() {
         let io = Io::simulated(SimWorld::new(79, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
@@ -1479,7 +1479,7 @@ mod tests {
         let typed_key = CasKey(ContentId([0x01; 32]));
         let bzir_key = CasKey(ContentId([0x02; 32]));
         let lir_key = CasKey(ContentId([0x03; 32]));
-        let sota_key = CasKey(ContentId([0x04; 32]));
+        let opt_key = CasKey(ContentId([0x04; 32]));
         let local_key = CasKey(ContentId([0x05; 32]));
         let ptr_key = CasKey(ContentId([0x06; 32]));
 
@@ -1490,25 +1490,25 @@ mod tests {
         let mut lir_bytes = b"BLZLIR02".to_vec();
         lir_bytes.extend_from_slice(b"std-bstd-lir-payload");
 
-        let mut sota_rec = blaze_code::record::CodeRecord::new_in(alloc);
-        sota_rec.code.extend_from_slice(&[0xc0, 0x03, 0x5f, 0xd6]); // ret
-        let mut sota_buf: OwnVec<u8, _> = OwnVec::new_in(alloc);
-        sota_rec.seal().expect("seal sota code record").encode(&mut sota_buf);
+        let mut opt_rec = blaze_code::record::CodeRecord::new_in(alloc);
+        opt_rec.code.extend_from_slice(&[0xc0, 0x03, 0x5f, 0xd6]); // ret
+        let mut opt_buf: OwnVec<u8, _> = OwnVec::new_in(alloc);
+        opt_rec.seal().expect("seal opt code record").encode(&mut opt_buf);
 
         lent.put(&typed_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &typed_bytes).expect("put typed");
         lent.put(&bzir_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &bzir_bytes).expect("put bzir");
         lent.put(&lir_key, Namespace::PUBLIC, ReservedTag::Code.tag(), &lir_bytes).expect("put blzlir");
-        lent.put(&sota_key, Namespace::PUBLIC, ReservedTag::Code.tag(), sota_buf.as_slice()).expect("put sota");
+        lent.put(&opt_key, Namespace::PUBLIC, ReservedTag::Code.tag(), opt_buf.as_slice()).expect("put opt");
         lent.put(&local_key, Namespace::LOCAL, ReservedTag::Drive.tag(), &typed_bytes).expect("put local");
-        lent.point(ReservedTag::Code.tag(), &ptr_key, &sota_key).expect("point to sota");
+        lent.point(ReservedTag::Code.tag(), &ptr_key, &opt_key).expect("point to opt");
 
         let root_name = super::RootName::toolchain(tc);
         // Include a duplicate key across indexes and a PointerTag key to verify dedup + pointer resolution.
         let idx1 = lent
-            .index(&[typed_key, bzir_key, lir_key, sota_key, local_key])
+            .index(&[typed_key, bzir_key, lir_key, opt_key, local_key])
             .expect("index toolchain records");
         let idx2 = lent
-            .index(&[sota_key, ptr_key])
+            .index(&[opt_key, ptr_key])
             .expect("index duplicate + pointer toolchain records");
         lent.root_through(root_name.as_str(), &[idx1, idx2], super::TOOLCHAIN_LIFE_NS)
             .expect("root toolchain");
@@ -1520,7 +1520,7 @@ mod tests {
         assert_eq!(counts.typed, 1, "std/bstd Typed PUBLIC record");
         assert_eq!(counts.body_ir, 1, "std/bstd BZIR01 PUBLIC record");
         assert_eq!(counts.lir, 1, "std/bstd BLZLIR02 PUBLIC record");
-        assert_eq!(counts.sota_code, 1, "std/bstd SOTA CodeRecord PUBLIC record (deduped across direct + pointer)");
+        assert_eq!(counts.opt_code, 1, "std/bstd opt CodeRecord PUBLIC record (deduped across direct + pointer)");
         assert!(counts.has_std_bstd_artifacts());
         // LOCAL record is walked with Namespace::LOCAL so lay_out_bound filters it out and counts excludes it.
         assert_eq!(walked.iter().filter(|w| w.namespace == Namespace::LOCAL).count(), 1);

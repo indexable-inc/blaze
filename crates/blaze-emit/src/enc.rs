@@ -1430,7 +1430,7 @@ pub(crate) fn logical_imm(value: u64, size: u32) -> Option<u64> {
 }
 
 // -----------------------------------------------------------------------------
-// 128-bit NEON SIMD encoders for `TierName::Sota` auto-vectorization (C7.2)
+// 128-bit NEON SIMD encoders for `TierName::Optimizer` auto-vectorization (C7.2)
 // -----------------------------------------------------------------------------
 
 /// `ldur qt, [rn, #imm9]` (C7.2 LDUR SIMD&FP, 128-bit unscaled signed 9-bit byte offset).

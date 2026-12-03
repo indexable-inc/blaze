@@ -256,7 +256,7 @@ pub struct Theme {
     pub muted: Rgb,
     /// Primary accent (`blaze jit`, `[jit]` badge; `#7daea3` warm teal in Gruvbox).
     pub accent: Rgb,
-    /// Secondary accent (`[sota]`/`[opt]` badge; `#d8a657` warm gold in Gruvbox).
+    /// Secondary accent (`[opt]` badge; `#d8a657` warm gold in Gruvbox).
     pub accent_alt: Rgb,
     /// Live running/ok status accent (`#a9b665` warm olive-sage in Gruvbox).
     pub ok: Rgb,

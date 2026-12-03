@@ -625,8 +625,8 @@ mod tests {
         assert!(dock.pty_master_fd().is_none());
         assert_eq!(dock.next_deadline(Duration::ZERO), Deadline::NEVER);
         dock.set_total_workers(8);
-        dock.begin_worker(0, JitTier::Sota, "foo::bar", 0);
-        dock.end_worker(0, JitTier::Sota, true, 10);
+        dock.begin_worker(0, JitTier::Opt, "foo::bar", 0);
+        dock.end_worker(0, JitTier::Opt, true, 10);
         dock.record_symbol(JitTier::Jit, 15);
         dock.pump(200, true);
         dock.finish();

@@ -1,5 +1,5 @@
 //! Frame layout for `pass.rs` (Reference tier) and shared LIR stack-slot lifetime coloring
-//! (reused by `sota/isel.rs`, rule 30: one concept, one home).
+//! (reused by `opt/isel.rs`, rule 30: one concept, one home).
 //!
 //! # Why this exists
 //!
@@ -579,7 +579,7 @@ fn block_rpo<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Vec<u32, A> {
 /// Packs LIR stack slots starting at `base_offset` using sound forward may-addressed lifetime
 /// coloring (`SlotLive`, `SlotDead`, and provenance-tracked `SlotAddr` uses).
 ///
-/// Reused by both `pass.rs` (Reference tier) and `sota/isel.rs` (SOTA tier).
+/// Reused by both `pass.rs` (Reference tier) and `opt/isel.rs` (Optimizer tier).
 pub(crate) fn pack_slots<A: Allocator + Copy>(
     view: View<'_>,
     base_offset: u64,

@@ -128,7 +128,7 @@ fn shared_fmt(args: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> String<S
 }
 
 /// Bounded, lifetime-free channel relay bridging `ProcsByNeed` asks from any pool worker thread
-/// (walk, Tier-0 JIT, Tier-1 SOTA, or multi-suite test) onto the coordinator thread.
+/// (walk, Tier-0 JIT, Tier-1 opt, or multi-suite test) onto the coordinator thread.
 pub(crate) struct WorkerProcsRelay {
     asked: OwnedChan<usize, SharedAlloc<'static>>,
     answers: Vec<OwnedChan<ProcsAnswer, SharedAlloc<'static>>, SharedAlloc<'static>>,

@@ -11,10 +11,10 @@
 //!    verified, branchless, 16-byte-parallel control-group probe `fn(ctrl: *const u8, h2: u8) -> u64`
 //!    returning the exact 16-bit match mask (bit `k` set iff `ctrl[k] == h2`, zero cross-byte
 //!    borrow, single-multiply bit-gather per 64-bit half) that executes identically in the LIR
-//!    reference evaluator and native Sota codegen.
+//!    reference evaluator and native opt codegen.
 //! 3. **Zero-Allocation Fast `u64` Decimal Formatter (`build_fast_utoa_u64`)**: builds a verified
 //!    `fn(val: u64, dst: *mut u8) -> u64` writing ASCII decimal digits directly into `dst` and
-//!    returning the length `1..=20` with zero heap allocation (using `/ 10` and `% 10` so Sota
+//!    returning the length `1..=20` with zero heap allocation (using `/ 10` and `% 10` so opt
 //!    lowers them via Granlund-Montgomery magic multiply with no hardware `udiv`).
 //!
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit allocator only.
@@ -781,7 +781,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
 /// - `m = !(((x & 0x7F7F...) + 0x7F7F...) | x) & 0x8080...` (bit `8k + 7` is 1 iff byte `k == h2`)
 /// - `bits = (m * 0x0002_0408_1020_4081) >> 56` (exact 8-bit mask in 1 multiply + 1 shift)
 ///
-/// Runs identically in both `eval::run_calls_in` and native AArch64/x86-64 Sota codegen.
+/// Runs identically in both `eval::run_calls_in` and native AArch64/x86-64 opt codegen.
 pub fn build_swisstable_probe_16b<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
@@ -846,7 +846,7 @@ pub fn build_swisstable_probe_16b<A: Allocator + Copy>(
 /// returns the digit count `1..=20`.
 ///
 /// Uses a do-while `/ 10` + `% 10` digit-extraction loop followed by an in-place byte reversal so
-/// Sota automatically strength-reduces the constant division by 10 to a Granlund-Montgomery magic
+/// Optimizer automatically strength-reduces the constant division by 10 to a Granlund-Montgomery magic
 /// multiply with zero hardware `udiv` instructions.
 pub fn build_fast_utoa_u64<A: Allocator + Copy>(alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut b = Builder::<A, Full>::new_in(64, alloc);

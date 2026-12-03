@@ -1,0 +1,14 @@
+use std::mem::swap;
+use std::cmp::{min, max};
+use std::fmt::{self, Display, Formatter};
+use std::hash::{Hash, Hasher};
+use std::fs::read;
+use std::collections::HashMap;
+
+fn demo() -> std::io::Result<()> {
+    let _ = std::ptr::null_mut::<u8>();
+    let x: std::option::Option<u32> = std::option::Option::None;
+    let _ = std::mem::size_of::<u64>();
+    let _ = (x, min(1, 2), max(1, 2));
+    Ok(())
+}

@@ -398,9 +398,9 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 
 ### 2026-11-29 — Lint against generic `impl Fn` monomorphization on mega-functions & retire legacy `isel.rs`
 
-- **Area**: `crates/blaze-emit/src/sota/isel.rs`, `crates/blaze-emit/src/sota/misel.rs`, `crates/blaze-lint`
+- **Area**: `crates/blaze-emit/src/opt/isel.rs`, `crates/blaze-emit/src/opt/misel.rs`, `crates/blaze-lint`
 - **Kind**: `strictness/lint` + `perf`
-- **Friction / Bug**: `emit_sota_a64_with_abi_profile` (13.8k lines, 1.56M LIR insts / 16.7 MB pre-split) took `call_clobbers: impl Fn(usize) -> CallClobbers`, monomorphizing 4× duplicate 16.7 MB copies and blowing past Stage-0's 2 GiB LTO worker frame (`160 MiB` `MOp` alloc).
+- **Friction / Bug**: `emit_opt_a64_with_abi_profile` (13.8k lines, 1.56M LIR insts / 16.7 MB pre-split) took `call_clobbers: impl Fn(usize) -> CallClobbers`, monomorphizing 4× duplicate 16.7 MB copies and blowing past Stage-0's 2 GiB LTO worker frame (`160 MiB` `MOp` alloc).
 - **Request**: Add a `blaze-lint` check flagging `impl Fn`/`F: Fn` parameters on large functions (>500 lines) in favor of `&dyn Fn` (or a small thin wrapper delegating to a non-generic core), and finish absorbing the remaining `isel.rs` ops into `misel.rs` so legacy `isel.rs` can be deleted completely (Rule 24).
 
 - **LLM-first composable `-p` package/target/test query language** (2026-11-29): Support glob + set/datalog query expressions in `-p` / `--select` (e.g. `blaze-*`, `deps(blaze-cli)`, `rdeps(blaze-own)`, `changed()`, `nondet()`, `tag(sans-io)`, set union/diff `|`/`&`/`-`) across `blaze check`, `blaze build`, `blaze test`, and `blaze inspect`, plus `blaze test --list [--nondet | --json]` showing exact static determinism classification and host-IO call chains.
@@ -441,3 +441,6 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 
 
 
+### 2026-12-03 — `blaze check` / `blaze test` `--features` CLI flag for non-default Cargo features
+
+- **`--features` / `--all-features` / `--no-default-features` on `blaze check`/`test`/`build` (`ergonomics/cli`)**: `crates/blaze-cli/src/graph.rs:317` currently constructs `Ask` with `features: Vec::new_in(..)`, `all_features: false`, `no_default_features: false`, and `blaze test --help` / `blaze check --help` do not yet accept `--features <LIST>`. Testing an opt-in non-default feature (such as `blaze-std`'s `std-bridge`) currently requires a separate consumer crate whose `Cargo.toml` enables the feature. Request: wire `--features` / `-F`, `--all-features`, and `--no-default-features` through `blaze-cli` into `Ask`.

@@ -521,7 +521,7 @@ mod invalidate_tests {
         assert_eq!(retreated, 1);
         assert_eq!(obs.body(Slot(1)), Some(0x1200));
         assert_eq!(obs.body(Slot(2)), Some(0x2000), "caller_a must retreat to fast body");
-        assert_eq!(obs.optimized_body(Slot(2)), None, "stale SOTA body must be cleared");
-        assert_eq!(obs.body(Slot(3)), Some(0x3100), "unrelated caller_b stays on SOTA body");
+        assert_eq!(obs.optimized_body(Slot(2)), None, "stale opt body must be cleared");
+        assert_eq!(obs.body(Slot(3)), Some(0x3100), "unrelated caller_b stays on opt body");
     }
 }

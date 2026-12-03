@@ -53,7 +53,7 @@ COPY src ./src
 # /root/.blaze. Seeding /root/.blaze/toolchain from /opt/blaze/toolchain is
 # idempotent (content-addressed 64-hex files, never overwritten).
 # Pass `--opt-all` alongside `--aot-experimental` to optimize every function
-# with Sota instead of hot/PGO paths only.
+# with Optimizer instead of hot/PGO paths only.
 RUN --mount=type=cache,id=blaze-home,target=/root/.blaze \
     mkdir -p /root/.blaze/toolchain /out \
  && cp -rn /opt/blaze/toolchain/. /root/.blaze/toolchain/ \

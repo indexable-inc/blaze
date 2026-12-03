@@ -2,18 +2,19 @@
 # blaze
 
 blaze owns every layer of a Rust stack: language, comptime reflection, pinned std, bstd, MIR/LIR,
-ABI, slot-based JIT/PGO, builder, linter, runtime and unikernel VMs. It has two goals, met by one
-code path on 128-core servers and Apple Silicon Macs: the shortest time from an edit to its result,
-and execution at the hardware's floor.
+ABI, slot-based JIT/PGO, builder, linter, runtime & unikernel VMs. One code path on 128-core servers
+& Apple Silicon Macs meets two goals: shortest edit-to-result time and hardware-floor execution.
 
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P cache
   (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache/allocate/invalidate per crate.
   Target 128-core servers & Apple Silicon Macs with cross-worktree sharing.
-- **Everything is LLM-first (~95% of work):** give LLMs maximal high-bandwidth structured interfaces
-  (strict ADTs, multi-hypothesis/relational queries, batch ops, raw `blaze-tab`/Parquet, `blaze
-  repl`/`mcp`/`rpc`; 0 SDKs), even if **alien to human tools**. Make human-run/viewed surfaces great
-  for humans — while ALWAYS pairing a full-power LLM-native interface to the same data/capabilities
-  (never nerf LLM power). Use `blaze query`/`inspect`/`codemod`/`prof`.
+- **Everything is LLM-first (~95%; never CLI-only):** Bash is limited — expose typed callable APIs
+  in **`blaze-repl`** (`blaze repl`) & **`blaze-shell`/`blaze-sh`** for rich stateful workflows +
+  maximal high-bandwidth structured APIs (strict ADTs, multi-hypothesis/relational/batch queries,
+  `blaze-tab`/Parquet, `mcp`/`rpc`; 0 SDKs), even if **alien to human tools**. **Dual front ends
+  over 1 typed core:** **non-terminal** (structured REPL/`blaze-tab`/CBOR/RPC, 0 PTY/ANSI for
+  LLMs/IDEs/apps) + **terminal/`blaze-shell`** (`cd`/`ls`/pipes/TUIs on same typed APIs) — great for
+  humans, never nerf LLM power. Use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
   graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
@@ -24,12 +25,11 @@ and execution at the hardware's floor.
   `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
 - **Autonomy (2040 SOTA; zero backcompat):** Design EVERY arch, primitive & UX for **2040** (no 2026
   patches). **Zero backcompat:** lang, `bstd`, APIs, CLI, formats & wire break anytime — LLMs
-  rewrite callers trivially; delete old shapes/shims/aliases in 1 port. **Dogfood & grow `bstd` as
-  mega stdlib:** graduate ANY reusable primitive into `bstd` (never siloed). Never pause: note
-  tradeoffs, run parallel subagents for ALL SOTA fixes, verify & admin-merge (stop only on
-  irreversible/security/billing). Suboptimal/WET/drifted code: 5-Whys -> highest rung
-  (**lang/`#[comptime]`/`bstd` -> proof type -> lint -> skill/rule**) & sweep class. Show
-  `Effort`/`Impact` bars.
+  rewrite callers trivially; delete old shims/aliases in 1 port. **Dogfood & grow `bstd` as mega
+  stdlib:** graduate reusable primitives into `bstd`. Never pause: note tradeoffs, parallel
+  subagents do ALL SOTA fixes, verify & admin-merge (stop only on irreversible/security/billing).
+  Suboptimal/WET/drifted code: 5-Whys -> highest rung (**lang/`#[comptime]`/`bstd` -> proof type ->
+  lint -> skill/rule**) & sweep class. Show `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
