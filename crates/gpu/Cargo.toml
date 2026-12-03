@@ -10,6 +10,10 @@ publish = false
 [lib]
 doctest = false
 
+[[bin]]
+name = "poc_2040_renderer"
+path = "examples/poc_2040_renderer.rs"
+
 [dependencies]
 gpu-macros.workspace = true
 

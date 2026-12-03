@@ -1,8 +1,19 @@
-use blaze_own::{AVec, Alloc};
+use blaze_hw_probe::{
+    DeviceMeta, HardwareProfile, MatrixUnit, ProbeKind, ProbeMeasurement, calibrate_profile,
+};
+use blaze_lir::flags::{FlagClass, Flags};
+use blaze_lir::numeric::{NumericContractMask, verify_float_contract};
+use blaze_lir::op::Op;
+use blaze_lir::verify::verify_in;
+use blaze_own::{AString, AVec, Alloc};
 
 use crate::{
-    CirError, ComputeGraph, ComputeNode, ComputeOp, DeviceCostModel, ElemOp, MonoidOp,
-    NumericPolicy, Placement, ScalarTy, Shape, choose_placement, eval_f32, optimize_graph,
+    ANE_IOSURFACE_ROW_ALIGN, AneEmitError, CirError, ComputeGraph, ComputeNode, ComputeOp,
+    DeviceCostModel, ElemOp, MonoidOp, NpuCostModel, NpuIneligibleReason, NpuProof, NumericPolicy,
+    Placement, PlacementGoal, ScalarTy, Shape, check_npu_eligible, choose_placement,
+    choose_placement_3way, compile_end_to_end, emit_cir_mil, emit_cir_msl, emit_cir_wgsl, eval_f32,
+    iosurface_nchw64_for, lower_graph_to_lir, optimize_graph, parse_and_lower_compute,
+    policy_to_lir_contract_mask, synthesize_graph_schedule,
 };
 
 fn test_alloc() -> Alloc<'static> {
@@ -334,4 +345,541 @@ fn placement_picks_cpu_for_small_gpu_for_large_and_models_unified_vs_pcie() {
     let cmp_pcie = choose_placement(&large, &cpu, &same_spec_pcie);
     let expected_transfer_ns = large.estimated_io_bytes().div_ceil(32);
     assert_eq!(cmp_pcie.gpu_est_ns - cmp_unified.gpu_est_ns, expected_transfer_ns);
+}
+
+// ============================================================================
+// End-to-End Surface Syntax -> CIR -> E-Graph -> Schedule -> LIR & MSL/WGSL
+// ============================================================================
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+fn lat_probe(working_set_bytes: u64, latency_ns: u64) -> ProbeMeasurement {
+    ProbeMeasurement {
+        kind: ProbeKind::LatencyLadder { working_set_bytes },
+        elapsed_ns: latency_ns * 1_000,
+        bytes_moved: 8_000,
+        flops_done: 0,
+    }
+}
+
+fn bw_probe(working_set_bytes: u64, stride_bytes: u32, bw_gb_s: u64) -> ProbeMeasurement {
+    ProbeMeasurement {
+        kind: ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes },
+        elapsed_ns: 1_000,
+        bytes_moved: bw_gb_s * 1_000,
+        flops_done: 0,
+    }
+}
+
+fn gcd_u16(mut a: u16, mut b: u16) -> u16 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn bank_probe(stride_words: u16, lanes: u16, base_ns: u64, bank_count: u16) -> ProbeMeasurement {
+    let ways = gcd_u16(stride_words, bank_count).min(lanes);
+    ProbeMeasurement {
+        kind: ProbeKind::BankStrideSweep { stride_words, lanes },
+        elapsed_ns: base_ns * u64::from(ways),
+        bytes_moved: 0,
+        flops_done: 0,
+    }
+}
+
+fn compute_probe(flops_per_elem: u32, gflops: u64) -> ProbeMeasurement {
+    ProbeMeasurement {
+        kind: ProbeKind::ComputeRoofline { flops_per_elem },
+        elapsed_ns: 1_000_000,
+        bytes_moved: 1_000_000,
+        flops_done: gflops * 1_000_000,
+    }
+}
+
+fn launch_probe(overhead_ns: u64) -> ProbeMeasurement {
+    ProbeMeasurement {
+        kind: ProbeKind::LaunchOverhead,
+        elapsed_ns: overhead_ns,
+        bytes_moved: 0,
+        flops_done: 0,
+    }
+}
+
+fn calibrated_apple_gpu_profile() -> HardwareProfile {
+    let meta = DeviceMeta {
+        warp_lanes: 32,
+        max_threads_per_group: 1024,
+        max_regs_per_thread: 128,
+        has_async_dma: false,
+        has_warp_spec: false,
+        unified_memory: true,
+        has_explicit_sram: true,
+        sram_word_bytes: 4,
+        coalescing_bytes: 128,
+        main_mem_bytes: Some(36 * GIB),
+        matrix_unit: Some(MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 15 }),
+    };
+    let measurements = [
+        lat_probe(8 * KIB, 10),
+        lat_probe(32 * KIB, 11),
+        lat_probe(128 * KIB, 42),
+        lat_probe(4 * MIB, 45),
+        lat_probe(16 * MIB, 48),
+        lat_probe(64 * MIB, 120),
+        lat_probe(128 * MIB, 125),
+        bw_probe(16 * KIB, 128, 3_200),
+        bw_probe(4 * MIB, 128, 900),
+        bw_probe(64 * MIB, 128, 400),
+        bank_probe(1, 32, 11, 32),
+        bank_probe(2, 32, 11, 32),
+        bank_probe(4, 32, 11, 32),
+        bank_probe(8, 32, 11, 32),
+        bank_probe(16, 32, 11, 32),
+        bank_probe(32, 32, 11, 32),
+        bank_probe(64, 32, 11, 32),
+        compute_probe(256, 7_500),
+        launch_probe(2_000),
+    ];
+    calibrate_profile(&measurements, meta).expect("calibrated GPU profile")
+}
+
+fn calibrated_cpu_profile() -> HardwareProfile {
+    let meta = DeviceMeta {
+        warp_lanes: 8,
+        max_threads_per_group: 64,
+        max_regs_per_thread: 64,
+        has_async_dma: false,
+        has_warp_spec: false,
+        unified_memory: true,
+        has_explicit_sram: false,
+        sram_word_bytes: 4,
+        coalescing_bytes: 64,
+        main_mem_bytes: Some(36 * GIB),
+        matrix_unit: None,
+    };
+    let measurements = [
+        lat_probe(16 * KIB, 1),
+        lat_probe(64 * KIB, 1),
+        lat_probe(128 * KIB, 2),
+        lat_probe(512 * KIB, 6),
+        lat_probe(4 * MIB, 7),
+        lat_probe(16 * MIB, 8),
+        lat_probe(64 * MIB, 65),
+        bw_probe(64 * KIB, 64, 800),
+        bw_probe(4 * MIB, 64, 400),
+        bw_probe(64 * MIB, 64, 200),
+        bank_probe(1, 32, 2, 1),
+        bank_probe(2, 32, 2, 1),
+        bank_probe(4, 32, 2, 1),
+        bank_probe(8, 32, 2, 1),
+        bank_probe(16, 32, 2, 1),
+        bank_probe(32, 32, 2, 1),
+        compute_probe(256, 1_500),
+        launch_probe(250),
+    ];
+    calibrate_profile(&measurements, meta).expect("calibrated CPU profile")
+}
+
+/// Test 5 (E2E): Surface syntax with `with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2))`
+/// parses -> fuses FlashAttention -> synthesizes bank-conflict-free schedule -> lowers to verified
+/// LIR carrying `Flags::REASSOC` -> emits Aaltonen single-root-pointer MSL 2.4 + `@compute` WGSL.
+#[test]
+fn e2e_source_with_numeric_reassociate_fuses_flash_attention_and_emits_verified_lir_and_msl_wgsl() {
+    let alloc = test_alloc();
+    let cpu_profile = calibrated_cpu_profile();
+    let gpu_profile = calibrated_apple_gpu_profile();
+
+    let src = "\
+with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
+    input q: [16, 8] f32
+    input k: [16, 8] f32
+    input v: [16, 8] f32
+    let s = for [i: 16, j: 16] { sum[d: 8](q[i, d] * k[j, d]) * 0.35355338 }
+    let p = softmax(s)
+    let o = for [i: 16, d: 8] { sum[j: 16](p[i, j] * v[j, d]) }
+}
+";
+
+    let compiled = compile_end_to_end(src, &cpu_profile, &gpu_profile, alloc)
+        .expect("end-to-end compile with numeric(reassociate) must succeed");
+
+    assert_eq!(compiled.policy, NumericPolicy::FLASH_F32);
+    assert_eq!(compiled.rewrite_stats.flash_attention_fused, 1);
+    assert_eq!(compiled.rewrite_stats.refused_by_numeric_contract, 0);
+    assert!(compiled.rewrite_stats.hbm_bytes_saved > 0);
+    let sched = compiled.schedule.expect("schedule must be synthesized");
+    assert!(sched.bank_conflict_free, "synthesized schedule must be bank-conflict-free");
+
+    // Verify GPU-profile schedule synthesis produces a 32-bank conflict-free XOR swizzle too.
+    let gpu_sched = synthesize_graph_schedule(&compiled.graph, &gpu_profile)
+        .expect("GPU schedule synthesis must succeed");
+    assert!(gpu_sched.bank_conflict_free);
+
+    // Differential semantic check: fused compiled graph matches unfused parsed graph within 1e-5.
+    let unfused = parse_and_lower_compute(src, alloc).expect("unfused parse");
+    let q_data = deterministic_matrix(16 * 8, 11, alloc);
+    let k_data = deterministic_matrix(16 * 8, 22, alloc);
+    let v_data = deterministic_matrix(16 * 8, 33, alloc);
+    let inputs = [q_data.as_slice(), k_data.as_slice(), v_data.as_slice()];
+    let unfused_out = eval_f32(&unfused, &inputs, alloc).expect("unfused eval");
+    let fused_out = eval_f32(&compiled.graph, &inputs, alloc).expect("fused eval");
+    assert!(max_abs_diff(unfused_out.output(0).unwrap(), fused_out.output(0).unwrap()) < 1e-5);
+
+    // Lower to CPU LIR and verify both LIR structure and `Flags::REASSOC` contract propagation.
+    let lir = lower_graph_to_lir(&compiled.graph, compiled.schedule.as_ref(), alloc)
+        .expect("CIR->LIR lowering must produce verified LIR");
+    verify_in(lir.func.view(), alloc).expect("LIR must pass blaze_lir::verify_in");
+    let expected_mask = policy_to_lir_contract_mask(compiled.policy);
+    assert!(expected_mask.allows_reassociate());
+    assert!(expected_mask.allows_contract());
+    assert!(expected_mask.allows_approx_fn());
+    assert!(lir.numeric_stats.float_ops_annotated > 0);
+    assert_eq!(verify_float_contract(&lir.func.view(), expected_mask), Ok(()));
+    assert!(
+        verify_float_contract(&lir.func.view(), NumericContractMask::STRICT).is_err(),
+        "REASSOC float ops must fail STRICT contract check"
+    );
+
+    let view = lir.func.view();
+    let has_reassoc_float = (0..view.ops.len()).any(|i| {
+        Op::from_byte(view.ops[i]).is_some_and(|op| op.info().flags == FlagClass::Float)
+            && view.flags(i).contains(Flags::REASSOC)
+    });
+    assert!(has_reassoc_float, "lowered LIR must carry Flags::REASSOC on float ops");
+
+    // Emit MSL 2.4 (Aaltonen single root pointer + threadgroup swizzled online-softmax kernel).
+    let mut msl = AString::new_in(alloc);
+    emit_cir_msl(&compiled.graph, Some(&gpu_sched), "flash_attn", &mut msl)
+        .expect("MSL emission must succeed");
+    assert!(msl.contains("const device FlashAttnRoot* root [[buffer(0)]]"), "missing single root pointer:\n{msl}");
+    assert!(msl.contains("threadgroup float smem_k["), "missing threadgroup K staging:\n{msl}");
+    assert!(msl.contains("threadgroup float smem_v["), "missing threadgroup V staging:\n{msl}");
+    assert!(msl.contains("swizzle_sram_idx"), "missing XOR swizzle helper:\n{msl}");
+    assert!(msl.contains("float m_new = fmax(m_i, score);"), "missing online softmax:\n{msl}");
+
+    // Emit WGSL (`@compute` + `@group(0) @binding(0)` + `var<workgroup>`).
+    let mut wgsl = AString::new_in(alloc);
+    emit_cir_wgsl(&compiled.graph, Some(&gpu_sched), "flash_attn", &mut wgsl)
+        .expect("WGSL emission must succeed");
+    assert!(wgsl.contains("@compute"), "missing @compute attribute:\n{wgsl}");
+    assert!(wgsl.contains("@group(0) @binding(0)"), "missing group/binding:\n{wgsl}");
+    assert!(wgsl.contains("var<workgroup> smem_k:"), "missing workgroup staging:\n{wgsl}");
+    assert!(wgsl.contains("swizzle_sram_idx"), "missing WGSL XOR swizzle helper:\n{wgsl}");
+}
+
+/// Test 6 (E2E): Same surface source WITHOUT `with numeric(reassociate)` refuses FlashAttention
+/// fusion and lowers to verified strict IEEE-754 LIR (zero fast-math flags).
+#[test]
+fn e2e_source_without_reassociate_refuses_fusion_and_emits_strict_ieee_lir() {
+    let alloc = test_alloc();
+    let cpu_profile = calibrated_cpu_profile();
+    let gpu_profile = calibrated_apple_gpu_profile();
+
+    let src = "\
+input q: [16, 8] f32
+input k: [16, 8] f32
+input v: [16, 8] f32
+let s = for [i: 16, j: 16] { sum[d: 8](q[i, d] * k[j, d]) * 0.35355338 }
+let p = softmax(s)
+let o = for [i: 16, d: 8] { sum[j: 16](p[i, j] * v[j, d]) }
+";
+
+    let compiled = compile_end_to_end(src, &cpu_profile, &gpu_profile, alloc)
+        .expect("strict IEEE compile must succeed");
+
+    assert_eq!(compiled.policy, NumericPolicy::STRICT);
+    assert_eq!(compiled.rewrite_stats.flash_attention_fused, 0);
+    assert_eq!(compiled.rewrite_stats.refused_by_numeric_contract, 1);
+    assert_eq!(compiled.rewrite_stats.hbm_bytes_saved, 0);
+
+    let lir = lower_graph_to_lir(&compiled.graph, compiled.schedule.as_ref(), alloc)
+        .expect("strict CIR->LIR lowering must produce verified LIR");
+    verify_in(lir.func.view(), alloc).expect("strict LIR must verify");
+    assert_eq!(lir.numeric_stats.float_ops_annotated, 0);
+    assert_eq!(lir.numeric_stats.flags_added, 0);
+    assert_eq!(
+        verify_float_contract(&lir.func.view(), NumericContractMask::STRICT),
+        Ok(()),
+        "strict LIR must carry zero fast-math flags"
+    );
+
+    // Explicit `deterministic` inside `with numeric(...)` also refuses online-softmax fusion.
+    let det_src = "\
+with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2), deterministic) {
+    input q: [16, 8] f32
+    input k: [16, 8] f32
+    input v: [16, 8] f32
+    let s = for [i: 16, j: 16] { sum[d: 8](q[i, d] * k[j, d]) * 0.35355338 }
+    let p = softmax(s)
+    let o = for [i: 16, d: 8] { sum[j: 16](p[i, j] * v[j, d]) }
+}
+";
+    let det_compiled = compile_end_to_end(det_src, &cpu_profile, &gpu_profile, alloc)
+        .expect("deterministic compile must succeed");
+    assert!(det_compiled.policy.deterministic);
+    assert_eq!(det_compiled.rewrite_stats.flash_attention_fused, 0);
+    assert_eq!(det_compiled.rewrite_stats.refused_by_numeric_contract, 1);
+}
+
+/// Test 7 (E2E): Surface `for` + `sum` map-reduce source fuses into `FusedMapReduce`, matches
+/// unfused evaluation bit-for-bit, and emits verified LIR + MSL + WGSL.
+#[test]
+fn e2e_map_reduce_source_fuses_and_emits_lir_and_gpu() {
+    let alloc = test_alloc();
+    let cpu_profile = calibrated_cpu_profile();
+    let gpu_profile = calibrated_apple_gpu_profile();
+
+    let src = "\
+M = 8, N = 16
+scale = 1.375
+input x: [M, N] f32
+let y = for [i: M, j: N] { x[i, j] * scale }
+let r = for [i: M] { sum[j: N](y[i, j]) }
+";
+
+    let unfused = parse_and_lower_compute(src, alloc).expect("unfused map-reduce parse");
+    let compiled = compile_end_to_end(src, &cpu_profile, &gpu_profile, alloc)
+        .expect("map-reduce e2e compile must succeed");
+
+    assert_eq!(compiled.rewrite_stats.map_reduce_fused, 1);
+    assert_eq!(compiled.rewrite_stats.hbm_bytes_saved, 2 * 8 * 16 * 4);
+    let out_node = compiled.graph.node(compiled.graph.outputs()[0]).expect("output node");
+    assert!(matches!(
+        out_node.op,
+        ComputeOp::FusedMapReduce { reduce_op: MonoidOp::Add, axis: 1, .. }
+    ));
+
+    // Bit-identical reference evaluation against unfused parsed graph.
+    let x_data = deterministic_matrix(8 * 16, 77, alloc);
+    let inputs = [x_data.as_slice()];
+    let pre_out = eval_f32(&unfused, &inputs, alloc).expect("pre eval");
+    let post_out = eval_f32(&compiled.graph, &inputs, alloc).expect("post eval");
+    for (&a, &b) in pre_out.output(0).unwrap().iter().zip(post_out.output(0).unwrap().iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // Verified CPU LIR emission.
+    let lir = lower_graph_to_lir(&compiled.graph, compiled.schedule.as_ref(), alloc)
+        .expect("map-reduce LIR lowering must succeed");
+    verify_in(lir.func.view(), alloc).expect("map-reduce LIR must verify");
+    assert_eq!(verify_float_contract(&lir.func.view(), NumericContractMask::STRICT), Ok(()));
+
+    // MSL 2.4 & WGSL emission.
+    let mut msl = AString::new_in(alloc);
+    emit_cir_msl(&compiled.graph, compiled.schedule.as_ref(), "map_reduce", &mut msl)
+        .expect("map-reduce MSL emission");
+    assert!(msl.contains("const device MapReduceRoot* root [[buffer(0)]]"), "missing MSL root pointer:\n{msl}");
+    assert!(msl.contains("Fused Map-Reduce"), "missing fused map-reduce MSL kernel:\n{msl}");
+
+    let mut wgsl = AString::new_in(alloc);
+    emit_cir_wgsl(&compiled.graph, compiled.schedule.as_ref(), "map_reduce", &mut wgsl)
+        .expect("map-reduce WGSL emission");
+    assert!(wgsl.contains("@compute"), "missing @compute in map-reduce WGSL:\n{wgsl}");
+    assert!(wgsl.contains("@group(0) @binding(0)"), "missing binding in map-reduce WGSL:\n{wgsl}");
+}
+
+// ============================================================================
+// Apple Neural Engine (ANE / NPU) CoreML MIL 1.3 Backend & 3-Way Placement
+// ============================================================================
+
+/// Test 8 (ANE MIL 1.3): `compile_end_to_end` + `emit_cir_mil` emits valid CoreML MIL 1.3 with
+/// `scaled_dot_product_attention`, 64-byte aligned `IOSurface` `[1, C, 1, S]` specs, `conv` 1x1
+/// for `MatMul`, `softmax(..., axis = -1)`, and fused `mul` + `reduce_*`.
+#[test]
+fn ane_mil_emission_for_flash_attention_and_conv1x1_matmul() {
+    let alloc = test_alloc();
+    let cpu_profile = calibrated_cpu_profile();
+    let gpu_profile = calibrated_apple_gpu_profile();
+    let sram = NpuCostModel::APPLE_M4_ANE.sram_bytes;
+
+    assert_eq!(core::mem::size_of::<NpuProof>(), 0, "NpuProof must be zero-sized");
+
+    // 1. Verify 64-byte aligned `[1, C, 1, S]` IOSurface geometry on unaligned widths.
+    let spec = iosurface_nchw64_for(Shape::d2(17, 5), 2);
+    assert_eq!((spec.n, spec.c, spec.h, spec.w), (1, 5, 1, 17));
+    assert_eq!(spec.row_stride_bytes, 64);
+    assert_eq!(spec.total_bytes, 5 * 64);
+    assert_eq!(spec.row_stride_bytes % ANE_IOSURFACE_ROW_ALIGN, 0);
+    assert_eq!(spec.total_bytes % u64::from(ANE_IOSURFACE_ROW_ALIGN), 0);
+
+    // 2. End-to-end surface syntax -> FusedFlashAttention -> CoreML MIL 1.3.
+    let src = "\
+with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
+    input q: [16, 8] f32
+    input k: [16, 8] f32
+    input v: [16, 8] f32
+    let s = for [i: 16, j: 16] { sum[d: 8](q[i, d] * k[j, d]) * 0.35355338 }
+    let p = softmax(s)
+    let o = for [i: 16, d: 8] { sum[j: 16](p[i, j] * v[j, d]) }
+}
+";
+    let compiled = compile_end_to_end(src, &cpu_profile, &gpu_profile, alloc)
+        .expect("FlashAttention compile_end_to_end must succeed");
+    assert_eq!(compiled.rewrite_stats.flash_attention_fused, 1);
+
+    let mut fa_mil = AString::new_in(alloc);
+    emit_cir_mil(&compiled.graph, "flash_attn_ane", sram, &mut fa_mil)
+        .expect("ANE MIL emission for FlashAttention must succeed");
+
+    assert!(fa_mil.contains("program(1.3)"), "missing MIL 1.3 header:\n{fa_mil}");
+    assert!(
+        fa_mil.contains("\"coremlc-component-MIL\", \"blaze-cir\""),
+        "missing coremlc-component-MIL buildInfo:\n{fa_mil}"
+    );
+    assert!(fa_mil.contains("func main<ios18>("), "missing ios18 func signature:\n{fa_mil}");
+    assert!(
+        fa_mil.contains("IOSurface input  slot=0 (in0): NCHW=[1, 8, 1, 16]"),
+        "missing 4D [1, C, 1, S] IOSurface input spec:\n{fa_mil}"
+    );
+    assert!(
+        fa_mil.contains("IOSurface output slot=0 (out0): NCHW=[1, 8, 1, 16]"),
+        "missing 4D [1, C, 1, S] IOSurface output spec:\n{fa_mil}"
+    );
+    assert!(fa_mil.contains("align=64"), "missing 64-byte alignment annotation:\n{fa_mil}");
+    assert!(
+        fa_mil.contains("scaled_dot_product_attention(query = "),
+        "missing MIL fused scaled_dot_product_attention:\n{fa_mil}"
+    );
+    assert!(fa_mil.contains("attn_mask = "), "missing attn_mask operand:\n{fa_mil}");
+
+    // 3. Dense MatMul -> ANE systolic-array 1x1 `conv` (`strides = [1, 1], pad_type = "valid"`).
+    let mut mm = ComputeGraph::new(alloc);
+    let a = mm.input(0, Shape::d2(32, 64), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let b = mm.input(1, Shape::d2(64, 48), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let c = mm.matmul(a, b, false, NumericPolicy::FLASH_F32);
+    mm.set_output(c);
+
+    let mut mm_mil = AString::new_in(alloc);
+    emit_cir_mil(&mm, "gemm_ane", sram, &mut mm_mil)
+        .expect("ANE MIL emission for MatMul must succeed");
+    assert!(
+        mm_mil.contains("conv(x = in0, weight = "),
+        "MatMul must lower to ANE 1x1 conv:\n{mm_mil}"
+    );
+    assert!(
+        mm_mil.contains("strides = [1, 1], pad_type = \"valid\""),
+        "MatMul 1x1 conv must specify strides=[1,1] and pad_type=valid:\n{mm_mil}"
+    );
+    assert!(
+        mm_mil.contains("IOSurface input  slot=0 (in0): NCHW=[1, 64, 1, 32]"),
+        "missing lhs IOSurface spec:\n{mm_mil}"
+    );
+    assert!(
+        mm_mil.contains("IOSurface output slot=0 (out0): NCHW=[1, 48, 1, 32]"),
+        "missing output IOSurface spec:\n{mm_mil}"
+    );
+
+    // 4. Softmax (`axis = -1`) and FusedMapReduce (`mul` + `reduce_sum`).
+    let mut sm_g = ComputeGraph::new(alloc);
+    let x = sm_g.input(0, Shape::d2(16, 32), ScalarTy::F16, NumericPolicy::STRICT);
+    let sm = sm_g.softmax(x, 1, NumericPolicy::STRICT);
+    let scaled = sm_g.scale(sm, 2.0, NumericPolicy::STRICT);
+    let sum = sm_g.reduce(scaled, MonoidOp::Add, 1, NumericPolicy::STRICT);
+    sm_g.set_output(sum);
+    let mr_stats = optimize_graph(&mut sm_g);
+    assert_eq!(mr_stats.map_reduce_fused, 1);
+
+    let mut sm_mil = AString::new_in(alloc);
+    emit_cir_mil(&sm_g, "softmax_mr_ane", sram, &mut sm_mil)
+        .expect("ANE MIL emission for Softmax + FusedMapReduce must succeed");
+    assert!(sm_mil.contains("softmax(x = "), "missing MIL softmax:\n{sm_mil}");
+    assert!(sm_mil.contains("axis = -1"), "missing axis = -1 on MIL softmax:\n{sm_mil}");
+    assert!(sm_mil.contains("mul(x = "), "missing MIL mul for fused scale:\n{sm_mil}");
+    assert!(sm_mil.contains("reduce_sum(x = "), "missing MIL reduce_sum:\n{sm_mil}");
+}
+
+/// Test 9 (ANE Eligibility & 3-Way Placement): `check_npu_eligible` refuses dynamic `Worklist`
+/// graphs with `ContainsDynamicWorklist`, and `choose_placement_3way` routes:
+/// (a) tiny `8x8` MatMul -> `Placement::Cpu`,
+/// (b) dynamic `Worklist` raytracing graph -> `Placement::Gpu` (NPU refused with typed reason),
+/// (c) dense `512x512` FlashAttention under `PlacementGoal::MinEnergy` -> `Placement::Npu` (ANE).
+#[test]
+fn ane_refuses_dynamic_worklist_and_3way_placement_routes_cpu_gpu_npu() {
+    let alloc = test_alloc();
+    let cpu = DeviceCostModel::APPLE_M_CPU;
+    let gpu = DeviceCostModel::APPLE_M_GPU;
+    let ane = NpuCostModel::APPLE_M4_ANE;
+
+    // Empty graph is refused cleanly.
+    let empty = ComputeGraph::new(alloc);
+    assert_eq!(check_npu_eligible(&empty, ane.sram_bytes), Err(NpuIneligibleReason::EmptyGraph));
+
+    // (a) Tiny 8x8 MatMul -> Cpu (launch overhead dominates GPU and ANE).
+    let mut tiny = ComputeGraph::new(alloc);
+    let a8 = tiny.input(0, Shape::d2(8, 8), ScalarTy::F32, NumericPolicy::FLASH_F32);
+    let b8 = tiny.input(1, Shape::d2(8, 8), ScalarTy::F32, NumericPolicy::FLASH_F32);
+    let c8 = tiny.matmul(a8, b8, false, NumericPolicy::FLASH_F32);
+    tiny.set_output(c8);
+
+    let tiny_lat = choose_placement_3way(&tiny, &cpu, &gpu, &ane, PlacementGoal::MinLatency);
+    assert_eq!(tiny_lat.chosen, Placement::Cpu);
+    assert_eq!(tiny_lat.npu_ineligible, None);
+    assert!(tiny_lat.npu_est_ns.is_some());
+    assert!(tiny_lat.cpu_est_ns < tiny_lat.gpu_est_ns);
+    assert!(tiny_lat.cpu_est_ns < tiny_lat.npu_est_ns.expect("npu est"));
+
+    // (b) Dynamic Worklist raytracing graph -> NPU refused, routed to Gpu.
+    let mut wl = ComputeGraph::new(alloc);
+    let init_rays = wl.input(0, Shape::d1(65_536), ScalarTy::F32, NumericPolicy::STRICT);
+    let wave = wl.worklist(init_rays, 32, 65_536, NumericPolicy::STRICT);
+    wl.set_output(wave);
+
+    assert_eq!(
+        check_npu_eligible(&wl, ane.sram_bytes),
+        Err(NpuIneligibleReason::ContainsDynamicWorklist { node: wave })
+    );
+    let mut refused_mil = AString::new_in(alloc);
+    assert_eq!(
+        emit_cir_mil(&wl, "raytrace_worklist", ane.sram_bytes, &mut refused_mil),
+        Err(AneEmitError::Ineligible(NpuIneligibleReason::ContainsDynamicWorklist { node: wave }))
+    );
+    assert!(refused_mil.is_empty(), "refused MIL emission must not emit partial output");
+
+    let wl_dec = choose_placement_3way(&wl, &cpu, &gpu, &ane, PlacementGoal::MinLatency);
+    assert_eq!(wl_dec.chosen, Placement::Gpu);
+    assert_eq!(wl_dec.npu_est_ns, None);
+    assert_eq!(wl_dec.npu_energy_nj, None);
+    assert_eq!(
+        wl_dec.npu_ineligible,
+        Some(NpuIneligibleReason::ContainsDynamicWorklist { node: wave })
+    );
+    assert!(wl_dec.gpu_est_ns < wl_dec.cpu_est_ns);
+
+    // (c) Dense 512x512 fused FlashAttention under MinEnergy -> Npu (Apple M4 ANE @ 4.5W).
+    let mut fa = build_attention_graph(
+        512,
+        512,
+        0.044_194_174, // 1 / sqrt(512)
+        true,
+        NumericPolicy::FLASH_F32,
+        alloc,
+    );
+    let fa_stats = optimize_graph(&mut fa);
+    assert_eq!(fa_stats.flash_attention_fused, 1);
+
+    let fa_energy = choose_placement_3way(&fa, &cpu, &gpu, &ane, PlacementGoal::MinEnergy);
+    assert_eq!(fa_energy.chosen, Placement::Npu);
+    assert_eq!(fa_energy.npu_ineligible, None);
+    let npu_nj = fa_energy.npu_energy_nj.expect("ANE energy must be present");
+    assert!(
+        npu_nj < fa_energy.gpu_energy_nj,
+        "ANE energy ({npu_nj} nJ) must beat GPU ({} nJ)",
+        fa_energy.gpu_energy_nj
+    );
+    assert!(
+        npu_nj < fa_energy.cpu_energy_nj,
+        "ANE energy ({npu_nj} nJ) must beat CPU ({} nJ)",
+        fa_energy.cpu_energy_nj
+    );
+
+    // Also verify SRAM budget refusal when working set exceeds available SRAM.
+    assert!(matches!(
+        check_npu_eligible(&fa, 1024),
+        Err(NpuIneligibleReason::ExceedsSramBudget { required, available: 1024 }) if required > 1024
+    ));
 }
