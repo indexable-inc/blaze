@@ -25,7 +25,7 @@ use crate::body::{BinOp, Expr, Lit, Pat, UnOp};
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, PatId, UintTy};
+use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, PatId, RecordSchema, UintTy};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
 use crate::world::{AdtKind, World};
@@ -777,6 +777,14 @@ fn is_length_mutating_method(name: Name) -> bool {
         || name == Name::of("dedup")
 }
 
+/// Row shape backing a compiler-planned SoA container: either a named struct (`#[blaze::soa]`
+/// struct or `Soa<Struct, A>`) or a structural record (`Soa<{ x: f32, y: f32, active: bool }, A>`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SoaRowKind {
+    Adt(ItemKey, TyList),
+    Record(RecordSchema, TyList),
+}
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Interns a [`LenRefinedIdx`] (`base is 0..bound`) into this type context as
     /// `TyView::Pat(base, [ConstValue { ty: u32, bits: bound }])`, matching
@@ -833,9 +841,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
     }
 
-    /// If `ty` (peeling outer `&` / `&mut` references) is `Soa<Row, A>` or `UnmanagedSoa<'id, Row>`,
-    /// returns the row ADT `(row_key, row_args)`.
-    pub(crate) fn soa_row_adt(&mut self, ty: Ty) -> Result<Option<(ItemKey, TyList)>, Stop> {
+    /// If `ty` (peeling outer `&` / `&mut` references) is `Soa<Row, A>`, `UnmanagedSoa<'id, Row>`,
+    /// or a struct directly annotated with `#[blaze::soa]`, returns its [`SoaRowKind`] (named
+    /// struct ADT or structural record).
+    pub(crate) fn soa_row_kind(&mut self, ty: Ty) -> Result<Option<SoaRowKind>, Stop> {
         let mut cur = self.ty.shallow_resolve(ty);
         for _ in 0..8 {
             match self.view(cur) {
@@ -846,16 +855,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let TyView::Adt(k, args) = self.view(cur) else {
             return Ok(None);
         };
-        let is_soa = self.lang(LangItem::Soa)? == Some(k)
+        let is_soa_wrapper = self.lang(LangItem::Soa)? == Some(k)
             || self.lang(LangItem::UnmanagedSoa)? == Some(k);
-        if !is_soa || self.ty.list_len(args) == 0 {
-            return Ok(None);
+        if is_soa_wrapper {
+            if self.ty.list_len(args) == 0 {
+                return Ok(None);
+            }
+            let row_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
+            return match self.view(row_ty) {
+                TyView::Adt(row_k, row_args) => Ok(Some(SoaRowKind::Adt(row_k, row_args))),
+                TyView::Record(schema, fields) => Ok(Some(SoaRowKind::Record(schema, fields))),
+                _ => Ok(None),
+            };
         }
-        let row_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
-        match self.view(row_ty) {
-            TyView::Adt(row_k, row_args) => Ok(Some((row_k, row_args))),
-            _ => Ok(None),
+        if self.reads.attrs(k)?.is_soa() {
+            return Ok(Some(SoaRowKind::Adt(k, args)));
         }
+        Ok(None)
     }
 
     /// Computes `(size, align, is_bool, needs_drop)` for a field type when building a
@@ -964,7 +980,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     resolved = Some(if self.is_unsized_tail(inner)? { (16, 8, false, false) } else { (8, 8, false, false) });
                 }
                 TyView::FnPtr(..) => resolved = Some((8, 8, false, false)),
-                TyView::Tuple(l) => {
+                TyView::Tuple(l) | TyView::Record(_, l) => {
                     let n = self.ty.list_len(l);
                     if n == 0 {
                         resolved = Some((0, 1, false, false));
@@ -1068,6 +1084,62 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(Some((plan, info)))
     }
 
+    /// Reads structural record fields `(schema, field_tys)` and computes a single-slab
+    /// [`SoaLayoutPlan`] with automatic `bool` bit-packing, ZST elision, and descending-alignment
+    /// ordering (reusing the single [`SoaLayoutPlan`] planner, Rule 30).
+    pub(crate) fn soa_layout_for_record(
+        &mut self,
+        schema: RecordSchema,
+        field_tys: TyList,
+    ) -> Result<Option<(SoaLayoutPlan<Alloc<'a>>, Vec<(Name, Ty), Alloc<'a>>)>, Stop> {
+        let n = self.ty.list_len(field_tys);
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut names_copy: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
+        {
+            let Some(names) = self.record_names(schema) else {
+                return Ok(None);
+            };
+            if names.len() != usize::try_from(n).unwrap_or(0) {
+                return Ok(None);
+            }
+            for &nm in names {
+                names_copy.push(nm);
+            }
+        }
+        let mut descs: Vec<SoaFieldDesc, Alloc<'a>> = Vec::with_capacity_in(names_copy.len(), self.alloc);
+        let mut info: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(names_copy.len(), self.alloc);
+        for (idx, &name) in names_copy.as_slice().iter().enumerate() {
+            let Ok(field_id) = u16::try_from(idx) else {
+                return Ok(None);
+            };
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                return Ok(None);
+            };
+            let fty = self.ty.list_get(field_tys, idx_u32);
+            let (size, align, is_bool, needs_drop) = self.soa_field_layout(fty)?;
+            descs.push(SoaFieldDesc::new(field_id, size, align, is_bool, needs_drop));
+            info.push((name, fty));
+        }
+        let Ok(plan) = SoaLayoutPlan::compute_in(descs.as_slice(), self.alloc) else {
+            return Ok(None);
+        };
+        Ok(Some((plan, info)))
+    }
+
+    /// Computes a [`SoaLayoutPlan`] for either a named struct (`#[blaze::soa]` or `Soa<Struct>`)
+    /// or a structural record (`Soa<{ ... }>`).
+    pub(crate) fn soa_layout_for_row(
+        &mut self,
+        row: SoaRowKind,
+    ) -> Result<Option<(SoaLayoutPlan<Alloc<'a>>, Vec<(Name, Ty), Alloc<'a>>)>, Stop> {
+        match row {
+            SoaRowKind::Adt(k, args) => self.soa_layout_for_adt(k, args),
+            SoaRowKind::Record(schema, fields) => self.soa_layout_for_record(schema, fields),
+        }
+    }
+
     /// Extracts the underlying local `PatId` of a place/container expression, peeling parens/refs/derefs.
     fn local_of_expr(&self, mut e: ExprId, peel_cast: bool) -> Result<Option<PatId>, Stop> {
         for _ in 0..8 {
@@ -1144,18 +1216,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(matches!(self.view(cur), TyView::Slice(_) | TyView::Array(..) | TyView::Adt(..)))
     }
 
-    /// Ensures `soa_pat` is registered in `soa_len_env` and `soa_locals`, returning its row ADT.
+    /// Ensures `soa_pat` is registered in `soa_len_env` and `soa_locals`, returning its row shape.
     fn ensure_soa_registered(
         &mut self,
         soa_pat: PatId,
-        row_k: ItemKey,
-        row_args: TyList,
+        row: SoaRowKind,
     ) -> Result<(), Stop> {
-        if !self.soa_locals.iter().any(|&(p, _, _)| p == soa_pat) {
-            self.soa_locals.push((soa_pat, row_k, row_args));
+        if !self.soa_locals.iter().any(|&(p, _)| p == soa_pat) {
+            self.soa_locals.push((soa_pat, row));
         }
         if self.soa_len_env.len_of(ContainerRef::Local(soa_pat)).is_none()
-            && let Some((plan, fields)) = self.soa_layout_for_adt(row_k, row_args)?
+            && let Some((plan, fields)) = self.soa_layout_for_row(row)?
         {
             let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
             for &(n, _) in fields.as_slice() {
@@ -1179,10 +1250,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         skip_owner: Option<PatId>,
         skip_expr: Option<ExprId>,
     ) -> Result<bool, Stop> {
-        let Some(&(_, row_k, row_args)) = self.soa_locals.iter().rev().find(|&&(p, ..)| p == soa_pat) else {
+        let Some(&(_, row)) = self.soa_locals.iter().rev().find(|&&(p, _)| p == soa_pat) else {
             return Ok(true);
         };
-        let Some((plan, _)) = self.soa_layout_for_adt(row_k, row_args)? else {
+        let Some((plan, _)) = self.soa_layout_for_row(row)? else {
             return Ok(true);
         };
         let mut active: Vec<SoaColumnAccess, Alloc<'a>> = Vec::new_in(self.alloc);
@@ -1285,8 +1356,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some(src_pat) = self.local_of_expr(init_e, false)? {
                 if self.soa_len_env.len_of(ContainerRef::Local(src_pat)).is_some() {
                     let _ = self.soa_len_env.bind_column_slice(pat, ContainerRef::Local(src_pat));
-                    if let Some(&(_, rk, ra)) = self.soa_locals.iter().rev().find(|&&(p, ..)| p == src_pat) {
-                        self.soa_locals.push((pat, rk, ra));
+                    if let Some(&(_, row)) = self.soa_locals.iter().rev().find(|&&(p, _)| p == src_pat) {
+                        self.soa_locals.push((pat, row));
                     }
                     if let Some(&(_, soa, f, fid, m)) = self.soa_slice_locals.iter().rev().find(|&&(p, ..)| p == src_pat) {
                         self.soa_slice_locals.push((pat, soa, f, fid, m));
@@ -1296,9 +1367,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
 
-        // 4. `Soa<Row, A>` / `UnmanagedSoa<'id, Row>` binding.
-        if let Some((row_k, row_args)) = self.soa_row_adt(ty)? {
-            self.ensure_soa_registered(pat, row_k, row_args)?;
+        // 4. `Soa<Row, A>` / `UnmanagedSoa<'id, Row>` / `#[blaze::soa]` struct binding.
+        if let Some(row) = self.soa_row_kind(ty)? {
+            self.ensure_soa_registered(pat, row)?;
             return Ok(());
         }
 
@@ -1315,9 +1386,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// Synthesizes virtual `.col_name(&self) -> &[ColTy]`, `.col_name_mut(&mut self) -> &mut [ColTy]`,
-    /// and `.indices(&self)` methods on compiler-planned `Soa<T>` / `UnmanagedSoa<'id, T>` receivers
-    /// (`rules/method.rs`).
+    /// Synthesizes virtual `.len(&self) -> usize`, `.indices(&self)`, `.col_name(&self) -> &[ColTy]`,
+    /// and `.col_name_mut(&mut self) -> &mut [ColTy]` methods on compiler-planned `Soa<T>` /
+    /// `UnmanagedSoa<'id, T>` / `#[blaze::soa]` receivers (`rules/method.rs`).
     pub(crate) fn try_soa_virtual_method(
         &mut self,
         e: ExprId,
@@ -1329,12 +1400,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if arg_count != 0 {
             return Ok(None);
         }
-        let Some((row_k, row_args)) = self.soa_row_adt(recv_ty)? else {
+        let Some(row) = self.soa_row_kind(recv_ty)? else {
             return Ok(None);
         };
         let soa_local = self.local_of_expr(receiver, false)?;
         if let Some(soa_pat) = soa_local {
-            self.ensure_soa_registered(soa_pat, row_k, row_args)?;
+            self.ensure_soa_registered(soa_pat, row)?;
+        }
+
+        // Virtual `.len(&self) -> usize` on `#[blaze::soa]` structs / `Soa<T>` containers.
+        if name == Name::of("len") {
+            if !matches!(self.view(recv_ty), TyView::Ref(..)) {
+                let ref_ty = self.mk(TyView::Ref(Mutbl::Not, recv_ty))?;
+                self.adjust.push((receiver, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, ref_ty));
+            }
+            return Ok(Some(self.common.usize_));
         }
 
         // Virtual `.indices(&self)` -> `Range<usize>` (or `LenRefinedIdx` if no `Range` lang item).
@@ -1357,7 +1437,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         // Virtual `.col_name(&self) -> &[ColTy]` / `.col_name_mut(&mut self) -> &mut [ColTy]`.
-        let Some((_plan, fields)) = self.soa_layout_for_adt(row_k, row_args)? else {
+        let Some((_plan, fields)) = self.soa_layout_for_row(row)? else {
             return Ok(None);
         };
         let mut matched: Option<(u16, Name, Ty, bool)> = None;
@@ -2532,5 +2612,182 @@ mod tests {
         assert!(checked.is_bounds_elided(idx_pat), "LenRefinedIdx (`TyView::Pat`) must be accepted in builtin_index and elide bounds check");
         assert!(checked.is_bounds_elided(idx_range_guarded), "`if 0 <= idx && idx < s.len()` must narrow via narrow_range_from_zero and elide bounds check");
         assert!(!checked.is_bounds_elided(idx_unguarded), "unguarded index after `if` must NOT elide bounds check");
+    }
+
+    #[test]
+    fn typeck_blaze_soa_attr_struct_and_record_plan_bitpack_and_bounds_elision() {
+        use crate::body::BinOp;
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::{FloatTy as TcFloatTy, RecordSchema, UintTy as TcUintTy};
+        use crate::infer::InferCtx;
+        use crate::portable::PNode;
+        use crate::world::{Needs, TypeAttrs};
+        use crate::{Outcome, check};
+
+        let mut world = Fx::new();
+        let fx = &mut world;
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let f32_ = fx.ty(PNode::Float(TcFloatTy::F32));
+        let bool_ = fx.ty(PNode::Bool);
+        let usize_ = fx.ty(PNode::Uint(TcUintTy::Usize));
+        let unit = fx.unit();
+
+        // `#[blaze::soa] struct Particles { x: f32, y: f32, alive: bool, visible: bool }`
+        // — directly annotated with `TypeAttrs::SOA` (no wrapper `Soa<T>` needed!).
+        let particles_k = fx.strukt(
+            "Particles",
+            0,
+            &[("x", f32_), ("y", f32_), ("alive", bool_), ("visible", bool_)],
+        );
+        fx.set_attrs(particles_k, TypeAttrs(TypeAttrs::SOA));
+        let particles_ty = fx.adt(particles_k, &[]);
+        let ref_mut_particles = fx.r(Mutbl::Mut, particles_ty);
+
+        // Also test `Soa<{ active: bool, x: f32, y: f32 }>` (structural record backed by same
+        // `SoaLayoutPlan` + `SoaLenEnv`!).
+        let soa_wrapper = fx.strukt("Soa", 1, &[]);
+        fx.lang(LangItem::Soa, soa_wrapper);
+        let rec_schema = RecordSchema(9001);
+        let rec_names = [Name::of("active"), Name::of("x"), Name::of("y")];
+        fx.t.register_record_schema(rec_schema, &rec_names).expect("register record schema");
+        let rec_tys = fx.t.intern_list(&[bool_, f32_, f32_]).expect("rec tys");
+        let rec_ty = fx.ty(PNode::Record(rec_schema, rec_tys));
+        let soa_rec_ty = fx.adt(soa_wrapper, &[rec_ty]);
+        let ref_mut_soa_rec = fx.r(Mutbl::Mut, soa_rec_ty);
+
+        // Case 1: Clean split borrow & bounds-check elision on BOTH `#[blaze::soa] Particles` AND
+        // `Soa<{ active: bool, x: f32, y: f32 }>`:
+        //   let xs = particles.x_mut();
+        //   let ys = particles.y_mut();  // disjoint direct columns -> OK!
+        //   if i < particles.len() {
+        //       xs[i];                   // elides bounds check!
+        //       ys[i];                   // elides bounds check!
+        //   }
+        //   let rx = rec_soa.x();
+        //   let ract = rec_soa.active_mut(); // disjoint direct + bitpack -> OK!
+        //   if j < rec_soa.len() {
+        //       rx[j];                   // elides bounds check!
+        //       ract[j];                 // elides bounds check!
+        //   }
+        let ok_fn = fx.func(
+            "soa_attr_and_record_ok",
+            0,
+            &[ref_mut_particles, usize_, ref_mut_soa_rec, usize_],
+            unit,
+            Default::default(),
+        );
+
+        // Case 2: Simultaneous `&mut` borrow of `alive` and `visible` on `#[blaze::soa] Particles`
+        // MUST be rejected with `DiagCode::SoaSplitBorrowConflict` because `SoaLayoutPlan` packs
+        // both `bool` fields into the SAME `BitPackWord`!
+        let bad_fn = fx.func(
+            "soa_attr_bool_bitpack_conflict",
+            0,
+            &[ref_mut_particles],
+            unit,
+            Default::default(),
+        );
+        fx.finish();
+
+        // Check Case 1
+        let mut b = Bb::new();
+        let p_param = b.param("particles");
+        let i_param = b.param("i");
+        let r_param = b.param("rec_soa");
+        let j_param = b.param("j");
+
+        let p_r1 = b.local(p_param);
+        let xs_call = b.method(p_r1, "x_mut", &[]);
+        let xs_pat = b.bind("xs");
+        let s_xs = b.let_(xs_pat, None, xs_call);
+
+        let p_r2 = b.local(p_param);
+        let ys_call = b.method(p_r2, "y_mut", &[]);
+        let ys_pat = b.bind("ys");
+        let s_ys = b.let_(ys_pat, None, ys_call);
+
+        let i_lt = b.local(i_param);
+        let p_rlen = b.local(p_param);
+        let p_len = b.method(p_rlen, "len", &[]);
+        let cond_p = b.bin(BinOp::Lt, i_lt, p_len);
+        let xs_l = b.local(xs_pat);
+        let i_1 = b.local(i_param);
+        let idx_xs = b.index(xs_l, i_1);
+        let ys_l = b.local(ys_pat);
+        let i_2 = b.local(i_param);
+        let idx_ys = b.index(ys_l, i_2);
+        let s_idx_xs = b.semi(idx_xs);
+        let s_idx_ys = b.semi(idx_ys);
+        let then_p = b.block(&[s_idx_xs, s_idx_ys], None);
+        let if_p = b.if_(cond_p, then_p, None);
+        let s_if_p = b.semi(if_p);
+
+        let r_r1 = b.local(r_param);
+        let rx_call = b.method(r_r1, "x", &[]);
+        let rx_pat = b.bind("rx");
+        let s_rx = b.let_(rx_pat, None, rx_call);
+
+        let r_r2 = b.local(r_param);
+        let ract_call = b.method(r_r2, "active_mut", &[]);
+        let ract_pat = b.bind("ract");
+        let s_ract = b.let_(ract_pat, None, ract_call);
+
+        let j_lt = b.local(j_param);
+        let r_rlen = b.local(r_param);
+        let r_len = b.method(r_rlen, "len", &[]);
+        let cond_r = b.bin(BinOp::Lt, j_lt, r_len);
+        let rx_l = b.local(rx_pat);
+        let j_1 = b.local(j_param);
+        let idx_rx = b.index(rx_l, j_1);
+        let ract_l = b.local(ract_pat);
+        let j_2 = b.local(j_param);
+        let idx_ract = b.index(ract_l, j_2);
+        let s_idx_rx = b.semi(idx_rx);
+        let s_idx_ract = b.semi(idx_ract);
+        let then_r = b.block(&[s_idx_rx, s_idx_ract], None);
+        let if_r = b.if_(cond_r, then_r, None);
+        let s_if_r = b.semi(if_r);
+
+        let root_ok = b.block(&[s_xs, s_ys, s_if_p, s_rx, s_ract, s_if_r], None);
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked_ok = match check(&b.view(ok_fn, root_ok), &world, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check ok failed: {e:?}"),
+        };
+        assert!(checked_ok.diags.is_empty(), "expected 0 diags, got {:?}", checked_ok.diags);
+        assert!(checked_ok.is_bounds_elided(idx_xs), "#[blaze::soa] particles.x_mut()[i] must elide bounds check");
+        assert!(checked_ok.is_bounds_elided(idx_ys), "#[blaze::soa] particles.y_mut()[i] must elide bounds check");
+        assert!(checked_ok.is_bounds_elided(idx_rx), "Soa<Record> rec_soa.x()[j] must elide bounds check");
+        assert!(checked_ok.is_bounds_elided(idx_ract), "Soa<Record> rec_soa.active_mut()[j] must elide bounds check");
+
+        // Check Case 2: simultaneous mutable borrow of two bit-packed `bool` columns on `#[blaze::soa]`
+        let mut b2 = Bb::new();
+        let p2 = b2.param("particles");
+        let p2_r1 = b2.local(p2);
+        let alive_call = b2.method(p2_r1, "alive_mut", &[]);
+        let alive_pat = b2.bind("alive");
+        let s_alive = b2.let_(alive_pat, None, alive_call);
+        let p2_r2 = b2.local(p2);
+        let vis_call = b2.method(p2_r2, "visible_mut", &[]);
+        let vis_pat = b2.bind("vis");
+        let s_vis = b2.let_(vis_pat, None, vis_call);
+        let root_bad = b2.block(&[s_alive, s_vis], None);
+
+        let mut cx2 = InferCtx::new_in(alloc);
+        let checked_bad = match check(&b2.view(bad_fn, root_bad), &world, &mut cx2, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check bad failed: {e:?}"),
+        };
+        assert!(
+            checked_bad.diags.iter().any(|d| d.code == DiagCode::SoaSplitBorrowConflict),
+            "expected SoaSplitBorrowConflict for simultaneous alive_mut + visible_mut on #[blaze::soa], got {:?}",
+            checked_bad.diags
+        );
     }
 }

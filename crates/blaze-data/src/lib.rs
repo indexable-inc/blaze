@@ -62,6 +62,7 @@ mod map;
 mod path;
 mod plant;
 pub mod pointer;
+pub mod reflect;
 mod traits;
 #[cfg(feature = "std")]
 #[allow(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]
@@ -89,6 +90,7 @@ pub use lossy::{
 pub use map::{Map, Taken};
 pub use plant::DataPlant;
 pub use path::{At, Cursor, Extra, Fields, Shape, ShapeError, Step, write_step};
+pub use reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
 pub use traits::{FromValue, ToValue};
 pub use value::{Int, Kind, Value};
 pub use walk::{Build, Order, Visit, Walk};

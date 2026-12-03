@@ -80,7 +80,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
 /// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
 /// that removes one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 70] = {
+pub const KNOWN: [KnownAttr; 71] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -184,11 +184,18 @@ pub const KNOWN: [KnownAttr; 70] = {
         KnownAttr { name: "pure", state: State::Checked(Effects), planned: Effects },
         known("query", Proofs),
         known("records", Syntax),
-        known("reflect", Comptime),
+        // Comptime field reflection (`#[blaze::reflect]` on structs/records): emits deterministic
+        // field metadata (`name`, `index`, `offset`, `size`, `align`, `ty_name`, `type_tag`) for
+        // `inline for`, `bstd::ecs::reflect`, and zero-copy schema derivation (`TypeAttrs::REFLECT`).
+        KnownAttr { name: "reflect", state: State::Checked(Comptime), planned: Comptime },
         known("renders_positions", Effects),
         known("sans_io", Effects),
         known("sealed", Traits),
         known("simd", Codegen),
+        // Structure-of-Arrays layout (`#[blaze::soa]` on structs): backed directly by
+        // `blaze_ty::soa_ty::SoaLayoutPlan` (arbitrary arity + `bool` bit-packing) and
+        // `blaze_typeck::rules::soa_bounds::SoaLenEnv` bounds-check elision (`TypeAttrs::SOA`).
+        KnownAttr { name: "soa", state: State::Checked(Comptime), planned: Comptime },
         known("specialization", Traits),
         known("specialization_trait", Traits),
         // `#![blaze::spelling_table = "<why>"]`: a file of spellings the language itself defines;
@@ -306,13 +313,15 @@ mod tests {
     }
 
     #[test]
-    fn hot_state_is_checked_comptime_attr() {
-        let BlazeAttr::Known(idx) = classify("hot_state") else {
-            panic!("expected `blaze::hot_state` to classify as Known");
-        };
-        assert_eq!(
-            KNOWN[usize::from(idx)],
-            KnownAttr { name: "hot_state", state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
-        );
+    fn hot_state_reflect_and_soa_are_checked_comptime_attrs() {
+        for name in ["hot_state", "reflect", "soa"] {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
+            );
+        }
     }
 }

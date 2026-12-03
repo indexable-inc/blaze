@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "Compile-time reflection in blaze. Phase 1 answers nightly `core::mem::type_info` in blaze's const evaluator (built, crates/blaze-consteval); phase 2 is the opt-in `blaze_comptime` extension (`for const f in fields_of::<T>()`, `self.[f]`, `for<F: Field<T>>` bounds, `fn_info`), and 2b adds `dyn` and fn-pointer calls in const checked at evaluation and `const static { .. }` blocks that run any code at compile time; phase 3, types from const code, is type-of.md. The port to the item layer is tracked in extensions.md."
+summary: "Compile-time reflection in blaze. Phase 1 answers nightly `core::mem::type_info` in blaze's const evaluator (built, crates/blaze-consteval); phase 2 is the opt-in `blaze_comptime` extension (`inline for f in fields_of::<T>()`, `self.[f]`, `for<F: Field<T>>` bounds, `fn_info`), and 2b adds `dyn` and fn-pointer calls in const checked at evaluation and `const static { .. }` blocks that run any code at compile time; phase 3, types from const code, is type-of.md. The port to the item layer is tracked in extensions.md."
 date: 2026-11-09
 ---
 # Compile-time reflection (`comptime`)
@@ -22,7 +22,7 @@ Three phases, each usable on its own:
    where
        for<F: Field<T>> F::Type: Hash,
    {
-       for const f in fields_of::<T>() {
+       inline for f in fields_of::<T>() {
            value.[f].hash(state);
        }
    }
@@ -39,7 +39,7 @@ Rules this follows: superset-of-rust (phase 2 is opt-in and changes nothing for 
 does not opt in), semantics-in-front-end (everything below is front end), errors-name-the-thing (a bound that fails names the field), and
 deterministic-output (fields in declaration order, never layout or hash order).
 
-Where each piece stands on the item layer is extensions.md's ledger (the `for const`,
+Where each piece stands on the item layer is extensions.md's ledger (the `inline for`,
 `where const` and `#[blaze::reflect]` rows): the syntax is parsed by `crates/parser`,
 `fields_of` is lowered in `crates/blaze-flow-lower` and built in `crates/blaze-build`, and the
 probes are `crates/blaze-real/extensions/b_comptime_*.rs` and `b_reflect.rs`.
@@ -65,7 +65,7 @@ Why a crate feature and not `[workspace.metadata.blaze] experimental`: the exten
 syntax and library items to one crate's language, and unstable library items are gated per
 crate anyway. Under rustc, `#![feature(blaze_comptime)]` is an unknown feature (E0635) and
 `core::reflect` does not exist, so such a program is refused, never miscompiled. A crate
-without the attribute sees no new item and no new syntax: `for const`, `.[ ]` and bounded
+without the attribute sees no new item and no new syntax: `inline for`, `.[ ]` and bounded
 `for<F: ..>` binders are refused at lowering, naming the feature.
 
 Why `core` and not a blaze prelude crate: the traits below are answered by the solver, so they
@@ -95,7 +95,7 @@ pub const unsafe trait Field<Base: ?Sized>: crate::field::Field {
 #[lang = "blaze_marked"]   pub trait Marked<M: ?Sized>: crate::field::Field {}
 #[lang = "blaze_unmarked"] pub trait Unmarked<M: ?Sized>: crate::field::Field {}
 
-#[lang = "blaze_variant_representing_type"]          // the type `for const v` binds; ZST
+#[lang = "blaze_variant_representing_type"]          // the type `inline for v` binds; ZST
 pub struct VariantRepresentingType<T: ?Sized, const VARIANT: u32> { .. }
 #[lang = "blaze_variant"]
 pub const unsafe trait Variant<Base: Enum>: Copy + Send + Sync {
@@ -153,11 +153,11 @@ Decided while writing it:
   accepted program has one. Until `blaze_fn_info` is answered, its use is the typed
   `UnknownIntrinsic` error at the constant that asks.
 - **A variant is two types.** The token `VariantRepresentingType<E, v>` (zero-sized, `Copy`, what
-  `for const v` binds and what `Variant<E>` holds for) and the view `VariantOf<E, v>`
+  `inline for v` binds and what `Variant<E>` holds for) and the view `VariantOf<E, v>`
   (`repr(transparent)` over `E`, what `of` returns and what the variant's fields belong to).
   One type cannot be both: the view holds an `E`, so it is not a zero-sized constant. So a
   variant's fields are `Field<V::View>`, and `View: Struct` is an item bound, which lets generic
-  code call `fields_of::<V::View>()`. In a `for const v` body the variant's type has no name,
+  code call `fields_of::<V::View>()`. In an `inline for v` body the variant's type has no name,
   so the body writes `v.fields()`.
 - **`of` compares discriminants by bytes.** `DISCRIMINANT` is the variant's
   `discriminant_value`; `of` compares it with the value's byte by byte, because `PartialEq` of a
@@ -184,13 +184,13 @@ only in one variant; nightly's `Field::Base` of the same FRT stays `T`.
 
 | Form | Meaning |
 | --- | --- |
-| `for const PAT in EXPR BLOCK` | `EXPR` has type `Fields<B>` or `Variants<B>`. The block is unrolled once per field (variant) in declaration order. `PAT` binds a *const* of a type `F` that is a fresh type in the body (`F: const Field<B>`), so the binding is usable inside `const { .. }` like a const parameter. `break`, `continue`, labels, `return` and `?` behave as in a loop whose iterations are the copies. |
+| `inline for PAT in EXPR BLOCK` | `EXPR` has type `Fields<B>` or `Variants<B>`. The block is unrolled once per field (variant) in declaration order. `PAT` binds a *const* of a type `F` that is a fresh type in the body (`F: const Field<B>`), so the binding is usable inside `const { .. }` like a const parameter. `break`, `continue`, labels, `return` and `?` behave as in a loop whose iterations are the copies. |
 | `EXPR.[EXPR]` | A place: the field `f` names of the place `EXPR` (auto-deref'd to `B`, with `f: F` and `F: Field<B>`). Its type is `<F as core::field::Field>::Type`. Reading, borrowing, assigning and moving (out of an owned base, as a named field) follow the named field's rules. |
-| `if const { COND } { .. } else { .. }` | Existing syntax: an inline const as the condition. Inside a `for const` body it is evaluated per copy and the dead arm is pruned before codegen, so the dead arm's constants are never evaluated. Both arms are type-checked (once, generically). |
+| `if const { COND } { .. } else { .. }` | Existing syntax: an inline const as the condition. Inside an `inline for` body it is evaluated per copy and the dead arm is pruned before codegen, so the dead arm's constants are never evaluated. Both arms are type-checked (once, generically). |
 | `where for<F: Field<T>> F::Type: Hash + Eq` | "For every field `F` of `T`, its type is `Hash` and `Eq`." Splits into one clause per bound, sharing the binder, as `T: A + B` splits. |
 | `where for<V: Variant<T>, F: Field<V::View>> F::Type: Debug` | Every field of every variant. |
 
-None of these parse as valid Rust today (`for const` and `.[` are syntax errors; rustc refuses
+None of these parse as valid Rust today (`inline for` and `.[` are syntax errors; rustc refuses
 bounds on `for<..>` binders), so accepting them changes no program the nightly builds. The
 parser accepts them in every crate; lowering refuses them without the feature.
 
@@ -221,7 +221,7 @@ source. A struct whose fields are all `pub` already lets anyone do what reflecti
 
 ### Type checking once
 
-The body of `for const f in fields_of::<B>()` is inferred once, with `F` a placeholder type in
+The body of `inline for f in fields_of::<B>()` is inferred once, with `F` a placeholder type in
 a fresh universe and the loop's own assumptions added to the body's param env:
 `F: const Field<B>`, `F: Copy`. Every obligation registered in the body carries that env.
 Goals about `F` are then solved from:
@@ -282,7 +282,7 @@ ranges over the fields of `T` not marked `#[blaze::mark(Skip)]`. `Marked<M>` and
 `Unmarked<M>` are builtin traits on FRTs; `M` is any type (`struct Skip;`), so a mark is a
 resolved path: a typo is an unresolved-name error, never a field quietly included, and marks
 are namespaced by crate. The loop narrows the same way:
-`for const f in fields_of::<T>().unmarked::<Skip>()`, typed `Fields<T, OnlyUnmarked<Skip>>`; the
+`inline for f in fields_of::<T>().unmarked::<Skip>()`, typed `Fields<T, OnlyUnmarked<Skip>>`; the
 loop's placeholder then assumes `F: Field<T> + Unmarked<Skip>`, so the filtered bound's nested
 goals hold, and the expansion takes exactly the fields the same goals accept. Both sides are
 decided by the solver from one predicate list, so they cannot disagree.
@@ -337,7 +337,7 @@ pub fn build<T: Struct, S: FieldSource<T>>(mut source: S) -> Result<T, S::Error>
     let base = out.as_mut_ptr();
     // Drops the fields written so far, in declaration order, on an error or a panic in `take`.
     let mut written = Written { out: base, count: 0, drop: drop_written::<T> };
-    for const f in fields_of::<T>() {
+    inline for f in fields_of::<T>() {
         let value = source.take(f)?;
         // SAFETY: `field_ptr` is `base` plus `<F as core::field::Field>::OFFSET`, a field of
         // `T` of type `F::Type`, written once.
@@ -350,7 +350,7 @@ pub fn build<T: Struct, S: FieldSource<T>>(mut source: S) -> Result<T, S::Error>
 }
 ```
 
-`drop_written::<T>(out, count)` is a `for const` loop that drops field `f` when
+`drop_written::<T>(out, count)` is an `inline for` loop that drops field `f` when
 `f.index() < count`; `Written`'s `Drop` calls it through the function pointer, so the guard
 needs no field binder of its own.
 
@@ -381,9 +381,9 @@ An environment with no field binder is returned as it is, so a crate without the
 unchanged. It is a general rule, not a construction form: any helper generic over one field
 (`fn encode_one<T, F: Field<T>>(..)`) gets the same.
 
-**Where it lives.** `build`, `FieldSource` and the guard are library code over `for const`,
+**Where it lives.** `build`, `FieldSource` and the guard are library code over `inline for`,
 `fields_of`, `Field::OFFSET` and `MaybeUninit`; they belong to the serialization library
-(`bstd::data`), not `core::reflect`: a `for const` in `core` would need
+(`bstd::data`), not `core::reflect`: an `inline for` in `core` would need
 `#![feature(blaze_comptime)]` on `core`, which turns on phase 2b's dispatch check in `core`'s
 const bodies.
 
@@ -397,10 +397,10 @@ refused, so `<F as Field>::Type` of a variant's field does not normalize).
 fn debug_enum<T: Enum>(value: &T, f: &mut Formatter<'_>) -> fmt::Result
 where for<V: Variant<T>, F: Field<V::View>> F::Type: Debug,
 {
-    for const v in variants_of::<T>() {
+    inline for v in variants_of::<T>() {
         if let Some(x) = v.of(value) {
             let mut t = f.debug_tuple(v.name());
-            for const g in v.fields() { t.field(&x.[g]); }
+            inline for g in v.fields() { t.field(&x.[g]); }
             return t.finish();
         }
     }
@@ -439,7 +439,7 @@ pointer has no code known at compile time.
 
 ### Tests phase 2 must land with
 
-- `Hash` and `Debug` written with `for const` over a 3-field struct of different types
+- `Hash` and `Debug` written with `inline for` over a 3-field struct of different types
   (`u8`, `String`, `Option<(i32, bool)>`) give the same output as `#[derive(Hash)]` (bytes fed
   to a recording `Hasher`) and `#[derive(Debug)]` (`{:?}` and `{:#?}`). `Debug` uses
   `T::NAME` with `debug_struct` and `field(f.name(), &x.[f])`, which is what the derive's
@@ -632,6 +632,6 @@ Evaluation and the static check:
   type-level field this design ranges over; `type_info` (phase 1) is its value-level twin.
 - Crates: `facet` (facet-rs/facet, derive-generated runtime shapes), `bevy_reflect` (runtime
   reflection through a derive), `bronzite` (reflection inside proc macros). Each needs a derive
-  or proc macro on every type and works on runtime data or tokens; `for const` works on
+  or proc macro on every type and works on runtime data or tokens; `inline for` works on
   resolved types, with no derive, and costs nothing at run time.
 - Zig `comptime` (types as values, checked per instantiation): see phase 3.

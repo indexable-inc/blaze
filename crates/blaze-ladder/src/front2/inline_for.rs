@@ -402,12 +402,16 @@ pub fn copy_ty_into(
     usize::try_from(root.0).ok().and_then(|at| mapped.get(at).copied().flatten())
 }
 
-/// One field's display name, accessor spelling (e.g. `("hp", "hp")` or `("0", "0")`), and
-/// formatted concrete type name (e.g. `"u32"`, `"&str"`, `"Point"`).
+/// One field's display name, accessor spelling (e.g. `("hp", "hp")` or `("0", "0")`), formatted
+/// concrete type name (e.g. `"u32"`, `"&str"`, `"Point"`), byte size, alignment, and canonical
+/// type tag (e.g. `"u32"`, `"f32"`, `"bool"`, `"str"`, `"struct"`, `"record"`).
 struct FieldSpec<'a> {
     name: AString<'a>,
     access: AString<'a>,
     ty_name: AString<'a>,
+    size: u64,
+    align: u64,
+    type_tag: &'static str,
 }
 
 /// Structural or nominal aggregate identity (after peeling one `&` / `&mut`).
@@ -1152,6 +1156,406 @@ fn format_pty_name<'n, S: NamesSource<'n>>(
     }
 }
 
+/// Returns the deterministic canonical type tag for `root` (`"bool"`, `"i32"`, `"f32"`, `"str"`,
+/// `"struct"`, `"enum"`, `"record"`, `"tuple"`, `"array"`, `"slice"`, `"ref"`, `"ptr"`, `"fn"`,
+/// `"opaque"`), substituting `PNode::Param(i)` from `param_tags`.
+fn pty_type_tag<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    mut cur: PTy,
+    param_tags: &[&'static str],
+) -> &'static str {
+    for _ in 0..16 {
+        match tys.get(cur) {
+            Some(PNode::Pat(base, _)) => cur = *base,
+            Some(PNode::Bool) => return "bool",
+            Some(PNode::Char) => return "char",
+            Some(PNode::Str) => return "str",
+            Some(PNode::Never) => return "never",
+            Some(PNode::Int(i)) => {
+                return match i {
+                    tc::IntTy::Isize => "isize",
+                    tc::IntTy::I8 => "i8",
+                    tc::IntTy::I16 => "i16",
+                    tc::IntTy::I32 => "i32",
+                    tc::IntTy::I64 => "i64",
+                    tc::IntTy::I128 => "i128",
+                };
+            }
+            Some(PNode::Uint(u)) => {
+                return match u {
+                    tc::UintTy::Usize => "usize",
+                    tc::UintTy::U8 => "u8",
+                    tc::UintTy::U16 => "u16",
+                    tc::UintTy::U32 => "u32",
+                    tc::UintTy::U64 => "u64",
+                    tc::UintTy::U128 => "u128",
+                };
+            }
+            Some(PNode::Float(f)) => {
+                return match f {
+                    tc::FloatTy::F16 => "f16",
+                    tc::FloatTy::F32 => "f32",
+                    tc::FloatTy::F64 => "f64",
+                    tc::FloatTy::F128 => "f128",
+                };
+            }
+            Some(PNode::Ref(_, inner)) => {
+                return if matches!(tys.get(*inner), Some(PNode::Str)) { "str" } else { "ref" };
+            }
+            Some(PNode::Ptr(..)) => return "ptr",
+            Some(PNode::FnPtr(..)) => return "fn",
+            Some(PNode::Slice(_)) => return "slice",
+            Some(PNode::Array(..)) => return "array",
+            Some(PNode::Tuple(_)) => return "tuple",
+            Some(PNode::Record(..)) => return "record",
+            Some(PNode::Union(_)) => return "union",
+            Some(PNode::Adt(k, _)) => {
+                return match r.store.adts.get(k).map(|a| a.kind) {
+                    Some(tc::AdtKind::Enum) => "enum",
+                    Some(tc::AdtKind::Union) => "union",
+                    _ => "struct",
+                };
+            }
+            Some(PNode::Param(i)) => {
+                return usize::try_from(*i)
+                    .ok()
+                    .and_then(|ix| param_tags.get(ix).copied())
+                    .unwrap_or("opaque");
+            }
+            _ => return "opaque",
+        }
+    }
+    "opaque"
+}
+
+/// Rounds `offset` up to the next multiple of power-of-two `align`.
+#[inline]
+const fn round_up_align(offset: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return offset;
+    }
+    let rem = offset % align;
+    if rem == 0 { offset } else { offset.saturating_add(align - rem) }
+}
+
+/// Computes deterministic `(size, align)` in bytes for `root` on 64-bit targets (iterative,
+/// bounded by `MAX_TY_WALK`, zero recursion). Respects `#[repr(C)]`, `#[repr(transparent)]`,
+/// `#[repr(packed)]`, `#[repr(align(N))]`, tuples, structural records, arrays, wide pointers, and
+/// substituted generic parameter layouts (`param_layouts`).
+fn pty_size_align<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    root: PTy,
+    param_layouts: &[(u64, u64)],
+    alloc: Alloc<'_>,
+) -> (u64, u64) {
+    #[derive(Clone, Copy)]
+    enum AggMode {
+        C { packed_max: Option<u64>, min_align: u64 },
+        Rust { packed_max: Option<u64>, min_align: u64 },
+        Union { packed_max: Option<u64>, min_align: u64 },
+    }
+    enum Frame {
+        Array { count: u64 },
+        Agg {
+            tys_in_store: bool,
+            mode: AggMode,
+            start: usize,
+            end: usize,
+            next: usize,
+            child_depth: u32,
+            results_start: usize,
+        },
+    }
+    let mut stack: AVec<'_, Frame> = OwnVec::new_in(alloc);
+    let mut pending: AVec<'_, PTy> = OwnVec::new_in(alloc);
+    let mut results: AVec<'_, (u64, u64)> = OwnVec::new_in(alloc);
+    let mut cur = (root, false, 0u32);
+    let mut resolved: Option<(u64, u64)> = None;
+    let mut steps = 0usize;
+    let store_tys = r.store.tys.view();
+
+    loop {
+        steps += 1;
+        if steps > MAX_TY_WALK {
+            return (0, 1);
+        }
+        if let Some(val) = resolved.take() {
+            let Some(top) = stack.last_mut() else {
+                return val;
+            };
+            match top {
+                Frame::Array { count } => {
+                    let count = *count;
+                    stack.pop();
+                    let (es, ea) = val;
+                    resolved = Some(if es == 0 || count == 0 {
+                        (0, ea.max(1))
+                    } else {
+                        (es.saturating_mul(count), ea.max(1))
+                    });
+                }
+                Frame::Agg { tys_in_store, mode, start, end, next, child_depth, results_start } => {
+                    results.push(val);
+                    if let Some(&child_ty) = (*next < *end).then(|| pending.get(*next)).flatten() {
+                        *next += 1;
+                        cur = (child_ty, *tys_in_store, *child_depth);
+                    } else {
+                        let mode = *mode;
+                        let base_p = *start;
+                        let base_r = *results_start;
+                        stack.pop();
+                        let slice = results.get(base_r..).unwrap_or(&[]);
+                        let out = match mode {
+                            AggMode::C { packed_max, min_align } => {
+                                let mut off = 0u64;
+                                let mut max_a = min_align.max(1);
+                                for &(sz, al) in slice {
+                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
+                                    if eff_a > max_a {
+                                        max_a = eff_a;
+                                    }
+                                    off = round_up_align(off, eff_a).saturating_add(sz);
+                                }
+                                (round_up_align(off, max_a), max_a)
+                            }
+                            AggMode::Rust { packed_max, min_align } => {
+                                // Match `blaze_build::layout` Rust repr: sort fields descending by
+                                // effective alignment (stable by index) and round total size to max_align.
+                                let mut order: AVec<'_, (u64, u64, usize)> =
+                                    OwnVec::with_capacity_in(slice.len(), alloc);
+                                let mut max_a = min_align.max(1);
+                                for (i, &(sz, al)) in slice.iter().enumerate() {
+                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
+                                    if eff_a > max_a {
+                                        max_a = eff_a;
+                                    }
+                                    order.push((eff_a, sz, i));
+                                }
+                                order.as_mut_slice().sort_unstable_by(|a, b| {
+                                    b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2))
+                                });
+                                let mut off = 0u64;
+                                for &(eff_a, sz, _) in order.as_slice() {
+                                    off = round_up_align(off, eff_a).saturating_add(sz);
+                                }
+                                (round_up_align(off, max_a), max_a)
+                            }
+                            AggMode::Union { packed_max, min_align } => {
+                                let mut max_sz = 0u64;
+                                let mut max_a = min_align.max(1);
+                                for &(sz, al) in slice {
+                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
+                                    if eff_a > max_a {
+                                        max_a = eff_a;
+                                    }
+                                    if sz > max_sz {
+                                        max_sz = sz;
+                                    }
+                                }
+                                (round_up_align(max_sz, max_a), max_a)
+                            }
+                        };
+                        pending.truncate(base_p);
+                        results.truncate(base_r);
+                        resolved = Some(out);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let (mut ty, in_store, mut depth) = cur;
+        let active_tys = if in_store { store_tys } else { tys };
+        loop {
+            if depth >= 16 {
+                resolved = Some((8, 8));
+                break;
+            }
+            if let Some(PNode::Pat(base, _)) = active_tys.get(ty) {
+                ty = *base;
+                depth += 1;
+                continue;
+            }
+            break;
+        }
+        if resolved.is_some() {
+            continue;
+        }
+
+        match active_tys.get(ty) {
+            Some(PNode::Bool | PNode::Int(tc::IntTy::I8) | PNode::Uint(tc::UintTy::U8)) => {
+                resolved = Some((1, 1));
+            }
+            Some(
+                PNode::Int(tc::IntTy::I16)
+                | PNode::Uint(tc::UintTy::U16)
+                | PNode::Float(tc::FloatTy::F16),
+            ) => resolved = Some((2, 2)),
+            Some(
+                PNode::Int(tc::IntTy::I32)
+                | PNode::Uint(tc::UintTy::U32)
+                | PNode::Float(tc::FloatTy::F32)
+                | PNode::Char,
+            ) => resolved = Some((4, 4)),
+            Some(
+                PNode::Int(tc::IntTy::I64 | tc::IntTy::Isize)
+                | PNode::Uint(tc::UintTy::U64 | tc::UintTy::Usize)
+                | PNode::Float(tc::FloatTy::F64)
+                | PNode::FnPtr(..),
+            ) => resolved = Some((8, 8)),
+            Some(
+                PNode::Int(tc::IntTy::I128)
+                | PNode::Uint(tc::UintTy::U128)
+                | PNode::Float(tc::FloatTy::F128),
+            ) => resolved = Some((16, 16)),
+            Some(PNode::Never) => resolved = Some((0, 1)),
+            Some(PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner)) => {
+                let wide = matches!(
+                    active_tys.get(*inner),
+                    Some(PNode::Str | PNode::Slice(_) | PNode::Dynamic(_))
+                );
+                resolved = Some(if wide { (16, 8) } else { (8, 8) });
+            }
+            Some(PNode::Array(elem, len_ty)) => {
+                let count = match active_tys.get(*len_ty) {
+                    Some(PNode::ConstValue { bits, .. }) => u64::try_from(*bits).unwrap_or(0),
+                    _ => 0,
+                };
+                stack.push(Frame::Array { count });
+                cur = (*elem, in_store, depth + 1);
+            }
+            Some(PNode::Tuple(l)) | Some(PNode::Record(_, l)) => {
+                let elems = active_tys.list(*l).unwrap_or(&[]);
+                if elems.is_empty() {
+                    resolved = Some((0, 1));
+                } else {
+                    let start = pending.len();
+                    for &e in elems {
+                        pending.push(e);
+                    }
+                    let end = pending.len();
+                    let results_start = results.len();
+                    if let Some(&first) = pending.get(start) {
+                        stack.push(Frame::Agg {
+                            tys_in_store: in_store,
+                            mode: AggMode::Rust { packed_max: None, min_align: 1 },
+                            start,
+                            end,
+                            next: start + 1,
+                            child_depth: depth + 1,
+                            results_start,
+                        });
+                        cur = (first, in_store, depth + 1);
+                    } else {
+                        resolved = Some((0, 1));
+                    }
+                }
+            }
+            Some(PNode::Param(i)) => {
+                let val = usize::try_from(*i)
+                    .ok()
+                    .and_then(|ix| param_layouts.get(ix).copied())
+                    .unwrap_or((0, 1));
+                resolved = Some(val);
+            }
+            Some(PNode::Adt(k, _)) => {
+                let phantom = super::langs::find(
+                    r.index,
+                    crate::resolve::Paths { names: r.names },
+                    tc::LangItem::PhantomData,
+                )
+                .ok()
+                .flatten()
+                .map(super::keys::checker_of);
+                if phantom == Some(*k) {
+                    resolved = Some((0, 1));
+                    continue;
+                }
+                let Some(adt) = r.store.adts.get(k) else {
+                    resolved = Some((0, 1));
+                    continue;
+                };
+                let packed_max = adt.repr.packed.map(|log2| 1u64 << u32::from(log2));
+                let min_align = adt.repr.align.map_or(1u64, |log2| 1u64 << u32::from(log2));
+                match adt.kind {
+                    tc::AdtKind::Struct | tc::AdtKind::Union => {
+                        let Some(v) = adt.variants.first() else {
+                            resolved = Some((0, min_align));
+                            continue;
+                        };
+                        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+                        if fields.is_empty() {
+                            resolved = Some((0, min_align));
+                            continue;
+                        }
+                        let start = pending.len();
+                        for f in fields {
+                            pending.push(f.ty);
+                        }
+                        let end = pending.len();
+                        let results_start = results.len();
+                        let mode = if adt.kind == tc::AdtKind::Union {
+                            AggMode::Union { packed_max, min_align }
+                        } else if adt.repr.c || adt.repr.transparent {
+                            AggMode::C { packed_max, min_align }
+                        } else {
+                            AggMode::Rust { packed_max, min_align }
+                        };
+                        if let Some(&first) = pending.get(start) {
+                            stack.push(Frame::Agg {
+                                tys_in_store: true,
+                                mode,
+                                start,
+                                end,
+                                next: start + 1,
+                                child_depth: depth + 1,
+                                results_start,
+                            });
+                            cur = (first, true, depth + 1);
+                        } else {
+                            resolved = Some((0, min_align));
+                        }
+                    }
+                    tc::AdtKind::Enum => {
+                        if adt.variants.is_empty() {
+                            resolved = Some((0, min_align));
+                        } else {
+                            let tag_sz = match super::heads::discr_ty(adt.repr) {
+                                tc::DiscrRepr::Int(tc::IntTy::I8)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U8) => 1u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I16)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U16) => 2u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I32)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U32) => 4u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I64 | tc::IntTy::Isize)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U64 | tc::UintTy::Usize) => 8u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I128)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U128) => 16u64,
+                                tc::DiscrRepr::Unread => {
+                                    if adt.variants.len() <= 1 {
+                                        0
+                                    } else if adt.variants.len() <= 256 {
+                                        1
+                                    } else if adt.variants.len() <= 65536 {
+                                        2
+                                    } else {
+                                        4
+                                    }
+                                }
+                            };
+                            let al = tag_sz.max(min_align).max(1);
+                            resolved = Some((round_up_align(tag_sz, al), al));
+                        }
+                    }
+                }
+            }
+            _ => resolved = Some((0, 1)),
+        }
+    }
+}
+
 /// Intermediate step of [`extract_fields`]: either resolved without mutating `Records`, or an ADT
 /// whose definition must be ensured/inspected via `&mut Records` after dropping any `PTys` view
 /// borrowing `&r.store.tys`.
@@ -1162,6 +1566,8 @@ enum FieldStep<'a> {
         inner: PTy,
         adt_key: tc::ItemKey,
         adt_arg_names: AVec<'a, AString<'a>>,
+        adt_arg_layouts: AVec<'a, (u64, u64)>,
+        adt_arg_tags: AVec<'a, &'static str>,
     },
 }
 
@@ -1215,12 +1621,15 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                 let mut access = OwnString::with_capacity_in(text.len(), alloc);
                 access.push_str(text);
                 let mut ty_name = OwnString::new_in(alloc);
-                if let Some(&elem_ty) = elem_tys.get(idx) {
+                let (size, align, type_tag) = if let Some(&elem_ty) = elem_tys.get(idx) {
                     format_pty_name(r, tys, elem_ty, &[], Some(body_spell), &mut ty_name, alloc);
+                    let (sz, al) = pty_size_align(r, tys, elem_ty, &[], alloc);
+                    (sz, al, pty_type_tag(r, tys, elem_ty, &[]))
                 } else {
                     ty_name.push('_');
-                }
-                fields.push(FieldSpec { name, access, ty_name });
+                    (0, 1, "opaque")
+                };
+                fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
             }
             FieldStep::Done(IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields })
         }
@@ -1234,24 +1643,31 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                 let mut access = OwnString::new_in(alloc);
                 let _ = write!(access, "{idx}");
                 let mut ty_name = OwnString::new_in(alloc);
-                if let Some(&elem_ty) = elem_tys.get(idx) {
+                let (size, align, type_tag) = if let Some(&elem_ty) = elem_tys.get(idx) {
                     format_pty_name(r, tys, elem_ty, &[], Some(body_spell), &mut ty_name, alloc);
+                    let (sz, al) = pty_size_align(r, tys, elem_ty, &[], alloc);
+                    (sz, al, pty_type_tag(r, tys, elem_ty, &[]))
                 } else {
                     ty_name.push('_');
-                }
-                fields.push(FieldSpec { name, access, ty_name });
+                    (0, 1, "opaque")
+                };
+                fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
             }
             FieldStep::Done(IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields })
         }
         PNode::Adt(adt_key, adt_args) => {
             let args = tys.list(adt_args).unwrap_or(&[]);
             let mut adt_arg_names: AVec<'a, AString<'a>> = OwnVec::with_capacity_in(args.len(), alloc);
+            let mut adt_arg_layouts: AVec<'a, (u64, u64)> = OwnVec::with_capacity_in(args.len(), alloc);
+            let mut adt_arg_tags: AVec<'a, &'static str> = OwnVec::with_capacity_in(args.len(), alloc);
             for &arg_ty in args {
                 let mut s = OwnString::new_in(alloc);
                 format_pty_name(r, tys, arg_ty, &[], Some(body_spell), &mut s, alloc);
                 adt_arg_names.push(s);
+                adt_arg_layouts.push(pty_size_align(r, tys, arg_ty, &[], alloc));
+                adt_arg_tags.push(pty_type_tag(r, tys, arg_ty, &[]));
             }
-            FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names }
+            FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags }
         }
         _ => FieldStep::Done(IterKind::NotIterable(
             "inline for requires a structural record, tuple, struct, or enum (or a reference to one)",
@@ -1266,6 +1682,8 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
     inner: PTy,
     adt_key: tc::ItemKey,
     adt_arg_names: &[AString<'a>],
+    adt_arg_layouts: &[(u64, u64)],
+    adt_arg_tags: &[&'static str],
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
     if !r.store.adts.contains_key(&adt_key) {
@@ -1314,7 +1732,9 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                 let _ = write!(access, "{idx}");
                 let mut ty_name = OwnString::new_in(alloc);
                 format_pty_name(r, store_tys, f.ty, adt_arg_names, None, &mut ty_name, alloc);
-                fields.push(FieldSpec { name, access, ty_name });
+                let (size, align) = pty_size_align(r, store_tys, f.ty, adt_arg_layouts, alloc);
+                let type_tag = pty_type_tag(r, store_tys, f.ty, adt_arg_tags);
+                fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
             }
             IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
         }
@@ -1344,7 +1764,9 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                 access.push_str(text);
                 let mut ty_name = OwnString::new_in(alloc);
                 format_pty_name(r, store_tys, f.ty, adt_arg_names, Some(&head_spell), &mut ty_name, alloc);
-                fields.push(FieldSpec { name, access, ty_name });
+                let (size, align) = pty_size_align(r, store_tys, f.ty, adt_arg_layouts, alloc);
+                let type_tag = pty_type_tag(r, store_tys, f.ty, adt_arg_tags);
+                fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
             }
             IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
         }
@@ -1361,8 +1783,8 @@ fn extract_fields<'n, 'a, S: NamesSource<'n>>(
 ) -> IterKind<'a> {
     match extract_fields_step(r, tys, ty, body_spell, alloc) {
         FieldStep::Done(res) => res,
-        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names } => {
-            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, alloc)
+        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
+            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, &adt_arg_layouts, &adt_arg_tags, alloc)
         }
     }
 }
@@ -2048,7 +2470,10 @@ enum TypeFieldKind {
     Name,
     Index,
     Offset,
+    Size,
+    Align,
     TyName,
+    TypeTag,
 }
 
 /// One parsed binding from a `fields::<T>()` / `fields_of::<T>()` pattern.
@@ -2101,8 +2526,11 @@ fn parse_fields_meta_pat<'v, 'a>(
                     "name" => TypeFieldKind::Name,
                     "index" => TypeFieldKind::Index,
                     "offset" => TypeFieldKind::Offset,
+                    "size" => TypeFieldKind::Size,
+                    "align" => TypeFieldKind::Align,
                     "ty_name" => TypeFieldKind::TyName,
-                    _ => return Err("`fields_of::<T>()` record patterns only support `name`, `index`, `offset`, and `ty_name`"),
+                    "type_tag" => TypeFieldKind::TypeTag,
+                    _ => return Err("`fields_of::<T>()` record patterns only support `name`, `index`, `offset`, `size`, `align`, `ty_name`, and `type_tag`"),
                 };
                 binds.push(TypeFieldBind { kind, pat_src });
             }
@@ -2279,8 +2707,10 @@ fn render_fields_unrolled<'a>(
                 write_str_lit_escaped(&mut out, field.name.as_str());
                 let _ = write!(out, "\", index: {idx}usize, offset: builtin # offset_of({ty_src}, ");
                 write_field_accessor(&mut out, field.access.as_str());
-                out.push_str("), ty_name: \"");
+                let _ = write!(out, "), size: {}usize, align: {}usize, ty_name: \"", field.size, field.align);
                 write_str_lit_escaped(&mut out, field.ty_name.as_str());
+                out.push_str("\", type_tag: \"");
+                write_str_lit_escaped(&mut out, field.type_tag);
                 out.push_str("\" }; ");
             }
             FieldsMetaPat::Fields(binds) => {
@@ -2299,9 +2729,20 @@ fn render_fields_unrolled<'a>(
                             write_field_accessor(&mut out, field.access.as_str());
                             out.push_str("); ");
                         }
+                        TypeFieldKind::Size => {
+                            let _ = write!(out, "let {}: usize = {}usize; ", b.pat_src, field.size);
+                        }
+                        TypeFieldKind::Align => {
+                            let _ = write!(out, "let {}: usize = {}usize; ", b.pat_src, field.align);
+                        }
                         TypeFieldKind::TyName => {
                             let _ = write!(out, "let {}: &'static str = \"", b.pat_src);
                             write_str_lit_escaped(&mut out, field.ty_name.as_str());
+                            out.push_str("\"; ");
+                        }
+                        TypeFieldKind::TypeTag => {
+                            let _ = write!(out, "let {}: &'static str = \"", b.pat_src);
+                            write_str_lit_escaped(&mut out, field.type_tag);
                             out.push_str("\"; ");
                         }
                     }
@@ -2686,8 +3127,8 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                     };
                     let field_res = match field_step {
                         FieldStep::Done(res) => res,
-                        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names } => {
-                            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, alloc)
+                        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
+                            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, &adt_arg_layouts, &adt_arg_tags, alloc)
                         }
                     };
                     match field_res {
@@ -4078,7 +4519,7 @@ mod tests {
         a.push_str(name);
         let mut t = OwnString::with_capacity_in(3, alloc);
         t.push_str("u32");
-        FieldSpec { name: n, access: a, ty_name: t }
+        FieldSpec { name: n, access: a, ty_name: t, size: 4, align: 4, type_tag: "u32" }
     }
 
     const NEW_FRONT: NewFront<'static> = NewFront {
@@ -5049,14 +5490,21 @@ pub extern \"C\" fn main() -> i32 {
         };
         assert_eq!(tb.inline_fors.len(), 2);
 
-        let mk = |name: &str, access: &str, ty_name: &str| {
+        let mk = |name: &str, access: &str, ty_name: &'static str| {
             let mut n = OwnString::with_capacity_in(name.len(), alloc);
             n.push_str(name);
             let mut a = OwnString::with_capacity_in(access.len(), alloc);
             a.push_str(access);
             let mut t = OwnString::with_capacity_in(ty_name.len(), alloc);
             t.push_str(ty_name);
-            FieldSpec { name: n, access: a, ty_name: t }
+            let (size, align, type_tag) = match ty_name {
+                "bool" | "u8" | "i8" => (1, 1, ty_name),
+                "u16" | "i16" => (2, 2, ty_name),
+                "u32" | "i32" | "f32" => (4, 4, ty_name),
+                "u64" | "i64" | "f64" | "usize" | "isize" => (8, 8, ty_name),
+                _ => (0, 1, "opaque"),
+            };
+            FieldSpec { name: n, access: a, ty_name: t, size, align, type_tag }
         };
 
         // 1. Named struct fields: `x.[f]` -> `x.hp`, `p.0.[f]` -> `p.0.hp`, `arr[0]` untouched.
@@ -5365,5 +5813,126 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         assert!(matches!(got, Ok(112)), "unexpected result: {got:?}");
+    }
+
+    #[test]
+    fn reflect_attr_inline_for_descriptors_size_align_tag_and_offsets_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_eq(a: &'static str, b: &'static str) -> bool {
+    let pa = unsafe { StrWide { s: a }.parts };
+    let pb = unsafe { StrWide { s: b }.parts };
+    if pa.len != pb.len { return false; }
+    let mut i: usize = 0;
+    while i < pa.len {
+        let ba = unsafe { *((pa.ptr as usize + i) as *const u8) };
+        let bb = unsafe { *((pb.ptr as usize + i) as *const u8) };
+        if ba != bb { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+mod bstd {
+    pub mod reflect {
+        pub struct FieldsOf<T: ?Sized>(*const T);
+        impl<T: ?Sized> Copy for FieldsOf<T> {}
+        pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
+            FieldsOf(0usize as *const T)
+        }
+    }
+}
+use bstd::reflect::fields_of;
+
+#[blaze::reflect]
+#[repr(C)]
+struct Particle {
+    pub x: u32,
+    pub y: u32,
+    pub active: bool,
+    pub id: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+
+    // 1. `#[blaze::reflect]` struct iterated strictly via `inline for f in fields_of::<Particle>()`
+    //    verifying exact deterministic offsets (C layout: 0, 4, 8, 16), sizes (4, 4, 1, 8),
+    //    alignments (4, 4, 1, 8), ty_name, and type_tag!
+    let mut offset_sum: usize = 0;
+    let mut size_sum: usize = 0;
+    let mut align_sum: usize = 0;
+    inline for f in fields_of::<Particle>() {
+        offset_sum = offset_sum + f.offset;
+        size_sum = size_sum + f.size;
+        align_sum = align_sum + f.align;
+        if f.index == 0
+            && str_eq(f.name, \"x\")
+            && f.offset == builtin # offset_of(Particle, x)
+            && f.size == 4
+            && f.align == 4
+            && str_eq(f.ty_name, \"u32\")
+            && str_eq(f.type_tag, \"u32\")
+        {
+            score = score + 1;
+        }
+        if f.index == 1
+            && str_eq(f.name, \"y\")
+            && f.offset == builtin # offset_of(Particle, y)
+            && f.size == 4
+            && f.align == 4
+            && str_eq(f.type_tag, \"u32\")
+        {
+            score = score + 2;
+        }
+        if f.index == 2
+            && str_eq(f.name, \"active\")
+            && f.offset == builtin # offset_of(Particle, active)
+            && f.size == 1
+            && f.align == 1
+            && str_eq(f.type_tag, \"bool\")
+        {
+            score = score + 4;
+        }
+        if f.index == 3
+            && str_eq(f.name, \"id\")
+            && f.offset == builtin # offset_of(Particle, id)
+            && f.size == 8
+            && f.align == 8
+            && str_eq(f.type_tag, \"u64\")
+        {
+            score = score + 8;
+        }
+    }
+    // offsets = 0 + 4 + 8 + 16 = 28; sizes = 4 + 4 + 1 + 8 = 17; aligns = 4 + 4 + 1 + 8 = 17
+    if offset_sum == 28 && size_sum == 17 && align_sum == 17 {
+        score = score + 16;
+    }
+
+    // 2. Destructuring `{ name, offset, size, align, type_tag }` directly via `inline for`
+    let mut rec_bytes: usize = 0;
+    inline for { name, offset, size, align, type_tag } in fields_of::<{ a: u16, b: u64, c: bool }>() {
+        let _ = (name, offset, align);
+        rec_bytes = rec_bytes + size;
+        if str_eq(type_tag, \"u64\") && size == 8 && align == 8 {
+            score = score + 32;
+        }
+    }
+    if rec_bytes == 11 {
+        score = score + 64;
+    }
+
+    // Total: 1 + 2 + 4 + 8 + 16 + 32 + 64 = 127
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(127)), "unexpected result: {got:?}");
     }
 }

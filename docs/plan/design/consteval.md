@@ -152,13 +152,13 @@ Comptime and reflection are the one primitive that other features are libraries 
    The digest of every record a query read goes into the evaluation's read list. An edit to a struct's fields changes its signature digest, so exactly the evaluations that reflected on it fail their read-list check and run again. An edit to a body changes only `fn_info`'s `code_id` readers.
 4. **`mark` is the one attribute primitive.** `#[blaze::mark(M)]` names a type `M`, resolved to its item, and is kept in the marked item's signature record. `Marked<M>` and `.marked::<M>()` are answered from it. `#[blaze::attr("..")]` folds into marks: a string is unchecked and a type is resolved (rules 30 and 76). `policy`, `bits`, `canonical_cbor` and `invariant` become marks read by libraries.
 5. **Comptime is a task.** Its key is the code identity of what it runs, the arguments by digest and the target. Its result is a `ConstRecord`, and its read list is (3)'s. A record is valid by its key, or else by its read list checked against today's facts. Nothing invalidates by hand.
-6. **`for const` and `x.[f]`.** The checker checks the body once, generically, against the field-binder bounds. Code for an instance unrolls the loop at compile, once per element of the domain query's answer, in declaration order. `x.[f]` becomes the field's resolved offset. The domain rule (which fields, the filters) is one function that the checker, the code compiler and the builder all call.
+6. **`inline for` and `x.[f]`.** The checker checks the body once, generically, against the field-binder bounds. Code for an instance unrolls the loop at compile, once per element of the domain query's answer, in declaration order. `x.[f]` becomes the field's resolved offset. The domain rule (which fields, the filters) is one function that the checker, the code compiler and the builder all call.
 7. **`where const { COND }`.** The entry is `value_of` on the condition's anonymous constant at the instance's ground arguments, read as a `bool`. A panic is "does not hold", and its message is the reason shown. A `Need` is the goal's need. The answer is a record like any constant's: keyed by the condition's code identity and arguments, with a read list.
 8. **`const static { .. }`** is an evaluation of its own with comptime rights. It may call non-const fns, `dyn` and fn pointers, and allocate on its const heap; heap the value reaches through shared, `Freeze` data becomes the record's own allocations. It refuses foreign calls (`Foreign`) and pointer addresses (`PointerAddress`) by name, as comptime.md says.
 9. **`type_of!(desc)`.** A `TypeDesc` evaluated is a structural type, keyed by the digest of the evaluated description. Two equal descriptions are one type in every crate. A description that depends on itself is a typed `Cycle` naming the alias and the constant.
 10. **Order:**
     1. type values and the reflection queries;
-    2. `for const` and `x.[f]`;
+    2. `inline for` and `x.[f]`;
     3. `where const`: until (1) it runs on what is already there, with `value_of`;
     4. `type_of!` and built structs.
 

@@ -21,7 +21,7 @@ crates/blaze-real/extensions` (the probe) and `examplerun.sh blaze-real extensio
   (`blaze_comptime`, `_verify`, `_implied_bounds`, `_anon_params`, `_const_exprs`,
   crates/intern/src/symbol/symbols.rs:742). The old parser takes three syntax sets behind crate
   bits (crates/edition/src/lib.rs: `UNIQ`, `ERROR_UNIONS`, `RECORDS`) and seven forms with no
-  bit: `for const`, `x.[f]`, `const static {}`, `where const {}`, `T is PAT`, `&self.{a}` views,
+  bit: `inline for`, `x.[f]`, `const static {}`, `where const {}`, `T is PAT`, `&self.{a}` views,
   `requires`/`ensures`/`decreases`/`recommends` (parser/src/grammar/*.rs). Analyses: hir-ty-pure
   (25k lines: effects, purity, program lifetime, roles, locks, refined), -linear (2.6k), -suspend,
   -coherence (sealed), -specialization, -lean (18k, theorems), -comptime (114), -ub (blaze's Miri),
@@ -62,7 +62,7 @@ for blaze-scope). Verdicts, counted from the run:
 | passes, accepted | 6 | control, `trust`, `edition`, `loop_match`, `views` (parsed with no bit; nothing checks the view), `where const { true }` |
 | outline | 3 | error unions ``"expected a block"``, records ``"expected type, found `{`"``, uniq ``"expected `,`"``. Fixed after the probe: the outline reads the three crate bits (`detect_blaze_extensions`, crates/blaze-file-items/src/lib.rs), and error unions are lowered and type-checked (error-sets.md) |
 | bodies | 4 | `const static` ``to_typeck: a const block``; `become` ``to_typeck: `become` ``; `blaze::unreachable!`, `native_lanes!` ``lower_body: a macro call, not expanded`` |
-| check | 8 | `for const`, `x.[f]` ``"`sum`: 5 type errors, the first UnresolvedPath"``; verify clauses ``"`next`: 1 type errors, the first Mismatch"``; implied bounds ``NoMethod``; anon params ``AnnotationsNeeded``; `u7` ``"the type `u7` names nothing"``; pattern types ``"a pattern type `T is ..` is not supported"``; const exprs ``"a const generic parameter is not supported"`` |
+| check | 8 | `inline for`, `x.[f]` ``"`sum`: 5 type errors, the first UnresolvedPath"``; verify clauses ``"`next`: 1 type errors, the first Mismatch"``; implied bounds ``NoMethod``; anon params ``AnnotationsNeeded``; `u7` ``"the type `u7` names nothing"``; pattern types ``"a pattern type `T is ..` is not supported"``; const exprs ``"a const generic parameter is not supported"`` |
 | ladder, other | 5 | `type_of!` (a macro in a type), handles (`#[lang = "blaze_handle"]`), `pure`, `memo`, `cache` (``"a `static` item is not supported"``, a ladder limit before the feature) |
 
 The new layer's crates name no extension: `rg 'blaze::|Extensions'` over blaze-file-items, -lower,
@@ -111,7 +111,7 @@ coordinator.
 | `blaze::implicit_overflow`, `lossy_as` | 0 / lint | explicit-overflow.md | A | violation passes; `as` casts are blaze-lint's `Casts` token rule (17893 findings) | as it was | L |
 | `#[blaze::theorem]` | 16 / 83 | proofs-for-sans-io.md, formal-verification.md; hir-ty-lean | C | catch-all | as it was | needs a lane |
 | `requires`/`ensures` (`blaze_verify`), `contract_test` | 0, 0 / 19, 18 | verus.md, contracts.md | C | check: `Mismatch` | one contract form: the native clauses; nightly's `contracts` attributes rewritten to them; a contract test is a mode of `blaze test`, not an attribute | K |
-| `for const`, `x.[f]`, `const static {}` (`blaze_comptime`) | 0 / 144 | comptime.md; hir-ty comptime.rs, hir-ty-mir reflection | B | check: `UnresolvedPath`; `to_typeck: a const block` | the primitive the others become libraries over (rules 32, 56) | V, K |
+| `inline for`, `x.[f]`, `const static {}` (`blaze_comptime`) | 0 / 144 | comptime.md; hir-ty comptime.rs, hir-ty-mir reflection | B | check: `UnresolvedPath`; `to_typeck: a const block` | the primitive the others become libraries over (rules 32, 56) | V, K |
 | `where const { COND }` | 3 / 42 | ownership.md; hir-ty-coherence | B | 2026-11-16: lowered as `WherePred::Const`; a solver goal `ConstHolds` (false, an evaluation error or a generic argument fails, never true; ambiguous under coherence; the item's own clause assumed); typeck's unmet-bound finding names the condition; the ladder evaluates each condition with blaze-consteval at the impl's ground arguments (a `const fn` call included): probe `b_where_const` accepted, `b_where_const_false` refused (`NoMethod`: a method probe's finding does not carry the reason yet) | as it was | S, V |
 | `#[blaze::reflect]`, `#[blaze::mark(M)]`, `#[blaze::attr]` | 0 / 5, 7, 4 | comptime.md | B | catch-all | `mark` becomes THE attribute primitive: `policy`, `bits`, `canonical_cbor`, `invariant` are marks read by libraries | V |
 | `type_of!(desc)` | 0 / 44 | type-of.md | B | macro in a type refused | as it was | V |
@@ -146,9 +146,9 @@ crate-level rule over the summaries (a reduction of per-item records).
 
 **B: syntax and types.** The outline must take the crate's extension bits: the bits are in the key
 of `FileItems` (as the old `EditionedFileId` held them), read from the crate root's attributes by
-the units stage, so turning a bit on re-outlines that crate's files once. Lower learns `for
-const`, `x.[f]`, `const static`, records, unions, views, `&uniq`; the checker learns pattern types,
-`uN`, unions, records, views (a borrow of named fields) and field binders for `for const`
+the units stage, so turning a bit on re-outlines that crate's files once. Lower learns `inline
+for`, `x.[f]`, `const static`, records, unions, views, `&uniq`; the checker learns pattern types,
+`uN`, unions, records, views (a borrow of named fields) and field binders for `inline for`
 (checked once, generically); the solver learns `where const` (a goal settled by the evaluator),
 const expressions, implied bounds, specialization. **Comptime is a task**: an evaluation keyed by
 the code identity of what it runs and its arguments (type arguments by digest), its result a
@@ -177,7 +177,7 @@ never re-proved. Contract tests: a generated test keyed like any test (test.md).
      `a_` effect fixtures refuse with a finding, blaze's crates give 0 findings.
    - **Ownership** (K): linear, consumes, holds, early drop, handles, norefcount, program lifetime.
      Check: their fixtures refuse; `a_consumes` passes.
-   - **Comptime** (V with K): type values, reflection intrinsics, `for const`, `x.[f]`, `const
+   - **Comptime** (V with K): type values, reflection intrinsics, `inline for`, `x.[f]`, `const
      static`, `type_of!`, marks, const expressions. Check: the `b_comptime_*`, `b_reflect`,
      `b_type_of`, `b_where_const_false` fixtures; library/core's reflect.rs evaluated.
    - **Syntax bits** (E with K): the bits in the outline's key; unions, records, uniq, views, pattern

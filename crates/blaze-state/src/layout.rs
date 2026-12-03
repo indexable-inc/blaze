@@ -499,7 +499,7 @@ impl fmt::Display for HotReloadRefused {
 impl core::error::Error for HotReloadRefused {}
 
 /// Compile-time / static reflected field metadata bridging Blaze's
-/// `for const f in bstd::reflect::fields_of::<T>()` directly into [`RawStructLayout`].
+/// `inline for f in bstd::reflect::fields_of::<T>()` directly into [`RawStructLayout`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReflectedFieldInfo {
     pub name: &'static str,
@@ -555,6 +555,42 @@ impl ReflectedFieldInfo {
             type_id: TypeLayoutId::of_prim(prim),
             ty_name: prim.name(),
             flags: flags.union(drop_flag),
+        }
+    }
+
+    /// Construct a [`ReflectedFieldInfo`] directly from a single-home
+    /// [`blaze_data::FieldDesc`] (emitted by `#[blaze::reflect]` + `inline for f in fields_of::<T>()`).
+    #[inline]
+    pub const fn from_field_desc(desc: blaze_data::FieldDesc, flags: FieldFlags) -> Self {
+        let type_id = match desc.type_tag {
+            blaze_data::TypeTag::Bool => TypeLayoutId::of_prim(PrimTy::Bool),
+            blaze_data::TypeTag::Char => TypeLayoutId::of_prim(PrimTy::Char),
+            blaze_data::TypeTag::U8 => TypeLayoutId::of_prim(PrimTy::U8),
+            blaze_data::TypeTag::U16 => TypeLayoutId::of_prim(PrimTy::U16),
+            blaze_data::TypeTag::U32 => TypeLayoutId::of_prim(PrimTy::U32),
+            blaze_data::TypeTag::U64 => TypeLayoutId::of_prim(PrimTy::U64),
+            blaze_data::TypeTag::U128 => TypeLayoutId::of_prim(PrimTy::U128),
+            blaze_data::TypeTag::Usize => TypeLayoutId::of_prim(PrimTy::Usize),
+            blaze_data::TypeTag::I8 => TypeLayoutId::of_prim(PrimTy::I8),
+            blaze_data::TypeTag::I16 => TypeLayoutId::of_prim(PrimTy::I16),
+            blaze_data::TypeTag::I32 => TypeLayoutId::of_prim(PrimTy::I32),
+            blaze_data::TypeTag::I64 => TypeLayoutId::of_prim(PrimTy::I64),
+            blaze_data::TypeTag::I128 => TypeLayoutId::of_prim(PrimTy::I128),
+            blaze_data::TypeTag::Isize => TypeLayoutId::of_prim(PrimTy::Isize),
+            blaze_data::TypeTag::F32 => TypeLayoutId::of_prim(PrimTy::F32),
+            blaze_data::TypeTag::F64 => TypeLayoutId::of_prim(PrimTy::F64),
+            blaze_data::TypeTag::Str => TypeLayoutId::of_prim(PrimTy::Str),
+            _ => TypeLayoutId::const_from_name(desc.ty_name),
+        };
+        Self {
+            name: desc.name,
+            index: desc.index,
+            offset: desc.offset,
+            size: desc.size,
+            align: desc.align,
+            type_id,
+            ty_name: desc.ty_name,
+            flags,
         }
     }
 }
@@ -677,7 +713,7 @@ impl<A: Allocator + Copy> RawStructLayout<A> {
     }
 
     /// Build a verified [`RawStructLayout`] directly from comptime reflected fields
-    /// (e.g., emitted by `for const f in bstd::reflect::fields_of::<T>()`).
+    /// (e.g., emitted by `inline for f in bstd::reflect::fields_of::<T>()`).
     pub fn from_reflected_fields(
         name: &str,
         size: usize,
@@ -704,6 +740,41 @@ impl<A: Allocator + Copy> RawStructLayout<A> {
                 .map_err(|r| HotReloadRefused::Alloc(r.why))?;
         }
         Self::try_new(OwnString::try_from_str_in(name, alloc)?, size, align, flags, fields)
+    }
+
+    /// Derive a verified [`RawStructLayout`] directly from a single-home
+    /// [`blaze_data::TypeReflect`] descriptor for zero-copy V1 -> V2 schema migration.
+    pub fn from_type_reflect(
+        reflect: &blaze_data::TypeReflect,
+        flags: LayoutFlags,
+        field_flags: FieldFlags,
+        alloc: A,
+    ) -> Result<Self, HotReloadRefused> {
+        if reflect.fields.len() > MAX_LAYOUT_FIELDS {
+            return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
+        }
+        let mut fields = OwnVec::try_with_capacity_in(reflect.fields.len(), alloc)?;
+        for &desc in reflect.fields {
+            let rf = ReflectedFieldInfo::from_field_desc(desc, field_flags);
+            let fname = OwnString::try_from_str_in(rf.name, alloc)?;
+            fields
+                .try_push(LayoutFieldDesc {
+                    name: fname,
+                    type_id: rf.type_id,
+                    offset: rf.offset,
+                    size: rf.size,
+                    align: rf.align,
+                    flags: rf.flags,
+                })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+        Self::try_new(
+            OwnString::try_from_str_in(reflect.name, alloc)?,
+            reflect.size,
+            reflect.align,
+            flags,
+            fields,
+        )
     }
 
     /// Return the first immovable field name if this struct or any of its fields is `IMMOVABLE`.
