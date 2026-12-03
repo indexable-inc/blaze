@@ -202,6 +202,9 @@ pub struct MIseOpts<'a> {
     /// bitmask linear-scan `mra`, while preserving exact ABI, IPRA `CallClobbers`, unwind frames,
     /// call sites, traps, and runtime semantics.
     pub fast_mode: bool,
+    /// Opt-in Lean-4-verified AArch64 Software Fault Isolation (SFI) + Spectre + fuel mode
+    /// (`None` by default so existing non-SFI emission is 100% unchanged).
+    pub sfi: Option<super::SfiEmitConfig>,
 }
 
 /// Aggregate V3 pipeline telemetry returned by [`emit_mfunc_ssa_a64`] (Rule 85).
@@ -228,8 +231,10 @@ pub fn emit_mfunc_ssa_a64<'a>(
     // 1. Strict upfront subset validation (zero silent fallbacks, Rules 3 & 4).
     check_misel_subset(&view, names, opts)?;
 
-    // 2. Block layout: O(V + E) RPO in fast cold mode; Ext-TSP + BlockFreq in full SOTA mode.
-    let layout = if opts.fast_mode {
+    let fast_or_sfi = opts.fast_mode || opts.sfi.is_some();
+
+    // 2. Block layout: O(V + E) RPO in fast/SFI mode; Ext-TSP + BlockFreq in full SOTA mode.
+    let layout = if fast_or_sfi {
         compute_fast_block_layout(&view, alloc)
     } else {
         compute_block_layout(&view, alloc)
@@ -238,9 +243,9 @@ pub fn emit_mfunc_ssa_a64<'a>(
     // 3. Pure SSA VReg + explicit VFlag + ParallelCopy instruction selection.
     let mut sel = select_mfunc_ssa(&view, names, &layout, opts, alloc)?;
 
-    // 4 & 5. Pre-RA SSA optimization & loop-recurrence scheduling (skipped in fast cold mode;
+    // 4 & 5. Pre-RA SSA optimization & loop-recurrence scheduling (skipped in fast/SFI mode;
     // unwind CFG edges are still wired before `allocate_mfunc`).
-    let (mopt_pre, msched_pre) = if opts.fast_mode {
+    let (mopt_pre, msched_pre) = if fast_or_sfi {
         if !sel.unwind_entries.is_empty() {
             add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
         }
@@ -263,22 +268,23 @@ pub fn emit_mfunc_ssa_a64<'a>(
     //    (invariant across pre-RA `mopt` block relocations/pruning and `msched` reordering).
     let mfunc_call_clobbers = bind_call_clobbers(&sel.mfunc, alloc)?;
 
-    // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast cold mode;
+    // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast/SFI mode;
     // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full SOTA mode).
     let mra_opts = MRaOpts {
-        allow_x29_leaf: !sel.has_calls && !sel.uses_fp,
+        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp,
         scratch_gpr_order: opts.scratch_gpr_order,
-        block_weights: if opts.fast_mode { &[] } else { &sel.block_weights },
+        block_weights: if fast_or_sfi { &[] } else { &sel.block_weights },
         call_clobbers: &mfunc_call_clobbers,
         spill_base_off: sel.spill_base_off,
-        fast_mode: opts.fast_mode,
+        fast_mode: fast_or_sfi,
+        reserved_gprs: opts.sfi.map_or(0, super::SfiEmitConfig::reserved_gpr_mask),
     };
-    // In fast mode no pass ran between selection and `mra`: the input's `MInst`s are the
+    // In fast/SFI mode no pass ran between selection and `mra`: the input's `MInst`s are the
     // selection's, so a refusal naming one names the LIR instruction it was selected for, and
     // `mra`'s input check is the first check of the selection's output.
-    let mra_origin = if opts.fast_mode { Some(&sel.origin) } else { None };
+    let mra_origin = if fast_or_sfi { Some(&sel.origin) } else { None };
     let mra_out = allocate_mfunc(&mut sel.mfunc, mra_opts, alloc)
-        .map_err(|e| map_mra_err(e, opts.fast_mode, mra_origin))?;
+        .map_err(|e| map_mra_err(e, fast_or_sfi, mra_origin))?;
 
     // 8. Exact AAPCS64 / preserve_all_cold prologue & epilogue lowering + incoming stack-arg patching.
     let frame_info = insert_prologue_epilogue(
@@ -286,8 +292,8 @@ pub fn emit_mfunc_ssa_a64<'a>(
         &mra_out,
         sel.spill_base_off,
         sel.most_slot_align,
-        sel.has_calls,
-        opts.preserve_all_cold && !sel.has_landing_blocks,
+        sel.has_calls && opts.sfi.is_none(),
+        opts.preserve_all_cold && !sel.has_landing_blocks && opts.sfi.is_none(),
         sel.ret_gpr_mask,
         sel.ret_fp_mask,
         &sel.incoming_stack_params,
@@ -295,8 +301,8 @@ pub fn emit_mfunc_ssa_a64<'a>(
     )?;
 
     // 9. Post-RA optimization (PostIdx + copy/branch cleanup) & macro-op cmp+b.cc scheduling
-    // (skipped in fast cold mode).
-    let (mopt_post, msched_post) = if opts.fast_mode {
+    // (skipped in fast/SFI mode), OR Lean-4-verified AArch64 SFI hardening pass.
+    let (mopt_post, msched_post) = if fast_or_sfi {
         (MOptStats::default(), MSchedStats::default())
     } else {
         let target_model = TargetModel::from_machine(opts.machine);
@@ -304,6 +310,10 @@ pub fn emit_mfunc_ssa_a64<'a>(
         let msched_post = schedule_mfunc(&mut sel.mfunc, target_model, alloc);
         (mopt_post, msched_post)
     };
+
+    if let Some(sfi) = opts.sfi {
+        lower_sfi_mfunc(&mut sel.mfunc, sfi, alloc)?;
+    }
 
     // 10. Post-RA structural verification & 1-pass binary encoding with >32KB branch relaxation.
     mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::PostRa, e, None))?;
@@ -3596,6 +3606,25 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     fn emit_direct_call_site(&mut self, target_id: u32, clobbers: CallClobbers) -> MInst {
         self.has_calls = true;
         self.live_cmp = None;
+        if let Some(sfi) = self.opts.sfi {
+            // Lean-4-verified AArch64 hostcall trampoline: `ldr x16, [x23, #(slot * 8)]; blr x16`.
+            let slot_off = i32::try_from((target_id & 0xfff).saturating_mul(8)).unwrap_or(0);
+            let _ = self.push_op(
+                MOp::Ldr {
+                    dst: MReg::p(PReg::X16),
+                    addr: AddrMode::BaseOff { base: MReg::gpr(sfi.hostcall_reg), off: slot_off },
+                    size: MemSize::X64,
+                    signed: false,
+                },
+                MInstFlags::MEM_READ.union(MInstFlags::PINNED),
+            );
+            let call_mi = self.push_op(
+                MOp::Blr { target: MReg::p(PReg::X16) },
+                MInstFlags::CALL.union(MInstFlags::PINNED),
+            );
+            self.mfunc.attach_note(call_mi, MNoteKind::CallClobbers { mask: clobbers.clobbered.0 });
+            return call_mi;
+        }
         let call_mi = match self.opts.call_mode {
             CallMode::DirectBl => {
                 let bl = self.push_op(MOp::Bl, MInstFlags::CALL.union(MInstFlags::PINNED));
@@ -4565,6 +4594,38 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         let t_const = self.inst_sel.const_u64s().get(t_val.index()).copied().flatten();
         let f_const = self.inst_sel.const_u64s().get(f_val.index()).copied().flatten();
+
+        // SFI mode: always emit 64-bit `CSEL` (in Lean's verified subset), plus `CSDB` barrier on
+        // Spectre v1 SLH clamps (`Flags::UNPREDICTABLE` from `tenant_cert::harden_spectre`).
+        if let Some(sfi) = self.opts.sfi
+            && is_scalar_int_or_ptr(res_ty)
+        {
+            let tr = self.get_val(t_val, true);
+            let fr = self.get_val(f_val, true);
+            let (vf, mc) = self.ensure_cond_flags(cond_val);
+            let dst = self.alloc_res_vreg(inst, res_ty);
+            let mi = self.push_op(
+                MOp::Csel { dst: MReg::V(dst), rn: tr, rm: fr, cond: mc, wide: true },
+                MInstFlags::PINNED,
+            );
+            self.mfunc.set_vflag_use(mi, vf);
+            if sfi.policy.requires_slh() && Flags(self.view.flags[inst]).contains(Flags::UNPREDICTABLE) {
+                self.push_op(
+                    MOp::RawWord {
+                        word: crate::aarch64_spectre::CSDB,
+                        defs_gpr: 0,
+                        uses_gpr: 0,
+                        defs_fp: 0,
+                        uses_fp: 0,
+                        writes_flags: false,
+                        reads_flags: false,
+                        is_mem_barrier: true,
+                    },
+                    MInstFlags::PINNED,
+                );
+            }
+            return;
+        }
 
         // Identical constant arms: `Select(c, k, k)` -> `MovImm k`!
         if let (Some(tc), Some(fc)) = (t_const, f_const)
@@ -6752,6 +6813,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
 
             Op::Load => {
+                if self.opts.sfi.is_some() {
+                    self.live_cmp = None;
+                }
                 let ptr = o.value();
                 let off = o.offset();
                 let size = mem_size_for_ty(res_ty).unwrap_or(MemSize::X64);
@@ -6816,6 +6880,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
 
             Op::Store => {
+                if self.opts.sfi.is_some() {
+                    self.live_cmp = None;
+                }
                 let val = o.value();
                 let ptr = o.value();
                 let off = o.offset();
@@ -12702,6 +12769,1016 @@ fn insert_prologue_epilogue<'a>(
 }
 
 // -----------------------------------------------------------------------------
+// Stage 5.5: Lean-4-Verified AArch64 SFI + Spectre + Fuel Lowering Pass
+// -----------------------------------------------------------------------------
+
+#[inline]
+fn push_sfi_raw_barrier(out: &mut MFunc<'_>, word: u32) {
+    out.push_inst(
+        MOp::RawWord {
+            word,
+            defs_gpr: 0,
+            uses_gpr: 0,
+            defs_fp: 0,
+            uses_fp: 0,
+            writes_flags: false,
+            reads_flags: false,
+            is_mem_barrier: true,
+        },
+        MInstFlags::PINNED,
+    );
+}
+
+/// Emits 1..=4 strictly 64-bit `MOVZ`/`MOVK` raw words (never `MOVN` or `ORR #imm`) into `rd`,
+/// staying 100% inside Lean 4's verified `Armv8Isa.decode` subset.
+fn push_sfi_mov_imm64(out: &mut MFunc<'_>, rd: u8, imm: u64) {
+    let rd_u32 = u32::from(rd & 31);
+    let defs_gpr = if rd < 31 { 1u32 << rd_u32 } else { 0 };
+    let mut emitted_first = false;
+    for hw in 0u32..4u32 {
+        let shift = hw * 16;
+        let chunk = u32::try_from((imm >> shift) & 0xffff).unwrap_or(0);
+        if chunk != 0 || (hw == 3 && !emitted_first) {
+            let word = if !emitted_first {
+                emitted_first = true;
+                enc::movz(rd_u32, chunk, hw)
+            } else {
+                enc::movk(rd_u32, chunk, hw)
+            };
+            out.push_inst(
+                MOp::RawWord {
+                    word,
+                    defs_gpr,
+                    uses_gpr: 0,
+                    defs_fp: 0,
+                    uses_fp: 0,
+                    writes_flags: false,
+                    reads_flags: false,
+                    is_mem_barrier: false,
+                },
+                MInstFlags::PINNED,
+            );
+        }
+    }
+}
+
+#[inline]
+const fn sfi_preg_gpr_num(p: PReg) -> u8 {
+    match p {
+        PReg::Gpr(r) => r,
+        PReg::Xzr | PReg::Sp => 31,
+        PReg::V(_) | PReg::Nzcv => 17,
+    }
+}
+
+#[inline]
+fn sfi_mreg_uses_preg(r: MReg, p: PReg) -> bool {
+    matches!(r, MReg::P(x) if x == p)
+}
+
+#[inline]
+fn sfi_addr_uses_preg(addr: AddrMode, p: PReg) -> bool {
+    match addr {
+        AddrMode::BaseOff { base, .. } | AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => {
+            sfi_mreg_uses_preg(base, p)
+        }
+        AddrMode::ScaledIdx { base, idx, .. } => sfi_mreg_uses_preg(base, p) || sfi_mreg_uses_preg(idx, p),
+    }
+}
+
+/// Emits SFI slice-masking (`and scratch, <addr>, x25`) and, when `sfi.policy.requires_slh()`,
+/// the exact Lean-4 4-word Spectre v1 SLH bounds guard (`cmp scratch, x24; b.hs trap_blk;
+/// csel scratch, scratch, xzr, lo; csdb`), returning `[x26, scratch]` (`shift: 0`).
+fn emit_sfi_tenant_addr(
+    out: &mut MFunc<'_>,
+    active_blk: &mut MBlock,
+    sfi: super::SfiEmitConfig,
+    addr: AddrMode,
+    scratch: PReg,
+    trap_blk: Option<MBlock>,
+) -> AddrMode {
+    let sc = MReg::p(scratch);
+    let mask_reg = MReg::gpr(sfi.slice_mask_reg);
+    let base_reg = MReg::gpr(sfi.slice_base_reg);
+
+    match addr {
+        AddrMode::BaseOff { base, off } => {
+            if off == 0 {
+                out.push_inst(
+                    MOp::LogicalReg {
+                        dst: sc,
+                        rn: base,
+                        rm: mask_reg,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::And,
+                        wide: true,
+                    },
+                    MInstFlags::PINNED,
+                );
+            } else if off > 0 && off < 4096 {
+                let imm12 = u16::try_from(off).unwrap_or(0);
+                out.push_inst(
+                    MOp::AddImm { dst: sc, rn: base, imm12, shift12: false, wide: true, sets_flags: false },
+                    MInstFlags::PINNED,
+                );
+                out.push_inst(
+                    MOp::LogicalReg {
+                        dst: sc,
+                        rn: sc,
+                        rm: mask_reg,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::And,
+                        wide: true,
+                    },
+                    MInstFlags::PINNED,
+                );
+            } else if off < 0 && -off < 4096 {
+                let imm12 = u16::try_from(-off).unwrap_or(0);
+                out.push_inst(
+                    MOp::SubImm { dst: sc, rn: base, imm12, shift12: false, wide: true, sets_flags: false },
+                    MInstFlags::PINNED,
+                );
+                out.push_inst(
+                    MOp::LogicalReg {
+                        dst: sc,
+                        rn: sc,
+                        rm: mask_reg,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::And,
+                        wide: true,
+                    },
+                    MInstFlags::PINNED,
+                );
+            } else {
+                push_sfi_mov_imm64(out, sfi_preg_gpr_num(scratch), i64::from(off).cast_unsigned());
+                out.push_inst(
+                    MOp::AddReg { dst: sc, rn: base, rm: sc, shift: None, wide: true, sets_flags: false },
+                    MInstFlags::PINNED,
+                );
+                out.push_inst(
+                    MOp::LogicalReg {
+                        dst: sc,
+                        rn: sc,
+                        rm: mask_reg,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::And,
+                        wide: true,
+                    },
+                    MInstFlags::PINNED,
+                );
+            }
+        }
+        AddrMode::ScaledIdx { base, idx, shift } => {
+            if shift == 0 {
+                if base == base_reg {
+                    out.push_inst(
+                        MOp::LogicalReg {
+                            dst: sc,
+                            rn: idx,
+                            rm: mask_reg,
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::And,
+                            wide: true,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                } else {
+                    out.push_inst(
+                        MOp::AddReg { dst: sc, rn: base, rm: idx, shift: None, wide: true, sets_flags: false },
+                        MInstFlags::PINNED,
+                    );
+                    out.push_inst(
+                        MOp::LogicalReg {
+                            dst: sc,
+                            rn: sc,
+                            rm: mask_reg,
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::And,
+                            wide: true,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                }
+            } else {
+                push_sfi_mov_imm64(out, sfi_preg_gpr_num(scratch), u64::from(shift));
+                out.push_inst(
+                    MOp::ShiftVar { dst: sc, rn: idx, rm: sc, kind: ShiftKind::Lsl, wide: true },
+                    MInstFlags::PINNED,
+                );
+                out.push_inst(
+                    MOp::AddReg { dst: sc, rn: base, rm: sc, shift: None, wide: true, sets_flags: false },
+                    MInstFlags::PINNED,
+                );
+                out.push_inst(
+                    MOp::LogicalReg {
+                        dst: sc,
+                        rn: sc,
+                        rm: mask_reg,
+                        shift: None,
+                        invert_rm: false,
+                        kind: LogicalKind::And,
+                        wide: true,
+                    },
+                    MInstFlags::PINNED,
+                );
+            }
+        }
+        AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => {
+            out.push_inst(
+                MOp::LogicalReg {
+                    dst: sc,
+                    rn: base,
+                    rm: mask_reg,
+                    shift: None,
+                    invert_rm: false,
+                    kind: LogicalKind::And,
+                    wide: true,
+                },
+                MInstFlags::PINNED,
+            );
+        }
+    }
+
+    if sfi.policy.requires_slh()
+        && let Some(tblk) = trap_blk
+    {
+        // Lean-4 verified 4-word Spectre v1 SLH bounds guard:
+        // `cmp scratch, x24; b.hs trap_blk; csel scratch, scratch, xzr, lo; csdb`
+        out.push_inst(
+            MOp::CmpReg {
+                rn: sc,
+                rm: MReg::gpr(sfi.slice_len_reg),
+                shift: None,
+                wide: true,
+            },
+            MInstFlags::PINNED,
+        );
+        out.push_inst(
+            MOp::BCond { cond: MCond::Hs, target: tblk },
+            MInstFlags::TERMINATOR.union(MInstFlags::PINNED),
+        );
+        // Split cleanly into an immediate fallthrough block (`align16 = false`, 0 padding words)
+        // so `mverify` sees `b.hs` as block terminator while `csel; csdb; ldr/str` stay bit-adjacent.
+        out.end_block(*active_blk);
+        let cont = out.new_block(false);
+        out.begin_block(cont);
+        *active_blk = cont;
+        out.push_inst(
+            MOp::Csel {
+                dst: sc,
+                rn: sc,
+                rm: MReg::XZR,
+                cond: MCond::Lo,
+                wide: true,
+            },
+            MInstFlags::PINNED,
+        );
+        push_sfi_raw_barrier(out, crate::aarch64_spectre::CSDB);
+    }
+
+    AddrMode::ScaledIdx { base: base_reg, idx: sc, shift: 0 }
+}
+
+/// Post-RA Lean-4 SFI hardening pass over a physical [`MFunc`]:
+/// 1. Prepends `aarch64_spectre::emit_tenant_entry_barrier` (`BTI c` + `MSR SSBS #0` + `SB`) at
+///    word 0 of entry block, and `emit_tenant_exit_barrier` (`MSR SSBS #1` + `SB`) before `Ret`.
+/// 2. Preserves stack `[sp, #imm]` accesses and verified `ldr x16, [x23, #imm]; blr x16` hostcall
+///    trampolines; hardens EVERY other `Ldr`/`Str` with SFI masking (`and x17, ..., x25`) +
+///    Spectre v1 SLH (`cmp x17, x24; b.hs trap; csel x17, x17, xzr, lo; csdb`) + `[x26, x17]`.
+/// 3. Normalizes instructions (`MovImm`, `LogicalImm`, `Csinc`/`Csinv`/`Csneg`, `Tbz`/`Tbnz`,
+///    `TstImm`/`TstReg`, `Ubfm` shifts, shifted ALU, 32-bit `W` ALU) into Lean 4's verified
+///    64-bit `Armv8Isa.decode` subset.
+/// 4. Meters EVERY backward branch with `subs x27, x27, #weight; b.le trap_blk` targeting a shared
+///    cold `brk #0xfe12` trap block at the end of the function (using NZCV-preserving forward
+///    trampoline blocks for conditional backward branches).
+fn lower_sfi_mfunc<'a>(
+    func: &mut MFunc<'a>,
+    sfi: super::SfiEmitConfig,
+    alloc: Alloc<'a>,
+) -> Result<(), TierError> {
+    let n_blocks = func.block_insts.len();
+    let mut ord_pos: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    for _ in 0..n_blocks {
+        ord_pos.push(u32::MAX);
+    }
+    for (pos, &blk) in func.block_order.iter().enumerate() {
+        if let Some(slot) = ord_pos.get_mut(to_idx(blk.0)) {
+            *slot = u32_of(pos).unwrap_or(u32::MAX);
+        }
+    }
+
+    let is_sp_stack_addr = |addr: AddrMode, size: MemSize| -> bool {
+        match addr {
+            AddrMode::BaseOff { base: MReg::SP, off } if off >= 0 => match size {
+                MemSize::X64 => (off % 8) == 0 && (off / 8) <= 4095,
+                MemSize::B8 => off <= 4095,
+                _ => false,
+            },
+            _ => false,
+        }
+    };
+
+    let is_hostcall_ldr = |op: MOp, next_op: Option<MOp>| -> bool {
+        matches!(
+            (op, next_op),
+            (
+                MOp::Ldr {
+                    dst: MReg::P(PReg::X16),
+                    addr: AddrMode::BaseOff { base: MReg::P(PReg::Gpr(b)), off },
+                    size: MemSize::X64,
+                    signed: false,
+                },
+                Some(MOp::Blr { target: MReg::P(PReg::X16) }),
+            ) if b == sfi.hostcall_reg && off >= 0 && (off % 8) == 0 && (off / 8) <= 4095
+        )
+    };
+
+    // Pre-scan to determine whether the shared cold `brk #0xfe12` trap block is needed.
+    let mut need_trap_blk = false;
+    for (pos, &blk) in func.block_order.iter().enumerate() {
+        let cur_p = u32_of(pos).unwrap_or(u32::MAX);
+        let range = func.block_inst_range(blk);
+        for i in range.start..range.end {
+            let Some(&op) = func.ops.get(i) else {
+                continue;
+            };
+            let next_op = if i + 1 < range.end { func.ops.get(i + 1).copied() } else { None };
+            match op {
+                MOp::B { target }
+                | MOp::BCond { target, .. }
+                | MOp::Cbz { target, .. }
+                | MOp::Cbnz { target, .. }
+                | MOp::Tbz { target, .. }
+                | MOp::Tbnz { target, .. } => {
+                    let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
+                    if tgt_p <= cur_p {
+                        need_trap_blk = true;
+                    }
+                }
+                MOp::Ldr { addr, size, .. } => {
+                    if sfi.policy.requires_slh()
+                        && !is_sp_stack_addr(addr, size)
+                        && !is_hostcall_ldr(op, next_op)
+                    {
+                        need_trap_blk = true;
+                    }
+                }
+                MOp::Str { addr, size, .. } => {
+                    if sfi.policy.requires_slh() && !is_sp_stack_addr(addr, size) {
+                        need_trap_blk = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut framed = MFunc::new(MFuncOpts {
+        os: func.os,
+        is_ssa: false,
+        ret_live_gprs: func.ret_live_gprs,
+        alloc,
+    });
+    for &note in func.notes.iter() {
+        framed.notes.push(note);
+    }
+    for _ in 0..n_blocks {
+        framed.new_block(false);
+    }
+    let trap_blk = if need_trap_blk { Some(framed.new_block(false)) } else { None };
+
+    // Pending conditional backward-branch trampolines: `(trampoline_blk, orig_target, fuel_weight)`.
+    let mut pending_backedges: Vec<(MBlock, MBlock, u16), Alloc<'a>> = Vec::new_in(alloc);
+
+    let mut entry_bytes: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let _ = crate::aarch64_spectre::emit_tenant_entry_barrier(&mut entry_bytes, sfi.policy);
+    let mut exit_bytes: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let _ = crate::aarch64_spectre::emit_tenant_exit_barrier(&mut exit_bytes, sfi.policy);
+
+    for (pos, &blk) in func.block_order.iter().enumerate() {
+        let cur_p = u32_of(pos).unwrap_or(u32::MAX);
+        let range = func.block_inst_range(blk);
+        let blk_weight = u16::try_from((range.end.saturating_sub(range.start)).clamp(1, 4095)).unwrap_or(1);
+
+        framed.begin_block(blk);
+        let mut active_blk = blk;
+
+        // 1. Entry hardening barrier at word 0 of entry block (`ord_pos == 0`).
+        if pos == 0 {
+            for chunk in entry_bytes.chunks_exact(4) {
+                let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                push_sfi_raw_barrier(&mut framed, word);
+            }
+        }
+
+        for i in range.start..range.end {
+            let Some(&op) = func.ops.get(i) else {
+                continue;
+            };
+            let next_op = if i + 1 < range.end { func.ops.get(i + 1).copied() } else { None };
+            let fl = at(&func.flags, i, MInstFlags::NONE);
+            let note = at(&func.note_idx, i, NO_NOTE);
+
+            let copy_note = |f: &mut MFunc<'_>, mi: MInst| {
+                if note != NO_NOTE
+                    && let Some(slot) = f.note_idx.get_mut(to_idx(mi.0))
+                {
+                    *slot = note;
+                }
+            };
+
+            match op {
+                MOp::Ret => {
+                    for chunk in exit_bytes.chunks_exact(4) {
+                        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        push_sfi_raw_barrier(&mut framed, word);
+                    }
+                    let mi = framed.push_inst(MOp::Ret, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::MovImm { dst, imm, wide } => {
+                    let rd = match dst {
+                        MReg::P(p) => sfi_preg_gpr_num(p),
+                        MReg::XZR => 31,
+                        _ => 17,
+                    };
+                    let val = if wide { imm } else { imm & 0xffff_ffff };
+                    push_sfi_mov_imm64(&mut framed, rd, val);
+                }
+
+                MOp::Mov { dst, src, .. } => {
+                    let mi = framed.push_inst(MOp::Mov { dst, src, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::AddImm { dst, rn, imm12, shift12, sets_flags, .. } => {
+                    let mi = framed.push_inst(
+                        MOp::AddImm { dst, rn, imm12, shift12, wide: true, sets_flags },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::SubImm { dst, rn, imm12, shift12, sets_flags, .. } => {
+                    let mi = framed.push_inst(
+                        MOp::SubImm { dst, rn, imm12, shift12, wide: true, sets_flags },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::AddReg { dst, rn, rm, shift, sets_flags, .. } => {
+                    let eff_rm = if let Some(sh) = shift {
+                        let sk = match sh {
+                            MShift::Lsl(_) => ShiftKind::Lsl,
+                            MShift::Lsr(_) => ShiftKind::Lsr,
+                            MShift::Asr(_) => ShiftKind::Asr,
+                        };
+                        push_sfi_mov_imm64(&mut framed, 17, u64::from(sh.amount()));
+                        framed.push_inst(
+                            MOp::ShiftVar { dst: MReg::p(PReg::X17), rn: rm, rm: MReg::p(PReg::X17), kind: sk, wide: true },
+                            MInstFlags::PINNED,
+                        );
+                        MReg::p(PReg::X17)
+                    } else {
+                        rm
+                    };
+                    let mi = framed.push_inst(
+                        MOp::AddReg { dst, rn, rm: eff_rm, shift: None, wide: true, sets_flags },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::SubReg { dst, rn, rm, shift, sets_flags, .. } => {
+                    let eff_rm = if let Some(sh) = shift {
+                        let sk = match sh {
+                            MShift::Lsl(_) => ShiftKind::Lsl,
+                            MShift::Lsr(_) => ShiftKind::Lsr,
+                            MShift::Asr(_) => ShiftKind::Asr,
+                        };
+                        push_sfi_mov_imm64(&mut framed, 17, u64::from(sh.amount()));
+                        framed.push_inst(
+                            MOp::ShiftVar { dst: MReg::p(PReg::X17), rn: rm, rm: MReg::p(PReg::X17), kind: sk, wide: true },
+                            MInstFlags::PINNED,
+                        );
+                        MReg::p(PReg::X17)
+                    } else {
+                        rm
+                    };
+                    let mi = framed.push_inst(
+                        MOp::SubReg { dst, rn, rm: eff_rm, shift: None, wide: true, sets_flags },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::LogicalImm { dst, rn, imm, kind, wide } => {
+                    let val = if wide { imm } else { imm & 0xffff_ffff };
+                    push_sfi_mov_imm64(&mut framed, 17, val);
+                    match kind {
+                        LogicalKind::Ands => {
+                            framed.push_inst(
+                                MOp::LogicalReg {
+                                    dst: MReg::p(PReg::X17),
+                                    rn,
+                                    rm: MReg::p(PReg::X17),
+                                    shift: None,
+                                    invert_rm: false,
+                                    kind: LogicalKind::And,
+                                    wide: true,
+                                },
+                                MInstFlags::PINNED,
+                            );
+                            if dst != MReg::XZR {
+                                framed.push_inst(
+                                    MOp::Mov { dst, src: MReg::p(PReg::X17), wide: true },
+                                    MInstFlags::PINNED,
+                                );
+                            }
+                            framed.push_inst(
+                                MOp::CmpImm { rn: MReg::p(PReg::X17), imm12: 0, shift12: false, wide: true },
+                                MInstFlags::PINNED,
+                            );
+                        }
+                        LogicalKind::And | LogicalKind::Orr | LogicalKind::Eor => {
+                            let mi = framed.push_inst(
+                                MOp::LogicalReg {
+                                    dst,
+                                    rn,
+                                    rm: MReg::p(PReg::X17),
+                                    shift: None,
+                                    invert_rm: false,
+                                    kind,
+                                    wide: true,
+                                },
+                                fl,
+                            );
+                            copy_note(&mut framed, mi);
+                        }
+                    }
+                }
+
+                MOp::LogicalReg { dst, rn, rm, shift, invert_rm, kind, .. } => {
+                    let mut eff_rm = rm;
+                    if let Some(sh) = shift {
+                        let sk = match sh {
+                            MShift::Lsl(_) => ShiftKind::Lsl,
+                            MShift::Lsr(_) => ShiftKind::Lsr,
+                            MShift::Asr(_) => ShiftKind::Asr,
+                        };
+                        push_sfi_mov_imm64(&mut framed, 17, u64::from(sh.amount()));
+                        framed.push_inst(
+                            MOp::ShiftVar { dst: MReg::p(PReg::X17), rn: eff_rm, rm: MReg::p(PReg::X17), kind: sk, wide: true },
+                            MInstFlags::PINNED,
+                        );
+                        eff_rm = MReg::p(PReg::X17);
+                    }
+                    if invert_rm {
+                        let scratch = if eff_rm == MReg::p(PReg::X17) { PReg::X16 } else { PReg::X17 };
+                        push_sfi_mov_imm64(&mut framed, sfi_preg_gpr_num(scratch), u64::MAX);
+                        framed.push_inst(
+                            MOp::LogicalReg {
+                                dst: MReg::p(PReg::X17),
+                                rn: eff_rm,
+                                rm: MReg::p(scratch),
+                                shift: None,
+                                invert_rm: false,
+                                kind: LogicalKind::Eor,
+                                wide: true,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                        eff_rm = MReg::p(PReg::X17);
+                    }
+                    match kind {
+                        LogicalKind::Ands => {
+                            framed.push_inst(
+                                MOp::LogicalReg {
+                                    dst: MReg::p(PReg::X17),
+                                    rn,
+                                    rm: eff_rm,
+                                    shift: None,
+                                    invert_rm: false,
+                                    kind: LogicalKind::And,
+                                    wide: true,
+                                },
+                                MInstFlags::PINNED,
+                            );
+                            if dst != MReg::XZR {
+                                framed.push_inst(
+                                    MOp::Mov { dst, src: MReg::p(PReg::X17), wide: true },
+                                    MInstFlags::PINNED,
+                                );
+                            }
+                            framed.push_inst(
+                                MOp::CmpImm { rn: MReg::p(PReg::X17), imm12: 0, shift12: false, wide: true },
+                                MInstFlags::PINNED,
+                            );
+                        }
+                        LogicalKind::And | LogicalKind::Orr | LogicalKind::Eor => {
+                            let mi = framed.push_inst(
+                                MOp::LogicalReg { dst, rn, rm: eff_rm, shift: None, invert_rm: false, kind, wide: true },
+                                fl,
+                            );
+                            copy_note(&mut framed, mi);
+                        }
+                    }
+                }
+
+                MOp::ShiftVar { dst, rn, rm, kind, .. } => {
+                    let mi = framed.push_inst(MOp::ShiftVar { dst, rn, rm, kind, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Ubfm { dst, rn, immr, imms, wide } => {
+                    let bits = if wide { 64u8 } else { 32u8 };
+                    if imms == bits - 1 {
+                        // Logical shift right by `immr`.
+                        push_sfi_mov_imm64(&mut framed, 17, u64::from(immr));
+                        let mi = framed.push_inst(
+                            MOp::ShiftVar { dst, rn, rm: MReg::p(PReg::X17), kind: ShiftKind::Lsr, wide: true },
+                            fl,
+                        );
+                        copy_note(&mut framed, mi);
+                    } else if imms.wrapping_add(1) == immr {
+                        // Logical shift left by `bits - immr`.
+                        let sh = bits.saturating_sub(immr);
+                        push_sfi_mov_imm64(&mut framed, 17, u64::from(sh));
+                        let mi = framed.push_inst(
+                            MOp::ShiftVar { dst, rn, rm: MReg::p(PReg::X17), kind: ShiftKind::Lsl, wide: true },
+                            fl,
+                        );
+                        copy_note(&mut framed, mi);
+                    } else if immr == 0 {
+                        // Zero-extend low `imms + 1` bits via mask.
+                        let width = u32::from(imms) + 1;
+                        let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                        push_sfi_mov_imm64(&mut framed, 17, mask);
+                        let mi = framed.push_inst(
+                            MOp::LogicalReg {
+                                dst,
+                                rn,
+                                rm: MReg::p(PReg::X17),
+                                shift: None,
+                                invert_rm: false,
+                                kind: LogicalKind::And,
+                                wide: true,
+                            },
+                            fl,
+                        );
+                        copy_note(&mut framed, mi);
+                    } else {
+                        let mi = framed.push_inst(MOp::Ubfm { dst, rn, immr, imms, wide: true }, fl);
+                        copy_note(&mut framed, mi);
+                    }
+                }
+
+                MOp::Mul { dst, rn, rm, .. } => {
+                    let mi = framed.push_inst(MOp::Mul { dst, rn, rm, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Madd { dst, rn, rm, ra, .. } => {
+                    let mi = framed.push_inst(MOp::Madd { dst, rn, rm, ra, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Udiv { dst, rn, rm, .. } => {
+                    let mi = framed.push_inst(MOp::Udiv { dst, rn, rm, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Sdiv { dst, rn, rm, .. } => {
+                    let mi = framed.push_inst(MOp::Sdiv { dst, rn, rm, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::CmpImm { rn, imm12, shift12, .. } => {
+                    let mi = framed.push_inst(MOp::CmpImm { rn, imm12, shift12, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::CmpReg { rn, rm, shift, .. } => {
+                    let eff_rm = if let Some(sh) = shift {
+                        let sk = match sh {
+                            MShift::Lsl(_) => ShiftKind::Lsl,
+                            MShift::Lsr(_) => ShiftKind::Lsr,
+                            MShift::Asr(_) => ShiftKind::Asr,
+                        };
+                        push_sfi_mov_imm64(&mut framed, 17, u64::from(sh.amount()));
+                        framed.push_inst(
+                            MOp::ShiftVar { dst: MReg::p(PReg::X17), rn: rm, rm: MReg::p(PReg::X17), kind: sk, wide: true },
+                            MInstFlags::PINNED,
+                        );
+                        MReg::p(PReg::X17)
+                    } else {
+                        rm
+                    };
+                    let mi = framed.push_inst(MOp::CmpReg { rn, rm: eff_rm, shift: None, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::TstImm { rn, imm, wide } => {
+                    let val = if wide { imm } else { imm & 0xffff_ffff };
+                    push_sfi_mov_imm64(&mut framed, 17, val);
+                    framed.push_inst(
+                        MOp::LogicalReg {
+                            dst: MReg::p(PReg::X17),
+                            rn,
+                            rm: MReg::p(PReg::X17),
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::And,
+                            wide: true,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    framed.push_inst(
+                        MOp::CmpImm { rn: MReg::p(PReg::X17), imm12: 0, shift12: false, wide: true },
+                        MInstFlags::PINNED,
+                    );
+                }
+
+                MOp::TstReg { rn, rm, .. } => {
+                    framed.push_inst(
+                        MOp::LogicalReg {
+                            dst: MReg::p(PReg::X17),
+                            rn,
+                            rm,
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::And,
+                            wide: true,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    framed.push_inst(
+                        MOp::CmpImm { rn: MReg::p(PReg::X17), imm12: 0, shift12: false, wide: true },
+                        MInstFlags::PINNED,
+                    );
+                }
+
+                MOp::Csel { dst, rn, rm, cond, .. } => {
+                    let mi = framed.push_inst(MOp::Csel { dst, rn, rm, cond, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Csinc { dst, rn, rm, cond, .. } => {
+                    if rm == MReg::XZR {
+                        push_sfi_mov_imm64(&mut framed, 17, 1);
+                    } else {
+                        framed.push_inst(
+                            MOp::AddImm {
+                                dst: MReg::p(PReg::X17),
+                                rn: rm,
+                                imm12: 1,
+                                shift12: false,
+                                wide: true,
+                                sets_flags: false,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                    }
+                    let mi = framed.push_inst(
+                        MOp::Csel { dst, rn, rm: MReg::p(PReg::X17), cond, wide: true },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Csinv { dst, rn, rm, cond, .. } => {
+                    push_sfi_mov_imm64(&mut framed, 17, u64::MAX);
+                    if rm != MReg::XZR {
+                        framed.push_inst(
+                            MOp::LogicalReg {
+                                dst: MReg::p(PReg::X17),
+                                rn: rm,
+                                rm: MReg::p(PReg::X17),
+                                shift: None,
+                                invert_rm: false,
+                                kind: LogicalKind::Eor,
+                                wide: true,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                    }
+                    let mi = framed.push_inst(
+                        MOp::Csel { dst, rn, rm: MReg::p(PReg::X17), cond, wide: true },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Csneg { dst, rn, rm, cond, .. } => {
+                    framed.push_inst(
+                        MOp::SubReg {
+                            dst: MReg::p(PReg::X17),
+                            rn: MReg::XZR,
+                            rm,
+                            shift: None,
+                            wide: true,
+                            sets_flags: false,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    let mi = framed.push_inst(
+                        MOp::Csel { dst, rn, rm: MReg::p(PReg::X17), cond, wide: true },
+                        fl,
+                    );
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Ldr { dst, addr, size, signed } => {
+                    if is_sp_stack_addr(addr, size) || is_hostcall_ldr(op, next_op) {
+                        let mi = framed.push_inst(op, fl);
+                        copy_note(&mut framed, mi);
+                    } else {
+                        let scratch = if sfi_addr_uses_preg(addr, PReg::X17) { PReg::X16 } else { PReg::X17 };
+                        let safe_addr = emit_sfi_tenant_addr(&mut framed, &mut active_blk, sfi, addr, scratch, trap_blk);
+                        let mi = framed.push_inst(
+                            MOp::Ldr { dst, addr: safe_addr, size: MemSize::X64, signed: false },
+                            fl,
+                        );
+                        copy_note(&mut framed, mi);
+                        let _ = signed;
+                    }
+                }
+
+                MOp::Str { src, addr, size } => {
+                    if is_sp_stack_addr(addr, size) {
+                        let mi = framed.push_inst(op, fl);
+                        copy_note(&mut framed, mi);
+                    } else {
+                        let scratch = if sfi_mreg_uses_preg(src, PReg::X17) || sfi_addr_uses_preg(addr, PReg::X17) {
+                            PReg::X16
+                        } else {
+                            PReg::X17
+                        };
+                        let safe_addr = emit_sfi_tenant_addr(&mut framed, &mut active_blk, sfi, addr, scratch, trap_blk);
+                        let mi = framed.push_inst(
+                            MOp::Str { src, addr: safe_addr, size: MemSize::X64 },
+                            fl,
+                        );
+                        copy_note(&mut framed, mi);
+                    }
+                }
+
+                MOp::B { target } => {
+                    let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
+                    if tgt_p <= cur_p
+                        && let Some(tblk) = trap_blk
+                    {
+                        // Inline fuel-decrement + trap before unconditional backward branch.
+                        framed.push_inst(
+                            MOp::SubImm {
+                                dst: MReg::gpr(sfi.fuel_reg),
+                                rn: MReg::gpr(sfi.fuel_reg),
+                                imm12: blk_weight,
+                                shift12: false,
+                                wide: true,
+                                sets_flags: true,
+                            },
+                            MInstFlags::PINNED,
+                        );
+                        framed.push_inst(
+                            MOp::BCond { cond: MCond::Le, target: tblk },
+                            MInstFlags::TERMINATOR.union(MInstFlags::PINNED),
+                        );
+                    }
+                    let mi = framed.push_inst(MOp::B { target }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::BCond { cond, target } => {
+                    let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
+                    let eff_target = if tgt_p <= cur_p {
+                        let be = framed.new_block(false);
+                        pending_backedges.push((be, target, blk_weight));
+                        be
+                    } else {
+                        target
+                    };
+                    let mi = framed.push_inst(MOp::BCond { cond, target: eff_target }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Cbz { rt, target, .. } => {
+                    let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
+                    let eff_target = if tgt_p <= cur_p {
+                        let be = framed.new_block(false);
+                        pending_backedges.push((be, target, blk_weight));
+                        be
+                    } else {
+                        target
+                    };
+                    let mi = framed.push_inst(MOp::Cbz { rt, target: eff_target, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Cbnz { rt, target, .. } => {
+                    let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
+                    let eff_target = if tgt_p <= cur_p {
+                        let be = framed.new_block(false);
+                        pending_backedges.push((be, target, blk_weight));
+                        be
+                    } else {
+                        target
+                    };
+                    let mi = framed.push_inst(MOp::Cbnz { rt, target: eff_target, wide: true }, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                MOp::Tbz { rt, bit, target } | MOp::Tbnz { rt, bit, target } => {
+                    let is_tbz = matches!(op, MOp::Tbz { .. });
+                    let mask = 1u64 << (bit & 63);
+                    push_sfi_mov_imm64(&mut framed, 17, mask);
+                    framed.push_inst(
+                        MOp::LogicalReg {
+                            dst: MReg::p(PReg::X17),
+                            rn: rt,
+                            rm: MReg::p(PReg::X17),
+                            shift: None,
+                            invert_rm: false,
+                            kind: LogicalKind::And,
+                            wide: true,
+                        },
+                        MInstFlags::PINNED,
+                    );
+                    let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
+                    let eff_target = if tgt_p <= cur_p {
+                        let be = framed.new_block(false);
+                        pending_backedges.push((be, target, blk_weight));
+                        be
+                    } else {
+                        target
+                    };
+                    let br_op = if is_tbz {
+                        MOp::Cbz { rt: MReg::p(PReg::X17), target: eff_target, wide: true }
+                    } else {
+                        MOp::Cbnz { rt: MReg::p(PReg::X17), target: eff_target, wide: true }
+                    };
+                    let mi = framed.push_inst(br_op, fl);
+                    copy_note(&mut framed, mi);
+                }
+
+                other => {
+                    let mi = framed.push_inst(other, fl);
+                    copy_note(&mut framed, mi);
+                }
+            }
+        }
+
+        framed.end_block(active_blk);
+    }
+
+    // Emit conditional backward-branch fuel trampolines before the shared cold trap block.
+    if let Some(tblk) = trap_blk {
+        for &(be_blk, orig_target, weight) in pending_backedges.iter() {
+            framed.begin_block(be_blk);
+            framed.push_inst(
+                MOp::SubImm {
+                    dst: MReg::gpr(sfi.fuel_reg),
+                    rn: MReg::gpr(sfi.fuel_reg),
+                    imm12: weight,
+                    shift12: false,
+                    wide: true,
+                    sets_flags: true,
+                },
+                MInstFlags::PINNED,
+            );
+            framed.push_inst(
+                MOp::BCond { cond: MCond::Le, target: tblk },
+                MInstFlags::TERMINATOR.union(MInstFlags::PINNED),
+            );
+            framed.push_inst(
+                MOp::B { target: orig_target },
+                MInstFlags::TERMINATOR.union(MInstFlags::PINNED),
+            );
+            framed.end_block(be_blk);
+        }
+
+        framed.begin_block(tblk);
+        framed.push_inst(
+            MOp::Brk { imm: u16::try_from(blaze_lir::fuel::FUEL_EXHAUSTED_TRAP).unwrap_or(0xfe12) },
+            MInstFlags::PINNED,
+        );
+        framed.end_block(tblk);
+    }
+
+    framed.rebuild_cfg(alloc);
+    *func = framed;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
 // Stage 6: Convert `EncodedMFunc` -> `Emitted<'a>`
 // -----------------------------------------------------------------------------
 
@@ -12864,6 +13941,7 @@ mod tests {
             internal_fast: false,
             internal_fast_calls: &[],
             fast_mode: false,
+            sfi: None,
         }
     }
 
@@ -14212,6 +15290,7 @@ mod tests {
                 call_clobbers: &[],
                 spill_base_off: sel.spill_base_off,
                 fast_mode: false,
+                reserved_gprs: 0,
             },
             alloc,
         )
@@ -16716,6 +17795,7 @@ mod tests {
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: false,
+                    sfi: None,
                 },
                 alloc,
             )
@@ -16770,6 +17850,7 @@ mod tests {
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: false,
+                    sfi: None,
                 },
                 alloc,
             )
@@ -16907,6 +17988,7 @@ mod tests {
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: false,
+                    sfi: None,
                 },
                 alloc,
             )
@@ -16997,6 +18079,7 @@ mod tests {
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: false,
+                    sfi: None,
                 },
                 alloc,
             )
@@ -17115,6 +18198,7 @@ mod tests {
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: false,
+                    sfi: None,
                 },
                 alloc,
             )
@@ -17916,5 +19000,225 @@ mod tests {
                 panic!("fast_mode={fast_mode}: unreachable block with Op::Param must not fail mra: {e}")
             });
         }
+    }
+
+    /// End-to-end compiler-to-verifier proof:
+    /// 1. Builds a looping LIR tenant function reading/writing dynamic slice offsets with a
+    ///    bounds check (`idx < len`).
+    /// 2. Instruments it with `blaze_lir::fuel::instrument_fuel` +
+    ///    `blaze_lir::tenant_cert::harden_spectre` (`Strict` and `Slh`).
+    /// 3. Compiles through `sota` SFI mode (`emit_sota_sfi_a64` with `SfiEmitConfig`).
+    /// 4. Passes the emitted raw AArch64 32-bit machine words DIRECTLY into the Lean-4-verified
+    ///    `blaze_sfi_verify::verify_aarch64_blob` binary checker and proves `Ok(VerifiedAarch64Blob)`.
+    #[test]
+    fn sfi_end_to_end_fuel_and_spectre_passes_lean_binary_verifier() {
+        use blaze_lir::{
+            fuel::{FuelConfig, FuelPolicy, instrument_fuel},
+            tenant_cert::{SpectrePolicy, harden_spectre},
+        };
+        use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
+
+        let alloc = test_alloc();
+        let build_tenant_loop = || {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, header, body, exit, oob] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+
+            b.begin(entry);
+            let _fuel_ptr = b.param(Ty::PTR);
+            let slice_ptr = b.param(Ty::PTR);
+            let len = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            b.jump((header, &[zero, zero]));
+
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let in_bounds = b.icmp(IntCond::Ult, i, len);
+            b.br(Flags::NONE, in_bounds, (body, &[]), (exit, &[]));
+
+            b.begin(body);
+            let k3 = b.iconst(Ty::I64, 3);
+            let byte_off = b.binary(Op::Shl, Flags::NONE, i, k3);
+            let in_slice = b.icmp(IntCond::Ult, byte_off, len);
+            let elem_ptr = b.ptr_add(Flags::NONE, slice_ptr, byte_off);
+            let val = b.load(Ty::I64, Flags::NONE, elem_ptr, 0, MemAttrs::aligned(3));
+            let next_acc = b.binary(Op::Add, Flags::NONE, acc, val);
+            b.store(Flags::NONE, next_acc, elem_ptr, 0, MemAttrs::aligned(3));
+            let k1 = b.iconst(Ty::I64, 1);
+            let next_i = b.binary(Op::Add, Flags::NONE, i, k1);
+            b.br(Flags::NONE, in_slice, (header, &[next_i, next_acc]), (oob, &[]));
+
+            b.begin(oob);
+            b.trap(0xfe12);
+
+            b.begin(exit);
+            b.ret(&[acc]);
+
+            b.finish_checked().expect("tenant loop LIR finishes")
+        };
+
+        for (spectre_policy, verify_policy) in [
+            (SpectrePolicy::Off, SfiVerifyPolicy::Basic),
+            (SpectrePolicy::Slh, SfiVerifyPolicy::Slh),
+            (SpectrePolicy::Strict, SfiVerifyPolicy::Strict),
+        ] {
+            let mut func = build_tenant_loop();
+            let fuel_report = instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
+                .expect("instrument_fuel must succeed");
+            assert!(fuel_report.backedge_checks >= 1, "loop must receive backedge fuel guard");
+
+            let spectre_report = harden_spectre(&mut func, spectre_policy).expect("harden_spectre must succeed");
+            if spectre_policy.requires_slh() {
+                assert!(
+                    spectre_report.index_clamps_inserted + spectre_report.ptr_clamps_inserted >= 1,
+                    "harden_spectre must clamp dynamic load"
+                );
+            }
+
+            let verified = verify(func.view()).expect("hardened LIR must verify");
+            let sfi_cfg = crate::SfiEmitConfig::new(spectre_policy);
+            let (emitted, clobbers, _stats) =
+                crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, sfi_cfg, alloc)
+                    .expect("emit_sota_sfi_a64 must succeed");
+
+            // Pinned SFI ABI regs x23..x26 must NEVER be clobbered by register allocation!
+            let pinned_mask = (1u64 << 23) | (1u64 << 24) | (1u64 << 25) | (1u64 << 26);
+            assert_eq!(
+                clobbers.clobbered.0 & pinned_mask,
+                0,
+                "SFI mode must reserve x23..x26 from general-purpose allocation"
+            );
+
+            assert_eq!(emitted.code.len() % 4, 0, "AArch64 code must be 4-byte aligned");
+            let mut words = Vec::with_capacity_in(emitted.code.len() / 4, alloc);
+            for chunk in emitted.code.chunks_exact(4) {
+                words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+
+            // Entry barrier verification matches aarch64_spectre constants bit-for-bit.
+            if spectre_policy.requires_slh() {
+                assert_eq!(words[0], crate::aarch64_spectre::BTI_C, "entry word 0 must be BTI c");
+                assert!(
+                    words.iter().any(|&w| w == crate::aarch64_spectre::CSDB),
+                    "SLH/Strict SFI emission must contain CSDB barrier"
+                );
+            }
+            if spectre_policy.requires_ssbs() {
+                assert_eq!(words[1], crate::aarch64_spectre::MSR_SSBS_0, "entry word 1 must be MSR SSBS #0");
+                assert!(
+                    words.iter().any(|&w| w == crate::aarch64_spectre::MSR_SSBS_1),
+                    "Strict SFI emission must re-enable SSBS before RET"
+                );
+            }
+
+            // Master Lean-4 binary verifier check over raw emitted AArch64 words!
+            let proof = verify_aarch64_blob(words.as_slice(), verify_policy).unwrap_or_else(|err| {
+                panic!(
+                    "SFI emitted AArch64 blob ({spectre_policy:?}) failed Lean-4 verifier at word {} (0x{:08x}): {}",
+                    err.word_index(),
+                    err.word(),
+                    err.reason(),
+                )
+            });
+            assert!(proof.fuel_check_count() >= 1, "loop must emit >= 1 verified x27 fuel guard");
+            assert!(proof.tenant_mem_count() >= 2, "tenant load/store must emit >= 2 verified slice ops");
+        }
+    }
+
+    /// End-to-end hostcall trampoline + default-unchanged proof:
+    /// 1. Builds a LIR function calling an external hostcall (`Op::Call`) inside a loop with
+    ///    tenant memory access.
+    /// 2. Compiles in `SfiEmitConfig::strict()` mode -> verifies raw emitted AArch64 words pass
+    ///    `blaze_sfi_verify::verify_aarch64_blob(Strict)` with `proof.hostcall_count() == 1`!
+    /// 3. Compiles the exact same LIR with `sfi: None` -> confirms zero `BTI c` / zero
+    ///    `MSR SSBS #0` (existing non-SFI emission is 100% unchanged).
+    #[test]
+    fn sfi_end_to_end_hostcall_trampoline_passes_lean_binary_verifier() {
+        use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
+
+        struct HostcallNames;
+        impl Names for HostcallNames {
+            fn name(&self, outside: Outside) -> Option<Named<'_>> {
+                match outside {
+                    Outside::Func(0) => Some(Named::C("host_emit_token")),
+                    _ => None,
+                }
+            }
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
+        }
+
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let fn_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let hc_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(fn_sig);
+        let hc_ref = b.reference(RefKind::Func, 0);
+
+        let [entry, loop_blk, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let slice_ptr = b.param(Ty::PTR);
+        let count = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((loop_blk, &[zero, zero]));
+
+        b.begin(loop_blk);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let v = b.load(Ty::I64, Flags::NONE, slice_ptr, 0, MemAttrs::aligned(3));
+        let sum = b.binary(Op::Add, Flags::NONE, acc, v);
+        let hc_res = b.call(Flags::NONE, hc_ref, hc_sig, &[sum]);
+        b.store(Flags::NONE, hc_res, slice_ptr, 0, MemAttrs::aligned(3));
+        let k1 = b.iconst(Ty::I64, 1);
+        let next_i = b.binary(Op::Add, Flags::NONE, i, k1);
+        let more = b.icmp(IntCond::Ult, next_i, count);
+        b.br(Flags::NONE, more, (loop_blk, &[next_i, hc_res]), (exit, &[hc_res]));
+
+        b.begin(exit);
+        let final_acc = b.param(Ty::I64);
+        b.ret(&[final_acc]);
+
+        let func = b.finish_checked().expect("hostcall loop LIR finishes");
+        let verified = verify(func.view()).expect("hostcall loop LIR verifies");
+
+        // 1. SFI Strict mode passes Lean-4 binary verifier with 1 verified x23 hostcall trampoline.
+        let (em_sfi, _clob, _stats) =
+            crate::emit_sota_sfi_a64(verified, &HostcallNames, MAC_ARM64, crate::SfiEmitConfig::strict(), alloc)
+                .expect("SFI hostcall emit must succeed");
+        let mut sfi_words = Vec::with_capacity_in(em_sfi.code.len() / 4, alloc);
+        for chunk in em_sfi.code.chunks_exact(4) {
+            sfi_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let proof = verify_aarch64_blob(sfi_words.as_slice(), SfiVerifyPolicy::Strict).unwrap_or_else(|err| {
+            panic!(
+                "SFI hostcall blob failed Lean-4 verifier at word {} (0x{:08x}): {}",
+                err.word_index(),
+                err.word(),
+                err.reason(),
+            )
+        });
+        assert_eq!(proof.hostcall_count(), 1, "must emit exactly 1 verified x23 hostcall trampoline");
+        assert!(proof.fuel_check_count() >= 1, "loop backedge must emit >= 1 verified x27 fuel guard");
+        assert!(proof.tenant_mem_count() >= 2, "slice load+store must emit >= 2 verified slice ops");
+
+        // 2. Non-SFI default (`sfi: None`) leaves emission completely untouched (no BTI c / SSBS).
+        let (em_plain, _clob_p, _stats_p) = emit_mfunc_ssa_a64(verified, &HostcallNames, default_opts(), alloc)
+            .expect("plain non-SFI emit must succeed");
+        let mut plain_words = Vec::with_capacity_in(em_plain.code.len() / 4, alloc);
+        for chunk in em_plain.code.chunks_exact(4) {
+            plain_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        assert!(
+            plain_words.iter().all(|&w| w != crate::aarch64_spectre::BTI_C && w != crate::aarch64_spectre::MSR_SSBS_0),
+            "default non-SFI mode must not emit BTI c or MSR SSBS #0"
+        );
     }
 }

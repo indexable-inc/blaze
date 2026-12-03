@@ -753,6 +753,7 @@ dependencies = [
  "blaze-inproc",
  "blaze-lir",
  "blaze-own",
+ "blaze-sfi-verify",
  "blaze-sim",
  "blaze-std",
  "blaze-tier",
@@ -1823,6 +1824,10 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
 ]
+
+[[package]]
+name = "blaze-sfi-verify"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-sha1"

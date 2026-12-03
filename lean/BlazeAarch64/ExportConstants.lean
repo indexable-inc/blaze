@@ -66,44 +66,92 @@ def LDR_REG64_BITS : BitVec 32 := 0xF8606800#32
 def STR_REG64_MASK : BitVec 32 := 0xFFE0FC00#32
 def STR_REG64_BITS : BitVec 32 := 0xF8206800#32
 
+/-- Decoder bitmask & fixed-bits pair for 64-bit `LDR Xt, [Xn|sp, #(imm12 * 8)]` (`1111_1001_01_imm12_rn_rt`). -/
+def LDR_IMM64_MASK : BitVec 32 := 0xFFC00000#32
+def LDR_IMM64_BITS : BitVec 32 := 0xF9400000#32
+
+/-- Decoder bitmask & fixed-bits pair for 64-bit `STR Xt, [Xn|sp, #(imm12 * 8)]` (`1111_1001_00_imm12_rn_rt`). -/
+def STR_IMM64_MASK : BitVec 32 := 0xFFC00000#32
+def STR_IMM64_BITS : BitVec 32 := 0xF9000000#32
+
+/-- Decoder bitmask & fixed-bits pair for verified hostcall slot load `LDR x16, [x23, #(imm12 * 8)]`. -/
+def HOSTCALL_LDR_MASK : BitVec 32 := 0xFFC003FF#32
+def HOSTCALL_LDR_BITS : BitVec 32 := 0xF94002F0#32
+
+/-- Exact 32-bit encoding for verified hostcall indirect call `BLR x16` (`0xD63F_0200`). -/
+def HOSTCALL_BLR_WORD : BitVec 32 := encBlr HOSTCALL_SCRATCH_REG
+
+/-- Decoder bitmask & fixed-bits pair for `BR Xn` (`1101_0110_0001_1111_0000_00_rn_00000`). -/
+def BR_MASK : BitVec 32 := 0xFFFFFC1F#32
+def BR_BITS : BitVec 32 := 0xD61F0000#32
+
+/-- Decoder bitmask & fixed-bits pair for `BLR Xn` (`1101_0110_0011_1111_0000_00_rn_00000`). -/
+def BLR_MASK : BitVec 32 := 0xFFFFFC1F#32
+def BLR_BITS : BitVec 32 := 0xD63F0000#32
+
+/-- Decoder bitmask & fixed-bits pair for `BL #imm26` (`1001_01_imm26`). -/
+def BL_MASK : BitVec 32 := 0xFC000000#32
+def BL_BITS : BitVec 32 := 0x94000000#32
+
+/-- Decoder bitmask & fixed-bits pair for `RET Xn` (`1101_0110_0101_1111_0000_00_rn_00000`). -/
+def RET_MASK : BitVec 32 := 0xFFFFFC1F#32
+def RET_BITS : BitVec 32 := 0xD65F0000#32
+
 /-- Authoritative list of Lean-verified 32-bit AArch64 encodings & verifier bitmasks. -/
 def verifiedU32Constants : List VerifiedU32 :=
-  [ ⟨"AARCH64_NOP",            encNop,             "NOP (0xD503_201F)"⟩
-  , ⟨"AARCH64_CSDB",           encCsdb,            "CSDB data-value speculation barrier (0xD503_229F)"⟩
-  , ⟨"AARCH64_BTI_C",          encBtiC,            "BTI c indirect-call landing pad (0xD503_245F)"⟩
-  , ⟨"AARCH64_SB",             encSb,              "SB speculation barrier (0xD503_30FF)"⟩
-  , ⟨"AARCH64_MSR_SSBS_0",     encMsrSsbs false,   "MSR SSBS, #0 (0xD503_403F; op1=3, op2=1)"⟩
-  , ⟨"AARCH64_MSR_SSBS_1",     encMsrSsbs true,    "MSR SSBS, #1 (0xD503_413F; op1=3, op2=1)"⟩
-  , ⟨"AARCH64_RET",            encRet,             "RET x30 (0xD65F_03C0)"⟩
-  , ⟨"AARCH64_SVC_MASK",       SVC_MASK,           "SVC #imm16 opcode mask (forbidden syscall)"⟩
-  , ⟨"AARCH64_SVC_BITS",       SVC_BITS,           "SVC #imm16 fixed bits (0xD400_0001)"⟩
-  , ⟨"AARCH64_MRS_MASK",       MRS_MASK,           "MRS Xt, <sysreg> opcode mask (forbidden raw timers/CNTVCT_EL0)"⟩
-  , ⟨"AARCH64_MRS_BITS",       MRS_BITS,           "MRS Xt, <sysreg> fixed bits (0xD530_0000)"⟩
-  , ⟨"AARCH64_BRK_MASK",       BRK_MASK,           "BRK #imm16 opcode mask"⟩
-  , ⟨"AARCH64_BRK_BITS",       BRK_BITS,           "BRK #imm16 fixed bits (0xD420_0000)"⟩
-  , ⟨"AARCH64_BCOND_MASK",     BCOND_MASK,         "B.cond opcode mask"⟩
-  , ⟨"AARCH64_BCOND_BITS",     BCOND_BITS,         "B.cond fixed bits (0x5400_0000)"⟩
-  , ⟨"AARCH64_CSEL_MASK",      CSEL_MASK,          "64-bit CSEL opcode mask"⟩
-  , ⟨"AARCH64_CSEL_BITS",      CSEL_BITS,          "64-bit CSEL fixed bits (0x9A80_0000)"⟩
-  , ⟨"AARCH64_SUBS_IMM_MASK",  SUBS_IMM_MASK,      "64-bit SUBS (imm) opcode mask"⟩
-  , ⟨"AARCH64_SUBS_IMM_BITS",  SUBS_IMM_BITS,      "64-bit SUBS (imm) fixed bits (0xF100_0000)"⟩
-  , ⟨"AARCH64_AND_REG_MASK",   AND_REG_MASK,       "64-bit AND (reg, LSL #0) opcode mask"⟩
-  , ⟨"AARCH64_AND_REG_BITS",   AND_REG_BITS,       "64-bit AND (reg, LSL #0) fixed bits (0x8A00_0000)"⟩
-  , ⟨"AARCH64_LDR_REG64_MASK", LDR_REG64_MASK,     "64-bit LDR Xt, [Xn, Xm] opcode mask"⟩
-  , ⟨"AARCH64_LDR_REG64_BITS", LDR_REG64_BITS,     "64-bit LDR Xt, [Xn, Xm] fixed bits (0xF860_6800)"⟩
-  , ⟨"AARCH64_STR_REG64_MASK", STR_REG64_MASK,     "64-bit STR Xt, [Xn, Xm] opcode mask"⟩
-  , ⟨"AARCH64_STR_REG64_BITS", STR_REG64_BITS,     "64-bit STR Xt, [Xn, Xm] fixed bits (0xF820_6800)"⟩ ]
+  [ ⟨"AARCH64_NOP",               encNop,             "NOP (0xD503_201F)"⟩
+  , ⟨"AARCH64_CSDB",              encCsdb,            "CSDB data-value speculation barrier (0xD503_229F)"⟩
+  , ⟨"AARCH64_BTI_C",             encBtiC,            "BTI c indirect-call landing pad (0xD503_245F)"⟩
+  , ⟨"AARCH64_SB",                encSb,              "SB speculation barrier (0xD503_30FF)"⟩
+  , ⟨"AARCH64_MSR_SSBS_0",        encMsrSsbs false,   "MSR SSBS, #0 (0xD503_403F; op1=3, op2=1)"⟩
+  , ⟨"AARCH64_MSR_SSBS_1",        encMsrSsbs true,    "MSR SSBS, #1 (0xD503_413F; op1=3, op2=1)"⟩
+  , ⟨"AARCH64_RET",               encRet,             "RET x30 (0xD65F_03C0)"⟩
+  , ⟨"AARCH64_HOSTCALL_BLR",      HOSTCALL_BLR_WORD,  "BLR x16 verified hostcall trampoline dispatch (0xD63F_0200)"⟩
+  , ⟨"AARCH64_SVC_MASK",          SVC_MASK,           "SVC #imm16 opcode mask (forbidden syscall)"⟩
+  , ⟨"AARCH64_SVC_BITS",          SVC_BITS,           "SVC #imm16 fixed bits (0xD400_0001)"⟩
+  , ⟨"AARCH64_MRS_MASK",          MRS_MASK,           "MRS Xt, <sysreg> opcode mask (forbidden raw timers/CNTVCT_EL0)"⟩
+  , ⟨"AARCH64_MRS_BITS",          MRS_BITS,           "MRS Xt, <sysreg> fixed bits (0xD530_0000)"⟩
+  , ⟨"AARCH64_BRK_MASK",          BRK_MASK,           "BRK #imm16 opcode mask"⟩
+  , ⟨"AARCH64_BRK_BITS",          BRK_BITS,           "BRK #imm16 fixed bits (0xD420_0000)"⟩
+  , ⟨"AARCH64_BCOND_MASK",        BCOND_MASK,         "B.cond opcode mask"⟩
+  , ⟨"AARCH64_BCOND_BITS",        BCOND_BITS,         "B.cond fixed bits (0x5400_0000)"⟩
+  , ⟨"AARCH64_CSEL_MASK",         CSEL_MASK,          "64-bit CSEL opcode mask"⟩
+  , ⟨"AARCH64_CSEL_BITS",         CSEL_BITS,          "64-bit CSEL fixed bits (0x9A80_0000)"⟩
+  , ⟨"AARCH64_SUBS_IMM_MASK",     SUBS_IMM_MASK,      "64-bit SUBS (imm) opcode mask"⟩
+  , ⟨"AARCH64_SUBS_IMM_BITS",     SUBS_IMM_BITS,      "64-bit SUBS (imm) fixed bits (0xF100_0000)"⟩
+  , ⟨"AARCH64_AND_REG_MASK",      AND_REG_MASK,       "64-bit AND (reg, LSL #0) opcode mask"⟩
+  , ⟨"AARCH64_AND_REG_BITS",      AND_REG_BITS,       "64-bit AND (reg, LSL #0) fixed bits (0x8A00_0000)"⟩
+  , ⟨"AARCH64_LDR_REG64_MASK",    LDR_REG64_MASK,     "64-bit LDR Xt, [Xn, Xm] opcode mask"⟩
+  , ⟨"AARCH64_LDR_REG64_BITS",    LDR_REG64_BITS,     "64-bit LDR Xt, [Xn, Xm] fixed bits (0xF860_6800)"⟩
+  , ⟨"AARCH64_STR_REG64_MASK",    STR_REG64_MASK,     "64-bit STR Xt, [Xn, Xm] opcode mask"⟩
+  , ⟨"AARCH64_STR_REG64_BITS",    STR_REG64_BITS,     "64-bit STR Xt, [Xn, Xm] fixed bits (0xF820_6800)"⟩
+  , ⟨"AARCH64_LDR_IMM64_MASK",    LDR_IMM64_MASK,     "64-bit LDR Xt, [Xn|sp, #(imm12*8)] opcode mask"⟩
+  , ⟨"AARCH64_LDR_IMM64_BITS",    LDR_IMM64_BITS,     "64-bit LDR Xt, [Xn|sp, #(imm12*8)] fixed bits (0xF940_0000)"⟩
+  , ⟨"AARCH64_STR_IMM64_MASK",    STR_IMM64_MASK,     "64-bit STR Xt, [Xn|sp, #(imm12*8)] opcode mask"⟩
+  , ⟨"AARCH64_STR_IMM64_BITS",    STR_IMM64_BITS,     "64-bit STR Xt, [Xn|sp, #(imm12*8)] fixed bits (0xF900_0000)"⟩
+  , ⟨"AARCH64_HOSTCALL_LDR_MASK", HOSTCALL_LDR_MASK,  "Verified hostcall load LDR x16, [x23, #(imm12*8)] opcode mask"⟩
+  , ⟨"AARCH64_HOSTCALL_LDR_BITS", HOSTCALL_LDR_BITS,  "Verified hostcall load LDR x16, [x23, #(imm12*8)] fixed bits (0xF940_02F0)"⟩
+  , ⟨"AARCH64_BR_MASK",           BR_MASK,            "BR Xn opcode mask (forbidden unguarded indirect branch)"⟩
+  , ⟨"AARCH64_BR_BITS",           BR_BITS,            "BR Xn fixed bits (0xD61F_0000)"⟩
+  , ⟨"AARCH64_BLR_MASK",          BLR_MASK,           "BLR Xn opcode mask (only verified x23 hostcall BLR x16 allowed)"⟩
+  , ⟨"AARCH64_BLR_BITS",          BLR_BITS,           "BLR Xn fixed bits (0xD63F_0000)"⟩
+  , ⟨"AARCH64_BL_MASK",           BL_MASK,            "BL #imm26 opcode mask (forbidden direct call)"⟩
+  , ⟨"AARCH64_BL_BITS",           BL_BITS,            "BL #imm26 fixed bits (0x9400_0000)"⟩
+  , ⟨"AARCH64_RET_MASK",          RET_MASK,           "RET Xn opcode mask (only RET x30 allowed)"⟩
+  , ⟨"AARCH64_RET_BITS",          RET_BITS,           "RET Xn fixed bits (0xD65F_0000)"⟩ ]
 
 /-- Authoritative list of Lean-verified bare-metal serverless ABI registers. -/
 def verifiedRegConstants : List VerifiedReg :=
-  [ ⟨"FUEL_REG",       FUEL_REG,       "Pinned signed 64-bit fuel counter (x27)"⟩
-  , ⟨"SLICE_BASE_REG", SLICE_BASE_REG, "Pinned 2^k-aligned TenantMemorySlice base pointer (x26)"⟩
-  , ⟨"SLICE_MASK_REG", SLICE_MASK_REG, "Pinned power-of-two slice mask (1 << k) - 1 (x25)"⟩
-  , ⟨"SLICE_LEN_REG",  SLICE_LEN_REG,  "Pinned tenant slice byte length len <= 2^k (x24)"⟩
-  , ⟨"FP_REG",         FP_REG,         "AAPCS64 frame pointer (x29)"⟩
-  , ⟨"LR_REG",         LR_REG,         "AAPCS64 link / host return register (x30)"⟩
-  , ⟨"SP_REG",         SP_REG,         "Stack pointer encoding (31)"⟩
-  , ⟨"XZR_REG",        XZR,            "Zero register encoding (31)"⟩ ]
+  [ ⟨"FUEL_REG",             FUEL_REG,             "Pinned signed 64-bit fuel counter (x27)"⟩
+  , ⟨"SLICE_BASE_REG",       SLICE_BASE_REG,       "Pinned 2^k-aligned TenantMemorySlice base pointer (x26)"⟩
+  , ⟨"SLICE_MASK_REG",       SLICE_MASK_REG,       "Pinned power-of-two slice mask (1 << k) - 1 (x25)"⟩
+  , ⟨"SLICE_LEN_REG",        SLICE_LEN_REG,        "Pinned tenant slice byte length len <= 2^k (x24)"⟩
+  , ⟨"HOSTCALL_TABLE_REG",   HOSTCALL_TABLE_REG,   "Pinned read-only hostcall jump-table base pointer (x23)"⟩
+  , ⟨"HOSTCALL_SCRATCH_REG", HOSTCALL_SCRATCH_REG, "Scratch register for verified hostcall trampoline dispatch (x16)"⟩
+  , ⟨"FP_REG",               FP_REG,               "AAPCS64 frame pointer (x29)"⟩
+  , ⟨"LR_REG",               LR_REG,               "AAPCS64 link / host return register (x30)"⟩
+  , ⟨"SP_REG",               SP_REG,               "Stack pointer encoding (31)"⟩
+  , ⟨"XZR_REG",              XZR,                  "Zero register encoding (31)"⟩ ]
 
 /-! ### Total Zero-Drift Rust Module Renderer -/
 
@@ -158,9 +206,11 @@ theorem export_constants_match_verified_isa :
     (encMsrSsbs false = 0xD503403F#32 ∧ decode (encMsrSsbs false) = some (.msrSsbs false)) ∧
     (encMsrSsbs true  = 0xD503413F#32 ∧ decode (encMsrSsbs true)  = some (.msrSsbs true)) ∧
     (encRet           = 0xD65F03C0#32 ∧ decode encRet           = some (.ret LR_REG)) ∧
+    (HOSTCALL_BLR_WORD = 0xD63F0200#32 ∧ decode HOSTCALL_BLR_WORD = some (.blr HOSTCALL_SCRATCH_REG)) ∧
     -- Pinned serverless ABI register indices
     (FUEL_REG.toNat = 27 ∧ SLICE_BASE_REG.toNat = 26 ∧
      SLICE_MASK_REG.toNat = 25 ∧ SLICE_LEN_REG.toNat = 24 ∧
+     HOSTCALL_TABLE_REG.toNat = 23 ∧ HOSTCALL_SCRATCH_REG.toNat = 16 ∧
      FP_REG.toNat = 29 ∧ LR_REG.toNat = 30 ∧ SP_REG.toNat = 31 ∧ XZR.toNat = 31) ∧
     -- Universal mask consistency for every verifier-checked instruction family
     (∀ imm16, (encBrk imm16 &&& BRK_MASK) = BRK_BITS) ∧
@@ -169,11 +219,19 @@ theorem export_constants_match_verified_isa :
     (∀ rd rn imm12, (encSubsImm rd rn imm12 false &&& SUBS_IMM_MASK) = SUBS_IMM_BITS) ∧
     (∀ rd rn rm, (encAndReg rd rn rm &&& AND_REG_MASK) = AND_REG_BITS) ∧
     (∀ rt rn rm, (encLdrReg64 rt rn rm &&& LDR_REG64_MASK) = LDR_REG64_BITS) ∧
-    (∀ rt rn rm, (encStrReg64 rt rn rm &&& STR_REG64_MASK) = STR_REG64_BITS) := by
+    (∀ rt rn rm, (encStrReg64 rt rn rm &&& STR_REG64_MASK) = STR_REG64_BITS) ∧
+    (∀ rt rn imm12, (encLdrImm64 rt rn imm12 &&& LDR_IMM64_MASK) = LDR_IMM64_BITS) ∧
+    (∀ rt rn imm12, (encStrImm64 rt rn imm12 &&& STR_IMM64_MASK) = STR_IMM64_BITS) ∧
+    (∀ imm12, (encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12 &&& HOSTCALL_LDR_MASK) = HOSTCALL_LDR_BITS) ∧
+    (∀ rn, (encBr rn &&& BR_MASK) = BR_BITS) ∧
+    (∀ rn, (encBlr rn &&& BLR_MASK) = BLR_BITS) ∧
+    (∀ imm26, (encBl imm26 &&& BL_MASK) = BL_BITS) ∧
+    (∀ rn, (encRetReg rn &&& RET_MASK) = RET_BITS) := by
   refine ⟨⟨rfl, decode_encNop⟩, ⟨rfl, decode_encCsdb⟩, ⟨rfl, decode_encBtiC⟩, ⟨rfl, decode_encSb⟩,
     ⟨rfl, decode_encMsrSsbs false⟩, ⟨rfl, decode_encMsrSsbs true⟩, ⟨rfl, decode_encRet⟩,
-    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    ⟨rfl, decode_encBlr HOSTCALL_SCRATCH_REG⟩,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro imm16
     ext i hi
     simp only [encBrk, BRK_MASK, BRK_BITS, BitVec.getElem_and, BitVec.getElem_or,
@@ -207,6 +265,42 @@ theorem export_constants_match_verified_isa :
   · intro rt rn rm
     ext i hi
     simp only [encStrReg64, STR_REG64_MASK, STR_REG64_BITS, BitVec.getElem_and, BitVec.getElem_or,
+      BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro rt rn imm12
+    ext i hi
+    simp only [encLdrImm64, LDR_IMM64_MASK, LDR_IMM64_BITS, BitVec.getElem_and, BitVec.getElem_or,
+      BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro rt rn imm12
+    ext i hi
+    simp only [encStrImm64, STR_IMM64_MASK, STR_IMM64_BITS, BitVec.getElem_and, BitVec.getElem_or,
+      BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro imm12
+    ext i hi
+    simp only [encLdrImm64, HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, HOSTCALL_LDR_MASK,
+      HOSTCALL_LDR_BITS, BitVec.getElem_and, BitVec.getElem_or, BitVec.getElem_shiftLeft,
+      BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro rn
+    ext i hi
+    simp only [encBr, BR_MASK, BR_BITS, BitVec.getElem_and, BitVec.getElem_or,
+      BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro rn
+    ext i hi
+    simp only [encBlr, BLR_MASK, BLR_BITS, BitVec.getElem_and, BitVec.getElem_or,
+      BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro imm26
+    ext i hi
+    simp only [encBl, BL_MASK, BL_BITS, BitVec.getElem_and, BitVec.getElem_or,
+      BitVec.getElem_setWidth]
+    rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro rn
+    ext i hi
+    simp only [encRetReg, RET_MASK, RET_BITS, BitVec.getElem_and, BitVec.getElem_or,
       BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
     rcases nat_lt32_cases i hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
 

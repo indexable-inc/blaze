@@ -231,6 +231,9 @@ pub struct MRaOpts<'a> {
     /// convex-hull intervals while preserving exact liveness, ABI, IPRA `CallClobbers`, and
     /// `ParallelCopy` lowering.
     pub fast_mode: bool,
+    /// Optional bitmask of GPRs (`bit r` = `Xr`) excluded from general-purpose register
+    /// allocation (e.g. `x23..=x27` under [`super::SfiEmitConfig`]; `0` by default).
+    pub reserved_gprs: u32,
 }
 
 impl Default for MRaOpts<'_> {
@@ -242,6 +245,7 @@ impl Default for MRaOpts<'_> {
             call_clobbers: &[],
             spill_base_off: 0,
             fast_mode: false,
+            reserved_gprs: 0,
         }
     }
 }
@@ -351,10 +355,12 @@ enum RegBank {
 #[derive(Clone, Copy)]
 struct RegPools {
     gpr_scratch: [u8; 16],
+    gpr_scratch_len: usize,
     gpr_callee: [u8; 12],
     gpr_callee_len: usize,
     fp_scratch: [u8; 22],
     fp_callee: [u8; 8],
+    reserved_gprs: u32,
 }
 
 impl RegPools {
@@ -364,6 +370,7 @@ impl RegPools {
         explicitly_uses_fp: bool,
         explicitly_uses_lr: bool,
     ) -> Self {
+        let reserved = opts.reserved_gprs;
         let mut gpr_scratch = [0u8; 16];
         let mut len = 0usize;
         let mut seen: u32 = 0;
@@ -372,7 +379,7 @@ impl RegPools {
             for &r in &order {
                 if r <= 15 {
                     let bit = 1u32 << u32::from(r);
-                    if (seen & bit) == 0 {
+                    if (seen & bit) == 0 && (reserved & bit) == 0 {
                         slice_set(&mut gpr_scratch, len, r);
                         len += 1;
                         seen |= bit;
@@ -382,7 +389,7 @@ impl RegPools {
         }
         for &r in &DEFAULT_GPR_SCRATCH {
             let bit = 1u32 << u32::from(r);
-            if (seen & bit) == 0 && len < 16 {
+            if (seen & bit) == 0 && (reserved & bit) == 0 && len < 16 {
                 slice_set(&mut gpr_scratch, len, r);
                 len += 1;
                 seen |= bit;
@@ -390,16 +397,19 @@ impl RegPools {
         }
 
         let mut gpr_callee = [0u8; 12];
-        for (i, &r) in CALLEE_SAVED_GPRS.iter().enumerate() {
-            slice_set(&mut gpr_callee, i, r);
+        let mut gpr_callee_len = 0usize;
+        for &r in &CALLEE_SAVED_GPRS {
+            if (reserved & (1u32 << u32::from(r))) == 0 {
+                slice_set(&mut gpr_callee, gpr_callee_len, r);
+                gpr_callee_len += 1;
+            }
         }
-        let mut gpr_callee_len = CALLEE_SAVED_GPRS.len();
         if opts.allow_x29_leaf && !has_calls {
-            if !explicitly_uses_fp {
+            if !explicitly_uses_fp && (reserved & (1u32 << 29)) == 0 {
                 slice_set(&mut gpr_callee, gpr_callee_len, 29);
                 gpr_callee_len += 1;
             }
-            if !explicitly_uses_lr {
+            if !explicitly_uses_lr && (reserved & (1u32 << 30)) == 0 {
                 slice_set(&mut gpr_callee, gpr_callee_len, 30);
                 gpr_callee_len += 1;
             }
@@ -407,10 +417,12 @@ impl RegPools {
 
         Self {
             gpr_scratch,
+            gpr_scratch_len: len,
             gpr_callee,
             gpr_callee_len,
             fp_scratch: FP_SCRATCH_POOL,
             fp_callee: CALLEE_SAVED_FPS,
+            reserved_gprs: reserved,
         }
     }
 
@@ -418,6 +430,9 @@ impl RegPools {
     fn is_allocatable(&self, bank: RegBank, hw: u8) -> bool {
         match bank {
             RegBank::Gpr => {
+                if hw < 32 && (self.reserved_gprs & (1u32 << u32::from(hw))) != 0 {
+                    return false;
+                }
                 if hw <= 15 {
                     return true;
                 }
@@ -435,7 +450,7 @@ impl RegPools {
     #[inline]
     fn scratch_slice(&self, bank: RegBank) -> &[u8] {
         match bank {
-            RegBank::Gpr => &self.gpr_scratch,
+            RegBank::Gpr => subslice(&self.gpr_scratch, 0, self.gpr_scratch_len),
             RegBank::Fp => &self.fp_scratch,
         }
     }
