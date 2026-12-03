@@ -10,10 +10,9 @@
 //! `#![allow(blaze::alloc_in_loop)]`.
 
 use crate::engine::K;
-use crate::rules::scope_track::{
-    AttrStep, ScopeTrack, is_decl_name, is_method_at, matching_angle_close, path_start,
-};
+use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::{W_FORMAT, W_NEW, W_TO_OWNED, W_TO_STRING, W_WITH_CAPACITY, WC_MOD_ALLOC_LOOP, WORD_CLASS};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -50,48 +49,50 @@ const ALLOC_CTOR: u8 = 0;
 const FORMAT_MACRO: u8 = 1;
 const TO_OWNED_ALLOC: u8 = 2;
 
-const HEAP_TYPES: [&str; 7] = ["Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque"];
+/// Fused single-pass entry point called from `Pass::on_word` on `WC_MOD_ALLOC_LOOP` when
+/// `tok.in_loop() && !tok.in_attr()`.
+#[inline]
+pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+    let Some(tok) = view.tok(i) else { return };
+    if tok.after_dot() {
+        if matches!(word_id, W_TO_STRING | W_TO_OWNED)
+            && view.punct(i + 1, b'(')
+            && view.punct(i + 2, b')')
+            && !is_locally_allowed(view, i, "alloc_in_loop")
+        {
+            sink.report(view.span(i - 1, i + 2), TO_OWNED_ALLOC);
+        }
+    } else if !tok.is_decl_name() {
+        if word_id == W_FORMAT {
+            if view.punct(i + 1, b'!')
+                && matches!(view.kind(i + 2), Some(K::P(b'(' | b'[' | b'{')))
+                && !is_locally_allowed(view, i, "alloc_in_loop")
+            {
+                let start = path_start(view, i);
+                sink.report(view.span(start, i + 1), FORMAT_MACRO);
+            }
+        } else if !matches!(word_id, W_TO_STRING | W_TO_OWNED)
+            && let Some(end) = ctor_call_end(view, i)
+            && !is_locally_allowed(view, i, "alloc_in_loop")
+        {
+            let start = path_start(view, i);
+            sink.report(view.span(start, end), ALLOC_CTOR);
+        }
+    }
+}
 
 pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let len = view.len();
-    let mut track = ScopeTrack::new();
     let mut i = 0;
-    // Bounded: each iteration advances `i` strictly forward up to `len`.
+    // Bounded: one turn per token.
     while i < len {
-        match track.step_attr(view, i, "alloc_in_loop") {
-            AttrStep::AllowWholeUnit => return,
-            AttrStep::SkipTo(next) => {
-                i = next;
-                continue;
-            }
-            AttrStep::NotAttr => {}
-        }
-        track.step_token(view, i);
-
-        if track.in_loop()
-            && !track.is_allowed(i)
-            && let Some(word) = view.ident(i)
+        if let Some(tok) = view.tok(i)
+            && tok.in_loop()
+            && !tok.in_attr()
         {
-            if is_method_at(view, i) {
-                if matches!(word, "to_string" | "to_owned")
-                    && view.punct(i + 1, b'(')
-                    && view.punct(i + 2, b')')
-                {
-                    sink.report(view.span(i - 1, i + 2), TO_OWNED_ALLOC);
-                }
-            } else if !is_decl_name(view, i) {
-                if word == "format"
-                    && view.punct(i + 1, b'!')
-                    && matches!(view.kind(i + 2), Some(K::P(b'(' | b'[' | b'{')))
-                {
-                    let start = path_start(view, i);
-                    sink.report(view.span(start, i + 1), FORMAT_MACRO);
-                } else if HEAP_TYPES.contains(&word)
-                    && let Some(end) = ctor_call_end(view, i)
-                {
-                    let start = path_start(view, i);
-                    sink.report(view.span(start, end), ALLOC_CTOR);
-                }
+            let w = tok.word();
+            if w != crate::sequences::NO_WORD && (WORD_CLASS[w as usize] & WC_MOD_ALLOC_LOOP) != 0 {
+                check_at(view, sink, i, w);
             }
         }
         i += 1;
@@ -114,7 +115,9 @@ fn ctor_call_end(view: &View<'_>, i: usize) -> Option<usize> {
     } else {
         i + 3
     };
-    if matches!(view.ident(method_idx), Some("new" | "with_capacity")) && view.punct(method_idx + 1, b'(') {
+    if view.tok(method_idx).is_some_and(|t| matches!(t.word(), W_NEW | W_WITH_CAPACITY))
+        && view.punct(method_idx + 1, b'(')
+    {
         Some(method_idx)
     } else {
         None

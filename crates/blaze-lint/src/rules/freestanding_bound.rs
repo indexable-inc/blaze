@@ -63,7 +63,7 @@ const DURATIONS: [&str; 4] = ["from_secs", "from_millis", "from_micros", "from_n
 
 /// Fused single-pass entry point for `Frame`/`SharedBump`/`Root` constructors and `const` bounds.
 #[inline]
-pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u8, root_allowed: bool) {
+pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, root_allowed: bool) {
     match word_id {
         W_FRAME => constructor(view, sink, i, "Frame", root_allowed),
         W_SHARED_BUMP => constructor(view, sink, i, "SharedBump", root_allowed),

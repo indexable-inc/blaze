@@ -6,6 +6,67 @@
 
 use crate::engine::K;
 use crate::rules::View;
+use crate::sequences::{
+    W_ALLOW, W_AS, W_CONST, W_EXPECT, W_FN, W_FOR, W_IMPL, W_LOOP, W_MOD, W_TRAIT, W_WHILE,
+};
+
+/// Fast O(1)-skipping check for whether token `target_idx` is suppressed by an active
+/// `#![allow/expect(..)]` or `#[allow/expect(..)]` attribute naming `blaze::<lint_name>`,
+/// `<lint_name>`, or `blaze::general`.
+///
+/// Costs 1 branch (`0 ns`) whenever `view.saw_allow_attr` is `false` (98%+ of units). When
+/// `true`, jumps past every `{ ... }` block closing before `target_idx` in O(1) via
+/// `view.closing`, inspecting only attributes on the direct ancestor chain.
+#[inline]
+pub(crate) fn is_locally_allowed(view: &View<'_>, target_idx: usize, lint_name: &str) -> bool {
+    if !view.saw_allow_attr {
+        return false;
+    }
+    is_locally_allowed_slow(view, target_idx, lint_name)
+}
+
+#[cold]
+fn is_locally_allowed_slow(view: &View<'_>, target_idx: usize, lint_name: &str) -> bool {
+    let limit = target_idx.min(view.len());
+    let mut i = 0usize;
+    // Bounded: `i` strictly increases each iteration up to `limit`.
+    while i < limit {
+        let Some(tok) = view.tok(i) else { break };
+        match tok.k {
+            K::P(b'#') => {
+                let inner = view.punct(i + 1, b'!');
+                let open_at = if inner { i + 2 } else { i + 1 };
+                if view.punct(open_at, b'[')
+                    && let Some(close) = view.closing(open_at)
+                {
+                    if attr_allows_lint(view, open_at, close, lint_name) {
+                        if inner {
+                            // Every `{` that closed before `target_idx` was skipped below, so this
+                            // inner attribute is at unit root or inside a block enclosing `target_idx`.
+                            return true;
+                        }
+                        if target_idx <= annotated_end(view, close + 1) {
+                            return true;
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+            K::P(b'{') => {
+                if let Some(close) = view.closing(i)
+                    && close < target_idx
+                {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Maximum tracked `{` brace nesting depth without heap allocation.
 const MAX_BLOCK_DEPTH: usize = 128;
@@ -209,29 +270,31 @@ impl ScopeTrack {
                     }
                 }
             }
-            K::Ident => match view.str_at(i) {
-                "fn" => {
+            K::Ident => match tok.word() {
+                W_FN => {
                     // Only item `fn name`, never `fn(u32)` function pointer types.
                     if view.ident(i + 1).is_some() {
                         self.pending_item = true;
                         self.item_group_depth = 0;
                     }
                 }
-                "impl" => {
+                W_IMPL => {
                     self.pending_item = true;
                     self.item_group_depth = 0;
                     self.in_impl_header = true;
                     self.impl_group_depth = 0;
                 }
-                "trait" | "mod" => {
+                W_TRAIT | W_MOD => {
                     self.pending_item = true;
                     self.item_group_depth = 0;
                 }
-                "for" => {
+                W_FOR => {
                     if self.in_impl_header && self.impl_group_depth == 0 {
                         // `impl Trait for Type` is not a loop.
                         self.in_impl_header = false;
-                    } else if view.punct(i + 1, b'<') || view.is_ident(i + 1, "const") {
+                    } else if view.punct(i + 1, b'<')
+                        || view.tok(i + 1).is_some_and(|n| n.word() == W_CONST)
+                    {
                         // `for<'a>` HRTB or `for const` comptime unroll is not a runtime loop.
                     } else {
                         self.pending_loop_brace = true;
@@ -239,12 +302,12 @@ impl ScopeTrack {
                         self.loop_group_depth = 0;
                     }
                 }
-                "while" => {
+                W_WHILE => {
                     self.pending_loop_brace = true;
                     self.in_while_cond = true;
                     self.loop_group_depth = 0;
                 }
-                "loop" => {
+                W_LOOP => {
                     self.pending_loop_brace = true;
                     self.in_while_cond = false;
                     self.loop_group_depth = 0;
@@ -262,7 +325,7 @@ fn attr_allows_lint(view: &View<'_>, open_bracket: usize, close_bracket: usize, 
     let mut k = open_bracket + 1;
     // Bounded: advances `k` strictly up to `close_bracket`.
     while k < close_bracket {
-        if matches!(view.ident(k), Some("allow" | "expect")) && view.punct(k + 1, b'(') {
+        if view.tok(k).is_some_and(|t| t.word() == W_ALLOW || t.word() == W_EXPECT) && view.punct(k + 1, b'(') {
             if let Some(end_paren) = view.closing(k + 1) {
                 let limit = end_paren.min(close_bracket);
                 let mut j = k + 2;
@@ -434,10 +497,10 @@ fn annotated_end(view: &View<'_>, mut at: usize) -> usize {
     len.saturating_sub(1)
 }
 
-/// True when token `i` immediately follows a single `.` (not `..`).
+/// True when token `i` immediately follows a single `.` (not `..`), read in O(1) from `Tok::flags`.
 #[inline]
 pub(crate) fn is_method_at(view: &View<'_>, i: usize) -> bool {
-    i >= 1 && view.punct(i - 1, b'.') && !(i >= 2 && view.punct(i - 2, b'.') && view.touching(i - 2))
+    view.tok(i).is_some_and(|t| t.after_dot())
 }
 
 /// Walks backward across `ident::` segments ending at `i`, returning the first token index of the path.
@@ -480,12 +543,9 @@ pub(crate) fn matching_angle_close(view: &View<'_>, open: usize) -> Option<usize
 }
 
 /// True when token `i` is the declared name after `struct`, `enum`, `union`, `trait`, `mod`, `fn`,
-/// `type`, or an alias target after `as`.
+/// `type`, or an alias target after `as` (read in O(1) from `Tok::flags`).
 #[inline]
 pub(crate) fn is_decl_name(view: &View<'_>, i: usize) -> bool {
-    i >= 1
-        && matches!(
-            view.ident(i - 1),
-            Some("struct" | "enum" | "union" | "trait" | "mod" | "fn" | "type" | "as")
-        )
+    let _ = W_AS;
+    view.tok(i).is_some_and(|t| t.is_decl_name())
 }
