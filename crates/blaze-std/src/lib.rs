@@ -256,6 +256,7 @@ pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
 pub mod html;
 pub mod host;
+pub mod hw;
 // The heavy areas, each behind its feature (Cargo.toml, "[features]"; std.md, "What a program
 // pays for at start"): a program that turns none on links none of their dependencies.
 #[cfg(feature = "image")]
