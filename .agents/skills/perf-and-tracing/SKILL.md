@@ -113,6 +113,31 @@ in narrow push-only/drain-only views (`narrow-collection-views`).
 
 See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
 
+## hardware-floor-bstd (rule 99)
+
+**2040 LLM-First, Zero-LCD, Hardware-Floor `bstd` Philosophy:** Never design `bstd` around a
+Lowest-Common-Denominator (LCD) POSIX/portable ceiling. (1) **Zero-LCD Hardware Floor per Target:**
+Every platform compiles to its optimal native primitives — **Linux** (`io_uring`
+`URING_CMD`/`SEND_ZC`/`RECV_MULTISHOT`/`PBUF_RING`/`IOPOLL`/`RWF_ATOMIC`, `AF_XDP`, Mellanox
+`uverbs` RDMA, `FICLONE`, `FALLOC_FL_PUNCH_HOLE`, `getdents64`, KVM), **macOS** (`kqueue`,
+`clonefile`, `F_BARRIERFSYNC`, `F_PUNCHHOLE`, `getattrlistbulk`, `F_NOCACHE`, `Hypervisor.framework`
+anonymous-only, Metal unified memory), **Windows** (`IOCP`, Winsock `RIO`, `ReFS` extents,
+`FSCTL_SET_ZERO_DATA`, `NtQueryDirectoryFile`, `WaitOnAddress`, Job Objects/AppContainer, `WHPX`),
+and **Bare Metal / Unikernels** (direct pure-Rust NVMe 64B SQE/16B CQE, NIC rings, MMIO/interrupts).
+(2) **Zero-Cost vs Optimal Raw Syscalls:** Build thin static abstractions (`comptime`, probed
+`FsCaps`/`MachineCaps`, `using` capabilities — zero vtables, zero heap, zero hidden copies) that
+emit identical instructions and syscalls to optimal hand-written platform code. (3) **First-Class
+Native Escape Hatches:** Where no lossless portable abstraction exists, expose the platform-specific
+primitive directly as a typed capability (`bstd::os::{linux,macos,windows,baremetal}` / `blaze-sys`)
+instead of a leaky lowest-common-denominator wrapper. (4) **2040 LLM-First Explicitness:** Favor
+strict, verbose, self-documenting types — policy enums (`CopyPolicy`, `BypassPolicy`, `FuaMode`),
+strong domain newtypes (`Lba`, `MrKey`, `NumaNode`, `ByteLen`), `#[blaze::linear]` proof/obligation
+types, and explicit `using (...)` capabilities — over terse `bool` flags, bare integers, or silent
+fallbacks. LLMs handle platform specialization and explicit types effortlessly; ambiguity and silent
+degradation are what cause bugs.
+
+See [docs/plan/design/std.md](../../../docs/plan/design/std.md).
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## Hot-leaf SOTA checklist (hit >100% of C on attempt #1)

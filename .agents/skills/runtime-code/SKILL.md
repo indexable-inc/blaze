@@ -1,6 +1,6 @@
 ---
 name: runtime-code
-description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), 3 orthogonal direct-style actor primitives in `bstd::actors` — (1) straight-line `.do` in parameterless `fn main() using ...` (exclusive `TenantMemorySlice` & `BlockVolume` flat slabs), (2) share-nothing `actors.spawn` + `tcp.rebind` (zero TOML/threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling `wait_any` (NEVER destructive future-cancelling `select!`) + loop-top `#[blaze::hot_loop]` safepoints — <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, actors/services, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
+description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), zero-LCD hardware-floor `bstd` (0-cost native Linux/macOS/Windows/bare-metal primitives, typed native escape hatches, explicit 2040 LLM-first types), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), 3 orthogonal direct-style actor primitives in `bstd::actors` — (1) straight-line `.do` in parameterless `fn main() using ...` (exclusive `TenantMemorySlice` & `BlockVolume` flat slabs), (2) share-nothing `actors.spawn` + `tcp.rebind` (zero TOML/threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling `wait_any` (NEVER destructive future-cancelling `select!`) + loop-top `#[blaze::hot_loop]` safepoints — <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, `bstd`, actors/services, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
 ---
 
 # Writing blaze's runtime code
@@ -43,14 +43,18 @@ they cannot act on a build that was silently slow or silently different.
 
 ## standard-structures (rule 12)
 
-One choice per need, never a hand-rolled or std stand-in: a lock is `blaze_core::lock::{Lock,
-ReadLock}` (with `Signal` for a driver thread's condition), named where it is made
-(`Lock::new("store.packs", v)`), held only for a field update and never across a query call, IO or a
-global allocation (`blaze::lock_held_across_slow`); raw `std::sync` and `parking_lot` locks are
-banned in `.clippy.toml` outside `crates/blaze-core/src/lock.rs`, and a contended wait records who
-waited behind whom into the profile's `lock_waits` (`blaze debug locks` ranks them and says what to
-use instead: arc-swap or RCU for reads, papaya for a map, an atomic for an integer, a channel for a
-queue, an owner for one holder); a shared map is `papaya::HashMap`; single-owner collections in ADTs
+One choice per need, never a hand-rolled or std stand-in: for concurrent services and application
+state, default to share-nothing `bstd::actors` (`ActorRef<M>`, `Inbox<M>`, exclusive
+`TenantMemorySlice`/`BlockVolume`, Rule 98) and zero-LCD hardware-floor `bstd` primitives (Rule 99).
+Reserve shared-memory synchronization strictly for low-level compiler/runtime internals where actor
+sharding cannot partition the work: a lock is `blaze_core::lock::{Lock, ReadLock}` (with `Signal`
+for a driver thread's condition), named where it is made (`Lock::new("store.packs", v)`), held only
+for a field update and never across a query call, IO or a global allocation
+(`blaze::lock_held_across_slow`); raw `std::sync` and `parking_lot` locks are banned in
+`.clippy.toml` outside `crates/blaze-core/src/lock.rs`, and a contended wait records who waited
+behind whom into the profile's `lock_waits` (`blaze debug locks` ranks them and says what to use
+instead: actor ownership, arc-swap/RCU for reads, papaya for a shared map, an atomic for an integer,
+a channel for a queue); a shared runtime map is `papaya::HashMap`; single-owner collections in ADTs
 use **one canonical 0-byte-stored-allocator container per family** taking `using alloc: Alloc<'_>`
 with `region`/`T in r` and automatic `DropWith<Alloc<'_>>` (`Vec`, `String`, `Soa`, `Map`, `Set`,
 `OrderMap`, `OrderSet`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `Box`,
@@ -62,9 +66,10 @@ duplicates, see `docs/plan/design/using-alloc-unification.md`; hash tables use
 instead of `K` vectors), ragged rows are `Lists` (CSR, never `Vec<Vec<T>>`), dense
 booleans/tags/flags are `BitCol` / `SmallTagCol` / `bstd::packed_flags!`, and heterogeneous enum
 tables are `archetypal!`; results of parallel items come back from `blaze_graph::par` in order,
-never pushed into a `Mutex<Vec>`; a queue is `crossbeam::queue::{SegQueue, ArrayQueue}`; a channel
-is `crossbeam-channel`; a counter or flag is an atomic. How a thread or fiber waits is
-`bounded-progress`. `BTreeMap` only where iteration order is part of the output.
+never pushed into a `Mutex<Vec>`; low-level runtime queues/channels use
+`crossbeam::queue::{SegQueue, ArrayQueue}` / `crossbeam-channel`; a counter or flag is an atomic.
+How a thread or fiber waits is `bounded-progress`. `BTreeMap` only where iteration order is part of
+the output.
 
 ## sans-io-cores (rule 14)
 
@@ -374,25 +379,55 @@ order.
 
 ## direct-style-actors (rule 98)
 
-Write concurrent, networked, and serverless services (game/world shards, RPC gateways, stateful
-workers) with **share-nothing ownership** over Blaze's **3 minimal, orthogonal PL primitives** in
-`bstd::actors` — explicitly **forbidding destructive future-cancelling `select!`**: (1)
-**Straight-line `.do` for linear phases (free typestate):** write parameterless `fn main() using
-...` (`using tcp: TcpListen<25565>, actors: Actors`, zero `state: &mut S`, zero TOML actor wiring,
-zero callback-trait boilerplate) so normal locals (`let mut world = World::new();`) hoist
-automatically into `main`'s `.do` coroutine frame and pack into an exclusive relocatable
-`TenantMemorySlice` alongside an exclusive `BlockVolume` of flat bounded slabs/arrays. (2)
-**`actors.spawn` for independent concurrent lifecycles (share-nothing zero-sharing):** never reach
-for `Arc<Mutex<...>>`, raw OS threads, or shared global `BTreeMap` caches on hot paths; communicate
-across actors solely via typed `ActorRef<M>` messages or lock-free rings, transfer live TCP sockets
-via `tcp.rebind(conn, actor)`, and move entities linearly across shards with zero duplicates and
-zero disconnects. (3) **`Inbox<M>` + passive non-cancelling `wait_any` (`wait_any2`/`wait_any3`) +
-loop-top `#[blaze::hot_loop]` / `hot_safepoint()`:** for non-linear multi-input actors, match
-exhaustively on `inbox.recv().do` or wait passively on `Waitable` handles (`TcpListen<PORT>`,
-`ConnHandle`, `Inbox<M>`, `Timer`) without ever starting or cancelling an in-flight computation
-(eliminating Tokio cancellation-safety bugs and keeping linear `io_uring` buffers, `blaze-sim` DST,
-and zero-disconnect live machine-code hot-reload 100% sound). Reserve pure data-parallel `par_map` /
-`GpuDispatch` only for rare un-splittable compute hotspots where actor sharding cannot partition the
-work.
+**Generic Rust `std` vs `bstd` `.do` actors (never confuse the two):** Generic Rust `std` compiled
+with base-relative offset-addressed AArch64 SFI (`x26` base + in-slice shadow stack + `x23`
+`std::sys::pal::ix` hostcalls) IS already sandboxed, deterministic, and 100%
+relocatable/live-migratable across nodes at native speed without WASM. `bstd` `.do` actors build on
+top of that to add **zero-disconnect V1->V2 live code hot-reload**, **10-100x smaller slices**, and
+**compile-time `using` capabilities**. Write concurrent, networked, and serverless services
+(game/world shards, RPC gateways, stateful workers) with **share-nothing ownership** over Blaze's
+**3 minimal, orthogonal PL primitives** in `bstd::actors` — explicitly **forbidding destructive
+future-cancelling `select!`**: (1) **Straight-line `.do` for linear phases (free typestate):** write
+parameterless `fn main() using ...` (`using tcp: TcpListen<25565>, actors: Actors`, zero `state:
+&mut S`, zero TOML actor wiring, zero callback-trait boilerplate) so normal locals (`let mut world =
+World::new();`) hoist automatically into `main`'s `.do` coroutine frame and pack into an exclusive
+relocatable `TenantMemorySlice` alongside an exclusive `BlockVolume` of flat bounded slabs/arrays.
+(2) **`actors.spawn` for independent concurrent lifecycles (share-nothing zero-sharing):** never
+reach for `Arc<Mutex<...>>`, raw OS threads, or shared global `BTreeMap` caches on hot paths;
+communicate across actors solely via typed `ActorRef<M>` messages or lock-free rings, transfer live
+TCP sockets via `tcp.rebind(conn, actor)`, and move entities linearly across shards with zero
+duplicates and zero disconnects. (3) **`Inbox<M>` + passive non-cancelling `wait_any`
+(`wait_any2`/`wait_any3`) + loop-top `#[blaze::hot_loop]` / `hot_safepoint()`:** for non-linear
+multi-input actors, match exhaustively on `inbox.recv().do` or wait passively on `Waitable` handles
+(`TcpListen<PORT>`, `ConnHandle`, `Inbox<M>`, `Timer`) without ever starting or cancelling an
+in-flight computation (eliminating Tokio cancellation-safety bugs and keeping linear `io_uring`
+buffers, `blaze-sim` DST, and zero-disconnect live machine-code hot-reload 100% sound). Reserve pure
+data-parallel `par_map` / `GpuDispatch` only for rare un-splittable compute hotspots where actor
+sharding cannot partition the work.
+
+## hardware-floor-bstd (rule 99)
+
+**2040 LLM-First, Zero-LCD, Hardware-Floor `bstd` Philosophy:** Never design `bstd` around a
+Lowest-Common-Denominator (LCD) POSIX/portable ceiling. (1) **Zero-LCD Hardware Floor per Target:**
+Every platform compiles to its optimal native primitives — **Linux** (`io_uring`
+`URING_CMD`/`SEND_ZC`/`RECV_MULTISHOT`/`PBUF_RING`/`IOPOLL`/`RWF_ATOMIC`, `AF_XDP`, Mellanox
+`uverbs` RDMA, `FICLONE`, `FALLOC_FL_PUNCH_HOLE`, `getdents64`, KVM), **macOS** (`kqueue`,
+`clonefile`, `F_BARRIERFSYNC`, `F_PUNCHHOLE`, `getattrlistbulk`, `F_NOCACHE`, `Hypervisor.framework`
+anonymous-only, Metal unified memory), **Windows** (`IOCP`, Winsock `RIO`, `ReFS` extents,
+`FSCTL_SET_ZERO_DATA`, `NtQueryDirectoryFile`, `WaitOnAddress`, Job Objects/AppContainer, `WHPX`),
+and **Bare Metal / Unikernels** (direct pure-Rust NVMe 64B SQE/16B CQE, NIC rings, MMIO/interrupts).
+(2) **Zero-Cost vs Optimal Raw Syscalls:** Build thin static abstractions (`comptime`, probed
+`FsCaps`/`MachineCaps`, `using` capabilities — zero vtables, zero heap, zero hidden copies) that
+emit identical instructions and syscalls to optimal hand-written platform code. (3) **First-Class
+Native Escape Hatches:** Where no lossless portable abstraction exists, expose the platform-specific
+primitive directly as a typed capability (`bstd::os::{linux,macos,windows,baremetal}` / `blaze-sys`)
+instead of a leaky lowest-common-denominator wrapper. (4) **2040 LLM-First Explicitness:** Favor
+strict, verbose, self-documenting types — policy enums (`CopyPolicy`, `BypassPolicy`, `FuaMode`),
+strong domain newtypes (`Lba`, `MrKey`, `NumaNode`, `ByteLen`), `#[blaze::linear]` proof/obligation
+types, and explicit `using (...)` capabilities — over terse `bool` flags, bare integers, or silent
+fallbacks. LLMs handle platform specialization and explicit types effortlessly; ambiguity and silent
+degradation are what cause bugs.
+
+See [docs/plan/design/std.md](../../../docs/plan/design/std.md).
 
 <!-- End of the generated rules. Hand-written notes follow. -->

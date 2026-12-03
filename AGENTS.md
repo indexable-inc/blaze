@@ -3,12 +3,12 @@
 
 blaze owns every layer of a Rust stack: language, comptime reflection, pinned std, bstd, MIR/LIR,
 ABI, slot-based JIT/PGO, builder, linter, runtime and unikernel VMs. It has two goals, met by one
-code path on 128-core servers and Apple Silicon Macs: the shortest time from an edit to its result,
-and execution at the hardware's floor.
+code path across 128-core Linux servers, Apple Silicon Macs, Windows, and bare metal: the shortest
+time from an edit to its result, and execution at the hardware's floor.
 
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P cache
   (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache/allocate/invalidate per crate.
-  Target 128-core servers & Apple Silicon Macs with cross-worktree sharing.
+  Target 128-core servers, Apple Silicon Macs, Windows & bare metal with cross-worktree sharing.
 - **LLM-first tooling:** weigh model costs, not typing. Schema-first (strict ADT via
   `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` on `blaze-api`,
   `blaze-tab`/Parquet; 0 TS/Py SDKs), not flag-first; use `blaze query`/`inspect`/`codemod`/`prof`.
@@ -20,39 +20,38 @@ and execution at the hardware's floor.
   Windows (x86_64/arm64), bare-metal/unikernels; `check`/`build`/`run`/`test`. End state: ALL crates
   `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
   `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
-- **Autonomy (LLM era = infinite time):** Never pause for permission or option-picking: whenever
-  criticism, benchmark gaps, or follow-up fixes surface (from user or dogfooding), note tradeoffs
-  briefly and immediately execute ALL best long-term SOTA fixes in parallel subagents across
-  disjoint areas, verify (DST/oracle/smoke), and admin-merge (stop only for irreversible or
-  security/billing boundaries). Graduate proven PoCs to `bstd`; on suboptimal/WET/drifted code,
-  diagnose **why**, fix at the highest rung (**language/`#[comptime]` or `bstd` -> closed/proof type
-  -> lint/ratchet -> skill/rule**), and sweep the class. Show `Effort`/`Impact` bars.
-- **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
-  HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
-  `var(--*)`, no CDN / `path` / `height`).
+- **Autonomy (2040 LLM era):** Never pause on reversible work: on criticism, gaps, or follow-ups,
+  note tradeoffs briefly, execute ALL best SOTA fixes in parallel subagents across disjoint paths,
+  verify (DST/oracle/smoke), and admin-merge (stop only for irreversible/security/billing bounds).
+  Graduate PoCs to `bstd`; fix bad/WET code at highest rung (**lang/`inline for`/`bstd` -> proof
+  type -> lint -> rule**), sweep class. Show `Effort`/`Impact` bars.
+- **Responses:** Lead with the answer; concise prose + true-to-scale HTML bars via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS + `var(--*)`, no
+  CDN/`path`/`height`).
 - **Before work:** **Root:** ONLY `invoke_subagent`/`send_message` (no read/edit/search/shell).
   **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in
   `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md),
   [README](docs/README.md), `.agents/skills/` (`authoring-prompts`, `releasing`).
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds;
-  `blaze` compiles all else (never `rustc`/`cargo`). Tier 0: `#[comptime]`. Safe Rust (0 `unsafe`)
-  runs natively (`native_module_compile.rs`, `blaze-comptime-sys`) with `RunCapabilities` + OS box;
-  `unsafe`/C/FFI refused unless opt-in + kernel sandbox. 🚀
+  `blaze` builds all else (0 `rustc`/`cargo`). Tier 0: `#[blaze::reflect]` + `inline for` +
+  `#[blaze::soa]` (0 proc macros). Tier 1: pure-Rust macros/`build.rs` in Lean-4 AArch64 SFI
+  (`blaze-sfi-verify`, 0 `SVC`, offset `TenantMemorySlice`, `host_comptime_frame`). Tier 2:
+  `Command::new` `build.rs` in cross-OS hypervisor (`hvbox`/KVM/WHPX -> `DeterministicSentry`). 🚀
 - **Verification (3-tier):** 99% Blaze types (`Soa`, `region`, `using`, Views, `&out`, `Pod`,
   `GhostCell`, `Neon`, `Gpu`); 1% `requires`/`ensures` + `blaze-verify` (`Op::Assume`); 0.01% Lean 4
-  ONLY for 0-TCB checkers (`BinaryVerifier`) & Lean->Rust tables (no pass mirrors; `blaze-sim`).
-- **Direct-style actors (`bstd::actors`):** 3 orthogonal primitives — (1) straight-line `.do` in
-  parameterless `fn main() using ...` (free typestate; exclusive relocatable `TenantMemorySlice` &
-  `BlockVolume` flat slabs), (2) `actors.spawn` + `tcp.rebind` (share-nothing; zero TOML/OS
-  threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling
-  `wait_any` (NEVER destructive `select!`) & `#[blaze::hot_loop]` safepoints; reserve
-  `par_map`/`GpuDispatch` for rare un-splittable hotspots.
+  ONLY for 0-TCB checkers (`BinaryVerifier`/`blaze-sfi-verify`) & tables (`blaze-sim`).
+- **SFI & direct-style actors (`bstd::actors`):** Plain Rust `std` on base-relative AArch64 SFI
+  (`x26` base + in-slice shadow stack + `x23` `std::sys::pal::ix`) IS sandboxed, deterministic, and
+  100% relocatable/live-migratable across nodes at native speed (no WASM). `bstd` `.do` actors add
+  0-disconnect V1->V2 hot-reload, 10-100x smaller slices, & `using` capabilities via 3 primitives:
+  `.do` (`TenantMemorySlice`/`BlockVolume`), `actors.spawn`+`tcp.rebind` (0 `Arc<Mutex>`),
+  `Inbox<M>`+passive `wait_any` (NO `select!`)+`#[blaze::hot_loop]`.
 
 ## Core Rules
 
-The 31 rules below apply to every task. All 85 rules, in full, are in the skill each heading names
+The 32 rules below apply to every task. All 86 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
-versioning. Rule numbers are stable ids: they run to 98, and each of the 13 merged numbers points at
+versioning. Rule numbers are stable ids: they run to 99, and each of the 13 merged numbers points at
 the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -71,6 +70,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 - **14. sans-io-cores**: Functional-first #![blaze::sans_io] cores (Soa/transforms, using {}); mut only at stateful seams.
 - **75. nothing-ambient**: Pass in and name the allocator, clock, environment, randomness, hash seed and IO; no hidden default.
 - **98. direct-style-actors**: 3 primitives: .do + actors.spawn + Inbox/passive wait_any (NO select!) + hot_loop; zero Arc<Mutex>.
+- **99. hardware-floor-bstd**: Zero-LCD bstd: 0-cost optimal OS/bare-metal ops, typed native escape hatches, explicit LLM types.
 
 ### Testing and proof (skill `testing`)
 - **23. test-the-cause**: Test causal & cache claims directly (assert fast-path hits > 0, never just output equality).
@@ -126,9 +126,10 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   deleting code (atomics, locks, a sync, the generation flip, compaction) without a DST that
   crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`);
   reasoning is a lead, not a substitute.
-- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox
-  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths): there
-  is no opt-out, and a native library or tool comes in only as a pinned native input.
+- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside Tier-1
+  Lean-4 SFI (`blaze-sfi-verify`, zero `SVC`) or Tier-2 deterministic hypervisor (`hvbox`/KVM/WHPX
+  `DeterministicSentry`), or a wider sandbox (writes outside `OUT_DIR`, network, new
+  syscalls/paths): native tools/libs enter only as pinned native inputs.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement,
   digest and size limits are checked; a shared namespace written by anything but a trusted builder
   (CI, the remote workers); private code, read lists or names leaving their namespace; a path
