@@ -27,6 +27,7 @@
 extern crate std;
 
 pub mod ar;
+pub mod coff;
 pub mod descriptor;
 pub mod elf;
 pub mod image;

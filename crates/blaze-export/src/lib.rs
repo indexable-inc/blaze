@@ -41,6 +41,7 @@ pub mod native_so;
 pub mod native_merge;
 pub mod optimized;
 pub mod par;
+pub mod pe;
 mod plant;
 pub mod sign;
 pub mod start;
