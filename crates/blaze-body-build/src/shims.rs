@@ -533,6 +533,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 needs_drop: &needs_drop_cb,
                 ub_checks: adts.ub_checks(),
                 overflow_checks: adts.overflow_checks(),
+                va_list: blaze_build::intrinsics::VaListKind::Ptr,
             };
             blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
         }

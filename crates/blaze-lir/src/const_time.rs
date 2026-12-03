@@ -1,4 +1,4 @@
-//! SSA Constant-Time Information-Flow Verifier for LIR (`docs/v2/plan/design/constant-time.md`).
+//! SSA Constant-Time Information-Flow Verifier for LIR (`docs/plan/design/constant-time.md`).
 //!
 //! Checks that a LIR function's control flow, memory addresses, and variable-latency instructions
 //! never depend on secret-tainted inputs:

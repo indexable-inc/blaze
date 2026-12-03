@@ -1,7 +1,7 @@
-//! Live tmux-like split-pane JIT view for `blaze run` (`DECSTBM` top scroll region + bottom
-//! docked JIT worker pane).
+//! Live `btop`-inspired split-pane JIT execution monitor for `blaze run` (`DECSTBM` top scroll
+//! region + bottom docked telemetry & JIT worker HUD).
 //!
-//! Pure `#![no_std]` `#![blaze::sans_io]` state machine (Rules 14 & 18):
+//! Pure `#![no_std]` `#![blaze::sans_io]` `#![forbid(unsafe_code)]` state machine (Rules 14 & 18):
 //! - **Zero-flash `< 150 ms` grace window ([`SPLIT_GRACE_MS`]):** Buffers child PTY output in a
 //!   bounded fixed-capacity [`OutputRing`] (default 64 KiB). If the child finishes before the
 //!   grace expires and without filling the ring, [`SplitPane`] never enters split-pane mode and
@@ -9,10 +9,16 @@
 //! - **Top PTY scroll region (`DECSTBM`):** Rows `1..=top_rows` configured via
 //!   `\x1b[1;<top_rows>r`; child PTY output flows straight here, preserving ANSI colors, wrapping,
 //!   interactive output, and terminal scrollback.
-//! - **Bottom docked JIT pane:** Compact 2–4 rows (`(top_rows + 1)..=term_rows`) showing a crisp
-//!   hairline summary divider and live [`ActiveWorkerSlots`] (`[jit]` / `[sota]`) wrapped in DEC
-//!   synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`), `DECSC`/`DECRC` cursor save/restore, and
-//!   EL-only (`\x1b[K`) clearing — never `\x1b[2J` and zero cursor bleed into the top pane.
+//! - **Bottom docked `btop`-grade HUD:** Compact 2–4 rows (`(top_rows + 1)..=term_rows`) themed
+//!   through [`crate::theme::Theme`] (Gruvbox Material warm sunset default, user-modifiable via
+//!   `BLAZE_THEME` or `~/.config/blaze/theme.toml`):
+//!   - **Row 0 (hairline):** `─── blaze jit · CPU [█████░░] 84% · C ▁▃▇██▇▆▅██▇▃██▇███ · IO 479 MB/s · MEM 68 MB · 32 syms (32 sota) · 11.6s ───`
+//!   - **Rows 1–2:** Active `[jit]`/`[sota]` worker rows on the left paired with dense thermal
+//!     CPU & Disk I/O rolling sparklines on the right; when JIT workers are idle, renders a crisp
+//!     live execution line (`running · 14 thr · cpu ▁▂▄▆██▇█▇█ · io ▁▃▆██▇█▆ · R 479 MB/s · W 0 B/s · mem 68 MB`).
+//!   - Wrapped in DEC synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`), `DECSC`/`DECRC` cursor
+//!     save/restore, and EL-only (`\x1b[K`) clearing — never `\x1b[2J`, zero flicker, and zero
+//!     cursor bleed into the top pane.
 //! - **Resize (`SIGWINCH`) & scrollback-preserving exit:** Recomputes `top_rows`, reports the new
 //!   [`PaneSize`] for `TIOCSWINSZ`, updates `DECSTBM`, and on exit erases only the dock rows
 //!   (`\x1b[<dock_start>;1H\x1b[J`) and resets `\x1b[r` with cursor restored to the end of child
@@ -22,10 +28,14 @@
 
 use core::fmt::{self, Write as _};
 
-use blaze_report::{palette::Token, terminal::Terminal};
+use blaze_report::{
+    palette::{Depth, Ground, Token},
+    terminal::Terminal,
+};
 
 use crate::caps::{Caps, live};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
+use crate::theme::{Rgb, Theme};
 
 /// Zero-flash grace window before entering split-pane mode (matches [`RUN_QUIET_MS`]).
 pub const SPLIT_GRACE_MS: u64 = RUN_QUIET_MS;
@@ -37,9 +47,9 @@ pub const MIN_SPLIT_ROWS: u16 = 6;
 pub const MIN_SPLIT_COLS: u16 = 20;
 /// Minimum rows occupied by the bottom dock (1 hairline divider + 1 worker/status row).
 pub const MIN_DOCK_ROWS: u16 = 2;
-/// Default rows occupied by the bottom dock (1 hairline divider + 2 worker rows).
+/// Default rows occupied by the bottom dock (1 hairline divider + 2 worker/telemetry rows).
 pub const DEFAULT_DOCK_ROWS: u16 = 3;
-/// Maximum rows occupied by the bottom dock (1 hairline divider + 3 worker rows).
+/// Maximum rows occupied by the bottom dock (1 hairline divider + 3 worker/telemetry rows).
 pub const MAX_DOCK_ROWS: u16 = 4;
 /// Minimum rows reserved for the child's top scroll region.
 pub const MIN_TOP_ROWS: u16 = 4;
@@ -47,6 +57,15 @@ pub const MIN_TOP_ROWS: u16 = 4;
 pub const MAX_DOCK_WORKERS: usize = 8;
 /// Maximum UTF-8 bytes stored for one worker's symbol label (tail-preserving).
 pub const WORKER_SYM_BYTES: usize = 96;
+/// Maximum logical core entries held in [`RunTelemetry`] (Rule 18 bound; `<= 32` cores render
+/// 1 glyph per core, `33..=64` group 2-per-cell, and `> 64` fold cleanly on ingest).
+pub const MAX_HUD_CORES: usize = 64;
+/// Maximum per-core bar cells rendered on the hairline divider (`<= 32` cells stays scannable).
+const MAX_CORE_BAR_CELLS: usize = 32;
+/// Width of the horizontal total-CPU gauge (`[█████░░]`) on the hairline divider.
+const CPU_GAUGE_CELLS: usize = 7;
+/// Fixed length of the rolling CPU% and Disk I/O sparkline history rings inside [`SplitPane`].
+pub const SPARKLINE_LEN: usize = 10;
 /// Emergency raw escape sequence resetting scroll region, autowrap, and cursor visibility
 /// (for panic hooks / crash cleanup without a `SplitPane` handle).
 pub const LEAVE_SPLIT_EMERGENCY: &[u8] = b"\x1b[r\x1b[?7h\x1b[?25h";
@@ -67,6 +86,265 @@ pub fn split_pane_allowed<S: AsRef<str>>(
         return false;
     }
     live(var, true)
+}
+
+/// 8-level vertical block glyph (`▁▂▃▄▅▆▇█`) or 8-level ASCII fallback (`._-:=+*#`) for a
+/// `0..=100` utilization percentage.
+pub const fn hud_block_glyph(pct: u8, unicode: bool) -> char {
+    if unicode {
+        match pct {
+            0..5 => '▁',
+            5..20 => '▂',
+            20..35 => '▃',
+            35..50 => '▄',
+            50..62 => '▅',
+            62..74 => '▆',
+            74..85 => '▇',
+            _ => '█',
+        }
+    } else {
+        match pct {
+            0..5 => '.',
+            5..20 => '_',
+            20..35 => '-',
+            35..50 => ':',
+            50..62 => '=',
+            62..74 => '+',
+            74..85 => '*',
+            _ => '#',
+        }
+    }
+}
+
+/// Maps a disk I/O throughput in bytes/second to a `0..=100` log-scale intensity percentage for
+/// expressive sparklines and thermal coloring (pure `const fn`, zero floats):
+/// - `0 B/s` → `0%`
+/// - `1 KiB/s` → `10%`
+/// - `1 MiB/s` → `55%`
+/// - `128 MiB/s` → `86%`
+/// - `479 MB/s` → `95%`
+/// - `>= 1 GiB/s` → `100%`
+pub const fn io_bps_to_pct(bps: u64) -> u8 {
+    if bps == 0 {
+        return 0;
+    }
+    let msb = 63 - bps.leading_zeros();
+    if msb >= 30 {
+        return 100;
+    }
+    if msb < 10 {
+        // 1..1023 B/s -> 2..9% so small non-zero I/O still registers visibly.
+        let pct = 2 + (msb * 7) / 10;
+        return pct as u8;
+    }
+    // Linearly map log2(bps) in [10.0, 30.0] (1 KiB/s .. 1 GiB/s) onto [10, 100] with 3-bit
+    // sub-octave interpolation for smooth sparkline transitions.
+    let frac = ((bps >> (msb - 3)) & 0x7) as u32;
+    let units = (msb - 10) * 8 + frac; // 0..160
+    let pct = 10 + (units * 90 + 80) / 160;
+    if pct > 100 { 100 } else { pct as u8 }
+}
+
+/// Point-in-time host & child-process execution telemetry passed into [`SplitPane::on_tick`].
+/// Zero heap allocation, bounded fixed arrays (Rule 18).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RunTelemetry {
+    /// Per-core CPU busy percentages (`0..=100`).
+    pub core_busy_pct: [u8; MAX_HUD_CORES],
+    /// Number of valid core entries in `core_busy_pct` (`0..=MAX_HUD_CORES`).
+    pub core_count: u8,
+    /// Child process aggregate CPU% across cores (e.g. `84` for 0.84 cores, `920` for 9.2 cores).
+    pub proc_cpu_pct: u16,
+    /// Child process live disk read throughput in bytes/second.
+    pub io_read_bps: u64,
+    /// Child process live disk write throughput in bytes/second.
+    pub io_write_bps: u64,
+    /// Child process physical memory footprint in bytes (Rule 50).
+    pub phys_footprint_bytes: u64,
+    /// Live thread count of the child process.
+    pub thread_count: u16,
+}
+
+impl RunTelemetry {
+    /// Zeroed telemetry snapshot.
+    pub const EMPTY: RunTelemetry = RunTelemetry {
+        core_busy_pct: [0; MAX_HUD_CORES],
+        core_count: 0,
+        proc_cpu_pct: 0,
+        io_read_bps: 0,
+        io_write_bps: 0,
+        phys_footprint_bytes: 0,
+        thread_count: 0,
+    };
+
+    /// Populates `core_busy_pct` from `samples` (`0..=100` per logical core).
+    ///
+    /// For servers with `> MAX_HUD_CORES` (e.g. 128 cores), consecutive cores are folded in clean
+    /// uniform buckets so every core contributes without exceeding [`MAX_HUD_CORES`].
+    pub fn set_core_busy_pct(&mut self, samples: &[u8]) {
+        if samples.is_empty() {
+            self.core_count = 0;
+            return;
+        }
+        if samples.len() <= MAX_HUD_CORES {
+            for (i, &pct) in samples.iter().enumerate() {
+                if let Some(dst) = self.core_busy_pct.get_mut(i) {
+                    *dst = pct.min(100);
+                }
+            }
+            self.core_count = u8::try_from(samples.len()).unwrap_or(MAX_HUD_CORES as u8);
+            return;
+        }
+        let step = samples.len().div_ceil(MAX_HUD_CORES);
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx < samples.len() && count < MAX_HUD_CORES {
+            let end = idx.saturating_add(step).min(samples.len());
+            if let Some(dst) = self.core_busy_pct.get_mut(count) {
+                *dst = bucket_avg_pct(samples.get(idx..end).unwrap_or(&[]));
+            }
+            count += 1;
+            idx = end;
+        }
+        self.core_count = u8::try_from(count).unwrap_or(MAX_HUD_CORES as u8);
+    }
+
+    /// Valid slice of per-core busy percentages.
+    pub fn cores(&self) -> &[u8] {
+        let len = usize::from(self.core_count).min(MAX_HUD_CORES);
+        &self.core_busy_pct[..len]
+    }
+
+    /// Rounded mean busy percentage (`0..=100`) across all reported logical cores.
+    pub fn cores_mean_pct(&self) -> u8 {
+        mean_pct_slice(self.cores())
+    }
+
+    /// Process aggregate CPU% normalized cleanly to machine percentage (`0..=100%`).
+    pub const fn normalized_proc_cpu_pct(&self) -> u8 {
+        let denom = if self.core_count > 0 { self.core_count as u32 } else { 1 };
+        let pct = (self.proc_cpu_pct as u32).saturating_add(denom / 2) / denom;
+        if pct > 100 { 100 } else { pct as u8 }
+    }
+
+    /// Effective machine-normalized CPU% (`0..=100%`) displayed on the header gauge and pushed
+    /// into the rolling CPU sparkline.
+    pub fn display_cpu_pct(&self) -> u8 {
+        if self.core_count > 0 {
+            let mean = self.cores_mean_pct();
+            if mean > 0 || self.proc_cpu_pct == 0 {
+                mean
+            } else {
+                self.normalized_proc_cpu_pct()
+            }
+        } else {
+            self.normalized_proc_cpu_pct()
+        }
+    }
+
+    /// Combined disk read + write throughput in bytes/second.
+    pub const fn io_total_bps(&self) -> u64 {
+        self.io_read_bps.saturating_add(self.io_write_bps)
+    }
+}
+
+impl Default for RunTelemetry {
+    fn default() -> RunTelemetry {
+        RunTelemetry::EMPTY
+    }
+}
+
+/// Fixed-capacity rolling history ring (`[u8; N]`) for live CPU% and Disk I/O sparklines.
+/// Zero heap allocation (Rule 18).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SparklineRing<const N: usize = SPARKLINE_LEN> {
+    buf: [u8; N],
+    head: u8,
+    len: u8,
+}
+
+impl<const N: usize> SparklineRing<N> {
+    /// Empty rolling ring.
+    pub const fn new() -> SparklineRing<N> {
+        SparklineRing { buf: [0u8; N], head: 0, len: 0 }
+    }
+
+    /// Appends `pct` (clamped to `0..=100`), evicting the oldest sample when full.
+    pub fn push(&mut self, pct: u8) {
+        if N == 0 {
+            return;
+        }
+        let val = pct.min(100);
+        let len = usize::from(self.len);
+        let head = usize::from(self.head);
+        if len < N {
+            let slot = (head + len) % N;
+            if let Some(dst) = self.buf.get_mut(slot) {
+                *dst = val;
+            }
+            self.len = u8::try_from(len + 1).unwrap_or(N as u8);
+        } else {
+            if let Some(dst) = self.buf.get_mut(head) {
+                *dst = val;
+            }
+            self.head = u8::try_from((head + 1) % N).unwrap_or(0);
+        }
+    }
+
+    /// Number of recorded samples (`0..=N`).
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether zero samples have been pushed.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the `idx`-th chronological sample (`0` = oldest, `len - 1` = newest), or `0` if
+    /// out of range.
+    pub const fn get(&self, idx: usize) -> u8 {
+        if N == 0 || idx >= (self.len as usize) {
+            return 0;
+        }
+        let slot = ((self.head as usize) + idx) % N;
+        self.buf[slot]
+    }
+
+    /// Whether any sample in the ring is non-zero.
+    pub fn any_nonzero(&self) -> bool {
+        let len = self.len();
+        for i in 0..len {
+            if self.get(i) > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Copies the chronological samples into the rightmost `len` slots of `out` (zero-padding on
+    /// the left when fewer than `out.len()` samples have arrived, or taking the newest `out.len()`
+    /// samples when `self.len() > out.len()`).
+    pub fn copy_recent_into(&self, out: &mut [u8]) {
+        for slot in out.iter_mut() {
+            *slot = 0;
+        }
+        let have = self.len();
+        let take = have.min(out.len());
+        let src_start = have.saturating_sub(take);
+        let dst_start = out.len().saturating_sub(take);
+        for i in 0..take {
+            if let Some(dst) = out.get_mut(dst_start + i) {
+                *dst = self.get(src_start + i);
+            }
+        }
+    }
+}
+
+impl<const N: usize> Default for SparklineRing<N> {
+    fn default() -> SparklineRing<N> {
+        SparklineRing::new()
+    }
 }
 
 /// Dimensions of a terminal or child PTY pane in character cells.
@@ -118,7 +396,7 @@ impl SplitGeometry {
         PaneSize { rows: self.top_rows, cols: self.term_cols }
     }
 
-    /// Number of worker rows available beneath the hairline divider (`dock_rows - 1`).
+    /// Number of worker/telemetry rows available beneath the hairline divider (`dock_rows - 1`).
     pub const fn worker_rows(self) -> usize {
         self.dock_rows.saturating_sub(1) as usize
     }
@@ -301,7 +579,6 @@ impl ActiveWorkerSlots {
     /// Marks `(worker_id, tier)` as actively compiling `symbol` since `now_ms`.
     pub fn begin_worker(&mut self, worker_id: u16, tier: JitTier, symbol: &str, now_ms: u64) {
         let entry = WorkerSlot::new(worker_id, tier, symbol, now_ms);
-        // Update in place if this `(worker_id, tier)` is already recorded.
         for slot in &mut self.slots {
             if let Some(existing) = slot
                 && existing.worker_id == worker_id
@@ -313,7 +590,6 @@ impl ActiveWorkerSlots {
             }
         }
         self.active_count = self.active_count.saturating_add(1);
-        // Insert into the first empty visible slot, or replace the newest slot when full.
         for slot in &mut self.slots {
             if slot.is_none() {
                 *slot = Some(entry);
@@ -449,16 +725,19 @@ pub struct SplitPaneOpts {
     pub dock_rows: u16,
     /// Zero-flash grace window in milliseconds (default [`SPLIT_GRACE_MS`]).
     pub grace_ms: u64,
+    /// Color theme for the live HUD (default [`Theme::GRUVBOX`]).
+    pub theme: Theme,
 }
 
 impl SplitPaneOpts {
-    /// Standard defaults for `caps` and `no_color`.
+    /// Standard defaults for `caps` and `no_color` (Gruvbox Material warm sunset theme).
     pub const fn new(caps: Caps, no_color: bool) -> SplitPaneOpts {
         SplitPaneOpts {
             caps,
             no_color,
             dock_rows: DEFAULT_DOCK_ROWS,
             grace_ms: SPLIT_GRACE_MS,
+            theme: Theme::GRUVBOX,
         }
     }
 }
@@ -476,7 +755,7 @@ impl SplitStep {
     const QUIET: SplitStep = SplitStep { child_winsize: None, emitted: false };
 }
 
-/// Sans-IO live split-pane coordinator over a bounded [`OutputRing`].
+/// Sans-IO live split-pane coordinator over a bounded [`OutputRing`] and rolling telemetry rings.
 pub struct SplitPane<const N: usize = OUTPUT_RING_CAP> {
     mode: SplitMode,
     caps: Caps,
@@ -484,10 +763,16 @@ pub struct SplitPane<const N: usize = OUTPUT_RING_CAP> {
     desired_dock_rows: u16,
     grace_ms: u64,
     began_ms: u64,
+    theme: Theme,
     geom: Option<SplitGeometry>,
     ring: OutputRing<N>,
+    telemetry: Option<RunTelemetry>,
+    telemetry_version: u64,
+    cpu_spark: SparklineRing<SPARKLINE_LEN>,
+    io_spark: SparklineRing<SPARKLINE_LEN>,
     last_dock_draw_ms: u64,
     last_dock_version: u64,
+    last_dock_telemetry_version: u64,
     last_dock_tenth: u64,
     dock_drawn: bool,
 }
@@ -508,10 +793,16 @@ impl<const N: usize> SplitPane<N> {
             desired_dock_rows: opts.dock_rows,
             grace_ms: opts.grace_ms,
             began_ms,
+            theme: opts.theme,
             geom,
             ring: OutputRing::new(),
+            telemetry: None,
+            telemetry_version: 0,
+            cpu_spark: SparklineRing::new(),
+            io_spark: SparklineRing::new(),
             last_dock_draw_ms: began_ms,
             last_dock_version: u64::MAX,
+            last_dock_telemetry_version: u64::MAX,
             last_dock_tenth: u64::MAX,
             dock_drawn: false,
         }
@@ -525,6 +816,34 @@ impl<const N: usize> SplitPane<N> {
     /// Active split geometry, or `None` in [`SplitMode::PassThrough`].
     pub const fn geometry(&self) -> Option<SplitGeometry> {
         self.geom
+    }
+
+    /// Active HUD color theme.
+    pub const fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Updates the HUD color theme dynamically (e.g. for live theme preview or hot reload).
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.telemetry_version = self.telemetry_version.wrapping_add(1);
+        }
+    }
+
+    /// Latest recorded execution telemetry sample, if any.
+    pub const fn telemetry(&self) -> Option<&RunTelemetry> {
+        self.telemetry.as_ref()
+    }
+
+    /// Rolling CPU% sparkline history ring.
+    pub const fn cpu_sparkline(&self) -> &SparklineRing<SPARKLINE_LEN> {
+        &self.cpu_spark
+    }
+
+    /// Rolling Disk I/O sparkline history ring.
+    pub const fn io_sparkline(&self) -> &SparklineRing<SPARKLINE_LEN> {
+        &self.io_spark
     }
 
     /// Initial child PTY window size to pass to `blaze_sys::tty::openpty`.
@@ -571,7 +890,6 @@ impl<const N: usize> SplitPane<N> {
                 if !expired && self.ring.try_push(bytes) {
                     return Ok(SplitStep::QUIET);
                 }
-                // Either grace expired or ring filled: activate split-pane and flush buffered + new bytes.
                 self.activate(now_ms, bytes, workers, terminal, sink)?;
                 Ok(SplitStep { child_winsize: None, emitted: true })
             }
@@ -590,15 +908,20 @@ impl<const N: usize> SplitPane<N> {
         }
     }
 
-    /// Advances time to `now_ms`: enters split-pane when the grace window expires, or refreshes
-    /// the bottom dock when active workers or the elapsed timer changed.
+    /// Advances time to `now_ms` with an optional fresh [`RunTelemetry`] sample: enters
+    /// split-pane when the grace window expires, updates rolling CPU/IO sparklines, and refreshes
+    /// the bottom dock when workers, telemetry, or the elapsed timer changed.
     pub fn on_tick(
         &mut self,
         now_ms: u64,
         workers: &ActiveWorkerSlots,
+        telemetry: Option<&RunTelemetry>,
         terminal: &Terminal,
         sink: &mut dyn SplitSink,
     ) -> Result<SplitStep, fmt::Error> {
+        if let Some(sample) = telemetry {
+            self.record_telemetry(sample);
+        }
         match self.mode {
             SplitMode::PassThrough | SplitMode::Finished => Ok(SplitStep::QUIET),
             SplitMode::Grace => {
@@ -670,29 +993,34 @@ impl<const N: usize> SplitPane<N> {
                 match next_geom {
                     Some(g) => {
                         self.geom = Some(g);
+                        let elapsed_ms = now_ms.saturating_sub(self.began_ms);
                         let mut out = SinkFmt(sink);
                         out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
                         if let Some(old) = old_geom {
                             write!(out, "\x1b[{};1H\x1b[J", old.dock_start)?;
                         }
                         write!(out, "\x1b[1;{}r", g.top_rows)?;
-                        encode_dock_rows(
-                            g,
-                            self.caps.unicode,
-                            now_ms.saturating_sub(self.began_ms),
+                        let ctx = DockRenderCtx {
+                            geom: g,
+                            unicode: self.caps.unicode,
+                            elapsed_ms,
                             workers,
+                            telemetry: self.telemetry.as_ref(),
+                            cpu_spark: &self.cpu_spark,
+                            io_spark: &self.io_spark,
+                            theme: self.theme,
                             terminal,
-                            &mut out,
-                        )?;
+                        };
+                        encode_dock_rows(&ctx, &mut out)?;
                         out.write_str("\x1b[0m\x1b[?7h\x1b8\x1b[?2026l")?;
                         self.last_dock_draw_ms = now_ms;
                         self.last_dock_version = workers.version();
-                        self.last_dock_tenth = now_ms.saturating_sub(self.began_ms) / 100;
+                        self.last_dock_telemetry_version = self.telemetry_version;
+                        self.last_dock_tenth = elapsed_ms / 100;
                         self.dock_drawn = true;
                         Ok(SplitStep { child_winsize: Some(g.child_size()), emitted: true })
                     }
                     None => {
-                        // Terminal shrank below minimum split height/width: cleanly leave split-pane.
                         if let Some(old) = old_geom {
                             encode_teardown(old, sink)?;
                         }
@@ -710,9 +1038,9 @@ impl<const N: usize> SplitPane<N> {
     }
 
     /// Finishes the run cleanly (child exit, `Ctrl-C`, or parent error):
-    /// - In [`SplitMode::Grace`]: flushes buffered child bytes verbatim with ZERO escape sequences!
+    /// - In [`SplitMode::Grace`]: flushes buffered child bytes verbatim with ZERO escape sequences.
     /// - In [`SplitMode::Active`]: clears ONLY the bottom dock rows (`\x1b[<dock_start>;1H\x1b[J`),
-    ///   resets `DECSTBM` (`\x1b[r`), and restores cursor to the end of child output!
+    ///   resets `DECSTBM` (`\x1b[r`), and restores cursor to the end of child output.
     pub fn on_exit(&mut self, sink: &mut dyn SplitSink) -> Result<SplitStep, fmt::Error> {
         let step = match self.mode {
             SplitMode::Grace => {
@@ -732,6 +1060,13 @@ impl<const N: usize> SplitPane<N> {
         };
         self.mode = SplitMode::Finished;
         Ok(step)
+    }
+
+    fn record_telemetry(&mut self, sample: &RunTelemetry) {
+        self.telemetry = Some(*sample);
+        self.cpu_spark.push(sample.display_cpu_pct());
+        self.io_spark.push(io_bps_to_pct(sample.io_total_bps()));
+        self.telemetry_version = self.telemetry_version.wrapping_add(1);
     }
 
     fn flush_ring_raw(&mut self, sink: &mut dyn SplitSink) -> Result<bool, fmt::Error> {
@@ -797,7 +1132,9 @@ impl<const N: usize> SplitPane<N> {
             return false;
         }
         let tenth = now_ms.saturating_sub(self.began_ms) / 100;
-        workers.version() != self.last_dock_version || tenth != self.last_dock_tenth
+        workers.version() != self.last_dock_version
+            || self.telemetry_version != self.last_dock_telemetry_version
+            || tenth != self.last_dock_tenth
     }
 
     fn draw_dock(
@@ -813,14 +1150,39 @@ impl<const N: usize> SplitPane<N> {
         let elapsed_ms = now_ms.saturating_sub(self.began_ms);
         let mut out = SinkFmt(sink);
         out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
-        encode_dock_rows(geom, self.caps.unicode, elapsed_ms, workers, terminal, &mut out)?;
+        let ctx = DockRenderCtx {
+            geom,
+            unicode: self.caps.unicode,
+            elapsed_ms,
+            workers,
+            telemetry: self.telemetry.as_ref(),
+            cpu_spark: &self.cpu_spark,
+            io_spark: &self.io_spark,
+            theme: self.theme,
+            terminal,
+        };
+        encode_dock_rows(&ctx, &mut out)?;
         out.write_str("\x1b[0m\x1b[?7h\x1b8\x1b[?2026l")?;
         self.last_dock_draw_ms = now_ms;
         self.last_dock_version = workers.version();
+        self.last_dock_telemetry_version = self.telemetry_version;
         self.last_dock_tenth = elapsed_ms / 100;
         self.dock_drawn = true;
         Ok(())
     }
+}
+
+/// Read-only render context passed across pure dock encoders.
+struct DockRenderCtx<'a> {
+    geom: SplitGeometry,
+    unicode: bool,
+    elapsed_ms: u64,
+    workers: &'a ActiveWorkerSlots,
+    telemetry: Option<&'a RunTelemetry>,
+    cpu_spark: &'a SparklineRing<SPARKLINE_LEN>,
+    io_spark: &'a SparklineRing<SPARKLINE_LEN>,
+    theme: Theme,
+    terminal: &'a Terminal,
 }
 
 /// Emits synchronized scrollback-preserving teardown: clears ONLY the dock rows
@@ -837,201 +1199,829 @@ fn encode_teardown(geom: SplitGeometry, sink: &mut dyn SplitSink) -> fmt::Result
 
 /// Renders all bottom dock rows strictly inside `geom.dock_start..=geom.term_rows`, clamped to
 /// `geom.term_cols - 1` display columns via `blaze_unicode` with EL (`\x1b[K`) clearing.
-fn encode_dock_rows(
-    geom: SplitGeometry,
-    unicode: bool,
-    elapsed_ms: u64,
-    workers: &ActiveWorkerSlots,
-    terminal: &Terminal,
-    out: &mut dyn fmt::Write,
-) -> fmt::Result {
-    let budget = usize::from(geom.term_cols).saturating_sub(1);
-    // Row 0 of dock: crisp hairline divider (`─── blaze jit · 4/18 workers · 412 syms · 1.2s ───`).
-    write!(out, "\x1b[{};1H", geom.dock_start)?;
-    encode_divider_row(budget, unicode, elapsed_ms, workers, terminal, out)?;
+fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::Result {
+    let budget = usize::from(ctx.geom.term_cols).saturating_sub(1);
+
+    // Row 0: themed hairline divider with live CPU gauge, per-core block strip, IO, MEM, syms, timer.
+    write!(out, "\x1b[{};1H", ctx.geom.dock_start)?;
+    encode_divider_row(ctx, budget, out)?;
     out.write_str("\x1b[K")?;
 
-    // Remaining dock rows: active worker slots (`[jit]` / `[sota]`), or calm idle summary.
-    let visible = workers.visible_slots();
+    // Remaining rows: active JIT/SOTA workers + right-aligned sparklines, or live execution line.
+    let visible = ctx.workers.visible_slots();
     let mut visible_count = 0usize;
     for slot in &visible {
         if slot.is_some() {
             visible_count += 1;
         }
     }
-    let worker_rows = geom.worker_rows();
+    let worker_rows = ctx.geom.worker_rows();
     for row_idx in 0..worker_rows {
-        let term_row = geom.dock_start.saturating_add(1).saturating_add(row_idx as u16);
+        let term_row = ctx.geom.dock_start.saturating_add(1).saturating_add(row_idx as u16);
         write!(out, "\x1b[{term_row};1H")?;
         if let Some(slot) = visible.get(row_idx).and_then(|s| *s) {
-            encode_worker_row(budget, unicode, &slot, terminal, out)?;
-        } else if row_idx == 0 && visible_count == 0 {
-            encode_idle_row(budget, unicode, workers, terminal, out)?;
+            encode_worker_row(ctx, budget, row_idx, &slot, out)?;
+        } else if visible_count == 0 {
+            if row_idx == 0 {
+                if let Some(telem) = ctx.telemetry {
+                    encode_running_telemetry_row(ctx, telem, budget, out)?;
+                } else {
+                    encode_idle_row(ctx, budget, out)?;
+                }
+            } else if row_idx == 1 && ctx.telemetry.is_some() {
+                let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
+                if total_syms > 0 {
+                    encode_jit_idle_secondary_row(ctx, budget, out)?;
+                }
+            }
+        } else if row_idx == visible_count
+            && let Some(telem) = ctx.telemetry
+        {
+            encode_running_telemetry_row(ctx, telem, budget, out)?;
         }
         out.write_str("\x1b[K")?;
     }
     Ok(())
 }
 
-fn encode_divider_row(
-    budget: usize,
-    unicode: bool,
-    elapsed_ms: u64,
-    workers: &ActiveWorkerSlots,
-    terminal: &Terminal,
-    out: &mut dyn fmt::Write,
-) -> fmt::Result {
+/// Renders Row 0 (hairline divider) strictly within `budget` columns, progressively shedding
+/// optional telemetry chips on narrow terminals so it never wraps or truncates mid-token.
+fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt::Write) -> fmt::Result {
     if budget == 0 {
         return Ok(());
     }
-    let rule_char = if unicode { '─' } else { '-' };
-    let sep = if unicode { " · " } else { " - " };
+    let rule_char = if ctx.unicode { '─' } else { '-' };
+    let sep = if ctx.unicode { " · " } else { " - " };
+    let sep_w = columns(sep);
 
-    let mut header = LineBuf::<160>::new();
-    let _ = header.write_str(" blaze jit");
-    if workers.total_workers() > 0 {
-        let _ = write!(header, "{sep}{}/{} workers", workers.active_count(), workers.total_workers());
-    } else if workers.active_count() > 0 {
-        let _ = write!(header, "{sep}{} active", workers.active_count());
-    }
-    let total_syms = workers.compiled_syms().saturating_add(workers.sota_syms());
-    if total_syms > 0 {
-        let _ = write!(header, "{sep}{total_syms} syms");
-    }
-    let _ = header.write_str(sep);
-    write_compact_timer(&mut header, elapsed_ms)?;
-    let _ = header.write_char(' ');
+    // Pre-format compact timer (` · 11.6s `).
+    let mut timer_buf = LineBuf::<16>::new();
+    let _ = write_compact_timer(&mut timer_buf, ctx.elapsed_ms);
+    let timer_str = timer_buf.as_str();
+    let timer_w = sep_w + columns(timer_str) + 1; // sep + timer + trailing space
 
-    let lead_cols = 3usize.min(budget);
-    let mut used = write_rule_run(out, terminal, rule_char, lead_cols)?;
-    let rem = budget.saturating_sub(used);
-    if rem == 0 {
-        return Ok(());
-    }
+    let lead_cols = if budget >= 24 { 3 } else { 1 };
+    let mut used = write_rule_run(out, ctx.theme, ctx.terminal, rule_char, lead_cols)?;
 
-    // Paint `" blaze jit"` with accent, rest of stats dim/number, then trailing hairline rule.
-    let text = header.as_str();
     let title = " blaze jit";
-    if text.starts_with(title) && columns(title) <= rem {
-        let title_w = columns(title);
-        painted(out, terminal, Token::Running, title)?;
+    let title_w = columns(title);
+    if used + title_w <= budget {
+        ctx.theme
+            .write_styled(out, ctx.terminal, ctx.theme.accent, Token::Running, true, title)?;
         used += title_w;
-        let rest = &text[title.len()..];
-        let rest_room = budget.saturating_sub(used);
-        if rest_room > 0 {
-            let sgr = terminal.sgr(Token::Dim);
-            if !sgr.is_empty() {
-                write!(out, "\x1b[{sgr}m")?;
-            }
-            used += fitting(out, rest, rest_room)?;
-            if !sgr.is_empty() {
-                out.write_str("\x1b[0m")?;
+    } else {
+        used += fitting(out, title, budget.saturating_sub(used))?;
+        return fill_trailing_rule(out, ctx.theme, ctx.terminal, rule_char, budget, used);
+    }
+
+    // Reserve room for timer if it fits; on ultra-narrow terminals (< 22 cols) we may fit timer alone.
+    let show_timer = used + timer_w <= budget;
+    let reserve_end = if show_timer { timer_w } else { 0 };
+    let avail = |u: usize| budget.saturating_sub(u).saturating_sub(reserve_end);
+
+    // Segment 1: active JIT worker ratio (`2/18 workers`) when actively compiling or pre-telemetry.
+    let show_workers_chip = ctx.workers.active_count() > 0
+        || (ctx.telemetry.is_none() && ctx.workers.total_workers() > 0);
+    if show_workers_chip {
+        let mut wbuf = LineBuf::<32>::new();
+        if ctx.workers.total_workers() > 0 {
+            let _ = write!(wbuf, "{}/{} workers", ctx.workers.active_count(), ctx.workers.total_workers());
+        } else if ctx.workers.active_count() > 0 {
+            let _ = write!(wbuf, "{} active", ctx.workers.active_count());
+        }
+        let ws = wbuf.as_str();
+        let ww = sep_w + columns(ws);
+        if !ws.is_empty() && ww <= avail(used) {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, ws)?;
+            used += ww;
+        }
+    }
+
+    // Segment 2 & 3: CPU horizontal gauge (`CPU [█████░░] 84%`) + per-core block meter (`C ▁▃▇█...`).
+    if let Some(telem) = ctx.telemetry {
+        let cpu_pct = telem.display_cpu_pct();
+        let mut pct_buf = LineBuf::<8>::new();
+        let _ = write!(pct_buf, "{cpu_pct}%");
+        let pct_str = pct_buf.as_str();
+        let pct_w = pct_str.len();
+
+        // Full horizontal gauge: ` · CPU [█████░░] 84%`
+        let full_cpu_w = sep_w + 4 + (CPU_GAUGE_CELLS + 2) + 1 + pct_w;
+        // Compact CPU: ` · CPU 84%`
+        let short_cpu_w = sep_w + 4 + pct_w;
+        if full_cpu_w <= avail(used) {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "CPU ")?;
+            write_cpu_gauge(out, ctx.theme, ctx.terminal, ctx.unicode, cpu_pct, CPU_GAUGE_CELLS)?;
+            out.write_char(' ')?;
+            ctx.theme.write_styled(
+                out,
+                ctx.terminal,
+                ctx.theme.thermal_color(cpu_pct),
+                Theme::thermal_token(cpu_pct),
+                true,
+                pct_str,
+            )?;
+            used += full_cpu_w;
+        } else if short_cpu_w <= avail(used) {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "CPU ")?;
+            ctx.theme.write_styled(
+                out,
+                ctx.terminal,
+                ctx.theme.thermal_color(cpu_pct),
+                Theme::thermal_token(cpu_pct),
+                true,
+                pct_str,
+            )?;
+            used += short_cpu_w;
+        }
+
+        // Per-core vertical block meter: ` · C ▁▃▇██▇▆▅██▇▃██▇███`
+        let cores = telem.cores();
+        if !cores.is_empty() {
+            let room_for_cells = avail(used).saturating_sub(sep_w + 2); // ` · C `
+            let max_cells = room_for_cells.min(MAX_CORE_BAR_CELLS);
+            let preferred_group = if cores.len() <= MAX_CORE_BAR_CELLS { 1 } else { 2 };
+            let min_cells = cores.len().min(8);
+            if max_cells >= min_cells {
+                let group = choose_core_group(cores.len(), max_cells).max(preferred_group);
+                let cells = cores.len().div_ceil(group).min(max_cells);
+                let w = sep_w + 2 + cells;
+                if cells > 0 && w <= avail(used) {
+                    write_sep(out, ctx.theme, ctx.terminal, sep)?;
+                    ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "C ")?;
+                    write_per_core_strip(out, ctx.theme, ctx.terminal, ctx.unicode, cores, group, cells)?;
+                    used += w;
+                }
             }
         }
-    } else {
-        used += fitting(out, text, rem)?;
+
+        // Segment 4: Disk I/O throughput (` · IO 479 MB/s`) when non-zero.
+        let io_total = telem.io_total_bps();
+        if io_total > 0 {
+            let mut io_buf = LineBuf::<20>::new();
+            let _ = write_rate_bps(&mut io_buf, io_total);
+            let io_str = io_buf.as_str();
+            let io_w = sep_w + 3 + io_str.len(); // ` · IO <rate>`
+            if io_w <= avail(used) {
+                let io_pct = io_bps_to_pct(io_total);
+                write_sep(out, ctx.theme, ctx.terminal, sep)?;
+                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "IO ")?;
+                ctx.theme.write_styled(
+                    out,
+                    ctx.terminal,
+                    ctx.theme.thermal_color(io_pct),
+                    Theme::thermal_token(io_pct),
+                    false,
+                    io_str,
+                )?;
+                used += io_w;
+            }
+        }
+
+        // Segment 5: Physical memory footprint (` · MEM 68 MB`, Rule 50).
+        if telem.phys_footprint_bytes > 0 {
+            let mut mem_buf = LineBuf::<16>::new();
+            let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+            let mem_str = mem_buf.as_str();
+            let mem_w = sep_w + 4 + mem_str.len(); // ` · MEM <size>`
+            if mem_w <= avail(used) {
+                write_sep(out, ctx.theme, ctx.terminal, sep)?;
+                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "MEM ")?;
+                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_str)?;
+                used += mem_w;
+            }
+        }
     }
-    let trail = budget.saturating_sub(used);
-    if trail > 0 {
-        let _ = write_rule_run(out, terminal, rule_char, trail)?;
+
+    // Segment 6: Compiled / optimized symbol counters (` · 32 syms (32 sota)` -> fallback ` · 32 syms`).
+    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
+    if total_syms > 0 {
+        let mut sym_main = LineBuf::<20>::new();
+        let _ = write!(sym_main, "{total_syms} syms");
+        let sym_s = sym_main.as_str();
+        let mut sota_tag = LineBuf::<20>::new();
+        if ctx.workers.sota_syms() > 0 {
+            let _ = write!(sota_tag, " ({} sota)", ctx.workers.sota_syms());
+        }
+        let sota_s = sota_tag.as_str();
+        let full_w = sep_w + sym_s.len() + sota_s.len();
+        let short_w = sep_w + sym_s.len();
+        if !sota_s.is_empty() && full_w <= avail(used) {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Dim, false, sym_s)?;
+            ctx.theme
+                .write_styled(out, ctx.terminal, ctx.theme.accent_alt, Token::Waiting, false, sota_s)?;
+            used += full_w;
+        } else if short_w <= avail(used) {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Dim, false, sym_s)?;
+            used += short_w;
+        }
     }
-    Ok(())
+
+    // Segment 7: Compact elapsed timer (` · 11.6s `).
+    if show_timer && used + timer_w <= budget {
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, timer_str)?;
+        out.write_char(' ')?;
+        used += timer_w;
+    } else if used + 1 <= budget {
+        out.write_char(' ')?;
+        used += 1;
+    }
+
+    fill_trailing_rule(out, ctx.theme, ctx.terminal, rule_char, budget, used)
 }
 
+/// Renders one active `[jit]`/`[sota]` worker row on the left, paired with a right-aligned dense
+/// thermal sparkline or live I/O + memory summary chip when terminal width permits.
 fn encode_worker_row(
+    ctx: &DockRenderCtx<'_>,
     budget: usize,
-    unicode: bool,
+    row_idx: usize,
     slot: &WorkerSlot,
-    terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     if budget == 0 {
         return Ok(());
     }
+    let sep = if ctx.unicode { " · " } else { " - " };
+    let sep_w = columns(sep);
+
+    // Decide optional right-aligned telemetry chip while reserving >= 28 cols for the left symbol.
+    const MIN_LEFT_FOR_CHIP: usize = 28;
+    enum RightChip {
+        None,
+        CpuAndIoSpark,
+        CpuSparkOnly,
+        IoReadWriteMem,
+        ThreadsAndMem,
+    }
+
+    let (chip, right_w) = match (ctx.telemetry, row_idx) {
+        (Some(_), 0) => {
+            // `cpu <10> · io <8>` -> 4 + 10 + sep_w + 3 + 8 = 25 + sep_w
+            let full_w = 4 + SPARKLINE_LEN + sep_w + 3 + 8;
+            // `cpu <10>` -> 14
+            let cpu_only_w = 4 + SPARKLINE_LEN;
+            if budget >= MIN_LEFT_FOR_CHIP + 2 + full_w {
+                (RightChip::CpuAndIoSpark, full_w)
+            } else if budget >= MIN_LEFT_FOR_CHIP + 2 + cpu_only_w {
+                (RightChip::CpuSparkOnly, cpu_only_w)
+            } else {
+                (RightChip::None, 0)
+            }
+        }
+        (Some(telem), 1) => {
+            let mut rw_buf = LineBuf::<64>::new();
+            let _ = format_rw_mem_chip(&mut rw_buf, telem, sep);
+            let full_w = columns(rw_buf.as_str());
+            let mut tm_buf = LineBuf::<32>::new();
+            let _ = format_thr_mem_chip(&mut tm_buf, telem, sep);
+            let short_w = columns(tm_buf.as_str());
+            if full_w > 0 && budget >= MIN_LEFT_FOR_CHIP + 2 + full_w {
+                (RightChip::IoReadWriteMem, full_w)
+            } else if short_w > 0 && budget >= MIN_LEFT_FOR_CHIP + 2 + short_w {
+                (RightChip::ThreadsAndMem, short_w)
+            } else {
+                (RightChip::None, 0)
+            }
+        }
+        _ => (RightChip::None, 0),
+    };
+
+    let left_budget = if right_w > 0 { budget.saturating_sub(right_w + 2) } else { budget };
+
     let badge = slot.tier.badge();
-    let badge_token = match slot.tier {
-        JitTier::Jit => Token::Running,
-        JitTier::Sota => Token::Waiting,
+    let (badge_rgb, badge_token) = match slot.tier {
+        JitTier::Jit => (ctx.theme.accent, Token::Running),
+        JitTier::Sota => (ctx.theme.accent_alt, Token::Waiting),
     };
     let lead = "  ";
     let head_w = columns(lead) + columns(badge);
-    if head_w >= budget {
-        let mut used = fitting(out, lead, budget)?;
-        used += fitting(out, badge, budget.saturating_sub(used))?;
-        let _ = used;
-        return Ok(());
-    }
-    out.write_str(lead)?;
-    painted(out, terminal, badge_token, badge)?;
-    let room = budget.saturating_sub(head_w + 1);
-    if room == 0 {
-        return Ok(());
-    }
-    out.write_char(' ')?;
-    let label = slot.label();
-    let ellipsis = if unicode { "…" } else { "..." };
-    let code = terminal.sgr(Token::Code);
-    if !code.is_empty() {
-        write!(out, "\x1b[{code}m")?;
-    }
-    if slot.is_cut() && room > columns(ellipsis) {
-        out.write_str(ellipsis)?;
-        let _ = fitting(out, label.trim_start_matches(':'), room.saturating_sub(columns(ellipsis)))?;
+    let mut left_used = 0usize;
+    if head_w >= left_budget {
+        left_used += fitting(out, lead, left_budget)?;
+        left_used += fitting(out, badge, left_budget.saturating_sub(left_used))?;
     } else {
-        fit_symbol_tail(out, label, room, ellipsis)?;
+        out.write_str(lead)?;
+        ctx.theme.write_styled(out, ctx.terminal, badge_rgb, badge_token, true, badge)?;
+        left_used += head_w;
+        let room = left_budget.saturating_sub(left_used + 1);
+        if room > 0 {
+            out.write_char(' ')?;
+            left_used += 1;
+            let label = slot.label();
+            let ellipsis = if ctx.unicode { "…" } else { "..." };
+            let styled = ctx
+                .theme
+                .write_fg(out, ctx.terminal, ctx.theme.text, Token::Code, false)?;
+            if slot.is_cut() && room > columns(ellipsis) {
+                out.write_str(ellipsis)?;
+                left_used += columns(ellipsis);
+                left_used += fitting(
+                    out,
+                    label.trim_start_matches(':'),
+                    room.saturating_sub(columns(ellipsis)),
+                )?;
+            } else {
+                left_used += fit_symbol_tail(out, label, room, ellipsis)?;
+            }
+            if styled {
+                out.write_str("\x1b[0m")?;
+            }
+        }
     }
-    if !code.is_empty() {
-        out.write_str("\x1b[0m")?;
+
+    if right_w > 0 && left_used + 2 + right_w <= budget {
+        let pad = budget.saturating_sub(left_used + right_w);
+        for _ in 0..pad {
+            out.write_char(' ')?;
+        }
+        match chip {
+            RightChip::CpuAndIoSpark => {
+                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
+                write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.cpu_spark, SPARKLINE_LEN)?;
+                write_sep(out, ctx.theme, ctx.terminal, sep)?;
+                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "io ")?;
+                write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.io_spark, 8)?;
+            }
+            RightChip::CpuSparkOnly => {
+                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
+                write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.cpu_spark, SPARKLINE_LEN)?;
+            }
+            RightChip::IoReadWriteMem => {
+                if let Some(telem) = ctx.telemetry {
+                    write_rw_mem_styled(out, ctx, telem, sep)?;
+                }
+            }
+            RightChip::ThreadsAndMem => {
+                if let Some(telem) = ctx.telemetry {
+                    write_thr_mem_styled(out, ctx, telem, sep)?;
+                }
+            }
+            RightChip::None => {}
+        }
     }
     Ok(())
 }
 
-fn encode_idle_row(
+/// Renders the live execution telemetry line when JIT workers are idle (or in a spare row):
+/// `  running · 14 thr · cpu ▁▂▄▆██▇█▇█ · io ▁▃▆██▇█▆ · R 479 MB/s · W 0 B/s · mem 68 MB`
+/// Progressively sheds lower-priority segments cleanly so it strictly fits `budget` columns.
+fn encode_running_telemetry_row(
+    ctx: &DockRenderCtx<'_>,
+    telem: &RunTelemetry,
     budget: usize,
-    unicode: bool,
-    workers: &ActiveWorkerSlots,
-    terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     if budget == 0 {
         return Ok(());
     }
-    let sep = if unicode { " · " } else { " - " };
+    let sep = if ctx.unicode { " · " } else { " - " };
+    let sep_w = columns(sep);
+    let mut used = 0usize;
+
+    // Lead + `running`
+    let lead = "  ";
+    if budget < 2 {
+        return Ok(());
+    }
+    out.write_str(lead)?;
+    used += 2;
+
+    let status = "running";
+    if used + status.len() <= budget {
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.ok, Token::Success, true, status)?;
+        used += status.len();
+    } else {
+        let _ = fitting(out, status, budget.saturating_sub(used))?;
+        return Ok(());
+    }
+
+    // ` · 14 thr`
+    if telem.thread_count > 0 {
+        let mut thr_buf = LineBuf::<16>::new();
+        let _ = write!(thr_buf, "{} thr", telem.thread_count);
+        let ts = thr_buf.as_str();
+        if used + sep_w + ts.len() <= budget {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, ts)?;
+            used += sep_w + ts.len();
+        }
+    }
+
+    // ` · cpu ▁▂▄▆██▇█▇█` (or compact ` · cpu 84%` if too narrow)
+    let cpu_pct = telem.display_cpu_pct();
+    let cpu_spark_cells = if budget >= 68 { SPARKLINE_LEN } else { 8 };
+    let full_cpu_w = sep_w + 4 + cpu_spark_cells;
+    let mut pct_buf = LineBuf::<8>::new();
+    let _ = write!(pct_buf, "{cpu_pct}%");
+    let compact_cpu_w = sep_w + 4 + pct_buf.as_str().len();
+    if used + full_cpu_w <= budget {
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
+        write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.cpu_spark, cpu_spark_cells)?;
+        used += full_cpu_w;
+    } else if used + compact_cpu_w <= budget {
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
+        ctx.theme.write_styled(
+            out,
+            ctx.terminal,
+            ctx.theme.thermal_color(cpu_pct),
+            Theme::thermal_token(cpu_pct),
+            false,
+            pct_buf.as_str(),
+        )?;
+        used += compact_cpu_w;
+    }
+
+    // ` · io ▁▃▆██▇█▆`
+    let io_spark_cells = 8usize;
+    let io_graph_w = sep_w + 3 + io_spark_cells;
+    if used + io_graph_w <= budget {
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "io ")?;
+        write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.io_spark, io_spark_cells)?;
+        used += io_graph_w;
+    }
+
+    // ` · R 479 MB/s · W 0 B/s` (or compact ` (R 479M W 0)` when tighter)
+    let mut r_full = LineBuf::<16>::new();
+    let _ = write_rate_bps(&mut r_full, telem.io_read_bps);
+    let mut w_full = LineBuf::<16>::new();
+    let _ = write_rate_bps(&mut w_full, telem.io_write_bps);
+    let rw_full_w = sep_w + 2 + r_full.as_str().len() + sep_w + 2 + w_full.as_str().len();
+
+    let mut r_short = LineBuf::<12>::new();
+    let _ = write_rate_compact(&mut r_short, telem.io_read_bps);
+    let mut w_short = LineBuf::<12>::new();
+    let _ = write_rate_compact(&mut w_short, telem.io_write_bps);
+    // ` (R 479M W 0)`
+    let rw_short_w = 4 + r_short.as_str().len() + 3 + w_short.as_str().len() + 1;
+
+    if used + rw_full_w <= budget {
+        let r_pct = io_bps_to_pct(telem.io_read_bps);
+        let w_pct = io_bps_to_pct(telem.io_write_bps);
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "R ")?;
+        ctx.theme.write_styled(
+            out,
+            ctx.terminal,
+            if telem.io_read_bps > 0 { ctx.theme.thermal_color(r_pct) } else { ctx.theme.muted },
+            if telem.io_read_bps > 0 { Theme::thermal_token(r_pct) } else { Token::Dim },
+            false,
+            r_full.as_str(),
+        )?;
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "W ")?;
+        ctx.theme.write_styled(
+            out,
+            ctx.terminal,
+            if telem.io_write_bps > 0 { ctx.theme.thermal_color(w_pct) } else { ctx.theme.muted },
+            if telem.io_write_bps > 0 { Theme::thermal_token(w_pct) } else { Token::Dim },
+            false,
+            w_full.as_str(),
+        )?;
+        used += rw_full_w;
+    } else if used + rw_short_w <= budget {
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.border, Token::Dim, false, " (")?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "R ")?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, r_short.as_str())?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, " W ")?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, w_short.as_str())?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.border, Token::Dim, false, ")")?;
+        used += rw_short_w;
+    }
+
+    // ` · mem 68 MB`
+    if telem.phys_footprint_bytes > 0 {
+        let mut mem_buf = LineBuf::<16>::new();
+        let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+        let mem_s = mem_buf.as_str();
+        let mem_w = sep_w + 4 + mem_s.len();
+        if used + mem_w <= budget {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "mem ")?;
+            ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_s)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_idle_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt::Write) -> fmt::Result {
+    if budget == 0 {
+        return Ok(());
+    }
+    let sep = if ctx.unicode { " · " } else { " - " };
     let mut line = LineBuf::<96>::new();
-    let total_syms = workers.compiled_syms().saturating_add(workers.sota_syms());
-    if workers.sota_syms() > 0 {
-        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} sota)", workers.sota_syms());
+    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
+    if ctx.workers.sota_syms() > 0 {
+        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} sota)", ctx.workers.sota_syms());
     } else if total_syms > 0 {
         let _ = write!(line, "  idle{sep}{total_syms} syms ready");
     } else {
         let _ = line.write_str("  idle");
     }
-    let sgr = terminal.sgr(Token::Dim);
-    if !sgr.is_empty() {
-        write!(out, "\x1b[{sgr}m")?;
-    }
+    let styled = ctx.theme.write_fg(out, ctx.terminal, ctx.theme.muted, Token::Dim, false)?;
     let _ = fitting(out, line.as_str(), budget)?;
-    if !sgr.is_empty() {
+    if styled {
         out.write_str("\x1b[0m")?;
     }
     Ok(())
 }
 
-fn write_rule_run(out: &mut dyn fmt::Write, terminal: &Terminal, ch: char, count: usize) -> Result<usize, fmt::Error> {
+fn encode_jit_idle_secondary_row(
+    ctx: &DockRenderCtx<'_>,
+    budget: usize,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
+    if budget == 0 {
+        return Ok(());
+    }
+    let sep = if ctx.unicode { " · " } else { " - " };
+    let mut line = LineBuf::<96>::new();
+    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
+    if ctx.workers.sota_syms() > 0 {
+        let _ = write!(line, "  jit idle{sep}{total_syms} syms ready ({} sota)", ctx.workers.sota_syms());
+    } else {
+        let _ = write!(line, "  jit idle{sep}{total_syms} syms ready");
+    }
+    let styled = ctx.theme.write_fg(out, ctx.terminal, ctx.theme.muted, Token::Dim, false)?;
+    let _ = fitting(out, line.as_str(), budget)?;
+    if styled {
+        out.write_str("\x1b[0m")?;
+    }
+    Ok(())
+}
+
+fn format_rw_mem_chip(buf: &mut LineBuf<64>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
+    buf.write_str("R ")?;
+    write_rate_bps(buf, telem.io_read_bps)?;
+    buf.write_str(sep)?;
+    buf.write_str("W ")?;
+    write_rate_bps(buf, telem.io_write_bps)?;
+    if telem.phys_footprint_bytes > 0 {
+        buf.write_str(sep)?;
+        buf.write_str("mem ")?;
+        write_bytes_human(buf, telem.phys_footprint_bytes)?;
+    }
+    Ok(())
+}
+
+fn write_rw_mem_styled(
+    out: &mut dyn fmt::Write,
+    ctx: &DockRenderCtx<'_>,
+    telem: &RunTelemetry,
+    sep: &str,
+) -> fmt::Result {
+    let mut r_buf = LineBuf::<16>::new();
+    let _ = write_rate_bps(&mut r_buf, telem.io_read_bps);
+    let mut w_buf = LineBuf::<16>::new();
+    let _ = write_rate_bps(&mut w_buf, telem.io_write_bps);
+    let r_pct = io_bps_to_pct(telem.io_read_bps);
+    let w_pct = io_bps_to_pct(telem.io_write_bps);
+
+    ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "R ")?;
+    ctx.theme.write_styled(
+        out,
+        ctx.terminal,
+        if telem.io_read_bps > 0 { ctx.theme.thermal_color(r_pct) } else { ctx.theme.muted },
+        if telem.io_read_bps > 0 { Theme::thermal_token(r_pct) } else { Token::Dim },
+        false,
+        r_buf.as_str(),
+    )?;
+    write_sep(out, ctx.theme, ctx.terminal, sep)?;
+    ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "W ")?;
+    ctx.theme.write_styled(
+        out,
+        ctx.terminal,
+        if telem.io_write_bps > 0 { ctx.theme.thermal_color(w_pct) } else { ctx.theme.muted },
+        if telem.io_write_bps > 0 { Theme::thermal_token(w_pct) } else { Token::Dim },
+        false,
+        w_buf.as_str(),
+    )?;
+    if telem.phys_footprint_bytes > 0 {
+        let mut mem_buf = LineBuf::<16>::new();
+        let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+        write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "mem ")?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_buf.as_str())?;
+    }
+    Ok(())
+}
+
+fn format_thr_mem_chip(buf: &mut LineBuf<32>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
+    let mut any = false;
+    if telem.thread_count > 0 {
+        write!(buf, "{} thr", telem.thread_count)?;
+        any = true;
+    }
+    if telem.phys_footprint_bytes > 0 {
+        if any {
+            buf.write_str(sep)?;
+        }
+        buf.write_str("mem ")?;
+        write_bytes_human(buf, telem.phys_footprint_bytes)?;
+    }
+    Ok(())
+}
+
+fn write_thr_mem_styled(
+    out: &mut dyn fmt::Write,
+    ctx: &DockRenderCtx<'_>,
+    telem: &RunTelemetry,
+    sep: &str,
+) -> fmt::Result {
+    let mut any = false;
+    if telem.thread_count > 0 {
+        let mut thr_buf = LineBuf::<16>::new();
+        let _ = write!(thr_buf, "{} thr", telem.thread_count);
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, thr_buf.as_str())?;
+        any = true;
+    }
+    if telem.phys_footprint_bytes > 0 {
+        if any {
+            write_sep(out, ctx.theme, ctx.terminal, sep)?;
+        }
+        let mut mem_buf = LineBuf::<16>::new();
+        let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "mem ")?;
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_buf.as_str())?;
+    }
+    Ok(())
+}
+
+/// Renders a `btop`-style horizontal thermal-gradient CPU bar (`[█████░░]`).
+fn write_cpu_gauge(
+    out: &mut dyn fmt::Write,
+    theme: Theme,
+    terminal: &Terminal,
+    unicode: bool,
+    pct: u8,
+    width: usize,
+) -> fmt::Result {
+    let clamped = pct.min(100);
+    let filled = if clamped == 0 {
+        0
+    } else {
+        ((usize::from(clamped) * width + 50) / 100).max(1).min(width)
+    };
+    let fill_ch = if unicode { '█' } else { '#' };
+    let empty_ch = if unicode { '░' } else { '.' };
+
+    theme.write_styled(out, terminal, theme.border, Token::Dim, false, "[")?;
+    let mut painter = CellPainter::new(theme, terminal);
+    for i in 0..width {
+        if i < filled {
+            let pos_pct = (((i + 1) * 100) / width).min(100) as u8;
+            painter.emit(out, pos_pct, fill_ch)?;
+        } else {
+            painter.emit(out, 0, empty_ch)?;
+        }
+    }
+    painter.finish(out)?;
+    theme.write_styled(out, terminal, theme.border, Token::Dim, false, "]")
+}
+
+/// Renders the per-core vertical block strip (`▁▃▇██▇▆▅██▇▃██▇███`) with cell-by-cell thermal
+/// gradient coloring and SGR coalescing.
+fn write_per_core_strip(
+    out: &mut dyn fmt::Write,
+    theme: Theme,
+    terminal: &Terminal,
+    unicode: bool,
+    cores: &[u8],
+    group: usize,
+    cells: usize,
+) -> fmt::Result {
+    let mut painter = CellPainter::new(theme, terminal);
+    for cell_idx in 0..cells {
+        let start = cell_idx.saturating_mul(group);
+        let end = start.saturating_add(group).min(cores.len());
+        let pct = bucket_avg_pct(cores.get(start..end).unwrap_or(&[]));
+        let ch = hud_block_glyph(pct, unicode);
+        painter.emit(out, pct, ch)?;
+    }
+    painter.finish(out)
+}
+
+/// Renders a dense rolling thermal sparkline (`▁▂▄▆██▇█▇█`) of exact width `width` cells.
+fn write_sparkline<const N: usize>(
+    out: &mut dyn fmt::Write,
+    theme: Theme,
+    terminal: &Terminal,
+    unicode: bool,
+    ring: &SparklineRing<N>,
+    width: usize,
+) -> fmt::Result {
+    let mut samples = [0u8; SPARKLINE_LEN];
+    let w = width.min(SPARKLINE_LEN);
+    ring.copy_recent_into(&mut samples[..w]);
+    let mut painter = CellPainter::new(theme, terminal);
+    for &pct in &samples[..w] {
+        let ch = hud_block_glyph(pct, unicode);
+        painter.emit(out, pct, ch)?;
+    }
+    painter.finish(out)
+}
+
+/// Coalesces consecutive cells that map to the same emitted SGR color so thermal strips stay
+/// byte-compact while rendering smooth cell-by-cell gradients.
+struct CellPainter<'a> {
+    theme: Theme,
+    terminal: &'a Terminal,
+    last_key: Option<CellStyleKey>,
+    sgr_open: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellStyleKey {
+    True(Rgb),
+    Ansi256(u8),
+    Token(Token),
+}
+
+impl<'a> CellPainter<'a> {
+    fn new(theme: Theme, terminal: &'a Terminal) -> CellPainter<'a> {
+        CellPainter { theme, terminal, last_key: None, sgr_open: false }
+    }
+
+    fn emit(&mut self, out: &mut dyn fmt::Write, pct: u8, ch: char) -> fmt::Result {
+        if self.terminal.colors == Depth::None {
+            return out.write_char(ch);
+        }
+        let rgb = self.theme.thermal_color(pct);
+        let tok = Theme::thermal_token(pct);
+        let key = if self.theme.mono || self.terminal.ground == Ground::Light || self.terminal.colors == Depth::Ansi16 {
+            CellStyleKey::Token(tok)
+        } else {
+            match self.terminal.colors {
+                Depth::True => CellStyleKey::True(rgb),
+                Depth::Ansi256 => CellStyleKey::Ansi256(rgb.to_ansi256()),
+                Depth::Ansi16 | Depth::None => CellStyleKey::Token(tok),
+            }
+        };
+        if self.last_key != Some(key) {
+            if self.sgr_open {
+                out.write_str("\x1b[0m")?;
+                self.sgr_open = false;
+            }
+            self.sgr_open = self.theme.write_fg(out, self.terminal, rgb, tok, false)?;
+            self.last_key = Some(key);
+        }
+        out.write_char(ch)
+    }
+
+    fn finish(self, out: &mut dyn fmt::Write) -> fmt::Result {
+        if self.sgr_open {
+            out.write_str("\x1b[0m")?;
+        }
+        Ok(())
+    }
+}
+
+fn write_sep(out: &mut dyn fmt::Write, theme: Theme, terminal: &Terminal, sep: &str) -> fmt::Result {
+    theme.write_styled(out, terminal, theme.border, Token::Dim, false, sep)
+}
+
+fn write_rule_run(
+    out: &mut dyn fmt::Write,
+    theme: Theme,
+    terminal: &Terminal,
+    ch: char,
+    count: usize,
+) -> Result<usize, fmt::Error> {
     if count == 0 {
         return Ok(0);
     }
-    let sgr = terminal.sgr(Token::Dim);
-    if !sgr.is_empty() {
-        write!(out, "\x1b[{sgr}m")?;
-    }
+    let styled = theme.write_fg(out, terminal, theme.border, Token::Dim, false)?;
     for _ in 0..count {
         out.write_char(ch)?;
     }
-    if !sgr.is_empty() {
+    if styled {
         out.write_str("\x1b[0m")?;
     }
     Ok(count)
+}
+
+fn fill_trailing_rule(
+    out: &mut dyn fmt::Write,
+    theme: Theme,
+    terminal: &Terminal,
+    ch: char,
+    budget: usize,
+    used: usize,
+) -> fmt::Result {
+    let trail = budget.saturating_sub(used);
+    if trail > 0 {
+        let _ = write_rule_run(out, theme, terminal, ch, trail)?;
+    }
+    Ok(())
 }
 
 fn write_compact_timer(out: &mut dyn fmt::Write, ms: u64) -> fmt::Result {
@@ -1041,16 +2031,108 @@ fn write_compact_timer(out: &mut dyn fmt::Write, ms: u64) -> fmt::Result {
     }
 }
 
-fn painted(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
-    let code = terminal.sgr(token);
-    if code.is_empty() {
-        return out.write_str(text);
+/// Formats byte sizes cleanly (`68 MB`, `4.2 MB`, `1.4 GB`, `512 KB`, `0 B`) using integer math.
+fn write_bytes_human(out: &mut dyn fmt::Write, bytes: u64) -> fmt::Result {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes < KIB {
+        write!(out, "{bytes} B")
+    } else if bytes < MIB {
+        let kb = (bytes + KIB / 2) / KIB;
+        write!(out, "{kb} KB")
+    } else if bytes < 10 * MIB {
+        let tenths = (bytes * 10 + MIB / 2) / MIB;
+        write!(out, "{}.{} MB", tenths / 10, tenths % 10)
+    } else if bytes < GIB {
+        let mb = (bytes + MIB / 2) / MIB;
+        write!(out, "{mb} MB")
+    } else {
+        let tenths = (bytes * 10 + GIB / 2) / GIB;
+        write!(out, "{}.{} GB", tenths / 10, tenths % 10)
     }
-    write!(out, "\x1b[{code}m{text}\x1b[0m")
+}
+
+/// Formats throughput (`479 MB/s`, `1.2 GB/s`, `0 B/s`) using integer math.
+fn write_rate_bps(out: &mut dyn fmt::Write, bps: u64) -> fmt::Result {
+    const KB: u64 = 1_000;
+    const MB: u64 = 1_000_000;
+    const GB: u64 = 1_000_000_000;
+    if bps < KB {
+        write!(out, "{bps} B/s")
+    } else if bps < MB {
+        let k = (bps + KB / 2) / KB;
+        write!(out, "{k} KB/s")
+    } else if bps < 10 * MB {
+        let tenths = (bps * 10 + MB / 2) / MB;
+        write!(out, "{}.{} MB/s", tenths / 10, tenths % 10)
+    } else if bps < GB {
+        let m = (bps + MB / 2) / MB;
+        write!(out, "{m} MB/s")
+    } else {
+        let tenths = (bps * 10 + GB / 2) / GB;
+        write!(out, "{}.{} GB/s", tenths / 10, tenths % 10)
+    }
+}
+
+/// Ultra-compact throughput (`0`, `479M`, `1.2G`) for narrow running rows `(R 479M W 0)`.
+fn write_rate_compact(out: &mut dyn fmt::Write, bps: u64) -> fmt::Result {
+    const KB: u64 = 1_000;
+    const MB: u64 = 1_000_000;
+    const GB: u64 = 1_000_000_000;
+    if bps == 0 {
+        out.write_char('0')
+    } else if bps < KB {
+        write!(out, "{bps}B")
+    } else if bps < MB {
+        let k = (bps + KB / 2) / KB;
+        write!(out, "{k}K")
+    } else if bps < GB {
+        let m = (bps + MB / 2) / MB;
+        write!(out, "{m}M")
+    } else {
+        let tenths = (bps * 10 + GB / 2) / GB;
+        write!(out, "{}.{}G", tenths / 10, tenths % 10)
+    }
+}
+
+fn mean_pct_slice(slice: &[u8]) -> u8 {
+    if slice.is_empty() {
+        return 0;
+    }
+    let mut sum = 0u32;
+    for &v in slice {
+        sum = sum.saturating_add(u32::from(v.min(100)));
+    }
+    let n = slice.len() as u32;
+    let avg = sum.saturating_add(n / 2) / n;
+    u8::try_from(avg).unwrap_or(100).min(100)
+}
+
+fn bucket_avg_pct(slice: &[u8]) -> u8 {
+    if slice.is_empty() {
+        return 0;
+    }
+    let avg = mean_pct_slice(slice);
+    if avg < 5 && slice.iter().any(|&p| p >= 5) { 5 } else { avg }
+}
+
+fn choose_core_group(core_count: usize, max_cells: usize) -> usize {
+    if max_cells == 0 || core_count == 0 {
+        return 1;
+    }
+    for k in [1usize, 2, 4, 8] {
+        if core_count.div_ceil(k) <= max_cells {
+            return k;
+        }
+    }
+    core_count.div_ceil(max_cells).max(1)
 }
 
 fn columns(text: &str) -> usize {
-    text.chars().map(|c| if c.is_control() { 0 } else { blaze_unicode::char_width(c).unwrap_or(0) }).sum()
+    text.chars()
+        .map(|c| if c.is_control() { 0 } else { blaze_unicode::char_width(c).unwrap_or(0) })
+        .sum()
 }
 
 fn fitting(out: &mut dyn fmt::Write, text: &str, max_cols: usize) -> Result<usize, fmt::Error> {
@@ -1069,13 +2151,18 @@ fn fitting(out: &mut dyn fmt::Write, text: &str, max_cols: usize) -> Result<usiz
     Ok(used)
 }
 
-fn fit_symbol_tail(out: &mut dyn fmt::Write, symbol: &str, max_cols: usize, ellipsis: &str) -> fmt::Result {
+fn fit_symbol_tail(
+    out: &mut dyn fmt::Write,
+    symbol: &str,
+    max_cols: usize,
+    ellipsis: &str,
+) -> Result<usize, fmt::Error> {
     if columns(symbol) <= max_cols {
-        return fitting(out, symbol, max_cols).map(drop);
+        return fitting(out, symbol, max_cols);
     }
     let ell_w = columns(ellipsis);
     if max_cols <= ell_w {
-        return fitting(out, symbol, max_cols).map(drop);
+        return fitting(out, symbol, max_cols);
     }
     let tail_budget = max_cols - ell_w;
     let mut start = symbol.len();
@@ -1092,7 +2179,8 @@ fn fit_symbol_tail(out: &mut dyn fmt::Write, symbol: &str, max_cols: usize, elli
         start = idx;
     }
     out.write_str(ellipsis)?;
-    fitting(out, symbol[start..].trim_start_matches(':'), tail_budget).map(drop)
+    let tail_used = fitting(out, symbol[start..].trim_start_matches(':'), tail_budget)?;
+    Ok(ell_w + tail_used)
 }
 
 #[cfg(test)]
@@ -1111,7 +2199,7 @@ mod tests {
 
     fn rich_terminal() -> Terminal {
         Terminal {
-            caps: ReportCaps { color: true, links: false, width: Some(100) },
+            caps: ReportCaps { color: true, links: false, width: Some(120) },
             progress: false,
             tmux: false,
             colors: Depth::True,
@@ -1145,6 +2233,55 @@ mod tests {
 
     fn rich_caps(cols: u16, rows: u16) -> Caps {
         Caps { live: true, cols, rows, unicode: true }
+    }
+
+    /// Strips ANSI CSI and DECSC/DECRC escapes to inspect visible display text.
+    fn strip_ansi(raw: &str) -> String {
+        let mut out = String::new();
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b {
+                if i + 1 < bytes.len() && (bytes[i + 1] == b'7' || bytes[i + 1] == b'8') {
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            if let Some(ch) = raw[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Splits a rendered dock buffer into plain visible lines indexed by 1-based terminal row.
+    fn extract_dock_lines(raw: &str, dock_start: u16, dock_rows: u16) -> Vec<String> {
+        let mut lines = Vec::new();
+        for offset in 0..dock_rows {
+            let row = dock_start + offset;
+            let marker = alloc::format!("\x1b[{row};1H");
+            let Some(start) = raw.find(&marker) else {
+                lines.push(String::new());
+                continue;
+            };
+            let rest = &raw[start + marker.len()..];
+            let end = rest.find("\x1b[K").unwrap_or(rest.len());
+            lines.push(strip_ansi(&rest[..end]));
+        }
+        lines
     }
 
     /// Minimal VT100/DECSTBM oracle verifying cursor boundaries, scroll region bounds, and that
@@ -1299,7 +2436,6 @@ mod tests {
         let term = rich_terminal();
         let mut sink = VecSink::new();
 
-        // Child prints output in chunks at 20 ms and 45 ms, then exits at 60 ms (< 150 ms).
         let s1 = pane.on_child_output(1_020, b"crates/foo.rs:12:seize\n", &workers, &term, &mut sink).unwrap();
         assert!(!s1.emitted, "must buffer silently during < 150 ms grace window");
         assert!(sink.0.is_empty());
@@ -1308,7 +2444,7 @@ mod tests {
         assert!(!s2.emitted);
         assert!(sink.0.is_empty());
 
-        let tick = pane.on_tick(1_149, &workers, &term, &mut sink).unwrap();
+        let tick = pane.on_tick(1_149, &workers, None, &term, &mut sink).unwrap();
         assert!(!tick.emitted, "149 ms is still inside < 150 ms grace window");
         assert_eq!(pane.mode(), SplitMode::Grace);
 
@@ -1338,12 +2474,10 @@ mod tests {
         let mut sink = VecSink::new();
         let mut oracle = VtOracle::new(30, 100);
 
-        // Buffer a line during grace window.
         let _ = pane.on_child_output(50, b"line 1\n", &workers, &term, &mut sink).unwrap();
         assert!(sink.0.is_empty());
 
-        // Grace expires at 150 ms -> activates DECSTBM 1..=27 and draws bottom dock on 28..=30.
-        let act = pane.on_tick(150, &workers, &term, &mut sink).unwrap();
+        let act = pane.on_tick(150, &workers, None, &term, &mut sink).unwrap();
         assert!(act.emitted);
         assert_eq!(pane.mode(), SplitMode::Active);
         assert_eq!(
@@ -1374,16 +2508,13 @@ mod tests {
         // Subsequent dock redraw must write ONLY inside rows 28..=30 with zero bleed into 1..=27.
         sink.clear();
         workers.end_worker(0, JitTier::Jit, true);
-        let redraw = pane.on_tick(250, &workers, &term, &mut sink).unwrap();
+        let redraw = pane.on_tick(250, &workers, None, &term, &mut sink).unwrap();
         assert!(redraw.emitted);
         oracle.dock_write_rows.clear();
         oracle.feed(&sink.0, true);
         assert!(!oracle.dock_write_rows.is_empty());
         for &row in &oracle.dock_write_rows {
-            assert!(
-                (28..=30).contains(&row),
-                "dock write leaked outside 28..=30 into row {row}"
-            );
+            assert!((28..=30).contains(&row), "dock write leaked outside 28..=30 into row {row}");
         }
         assert!(oracle.cur_row <= 27, "cursor must stay in top pane after dock refresh");
 
@@ -1417,6 +2548,203 @@ mod tests {
     }
 
     #[test]
+    fn per_core_bars_cover_all_load_bands_and_16_64_128_core_grouping() {
+        // Explicit band check: 0%, 25%, 50%, 85%, 100%.
+        assert_eq!(hud_block_glyph(0, true), '▁');
+        assert_eq!(hud_block_glyph(25, true), '▃');
+        assert_eq!(hud_block_glyph(50, true), '▅');
+        assert_eq!(hud_block_glyph(85, true), '█');
+        assert_eq!(hud_block_glyph(100, true), '█');
+
+        assert_eq!(hud_block_glyph(0, false), '.');
+        assert_eq!(hud_block_glyph(25, false), '-');
+        assert_eq!(hud_block_glyph(50, false), '=');
+        assert_eq!(hud_block_glyph(85, false), '#');
+        assert_eq!(hud_block_glyph(100, false), '#');
+
+        let term = rich_terminal();
+        let workers = ActiveWorkerSlots::EMPTY;
+
+        // 16-core machine: 1 char per core (16 chars in `C <16>`).
+        let mut t16 = RunTelemetry::EMPTY;
+        t16.set_core_busy_pct(&[0, 10, 25, 40, 50, 65, 80, 85, 95, 100, 90, 75, 60, 45, 20, 5]);
+        t16.phys_footprint_bytes = 68 * 1024 * 1024;
+        t16.thread_count = 14;
+        let mut pane16 = SplitPane::<256>::new(SplitPaneOpts::new(rich_caps(140, 30), false), 0);
+        let mut sink16 = VecSink::new();
+        pane16.on_tick(200, &workers, Some(&t16), &term, &mut sink16).unwrap();
+        let lines16 = extract_dock_lines(sink16.as_str(), 28, 3);
+        assert!(
+            lines16[0].contains("C ▁▂▃▄▅▆▇████▇▅▄▃▂"),
+            "expected exact 16-core bar in header, got: {:?}",
+            lines16[0]
+        );
+        // Gruvbox truecolor thermal escapes present (track #3c3836 + peak #ea6962).
+        assert!(sink16.as_str().contains("38;2;60;56;54m"));
+        assert!(sink16.as_str().contains("38;2;234;105;98m"));
+
+        // 64-core server: groups 2 cores per cell into exact 32-cell bar!
+        let mut cores64 = [0u8; 64];
+        for (i, c) in cores64.iter_mut().enumerate() {
+            *c = if i < 32 { 90 } else { 25 };
+        }
+        let mut t64 = RunTelemetry::EMPTY;
+        t64.set_core_busy_pct(&cores64);
+        assert_eq!(t64.core_count, 64);
+        let mut pane64 = SplitPane::<256>::new(SplitPaneOpts::new(rich_caps(140, 30), false), 0);
+        let mut sink64 = VecSink::new();
+        pane64.on_tick(200, &workers, Some(&t64), &term, &mut sink64).unwrap();
+        let lines64 = extract_dock_lines(sink64.as_str(), 28, 3);
+        let expected_32 = "C ████████████████▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃";
+        assert!(
+            lines64[0].contains(expected_32),
+            "expected 64 cores grouped 2-per-cell into 32 cells, got: {:?}",
+            lines64[0]
+        );
+
+        // 128-core server: folds pairs into 64 entries on ingest, then groups 2-per-cell -> 32 cells.
+        let cores128 = [80u8; 128];
+        let mut t128 = RunTelemetry::EMPTY;
+        t128.set_core_busy_pct(&cores128);
+        assert_eq!(t128.core_count, 64);
+        assert_eq!(t128.cores_mean_pct(), 80);
+    }
+
+    #[test]
+    fn rolling_cpu_and_io_sparkline_rings_update_and_evict_chronologically() {
+        let mut pane = SplitPane::<256>::new(SplitPaneOpts::new(rich_caps(140, 30), false), 0);
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = rich_terminal();
+        let mut sink = VecSink::new();
+
+        // Feed 14 ticks (exceeding SPARKLINE_LEN = 10) with rising CPU and I/O throughput.
+        for i in 0..14u64 {
+            let mut t = RunTelemetry::EMPTY;
+            let cpu = ((i + 1) * 7).min(100) as u8;
+            t.set_core_busy_pct(&[cpu; 8]);
+            t.io_read_bps = i * 40_000_000;
+            t.phys_footprint_bytes = 68 * 1024 * 1024;
+            t.thread_count = 14;
+            sink.clear();
+            pane.on_tick(200 + i * 100, &workers, Some(&t), &term, &mut sink).unwrap();
+        }
+
+        assert_eq!(pane.cpu_sparkline().len(), SPARKLINE_LEN);
+        assert_eq!(pane.io_sparkline().len(), SPARKLINE_LEN);
+        // Oldest 4 samples (7, 14, 21, 28) were evicted; ring now holds samples 4..14: 35..=98.
+        assert_eq!(pane.cpu_sparkline().get(0), 35);
+        assert_eq!(pane.cpu_sparkline().get(SPARKLINE_LEN - 1), 98);
+        assert!(pane.io_sparkline().get(SPARKLINE_LEN - 1) > pane.io_sparkline().get(0));
+    }
+
+    #[test]
+    fn active_worker_vs_idle_running_hud_rendering_and_ascii_fallback() {
+        let term = rich_terminal();
+        let mut telem = RunTelemetry::EMPTY;
+        telem.set_core_busy_pct(&[10, 30, 80, 95, 90, 78, 65, 55, 92, 88, 76, 30, 95, 92, 84, 96, 91, 94]);
+        telem.proc_cpu_pct = 1512; // 18 * 84%
+        telem.io_read_bps = 479_000_000;
+        telem.io_write_bps = 0;
+        telem.phys_footprint_bytes = 68 * 1024 * 1024;
+        telem.thread_count = 14;
+
+        let mut workers = ActiveWorkerSlots::EMPTY;
+        workers.set_total_workers(18);
+        for _ in 0..32 {
+            workers.record_symbol(JitTier::Sota);
+        }
+
+        // 1. Idle JIT workers -> live running telemetry row + secondary jit idle row.
+        let mut pane = SplitPane::<256>::new(SplitPaneOpts::new(rich_caps(140, 30), false), 0);
+        let mut sink = VecSink::new();
+        pane.on_tick(11_600, &workers, Some(&telem), &term, &mut sink).unwrap();
+        let idle_lines = extract_dock_lines(sink.as_str(), 28, 3);
+        assert!(idle_lines[0].contains("blaze jit"), "header: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("CPU ["), "header missing gauge: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("C "), "header missing per-core strip: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("IO 479 MB/s"), "header missing IO: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("MEM 68 MB"), "header missing MEM: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("32 syms (32 sota)"), "header missing syms: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("11.6s"), "header missing timer: {:?}", idle_lines[0]);
+        assert!(idle_lines[1].contains("running"), "row 1 missing running: {:?}", idle_lines[1]);
+        assert!(idle_lines[1].contains("14 thr"), "row 1 missing threads: {:?}", idle_lines[1]);
+        assert!(idle_lines[1].contains("cpu "), "row 1 missing cpu sparkline: {:?}", idle_lines[1]);
+        assert!(idle_lines[1].contains("io "), "row 1 missing io sparkline: {:?}", idle_lines[1]);
+        assert!(idle_lines[1].contains("R 479 MB/s"), "row 1 missing read rate: {:?}", idle_lines[1]);
+        assert!(idle_lines[1].contains("mem 68 MB"), "row 1 missing mem: {:?}", idle_lines[1]);
+        assert!(idle_lines[2].contains("jit idle"), "row 2 missing jit idle: {:?}", idle_lines[2]);
+
+        // 2. Active JIT workers -> `[jit]`/`[sota]` left + right-aligned thermal sparklines & IO/mem!
+        workers.begin_worker(0, JitTier::Jit, "regex_automata::meta::strategy::Core::new", 11_650);
+        workers.begin_worker(1, JitTier::Sota, "bstr::ext_slice::find", 11_650);
+        sink.clear();
+        pane.on_tick(11_750, &workers, Some(&telem), &term, &mut sink).unwrap();
+        let active_lines = extract_dock_lines(sink.as_str(), 28, 3);
+        assert!(active_lines[1].contains("[jit]"), "active row 1 missing [jit]: {:?}", active_lines[1]);
+        assert!(active_lines[1].contains("Core::new"), "active row 1 missing symbol: {:?}", active_lines[1]);
+        assert!(active_lines[1].contains("cpu "), "active row 1 missing right cpu sparkline: {:?}", active_lines[1]);
+        assert!(active_lines[1].contains("io "), "active row 1 missing right io sparkline: {:?}", active_lines[1]);
+        assert!(active_lines[2].contains("[sota]"), "active row 2 missing [sota]: {:?}", active_lines[2]);
+        assert!(active_lines[2].contains("R 479 MB/s"), "active row 2 missing right IO/mem: {:?}", active_lines[2]);
+
+        // 3. Non-UTF8 ASCII fallback (`unicode = false`): 100% pure ASCII across every row!
+        let ascii_caps = Caps { live: true, cols: 120, rows: 30, unicode: false };
+        let mut ascii_pane = SplitPane::<256>::new(SplitPaneOpts::new(ascii_caps, false), 0);
+        sink.clear();
+        ascii_pane.on_tick(500, &workers, Some(&telem), &term, &mut sink).unwrap();
+        let ascii_lines = extract_dock_lines(sink.as_str(), 28, 3);
+        for (idx, line) in ascii_lines.iter().enumerate() {
+            assert!(line.is_ascii(), "row {idx} emitted non-ASCII in ASCII mode: {line:?}");
+        }
+    }
+
+    #[test]
+    fn narrow_terminals_never_exceed_term_cols_budget() {
+        let term = rich_terminal();
+        let mut telem = RunTelemetry::EMPTY;
+        telem.set_core_busy_pct(&[85; 18]);
+        telem.proc_cpu_pct = 1530;
+        telem.io_read_bps = 479_000_000;
+        telem.io_write_bps = 12_500_000;
+        telem.phys_footprint_bytes = 68 * 1024 * 1024;
+        telem.thread_count = 14;
+
+        let mut active_workers = ActiveWorkerSlots::EMPTY;
+        active_workers.set_total_workers(18);
+        active_workers.begin_worker(0, JitTier::Jit, "very::deep::module::path::SomeVeryLongSymbolName::execute", 0);
+        active_workers.begin_worker(1, JitTier::Sota, "another::deep::module::path::optimize_inner_loop", 0);
+        for _ in 0..128 {
+            active_workers.record_symbol(JitTier::Sota);
+        }
+
+        let idle_workers = ActiveWorkerSlots::EMPTY;
+
+        for cols in [20u16, 24, 30, 40, 50, 60, 70, 80, 100, 120, 140] {
+            let budget = usize::from(cols).saturating_sub(1);
+            for unicode in [true, false] {
+                for workers in [&active_workers, &idle_workers] {
+                    let caps = Caps { live: true, cols, rows: 24, unicode };
+                    let mut pane = SplitPane::<256>::new(SplitPaneOpts::new(caps, false), 0);
+                    let mut sink = VecSink::new();
+                    pane.on_tick(2_400, workers, Some(&telem), &term, &mut sink).unwrap();
+                    let g = pane.geometry().expect("valid geom");
+                    let lines = extract_dock_lines(sink.as_str(), g.dock_start, g.dock_rows);
+                    for (idx, line) in lines.iter().enumerate() {
+                        let w = blaze_unicode::str_width(line.as_str());
+                        assert!(
+                            w <= budget,
+                            "cols={cols} unicode={unicode} row={idx} overflowed budget {budget} with {w}: {line:?}"
+                        );
+                        if !unicode {
+                            assert!(line.is_ascii(), "cols={cols} row={idx} non-ASCII: {line:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn non_tty_no_color_ci_dumb_and_tiny_terminal_passthrough_emits_zero_escapes() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
@@ -1431,9 +2759,9 @@ mod tests {
 
         let cases = [
             SplitPaneOpts::new(Caps::PIPE, false),
-            SplitPaneOpts::new(rich_caps(100, 30), true),  // NO_COLOR
-            SplitPaneOpts::new(rich_caps(100, 5), false),  // term_rows < 6
-            SplitPaneOpts::new(rich_caps(19, 30), false),  // term_cols < 20
+            SplitPaneOpts::new(rich_caps(100, 30), true),
+            SplitPaneOpts::new(rich_caps(100, 5), false),
+            SplitPaneOpts::new(rich_caps(19, 30), false),
         ];
         let workers = ActiveWorkerSlots::EMPTY;
         let term = Terminal::PIPE;
@@ -1443,7 +2771,7 @@ mod tests {
             let mut sink = VecSink::new();
             let s = pane.on_child_output(0, b"raw stdout\n", &workers, &term, &mut sink).unwrap();
             assert!(s.emitted);
-            let _ = pane.on_tick(500, &workers, &term, &mut sink).unwrap();
+            let _ = pane.on_tick(500, &workers, None, &term, &mut sink).unwrap();
             let _ = pane.on_resize(600, 40, 120, &workers, &term, &mut sink).unwrap();
             let _ = pane.on_exit(&mut sink).unwrap();
             assert_eq!(sink.0.as_slice(), b"raw stdout\n", "passthrough must never inject escapes");
@@ -1457,12 +2785,10 @@ mod tests {
         let term = rich_terminal();
         let mut sink = VecSink::new();
 
-        // 10 bytes fit in 16-byte ring.
         let s1 = pane.on_child_output(10, b"0123456789", &workers, &term, &mut sink).unwrap();
         assert!(!s1.emitted);
         assert_eq!(pane.buffered_len(), 10);
 
-        // Next 10 bytes overflow 16-byte ring at t = 20 ms -> activates immediately and preserves all 20 bytes!
         let s2 = pane.on_child_output(20, b"abcdefghij", &workers, &term, &mut sink).unwrap();
         assert!(s2.emitted);
         assert_eq!(pane.mode(), SplitMode::Active);
@@ -1474,21 +2800,24 @@ mod tests {
     fn blaze_sim_state_machine_invariants_across_random_transcripts() {
         blaze_sim::check(blaze_sim::Config { cases: 64, ..blaze_sim::Config::DEFAULT }, |tape| {
             let term_rows = tape.int_in(4u16..=48, "term_rows");
-            let term_cols = tape.int_in(12u16..=140, "term_cols");
+            let term_cols = tape.int_in(12u16..=150, "term_cols");
             let live = tape.bool("live");
             let no_color = tape.bool("no_color");
             let unicode = tape.bool("unicode");
             let dock_rows = tape.int_in(1u16..=5, "dock_rows");
+            let theme_idx = usize::from(tape.int_in(0u8..=4, "theme_idx"));
+            let theme = crate::theme::ThemePreset::ALL[theme_idx].theme();
 
             let opts = SplitPaneOpts {
                 caps: Caps { live, cols: term_cols, rows: term_rows, unicode },
                 no_color,
                 dock_rows,
                 grace_ms: SPLIT_GRACE_MS,
+                theme,
             };
             let mut pane = SplitPane::<256>::new(opts, 0);
             let mut workers = ActiveWorkerSlots::EMPTY;
-            workers.set_total_workers(8);
+            workers.set_total_workers(18);
             let terminal = if no_color || !live { Terminal::PIPE } else { rich_terminal() };
             let mut oracle = VtOracle::new(term_rows, term_cols);
             let mut now = 0u64;
@@ -1500,7 +2829,7 @@ mod tests {
             let steps = usize::from(tape.int_in(1u16..=25, "steps"));
             for _ in 0..steps {
                 now = now.saturating_add(u64::from(tape.int_in(0u16..=90, "dt_ms")));
-                let action = tape.int_in(0u8..=4, "action");
+                let action = tape.int_in(0u8..=5, "action");
                 sink.clear();
                 match action {
                     0 => {
@@ -1522,24 +2851,37 @@ mod tests {
                         } else {
                             workers.end_worker(wid, tier, tape.bool("compiled"));
                         }
-                        let _ = pane.on_tick(now, &workers, &terminal, &mut sink).unwrap();
+                        let _ = pane.on_tick(now, &workers, None, &terminal, &mut sink).unwrap();
                     }
                     2 => {
                         let nr = tape.int_in(4u16..=48, "new_rows");
-                        let nc = tape.int_in(12u16..=140, "new_cols");
+                        let nc = tape.int_in(12u16..=150, "new_cols");
                         oracle.resize(nr, nc);
                         let _ = pane.on_resize(now, nr, nc, &workers, &terminal, &mut sink).unwrap();
                     }
+                    3 => {
+                        let mut telem = RunTelemetry::EMPTY;
+                        let ncores = usize::from(tape.int_in(1u8..=64, "ncores"));
+                        let load = tape.int_in(0u8..=100, "load");
+                        let mut buf = [0u8; MAX_HUD_CORES];
+                        for slot in buf.iter_mut().take(ncores) {
+                            *slot = load;
+                        }
+                        telem.set_core_busy_pct(&buf[..ncores]);
+                        telem.proc_cpu_pct = tape.int_in(0u16..=3200, "proc_cpu");
+                        telem.io_read_bps = u64::from(tape.int_in(0u32..=1_000_000_000, "io_r"));
+                        telem.io_write_bps = u64::from(tape.int_in(0u32..=200_000_000, "io_w"));
+                        telem.phys_footprint_bytes = u64::from(tape.int_in(0u32..=500_000_000, "mem"));
+                        telem.thread_count = tape.int_in(0u16..=64, "thr");
+                        let _ = pane.on_tick(now, &workers, Some(&telem), &terminal, &mut sink).unwrap();
+                    }
                     _ => {
-                        let _ = pane.on_tick(now, &workers, &terminal, &mut sink).unwrap();
+                        let _ = pane.on_tick(now, &workers, None, &terminal, &mut sink).unwrap();
                     }
                 }
                 if was_always_passthrough {
                     actual_passthrough_bytes.extend_from_slice(&sink.0);
-                    assert!(
-                        !sink.0.contains(&0x1b),
-                        "passthrough mode must never emit ANSI escapes"
-                    );
+                    assert!(!sink.0.contains(&0x1b), "passthrough mode must never emit ANSI escapes");
                 } else {
                     oracle.feed(&sink.0, false);
                     assert!(!oracle.saw_clear_whole_screen, "must never emit \\x1b[2J");
@@ -1547,6 +2889,17 @@ mod tests {
                     if let Some(g) = pane.geometry() {
                         if pane.mode() == SplitMode::Active {
                             assert_eq!((oracle.scroll_top, oracle.scroll_bot), (1, g.top_rows));
+                            if !sink.0.is_empty() && sink.as_str().contains(&alloc::format!("\x1b[{};1H", g.dock_start)) {
+                                let budget = usize::from(g.term_cols).saturating_sub(1);
+                                let lines = extract_dock_lines(sink.as_str(), g.dock_start, g.dock_rows);
+                                for (row_i, line) in lines.iter().enumerate() {
+                                    let w = blaze_unicode::str_width(line.as_str());
+                                    assert!(
+                                        w <= budget,
+                                        "sim dock row {row_i} overflowed budget {budget} with {w}: {line:?}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }

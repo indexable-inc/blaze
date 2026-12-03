@@ -1,0 +1,10 @@
+1:5 bstd-dropin-memchr
+2:5 bstd-dropin-memchr
+3:5 bstd-dropin-memchr
+4:5 bstd-dropin-unicode-ident
+5:5 bstd-dropin-crc32c
+8:13 bstd-dropin-memchr
+9:13 bstd-dropin-memchr
+10:14 bstd-dropin-unicode-ident
+11:13 bstd-dropin-crc32c-append
+11:35 bstd-dropin-crc32c

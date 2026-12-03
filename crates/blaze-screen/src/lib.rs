@@ -24,6 +24,7 @@ mod osc_progress;
 mod run_line;
 pub mod split_pane;
 mod test_tui;
+pub mod theme;
 
 #[cfg(test)]
 mod dashboard_tests;
@@ -53,10 +54,12 @@ pub use run_line::{
 };
 pub use split_pane::{
     ActiveWorkerSlots, DEFAULT_DOCK_ROWS, JitTier, LEAVE_SPLIT_EMERGENCY, MAX_DOCK_ROWS, MAX_DOCK_WORKERS,
-    MIN_DOCK_ROWS, MIN_SPLIT_COLS, MIN_SPLIT_ROWS, MIN_TOP_ROWS, OUTPUT_RING_CAP, OutputRing, PaneSize,
-    SPLIT_GRACE_MS, SplitGeometry, SplitMode, SplitPane, SplitPaneOpts, SplitSink, SplitStep, WORKER_SYM_BYTES,
-    WorkerSlot, split_pane_allowed,
+    MAX_HUD_CORES, MIN_DOCK_ROWS, MIN_SPLIT_COLS, MIN_SPLIT_ROWS, MIN_TOP_ROWS, OUTPUT_RING_CAP, OutputRing,
+    PaneSize, RunTelemetry, SPARKLINE_LEN, SPLIT_GRACE_MS, SparklineRing, SplitGeometry, SplitMode, SplitPane,
+    SplitPaneOpts, SplitSink, SplitStep, WORKER_SYM_BYTES, WorkerSlot, hud_block_glyph, io_bps_to_pct,
+    split_pane_allowed,
 };
+pub use theme::{Rgb, Theme, ThemeParseError, ThemeParseErrorKind, ThemePreset};
 pub use test_tui::{
     CompletedTestKind, CompletedTestRow, FAIL_REASON_BYTES, FailedPreview, MAX_FAILED_PREVIEW,
     MAX_RECENT_COMPLETED, MAX_RUNNING_TESTS, MAX_SUITES, RecentTestRow, RunningSlotKind, RunningTestSlot,

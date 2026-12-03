@@ -573,15 +573,29 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         if let Some(va_local) = va_local {
             let va_lay = *self.lays.get(va_local.index()).ok_or(self.malformed("a C-variadic local past the frame"))?;
             let va_l = *self.layouts.get(va_lay);
-            if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(Prim::Ptr) {
+            let Some(va_kind) = blaze_build::intrinsics::va_list_kind(va_l) else {
                 return Err(self.unsupported(
-                    "a C-variadic definition on a target whose `VaList` is not a single pointer (Linux AAPCS64 register save area)",
+                    "a C-variadic definition whose `VaList` layout is neither a single pointer nor an AAPCS64 register save area",
                 ));
+            };
+            match va_kind {
+                blaze_build::intrinsics::VaListKind::Ptr => {
+                    let va_sig = self.b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+                    let va_intr = self.b.intrinsic("blaze.va_start", va_sig);
+                    let va_ptr = self.b.target_intrinsic(va_intr, &[]);
+                    self.put(va_local, V::One(va_ptr), va_lay)?;
+                }
+                blaze_build::intrinsics::VaListKind::Aapcs64 => {
+                    let held = *self.held.get(va_local.index()).ok_or(self.malformed("a C-variadic local past the frame"))?;
+                    let ptr = match held {
+                        Held::Slot(_) | Held::At(_) | Held::AtOff(..) => self.base(va_local)?,
+                        _ => return Err(self.malformed("an AAPCS64 `VaList` local without a stack slot")),
+                    };
+                    let va_sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+                    let va_intr = self.b.intrinsic("blaze.va_start_aapcs64", va_sig);
+                    let _ = self.b.target_intrinsic(va_intr, &[ptr]);
+                }
             }
-            let va_sig = self.b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
-            let va_intr = self.b.intrinsic("blaze.va_start", va_sig);
-            let va_ptr = self.b.target_intrinsic(va_intr, &[]);
-            self.put(va_local, V::One(va_ptr), va_lay)?;
         }
         // Compute reachability from entry block (ignoring `Edge::Unwind` under `Panic::Abort`) so
         // orphaned dead/cleanup blocks left by drop elaboration are never emitted into LIR with
