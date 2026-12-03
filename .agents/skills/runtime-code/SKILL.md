@@ -1,6 +1,6 @@
 ---
 name: runtime-code
-description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
+description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), share-nothing direct-style parameterless `fn main() using ...` + `.do` + `bstd::actors` (exclusive `TenantMemorySlice` & `BlockVolume` flat slabs, `ActorRef<M>`, `actors.spawn`, `tcp.rebind`; zero TOML/threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches) for concurrent & serverless services, <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, actors/services, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
 ---
 
 # Writing blaze's runtime code
@@ -371,5 +371,22 @@ parameter bags into one context/session struct, and replace implicit call-order 
 proof/typestate types (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`) — so
 every future reader understands the module in a fraction of the time and cannot express the wrong
 order.
+
+## direct-style-actors (rule 98)
+
+Write concurrent, networked, and serverless services (game/world shards, RPC gateways, stateful
+workers) with **share-nothing ownership & high-performance zero-sharing** in direct-style Rust using
+parameterless `fn main() using ...` + `.do` + `bstd::actors` (`ActorRef<M>`, `ConnHandle`,
+`actors.spawn`, `actors.recv`, `tcp.accept`, `tcp.rebind`). Never reach for `Arc<Mutex<...>>` or
+shared global `BTreeMap` caches on hot paths: each actor owns its own exclusive relocatable
+`TenantMemorySlice` (parameterless `fn main()` hoists normal locals like `let mut world =
+World::new();` automatically into `main`'s `.do` coroutine frame — no `state: &mut S` entry
+parameter) and its own exclusive `BlockVolume` (flat bounded slabs/arrays), communicating across
+actors solely via typed `ActorRef<M>` messages or lock-free rings. Derive runtime capabilities
+straight from `fn main()`'s `using` clause (`using tcp: TcpListen<25565>, actors: Actors`) with zero
+TOML actor wiring, zero callback-trait boilerplate, and zero raw OS threads. Transfer TCP sockets
+across actors via `tcp.rebind(conn, actor)` and move entities linearly across shards with zero
+duplicates and zero disconnects. Reserve pure data-parallel `par_map` / `GpuDispatch` only for rare
+un-splittable compute hotspots where actor sharding cannot partition the work.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
