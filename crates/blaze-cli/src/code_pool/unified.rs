@@ -5,6 +5,7 @@
 //! `run_parent.rs`, `build/walk_cache.rs`, and `own_process.rs` with ONE canonical home.
 
 use core::alloc::Allocator;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_code::record::{CodeView, Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
@@ -32,6 +33,7 @@ use blaze_mem::ArenaLocal;
 use blaze_own::{AVec, Alloc, Arc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
+use bstd::sync::CachePadded;
 
 use crate::engine_body_record::SyncTypedFrom;
 use crate::run_parent::{
@@ -117,45 +119,101 @@ pub(crate) struct DepBodyIrRecord {
     pub bytes: Vec<u8, SharedAlloc<'static>>,
 }
 
-struct DepBodyIrPoolInner {
-    attempted: Set<ItemKey, FixedState, SharedAlloc<'static>>,
-    bytes: Map<ItemKey, Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>,
-    total_bytes: usize,
+/// Number of 128-byte cache-line-padded shards for hot parallel code-pool tables (power of two so
+/// shard selection is a single bitmask with zero false sharing across 18–128 cores; Rules 12, 86).
+const CODE_POOL_SHARDS: usize = 64;
+
+#[inline]
+fn shard_of_item_key(key: ItemKey) -> usize {
+    // High 64 bits are crate prefix; low 64 bits are item hash.
+    let lo = key.0 as u64;
+    ((lo as usize) ^ ((lo >> 8) as usize) ^ ((lo >> 16) as usize)) & (CODE_POOL_SHARDS - 1)
 }
 
-/// Thread-safe, bounded per-build cache and single-attempt gate for newly encoded `core`/`std`/dep
-/// `BZIR01` unified body IR records so parallel workers encode each missing `ItemKey` at most once
-/// and immediately share verified `BZIR01` bytes with sibling workers and LTO (Rules 11, 16, 18, 25).
+#[inline]
+fn shard_of_symbol(sym: CodeSymbol) -> usize {
+    (usize::from(sym.0[0])
+        ^ (usize::from(sym.0[1]) << 1)
+        ^ (usize::from(sym.0[8]) << 2)
+        ^ (usize::from(sym.0[16]) << 3))
+        & (CODE_POOL_SHARDS - 1)
+}
+
+/// Atomically reserves `delta` units from `counter` without exceeding `limit` (Rule 18).
+#[inline]
+fn try_reserve_budget(counter: &AtomicUsize, delta: usize, limit: usize) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let next = cur.checked_add(delta)?;
+            (next <= limit).then_some(next)
+        })
+        .is_ok()
+}
+
+/// Atomically replaces `old_val` with `new_val` in `counter` without exceeding `limit` (Rule 18).
+#[inline]
+fn try_adjust_budget(counter: &AtomicUsize, old_val: usize, new_val: usize, limit: usize) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let next = cur.saturating_sub(old_val).checked_add(new_val)?;
+            (next <= limit).then_some(next)
+        })
+        .is_ok()
+}
+
+struct DepBodyIrShard {
+    attempted: Set<ItemKey, FixedState, SharedAlloc<'static>>,
+    bytes: Map<ItemKey, Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>,
+}
+
+/// Thread-safe, bounded, 64-way cache-line-padded sharded per-build cache and single-attempt gate
+/// for newly encoded `core`/`std`/dep `BZIR01` unified body IR records so parallel workers encode
+/// each missing `ItemKey` at most once and immediately share verified `BZIR01` bytes with sibling
+/// workers and LTO (Rules 11, 12, 16, 18, 25, 86).
 pub(crate) struct DepBodyIrPool {
-    inner: blaze_core::lock::ReadLock<DepBodyIrPoolInner>,
+    shards: Vec<CachePadded<blaze_core::lock::ReadLock<DepBodyIrShard>>, SharedAlloc<'static>>,
+    attempted_count: CachePadded<AtomicUsize>,
+    total_bytes: CachePadded<AtomicUsize>,
     shared: SharedAlloc<'static>,
 }
 
 impl DepBodyIrPool {
     pub(crate) fn new_in(shared: SharedAlloc<'static>) -> Self {
-        Self {
-            inner: blaze_core::lock::ReadLock::new(
+        let mut shards = Vec::with_capacity_in(CODE_POOL_SHARDS, shared);
+        for _ in 0..CODE_POOL_SHARDS {
+            shards.push(CachePadded::new(blaze_core::lock::ReadLock::new(
                 "blaze code_pool: dep bzir01 pool",
-                DepBodyIrPoolInner {
-                    attempted: Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: Some(1024) }),
-                    bytes: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(1024) }),
-                    total_bytes: 0,
+                DepBodyIrShard {
+                    attempted: Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                    bytes: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
                 },
-            ),
+            )));
+        }
+        Self {
+            shards,
+            attempted_count: CachePadded::new(AtomicUsize::new(0)),
+            total_bytes: CachePadded::new(AtomicUsize::new(0)),
             shared,
         }
     }
 
     /// Claims one-shot encoding ownership for `item`; returns `false` if already attempted or at cap.
     pub(crate) fn try_claim(&self, item: ItemKey) -> bool {
+        let shard = &self.shards[shard_of_item_key(item)];
         {
-            let guard = self.inner.read();
-            if guard.attempted.contains(&item) || guard.attempted.len() >= MAX_DEP_BZIR_ATTEMPTED {
+            let guard = shard.read();
+            if guard.attempted.contains(&item) {
                 return false;
             }
         }
-        let mut guard = self.inner.write();
-        if guard.attempted.len() >= MAX_DEP_BZIR_ATTEMPTED {
+        if self.attempted_count.load(Ordering::Relaxed) >= MAX_DEP_BZIR_ATTEMPTED {
+            return false;
+        }
+        let mut guard = shard.write();
+        if guard.attempted.contains(&item) {
+            return false;
+        }
+        if !try_reserve_budget(&self.attempted_count, 1, MAX_DEP_BZIR_ATTEMPTED) {
             return false;
         }
         guard.attempted.insert(item)
@@ -164,18 +222,29 @@ impl DepBodyIrPool {
     /// Publishes verified `BZIR01` bytes for `item` into the bounded in-memory pool for same-build
     /// reuse across subsequent monomorphizations and LTO rows.
     pub(crate) fn insert_bytes(&self, item: ItemKey, data: &[u8]) {
-        let mut guard = self.inner.write();
+        let shard = &self.shards[shard_of_item_key(item)];
+        {
+            let guard = shard.read();
+            if guard.bytes.contains_key(&item) {
+                return;
+            }
+        }
+        if self.total_bytes.load(Ordering::Relaxed).saturating_add(data.len()) > MAX_INMEM_DEP_BZIR_BYTES {
+            return;
+        }
+        // Allocate payload outside the shard write lock (Rule 12).
+        let mut copy = Vec::with_capacity_in(data.len(), self.shared);
+        copy.extend_from_slice(data);
+        let arc = Arc::new_in(copy, self.shared);
+
+        let mut guard = shard.write();
         if guard.bytes.contains_key(&item) {
             return;
         }
-        let next_total = guard.total_bytes.saturating_add(data.len());
-        if next_total > MAX_INMEM_DEP_BZIR_BYTES {
+        if !try_reserve_budget(&self.total_bytes, data.len(), MAX_INMEM_DEP_BZIR_BYTES) {
             return;
         }
-        let mut copy = Vec::with_capacity_in(data.len(), self.shared);
-        copy.extend_from_slice(data);
-        guard.bytes.insert(item, Arc::new_in(copy, self.shared));
-        guard.total_bytes = next_total;
+        guard.bytes.insert(item, arc);
     }
 
     /// Returns a zero-copy shared handle to a newly encoded `BZIR01` buffer for `item`, if cached.
@@ -183,7 +252,8 @@ impl DepBodyIrPool {
         &self,
         item: ItemKey,
     ) -> Option<Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>> {
-        let guard = self.inner.read();
+        let shard = &self.shards[shard_of_item_key(item)];
+        let guard = shard.read();
         guard.bytes.get(&item).map(Arc::clone)
     }
 }
@@ -900,17 +970,16 @@ pub(crate) struct CachedBlzlirEntry {
     pub bytes: Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
 }
 
-struct BlzlirBodyCacheInner {
-    entries: Map<[u8; 32], CachedBlzlirEntry, FixedState, SharedAlloc<'static>>,
-    total_bytes: usize,
+type BlzlirShardMap = Map<[u8; 32], CachedBlzlirEntry, FixedState, SharedAlloc<'static>>;
+
+/// Thread-safe, bounded, 64-way cache-line-padded sharded `BLZLIR02` body cache backing Tier-1
+/// SOTA cross-function `inline_guided_with_cache` (Rules 11, 12, 18, 21, 25, 86).
+pub(crate) struct BlzlirBodyCache {
+    shards: Vec<CachePadded<blaze_core::lock::ReadLock<BlzlirShardMap>>, SharedAlloc<'static>>,
+    entry_count: CachePadded<AtomicUsize>,
+    total_bytes: CachePadded<AtomicUsize>,
     max_bytes: usize,
     max_entries: usize,
-}
-
-/// Thread-safe, bounded, read-only-on-lookup `BLZLIR02` body cache backing Tier-1 SOTA
-/// cross-function `inline_guided_with_cache` (Rules 11, 18, 21, 25).
-pub(crate) struct BlzlirBodyCache {
-    inner: blaze_core::lock::ReadLock<BlzlirBodyCacheInner>,
     shared: SharedAlloc<'static>,
 }
 
@@ -924,20 +993,19 @@ impl BlzlirBodyCache {
         max_entries: usize,
         shared: SharedAlloc<'static>,
     ) -> Self {
-        Self {
-            inner: blaze_core::lock::ReadLock::new(
+        let mut shards = Vec::with_capacity_in(CODE_POOL_SHARDS, shared);
+        for _ in 0..CODE_POOL_SHARDS {
+            shards.push(CachePadded::new(blaze_core::lock::ReadLock::new(
                 "blaze code_pool: tier1 blzlir body cache",
-                BlzlirBodyCacheInner {
-                    entries: Map::new(MapOpts {
-                        hasher: FixedState,
-                        alloc: shared,
-                        capacity: Some(max_entries.min(512)),
-                    }),
-                    total_bytes: 0,
-                    max_bytes,
-                    max_entries,
-                },
-            ),
+                Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+            )));
+        }
+        Self {
+            shards,
+            entry_count: CachePadded::new(AtomicUsize::new(0)),
+            total_bytes: CachePadded::new(AtomicUsize::new(0)),
+            max_bytes,
+            max_entries,
             shared,
         }
     }
@@ -949,71 +1017,76 @@ impl BlzlirBodyCache {
             return false;
         }
         let digest = blaze_blake3::hash(blzlir_bytes);
+        let shard = &self.shards[shard_of_symbol(symbol)];
         {
-            let guard = self.inner.read();
-            if let Some(existing) = guard.entries.get(&symbol.0)
-                && existing.digest == digest
+            let guard = shard.read();
+            if let Some(existing) = guard.get(&symbol.0) {
+                if existing.digest == digest {
+                    return false;
+                }
+            } else if self.entry_count.load(Ordering::Relaxed) >= self.max_entries
+                || self.total_bytes.load(Ordering::Relaxed).saturating_add(blzlir_bytes.len()) > self.max_bytes
             {
                 return false;
             }
         }
-        let mut guard = self.inner.write();
-        if let Some(existing) = guard.entries.get(&symbol.0) {
+        // Allocate payload outside the shard write lock (Rule 12).
+        let mut copy = Vec::with_capacity_in(blzlir_bytes.len(), self.shared);
+        copy.extend_from_slice(blzlir_bytes);
+        let entry = CachedBlzlirEntry { digest, bytes: Arc::new_in(copy, self.shared) };
+
+        let mut guard = shard.write();
+        if let Some(existing) = guard.get(&symbol.0) {
             if existing.digest == digest {
                 return false;
             }
             let prev_len = existing.bytes.len();
-            let next_total = guard.total_bytes.saturating_sub(prev_len).saturating_add(blzlir_bytes.len());
-            if next_total > guard.max_bytes {
+            if !try_adjust_budget(&self.total_bytes, prev_len, blzlir_bytes.len(), self.max_bytes) {
                 return false;
             }
-            let mut copy = Vec::with_capacity_in(blzlir_bytes.len(), self.shared);
-            copy.extend_from_slice(blzlir_bytes);
-            guard.entries.insert(
-                symbol.0,
-                CachedBlzlirEntry { digest, bytes: Arc::new_in(copy, self.shared) },
-            );
-            guard.total_bytes = next_total;
+            guard.insert(symbol.0, entry);
             return true;
         }
-        if guard.entries.len() >= guard.max_entries {
+        if !try_reserve_budget(&self.entry_count, 1, self.max_entries) {
             return false;
         }
-        let next_total = guard.total_bytes.saturating_add(blzlir_bytes.len());
-        if next_total > guard.max_bytes {
+        if !try_reserve_budget(&self.total_bytes, blzlir_bytes.len(), self.max_bytes) {
+            self.entry_count.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
-        let mut copy = Vec::with_capacity_in(blzlir_bytes.len(), self.shared);
-        copy.extend_from_slice(blzlir_bytes);
-        guard.entries.insert(
-            symbol.0,
-            CachedBlzlirEntry { digest, bytes: Arc::new_in(copy, self.shared) },
-        );
-        guard.total_bytes = next_total;
+        guard.insert(symbol.0, entry);
         true
     }
 
     /// Zero-copy lookup returning a shared `Arc` handle to the cached `BLZLIR02` bytes and digest.
     pub(crate) fn get(&self, symbol: CodeSymbol) -> Option<CachedBlzlirEntry> {
-        let guard = self.inner.read();
-        guard.entries.get(&symbol.0).cloned()
+        let shard = &self.shards[shard_of_symbol(symbol)];
+        let guard = shard.read();
+        guard.get(&symbol.0).cloned()
     }
 
     #[inline]
     pub(crate) fn contains(&self, symbol: CodeSymbol) -> bool {
-        self.inner.read().entries.contains_key(&symbol.0)
+        let shard = &self.shards[shard_of_symbol(symbol)];
+        shard.read().contains_key(&symbol.0)
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner.read().entries.len()
+        self.entry_count.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
-        self.inner.read().total_bytes
+        self.total_bytes.load(Ordering::Acquire)
     }
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DepBodyIrPool>();
+    assert_send_sync::<BlzlirBodyCache>();
+};
 
 /// Fast O(1)-skip scan of a `BLZLIR02` payload's `funcs` table (without decoding `Func`!) to
 /// discover up to `limit` direct `BuiltCallee::Symbol` targets for pre-warming [`BlzlirBodyCache`].
@@ -1578,6 +1651,58 @@ mod tests {
         pool.insert_bytes(item, b"other");
         let got2 = pool.get(item).expect("still original bytes");
         assert_eq!(got2.as_slice(), b"BZIR01-payload");
+    }
+
+    #[test]
+    fn sharded_dep_pool_and_blzlir_cache_handle_concurrent_access_and_exact_caps() {
+        use std::sync::Barrier;
+
+        let shared = heap().shared();
+        let pool = Arc::new_in(DepBodyIrPool::new_in(shared), shared);
+        let cache = Arc::new_in(BlzlirBodyCache::with_limits_in(4096, 64, shared), shared);
+        let threads = 8usize;
+        let keys_per_round = 128usize;
+        let claims = AtomicUsize::new(0);
+        let barrier = Barrier::new(threads);
+
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let p = Arc::clone(&pool);
+                let c = Arc::clone(&cache);
+                let b = &barrier;
+                let claims_ref = &claims;
+                scope.spawn(move || {
+                    b.wait();
+                    for k in 0..keys_per_round {
+                        let item = ItemKey((k as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
+                        if p.try_claim(item) {
+                            claims_ref.fetch_add(1, Ordering::Relaxed);
+                            p.insert_bytes(item, b"BZIR01-sharded");
+                        }
+                        if let Some(got) = p.get(item) {
+                            assert_eq!(got.as_slice(), b"BZIR01-sharded");
+                        }
+
+                        let sym = CodeSymbol(blaze_blake3::hash(&k.to_le_bytes()));
+                        let mut payload = [0u8; 24];
+                        payload[..8].copy_from_slice(BLZLIR02_MAGIC);
+                        payload[8..16].copy_from_slice(&(k as u64).to_le_bytes());
+                        payload[16..24].copy_from_slice(&((t & 1) as u64).to_le_bytes());
+                        let _ = c.insert(sym, &payload);
+                        if let Some(hit) = c.get(sym) {
+                            assert!(hit.bytes.as_slice().starts_with(BLZLIR02_MAGIC));
+                            assert_eq!(hit.digest, blaze_blake3::hash(hit.bytes.as_slice()));
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(claims.load(Ordering::Acquire), keys_per_round, "each key must be claimed exactly once");
+        assert!(cache.len() <= 64, "entry cap must hold across 64 shards: got {}", cache.len());
+        assert!(cache.total_bytes() <= 4096, "byte cap must hold across 64 shards: got {}", cache.total_bytes());
+        assert_eq!(cache.len(), 64, "cache should fill to exact entry cap");
+        assert_eq!(cache.total_bytes(), 64 * 24, "total bytes must match exact inserted entries");
     }
 
     #[test]
