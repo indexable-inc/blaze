@@ -389,6 +389,9 @@ pub enum PClause {
     /// `where for<F in fields(container)> F: trait_<args...>`: every field type `F` of
     /// `container` implements `trait_` with `args` (the trait's arguments after `Self`).
     ForFields { container: PTy, trait_: ItemKey, args: List },
+    /// `where R: Lacks<"field">` / `where R: Lacks<field>`: row-polymorphic disjointness
+    /// constraint proving that row variable `row` does not contain field `field`.
+    RowLacks { row: PTy, field: Name },
 }
 
 /// The value of a `where const` condition at ground arguments: blaze-solve's answer type,
@@ -737,6 +740,12 @@ impl TypeAttrs {
     /// (`core::panicking::panic_fmt`, intrinsic fallback bodies; `rules/const_check.rs`).
     /// Bit 53.
     pub const DO_NOT_CONST_CHECK: u64 = 1 << 53;
+    /// `#[blaze::reflect]` on an ADT: comptime field reflection metadata for `inline for`,
+    /// `bstd::ecs::reflect`, and zero-copy schema derivation. Bit 54.
+    pub const REFLECT: u64 = 1 << 54;
+    /// `#[blaze::soa]` on a struct: compiler-planned single-slab Structure-of-Arrays backed by
+    /// `blaze_ty::soa_ty::SoaLayoutPlan` and `rules/soa_bounds::SoaLenEnv`. Bit 55.
+    pub const SOA: u64 = 1 << 55;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
@@ -889,6 +898,16 @@ impl TypeAttrs {
     /// Whether this item carries `#[rustc_do_not_const_check]`.
     pub const fn do_not_const_check(self) -> bool {
         (self.0 & Self::DO_NOT_CONST_CHECK) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::reflect]`.
+    pub const fn is_reflect(self) -> bool {
+        (self.0 & Self::REFLECT) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::soa]`.
+    pub const fn is_soa(self) -> bool {
+        (self.0 & Self::SOA) != 0
     }
 
     /// Minimum control-flow uniformity required at call sites of this item, if any.
@@ -1747,6 +1766,10 @@ fn clauses_shape(cs: &[PClause], h: &mut StableHasher) {
                 h.tag(5);
                 h.u128(trait_.0);
             }
+            PClause::RowLacks { field, .. } => {
+                h.tag(6);
+                h.u64(field.0);
+            }
         }
     }
 }
@@ -1763,6 +1786,7 @@ fn clause_roots(cs: &[PClause], roots: &mut Vec<Root, Alloc<'_>>) {
                 roots.push(Root::Ty(container));
                 roots.push(Root::List(args));
             }
+            PClause::RowLacks { row, .. } => roots.push(Root::Ty(row)),
             PClause::TypeOutlives { ty, .. } => roots.push(Root::Ty(ty)),
             PClause::RegionOutlives { .. } => {}
         }
@@ -2828,6 +2852,11 @@ impl ContentHash for PClause {
                 h.u128(trait_.0);
                 h.u32(args.start);
                 h.u32(args.len);
+            }
+            PClause::RowLacks { row, field } => {
+                h.tag(6);
+                h.u32(row.0);
+                h.u64(field.0);
             }
         }
     }

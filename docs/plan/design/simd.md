@@ -57,7 +57,7 @@ the dev tier's stencils do not vectorize), and `blaze::vecreport` ([vecreport](v
 **Gaps found and left out.** (a) A width per clone: a type cannot differ between clones, so
 `native_lanes!` in a clone is still the unit's. The primitive that closes it is a clone
 choosing its callee's instance (a function over `const N: usize`, each clone naming its
-level's width); it waits for a use. (b) Structs of `Simd` fields want `for const`
+level's width); it waits for a use. (b) Structs of `Simd` fields want `inline for`
 ([comptime](comptime.md), phase 2), not new syntax. (c) The lint `blaze::arch_intrinsic` (a
 `core::arch` call with a direct `core::simd` equivalent; allow by default, warn in the edition)
 needs an intrinsic-to-method table checked against the evaluator's shims: not built.

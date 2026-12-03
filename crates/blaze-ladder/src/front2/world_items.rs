@@ -1278,7 +1278,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         if let Some(a) = self.store.adts.get(&item) {
             // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`,
             // `#![blaze::sans_io]`, `#[blaze::coarse_key]`, `#[blaze::pod]`, `#[blaze::zeroable]`,
-            // and `#[blaze::immovable]` marks.
+            // `#[blaze::immovable]`, `#[blaze::reflect]`, and `#[blaze::soa]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
             let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
             let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
@@ -1287,6 +1287,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             let pod = if a.pod { TypeAttrs::POD } else { 0 };
             let zeroable = if a.zeroable { TypeAttrs::ZEROABLE } else { 0 };
             let immovable = if a.immovable { TypeAttrs::IMMOVABLE } else { 0 };
+            let reflect = if a.reflect { TypeAttrs::REFLECT } else { 0 };
+            let soa = if a.soa { TypeAttrs::SOA } else { 0 };
             let repr_c = if a.repr.c { TypeAttrs::REPR_C } else { 0 };
             let repr_transparent = if a.repr.transparent { TypeAttrs::REPR_TRANSPARENT } else { 0 };
             let interior_mut = if a.repr.hide_niche { TypeAttrs::INTERIOR_MUT } else { 0 };
@@ -1316,6 +1318,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 | pod
                 | zeroable
                 | immovable
+                | reflect
+                | soa
                 | repr_c
                 | repr_transparent
                 | interior_mut

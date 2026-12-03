@@ -3904,7 +3904,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                             _ => clauses.push(InstClause::Unknown),
                         }
                     }
-                    tc::PClause::Const { .. } | tc::PClause::ForFields { .. } => {
+                    tc::PClause::Const { .. } | tc::PClause::ForFields { .. } | tc::PClause::RowLacks { .. } => {
                         clauses.push(InstClause::Unknown);
                     }
                 }

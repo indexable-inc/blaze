@@ -195,26 +195,16 @@ pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
     }
 }
 
-/// Compile-time metadata descriptor for one field yielded by
-/// `for const f in fields_of::<T>() { ... }`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FieldInfo {
-    /// Declared identifier of the field (`"0"`, `"1"`, ... for tuple structs and tuples).
-    pub name: &'static str,
-    /// Zero-based declaration index of the field.
-    pub index: usize,
-    /// Byte offset of the field from the start of `T`.
-    pub offset: usize,
-    /// Human-readable concrete type spelling of the field.
-    pub ty_name: &'static str,
-}
+/// Single-home deterministic compile-time field & type reflection descriptors
+/// (`FieldDesc` / `FieldInfo`, `TypeReflect`, `TypeTag`, `ReflectType`).
+pub use blaze_data::reflect::{FieldDesc, FieldDesc as FieldInfo, ReflectType, TypeReflect, TypeTag};
 
 /// Zero-sized compile-time field iterable marker returned by [`fields_of`].
 ///
-/// Consumed at compile time by `for const f in fields_of::<T>() { ... }` (and
-/// `inline for f in fields_of::<T>() { ... }`), where Blaze unrolls the loop body once per
-/// declared field of `T`, binding `f` to `{ name, index, offset, ty_name }` and rewriting
-/// `x.[f]` to direct field access `x.<field>`.
+/// Consumed at compile time by `inline for f in fields_of::<T>() { ... }`, where Blaze unrolls
+/// the loop body once per declared field of `T`, binding `f` to
+/// `{ name, index, offset, size, align, ty_name, type_tag }` and rewriting `x.[f]` to direct
+/// field access `x.<field>`.
 pub struct FieldsOf<T: ?Sized>(core::marker::PhantomData<fn(T) -> T>);
 
 impl<T: ?Sized> Clone for FieldsOf<T> {
@@ -227,13 +217,16 @@ impl<T: ?Sized> Copy for FieldsOf<T> {}
 
 /// Returns the compile-time field iterable marker for `T`.
 ///
-/// Recognized directly by Blaze's `for const f in bstd::reflect::fields_of::<T>() { ... }`
-/// (or `use bstd::reflect::fields_of; for const f in fields_of::<T>() { ... }`) to unroll
+/// Recognized directly by Blaze's `inline for f in bstd::reflect::fields_of::<T>() { ... }`
+/// (or `use bstd::reflect::fields_of; inline for f in fields_of::<T>() { ... }`) to unroll
 /// over every declared field of a named struct, tuple struct, tuple, or structural record.
 #[inline(always)]
 pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
     FieldsOf(core::marker::PhantomData)
 }
+
+#[cfg(blaze)]
+pub use extended::reflect_fields_in;
 
 /// Returns the declared name of field `field` of variant `variant` of type `T` (with any `r#`
 /// prefix stripped; decimal index for tuple fields), or `""` if out of range or `T` has no
@@ -459,7 +452,10 @@ pub const fn has_unique_screaming_variants<E: ?Sized>() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{FieldInfo, FieldsOf, ascii_lower_eq, fields_of, kebab_eq, screaming_eq, snake_eq};
+    use super::{
+        FieldDesc, FieldInfo, FieldsOf, TypeReflect, TypeTag, ascii_lower_eq, fields_of, kebab_eq,
+        screaming_eq, snake_eq,
+    };
 
     #[test]
     fn fields_of_marker_is_zst_and_copy() {
@@ -468,9 +464,17 @@ mod tests {
         let f2 = f;
         let _ = (f, f2);
         assert_eq!(core::mem::size_of::<FieldsOf<NonCopy>>(), 0);
-        let info = FieldInfo { name: "x", index: 0, offset: 0, ty_name: "u32" };
+        let info = FieldInfo::of::<u32>("x", 0, 0, "u32", TypeTag::U32);
         assert_eq!(info.name, "x");
+        assert_eq!(info.size, 4);
+        assert_eq!(info.align, 4);
         assert_eq!(info.ty_name, "u32");
+        assert!(info.type_tag == TypeTag::U32);
+        let from_raw = FieldDesc::from_raw("y", 1, 4, 8, 8, "f64", "f64");
+        assert!(from_raw.type_tag == TypeTag::F64);
+        let tr = TypeReflect::of::<NonCopy>("NonCopy", 0, &[]);
+        assert_eq!(tr.size, 4);
+        assert_eq!(tr.align, 4);
     }
 
     #[test]

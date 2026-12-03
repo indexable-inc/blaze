@@ -731,3 +731,163 @@ fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection()
     crafted.extend_from_slice(&hasher.finish().0);
     assert_eq!(PgoSiteTable::decode(&crafted, TestHeap).err(), Some(PgoRecordError::MalformedEntry));
 }
+
+#[test]
+fn guided_inliner_hot_loop_medium_callee_and_tiny_always_growth_exemption() {
+    use crate::inline::{GuidedInlined, InlinePolicy, NoWeights, inline_guided};
+
+    // 1. Bug 2A: Hot-loop `#[inline]` (`Inline::Hint`) callee with `256 < insts <= 1024`
+    //    must NOT be prematurely rejected by `policy.max_callee_insts` (256): the hot-loop
+    //    `Inline::Hint` threshold (`45 * 2 * 4 = 360`) and `max_hot` (`256 * 4 = 1024`) accept it.
+    let mut b_hint = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig1 = b_hint.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b_hint.set_signature(sig1);
+    b_hint.set_attrs(FnAttrs(0).with_inline(Inline::Hint));
+    let hb = b_hint.create_block(BlockKind::Normal);
+    b_hint.begin(hb);
+    let mut acc = b_hint.param(Ty::I64);
+    let one = b_hint.iconst(Ty::I64, 1);
+    for _ in 0..290 {
+        acc = b_hint.binary(Op::Add, Flags::NONE, acc, one);
+    }
+    b_hint.ret(&[acc]);
+    let medium_hint = b_hint.finish_checked().expect("builds 293-inst hinted callee");
+    assert!(medium_hint.view().len() > 256 && medium_hint.view().len() <= 360);
+
+    // Caller calls `medium_hint` inside a loop (`loop_depth == 1`).
+    let mut b_loop = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig_loop = b_loop.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    let sig_cal = b_loop.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b_loop.set_signature(sig_loop);
+    let fref = b_loop.reference(RefKind::Func, 0);
+    let entry = b_loop.create_block(BlockKind::Normal);
+    let header = b_loop.create_block(BlockKind::Normal);
+    let body = b_loop.create_block(BlockKind::Normal);
+    let exit = b_loop.create_block(BlockKind::Normal);
+    b_loop.begin(entry);
+    let init = b_loop.param(Ty::I64);
+    let count = b_loop.param(Ty::I64);
+    let z = b_loop.iconst(Ty::I64, 0);
+    b_loop.jump((header, &[z, init]));
+    b_loop.begin(header);
+    let i = b_loop.param(Ty::I64);
+    let sum = b_loop.param(Ty::I64);
+    let cond = b_loop.icmp(crate::IntCond::Ult, i, count);
+    b_loop.br(Flags::NONE, cond, (body, &[]), (exit, &[sum]));
+    b_loop.begin(body);
+    let next_sum = b_loop.call(Flags::NONE, fref, sig_cal, &[sum]);
+    let c1 = b_loop.iconst(Ty::I64, 1);
+    let next_i = b_loop.binary(Op::Add, Flags::NONE, i, c1);
+    b_loop.jump((header, &[next_i, next_sum]));
+    b_loop.begin(exit);
+    let res = b_loop.param(Ty::I64);
+    b_loop.ret(&[res]);
+    let loop_caller = b_loop.finish_checked().expect("builds loop caller");
+
+    let bank_hot = Bank {
+        bodies: vec![(id(1), loop_caller), (id(2), medium_hint)],
+        links: vec![(id(1), RefId(0), id(2))],
+    };
+    let policy_hot = InlinePolicy {
+        cost_threshold: 45,
+        max_callee_insts: 256,
+        hot_multiplier: 4,
+        max_growth: 1024,
+        ..InlinePolicy::default()
+    };
+    let GuidedInlined { func: out_hot, read: read_hot, .. } =
+        inline_guided(bank_hot.bodies[0].1.view(), id(1), &bank_hot, &NoWeights, policy_hot, TestHeap)
+            .expect("guided hot-loop inline");
+    assert_eq!(read_hot[..], [id(2)], "hot-loop Inline::Hint callee (293 insts) must inline");
+    let before_hot = run_calls_in(
+        bank_hot.bodies[0].1.view(),
+        id(1),
+        &[Val::Int(10), Val::Int(3)],
+        FUEL,
+        &bank_hot,
+        TestHeap,
+    )
+    .expect("eval before");
+    let after_hot = run_calls_in(
+        out_hot.view(),
+        id(1),
+        &[Val::Int(10), Val::Int(3)],
+        FUEL,
+        &bank_hot,
+        TestHeap,
+    )
+    .expect("eval after");
+    assert_eq!(after_hot, before_hot);
+
+    // 2. Bug 2B: Tiny `#[inline(always)]` leaf (<= 32 insts, like `wrapping_mul`) must STILL
+    //    inline even when `policy.max_growth` is already exhausted by an earlier inline.
+    let tiny_always = build(true, |b, _sig, x, y| b.binary(Op::Mul, Flags::NONE, x, y))
+        .expect("builds tiny always leaf");
+    assert!(tiny_always.view().len() <= 32);
+
+    // Outer helper (~40 insts) calls `tiny_always` at depth 2; `max_growth` equals outer's size,
+    // so `used == max_growth` before `tiny_always` is even enqueued!
+    let mut b_outer = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig2 = b_outer.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b_outer.set_signature(sig2);
+    let r_tiny = b_outer.reference(RefKind::Func, 0);
+    let ob = b_outer.create_block(BlockKind::Normal);
+    b_outer.begin(ob);
+    let mut x = b_outer.param(Ty::I64);
+    let y = b_outer.param(Ty::I64);
+    let c1 = b_outer.iconst(Ty::I64, 1);
+    for _ in 0..35 {
+        x = b_outer.binary(Op::Add, Flags::NONE, x, c1);
+    }
+    let prod = b_outer.call(Flags::NONE, r_tiny, sig2, &[x, y]);
+    b_outer.ret(&[prod]);
+    let outer_helper = b_outer.finish_checked().expect("builds outer helper");
+    let outer_len = u32::try_from(outer_helper.view().len()).unwrap_or(0);
+
+    let root_fn = calling_place_zero();
+    let bank_cap = Bank {
+        bodies: vec![(id(1), root_fn), (id(2), outer_helper), (id(3), tiny_always)],
+        links: vec![(id(1), RefId(0), id(2)), (id(2), RefId(0), id(3))],
+    };
+    let policy_tight = InlinePolicy {
+        cost_threshold: 64,
+        max_callee_insts: 64,
+        max_growth: outer_len,
+        ..InlinePolicy::default()
+    };
+    let GuidedInlined { func: out_cap, read: read_cap, .. } = inline_guided(
+        bank_cap.bodies[0].1.view(),
+        id(1),
+        &bank_cap,
+        &NoWeights,
+        policy_tight,
+        TestHeap,
+    )
+    .expect("guided tight inline");
+    assert_eq!(
+        read_cap[..],
+        [id(2), id(3)],
+        "tiny #[inline(always)] leaf must still inline even when max_growth is full"
+    );
+    assert!(
+        !(0..out_cap.view().len()).any(|i| out_cap.view().op(i) == Op::Call),
+        "zero calls should remain after inlining outer + tiny always leaf"
+    );
+    let args = [Val::Int(7), Val::Int(5)];
+    let before_cap =
+        run_calls_in(bank_cap.bodies[0].1.view(), id(1), &args, FUEL, &bank_cap, TestHeap)
+            .expect("eval before");
+    let after_cap = run_calls_in(out_cap.view(), id(1), &args, FUEL, &bank_cap, TestHeap)
+        .expect("eval after");
+    assert_eq!(after_cap, before_cap);
+}

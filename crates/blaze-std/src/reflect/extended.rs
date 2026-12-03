@@ -4,9 +4,10 @@
 //! `#[cfg(blaze)]` per `docs/plan/design/std.md` ("Two builders").
 
 use super::{
-    Enum, EnumMeta, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr, FromVariantStr,
-    UnitEnum, has_unique_kebab_variants, has_unique_lowercase_variants,
-    has_unique_screaming_variants, has_unique_snake_variants, variant_count,
+    Enum, EnumMeta, FieldDesc, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr,
+    FromVariantStr, UnitEnum, fields_of, has_unique_kebab_variants,
+    has_unique_lowercase_variants, has_unique_screaming_variants, has_unique_snake_variants,
+    variant_count,
 };
 
 #[rustc_intrinsic]
@@ -132,4 +133,26 @@ where
         }
         None
     }
+}
+
+/// Collects deterministic compile-time [`FieldDesc`] descriptors (`name`, `index`, `offset`,
+/// `size`, `align`, `ty_name`, `type_tag`) for every field of `T` via `inline for` with zero
+/// proc macros.
+pub fn reflect_fields_in<T, A: core::alloc::Allocator + Copy>(
+    alloc: A,
+) -> Result<crate::vec::Vec<FieldDesc, A>, crate::mem::AllocFailure> {
+    let mut out = crate::vec::Vec::new_in(alloc);
+    inline for f in fields_of::<T>() {
+        out.try_push(FieldDesc::from_raw(
+            f.name,
+            f.index,
+            f.offset,
+            f.size,
+            f.align,
+            f.ty_name,
+            f.type_tag,
+        ))
+        .map_err(|r| r.why)?;
+    }
+    Ok(out)
 }

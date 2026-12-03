@@ -70,12 +70,17 @@ impl ContentHash for Name {
 pub struct RecordSchema(pub u64);
 
 impl RecordSchema {
-    /// The empty structural record `{}`.
+    /// The empty closed structural record `{}`.
     pub const EMPTY: RecordSchema = RecordSchema(
         StableHasher::new("record-schema").bytes(&0u64.to_le_bytes()).finish(),
     );
 
-    /// Computes the schema hash from canonical sorted field names.
+    /// The empty open row-polymorphic record `{ ..R }`.
+    pub const OPEN_EMPTY: RecordSchema = RecordSchema(
+        StableHasher::new("open-record-schema").bytes(&0u64.to_le_bytes()).finish(),
+    );
+
+    /// Computes the closed schema hash from canonical sorted field names.
     pub fn of_sorted_names(names: &[Name]) -> RecordSchema {
         let mut h = StableHasher::new("record-schema");
         h.u64(u64::try_from(names.len()).unwrap_or(u64::MAX));
@@ -83,6 +88,25 @@ impl RecordSchema {
             h.u64(name.0);
         }
         RecordSchema(h.finish())
+    }
+
+    /// Computes the open row-polymorphic schema hash from canonical sorted explicit field names
+    /// (distinct domain from [`Self::of_sorted_names`]; its `Record(schema, list)` carries the
+    /// open row tail type as `list[names.len()]`).
+    pub fn of_open_sorted_names(names: &[Name]) -> RecordSchema {
+        let mut h = StableHasher::new("open-record-schema");
+        h.u64(blaze_own::blaze_int::Cast::<usize, u64>::widen(names.len()));
+        for &name in names {
+            h.u64(name.0);
+        }
+        RecordSchema(h.finish())
+    }
+
+    /// Returns `true` iff a `Record(schema, list)` with `names_len` explicit field names and
+    /// `list_len` total list entries carries an open row tail at `list[names_len]`.
+    #[inline]
+    pub const fn is_open_arity(names_len: usize, list_len: u32) -> bool {
+        blaze_own::blaze_int::idx(list_len) == names_len + 1
     }
 
     /// Deterministic synthetic key under which anonymous record type-level field defaults are

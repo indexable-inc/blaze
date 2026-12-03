@@ -72,11 +72,16 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     if index < self.ty.list_len(l) { Some((self.ty.list_get(l, index), 0, index, false)) } else { None }
                 }
                 TyView::Record(schema, l) if name.is_some() => {
-                    if let Some(want) = name
-                        && let Some(at) = self.record_field_index(schema, want)
-                        && at < self.ty.list_len(l)
-                    {
-                        Some((self.ty.list_get(l, at), 0, at, false))
+                    if let Some(want) = name {
+                        if let Some(at) = self.record_field_index(schema, want)
+                            && at < self.ty.list_len(l)
+                        {
+                            Some((self.ty.list_get(l, at), 0, at, false))
+                        } else if let Some((ty, at)) = self.open_record_tail_field(step.ty, want)? {
+                            Some((ty, 0, at, false))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -198,9 +203,14 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     (0..n).find(|&i| Name::of_index(i) == want).map(|i| self.ty.list_get(l, i))
                 }
                 TyView::Record(schema, l) if variant.is_none() => {
-                    self.record_field_index(schema, want)
+                    match self
+                        .record_field_index(schema, want)
                         .filter(|&i| i < self.ty.list_len(l))
                         .map(|i| self.ty.list_get(l, i))
+                    {
+                        Some(ty) => Some(ty),
+                        None => self.open_record_tail_field(here, want)?.map(|(ty, _)| ty),
+                    }
                 }
                 TyView::Adt(k, args) => match self.field_adt(k)? {
                     Some(adt) if adt.kind == AdtKind::Enum && variant.is_none() => {

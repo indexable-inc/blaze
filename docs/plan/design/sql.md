@@ -27,7 +27,7 @@ let ages = table.col(field_of!(Person, age));                 // Col<i64>, no st
 - **Parameters are named.** `$name` only. `?`, `?1`, `$1`, `:name` and `@name` are refused by
   name, saying to name it. A name used twice binds once.
 - **A table is a struct, a column is a field.** The schema is read by reflection
-  (`for const f in fields_of::<T>()`); `create table` text is generated from it. A column's Rust
+  (`inline for f in fields_of::<T>()`); `create table` text is generated from it. A column's Rust
   type (a newtype such as `PersonId`) is the type of every result column and parameter that
   carries it, so two ids cannot be swapped.
 

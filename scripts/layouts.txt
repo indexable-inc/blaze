@@ -459,3 +459,5 @@ crates/blaze-build/src/hot_sig.rs	ABI_TY_SCHEMA	not persisted: compile-time sche
 crates/blaze-gpu-emit/src/hot_gpu.rs	UNIFORM_LAYOUT_DOMAIN	not persisted: BLAKE3 domain separator for hot GPU uniform layout hash
 crates/blaze-ladder/src/hot_meta.rs	HOT_META_MAGIC	none
 crates/blaze-launch/src/wire/hot_patch.rs	HOT_PATCH_SCHEMA	not persisted: live hot-patch wire protocol schema version
+crates/blaze-std/src/storage.rs	PAGE_MAGIC	none
+crates/blaze-std/src/storage.rs	PAGE_TRAILER_MAGIC	none

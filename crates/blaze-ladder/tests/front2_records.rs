@@ -488,6 +488,9 @@ fn heads_dump<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>) 
                 PClause::ForFields { container, trait_, args } => {
                     format!("ForFields {trait_:?} {}:{}", terms(t, &[*container]), terms(t, t.list(*args).unwrap_or(&[])))
                 }
+                PClause::RowLacks { row, field } => {
+                    format!("RowLacks {field:?}:{}", terms(t, &[*row]))
+                }
             })
             .collect();
         out.insert(format!("Predicates {k:?}"), format!("conds {}\n  {}\n  {}", p.conds.len(), clauses.join("\n  "), text(*k)));

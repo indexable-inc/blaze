@@ -129,7 +129,7 @@ name where each piece lived.
    also keeps `j <= y` and `y <= j` for each value `y` a path brings for it, when every path's
    own value satisfies it in that path's state: a binary search loop's `hi <= len` holds on
    the way in and on every way round, so it holds at the head. A coroutine body, inline
-   assembly and a `for const` loop are not analysed (refused).
+   assembly and an `inline for` loop are not analysed (refused).
 3. **Contracts** (spec only). `#[blaze::requires(i < self.len())]` on a function is a
    precondition every caller must prove at the call with tier 2's entailment (a refusal names
    the call and the clause), and a fact the callee's body starts with; `ensures` is a fact at

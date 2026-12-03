@@ -61,6 +61,7 @@ pub(crate) mod qpath_defaults;
 pub mod record_layout;
 pub mod region_escape;
 pub(crate) mod reify;
+pub(crate) mod row_poly;
 pub(crate) mod rpitit_use;
 pub(crate) mod self_path;
 pub mod soa_bounds;

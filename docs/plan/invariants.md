@@ -940,7 +940,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5555 claims. By level: 32 none, 481 unverified, 398 obligation, 4595 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
+5556 claims. By level: 32 none, 481 unverified, 399 obligation, 4595 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -969,7 +969,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 22 | 22 | 75 | 143 | 9 | 0 | 0 | 0 |
+| blaze-own | 22 | 22 | 76 | 143 | 9 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
 | blaze-proc-macro | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -1049,18 +1049,18 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-kit::chunked::Block#4`** *none* none (`crates/blaze-kit/src/chunked.rs:66`): `alloc` made this block, for `Layout::new::<Block<A>>()`, and frees it.
 - **`blaze-kit::chunked::Block#5`** *none* none (`crates/blaze-kit/src/chunked.rs:67`): `next` links the block into a list of spare blocks while a combine holds it, else null.
 - **`blaze-ladder::argv::Argv#1`** *none* none (`crates/blaze-ladder/src/argv.rs:30`): 1. `text` holds `name` and each of `rest`, in order, each followed by one NUL byte, and none holds a NUL of its own ([`Argv::new_in`] refuses one). 2. `pointers` holds `1 + rest.len()` pointers, the `i`th to the first byte of argument `i` in `text`, then one null pointer: C's `argv` with `argv[argc] == NULL` (C17 5.1.2.2.1: "argv[argc] shall be a null pointer"). 3. Neither vector grows after `new_in` returns, so the pointers stay where they point until the `Argv` is dropped (moving the `Argv` moves no heap bytes). 4. `1 + rest.len() <= i32::MAX`: `argc` is a C `int`.
-- **`blaze-own::alloc_ref::allocate#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:520`): `allocate` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::allocate_zeroed#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:527`): `allocate_zeroed` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::deallocate#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:535`): `deallocate` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::deallocate#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:535`): `deallocate` is noalloc Unverified: erased Allocator::deallocate vtable entry never allocates.
-- **`blaze-own::alloc_ref::extend_top#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:587`): `extend_top` is pure Unverified: erased ExtendTop vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::grow#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:542`): `grow` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::grow_zeroed#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:549`): `grow_zeroed` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::refusal#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:568`): `refusal` is pure Unverified: erased Describe vtable entry only reads allocator metadata.
-- **`blaze-own::alloc_ref::refusal#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:568`): `refusal` is noalloc Unverified: erased Describe vtable entry never allocates.
-- **`blaze-own::alloc_ref::shrink#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:556`): `shrink` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
-- **`blaze-own::alloc_ref::who#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:576`): `who` is pure Unverified: erased Describe vtable entry only reads allocator metadata.
-- **`blaze-own::alloc_ref::who#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:576`): `who` is noalloc Unverified: erased Describe vtable entry never allocates.
+- **`blaze-own::alloc_ref::allocate#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:566`): `allocate` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::allocate_zeroed#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:573`): `allocate_zeroed` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::deallocate#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:581`): `deallocate` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::deallocate#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:581`): `deallocate` is noalloc Unverified: erased Allocator::deallocate vtable entry never allocates.
+- **`blaze-own::alloc_ref::extend_top#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:633`): `extend_top` is pure Unverified: erased ExtendTop vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::grow#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:588`): `grow` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::grow_zeroed#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:595`): `grow_zeroed` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::refusal#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:614`): `refusal` is pure Unverified: erased Describe vtable entry only reads allocator metadata.
+- **`blaze-own::alloc_ref::refusal#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:614`): `refusal` is noalloc Unverified: erased Describe vtable entry never allocates.
+- **`blaze-own::alloc_ref::shrink#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:602`): `shrink` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
+- **`blaze-own::alloc_ref::who#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:622`): `who` is pure Unverified: erased Describe vtable entry only reads allocator metadata.
+- **`blaze-own::alloc_ref::who#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:622`): `who` is noalloc Unverified: erased Describe vtable entry never allocates.
 - **`blaze-own::arc::Arc#1`** *none* none (`crates/blaze-own/src/arc.rs:63`): `ptr` points to a block `alloc` (or an equivalent clone) returned for `Layout::for_value(&*ptr)`, whose `strong` count includes this owner, so `value` is live.
 - **`blaze-own::arc::Weak#1`** *none* none (`crates/blaze-own/src/arc.rs:77`): `ptr` points to a block as `Arc`'s whose `weak` count includes this reference, so the block, though maybe not the value, is live.
 - **`blaze-own::boxed::Box#1`** *none* none (`crates/blaze-own/src/boxed.rs:41`): `ptr` points to a live `T`. When `Layout::for_value` of it has a size, the block is one `alloc` returned for that layout; when the size is 0 nothing is allocated and `ptr` is dangling and aligned.
@@ -1145,17 +1145,17 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::image::png::encode#2`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
 - **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:371`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
 - **`blaze-std::kv::of#2`** *unverified* trusted (`crates/blaze-std/src/kv.rs:68`): `of` is nopanic Unverified: str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics.
-- **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:424`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:418`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::as_slice#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:284`): `as_slice` is pure Unverified: borrows the backing byte slice via from_raw_parts without mutating ambient state.
-- **`blaze-std::mem::clear#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:305`): `clear` is nopanic Unverified: Vec<u8>::clear truncates to 0 without underflow or Drop panics.
-- **`blaze-std::mem::grow_zeroed#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:265`): `grow_zeroed` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::grow_zeroed#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:265`): `grow_zeroed` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::truncate#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:276`): `truncate` is nopanic Unverified: blaze_own::Vec::truncate only shrinks len and never panics for u8.
-- **`blaze-std::mem::try_extend#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:245`): `try_extend` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::try_extend#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:245`): `try_extend` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::try_reserve#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:254`): `try_reserve` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::try_reserve#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:254`): `try_reserve` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:440`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:434`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::as_slice#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:299`): `as_slice` is pure Unverified: borrows the backing byte slice via from_raw_parts without mutating ambient state.
+- **`blaze-std::mem::clear#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:320`): `clear` is nopanic Unverified: Vec<u8>::clear truncates to 0 without underflow or Drop panics.
+- **`blaze-std::mem::grow_zeroed#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:280`): `grow_zeroed` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::grow_zeroed#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:280`): `grow_zeroed` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::truncate#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:291`): `truncate` is nopanic Unverified: blaze_own::Vec::truncate only shrinks len and never panics for u8.
+- **`blaze-std::mem::try_extend#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:260`): `try_extend` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::try_extend#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:260`): `try_extend` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::try_reserve#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:269`): `try_reserve` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::try_reserve#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:269`): `try_reserve` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
 - **`blaze-std::narrow::allows#1`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is nopanic Unverified: capability key PartialEq impls never panic.
 - **`blaze-std::narrow::allows#2`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is noalloc Unverified: capability key PartialEq impls never allocate.
 - **`blaze-std::narrow::allows#3`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is nonblocking Unverified: capability key PartialEq impls never block.

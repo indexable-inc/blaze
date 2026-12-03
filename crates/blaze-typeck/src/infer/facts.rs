@@ -1438,7 +1438,7 @@ impl<'a> FactCache<'a> {
                     args_after_self: self.list(c, args)?,
                 },
                 // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
+                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
             };
             self.preds.push(p);
         }
@@ -1883,7 +1883,7 @@ impl<'a> FactCache<'a> {
                     trait_: SDef(trait_.0),
                     args_after_self: self.list(c, args)?,
                 },
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
+                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
             };
             self.preds.push(p);
             self.where_bounds.push(bound);

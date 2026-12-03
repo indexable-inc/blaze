@@ -394,7 +394,7 @@ inline assembly, extern functions, `catch_unwind`, closures, function pointers, 
 coroutines, trait objects, floats, `char`, `str`, `Box`, unions, generic functions and types,
 methods and trait calls, a type with a destructor, a `&mut` inside another type or returned or
 chosen at run time, slice patterns, unsizing and pointer casts, recursion, tail calls,
-`for const`, irreducible control flow, a field of an enum's variant read outside its `match`
+`inline for`, irreducible control flow, a field of an enum's variant read outside its `match`
 arm. `unsafe` blocks are refused through what they do (a raw pointer, a static, an extern
 call), not yet by themselves.
 

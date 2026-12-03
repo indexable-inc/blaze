@@ -1808,10 +1808,12 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let rows = v.rows(fields)?;
                 let alloc = tys.alloc();
                 // Merged fields `(field_text, Name, PTy)`. Spreads (`f.name.is_none()`) expand
-                // left-to-right, and later spreads or explicit fields override earlier ones.
+                // left-to-right when the target is a structural record type, or bind the open
+                // row-polymorphism tail (`..R`) when the target is a row variable/parameter.
                 let mut merged: blaze_own::Vec<(&str, Name, PTy), Alloc<'_>> = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
                 let mut has_default = false;
                 let mut spread_defaults_tag: u64 = 0;
+                let mut row_tail: Option<PTy> = None;
                 for (i, &n) in rows.iter().enumerate() {
                     let f = lf::Field::decode(n)?;
                     if f.default.is_some() {
@@ -1833,43 +1835,64 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         }
                         None => {
                             let tv = tys.view();
-                            let Some(PNode::Record(base_schema, base_list)) = tv.get(kid_ty).copied() else {
-                                let spread_r = place(v, v.type_range(f.ty)).unwrap_or(r);
-                                return Err(Why::Unsupported("record type spread (`..Base`) requires a structural record type", spread_r));
-                            };
-                            let base_tag = tv.record_defaults_tag(kid_ty);
-                            if base_tag != 0 {
-                                spread_defaults_tag = base_tag;
-                            }
-                            let base_names = tv
-                                .record_names(base_schema)
-                                .ok_or(Why::Unsupported("record type spread target has no registered schema", r))?;
-                            let base_tys = tv.list(base_list).map_err(|_| table_full())?;
-                            if base_names.len() != base_tys.len() {
-                                return Err(Why::Unsupported("record type spread field count mismatch", r));
-                            }
-                            for (&bnm, &bty) in base_names.iter().zip(base_tys.iter()) {
-                                let btext = self
-                                    .heads
-                                    .record_field_name(bnm)
-                                    .ok_or(Why::Unsupported("record type spread field name is not registered", r))?;
-                                if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == bnm) {
-                                    *slot = (btext, bnm, bty);
-                                } else {
-                                    merged.push((btext, bnm, bty));
+                            if let Some(PNode::Record(base_schema, base_list)) = tv.get(kid_ty).copied() {
+                                let base_tag = tv.record_defaults_tag(kid_ty);
+                                if base_tag != 0 {
+                                    spread_defaults_tag = base_tag;
                                 }
+                                let base_names = tv
+                                    .record_names(base_schema)
+                                    .ok_or(Why::Unsupported("record type spread target has no registered schema", r))?;
+                                let base_tys = tv.list(base_list).map_err(|_| table_full())?;
+                                let explicit_n = base_names.len();
+                                if tc::RecordSchema::is_open_arity(explicit_n, base_list.len) {
+                                    if row_tail.is_some() {
+                                        let spread_r = place(v, v.type_range(f.ty)).unwrap_or(r);
+                                        return Err(Why::Unsupported("record type cannot have more than one open row tail (`..R`)", spread_r));
+                                    }
+                                    let tail_ty = base_tys
+                                        .get(explicit_n)
+                                        .copied()
+                                        .ok_or(Why::Unsupported("record type spread open tail is missing", r))?;
+                                    row_tail = Some(tail_ty);
+                                } else if base_tys.len() != explicit_n {
+                                    return Err(Why::Unsupported("record type spread field count mismatch", r));
+                                }
+                                for (&bnm, &bty) in base_names.iter().zip(base_tys.iter()) {
+                                    let btext = self
+                                        .heads
+                                        .record_field_name(bnm)
+                                        .ok_or(Why::Unsupported("record type spread field name is not registered", r))?;
+                                    if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == bnm) {
+                                        *slot = (btext, bnm, bty);
+                                    } else {
+                                        merged.push((btext, bnm, bty));
+                                    }
+                                }
+                            } else {
+                                if row_tail.is_some() {
+                                    let spread_r = place(v, v.type_range(f.ty)).unwrap_or(r);
+                                    return Err(Why::Unsupported("record type cannot have more than one open row tail (`..R`)", spread_r));
+                                }
+                                row_tail = Some(kid_ty);
                             }
                         }
                     }
                 }
                 merged.sort_by(|a, b| a.0.cmp(b.0));
                 let mut sorted_names = blaze_own::Vec::with_capacity_in(merged.len(), alloc);
-                let mut sorted_tys = blaze_own::Vec::with_capacity_in(merged.len(), alloc);
+                let mut sorted_tys = blaze_own::Vec::with_capacity_in(merged.len() + usize::from(row_tail.is_some()), alloc);
                 for &(_, nm, fty) in merged.iter() {
                     sorted_names.push(nm);
                     sorted_tys.push(fty);
                 }
-                let schema = tc::RecordSchema::of_sorted_names(&sorted_names);
+                let schema = match row_tail {
+                    Some(tail_ty) => {
+                        sorted_tys.push(tail_ty);
+                        tc::RecordSchema::of_open_sorted_names(&sorted_names)
+                    }
+                    None => tc::RecordSchema::of_sorted_names(&sorted_names),
+                };
                 tys.register_record_schema(schema, &sorted_names).map_err(|_| table_full())?;
                 let l = intern_list(tys, &sorted_tys)?;
                 let defaults_tag = if has_default || spread_defaults_tag != 0 {
@@ -2696,6 +2719,7 @@ pub fn subst_clause(tys: &mut PortableTys<'_>, c: PClause, args: &[PTy]) -> Resu
             PClause::ForFields { container, trait_, args: list(tys, l)? }
         }
         PClause::TypeOutlives { ty, region } => PClause::TypeOutlives { ty: subst(tys, ty, args)?, region },
+        PClause::RowLacks { row, field } => PClause::RowLacks { row: subst(tys, row, args)?, field },
         c @ PClause::RegionOutlives { .. } => c,
     })
 }

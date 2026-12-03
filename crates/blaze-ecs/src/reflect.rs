@@ -2,9 +2,11 @@
 //!
 //! - [`ReflectError`]: typed reflection, decoding, and lookup error enum.
 //! - [`ReflectComponent`]: reflection trait bridging Rust component types with
-//!   [`blaze_data::Value`], schema inspection, full decoding, and partial-map in-place patching.
-//! - [`reflect_struct!`]: zero-boilerplate declarative macro implementing [`blaze_data::ToValue`],
-//!   [`blaze_data::FromValue`], and [`ReflectComponent`] for any plain Rust struct.
+//!   [`blaze_data::Value`], [`TypeReflect`] layout descriptors, schema inspection, full decoding,
+//!   and partial-map in-place patching.
+//! - Zero-proc-macro `#[blaze::reflect]` + `inline for` helpers (under `cfg(blaze)` in
+//!   `reflect_extended`): [`reflect_fields_in`], [`reflect_struct_to_value`],
+//!   [`reflect_struct_patch`], and [`reflect_struct_schema`].
 
 use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
@@ -12,6 +14,14 @@ use core::fmt::{self, Write as _};
 use blaze_own::{AllocFailure, FixedString, String as OwnString};
 
 use blaze_data::{Cursor, FromValue, Kind, Map, Shape, ShapeError, ToValue, Value};
+
+pub use blaze_data::reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
+
+#[cfg(blaze)]
+pub use super::reflect_extended::{
+    FieldsOf, fields_of, reflect_fields_in, reflect_struct_patch, reflect_struct_schema,
+    reflect_struct_to_value,
+};
 
 use super::error::EcsError;
 use super::id::{ComponentId, Entity};
@@ -117,6 +127,14 @@ pub trait ReflectComponent: 'static {
     /// - Primitives: `{"kind": "primitive", "type": "i32"}`
     /// - Structs: `{"kind": "struct", "name": "Pos", "fields": [{"name": "x", "type": "f32"}, ...]}`
     fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure>;
+
+    /// Optional static [`TypeReflect`] metadata (field names, offsets, sizes, alignments, and
+    /// canonical [`TypeTag`]s) for automatic Flecs Explorer inspection and zero-copy V1 -> V2
+    /// schema derivation.
+    #[inline]
+    fn type_reflect() -> Option<&'static TypeReflect> {
+        None
+    }
 
     /// Construct a fresh value from a [`Value`] (used by `POST /api/entity` and component attach).
     fn from_patch_value<A: Allocator + Copy>(
@@ -374,6 +392,17 @@ pub fn struct_schema<A: Allocator + Copy>(
     }
     let _ = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
     Ok(Value::Map(root))
+}
+
+/// Build a canonical struct schema [`Value`] directly from a deterministic [`TypeReflect`]
+/// descriptor (preserving `"name"`/`"type"` for Flecs Explorer alongside `"tag"`, `"index"`,
+/// `"offset"`, `"size"`, and `"align"`).
+#[inline]
+pub fn struct_schema_from_reflect<A: Allocator + Copy>(
+    reflect: &TypeReflect,
+    alloc: A,
+) -> Result<Value<A>, AllocFailure> {
+    reflect.to_schema_value(alloc)
 }
 
 /// Build a canonical single-field newtype struct schema:

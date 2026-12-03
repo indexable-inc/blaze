@@ -88,7 +88,7 @@ blaze-item-merkle	1
 blaze-json	32
 blaze-keyed	594
 blaze-kit	165
-blaze-ladder	1441
+blaze-ladder	1438
 blaze-launch	92
 blaze-launch-rt	234
 blaze-launcher	8
@@ -96,7 +96,7 @@ blaze-leb128	2
 blaze-lex	74
 blaze-lint	320
 blaze-lint-defs	115
-blaze-lir	1475
+blaze-lir	1467
 blaze-llvm	55
 blaze-lower	367
 blaze-machine	31

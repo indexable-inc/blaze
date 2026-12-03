@@ -234,7 +234,9 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 58: `FnQualifiers` bits 11–13 carry `CONST_STABLE`, `DO_NOT_CONST_CHECK`, and `STATIC_ITEM`;
 /// `FnHead` carries `const_unstable` (`#[rustc_const_unstable]`) and `allow_const_fn_unstable`
 /// (`#[rustc_allow_const_fn_unstable]`); `MemberFrame` carries `const_unstable`.
-pub const VERSION: u32 = 58;
+/// 59: `AdtRow` carries `reflect` (`#[blaze::reflect]`) and `soa` (`#[blaze::soa]`) flags after
+/// `immovable`, and `PClause::RowLacks` is encoded with tag 6.
+pub const VERSION: u32 = 59;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1475,6 +1477,8 @@ fn encode_into_scratch<'b>(
             o.flag(row.pod);
             o.flag(row.zeroable);
             o.flag(row.immovable);
+            o.flag(row.reflect);
+            o.flag(row.soa);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.flag(row.always_sized);
@@ -2073,6 +2077,11 @@ impl Out<'_, '_, '_, '_> {
                     self.ty(container)?;
                     self.key(trait_);
                     self.list(args, "a for-fields clause's arguments")?;
+                }
+                PClause::RowLacks { row, field } => {
+                    self.byte(6);
+                    self.ty(row)?;
+                    self.name(field);
                 }
             }
         }
@@ -3396,6 +3405,11 @@ impl<'r> In<'r, '_, '_, '_> {
                 let trait_ = self.key("a for-fields clause's trait")?;
                 PClause::ForFields { container, trait_, args: self.list("a for-fields clause's arguments")? }
             }
+            6 => {
+                let row = self.ty("a row-lacks clause's row")?;
+                let field = self.name("a row-lacks clause's field")?;
+                PClause::RowLacks { row, field }
+            }
             byte => return Err(E::Byte { what: "a clause's tag", byte }),
         })
     }
@@ -3810,6 +3824,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let pod = self.flag("an ADT's `#[blaze::pod]` mark")?;
         let zeroable = self.flag("an ADT's `#[blaze::zeroable]` mark")?;
         let immovable = self.flag("an ADT's `#[blaze::immovable]` mark")?;
+        let reflect = self.flag("an ADT's `#[blaze::reflect]` mark")?;
+        let soa = self.flag("an ADT's `#[blaze::soa]` mark")?;
         let linear_byte = self.u8("an ADT's linearity marks")?;
         let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
         let marks = self.coherence_marks()?;
@@ -3852,7 +3868,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, linear, marks, always_sized, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks, always_sized, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
@@ -4185,6 +4201,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     PClause::ForFields { container: c1, trait_: t1, args: a1 },
                     PClause::ForFields { container: c2, trait_: t2, args: a2 },
                 ) => c1 == c2 && t1 == t2 && l(a1, a2),
+                (PClause::RowLacks { row: r1, field: f1 }, PClause::RowLacks { row: r2, field: f2 }) => r1 == r2 && f1 == f2,
                 _ => false,
             })
     };
@@ -4259,6 +4276,8 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(r1.pod == r2.pod, "an ADT's `#[blaze::pod]` mark");
             need!(r1.zeroable == r2.zeroable, "an ADT's `#[blaze::zeroable]` mark");
             need!(r1.immovable == r2.immovable, "an ADT's `#[blaze::immovable]` mark");
+            need!(r1.reflect == r2.reflect, "an ADT's `#[blaze::reflect]` mark");
+            need!(r1.soa == r2.soa, "an ADT's `#[blaze::soa]` mark");
             need!(r1.linear == r2.linear, "an ADT's linearity marks");
             need!(r1.marks == r2.marks, "an ADT's coherence marks");
             need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");

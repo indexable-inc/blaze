@@ -9,7 +9,7 @@ blaze-build	2
 blaze-emit	4
 blaze-expand	18
 blaze-export	10
-blaze-ladder	141
+blaze-ladder	137
 blaze-lint	145
 blaze-lir	4
 blaze-lower	4

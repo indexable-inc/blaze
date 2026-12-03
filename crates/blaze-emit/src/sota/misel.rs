@@ -11132,6 +11132,57 @@ fn select_mfunc_ssa<'a>(
 
     // Identify unwind landing blocks and all blocks reachable from `Cleanup | Terminate` via
     // ordinary edges (`is_cleanup`: calls inside cleanup code get NO unwind row).
+    // Compute CFG reachability from entry block `0` (including both normal and unwind edges of
+    // `Op::Invoke`/`Op::InvokeIndirect`) so dead/unreachable blocks left in unoptimized LIR
+    // (e.g. orphaned `Cleanup` blocks under `EmitProfile::Fast` after `blaze-body-drops`) are
+    // never lowered into `MFunc` with 0-predecessor `Op::Param` `VReg`s (`UndefinedVReg`).
+    let mut reachable_blk: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
+    if n_blocks > 0 {
+        let mut reach_work: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks.min(256), alloc);
+        set(&mut reachable_blk, 0, true);
+        reach_work.push(0);
+        while let Some(b) = reach_work.pop() {
+            let blk = Block(u32_of(b).unwrap_or(0));
+            let term = view.terminator(blk);
+            let mut o = view.operands(term);
+            let mut visit = |next: Block| {
+                let nb = next.index();
+                if nb < n_blocks && !at(&reachable_blk, nb, true) {
+                    set(&mut reachable_blk, nb, true);
+                    reach_work.push(nb);
+                }
+            };
+            match view.op(term) {
+                Op::Jump => visit(o.target().block),
+                Op::Br => {
+                    o.value();
+                    visit(o.target().block);
+                    visit(o.target().block);
+                }
+                Op::Switch => {
+                    let scrut = o.value();
+                    visit(o.target().block);
+                    for (_, tgt) in o.cases(scrut) {
+                        visit(tgt.block);
+                    }
+                }
+                Op::Invoke => {
+                    o.reference();
+                    o.sig();
+                    visit(o.block());
+                    visit(o.block());
+                }
+                Op::InvokeIndirect => {
+                    o.value();
+                    o.sig();
+                    visit(o.block());
+                    visit(o.block());
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut has_landing_blocks = false;
     let mut block_sel = blaze_own::LinearGuard::new(
         BlockSelSoa::from_elem_in(
@@ -11145,6 +11196,9 @@ fn select_mfunc_ssa<'a>(
         let is_cleanup_block = block_sel.is_cleanups_mut();
         let mut cleanup_work: Vec<Block, Alloc<'a>> = Vec::new_in(alloc);
         for b in 0..n_blocks {
+            if !at(&reachable_blk, b, false) {
+                continue;
+            }
             let blk = Block(u32_of(b).unwrap_or(0));
             let kind = view.block_kind(blk);
             if kind.is_landing() {
@@ -11278,6 +11332,9 @@ fn select_mfunc_ssa<'a>(
     };
 
     for b in 0..n_blocks {
+        if !at(&reachable_blk, b, false) {
+            continue;
+        }
         let align16 = layout.is_loop_hdr.get(b).copied().unwrap_or(false);
         let weight = mra_weight_for_lir_block(layout, b);
         let mblk = sel.new_mblock(align16, weight);
@@ -11295,14 +11352,20 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    // 5. Lower every LIR block in Ext-TSP `layout.order`.
+    // 5. Lower every reachable LIR block in Ext-TSP `layout.order`.
+    let mut reachable_order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(layout.order.len(), alloc);
+    for &b in layout.order.iter() {
+        if at(&reachable_blk, b, false) {
+            reachable_order.push(b);
+        }
+    }
     let mut scratch_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::new_in(alloc);
-    let n_ord = layout.order.len();
+    let n_ord = reachable_order.len();
     for ord_idx in 0..n_ord {
-        let Some(&lir_b) = layout.order.get(ord_idx) else {
+        let Some(&lir_b) = reachable_order.get(ord_idx) else {
             continue;
         };
-        let next_lir = layout.order.get(ord_idx + 1).copied();
+        let next_lir = reachable_order.get(ord_idx + 1).copied();
         let entry_mblk = at(sel.block_sel.mblocks(), lir_b, MBlock(0));
         sel.cur_blk = entry_mblk;
         sel.cur_lir_blk = u32_of(lir_b).unwrap_or(0);
@@ -17818,6 +17881,40 @@ mod tests {
                 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
                 let _ = emitted;
             }
+        }
+    }
+
+    /// Regression: an unreachable LIR block carrying `Op::Param`s (such as an orphaned `Cleanup`
+    /// block left by `blaze-body-drops` under `EmitProfile::Fast`) must be skipped cleanly rather
+    /// than failing `mra` with `UndefinedVReg`.
+    #[test]
+    fn unreachable_block_with_params_does_not_fail_mra() {
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let dead = b.create_block(BlockKind::Cold);
+
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let one = b.iconst(Ty::I64, 1);
+        let r = b.binary(Op::Add, Flags::NONE, x, one);
+        b.ret(&[r]);
+
+        b.begin(dead);
+        let dead_p = b.param(Ty::I64);
+        let dead_k = b.iconst(Ty::I64, 9);
+        let dead_r = b.binary(Op::Add, Flags::NONE, dead_p, dead_k);
+        b.ret(&[dead_r]);
+
+        let func = b.finish_checked().expect("LIR with dead param block finishes");
+        let verified = verify(func.view()).expect("LIR with dead param block verifies");
+        for fast_mode in [false, true] {
+            let opts = MIseOpts { fast_mode, ..default_opts() };
+            let _ = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc).unwrap_or_else(|e| {
+                panic!("fast_mode={fast_mode}: unreachable block with Op::Param must not fail mra: {e}")
+            });
         }
     }
 }

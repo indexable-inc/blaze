@@ -517,3 +517,170 @@ fn g5_closure_captures_outer_using_capability_direct_and_provide() {
         "closure must capture outer capability `out` by `&`: {caps:?}"
     );
 }
+
+/// Option A Wave 1: End-to-end `using (alloc: Alloc)` capability checking across call chains:
+/// 1. Multi-hop propagation (`mid` with `using (alloc: Alloc)` calling `leaf` and `v.push(x)`
+///    both requiring `using (alloc: Alloc)`) resolves cleanly with `CopyLocal` and zero diags.
+/// 2. Scoped `Frame` / `Arena` provider (`Frame: Provide<Alloc>`) resolves `mid(1u32)` via
+///    `UsingPassMode::Convert { reborrow: false }`.
+/// 3. Calling an `Alloc`-requiring function WITHOUT `using (alloc: ...)` or `with`/`region` in
+///    scope is rejected at compile time with `DiagCode::MissingCapability` naming `alloc` and
+///    `Alloc` (Rule 73).
+/// 4. Two coexisting `Frame` bindings in the same scope without disambiguation emit
+///    `DiagCode::AmbiguousCapability`.
+#[test]
+fn using_alloc_resolves_across_call_chain_and_rejects_missing_capability() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
+    let copy = fx.tr("Copy", 1, [].into(), &[]);
+    let provide = fx.tr("Provide", 2, [].into(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    fx.lang(LangItem::Copy, copy);
+    fx.lang(LangItem::Provide, provide);
+
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let r_self = fx.r(Mutbl::Not, p0);
+    let provide_fn = fx.trait_fn(provide, "provide", true, &[r_self], p1);
+
+    let unit = fx.unit();
+    let u32_ = fx.u32();
+    fx.imp("impl Copy for u32", 0, u32_, Some((copy, &[])), &[], [].into());
+
+    let alloc_adt = fx.strukt("Alloc", 0, &[]);
+    let alloc_ty = fx.adt(alloc_adt, &[]);
+    fx.imp("impl Copy for Alloc", 0, alloc_ty, Some((copy, &[])), &[], [].into());
+
+    let frame_adt = fx.strukt("Frame", 0, &[]);
+    let frame_ty = fx.adt(frame_adt, &[]);
+    let r_frame = fx.r(Mutbl::Not, frame_ty);
+    let imp_frame = fx.imp("impl Provide<Alloc> for Frame", 0, frame_ty, Some((provide, &[alloc_ty])), &[], [].into());
+    fx.impl_fn(imp_frame, "provide", true, &[r_frame], alloc_ty);
+
+    let vec_adt = fx.strukt("CapVec", 0, &[]);
+    let vec_ty = fx.adt(vec_adt, &[]);
+    let rm_vec = fx.r(Mutbl::Mut, vec_ty);
+    let vec_imp = fx.imp("impl CapVec", 0, vec_ty, None, &[], [].into());
+    let push_m = fx.impl_fn(vec_imp, "push", true, &[rm_vec, u32_, alloc_ty], unit);
+    fx.set_using_params(push_m, &[using_p("alloc", 2, Mutbl::Not)]);
+
+    let _mk_frame = fx.func("mk_frame", 0, &[], frame_ty, [].into());
+    let leaf_fn = fx.func("leaf_vec", 0, &[u32_, alloc_ty], vec_ty, [].into());
+    fx.set_using_params(leaf_fn, &[using_p("alloc", 1, Mutbl::Not)]);
+    let mid_fn = fx.func("mid_vec", 0, &[u32_, alloc_ty], vec_ty, [].into());
+    fx.set_using_params(mid_fn, &[using_p("alloc", 1, Mutbl::Not)]);
+
+    let f_top_ok = fx.func("top_with_frame", 0, &[], vec_ty, [].into());
+    let f_top_missing = fx.func("top_missing_alloc", 0, &[], vec_ty, [].into());
+    let f_top_ambig = fx.func("top_ambig_alloc", 0, &[], vec_ty, [].into());
+    fx.finish();
+
+    // 1. Multi-hop call chain inside `mid_vec(x: u32) -> CapVec using (alloc: Alloc)`:
+    //    `let mut v = leaf_vec(x); v.push(x); v` -> both calls bind `alloc` via `CopyLocal`.
+    {
+        let mut bb = Bb::new();
+        let x = bb.param("x");
+        let alloc_p = bb.param("alloc");
+
+        let v = bb.bind_mut("v");
+        let leaf_p = bb.path(&["leaf_vec"]);
+        let x1 = bb.local(x);
+        let call_leaf = bb.call(leaf_p, &[x1]);
+        let sv = bb.let_(v, None, call_leaf);
+
+        let v1 = bb.local(v);
+        let x2 = bb.local(x);
+        let call_push = bb.method(v1, "push", &[x2]);
+        let sp = bb.semi(call_push);
+        let v_ret = bb.local(v);
+        let root = bb.block(&[sv, sp], Some(v_ret));
+
+        let c = check_body(&fx, &bb, mid_fn, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "multi-hop `using (alloc: Alloc)` chain must check clean: {:?}", c.diags);
+        let leaf_args = c.call_using_args_of(call_leaf);
+        assert_eq!(leaf_args.len(), 1);
+        assert_eq!(leaf_args[0].binding, alloc_p);
+        assert_eq!(leaf_args[0].pass, UsingPassMode::CopyLocal);
+
+        let push_args = c.call_using_args_of(call_push);
+        assert_eq!(push_args.len(), 1);
+        assert_eq!(push_args[0].binding, alloc_p);
+        assert_eq!(push_args[0].pass, UsingPassMode::CopyLocal);
+    }
+
+    // 2. Scoped `Frame` provider (`region frame = mk_frame(); mid_vec(1u32)`) threads `Alloc`
+    //    via `Provide::provide(&frame)`.
+    {
+        let mut bb = Bb::new();
+        let frame = bb.bind("frame");
+        let mk = bb.path(&["mk_frame"]);
+        let init = bb.call(mk, &[]);
+        let sf = bb.let_(frame, None, init);
+        bb.mark_region(sf);
+
+        let mid = bb.path(&["mid_vec"]);
+        let one = bb.int(Some(crate::body::IntSuffix::Uint(crate::ids::UintTy::U32)));
+        let call_mid = bb.call(mid, &[one]);
+        let root = bb.block(&[sf], Some(call_mid));
+
+        let c = check_body(&fx, &bb, f_top_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "scoped Frame provider must satisfy `using (alloc: Alloc)`: {:?}", c.diags);
+        let args = c.call_using_args_of(call_mid);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, frame);
+        assert_eq!(args[0].pass, UsingPassMode::Convert { fn_key: provide_fn, reborrow: false });
+    }
+
+    // 3. Missing `using (alloc: Alloc)` in scope MUST be rejected at compile time with
+    //    `DiagCode::MissingCapability` naming `alloc` and carrying expected type `Alloc`.
+    {
+        let mut bb = Bb::new();
+        let mid = bb.path(&["mid_vec"]);
+        let one = bb.int(Some(crate::body::IntSuffix::Uint(crate::ids::UintTy::U32)));
+        let call_mid = bb.call(mid, &[one]);
+        let root = bb.block(&[], Some(call_mid));
+
+        let c = check_body(&fx, &bb, f_top_missing, root, Plant::None, InferPlant::None);
+        let missing = c
+            .diags
+            .iter()
+            .find(|d| d.code == DiagCode::MissingCapability)
+            .unwrap_or_else(|| {
+                panic!("calling `mid_vec` without `using (alloc: Alloc)` must emit MissingCapability, got {:?}", c.diags)
+            });
+        assert_eq!(missing.name, Some(Name::of("alloc")), "diagnostic must name the missing capability `alloc`");
+        assert!(missing.expected.is_some(), "diagnostic must record expected capability type `Alloc`");
+    }
+
+    // 4. Two coexisting `Frame` bindings in the same scope without disambiguation MUST emit
+    //    `DiagCode::AmbiguousCapability`.
+    {
+        let mut bb = Bb::new();
+        let f1 = bb.bind("f1");
+        let mk1 = bb.path(&["mk_frame"]);
+        let i1 = bb.call(mk1, &[]);
+        let s1 = bb.let_(f1, None, i1);
+        bb.mark_region(s1);
+
+        let f2 = bb.bind("f2");
+        let mk2 = bb.path(&["mk_frame"]);
+        let i2 = bb.call(mk2, &[]);
+        let s2 = bb.let_(f2, None, i2);
+        bb.mark_region(s2);
+
+        let mid = bb.path(&["mid_vec"]);
+        let one = bb.int(Some(crate::body::IntSuffix::Uint(crate::ids::UintTy::U32)));
+        let call_mid = bb.call(mid, &[one]);
+        let root = bb.block(&[s1, s2], Some(call_mid));
+
+        let c = check_body(&fx, &bb, f_top_ambig, root, Plant::None, InferPlant::None);
+        let ambig = c
+            .diags
+            .iter()
+            .find(|d| d.code == DiagCode::AmbiguousCapability)
+            .unwrap_or_else(|| {
+                panic!("two coexisting Frame providers must emit AmbiguousCapability, got {:?}", c.diags)
+            });
+        assert_eq!(ambig.name, Some(Name::of("alloc")));
+    }
+}

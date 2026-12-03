@@ -741,6 +741,13 @@ unsafe impl Allocator for ChunkBump {
 // never mutated after construction; every `Alloc` borrows `&self`, keeping it pinned.
 unsafe impl Headed for ChunkBump {}
 
+impl<'a> blaze_own::Provide<'a, blaze_own::Alloc<'a>> for ChunkBump {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Alloc<'a> {
+        blaze_own::Alloc::of(self)
+    }
+}
+
 // Sound under `min_specialization`: concrete type `ChunkBump` (see `blaze_own::spec`).
 // Decides purely on addresses against `self.active` without dereferencing `ptr`, so a block from
 // another allocator or a sealed sub-chunk safely returns `Ok(None)`.

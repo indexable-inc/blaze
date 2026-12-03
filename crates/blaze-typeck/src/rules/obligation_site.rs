@@ -86,6 +86,7 @@ fn subject(clause: PClause, types: PTys<'_>, alloc: Alloc<'_>) -> Result<Option<
         PClause::Trait { args, .. } | PClause::Const { args, .. } => (None, args, None),
         PClause::Projection { args, term, .. } => (None, args, Some(term)),
         PClause::ForFields { container, args, .. } => (Some(container), args, None),
+        PClause::RowLacks { row, .. } => (Some(row), List::EMPTY, None),
         PClause::TypeOutlives { ty, .. } => (None, List::EMPTY, Some(ty)),
         PClause::RegionOutlives { .. } => (None, List::EMPTY, None),
     };

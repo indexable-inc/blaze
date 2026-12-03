@@ -22,7 +22,7 @@
 //! - [`world`]: Core [`World`] API with prefab inheritance (`IsA`), hierarchy cascade (`ChildOf`),
 //!   arbitrary relations, and deterministic [`World::snapshot_tab`] summaries.
 //! - [`reflect`]: Live `bstd::data`-backed component reflection ([`ReflectComponent`],
-//!   [`ReflectError`], and [`reflect_struct!`]).
+//!   [`ReflectError`], [`TypeReflect`], [`FieldDesc`], [`TypeTag`], and `inline for` reflection).
 //! - [`explorer`]: Pure sans-IO Flecs Explorer HTTP/JSON/TAB API ([`handle_request`],
 //!   [`handle_http_request`], [`ExplorerResponse`]) and embedded Web UI ([`EXPLORER_HTML`]).
 
@@ -47,6 +47,8 @@ pub mod query;
 pub mod query_macro;
 pub mod reactive;
 pub mod reflect;
+#[cfg(blaze)]
+pub mod reflect_extended;
 #[macro_use]
 pub mod scene_macro;
 pub mod table;
@@ -70,7 +72,7 @@ pub use query::{CachedQuery, QuerySpec, QueryTerm};
 pub use reactive::{
     EffectId, IncrementalCount, IncrementalFilter, Memo, NodeId, ReactiveGraph, ReadCx, Signal,
 };
-pub use reflect::{ReflectComponent, ReflectError};
+pub use reflect::{FieldDesc, ReflectComponent, ReflectError, ReflectType, TypeReflect, TypeTag};
 pub use table::Table;
 pub use typed::{
     Bundle, ChildOf, CopyBundle, EntityMut, IsA, NoParent, Prefab, PrefabInit, PrefabParent,

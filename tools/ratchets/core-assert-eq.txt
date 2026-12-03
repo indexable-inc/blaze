@@ -13,7 +13,7 @@ blaze-cond	35
 blaze-consteval	460
 blaze-ctx	87
 blaze-emit	2470
-blaze-ladder	3604
+blaze-ladder	3603
 blaze-launcher	10
 blaze-lint	589
 blaze-llvm	51

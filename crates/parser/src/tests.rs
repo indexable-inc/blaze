@@ -5,6 +5,7 @@ mod nightly_items;
 mod outline_lex;
 mod prefix_entries;
 mod regions_using;
+mod row_poly;
 mod top_entries;
 mod verify;
 mod views;

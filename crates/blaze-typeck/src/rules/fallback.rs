@@ -71,6 +71,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Enforce partial-borrow view boundaries (`&self.{a, mut b}`, `&T.{a, mut b}`, `&self.{.. - b}`)
         // on field accesses, mutations, and call-site narrowing (rules/view_types.rs).
         self.check_view_types()?;
+        // Verify row-polymorphism `Lacks` disjointness obligations and detect duplicate fields
+        // introduced through resolved open row tails (rules/row_poly.rs).
+        self.check_row_lacks()?;
         // Constant promotion (rules/promote.rs): after every type, capture, and mut-index decision
         // the rule reads is fixed.
         self.analyze_promotions()?;

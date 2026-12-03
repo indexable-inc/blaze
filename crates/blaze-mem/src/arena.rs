@@ -280,6 +280,7 @@ fn offset(base: NonNull<u8>, by: usize) -> NonNull<u8> {
 ///
 /// `#[repr(C)]` with its [`Header`] first, so a handle to it is its address ([`Headed`]):
 /// [`ArenaLocal::as_arena`].
+#[blaze::bump_alloc]
 #[repr(C)]
 pub struct ArenaLocal<'a> {
     /// The handles' table, made by `Header::of::<ArenaLocal>()` in [`Arena::local`], the one
@@ -451,6 +452,27 @@ unsafe impl blaze_own::BumpAlloc for ArenaLocal<'_> {}
 // `Arena::local` (the only constructor) and never written after: the field is private, and no
 // method replaces it. For every `'a`, as `BumpAlloc`'s impl is.
 unsafe impl Headed for ArenaLocal<'_> {}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Alloc<'a>> for ArenaLocal<'_> {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Alloc<'a> {
+        blaze_own::Alloc::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Bump<'a>> for ArenaLocal<'_> {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Bump<'a> {
+        blaze_own::Bump::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Arena<'a>> for ArenaLocal<'_> {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Arena<'a> {
+        self.as_arena()
+    }
+}
 
 // Sound under `min_specialization`: a concrete type, its lifetime standing once. `grow`'s
 // in-place branch without its move: only the block that ends where the local block's free part

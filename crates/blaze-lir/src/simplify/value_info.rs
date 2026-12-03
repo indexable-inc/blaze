@@ -86,6 +86,22 @@ const fn max_u128(a: u128, b: u128) -> u128 {
     if a > b { a } else { b }
 }
 
+#[inline]
+const fn min_i128(a: i128, b: i128) -> i128 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+const fn max_i128(a: i128, b: i128) -> i128 {
+    if a > b { a } else { b }
+}
+
+/// Exact bit width `w` (`0..=128`) corresponding to `width_mask(w)`.
+#[inline]
+const fn width_of_mask(mask: u128) -> u32 {
+    if mask == 0 { 0 } else { 128 - mask.leading_zeros() }
+}
+
 /// Bitmask of the valid low `width` bits (`0` for `width == 0`, `u128::MAX` for `width >= 128`).
 #[inline]
 pub const fn width_mask(width: u32) -> u128 {
@@ -317,13 +333,71 @@ impl ConstRange {
     }
 }
 
+/// Signed inclusive integer range `[lo, hi]` (`signed_min(w) <= lo <= hi <= signed_max(w)`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SignedRange {
+    pub lo: i128,
+    pub hi: i128,
+}
+
+impl Default for SignedRange {
+    #[inline]
+    fn default() -> Self {
+        Self { lo: i128::MIN, hi: i128::MAX }
+    }
+}
+
+impl SignedRange {
+    /// Full signed range `[signed_min(width), signed_max(width)]`.
+    #[inline]
+    pub const fn full(width: u32) -> Self {
+        if width == 0 {
+            Self { lo: i128::MIN, hi: i128::MAX }
+        } else {
+            Self { lo: signed_min(width), hi: signed_max(width) }
+        }
+    }
+
+    /// Singleton signed range `[c, c]`.
+    #[inline]
+    pub const fn constant(c: i128) -> Self {
+        Self { lo: c, hi: c }
+    }
+
+    /// CFG join: smallest signed range enclosing both `self` and `other`.
+    #[inline]
+    pub const fn meet(self, other: Self) -> Self {
+        Self { lo: min_i128(self.lo, other.lo), hi: max_i128(self.hi, other.hi) }
+    }
+
+    /// Same-path conjunction: intersection `[max(lo), min(hi)]`, or `None` if empty.
+    #[inline]
+    pub const fn refine(self, other: Self) -> Option<Self> {
+        let lo = max_i128(self.lo, other.lo);
+        let hi = min_i128(self.hi, other.hi);
+        if lo <= hi {
+            Some(Self { lo, hi })
+        } else {
+            None
+        }
+    }
+
+    /// `true` when `lo <= v <= hi`.
+    #[inline]
+    pub const fn contains(self, v: i128) -> bool {
+        v >= self.lo && v <= self.hi
+    }
+}
+
 /// Combined abstract fact for a scalar integer value: [`KnownBits`], unsigned [`ConstRange`],
-/// and provable non-zeroness, kept mutually consistent by [`ValFact::tighten`].
+/// signed [`SignedRange`], and provable non-zeroness, kept mutually consistent by [`ValFact::tighten`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ValFact {
     pub bits: KnownBits,
     pub range: ConstRange,
+    pub srange: SignedRange,
     pub nonzero: bool,
+    width: u32,
 }
 
 impl Default for ValFact {
@@ -338,8 +412,17 @@ impl ValFact {
     pub const UNKNOWN_ANY: Self = Self {
         bits: KnownBits::UNKNOWN_ANY,
         range: ConstRange { lo: 0, hi: u128::MAX },
+        srange: SignedRange { lo: i128::MIN, hi: i128::MAX },
         nonzero: false,
+        width: 0,
     };
+
+    /// Internal constructor from unsigned components, cross-tightened to `mask`.
+    #[inline]
+    const fn from_parts(bits: KnownBits, range: ConstRange, nonzero: bool, mask: u128) -> Self {
+        let w = width_of_mask(mask);
+        Self { bits, range, srange: SignedRange::full(w), nonzero, width: w }.tighten(mask)
+    }
 
     /// Unknown scalar integer of bitmask `mask`.
     #[inline]
@@ -347,10 +430,13 @@ impl ValFact {
         if mask == 0 {
             Self::UNKNOWN_ANY
         } else {
+            let w = width_of_mask(mask);
             Self {
                 bits: KnownBits::unknown(mask),
                 range: ConstRange::full(mask),
+                srange: SignedRange::full(w),
                 nonzero: false,
+                width: w,
             }
         }
     }
@@ -361,11 +447,14 @@ impl ValFact {
         if mask == 0 {
             Self::UNKNOWN_ANY
         } else {
+            let w = width_of_mask(mask);
             let v = c & mask;
             Self {
                 bits: KnownBits::constant(v, mask),
                 range: ConstRange::constant(v),
+                srange: SignedRange::constant(sext(v, w)),
                 nonzero: v != 0,
+                width: w,
             }
         }
     }
@@ -376,7 +465,7 @@ impl ValFact {
         if mask == 0 {
             Self::UNKNOWN_ANY
         } else {
-            Self { bits, range: ConstRange::full(mask), nonzero: bits.ones != 0 }.tighten(mask)
+            Self::from_parts(bits, ConstRange::full(mask), bits.ones != 0, mask)
         }
     }
 
@@ -386,12 +475,38 @@ impl ValFact {
         if mask == 0 || lo > hi {
             Self::unknown(mask)
         } else {
-            Self {
-                bits: KnownBits::unknown(mask),
-                range: ConstRange { lo, hi: min_u128(hi, mask) },
-                nonzero: lo > 0,
+            Self::from_parts(
+                KnownBits::unknown(mask),
+                ConstRange { lo, hi: min_u128(hi, mask) },
+                lo > 0,
+                mask,
+            )
+        }
+    }
+
+    /// Fact derived purely from a signed range `[lo, hi]`, cross-tightened to `mask`.
+    #[inline]
+    pub const fn from_signed_range(lo: i128, hi: i128, mask: u128) -> Self {
+        if mask == 0 || lo > hi {
+            Self::unknown(mask)
+        } else {
+            let w = width_of_mask(mask);
+            let smin = signed_min(w);
+            let smax = signed_max(w);
+            let clo = max_i128(lo, smin);
+            let chi = min_i128(hi, smax);
+            if clo > chi {
+                Self::unknown(mask)
+            } else {
+                Self {
+                    bits: KnownBits::unknown(mask),
+                    range: ConstRange::full(mask),
+                    srange: SignedRange { lo: clo, hi: chi },
+                    nonzero: clo > 0 || chi < 0,
+                    width: w,
+                }
+                .tighten(mask)
             }
-            .tighten(mask)
         }
     }
 
@@ -401,20 +516,16 @@ impl ValFact {
         if mask == 0 {
             Self::UNKNOWN_ANY
         } else {
-            Self {
-                bits: KnownBits::unknown(mask),
-                range: ConstRange { lo: 1, hi: mask },
-                nonzero: true,
-            }
-            .tighten(mask)
+            Self::from_parts(KnownBits::unknown(mask), ConstRange { lo: 1, hi: mask }, true, mask)
         }
     }
 
-    /// Cross-tightens `bits`, `range`, and `nonzero` for an integer of bitmask `mask`.
+    /// Cross-tightens `bits`, `range`, `srange`, and `nonzero` for an integer of bitmask `mask`.
     ///
     /// Guarantees:
     /// - `(bits.zeros & bits.ones) == 0`
     /// - `range.lo <= range.hi <= mask`
+    /// - `signed_min(w) <= srange.lo <= srange.hi <= signed_max(w)`
     /// - `range.lo >= bits.ones` and `range.hi <= (mask & !bits.zeros)`
     /// - common high-bit prefix of `range.lo` and `range.hi` reflected in `bits`
     /// - `nonzero == (range.lo > 0)`
@@ -423,6 +534,11 @@ impl ValFact {
         if mask == 0 {
             return Self::UNKNOWN_ANY;
         }
+        let w = width_of_mask(mask);
+        let smin = signed_min(w);
+        let smax = signed_max(w);
+        let sign_bit = 1u128 << (w - 1);
+
         let mut zeros = self.bits.zeros | !mask;
         let mut ones = self.bits.ones & mask;
         if (zeros & ones) != 0 {
@@ -437,7 +553,43 @@ impl ValFact {
             hi = mask & !zeros;
         }
 
-        let nz = self.nonzero || ones != 0 || lo > 0;
+        let mut slo = max_i128(self.srange.lo, smin);
+        let mut shi = min_i128(self.srange.hi, smax);
+        if slo > shi {
+            slo = smin;
+            shi = smax;
+        }
+
+        // Cross-tighten `srange` -> `bits` & `range` when `srange` does not straddle zero.
+        if slo >= 0 {
+            let cand_zeros = zeros | sign_bit;
+            if (cand_zeros & ones) == 0 {
+                zeros = cand_zeros;
+            }
+            let u_lo = slo.cast_unsigned() & mask;
+            let u_hi = shi.cast_unsigned() & mask;
+            let nlo = max_u128(lo, u_lo);
+            let nhi = min_u128(hi, u_hi);
+            if nlo <= nhi {
+                lo = nlo;
+                hi = nhi;
+            }
+        } else if shi < 0 {
+            let cand_ones = ones | sign_bit;
+            if (zeros & cand_ones) == 0 {
+                ones = cand_ones;
+            }
+            let u_lo = slo.cast_unsigned() & mask;
+            let u_hi = shi.cast_unsigned() & mask;
+            let nlo = max_u128(lo, u_lo);
+            let nhi = min_u128(hi, u_hi);
+            if nlo <= nhi {
+                lo = nlo;
+                hi = nhi;
+            }
+        }
+
+        let nz = self.nonzero || ones != 0 || lo > 0 || slo > 0 || shi < 0;
         let nz_lo = if nz && lo == 0 { 1 } else { lo };
         let tight_lo = max_u128(nz_lo, ones);
         let tight_hi = min_u128(hi, mask & !zeros);
@@ -456,6 +608,9 @@ impl ValFact {
             let c = lo & mask;
             zeros = !c;
             ones = c;
+            let sc = sext(c, w);
+            slo = sc;
+            shi = sc;
         } else {
             let diff = lo ^ hi;
             let diff_bits = 128 - diff.leading_zeros();
@@ -468,13 +623,38 @@ impl ValFact {
                     ones = cand_ones;
                 }
             }
+            if hi < sign_bit || lo >= sign_bit {
+                let u_slo = sext(lo, w);
+                let u_shi = sext(hi, w);
+                let nslo = max_i128(slo, u_slo);
+                let nshi = min_i128(shi, u_shi);
+                if nslo <= nshi {
+                    slo = nslo;
+                    shi = nshi;
+                } else {
+                    slo = u_slo;
+                    shi = u_shi;
+                }
+            }
+        }
+
+        if slo == shi {
+            let c = slo.cast_unsigned() & mask;
+            if (c & ones) == ones && (c & zeros) == 0 {
+                lo = c;
+                hi = c;
+                zeros = !c;
+                ones = c;
+            }
         }
 
         let nonzero = ones != 0 || lo > 0;
         Self {
             bits: KnownBits { zeros, ones },
             range: ConstRange { lo, hi },
+            srange: SignedRange { lo: slo, hi: shi },
             nonzero,
+            width: w,
         }
     }
 
@@ -487,7 +667,9 @@ impl ValFact {
         Self {
             bits: self.bits.meet(other.bits),
             range: self.range.meet(other.range),
+            srange: self.srange.meet(other.srange),
             nonzero: self.nonzero && other.nonzero,
+            width: width_of_mask(mask),
         }
         .tighten(mask)
     }
@@ -505,13 +687,16 @@ impl ValFact {
         let Some(range) = self.range.refine(other.range) else {
             return self.tighten(mask);
         };
-        let nz = self.nonzero || other.nonzero || bits.ones != 0 || range.lo > 0;
+        let Some(srange) = self.srange.refine(other.srange) else {
+            return self.tighten(mask);
+        };
+        let nz = self.nonzero || other.nonzero || bits.ones != 0 || range.lo > 0 || srange.lo > 0 || srange.hi < 0;
         let lo = max_u128(if nz && range.lo == 0 { 1 } else { range.lo }, bits.ones);
         let hi = min_u128(range.hi, mask & !bits.zeros);
         if lo > hi {
             return self.tighten(mask);
         }
-        Self { bits, range: ConstRange { lo, hi }, nonzero: nz }.tighten(mask)
+        Self { bits, range: ConstRange { lo, hi }, srange, nonzero: nz, width: width_of_mask(mask) }.tighten(mask)
     }
 
     /// `true` when this fact carries no information beyond the type's width `mask`.
@@ -520,10 +705,13 @@ impl ValFact {
         if mask == 0 {
             return true;
         }
+        let w = width_of_mask(mask);
         self.bits.ones == 0
             && (self.bits.zeros & mask) == 0
             && self.range.lo == 0
             && self.range.hi >= mask
+            && self.srange.lo <= signed_min(w)
+            && self.srange.hi >= signed_max(w)
             && !self.nonzero
     }
 
@@ -554,7 +742,12 @@ impl ValFact {
     /// `true` when concrete value `v` satisfies every constraint in `self`.
     #[inline]
     pub const fn contains(self, v: u128) -> bool {
-        self.range.contains(v) && self.bits.contains(v) && (!self.nonzero || v != 0)
+        let s_ok = if self.width == 0 || self.width > 128 {
+            true
+        } else {
+            self.srange.contains(sext(v, self.width))
+        };
+        self.range.contains(v) && self.bits.contains(v) && (!self.nonzero || v != 0) && s_ok
     }
 }
 
@@ -619,7 +812,7 @@ const fn eval_not(a: ValFact, m: u128) -> ValFact {
     let lo = m.saturating_sub(min_u128(a.range.hi, m));
     let hi = m.saturating_sub(min_u128(a.range.lo, m));
     let bits = KnownBits { zeros: (a.bits.ones & m) | !m, ones: a.bits.zeros & m };
-    ValFact { bits, range: ConstRange { lo, hi }, nonzero: lo > 0 }.tighten(m)
+    ValFact::from_parts(bits, ConstRange { lo, hi }, lo > 0, m)
 }
 
 #[inline]
@@ -633,7 +826,7 @@ const fn eval_zext(a: ValFact, from_w: u32, to_w: u32) -> ValFact {
     let bits = KnownBits { zeros: a.bits.zeros | !src_m, ones: a.bits.ones & src_m };
     let lo = min_u128(a.range.lo, src_m);
     let hi = min_u128(a.range.hi, src_m);
-    ValFact { bits, range: ConstRange { lo, hi }, nonzero: a.nonzero }.tighten(dst_m)
+    ValFact::from_parts(bits, ConstRange { lo, hi }, a.nonzero, dst_m)
 }
 
 #[inline]
@@ -655,13 +848,21 @@ const fn eval_sext(a: ValFact, from_w: u32, to_w: u32) -> ValFact {
         };
         let lo = (a.range.lo & src_m) | ext_mask;
         let hi = (a.range.hi & src_m) | ext_mask;
-        ValFact { bits, range: ConstRange { lo, hi }, nonzero: true }.tighten(dst_m)
+        ValFact { bits, range: ConstRange { lo, hi }, srange: a.srange, nonzero: true, width: to_w }
+            .tighten(dst_m)
     } else {
         let bits = KnownBits {
             zeros: (a.bits.zeros & src_m) | !dst_m,
             ones: a.bits.ones & src_m,
         };
-        ValFact { bits, range: ConstRange::full(dst_m), nonzero: a.nonzero }.tighten(dst_m)
+        ValFact {
+            bits,
+            range: ConstRange::full(dst_m),
+            srange: a.srange,
+            nonzero: a.nonzero,
+            width: to_w,
+        }
+        .tighten(dst_m)
     }
 }
 
@@ -679,8 +880,13 @@ const fn eval_trunc(a: ValFact, to_w: u32) -> ValFact {
     } else {
         ConstRange::full(dst_m)
     };
-    let nonzero = a.range.hi <= dst_m && a.nonzero;
-    ValFact { bits, range, nonzero }.tighten(dst_m)
+    let srange = if a.srange.lo >= signed_min(to_w) && a.srange.hi <= signed_max(to_w) {
+        a.srange
+    } else {
+        SignedRange::full(to_w)
+    };
+    let nonzero = (a.range.hi <= dst_m && a.nonzero) || srange.lo > 0 || srange.hi < 0;
+    ValFact { bits, range, srange, nonzero, width: to_w }.tighten(dst_m)
 }
 
 #[inline]
@@ -690,8 +896,7 @@ const fn eval_and(a: ValFact, b: ValFact, m: u128) -> ValFact {
         ones: a.bits.ones & b.bits.ones & m,
     };
     let hi = min_u128(a.range.hi, b.range.hi);
-    ValFact { bits, range: ConstRange { lo: bits.ones, hi: min_u128(hi, m) }, nonzero: bits.ones != 0 }
-        .tighten(m)
+    ValFact::from_parts(bits, ConstRange { lo: bits.ones, hi: min_u128(hi, m) }, bits.ones != 0, m)
 }
 
 #[inline]
@@ -702,7 +907,7 @@ const fn eval_or(a: ValFact, b: ValFact, m: u128) -> ValFact {
     };
     let lo = max_u128(a.range.lo, b.range.lo);
     let hi = min_u128(a.range.hi.saturating_add(b.range.hi), m);
-    ValFact { bits, range: ConstRange { lo, hi }, nonzero: a.nonzero || b.nonzero }.tighten(m)
+    ValFact::from_parts(bits, ConstRange { lo, hi }, a.nonzero || b.nonzero, m)
 }
 
 #[inline]
@@ -710,9 +915,11 @@ const fn eval_xor(a: ValFact, b: ValFact, m: u128) -> ValFact {
     let zeros = ((a.bits.zeros & b.bits.zeros) | (a.bits.ones & b.bits.ones)) | !m;
     let ones = ((a.bits.zeros & b.bits.ones) | (a.bits.ones & b.bits.zeros)) & m;
     let hi = min_u128(a.range.hi.saturating_add(b.range.hi), m);
-    let disjoint_ranges = a.range.hi < b.range.lo || b.range.hi < a.range.lo;
-    ValFact { bits: KnownBits { zeros, ones }, range: ConstRange { lo: 0, hi }, nonzero: disjoint_ranges }
-        .tighten(m)
+    let disjoint_ranges = a.range.hi < b.range.lo
+        || b.range.hi < a.range.lo
+        || a.srange.hi < b.srange.lo
+        || b.srange.hi < a.srange.lo;
+    ValFact::from_parts(KnownBits { zeros, ones }, ConstRange { lo: 0, hi }, disjoint_ranges, m)
 }
 
 #[inline]
@@ -732,18 +939,13 @@ fn eval_shl(a: ValFact, shift: ValFact, width: u32, m: u128) -> ValFact {
             ConstRange::full(m)
         };
         let nonzero = no_overflow && a.nonzero;
-        return ValFact { bits: KnownBits { zeros, ones }, range, nonzero }.tighten(m);
+        return ValFact::from_parts(KnownBits { zeros, ones }, range, nonzero, m);
     }
     // Non-constant shift guaranteed `< width` still inserts at least `shift.range.lo` low zeros.
     if shift.range.hi < u128::from(width) && shift.range.lo > 0 {
         let min_sh = u32::try_from(shift.range.lo).unwrap_or(0).min(width);
         let zeros = width_mask(min_sh) | !m;
-        return ValFact {
-            bits: KnownBits { zeros, ones: 0 },
-            range: ConstRange::full(m),
-            nonzero: false,
-        }
-        .tighten(m);
+        return ValFact::from_parts(KnownBits { zeros, ones: 0 }, ConstRange::full(m), false, m);
     }
     ValFact::unknown(m)
 }
@@ -759,7 +961,7 @@ fn eval_lshr(a: ValFact, shift: ValFact, width: u32, m: u128) -> ValFact {
         let zeros = (a.bits.zeros >> amount) | hi_zeros;
         let ones = (a.bits.ones >> amount) & m;
         let range = ConstRange { lo: a.range.lo >> amount, hi: a.range.hi >> amount };
-        return ValFact { bits: KnownBits { zeros, ones }, range, nonzero: range.lo > 0 }.tighten(m);
+        return ValFact::from_parts(KnownBits { zeros, ones }, range, range.lo > 0, m);
     }
     // Logical right shift by any amount never increases an unsigned integer.
     ValFact::from_range(0, min_u128(a.range.hi, m), m)
@@ -791,11 +993,16 @@ fn eval_ashr(a: ValFact, shift: ValFact, width: u32, m: u128) -> ValFact {
     } else {
         ConstRange::full(m)
     };
-    ValFact { bits: KnownBits { zeros, ones }, range, nonzero: range.lo > 0 }.tighten(m)
+    let srange = SignedRange { lo: a.srange.lo >> amount, hi: a.srange.hi >> amount };
+    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width }
+        .tighten(m)
 }
 
 #[inline]
 const fn eval_add(a: ValFact, b: ValFact, m: u128) -> ValFact {
+    let w = width_of_mask(m);
+    let a = a.tighten(m);
+    let b = b.tighten(m);
     let a_min = a.bits.ones & m;
     let a_max = m & !a.bits.zeros;
     let b_min = b.bits.ones & m;
@@ -817,11 +1024,20 @@ const fn eval_add(a: ValFact, b: ValFact, m: u128) -> ValFact {
         Some(hi_sum) if hi_sum <= m => ConstRange { lo: a.range.lo + b.range.lo, hi: hi_sum },
         _ => ConstRange::full(m),
     };
-    ValFact { bits: KnownBits { zeros, ones }, range, nonzero: range.lo > 0 }.tighten(m)
+    let (smin, smax) = (signed_min(w), signed_max(w));
+    let srange = match (a.srange.lo.checked_add(b.srange.lo), a.srange.hi.checked_add(b.srange.hi)) {
+        (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
+        _ => SignedRange::full(w),
+    };
+    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
+        .tighten(m)
 }
 
 #[inline]
 const fn eval_sub(a: ValFact, b: ValFact, m: u128) -> ValFact {
+    let w = width_of_mask(m);
+    let a = a.tighten(m);
+    let b = b.tighten(m);
     // `a - b = a + (!b) + 1 (mod 2^w)`, using the exact dual carry-in bounds.
     let a_min = a.bits.ones & m;
     let a_max = m & !a.bits.zeros;
@@ -845,7 +1061,13 @@ const fn eval_sub(a: ValFact, b: ValFact, m: u128) -> ValFact {
     } else {
         ConstRange::full(m)
     };
-    ValFact { bits: KnownBits { zeros, ones }, range, nonzero: range.lo > 0 }.tighten(m)
+    let (smin, smax) = (signed_min(w), signed_max(w));
+    let srange = match (a.srange.lo.checked_sub(b.srange.hi), a.srange.hi.checked_sub(b.srange.lo)) {
+        (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
+        _ => SignedRange::full(w),
+    };
+    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
+        .tighten(m)
 }
 
 #[inline]
@@ -862,7 +1084,7 @@ const fn eval_mul(a: ValFact, b: ValFact, width: u32, m: u128) -> ValFact {
         Some(hi_prod) if hi_prod <= m => ConstRange { lo: a.range.lo * b.range.lo, hi: hi_prod },
         _ => ConstRange::full(m),
     };
-    ValFact { bits: KnownBits { zeros, ones }, range, nonzero: range.lo > 0 }.tighten(m)
+    ValFact::from_parts(KnownBits { zeros, ones }, range, range.lo > 0, m)
 }
 
 #[inline]
@@ -893,14 +1115,14 @@ const fn eval_urem(a: ValFact, b: ValFact, m: u128) -> ValFact {
 const fn eval_umin(a: ValFact, b: ValFact, m: u128) -> ValFact {
     let bits = a.bits.meet(b.bits);
     let range = ConstRange { lo: min_u128(a.range.lo, b.range.lo), hi: min_u128(a.range.hi, b.range.hi) };
-    ValFact { bits, range, nonzero: a.nonzero && b.nonzero }.tighten(m)
+    ValFact::from_parts(bits, range, a.nonzero && b.nonzero, m)
 }
 
 #[inline]
 const fn eval_umax(a: ValFact, b: ValFact, m: u128) -> ValFact {
     let bits = a.bits.meet(b.bits);
     let range = ConstRange { lo: max_u128(a.range.lo, b.range.lo), hi: max_u128(a.range.hi, b.range.hi) };
-    ValFact { bits, range, nonzero: a.nonzero || b.nonzero }.tighten(m)
+    ValFact::from_parts(bits, range, a.nonzero || b.nonzero, m)
 }
 
 #[inline]
@@ -917,16 +1139,55 @@ const fn eval_usub_sat(a: ValFact, b: ValFact, m: u128) -> ValFact {
     ValFact::from_range(lo, min_u128(hi, m), m)
 }
 
-#[inline]
-const fn unsigned_to_signed_range(range: ConstRange, width: u32) -> (i128, i128) {
-    if width == 0 || width > 128 {
-        return (i128::MIN, i128::MAX);
+/// Evaluates the overflow bit (`i1`) of `Op::SaddOverflow(a, b)` (`signed == true`) or
+/// `Op::UaddOverflow(a, b)` (`signed == false`) on scalar integer facts of bit width `width`.
+///
+/// Returns `Some(false)` when `[lo, hi] + step` cannot overflow `[MIN, MAX]`, `Some(true)`
+/// when every concrete pair overflows, and `None` otherwise.
+pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    if !(1..=128).contains(&width) {
+        return None;
     }
-    let sign_bit = 1u128 << (width - 1);
-    if range.hi < sign_bit || range.lo >= sign_bit {
-        (sext(range.lo, width), sext(range.hi, width))
+    let m = width_mask(width);
+    let a = a.tighten(m);
+    let b = b.tighten(m);
+    if signed {
+        let smin = signed_min(width);
+        let smax = signed_max(width);
+        let lo_sum = a.srange.lo.checked_add(b.srange.lo);
+        let hi_sum = a.srange.hi.checked_add(b.srange.hi);
+        if let (Some(lo), Some(hi)) = (lo_sum, hi_sum)
+            && lo >= smin
+            && hi <= smax
+        {
+            return Some(false);
+        }
+        let always_pos_ov = match lo_sum {
+            Some(lo) => lo > smax,
+            None => a.srange.lo > 0 && b.srange.lo > 0,
+        };
+        let always_neg_ov = match hi_sum {
+            Some(hi) => hi < smin,
+            None => a.srange.hi < 0 && b.srange.hi < 0,
+        };
+        if always_pos_ov || always_neg_ov {
+            return Some(true);
+        }
+        None
     } else {
-        (signed_min(width), signed_max(width))
+        if let Some(hi_sum) = a.range.hi.checked_add(b.range.hi)
+            && hi_sum <= m
+        {
+            return Some(false);
+        }
+        let always_ov = match a.range.lo.checked_add(b.range.lo) {
+            Some(lo_sum) => lo_sum > m,
+            None => true,
+        };
+        if always_ov {
+            return Some(true);
+        }
+        None
     }
 }
 
@@ -945,7 +1206,10 @@ pub fn eval_icmp_facts(cond: IntCond, width: u32, a: ValFact, b: ValFact) -> Opt
     }
 
     let bits_disjoint = (a.bits.ones & b.bits.zeros) != 0 || (a.bits.zeros & b.bits.ones) != 0;
-    let ranges_disjoint = a.range.hi < b.range.lo || b.range.hi < a.range.lo;
+    let ranges_disjoint = a.range.hi < b.range.lo
+        || b.range.hi < a.range.lo
+        || a.srange.hi < b.srange.lo
+        || b.srange.hi < a.srange.lo;
     let must_ne = bits_disjoint || ranges_disjoint;
 
     match cond {
@@ -988,8 +1252,8 @@ pub fn eval_icmp_facts(cond: IntCond, width: u32, a: ValFact, b: ValFact) -> Opt
             }
         }
         IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
-            let (a_lo, a_hi) = unsigned_to_signed_range(a.range, width);
-            let (b_lo, b_hi) = unsigned_to_signed_range(b.range, width);
+            let (a_lo, a_hi) = (a.srange.lo, a.srange.hi);
+            let (b_lo, b_hi) = (b.srange.lo, b.srange.hi);
             match cond {
                 IntCond::Slt => {
                     if a_hi < b_lo {
@@ -1060,6 +1324,10 @@ enum ExprKind {
     UsubSat,
     Select,
     Icmp(IntCond),
+    /// Overflow bit (`Project(SaddOverflow(a, b), 1)`).
+    SaddOverflowFlag,
+    /// Overflow bit (`Project(UaddOverflow(a, b), 1)`).
+    UaddOverflowFlag,
     /// Acyclic 1- or 2-predecessor block parameter (`op0`, optional `op1`).
     AcyclicParam,
 }
@@ -1090,13 +1358,15 @@ impl ExprKind {
             ExprKind::UsubSat => Op::UsubSat,
             ExprKind::Select => Op::Select,
             ExprKind::Icmp(_) => Op::Icmp,
+            ExprKind::SaddOverflowFlag => Op::SaddOverflow,
+            ExprKind::UaddOverflowFlag => Op::UaddOverflow,
             ExprKind::None | ExprKind::AcyclicParam => Op::Param,
         }
     }
 }
 
 /// One sparse refinement entry `(val, fact)` stored in per-block scratch buffers during analysis.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct RefEntry {
     val: u32,
     fact: ValFact,
@@ -1444,6 +1714,39 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
             let rhs = at(view.extra, pos.saturating_add(2), NONE);
             (ExprKind::Icmp(ic), lhs, rhs, NONE)
         }
+        Op::Project if view.flags(inst) == Flags::NONE => {
+            let pos = to_idx(at(view.data, inst, 0));
+            let pair = at(view.extra, pos, NONE);
+            let field = at(view.extra, pos.saturating_add(1), u32::MAX);
+            let pi = to_idx(pair);
+            if pi >= view.len() || view.flags(pi) != Flags::NONE {
+                return (ExprKind::None, NONE, NONE, NONE);
+            }
+            let pop = view.op(pi);
+            if !matches!(pop, Op::SaddOverflow | Op::UaddOverflow) {
+                return (ExprKind::None, NONE, NONE, NONE);
+            }
+            let ppos = to_idx(at(view.data, pi, 0));
+            let a = at(view.extra, ppos, NONE);
+            let b = at(view.extra, ppos.saturating_add(1), NONE);
+            let aw = scalar_int_width(Ty(at(view.tys, to_idx(a), 0)), view.head.ptr_bits);
+            let bw = scalar_int_width(Ty(at(view.tys, to_idx(b), 0)), view.head.ptr_bits);
+            if aw == 0 || aw != bw {
+                return (ExprKind::None, NONE, NONE, NONE);
+            }
+            match field {
+                0 if aw == width => (ExprKind::Add, a, b, NONE),
+                1 if width == 1 => {
+                    let kind = if pop == Op::SaddOverflow {
+                        ExprKind::SaddOverflowFlag
+                    } else {
+                        ExprKind::UaddOverflowFlag
+                    };
+                    (kind, a, b, NONE)
+                }
+                _ => (ExprKind::None, NONE, NONE, NONE),
+            }
+        }
         _ => (ExprKind::None, NONE, NONE, NONE),
     }
 }
@@ -1786,6 +2089,33 @@ fn eval_expr_at(
                         next_inst = Some(to_idx(lhs));
                     }
                 }
+                ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag => {
+                    let lhs = at(op0, v, NONE);
+                    let rhs = at(op1, v, NONE);
+                    let op_w = u32::from(at(widths, to_idx(lhs), 0));
+                    if op_w == 0 || op_w != u32::from(at(widths, to_idx(rhs), 0)) {
+                        cur_val = cached;
+                        memo.insert(v_u32, cur_val);
+                    } else {
+                        set_at(
+                            &mut stack,
+                            sp,
+                            EvalFrame {
+                                inst: v_u32,
+                                kind,
+                                width: w,
+                                mask: m,
+                                cached,
+                                second: rhs,
+                                first_val: ValFact::UNKNOWN_ANY,
+                                has_first: false,
+                                src_width: op_w,
+                            },
+                        );
+                        sp += 1;
+                        next_inst = Some(to_idx(lhs));
+                    }
+                }
                 ExprKind::And
                 | ExprKind::Or
                 | ExprKind::Xor
@@ -1852,6 +2182,18 @@ fn eval_expr_at(
                 Some(truth) => ValFact::constant(u128::from(truth), 1),
                 None => ValFact::unknown(1),
             },
+            ExprKind::SaddOverflowFlag => {
+                match eval_add_overflow_flag(true, frame.src_width, frame.first_val, cur_val) {
+                    Some(ov) => ValFact::constant(u128::from(ov), 1),
+                    None => ValFact::unknown(1),
+                }
+            }
+            ExprKind::UaddOverflowFlag => {
+                match eval_add_overflow_flag(false, frame.src_width, frame.first_val, cur_val) {
+                    Some(ov) => ValFact::constant(u128::from(ov), 1),
+                    None => ValFact::unknown(1),
+                }
+            }
             other => eval_op_fact(other.to_op(), frame.width, frame.src_width, frame.first_val, cur_val, None),
         };
         cur_val = frame.cached.refine(computed, frame.mask);
@@ -2097,12 +2439,27 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None => ValFact::unknown(1),
                 }
             }
+            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag => {
+                let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
+                let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
+                let op_w = self.width_of(lhs);
+                if op_w == 0 || op_w != self.width_of(rhs) {
+                    return ValFact::unknown(1);
+                }
+                let fl = self.fact_at_block(b, None, lhs, work);
+                let fr = self.fact_at_block(b, None, rhs, work);
+                let signed = kind == ExprKind::SaddOverflowFlag;
+                match eval_add_overflow_flag(signed, op_w, fl, fr) {
+                    Some(ov) => ValFact::constant(u128::from(ov), 1),
+                    None => ValFact::unknown(1),
+                }
+            }
             _ => {
                 let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
                 let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
                 let fa = self.fact_at_block(b, None, lhs, work);
                 let fb = self.fact_at_block(b, None, rhs, work);
-                eval_op_fact(op, w, w, fa, fb, None)
+                eval_op_fact(kind.to_op(), w, w, fa, fb, None)
             }
         }
     }
@@ -2148,12 +2505,12 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     }
                     let src_hi = min_u128(tightened.range.hi, src_m);
                     v = src;
-                    fact = ValFact {
-                        bits: KnownBits { zeros: src_zeros, ones: src_ones },
-                        range: ConstRange { lo: tightened.range.lo, hi: src_hi },
-                        nonzero: tightened.nonzero,
-                    }
-                    .tighten(src_m);
+                    fact = ValFact::from_parts(
+                        KnownBits { zeros: src_zeros, ones: src_ones },
+                        ConstRange { lo: tightened.range.lo, hi: src_hi },
+                        tightened.nonzero,
+                        src_m,
+                    );
                 }
                 Op::Sext => {
                     let src = at(self.view.data, idx, NONE);
@@ -2182,11 +2539,20 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     } else {
                         ConstRange::full(src_m)
                     };
+                    let src_smin = signed_min(src_w);
+                    let src_smax = signed_max(src_w);
+                    let slo = max_i128(tightened.srange.lo, src_smin);
+                    let shi = min_i128(tightened.srange.hi, src_smax);
+                    if slo > shi {
+                        return;
+                    }
                     v = src;
                     fact = ValFact {
                         bits: KnownBits { zeros: src_zeros, ones: src_ones },
                         range: src_range,
+                        srange: SignedRange { lo: slo, hi: shi },
                         nonzero: tightened.nonzero,
+                        width: src_w,
                     }
                     .tighten(src_m);
                 }
@@ -2200,12 +2566,12 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     let src_ones = tightened.bits.ones & m;
                     let src_zeros = (tightened.bits.zeros & m) | !src_m;
                     v = src;
-                    fact = ValFact {
-                        bits: KnownBits { zeros: src_zeros, ones: src_ones },
-                        range: ConstRange::full(src_m),
-                        nonzero: tightened.nonzero,
-                    }
-                    .tighten(src_m);
+                    fact = ValFact::from_parts(
+                        KnownBits { zeros: src_zeros, ones: src_ones },
+                        ConstRange::full(src_m),
+                        tightened.nonzero,
+                        src_m,
+                    );
                 }
                 _ => return,
             }
@@ -2484,13 +2850,47 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     self.push_refined_value(rhs, ValFact::from_range(0, fl.range.hi, wmask), out);
                     self.push_refined_value(lhs, ValFact::from_range(fr.range.lo, wmask, wmask), out);
                 }
+                IntCond::Slt => {
+                    let smin = signed_min(w);
+                    let smax = signed_max(w);
+                    if fr.srange.hi > smin {
+                        self.push_refined_value(lhs, ValFact::from_signed_range(smin, fr.srange.hi - 1, wmask), out);
+                    }
+                    if fl.srange.lo < smax {
+                        self.push_refined_value(rhs, ValFact::from_signed_range(fl.srange.lo + 1, smax, wmask), out);
+                    }
+                }
+                IntCond::Sle => {
+                    let smin = signed_min(w);
+                    let smax = signed_max(w);
+                    self.push_refined_value(lhs, ValFact::from_signed_range(smin, fr.srange.hi, wmask), out);
+                    self.push_refined_value(rhs, ValFact::from_signed_range(fl.srange.lo, smax, wmask), out);
+                }
+                IntCond::Sgt => {
+                    let smin = signed_min(w);
+                    let smax = signed_max(w);
+                    if fl.srange.hi > smin {
+                        self.push_refined_value(rhs, ValFact::from_signed_range(smin, fl.srange.hi - 1, wmask), out);
+                    }
+                    if fr.srange.lo < smax {
+                        self.push_refined_value(lhs, ValFact::from_signed_range(fr.srange.lo + 1, smax, wmask), out);
+                    }
+                }
+                IntCond::Sge => {
+                    let smin = signed_min(w);
+                    let smax = signed_max(w);
+                    self.push_refined_value(rhs, ValFact::from_signed_range(smin, fl.srange.hi, wmask), out);
+                    self.push_refined_value(lhs, ValFact::from_signed_range(fr.srange.lo, smax, wmask), out);
+                }
                 _ => {}
             }
             return;
         };
 
         // Direct comparison against constant `c`.
-        let sign_bit = 1u128 << (w - 1);
+        let smin = signed_min(w);
+        let smax = signed_max(w);
+        let sc = sext(c, w);
         let direct_opt: Option<ValFact> = match rel {
             IntCond::Eq => Some(ValFact::constant(c, wmask)),
             IntCond::Ne => {
@@ -2498,6 +2898,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     Some(ValFact::from_nonzero(wmask))
                 } else if c == wmask && wmask > 0 {
                     Some(ValFact::from_range(0, wmask - 1, wmask))
+                } else if sc == smin && smin < smax {
+                    Some(ValFact::from_signed_range(smin + 1, smax, wmask))
+                } else if sc == smax && smin < smax {
+                    Some(ValFact::from_signed_range(smin, smax - 1, wmask))
                 } else {
                     None
                 }
@@ -2506,9 +2910,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             IntCond::Ule => Some(ValFact::from_range(0, c, wmask)),
             IntCond::Ugt if c < wmask => Some(ValFact::from_range(c + 1, wmask, wmask)),
             IntCond::Uge => Some(ValFact::from_range(c, wmask, wmask)),
-            IntCond::Sge if c == 0 => Some(ValFact::from_range(0, sign_bit - 1, wmask)),
-            IntCond::Sgt if c == 0 && sign_bit > 1 => Some(ValFact::from_range(1, sign_bit - 1, wmask)),
-            IntCond::Slt if c == 0 => Some(ValFact::from_range(sign_bit, wmask, wmask)),
+            IntCond::Slt if sc > smin => Some(ValFact::from_signed_range(smin, sc - 1, wmask)),
+            IntCond::Sle => Some(ValFact::from_signed_range(smin, sc, wmask)),
+            IntCond::Sgt if sc < smax => Some(ValFact::from_signed_range(sc + 1, smax, wmask)),
+            IntCond::Sge => Some(ValFact::from_signed_range(sc, smax, wmask)),
             _ => None,
         };
         if let Some(df) = direct_opt {
@@ -4012,11 +4417,20 @@ mod tests {
         ] {
             facts.push(ValFact::from_bits(KnownBits { zeros, ones }, m));
         }
+        for (slo, shi) in [(-2i128, 2i128), (-4, 3), (-8, 2), (-8, 6), (-7, 7), (-3, -1)] {
+            facts.push(ValFact::from_signed_range(slo, shi, m));
+        }
 
         let check_invariants = |f: ValFact, mask: u128, label: &str| {
+            let bw = super::width_of_mask(mask);
             assert!(f.bits.is_consistent(), "{label}: inconsistent bits {f:?}");
             assert!(f.range.lo <= f.range.hi, "{label}: inverted range {f:?}");
             assert!(f.range.hi <= mask, "{label}: range exceeds mask {f:?}");
+            assert!(f.srange.lo <= f.srange.hi, "{label}: inverted srange {f:?}");
+            assert!(
+                f.srange.lo >= super::signed_min(bw) && f.srange.hi <= super::signed_max(bw),
+                "{label}: srange out of width bounds {f:?}"
+            );
             assert_eq!(f.bits.ones & !mask, 0, "{label}: ones above mask {f:?}");
             assert_eq!(f.bits.zeros | mask, u128::MAX, "{label}: zeros missing high bits {f:?}");
             assert_eq!(f.nonzero, f.range.lo > 0, "{label}: nonzero out of sync {f:?}");
@@ -4124,6 +4538,32 @@ mod tests {
             }
         }
 
+        // Exhaustive soundness check of `eval_add_overflow_flag` for both `SaddOverflow` and `UaddOverflow`.
+        for (signed, ov_op) in [(true, Op::SaddOverflow), (false, Op::UaddOverflow)] {
+            for &fa in &facts {
+                for &fb in &facts {
+                    if let Some(expected) = super::eval_add_overflow_flag(signed, w, fa, fb) {
+                        for a in 0..16u128 {
+                            if !fa.contains(a) {
+                                continue;
+                            }
+                            for b in 0..16u128 {
+                                if !fb.contains(b) {
+                                    continue;
+                                }
+                                let (_, concrete_ov) = crate::arith::overflow(ov_op, a, b, w);
+                                assert_eq!(
+                                    concrete_ov,
+                                    expected,
+                                    "UNSOUND {ov_op:?}({a:#x}, {b:#x}) ov={concrete_ov} != {expected} for fa={fa:?}, fb={fb:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Smoke-check `Block(0)` dominance on a trivial single-block function.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
@@ -4155,12 +4595,12 @@ mod tests {
             );
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
-            let default_blk = b.create_block(BlockKind::Normal);
-            let merge = b.create_block(BlockKind::Normal);
             let mut case_blks = blaze_own::Vec::with_capacity_in(k, TestHeap);
             for _ in 0..k {
                 case_blks.push(b.create_block(BlockKind::Normal));
             }
+            let default_blk = b.create_block(BlockKind::Normal);
+            let merge = b.create_block(BlockKind::Normal);
 
             b.begin(entry);
             let scrutinee = b.param(Ty::I32);
@@ -4213,17 +4653,16 @@ mod tests {
             );
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
-            let cold = b.create_block(BlockKind::Normal);
             let mut heads = blaze_own::Vec::with_capacity_in(depth + 1, TestHeap);
             let mut lefts = blaze_own::Vec::with_capacity_in(depth, TestHeap);
             let mut rights = blaze_own::Vec::with_capacity_in(depth, TestHeap);
-            for _ in 0..=depth {
-                heads.push(b.create_block(BlockKind::Normal));
-            }
             for _ in 0..depth {
+                heads.push(b.create_block(BlockKind::Normal));
                 lefts.push(b.create_block(BlockKind::Normal));
                 rights.push(b.create_block(BlockKind::Normal));
             }
+            heads.push(b.create_block(BlockKind::Normal));
+            let cold = b.create_block(BlockKind::Normal);
 
             b.begin(entry);
             let x = b.param(Ty::I32);

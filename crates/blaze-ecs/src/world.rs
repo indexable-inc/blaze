@@ -19,7 +19,7 @@ use super::id::{Builtins, ComponentId, Entity, Id, TableId, u32_to_usize, usize_
 use super::map::{FlatMap, FlatSet};
 use super::observer::{DEFAULT_OBSERVER_CAP, Event, EventKind, Observer, ObserverCallback, ObserverId};
 use super::query::{CachedQuery, QuerySpec, QueryTerm};
-use super::reflect::{ReflectComponent, ReflectError};
+use super::reflect::{ReflectComponent, ReflectError, TypeReflect};
 use super::table::{ArchetypeKey, Table, move_row_between_tables};
 use super::typed::{
     Bundle, ChildOf, EntityMut, IsA, MAX_PREFAB_DEPTH, Prefab, PrefabInit, Relation,
@@ -332,6 +332,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
             Some(enable_reflect_any::<T, A>),
             false,
             true,
+            T::type_reflect(),
             Some(T::schema::<A>),
             Some(validate_reflected_value::<T, A>),
         )
@@ -357,6 +358,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
             Some(enable_reflect_any::<T, A>),
             true,
             true,
+            T::type_reflect(),
             Some(T::schema::<A>),
             Some(validate_reflected_value::<T, A>),
         )
@@ -413,6 +415,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
                 if let Some(meta) = self.components.get_mut(u32_to_usize(cid.0)) {
                     meta.enable_reflect_col = Some(enable_reflect_any::<T, A>);
                     meta.reflected = true;
+                    meta.type_reflect = T::type_reflect();
                     meta.schema_fn = Some(T::schema::<A>);
                     meta.validate_value_fn = Some(validate_reflected_value::<T, A>);
                 }
@@ -442,7 +445,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
 
     /// Register a non-copyable component type `T`.
     pub fn register_component<T: 'static>(&mut self, name: &str) -> Result<ComponentId, EcsError> {
-        self.register_component_inner::<T>(name, None, None, None, false, false, None, None)
+        self.register_component_inner::<T>(name, None, None, None, false, false, None, None, None)
     }
 
     /// Register a non-copyable component type `T` with an optional Blaze record schema ID hook.
@@ -460,6 +463,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -475,6 +479,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
             None,
             true,
             false,
+            None,
             None,
             None,
         )
@@ -495,6 +500,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -507,6 +513,7 @@ impl<A: Allocator + Copy + 'static> World<A> {
         enable_reflect_col: Option<fn(&mut dyn AnyColumn<A>)>,
         can_copy: bool,
         reflected: bool,
+        type_reflect: Option<&'static TypeReflect>,
         schema_fn: Option<fn(A) -> Result<Value<A>, AllocFailure>>,
         validate_value_fn: Option<fn(&Value<A>, A) -> Result<(), ReflectError>>,
     ) -> Result<ComponentId, EcsError> {
@@ -529,12 +536,61 @@ impl<A: Allocator + Copy + 'static> World<A> {
                 enable_reflect_col,
                 can_copy,
                 reflected,
+                type_reflect,
                 schema_fn,
                 validate_value_fn,
             })
             .map_err(|r| EcsError::Alloc(r.why))?;
         let _ = self.component_by_type.insert(tid, cid)?;
         Ok(cid)
+    }
+
+    /// Return the static [`TypeReflect`] metadata registered for `cid`, if any.
+    #[inline]
+    pub fn component_type_reflect(&self, cid: ComponentId) -> Option<&'static TypeReflect> {
+        self.component_meta(cid).and_then(|meta| meta.type_reflect)
+    }
+
+    /// Return the static [`TypeReflect`] metadata registered for component type `T`, if any.
+    #[inline]
+    pub fn component_type_reflect_of<T: 'static>(&self) -> Option<&'static TypeReflect> {
+        let cid = self.component_id::<T>()?;
+        self.component_type_reflect(cid)
+    }
+
+    /// Iterate every non-empty contiguous read-only SoA column slice `&[T]` across all archetype
+    /// tables storing component `T` (zero allocation, cache-hot columnar scan).
+    pub fn for_each_column<T: 'static, F: FnMut(&[T])>(&self, mut f: F) -> Result<(), EcsError> {
+        let Some(cid) = self.component_id::<T>() else {
+            return Ok(());
+        };
+        for table in self.tables.as_slice() {
+            if table.is_empty() || table.column_index(cid).is_none() {
+                continue;
+            }
+            let slice = table.column::<T>(cid)?;
+            f(slice);
+        }
+        Ok(())
+    }
+
+    /// Iterate every non-empty contiguous mutable SoA column slice `&mut [T]` across all archetype
+    /// tables storing component `T` (zero allocation, cache-hot columnar mutation).
+    pub fn for_each_column_mut<T: 'static, F: FnMut(&mut [T])>(
+        &mut self,
+        mut f: F,
+    ) -> Result<(), EcsError> {
+        let Some(cid) = self.component_id::<T>() else {
+            return Ok(());
+        };
+        for table in self.tables.as_mut_slice() {
+            if table.is_empty() || table.column_index(cid).is_none() {
+                continue;
+            }
+            let slice = table.column_mut::<T>(cid)?;
+            f(slice);
+        }
+        Ok(())
     }
 
     /// Look up the registered [`ComponentId`] for Rust type `T`.

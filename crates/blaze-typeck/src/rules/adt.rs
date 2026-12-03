@@ -33,7 +33,7 @@ use blaze_own::Alloc;
 use crate::body::{Expr, Segment};
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Malformed, Stop};
-use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx};
+use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx, RecordSchema};
 use crate::machine::{Expectation, FieldNameSet, Flow, Frame, Lower, Machine, Then};
 use crate::portable::PTy;
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx, Var, VarKind};
@@ -591,9 +591,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             match base {
                 StructBase::Expr(base_expr) => {
+                    // For open-record row extensions (`{ hp: 100, ..e }`), `base_expr` is narrower
+                    // than an expected extended open record; only forward `exp_rec` as a base hint
+                    // when `exp_rec` is closed and covers every written init field.
                     let base_expect = match exp_rec {
-                        Some((r, _)) => Expectation::HasType(r),
-                        None => Expectation::None,
+                        Some((r, _)) if !self.is_open_record(r) => Expectation::HasType(r),
+                        _ => Expectation::None,
                     };
                     self.resume(f, 1)?;
                     self.push_expr(base_expr, base_expect, Then::Nothing)?;
@@ -602,19 +605,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 StructBase::None | StructBase::Defaults => {
                     f.a = 0;
                     if let Some((rec_ty, field_tys)) = exp_rec {
+                        let is_open_exp = self.is_open_record(rec_ty);
                         let is_wider = base == StructBase::None
-                            && if let TyView::Record(exp_schema, _) = self.view(rec_ty)
-                                && let Some(exp_names) = self.record_names(exp_schema)
-                            {
-                                if inits.len() > exp_names.len() {
-                                    let init_set = FieldNameSet::new(inits, self.alloc);
-                                    exp_names.iter().all(|&en| init_set.contains(en))
+                            && (is_open_exp
+                                || if let TyView::Record(exp_schema, _) = self.view(rec_ty)
+                                    && let Some(exp_names) = self.record_names(exp_schema)
+                                {
+                                    if inits.len() > exp_names.len() {
+                                        let init_set = FieldNameSet::new(inits, self.alloc);
+                                        exp_names.iter().all(|&en| init_set.contains(en))
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
-                                }
-                            } else {
-                                false
-                            };
+                                });
                         f.t = rec_ty;
                         f.l = field_tys;
                         if is_wider {
@@ -662,8 +667,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let base_expr = base.expr().unwrap_or(e);
             let base_ty = self.structurally_resolve(self.ret, At::Expr(base_expr))?;
             match self.view(base_ty) {
-                TyView::Record(_, field_tys) => {
-                    if let Some(hint) = f.expect.only_has_type() {
+                TyView::Record(base_schema, field_tys) => {
+                    let is_extending = self.is_open_record(base_ty)
+                        && inits.iter().any(|init| self.record_field_index(base_schema, init.name).is_none());
+                    if !is_extending
+                        && let Some(hint) = f.expect.only_has_type()
+                    {
                         self.commit_if(|m| -> Result<Option<()>, Stop> {
                             Ok(if m.unify(base_ty, hint)? { Some(()) } else { None })
                         })?;
@@ -689,23 +698,60 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let cur_state = f.state;
             if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
                 f.a += 1;
-                let to = if f.b == 0
+                let (to, open_tail) = if f.b == 0
                     && let TyView::Record(schema, field_tys) = self.view(f.t)
-                    && let Some(idx) = self.record_field_index(schema, init.name)
-                    && idx < self.ty.list_len(field_tys)
                 {
-                    Some(self.ty.list_get(field_tys, idx))
+                    let explicit_n = match self.record_names(schema) {
+                        Some(ns) => match blaze_own::blaze_int::len32(ns.len()) {
+                            Ok(n) => n,
+                            Err(blaze_own::blaze_int::Narrowed { .. }) => self.ty.list_len(field_tys),
+                        },
+                        None => self.ty.list_len(field_tys),
+                    };
+                    let tail = if cur_state == 2
+                        && RecordSchema::is_open_arity(blaze_own::blaze_int::idx(explicit_n), self.ty.list_len(field_tys))
+                    {
+                        Some(self.ty.list_get(field_tys, explicit_n))
+                    } else {
+                        None
+                    };
+                    let field_ty = self
+                        .record_field_index(schema, init.name)
+                        .filter(|&idx| idx < explicit_n && idx < self.ty.list_len(field_tys))
+                        .map(|idx| self.ty.list_get(field_tys, idx));
+                    (field_ty, tail)
                 } else {
-                    None
+                    (None, None)
                 };
                 self.resume(f, cur_state)?;
                 match to {
                     Some(t) => self.push_coercible(init.expr, t)?,
                     None => {
-                        if f.b == 0 {
-                            self.diag(DiagCode::NoField, At::Expr(init.expr), About::found_named(f.t, init.name));
+                        if let Some(tail_ty) = open_tail {
+                            // Row extension on an open record (`{ hp: 100, ..e }`): requires
+                            // `tail_ty: Lacks<init.name>`. Check the field with any expected
+                            // record field type hint.
+                            self.required_row_lacks.push((tail_ty, init.name, Cause::Expr(init.expr)));
+                            let hint = if let Some(exp) = f.expect.only_has_type() {
+                                let exp_r = self.try_structurally_resolve(exp)?;
+                                if let TyView::Record(es, el) = self.view(exp_r)
+                                    && let Some(idx) = self.record_field_index(es, init.name)
+                                    && idx < self.ty.list_len(el)
+                                {
+                                    Expectation::HasType(self.ty.list_get(el, idx))
+                                } else {
+                                    Expectation::None
+                                }
+                            } else {
+                                Expectation::None
+                            };
+                            self.push_expr(init.expr, hint, Then::Nothing)?;
+                        } else {
+                            if f.b == 0 {
+                                self.diag(DiagCode::NoField, At::Expr(init.expr), About::found_named(f.t, init.name));
+                            }
+                            self.push_expr(init.expr, Expectation::None, Then::Nothing)?;
                         }
-                        self.push_expr(init.expr, Expectation::None, Then::Nothing)?;
                     }
                 }
                 return Ok(Flow::Wait);
@@ -716,12 +762,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if cur_state == 2 {
                     let n = self.ty.list_len(field_tys);
                     let mut unwritten: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+                    let mut explicit_fields: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
                     if let Some(names) = self.record_names(schema) {
                         let init_set = FieldNameSet::new(inits, self.alloc);
-                        for (i, &nm) in names.iter().enumerate() {
-                            if !init_set.contains(nm)
-                                && let Ok(idx) = u32::try_from(i)
-                            {
+                        for (idx, &nm) in (0u32..n).zip(names.iter()) {
+                            explicit_fields.push((nm, self.ty.list_get(field_tys, idx)));
+                            if !init_set.contains(nm) {
                                 unwritten.push(idx);
                             }
                         }
@@ -730,6 +776,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if idx < n {
                             let t = self.ty.list_get(field_tys, idx);
                             self.fru_fields.push((e, idx, t));
+                        }
+                    }
+                    // If `f.t` is open and `inits` introduced new fields not already in
+                    // `explicit_fields`, assemble and return the extended open record type.
+                    if let Some((_, Some(tail_ty))) = self.record_arity_and_tail(schema, field_tys) {
+                        let mut extended = false;
+                        for init in inits {
+                            if explicit_fields.iter().any(|&(nm, _)| nm == init.name) {
+                                continue;
+                            }
+                            let &ety = self
+                                .expr_ty
+                                .get(init.expr.ix())
+                                .ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
+                            explicit_fields.push((init.name, ety));
+                            extended = true;
+                        }
+                        if extended {
+                            let ext_ty = self.mk_record_from_fields(&explicit_fields, Some(tail_ty), false)?;
+                            return Ok(Flow::Done(ext_ty));
                         }
                     }
                 } else {

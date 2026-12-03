@@ -1,7 +1,7 @@
 //! The frame: which locals are values and which are memory, the function's signature, its entry
 //! block and the parameters of every body block (lib.rs, "The frame" and "Block parameters").
 
-use blaze_own::Vec;
+use blaze_own::{Int, Vec};
 use core::alloc::Allocator;
 
 use blaze_body::{Block as BodyBlock, BlockKind as BodyKind, Local, LocalKind, Operand, Place, Proj, StmtKind, Value as BodyValue};
@@ -583,9 +583,42 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let va_ptr = self.b.target_intrinsic(va_intr, &[]);
             self.put(va_local, V::One(va_ptr), va_lay)?;
         }
-        // The body's blocks; a cleanup block only when panics unwind.
+        // Compute reachability from entry block (ignoring `Edge::Unwind` under `Panic::Abort`) so
+        // orphaned dead/cleanup blocks left by drop elaboration are never emitted into LIR with
+        // 0-predecessor `Op::Param`s.
+        let n_blocks = self.v.blocks().widen_to::<usize>();
+        let mut reachable: Vec<bool, A> = Vec::with_capacity_in(n_blocks, self.alloc);
+        reachable.resize(n_blocks, false);
+        let first = self.v.block_of(self.v.entry());
+        if let Some(slot) = reachable.get_mut(first.index()) {
+            *slot = true;
+            let mut work: Vec<BodyBlock, A> = Vec::with_capacity_in(n_blocks.min(128), self.alloc);
+            work.push(first);
+            while let Some(b) = work.pop() {
+                let term = self.v.terminator(b);
+                let kind = self.v.stmt(term).kind;
+                let allow_unwind = self.panic == Panic::Unwind;
+                self.v.for_each_edge(&kind, |to, edge| {
+                    if edge == blaze_body::Edge::Unwind && !allow_unwind {
+                        return;
+                    }
+                    if let Some(seen) = reachable.get_mut(to.index())
+                        && !*seen
+                    {
+                        *seen = true;
+                        work.push(to);
+                    }
+                });
+            }
+        }
+        // The body's reachable blocks; a cleanup block only when panics unwind.
         for bi in 0..self.v.blocks() {
-            let row = self.v.block(BodyBlock(bi));
+            let bb = BodyBlock(bi);
+            if !reachable.get(bb.index()).copied().unwrap_or(false) {
+                self.blocks.push(None);
+                continue;
+            }
+            let row = self.v.block(bb);
             let block = match (row.kind, self.panic) {
                 (BodyKind::Cleanup, Panic::Abort) => None,
                 (BodyKind::Cleanup, Panic::Unwind) => Some(self.b.create_block(BlockKind::Cold)),
@@ -593,7 +626,6 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             };
             self.blocks.push(block);
         }
-        let first = self.v.block_of(self.v.entry());
         let to = self.lir_block(first)?;
         let args = self.args_for(first)?;
         self.b.jump((to, &args));
