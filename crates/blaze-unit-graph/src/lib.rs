@@ -138,8 +138,8 @@ use blaze_manifest::lock::LockId;
 use blaze_own::{AVec, Alloc, String};
 use edition::PackageEdition;
 
-/// A package's `CARGO_PKG_*` metadata: its home is blaze-manifest's layout (meta.rs).
-pub use blaze_manifest::layout::{PackageMeta, PackageMetaVars};
+/// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
+pub use blaze_manifest::layout::{ArtifactKind, ArtifactSpec, DepKind, PackageMeta, PackageMetaVars};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
 pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, OutsidePatch, Package, Platform, Resolver, TargetDesc};
@@ -357,6 +357,10 @@ pub enum UnitError<'a> {
     /// [`DepSource::OutsideAnchor`]), and nothing answered the lock entry it names: the
     /// layout found that package nowhere it can read.
     PathOutsideAnchor { package: Text<'a>, dep: Text<'a>, path: Text<'a> },
+    /// A selected unit depends on a `-Z bindeps` artifact dependency (`artifact = ...`), which
+    /// blaze does not build yet. Unrelated workspace members still resolve and build cleanly;
+    /// only a graph reaching this edge fails narrowly, naming the crate, dependency, and kind.
+    ArtifactDependency { package: Text<'a>, dep: Text<'a>, kind: DepKind, artifact: ArtifactSpec<'a> },
 }
 
 impl fmt::Display for UnitError<'_> {
@@ -377,6 +381,17 @@ impl fmt::Display for UnitError<'_> {
                 "`{package}`'s dependency `{dep}` is `path = \"{path}\"`, which leaves the anchor folder blaze reads under, \
                  so no manifest of it was read: start blaze in an enclosing folder and pass this workspace's path or `--manifest-path <workspace>/Cargo.toml`"
             ),
+            UnitError::ArtifactDependency { package, dep, kind, artifact } => {
+                let table = match kind {
+                    DepKind::Normal => "dependencies",
+                    DepKind::Dev => "dev-dependencies",
+                    DepKind::Build => "build-dependencies",
+                };
+                write!(
+                    f,
+                    "package `{package}` depends on `{dep}` via `-Z bindeps` artifact dependency (`[{table}]`: {artifact}), which blaze does not build yet"
+                )
+            }
         }
     }
 }
