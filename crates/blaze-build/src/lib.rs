@@ -638,6 +638,16 @@ pub trait Adts {
         Err(SiteGap::Unanswered)
     }
 
+    /// Where byte `offset` of `owner`'s lowered body text stands, in [`Adts::caller_site`]'s
+    /// item-relative form (rule 71): the same rule as [`Adts::caller_site`], taking a body-relative
+    /// byte offset directly (as `blaze-body` statements keep in `Span::lo`) rather than looking up
+    /// an `ExprId` in a live body. By default resolves through [`Adts::def_site`] so the persistent
+    /// source anchor `def.item` is preserved even for impl/trait members and locals.
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<CallerSite<'_>, SiteGap> {
+        let def = self.def_site(owner)?;
+        Ok(CallerSite { file: def.file, item: def.item, offset })
+    }
+
     /// Where fn `item` is DEFINED, in [`Adts::caller_site`]'s item-relative form (rule 71):
     /// rustc's `def_span` of a fn (rustc_middle hir/map.rs `hir_span`: its `sig.span`, which
     /// rustc_parse function.rs `parse_fn` starts at `sig_lo`, the first token after the outer

@@ -1011,7 +1011,7 @@ fn structured_ir_emits_valid_msl24_and_wgsl_matching_entry_desc() {
     assert!(wgsl_src.contains("@group(0) @binding(2) var tex: texture_2d<f32>;"));
     assert!(wgsl_src.contains("@group(0) @binding(3) var smp: sampler;"));
     assert!(wgsl_src.contains("@group(0) @binding(4) var mask: texture_2d<f32>;"));
-    assert!(wgsl_src.contains("@group(0) @binding(5) var<storage, read> _gpu_sizes: array<u32>;"));
+    assert!(!wgsl_src.contains("_gpu_sizes"), "WGSL lowers BufferLen to arrayLength(&buf) and omits unused _gpu_sizes");
     assert!(wgsl_src.contains("textureSample(tex, smp, v.uv)"));
     assert!(wgsl_src.contains("@compute @workgroup_size(8, 8, 1)"));
     assert!(wgsl_src.contains("@group(0) @binding(1) var scene: acceleration_structure;"));
@@ -1091,4 +1091,318 @@ fn emit_wgsl_pipeline_deduplicates_and_numbers_shared_vertex_fragment_bindings()
     emit_msl(&module, &mut msl).expect("pipeline MSL fits");
     assert!(msl.as_str().contains("vertex pipe_vs_out pipe_vs("));
     assert!(msl.as_str().contains("fragment float4 pipe_fs("));
+}
+
+#[test]
+fn integer_vector_bitwise_not_works() {
+    assert_eq!(!uvec2(0, u32::MAX), uvec2(u32::MAX, 0));
+    assert_eq!(!uvec3(0x0F0F_0F0F, 0xAAAA_5555, 1), uvec3(0xF0F0_F0F0, 0x5555_AAAA, !1u32));
+    assert_eq!(!uvec4(0, 1, 0xFF00_00FF, u32::MAX), uvec4(u32::MAX, !1u32, 0x00FF_FF00, 0));
+    assert_eq!(!ivec2(0, -1), ivec2(-1, 0));
+    assert_eq!(!ivec3(0, -1, 42), ivec3(-1, 0, !42i32));
+    assert_eq!(!ivec4(i32::MIN, i32::MAX, 0, -1), ivec4(i32::MAX, i32::MIN, -1, 0));
+
+    let u = uvec4(12, 34, 56, 78);
+    assert_eq!(!!u, u);
+    let s = ivec4(-12, 34, -56, 78);
+    assert_eq!(!!s, s);
+}
+
+#[test]
+fn emit_f32_lit_handles_small_subnormal_and_extreme_floats() {
+    use crate::emit::{IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+
+    let cases: [f32; 10] = [
+        1e-31_f32,
+        -1e-31_f32,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::MAX,
+        -f32::MAX,
+        0.0_f32,
+        0.000015258789_f32,
+    ];
+
+    for val in cases {
+        let body = [IrStmt::Let { name: "x", ty: Some(IrTy::F32), mutable: false, init: IrExpr::LitF32(val) }];
+        let entry = IrEntry {
+            desc: &flat_cs::ENTRY,
+            param_types: &[IrTy::Void, IrTy::U32],
+            body: &body,
+        };
+        let module = ShaderModule { structs: &[], helpers: &[], entries: &[entry] };
+
+        let mut msl = StackWriter::<1024>::new();
+        emit_msl(&module, &mut msl).expect("MSL emits any finite f32 without StackWriter overflow");
+        let msl_lit = msl
+            .as_str()
+            .split("const float x = ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("MSL x initializer");
+        assert!(
+            msl_lit.contains('.') || msl_lit.contains('e') || msl_lit.contains('E'),
+            "MSL float literal `{msl_lit}` for {val:e} must parse as float"
+        );
+        assert_eq!(msl_lit.parse::<f32>().expect("valid float"), val, "MSL literal round-trip for {val:e}");
+
+        let mut wgsl = StackWriter::<1024>::new();
+        emit_wgsl(&module, &mut wgsl).expect("WGSL emits any finite f32 without StackWriter overflow");
+        let wgsl_lit = wgsl
+            .as_str()
+            .split("let x: f32 = ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("WGSL x initializer");
+        assert!(
+            wgsl_lit.contains('.') || wgsl_lit.contains('e') || wgsl_lit.contains('E'),
+            "WGSL float literal `{wgsl_lit}` for {val:e} must parse as float"
+        );
+        assert_eq!(wgsl_lit.parse::<f32>().expect("valid float"), val, "WGSL literal round-trip for {val:e}");
+    }
+}
+
+#[test]
+fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
+    // Non-workgroup-multiple length (25 with wg=64 -> grid has 64 threads, output has 25 elements).
+    let mut buf = [0u32; 25];
+    let grid = Grid::cover(buf.len() as u32, 64);
+    assert_eq!(grid.thread_count(), 64);
+
+    // Unpadded output fails strict `check_launch_grid`, succeeds with `check_launch_covered`.
+    assert_eq!(
+        crate::check_launch_grid(grid, buf.len()),
+        Err(crate::LaunchError::OutputTooSmall { required: 64, actual: 25 })
+    );
+    let proof = crate::check_launch_covered(grid, buf.len(), buf.len()).expect("covered launch valid");
+    assert_eq!(proof.grid(), grid);
+    assert_eq!(proof.item_count(), 25);
+    assert_eq!(proof.output_len(), 25);
+    assert!(proof.is_tail_guarded());
+
+    // Entry-checked covered launch also validates compute stage & workgroup size.
+    let entry_proof =
+        crate::check_launch_entry_covered(&flat_cs::ENTRY, grid, buf.len(), buf.len()).expect("entry covered launch");
+    assert_eq!(entry_proof, proof);
+
+    // Execute kernel using `try_write_proven` (tail threads 25..64 cleanly skip).
+    let mut written = 0usize;
+    let mut skipped = 0usize;
+    {
+        let out = crate::compute::Out::from_slice(&mut buf);
+        crate::cpu::dispatch_compute(proof.grid(), |t| {
+            if out.try_write_proven(&t, &proof, t.global().x * 2 + 7) {
+                written += 1;
+            } else {
+                skipped += 1;
+            }
+        });
+    }
+    assert_eq!(written, 25);
+    assert_eq!(skipped, 39);
+    for (i, &v) in buf.iter().enumerate() {
+        assert_eq!(v, (i as u32) * 2 + 7);
+    }
+
+    // Exact multiple & empty launches.
+    let exact = crate::check_launch_covered(Grid::cover(64, 64), 64, 64).expect("exact multiple");
+    assert!(!exact.is_tail_guarded());
+    let empty = crate::check_launch_covered(Grid::cover(0, 64), 0, 0).expect("empty launch");
+    assert_eq!(empty.item_count(), 0);
+    assert!(!empty.is_tail_guarded());
+
+    // Error cases.
+    assert_eq!(
+        crate::check_launch_covered(Grid::cover(25, 64), 65, 65),
+        Err(crate::LaunchError::GridTooSmall { required: 65, actual: 64 })
+    );
+    assert_eq!(
+        crate::check_launch_covered(Grid::cover(25, 64), 25, 24),
+        Err(crate::LaunchError::OutputTooSmall { required: 25, actual: 24 })
+    );
+    assert_eq!(
+        crate::check_launch_covered(Grid::new(uvec3(1, 1, 1), uvec3(0, 1, 1)), 0, 0),
+        Err(crate::LaunchError::ZeroWorkgroupAxis)
+    );
+    assert_eq!(
+        crate::check_launch_covered(Grid::new(uvec3(1, 1, 1), uvec3(32, 33, 1)), 10, 10),
+        Err(crate::LaunchError::TooManyThreadsPerGroup { got: 1056, max: crate::MAX_THREADS })
+    );
+    assert_eq!(
+        crate::check_launch_entry_covered(&quad_vs::ENTRY, grid, 25, 25),
+        Err(crate::LaunchError::NotComputeStage)
+    );
+    assert_eq!(
+        crate::check_launch_entry_covered(&light_cs::ENTRY, grid, 25, 25),
+        Err(crate::LaunchError::WorkgroupMismatch { expected: [8, 8, 1], got: [64, 1, 1] })
+    );
+}
+
+#[crate::kernel(threads = 64, ir)]
+fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
+    let idx: u32 = t.global().x;
+    if idx < out.len() as u32 {
+        let v: f32 = at(src, idx) * 2.0 + 1.0;
+        unsafe {
+            out.write(idx as usize, v);
+        }
+    }
+}
+
+#[crate::kernel(ir, threads = (8, 8))]
+fn barrier_ir_cs(t: Thread, out: &RawOut<u32>) {
+    let idx: u32 = t.global().x + t.local().y;
+    crate::workgroup_barrier();
+    if idx < out.len() as u32 {
+        unsafe {
+            out.write(idx as usize, t.group().x);
+        }
+    }
+}
+
+#[test]
+fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
+    use crate::emit::{IrEntry, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+
+    // 1. Verify the Rust compute kernel executes identically on CPU.
+    let src = [1.0f32, 2.5, -3.0, 4.0, 5.0];
+    let mut dst = [0.0f32; 5];
+    let grid = Grid::cover(dst.len() as u32, 64);
+    let raw = RawOut::from_slice(&mut dst);
+    crate::cpu::dispatch_compute(grid, |t| scale_ir_cs(t, &src, raw));
+    assert_eq!(dst, [3.0, 6.0, -5.0, 9.0, 11.0]);
+
+    // 2. Verify `IR_BODY` was auto-generated for both `(threads = 64, ir)` and `(ir, threads = (8, 8))`.
+    assert!(!scale_ir_cs::IR_BODY.is_empty());
+    assert!(!barrier_ir_cs::IR_BODY.is_empty());
+    assert_eq!(scale_ir_cs::ENTRY.threads(), Some([64, 1, 1]));
+    assert_eq!(barrier_ir_cs::ENTRY.threads(), Some([8, 8, 1]));
+
+    let module = ShaderModule {
+        structs: &[],
+        helpers: &[],
+        entries: &[
+            IrEntry {
+                desc: &scale_ir_cs::ENTRY,
+                param_types: &[IrTy::Void, IrTy::F32, IrTy::F32],
+                body: scale_ir_cs::IR_BODY,
+            },
+            IrEntry {
+                desc: &barrier_ir_cs::ENTRY,
+                param_types: &[IrTy::Void, IrTy::U32],
+                body: barrier_ir_cs::IR_BODY,
+            },
+        ],
+    };
+
+    let mut msl = StackWriter::<4096>::new();
+    emit_msl(&module, &mut msl).expect("MSL fits");
+    let msl_s = msl.as_str();
+    assert!(msl_s.contains("kernel void scale_ir_cs("));
+    assert!(msl_s.contains("const uint idx = t_global.x;"));
+    assert!(msl_s.contains("(_gpu_sizes[1] / 4u)"));
+    assert!(msl_s.contains("out[idx] = v;"));
+    assert!(msl_s.contains("kernel void barrier_ir_cs("));
+    assert!(msl_s.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
+    assert!(msl_s.contains("t_local.y"));
+    assert!(msl_s.contains("out[idx] = t_group.x;"));
+
+    let mut wgsl = StackWriter::<4096>::new();
+    emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
+    let wgsl_s = wgsl.as_str();
+    assert!(wgsl_s.contains("@compute @workgroup_size(64, 1, 1)"));
+    assert!(wgsl_s.contains("fn scale_ir_cs("));
+    assert!(wgsl_s.contains("let idx: u32 = t_global.x;"));
+    assert!(wgsl_s.contains("arrayLength(&out)"));
+    assert!(wgsl_s.contains("out[idx] = v;"));
+    assert!(wgsl_s.contains("@compute @workgroup_size(8, 8, 1)"));
+    assert!(wgsl_s.contains("workgroupBarrier();"));
+    assert!(!wgsl_s.contains("_gpu_sizes"), "unused _gpu_sizes omitted in WGSL");
+}
+
+const FIXED_ARR_LEN: usize = 3;
+
+#[repr(C)]
+#[derive(Copy, Clone, crate::Pod, crate::ShaderStruct)]
+struct ArrayUniform {
+    count: u32,
+    pad: [u32; 3],
+    weights: [Vec4; 16],
+    nested: [[f32; 2]; FIXED_ARR_LEN],
+}
+
+#[test]
+fn shader_struct_derive_handles_fixed_arrays() {
+    use crate::emit::{IrField, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+
+    assert_eq!(ArrayUniform::IR.name, "ArrayUniform");
+    assert_eq!(
+        ArrayUniform::IR.fields,
+        &[
+            IrField { name: "count", ty: IrTy::U32 },
+            IrField { name: "pad", ty: IrTy::Array(&IrTy::U32, 3) },
+            IrField { name: "weights", ty: IrTy::Array(&IrTy::Vec4, 16) },
+            IrField { name: "nested", ty: IrTy::Array(&IrTy::Array(&IrTy::F32, 2), 3) },
+        ]
+    );
+
+    let module = ShaderModule { structs: &[ArrayUniform::IR], helpers: &[], entries: &[] };
+
+    let mut msl = StackWriter::<1024>::new();
+    emit_msl(&module, &mut msl).expect("MSL struct fits");
+    assert!(msl.as_str().contains("array<uint, 3> pad;"));
+    assert!(msl.as_str().contains("array<float4, 16> weights;"));
+    assert!(msl.as_str().contains("array<array<float, 2>, 3> nested;"));
+
+    let mut wgsl = StackWriter::<1024>::new();
+    emit_wgsl(&module, &mut wgsl).expect("WGSL struct fits");
+    assert!(wgsl.as_str().contains("pad: array<u32, 3>,"));
+    assert!(wgsl.as_str().contains("weights: array<vec4<f32>, 16>,"));
+    assert!(wgsl.as_str().contains("nested: array<array<f32, 2>, 3>,"));
+}
+
+#[test]
+fn emit_wgsl_omits_unused_gpu_sizes_and_emits_when_referenced() {
+    use crate::emit::{IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_wgsl, emit_wgsl_pipeline};
+
+    // 1. Storage buffer + `BufferLen` lowers to `arrayLength(&out)` -> `_gpu_sizes` omitted in both `emit_wgsl` and `emit_wgsl_pipeline`.
+    let body_len = [IrStmt::Let { name: "n", ty: Some(IrTy::U32), mutable: false, init: IrExpr::BufferLen("out") }];
+    let mod_len = ShaderModule {
+        structs: &[],
+        helpers: &[],
+        entries: &[IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body_len }],
+    };
+    let mut w1 = StackWriter::<1024>::new();
+    emit_wgsl(&mod_len, &mut w1).expect("wgsl fits");
+    assert!(w1.as_str().contains("arrayLength(&out)"));
+    assert!(!w1.as_str().contains("_gpu_sizes"));
+
+    let mut w1p = StackWriter::<1024>::new();
+    emit_wgsl_pipeline(&mod_len, &mut w1p).expect("wgsl pipeline fits");
+    assert!(w1p.as_str().contains("arrayLength(&out)"));
+    assert!(!w1p.as_str().contains("_gpu_sizes"));
+
+    // 2. Explicit reference to `_gpu_sizes` emits the `@group(0) @binding(1)` declaration.
+    let sizes_var = IrExpr::Var("_gpu_sizes");
+    let zero = IrExpr::LitU32(0);
+    let body_ref = [IrStmt::Let {
+        name: "raw_bytes",
+        ty: Some(IrTy::U32),
+        mutable: false,
+        init: IrExpr::Index(&sizes_var, &zero),
+    }];
+    let mod_ref = ShaderModule {
+        structs: &[],
+        helpers: &[],
+        entries: &[IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body_ref }],
+    };
+    let mut w2 = StackWriter::<1024>::new();
+    emit_wgsl(&mod_ref, &mut w2).expect("wgsl fits");
+    assert!(w2.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;"));
+
+    let mut w2p = StackWriter::<1024>::new();
+    emit_wgsl_pipeline(&mod_ref, &mut w2p).expect("wgsl pipeline fits");
+    assert!(w2p.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;"));
 }

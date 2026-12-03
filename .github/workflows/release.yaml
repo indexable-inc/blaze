@@ -227,16 +227,12 @@ jobs:
           else
             aot_flag="--release"
           fi
-          opt_args=()
-          if [ "$aot_flag" = "--aot-experimental" ] && blaze build --help 2>&1 | grep -q -- '--opt-all'; then
-            opt_args=(--opt-all)
-          fi
-          run_bounded 12000 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 12000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
           # Reset incremental store between distinct binary roots to avoid cross-target read-list staleness.
           rm -rf "$HOME/.blaze/store" "$HOME/.blaze/v2/store"
           run_bounded 600 blaze warm-toolchain --offline
-          run_bounded 3600 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-          run_bounded 3600 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 3600 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
         run: |
           set -euo pipefail

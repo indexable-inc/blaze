@@ -2691,35 +2691,39 @@ fn project_body_ty(body: bd::Verified<'_>, tys: tc::PTys<'_>, ty: tc::PTy, proj:
     }
 }
 
+fn map_layout_error(error: blaze_build::layout::LayoutError) -> blaze_build::BuildError {
+    match error.why {
+        blaze_build::layout::Refusal::NoAdt(adt) => blaze_build::BuildError::NoAdt { adt },
+        blaze_build::layout::Refusal::NoClosure { owner, ordinal } => {
+            blaze_build::BuildError::ClosureOwnerUnchecked { owner, ordinal }
+        }
+        blaze_build::layout::Refusal::NoCoroutine { owner, ordinal } => {
+            blaze_build::BuildError::CoroutineOwnerUnchecked { owner, ordinal }
+        }
+        blaze_build::layout::Refusal::Missing(m) => blaze_build::BuildError::MissingRecord { item: m.item },
+        blaze_build::layout::Refusal::Ground(e) | blaze_build::layout::Refusal::FieldGround { error: e, .. } => e,
+        blaze_build::layout::Refusal::UnsizeTailsPast { limit } => {
+            blaze_build::BuildError::UnsizeTailsPast { ty: error.ty, limit }
+        }
+        blaze_build::layout::Refusal::Unsupported(what) => blaze_build::BuildError::UnsupportedSig { what },
+        blaze_build::layout::Refusal::Malformed(what) => blaze_build::BuildError::Malformed { what },
+        blaze_build::layout::Refusal::Recursive => {
+            blaze_build::BuildError::Malformed { what: "an aggregate that contains itself by value" }
+        }
+        blaze_build::layout::Refusal::TooLarge => {
+            blaze_build::BuildError::UnsupportedSig { what: "a type larger than `isize::MAX` bytes" }
+        }
+        blaze_build::layout::Refusal::NoSize(_) => {
+            blaze_build::BuildError::Malformed { what: "an extern type held by value: it has no size" }
+        }
+    }
+}
+
 fn map_body_build_error(owner: tc::ItemKey, err: blaze_body_build::BuildError) -> blaze_build::BuildError {
     match err {
         blaze_body_build::BuildError::NoAbi { item } => blaze_build::BuildError::NoAbi { item },
         blaze_body_build::BuildError::Facts { error, .. } => error,
-        blaze_body_build::BuildError::Layout { error, .. } => match error.why {
-            blaze_build::layout::Refusal::NoAdt(adt) => blaze_build::BuildError::NoAdt { adt },
-            blaze_build::layout::Refusal::NoClosure { owner, ordinal } => {
-                blaze_build::BuildError::ClosureOwnerUnchecked { owner, ordinal }
-            }
-            blaze_build::layout::Refusal::NoCoroutine { owner, ordinal } => {
-                blaze_build::BuildError::CoroutineOwnerUnchecked { owner, ordinal }
-            }
-            blaze_build::layout::Refusal::Missing(m) => blaze_build::BuildError::MissingRecord { item: m.item },
-            blaze_build::layout::Refusal::Ground(e) | blaze_build::layout::Refusal::FieldGround { error: e, .. } => e,
-            blaze_build::layout::Refusal::UnsizeTailsPast { limit } => {
-                blaze_build::BuildError::UnsizeTailsPast { ty: error.ty, limit }
-            }
-            blaze_build::layout::Refusal::Unsupported(what) => blaze_build::BuildError::UnsupportedSig { what },
-            blaze_build::layout::Refusal::Malformed(what) => blaze_build::BuildError::Malformed { what },
-            blaze_build::layout::Refusal::Recursive => {
-                blaze_build::BuildError::Malformed { what: "an aggregate that contains itself by value" }
-            }
-            blaze_build::layout::Refusal::TooLarge => {
-                blaze_build::BuildError::UnsupportedSig { what: "a type larger than `isize::MAX` bytes" }
-            }
-            blaze_build::layout::Refusal::NoSize(_) => {
-                blaze_build::BuildError::Malformed { what: "an extern type held by value: it has no size" }
-            }
-        },
+        blaze_body_build::BuildError::Layout { error, .. } => map_layout_error(error),
         blaze_body_build::BuildError::Vtable { error, .. } => blaze_build::BuildError::Vtable { at: None, error },
         blaze_body_build::BuildError::NoLangFn { name, .. } => {
             blaze_build::BuildError::NoLangFn { expr: None, name }
@@ -2752,6 +2756,9 @@ fn map_body_build_error(owner: tc::ItemKey, err: blaze_body_build::BuildError) -
         blaze_body_build::BuildError::Unsupported { what, .. } => blaze_build::BuildError::Malformed { what },
         blaze_body_build::BuildError::Malformed { what, .. } => blaze_build::BuildError::Malformed { what },
         blaze_body_build::BuildError::TrackCaller { name, .. } => blaze_build::BuildError::Malformed { what: name },
+        blaze_body_build::BuildError::Intrinsic { error: blaze_build::intrinsics::IntrinsicError::Layout(error), .. } => {
+            map_layout_error(error)
+        }
         blaze_body_build::BuildError::Intrinsic { .. } => {
             blaze_build::BuildError::Malformed { what: "intrinsic refused in DropWith body build" }
         }

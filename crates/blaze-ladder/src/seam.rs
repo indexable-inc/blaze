@@ -331,6 +331,10 @@ pub trait FrontEnd {
     /// place ([`blaze_build::SiteGap`]: `owner` not live, a fact not made, a front end that does
     /// not answer).
     fn caller_site(&self, _owner: ItemKey, _expr: blaze_typeck::ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
+    /// Where byte `offset` of `owner`'s lowered body text stands, in [`FrontEnd::caller_site`]'s
+    /// item-relative form (rule 71): the same rule as [`FrontEnd::caller_site`], taking the
+    /// body-relative byte offset directly (as `blaze-body` statements keep in `Span::lo`).
+    fn caller_site_at(&self, _owner: ItemKey, _offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
     /// Where fn `item` is defined, in [`FrontEnd::caller_site`]'s form (blaze-build
     /// `Adts::def_site`: rustc's `def_span`, the first token after the fn's outer attributes
     /// and doc comments). `Err`: the step that gave no place, as [`FrontEnd::caller_site`]'s.

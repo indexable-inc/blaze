@@ -41,7 +41,7 @@ pub mod vec;
 
 pub use compute::{
     Chunks, Grid, LaunchError, LaunchProof, SharedMem, SharedRead, SharedWrite, Tiles, check_launch,
-    check_launch_grid, workgroup_barrier,
+    check_launch_covered, check_launch_entry_covered, check_launch_grid, workgroup_barrier,
 };
 pub use entry::{
     AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d, InstanceIndex,

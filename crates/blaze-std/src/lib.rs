@@ -271,6 +271,9 @@ pub mod inline_visit;
 /// Standard input: `In`, the byte stream a program was started with.
 pub mod input;
 pub mod io;
+/// Exact-length lockstep slice iterators (`try_zip_exact`, `zip_exact`, `ZipExact`, `LengthMismatch`):
+/// single upfront length check, zero per-element bounds checks, zero silent truncation.
+pub mod iter;
 /// RFC 7519 JWT and RFC 7515 JWS (`HS256` & `EdDSA`) signing and verification with explicit clock.
 pub mod jwt;
 /// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.

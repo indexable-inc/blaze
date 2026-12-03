@@ -2718,6 +2718,26 @@ impl FrontEnd for Front2Program<'_> {
         lazy::seam_rules::caller_site(self.front.names, &self.front.keys, &self.store, anchor_owner, body, expr, None)
     }
 
+    /// By seam_rules.rs `caller_site_at`, for `blaze-body-build` statement spans.
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+        let (anchor_owner, offset) = match self.by_key.get(&owner).and_then(|&i| self.fns.get(i)).and_then(|r| r.body.as_ref()) {
+            Some(body) => {
+                let anchor_owner = body.param_subst.as_ref().map_or(owner, |(orig, _)| *orig);
+                let offset = if body.expanded_text.is_some() { 0 } else { offset };
+                (anchor_owner, offset)
+            }
+            None => {
+                let anchor = self
+                    .inline_for_specs
+                    .iter()
+                    .find(|s| self.fns.get(s.row).is_some_and(|r| r.key == owner))
+                    .map_or(owner, |s| s.orig);
+                (anchor, offset)
+            }
+        };
+        lazy::seam_rules::caller_site_at(self.front.names, &self.front.keys, &self.store, anchor_owner, offset, None)
+    }
+
     /// By seam_rules.rs `def_site`, from the item's head and the names source.
     fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         let anchor = self

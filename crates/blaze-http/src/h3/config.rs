@@ -333,10 +333,18 @@ fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a
     Error { peer: None, step: Step::Config, why: format_in!(alloc, "{why}") }
 }
 
-/// rustls's ring provider; one per config, made as an endpoint starts or its certificate
-/// rotates. Third-party boundary: rustls takes it in std's `Arc`.
+/// `blaze-pqc`'s post-quantum hybrid provider; one per config, made as an endpoint starts or its
+/// certificate rotates. Defaults to `X25519MLKEM768` + 256-bit TLS 1.3 cipher suites, advertising
+/// Blaze's 4-family Quad-Hybrid (`0xFE01`) for Blaze servers. Third-party boundary: rustls takes
+/// it in std's `Arc`.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(blaze_pqc::rustls_provider::default_provider())
+}
+
+fn server_provider() -> Arc<CryptoProvider> {
+    // Prioritizes Blaze's 4-family Quad-Hybrid (`0xFE01`) for Blaze clients while serving
+    // `X25519MLKEM768` to browsers and standard clients.
+    Arc::new(blaze_pqc::rustls_provider::default_server_provider())
 }
 
 /// quinn-proto's transport config of `limits`; one per config, in std's `Arc` as quinn-proto
@@ -357,7 +365,7 @@ pub fn server_tls<'a>(identity: &Identity, alloc: SharedAlloc<'a>) -> Result<rus
     let refused = |why: rustls::Error| {
         config_error(alloc, format_args!("rustls did not take the certificate and key: {why}"))
     };
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+    let mut tls = rustls::ServerConfig::builder_with_provider(server_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(refused)?
         .with_no_client_auth()
@@ -370,6 +378,9 @@ pub fn server_tls<'a>(identity: &Identity, alloc: SharedAlloc<'a>) -> Result<rus
         .map_err(refused)?;
     // Third-party boundary: rustls's ALPN list is std vectors.
     tls.alpn_protocols = std::vec![ALPN.to_vec()];
+    // Honor server kx_group and cipher-suite priority so Blaze clients automatically upgrade
+    // to the 4-family Quad-Hybrid (`0xFE01`) while standard browsers negotiate `X25519MLKEM768`.
+    tls.ignore_client_order = true;
     Ok(tls)
 }
 

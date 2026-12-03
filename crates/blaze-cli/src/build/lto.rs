@@ -35,8 +35,8 @@ use super::walk_cache::*;
 
 /// Virtual reservation for each parallel export LTO worker's reusable scratch frame (reset after
 /// every body, trimmed when committed exceeds [`EXPORT_LTO_WORKER_TRIM`]). Untouched virtual pages
-/// cost zero RSS; 2 GiB avoids exhausting bump space on large post-inline functions.
-const EXPORT_LTO_WORKER_FRAME: usize = 2 << 30;
+/// cost zero RSS; 8 GiB avoids exhausting bump space on large post-inline functions.
+const EXPORT_LTO_WORKER_FRAME: usize = 8 << 30;
 const EXPORT_LTO_WORKER_KEEP: usize = 4 << 20;
 const EXPORT_LTO_WORKER_TRIM: usize = 32 << 20;
 /// Minimum batch count to fan out export LTO work across worker threads.

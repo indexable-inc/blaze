@@ -364,6 +364,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<CallerSite<'_>, blaze_build::SiteGap> {
+        let r = self.inner.caller_site_at(owner, offset);
+        self.note(format_args!("caller_site_at {owner:?} {offset}"), |o| write!(o, "{:?}", r.as_ref().ok()));
+        r
+    }
+
     fn def_site(&self, item: ItemKey) -> Result<CallerSite<'_>, blaze_build::SiteGap> {
         let r = self.inner.def_site(item);
         self.note(format_args!("def_site {item:?}"), |o| write!(o, "{:?}", r.as_ref().ok()));

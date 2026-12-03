@@ -336,14 +336,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         Ok((loc_ty, ret))
     }
 
-    /// The `CallerSite` of the current row, using `Adts::def_site(self.item)` for file identity
-    /// and the row's item-relative byte offset (`Span::lo`) when present.
+    /// The `CallerSite` of the current row: asks [`Adts::caller_site_at`] for the row's
+    /// body-relative byte offset (`Span::lo`) when present so impl/trait members, written locals,
+    /// macro-expanded locals, macro-generated items, and specialized items all record their
+    /// persistent source anchor key and exact offset (rule 71), or [`Adts::def_site`] when a
+    /// synthetic statement carries no span.
     fn row_caller_site(&self, name: &'static str) -> Result<CallerSite<'a>, BuildError> {
         let stmt = self.row()?;
-        let def = self.adts.def_site(self.item).map_err(|_| BuildError::TrackCaller { stmt, name })?;
         let span = self.v.stmt(stmt).span;
-        let offset = if span.lo != 0 || span.hi != 0 { span.lo } else { def.offset };
-        Ok(CallerSite { file: def.file, item: self.item, offset })
+        if span.lo != 0 || span.hi != 0 {
+            self.adts.caller_site_at(self.item, span.lo).map_err(|_| BuildError::TrackCaller { stmt, name })
+        } else {
+            self.adts.def_site(self.item).map_err(|_| BuildError::TrackCaller { stmt, name })
+        }
     }
 
     /// The `Site` and `Location` type for `core::intrinsics::caller_location` at the current row.
