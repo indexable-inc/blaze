@@ -88,6 +88,21 @@ pub const SIM_DEFAULT_TCP_BUF_CAP: usize = 256;
 /// Default bounded timer-table capacity in [`SimActorRuntime`] (rule 18 `bounded-progress`).
 pub const SIM_DEFAULT_MAX_TIMERS: usize = 16;
 
+/// Default bounded active monitor-table capacity in [`SimActorRuntime`] (rule 18).
+pub const SIM_DEFAULT_MAX_MONITORS: usize = 32;
+
+/// Default bounded per-actor exit notification queue capacity in [`SimActorRuntime`] (rule 18).
+pub const SIM_DEFAULT_MAX_EXITS: usize = 16;
+
+/// Default bounded sliding restart-window history capacity in [`SupervisorBudget`] (rule 18).
+pub const SIM_DEFAULT_RESTART_WINDOW_CAP: usize = 16;
+
+/// Default simulated `TenantMemorySlice` RAM footprint (bytes) owned by a running actor.
+pub const SIM_DEFAULT_SLICE_RAM_BYTES: u64 = 65_536;
+
+/// Maximum inline durable checkpoint bytes stored in an [`ActorBlockVol`] snapshot.
+pub const ACTOR_BLOCK_VOL_CHECKPOINT_CAP: usize = 64;
+
 // ---------------------------------------------------------------------------
 // 1. Typed location-transparent handles (`#[blaze::handle]`)
 // ---------------------------------------------------------------------------
@@ -214,6 +229,13 @@ impl<M> Show for ActorRef<M> {
     }
 }
 
+impl<M> From<ActorRef<M>> for ActorId {
+    #[inline]
+    fn from(actor: ActorRef<M>) -> Self {
+        actor.raw_id()
+    }
+}
+
 /// Transferable host-owned TCP connection handle `(node_id, conn_id)`.
 ///
 /// The underlying socket remains owned by the host runtime across [`TcpListen::rebind`] and
@@ -263,6 +285,12 @@ pub enum ActorError {
     ActorStopped { actor: ActorId },
     /// Envelope delivered to `actor` did not match the expected typed message `M`.
     MessageTypeMismatch { actor: ActorId },
+    /// Bounded supervision monitor table is full (rule 18 `bounded-progress`).
+    MonitorTableFull { max_monitors: usize },
+    /// Wake requested for an actor that is not currently [`ActorLifecycle::Hibernated`].
+    ActorNotHibernated { actor: ActorId },
+    /// Durable checkpoint write exceeded [`ActorBlockVol`]'s inline capacity (rule 18).
+    CheckpointTooLarge { actor: ActorId, len: usize, max: usize },
 }
 
 impl Show for ActorError {
@@ -288,6 +316,21 @@ impl Show for ActorError {
             }
             ActorError::MessageTypeMismatch { actor } => {
                 out.str("message type mismatch delivered to ").show(&actor);
+            }
+            ActorError::MonitorTableFull { max_monitors } => {
+                out.str("actor monitor table full (bounded capacity ").int(max_monitors).byte(b')');
+            }
+            ActorError::ActorNotHibernated { actor } => {
+                out.str("actor ").show(&actor).str(" is not hibernated");
+            }
+            ActorError::CheckpointTooLarge { actor, len, max } => {
+                out.str("durable checkpoint for ")
+                    .show(&actor)
+                    .str(" too large (")
+                    .int(len)
+                    .str(" > ")
+                    .int(max)
+                    .str(" B)");
             }
         }
     }
@@ -401,6 +444,33 @@ impl Actors {
         outbox: &'a mut Outbox<M, CAP>,
     ) -> OutboxBatchReq<'a, M, CAP> {
         outbox.flush_batch()
+    }
+
+    /// Builds a [`StopReq`] requesting an orderly stop of `target` (`actors.stop(target).do`).
+    #[inline]
+    pub fn stop(self, target: impl Into<ActorId>) -> StopReq {
+        StopReq { target: target.into() }
+    }
+
+    /// Builds a [`KillReq`] immediately terminating `target` and reclaiming its slice RAM
+    /// (`actors.kill(target).do`).
+    #[inline]
+    pub fn kill(self, target: impl Into<ActorId>) -> KillReq {
+        KillReq { target: target.into() }
+    }
+
+    /// Builds a [`HibernateReq`] reclaiming `target`'s volatile `TenantMemorySlice` RAM while
+    /// preserving its durable [`ActorBlockVol`] intact (`actors.hibernate(target).do`).
+    #[inline]
+    pub fn hibernate(self, target: impl Into<ActorId>) -> HibernateReq {
+        HibernateReq { target: target.into() }
+    }
+
+    /// Builds a [`MonitorReq`] subscribing the calling actor to [`ActorExit`] lifecycle
+    /// notifications for `target` (`actors.monitor(target).do`).
+    #[inline]
+    pub fn monitor(self, target: impl Into<ActorId>) -> MonitorReq {
+        MonitorReq { target: target.into() }
     }
 }
 
@@ -2017,6 +2087,1016 @@ impl Request for TimerTickReq {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Typed Supervision & Actor Lifecycle
+// ---------------------------------------------------------------------------
+
+/// Typed reason why an actor exited or transitioned out of active execution.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExitReason {
+    /// Actor completed its workflow normally.
+    Normal,
+    /// Actor stopped cleanly after an explicit [`StopReq`].
+    Stopped,
+    /// Actor was forcefully terminated by an explicit [`KillReq`].
+    Killed,
+    /// Actor trapped after exhausting its deterministic execution fuel budget.
+    OutOfFuel,
+    /// Actor trapped on a contained panic (Rule 20 `panics-fail-one-job`).
+    Panicked,
+    /// Actor relinquished its volatile `TenantMemorySlice` RAM while preserving its durable
+    /// [`ActorBlockVol`] intact.
+    Hibernated,
+    /// Actor cleanly migrated its state to another host or shard.
+    Migrated,
+}
+
+impl ExitReason {
+    /// Returns `true` for abnormal failure exits (`Killed`, `OutOfFuel`, `Panicked`) that
+    /// [`RestartPolicy::Transient`] restarts.
+    #[inline]
+    pub const fn is_abnormal(self) -> bool {
+        matches!(self, Self::Killed | Self::OutOfFuel | Self::Panicked)
+    }
+
+    /// Returns `true` when this exit ends active execution (everything except [`Self::Hibernated`]
+    /// and [`Self::Migrated`]).
+    #[inline]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Hibernated | Self::Migrated)
+    }
+}
+
+impl Show for ExitReason {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let label = match *self {
+            ExitReason::Normal => "normal",
+            ExitReason::Stopped => "stopped",
+            ExitReason::Killed => "killed",
+            ExitReason::OutOfFuel => "out-of-fuel",
+            ExitReason::Panicked => "panicked",
+            ExitReason::Hibernated => "hibernated",
+            ExitReason::Migrated => "migrated",
+        };
+        out.str(label);
+    }
+}
+
+/// Lifecycle exit notification delivered to all monitors watching `actor`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActorExit {
+    /// Actor whose lifecycle transitioned.
+    pub actor: ActorId,
+    /// Typed reason for the exit or hibernation.
+    pub reason: ExitReason,
+    /// Actor restart generation active at the moment of exit (1-based).
+    pub generation: u64,
+    /// Deterministic runtime monotonic timestamp in milliseconds when the transition occurred.
+    pub at_ms: u64,
+}
+
+impl Show for ActorExit {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("exit(")
+            .show(&self.actor)
+            .str(", reason=")
+            .show(&self.reason)
+            .str(", gen=")
+            .int(self.generation)
+            .str(", at=")
+            .int(self.at_ms)
+            .str("ms)");
+    }
+}
+
+/// Strong newtype identifying an active monitor subscription (Rule 73).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonitorId(pub u32);
+
+impl Show for MonitorId {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("monitor#").int(self.0);
+    }
+}
+
+/// Supervision restart policy governing how a supervisor reacts to [`ActorExit`] events.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RestartPolicy {
+    /// Never restart the child actor on exit.
+    Never,
+    /// Restart only on abnormal exits (`Killed`, `OutOfFuel`, `Panicked`) up to `max_restarts`
+    /// times within a sliding `window_ms` millisecond window.
+    Transient {
+        /// Maximum restarts allowed within `window_ms` before escalating.
+        max_restarts: u16,
+        /// Sliding time window duration in milliseconds.
+        window_ms: u64,
+    },
+    /// Restart on any terminal exit (`Normal`, `Stopped`, `Killed`, `OutOfFuel`, `Panicked`) up to
+    /// `max_restarts` times within a sliding `window_ms` millisecond window.
+    Permanent {
+        /// Maximum restarts allowed within `window_ms` before escalating.
+        max_restarts: u16,
+        /// Sliding time window duration in milliseconds.
+        window_ms: u64,
+    },
+}
+
+impl Show for RestartPolicy {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            RestartPolicy::Never => out.str("never"),
+            RestartPolicy::Transient { max_restarts, window_ms } => out
+                .str("transient(")
+                .int(max_restarts)
+                .byte(b'/')
+                .int(window_ms)
+                .str("ms)"),
+            RestartPolicy::Permanent { max_restarts, window_ms } => out
+                .str("permanent(")
+                .int(max_restarts)
+                .byte(b'/')
+                .int(window_ms)
+                .str("ms)"),
+        };
+    }
+}
+
+/// Pure sans-IO supervision decision returned by [`SupervisorBudget::on_exit`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RestartDecision {
+    /// Restart the child actor; `attempt` is the 1-based restart count inside the active window.
+    Restart { attempt: u16 },
+    /// Restart budget exceeded within `window_ms` — escalate failure to the parent supervisor.
+    Escalate,
+    /// Orderly exit or [`RestartPolicy::Never`] — neither restart nor escalate.
+    Ignore,
+}
+
+impl Show for RestartDecision {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            RestartDecision::Restart { attempt } => {
+                out.str("restart(attempt=").int(attempt).byte(b')');
+            }
+            RestartDecision::Escalate => {
+                out.str("escalate");
+            }
+            RestartDecision::Ignore => {
+                out.str("ignore");
+            }
+        }
+    }
+}
+
+/// Pure sans-IO, zero-heap, bounded sliding restart-window tracker (Rule 18 `bounded-progress`).
+///
+/// Tracks restart timestamps inside an inline fixed-capacity buffer (`CAP`, defaulting to
+/// [`SIM_DEFAULT_RESTART_WINDOW_CAP`]) and returns [`RestartDecision::Restart`],
+/// [`RestartDecision::Escalate`], or [`RestartDecision::Ignore`] deterministically from
+/// [`ActorExit::at_ms`] without reading any ambient clock (Rule 75).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SupervisorBudget<const CAP: usize = SIM_DEFAULT_RESTART_WINDOW_CAP> {
+    policy: RestartPolicy,
+    timestamps: [u64; CAP],
+    len: usize,
+}
+
+impl<const CAP: usize> SupervisorBudget<CAP> {
+    /// Creates an empty [`SupervisorBudget`] enforcing `policy`.
+    #[inline]
+    pub const fn new(policy: RestartPolicy) -> Self {
+        Self { policy, timestamps: [0; CAP], len: 0 }
+    }
+
+    /// Returns the configured [`RestartPolicy`].
+    #[inline]
+    pub const fn policy(&self) -> RestartPolicy {
+        self.policy
+    }
+
+    /// Evaluates an [`ActorExit`] against `self.policy` and the sliding restart window at
+    /// `exit.at_ms`.
+    #[inline]
+    pub fn on_exit(&mut self, exit: ActorExit) -> RestartDecision {
+        self.record_exit(exit.reason, exit.at_ms)
+    }
+
+    /// Evaluates `(reason, at_ms)` against `self.policy` and updates the sliding restart window.
+    pub fn record_exit(&mut self, reason: ExitReason, at_ms: u64) -> RestartDecision {
+        let (max_restarts, window_ms) = match self.policy {
+            RestartPolicy::Never => return RestartDecision::Ignore,
+            RestartPolicy::Transient { max_restarts, window_ms } => {
+                if !reason.is_abnormal() {
+                    return RestartDecision::Ignore;
+                }
+                (max_restarts, window_ms)
+            }
+            RestartPolicy::Permanent { max_restarts, window_ms } => {
+                if !reason.is_terminal() {
+                    return RestartDecision::Ignore;
+                }
+                (max_restarts, window_ms)
+            }
+        };
+
+        if max_restarts == 0 {
+            return RestartDecision::Escalate;
+        }
+
+        // Prune expired timestamps outside the active sliding window `(at_ms - window_ms, at_ms]`.
+        let mut kept = 0usize;
+        for idx in 0..self.len {
+            let ts = self.timestamps[idx];
+            if ts.saturating_add(window_ms) > at_ms {
+                self.timestamps[kept] = ts;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+
+        let max_allowed = usize::from(max_restarts);
+        if self.len >= max_allowed || self.len >= CAP {
+            return RestartDecision::Escalate;
+        }
+
+        self.timestamps[self.len] = at_ms;
+        self.len += 1;
+        let attempt = u16::try_from(self.len).unwrap_or(u16::MAX);
+        RestartDecision::Restart { attempt }
+    }
+
+    /// Returns how many recorded restarts remain inside the active sliding window at `now_ms`.
+    pub fn restarts_in_window(&self, now_ms: u64) -> u16 {
+        let window_ms = match self.policy {
+            RestartPolicy::Never => return 0,
+            RestartPolicy::Transient { window_ms, .. }
+            | RestartPolicy::Permanent { window_ms, .. } => window_ms,
+        };
+        let mut count = 0usize;
+        for idx in 0..self.len {
+            if self.timestamps[idx].saturating_add(window_ms) > now_ms {
+                count += 1;
+            }
+        }
+        u16::try_from(count).unwrap_or(u16::MAX)
+    }
+
+    /// Clears recorded restart timestamps.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+}
+
+/// Active lifecycle state of an actor slot inside [`SimActorRuntime`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActorLifecycle {
+    /// Actor is active and holds its live volatile `TenantMemorySlice` RAM.
+    Running,
+    /// Actor is hibernated: volatile `TenantMemorySlice` RAM is reclaimed (`0` bytes) while its
+    /// durable [`ActorBlockVol`] remains intact for clean wake-up.
+    Hibernated,
+    /// Actor has stopped with `ExitReason`; volatile `TenantMemorySlice` RAM is reclaimed (`0`).
+    Stopped(ExitReason),
+}
+
+impl Show for ActorLifecycle {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            ActorLifecycle::Running => {
+                out.str("running");
+            }
+            ActorLifecycle::Hibernated => {
+                out.str("hibernated");
+            }
+            ActorLifecycle::Stopped(reason) => {
+                out.str("stopped(").show(&reason).byte(b')');
+            }
+        }
+    }
+}
+
+/// Per-actor exclusive durable storage volume snapshot (`ActorBlockVol`, zero heap allocation).
+///
+/// Preserved intact across [`ExitReason::Hibernated`] and restarts while volatile
+/// `TenantMemorySlice` RAM is reclaimed to 0 bytes, and isolated from sibling actor faults.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActorBlockVol {
+    /// Volume identifier bound 1:1 to this actor instance.
+    pub volume_id: u64,
+    /// Monotonic durable commit generation incremented on each checkpoint write.
+    pub commit_gen: u64,
+    len: u8,
+    checkpoint: [u8; ACTOR_BLOCK_VOL_CHECKPOINT_CAP],
+}
+
+impl ActorBlockVol {
+    /// Creates an empty [`ActorBlockVol`] bound to `volume_id`.
+    #[inline]
+    pub const fn new(volume_id: u64) -> Self {
+        Self {
+            volume_id,
+            commit_gen: 0,
+            len: 0,
+            checkpoint: [0u8; ACTOR_BLOCK_VOL_CHECKPOINT_CAP],
+        }
+    }
+
+    /// Persists a bounded durable checkpoint slice into this volume, returning the new commit
+    /// generation.
+    pub fn write_checkpoint(&mut self, actor: ActorId, bytes: &[u8]) -> Result<u64, ActorError> {
+        if bytes.len() > ACTOR_BLOCK_VOL_CHECKPOINT_CAP {
+            return Err(ActorError::CheckpointTooLarge {
+                actor,
+                len: bytes.len(),
+                max: ACTOR_BLOCK_VOL_CHECKPOINT_CAP,
+            });
+        }
+        let len_u8 = u8::try_from(bytes.len()).map_err(|_| ActorError::CheckpointTooLarge {
+            actor,
+            len: bytes.len(),
+            max: ACTOR_BLOCK_VOL_CHECKPOINT_CAP,
+        })?;
+        self.checkpoint = [0u8; ACTOR_BLOCK_VOL_CHECKPOINT_CAP];
+        self.checkpoint[..bytes.len()].copy_from_slice(bytes);
+        self.len = len_u8;
+        self.commit_gen = self.commit_gen.saturating_add(1);
+        Ok(self.commit_gen)
+    }
+
+    /// Borrows the persisted durable checkpoint bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.checkpoint[..usize::from(self.len)]
+    }
+
+    /// Length in bytes of the persisted durable checkpoint.
+    #[inline]
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    /// Returns `true` when zero checkpoint bytes have been persisted.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Linear request ordering a graceful stop of `target` (`actors.stop(target).do`).
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct StopReq {
+    /// Actor to stop cleanly.
+    pub target: ActorId,
+}
+
+impl StopReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for StopReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
+
+/// Linear request forcefully terminating `target` and reclaiming its RAM (`actors.kill(target).do`).
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct KillReq {
+    /// Actor to terminate immediately.
+    pub target: ActorId,
+}
+
+impl KillReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for KillReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
+
+/// Linear request hibernating `target`: reclaims volatile slice RAM while preserving its durable
+/// [`ActorBlockVol`] (`actors.hibernate(target).do`).
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct HibernateReq {
+    /// Actor to hibernate.
+    pub target: ActorId,
+}
+
+impl HibernateReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for HibernateReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
+
+/// Linear request subscribing the calling actor to [`ActorExit`] lifecycle notifications for
+/// `target` (`actors.monitor(target).do`).
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct MonitorReq {
+    /// Actor to monitor.
+    pub target: ActorId,
+}
+
+impl MonitorReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for MonitorReq {
+    type Answer<'s> = Result<MonitorId, ActorError>;
+}
+
+// ---------------------------------------------------------------------------
+// 4c. Compile-Time Linear Request-Reply (`ReplyOnce<R, E>`) & Handoff (`HandoffTicket<T>`)
+// ---------------------------------------------------------------------------
+
+/// Typed correlated response produced by linearly consuming a [`ReplyOnce<R, E>`].
+#[must_use = "deliver this Reply via into_send_req() or ReplySlot::complete()"]
+#[derive(PartialEq, Eq)]
+pub struct Reply<R, E> {
+    /// Caller awaiting this response.
+    pub caller: ActorId,
+    /// Correlation identifier matching the originating request.
+    pub corr_id: u64,
+    /// Typed response payload (`Ok(R)` or `Err(E)`).
+    pub result: Result<R, E>,
+}
+
+impl<R, E> Reply<R, E> {
+    /// Wraps this reply into a typed [`SendReq`] targeting `self.caller`.
+    #[inline]
+    pub fn into_send_req(self) -> SendReq<Self> {
+        let target = ActorRef::new(self.caller.program_id, self.caller.instance_id);
+        target.send(self)
+    }
+
+    /// Consumes this reply into its underlying `Result<R, E>`.
+    #[inline]
+    pub fn into_result(self) -> Result<R, E> {
+        self.result
+    }
+}
+
+/// Typed failure returned by [`ReplySlot::complete`] on correlation/caller mismatch or duplicate
+/// completion (Rule 3 `no-fallback`, Rule 19 `errors-name-the-thing`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReplyError {
+    /// Slot already received a reply for `corr_id`.
+    AlreadyCompleted { corr_id: u64 },
+    /// Reply `corr_id` did not match the slot's expected correlation id.
+    CorrelationMismatch { expected: u64, got: u64 },
+    /// Reply `caller` did not match the slot's expected caller.
+    CallerMismatch { expected: ActorId, got: ActorId },
+}
+
+impl Show for ReplyError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            ReplyError::AlreadyCompleted { corr_id } => {
+                out.str("reply slot already completed for corr_id ").int(corr_id);
+            }
+            ReplyError::CorrelationMismatch { expected, got } => {
+                out.str("reply correlation mismatch: expected ").int(expected).str(", got ").int(got);
+            }
+            ReplyError::CallerMismatch { expected, got } => {
+                out.str("reply caller mismatch: expected ").show(&expected).str(", got ").show(&got);
+            }
+        }
+    }
+}
+
+/// Zero-heap inline one-shot reply receiver paired with [`ReplyOnce<R, E>`].
+pub struct ReplySlot<R, E> {
+    caller: ActorId,
+    corr_id: u64,
+    value: Option<Result<R, E>>,
+}
+
+impl<R, E> ReplySlot<R, E> {
+    /// Caller identity bound to this reply slot.
+    #[inline]
+    pub const fn caller(&self) -> ActorId {
+        self.caller
+    }
+
+    /// Correlation identifier bound to this reply slot.
+    #[inline]
+    pub const fn corr_id(&self) -> u64 {
+        self.corr_id
+    }
+
+    /// Returns `true` once a reply has been delivered into this slot.
+    #[inline]
+    pub const fn is_ready(&self) -> bool {
+        self.value.is_some()
+    }
+
+    /// Delivers a linearly-produced [`Reply<R, E>`] into this slot, validating caller and
+    /// correlation id without heap allocation.
+    pub fn complete(&mut self, reply: Reply<R, E>) -> Result<(), ReplyError> {
+        if reply.caller != self.caller {
+            return Err(ReplyError::CallerMismatch { expected: self.caller, got: reply.caller });
+        }
+        if reply.corr_id != self.corr_id {
+            return Err(ReplyError::CorrelationMismatch {
+                expected: self.corr_id,
+                got: reply.corr_id,
+            });
+        }
+        if self.value.is_some() {
+            return Err(ReplyError::AlreadyCompleted { corr_id: self.corr_id });
+        }
+        self.value = Some(reply.result);
+        Ok(())
+    }
+
+    /// Takes the delivered `Result<R, E>`, if completed.
+    #[inline]
+    pub fn take(&mut self) -> Option<Result<R, E>> {
+        self.value.take()
+    }
+}
+
+/// Compile-time linear one-shot request-reply token (`#[blaze::linear]`, zero heap allocation).
+///
+/// Must be statically consumed along every control-flow path via [`ReplyOnce::ok`],
+/// [`ReplyOnce::err`], or [`ReplyOnce::respond`]. Dropping a `ReplyOnce` on an early return or
+/// error branch is a compile-time error under Blaze's linearity checker, preventing silent caller
+/// hangs by construction.
+#[blaze::linear]
+#[must_use = "ReplyOnce is linear and must be consumed via ok(val), err(err), or respond(res)"]
+pub struct ReplyOnce<R, E> {
+    caller: ActorId,
+    corr_id: u64,
+    _reply: PhantomData<fn(Result<R, E>)>,
+}
+
+const _: () = assert!(size_of::<ReplyOnce<u64, u32>>() == 24);
+
+impl<R, E> ReplyOnce<R, E> {
+    /// Creates a linear reply token bound to `(caller, corr_id)` with zero heap allocation.
+    #[inline]
+    pub const fn new(caller: ActorId, corr_id: u64) -> Self {
+        Self { caller, corr_id, _reply: PhantomData }
+    }
+
+    /// Creates a paired inline `(ReplySlot<R, E>, ReplyOnce<R, E>)` with zero heap allocation.
+    #[inline]
+    pub const fn pair(caller: ActorId, corr_id: u64) -> (ReplySlot<R, E>, Self) {
+        (
+            ReplySlot { caller, corr_id, value: None },
+            Self { caller, corr_id, _reply: PhantomData },
+        )
+    }
+
+    /// Caller identity awaiting this reply.
+    #[inline]
+    pub const fn caller(&self) -> ActorId {
+        self.caller
+    }
+
+    /// Correlation identifier for this request-reply exchange.
+    #[inline]
+    pub const fn corr_id(&self) -> u64 {
+        self.corr_id
+    }
+
+    /// Linearly consumes this token and produces an `Ok(val)` [`Reply<R, E>`].
+    #[blaze::consumes]
+    #[inline]
+    pub fn ok(self, val: R) -> Reply<R, E> {
+        Reply { caller: self.caller, corr_id: self.corr_id, result: Ok(val) }
+    }
+
+    /// Linearly consumes this token and produces an `Err(err)` [`Reply<R, E>`].
+    #[blaze::consumes]
+    #[inline]
+    pub fn err(self, err: E) -> Reply<R, E> {
+        Reply { caller: self.caller, corr_id: self.corr_id, result: Err(err) }
+    }
+
+    /// Linearly consumes this token with `result` (`Ok(R)` or `Err(E)`).
+    #[blaze::consumes]
+    #[inline]
+    pub fn respond(self, result: Result<R, E>) -> Reply<R, E> {
+        Reply { caller: self.caller, corr_id: self.corr_id, result }
+    }
+}
+
+/// Compile-time linear cross-shard ownership transfer ticket (`#[blaze::linear]`, zero heap
+/// allocation).
+///
+/// Represents an in-flight value `T` (player, item, block, balance) moving from `from: ActorId`
+/// to `to: ActorId` under transfer sequence `seq: u64`. Because `HandoffTicket<T>` is
+/// `#[blaze::linear]` and neither `Copy` nor `Clone`, the compiler statically guarantees
+/// conservation: every ticket must be linearly consumed by either [`HandoffTicket::commit`] (on
+/// destination) OR [`HandoffTicket::rollback`] (restoring to source) — never silently dropped and
+/// never duplicated.
+#[blaze::linear]
+#[must_use = "HandoffTicket is linear and must be consumed via commit() or rollback()"]
+pub struct HandoffTicket<T> {
+    /// Source shard/actor that relinquished ownership.
+    pub from: ActorId,
+    /// Destination shard/actor intended to receive ownership.
+    pub to: ActorId,
+    /// Strictly monotonic transfer sequence identifier.
+    pub seq: u64,
+    value: T,
+}
+
+impl<T> HandoffTicket<T> {
+    /// Creates a linear cross-shard handoff ticket carrying `value` from `from` to `to`.
+    #[inline]
+    pub const fn new(from: ActorId, to: ActorId, seq: u64, value: T) -> Self {
+        Self { from, to, seq, value }
+    }
+
+    /// Borrows the in-flight value without consuming the ticket.
+    #[inline]
+    pub const fn peek(&self) -> &T {
+        &self.value
+    }
+
+    /// Linearly commits this transfer on the destination shard, releasing owned `T`.
+    #[blaze::consumes]
+    #[inline]
+    pub fn commit(self) -> T {
+        self.value
+    }
+
+    /// Linearly rolls back this transfer, restoring owned `T` to the originating shard.
+    #[blaze::consumes]
+    #[inline]
+    pub fn rollback(self) -> T {
+        self.value
+    }
+
+    /// Linearly commits only when `receiver == self.to`; on mismatch returns `Err(self)` without
+    /// dropping the linear ticket so ownership is conserved.
+    #[blaze::consumes]
+    #[inline]
+    pub fn commit_for(self, receiver: ActorId) -> Result<T, Self> {
+        if self.to == receiver {
+            Ok(self.value)
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Linearly rolls back only when `sender == self.from`; on mismatch returns `Err(self)`
+    /// without dropping the linear ticket so ownership is conserved.
+    #[blaze::consumes]
+    #[inline]
+    pub fn rollback_for(self, sender: ActorId) -> Result<T, Self> {
+        if self.from == sender {
+            Ok(self.value)
+        } else {
+            Err(self)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4d. Monotone Join-Semilattice (`Join`, `LatticeTable`) & Bounded BSP Superstep
+// ---------------------------------------------------------------------------
+
+/// Monotone join-semilattice `(S, ⊔)` for order-independent cross-shard convergence (CALM).
+///
+/// Every implementation MUST satisfy:
+/// - **Commutativity:** `a ⊔ b == b ⊔ a`
+/// - **Associativity:** `(a ⊔ b) ⊔ c == a ⊔ (b ⊔ c)`
+/// - **Idempotence:** `a ⊔ a == a` (returning `false`)
+///
+/// Returns `true` if and only if `self` strictly increased (state changed).
+pub trait Join: Sized {
+    /// Joins `other` into `self` (`self = self ⊔ other`), returning `true` iff `self` strictly
+    /// increased.
+    fn join(&mut self, other: Self) -> bool;
+}
+
+/// Bounded `u8` max-semilattice (`a ⊔ b = max(a, b)`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct MaxU8(pub u8);
+
+impl Join for MaxU8 {
+    #[inline]
+    fn join(&mut self, other: Self) -> bool {
+        if other.0 > self.0 {
+            self.0 = other.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Show for MaxU8 {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("MaxU8(").int(self.0).byte(b')');
+    }
+}
+
+/// Signal power + provenance source id forming a total-order join-semilattice on
+/// `(power, source_id)`.
+///
+/// Higher `power` always wins; equal `power` breaks ties deterministically by higher `source_id`
+/// so `join` is strictly commutative, associative, and idempotent regardless of message arrival
+/// order across shards.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct SourcePower {
+    /// Signal strength (`0..=255`).
+    pub power: u8,
+    /// Deterministic tie-breaking provenance source identifier.
+    pub source_id: u64,
+}
+
+impl SourcePower {
+    /// Constructs a [`SourcePower`] lattice element.
+    #[inline]
+    pub const fn new(power: u8, source_id: u64) -> Self {
+        Self { power, source_id }
+    }
+}
+
+impl Join for SourcePower {
+    #[inline]
+    fn join(&mut self, other: Self) -> bool {
+        if (other.power, other.source_id) > (self.power, self.source_id) {
+            *self = other;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Show for SourcePower {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("SourcePower(p=").int(self.power).str(", src=").int(self.source_id).byte(b')');
+    }
+}
+
+/// Typed bounded-capacity error returned when a [`LatticeTable`] cannot admit a new distinct key
+/// (Rule 18 `bounded-progress`, Rule 3 `no-fallback`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableFull {
+    /// Compile-time capacity of the full table.
+    pub capacity: usize,
+}
+
+impl Show for TableFull {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("lattice table full (capacity ").int(self.capacity).byte(b')');
+    }
+}
+
+/// One canonical `(key, value)` row stored in a sorted [`LatticeTable`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LatticeEntry<K, V> {
+    /// Canonical sorted key.
+    pub key: K,
+    /// Current monotone join-semilattice value.
+    pub value: V,
+}
+
+/// Bounded, zero-heap, canonically sorted join-semilattice map (`#![no_std]`,
+/// `#![forbid(unsafe_code)]`, Rule 18 `bounded-progress`, Rule 25 `deterministic-output`).
+///
+/// Entries are maintained in strict ascending `K: Ord` order and merged via [`Join::join`], so
+/// feeding any permutation (or duplicated delivery) of `(K, V)` updates produces the **bit-for-bit
+/// identical** table layout and values.
+pub struct LatticeTable<K, V, const CAP: usize> {
+    entries: FixedVec<LatticeEntry<K, V>, CAP>,
+}
+
+/// Alias for [`LatticeTable`].
+pub type LatticeMap<K, V, const CAP: usize> = LatticeTable<K, V, CAP>;
+
+impl<K, V, const CAP: usize> LatticeTable<K, V, CAP> {
+    /// Creates an empty bounded [`LatticeTable`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self { entries: FixedVec::new() }
+    }
+
+    /// Number of distinct keys currently stored.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when zero entries are stored.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Compile-time maximum key capacity `CAP`.
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        CAP
+    }
+
+    /// Removes all entries without freeing inline capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Borrows all entries in canonical ascending `K` order.
+    #[inline]
+    pub fn as_slice(&self) -> &[LatticeEntry<K, V>] {
+        self.entries.as_slice()
+    }
+
+    /// Looks up `key` in O(log N) binary search.
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&V>
+    where
+        K: Ord,
+    {
+        let slice = self.entries.as_slice();
+        let idx = slice.binary_search_by(|e| e.key.cmp(key)).ok()?;
+        slice.get(idx).map(|e| &e.value)
+    }
+
+    /// Inserts `key` or joins `value` into the existing entry via [`Join::join`].
+    ///
+    /// Returns `Ok(true)` iff the table strictly changed (new key inserted or existing value
+    /// strictly increased), `Ok(false)` when idempotent/subsumed, or `Err(TableFull)` if a new key
+    /// cannot fit within `CAP`.
+    pub fn merge_entry(&mut self, key: K, value: V) -> Result<bool, TableFull>
+    where
+        K: Ord,
+        V: Join,
+    {
+        match self.entries.as_slice().binary_search_by(|e| e.key.cmp(&key)) {
+            Ok(idx) => {
+                if let Some(entry) = self.entries.as_mut_slice().get_mut(idx) {
+                    Ok(entry.value.join(value))
+                } else {
+                    Ok(false)
+                }
+            }
+            Err(idx) => {
+                if self.entries.is_full() {
+                    return Err(TableFull { capacity: CAP });
+                }
+                self.entries
+                    .insert_shift(idx, LatticeEntry { key, value })
+                    .map_err(|_| TableFull { capacity: CAP })?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Merges every entry of `other` into `self`, returning `Ok(true)` iff any entry strictly
+    /// changed.
+    pub fn merge_table(&mut self, other: &Self) -> Result<bool, TableFull>
+    where
+        K: Ord + Copy,
+        V: Join + Copy,
+    {
+        let mut changed = false;
+        for entry in other.as_slice() {
+            if self.merge_entry(entry.key, entry.value)? {
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+}
+
+impl<K, V, const CAP: usize> Default for LatticeTable<K, V, CAP> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: PartialEq, V: PartialEq, const CAP: usize> PartialEq for LatticeTable<K, V, CAP> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<K: Eq, V: Eq, const CAP: usize> Eq for LatticeTable<K, V, CAP> {}
+
+/// Typed error returned when intra-tick BSP superstep convergence hits its hop bound (Rule 18
+/// `bounded-progress`, Rule 19 `errors-name-the-thing`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SuperstepBudgetExceeded {
+    /// Simulation tick whose intra-tick hop budget was exhausted.
+    pub tick: u64,
+    /// Configured maximum cross-shard convergence hops per tick.
+    pub max_hops: u8,
+}
+
+impl Show for SuperstepBudgetExceeded {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("BSP superstep budget exceeded at tick ")
+            .int(self.tick)
+            .str(" (max_hops=")
+            .int(self.max_hops)
+            .byte(b')');
+    }
+}
+
+/// Deterministic bounded Bulk Synchronous Parallel (BSP) superstep clock (Rule 18
+/// `bounded-progress`).
+///
+/// Bounds intra-tick cross-shard lattice propagation to at most `max_hops` hops per simulation
+/// `tick` so cyclic or pathological cross-shard cascades terminate with a typed
+/// [`SuperstepBudgetExceeded`] error instead of spinning forever.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SuperstepClock {
+    /// Monotonic simulation tick counter.
+    pub tick: u64,
+    /// Completed intra-tick convergence hops (`0..=max_hops`).
+    pub hop: u8,
+    /// Hard upper bound on intra-tick cross-shard convergence hops.
+    pub max_hops: u8,
+}
+
+/// Alias for [`SuperstepClock`].
+pub type SuperstepBudget = SuperstepClock;
+
+impl SuperstepClock {
+    /// Creates a [`SuperstepClock`] at `tick` with `hop = 0` and intra-tick bound `max_hops`.
+    #[inline]
+    pub const fn new(tick: u64, max_hops: u8) -> Self {
+        Self { tick, hop: 0, max_hops }
+    }
+
+    /// Consumes one intra-tick convergence hop, returning the new hop index (`1..=max_hops`) or
+    /// `Err(SuperstepBudgetExceeded)` once `hop == max_hops`.
+    #[inline]
+    pub fn advance_hop(&mut self) -> Result<u8, SuperstepBudgetExceeded> {
+        if self.hop >= self.max_hops {
+            return Err(SuperstepBudgetExceeded { tick: self.tick, max_hops: self.max_hops });
+        }
+        self.hop += 1;
+        Ok(self.hop)
+    }
+
+    /// Advances to the next simulation tick and resets `hop` to `0`.
+    #[inline]
+    pub fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.hop = 0;
+        self.tick
+    }
+
+    /// Remaining intra-tick hops before hitting `max_hops`.
+    #[inline]
+    pub const fn remaining_hops(&self) -> u8 {
+        self.max_hops.saturating_sub(self.hop)
+    }
+
+    /// Returns `true` when `hop >= max_hops`.
+    #[inline]
+    pub const fn is_exhausted(&self) -> bool {
+        self.hop >= self.max_hops
+    }
+}
+
+impl Show for SuperstepClock {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("superstep(tick=")
+            .int(self.tick)
+            .str(", hop=")
+            .int(self.hop)
+            .byte(b'/')
+            .int(self.max_hops)
+            .byte(b')');
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 5. Zero-Heap Deterministic Simulation Runtime (`SimActorRuntime`)
 // ---------------------------------------------------------------------------
 
@@ -2063,12 +3143,22 @@ impl<T, const CAP: usize> InlineQueue<T, CAP> {
 
 struct SimActorSlot<E, const MAILBOX_CAP: usize> {
     id: ActorId,
-    alive: bool,
+    lifecycle: ActorLifecycle,
     code_gen: u64,
+    restart_gen: u64,
+    slice_ram_bytes: u64,
+    block_vol: ActorBlockVol,
     next_batch_seq: u64,
     staged_swap: Option<HotSwapInfo>,
     inbox: InlineQueue<E, MAILBOX_CAP>,
+    exit_inbox: InlineQueue<ActorExit, SIM_DEFAULT_MAX_EXITS>,
     timer_queue: TimerQueue<SIM_DEFAULT_MAX_TIMERS>,
+}
+
+struct SimMonitorSlot {
+    id: MonitorId,
+    watcher: ActorId,
+    target: ActorId,
 }
 
 struct SimTimerSlot {
@@ -2094,11 +3184,13 @@ struct SimTcpConn<const BUF_CAP: usize> {
 
 /// Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic actor + TCP simulation
 /// runtime with bounded inline tables (rule 18 `bounded-progress`), virtual monotonic clock,
-/// passive non-cancelling readiness polling, hot-reload safepoints, and zero stored allocators.
+/// passive non-cancelling readiness polling, hot-reload safepoints, typed supervision/lifecycle
+/// monitoring, and zero stored allocators.
 ///
 /// Executes [`SpawnReq`], [`SendReq`], [`RecvReq`], [`RecvNeed`], [`TryRecvReq`], [`AcceptReq`],
 /// [`RebindConnReq`], [`TcpRecvReq`], [`TcpSendReq`], [`TcpCloseReq`], [`WaitAny2Req`],
-/// [`WaitAny3Req`], [`TimerTickReq`], and [`HotSafepoint`] directly or through the uniform
+/// [`WaitAny3Req`], [`TimerTickReq`], [`HotSafepoint`], [`StopReq`], [`KillReq`],
+/// [`HibernateReq`], and [`MonitorReq`] directly or through the uniform
 /// [`blaze_machine::Handler`] adapter [`SimActorContext`].
 pub struct SimActorRuntime<
     E,
@@ -2111,8 +3203,10 @@ pub struct SimActorRuntime<
     now_ms: u64,
     next_instance_id: u64,
     next_conn_id: u64,
+    next_monitor_id: u32,
     actors: [Option<SimActorSlot<E, MAILBOX_CAP>>; MAX_ACTORS],
     actor_count: usize,
+    monitors: [Option<SimMonitorSlot>; SIM_DEFAULT_MAX_MONITORS],
     conns: [Option<SimTcpConn<BUF_CAP>>; MAX_CONNS],
     conn_count: usize,
     pending_accepts: InlineQueue<ConnHandle, MAX_CONNS>,
@@ -2134,8 +3228,10 @@ impl<
             now_ms: 0,
             next_instance_id: 1,
             next_conn_id: 1,
+            next_monitor_id: 1,
             actors: core::array::from_fn(|_| None),
             actor_count: 0,
+            monitors: core::array::from_fn(|_| None),
             conns: core::array::from_fn(|_| None),
             conn_count: 0,
             pending_accepts: InlineQueue::new(),
@@ -2263,11 +3359,15 @@ impl<
         let id = ActorId::new(program_id, instance_id);
         *slot = Some(SimActorSlot {
             id,
-            alive: true,
+            lifecycle: ActorLifecycle::Running,
             code_gen: 1,
+            restart_gen: 1,
+            slice_ram_bytes: SIM_DEFAULT_SLICE_RAM_BYTES,
+            block_vol: ActorBlockVol::new(instance_id),
             next_batch_seq: 1,
             staged_swap: None,
             inbox: InlineQueue::new(),
+            exit_inbox: InlineQueue::new(),
             timer_queue: TimerQueue::new(),
         });
         self.actor_count += 1;
@@ -2393,8 +3493,17 @@ impl<
         let (target, msg) = req.into_parts();
         let actor = target.raw_id();
         let slot = self.find_actor_mut(actor)?;
-        if !slot.alive {
-            return Err(ActorError::ActorStopped { actor });
+        match slot.lifecycle {
+            ActorLifecycle::Running => {}
+            ActorLifecycle::Hibernated => {
+                // Message arrival cleanly wakes a hibernated actor, restoring its slice RAM while
+                // preserving its durable `ActorBlockVol` intact.
+                slot.lifecycle = ActorLifecycle::Running;
+                slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
+            }
+            ActorLifecycle::Stopped(_) => {
+                return Err(ActorError::ActorStopped { actor });
+            }
         }
         if slot.inbox.push(E::from(msg)).is_err() {
             return Err(ActorError::MailboxFull { actor, capacity: MAILBOX_CAP });
@@ -2459,7 +3568,10 @@ impl<
     ) -> Result<(), TcpError> {
         let (conn, target) = req.into_parts();
         let target_id = target.raw_id();
-        if !self.find_actor(target_id).is_ok_and(|a| a.alive) {
+        if !self
+            .find_actor(target_id)
+            .is_ok_and(|a| !matches!(a.lifecycle, ActorLifecycle::Stopped(_)))
+        {
             return Err(TcpError::TargetActorUnknown { target: target_id });
         }
         let slot = self.find_conn_mut(conn)?;
@@ -2842,6 +3954,205 @@ impl<
             slot.code_gen = info.to_gen;
         }
         Ok(swap)
+    }
+
+    /// Returns the active [`ActorLifecycle`] state of `actor`.
+    pub fn actor_lifecycle(&self, actor: ActorId) -> Result<ActorLifecycle, ActorError> {
+        self.find_actor(actor).map(|s| s.lifecycle)
+    }
+
+    /// Returns the volatile `TenantMemorySlice` RAM footprint (bytes) currently held by `actor`
+    /// (`0` when hibernated or stopped).
+    pub fn actor_slice_ram_bytes(&self, actor: ActorId) -> Result<u64, ActorError> {
+        self.find_actor(actor).map(|s| s.slice_ram_bytes)
+    }
+
+    /// Returns the 1-based supervision restart generation of `actor`.
+    pub fn actor_generation(&self, actor: ActorId) -> Result<u64, ActorError> {
+        self.find_actor(actor).map(|s| s.restart_gen)
+    }
+
+    /// Borrows `actor`'s exclusive durable [`ActorBlockVol`] snapshot.
+    pub fn actor_block_vol(&self, actor: ActorId) -> Result<&ActorBlockVol, ActorError> {
+        self.find_actor(actor).map(|s| &s.block_vol)
+    }
+
+    /// Persists durable checkpoint bytes into `actor`'s exclusive [`ActorBlockVol`].
+    pub fn write_actor_block_vol(
+        &mut self,
+        actor: ActorId,
+        bytes: &[u8],
+    ) -> Result<u64, ActorError> {
+        let slot = self.find_actor_mut(actor)?;
+        slot.block_vol.write_checkpoint(actor, bytes)
+    }
+
+    /// Executes a [`MonitorReq`] subscribing `watcher` to [`ActorExit`] notifications for `target`.
+    ///
+    /// If `target` is already stopped, an [`ActorExit`] reflecting its terminal reason is queued
+    /// immediately to `watcher` (race-free Erlang-style monitoring).
+    pub fn exec_monitor(
+        &mut self,
+        watcher: ActorId,
+        #[blaze::consumes] req: MonitorReq,
+    ) -> Result<MonitorId, ActorError> {
+        let target = req.into_target();
+        let _ = self.find_actor(watcher)?;
+        let (target_lifecycle, target_gen) = {
+            let slot = self.find_actor(target)?;
+            (slot.lifecycle, slot.restart_gen)
+        };
+        let id = MonitorId(self.next_monitor_id);
+        self.next_monitor_id = self.next_monitor_id.wrapping_add(1).max(1);
+        if let ActorLifecycle::Stopped(reason) = target_lifecycle {
+            let exit = ActorExit {
+                actor: target,
+                reason,
+                generation: target_gen,
+                at_ms: self.now_ms,
+            };
+            if let Ok(wslot) = self.find_actor_mut(watcher) {
+                let _ = wslot.exit_inbox.push(exit);
+            }
+            return Ok(id);
+        }
+        let slot = self
+            .monitors
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(ActorError::MonitorTableFull { max_monitors: SIM_DEFAULT_MAX_MONITORS })?;
+        *slot = Some(SimMonitorSlot { id, watcher, target });
+        Ok(id)
+    }
+
+    /// Executes a [`StopReq`], stopping `target` cleanly, reclaiming its volatile slice RAM, and
+    /// notifying all monitors with [`ExitReason::Stopped`].
+    pub fn exec_stop(
+        &mut self,
+        #[blaze::consumes] req: StopReq,
+    ) -> Result<ActorExit, ActorError> {
+        let target = req.into_target();
+        self.transition_actor_exit(target, ExitReason::Stopped)
+    }
+
+    /// Executes a [`KillReq`], terminating `target`, reclaiming its volatile slice RAM without
+    /// disturbing sibling actors, and notifying all monitors with [`ExitReason::Killed`].
+    pub fn exec_kill(
+        &mut self,
+        #[blaze::consumes] req: KillReq,
+    ) -> Result<ActorExit, ActorError> {
+        let target = req.into_target();
+        self.transition_actor_exit(target, ExitReason::Killed)
+    }
+
+    /// Executes a [`HibernateReq`], reclaiming `target`'s volatile `TenantMemorySlice` RAM (`0`
+    /// bytes) while preserving its durable [`ActorBlockVol`] intact and notifying monitors with
+    /// [`ExitReason::Hibernated`].
+    pub fn exec_hibernate(
+        &mut self,
+        #[blaze::consumes] req: HibernateReq,
+    ) -> Result<ActorExit, ActorError> {
+        let target = req.into_target();
+        self.transition_actor_exit(target, ExitReason::Hibernated)
+    }
+
+    /// Faults `target` with a runtime trap reason (such as [`ExitReason::OutOfFuel`] or
+    /// [`ExitReason::Panicked`]), reclaiming `target`'s volatile slice RAM without disturbing
+    /// sibling actors and notifying all active monitors with [`ActorExit`].
+    pub fn trap_actor(
+        &mut self,
+        target: ActorId,
+        reason: ExitReason,
+    ) -> Result<ActorExit, ActorError> {
+        self.transition_actor_exit(target, reason)
+    }
+
+    /// Explicitly wakes a [`ActorLifecycle::Hibernated`] actor, restoring its volatile slice RAM
+    /// and returning its preserved durable [`ActorBlockVol`].
+    pub fn wake_actor(&mut self, target: ActorId) -> Result<&ActorBlockVol, ActorError> {
+        let slot = self.find_actor_mut(target)?;
+        if slot.lifecycle != ActorLifecycle::Hibernated {
+            return Err(ActorError::ActorNotHibernated { actor: target });
+        }
+        slot.lifecycle = ActorLifecycle::Running;
+        slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
+        Ok(&slot.block_vol)
+    }
+
+    /// Restarts a supervised actor slot: increments `restart_gen`, restores [`ActorLifecycle::Running`]
+    /// and volatile slice RAM, clears stale queued messages, and preserves [`ActorBlockVol`].
+    pub fn restart_actor(&mut self, target: ActorId) -> Result<u64, ActorError> {
+        let slot = self.find_actor_mut(target)?;
+        slot.restart_gen = slot.restart_gen.saturating_add(1);
+        slot.lifecycle = ActorLifecycle::Running;
+        slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
+        slot.inbox = InlineQueue::new();
+        Ok(slot.restart_gen)
+    }
+
+    /// Pops the next queued [`ActorExit`] lifecycle notification delivered to `watcher`.
+    pub fn poll_exit(&mut self, watcher: ActorId) -> Result<Option<ActorExit>, ActorError> {
+        let slot = self.find_actor_mut(watcher)?;
+        Ok(slot.exit_inbox.pop_front())
+    }
+
+    /// Drains all queued [`ActorExit`] notifications delivered to `watcher` into `out`.
+    pub fn drain_exits<const CAP: usize>(
+        &mut self,
+        watcher: ActorId,
+        out: &mut EventBatch<ActorExit, CAP>,
+    ) -> Result<usize, ActorError> {
+        out.clear();
+        let slot = self.find_actor_mut(watcher)?;
+        let mut drained = 0usize;
+        while out.remaining() > 0 {
+            let Some(exit) = slot.exit_inbox.pop_front() else { break };
+            if out.push(exit).is_err() {
+                break;
+            }
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
+    fn transition_actor_exit(
+        &mut self,
+        target: ActorId,
+        reason: ExitReason,
+    ) -> Result<ActorExit, ActorError> {
+        let generation = {
+            let slot = self.find_actor_mut(target)?;
+            slot.slice_ram_bytes = 0;
+            slot.lifecycle = match reason {
+                ExitReason::Hibernated => ActorLifecycle::Hibernated,
+                other => ActorLifecycle::Stopped(other),
+            };
+            slot.restart_gen
+        };
+        let exit = ActorExit { actor: target, reason, generation, at_ms: self.now_ms };
+        let mut watchers: [Option<ActorId>; SIM_DEFAULT_MAX_MONITORS] =
+            [None; SIM_DEFAULT_MAX_MONITORS];
+        let mut watcher_count = 0usize;
+        let retire_monitor = reason.is_terminal();
+        for slot in &mut self.monitors {
+            if let Some(mon) = slot.as_ref()
+                && mon.target == target
+            {
+                if watcher_count < SIM_DEFAULT_MAX_MONITORS {
+                    watchers[watcher_count] = Some(mon.watcher);
+                    watcher_count += 1;
+                }
+                if retire_monitor {
+                    *slot = None;
+                }
+            }
+        }
+        for watcher in watchers.iter().take(watcher_count).flatten().copied() {
+            if let Ok(wslot) = self.find_actor_mut(watcher) {
+                let _ = wslot.exit_inbox.push(exit);
+            }
+        }
+        Ok(exit)
     }
 
     fn find_actor(&self, actor: ActorId) -> Result<&SimActorSlot<E, MAILBOX_CAP>, ActorError> {
@@ -3340,6 +4651,90 @@ where
     }
 }
 
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<StopReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = core::convert::Infallible;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: StopReq,
+        deliver: impl FnOnce(Perform<<StopReq as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ans = self.runtime.exec_stop(request);
+        Ok(deliver(Perform::Answered(ans)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<KillReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = core::convert::Infallible;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: KillReq,
+        deliver: impl FnOnce(Perform<<KillReq as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ans = self.runtime.exec_kill(request);
+        Ok(deliver(Perform::Answered(ans)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<HibernateReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = core::convert::Infallible;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: HibernateReq,
+        deliver: impl FnOnce(Perform<<HibernateReq as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ans = self.runtime.exec_hibernate(request);
+        Ok(deliver(Perform::Answered(ans)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<MonitorReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = core::convert::Infallible;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: MonitorReq,
+        deliver: impl FnOnce(Perform<<MonitorReq as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ans = self.runtime.exec_monitor(self.caller, request);
+        Ok(deliver(Perform::Answered(ans)))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Zero-Heap Deterministic Unit Tests (`actors::tests`)
 // ---------------------------------------------------------------------------
@@ -3351,11 +4746,16 @@ mod tests {
     use blaze_machine::{DriveOpts, Handler, Machine, Perform, Request, Turn, drive};
 
     use super::{
-        AcceptReq, ActorError, ActorId, ActorRef, Actors, ConnHandle, DueBatch, DueTimer,
-        EventBatch, EventQueue, HotSafepoint, HotSwapInfo, Inbox, Outbox, QueueFull, Ready2,
-        Ready3, RebindConnReq, RecvNeed, SendReq, SimActorRuntime, SpawnReq, Tcp, TcpCloseReq,
-        TcpError, TcpListen, TcpRecvReq, TcpSendReq, Timer, TimerError, TimerId, TimerQueue,
-        WaitError, WaitSource, Waitable, hot_safepoint, wait_any2, wait_any3, wait_batch,
+        AcceptReq, ActorBlockVol, ActorError, ActorExit, ActorId, ActorLifecycle, ActorRef, Actors,
+        ConnHandle, DueBatch, DueTimer, EventBatch, EventQueue, ExitReason, HandoffTicket,
+        HibernateReq, HotSafepoint, HotSwapInfo, Inbox, Join, KillReq, LatticeEntry, LatticeMap,
+        LatticeTable, MaxU8, MonitorId, MonitorReq, Outbox, QueueFull, Ready2, Ready3,
+        RebindConnReq, RecvNeed, Reply, ReplyError, ReplyOnce, ReplySlot, RestartDecision,
+        RestartPolicy, SIM_DEFAULT_SLICE_RAM_BYTES, SendReq, SimActorRuntime, SourcePower,
+        SpawnReq, StopReq, SuperstepBudget, SuperstepBudgetExceeded, SuperstepClock,
+        SupervisorBudget, TableFull, Tcp, TcpCloseReq, TcpError, TcpListen, TcpRecvReq,
+        TcpSendReq, Timer, TimerError, TimerId, TimerQueue, WaitError, WaitSource, Waitable,
+        hot_safepoint, wait_any2, wait_any3, wait_batch,
     };
 
     impl fmt::Debug for ActorId {
@@ -3477,6 +4877,113 @@ mod tests {
                 .field("fired_at_ms", &self.fired_at_ms)
                 .field("missed_ticks", &self.missed_ticks)
                 .finish()
+        }
+    }
+
+    impl fmt::Debug for ExitReason {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ActorExit {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for MonitorId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for RestartPolicy {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for RestartDecision {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ActorLifecycle {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ActorBlockVol {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ActorBlockVol")
+                .field("volume_id", &self.volume_id)
+                .field("commit_gen", &self.commit_gen)
+                .field("bytes", &self.as_bytes())
+                .finish()
+        }
+    }
+
+    impl<R: fmt::Debug, E: fmt::Debug> fmt::Debug for Reply<R, E> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Reply")
+                .field("caller", &self.caller)
+                .field("corr_id", &self.corr_id)
+                .field("result", &self.result)
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for ReplyError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for MaxU8 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for SourcePower {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for TableFull {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for LatticeEntry<K, V> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("LatticeEntry")
+                .field("key", &self.key)
+                .field("value", &self.value)
+                .finish()
+        }
+    }
+
+    impl<K: fmt::Debug, V: fmt::Debug, const CAP: usize> fmt::Debug for LatticeTable<K, V, CAP> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_list().entries(self.as_slice().iter()).finish()
+        }
+    }
+
+    impl fmt::Debug for SuperstepBudgetExceeded {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for SuperstepClock {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
         }
     }
 
@@ -4654,5 +6161,627 @@ mod tests {
         rt.exec_tcp_send(world_ref.raw_id(), tcp.send(conn, b"+t5")).expect("send t5");
         assert_eq!(rt.sent_to_client(conn), Ok(&b"t0+t5"[..]));
         assert_eq!(rt.conn_disconnect_count(conn), 0);
+    }
+
+    #[test]
+    fn supervision_lifecycle_kill_oof_hibernate_and_restart_window() {
+        const SUP_PROGRAM: u64 = 100;
+        const WORKER_PROGRAM: u64 = 101;
+        const SIBLING_PROGRAM: u64 = 102;
+
+        let mut rt: SimActorRuntime<u32, 8, 16, 4, 64> = SimActorRuntime::new(11);
+        let actors = rt.actors();
+
+        let supervisor: ActorRef<u32> = rt.register_actor(SUP_PROGRAM).expect("register sup");
+        let secondary_watcher: ActorRef<u32> =
+            rt.register_actor(SUP_PROGRAM).expect("register watcher2");
+        let worker: ActorRef<u32> =
+            rt.exec_spawn(actors.spawn::<u32>(WORKER_PROGRAM)).expect("spawn worker");
+        let sibling: ActorRef<u32> =
+            rt.exec_spawn(actors.spawn::<u32>(SIBLING_PROGRAM)).expect("spawn sibling");
+
+        // Persist durable checkpoints into both actors' exclusive `ActorBlockVol`s.
+        assert_eq!(rt.write_actor_block_vol(worker.raw_id(), b"worker-state-v1"), Ok(1));
+        assert_eq!(rt.write_actor_block_vol(sibling.raw_id(), b"sibling-state-v1"), Ok(1));
+        rt.exec_send(sibling.send(777)).expect("sibling msg queued");
+
+        assert_eq!(rt.actor_lifecycle(worker.raw_id()), Ok(ActorLifecycle::Running));
+        assert_eq!(rt.actor_slice_ram_bytes(worker.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
+        assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
+
+        // 1. Both supervisor and secondary watcher monitor `worker` (exercising both `Handler`
+        //    and direct `exec_monitor`).
+        let mon_1 = {
+            let mut sctx = rt.context_for(supervisor.raw_id());
+            let req: MonitorReq = actors.monitor(worker);
+            sctx.perform(req, |p| match p {
+                Perform::Answered(res) => res,
+                Perform::Stopped(_) => unreachable!(),
+            })
+            .expect("infallible")
+            .expect("monitor 1")
+        };
+        let mon_2 = rt
+            .exec_monitor(secondary_watcher.raw_id(), actors.monitor(worker))
+            .expect("monitor 2");
+        assert_ne!(mon_1, mon_2);
+
+        // Configure pure sans-IO `SupervisorBudget`: Transient(max_restarts=2, window_ms=1000).
+        let mut budget: SupervisorBudget = SupervisorBudget::new(RestartPolicy::Transient {
+            max_restarts: 2,
+            window_ms: 1000,
+        });
+        assert_eq!(
+            budget.policy(),
+            RestartPolicy::Transient { max_restarts: 2, window_ms: 1000 }
+        );
+
+        // Clean/orderly exits under `Transient` are ignored without consuming restart budget.
+        assert_eq!(
+            budget.record_exit(ExitReason::Normal, 10),
+            RestartDecision::Ignore
+        );
+        assert_eq!(
+            budget.record_exit(ExitReason::Stopped, 20),
+            RestartDecision::Ignore
+        );
+        assert_eq!(
+            budget.record_exit(ExitReason::Hibernated, 30),
+            RestartDecision::Ignore
+        );
+        assert_eq!(budget.restarts_in_window(30), 0);
+
+        // 2. Trap #1 at t=100ms: `OutOfFuel` notifies ALL monitors, reclaims worker's slice RAM,
+        //    and leaves `sibling`'s RAM, mailbox, and `ActorBlockVol` completely untouched!
+        assert_eq!(rt.advance_clock_ms(100), 100);
+        let oof_1 = rt
+            .trap_actor(worker.raw_id(), ExitReason::OutOfFuel)
+            .expect("trap oof #1");
+        let expected_oof_1 = ActorExit {
+            actor: worker.raw_id(),
+            reason: ExitReason::OutOfFuel,
+            generation: 1,
+            at_ms: 100,
+        };
+        assert_eq!(oof_1, expected_oof_1);
+        assert_eq!(
+            rt.actor_lifecycle(worker.raw_id()),
+            Ok(ActorLifecycle::Stopped(ExitReason::OutOfFuel))
+        );
+        assert_eq!(rt.actor_slice_ram_bytes(worker.raw_id()), Ok(0));
+        // Sibling actor is completely undisturbed.
+        assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Running));
+        assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
+        assert_eq!(rt.mailbox_len(sibling.raw_id()), 1);
+        assert_eq!(
+            rt.actor_block_vol(sibling.raw_id()).expect("sibling vol").as_bytes(),
+            b"sibling-state-v1"
+        );
+        // Both monitors received identical `ActorExit`.
+        assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(expected_oof_1)));
+        assert_eq!(rt.poll_exit(secondary_watcher.raw_id()), Ok(Some(expected_oof_1)));
+        // Sending to stopped worker fails loudly with `ActorStopped`.
+        assert_eq!(
+            rt.exec_send(worker.send(1)),
+            Err(ActorError::ActorStopped { actor: worker.raw_id() })
+        );
+
+        // Supervisor evaluates exit -> Restart attempt 1, restarts worker (generation 1 -> 2),
+        // re-establishes monitor.
+        assert_eq!(budget.on_exit(oof_1), RestartDecision::Restart { attempt: 1 });
+        assert_eq!(rt.restart_actor(worker.raw_id()), Ok(2));
+        assert_eq!(rt.actor_generation(worker.raw_id()), Ok(2));
+        assert_eq!(rt.actor_lifecycle(worker.raw_id()), Ok(ActorLifecycle::Running));
+        assert_eq!(rt.actor_slice_ram_bytes(worker.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
+        assert_eq!(
+            rt.actor_block_vol(worker.raw_id()).expect("worker vol").as_bytes(),
+            b"worker-state-v1"
+        );
+        let _ = rt
+            .exec_monitor(supervisor.raw_id(), actors.monitor(worker))
+            .expect("re-monitor gen 2");
+
+        // 3. Kill #2 at t=400ms via `Handler<KillReq>`: notifies monitor with gen=2, triggers
+        //    Restart attempt 2.
+        assert_eq!(rt.advance_clock_ms(300), 400);
+        let kill_2 = {
+            let mut sctx = rt.context_for(supervisor.raw_id());
+            let req: KillReq = actors.kill(worker);
+            sctx.perform(req, |p| match p {
+                Perform::Answered(res) => res,
+                Perform::Stopped(_) => unreachable!(),
+            })
+            .expect("infallible")
+            .expect("kill worker")
+        };
+        assert_eq!(
+            kill_2,
+            ActorExit {
+                actor: worker.raw_id(),
+                reason: ExitReason::Killed,
+                generation: 2,
+                at_ms: 400,
+            }
+        );
+        assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(kill_2)));
+        assert_eq!(budget.on_exit(kill_2), RestartDecision::Restart { attempt: 2 });
+        assert_eq!(rt.restart_actor(worker.raw_id()), Ok(3));
+        let _ = rt
+            .exec_monitor(supervisor.raw_id(), actors.monitor(worker))
+            .expect("re-monitor gen 3");
+
+        // 4. Trap #3 at t=800ms (still inside 1000ms window from t=100ms): budget exceeded ->
+        //    `RestartDecision::Escalate`!
+        assert_eq!(rt.advance_clock_ms(400), 800);
+        let oof_3 = rt
+            .trap_actor(worker.raw_id(), ExitReason::OutOfFuel)
+            .expect("trap oof #3");
+        assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(oof_3)));
+        assert_eq!(budget.restarts_in_window(800), 2);
+        assert_eq!(budget.on_exit(oof_3), RestartDecision::Escalate);
+
+        // 5. Advance virtual clock past t=1100ms (to t=1200ms): crash #1 at t=100ms ages out of
+        //    the 1000ms sliding window, leaving only crash #2 (t=400ms) active -> restart allowed!
+        assert_eq!(rt.advance_clock_ms(400), 1200);
+        assert_eq!(budget.restarts_in_window(1200), 1);
+        assert_eq!(
+            budget.record_exit(ExitReason::Panicked, 1200),
+            RestartDecision::Restart { attempt: 2 }
+        );
+
+        // Verify `RestartPolicy::Never` and `RestartPolicy::Permanent` semantics too.
+        let mut never_budget: SupervisorBudget = SupervisorBudget::new(RestartPolicy::Never);
+        assert_eq!(
+            never_budget.record_exit(ExitReason::Killed, 100),
+            RestartDecision::Ignore
+        );
+        let mut perm_budget: SupervisorBudget = SupervisorBudget::new(RestartPolicy::Permanent {
+            max_restarts: 1,
+            window_ms: 500,
+        });
+        assert_eq!(
+            perm_budget.record_exit(ExitReason::Normal, 100),
+            RestartDecision::Restart { attempt: 1 }
+        );
+        assert_eq!(
+            perm_budget.record_exit(ExitReason::Stopped, 200),
+            RestartDecision::Escalate
+        );
+        assert_eq!(
+            perm_budget.record_exit(ExitReason::Hibernated, 250),
+            RestartDecision::Ignore
+        );
+
+        // 6. Hibernate `sibling` via `Handler<HibernateReq>`: notifies monitor, reclaims RAM to 0,
+        //    preserves `ActorBlockVol` byte-for-byte, keeps monitor armed, and wakes cleanly!
+        let _ = rt
+            .exec_monitor(supervisor.raw_id(), actors.monitor(sibling))
+            .expect("monitor sibling");
+        let hib_exit = {
+            let mut sctx = rt.context_for(supervisor.raw_id());
+            let req: HibernateReq = actors.hibernate(sibling);
+            sctx.perform(req, |p| match p {
+                Perform::Answered(res) => res,
+                Perform::Stopped(_) => unreachable!(),
+            })
+            .expect("infallible")
+            .expect("hibernate sibling")
+        };
+        assert_eq!(
+            hib_exit,
+            ActorExit {
+                actor: sibling.raw_id(),
+                reason: ExitReason::Hibernated,
+                generation: 1,
+                at_ms: 1200,
+            }
+        );
+        assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(hib_exit)));
+        assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Hibernated));
+        assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(0));
+        assert_eq!(
+            rt.actor_block_vol(sibling.raw_id()).expect("hibernated vol").as_bytes(),
+            b"sibling-state-v1"
+        );
+        assert_eq!(rt.actor_block_vol(sibling.raw_id()).expect("hibernated vol").len(), 16);
+
+        // Explicit wake restores Running + slice RAM + identical `ActorBlockVol`.
+        let woken_vol = rt.wake_actor(sibling.raw_id()).expect("wake sibling");
+        assert_eq!(woken_vol.as_bytes(), b"sibling-state-v1");
+        assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Running));
+        assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
+        assert_eq!(rt.exec_recv(sibling, actors.recv::<u32>()), Ok(777));
+
+        // Hibernate again and prove inbound message automatically wakes the hibernated actor!
+        let _ = rt.exec_hibernate(actors.hibernate(sibling)).expect("hibernate #2");
+        assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Hibernated));
+        assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(0));
+        rt.exec_send(sibling.send(888)).expect("send wakes hibernated actor");
+        assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Running));
+        assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
+        assert_eq!(rt.exec_recv(sibling, actors.recv::<u32>()), Ok(888));
+
+        // Finally, `StopReq` stops `sibling` cleanly and monitor (kept armed across hibernate)
+        // receives `ExitReason::Stopped`!
+        let stop_exit = {
+            let mut sctx = rt.context_for(supervisor.raw_id());
+            let req: StopReq = actors.stop(sibling);
+            sctx.perform(req, |p| match p {
+                Perform::Answered(res) => res,
+                Perform::Stopped(_) => unreachable!(),
+            })
+            .expect("infallible")
+            .expect("stop sibling")
+        };
+        assert_eq!(stop_exit.reason, ExitReason::Stopped);
+        let mut exit_batch: EventBatch<ActorExit, 8> = EventBatch::new();
+        assert_eq!(rt.drain_exits(supervisor.raw_id(), &mut exit_batch), Ok(2));
+        assert_eq!(exit_batch.as_slice()[0].reason, ExitReason::Hibernated);
+        assert_eq!(exit_batch.as_slice()[1].reason, ExitReason::Stopped);
+    }
+
+    #[test]
+    fn linear_reply_once_and_handoff_ticket_commit_or_rollback() {
+        assert_eq!(size_of::<ReplyOnce<u64, u32>>(), 24);
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum LookupErr {
+            NotFound(u64),
+        }
+
+        // Helper taking a `#[blaze::linear]` `ReplyOnce` and consuming it along BOTH ok and err
+        // branches (forgetting to reply on either branch is a compile error under Blaze).
+        fn handle_lookup(
+            key: u64,
+            #[blaze::consumes] reply: ReplyOnce<u64, LookupErr>,
+        ) -> Reply<u64, LookupErr> {
+            if key == 42 {
+                reply.ok(9001)
+            } else {
+                reply.err(LookupErr::NotFound(key))
+            }
+        }
+
+        let caller = ActorId::new(10, 1);
+        let other_caller = ActorId::new(10, 2);
+
+        // 1. Zero-heap inline `ReplySlot` + `ReplyOnce::ok` path.
+        let (mut ok_slot, ok_token): (ReplySlot<u64, LookupErr>, ReplyOnce<u64, LookupErr>) =
+            ReplyOnce::pair(caller, 100);
+        assert_eq!(ok_token.caller(), caller);
+        assert_eq!(ok_token.corr_id(), 100);
+        assert!(!ok_slot.is_ready());
+        let ok_reply = handle_lookup(42, ok_token);
+        assert_eq!(ok_slot.complete(ok_reply), Ok(()));
+        assert!(ok_slot.is_ready());
+        assert_eq!(ok_slot.take(), Some(Ok(9001)));
+
+        // 2. Zero-heap inline `ReplySlot` + `ReplyOnce::err` path + loud mismatch errors.
+        let (mut err_slot, err_token): (ReplySlot<u64, LookupErr>, ReplyOnce<u64, LookupErr>) =
+            ReplyOnce::pair(caller, 101);
+        let wrong_corr = ReplyOnce::<u64, LookupErr>::new(caller, 999).ok(1);
+        assert_eq!(
+            err_slot.complete(wrong_corr),
+            Err(ReplyError::CorrelationMismatch { expected: 101, got: 999 })
+        );
+        let wrong_caller = ReplyOnce::<u64, LookupErr>::new(other_caller, 101).ok(1);
+        assert_eq!(
+            err_slot.complete(wrong_caller),
+            Err(ReplyError::CallerMismatch { expected: caller, got: other_caller })
+        );
+        let err_reply = handle_lookup(7, err_token);
+        assert_eq!(err_slot.complete(err_reply), Ok(()));
+        // Duplicate delivery is rejected loudly.
+        let dup_reply = ReplyOnce::<u64, LookupErr>::new(caller, 101).ok(2);
+        assert_eq!(err_slot.complete(dup_reply), Err(ReplyError::AlreadyCompleted { corr_id: 101 }));
+        assert_eq!(err_slot.take(), Some(Err(LookupErr::NotFound(7))));
+
+        // 3. Cross-actor `Reply::into_send_req()` delivery over `SimActorRuntime` with 0 heap allocs.
+        let mut rt: SimActorRuntime<Reply<u64, LookupErr>, 4, 8, 2, 32> = SimActorRuntime::new(3);
+        let actors = rt.actors();
+        let client: ActorRef<Reply<u64, LookupErr>> =
+            rt.register_actor(20).expect("register client");
+        let rt_reply = handle_lookup(42, ReplyOnce::new(client.raw_id(), 555));
+        rt.exec_send(rt_reply.into_send_req()).expect("deliver reply into client mailbox");
+        let received = rt.exec_recv(client, actors.recv()).expect("client recv reply");
+        assert_eq!(received.corr_id, 555);
+        assert_eq!(received.into_result(), Ok(9001));
+
+        // 4. `#[blaze::linear]` `HandoffTicket<T>` conservation across both `commit` and `rollback`.
+        #[derive(PartialEq, Eq, Debug)]
+        struct ShardBalance {
+            account_id: u64,
+            coins: u64,
+        }
+
+        let shard_a = ActorId::new(30, 1);
+        let shard_b = ActorId::new(30, 2);
+        let shard_c = ActorId::new(30, 3);
+
+        let mut shard_a_coins: u64 = 1000;
+        let mut shard_b_coins: u64 = 250;
+        let initial_total = shard_a_coins + shard_b_coins;
+
+        // Transfer #1: 300 coins from shard_a -> shard_b, rejected by wrong shard_c without
+        // losing the ticket, then committed cleanly on shard_b.
+        shard_a_coins -= 300;
+        let ticket_1 = HandoffTicket::new(
+            shard_a,
+            shard_b,
+            1,
+            ShardBalance { account_id: 9, coins: 300 },
+        );
+        assert_eq!(ticket_1.from, shard_a);
+        assert_eq!(ticket_1.to, shard_b);
+        assert_eq!(ticket_1.seq, 1);
+        assert_eq!(ticket_1.peek().coins, 300);
+
+        // Wrong receiver refuses commit and returns the linear ticket intact!
+        let ticket_1 = match ticket_1.commit_for(shard_c) {
+            Ok(_) => panic!("wrong destination must not commit"),
+            Err(returned) => returned,
+        };
+        let committed = match ticket_1.commit_for(shard_b) {
+            Ok(bal) => bal,
+            Err(t) => {
+                let _ = t.rollback();
+                panic!("intended destination must commit");
+            }
+        };
+        shard_b_coins += committed.coins;
+        assert_eq!(shard_a_coins, 700);
+        assert_eq!(shard_b_coins, 550);
+        assert_eq!(shard_a_coins + shard_b_coins, initial_total);
+
+        // Transfer #2: 400 coins from shard_a -> shard_b, rolled back cleanly to shard_a!
+        shard_a_coins -= 400;
+        let ticket_2 = HandoffTicket::new(
+            shard_a,
+            shard_b,
+            2,
+            ShardBalance { account_id: 9, coins: 400 },
+        );
+        let ticket_2 = match ticket_2.rollback_for(shard_c) {
+            Ok(_) => panic!("wrong source must not rollback"),
+            Err(returned) => returned,
+        };
+        let restored = match ticket_2.rollback_for(shard_a) {
+            Ok(bal) => bal,
+            Err(t) => {
+                let _ = t.commit();
+                panic!("source must rollback");
+            }
+        };
+        shard_a_coins += restored.coins;
+        assert_eq!(shard_a_coins, 700);
+        assert_eq!(shard_b_coins, 550);
+        assert_eq!(shard_a_coins + shard_b_coins, initial_total);
+
+        // Direct `commit()` and `rollback()` ergonomics.
+        let direct_ok = HandoffTicket::new(shard_a, shard_b, 3, 42u64).commit();
+        let direct_rb = HandoffTicket::new(shard_a, shard_b, 4, 99u64).rollback();
+        assert_eq!(direct_ok, 42);
+        assert_eq!(direct_rb, 99);
+    }
+
+    #[test]
+    fn lattice_join_256_seed_permutation_convergence_dst() {
+        // Pure deterministic SplitMix64 PRNG (zero ambient RNG, Rule 75).
+        fn next_u64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        // 1. Exhaustive algebraic join-semilattice law checks (commutativity, associativity,
+        //    idempotence) for `MaxU8` and `SourcePower`.
+        let u8_samples = [MaxU8(0), MaxU8(1), MaxU8(7), MaxU8(15), MaxU8(255)];
+        for &a in &u8_samples {
+            // Idempotence: a ⊔ a == a and returns false.
+            let mut idem = a;
+            assert!(!idem.join(a));
+            assert_eq!(idem, a);
+            for &b in &u8_samples {
+                // Commutativity: a ⊔ b == b ⊔ a.
+                let mut ab = a;
+                let changed_ab = ab.join(b);
+                let mut ba = b;
+                let _ = ba.join(a);
+                assert_eq!(ab, ba);
+                assert_eq!(changed_ab, ab != a);
+                for &c in &u8_samples {
+                    // Associativity: (a ⊔ b) ⊔ c == a ⊔ (b ⊔ c).
+                    let mut lhs = a;
+                    lhs.join(b);
+                    lhs.join(c);
+                    let mut bc = b;
+                    bc.join(c);
+                    let mut rhs = a;
+                    rhs.join(bc);
+                    assert_eq!(lhs, rhs);
+                }
+            }
+        }
+
+        let sp_samples = [
+            SourcePower::new(0, 0),
+            SourcePower::new(5, 10),
+            SourcePower::new(5, 20),
+            SourcePower::new(15, 1),
+            SourcePower::new(15, 99),
+            SourcePower::new(15, 99),
+        ];
+        for &a in &sp_samples {
+            let mut idem = a;
+            assert!(!idem.join(a));
+            assert_eq!(idem, a);
+            for &b in &sp_samples {
+                let mut ab = a;
+                let changed_ab = ab.join(b);
+                let mut ba = b;
+                let _ = ba.join(a);
+                assert_eq!(ab, ba);
+                assert_eq!(changed_ab, ab != a);
+                for &c in &sp_samples {
+                    let mut lhs = a;
+                    lhs.join(b);
+                    lhs.join(c);
+                    let mut bc = b;
+                    bc.join(c);
+                    let mut rhs = a;
+                    rhs.join(bc);
+                    assert_eq!(lhs, rhs);
+                }
+            }
+        }
+
+        // Planted-bug control (Rule 23 `test-the-cause`): verify that ignoring `source_id` on
+        // equal-power ties VIOLATES commutativity (proving our tie-breaker is load-bearing).
+        let tie_a = SourcePower::new(15, 100);
+        let tie_b = SourcePower::new(15, 200);
+        let buggy_join = |lhs: SourcePower, rhs: SourcePower| -> SourcePower {
+            if rhs.power > lhs.power { rhs } else { lhs }
+        };
+        assert_ne!(
+            buggy_join(tie_a, tie_b),
+            buggy_join(tie_b, tie_a),
+            "control: ignoring source_id breaks commutativity on equal-power ties"
+        );
+
+        // 2. Bounded `LatticeTable` capacity (`TableFull`) and `SuperstepClock` (`SuperstepBudget`)
+        //    hop bound (`SuperstepBudgetExceeded`, Rule 18).
+        let mut tiny: LatticeMap<u16, MaxU8, 2> = LatticeMap::new();
+        assert_eq!(tiny.cap(), 2);
+        assert_eq!(tiny.merge_entry(20, MaxU8(3)), Ok(true));
+        assert_eq!(tiny.merge_entry(10, MaxU8(5)), Ok(true));
+        assert_eq!(tiny.merge_entry(10, MaxU8(4)), Ok(false));
+        assert_eq!(tiny.merge_entry(10, MaxU8(9)), Ok(true));
+        assert_eq!(tiny.merge_entry(30, MaxU8(1)), Err(TableFull { capacity: 2 }));
+        // Entries stay canonically sorted by key regardless of insertion order (20 then 10).
+        assert_eq!(
+            tiny.as_slice(),
+            &[
+                LatticeEntry { key: 10, value: MaxU8(9) },
+                LatticeEntry { key: 20, value: MaxU8(3) },
+            ]
+        );
+
+        let mut clock: SuperstepBudget = SuperstepClock::new(7, 3);
+        assert_eq!(clock.remaining_hops(), 3);
+        assert!(!clock.is_exhausted());
+        assert_eq!(clock.advance_hop(), Ok(1));
+        assert_eq!(clock.advance_hop(), Ok(2));
+        assert_eq!(clock.advance_hop(), Ok(3));
+        assert!(clock.is_exhausted());
+        assert_eq!(
+            clock.advance_hop(),
+            Err(SuperstepBudgetExceeded { tick: 7, max_hops: 3 })
+        );
+        assert_eq!(clock.next_tick(), 8);
+        assert_eq!(clock.hop, 0);
+        assert_eq!(clock.remaining_hops(), 3);
+
+        // 3. 256-seed deterministic permutation + duplicate-delivery + multi-hop BSP convergence
+        //    DST (CALM theorem): every single arrival order converges to the bit-for-bit identical
+        //    `LatticeTable<u32, SourcePower, 32>`!
+        const MSG_COUNT: usize = 48;
+        const KEY_SPACE: u32 = 16;
+
+        // Deterministic corpus of 48 cross-shard `SourcePower` updates across 16 keys,
+        // intentionally containing equal-power ties across distinct `source_id`s and duplicates.
+        let mut corpus = [(0u32, SourcePower::new(0, 0)); MSG_COUNT];
+        for (i, slot) in corpus.iter_mut().enumerate() {
+            let i_u32 = u32::try_from(i).expect("i fits u32");
+            let key = (i_u32.wrapping_mul(7).wrapping_add(3)) % KEY_SPACE;
+            // Deliberately create colliding power values (0..=15) with distinct source_ids.
+            let power = u8::try_from((i_u32.wrapping_mul(5).wrapping_add(1)) % 16)
+                .expect("power < 16");
+            let source_id = u64::from((i_u32.wrapping_mul(13) % 11) + 1) * 100 + u64::from(i_u32);
+            *slot = (key, SourcePower::new(power, source_id));
+        }
+
+        // Helper: run bounded BSP superstep propagation (with 1-hop attenuated cross-shard
+        // neighbor cascade `k -> (k + 1) % KEY_SPACE` at `power - 1`) to monotone fixed point!
+        let run_bsp_convergence = |ordered_msgs: &[(u32, SourcePower)]| -> (LatticeTable<u32, SourcePower, 32>, u8) {
+            let mut table: LatticeTable<u32, SourcePower, 32> = LatticeTable::new();
+            for &(k, v) in ordered_msgs {
+                let _ = table.merge_entry(k, v).expect("within CAP=32");
+            }
+            let mut bsp = SuperstepClock::new(1, 24);
+            let mut scratch = [(0u32, SourcePower::new(0, 0)); 32];
+            loop {
+                let len = table.len();
+                for (dst, src) in scratch.iter_mut().take(len).zip(table.as_slice().iter()) {
+                    *dst = (src.key, src.value);
+                }
+                let mut changed = false;
+                for &(k, v) in scratch.iter().take(len) {
+                    if v.power > 1 {
+                        let neighbor = (k + 1) % KEY_SPACE;
+                        let attenuated = SourcePower::new(v.power - 1, v.source_id);
+                        if table.merge_entry(neighbor, attenuated).expect("within CAP=32") {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                let _ = bsp.advance_hop().expect("monotone finite lattice converges within 24 hops");
+            }
+            (table, bsp.hop)
+        };
+
+        // Canonical reference table from unshuffled corpus.
+        let (reference, _ref_hops) = run_bsp_convergence(&corpus);
+        assert_eq!(reference.len(), usize::try_from(KEY_SPACE).expect("KEY_SPACE fits usize"));
+
+        // Run 256 deterministic seeds with Fisher-Yates shuffled arrival order + random duplicates.
+        for seed in 0u64..256u64 {
+            let mut rng = seed.wrapping_add(0xA5A5_5A5A_1234_5678);
+            let mut shuffled = corpus;
+            // Fisher-Yates shuffle.
+            for idx in (1..MSG_COUNT).rev() {
+                let bound = u64::try_from(idx + 1).expect("idx+1 fits u64");
+                let swap_idx = usize::try_from(next_u64(&mut rng) % bound).expect("swap fits usize");
+                shuffled.swap(idx, swap_idx);
+            }
+
+            let (mut converged, _hops) = run_bsp_convergence(&shuffled);
+
+            // Re-deliver 8 random duplicate messages after convergence: must be 100% idempotent!
+            for _ in 0..8 {
+                let pick = usize::try_from(next_u64(&mut rng) % u64::try_from(MSG_COUNT).expect("fits"))
+                    .expect("pick fits usize");
+                let (k, v) = shuffled[pick];
+                assert_eq!(
+                    converged.merge_entry(k, v),
+                    Ok(false),
+                    "seed {seed}: post-convergence redelivery must be idempotent"
+                );
+            }
+
+            // Bit-for-bit identical canonical sorted `LatticeTable` across all 256 seeds!
+            assert_eq!(
+                converged, reference,
+                "seed {seed}: lattice convergence diverged from canonical reference"
+            );
+            assert_eq!(
+                converged.as_slice(),
+                reference.as_slice(),
+                "seed {seed}: canonical sorted entry slice must match bit-for-bit"
+            );
+        }
+
+        // Also verify `LatticeTable::merge_table` idempotence and join semantics.
+        let mut combined: LatticeTable<u32, SourcePower, 32> = LatticeTable::new();
+        assert_eq!(combined.merge_table(&reference), Ok(true));
+        assert_eq!(combined.merge_table(&reference), Ok(false));
+        assert_eq!(combined, reference);
+        for key in 0..KEY_SPACE {
+            assert_eq!(combined.get(&key), reference.get(&key));
+        }
     }
 }
