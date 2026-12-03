@@ -27,6 +27,19 @@ pub(crate) fn is_locally_allowed(view: &View<'_>, target_idx: usize, lint_name: 
 
 #[cold]
 fn is_locally_allowed_slow(view: &View<'_>, target_idx: usize, lint_name: &str) -> bool {
+    has_enclosing_attr(view, target_idx, |v, open, close| attr_allows_lint(v, open, close, lint_name))
+}
+
+/// Checks whether any enclosing `#![...]` or `#[...]` attribute before `target_idx` satisfies
+/// `matches_attr(view, open_bracket, close_bracket)`.
+///
+/// Jumps past every `{ ... }` block closing before `target_idx` in O(1) via `view.closing`,
+/// inspecting only attributes on the direct ancestor chain.
+pub(crate) fn has_enclosing_attr(
+    view: &View<'_>,
+    target_idx: usize,
+    mut matches_attr: impl FnMut(&View<'_>, usize, usize) -> bool,
+) -> bool {
     let limit = target_idx.min(view.len());
     let mut i = 0usize;
     // Bounded: `i` strictly increases each iteration up to `limit`.
@@ -39,7 +52,7 @@ fn is_locally_allowed_slow(view: &View<'_>, target_idx: usize, lint_name: &str) 
                 if view.punct(open_at, b'[')
                     && let Some(close) = view.closing(open_at)
                 {
-                    if attr_allows_lint(view, open_at, close, lint_name) {
+                    if matches_attr(view, open_at, close) {
                         if inner {
                             // Every `{` that closed before `target_idx` was skipped below, so this
                             // inner attribute is at unit root or inside a block enclosing `target_idx`.
@@ -321,7 +334,7 @@ impl ScopeTrack {
 
 /// True when `view[open_bracket + 1 .. close_bracket]` contains `allow(..)` or `expect(..)` naming
 /// `blaze::<lint_name>`, `<lint_name>`, or `blaze::general` (directly or inside `cfg_attr`).
-fn attr_allows_lint(view: &View<'_>, open_bracket: usize, close_bracket: usize, lint_name: &str) -> bool {
+pub(crate) fn attr_allows_lint(view: &View<'_>, open_bracket: usize, close_bracket: usize, lint_name: &str) -> bool {
     let mut k = open_bracket + 1;
     // Bounded: advances `k` strictly up to `close_bracket`.
     while k < close_bracket {

@@ -657,4 +657,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::collect_then_iter", Warn, "detects `.collect::<...>().into_iter()` / `.collect().into_iter()` / `.collect::<...>().iter()` allocating a temporary collection only to immediately iterate it, where chaining iterator adapters directly avoids allocation")
         .externally_loaded(),
+    l("blaze::unproven_unsafe", Warn, "detects `unsafe` (`unsafe { ... }`, `unsafe fn`, `unsafe impl`) without a verified proof certificate (`#[blaze::proved(cert = \"...\")]`) or irreducible trust boundary marker (`#[blaze::trusted_axiom(reason = \"...\")]`)")
+        .externally_loaded(),
 ];

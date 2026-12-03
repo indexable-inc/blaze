@@ -446,6 +446,10 @@ pub enum Rule {
     /// Temporary `.collect()` immediately followed by `.into_iter()` / `.iter()` / `.iter_mut()`:
     /// `blaze::collect_then_iter`, rules/collect_then_iter.rs.
     CollectThenIter = 78,
+    /// `unsafe { ... }` block, `unsafe fn` body, or `unsafe impl` body without an explicit
+    /// proof certificate (`#[blaze::proved(..)]`) or trust boundary (`#[blaze::trusted_axiom(..)]`):
+    /// `blaze::unproven_unsafe`, rules/unproven_unsafe.rs.
+    UnprovenUnsafe = 79,
 }
 
 impl Rule {
@@ -996,6 +1000,7 @@ pub enum Template {
     ZipTruncating = 1076,
     CompileInLoop = 1077,
     CollectThenIter = 1078,
+    UnprovenUnsafe = 1079,
 }
 
 impl Template {
@@ -1772,11 +1777,11 @@ pub enum Step {
 }
 
 impl Step {
-    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
-    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
-    /// `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`, `collect-then-iter`) are defect
-    /// classes in any Rust.
-    pub const SUGGEST: [Rule; 13] = [
+    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, `unproven-unsafe`, and
+    /// the high-performance lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`,
+    /// `clone-in-loop`, `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`,
+    /// `collect-then-iter`) are defect classes in any Rust.
+    pub const SUGGEST: [Rule; 14] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1790,9 +1795,10 @@ impl Step {
         Rule::ZipTruncating,
         Rule::CompileInLoop,
         Rule::CollectThenIter,
+        Rule::UnprovenUnsafe,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 22] = [
+    pub const EDITION: [Rule; 23] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1806,6 +1812,7 @@ impl Step {
         Rule::ZipTruncating,
         Rule::CompileInLoop,
         Rule::CollectThenIter,
+        Rule::UnprovenUnsafe,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1853,7 +1860,8 @@ impl Step {
                 .with(Rule::IndexedSliceLoop)
                 .with(Rule::ZipTruncating)
                 .with(Rule::CompileInLoop)
-                .with(Rule::CollectThenIter),
+                .with(Rule::CollectThenIter)
+                .with(Rule::UnprovenUnsafe),
         }
     }
 

@@ -1909,6 +1909,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.cost.add(Rule::UnsafeDisallowed);
                         self.unsafe_disallowed_word(i, t);
                     }
+                    if !t.in_attr() && rules.runs(Rule::UnprovenUnsafe) {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: self.toks,
+                            match_pos: self.match_pos,
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::UnprovenUnsafe };
+                        crate::rules::unproven_unsafe::check_at(&view, &mut sink, i, (self.saw & SAW_HASH) != 0);
+                    }
                 }
                 W_ORDERING if rules.runs(Rule::SeqCstUnexplained) => {
                     self.cost.add(Rule::SeqCstUnexplained);

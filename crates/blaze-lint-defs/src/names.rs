@@ -115,6 +115,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::zip_truncating",
             "blaze::compile_in_loop",
             "blaze::collect_then_iter",
+            "blaze::unproven_unsafe",
         ],
     ),
     (

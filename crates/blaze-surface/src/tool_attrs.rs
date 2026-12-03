@@ -80,7 +80,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
 /// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
 /// that removes one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 71] = {
+pub const KNOWN: [KnownAttr; 74] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -178,6 +178,9 @@ pub const KNOWN: [KnownAttr; 71] = {
         KnownAttr { name: "pod", state: State::Checked(Proofs), planned: Proofs },
         known("policy", Effects),
         known("program_lifetime", Effects),
+        // `#[blaze::proved(cert = "..")]`: verified proof certificate discharging an `unsafe`
+        // block, `unsafe fn`, or `unsafe impl` (read by `blaze-lint` `unproven-unsafe`).
+        known("proved", Proofs),
         // `#[blaze::provide]` on `Provide<C>`: capability coercion trait supplying `using` params.
         KnownAttr { name: "provide", state: State::Checked(Ownership), planned: Ownership },
         // Pure function (`#[blaze::pure]` on fns): checked by effect analysis (`TypeAttrs::PURE`).
@@ -206,7 +209,13 @@ pub const KNOWN: [KnownAttr; 71] = {
         KnownAttr { name: "syscalls", state: State::Checked(Effects), planned: Effects },
         known("theorem", Proofs),
         known("trust", Effects),
+        // `#[blaze::trusted_axiom(reason = "..")]`: irreducible FFI or hardware trust boundary
+        // discharging `blaze::unproven_unsafe` (read by `blaze-lint` `unproven-unsafe`).
+        known("trusted_axiom", Proofs),
         known("uniq", Syntax),
+        // `#[blaze::unsafe_proved(..)]`: proof marker discharging an `unsafe` block, `unsafe fn`,
+        // or `unsafe impl` (read by `blaze-lint` `unproven-unsafe`).
+        known("unsafe_proved", Proofs),
         known("views", Syntax),
         // Compiler-verified all-zeroes bit-pattern validity (`#[blaze::zeroable]` on ADTs):
         // every field must permit the all-zero bit pattern (`blaze-typeck` rules/pod_check.rs).
@@ -321,6 +330,19 @@ mod tests {
             assert_eq!(
                 KNOWN[usize::from(idx)],
                 KnownAttr { name, state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
+            );
+        }
+    }
+
+    #[test]
+    fn proved_trusted_axiom_and_unsafe_proved_are_known_proof_attrs() {
+        for name in ["proved", "trusted_axiom", "unsafe_proved"] {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Unchecked, planned: Stage::Proofs },
             );
         }
     }
