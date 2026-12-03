@@ -445,6 +445,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cir"
+version = "0.0.0"
+dependencies = [
+ "blaze-ids",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-cli"
 version = "0.0.0"
 dependencies = [
@@ -1020,6 +1028,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-hw-probe"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-id"
 version = "0.0.0"
 dependencies = [
@@ -1247,6 +1262,13 @@ dependencies = [
  "blaze-own",
  "blaze-std",
  "blaze-sys",
+]
+
+[[package]]
+name = "blaze-layout-table"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
 ]
 
 [[package]]

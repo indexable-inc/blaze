@@ -1,0 +1,23 @@
+[package]
+name = "blaze-layout-table"
+description = "Layout-polymorphic table storage (AoS, SoA, AoSoA, Swizzled2D) over explicit allocators with PGO-driven automatic physical layout selection; `no_std`, no `unsafe`, sans-IO"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+
+[lints]
+workspace = true

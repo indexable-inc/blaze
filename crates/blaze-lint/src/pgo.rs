@@ -201,6 +201,12 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::ZipTruncating
             | Rule::CompileInLoop
             | Rule::CollectThenIter
+            | Rule::SequentialFloatAccum
+            | Rule::AssertInsteadOfRefinement
+            | Rule::RawThreadMath
+            | Rule::BranchDivergentInnerLoop
+            | Rule::DynDispatchInHotLoop
+            | Rule::AosHotTraversal
     )
 }
 

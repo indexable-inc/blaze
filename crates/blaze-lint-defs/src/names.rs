@@ -116,6 +116,12 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::compile_in_loop",
             "blaze::collect_then_iter",
             "blaze::prefer_bstd_battery",
+            "blaze::sequential_float_accum",
+            "blaze::assert_instead_of_refinement",
+            "blaze::raw_thread_math",
+            "blaze::branch_divergent_inner_loop",
+            "blaze::dyn_dispatch_in_hot_loop",
+            "blaze::aos_hot_traversal",
         ],
     ),
     (

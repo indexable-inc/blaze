@@ -101,6 +101,8 @@ pub mod legalize;
 pub mod loop_entry;
 /// Cross-function bottom-up Tarjan SCC ThinLTO and JIT tier-up planning.
 pub mod lto;
+/// Numeric contract lowering, promise-drop refinement, and float-flag verification.
+pub mod numeric;
 pub mod op;
 pub mod parse;
 pub mod persist;

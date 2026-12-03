@@ -57,13 +57,11 @@ pub fn sample_bilinear(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
     let p01 = load_px(tex.pixels, iy1 * w + ix0);
     let p11 = load_px(tex.pixels, iy1 * w + ix1);
 
-    let mut out = [0.0; 4];
-    for c in 0..4 {
+    core::array::from_fn(|c| {
         let top = p00[c] + (p10[c] - p00[c]) * tx;
         let bot = p01[c] + (p11[c] - p01[c]) * tx;
-        out[c] = top + (bot - top) * ty;
-    }
-    out
+        top + (bot - top) * ty
+    })
 }
 
 /// Stochastic hex-tile sampling (Deliot & Heitz 2018): eliminates visible periodic tiling on
@@ -101,12 +99,7 @@ pub fn sample_hex_tile(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64;
     let c2 = sample_bilinear(tex, hex_cell_uv(uv, v2));
     let c3 = sample_bilinear(tex, hex_cell_uv(uv, v3));
 
-    [
-        c1[0] * bw1 + c2[0] * bw2 + c3[0] * bw3,
-        c1[1] * bw1 + c2[1] * bw2 + c3[1] * bw3,
-        c1[2] * bw1 + c2[2] * bw2 + c3[2] * bw3,
-        c1[3] * bw1 + c2[3] * bw2 + c3[3] * bw3,
-    ]
+    core::array::from_fn(|c| c1[c] * bw1 + c2[c] * bw2 + c3[c] * bw3)
 }
 
 fn hex_cell_uv(uv: [f64; 2], cell: [f64; 2]) -> [f64; 2] {
@@ -141,12 +134,7 @@ pub fn sample_triplanar(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_siz
     let sy = if hex_tile { sample_hex_tile(tex, uv_y, 0.5) } else { sample_bilinear(tex, uv_y) };
     let sz = if hex_tile { sample_hex_tile(tex, uv_z, 0.5) } else { sample_bilinear(tex, uv_z) };
 
-    [
-        sx[0] * wx + sy[0] * wy + sz[0] * wz,
-        sx[1] * wx + sy[1] * wy + sz[1] * wz,
-        sx[2] * wx + sy[2] * wy + sz[2] * wz,
-        sx[3] * wx + sy[3] * wy + sz[3] * wz,
-    ]
+    core::array::from_fn(|c| sx[c] * wx + sy[c] * wy + sz[c] * wz)
 }
 
 /// Decode an RGBA tangent-space normal sample (`[0, 1]` channels) with normal scale `strength`.
@@ -211,16 +199,9 @@ pub fn noise3(p: Vec3) -> f64 {
 
 /// Multi-octave 3D fractional Brownian motion in `[0, 1]`.
 pub fn fbm3(p: Vec3, octaves: u8) -> f64 {
-    let mut sum = 0.0;
-    let mut amp = 0.5;
-    let mut freq = 1.0;
-    let mut norm = 0.0;
-    for _ in 0..octaves.min(8) {
-        sum += amp * noise3(p * freq);
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.03;
-    }
+    let (sum, norm, _, _) = (0..octaves.min(8)).fold((0.0, 0.0, 0.5, 1.0), |(sum, norm, amp, freq), _| {
+        (sum + amp * noise3(p * freq), norm + amp, amp * 0.5, freq * 2.03)
+    });
     if norm > 0.0 { sum / norm } else { 0.5 }
 }
 
@@ -251,10 +232,36 @@ pub fn hash3(x: i64, y: i64, z: i64) -> f64 {
 #[inline]
 fn load_px(pixels: &[u8], idx: usize) -> [f64; 4] {
     let off = idx * 4;
-    [
-        f64::from(pixels[off]) / 255.0,
-        f64::from(pixels[off + 1]) / 255.0,
-        f64::from(pixels[off + 2]) / 255.0,
-        f64::from(pixels[off + 3]) / 255.0,
-    ]
+    let px = &pixels[off..off + 4];
+    core::array::from_fn(|c| f64::from(px[c]) / 255.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_bilinear_interpolates_corners_and_fbm3_matches_scalar_fold() {
+        let pixels: [u8; 16] = [
+            0, 0, 0, 255, 255, 0, 0, 255, // top row: black, red
+            0, 255, 0, 255, 255, 255, 0, 255, // bottom row: green, yellow
+        ];
+        let tex = TextureView { width: 2, height: 2, pixels: &pixels };
+        let mid = sample_bilinear(&tex, [0.5, 0.5]);
+        assert!((mid[0] - 0.5).abs() < 1e-12 && (mid[1] - 0.5).abs() < 1e-12 && mid[2].abs() < 1e-12 && (mid[3] - 1.0).abs() < 1e-12);
+
+        assert_eq!(fbm3(Vec3::new(1.2, -0.4, 3.1), 0), 0.5);
+        let p = Vec3::new(1.2, -0.4, 3.1);
+        let mut expected_sum = 0.0;
+        let mut expected_norm = 0.0;
+        let mut amp = 0.5;
+        let mut freq = 1.0;
+        for _ in 0..5 {
+            expected_sum += amp * noise3(p * freq);
+            expected_norm += amp;
+            amp *= 0.5;
+            freq *= 2.03;
+        }
+        assert_eq!(fbm3(p, 5), expected_sum / expected_norm);
+    }
 }
