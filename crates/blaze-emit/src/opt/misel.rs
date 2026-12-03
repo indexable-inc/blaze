@@ -1,5 +1,5 @@
 //! Pure SSA `VReg` LIR -> `MFunc` Pattern-Fusing Instruction Selector & Full V3 Pipeline Driver
-//! (`misel`) for `TierName::Sota` (V3 Wave 3).
+//! (`misel`) for `TierName::Optimizer` (V3 Wave 3).
 //!
 //! Lowers verified `blaze_lir` directly into typed SoA SSA [`MFunc`] (`VReg` + explicit `VFlag`
 //! + edge `ParallelCopy` + side-band `MNote`) and executes the complete V3 backend pipeline:
@@ -50,7 +50,7 @@ use super::mopt::{MOptStats, optimize_mfunc};
 use super::mra::{LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};
 use super::msched::{MSchedStats, TargetModel, schedule_mfunc};
 
-const TIER: TierName = TierName::Sota;
+const TIER: TierName = TierName::Optimizer;
 
 /// Twice the largest stacked call-argument (or `byval` copy) area a signature may take, decided
 /// before selection by `check_misel_subset`. The frame itself has no limit below `u32`: every
@@ -228,7 +228,7 @@ pub fn emit_mfunc_ssa_a64<'a>(
     // 1. Strict upfront subset validation (zero silent fallbacks, Rules 3 & 4).
     check_misel_subset(&view, names, opts)?;
 
-    // 2. Block layout: O(V + E) RPO in fast cold mode; Ext-TSP + BlockFreq in full SOTA mode.
+    // 2. Block layout: O(V + E) RPO in fast cold mode; Ext-TSP + BlockFreq in full opt mode.
     let layout = if opts.fast_mode {
         compute_fast_block_layout(&view, alloc)
     } else {
@@ -264,7 +264,7 @@ pub fn emit_mfunc_ssa_a64<'a>(
     let mfunc_call_clobbers = bind_call_clobbers(&sel.mfunc, alloc)?;
 
     // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast cold mode;
-    // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full SOTA mode).
+    // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full opt mode).
     let mra_opts = MRaOpts {
         allow_x29_leaf: !sel.has_calls && !sel.uses_fp,
         scratch_gpr_order: opts.scratch_gpr_order,
@@ -16236,7 +16236,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_sota_legalize_compiles_wide_512bit_vector_with_overaligned_slot_through_sota_misel() {
+    fn pre_opt_legalize_compiles_wide_512bit_vector_with_overaligned_slot_through_opt_misel() {
         let alloc = blaze_own::testing::heap().alloc();
         let v64 = Ty::vector(blaze_lir::Scalar::I8, 64).expect("64x i8 vector ty");
         let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
@@ -16263,21 +16263,21 @@ mod tests {
             os: Os::MacOs,
             features: Machine::LSE | Machine::DOTPROD | Machine::CRC32,
         };
-        let (rec, _insts, called, _clob) = crate::emit_sota_record_for_machine_with_abi(
+        let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
             verified,
             &NoNames,
             &crate::RoutinePlaces::NONE,
-            crate::SotaRecordAbiOpts::for_machine(machine),
+            crate::OptRecordAbiOpts::for_machine(machine),
             &[],
             alloc,
         )
-        .expect("SOTA must legalize 512-bit vector + overaligned slot cleanly");
+        .expect("opt must legalize 512-bit vector + overaligned slot cleanly");
         assert_eq!(called, crate::Called::NONE);
-        // SOTA + SROA + misel collapses the 64-byte copy + 2-byte sum into compact register code
+        // opt + SROA + misel collapses the 64-byte copy + 2-byte sum into compact register code
         // (whereas Reference emits >1.5 KB of stack-spilling loads/stores).
         assert!(
             rec.code.len() < 800,
-            "expected compact SOTA/misel code for legalized 512-bit vector, got {} bytes",
+            "expected compact opt/misel code for legalized 512-bit vector, got {} bytes",
             rec.code.len()
         );
 
@@ -16566,7 +16566,7 @@ mod tests {
             }
         }
 
-        // 5. Full SOTA (`EmitProfile::Sota`, `is_hot = true`) end-to-end test on an over-aligned
+        // 5. Full opt (`EmitProfile::Opt`, `is_hot = true`) end-to-end test on an over-aligned
         //    (64 B) `simd_contains`-style kernel with intermediate stack temps + `icmp`/`sext`/
         //    `and`/`shuffle`/`reduce_and`/`bitmask`: verifies SROA + mid-end + `misel` emit
         //    compact pure-NEON code with `Called::NONE` (zero scalar legalization fallback).
@@ -16609,16 +16609,16 @@ mod tests {
             let mask = b.convert(Op::Bitmask, Flags::NONE, Ty::I16, nz);
             b.ret(&[mask]);
 
-            let func = b.finish_checked().expect("full SOTA simd_contains finish");
-            let verified = verify(func.view()).expect("full SOTA simd_contains verify");
+            let func = b.finish_checked().expect("full opt simd_contains finish");
+            let verified = verify(func.view()).expect("full opt simd_contains verify");
             let machine = Machine {
                 arch: Arch::Arm64,
                 os: Os::MacOs,
                 features: Machine::LSE | Machine::DOTPROD | Machine::CRC32,
             };
-            let mut opts = crate::SotaRecordAbiOpts::for_machine(machine);
+            let mut opts = crate::OptRecordAbiOpts::for_machine(machine);
             opts.is_hot = true;
-            let (rec, _insts, called, _clob) = crate::emit_sota_record_for_machine_with_abi(
+            let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
                 verified,
                 &NoNames,
                 &crate::RoutinePlaces::NONE,
@@ -16626,11 +16626,11 @@ mod tests {
                 &[],
                 alloc,
             )
-            .expect("full SOTA must compile overaligned NEON kernel cleanly");
+            .expect("full opt must compile overaligned NEON kernel cleanly");
             assert_eq!(called, crate::Called::NONE);
             assert!(
                 rec.code.len() <= 200,
-                "expected compact SOTA pure-NEON code (SROA + misel), got {} bytes",
+                "expected compact opt pure-NEON code (SROA + misel), got {} bytes",
                 rec.code.len()
             );
 
@@ -16802,7 +16802,7 @@ mod tests {
         }
 
         // 3. Dead const-generic non-native vector arm (`match 4 { 2 => <2 x i32>, 4 => <4 x i32> }`)
-        //    is pruned before `needs_pre_sota_legalize` so the live 128-bit NEON arm stays native.
+        //    is pruned before `needs_pre_opt_legalize` so the live 128-bit NEON arm stays native.
         {
             let v2 = Ty::vector(Scalar::I32, 2).expect("v2i32");
             let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
@@ -16832,9 +16832,9 @@ mod tests {
 
             let func = b.finish_checked().expect("dead arm finish");
             let verified = verify(func.view()).expect("dead arm verify");
-            let mut opts = crate::SotaRecordAbiOpts::for_machine(machine);
+            let mut opts = crate::OptRecordAbiOpts::for_machine(machine);
             opts.is_hot = true;
-            let (rec, _insts, called, _clob) = crate::emit_sota_record_for_machine_with_abi(
+            let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
                 verified,
                 &NoNames,
                 &crate::RoutinePlaces::NONE,
@@ -17015,7 +17015,7 @@ mod tests {
     }
 
     #[test]
-    fn sota_strips_dead_assume_tree_and_emits_neon_rev_and_masked_const_shifts() {
+    fn opt_strips_dead_assume_tree_and_emits_neon_rev_and_masked_const_shifts() {
         use blaze_lir::Scalar;
 
         let alloc = test_alloc();
@@ -17050,9 +17050,9 @@ mod tests {
 
             let func = b.finish_checked().expect("assume strip finish");
             let verified = verify(func.view()).expect("assume strip verify");
-            let mut opts = crate::SotaRecordAbiOpts::for_machine(machine);
+            let mut opts = crate::OptRecordAbiOpts::for_machine(machine);
             opts.is_hot = true;
-            let (rec, _insts, called, _clob) = crate::emit_sota_record_for_machine_with_abi(
+            let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
                 verified,
                 &NoNames,
                 &crate::RoutinePlaces::NONE,
@@ -17060,7 +17060,7 @@ mod tests {
                 &[],
                 alloc,
             )
-            .expect("sota emit with assume");
+            .expect("opt emit with assume");
             assert_eq!(called, crate::Called::NONE);
             assert!(
                 rec.code.len() <= 24,
@@ -17266,16 +17266,16 @@ mod tests {
             let mut sel_out =
                 super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, alloc)
                     .expect("select_mfunc_ssa must succeed");
-            let collect_call_reloc_targets = |mf: &crate::sota::mfunc::MFunc<'_>| -> [u32; 2] {
+            let collect_call_reloc_targets = |mf: &crate::opt::mfunc::MFunc<'_>| -> [u32; 2] {
                 let mut out = [u32::MAX; 2];
                 let mut n = 0usize;
                 for &blk in mf.block_order.iter() {
                     for i in mf.block_inst_range(blk) {
-                        if matches!(mf.ops[i], crate::sota::mfunc::MOp::Bl) {
+                        if matches!(mf.ops[i], crate::opt::mfunc::MOp::Bl) {
                             let mut cur = mf.note_idx[i];
-                            while cur != crate::sota::mfunc::NO_NOTE {
+                            while cur != crate::opt::mfunc::NO_NOTE {
                                 let note = mf.notes[usize::try_from(cur).unwrap()];
-                                if let crate::sota::mfunc::MNoteKind::Reloc { target, .. } = note.kind {
+                                if let crate::opt::mfunc::MNoteKind::Reloc { target, .. } = note.kind {
                                     out[n] = target;
                                     n += 1;
                                 }
@@ -17541,7 +17541,7 @@ mod tests {
         }
     }
 
-    /// `a64_covers` answers `Yes(Misel)` exactly when `check_misel_subset` accepts (sota/mod.rs),
+    /// `a64_covers` answers `Yes(Misel)` exactly when `check_misel_subset` accepts (opt/mod.rs),
     /// and a refusal after it is `EmitError::Selector`, a hard error. So over every generated
     /// function of both corpora (`random::flat` over the whole integer core, and `pass_input`'s
     /// loops, switches, memory and calls), in both modes (fast mode is the tests' profile and

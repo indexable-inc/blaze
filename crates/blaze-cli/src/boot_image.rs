@@ -79,7 +79,7 @@ impl bstd::error::Why for Ignore {
 /// Magic header for `WarmBootImage` (`BZBI01\0\0`, owned by `blaze_launch`).
 pub(crate) const MAGIC: [u8; 8] = blaze_launch::WARM_BOOT_IMAGE_MAGIC;
 
-/// Binary schema version of `WarmBootImage` (v2 adds per-slot `SLOT_FLAG_SOTA` + header SOTA count/digest).
+/// Binary schema version of `WarmBootImage` (v2 adds per-slot `SLOT_FLAG_OPT` + header opt count/digest).
 pub(crate) const VERSION: u32 = 2;
 
 /// Fixed header length in bytes (multiple of 16).
@@ -94,17 +94,17 @@ pub(crate) const FLAG_HAS_TLS: u32 = 1 << 0;
 /// Header flag: image is a `Closed` prefix image (workspace functions stay stubbed).
 pub(crate) const FLAG_CLOSED_PREFIX: u32 = 1 << 1;
 
-/// Header flag: image embeds one or more SOTA-promoted `CodeRecord`s in place of `-O0` code.
-pub(crate) const FLAG_SOTA_PROMOTED: u32 = 1 << 2;
+/// Header flag: image embeds one or more opt-promoted `CodeRecord`s in place of `-O0` code.
+pub(crate) const FLAG_OPT_PROMOTED: u32 = 1 << 2;
 
-/// Per-slot row flag: slot embeds a SOTA-promoted `CodeRecord` (never armed with a count stub).
-pub(crate) const SLOT_FLAG_SOTA: u32 = 1 << 0;
+/// Per-slot row flag: slot embeds an opt-promoted `CodeRecord` (never armed with a count stub).
+pub(crate) const SLOT_FLAG_OPT: u32 = 1 << 0;
 
-/// Per-slot row flag: slot is verified ineligible for SOTA tier-up (e.g. non-Instance, byte-identical,
-/// or SOTA-skipped), so neither count stubs nor proactive/on-demand tier-up will retry it.
+/// Per-slot row flag: slot is verified ineligible for opt tier-up (e.g. non-Instance, byte-identical,
+/// or opt-skipped), so neither count stubs nor proactive/on-demand tier-up will retry it.
 pub(crate) const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
 
-const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP;
+const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
 
 /// Hard bounds (Rule 18: every table and buffer is bounded).
 pub(crate) const MOST_IMAGE_BYTES: usize = 512 << 20;
@@ -453,14 +453,14 @@ pub(crate) struct SlotEntry {
     /// Offset of relro from `area_start`, or 0 when empty.
     pub(crate) relro_off: u32,
     pub(crate) relro_len: u32,
-    /// Per-slot flags (`SLOT_FLAG_SOTA`).
+    /// Per-slot flags (`SLOT_FLAG_OPT`).
     pub(crate) flags: u32,
 }
 
-/// Deterministic digest over a set of SOTA-promoted `(symbol, record_id)` pairs (sorted ascending),
+/// Deterministic digest over a set of opt-promoted `(symbol, record_id)` pairs (sorted ascending),
 /// returning `[0; 32]` when empty. Shared by `build_image`, `ImageView::read`, and `own_process`
 /// upgrade checks so header comparison is exact.
-pub(crate) fn sota_digest_of(entries: &mut AVec<'_, ([u8; 32], [u8; 32])>) -> [u8; 32] {
+pub(crate) fn opt_digest_of(entries: &mut AVec<'_, ([u8; 32], [u8; 32])>) -> [u8; 32] {
     if entries.is_empty() {
         return [0u8; 32];
     }
@@ -534,8 +534,8 @@ pub(crate) struct Header {
     pub(crate) tls_var_count: u32,
     pub(crate) fix_count: u32,
     pub(crate) unwind_count: u32,
-    pub(crate) sota_slot_count: u32,
-    pub(crate) sota_digest: [u8; 32],
+    pub(crate) opt_slot_count: u32,
+    pub(crate) opt_digest: [u8; 32],
 }
 
 /// Why a `WarmBootImage` could not be built, decoded, verified, or persisted.
@@ -615,9 +615,9 @@ pub(crate) struct DatumInput<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-/// A SOTA-promoted `CodeRecord` that supersedes a symbol's `-O0` record when building `BZBI01`.
+/// An opt-promoted `CodeRecord` that supersedes a symbol's `-O0` record when building `BZBI01`.
 #[derive(Clone, Copy)]
-pub(crate) struct SotaOverride<'a> {
+pub(crate) struct OptOverride<'a> {
     pub(crate) record_id: [u8; 32],
     pub(crate) code_bytes: &'a [u8],
     pub(crate) values: &'a [u8],
@@ -671,7 +671,7 @@ impl<'b> ImageView<'b> {
             return Err(BootImageError::BadVersion { found: version });
         }
         let flags = read_u32(bytes, 12);
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_SOTA_PROMOTED) != 0 {
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED) != 0 {
             return Err(BootImageError::BadFlags { found: flags });
         }
         let mut content_digest = [0u8; 32];
@@ -708,22 +708,22 @@ impl<'b> ImageView<'b> {
             thunks: read_u32(bytes, 172),
             area_start,
         };
-        let sota_slot_count = read_u32(bytes, 176);
-        let reserved_sota = read_u32(bytes, 180);
-        if reserved_sota != 0 || bytes[216..224] != [0u8; 8] {
+        let opt_slot_count = read_u32(bytes, 176);
+        let reserved_opt = read_u32(bytes, 180);
+        if reserved_opt != 0 || bytes[216..224] != [0u8; 8] {
             return Err(BootImageError::BadSection { what: "non-zero reserved header bytes" });
         }
-        let mut sota_digest = [0u8; 32];
-        sota_digest.copy_from_slice(&bytes[184..216]);
-        if sota_slot_count > slot_count {
-            return Err(BootImageError::BadSection { what: "sota_slot_count exceeds slot_count" });
+        let mut opt_digest = [0u8; 32];
+        opt_digest.copy_from_slice(&bytes[184..216]);
+        if opt_slot_count > slot_count {
+            return Err(BootImageError::BadSection { what: "opt_slot_count exceeds slot_count" });
         }
-        let flag_sota = (flags & FLAG_SOTA_PROMOTED) != 0;
-        if flag_sota != (sota_slot_count > 0) {
-            return Err(BootImageError::BadSection { what: "FLAG_SOTA_PROMOTED disagrees with sota_slot_count" });
+        let flag_opt = (flags & FLAG_OPT_PROMOTED) != 0;
+        if flag_opt != (opt_slot_count > 0) {
+            return Err(BootImageError::BadSection { what: "FLAG_OPT_PROMOTED disagrees with opt_slot_count" });
         }
-        if sota_slot_count == 0 && sota_digest != [0u8; 32] {
-            return Err(BootImageError::BadSection { what: "non-zero sota_digest with zero sota_slot_count" });
+        if opt_slot_count == 0 && opt_digest != [0u8; 32] {
+            return Err(BootImageError::BadSection { what: "non-zero opt_digest with zero opt_slot_count" });
         }
 
         let expected = Geometry::for_page_size(usize::try_from(page_size).map_err(|_| BootImageError::Overflow { what: "page_size" })?)?;
@@ -847,8 +847,8 @@ impl<'b> ImageView<'b> {
             tls_var_count,
             fix_count,
             unwind_count,
-            sota_slot_count,
-            sota_digest,
+            opt_slot_count,
+            opt_digest,
         };
         let view = ImageView { bytes, header, area_bytes, data_bytes, slots, statics, outside, outside_text, tls_vars, fixes, unwind_spans };
 
@@ -856,7 +856,7 @@ impl<'b> ImageView<'b> {
         if view.slot(0).symbol != entry_symbol {
             return Err(BootImageError::BadSection { what: "slot 0 symbol does not match entry_symbol" });
         }
-        let mut counted_sota_slots = 0u32;
+        let mut counted_opt_slots = 0u32;
         for i in 0..n_slots {
             let s = view.slot(i);
             let row_base = i * SLOT_ROW_LEN;
@@ -875,15 +875,15 @@ impl<'b> ImageView<'b> {
                 if s.relro_len > 0 && relro_end > u64::from(area_bytes_len) {
                     return Err(BootImageError::BadSection { what: "slot relro past area_bytes_len" });
                 }
-                if (s.flags & SLOT_FLAG_SOTA) != 0 {
-                    counted_sota_slots = counted_sota_slots.saturating_add(1);
+                if (s.flags & SLOT_FLAG_OPT) != 0 {
+                    counted_opt_slots = counted_opt_slots.saturating_add(1);
                 }
             } else if (s.flags & SLOT_FLAGS_KNOWN) != 0 {
                 return Err(BootImageError::BadSection { what: "slot tier-up flag set on stubbed slot" });
             }
         }
-        if counted_sota_slots != sota_slot_count {
-            return Err(BootImageError::BadSection { what: "sota_slot_count does not match SLOT_FLAG_SOTA rows" });
+        if counted_opt_slots != opt_slot_count {
+            return Err(BootImageError::BadSection { what: "opt_slot_count does not match SLOT_FLAG_OPT rows" });
         }
         for i in 0..n_statics {
             let st = view.static_entry(i)?;
@@ -1580,20 +1580,20 @@ pub(crate) fn build_image(
     }
 
     // 6. Encode header + all sections canonically, then stamp BLAKE3 digest in [16..48].
-    let mut sota_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+    let mut opt_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
     for s in slot_list.iter() {
-        if s.code_off != NONE_U32 && (s.flags & SLOT_FLAG_SOTA) != 0 {
-            sota_entries.push((s.symbol, s.record_id));
+        if s.code_off != NONE_U32 && (s.flags & SLOT_FLAG_OPT) != 0 {
+            opt_entries.push((s.symbol, s.record_id));
         }
     }
-    let sota_slot_count = u32::try_from(sota_entries.len()).map_err(|_| BootImageError::Overflow { what: "sota_slot_count" })?;
-    let sota_digest = sota_digest_of(&mut sota_entries);
-    let has_sota_slots = sota_slot_count > 0;
+    let opt_slot_count = u32::try_from(opt_entries.len()).map_err(|_| BootImageError::Overflow { what: "opt_slot_count" })?;
+    let opt_digest = opt_digest_of(&mut opt_entries);
+    let has_opt_slots = opt_slot_count > 0;
 
     let start_pos = out.len();
     let flags = (if has_tls { FLAG_HAS_TLS } else { 0 })
         | (if closed_prefix { FLAG_CLOSED_PREFIX } else { 0 })
-        | (if has_sota_slots { FLAG_SOTA_PROMOTED } else { 0 });
+        | (if has_opt_slots { FLAG_OPT_PROMOTED } else { 0 });
 
     let to_u32 = |v: usize, what: &'static str| u32::try_from(v).map_err(|_| BootImageError::Overflow { what });
     let header_words = [
@@ -1638,10 +1638,10 @@ pub(crate) fn build_image(
     for w in meta_words {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    // [176..224]: SOTA header summary (count + reserved + 32-byte digest + 8-byte reserved).
-    out.extend_from_slice(&sota_slot_count.to_le_bytes());
+    // [176..224]: opt header summary (count + reserved + 32-byte digest + 8-byte reserved).
+    out.extend_from_slice(&opt_slot_count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&sota_digest);
+    out.extend_from_slice(&opt_digest);
     out.extend_from_slice(&[0u8; 8]);
     debug_assert_eq!(out.len() - start_pos, HEADER_LEN);
 
@@ -2027,19 +2027,19 @@ pub(crate) fn build_from_groups<'g, 'a, 'o, F: Front, I: Iterator<Item = Group<'
     alloc: Alloc<'a>,
     out: &mut AVec<'o, u8>,
 ) -> Result<bool, BootImageError> {
-    build_from_groups_with_sota(head, groups, front, store, None, None, geometry, closed_prefix, alloc, out)
+    build_from_groups_with_opt(head, groups, front, store, None, None, geometry, closed_prefix, alloc, out)
 }
 
-/// Like [`build_from_groups`], preferring any SOTA-promoted `CodeRecord` in `sota` over the
-/// group's `-O0` record so subsequent runs mmap-boot straight into SOTA machine code, and marking
+/// Like [`build_from_groups`], preferring any opt-promoted `CodeRecord` in `opt` over the
+/// group's `-O0` record so subsequent runs mmap-boot straight into opt machine code, and marking
 /// verified non-tierable symbols in `no_tierup` with [`SLOT_FLAG_NO_TIERUP`].
-#[expect(clippy::too_many_arguments, reason = "image builder with optional SOTA record overrides")]
-pub(crate) fn build_from_groups_with_sota<'g, 'a, 'o, F: Front, I: Iterator<Item = Group<'g>>>(
+#[expect(clippy::too_many_arguments, reason = "image builder with optional opt record overrides")]
+pub(crate) fn build_from_groups_with_opt<'g, 'a, 'o, F: Front, I: Iterator<Item = Group<'g>>>(
     head: StartHead,
     groups: I,
     front: &F,
     store: &dyn CodeStore,
-    sota: Option<&ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>>>,
+    opt: Option<&ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>>>,
     no_tierup: Option<&ByHash<[u8; 32], (), Alloc<'_>>>,
     geometry: Geometry,
     closed_prefix: bool,
@@ -2061,14 +2061,14 @@ pub(crate) fn build_from_groups_with_sota<'g, 'a, 'o, F: Front, I: Iterator<Item
     let mut staged: AVec<'_, StagedGroup<'_>> = Vec::new_in(alloc);
     for group in groups {
         let code = group.code;
-        let (record_id, code_bytes, values, slot_flags) = if let Some(promoted) = sota.and_then(|map| map.get(&code.symbol.0))
+        let (record_id, code_bytes, values, slot_flags) = if let Some(promoted) = opt.and_then(|map| map.get(&code.symbol.0))
             && blaze_blake3::hash(promoted.code_bytes) == promoted.record_id
         {
             (
                 promoted.record_id,
                 Vec::from_slice_in(promoted.code_bytes, alloc),
                 Vec::from_slice_in(promoted.values, alloc),
-                SLOT_FLAG_SOTA,
+                SLOT_FLAG_OPT,
             )
         } else {
             let Some(entry) = entry_of(store, code.key).map_err(BootImageError::Store)? else {
@@ -2150,18 +2150,18 @@ pub(crate) fn build_from_today_groups<F: Front>(
     alloc: Alloc<'_>,
     out: &mut AVec<'_, u8>,
 ) -> Result<bool, BootImageError> {
-    build_from_today_groups_with_sota(head, groups, front, store, None, None, geometry, closed_prefix, alloc, out)
+    build_from_today_groups_with_opt(head, groups, front, store, None, None, geometry, closed_prefix, alloc, out)
 }
 
-/// Like [`build_from_today_groups`], preferring any SOTA-promoted `CodeRecord` in `sota` and
+/// Like [`build_from_today_groups`], preferring any opt-promoted `CodeRecord` in `opt` and
 /// marking verified non-tierable symbols in `no_tierup` with [`SLOT_FLAG_NO_TIERUP`].
-#[expect(clippy::too_many_arguments, reason = "closed-prefix image builder with optional SOTA record overrides")]
-pub(crate) fn build_from_today_groups_with_sota<F: Front>(
+#[expect(clippy::too_many_arguments, reason = "closed-prefix image builder with optional opt record overrides")]
+pub(crate) fn build_from_today_groups_with_opt<F: Front>(
     head: StartHead,
     groups: &[TodayGroup<'_>],
     front: &F,
     store: &dyn CodeStore,
-    sota: Option<&ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>>>,
+    opt: Option<&ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>>>,
     no_tierup: Option<&ByHash<[u8; 32], (), Alloc<'_>>>,
     geometry: Geometry,
     closed_prefix: bool,
@@ -2182,14 +2182,14 @@ pub(crate) fn build_from_today_groups_with_sota<F: Front>(
     for group in groups {
         let code = group.code();
         let view = group.view();
-        let (record_id, code_bytes, values, slot_flags) = if let Some(promoted) = sota.and_then(|map| map.get(&code.symbol.0))
+        let (record_id, code_bytes, values, slot_flags) = if let Some(promoted) = opt.and_then(|map| map.get(&code.symbol.0))
             && blaze_blake3::hash(promoted.code_bytes) == promoted.record_id
         {
             (
                 promoted.record_id,
                 Vec::from_slice_in(promoted.code_bytes, alloc),
                 Vec::from_slice_in(promoted.values, alloc),
-                SLOT_FLAG_SOTA,
+                SLOT_FLAG_OPT,
             )
         } else {
             let Some(entry) = entry_of(store, code.key).map_err(BootImageError::Store)? else {
@@ -2391,7 +2391,7 @@ pub(crate) fn materialize_file(
 }
 
 /// Atomically replaces the materialized `.bzbi` file for `key` (e.g. when upgrading a `-O0` image
-/// to embed newly SOTA-promoted `CodeRecord`s); existing `mmap` readers keep their prior inode.
+/// to embed newly opt-promoted `CodeRecord`s); existing `mmap` readers keep their prior inode.
 pub(crate) fn materialize_file_replace(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
@@ -2712,7 +2712,7 @@ mod tests {
     }
 
     #[test]
-    fn sota_override_supersedes_o0_and_sets_flag() {
+    fn opt_override_supersedes_o0_and_sets_flag() {
         use blaze_ladder::code_records::{CodeClass, MemoryStore};
         use crate::run_parent::{Gate, ParentError, Publication, Start};
         use crate::start_list::{Group, Row};
@@ -2786,12 +2786,12 @@ mod tests {
         o0_hot.seal().expect("o0 hot").encode(&mut o0_hot_bytes);
         let o0_hot_id = blaze_blake3::hash(&o0_hot_bytes);
 
-        let mut sota_hot = CodeRecord::new_in(alloc);
-        sota_hot.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
-        sota_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let mut sota_hot_bytes = Vec::new_in(alloc);
-        sota_hot.seal().expect("sota hot").encode(&mut sota_hot_bytes);
-        let sota_hot_id = blaze_blake3::hash(&sota_hot_bytes);
+        let mut opt_hot = CodeRecord::new_in(alloc);
+        opt_hot.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
+        opt_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        let mut opt_hot_bytes = Vec::new_in(alloc);
+        opt_hot.seal().expect("opt hot").encode(&mut opt_hot_bytes);
+        let opt_hot_id = blaze_blake3::hash(&opt_hot_bytes);
 
         let mut o0_cold = CodeRecord::new_in(alloc);
         o0_cold.code.extend_from_slice(&0xd280_0020u32.to_le_bytes()); // mov x0, #1
@@ -2824,46 +2824,46 @@ mod tests {
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
 
-        let mut sota_map: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-        sota_map.insert(
+        let mut opt_map: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+        opt_map.insert(
             hot_sym,
-            SotaOverride {
-                record_id: sota_hot_id,
-                code_bytes: sota_hot_bytes.as_slice(),
+            OptOverride {
+                record_id: opt_hot_id,
+                code_bytes: opt_hot_bytes.as_slice(),
                 values: &[],
             },
         );
 
         let mut img = Vec::new_in(alloc);
-        let built = build_from_groups_with_sota(
+        let built = build_from_groups_with_opt(
             head,
             groups.iter().copied(),
             &DummyFront,
             &store,
-            Some(&sota_map),
+            Some(&opt_map),
             None,
             geom,
             false,
             alloc,
             &mut img,
         )
-        .expect("build with sota");
+        .expect("build with opt");
         assert!(built);
-        let view = ImageView::verify(&img).expect("verify sota BZBI01");
-        assert_ne!(view.header.flags & FLAG_SOTA_PROMOTED, 0, "FLAG_SOTA_PROMOTED must be set");
-        assert_eq!(view.header.sota_slot_count, 1, "sota_slot_count must equal 1");
-        assert_ne!(view.header.sota_digest, [0u8; 32], "sota_digest must be populated");
+        let view = ImageView::verify(&img).expect("verify opt BZBI01");
+        assert_ne!(view.header.flags & FLAG_OPT_PROMOTED, 0, "FLAG_OPT_PROMOTED must be set");
+        assert_eq!(view.header.opt_slot_count, 1, "opt_slot_count must equal 1");
+        assert_ne!(view.header.opt_digest, [0u8; 32], "opt_digest must be populated");
         assert_eq!(view.slot(0).symbol, hot_sym);
-        assert_eq!(view.slot(0).record_id, sota_hot_id, "hot symbol must embed SOTA record_id");
-        assert_ne!(view.slot(0).flags & SLOT_FLAG_SOTA, 0, "hot slot must carry SLOT_FLAG_SOTA");
+        assert_eq!(view.slot(0).record_id, opt_hot_id, "hot symbol must embed opt record_id");
+        assert_ne!(view.slot(0).flags & SLOT_FLAG_OPT, 0, "hot slot must carry SLOT_FLAG_OPT");
         assert_eq!(
             &view.area_bytes()[0..4],
             &0xd280_0540u32.to_le_bytes(),
-            "hot symbol must embed SOTA machine code bytes",
+            "hot symbol must embed opt machine code bytes",
         );
         assert_eq!(view.slot(1).symbol, cold_sym);
         assert_eq!(view.slot(1).record_id, o0_cold_id, "cold symbol stays on -O0 record");
-        assert_eq!(view.slot(1).flags & SLOT_FLAG_SOTA, 0, "cold slot must NOT carry SLOT_FLAG_SOTA");
+        assert_eq!(view.slot(1).flags & SLOT_FLAG_OPT, 0, "cold slot must NOT carry SLOT_FLAG_OPT");
     }
 
     #[test]

@@ -373,8 +373,8 @@ pub extern \"C\" fn main() -> i32 {
 /// Shape of `sha2::Sha512VarCore::finalize_variable_core` calling
 /// `block_buffer::BlockBuffer::len128_padding_be(&mut self, data_len: u128, compress: impl FnMut(&[u8; 16]))`:
 /// with overflow checks enabled, the caller's checked `u128` arithmetic falls back to `Reference`
-/// while `len128_padding_be` compiles on `Sota`. On macOS arm64, `data_len: u128` sits in `x1:x2`
-/// and `compress` in `x3`; before unifying `Sota` onto `crate::pass::Regs`, `Sota` aligned `u128`
+/// while `len128_padding_be` compiles on `Optimizer`. On macOS arm64, `data_len: u128` sits in `x1:x2`
+/// and `compress` in `x3`; before unifying `Optimizer` onto `crate::pass::Regs`, `Optimizer` aligned `u128`
 /// to `x2:x3` and read garbage from `x4` as `compress` (SIGSEGV).
 /// Result: state starts at 7, adds `pos` (3) + low byte of `bit_len` (`8 * (3 + 128 * 2) = 2072`,
 /// `2072 & 0xff = 24`) + high word check (0) = `7 + 3 + 24 = 34`.

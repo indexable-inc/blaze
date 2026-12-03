@@ -154,7 +154,7 @@ See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#whe
 ## own-the-language (rule 55)
 
 blaze vertically owns and may freely modify **ANY layer of the stack**: language, type system,
-pinned nightly (`std`/`core`/`alloc`), `bstd`, MIR/LIR, ABI, JIT/SOTA optimizer, runtime, builder,
+pinned nightly (`std`/`core`/`alloc`), `bstd`, MIR/LIR, ABI, JIT/opt optimizer, runtime, builder,
 and CLI/REPL/MCP — so the limits of stable Rust, upstream `std`, and rustc's unfinished features are
 NEVER blaze's limits. Never ship band-aid or incremental workarounds when the end-design is cleaner,
 and never default to heavy external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs

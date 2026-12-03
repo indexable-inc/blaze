@@ -1896,7 +1896,7 @@ fn closure_fn_ptr_param_shared_late_return_and_borrow_soundness() {
     );
 }
 
-/// Regression & soundness test for `crates/blaze-emit/src/sota/isel.rs`:
+/// Regression & soundness test for `crates/blaze-emit/src/opt/isel.rs`:
 /// `|cb: fn(&'static S)| { ... }` with `WrittenRegion::Static` on an input slot:
 /// - POSITIVE: calling `cb(get_static())` where `get_static() -> &'static S` passes borrowck.
 /// - NEGATIVE (borrow soundness): calling `cb(&local)` where `local` is a stack local MUST be

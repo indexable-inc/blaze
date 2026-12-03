@@ -1259,11 +1259,11 @@ mod tests {
 
     use super::{MEmitter, gpr, gpr_sp, to_idx, vec};
     use crate::enc::{self, Barrier, Size};
-    use crate::sota::mfunc::{
+    use crate::opt::mfunc::{
         DEFAULT_RET_LIVE_GPRS, MCond, MFuncOpts, MReg, MemSize, PReg, RelocAt, TableAdrAt, TrapAt,
         UnwindAt,
     };
-    use crate::sota::msched::TargetModel;
+    use crate::opt::msched::TargetModel;
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()

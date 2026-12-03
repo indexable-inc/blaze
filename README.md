@@ -62,9 +62,9 @@ commands are not blaze's yet.
 blaze keeps what it compiled as records written once and read in place, with no cargo or rustc
 under it and no daemon. After an edit it compiles only the functions you changed and links the
 program again with its own linker. Across the stack — from streaming lex/parse and single-pass
-linting to its native Sota AArch64 backend — blaze targets Apple Silicon and Linux ARM64 with
+linting to its native Optimizer (`opt`) AArch64 backend — blaze targets Apple Silicon and Linux ARM64 with
 **ARM64 NEON** SIMD ([plan.md](docs/plan.md),
-[sota-a64-architecture.md](docs/plan/design/sota-a64-architecture.md)).
+[opt-a64-architecture.md](docs/plan/design/opt-a64-architecture.md)).
 
 ## Good to know
 
@@ -85,7 +85,7 @@ All the details: [what works and what doesn't yet](docs/usage.md#what-works-and-
 - [Install](docs/install.md): requirements, crates.io, Nix
 - [Using blaze](docs/usage.md): day to day, making plain `cargo build` use blaze
 - [How it works](docs/plan.md): the plan of blaze v2, and a map of its crates
-- [AArch64 & NEON backend](docs/plan/design/sota-a64-architecture.md): Sota native codegen and Apple Silicon results
+- [AArch64 & NEON backend](docs/plan/design/opt-a64-architecture.md): Optimizer (`opt`) native codegen and Apple Silicon results
 - [CI runner](docs/plan.md) and [roadmap](docs/plan.md): where blaze is going
 - [Contributing](docs/contributing.md)
 

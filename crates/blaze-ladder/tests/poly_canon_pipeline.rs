@@ -1294,11 +1294,11 @@ pub extern "C-unwind" fn main() -> u64 {
 /// Regression test for the `slot 4383` / `Failure::Unresolved` bug:
 /// When Tier-0 `-O0` (`BuildSink::Entry`) canonicalizes `outer<&Foo>` -> `outer<&()>` via
 /// `prepare_poly_instance_reuse` (declaring `inner<&()>` in `Walk`, NOT `inner<&Foo>`), Tier-1
-/// SOTA `LowerAndOptimize` (`Maker::build_lir_with_reach_in` -> `BuildSink::Lir`) MUST apply the
+/// opt `LowerAndOptimize` (`Maker::build_lir_with_reach_in` -> `BuildSink::Lir`) MUST apply the
 /// identical canonical `rep_instance` substitution so its emitted `Outside::Func` symbols are a
 /// subset of Tier-0's declared `Walk` symbols (NEVER emitting undeclared `inner<&Foo>`).
 #[test]
-fn build_lir_matches_entry_canonical_callees_preventing_unresolved_sota_slots() {
+fn build_lir_matches_entry_canonical_callees_preventing_unresolved_opt_slots() {
     use blaze_ladder::body_ids::{DeclaredList, Grant};
     use blaze_ladder::front2::program::lazy::SharedLazyFront;
     use blaze_ladder::run::make_one::BuiltCallee;

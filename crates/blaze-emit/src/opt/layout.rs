@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Unified, deterministic, SoA **`BlockFreq` + Newell–Pupyrev `Ext-TSP` Basic-Block Layout Engine**
-//! for `TierName::Sota` (shared by AArch64 and x86-64 emitters).
+//! for `TierName::Optimizer` (shared by AArch64 and x86-64 emitters).
 //!
 //! Replaces both `isel.rs::compute_hot_emit_layout` and
 //! `release_opts.rs::{compute_block_order, hoist_multi_pred_br_latches}` with a single

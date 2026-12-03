@@ -17,7 +17,7 @@
 //! - Indexed TLS fast-path + slow-path matching `blaze-emit/src/pass/tls_index.rs` and
 //!   `blaze_code::tls`.
 //! - `TailCall`/`TailCallIndirect` emitted as LLVM `musttail call` (never silently degraded).
-//! - Unsplit coroutine ops (`Suspend`/`Cancelled`) and Sota-only `Conv::BlazeResult` refused
+//! - Unsplit coroutine ops (`Suspend`/`Cancelled`) and Optimizer-only `Conv::BlazeResult` refused
 //!   with typed [`LowerError`] variants (Rule 3).
 
 #![blaze::sans_io]

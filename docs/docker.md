@@ -63,7 +63,7 @@ fall back to `--security-opt seccomp=unconfined` where a managed runner requires
 4. **Standalone executable export (`blaze build --aot-experimental -o /out/app`)** — Default
    `blaze build` (`--jit`) emits a slot-based JIT launcher that reads records from `BLAZE_HOME`.
    For a minimal container that ships neither blaze nor its store, pass `--aot-experimental` (and
-   optionally `--opt-all` to optimize all functions with Sota instead of hot/PGO paths only) and
+   optionally `--opt-all` to optimize all functions with Optimizer instead of hot/PGO paths only) and
    `-o /out/app` (`crates/blaze-cli-spec/src/blaze_app.rs`).
 5. **Minimal runtime stage (`gcr.io/distroless/cc-debian12:nonroot`)** — Copies only `/out/app`
    into a non-root distroless image with glibc and `libgcc_s` (no shell, no blaze, no toolchain).

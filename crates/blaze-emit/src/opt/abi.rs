@@ -76,7 +76,7 @@ const C_ABI_PRESERVED: RegSet = RegSet(0x1ff8_0000 | (0x0000_ff00u64 << 32));
 /// registers (`v0..=v31`).
 const COLD_PRESERVE_ALL_BASE: RegSet = RegSet(0x1ffb_ffff | (0xffff_ffffu64 << 32));
 
-/// Default scratch GPR allocation order matching `sota::regalloc`'s caller-saved GPR pool
+/// Default scratch GPR allocation order matching `opt::regalloc`'s caller-saved GPR pool
 /// (`x9..x15`, `x8`, `x0..x7`).
 const DEFAULT_SCRATCH_GPR_ORDER: [u8; 16] =
     [9, 10, 11, 12, 13, 14, 15, 8, 0, 1, 2, 3, 4, 5, 6, 7];

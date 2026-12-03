@@ -1,8 +1,8 @@
-//! Whole-Program / Module-Level SOTA Compilation (`ThinLTO` + Cross-Function Priority Inlining
+//! Whole-Program / Module-Level Optimizing Compilation (`ThinLTO` + Cross-Function Priority Inlining
 //! + Bottom-Up IPRA + Direct `Branch26` / `GotSlot` Native AArch64 Emission).
 //!
-//! Connects `blaze_lir::lto::lto_optimize_module` directly to `Sota`'s mid-end optimization stack
-//! and IPRA-aware AArch64 backend (`isel::emit_sota_a64_with_ipra`) in one canonical sans-IO home:
+//! Connects `blaze_lir::lto::lto_optimize_module` directly to `Optimizer`'s mid-end optimization stack
+//! and IPRA-aware AArch64 backend (`isel::emit_opt_a64_with_ipra`) in one canonical sans-IO home:
 //!
 //! 1. Builds the intra-module call graph and runs deterministic bottom-up Tarjan SCC ThinLTO
 //!    (`lto_optimize_module`): pre-inline SROA/propagate/DCE, priority-guided cross-function
@@ -10,7 +10,7 @@
 //!    PGO [`SiteWeights`], and post-inline SROA/propagate/DCE across spliced boundaries.
 //! 2. Resolves transitive multi-level [`ImportedRef`]s back to their originating body's [`Names`]
 //!    without cloning or duplicating external reference tables.
-//! 3. Runs the full `Sota` mid-end optimization pipeline on every body (`Aegraph` fixpoint, BCE,
+//! 3. Runs the full `Optimizer` mid-end optimization pipeline on every body (`Aegraph` fixpoint, BCE,
 //!    unswitch, if-convert, memory LICM/DSE, loop fusion, interchange/tiling, 4× NEON / memchr /
 //!    IV-div / SLP / 4× scalar unroll / rotate, dispatch tail-dup, optional e-graph superopt,
 //!    DAG scheduling, cold-block sinking).
@@ -26,8 +26,8 @@ use blaze_lir::{
     func::{FnAttrs, RefId, RefKind},
     inline::{ImportedRef, InlinePolicy, SiteWeights},
     lto::{
-        IndirectProfiles, ModuleBody, NoIndirectProfiles, OptimizedBody, SotaLtoOpts,
-        lto_optimize_module_sota, tarjan_sccs,
+        IndirectProfiles, ModuleBody, NoIndirectProfiles, OptimizedBody, OptLtoOpts,
+        lto_optimize_module_opt, tarjan_sccs,
     },
     simplify::RegBudget,
     superopt::SuperoptOpts,
@@ -42,14 +42,14 @@ use blaze_tier::{
 };
 
 use super::{
-    CallMode, Sota,
+    CallMode, Optimizer,
     abi::{AbiFnInput, CallConvKind, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     bolt::{BoltCallEdge, BoltFn, BoltLayoutStats, BoltOpts, PlacedFn, pack_module_pages},
-    MidendError, MidendPass, Plant, Staged, isel, optimize_sota_midend,
+    MidendError, MidendPass, Plant, Staged, isel, optimize_opt_midend,
     regalloc::ScratchOrder,
 };
 
-/// One input function in a whole-program / crate SOTA compilation batch.
+/// One input function in a whole-program / crate optimizing compilation batch.
 #[derive(Clone, Copy)]
 pub struct ModuleFn<'a> {
     pub symbol: Symbol,
@@ -67,7 +67,7 @@ pub struct ModuleDatum<'a> {
 
 /// Configuration for [`compile_module_a64`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
-pub struct SotaModuleOpts {
+pub struct OptModuleOpts {
     pub machine: Machine,
     pub call_mode: CallMode,
     pub policy: InlinePolicy,
@@ -78,7 +78,7 @@ pub struct SotaModuleOpts {
     pub min_devirt_hit_percent: u8,
 }
 
-impl SotaModuleOpts {
+impl OptModuleOpts {
     /// Release AOT export defaults (`DirectBl`, aggressive cross-function inlining, superopt, NEON).
     pub const fn for_export(machine: Machine) -> Self {
         Self {
@@ -133,7 +133,7 @@ pub struct CompiledModuleFn<'a> {
 }
 
 /// Whole-module compilation summary & emitted records from [`compile_module_a64`].
-pub struct SotaModuleOut<'a> {
+pub struct OptModuleOut<'a> {
     pub functions: Vec<CompiledModuleFn<'a>, Alloc<'a>>,
     pub scc_count: usize,
     pub total_inlined_bodies: usize,
@@ -384,7 +384,7 @@ fn direct_callee_idx(
 }
 
 /// Compiles a whole module of verified LIR functions through `ThinLTO` whole-program CHA/PIC
-/// devirtualization, cross-function inlining (`lto_optimize_module_sota`), `Sota`'s full mid-end
+/// devirtualization, cross-function inlining (`lto_optimize_module_opt`), `Optimizer`'s full mid-end
 /// optimization pipeline, and bottom-up IPRA AArch64 code generation.
 ///
 /// No fallback (rule 3): a failed inlining, a mid-end pass that fails or breaks verify, and a
@@ -393,25 +393,25 @@ fn direct_callee_idx(
 pub fn compile_module_a64<'a, 'f>(
     fns: &[ModuleFn<'f>],
     weights: &dyn SiteWeights,
-    opts: SotaModuleOpts,
+    opts: OptModuleOpts,
     alloc: Alloc<'a>,
-) -> Result<SotaModuleOut<'a>, TierError> {
+) -> Result<OptModuleOut<'a>, TierError> {
     compile_module_a64_with_profiles(fns, &[], weights, &NoIndirectProfiles, opts, alloc)
 }
 
-/// Whole-module SOTA compilation with explicit vtable/static [`ModuleDatum`]s and `BPG1`
+/// Whole-module optimizing compilation with explicit vtable/static [`ModuleDatum`]s and `BPG1`
 /// [`IndirectProfiles`] driving closed-world CHA and profile-guided PIC devirtualization.
 pub fn compile_module_a64_with_profiles<'a, 'f>(
     fns: &[ModuleFn<'f>],
     datums: &[ModuleDatum<'f>],
     weights: &dyn SiteWeights,
     indirect: &dyn IndirectProfiles,
-    opts: SotaModuleOpts,
+    opts: OptModuleOpts,
     alloc: Alloc<'a>,
-) -> Result<SotaModuleOut<'a>, TierError> {
+) -> Result<OptModuleOut<'a>, TierError> {
     if opts.machine.arch != Arch::Arm64 {
         return Err(TierError::Refused {
-            tier: TierName::Sota,
+            tier: TierName::Optimizer,
             inst: None,
             what: "compile_module_a64 requires Arch::Arm64",
         });
@@ -419,10 +419,10 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     let n = fns.len();
     let input_bodies = InputBodies::new(fns, datums, alloc);
 
-    // 1. Whole-program SOTA ThinLTO (`lto_optimize_module_sota`): Closed-World CHA + BPG1 PIC
+    // 1. Whole-program optimizing ThinLTO (`lto_optimize_module_opt`): Closed-World CHA + BPG1 PIC
     //    devirtualization, bottom-up Tarjan SCC priority-guided cross-function inlining honoring
     //    `FnAttrs` & PGO weights, self-TCE, and post-inline SROA/aegraph/BCE/memopt.
-    //    Per-function vectorization/unrolling/superopt run in Step 2 (`optimize_sota_midend`) so
+    //    Per-function vectorization/unrolling/superopt run in Step 2 (`optimize_opt_midend`) so
     //    each pass reports its exact `MidendPass` and loops are never double-unrolled.
     let mut mod_bodies: Vec<ModuleBody<Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
     for f in fns {
@@ -431,7 +431,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
             func: f.func.view().to_func_in(alloc),
         });
     }
-    let lto_opts = SotaLtoOpts {
+    let lto_opts = OptLtoOpts {
         reg_budget: RegBudget::AARCH64,
         max_aegraph_rounds: opts.max_rounds.min(1),
         min_devirt_hit_percent: opts.min_devirt_hit_percent,
@@ -439,7 +439,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
         scalar_unroll: false,
         superopt: None,
     };
-    let lto = lto_optimize_module_sota(
+    let lto = lto_optimize_module_opt(
         mod_bodies,
         &input_bodies,
         weights,
@@ -449,22 +449,22 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
         alloc,
     )
     .map_err(|error| TierError::Pass {
-        tier: TierName::Sota,
+        tier: TierName::Optimizer,
         pass: MidendPass::LtoOptimizeModule.as_str(),
         error,
     })?;
 
-    // 2. Run full Sota per-function mid-end optimization pipeline on every post-inline body,
+    // 2. Run full opt per-function mid-end optimization pipeline on every post-inline body,
     //    each verified once here (an inlined body that is not LIR is the inliner's miscompile)
     //    and once per pass output taken; emission reads that proof.
     let mut opt_funcs: Vec<Staged<'_, 'a>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
     for body in lto.bodies.iter() {
         let inlined = verify_in(body.func.view(), alloc).map_err(|why| TierError::PassBrokeVerify {
-            tier: TierName::Sota,
+            tier: TierName::Optimizer,
             pass: MidendPass::LtoOptimizeModule.as_str(),
             why,
         })?;
-        let staged = optimize_sota_midend(
+        let staged = optimize_opt_midend(
             inlined,
             opts.machine,
             opts.max_rounds,
@@ -516,7 +516,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
         }
         adj.truncate(w);
         let adj_len = u32::try_from(adj.len()).map_err(|_| TierError::Refused {
-            tier: TierName::Sota,
+            tier: TierName::Optimizer,
             inst: None,
             what: "module call graph exceeded u32",
         })?;
@@ -621,7 +621,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
         let comp = emit_sccs.component(scc_idx);
         for &node in comp {
             let idx = usize::try_from(node).map_err(|_| TierError::Refused {
-                tier: TierName::Sota,
+                tier: TierName::Optimizer,
                 inst: None,
                 what: "module SCC node index overflow",
             })?;
@@ -632,7 +632,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
                 by_sym: &input_bodies.by_sym,
             };
             let opt_func = opt_funcs.get(idx).ok_or(TierError::Refused {
-                tier: TierName::Sota,
+                tier: TierName::Optimizer,
                 inst: None,
                 what: "missing module function",
             })?;
@@ -661,7 +661,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
             });
             let preserve_all_cold = fn_plan.is_some_and(|p| p.conv == CallConvKind::ColdPreserveAll);
 
-            let emit_res = isel::emit_sota_a64_with_abi(
+            let emit_res = isel::emit_opt_a64_with_abi(
                 view,
                 &names,
                 opts.call_mode,
@@ -701,7 +701,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
             let sym = fns
                 .get(idx)
                 .ok_or(TierError::Refused {
-                    tier: TierName::Sota,
+                    tier: TierName::Optimizer,
                     inst: None,
                     what: "missing module function symbol",
                 })?
@@ -721,7 +721,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     let mut functions: Vec<CompiledModuleFn<'a>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
     for slot in compiled {
         let compiled_fn = slot.ok_or(TierError::Refused {
-            tier: TierName::Sota,
+            tier: TierName::Optimizer,
             inst: None,
             what: "module function omitted during compilation",
         })?;
@@ -794,7 +794,7 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     page_order.extend_from_slice(&layout_plan.hot_order);
     page_order.extend_from_slice(&layout_plan.cold_order);
 
-    Ok(SotaModuleOut {
+    Ok(OptModuleOut {
         functions,
         scc_count: lto.scc_count,
         total_inlined_bodies: lto.total_inlined_bodies,
@@ -805,9 +805,9 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     })
 }
 
-impl Sota {
+impl Optimizer {
     /// Whole-program / crate optimizing compilation: runs bottom-up ThinLTO cross-function
-    /// inlining + full `Sota` mid-end optimization + IPRA native AArch64 emission across `fns`.
+    /// inlining + full `Optimizer` mid-end optimization + IPRA native AArch64 emission across `fns`.
     pub fn compile_module_a64<'a, 'f>(
         &self,
         fns: &[ModuleFn<'f>],
@@ -815,8 +815,8 @@ impl Sota {
         machine: Machine,
         policy: InlinePolicy,
         alloc: Alloc<'a>,
-    ) -> Result<SotaModuleOut<'a>, TierError> {
-        let opts = SotaModuleOpts {
+    ) -> Result<OptModuleOut<'a>, TierError> {
+        let opts = OptModuleOpts {
             machine,
             call_mode: self.call_mode,
             policy,
@@ -842,7 +842,7 @@ mod tests {
     use blaze_own::Alloc;
     use blaze_tier::{Arch, CallClobbers, Machine, Named, Names, Os, Outside, RelocKind, RoutinePlaces};
 
-    use super::{ModuleFn, SotaModuleOpts, compile_module_a64};
+    use super::{ModuleFn, OptModuleOpts, compile_module_a64};
 
     const MAC_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: Machine::LSE };
 
@@ -872,16 +872,16 @@ mod tests {
     #[test]
     fn for_export_inlines_three_layer_pipeline_and_vectorizes_loop() {
         let alloc = test_alloc();
-        let opts = SotaModuleOpts::for_export(MAC_ARM64);
+        let opts = OptModuleOpts::for_export(MAC_ARM64);
         assert_eq!(opts.policy.cost_threshold, 75);
         assert_eq!(opts.policy.max_callee_insts, 192);
         assert_eq!(opts.policy.hot_multiplier, 4);
         assert_eq!(opts.policy.max_depth, 8);
         assert_eq!(opts.policy.max_growth, 1024);
 
-        let sym_transform = Symbol::of_name("sota_mod_test::helper_transform");
-        let sym_combine = Symbol::of_name("sota_mod_test::helper_combine");
-        let sym_main = Symbol::of_name("sota_mod_test::main_loop");
+        let sym_transform = Symbol::of_name("opt_mod_test::helper_transform");
+        let sym_combine = Symbol::of_name("opt_mod_test::helper_combine");
+        let sym_main = Symbol::of_name("opt_mod_test::main_loop");
 
         // 1. helper_transform(x: i32) -> i32 { (x * 5) ^ 7 }
         let mut bt = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -990,7 +990,7 @@ mod tests {
         ];
 
         let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
-            .expect("whole-module SOTA export compilation succeeds");
+            .expect("whole-module opt export compilation succeeds");
         assert_eq!(out.functions.len(), 3);
         assert!(out.total_inlined_bodies >= 2, "expected both helper layers to inline");
 
@@ -1005,7 +1005,7 @@ mod tests {
             !decode_words(&main_out.emitted.code).any(|w| (w & 0xfc00_0000) == 0x9400_0000),
             "inlined main_loop must contain zero direct `bl` calls"
         );
-        // Post-inlining SOTA mid-end must auto-vectorize the `i32` reduction into NEON `<4 x i32>`.
+        // Post-inlining opt mid-end must auto-vectorize the `i32` reduction into NEON `<4 x i32>`.
         let has_neon_4s = decode_words(&main_out.emitted.code).any(|w| {
             let masked = w & 0xffe0_fc00;
             masked == 0x4ea0_8400 || masked == 0x4ea0_9c00 || masked == 0x4ea0_9400
@@ -1016,8 +1016,8 @@ mod tests {
     #[test]
     fn ipra_noinline_leaf_in_loop_avoids_spills_and_callee_saves() {
         let alloc = test_alloc();
-        let sym_leaf = Symbol::of_name("sota_mod_test::noinline_leaf");
-        let sym_caller = Symbol::of_name("sota_mod_test::ipra_caller_loop");
+        let sym_leaf = Symbol::of_name("opt_mod_test::noinline_leaf");
+        let sym_caller = Symbol::of_name("opt_mod_test::ipra_caller_loop");
 
         // 1. #[inline(never)] fn noinline_leaf(x: i64) -> i64 { (x ^ 0x5555) * 3 + 1 }
         let mut bl = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -1100,7 +1100,7 @@ mod tests {
             },
         ];
 
-        let opts = SotaModuleOpts::for_export(MAC_ARM64);
+        let opts = OptModuleOpts::for_export(MAC_ARM64);
         let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("whole-module IPRA compilation succeeds");
         assert_eq!(out.functions.len(), 2);
@@ -1135,9 +1135,9 @@ mod tests {
     #[test]
     fn compile_module_a64_populates_zero_abi_and_bolt_16kb_layout() {
         let alloc = test_alloc();
-        let sym_entry = Symbol::of_name("sota_mod_test::bolt_entry");
-        let sym_fast = Symbol::of_name("sota_mod_test::bolt_internal_fast");
-        let sym_cold = Symbol::of_name("sota_mod_test::bolt_cold_sink");
+        let sym_entry = Symbol::of_name("opt_mod_test::bolt_entry");
+        let sym_fast = Symbol::of_name("opt_mod_test::bolt_internal_fast");
+        let sym_cold = Symbol::of_name("opt_mod_test::bolt_cold_sink");
 
         // 1. Internal non-inlined fast helper: fn(x: i64, y: i64) -> i64 { x * y + y }
         let mut bf = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -1229,7 +1229,7 @@ mod tests {
             },
         ];
 
-        let opts = SotaModuleOpts::for_export(MAC_ARM64);
+        let opts = OptModuleOpts::for_export(MAC_ARM64);
         let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("module compilation with Zero-ABI + BOLT succeeds");
 
@@ -1273,9 +1273,9 @@ mod tests {
     #[test]
     fn cold_preserve_all_helper_preserves_hot_caller_regs_with_zero_spills() {
         let alloc = test_alloc();
-        let sym_ext = Symbol::of_name("sota_mod_test::external_panic_sink");
-        let sym_cold = Symbol::of_name("sota_mod_test::cold_preserve_helper");
-        let sym_hot = Symbol::of_name("sota_mod_test::hot_loop_caller");
+        let sym_ext = Symbol::of_name("opt_mod_test::external_panic_sink");
+        let sym_cold = Symbol::of_name("opt_mod_test::cold_preserve_helper");
+        let sym_hot = Symbol::of_name("opt_mod_test::hot_loop_caller");
 
         // 1. Internal #[cold] #[inline(never)] helper calling an external C-ABI symbol (which
         //    clobbers all C_ABI_ARM64 regs). Under `ColdPreserveAll`, its prologue/epilogue must
@@ -1368,7 +1368,7 @@ mod tests {
             },
         ];
 
-        let opts = SotaModuleOpts::for_export(MAC_ARM64);
+        let opts = OptModuleOpts::for_export(MAC_ARM64);
         let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("ColdPreserveAll module compilation succeeds");
 
@@ -1404,7 +1404,7 @@ mod tests {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn sota_end_to_end_i8_gemm_executes_on_sme2_hardware() {
+    fn opt_end_to_end_i8_gemm_executes_on_sme2_hardware() {
         use blaze_tier::Tier;
 
         unsafe extern "C" {
@@ -1545,9 +1545,9 @@ mod tests {
         for &with_zero_init in &[false, true] {
             let func = build_i8_gemm(with_zero_init);
             let verified = verify(func.view()).expect("i8 GEMM LIR verifies");
-            let emitted = super::Sota::standalone()
+            let emitted = super::Optimizer::standalone()
                 .emit(verified, &no_names, mac_sme2, alloc)
-                .expect("Sota SME2 i8->i32 GEMM emission succeeds");
+                .expect("Optimizer SME2 i8->i32 GEMM emission succeeds");
             assert!(emitted.relocs.is_empty(), "self-contained SME2 GEMM must have zero relocs");
             assert!(
                 decode_words(&emitted.code).any(|w| w == super::super::sme2::smstart()),
@@ -1559,7 +1559,7 @@ mod tests {
             );
 
             let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
-                .expect("W^X mapping for end-to-end Sota SME2 i8->i32 GEMM succeeds");
+                .expect("W^X mapping for end-to-end Optimizer SME2 i8->i32 GEMM succeeds");
             type MatmulI8Fn = extern "C" fn(*mut i32, *const i8, *const i8, i64);
             // SAFETY: `emitted.code` is valid AArch64+SME2 machine code matching `MatmulI8Fn`'s C ABI.
             let kernel: MatmulI8Fn = unsafe { exec.as_fn() };
@@ -1590,25 +1590,25 @@ mod tests {
                 }
                 assert_eq!(
                     got, expected,
-                    "end-to-end Sota SME2 i8->i32 GEMM mismatch at n={n}, with_zero_init={with_zero_init}"
+                    "end-to-end Optimizer SME2 i8->i32 GEMM mismatch at n={n}, with_zero_init={with_zero_init}"
                 );
             }
         }
     }
 
     #[test]
-    fn compile_module_a64_with_profiles_devirtualizes_single_impl_dyn_trait_via_sota_lto() {
+    fn compile_module_a64_with_profiles_devirtualizes_single_impl_dyn_trait_via_opt_lto() {
         use blaze_lir::body::{BodyId, Datum, DatumReloc, Target};
         use blaze_lir::func::SlotKind;
         use blaze_lir::lto::NoIndirectProfiles;
 
         let alloc = test_alloc();
-        let opts = SotaModuleOpts::for_export(MAC_ARM64);
+        let opts = OptModuleOpts::for_export(MAC_ARM64);
 
-        let sym_root = Symbol::of_name("sota_cha_test::root");
-        let sym_dispatch = Symbol::of_name("sota_cha_test::dispatch");
-        let sym_impl_a = Symbol::of_name("sota_cha_test::impl_a");
-        let sym_vt_a = Symbol::of_name("sota_cha_test::vtable_a");
+        let sym_root = Symbol::of_name("opt_cha_test::root");
+        let sym_dispatch = Symbol::of_name("opt_cha_test::dispatch");
+        let sym_impl_a = Symbol::of_name("opt_cha_test::impl_a");
+        let sym_vt_a = Symbol::of_name("opt_cha_test::vtable_a");
 
         struct FuncAndVtNames<'a>(&'a [(u32, Symbol)], &'a [(u32, Symbol)]);
         impl Names for FuncAndVtNames<'_> {
@@ -1715,7 +1715,7 @@ mod tests {
             opts,
             alloc,
         )
-        .expect("whole-module SOTA CHA compilation succeeds");
+        .expect("whole-module opt CHA compilation succeeds");
 
         let root_out = &out.functions[0];
         assert!(out.total_inlined_bodies >= 2, "expected impl_a -> dispatch -> root to inline completely");

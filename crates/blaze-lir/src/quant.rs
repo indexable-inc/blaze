@@ -445,7 +445,7 @@ pub const fn f32_to_f8e5m2_bits(bits: u32, mode: Fp8Overflow) -> u8 {
 // ---------------------------------------------------------------------------
 
 /// Emits `Op::Assume` range facts proving `val` lies in `[0, (1<<bits)-1]` (unsigned) or
-/// `[-(1<<(bits-1)), (1<<(bits-1))-1]` (signed) so downstream `bce`/egraph/Sota passes can
+/// `[-(1<<(bits-1)), (1<<(bits-1))-1]` (signed) so downstream `bce`/egraph/opt passes can
 /// exploit tight sub-byte ranges.
 pub fn emit_int_range_assume<A: Allocator + Clone, S: Sink>(b: &mut Builder<A, S>, val: Value, spec: QuantInt) {
     let ty = spec.storage_ty();

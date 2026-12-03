@@ -60,7 +60,7 @@ fn assert_ok<#[blaze::linear] T, E: fmt::Debug>(res: Result<T, E>) -> Option<T> 
 
 #[test]
 fn exec_tier_classification_and_module_key_determinism() {
-    // All proc macros execute directly in-process via native ARM64 JIT/SOTA calls.
+    // All proc macros execute directly in-process via native ARM64 JIT/opt calls.
     assert_eq!(
         classify_execution_tier(MacroCrateFacts::proc_macro(true)),
         ExecTier::InProcessNative

@@ -1,5 +1,5 @@
 //! Unified `BZIR01` fast-path lowering, `DepBodyIrPool`, `BLZLIR02` LIR capture/codec, and
-//! `compile_blzlir_to_sota_in` SOTA emission (Rules 3, 11, 16, 18, 25, 30, 51).
+//! `compile_blzlir_to_opt_in` opt emission (Rules 3, 11, 16, 18, 25, 30, 51).
 //!
 //! Replaces the duplicated `BZIR01` and `BLZLIR02` helpers previously scattered across
 //! `run_parent.rs`, `build/walk_cache.rs`, and `own_process.rs` with ONE canonical home.
@@ -560,7 +560,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Canonical `BLZLIR02` codec, capture, and Tier-1 SOTA emission
+// Canonical `BLZLIR02` codec, capture, and Tier-1 opt emission
 // ---------------------------------------------------------------------------
 
 fn trap_kind_to_byte(kind: TrapKind) -> u8 {
@@ -938,7 +938,7 @@ where
     ok
 }
 
-/// Maximum total raw `BLZLIR02` bytes retained in [`BlzlirBodyCache`] for Tier-1 SOTA
+/// Maximum total raw `BLZLIR02` bytes retained in [`BlzlirBodyCache`] for Tier-1 opt
 /// cross-function inlining within one run (Rule 18).
 pub(crate) const MAX_BLZLIR_BODY_CACHE_BYTES: usize = 32 << 20;
 
@@ -950,10 +950,10 @@ pub(crate) const MAX_BLZLIR_BODY_CACHE_ENTRIES: usize = 8_192;
 pub(crate) const MAX_BLZLIR_CALLEE_BYTES: usize = 256 << 10;
 
 /// Maximum distinct transitively reachable callees decoded into a worker's scratch frame during
-/// one Tier-1 SOTA compile (Rule 18).
+/// one Tier-1 opt compile (Rule 18).
 const MAX_TIER1_CALLEES_PER_FN: usize = 64;
 
-/// Bounded Tier-1 SOTA cross-function inlining policy (`bstr`/`regex-automata`/`memchr` wrappers).
+/// Bounded Tier-1 opt cross-function inlining policy (`bstr`/`regex-automata`/`memchr` wrappers).
 pub(crate) const TIER1_INLINE_POLICY: InlinePolicy = InlinePolicy {
     cost_threshold: 45,
     max_callee_insts: 128,
@@ -968,7 +968,7 @@ pub(crate) const TIER1_INLINE_POLICY: InlinePolicy = InlinePolicy {
 /// Immutable, zero-copy shared `BLZLIR02` payload entry inside [`BlzlirBodyCache`].
 #[derive(Clone)]
 pub(crate) struct CachedBlzlirEntry {
-    /// BLAKE3 digest of `bytes` (contributes to Rule 21 SOTA cache keys when spliced).
+    /// BLAKE3 digest of `bytes` (contributes to Rule 21 opt cache keys when spliced).
     pub digest: [u8; 32],
     /// Immutable shared `BLZLIR02` wire bytes (`Arc::clone` only; zero duplicate deep-clones).
     pub bytes: Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
@@ -977,7 +977,7 @@ pub(crate) struct CachedBlzlirEntry {
 type BlzlirShardMap = Map<[u8; 32], CachedBlzlirEntry, FixedState, SharedAlloc<'static>>;
 
 /// Thread-safe, bounded, 64-way cache-line-padded sharded `BLZLIR02` body cache backing Tier-1
-/// SOTA cross-function `inline_guided_with_cache` (Rules 11, 12, 18, 21, 25, 86).
+/// opt cross-function `inline_guided_with_cache` (Rules 11, 12, 18, 21, 25, 86).
 pub(crate) struct BlzlirBodyCache {
     shards: Vec<CachePadded<blaze_core::lock::ReadLock<BlzlirShardMap>>, SharedAlloc<'static>>,
     entry_count: CachePadded<AtomicUsize>,
@@ -1150,9 +1150,9 @@ pub(crate) fn scan_blzlir_direct_callees(
     }
 }
 
-/// Output of Tier-1 SOTA compilation with cross-function [`BlzlirBodyCache`] inlining.
+/// Output of Tier-1 opt compilation with cross-function [`BlzlirBodyCache`] inlining.
 #[derive(Clone, Copy)]
-pub(crate) struct CompiledSota<'t> {
+pub(crate) struct CompiledOpt<'t> {
     pub record_id: [u8; 32],
     pub code_bytes: &'t [u8],
     /// Deterministic sorted `(callee_symbol, blzlir_digest)` pairs for every callee spliced into
@@ -1167,7 +1167,7 @@ struct DecodedBlzlirCallee<'a> {
 }
 
 /// Frame-scoped, read-only [`Bodies`] provider over decoded `BLZLIR02` callees from
-/// [`BlzlirBodyCache`] for Tier-1 SOTA `inline_guided_with_cache` (Rules 11, 18, 25).
+/// [`BlzlirBodyCache`] for Tier-1 opt `inline_guided_with_cache` (Rules 11, 18, 25).
 struct BlzlirBodies<'r, 'a> {
     root_id: BodyId,
     root: &'r BuiltLir<Alloc<'a>>,
@@ -1337,7 +1337,7 @@ fn resolve_built_callee<'b, 'a>(
     }
 }
 
-fn emit_sota_code_record_with_cache_in<'a>(
+fn emit_opt_code_record_with_cache_in<'a>(
     root_symbol: CodeSymbol,
     blzlir_bytes: &[u8],
     body_cache: Option<&BlzlirBodyCache>,
@@ -1355,7 +1355,7 @@ fn emit_sota_code_record_with_cache_in<'a>(
         .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
         .count();
 
-    // Cross-function Tier-1 SOTA inlining through bounded `BLZLIR02`-backed `BlzlirBodies`.
+    // Cross-function Tier-1 opt inlining through bounded `BLZLIR02`-backed `BlzlirBodies`.
     // Declared before `funcs`/`c_statics` so any borrowed C symbol slices from spliced callees
     // strictly outlive `funcs`/`c_statics` across `emit_code_record_for_machine`.
     let bodies_opt = body_cache
@@ -1544,31 +1544,31 @@ fn emit_sota_code_record_with_cache_in<'a>(
     Some((record_id, code, inlined_callees))
 }
 
-fn emit_sota_code_record_in<'a>(
+fn emit_opt_code_record_in<'a>(
     blzlir_bytes: &[u8],
     machine: ExportLtoMachine,
     scratch: Alloc<'a>,
 ) -> Option<([u8; 32], AVec<'a, u8>)> {
-    emit_sota_code_record_with_cache_in(CodeSymbol([0; 32]), blzlir_bytes, None, machine, scratch)
+    emit_opt_code_record_with_cache_in(CodeSymbol([0; 32]), blzlir_bytes, None, machine, scratch)
         .map(|(record_id, code, _)| (record_id, code))
 }
 
-/// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
+/// Compiles a cached `BLZLIR02` payload to a sealed opt `CodeRecord` for `machine` inside the
 /// worker's resettable `worker_frame`, optionally inlining cross-function callees from
 /// `body_cache` via `blaze_lir::inline::inline_guided_with_cache` and returning the exact sorted
 /// `inlined_callees` (`(callee_symbol, blzlir_digest)`) for Rule 21 cache keying.
-pub(crate) fn compile_blzlir_to_sota_with_cache_in<'t>(
+pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
     symbol: CodeSymbol,
     blzlir_bytes: &[u8],
     body_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
     worker_frame: &mut Frame,
     out_arena: &ArenaLocal<'t>,
-) -> Option<CompiledSota<'t>> {
+) -> Option<CompiledOpt<'t>> {
     worker_frame.reset();
     let result = {
         let erased = Erased::new(&*worker_frame);
-        emit_sota_code_record_with_cache_in(
+        emit_opt_code_record_with_cache_in(
             symbol,
             blzlir_bytes,
             body_cache,
@@ -1582,14 +1582,14 @@ pub(crate) fn compile_blzlir_to_sota_with_cache_in<'t>(
             } else {
                 out_arena.alloc_slice_copy(inlined.as_slice())
             };
-            CompiledSota { record_id, code_bytes, inlined_callees }
+            CompiledOpt { record_id, code_bytes, inlined_callees }
         })
     };
     reset_and_trim_scratch(worker_frame);
     result
 }
 
-/// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
+/// Compiles a cached `BLZLIR02` payload to a sealed opt `CodeRecord` for `machine` inside the
 /// worker's resettable `worker_frame`, copying only the finished record bytes into `out_arena`.
 ///
 /// Supports both position-free and positioned (`view.positions() > 0`) functions; late-bound
@@ -1597,13 +1597,13 @@ pub(crate) fn compile_blzlir_to_sota_with_cache_in<'t>(
 /// shipping `TierUpReady` or embedding in `BZBI01`.
 ///
 /// Returns `None` if legalization requires extra undeclared soft-float symbols.
-pub(crate) fn compile_blzlir_to_sota_in<'t>(
+pub(crate) fn compile_blzlir_to_opt_in<'t>(
     blzlir_bytes: &[u8],
     machine: ExportLtoMachine,
     worker_frame: &mut Frame,
     out_arena: &ArenaLocal<'t>,
 ) -> Option<([u8; 32], &'t [u8])> {
-    compile_blzlir_to_sota_with_cache_in(
+    compile_blzlir_to_opt_with_cache_in(
         CodeSymbol([0; 32]),
         blzlir_bytes,
         None,
@@ -1614,9 +1614,9 @@ pub(crate) fn compile_blzlir_to_sota_in<'t>(
     .map(|c| (c.record_id, c.code_bytes))
 }
 
-/// Variant of [`compile_blzlir_to_sota_in`] returning owned record bytes in `SharedAlloc<'static>`.
-#[allow(dead_code, reason = "available for callers persisting SOTA records without a TierUp Arena")]
-pub(crate) fn compile_blzlir_to_sota_shared(
+/// Variant of [`compile_blzlir_to_opt_in`] returning owned record bytes in `SharedAlloc<'static>`.
+#[allow(dead_code, reason = "available for callers persisting opt records without a TierUp Arena")]
+pub(crate) fn compile_blzlir_to_opt_shared(
     blzlir_bytes: &[u8],
     machine: ExportLtoMachine,
     worker_frame: &mut Frame,
@@ -1625,7 +1625,7 @@ pub(crate) fn compile_blzlir_to_sota_shared(
     worker_frame.reset();
     let result = {
         let erased = Erased::new(&*worker_frame);
-        emit_sota_code_record_in(blzlir_bytes, machine, erased.handle()).map(|(record_id, code)| {
+        emit_opt_code_record_in(blzlir_bytes, machine, erased.handle()).map(|(record_id, code)| {
             let mut owned = Vec::with_capacity_in(code.len(), shared);
             owned.extend_from_slice(code.as_slice());
             (record_id, owned)
@@ -1711,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn blzlir_body_cache_enforces_bounds_and_inlines_cross_function_callee_in_tier1_sota() {
+    fn blzlir_body_cache_enforces_bounds_and_inlines_cross_function_callee_in_tier1_opt() {
         use blaze_lir::{
             BlockKind, Flags, Op, Ty,
             builder::{Builder as LirBuilder, Full, Param, Variadic},
@@ -1721,13 +1721,13 @@ mod tests {
 
         let shared = heap().shared();
         let alloc = heap().alloc();
-        let machine = crate::own_process::portable_sota_machine(blaze_emit::Isa {
+        let machine = crate::own_process::portable_opt_machine(blaze_emit::Isa {
             os: blaze_emit::Os::MacOs,
             lse: true,
         });
 
-        let sym_caller = CodeSymbol(blaze_blake3::hash(b"tier1_sota_test::caller"));
-        let sym_helper = CodeSymbol(blaze_blake3::hash(b"tier1_sota_test::helper"));
+        let sym_caller = CodeSymbol(blaze_blake3::hash(b"tier1_opt_test::caller"));
+        let sym_helper = CodeSymbol(blaze_blake3::hash(b"tier1_opt_test::helper"));
 
         let encode_one = |func: blaze_lir::Func<Alloc<'static>>, funcs: &[BuiltCallee]| -> AVec<'static, u8> {
             let mut funcs_v: AVec<'static, BuiltCallee> = Vec::with_capacity_in(funcs.len(), alloc);
@@ -1805,7 +1805,7 @@ mod tests {
         let arena = Arena::new(bstd::mem::Tag::Other);
         let local = arena.local();
 
-        let isolated = compile_blzlir_to_sota_with_cache_in(
+        let isolated = compile_blzlir_to_opt_with_cache_in(
             sym_caller,
             caller_blzlir.as_slice(),
             None,
@@ -1813,7 +1813,7 @@ mod tests {
             &mut wf,
             &local,
         )
-        .expect("isolated Tier-1 SOTA compile succeeds");
+        .expect("isolated Tier-1 opt compile succeeds");
         assert!(isolated.inlined_callees.is_empty());
         let isolated_view = CodeView::read(isolated.code_bytes).expect("valid CodeView");
         assert!(isolated_view.targets() >= 1, "isolated compile must keep call target to helper");
@@ -1821,7 +1821,7 @@ mod tests {
         // Compile `caller` WITH cache containing `helper_v1` -> inlines `helper_v1` completely!
         let cache = BlzlirBodyCache::new_in(shared);
         assert!(cache.insert(sym_helper, helper_v1.as_slice()));
-        let inlined_v1 = compile_blzlir_to_sota_with_cache_in(
+        let inlined_v1 = compile_blzlir_to_opt_with_cache_in(
             sym_caller,
             caller_blzlir.as_slice(),
             Some(&cache),
@@ -1829,19 +1829,19 @@ mod tests {
             &mut wf,
             &local,
         )
-        .expect("cross-function Tier-1 SOTA compile succeeds");
+        .expect("cross-function Tier-1 opt compile succeeds");
         let expected_v1_digest = blaze_blake3::hash(helper_v1.as_slice());
         assert_eq!(inlined_v1.inlined_callees, &[(sym_helper.0, expected_v1_digest)]);
         let inlined_v1_view = CodeView::read(inlined_v1.code_bytes).expect("valid CodeView");
         assert_eq!(
             inlined_v1_view.targets(),
             0,
-            "inlined Tier-1 SOTA caller must have zero remaining external call targets"
+            "inlined Tier-1 opt caller must have zero remaining external call targets"
         );
 
         // Refresh cache with edited `helper_v2` -> `inlined_callees` digest AND `record_id` MUST change (Rule 21)!
         assert!(cache.insert(sym_helper, helper_v2.as_slice()));
-        let inlined_v2 = compile_blzlir_to_sota_with_cache_in(
+        let inlined_v2 = compile_blzlir_to_opt_with_cache_in(
             sym_caller,
             caller_blzlir.as_slice(),
             Some(&cache),
@@ -1849,13 +1849,13 @@ mod tests {
             &mut wf,
             &local,
         )
-        .expect("recompiled cross-function Tier-1 SOTA succeeds");
+        .expect("recompiled cross-function Tier-1 opt succeeds");
         let expected_v2_digest = blaze_blake3::hash(helper_v2.as_slice());
         assert_ne!(expected_v1_digest, expected_v2_digest);
         assert_eq!(inlined_v2.inlined_callees, &[(sym_helper.0, expected_v2_digest)]);
         assert_ne!(
             inlined_v1.record_id, inlined_v2.record_id,
-            "edited callee body must yield distinct SOTA CodeRecord bytes"
+            "edited callee body must yield distinct opt CodeRecord bytes"
         );
     }
 }

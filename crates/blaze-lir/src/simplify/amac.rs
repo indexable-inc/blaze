@@ -100,7 +100,7 @@ impl AmacOpts {
         }
     }
 
-    /// Apple Silicon M-series (128 KB L1d / 16 MB L2) SOTA preset: up to 8-way lockstep AMAC with
+    /// Apple Silicon M-series (128 KB L1d / 16 MB L2) opt preset: up to 8-way lockstep AMAC with
     /// L1 read prefetching and `max_state_regs: 18` (leaving 8 GPRs free for shared base pointers,
     /// bounds, `p`, `end`, `acc`, and active mask so total live GPRs stay <= 26 on AArch64 with
     /// zero stack spills: `K = 8` for 2-reg pointer chasing, `K = 6` for 3-reg `bsearch_batch`,

@@ -1917,7 +1917,7 @@ mod tests {
                     return;
                 }
             };
-            let b3 = match blobs.try_insert_bytes(b"merkle-sota-scc-codegen-v1", &alloc) {
+            let b3 = match blobs.try_insert_bytes(b"merkle-opt-scc-codegen-v1", &alloc) {
                 Ok(d) => d,
                 Err(err) => {
                     blobs.drop_with(&alloc);
@@ -1975,11 +1975,11 @@ mod tests {
 
             let policy = b3::hash(b"policy/arm64-release-v1");
             let wave1_specs = [
-                make_task_spec(TaskKind::SotaScc, 900, b3, policy),
+                make_task_spec(TaskKind::OptScc, 900, b3, policy),
                 make_task_spec(TaskKind::Bzir01, 700, b2, policy),
                 make_task_spec(TaskKind::Bodies, 500, b1, policy),
                 make_task_spec(TaskKind::Heads, 300, b0, policy),
-                make_task_spec(TaskKind::SotaScc, 650, b2, policy),
+                make_task_spec(TaskKind::OptScc, 650, b2, policy),
                 make_task_spec(TaskKind::Bzir01, 450, b1, policy),
             ];
             let mut wave1 = UnmanagedVec::new();
@@ -2033,7 +2033,7 @@ mod tests {
             let wave2_specs = [
                 make_task_spec(TaskKind::Heads, 400, b0, policy2),
                 make_task_spec(TaskKind::Bodies, 600, b1, policy2),
-                make_task_spec(TaskKind::SotaScc, 800, b3, policy2),
+                make_task_spec(TaskKind::OptScc, 800, b3, policy2),
             ];
             let mut wave2 = UnmanagedVec::new();
             assert_eq!(wave2.try_reserve(&alloc, wave2_specs.len()), Ok(()));
@@ -2187,7 +2187,7 @@ mod tests {
                     Ok(ClusterOutcome::Running)
                 );
 
-                let spec = make_task_spec(TaskKind::SotaScc, 1_000, b0, policy);
+                let spec = make_task_spec(TaskKind::OptScc, 1_000, b0, policy);
                 let mut tasks = UnmanagedVec::new();
                 assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
 

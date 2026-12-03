@@ -1459,7 +1459,7 @@ mod tests {
     use blaze_tier::{Os, RelocKind};
 
     use super::{MFuncSummary, format_mfunc_string, summarize_mfunc};
-    use crate::sota::mfunc::{
+    use crate::opt::mfunc::{
         AddrMode, DEFAULT_RET_LIVE_GPRS, FpAluOp, MCond, MFunc, MFuncOpts, MInstFlags, MNoteKind,
         MOp, MReg, MemSize, PReg, VRegClass, mverify,
     };

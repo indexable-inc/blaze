@@ -10,7 +10,7 @@
 //!   `\x1b[1;<top_rows>r`; child PTY output flows straight here, preserving ANSI colors, wrapping,
 //!   interactive output, and terminal scrollback.
 //! - **Bottom docked JIT pane:** Compact 2–4 rows (`(top_rows + 1)..=term_rows`) showing a crisp
-//!   hairline summary divider and live [`ActiveWorkerSlots`] (`[jit]` / `[sota]`) wrapped in DEC
+//!   hairline summary divider and live [`ActiveWorkerSlots`] (`[jit]` / `[opt]`) wrapped in DEC
 //!   synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`), `DECSC`/`DECRC` cursor save/restore, and
 //!   EL-only (`\x1b[K`) clearing — never `\x1b[2J` and zero cursor bleed into the top pane.
 //! - **Resize (`SIGWINCH`) & scrollback-preserving exit:** Recomputes `top_rows`, reports the new
@@ -209,8 +209,8 @@ impl<const N: usize> Default for OutputRing<N> {
 pub enum JitTier {
     /// Tier-0 baseline JIT demand/speculative compilation (`[jit]`).
     Jit,
-    /// Tier-1 background optimizing SOTA promotion (`[sota]`).
-    Sota,
+    /// Tier-1 background optimizing promotion (`[opt]`).
+    Opt,
 }
 
 impl JitTier {
@@ -218,7 +218,7 @@ impl JitTier {
     pub const fn badge(self) -> &'static str {
         match self {
             JitTier::Jit => "[jit]",
-            JitTier::Sota => "[sota]",
+            JitTier::Opt => "[opt]",
         }
     }
 }
@@ -268,14 +268,14 @@ impl WorkerSlot {
     }
 }
 
-/// Fixed-capacity snapshot of active JIT/SOTA workers and symbol counters feeding the bottom dock.
+/// Fixed-capacity snapshot of active JIT/opt workers and symbol counters feeding the bottom dock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ActiveWorkerSlots {
     slots: [Option<WorkerSlot>; MAX_DOCK_WORKERS],
     active_count: u16,
     total_workers: u16,
     compiled_syms: u32,
-    sota_syms: u32,
+    opt_syms: u32,
     version: u64,
 }
 
@@ -286,7 +286,7 @@ impl ActiveWorkerSlots {
         active_count: 0,
         total_workers: 0,
         compiled_syms: 0,
-        sota_syms: 0,
+        opt_syms: 0,
         version: 0,
     };
 
@@ -354,7 +354,7 @@ impl ActiveWorkerSlots {
     pub fn record_symbol(&mut self, tier: JitTier) {
         match tier {
             JitTier::Jit => self.compiled_syms = self.compiled_syms.saturating_add(1),
-            JitTier::Sota => self.sota_syms = self.sota_syms.saturating_add(1),
+            JitTier::Opt => self.opt_syms = self.opt_syms.saturating_add(1),
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -381,9 +381,9 @@ impl ActiveWorkerSlots {
         self.compiled_syms
     }
 
-    /// Total Tier-1 SOTA symbols optimized so far.
-    pub const fn sota_syms(&self) -> u32 {
-        self.sota_syms
+    /// Total Tier-1 optimizing symbols compiled so far.
+    pub const fn opt_syms(&self) -> u32 {
+        self.opt_syms
     }
 
     /// Monotonic mutation counter for dirty-checking dock redraws.
@@ -391,11 +391,11 @@ impl ActiveWorkerSlots {
         self.version
     }
 
-    /// Iterates visible active worker slots (`[jit]` demand/compile slots first, then `[sota]`).
+    /// Iterates visible active worker slots (`[jit]` demand/compile slots first, then `[opt]`).
     pub fn visible_slots(&self) -> [Option<WorkerSlot>; MAX_DOCK_WORKERS] {
         let mut out = [None; MAX_DOCK_WORKERS];
         let mut count = 0usize;
-        for tier in [JitTier::Jit, JitTier::Sota] {
+        for tier in [JitTier::Jit, JitTier::Opt] {
             for slot in self.slots.iter().flatten() {
                 if slot.tier == tier && count < MAX_DOCK_WORKERS {
                     out[count] = Some(*slot);
@@ -851,7 +851,7 @@ fn encode_dock_rows(
     encode_divider_row(budget, unicode, elapsed_ms, workers, terminal, out)?;
     out.write_str("\x1b[K")?;
 
-    // Remaining dock rows: active worker slots (`[jit]` / `[sota]`), or calm idle summary.
+    // Remaining dock rows: active worker slots (`[jit]` / `[opt]`), or calm idle summary.
     let visible = workers.visible_slots();
     let mut visible_count = 0usize;
     for slot in &visible {
@@ -894,7 +894,7 @@ fn encode_divider_row(
     } else if workers.active_count() > 0 {
         let _ = write!(header, "{sep}{} active", workers.active_count());
     }
-    let total_syms = workers.compiled_syms().saturating_add(workers.sota_syms());
+    let total_syms = workers.compiled_syms().saturating_add(workers.opt_syms());
     if total_syms > 0 {
         let _ = write!(header, "{sep}{total_syms} syms");
     }
@@ -951,7 +951,7 @@ fn encode_worker_row(
     let badge = slot.tier.badge();
     let badge_token = match slot.tier {
         JitTier::Jit => Token::Running,
-        JitTier::Sota => Token::Waiting,
+        JitTier::Opt => Token::Waiting,
     };
     let lead = "  ";
     let head_w = columns(lead) + columns(badge);
@@ -998,9 +998,9 @@ fn encode_idle_row(
     }
     let sep = if unicode { " · " } else { " - " };
     let mut line = LineBuf::<96>::new();
-    let total_syms = workers.compiled_syms().saturating_add(workers.sota_syms());
-    if workers.sota_syms() > 0 {
-        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} sota)", workers.sota_syms());
+    let total_syms = workers.compiled_syms().saturating_add(workers.opt_syms());
+    if workers.opt_syms() > 0 {
+        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} opt)", workers.opt_syms());
     } else if total_syms > 0 {
         let _ = write!(line, "  idle{sep}{total_syms} syms ready");
     } else {
@@ -1329,7 +1329,7 @@ mod tests {
         let mut workers = ActiveWorkerSlots::EMPTY;
         workers.set_total_workers(18);
         workers.begin_worker(0, JitTier::Jit, "regex_automata::meta::strategy::Core::new", 10);
-        workers.begin_worker(1, JitTier::Sota, "bstr::ext_slice::find", 20);
+        workers.begin_worker(1, JitTier::Opt, "bstr::ext_slice::find", 20);
         for _ in 0..412 {
             workers.record_symbol(JitTier::Jit);
         }
@@ -1360,7 +1360,7 @@ mod tests {
         assert!(out_str.contains("412 syms"));
         assert!(out_str.contains("[jit]"));
         assert!(out_str.contains("Core::new"));
-        assert!(out_str.contains("[sota]"));
+        assert!(out_str.contains("[opt]"));
         assert!(out_str.contains("bstr::ext_slice::find"));
         assert!(out_str.contains("line 1\n"));
 
@@ -1516,7 +1516,7 @@ mod tests {
                     }
                     1 => {
                         let wid = tape.int_in(0u16..=7, "wid");
-                        let tier = if tape.bool("is_jit") { JitTier::Jit } else { JitTier::Sota };
+                        let tier = if tape.bool("is_jit") { JitTier::Jit } else { JitTier::Opt };
                         if tape.bool("begin") {
                             workers.begin_worker(wid, tier, "crate::mod::fn_item", now);
                         } else {
