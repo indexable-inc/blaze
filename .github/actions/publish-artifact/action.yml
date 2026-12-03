@@ -9,6 +9,13 @@
 #     contents: write       # when publish-github-release == 'true'
 #     id-token: write       # GitHub OIDC SLSA provenance + pkg.ix.dev token exchange
 #     attestations: write   # actions/attest-build-provenance@v2
+#
+# Example usage (1-to-1 with `blaze run` unattested-artifact instructions):
+#   - uses: indexable-inc/blaze/.github/actions/publish-artifact@main
+#     with:
+#       package: my-pkg
+#       bin: my-bin
+#       target: aarch64-apple-darwin
 name: publish-artifact
 description: Build a minimal blaze artifact, attest with GitHub OIDC SLSA provenance, and publish to GitHub Releases and/or pkg.ix.dev
 inputs:
@@ -122,6 +129,24 @@ runs:
 
         if [[ ! "$INPUT_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
           echo "::error::max-bundle-bytes must be a positive integer (got '${INPUT_MAX_BYTES}')"
+          exit 1
+        fi
+
+        # Enforce GitHub Actions-only workflow_ref under `<repo>/.github/workflows/<file>.yml|yaml@refs/...`.
+        wf_ref="${GITHUB_WORKFLOW_REF:-}"
+        repo="${GITHUB_REPOSITORY:-}"
+        if [ -z "$repo" ] || [ -z "$wf_ref" ]; then
+          echo "::error::GITHUB_REPOSITORY and GITHUB_WORKFLOW_REF must be set by GitHub Actions"
+          exit 1
+        fi
+        wf_prefix="${repo}/.github/workflows/"
+        if [[ "$wf_ref" != "${wf_prefix}"* ]] || [[ "$wf_ref" == *".."* ]]; then
+          echo "::error::workflow_ref '${wf_ref}' must be a GitHub Actions workflow under '${wf_prefix}'"
+          exit 1
+        fi
+        wf_tail="${wf_ref#${wf_prefix}}"
+        if [[ ! "$wf_tail" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.(yml|yaml)@refs/[^[:space:]]+$ ]]; then
+          echo "::error::workflow_ref '${wf_ref}' must match '<repo>/.github/workflows/<file>.(yml|yaml)@refs/<ref>'"
           exit 1
         fi
 

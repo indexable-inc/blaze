@@ -10,18 +10,22 @@
 //!    (`.rs`, `.c`, `.toml`), secret/hidden path (`.env`, `.git`, `.ssh`, `id_*`), path traversal
 //!    (`..`, absolute `/`), symlink escape, case-colliding duplicate, or oversized bundle is
 //!    refused loudly before any byte is trusted.
-//! 2. **Verify-once proof type ([`VerifiedPrebuiltArtifact`], rule 74):**
+//! 2. **Verify-once GitHub Actions–only proof type ([`VerifiedPrebuiltArtifact`], rule 74):**
 //!    Only [`verify_attested_artifact`] can construct a [`VerifiedPrebuiltArtifact`], after
-//!    checking the GitHub OIDC issuer (`https://token.actions.githubusercontent.com`), SLSA v1
-//!    predicate type, `(repo, commit_sha, workflow_ref, target_triple)` binding, minimal-bundle
-//!    whitelist, exact constant-time BLAKE3 and SHA-256 payload digests, and the domain-separated
-//!    SLSA predicate digest.
-//! 3. **No silent fallback on tamper ([`PrebuiltRunResolver`], rule 3):**
+//!    checking the GitHub Actions OIDC issuer (`https://token.actions.githubusercontent.com`),
+//!    SLSA v1 predicate type, strict GitHub Actions `.github/workflows/<file>.yml|yaml@refs/...`
+//!    workflow reference, `(repo, commit_sha, target_triple)` binding, minimal-bundle whitelist,
+//!    exact constant-time BLAKE3 and SHA-256 payload digests, and the domain-separated SLSA
+//!    predicate digest.
+//! 3. **GitHub Actions–only prebuilt policy + loud tamper refusal ([`PrebuiltRunResolver`], rule 3):**
 //!    Probes sources in deterministic order `LocalCas -> IxEdgeR2 -> GitHubRelease ->
-//!    LocalJitCompile` under an explicit [`PrebuiltPolicy`]. Falls back to `LocalJitCompile` ONLY
-//!    on clean `404` / [`ProbeResponse::NotFound`] under [`PrebuiltPolicy::PreferPrebuilt`] (or
-//!    immediately under [`PrebuiltPolicy::LocalOnly`]). Any tampered or mismatched attestation
-//!    terminates immediately with [`PrebuiltResolveError::SecurityRefusal`].
+//!    LocalJitCompile` under an explicit [`PrebuiltPolicy`]. NEVER executes an unattested
+//!    prebuilt binary: when an unattested asset is encountered or no attested GitHub Actions
+//!    release exists, emits an [`UnattestedWarning`] with copy-paste workflow instructions and
+//!    compiles cleanly from source under [`PrebuiltPolicy::PreferPrebuilt`] (or refuses with
+//!    [`PrebuiltResolveError::UnattestedRefusal`] under [`PrebuiltPolicy::RequireAttestedPrebuilt`]).
+//!    Any tampered or forged attestation terminates immediately with
+//!    [`PrebuiltResolveError::SecurityRefusal`].
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -613,10 +617,14 @@ pub enum AttestationPlant {
     SkipPayloadDigestCheck,
     /// Planted bug: skip GitHub OIDC issuer verification.
     SkipOidcIssuerCheck,
+    /// Planted bug: skip GitHub Actions `.github/workflows/` `workflow_ref` verification.
+    SkipWorkflowRefCheck,
     /// Planted bug: skip minimal-bundle whitelist guard.
     SkipMinimalBundleGuard,
     /// Planted bug: allow [`PrebuiltRunResolver`] to fall back to `LocalJitCompile` on tamper.
     FallbackOnSecurityRefusal,
+    /// Planted bug: allow [`PrebuiltRunResolver`] to accept an unattested prebuilt artifact.
+    AcceptUnattestedPrebuilt,
 }
 
 /// Why [`verify_attested_artifact`] refused an artifact bundle.
@@ -630,6 +638,7 @@ pub enum AttestationError {
     RepoMismatch { expected: FixedString<160>, actual: FixedString<160> },
     CommitMismatch { expected: FixedString<40>, actual: FixedString<40> },
     TargetMismatch { expected: FixedString<96>, actual: FixedString<96> },
+    InvalidGitHubWorkflowRef { actual: FixedString<256> },
     WorkflowRefMismatch,
     OversizedPayload { actual: u64, max: u64 },
     MinimalBundle(MinimalBundleError),
@@ -684,6 +693,11 @@ impl Show for AttestationError {
                     .str("`, attested/manifest carried `")
                     .str(actual.as_str())
                     .str("`");
+            }
+            AttestationError::InvalidGitHubWorkflowRef { ref actual } => {
+                out.str("invalid GitHub Actions workflow_ref `")
+                    .str(actual.as_str())
+                    .str("` (must match `<owner>/<repo>/.github/workflows/<file>.yml|yaml@refs/...`)");
             }
             AttestationError::WorkflowRefMismatch => {
                 out.str("workflow_ref is empty or differs between manifest and OIDC SLSA attestation");
@@ -908,6 +922,12 @@ fn verify_attested_artifact_inner(
         return Err(AttestationError::WorkflowRefMismatch);
     }
 
+    if plant != AttestationPlant::SkipWorkflowRefCheck
+        && !is_valid_github_actions_workflow_ref(attestation.workflow_ref.as_str(), expected_repo)
+    {
+        return Err(AttestationError::InvalidGitHubWorkflowRef { actual: attestation.workflow_ref });
+    }
+
     let payload_len = u64::try_from(payload_bytes.len()).unwrap_or(u64::MAX);
     if payload_len > MAX_BUNDLE_BYTES {
         return Err(AttestationError::OversizedPayload {
@@ -1005,23 +1025,34 @@ fn verify_attested_artifact_inner(
 /// Explicit policy controlling prebuilt artifact resolution in `blaze run`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PrebuiltPolicy {
-    /// Probe `LocalCas -> IxEdgeR2 -> GitHubRelease`; compile locally ONLY if all three return a
-    /// clean `NotFound` (`404`). Any tampered attestation fails loudly with [`PrebuiltResolveError::SecurityRefusal`].
+    /// Probe `LocalCas -> IxEdgeR2 -> GitHubRelease`; run immediately with zero warning if a valid
+    /// GitHub Actions attested prebuilt is found. If only unattested assets exist or no attested
+    /// GitHub Actions release is found, emit [`UnattestedWarning`] with setup instructions and
+    /// compile cleanly from source via Blaze JIT. Any tampered/forged attestation fails loudly
+    /// with [`PrebuiltResolveError::SecurityRefusal`].
     PreferPrebuilt,
-    /// Probe `LocalCas -> IxEdgeR2 -> GitHubRelease`; fail loudly if no attested prebuilt artifact
-    /// is found (never compiles locally).
+    /// Probe `LocalCas -> IxEdgeR2 -> GitHubRelease`; fail loudly with
+    /// [`PrebuiltResolveError::UnattestedRefusal`] if no GitHub Actions attested prebuilt artifact
+    /// is found (`--require-attested`, never compiles locally).
     RequireAttestedPrebuilt,
-    /// Skip all prebuilt probes and compile locally via JIT immediately.
-    LocalOnly,
+    /// Skip all prebuilt probes and rebuild cleanly from source via Blaze JIT without warning
+    /// (`--from-source`).
+    FromSource,
 }
 
 impl Show for PrebuiltPolicy {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
-            PrebuiltPolicy::PreferPrebuilt => out.str("PreferPrebuilt"),
-            PrebuiltPolicy::RequireAttestedPrebuilt => out.str("RequireAttestedPrebuilt"),
-            PrebuiltPolicy::LocalOnly => out.str("LocalOnly"),
-        };
+            PrebuiltPolicy::PreferPrebuilt => {
+                out.str("PreferPrebuilt");
+            }
+            PrebuiltPolicy::RequireAttestedPrebuilt => {
+                out.str("RequireAttestedPrebuilt");
+            }
+            PrebuiltPolicy::FromSource => {
+                out.str("FromSource");
+            }
+        }
     }
 }
 
@@ -1166,15 +1197,146 @@ impl Show for ProbeTransportError {
     }
 }
 
-/// Answer delivered by the thin driver to [`PrebuiltRunResolver::on_probe_response`].
+/// Why a prebuilt artifact was refused as unattested (never executed by `blaze run`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UnattestedReason {
+    /// A release asset or cached artifact existed without a GitHub OIDC SLSA v1 attestation bundle.
+    MissingAttestationBundle,
+    /// The artifact's provenance was not issued by GitHub Actions OIDC.
+    NotFromGitHubActions,
+    /// The artifact's workflow reference was not a valid `.github/workflows/<file>.yml|yaml@refs/...`.
+    InvalidWorkflowRef,
+    /// The release asset was uploaded manually outside a GitHub Actions workflow.
+    ManualReleaseUpload,
+    /// Neither the edge registry nor GitHub Releases had an attested GitHub Actions prebuilt for
+    /// this commit and target.
+    NoAttestedReleaseFound,
+}
+
+impl UnattestedReason {
+    pub const fn summary(self) -> &'static str {
+        match self {
+            UnattestedReason::MissingAttestationBundle => {
+                "prebuilt artifact has no GitHub OIDC SLSA v1 attestation bundle"
+            }
+            UnattestedReason::NotFromGitHubActions => {
+                "prebuilt artifact provenance was not issued by GitHub Actions OIDC"
+            }
+            UnattestedReason::InvalidWorkflowRef => {
+                "prebuilt artifact workflow_ref is not under `.github/workflows/`"
+            }
+            UnattestedReason::ManualReleaseUpload => {
+                "release asset was uploaded manually rather than attested by GitHub Actions"
+            }
+            UnattestedReason::NoAttestedReleaseFound => {
+                "no GitHub Actions attested prebuilt release was found for this commit and target"
+            }
+        }
+    }
+}
+
+impl Show for UnattestedReason {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str(self.summary());
+    }
+}
+
+impl DebugForm for UnattestedReason {
+    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+        self.show(out);
+    }
+}
+
+/// Structured warning emitted when `blaze run` refuses an unattested prebuilt artifact or finds no
+/// GitHub Actions attested prebuilt, paired with copy-paste workflow instructions matching
+/// `.github/actions/publish-artifact/action.yml` 1-to-1.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct UnattestedWarning {
+    pub source: PrebuiltSource,
+    pub reason: UnattestedReason,
+    pub package: FixedString<96>,
+    pub bin: FixedString<96>,
+    pub target: FixedString<96>,
+}
+
+impl UnattestedWarning {
+    pub fn from_spec(
+        spec: &PrebuiltTargetSpec,
+        source: PrebuiltSource,
+        reason: UnattestedReason,
+    ) -> UnattestedWarning {
+        UnattestedWarning {
+            source,
+            reason,
+            package: spec.package,
+            bin: spec.bin,
+            target: spec.target_triple,
+        }
+    }
+}
+
+/// Deterministic, zero-`core::fmt` formatter for [`UnattestedWarning`] with clear warning prose
+/// and copy-paste GitHub Actions instructions matching `.github/actions/publish-artifact/action.yml`.
+pub fn write_unattested_warning<P: Put + ?Sized>(warning: &UnattestedWarning, out: &mut P) {
+    out.str("warning: `blaze run` only executes prebuilt artifacts attested by GitHub Actions ")
+        .str("(minimal build outputs + GitHub OIDC SLSA v1 provenance).\n")
+        .str("  refused/unavailable from ")
+        .show(&warning.source)
+        .str(": ")
+        .show(&warning.reason)
+        .str(" (package `")
+        .str(warning.package.as_str())
+        .str("`, bin `")
+        .str(warning.bin.as_str())
+        .str("`, target `")
+        .str(warning.target.as_str())
+        .str("`).\n")
+        .str("  building safely from source via Blaze JIT instead.\n\n")
+        .str("To publish an attested minimal prebuilt artifact from GitHub Actions, add:\n\n")
+        .str("  permissions:\n")
+        .str("    contents: write\n")
+        .str("    id-token: write\n")
+        .str("    attestations: write\n\n")
+        .str("  steps:\n")
+        .str("    - uses: indexable-inc/blaze/.github/actions/publish-artifact@main\n")
+        .str("      with:\n")
+        .str("        package: ")
+        .str(warning.package.as_str())
+        .str("\n")
+        .str("        bin: ")
+        .str(warning.bin.as_str())
+        .str("\n")
+        .str("        target: ")
+        .str(warning.target.as_str())
+        .str("\n\n")
+        .str("Options:\n")
+        .str("  - Rebuild cleanly from source without this warning: `blaze run --from-source`\n")
+        .str("  - Require an attested GitHub Actions prebuilt strictly: `blaze run --require-attested`\n");
+}
+
+impl Show for UnattestedWarning {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        write_unattested_warning(self, out);
+    }
+}
+
+impl DebugForm for UnattestedWarning {
+    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+        write_unattested_warning(self, out);
+    }
+}
+
+/// Answer delivered by the thin driver to [`PrebuiltRunResolver::on_fetch_outcome`].
 #[derive(Clone, Copy)]
-pub enum ProbeResponse<'a> {
-    /// The probed source returned an artifact bundle + manifest + attestation for verification.
-    Found {
+pub enum FetchOutcome<'a> {
+    /// The probed source returned an attested bundle + manifest + OIDC SLSA v1 attestation.
+    Attested {
         manifest: &'a AttestedBuildManifest,
         attestation: &'a OidcSlsaAttestation,
         payload_bytes: &'a [u8],
     },
+    /// The probed source held an unattested or non-GitHub-Actions prebuilt artifact (never run).
+    Unattested { reason: UnattestedReason },
     /// Clean cache miss / HTTP 404 from this source.
     NotFound,
     /// Non-404 transport error (timeout, TLS, HTTP 5xx, local IO error) — refused loudly.
@@ -1184,18 +1346,25 @@ pub enum ProbeResponse<'a> {
 /// Why [`PrebuiltRunResolver`] selected [`PrebuiltStep::UseLocalJitCompile`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LocalCompileReason {
-    PolicyLocalOnly,
+    /// Caller explicitly requested `--from-source` (no warning emitted).
+    PolicyFromSource,
+    /// One or more sources held an unattested prebuilt artifact that `blaze run` refused to run.
+    UnattestedPrebuiltRefused,
+    /// All sources returned `NotFound` (no GitHub Actions attested release found).
     AllSourcesNotFound,
 }
 
 impl Show for LocalCompileReason {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
-            LocalCompileReason::PolicyLocalOnly => {
-                out.str("policy set to LocalOnly");
+            LocalCompileReason::PolicyFromSource => {
+                out.str("policy set to FromSource (--from-source)");
+            }
+            LocalCompileReason::UnattestedPrebuiltRefused => {
+                out.str("unattested prebuilt artifact refused; building safely from source");
             }
             LocalCompileReason::AllSourcesNotFound => {
-                out.str("clean 404/NotFound across LocalCas, IxEdgeR2, and GitHubRelease");
+                out.str("no attested GitHub Actions prebuilt found across LocalCas, IxEdgeR2, and GitHubRelease");
             }
         }
     }
@@ -1207,11 +1376,12 @@ pub enum PrebuiltResolveError {
     /// Tampered, forged, mismatched, or non-minimal artifact refused BEFORE execution.
     /// NEVER falls through to the next source and NEVER falls back to local compile (rule 3).
     SecurityRefusal { source: PrebuiltSource, error: AttestationError },
-    /// `PrebuiltPolicy::RequireAttestedPrebuilt` was set and every source returned `NotFound`.
-    NotFoundInAnySource,
+    /// `PrebuiltPolicy::RequireAttestedPrebuilt` (`--require-attested`) was set and no GitHub
+    /// Actions attested prebuilt was available (carries warning + copy-paste setup instructions).
+    UnattestedRefusal(UnattestedWarning),
     /// A source returned a non-404 transport/IO error (refused loudly, rule 3).
     TransportFailure { source: PrebuiltSource, error: ProbeTransportError },
-    /// Driver delivered a probe response for a source other than the currently awaited one, or
+    /// Driver delivered a fetch outcome for a source other than the currently awaited one, or
     /// after the resolver already reached a terminal state.
     ProtocolViolation,
 }
@@ -1225,8 +1395,9 @@ impl Show for PrebuiltResolveError {
                     .str(" (refusing local fallback): ")
                     .show(error);
             }
-            PrebuiltResolveError::NotFoundInAnySource => {
-                out.str("no attested prebuilt artifact found in LocalCas, IxEdgeR2, or GitHubRelease (policy RequireAttestedPrebuilt)");
+            PrebuiltResolveError::UnattestedRefusal(ref warning) => {
+                out.str("ATTESTED PREBUILT REQUIRED (--require-attested):\n")
+                    .show(warning);
             }
             PrebuiltResolveError::TransportFailure { source, error } => {
                 out.str("prebuilt probe failed on ")
@@ -1235,7 +1406,7 @@ impl Show for PrebuiltResolveError {
                     .show(&error);
             }
             PrebuiltResolveError::ProtocolViolation => {
-                out.str("resolver protocol violation: unexpected probe response for state");
+                out.str("resolver protocol violation: unexpected fetch outcome for state");
             }
         }
     }
@@ -1250,12 +1421,13 @@ impl DebugForm for PrebuiltResolveError {
 /// Current decision / next effect of [`PrebuiltRunResolver`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PrebuiltStep {
-    /// Driver must probe `source` and deliver [`ProbeResponse`] via `on_probe_response`.
+    /// Driver must probe `source` and deliver [`FetchOutcome`] via `on_fetch_outcome`.
     NeedProbe(PrebuiltSource),
-    /// Verified prebuilt artifact ready for execution (Rule-74 proof attached).
+    /// Verified GitHub Actions attested prebuilt artifact ready for execution (Rule-74 proof).
     ReadyPrebuilt { source: PrebuiltSource, artifact: VerifiedPrebuiltArtifact },
-    /// Cleanly compile locally via JIT (ONLY on `LocalOnly` or all-404 under `PreferPrebuilt`).
-    UseLocalJitCompile { reason: LocalCompileReason },
+    /// Compile safely from source via Blaze JIT, carrying an optional [`UnattestedWarning`] with
+    /// GitHub Actions setup instructions (`None` when `--from-source` was requested explicitly).
+    UseLocalJitCompile { reason: LocalCompileReason, warning: Option<UnattestedWarning> },
     /// Loud terminal refusal.
     Failed(PrebuiltResolveError),
 }
@@ -1275,7 +1447,7 @@ impl Show for PrebuiltStep {
                     .str(artifact.commit_sha())
                     .str(")");
             }
-            PrebuiltStep::UseLocalJitCompile { reason } => {
+            PrebuiltStep::UseLocalJitCompile { reason, warning: _ } => {
                 out.str("UseLocalJitCompile(").show(&reason).str(")");
             }
             PrebuiltStep::Failed(ref err) => {
@@ -1293,6 +1465,7 @@ pub struct PrebuiltRunResolver {
     spec: PrebuiltTargetSpec,
     policy: PrebuiltPolicy,
     state: PrebuiltStep,
+    unattested_warning: Option<UnattestedWarning>,
     plant: AttestationPlant,
 }
 
@@ -1308,14 +1481,15 @@ impl PrebuiltRunResolver {
         plant: AttestationPlant,
     ) -> PrebuiltRunResolver {
         let initial = match policy {
-            PrebuiltPolicy::LocalOnly => {
-                PrebuiltStep::UseLocalJitCompile { reason: LocalCompileReason::PolicyLocalOnly }
-            }
+            PrebuiltPolicy::FromSource => PrebuiltStep::UseLocalJitCompile {
+                reason: LocalCompileReason::PolicyFromSource,
+                warning: None,
+            },
             PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::RequireAttestedPrebuilt => {
                 PrebuiltStep::NeedProbe(PrebuiltSource::LocalCas)
             }
         };
-        PrebuiltRunResolver { spec, policy, state: initial, plant }
+        PrebuiltRunResolver { spec, policy, state: initial, unattested_warning: None, plant }
     }
 
     /// Returns the target specification this resolver is probing.
@@ -1336,11 +1510,11 @@ impl PrebuiltRunResolver {
         self.state
     }
 
-    /// Feeds the driver's response for `source` and advances the state machine deterministically.
-    pub fn on_probe_response(
+    /// Feeds the driver's [`FetchOutcome`] for `source` and advances the state machine.
+    pub fn on_fetch_outcome(
         &mut self,
         source: PrebuiltSource,
-        response: ProbeResponse<'_>,
+        outcome: FetchOutcome<'_>,
     ) -> PrebuiltStep {
         let PrebuiltStep::NeedProbe(expected_source) = self.state else {
             self.state = PrebuiltStep::Failed(PrebuiltResolveError::ProtocolViolation);
@@ -1351,8 +1525,8 @@ impl PrebuiltRunResolver {
             return self.state;
         }
 
-        self.state = match response {
-            ProbeResponse::Found { manifest, attestation, payload_bytes } => {
+        self.state = match outcome {
+            FetchOutcome::Attested { manifest, attestation, payload_bytes } => {
                 match verify_attested_artifact_inner(
                     manifest,
                     attestation,
@@ -1370,6 +1544,7 @@ impl PrebuiltRunResolver {
                             // Planted-bug control ONLY: erroneously falls back on security failure.
                             PrebuiltStep::UseLocalJitCompile {
                                 reason: LocalCompileReason::AllSourcesNotFound,
+                                warning: None,
                             }
                         } else {
                             // Rule 3: NEVER silently fall back to next source or local compile!
@@ -1381,26 +1556,72 @@ impl PrebuiltRunResolver {
                     }
                 }
             }
-            ProbeResponse::NotFound => match source.next() {
-                Some(next_source) => PrebuiltStep::NeedProbe(next_source),
-                None => match self.policy {
-                    PrebuiltPolicy::PreferPrebuilt => PrebuiltStep::UseLocalJitCompile {
-                        reason: LocalCompileReason::AllSourcesNotFound,
-                    },
-                    PrebuiltPolicy::RequireAttestedPrebuilt => {
-                        PrebuiltStep::Failed(PrebuiltResolveError::NotFoundInAnySource)
+            FetchOutcome::Unattested { reason } => {
+                if self.plant == AttestationPlant::AcceptUnattestedPrebuilt {
+                    // Planted-bug control ONLY: erroneously accepts an unattested prebuilt.
+                    let fake_artifact = VerifiedPrebuiltArtifact {
+                        repo: self.spec.repo,
+                        commit_sha: self.spec.commit_sha,
+                        workflow_ref: FixedString::new(),
+                        target_triple: self.spec.target_triple,
+                        package: self.spec.package,
+                        bin: self.spec.bin,
+                        artifact_kind: ArtifactKind::StandaloneAot,
+                        bundle_blake3: Blake3([0; 32]),
+                        bundle_sha256: [0; 32],
+                        slsa_predicate_digest: [0; 32],
+                        payload_len: 0,
+                        bundle_proof: MinimalBundleProof {
+                            entry_count: 0,
+                            total_bytes: 0,
+                            payload_count: 0,
+                        },
+                    };
+                    PrebuiltStep::ReadyPrebuilt { source, artifact: fake_artifact }
+                } else {
+                    let warning = UnattestedWarning::from_spec(&self.spec, source, reason);
+                    if self.unattested_warning.is_none() {
+                        self.unattested_warning = Some(warning);
                     }
-                    PrebuiltPolicy::LocalOnly => PrebuiltStep::UseLocalJitCompile {
-                        reason: LocalCompileReason::PolicyLocalOnly,
-                    },
-                },
-            },
-            ProbeResponse::TransportError(error) => {
+                    self.advance_after_unattested_or_miss(source)
+                }
+            }
+            FetchOutcome::NotFound => self.advance_after_unattested_or_miss(source),
+            FetchOutcome::TransportError(error) => {
                 PrebuiltStep::Failed(PrebuiltResolveError::TransportFailure { source, error })
             }
         };
 
         self.state
+    }
+
+    fn advance_after_unattested_or_miss(&self, source: PrebuiltSource) -> PrebuiltStep {
+        if let Some(next_source) = source.next() {
+            return PrebuiltStep::NeedProbe(next_source);
+        }
+        let (reason, warning) = match self.unattested_warning {
+            Some(recorded) => (LocalCompileReason::UnattestedPrebuiltRefused, recorded),
+            None => (
+                LocalCompileReason::AllSourcesNotFound,
+                UnattestedWarning::from_spec(
+                    &self.spec,
+                    PrebuiltSource::GitHubRelease,
+                    UnattestedReason::NoAttestedReleaseFound,
+                ),
+            ),
+        };
+        match self.policy {
+            PrebuiltPolicy::PreferPrebuilt => {
+                PrebuiltStep::UseLocalJitCompile { reason, warning: Some(warning) }
+            }
+            PrebuiltPolicy::RequireAttestedPrebuilt => {
+                PrebuiltStep::Failed(PrebuiltResolveError::UnattestedRefusal(warning))
+            }
+            PrebuiltPolicy::FromSource => PrebuiltStep::UseLocalJitCompile {
+                reason: LocalCompileReason::PolicyFromSource,
+                warning: None,
+            },
+        }
     }
 }
 
@@ -1484,6 +1705,55 @@ fn is_valid_repo_ident(repo: &str) -> bool {
         return false;
     }
     is_valid_repo_seg(owner) && is_valid_repo_seg(name)
+}
+
+/// Returns `true` iff `workflow_ref` strictly matches a GitHub Actions workflow path under
+/// `<expected_repo>/.github/workflows/<file>.(yml|yaml)@refs/<ref>`.
+pub fn is_valid_github_actions_workflow_ref(workflow_ref: &str, expected_repo: &str) -> bool {
+    if !is_valid_repo_ident(expected_repo) {
+        return false;
+    }
+    let Some(after_repo) = workflow_ref.strip_prefix(expected_repo) else {
+        return false;
+    };
+    let Some(after_dir) = after_repo.strip_prefix("/.github/workflows/") else {
+        return false;
+    };
+    let Some((file_name, git_ref)) = after_dir.split_once('@') else {
+        return false;
+    };
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return false;
+    }
+    let stem = if let Some(s) = file_name.strip_suffix(".yml") {
+        s
+    } else if let Some(s) = file_name.strip_suffix(".yaml") {
+        s
+    } else {
+        return false;
+    };
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let Some(ref_tail) = git_ref.strip_prefix("refs/") else {
+        return false;
+    };
+    if ref_tail.is_empty()
+        || ref_tail.starts_with('/')
+        || ref_tail.ends_with('/')
+        || ref_tail.contains("//")
+        || ref_tail.contains("..")
+        || ref_tail.contains('\\')
+        || ref_tail.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return false;
+    }
+    true
 }
 
 fn is_valid_repo_seg(seg: &str) -> bool {
@@ -1934,10 +2204,81 @@ mod tests {
             verify_attested_artifact(&manifest, &bad_pred, payload, REPO, COMMIT, TARGET),
             Err(AttestationError::PredicateDigestMismatch { .. })
         ));
+
+        // Non-GitHub-Actions workflow_ref must be rejected loudly!
+        for bad_wf in [
+            "blaze-rs/demo-cli/scripts/release.sh@refs/tags/v0.1.0",
+            "other-org/demo-cli/.github/workflows/release.yml@refs/tags/v0.1.0",
+            "blaze-rs/demo-cli/.github/workflows/sub/release.yml@refs/tags/v0.1.0",
+            "blaze-rs/demo-cli/.github/workflows/release.txt@refs/tags/v0.1.0",
+            "blaze-rs/demo-cli/.github/workflows/release.yml@main",
+            "blaze-rs/demo-cli/.github/workflows/release.yml@refs/",
+            "blaze-rs/demo-cli/.github/workflows/../evil.yml@refs/heads/main",
+        ] {
+            assert!(!is_valid_github_actions_workflow_ref(bad_wf, REPO));
+            let mut m = manifest;
+            let mut a = attestation;
+            m.workflow_ref = fixed_truncate::<256>(bad_wf);
+            a.workflow_ref = fixed_truncate::<256>(bad_wf);
+            let pred = compute_slsa_predicate_digest(
+                REPO,
+                COMMIT,
+                bad_wf,
+                TARGET,
+                ArtifactKind::StandaloneAot,
+                &m.bundle_blake3,
+            );
+            m.slsa_predicate_digest = pred;
+            a.slsa_predicate_digest = pred;
+            assert!(matches!(
+                verify_attested_artifact(&m, &a, payload, REPO, COMMIT, TARGET),
+                Err(AttestationError::InvalidGitHubWorkflowRef { .. })
+            ));
+        }
+
+        // Valid `.yml` and `.yaml` GitHub Actions workflow refs must pass.
+        assert!(is_valid_github_actions_workflow_ref(
+            "blaze-rs/demo-cli/.github/workflows/release.yml@refs/tags/v1.2.3",
+            REPO,
+        ));
+        assert!(is_valid_github_actions_workflow_ref(
+            "blaze-rs/demo-cli/.github/workflows/ci-publish.yaml@refs/heads/main",
+            REPO,
+        ));
     }
 
     #[test]
-    fn attested_prebuilt_run_resolver_order_and_security_refusal() {
+    fn attested_unattested_warning_formats_instructions_without_core_fmt() {
+        let spec = make_spec();
+        for reason in [
+            UnattestedReason::MissingAttestationBundle,
+            UnattestedReason::NotFromGitHubActions,
+            UnattestedReason::InvalidWorkflowRef,
+            UnattestedReason::ManualReleaseUpload,
+            UnattestedReason::NoAttestedReleaseFound,
+        ] {
+            let warning =
+                UnattestedWarning::from_spec(&spec, PrebuiltSource::GitHubRelease, reason);
+            let mut buf = FixedString::<2048>::new();
+            write_unattested_warning(&warning, &mut buf);
+            let text = buf.as_str();
+            assert!(!buf.is_refused());
+            assert!(text.contains("only executes prebuilt artifacts attested by GitHub Actions"));
+            assert!(text.contains(reason.summary()));
+            assert!(text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main"));
+            assert!(text.contains("contents: write"));
+            assert!(text.contains("id-token: write"));
+            assert!(text.contains("attestations: write"));
+            assert!(text.contains("package: demo"));
+            assert!(text.contains("bin: demo"));
+            assert!(text.contains("target: aarch64-apple-darwin"));
+            assert!(text.contains("blaze run --from-source"));
+            assert!(text.contains("blaze run --require-attested"));
+        }
+    }
+
+    #[test]
+    fn attested_prebuilt_run_resolver_order_unattested_warnings_and_security_refusal() {
         let payload = b"verified-aot-payload-bytes";
         let (manifest, attestation) =
             make_valid_bundle(REPO, COMMIT, TARGET, "demo", ArtifactKind::StandaloneAot, payload);
@@ -1952,12 +2293,12 @@ mod tests {
                 == "https://github.com/blaze-rs/demo-cli/releases/download/0123456789abcdef0123456789abcdef01234567/demo-aarch64-apple-darwin-0123456789ab.tar.gz"
         );
 
-        // 1. LocalCas hit finishes immediately.
+        // 1. LocalCas attested hit finishes immediately (zero warning).
         let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::PreferPrebuilt);
         assert!(r.step() == PrebuiltStep::NeedProbe(PrebuiltSource::LocalCas));
-        let s = r.on_probe_response(
+        let s = r.on_fetch_outcome(
             PrebuiltSource::LocalCas,
-            ProbeResponse::Found {
+            FetchOutcome::Attested {
                 manifest: &manifest,
                 attestation: &attestation,
                 payload_bytes: payload,
@@ -1965,15 +2306,15 @@ mod tests {
         );
         assert!(matches!(s, PrebuiltStep::ReadyPrebuilt { source: PrebuiltSource::LocalCas, .. }));
 
-        // 2. LocalCas 404 -> IxEdgeR2 hit.
+        // 2. LocalCas 404 -> IxEdgeR2 attested hit.
         let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::PreferPrebuilt);
         assert!(
-            r.on_probe_response(PrebuiltSource::LocalCas, ProbeResponse::NotFound)
+            r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound)
                 == PrebuiltStep::NeedProbe(PrebuiltSource::IxEdgeR2)
         );
-        let s = r.on_probe_response(
+        let s = r.on_fetch_outcome(
             PrebuiltSource::IxEdgeR2,
-            ProbeResponse::Found {
+            FetchOutcome::Attested {
                 manifest: &manifest,
                 attestation: &attestation,
                 payload_bytes: payload,
@@ -1981,19 +2322,21 @@ mod tests {
         );
         assert!(matches!(s, PrebuiltStep::ReadyPrebuilt { source: PrebuiltSource::IxEdgeR2, .. }));
 
-        // 3. LocalCas 404 -> IxEdgeR2 404 -> GitHubRelease hit.
+        // 3. LocalCas 404 -> IxEdgeR2 unattested -> GitHubRelease attested hit STILL succeeds!
         let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::PreferPrebuilt);
         assert!(
-            r.on_probe_response(PrebuiltSource::LocalCas, ProbeResponse::NotFound)
+            r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound)
                 == PrebuiltStep::NeedProbe(PrebuiltSource::IxEdgeR2)
         );
         assert!(
-            r.on_probe_response(PrebuiltSource::IxEdgeR2, ProbeResponse::NotFound)
-                == PrebuiltStep::NeedProbe(PrebuiltSource::GitHubRelease)
+            r.on_fetch_outcome(
+                PrebuiltSource::IxEdgeR2,
+                FetchOutcome::Unattested { reason: UnattestedReason::MissingAttestationBundle },
+            ) == PrebuiltStep::NeedProbe(PrebuiltSource::GitHubRelease)
         );
-        let s = r.on_probe_response(
+        let s = r.on_fetch_outcome(
             PrebuiltSource::GitHubRelease,
-            ProbeResponse::Found {
+            FetchOutcome::Attested {
                 manifest: &manifest,
                 attestation: &attestation,
                 payload_bytes: payload,
@@ -2004,38 +2347,94 @@ mod tests {
             PrebuiltStep::ReadyPrebuilt { source: PrebuiltSource::GitHubRelease, .. }
         ));
 
-        // 4. Clean 404 across all 3 sources -> LocalJitCompile under PreferPrebuilt.
+        // 4. Clean 404 across all 3 sources -> LocalJitCompile WITH NoAttestedReleaseFound warning
+        // under PreferPrebuilt.
         let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::PreferPrebuilt);
-        let _ = r.on_probe_response(PrebuiltSource::LocalCas, ProbeResponse::NotFound);
-        let _ = r.on_probe_response(PrebuiltSource::IxEdgeR2, ProbeResponse::NotFound);
-        let s = r.on_probe_response(PrebuiltSource::GitHubRelease, ProbeResponse::NotFound);
-        assert!(
-            s == PrebuiltStep::UseLocalJitCompile { reason: LocalCompileReason::AllSourcesNotFound }
+        let _ = r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound);
+        let _ = r.on_fetch_outcome(PrebuiltSource::IxEdgeR2, FetchOutcome::NotFound);
+        let s = r.on_fetch_outcome(PrebuiltSource::GitHubRelease, FetchOutcome::NotFound);
+        assert!(matches!(
+            s,
+            PrebuiltStep::UseLocalJitCompile {
+                reason: LocalCompileReason::AllSourcesNotFound,
+                warning: Some(UnattestedWarning {
+                    source: PrebuiltSource::GitHubRelease,
+                    reason: UnattestedReason::NoAttestedReleaseFound,
+                    ..
+                }),
+            }
+        ));
+
+        // 5. Unattested manual release upload under PreferPrebuilt -> NEVER ReadyPrebuilt; emits
+        // UnattestedWarning + falls back safely to compiling from source.
+        let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::PreferPrebuilt);
+        let _ = r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound);
+        let _ = r.on_fetch_outcome(PrebuiltSource::IxEdgeR2, FetchOutcome::NotFound);
+        let s = r.on_fetch_outcome(
+            PrebuiltSource::GitHubRelease,
+            FetchOutcome::Unattested { reason: UnattestedReason::ManualReleaseUpload },
         );
+        assert!(matches!(
+            s,
+            PrebuiltStep::UseLocalJitCompile {
+                reason: LocalCompileReason::UnattestedPrebuiltRefused,
+                warning: Some(UnattestedWarning {
+                    source: PrebuiltSource::GitHubRelease,
+                    reason: UnattestedReason::ManualReleaseUpload,
+                    ..
+                }),
+            }
+        ));
 
-        // 5. Clean 404 across all 3 sources -> Failed(NotFoundInAnySource) under RequireAttestedPrebuilt.
+        // 6. Unattested release OR all-404 under RequireAttestedPrebuilt (`--require-attested`) ->
+        // Failed(UnattestedRefusal(warning)).
         let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::RequireAttestedPrebuilt);
-        let _ = r.on_probe_response(PrebuiltSource::LocalCas, ProbeResponse::NotFound);
-        let _ = r.on_probe_response(PrebuiltSource::IxEdgeR2, ProbeResponse::NotFound);
-        let s = r.on_probe_response(PrebuiltSource::GitHubRelease, ProbeResponse::NotFound);
-        assert!(s == PrebuiltStep::Failed(PrebuiltResolveError::NotFoundInAnySource));
+        let _ = r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound);
+        let _ = r.on_fetch_outcome(PrebuiltSource::IxEdgeR2, FetchOutcome::NotFound);
+        let s = r.on_fetch_outcome(
+            PrebuiltSource::GitHubRelease,
+            FetchOutcome::Unattested { reason: UnattestedReason::MissingAttestationBundle },
+        );
+        assert!(matches!(
+            s,
+            PrebuiltStep::Failed(PrebuiltResolveError::UnattestedRefusal(UnattestedWarning {
+                source: PrebuiltSource::GitHubRelease,
+                reason: UnattestedReason::MissingAttestationBundle,
+                ..
+            }))
+        ));
 
-        // 6. LocalOnly skips every probe immediately.
-        let r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::LocalOnly);
+        let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::RequireAttestedPrebuilt);
+        let _ = r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound);
+        let _ = r.on_fetch_outcome(PrebuiltSource::IxEdgeR2, FetchOutcome::NotFound);
+        let s = r.on_fetch_outcome(PrebuiltSource::GitHubRelease, FetchOutcome::NotFound);
+        assert!(matches!(
+            s,
+            PrebuiltStep::Failed(PrebuiltResolveError::UnattestedRefusal(UnattestedWarning {
+                reason: UnattestedReason::NoAttestedReleaseFound,
+                ..
+            }))
+        ));
+
+        // 7. FromSource (`--from-source`) skips every probe immediately with ZERO warning.
+        let r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::FromSource);
         assert!(
             r.step()
-                == PrebuiltStep::UseLocalJitCompile { reason: LocalCompileReason::PolicyLocalOnly }
+                == PrebuiltStep::UseLocalJitCompile {
+                    reason: LocalCompileReason::PolicyFromSource,
+                    warning: None,
+                }
         );
 
-        // 7. Tampered artifact from IxEdgeR2 under PreferPrebuilt MUST fail loudly with
+        // 8. Tampered artifact from IxEdgeR2 under PreferPrebuilt MUST fail loudly with
         // SecurityRefusal and NEVER probe GitHubRelease or fall back to LocalJitCompile!
         let mut tampered = *payload;
         tampered[0] ^= 0x01;
         let mut r = PrebuiltRunResolver::new(spec, PrebuiltPolicy::PreferPrebuilt);
-        let _ = r.on_probe_response(PrebuiltSource::LocalCas, ProbeResponse::NotFound);
-        let s = r.on_probe_response(
+        let _ = r.on_fetch_outcome(PrebuiltSource::LocalCas, FetchOutcome::NotFound);
+        let s = r.on_fetch_outcome(
             PrebuiltSource::IxEdgeR2,
-            ProbeResponse::Found {
+            FetchOutcome::Attested {
                 manifest: &manifest,
                 attestation: &attestation,
                 payload_bytes: &tampered,
@@ -2051,30 +2450,43 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum TamperKind {
+    enum ScenarioKind {
         Clean,
+        Unattested,
+        AllNotFound,
         FlipPayloadBit,
         TamperRepo,
         TamperCommit,
         TamperTarget,
         TamperOidcIssuer,
+        TamperWorkflowRef,
         TamperPredicateDigest,
         InjectSourceFile,
         InjectSecretFile,
         InjectPathTraversal,
     }
 
-    const TAMPER_KINDS: [TamperKind; 10] = [
-        TamperKind::Clean,
-        TamperKind::FlipPayloadBit,
-        TamperKind::TamperRepo,
-        TamperKind::TamperCommit,
-        TamperKind::TamperTarget,
-        TamperKind::TamperOidcIssuer,
-        TamperKind::TamperPredicateDigest,
-        TamperKind::InjectSourceFile,
-        TamperKind::InjectSecretFile,
-        TamperKind::InjectPathTraversal,
+    const SCENARIO_KINDS: [ScenarioKind; 13] = [
+        ScenarioKind::Clean,
+        ScenarioKind::Unattested,
+        ScenarioKind::AllNotFound,
+        ScenarioKind::FlipPayloadBit,
+        ScenarioKind::TamperRepo,
+        ScenarioKind::TamperCommit,
+        ScenarioKind::TamperTarget,
+        ScenarioKind::TamperOidcIssuer,
+        ScenarioKind::TamperWorkflowRef,
+        ScenarioKind::TamperPredicateDigest,
+        ScenarioKind::InjectSourceFile,
+        ScenarioKind::InjectSecretFile,
+        ScenarioKind::InjectPathTraversal,
+    ];
+
+    const UNATTESTED_REASONS: [UnattestedReason; 4] = [
+        UnattestedReason::MissingAttestationBundle,
+        UnattestedReason::NotFromGitHubActions,
+        UnattestedReason::InvalidWorkflowRef,
+        UnattestedReason::ManualReleaseUpload,
     ];
 
     const SOURCES: [PrebuiltSource; 3] = [
@@ -2087,6 +2499,24 @@ mod tests {
         PrebuiltPolicy::PreferPrebuilt,
         PrebuiltPolicy::RequireAttestedPrebuilt,
     ];
+
+    fn check_warning_text(warning: &UnattestedWarning) -> Result<(), Broke> {
+        let mut buf = FixedString::<2048>::new();
+        write_unattested_warning(warning, &mut buf);
+        if buf.is_refused() {
+            return Err(oracle("unattested warning overflowed 2048-byte buffer"));
+        }
+        let text = buf.as_str();
+        if !text.contains("uses: indexable-inc/blaze/.github/actions/publish-artifact@main")
+            || !text.contains("blaze run --from-source")
+            || !text.contains("blaze run --require-attested")
+            || !text.contains("id-token: write")
+            || !text.contains("attestations: write")
+        {
+            return Err(oracle("unattested warning missing required workflow instructions"));
+        }
+        Ok(())
+    }
 
     fn adversarial_tamper_case(tape: &Tape, plant: AttestationPlant) -> Result<(), Broke> {
         let payload_len = usize::try_from(tape.int_in(16..=128, "payload_len")).unwrap_or(16);
@@ -2103,8 +2533,8 @@ mod tests {
         } else {
             ArtifactKind::StandaloneAot
         };
-        let Some(&tamper) = tape.pick(&TAMPER_KINDS, "tamper") else {
-            return Err(oracle("empty TAMPER_KINDS"));
+        let Some(&scenario) = tape.pick(&SCENARIO_KINDS, "scenario") else {
+            return Err(oracle("empty SCENARIO_KINDS"));
         };
         let Some(&source_to_hit) = tape.pick(&SOURCES, "source_to_hit") else {
             return Err(oracle("empty SOURCES"));
@@ -2112,15 +2542,24 @@ mod tests {
         let Some(&policy) = tape.pick(&POLICIES, "policy") else {
             return Err(oracle("empty POLICIES"));
         };
+        let Some(&unattested_reason) = tape.pick(&UNATTESTED_REASONS, "unattested_reason") else {
+            return Err(oracle("empty UNATTESTED_REASONS"));
+        };
 
         let (mut manifest, mut attestation) =
             make_valid_bundle(REPO, COMMIT, TARGET, "demo", kind, &payload[..payload_len]);
 
-        match tamper {
-            TamperKind::Clean => {
+        match scenario {
+            ScenarioKind::Clean => {
                 tape.reached("clean");
             }
-            TamperKind::FlipPayloadBit => {
+            ScenarioKind::Unattested => {
+                tape.reached("unattested");
+            }
+            ScenarioKind::AllNotFound => {
+                tape.reached("all_not_found");
+            }
+            ScenarioKind::FlipPayloadBit => {
                 tape.reached("flip_payload_bit");
                 let byte_pos = usize::try_from(tape.below(
                     u64::try_from(payload_len).unwrap_or(1),
@@ -2130,41 +2569,57 @@ mod tests {
                 let bit_pos = u8::try_from(tape.below(8, "flip_bit_pos")).unwrap_or(0);
                 payload[byte_pos] ^= 1u8 << bit_pos;
             }
-            TamperKind::TamperRepo => {
+            ScenarioKind::TamperRepo => {
                 tape.reached("tamper_repo");
                 attestation.repo = fixed_truncate::<160>("attacker/demo-cli");
             }
-            TamperKind::TamperCommit => {
+            ScenarioKind::TamperCommit => {
                 tape.reached("tamper_commit");
                 attestation.commit_sha =
                     fixed_truncate::<40>("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
             }
-            TamperKind::TamperTarget => {
+            ScenarioKind::TamperTarget => {
                 tape.reached("tamper_target");
                 manifest.target_triple = fixed_truncate::<96>("x86_64-unknown-linux-gnu");
             }
-            TamperKind::TamperOidcIssuer => {
+            ScenarioKind::TamperOidcIssuer => {
                 tape.reached("tamper_oidc_issuer");
                 attestation.oidc_issuer = fixed_truncate::<128>("https://spoofed-oidc.invalid");
             }
-            TamperKind::TamperPredicateDigest => {
+            ScenarioKind::TamperWorkflowRef => {
+                tape.reached("tamper_workflow_ref");
+                let bad_wf = "blaze-rs/demo-cli/scripts/manual-build.sh@refs/heads/main";
+                manifest.workflow_ref = fixed_truncate::<256>(bad_wf);
+                attestation.workflow_ref = fixed_truncate::<256>(bad_wf);
+                let pred = compute_slsa_predicate_digest(
+                    REPO,
+                    COMMIT,
+                    bad_wf,
+                    TARGET,
+                    kind,
+                    &manifest.bundle_blake3,
+                );
+                manifest.slsa_predicate_digest = pred;
+                attestation.slsa_predicate_digest = pred;
+            }
+            ScenarioKind::TamperPredicateDigest => {
                 tape.reached("tamper_predicate_digest");
                 let pos = usize::try_from(tape.below(32, "pred_byte")).unwrap_or(0);
                 attestation.slsa_predicate_digest[pos] ^= 0x01;
             }
-            TamperKind::InjectSourceFile => {
+            ScenarioKind::InjectSourceFile => {
                 tape.reached("inject_source_file");
                 manifest.entries[manifest.entry_count] =
                     entry("src/lib.rs", EntryKind::RegularFile, 64);
                 manifest.entry_count += 1;
             }
-            TamperKind::InjectSecretFile => {
+            ScenarioKind::InjectSecretFile => {
                 tape.reached("inject_secret_file");
                 manifest.entries[manifest.entry_count] =
                     entry(".env.local", EntryKind::RegularFile, 32);
                 manifest.entry_count += 1;
             }
-            TamperKind::InjectPathTraversal => {
+            ScenarioKind::InjectPathTraversal => {
                 tape.reached("inject_path_traversal");
                 manifest.entries[manifest.entry_count] =
                     entry("../outside", EntryKind::RegularFile, 16);
@@ -2172,7 +2627,7 @@ mod tests {
             }
         }
 
-        // Drive PrebuiltRunResolver through LocalCas -> IxEdgeR2 -> GitHubRelease until `source_to_hit`.
+        // Drive PrebuiltRunResolver through LocalCas -> IxEdgeR2 -> GitHubRelease.
         let spec = make_spec();
         let mut resolver = PrebuiltRunResolver::with_plant(spec, policy, plant);
         let mut step = resolver.step();
@@ -2182,20 +2637,32 @@ mod tests {
             if hops > 4 {
                 return Err(oracle("resolver exceeded bounded probe steps"));
             }
-            let resp = if src == source_to_hit {
-                ProbeResponse::Found {
-                    manifest: &manifest,
-                    attestation: &attestation,
-                    payload_bytes: &payload[..payload_len],
+            let outcome = match scenario {
+                ScenarioKind::AllNotFound => FetchOutcome::NotFound,
+                ScenarioKind::Unattested => {
+                    if src == source_to_hit {
+                        FetchOutcome::Unattested { reason: unattested_reason }
+                    } else {
+                        FetchOutcome::NotFound
+                    }
                 }
-            } else {
-                ProbeResponse::NotFound
+                _ => {
+                    if src == source_to_hit {
+                        FetchOutcome::Attested {
+                            manifest: &manifest,
+                            attestation: &attestation,
+                            payload_bytes: &payload[..payload_len],
+                        }
+                    } else {
+                        FetchOutcome::NotFound
+                    }
+                }
             };
-            step = resolver.on_probe_response(src, resp);
+            step = resolver.on_fetch_outcome(src, outcome);
         }
 
-        if tamper == TamperKind::Clean {
-            match step {
+        match scenario {
+            ScenarioKind::Clean => match step {
                 PrebuiltStep::ReadyPrebuilt { source, artifact } => {
                     if source != source_to_hit {
                         return Err(oracle("clean artifact attributed to wrong source"));
@@ -2205,9 +2672,34 @@ mod tests {
                     }
                 }
                 _ => return Err(oracle("clean attested artifact was unexpectedly rejected")),
-            }
-        } else {
-            match step {
+            },
+            ScenarioKind::Unattested | ScenarioKind::AllNotFound => match (policy, step) {
+                (_, PrebuiltStep::ReadyPrebuilt { .. }) => {
+                    return Err(oracle("unattested prebuilt artifact was executed as ReadyPrebuilt"));
+                }
+                (
+                    PrebuiltPolicy::PreferPrebuilt,
+                    PrebuiltStep::UseLocalJitCompile { warning: Some(ref w), .. },
+                ) => {
+                    check_warning_text(w)?;
+                }
+                (
+                    PrebuiltPolicy::PreferPrebuilt,
+                    PrebuiltStep::UseLocalJitCompile { warning: None, .. },
+                ) => {
+                    return Err(oracle("unattested/missing prebuilt omitted UnattestedWarning"));
+                }
+                (
+                    PrebuiltPolicy::RequireAttestedPrebuilt,
+                    PrebuiltStep::Failed(PrebuiltResolveError::UnattestedRefusal(ref w)),
+                ) => {
+                    check_warning_text(w)?;
+                }
+                _ => {
+                    return Err(oracle("unattested/missing prebuilt yielded unexpected resolver outcome"));
+                }
+            },
+            _ => match step {
                 PrebuiltStep::Failed(PrebuiltResolveError::SecurityRefusal { source, .. }) => {
                     if source != source_to_hit {
                         return Err(oracle("security refusal attributed to wrong source"));
@@ -2222,7 +2714,7 @@ mod tests {
                 PrebuiltStep::Failed(_) | PrebuiltStep::NeedProbe(_) => {
                     return Err(oracle("tampered artifact did not yield SecurityRefusal"));
                 }
-            }
+            },
         }
 
         Ok(())
@@ -2233,8 +2725,10 @@ mod tests {
             "none" => AttestationPlant::None,
             "skip-payload-digest" => AttestationPlant::SkipPayloadDigestCheck,
             "skip-oidc-issuer" => AttestationPlant::SkipOidcIssuerCheck,
+            "skip-workflow-ref" => AttestationPlant::SkipWorkflowRefCheck,
             "skip-minimal-bundle-guard" => AttestationPlant::SkipMinimalBundleGuard,
             "fallback-on-security-refusal" => AttestationPlant::FallbackOnSecurityRefusal,
+            "accept-unattested-prebuilt" => AttestationPlant::AcceptUnattestedPrebuilt,
             _ => panic!("unknown plant tag"),
         }
     }
@@ -2243,19 +2737,25 @@ mod tests {
         adversarial_tamper_case(tape, plant_from_tag(tag))
     }
 
-    /// 256-seed adversarial tamper DST proving that valid minimal attested artifacts verify across
-    /// all sources and policies, while 1-bit payload flips, identity/issuer/predicate tampering,
-    /// and forbidden bundle entries ALWAYS fail loudly with `SecurityRefusal` (never executing or
-    /// falling back to local compilation).
+    /// 256-seed adversarial DST proving that:
+    /// - Valid GitHub Actions attested minimal artifacts verify across all sources and policies.
+    /// - Unattested or missing prebuilt artifacts are NEVER executed, always emit an
+    ///   `UnattestedWarning` with copy-paste workflow instructions under `PreferPrebuilt`, and
+    ///   fail with `UnattestedRefusal` under `RequireAttestedPrebuilt`.
+    /// - 1-bit payload flips, identity/issuer/workflow_ref/predicate tampering, and forbidden
+    ///   bundle entries ALWAYS hard-fail with `SecurityRefusal` (never executing or falling back).
     #[test]
     fn attested_256_seed_adversarial_tamper_dst() {
         let cfg = Config::cases(256).must_reach(&[
             "clean",
+            "unattested",
+            "all_not_found",
             "flip_payload_bit",
             "tamper_repo",
             "tamper_commit",
             "tamper_target",
             "tamper_oidc_issuer",
+            "tamper_workflow_ref",
             "tamper_predicate_digest",
             "inject_source_file",
             "inject_secret_file",
@@ -2287,6 +2787,17 @@ mod tests {
     }
 
     #[test]
+    fn attested_the_oracle_catches_skipped_workflow_ref_check() {
+        blaze_sim::control(
+            Config::cases(256),
+            "none",
+            "skip-workflow-ref",
+            "tampered artifact was accepted",
+            adversarial_tamper_tagged,
+        );
+    }
+
+    #[test]
     fn attested_the_oracle_catches_skipped_minimal_bundle_guard() {
         blaze_sim::control(
             Config::cases(256),
@@ -2304,6 +2815,17 @@ mod tests {
             "none",
             "fallback-on-security-refusal",
             "silently fell back to LocalJitCompile",
+            adversarial_tamper_tagged,
+        );
+    }
+
+    #[test]
+    fn attested_the_oracle_catches_accepting_unattested_prebuilt() {
+        blaze_sim::control(
+            Config::cases(256),
+            "none",
+            "accept-unattested-prebuilt",
+            "unattested prebuilt artifact was executed",
             adversarial_tamper_tagged,
         );
     }
