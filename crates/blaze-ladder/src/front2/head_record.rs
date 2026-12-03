@@ -231,7 +231,10 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// bit 3 carries `#[blaze::bump_alloc]`.
 /// 57: `AdtRow` carries `pod` (`#[blaze::pod]`), `zeroable` (`#[blaze::zeroable]`), and
 /// `immovable` (`#[blaze::immovable]`) flags after `coarse_key`.
-pub const VERSION: u32 = 57;
+/// 58: `FnQualifiers` bits 11–13 carry `CONST_STABLE`, `DO_NOT_CONST_CHECK`, and `STATIC_ITEM`;
+/// `FnHead` carries `const_unstable` (`#[rustc_const_unstable]`) and `allow_const_fn_unstable`
+/// (`#[rustc_allow_const_fn_unstable]`); `MemberFrame` carries `const_unstable`.
+pub const VERSION: u32 = 58;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1359,6 +1362,14 @@ fn encode_into_scratch<'b>(
             o.flag(head.has_body);
             o.flag(head.c_variadic);
             o.body.extend_from_slice(&head.qualifiers.bits().to_le_bytes());
+            o.opt(head.const_unstable.as_ref(), |o, u| {
+                o.text(&u.feature, "a fn's `rustc_const_unstable` feature")?;
+                o.opt(u.implied_by.as_deref(), |o, by| o.text(by, "a fn's `rustc_const_unstable` `implied_by`"))
+            })?;
+            o.count(head.allow_const_fn_unstable.len(), "a fn's `rustc_allow_const_fn_unstable` features")?;
+            for &feat in &head.allow_const_fn_unstable {
+                o.name(feat);
+            }
             o.body.extend_from_slice(&head.cost.bits().to_le_bytes());
             o.body.extend_from_slice(&head.effects.to_bytes());
             o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
@@ -1657,6 +1668,10 @@ fn encode_into_scratch<'b>(
                 o.lib(f.module);
                 o.u32(f.generics);
                 o.flag(f.is_const);
+                o.opt(f.const_unstable.as_ref(), |o, u| {
+                    o.text(&u.feature, "a frame's `rustc_const_unstable` feature")?;
+                    o.opt(u.implied_by.as_deref(), |o, by| o.text(by, "a frame's `rustc_const_unstable` `implied_by`"))
+                })?;
                 o.body.extend_from_slice(&f.linear_type_params.to_le_bytes());
                 o.count(f.effect_type_params.len(), "a frame's type-parameter effect bounds")?;
                 for &(idx, row) in &f.effect_type_params {
@@ -3647,6 +3662,16 @@ impl<'r> In<'r, '_, '_, '_> {
         let c_variadic = self.flag("a fn's C-variadic flag")?;
         let bits = u16::from_le_bytes(self.array("a fn's qualifiers")?);
         let qualifiers = super::heads::FnQualifiers::from_bits(bits).ok_or(E::Shape { what: "a fn's qualifiers" })?;
+        let const_unstable = self.opt("a fn's `rustc_const_unstable`", |r| {
+            let feature = Box::<str>::from(r.text("a fn's `rustc_const_unstable` feature")?);
+            let implied_by = r.opt("a fn's `rustc_const_unstable` `implied_by`", |r| {
+                Ok(Box::<str>::from(r.text("a fn's `rustc_const_unstable` `implied_by`")?))
+            })?;
+            Ok(super::heads::Unstable { feature, implied_by })
+        })?;
+        let allow_const_fn_unstable = self.own("a fn's `rustc_allow_const_fn_unstable` features", |r| {
+            r.name("a `rustc_allow_const_fn_unstable` feature name")
+        })?;
         let cost_bits = u16::from_le_bytes(self.array("a fn's cost contract")?);
         let cost = tc::CostContract::from_bits(cost_bits).ok_or(E::Shape { what: "a fn's cost contract" })?;
         let effects = blaze_effects::ItemRow::from_bytes(self.array("a fn's declared effect row")?)
@@ -3696,6 +3721,8 @@ impl<'r> In<'r, '_, '_, '_> {
                 header,
                 c_variadic,
                 qualifiers,
+                const_unstable,
+                allow_const_fn_unstable,
                 cost,
                 effects,
                 linear_type_params,
@@ -4064,6 +4091,13 @@ impl<'r> In<'r, '_, '_, '_> {
             let module = r.lib("a frame's module")?;
             let generics = r.u32("a frame's generics")?;
             let is_const = r.flag("a frame's const")?;
+            let const_unstable = r.opt("a frame's `rustc_const_unstable`", |r| {
+                let feature = Box::<str>::from(r.text("a frame's `rustc_const_unstable` feature")?);
+                let implied_by = r.opt("a frame's `rustc_const_unstable` `implied_by`", |r| {
+                    Ok(Box::<str>::from(r.text("a frame's `rustc_const_unstable` `implied_by`")?))
+                })?;
+                Ok(super::heads::Unstable { feature, implied_by })
+            })?;
             let linear_type_params = u64::from_le_bytes(r.array("a frame's linear type parameters")?);
             let effect_type_params = r.own("a frame's type-parameter effect bounds", |r| {
                 let idx = r.u32("an effect-bounded type parameter's index")?;
@@ -4072,7 +4106,7 @@ impl<'r> In<'r, '_, '_, '_> {
                 Ok((idx, row))
             })?;
             let (params, consts, bounds, self_) = r.scope_own()?;
-            Ok(MemberFrame { module, generics, is_const, linear_type_params, effect_type_params, params, consts, bounds, self_ })
+            Ok(MemberFrame { module, generics, is_const, const_unstable, linear_type_params, effect_type_params, params, consts, bounds, self_ })
         })?;
         let head = ImplHead { generics, self_ty, trait_, trait_args, assoc, fns, fn_self, fn_vis, unstable, consts, polarity };
         if head.fn_self.len() != head.fns.len() {
@@ -4181,6 +4215,8 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.has_body == h2.has_body, "a fn's body flag");
             need!(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag");
             need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
+            need!(h1.const_unstable == h2.const_unstable, "a fn's `rustc_const_unstable` attribute");
+            need!(h1.allow_const_fn_unstable[..] == h2.allow_const_fn_unstable[..], "a fn's `rustc_allow_const_fn_unstable` features");
             need!(h1.cost == h2.cost, "a fn's cost contract");
             need!(h1.effects == h2.effects, "a fn's declared effect row");
             need!(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters");
@@ -4312,6 +4348,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                         x.module == y.module
                             && x.generics == y.generics
                             && x.is_const == y.is_const
+                            && x.const_unstable == y.const_unstable
                             && x.linear_type_params == y.linear_type_params
                             && x.effect_type_params[..] == y.effect_type_params[..]
                             && x.params[..] == y.params[..]
@@ -6468,6 +6505,8 @@ mod region_tests {
             header: RUST,
             c_variadic: false,
             qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            const_unstable: None,
+            allow_const_fn_unstable: Vec::new_in(a()),
             cost: tc::CostContract::NONE,
             effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE)),
             linear_type_params: 0b01,
@@ -6648,6 +6687,8 @@ mod region_tests {
             header: RUST,
             c_variadic: false,
             qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            const_unstable: None,
+            allow_const_fn_unstable: Vec::new_in(a()),
             cost: tc::CostContract::NONE,
             effects: blaze_effects::ItemRow::Unmarked,
             linear_type_params: 0,

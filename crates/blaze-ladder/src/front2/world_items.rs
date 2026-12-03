@@ -614,6 +614,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn adt_header(&self, _: Seal, item: ItemKey) -> Fetch<Option<tc::AdtHeader<'_>>> {
         self.again(|| self.adt_header_once(item))
     }
+    fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<tc::ConstCallStatus> {
+        self.again(|| self.const_call_once(caller, callee))
+    }
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         self.again(|| self.impls_of_once(trait_, shape))
     }
@@ -1337,6 +1340,12 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         if let Some(f) = self.store.fns.get(&item) {
             let mut attrs = super::fn_attrs::fn_type_attrs(f);
+            if f.qualifiers.is_const() || f.qualifiers.is_static_item() || self.store.statics.contains_key(&item) {
+                attrs = TypeAttrs(attrs.0 | TypeAttrs::CONST_BODY);
+            }
+            if f.qualifiers.do_not_const_check() {
+                attrs = TypeAttrs(attrs.0 | TypeAttrs::DO_NOT_CONST_CHECK);
+            }
             if self.names.in_sans_io_scope(f.lib, f.module) {
                 attrs = TypeAttrs(attrs.0 | TypeAttrs::SANS_IO);
             }
@@ -1355,7 +1364,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             return self.gap(Gap::FnHead(item, format!("{why:?}").into_boxed_str()));
         }
         match self.keys.origin(item) {
-            Some(Origin::Member { kind: MemberKind::Fn, .. }) => self.want(item),
+            Some(Origin::Member { kind: MemberKind::Fn | MemberKind::Const, .. }) => self.want(item),
             // A ctor fn's row is made with its ADT's head.
             Some(Origin::Member { kind: MemberKind::Ctor, container, .. }) => self.want(*container),
             Some(Origin::Member { .. }) => self.gap(Gap::Fill(FillError::NotAHead(tc::Question::Attrs(item)))),
@@ -1363,7 +1372,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 None => self.gap(Gap::Fill(FillError::UnknownKey(item))),
                 Some(lib) => match self.resolver().detail(lib) {
                     Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => self.store_want(Want::Adt(lib)),
-                    Some(ItemDetail::Fn { .. }) => self.want(item),
+                    Some(ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. }) => self.want(item),
                     // A variant's ctor: its enum's head makes its row.
                     None => match self.enum_of(lib) {
                         Some((e, _)) => self.store_want(Want::Adt(e)),
@@ -1371,6 +1380,35 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                     },
                     Some(_) => self.gap(Gap::Fill(FillError::NotAHead(tc::Question::Attrs(item)))),
                 },
+            },
+        }
+    }
+
+    fn const_call_once(&self, caller: ItemKey, callee: ItemKey) -> Fetch<tc::ConstCallStatus> {
+        if let Some(status) = super::const_fn_fact::const_call_status(
+            self.names,
+            self.keys,
+            self.index,
+            self.store,
+            caller,
+            self.module,
+            callee,
+        ) {
+            return Ok(status);
+        }
+        if self.store.fn_gaps.contains_key(&callee) {
+            return Ok(tc::ConstCallStatus::Allowed);
+        }
+        match self.keys.origin(callee) {
+            Some(Origin::Member { kind: MemberKind::Fn, .. }) => self.want(callee),
+            Some(Origin::Member { kind: MemberKind::Ctor, .. }) => Ok(tc::ConstCallStatus::Allowed),
+            Some(Origin::Member { .. }) => Ok(tc::ConstCallStatus::Allowed),
+            Some(Origin::Item(_)) | None => match self.keys.library_in(self.names, callee) {
+                Some(lib) => match self.resolver().detail(lib) {
+                    Some(ItemDetail::Fn { .. }) => self.want(callee),
+                    _ => Ok(tc::ConstCallStatus::Allowed),
+                },
+                None => Ok(tc::ConstCallStatus::Allowed),
             },
         }
     }

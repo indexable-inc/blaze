@@ -31,9 +31,10 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_consteval::{Fact, FnKind};
+use blaze_id::ItemKey as LibKey;
 use blaze_own::Alloc;
 use blaze_surface::ItemDetail;
-use blaze_typeck::ItemKey;
+use blaze_typeck::{ConstCallStatus, ItemKey, Name};
 
 use super::check::Records;
 use super::consts::ConstFail;
@@ -160,4 +161,214 @@ pub(super) fn answer<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, made: &
 /// `callee` as a refusal names it: its whole path and key (item_shown.rs).
 pub(super) fn shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, callee: ItemKey) -> Box<str> {
     ItemShown::of(r.names, &*r.keys, callee).boxed()
+}
+
+/// Shared `#[rustc_const_unstable]` stability check for both check-time (`BodyWorld::const_call`)
+/// and eval-time (`ConstsWorld::const_unstable_denied`) — one home for the rule (rule 30).
+///
+/// Returns `Some(feature)` when calling `callee` (whose head `callee_head` carries
+/// `#[rustc_const_unstable(feature = ..)]`) from `owner` in module `caller_module` is refused.
+pub fn const_unstable_denied<'n, S: NamesSource<'n>>(
+    names: S,
+    store: &Store<'n>,
+    owner: ItemKey,
+    caller_module: LibKey,
+    callee_head: &super::heads::FnHead<'n>,
+) -> Option<Name> {
+    let u = callee_head.const_unstable.as_ref()?;
+    let feat_name = Name::of(&u.feature);
+    let implied_name = u.implied_by.as_deref().map(Name::of);
+
+    // 1. Enclosing `const fn` allows this unstable const feature via `#[rustc_allow_const_fn_unstable]`,
+    //    or is itself exempt via `#[rustc_do_not_const_check]`.
+    if let Some(owner_head) = store.fns.get(&owner) {
+        if owner_head.qualifiers.do_not_const_check() {
+            return None;
+        }
+        if owner_head.allow_const_fn_unstable.contains(&feat_name)
+            || implied_name.is_some_and(|g| owner_head.allow_const_fn_unstable.contains(&g))
+        {
+            return None;
+        }
+    }
+
+    // 2. Caller crate enables `#![feature(F)]` (or `implied_by`), or is a `staged_api` stdlib
+    //    crate (`core`, `alloc`, `std`) calling within its own crate or with matching stability.
+    if let Some(body_crate) = names.crate_of(caller_module) {
+        if names.has_feature(body_crate, &u.feature) == Some(true) {
+            return None;
+        }
+        if u.implied_by
+            .as_deref()
+            .is_some_and(|by| names.has_feature(body_crate, by) == Some(true))
+        {
+            return None;
+        }
+        if names.has_feature(body_crate, "staged_api") == Some(true) {
+            let callee_crate = names.crate_of(callee_head.module);
+            if callee_crate == Some(body_crate) {
+                return None;
+            }
+            if let Some(owner_head) = store.fns.get(&owner)
+                && owner_head
+                    .const_unstable
+                    .as_ref()
+                    .is_some_and(|ou| ou.feature == u.feature)
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(feat_name)
+}
+
+/// Checks whether `callee` may be called from a `const` context in `owner` (module `caller_module`).
+/// Returns `None` when `callee`'s head is not yet present in `store` (so `BodyWorld` should load it
+/// via `want`), or `Some(ConstCallStatus)` once known.
+pub fn const_call_status<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    index: &Index<'n>,
+    store: &Store<'n>,
+    owner: ItemKey,
+    caller_module: LibKey,
+    callee: ItemKey,
+) -> Option<ConstCallStatus> {
+    // Tuple struct and tuple enum variant constructors are always const.
+    if store.ctors.contains_key(&callee) {
+        return Some(ConstCallStatus::Allowed);
+    }
+    if let Some(Origin::Member { kind: MemberKind::Ctor, .. }) = keys.origin(callee) {
+        return Some(ConstCallStatus::Allowed);
+    }
+    if keys.library_in(names, callee).and_then(|lib| names.variant_of(lib)).is_some() {
+        return Some(ConstCallStatus::Allowed);
+    }
+
+    let callee_head = store.fns.get(&callee)?;
+    match callee_head.const_call(names, index) {
+        FnKind::Panic | FnKind::Ctor { .. } | FnKind::Missing(_) => Some(ConstCallStatus::Allowed),
+        FnKind::Const | FnKind::Intrinsic(_) => match const_unstable_denied(names, store, owner, caller_module, callee_head) {
+            Some(feat) => Some(ConstCallStatus::Unstable(feat)),
+            None => Some(ConstCallStatus::Allowed),
+        },
+        FnKind::UnknownIntrinsic
+            if callee_head.qualifiers.is_const_stable() || callee_head.const_unstable.is_some() =>
+        {
+            match const_unstable_denied(names, store, owner, caller_module, callee_head) {
+                Some(feat) => Some(ConstCallStatus::Unstable(feat)),
+                None => Some(ConstCallStatus::Allowed),
+            }
+        }
+        FnKind::NotConst | FnKind::UnknownIntrinsic => Some(ConstCallStatus::NotConst),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::front2::source::NamesSource;
+    use crate::front2::tables::head_tests::{a, world_of};
+    use blaze_id::ItemKey as LibKey;
+
+    fn find_item(names: crate::front2::tables::head_tests::Src, name: &str) -> LibKey {
+        let mut found = None;
+        NamesSource::each_item(names, 0, &mut |key, _| {
+            if NamesSource::name_of(names, key) == Some(name) {
+                found = Some(key);
+            }
+        });
+        found.unwrap_or_else(|| panic!("item `{name}` not found"))
+    }
+
+    #[test]
+    fn front2_enforces_e0015_and_const_unstable_end_to_end() {
+        const SRC: &str = r#"#![no_std]
+pub struct Pair(pub u32, pub u32);
+impl Pair {
+    pub const fn make(x: u32) -> Self { Pair(x, x) }
+    pub fn runtime_only(&self) -> u32 { self.0 }
+}
+pub fn non_const() -> u32 { 1 }
+pub const fn ok_helper() -> u32 { 2 }
+
+#[rustc_const_unstable(feature = "my_const_feat", issue = "none")]
+pub const fn unstable_helper() -> u32 { 3 }
+
+pub const fn bad_call() -> u32 { non_const() }
+pub const fn bad_method() -> u32 {
+    let p = Pair(1, 2);
+    p.runtime_only()
+}
+pub const BAD_CONST: u32 = non_const();
+pub static BAD_STATIC: u32 = non_const();
+pub fn bad_const_block() -> u32 { const { non_const() } }
+
+pub const fn good_calls() -> Pair {
+    let _f = || non_const();
+    let x = ok_helper();
+    Pair::make(x)
+}
+pub const GOOD_CONST: u32 = ok_helper();
+pub static GOOD_STATIC: u32 = ok_helper();
+
+pub const fn bad_unstable_call() -> u32 { unstable_helper() }
+
+#[rustc_allow_const_fn_unstable(my_const_feat)]
+pub const fn allowed_unstable_call() -> u32 { unstable_helper() }
+
+#[rustc_do_not_const_check]
+pub const fn unchecked_const_fn() -> u32 { non_const() }
+"#;
+        let (names, _, frame) = world_of(SRC);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+
+        for bad in ["bad_call", "bad_method", "BAD_CONST", "BAD_STATIC", "bad_const_block"] {
+            let v = world.check(BodyRef::Free(find_item(names, bad)), a());
+            assert!(v.refused.is_none(), "`{bad}` refused: {:?}", v.refused);
+            assert!(
+                v.diagnostics.iter().any(|d| d.code == "E0015"),
+                "`{bad}` expected E0015, got {:?}",
+                v.diagnostics
+            );
+        }
+
+        for good in ["good_calls", "GOOD_CONST", "GOOD_STATIC", "allowed_unstable_call", "unchecked_const_fn"] {
+            let v = world.check(BodyRef::Free(find_item(names, good)), a());
+            assert!(
+                v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),
+                "`{good}` expected clean, got {:?}",
+                (&v.refused, &v.gaps, &v.diagnostics)
+            );
+        }
+
+        let u = world.check(BodyRef::Free(find_item(names, "bad_unstable_call")), a());
+        assert!(u.refused.is_none(), "`bad_unstable_call` refused: {:?}", u.refused);
+        assert!(
+            u.diagnostics.iter().any(|d| d.text.contains("not yet stable as a const fn")),
+            "`bad_unstable_call` expected unstable-const-fn diagnostic, got {:?}",
+            u.diagnostics
+        );
+    }
+
+    #[test]
+    fn front2_allows_const_unstable_with_crate_feature() {
+        const SRC: &str = r#"#![no_std]
+#![feature(my_const_feat)]
+
+#[rustc_const_unstable(feature = "my_const_feat", issue = "none")]
+pub const fn unstable_helper() -> u32 { 3 }
+
+pub const fn caller_with_feature() -> u32 { unstable_helper() }
+"#;
+        let (names, _, frame) = world_of(SRC);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let v = world.check(BodyRef::Free(find_item(names, "caller_with_feature")), a());
+        assert!(
+            v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),
+            "`caller_with_feature` expected clean, got {:?}",
+            (&v.refused, &v.gaps, &v.diagnostics)
+        );
+    }
 }

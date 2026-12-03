@@ -74,6 +74,9 @@ pub enum Refusal<'a> {
     MutableStatic { item: ItemKey },
     /// A call of a fn that is not `const fn`.
     NotConstFn { item: ItemKey },
+    /// A call of a `#[rustc_const_unstable(feature = ..)]` fn or intrinsic without enabling its
+    /// feature via `#![feature(..)]`, `#[rustc_allow_const_fn_unstable(..)]`, or `staged_api`.
+    UnstableConstFn { item: ItemKey, feature: blaze_typeck::Name },
     /// A call of a `#[rustc_intrinsic]` fn blaze's intrinsic table does not hold.
     UnknownIntrinsic { item: ItemKey },
     /// A call of `item`, whose kind needs `fact`, which the world does not hold: pending
@@ -166,6 +169,9 @@ impl fmt::Display for ConstError<'_> {
             Refusal::WriteToImmutable => write!(f, "a write to immutable memory"),
             Refusal::MutableStatic { item } => write!(f, "a constant reads mutable static {:#x}", item.0),
             Refusal::NotConstFn { item } => write!(f, "a call of {:#x}, which is not a `const fn`", item.0),
+            Refusal::UnstableConstFn { item, feature } => {
+                write!(f, "a call of {:#x}, which is not yet stable as a `const fn` (feature {:#x})", item.0, feature.0)
+            }
             Refusal::UnknownIntrinsic { item } => write!(f, "a call of {:#x}, an intrinsic blaze's intrinsics table does not hold", item.0),
             Refusal::FnFact { item, fact } => write!(f, "a call of {:#x}: its kind is not known: {fact}", item.0),
             Refusal::InvalidBool { value } => write!(f, "{value} is not a valid `bool`"),

@@ -92,6 +92,7 @@ impl Wait {
             | Refusal::WriteToImmutable
             | Refusal::MutableStatic { .. }
             | Refusal::NotConstFn { .. }
+            | Refusal::UnstableConstFn { .. }
             | Refusal::UnknownIntrinsic { .. }
             | Refusal::InvalidBool { .. }
             | Refusal::InvalidChar { .. }

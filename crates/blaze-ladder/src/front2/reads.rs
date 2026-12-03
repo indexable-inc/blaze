@@ -131,6 +131,10 @@ pub enum FactKind {
     /// An ADT's lightweight declaration header (`Question::AdtHeader`: kind, generic count,
     /// guaranteed-sizedness, and enum variant names, without lowering field types). `key`: the ADT.
     AdtHeader = 29,
+    /// Whether calling a callee from a constant context is allowed (`Question::ConstCall`:
+    /// `const fn` / constructor eligibility and `#[rustc_const_unstable]` stability against the
+    /// body's crate features). `key`: the callee; `detail`: the body's module.
+    ConstCall = 30,
 }
 
 /// One fact a body's check asked for (module docs). Ordered as its bytes are
@@ -381,6 +385,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
         // The answer is of the body's crate (its `#![feature]` list); the module names it.
         Question::MemberUnstable(container, name) => about(FactKind::MemberUnstable, container, part(&(name, module))),
         Question::AdtHeader(item) => about(FactKind::AdtHeader, item, 0),
+        Question::ConstCall(callee) => about(FactKind::ConstCall, callee, part(&module)),
     })
 }
 

@@ -112,7 +112,7 @@ pub use columns::CoroutineWitness;
 pub use columns::{SigFrom, SupertraitOrigin};
 pub use env_fields::{ActiveEnv, CaptureProj, EnvField, EnvFields, EnvRule, Places, WholeBindings};
 pub use selected::{Projected, Selected};
-pub use diag::{Because, Diag, DiagCode, MOST_PENDING_SHOWN, Node, UndecidedVar, UnmetGoal, UnsafeOp, VarOrigin, Why, WhyCand, WhyDef, WhyLeaf, WhyLimit, WhyReached, WhyStep, expr_form, node_form, pat_form, range_shared, sketch};
+pub use diag::{Because, ConstCallOp, Diag, DiagCode, MOST_PENDING_SHOWN, Node, UndecidedVar, UnmetGoal, UnsafeOp, VarOrigin, Why, WhyCand, WhyDef, WhyLeaf, WhyLimit, WhyReached, WhyStep, expr_form, node_form, pat_form, range_shared, sketch};
 pub use asm::{ASM_NORETURN, AsmArch, AsmKind, AsmOperand, AsmPiece, AsmReg};
 pub use path_miss::{MissWhy, PathAnswer, PathMiss, PathPrefix, Refusal};
 /// The fix offered for a name that does not resolve: `Checked::suggests` and `suggest::pick`.
@@ -130,7 +130,7 @@ pub use portable::{
 };
 pub use ty::{Cause, ClosureKind, FulfillError, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 pub use world::{
-    Adt, AdtHeader, AdtKind, AdtVariantNames, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
+    Adt, AdtHeader, AdtKind, AdtVariantNames, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, ConstCallStatus, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
     Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape, SyncCost,
     TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingParam, Variant, World, ground_args_digest,
 };
@@ -313,6 +313,8 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     m.args_inline(output)?;
     // What only `unsafe` code may do, over the settled types and callees (rules/unsafety.rs).
     m.unsafety()?;
+    // Constant-context call checking (`E0015` and `#[rustc_const_unstable]`, rules/const_check.rs).
+    m.const_check()?;
     // Each `become`'s callee signature against the caller's, over the settled types
     // (rules/tail_call.rs).
     m.tail_call_signatures()?;

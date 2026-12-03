@@ -68,7 +68,8 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// 10: `Col::CallUsingArgs` (resolved implicit `using` capability arguments) and
 /// `Col::LocalRegionOwners` (`T in r` / unique-region owning binding map).
 /// 11: `UsingPassMode::Convert { fn_key, reborrow }` in `Col::CallUsingArgs` (row width 33).
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd11";
+/// 12: `Question::ConstCall` (tag 26) for const-check `E0015` and `#[rustc_const_unstable]` gating.
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd12";
 
 /// The record's columns, in the order the header and the body lay them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1080,6 +1081,7 @@ fn put_question(p: &mut Put, q: Question) {
         Question::MemberVisible(k, n) => key_name(p, 23, k, n),
         Question::MemberUnstable(k, n) => key_name(p, 24, k, n),
         Question::AdtHeader(k) => key(p, 25, k),
+        Question::ConstCall(k) => key(p, 26, k),
     }
 }
 
@@ -1112,6 +1114,7 @@ fn get_question(g: &mut Get<'_>) -> Result<Question, E> {
         23 => Question::MemberVisible(g.key()?, Name(g.u64()?)),
         24 => Question::MemberUnstable(g.key()?, Name(g.u64()?)),
         25 => Question::AdtHeader(g.key()?),
+        26 => Question::ConstCall(g.key()?),
         _ => return Err(g.bad(tag)),
     })
 }

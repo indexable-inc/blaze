@@ -352,6 +352,14 @@ pub struct World {
     /// Whether [`TypeNames::field_name`](blaze_build::type_name::TypeNames::field_name) answers
     /// (default `true`); `false` stands for a world that holds no field text.
     pub field_names_known: bool,
+    /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` gates on callees.
+    const_unstable: Vec<(ItemKey, Name, Option<Name>)>,
+    /// `#[rustc_allow_const_fn_unstable(..)]` allowances on caller bodies.
+    allow_const_fn_unstable: Vec<(ItemKey, Name)>,
+    /// Crate-level `#![feature(..)]` names enabled in this world.
+    crate_features: Vec<Name>,
+    /// Whether this fixture crate enables `#![feature(staged_api)]`.
+    staged_api: bool,
 }
 
 /// A const or a static.
@@ -421,6 +429,10 @@ impl World {
             cells: Vec::new_in(heap()),
             name_texts: Vec::new_in(heap()),
             field_names_known: true,
+            const_unstable: Vec::new_in(heap()),
+            allow_const_fn_unstable: Vec::new_in(heap()),
+            crate_features: Vec::new_in(heap()),
+            staged_api: false,
         }
     }
 
@@ -440,6 +452,30 @@ impl World {
     /// ADT `adt` is core's `ManuallyDrop` (`#[lang = "manually_drop"]`) in this world.
     pub fn manually_drop_is(&mut self, adt: ItemKey) {
         self.manually_drop = Some(adt);
+    }
+
+    /// Marks `callee` with `#[rustc_const_unstable(feature = feature, implied_by = implied_by)]`.
+    pub fn set_const_unstable(&mut self, callee: ItemKey, feature: &str, implied_by: Option<&str>) {
+        self.const_unstable.retain(|(k, _, _)| *k != callee);
+        self.const_unstable.push((callee, Name::of(feature), implied_by.map(Name::of)));
+    }
+
+    /// Adds `#[rustc_allow_const_fn_unstable(feature)]` to `caller`.
+    pub fn allow_const_fn_unstable(&mut self, caller: ItemKey, feature: &str) {
+        self.allow_const_fn_unstable.push((caller, Name::of(feature)));
+    }
+
+    /// Enables `#![feature(feature)]` on this world's crate.
+    pub fn enable_feature(&mut self, feature: &str) {
+        let n = Name::of(feature);
+        if !self.crate_features.contains(&n) {
+            self.crate_features.push(n);
+        }
+    }
+
+    /// Enables or disables `#![feature(staged_api)]` on this world's crate.
+    pub fn set_staged_api(&mut self, staged_api: bool) {
+        self.staged_api = staged_api;
     }
 
     /// ADT `adt` is core's `UnsafeCell` (`#[lang = "unsafe_cell"]`) in this world: its repr
@@ -1165,6 +1201,19 @@ impl ConstWorld for World {
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
         self.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
+    }
+
+    fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<Name> {
+        let &(_, feat, implied) = self.const_unstable.iter().find(|(k, _, _)| *k == callee)?;
+        let allows_owner = self.allow_const_fn_unstable.contains(&(caller, feat))
+            || implied.is_some_and(|g| self.allow_const_fn_unstable.contains(&(caller, g)));
+        let allows_crate = self.crate_features.contains(&feat)
+            || implied.is_some_and(|g| self.crate_features.contains(&g));
+        if allows_owner || allows_crate || self.staged_api {
+            None
+        } else {
+            Some(feat)
+        }
     }
 
     fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {

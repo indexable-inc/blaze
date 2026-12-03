@@ -849,6 +849,8 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
                 header,
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
+                const_unstable: None,
+                allow_const_fn_unstable: AVec::new_in(alloc),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
