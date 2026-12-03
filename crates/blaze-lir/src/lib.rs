@@ -108,6 +108,8 @@ pub mod parse;
 pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
+/// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
+pub mod portable_pgo;
 pub mod print;
 /// Sub-byte & quantized numerics lowering, bit-exact IEEE/OCP FP8 oracles, and NEON helpers.
 pub mod quant;

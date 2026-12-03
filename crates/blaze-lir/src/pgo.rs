@@ -800,3 +800,16 @@ impl<A: Allocator + Copy> crate::lto::IndirectProfiles for PgoSiteTable<A> {
         self.indirect_sites_for(body)
     }
 }
+
+pub use crate::portable_pgo::{
+    BODY_OBS_WIRE_SIZE, BRANCH_OBS_WIRE_SIZE, BodyObservation, BranchObservation,
+    CALL_OBS_WIRE_SIZE, CallSiteObservation, INDIRECT_OBS_WIRE_SIZE, IndirectObservation,
+    MAX_PORTABLE_BODY_OBS, MAX_PORTABLE_BRANCH_OBS, MAX_PORTABLE_CALL_OBS,
+    MAX_PORTABLE_INDIRECT_OBS, MAX_PORTABLE_PGO_BYTES, PORTABLE_PGO_HEADER_SIZE,
+    PORTABLE_PGO_MAGIC, PORTABLE_PGO_TRAILER_SIZE, PORTABLE_PGO_VERSION, PgoSourceBucket,
+    PortableBodyKey, PortableBranchKey, PortableCallSiteKey, PortableIndirectKey, PortablePgo,
+    PortablePgoError, ProjectedBodyWeight, ProjectedBranchWeight, ProjectedCallWeight,
+    ProjectedIndirectWeight, ProjectedPortableWeights, SourceBucketWeights, VerifiedBodyIter,
+    VerifiedBranchIter, VerifiedCallIter, VerifiedIndirectIter, VerifiedPortablePgo,
+    decode_blzpgo, encode_blzpgo, project_verified_weights, project_weights,
+};
