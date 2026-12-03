@@ -2117,6 +2117,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-tts"
+version = "0.0.0"
+dependencies = [
+ "blaze-gpu-emit",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-std",
+]
+
+[[package]]
 name = "blaze-ty"
 version = "0.0.0"
 dependencies = [
