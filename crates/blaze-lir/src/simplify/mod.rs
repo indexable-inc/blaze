@@ -111,7 +111,7 @@ pub use speculate::{
     synthesize_osr_entry,
 };
 pub use sroa::scalar_replace;
-pub use stage::simplify;
+pub use stage::{simplify, simplify_linear};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
 pub use unroll::{

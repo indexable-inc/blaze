@@ -1279,7 +1279,10 @@ fn enqueue_sites<'v, A: Allocator + Copy, B: Allocator>(
                 if !policy.allow_loops && summary.has_loops {
                     continue;
                 }
-                if summary.insts > policy.max_callee_insts {
+                let max_hot = policy
+                    .max_callee_insts
+                    .saturating_mul(policy.hot_multiplier.max(1));
+                if summary.insts > max_hot {
                     continue;
                 }
             }
@@ -1440,7 +1443,10 @@ fn plan_guided<'v, A: Allocator + Copy, B: Allocator>(
     let mut used = 0u64;
     while let Some(cand) = heap.pop() {
         let added = u64::try_from(cand.callee_view.len()).unwrap_or(u64::MAX);
-        if used.saturating_add(added) > u64::from(policy.max_growth) {
+        // Never starve tiny `#[inline(always)]` leaves (e.g. `wrapping_mul`, `NonNull::as_ptr`,
+        // `ptr::add`) behind earlier inlines in large callers.
+        let exempt_tiny_always = cand.always && added <= 32;
+        if !exempt_tiny_always && used.saturating_add(added) > u64::from(policy.max_growth) {
             continue;
         }
         let child = row(raw_nodes.len(), "inlined bodies")?;
