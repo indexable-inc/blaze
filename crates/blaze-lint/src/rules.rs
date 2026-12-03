@@ -29,7 +29,9 @@
 use crate::engine::{Cand, K, Plan, Tok};
 use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 
+pub(crate) mod alloc_in_loop;
 pub(crate) mod capability_shadowed;
+pub(crate) mod clone_in_loop;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
 pub(crate) mod fmt_idiom;
@@ -39,8 +41,11 @@ pub(crate) mod no_expect_many_args;
 pub(crate) mod parallel_buckets;
 pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
+pub(crate) mod pointer_chasing_collection;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
+pub(crate) mod scope_track;
+pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
 pub(crate) mod thread_bound_cache;
 
@@ -64,6 +69,10 @@ pub(crate) const MODULES: &[&Module] = &[
     &parallel_maps::RULE,
     &parallel_buckets::RULE,
     &no_expect_many_args::RULE,
+    &shared_lock::RULE,
+    &alloc_in_loop::RULE,
+    &pointer_chasing_collection::RULE,
+    &clone_in_loop::RULE,
 ];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
@@ -375,6 +384,28 @@ pub(crate) fn run_residual(
     if (saw & crate::sequences::SAW_DURATION) != 0 && rules.runs(Rule::FreestandingBound) {
         let mut sink = Sink { cands, template: Template::FreestandingBound };
         freestanding_bound::check_waits(view, &mut sink);
+    }
+    if (saw & crate::sequences::SAW_SHARED_LOCK) != 0 && rules.runs(Rule::SharedLock) {
+        let mut sink = Sink { cands, template: Template::SharedLock };
+        shared_lock::check(view, &mut sink);
+    }
+    if (saw & (crate::sequences::SAW_LOOP | crate::sequences::SAW_ALLOC_LOOP))
+        == (crate::sequences::SAW_LOOP | crate::sequences::SAW_ALLOC_LOOP)
+        && rules.runs(Rule::AllocInLoop)
+    {
+        let mut sink = Sink { cands, template: Template::AllocInLoop };
+        alloc_in_loop::check(view, &mut sink);
+    }
+    if (saw & crate::sequences::SAW_POINTER_CHASE) != 0 && rules.runs(Rule::PointerChasingCollection) {
+        let mut sink = Sink { cands, template: Template::PointerChasingCollection };
+        pointer_chasing_collection::check(view, &mut sink);
+    }
+    if (saw & (crate::sequences::SAW_LOOP | crate::sequences::SAW_CLONE))
+        == (crate::sequences::SAW_LOOP | crate::sequences::SAW_CLONE)
+        && rules.runs(Rule::CloneInLoop)
+    {
+        let mut sink = Sink { cands, template: Template::CloneInLoop };
+        clone_in_loop::check(view, &mut sink);
     }
 }
 

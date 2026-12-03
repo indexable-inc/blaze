@@ -72,10 +72,10 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `blaze::mut_for_uniq_borrow`, `blaze::parallel_vecs`, `blaze::cost_contract`,
     // `blaze::capability_in_sans_io`, `blaze::local_borrow_across_do`,
     // `blaze::suspend_in_sans_io`, `blaze::linear_in_loop`,
-    // `blaze::coarse_key_in_item_query`, and `blaze::unsafe_disallowed`.) Then blaze-lint's 14
-    // module rules (`blaze::discarded_error` .. `blaze::no_expect_too_many_args`), less the unimplemented
+    // `blaze::coarse_key_in_item_query`, and `blaze::unsafe_disallowed`.) Then blaze-lint's 18
+    // module rules (`blaze::discarded_error` .. `blaze::clone_in_loop`), less the unimplemented
     // `blaze::dropped_error` that `blaze::discarded_error` replaced.
-    assert_eq!(blaze_lints().len(), 286);
+    assert_eq!(blaze_lints().len(), 290);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
     let built: Vec<&str> =
@@ -969,4 +969,18 @@ fn lint_options_are_rustcs_flags_in_order() {
         OptionsError::NotALintFlag { arg: "--cfg" }
     );
     assert!(LintOptions::parse(&args(&["-W", "help"])).is_err());
+}
+
+#[test]
+fn high_perf_warn_by_default_lints_are_registered_in_general() {
+    let store = Store::default();
+    let general = group("blaze::general").expect("blaze::general group");
+    for short in ["shared_lock", "alloc_in_loop", "pointer_chasing_collection", "clone_in_loop"] {
+        let full = format!("blaze::{short}");
+        let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
+        assert_eq!(entry.default_level, Level::Warn, "`{full}` must warn by default");
+        assert!(entry.is_externally_loaded, "`{full}` is externally loaded by blaze-lint");
+        assert!(general.has(entry.id()), "`{full}` must belong to `blaze::general`");
+        assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
+    }
 }

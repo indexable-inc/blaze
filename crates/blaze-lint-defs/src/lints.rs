@@ -641,4 +641,12 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::no_expect_too_many_args", Warn, "detects `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` / `#[expect(too_many_arguments)]` in non-test code, where parameters should be grouped into a typed context, `#[blaze::args]` options struct, or SoA struct")
         .externally_loaded(),
+    l("blaze::shared_lock", Warn, "detects shared mutable locks (`Mutex`, `RwLock`) in non-test code where share-nothing single-owner actors (`bstd::actors`), per-core state, or lock-free atomics/SPSC rings belong")
+        .externally_loaded(),
+    l("blaze::alloc_in_loop", Warn, "detects fresh heap allocations (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`, `format!`, `.to_string()`, `.to_owned()`) inside `for`/`while`/`loop` bodies where hoisting and `.clear()`ing or reusing a per-turn scratch arena avoids per-iteration allocation")
+        .externally_loaded(),
+    l("blaze::pointer_chasing_collection", Warn, "detects cache-hostile pointer-chasing collections (`LinkedList`, `Vec<Box<dyn ...>>`) that defeat NEON vectorization and inlining, where flat `Vec`/`VecDeque`, a typed `enum`, or `Soa<T>` belongs")
+        .externally_loaded(),
+    l("blaze::clone_in_loop", Warn, "detects `.clone()` / `Clone::clone(..)` calls inside `for`/`while`/`loop` bodies where borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` avoids per-iteration copies or refcount traffic")
+        .externally_loaded(),
 ];
