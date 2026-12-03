@@ -368,6 +368,105 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cad"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-cad-picture",
+ "blaze-deflate",
+ "blaze-math",
+ "blaze-own",
+ "blaze-pbr",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-cloth"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-cad-picture",
+ "blaze-data",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-json",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-field"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-hash",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-mesh"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cad-field",
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-out"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-mesh",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-picture"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-math",
+ "blaze-own",
+ "blaze-pbr",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-print"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad",
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
 name = "blaze-cas"
 version = "0.0.0"
 dependencies = [
@@ -1488,6 +1587,14 @@ name = "blaze-paths"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-pbr"
+version = "0.0.0"
+dependencies = [
+ "blaze-math",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-phf"
 version = "0.0.0"
 dependencies = [
@@ -1925,6 +2032,13 @@ dependencies = [
  "blaze-bitflags",
  "blaze-bytes",
  "blaze-bzip2",
+ "blaze-cad",
+ "blaze-cad-cloth",
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-cad-picture",
+ "blaze-cad-print",
  "blaze-cbor",
  "blaze-check",
  "blaze-columns",
@@ -1954,6 +2068,7 @@ dependencies = [
  "blaze-meter",
  "blaze-own",
  "blaze-paths",
+ "blaze-pbr",
  "blaze-phf",
  "blaze-pqc",
  "blaze-radix",
