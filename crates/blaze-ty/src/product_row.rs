@@ -123,7 +123,7 @@ impl fmt::Display for ProductRowError<'_> {
 }
 
 /// One canonical sorted row passed to [`plan_row_unify`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct RowSide<'a, K, T> {
     /// Slots strictly ascending by `K`.
     pub slots: &'a [(K, T)],
@@ -134,7 +134,6 @@ pub struct RowSide<'a, K, T> {
 }
 
 /// Planned result of matching two canonical sorted rows in O(N + M) time.
-#[derive(Debug)]
 pub struct RowUnifyPlan<'a, K, T> {
     /// Slots present on both sides whose value types must unify element-wise.
     pub matched: AVec<'a, (K, T, T)>,
@@ -145,7 +144,7 @@ pub struct RowUnifyPlan<'a, K, T> {
 }
 
 /// Typed failure produced by [`plan_row_unify`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RowPlanError<K> {
     /// `lhs` is closed and lacks required slot `key` present in `rhs`.
     MissingInLhs { key: K },
@@ -232,7 +231,6 @@ pub fn plan_row_unify<'a, K: Ord + Copy, T: Copy>(
 }
 
 /// Bindings produced by unifying two potentially open [`ProductRow`]s via [`ProductRow::unify_rows`].
-#[derive(Debug)]
 pub struct OpenRowBindings<'a, 's> {
     /// Residual binding for `lhs`'s open tail, if `lhs` was open.
     pub lhs_binding: Option<(RowVar, ProductRow<'a, 's>)>,
@@ -799,9 +797,10 @@ mod tests {
             a,
         )
         .unwrap();
-        assert_eq!(
-            wider_open.unify_rows(&pattern_lacks_hp, r_join, a).unwrap_err(),
-            ProductRowError::LacksViolated { row: r2, slot: SlotKey::Named("hp") }
-        );
+        let err = match wider_open.unify_rows(&pattern_lacks_hp, r_join, a) {
+            Ok(_) => panic!("expected LacksViolated error"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ProductRowError::LacksViolated { row: r2, slot: SlotKey::Named("hp") });
     }
 }

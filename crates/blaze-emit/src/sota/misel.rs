@@ -11155,7 +11155,7 @@ fn select_mfunc_ssa<'a>(
             match view.op(term) {
                 Op::Jump => visit(o.target().block),
                 Op::Br => {
-                    let _ = o.value();
+                    o.value();
                     visit(o.target().block);
                     visit(o.target().block);
                 }
@@ -11167,14 +11167,14 @@ fn select_mfunc_ssa<'a>(
                     }
                 }
                 Op::Invoke => {
-                    let _ = o.reference();
-                    let _ = o.sig();
+                    o.reference();
+                    o.sig();
                     visit(o.block());
                     visit(o.block());
                 }
                 Op::InvokeIndirect => {
-                    let _ = o.value();
-                    let _ = o.sig();
+                    o.value();
+                    o.sig();
                     visit(o.block());
                     visit(o.block());
                 }

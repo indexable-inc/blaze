@@ -10,6 +10,8 @@
 //!
 //! Values are `u128`s holding a `width`-bit integer, the bits above the width zero.
 
+use blaze_own::Int;
+
 use crate::{FloatCond, IntCond, Op, Scalar, Ty};
 
 /// Why a run stopped by a trap.
@@ -236,7 +238,7 @@ pub(crate) fn f64_to_u128_sat(f: f64) -> u128 {
     if exp_bits < 1023 {
         return 0;
     }
-    let exp = u32::try_from(exp_bits - 1023).unwrap_or(0);
+    let exp = (exp_bits - 1023).saturate::<u32>();
     let sig = u128::from(frac | (1u64 << 52));
     if exp >= 52 {
         sig << (exp - 52)
@@ -257,7 +259,7 @@ pub(crate) fn f64_to_i128_sat(f: f64) -> i128 {
     if exp_bits >= 1023 + 127 {
         return if sign != 0 { i128::MIN } else { i128::MAX };
     }
-    let exp = u32::try_from(exp_bits - 1023).unwrap_or(0);
+    let exp = (exp_bits - 1023).saturate::<u32>();
     let sig = u128::from(frac | (1u64 << 52));
     let mag = if exp >= 52 {
         sig << (exp - 52)

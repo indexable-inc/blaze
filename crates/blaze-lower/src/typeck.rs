@@ -3065,7 +3065,7 @@ pub fn pattern_type(
 
 /// One `R: Lacks<field>` row-disjointness bound extracted from a signature's generic parameters
 /// or `where` clauses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LoweredLacks<'a> {
     /// Text of the row type parameter (e.g. `"R"`).
     pub row_name: &'a str,
@@ -3075,14 +3075,12 @@ pub struct LoweredLacks<'a> {
 
 /// Unquotes a Rust string literal (`"hp"` -> `Some("hp")`); returns `None` if not a quoted string.
 fn unquote_str_lit(s: &str) -> Option<&str> {
-    let s = s.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let inner = &s[1..s.len() - 1];
-        if !inner.is_empty() && !inner.contains('\\') && !inner.contains('"') {
-            return Some(inner);
-        }
+    let inner = s.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.is_empty() && !inner.contains('\\') && !inner.contains('"') {
+        Some(inner)
+    } else {
+        None
     }
-    None
 }
 
 /// If `bound` is a `Lacks<...>` bound (`Lacks<"hp">`, `Lacks<hp>`, `Lacks<"a", "b">`), appends
@@ -3211,7 +3209,13 @@ pub fn lower_record_type_ref(
                                 range,
                             });
                         }
-                        row_tail = Some(base_tys[explicit_n]);
+                        let Some(&tail) = base_tys.get(explicit_n) else {
+                            return Err(Refused::Form {
+                                what: "record spread missing open row tail",
+                                range,
+                            });
+                        };
+                        row_tail = Some(tail);
                     } else if base_tys.len() != explicit_n {
                         return Err(Refused::Form {
                             what: "record spread field count mismatch",

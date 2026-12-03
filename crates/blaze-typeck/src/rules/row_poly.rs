@@ -14,6 +14,7 @@
 
 #![blaze::sans_io]
 
+use blaze_own::blaze_int::{idx, len32};
 use blaze_own::{Alloc, Vec};
 use blaze_ty::product_row::{RowPlanError, RowSide, plan_row_unify};
 
@@ -27,10 +28,14 @@ use crate::world::World;
 /// Maximum nested row-tail / structural-recursion depth (Rule 18).
 const MAX_ROW_DEPTH: u32 = 64;
 
-/// A flattened structural record after chasing any resolved row tail chain (`..{ hp: i32, ..R2 }`).
-pub(crate) struct FlattenedRow<'a> {
-    /// Explicit `(Name, Ty)` fields collected across the chain (no duplicates).
-    pub fields: Vec<(Name, Ty), Alloc<'a>>,
+/// Maximum worklist steps in one iterative row unification pass (Rule 18).
+const MAX_ROW_UNIFY_STEPS: u32 = 1024;
+
+/// Metadata of a flattened structural record after chasing any resolved row tail chain
+/// (`..{ hp: i32, ..R2 }`). Explicit `(Name, Ty)` fields are written into a caller-supplied
+/// scratch buffer so this struct stores no allocator.
+#[derive(Clone, Copy)]
+pub(crate) struct FlattenedRow {
     /// Unresolved open tail (`Param`, `Infer`, `Alias`, ...), or `None` if fully closed.
     pub tail: Option<Ty>,
     /// First duplicate field name discovered while flattening nested rows, if any.
@@ -55,7 +60,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let names = self.record_names(schema)?;
         let n = names.len();
         let list_len = self.ty.list_len(list);
-        if list_len as usize == n {
+        if idx(list_len) == n {
             Some((n, None))
         } else if RecordSchema::is_open_arity(n, list_len) {
             Some((n, Some(self.ty.list_get(list, list_len - 1))))
@@ -96,14 +101,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Flattens a `TyView::Record`, chasing any open row tail that has already resolved to
-    /// another `TyView::Record` (closed or open).
-    pub(crate) fn flatten_record(&mut self, root: Ty) -> Option<FlattenedRow<'a>> {
+    /// another `TyView::Record` (closed or open), writing deduplicated explicit fields into `fields`.
+    pub(crate) fn flatten_record(&mut self, root: Ty, fields: &mut Vec<(Name, Ty), Alloc<'a>>) -> Option<FlattenedRow> {
+        fields.clear();
         let mut cur = self.ty.shallow_resolve(root);
         let TyView::Record(first_schema, first_list) = self.view(cur) else { return None };
         let (_, first_tail) = self.record_arity_and_tail(first_schema, first_list)?;
         let was_open = first_tail.is_some();
 
-        let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut duplicate: Option<Name> = None;
         let mut tail: Option<Ty> = None;
         let mut hops = 0u32;
@@ -116,7 +121,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let Some(names) = self.record_names(schema) else { break };
             let n = names.len();
             let list_len = self.ty.list_len(list);
-            let next_tail = if list_len as usize == n {
+            let next_tail = if idx(list_len) == n {
                 None
             } else if RecordSchema::is_open_arity(n, list_len) {
                 Some(self.ty.list_get(list, list_len - 1))
@@ -128,8 +133,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut local_names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
             local_names.extend_from_slice(names);
             for (i, &nm) in local_names.iter().enumerate() {
-                let Ok(idx) = u32::try_from(i) else { break };
-                let fty = self.ty.list_get(list, idx);
+                let Ok(field_idx) = len32(i) else { break };
+                let fty = self.ty.list_get(list, field_idx);
                 if fields.iter().any(|&(existing, _)| existing == nm) {
                     if duplicate.is_none() {
                         duplicate = Some(nm);
@@ -157,7 +162,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
 
-        Some(FlattenedRow { fields, tail, duplicate, was_open, hops })
+        Some(FlattenedRow { tail, duplicate, was_open, hops })
     }
 
     /// Looks up an existing registered `RecordSchema` whose field name set matches `fields`
@@ -165,7 +170,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn find_matching_registered_schema(&self, fields: &[(Name, Ty)], open: bool) -> Option<(RecordSchema, Vec<Name, Alloc<'a>>)> {
         let want_len = fields.len();
         for &(schema, list) in self.record_schemas.iter() {
-            if list.len as usize != want_len {
+            if idx(list.len) != want_len {
                 continue;
             }
             let names = if list.len == 0 {
@@ -248,7 +253,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let root = self.ty.shallow_resolve(tail_ty);
         let mut out = Vec::new_in(self.alloc);
         for i in 0..self.required_row_lacks.len() {
-            let (r, field, _) = self.required_row_lacks[i];
+            let Some(&(r, field, _)) = self.required_row_lacks.get(i) else { break };
             if self.ty.shallow_resolve(r) == root {
                 out.push(field);
             }
@@ -269,7 +274,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let n = self.required_row_lacks.len();
         let mut to_add: Vec<(Name, Cause), Alloc<'a>> = Vec::new_in(self.alloc);
         for i in 0..n {
-            let (r, field, c) = self.required_row_lacks[i];
+            let Some(&(r, field, c)) = self.required_row_lacks.get(i) else { break };
             if self.ty.shallow_resolve(r) == from_root {
                 to_add.push((field, c));
             }
@@ -283,7 +288,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
     }
 
-    /// Structural unification with first-class open row-polymorphic records.
+    /// Iterative structural unification with first-class open row-polymorphic records.
     ///
     /// Called by [`Machine::unify_at`] only when fast-path `TypeCtx::unify_at` returns `false`.
     pub(crate) fn unify_with_rows(&mut self, a: Ty, b: Ty, cause: Cause, depth: u32) -> Result<bool, Stop> {
@@ -298,67 +303,114 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.ty.unify_at(a, b, cause)? {
             return Ok(true);
         }
-        match (self.view(a), self.view(b)) {
-            (TyView::Record(..), TyView::Record(..)) => self.unify_records_row_poly(a, b, cause, depth + 1),
-            (TyView::Ref(ma, ia), TyView::Ref(mb, ib)) if ma == mb => self.unify_with_rows(ia, ib, cause, depth + 1),
-            (TyView::Ptr(ma, ia), TyView::Ptr(mb, ib)) if ma == mb => self.unify_with_rows(ia, ib, cause, depth + 1),
-            (TyView::OutRef(ia), TyView::OutRef(ib)) | (TyView::Slice(ia), TyView::Slice(ib)) => {
-                self.unify_with_rows(ia, ib, cause, depth + 1)
-            }
-            (TyView::Array(ea, la), TyView::Array(eb, lb)) => {
-                let ok = self.commit_if(|m| -> Result<Option<()>, Stop> {
-                    if m.unify_with_rows(ea, eb, cause, depth + 1)? && m.ty.unify_at(la, lb, cause)? {
-                        Ok(Some(()))
-                    } else {
-                        Ok(None)
-                    }
-                })?;
-                Ok(ok.is_some())
-            }
-            (TyView::Tuple(la), TyView::Tuple(lb)) => self.unify_lists_with_rows(la, lb, cause, depth + 1),
-            (TyView::Adt(ka, la), TyView::Adt(kb, lb)) if ka == kb => self.unify_lists_with_rows(la, lb, cause, depth + 1),
-            (TyView::FnPtr(la, ha), TyView::FnPtr(lb, hb)) if ha == hb => {
-                self.unify_lists_with_rows(la, lb, cause, depth + 1)
-            }
-            _ => Ok(false),
-        }
-    }
 
-    fn unify_lists_with_rows(&mut self, la: TyList, lb: TyList, cause: Cause, depth: u32) -> Result<bool, Stop> {
-        let na = self.ty.list_len(la);
-        if na != self.ty.list_len(lb) {
-            return Ok(false);
-        }
-        let ok = self.commit_if(|m| -> Result<Option<()>, Stop> {
-            for i in 0..na {
-                let ta = m.ty.list_get(la, i);
-                let tb = m.ty.list_get(lb, i);
-                if !m.unify_with_rows(ta, tb, cause, depth)? {
+        let lacks_mark = self.required_row_lacks.len();
+        let unified = self.commit_if(|m| -> Result<Option<()>, Stop> {
+            let mut work: Vec<(Ty, Ty, u32), Alloc<'a>> = Vec::new_in(m.alloc);
+            work.push((a, b, depth));
+            let mut steps = 0u32;
+            while let Some((ta, tb, d)) = work.pop() {
+                steps += 1;
+                if d >= MAX_ROW_DEPTH || steps > MAX_ROW_UNIFY_STEPS {
                     return Ok(None);
+                }
+                let ta = m.ty.shallow_resolve(ta);
+                let tb = m.ty.shallow_resolve(tb);
+                if ta == tb {
+                    continue;
+                }
+                if m.ty.unify_at(ta, tb, cause)? {
+                    continue;
+                }
+                match (m.view(ta), m.view(tb)) {
+                    (TyView::Record(..), TyView::Record(..)) => {
+                        if !m.step_unify_records_row_poly(ta, tb, cause, d + 1, &mut work)? {
+                            return Ok(None);
+                        }
+                    }
+                    (TyView::Ref(ma, ia), TyView::Ref(mb, ib)) if ma == mb => {
+                        work.push((ia, ib, d + 1));
+                    }
+                    (TyView::Ptr(ma, ia), TyView::Ptr(mb, ib)) if ma == mb => {
+                        work.push((ia, ib, d + 1));
+                    }
+                    (TyView::OutRef(ia), TyView::OutRef(ib)) | (TyView::Slice(ia), TyView::Slice(ib)) => {
+                        work.push((ia, ib, d + 1));
+                    }
+                    (TyView::Array(ea, la), TyView::Array(eb, lb)) => {
+                        if !m.ty.unify_at(la, lb, cause)? {
+                            return Ok(None);
+                        }
+                        work.push((ea, eb, d + 1));
+                    }
+                    (TyView::Tuple(la), TyView::Tuple(lb)) => {
+                        let na = m.ty.list_len(la);
+                        if na != m.ty.list_len(lb) {
+                            return Ok(None);
+                        }
+                        for i in (0..na).rev() {
+                            work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                        }
+                    }
+                    (TyView::Adt(ka, la), TyView::Adt(kb, lb)) if ka == kb => {
+                        let na = m.ty.list_len(la);
+                        if na != m.ty.list_len(lb) {
+                            return Ok(None);
+                        }
+                        for i in (0..na).rev() {
+                            work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                        }
+                    }
+                    (TyView::FnPtr(la, ha), TyView::FnPtr(lb, hb)) if ha == hb => {
+                        let na = m.ty.list_len(la);
+                        if na != m.ty.list_len(lb) {
+                            return Ok(None);
+                        }
+                        for i in (0..na).rev() {
+                            work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                        }
+                    }
+                    _ => return Ok(None),
                 }
             }
             Ok(Some(()))
         })?;
-        Ok(ok.is_some())
+
+        if unified.is_some() {
+            self.last_row_error = None;
+            Ok(true)
+        } else {
+            self.required_row_lacks.truncate(lacks_mark);
+            Ok(false)
+        }
     }
 
-    /// Unifies two structural records `a` and `b` (either or both open) using
-    /// [`blaze_ty::product_row::plan_row_unify`].
-    fn unify_records_row_poly(&mut self, a: Ty, b: Ty, cause: Cause, depth: u32) -> Result<bool, Stop> {
-        let Some(fa) = self.flatten_record(a) else { return Ok(false) };
-        let Some(fb) = self.flatten_record(b) else { return Ok(false) };
+    /// Plans unification of two structural records `a` and `b` (either or both open) using
+    /// [`blaze_ty::product_row::plan_row_unify`] and pushes resulting sub-obligations onto `work`.
+    fn step_unify_records_row_poly(
+        &mut self,
+        a: Ty,
+        b: Ty,
+        cause: Cause,
+        depth: u32,
+        work: &mut Vec<(Ty, Ty, u32), Alloc<'a>>,
+    ) -> Result<bool, Stop> {
+        let mut fa_fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let Some(fa) = self.flatten_record(a, &mut fa_fields) else { return Ok(false) };
+        let mut fb_fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let Some(fb) = self.flatten_record(b, &mut fb_fields) else { return Ok(false) };
 
         if let Some(dup) = fa.duplicate.or(fb.duplicate) {
             self.last_row_error = Some((DiagCode::RowLacksViolated, dup));
             return Ok(false);
         }
 
-        let mut lhs_sorted: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fa.fields.len(), self.alloc);
-        lhs_sorted.extend_from_slice(&fa.fields);
+        let mut lhs_sorted: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fa_fields.len(), self.alloc);
+        lhs_sorted.extend_from_slice(&fa_fields);
         lhs_sorted.sort_unstable_by_key(|&(nm, _)| nm);
 
-        let mut rhs_sorted: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fb.fields.len(), self.alloc);
-        rhs_sorted.extend_from_slice(&fb.fields);
+        let mut rhs_sorted: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fb_fields.len(), self.alloc);
+        rhs_sorted.extend_from_slice(&fb_fields);
         rhs_sorted.sort_unstable_by_key(|&(nm, _)| nm);
 
         let lhs_lacks = match fa.tail {
@@ -391,96 +443,76 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         };
 
-        // Preserve source UTF-8 field order when constructing residual slices from `fa.fields` / `fb.fields`.
+        // Preserve source UTF-8 field order when constructing residual slices from `fa_fields` / `fb_fields`.
         let mut lhs_only_ordered: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(plan.lhs_only.len(), self.alloc);
-        for &(nm, fty) in fa.fields.iter() {
+        for &(nm, fty) in fa_fields.iter() {
             if plan.lhs_only.iter().any(|&(k, _)| k == nm) {
                 lhs_only_ordered.push((nm, fty));
             }
         }
         let mut rhs_only_ordered: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(plan.rhs_only.len(), self.alloc);
-        for &(nm, fty) in fb.fields.iter() {
+        for &(nm, fty) in fb_fields.iter() {
             if plan.rhs_only.iter().any(|&(k, _)| k == nm) {
                 rhs_only_ordered.push((nm, fty));
             }
         }
 
-        let unified = self.commit_if(|m| -> Result<Option<()>, Stop> {
-            // 1. Unify every shared field's type.
-            for &(_, lt, rt) in plan.matched.iter() {
-                if !m.unify_with_rows(lt, rt, cause, depth)? {
-                    return Ok(None);
+        // Push row-tail obligations first so LIFO pops shared fields first, then tails.
+        match (fa.tail, fb.tail) {
+            (None, None) => {}
+            (Some(ta), None) => {
+                let res_ty = self.mk_record_from_fields(&rhs_only_ordered, None, true)?;
+                work.push((ta, res_ty, depth));
+            }
+            (None, Some(tb)) => {
+                let res_ty = self.mk_record_from_fields(&lhs_only_ordered, None, true)?;
+                work.push((tb, res_ty, depth));
+            }
+            (Some(ta), Some(tb)) => {
+                if lhs_only_ordered.is_empty() && rhs_only_ordered.is_empty() {
+                    self.propagate_tail_lacks(ta, tb, cause);
+                    self.propagate_tail_lacks(tb, ta, cause);
+                    work.push((ta, tb, depth));
+                } else if lhs_only_ordered.is_empty() {
+                    let ext_ty = self.mk_record_from_fields(&rhs_only_ordered, Some(tb), true)?;
+                    self.propagate_tail_lacks(ta, tb, cause);
+                    work.push((ta, ext_ty, depth));
+                } else if rhs_only_ordered.is_empty() {
+                    let ext_ty = self.mk_record_from_fields(&lhs_only_ordered, Some(ta), true)?;
+                    self.propagate_tail_lacks(tb, ta, cause);
+                    work.push((tb, ext_ty, depth));
+                } else {
+                    let fresh_tail = self.fresh()?;
+                    let ext_a = self.mk_record_from_fields(&rhs_only_ordered, Some(fresh_tail), true)?;
+                    let ext_b = self.mk_record_from_fields(&lhs_only_ordered, Some(fresh_tail), true)?;
+                    self.propagate_tail_lacks(ta, fresh_tail, cause);
+                    self.propagate_tail_lacks(tb, fresh_tail, cause);
+                    work.push((tb, ext_b, depth));
+                    work.push((ta, ext_a, depth));
                 }
             }
-
-            // 2. Bind row tails according to open/closed combination.
-            match (fa.tail, fb.tail) {
-                (None, None) => {}
-                (Some(ta), None) => {
-                    let res_ty = m.mk_record_from_fields(&rhs_only_ordered, None, true)?;
-                    if !m.unify_with_rows(ta, res_ty, cause, depth)? {
-                        return Ok(None);
-                    }
-                }
-                (None, Some(tb)) => {
-                    let res_ty = m.mk_record_from_fields(&lhs_only_ordered, None, true)?;
-                    if !m.unify_with_rows(tb, res_ty, cause, depth)? {
-                        return Ok(None);
-                    }
-                }
-                (Some(ta), Some(tb)) => {
-                    if lhs_only_ordered.is_empty() && rhs_only_ordered.is_empty() {
-                        if !m.unify_with_rows(ta, tb, cause, depth)? {
-                            return Ok(None);
-                        }
-                        m.propagate_tail_lacks(ta, tb, cause);
-                        m.propagate_tail_lacks(tb, ta, cause);
-                    } else if lhs_only_ordered.is_empty() {
-                        let ext_ty = m.mk_record_from_fields(&rhs_only_ordered, Some(tb), true)?;
-                        if !m.unify_with_rows(ta, ext_ty, cause, depth)? {
-                            return Ok(None);
-                        }
-                        m.propagate_tail_lacks(ta, tb, cause);
-                    } else if rhs_only_ordered.is_empty() {
-                        let ext_ty = m.mk_record_from_fields(&lhs_only_ordered, Some(ta), true)?;
-                        if !m.unify_with_rows(tb, ext_ty, cause, depth)? {
-                            return Ok(None);
-                        }
-                        m.propagate_tail_lacks(tb, ta, cause);
-                    } else {
-                        let fresh_tail = m.fresh()?;
-                        let ext_a = m.mk_record_from_fields(&rhs_only_ordered, Some(fresh_tail), true)?;
-                        let ext_b = m.mk_record_from_fields(&lhs_only_ordered, Some(fresh_tail), true)?;
-                        if !m.unify_with_rows(ta, ext_a, cause, depth)? || !m.unify_with_rows(tb, ext_b, cause, depth)? {
-                            return Ok(None);
-                        }
-                        m.propagate_tail_lacks(ta, fresh_tail, cause);
-                        m.propagate_tail_lacks(tb, fresh_tail, cause);
-                    }
-                }
-            }
-            Ok(Some(()))
-        })?;
-
-        if unified.is_some() {
-            self.last_row_error = None;
-            return Ok(true);
         }
-        Ok(false)
+
+        // Push shared field pairs in reverse order so they unify in canonical order.
+        for &(_, lt, rt) in plan.matched.iter().rev() {
+            work.push((lt, rt, depth));
+        }
+
+        Ok(true)
     }
 
     /// Resolves field `want` through a resolved open record tail (e.g. `ret.hp` when
     /// `ret: { pos: f32, ..?R }` and `?R = { hp: i32 }`).
     pub(crate) fn open_record_tail_field(&mut self, rec_ty: Ty, want: Name) -> Result<Option<(Ty, u32)>, Stop> {
-        let Some(flat) = self.flatten_record(rec_ty) else { return Ok(None) };
+        let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let Some(flat) = self.flatten_record(rec_ty, &mut fields) else { return Ok(None) };
         if flat.hops == 0 {
             return Ok(None);
         }
-        for (i, &(nm, fty)) in flat.fields.iter().enumerate() {
-            if nm == want
-                && let Ok(idx) = u32::try_from(i)
-            {
-                return Ok(Some((fty, idx)));
+        for (i, &(nm, fty)) in fields.iter().enumerate() {
+            if nm == want {
+                let Ok(field_idx) = len32(i) else { return Ok(None) };
+                return Ok(Some((fty, field_idx)));
             }
         }
         Ok(None)
@@ -488,18 +520,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Flattens an open record whose tail has resolved to a concrete record for clean writeback.
     pub(crate) fn normalize_record_for_writeback(&mut self, rec_ty: Ty) -> Result<Ty, Stop> {
-        let Some(flat) = self.flatten_record(rec_ty) else { return Ok(rec_ty) };
+        let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let Some(flat) = self.flatten_record(rec_ty, &mut fields) else { return Ok(rec_ty) };
         if flat.hops == 0 || flat.duplicate.is_some() {
             return Ok(rec_ty);
         }
-        self.mk_record_from_fields(&flat.fields, flat.tail, false)
+        self.mk_record_from_fields(&fields, flat.tail, false)
     }
 
     /// Checks whether `param` has an assumed `Lacks<field>` bound in the current body's where-clauses.
     fn param_has_assumed_lacks(&mut self, param: Ty, field: Name) -> bool {
         let p = self.ty.shallow_resolve(param);
         for i in 0..self.assumed_row_lacks.len() {
-            let (row, f) = self.assumed_row_lacks[i];
+            let Some(&(row, f)) = self.assumed_row_lacks.get(i) else { break };
             if f == field && self.ty.shallow_resolve(row) == p {
                 return true;
             }
@@ -510,23 +543,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Verifies that `row_ty` satisfies `Lacks<field>` once inference has settled, reporting
     /// [`DiagCode::RowLacksViolated`] or [`DiagCode::RowMissingLacksBound`] at `cause`.
     fn verify_single_lacks(&mut self, row_ty: Ty, field: Name, cause: Cause) {
-        let r = self.ty.shallow_resolve(row_ty);
-        match self.view(r) {
-            TyView::Error => {}
-            TyView::Record(..) => {
-                let Some(flat) = self.flatten_record(r) else { return };
-                if flat.fields.iter().any(|&(nm, _)| nm == field) {
-                    self.diag(DiagCode::RowLacksViolated, At::of(cause), About::found_named(r, field));
-                } else if let Some(tail) = flat.tail {
-                    self.verify_single_lacks(tail, field, cause);
+        let mut cur = row_ty;
+        let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        for _ in 0..MAX_ROW_DEPTH {
+            let r = self.ty.shallow_resolve(cur);
+            match self.view(r) {
+                TyView::Error => return,
+                TyView::Record(..) => {
+                    let Some(flat) = self.flatten_record(r, &mut fields) else { return };
+                    if fields.iter().any(|&(nm, _)| nm == field) {
+                        self.diag(DiagCode::RowLacksViolated, At::of(cause), About::found_named(r, field));
+                        return;
+                    } else if let Some(tail) = flat.tail {
+                        cur = tail;
+                    } else {
+                        return;
+                    }
                 }
-            }
-            TyView::Param(_) => {
-                if !self.param_has_assumed_lacks(r, field) {
-                    self.diag(DiagCode::RowMissingLacksBound, At::of(cause), About::found_named(r, field));
+                TyView::Param(_) => {
+                    if !self.param_has_assumed_lacks(r, field) {
+                        self.diag(DiagCode::RowMissingLacksBound, At::of(cause), About::found_named(r, field));
+                    }
+                    return;
                 }
+                _ => return,
             }
-            _ => {}
         }
     }
 
@@ -538,21 +579,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn check_row_lacks(&mut self) -> Result<(), Stop> {
         let n_req = self.required_row_lacks.len();
         for i in 0..n_req {
-            let (row_ty, field, cause) = self.required_row_lacks[i];
+            let Some(&(row_ty, field, cause)) = self.required_row_lacks.get(i) else { break };
             self.verify_single_lacks(row_ty, field, cause);
         }
 
         // Verify no expression's resolved open record type has a duplicate field collision after
         // tail resolution (e.g. `{ pos: f32, ..R }` where `R` unified with `{ pos: f32 }`).
         let n_exprs = self.expr_ty.len();
+        let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
         for i in 0..n_exprs {
-            let t = self.expr_ty[i];
+            let Some(&t) = self.expr_ty.get(i) else { break };
             let r = self.ty.shallow_resolve(t);
             if matches!(self.view(r), TyView::Record(..))
-                && let Some(flat) = self.flatten_record(r)
+                && let Some(flat) = self.flatten_record(r, &mut fields)
                 && let Some(dup) = flat.duplicate
             {
-                let Ok(eid) = u32::try_from(i) else { continue };
+                let Ok(eid) = len32(i) else { continue };
                 self.diag(DiagCode::RowLacksViolated, At::Expr(crate::ids::ExprId(eid)), About::found_named(r, dup));
             }
         }

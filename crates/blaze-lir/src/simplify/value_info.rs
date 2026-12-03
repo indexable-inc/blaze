@@ -1366,7 +1366,7 @@ impl ExprKind {
 }
 
 /// One sparse refinement entry `(val, fact)` stored in per-block scratch buffers during analysis.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct RefEntry {
     val: u32,
     fact: ValFact,

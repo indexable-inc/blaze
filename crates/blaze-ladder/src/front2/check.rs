@@ -1759,6 +1759,20 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         let lib = r.keys.library_in(r.names, adt)?;
         super::spell::spell_in_item(r.names, lib, n, r.store.work_alloc()).ok().map(String::from)
     };
+    let spell_name = |name: Option<tc::Name>| match name {
+        Some(n) => match spell.get(n) {
+            Ok(text) => Some(text),
+            Err(super::spell::Unspelled(_)) => None,
+        },
+        None => None,
+    };
+    let concat = |parts: &[&str]| {
+        let mut buf = blaze_own::String::new_in(r.store.work_alloc());
+        for p in parts {
+            buf.push_str(p);
+        }
+        buf.as_str().into()
+    };
     let s = match d.because {
         None if d.code == tc::DiagCode::ViewFieldOutside => {
             let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
@@ -1792,63 +1806,92 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
             )
         }
         None if d.code == tc::DiagCode::MissingCapability => {
-            let cap_name = d.name.and_then(|n| spell.get(n).ok());
+            let cap_name = spell_name(d.name);
             let cap_ty = ty(d.expected);
-            match (cap_name, cap_ty) {
-                (Some(n), Some(t)) => format!(
-                    "missing `using` capability `{n}: {t}` in scope; add `using ({n}: {t})` to this function or bind one with `with ({n} = ...)` / `region`"
-                ),
-                (None, Some(t)) => format!(
-                    "missing `using` capability of type `{t}` in scope; add a `using` clause to this function or bind one with `with (...)` / `region`"
-                ),
-                (Some(n), None) => format!(
-                    "missing `using` capability `{n}` in scope; add it to this function's `using` clause or bind one with `with ({n} = ...)` / `region`"
-                ),
-                (None, None) => String::from(
-                    "missing `using` capability in scope; add a `using` clause or bind one with `with (...)` / `region`"
-                ),
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "missing `using` capability `",
+                    n,
+                    ": ",
+                    t,
+                    "` in scope; add `using (",
+                    n,
+                    ": ",
+                    t,
+                    ")` to this function or bind one with `with (",
+                    n,
+                    " = ...)` / `region`",
+                ]),
+                (None, Some(t)) => concat(&[
+                    "missing `using` capability of type `",
+                    t,
+                    "` in scope; add a `using` clause to this function or bind one with `with (...)` / `region`",
+                ]),
+                (Some(n), None) => concat(&[
+                    "missing `using` capability `",
+                    n,
+                    "` in scope; add it to this function's `using` clause or bind one with `with (",
+                    n,
+                    " = ...)` / `region`",
+                ]),
+                (None, None) => "missing `using` capability in scope; add a `using` clause or bind one with `with (...)` / `region`".into(),
             }
         }
         None if d.code == tc::DiagCode::AmbiguousCapability => {
-            let cap_name = d.name.and_then(|n| spell.get(n).ok());
+            let cap_name = spell_name(d.name);
             let cap_ty = ty(d.expected);
-            match (cap_name, cap_ty) {
-                (Some(n), Some(t)) => format!(
-                    "ambiguous `using` capability `{n}: {t}`: multiple bindings in scope satisfy `{t}`; disambiguate with `with ({n} = ...)` or a `T in r` region annotation"
-                ),
-                (None, Some(t)) => format!(
-                    "ambiguous `using` capability of type `{t}`: multiple bindings in scope satisfy `{t}`; disambiguate with `with (...)` or a `T in r` region annotation"
-                ),
-                _ => String::from(
-                    "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`"
-                ),
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "ambiguous `using` capability `",
+                    n,
+                    ": ",
+                    t,
+                    "`: multiple bindings in scope satisfy `",
+                    t,
+                    "`; disambiguate with `with (",
+                    n,
+                    " = ...)` or a `T in r` region annotation",
+                ]),
+                (None, Some(t)) => concat(&[
+                    "ambiguous `using` capability of type `",
+                    t,
+                    "`: multiple bindings in scope satisfy `",
+                    t,
+                    "`; disambiguate with `with (...)` or a `T in r` region annotation",
+                ]),
+                _ => "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`".into(),
             }
         }
-        None if d.code == tc::DiagCode::RegionEscape => {
-            let suffix = ty(d.found).map_or_else(String::new, |t| format!(" of type `{t}`"));
-            format!(
-                "region-owned value{suffix} cannot escape its lexical `region` scope; allocate in a caller-provided region (`-> T in out using (out: ...)`) instead"
-            )
-        }
-        None if d.code == tc::DiagCode::UnknownRegion => {
-            match d.name.and_then(|n| spell.get(n).ok()) {
-                Some(n) => format!("unknown lexical region `{n}` in `in {n}` annotation"),
-                None => String::from("unknown lexical region in `in <region>` annotation"),
-            }
-        }
+        None if d.code == tc::DiagCode::RegionEscape => match ty(d.found) {
+            Some(t) => concat(&[
+                "region-owned value of type `",
+                t.as_str(),
+                "` cannot escape its lexical `region` scope; allocate in a caller-provided region (`-> T in out using (out: ...)`) instead",
+            ]),
+            None => "region-owned value cannot escape its lexical `region` scope; allocate in a caller-provided region (`-> T in out using (out: ...)`) instead".into(),
+        },
+        None if d.code == tc::DiagCode::UnknownRegion => match spell_name(d.name) {
+            Some(n) => concat(&["unknown lexical region `", n, "` in `in ", n, "` annotation"]),
+            None => "unknown lexical region in `in <region>` annotation".into(),
+        },
         None if d.code == tc::DiagCode::RowMissingField => {
-            let found = ty(d.found).map_or_else(String::new, |t| format!(" on `{t}`"));
-            let exp = ty(d.expected).map_or_else(String::new, |t| format!(" (required by `{t}`)"));
-            format!("record{found} is missing a required field{exp}")
+            let found = ty(d.found);
+            let exp = ty(d.expected);
+            match (found.as_deref(), exp.as_deref()) {
+                (Some(f), Some(e)) => concat(&["record on `", f, "` is missing a required field (required by `", e, "`)"]),
+                (Some(f), None) => concat(&["record on `", f, "` is missing a required field"]),
+                (None, Some(e)) => concat(&["record is missing a required field (required by `", e, "`)"]),
+                (None, None) => "record is missing a required field".into(),
+            }
         }
-        None if d.code == tc::DiagCode::RowLacksViolated => {
-            let found = ty(d.found).map_or_else(String::new, |t| format!(" `{t}`"));
-            format!("row `Lacks` disjointness violated: record{found} already defines this field")
-        }
-        None if d.code == tc::DiagCode::RowMissingLacksBound => {
-            let found = ty(d.found).map_or_else(String::new, |t| format!(" `{t}`"));
-            format!("abstract row tail{found} is not proven to lack this field; add a `Lacks` bound to the `where` clause")
-        }
+        None if d.code == tc::DiagCode::RowLacksViolated => match ty(d.found) {
+            Some(f) => concat(&["row `Lacks` disjointness violated: record `", f.as_str(), "` already defines this field"]),
+            None => "row `Lacks` disjointness violated: record already defines this field".into(),
+        },
+        None if d.code == tc::DiagCode::RowMissingLacksBound => match ty(d.found) {
+            Some(f) => concat(&["abstract row tail `", f.as_str(), "` is not proven to lack this field; add a `Lacks` bound to the `where` clause"]),
+            None => "abstract row tail is not proven to lack this field; add a `Lacks` bound to the `where` clause".into(),
+        },
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
         Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {

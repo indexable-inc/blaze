@@ -1,7 +1,7 @@
 //! The frame: which locals are values and which are memory, the function's signature, its entry
 //! block and the parameters of every body block (lib.rs, "The frame" and "Block parameters").
 
-use blaze_own::Vec;
+use blaze_own::{Int, Vec};
 use core::alloc::Allocator;
 
 use blaze_body::{Block as BodyBlock, BlockKind as BodyKind, Local, LocalKind, Operand, Place, Proj, StmtKind, Value as BodyValue};
@@ -586,7 +586,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         // Compute reachability from entry block (ignoring `Edge::Unwind` under `Panic::Abort`) so
         // orphaned dead/cleanup blocks left by drop elaboration are never emitted into LIR with
         // 0-predecessor `Op::Param`s.
-        let n_blocks = usize::try_from(self.v.blocks()).unwrap_or(0);
+        let n_blocks = self.v.blocks().widen_to::<usize>();
         let mut reachable: Vec<bool, A> = Vec::with_capacity_in(n_blocks, self.alloc);
         reachable.resize(n_blocks, false);
         let first = self.v.block_of(self.v.entry());

@@ -15,7 +15,7 @@ use crate::{AllocFailure, Int, Vec};
 
 /// A decoded LZ77 sequence `(lit_len, match_len, offset)` for batched execution via
 /// [`ByteCursor::exec_seq_batch`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SeqOp {
     pub lit_len: u32,
     pub match_len: u32,
@@ -1145,21 +1145,9 @@ pub struct ScratchFull {
     pub wanted: usize,
 }
 
-impl core::fmt::Display for ScratchFull {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "scratch buffer full: {}/{} bytes used, {} more requested",
-            self.written, self.capacity, self.wanted
-        )
-    }
-}
-
-impl core::error::Error for ScratchFull {}
-
 /// Reserved byte-offset token returned by [`ScratchBuf::reserve_patch`] for back-patching a
 /// length prefix or header once the payload has been encoded (zero heap allocation, single pass).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PatchSlot<const N: usize> {
     offset: usize,
 }
@@ -1254,28 +1242,30 @@ impl<'a> ScratchBuf<'a> {
     #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.pos]
+        self.buf.get(..self.pos).unwrap_or(&[])
     }
 
     /// Mutably borrows the written prefix `&mut buf[..len]`.
     #[inline(always)]
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.pos]
+        self.buf.get_mut(..self.pos).unwrap_or(&mut [])
     }
 
     /// Consumes the cursor and returns the written slice `&'a [u8]`.
     #[inline(always)]
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
-        &self.buf[..self.pos]
+        let Self { buf, pos } = self;
+        buf.get(..pos).unwrap_or(&[])
     }
 
     /// Consumes the cursor and returns the written mutable slice `&'a mut [u8]`.
     #[inline(always)]
     #[must_use]
     pub fn finish_mut(self) -> &'a mut [u8] {
-        &mut self.buf[..self.pos]
+        let Self { buf, pos } = self;
+        buf.get_mut(..pos).unwrap_or(&mut [])
     }
 
     #[inline(always)]
@@ -1391,19 +1381,20 @@ impl<'a> ScratchBuf<'a> {
     pub fn try_write_varint_u32(&mut self, mut value: u32) -> Result<(), ScratchFull> {
         let mut tmp = [0u8; 5];
         let mut n = 0usize;
-        loop {
-            let mut byte = (value & 0x7F) as u8;
+        for slot in &mut tmp {
+            let mut byte = value.truncate_to::<u8>() & 0x7F;
             value >>= 7;
             if value != 0 {
                 byte |= 0x80;
             }
-            tmp[n] = byte;
+            *slot = byte;
             n += 1;
             if value == 0 {
                 break;
             }
         }
-        self.try_extend_from_slice(&tmp[..n])
+        let encoded = tmp.get(..n).unwrap_or(&tmp);
+        self.try_extend_from_slice(encoded)
     }
 
     /// Appends an unsigned LEB128 / protocol VarInt `u64` (1..=10 bytes) atomically.
@@ -1411,19 +1402,20 @@ impl<'a> ScratchBuf<'a> {
     pub fn try_write_varint_u64(&mut self, mut value: u64) -> Result<(), ScratchFull> {
         let mut tmp = [0u8; 10];
         let mut n = 0usize;
-        loop {
-            let mut byte = (value & 0x7F) as u8;
+        for slot in &mut tmp {
+            let mut byte = value.truncate_to::<u8>() & 0x7F;
             value >>= 7;
             if value != 0 {
                 byte |= 0x80;
             }
-            tmp[n] = byte;
+            *slot = byte;
             n += 1;
             if value == 0 {
                 break;
             }
         }
-        self.try_extend_from_slice(&tmp[..n])
+        let encoded = tmp.get(..n).unwrap_or(&tmp);
+        self.try_extend_from_slice(encoded)
     }
 
     /// Appends a `u16` big-endian length prefix followed by `bytes` (NBT string/key wire format)
@@ -1465,13 +1457,6 @@ impl<'a> ScratchBuf<'a> {
         };
         dst.copy_from_slice(&bytes);
         true
-    }
-}
-
-impl core::fmt::Write for ScratchBuf<'_> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.try_write_str(s).map_err(|_| core::fmt::Error)
     }
 }
 
@@ -1567,7 +1552,6 @@ mod tests {
 
     #[test]
     fn scratch_buf_zero_alloc_packet_encoding_patch_rewind_and_reuse() {
-        use core::fmt::Write;
         use super::{ScratchBuf, ScratchFull, SliceWriter};
 
         // SliceWriter typed integer/slice writes.
@@ -1589,7 +1573,7 @@ mod tests {
         sb.try_push_u8(0x0A).expect("compound tag");
         sb.try_write_len_prefixed_u16_be(b"text").expect("nbt key");
         sb.try_write_varint_u32(300).expect("varint 300"); // 0xAC, 0x02
-        write!(&mut sb, "hi").expect("fmt::Write");
+        sb.try_write_str("hi").expect("try_write_str");
         let mark = sb.checkpoint();
         sb.try_write_u32_be(0xDEAD_BEEF).expect("speculative");
         sb.rewind(mark);
@@ -1602,7 +1586,7 @@ mod tests {
             0x0A, // compound tag
             0x00, 0x04, b't', b'e', b'x', b't', // len-prefixed "text"
             0xAC, 0x02, // varint 300
-            b'h', b'i', // fmt::Write
+            b'h', b'i', // try_write_str
             0x00, // end tag
         ];
         assert_eq!(sb.as_slice(), expected);

@@ -4,8 +4,6 @@
 //! - Exhaustiveness of record patterns on open records (`{ pos, .. }` vs `{ pos }`).
 //! - Shared and mutable reborrowing of wider closed records to open record references.
 
-use std::vec::Vec as StdVec;
-
 use blaze_own::testing::heap;
 
 use crate::body::Expr;
@@ -20,13 +18,13 @@ use crate::{Outcome, check};
 #[test]
 fn open_record_pattern_requires_rest_dots() {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, StdVec::new(), &[]);
+    let sized = fx.tr("Sized", 1, core::iter::empty().collect(), &[]);
     fx.lang(LangItem::Sized, sized);
     let unit = fx.unit();
     let f32_t = fx.ty(PNode::Float(FloatTy::F32));
     let r_param = fx.param(0);
     let open_rec = fx.open_record(&[("pos", f32_t)], r_param);
-    let f = fx.func("f", 1, &[open_rec], unit, StdVec::new());
+    let f = fx.func("f", 1, &[open_rec], unit, core::iter::empty().collect());
     fx.finish();
 
     let alloc = heap().alloc();
@@ -71,7 +69,7 @@ fn open_record_pattern_requires_rest_dots() {
 #[test]
 fn transitive_lacks_forwarding_requires_caller_bound() {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, StdVec::new(), &[]);
+    let sized = fx.tr("Sized", 1, core::iter::empty().collect(), &[]);
     fx.lang(LangItem::Sized, sized);
     let unit = fx.unit();
     let f32_t = fx.ty(PNode::Float(FloatTy::F32));
@@ -80,11 +78,11 @@ fn transitive_lacks_forwarding_requires_caller_bound() {
     let lacks_hp = fx.row_lacks(r_param, "hp");
 
     // Callee: `fn needs_lacks_hp<R>(e: { pos: f32, ..R }) where R: Lacks<"hp">`
-    let _callee = fx.func("needs_lacks_hp", 1, &[open_pos], unit, std::vec![lacks_hp]);
+    let _callee = fx.func("needs_lacks_hp", 1, &[open_pos], unit, core::iter::once(lacks_hp).collect());
     // Caller WITH bound: `fn ok_fwd<R>(e: { pos: f32, ..R }) where R: Lacks<"hp">`
-    let ok_fwd = fx.func("ok_fwd", 1, &[open_pos], unit, std::vec![lacks_hp]);
+    let ok_fwd = fx.func("ok_fwd", 1, &[open_pos], unit, core::iter::once(lacks_hp).collect());
     // Caller WITHOUT bound: `fn bad_fwd<R>(e: { pos: f32, ..R })`
-    let bad_fwd = fx.func("bad_fwd", 1, &[open_pos], unit, StdVec::new());
+    let bad_fwd = fx.func("bad_fwd", 1, &[open_pos], unit, core::iter::empty().collect());
     fx.finish();
 
     let alloc = heap().alloc();
@@ -127,7 +125,7 @@ fn transitive_lacks_forwarding_requires_caller_bound() {
 #[test]
 fn open_to_open_disjoint_unification_joins_tails_cleanly() {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, StdVec::new(), &[]);
+    let sized = fx.tr("Sized", 1, core::iter::empty().collect(), &[]);
     fx.lang(LangItem::Sized, sized);
     let unit = fx.unit();
     let f32_t = fx.ty(PNode::Float(FloatTy::F32));
@@ -140,13 +138,13 @@ fn open_to_open_disjoint_unification_joins_tails_cleanly() {
 
     // `fn same_row<R0, R1>(a: { pos: f32, ..R0 }, b: { vel: f32, ..R1 })`
     // and `fn read_pos<R>(e: &{ pos: f32, ..R })`
-    let _same = fx.func("same_row", 2, &[open_pos, open_vel], unit, StdVec::new());
+    let _same = fx.func("same_row", 2, &[open_pos, open_vel], unit, core::iter::empty().collect());
     let ref_open_pos = fx.r(Mutbl::Not, open_pos);
-    let _read_pos = fx.func("read_pos", 1, &[ref_open_pos], unit, StdVec::new());
+    let _read_pos = fx.func("read_pos", 1, &[ref_open_pos], unit, core::iter::empty().collect());
 
     let wider = fx.record(&[("hp", i32_t), ("pos", f32_t), ("vel", f32_t)]);
     let mut_wider = fx.r(Mutbl::Mut, wider);
-    let caller = fx.func("caller", 0, &[wider, mut_wider], unit, StdVec::new());
+    let caller = fx.func("caller", 0, &[wider, mut_wider], unit, core::iter::empty().collect());
     fx.finish();
 
     let alloc = heap().alloc();

@@ -701,11 +701,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let (to, open_tail) = if f.b == 0
                     && let TyView::Record(schema, field_tys) = self.view(f.t)
                 {
-                    let explicit_n = self.record_names(schema).map_or(self.ty.list_len(field_tys), |ns| {
-                        u32::try_from(ns.len()).unwrap_or(self.ty.list_len(field_tys))
-                    });
+                    let explicit_n = match self.record_names(schema) {
+                        Some(ns) => match blaze_own::blaze_int::len32(ns.len()) {
+                            Ok(n) => n,
+                            Err(blaze_own::blaze_int::Narrowed { .. }) => self.ty.list_len(field_tys),
+                        },
+                        None => self.ty.list_len(field_tys),
+                    };
                     let tail = if cur_state == 2
-                        && RecordSchema::is_open_arity(explicit_n as usize, self.ty.list_len(field_tys))
+                        && RecordSchema::is_open_arity(blaze_own::blaze_int::idx(explicit_n), self.ty.list_len(field_tys))
                     {
                         Some(self.ty.list_get(field_tys, explicit_n))
                     } else {
@@ -761,14 +765,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let mut explicit_fields: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
                     if let Some(names) = self.record_names(schema) {
                         let init_set = FieldNameSet::new(inits, self.alloc);
-                        for (i, &nm) in names.iter().enumerate() {
-                            if let Ok(idx) = u32::try_from(i)
-                                && idx < n
-                            {
-                                explicit_fields.push((nm, self.ty.list_get(field_tys, idx)));
-                                if !init_set.contains(nm) {
-                                    unwritten.push(idx);
-                                }
+                        for (idx, &nm) in (0u32..n).zip(names.iter()) {
+                            explicit_fields.push((nm, self.ty.list_get(field_tys, idx)));
+                            if !init_set.contains(nm) {
+                                unwritten.push(idx);
                             }
                         }
                     }

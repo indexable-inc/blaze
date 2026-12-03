@@ -95,7 +95,7 @@ impl RecordSchema {
     /// open row tail type as `list[names.len()]`).
     pub fn of_open_sorted_names(names: &[Name]) -> RecordSchema {
         let mut h = StableHasher::new("open-record-schema");
-        h.u64(u64::try_from(names.len()).unwrap_or(u64::MAX));
+        h.u64(blaze_own::blaze_int::Cast::<usize, u64>::widen(names.len()));
         for &name in names {
             h.u64(name.0);
         }
@@ -106,7 +106,7 @@ impl RecordSchema {
     /// `list_len` total list entries carries an open row tail at `list[names_len]`.
     #[inline]
     pub const fn is_open_arity(names_len: usize, list_len: u32) -> bool {
-        (list_len as usize) == names_len + 1
+        blaze_own::blaze_int::idx(list_len) == names_len + 1
     }
 
     /// Deterministic synthetic key under which anonymous record type-level field defaults are

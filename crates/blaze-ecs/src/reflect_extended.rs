@@ -64,7 +64,7 @@ where
     inline for (name, field) in value {
         let key = OwnString::try_from_str_in(name, alloc)?;
         let encoded = field.reflect_to_value(alloc)?;
-        let _ = map.insert(key, encoded);
+        map.insert(key, encoded);
     }
     Ok(Value::Map(map))
 }
@@ -100,55 +100,55 @@ pub fn reflect_struct_schema<T: 'static, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Value<A>, AllocFailure> {
     let mut root = Map::new_in(alloc);
-    let _ = root.insert(
+    root.insert(
         OwnString::try_from_str_in("kind", alloc)?,
         Value::Text(OwnString::try_from_str_in("struct", alloc)?),
     );
-    let _ = root.insert(
+    root.insert(
         OwnString::try_from_str_in("name", alloc)?,
         Value::Text(OwnString::try_from_str_in(name, alloc)?),
     );
-    let _ = root.insert(
+    root.insert(
         OwnString::try_from_str_in("size", alloc)?,
-        Value::Int(Int::from(u64::try_from(core::mem::size_of::<T>()).unwrap_or(u64::MAX))),
+        Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(core::mem::size_of::<T>()))),
     );
-    let _ = root.insert(
+    root.insert(
         OwnString::try_from_str_in("align", alloc)?,
-        Value::Int(Int::from(u64::try_from(core::mem::align_of::<T>()).unwrap_or(u64::MAX))),
+        Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(core::mem::align_of::<T>()))),
     );
     let mut list = OwnVec::new_in(alloc);
     inline for f in fields_of::<T>() {
         let mut fobj = Map::new_in(alloc);
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("name", alloc)?,
             Value::Text(OwnString::try_from_str_in(f.name, alloc)?),
         );
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("type", alloc)?,
             Value::Text(OwnString::try_from_str_in(f.ty_name, alloc)?),
         );
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("tag", alloc)?,
             Value::Text(OwnString::try_from_str_in(f.type_tag, alloc)?),
         );
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("index", alloc)?,
-            Value::Int(Int::from(u64::try_from(f.index).unwrap_or(u64::MAX))),
+            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.index))),
         );
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("offset", alloc)?,
-            Value::Int(Int::from(u64::try_from(f.offset).unwrap_or(u64::MAX))),
+            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.offset))),
         );
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("size", alloc)?,
-            Value::Int(Int::from(u64::try_from(f.size).unwrap_or(u64::MAX))),
+            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.size))),
         );
-        let _ = fobj.insert(
+        fobj.insert(
             OwnString::try_from_str_in("align", alloc)?,
-            Value::Int(Int::from(u64::try_from(f.align).unwrap_or(u64::MAX))),
+            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.align))),
         );
         list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
     }
-    let _ = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
+    root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
     Ok(Value::Map(root))
 }

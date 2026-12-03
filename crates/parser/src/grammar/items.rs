@@ -578,14 +578,18 @@ fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                 let pm = p.start();
                 p.eat(T![mut]);
                 name(p);
-                p.expect(T![:]);
+                if !p.eat(T![:]) {
+                    p.error("expected `:`");
+                }
                 types::type_no_bounds(p);
                 pm.complete(p, USING_PARAM);
                 if !p.eat(T![,]) {
                     break;
                 }
             }
-            p.expect(T![')']);
+            if !p.eat(T![')']) {
+                p.error("expected `)`");
+            }
         } else {
             while !matches!(p.current(), EOF | T!['{'] | T![;] | T![where])
                 && !verify::at_clause_kw(p, 0)

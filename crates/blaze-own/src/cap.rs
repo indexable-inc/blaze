@@ -22,12 +22,11 @@
 //! - [`DropWith<Bump<'_>>`] and [`DropWith<Arena<'_>>`] (drops elements with **zero `deallocate`
 //!   calls**, eliding to **0 instructions** for `!needs_drop::<T>()` under `#[blaze::bump_alloc]`).
 
+use core::alloc::{Allocator, Layout};
 use core::{
-    alloc::{Allocator, Layout},
     any::type_name,
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
-    fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem::{DropGuard, size_of},
@@ -589,12 +588,6 @@ impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for VecIdx<T, I> {
     }
 }
 
-impl<T: fmt::Debug, I: LenIdx> fmt::Debug for VecIdx<T, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
-    }
-}
-
 impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<VecIdx<U, J>> for VecIdx<T, I> {
     #[inline]
     fn eq(&self, other: &VecIdx<U, J>) -> bool {
@@ -888,18 +881,6 @@ impl<I: LenIdx> Borrow<str> for StringIdx<I> {
     }
 }
 
-impl<I: LenIdx> fmt::Display for StringIdx<I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl<I: LenIdx> fmt::Debug for StringIdx<I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
 impl<I: LenIdx, J: LenIdx> PartialEq<StringIdx<J>> for StringIdx<I> {
     #[inline]
     fn eq(&self, other: &StringIdx<J>) -> bool {
@@ -1105,12 +1086,6 @@ impl<T> DerefMut for Box<T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: `self.ptr` points to an initialized `T` uniquely owned for `&mut self`.
         unsafe { self.ptr.as_mut() }
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for Box<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
     }
 }
 

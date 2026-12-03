@@ -15,7 +15,7 @@ use crate::{Int, Map, Value};
 
 /// Deterministic canonical type tag emitted by Blaze comptime reflection (`inline for f in
 /// fields_of::<T>()`) and stored in [`FieldDesc::type_tag`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum TypeTag {
     Bool = 0,
@@ -211,7 +211,7 @@ impl TypeTag {
 
 /// Deterministic comptime descriptor for one field of a `#[blaze::reflect]` struct, tuple, or
 /// structural record, yielded by `inline for f in fields_of::<T>() { ... }`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FieldDesc {
     /// Declared identifier of the field (`"0"`, `"1"`, ... for tuple structs and tuples).
     pub name: &'static str,
@@ -293,7 +293,7 @@ impl FieldDesc {
 ///
 /// Consumed directly by `inline for`, `bstd::ecs::reflect` (Flecs Explorer schemas), and
 /// zero-copy V1 -> V2 schema derivation (`blaze-state` / `bstd::storage`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeReflect {
     /// Short type name (e.g. `"Transform2D"`).
     pub name: &'static str,
@@ -359,56 +359,56 @@ impl TypeReflect {
     /// offset, size, align}, ...]`).
     pub fn to_schema_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, AllocFailure> {
         let mut root = Map::new_in(alloc);
-        let _ = root.insert(
+        root.insert(
             OwnString::try_from_str_in("kind", alloc)?,
             Value::Text(OwnString::try_from_str_in("struct", alloc)?),
         );
-        let _ = root.insert(
+        root.insert(
             OwnString::try_from_str_in("name", alloc)?,
             Value::Text(OwnString::try_from_str_in(self.name, alloc)?),
         );
-        let _ = root.insert(
+        root.insert(
             OwnString::try_from_str_in("size", alloc)?,
-            Value::Int(Int::from(u64::try_from(self.size).unwrap_or(u64::MAX))),
+            Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.size))),
         );
-        let _ = root.insert(
+        root.insert(
             OwnString::try_from_str_in("align", alloc)?,
-            Value::Int(Int::from(u64::try_from(self.align).unwrap_or(u64::MAX))),
+            Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.align))),
         );
         let mut list = OwnVec::try_with_capacity_in(self.fields.len(), alloc)?;
         for &f in self.fields {
             let mut fobj = Map::new_in(alloc);
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("name", alloc)?,
                 Value::Text(OwnString::try_from_str_in(f.name, alloc)?),
             );
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("type", alloc)?,
                 Value::Text(OwnString::try_from_str_in(f.ty_name, alloc)?),
             );
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("tag", alloc)?,
                 Value::Text(OwnString::try_from_str_in(f.type_tag.as_str(), alloc)?),
             );
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("index", alloc)?,
-                Value::Int(Int::from(u64::try_from(f.index).unwrap_or(u64::MAX))),
+                Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.index))),
             );
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("offset", alloc)?,
-                Value::Int(Int::from(u64::try_from(f.offset).unwrap_or(u64::MAX))),
+                Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.offset))),
             );
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("size", alloc)?,
-                Value::Int(Int::from(u64::try_from(f.size).unwrap_or(u64::MAX))),
+                Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.size))),
             );
-            let _ = fobj.insert(
+            fobj.insert(
                 OwnString::try_from_str_in("align", alloc)?,
-                Value::Int(Int::from(u64::try_from(f.align).unwrap_or(u64::MAX))),
+                Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.align))),
             );
             list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
         }
-        let _ = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
+        root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
         Ok(Value::Map(root))
     }
 }
@@ -480,9 +480,9 @@ mod tests {
         assert_eq!(fa.offset, core::mem::offset_of!(Particle, active));
         assert_eq!(fid.offset, core::mem::offset_of!(Particle, id));
         assert!(fa.type_tag.is_bool());
-        assert_eq!(TypeTag::from_tag_str("f32"), TypeTag::F32);
-        assert_eq!(TypeTag::from_tag_str("bool"), TypeTag::Bool);
-        assert_eq!(TypeTag::from_tag_str("u64"), TypeTag::U64);
+        assert!(TypeTag::from_tag_str("f32") == TypeTag::F32);
+        assert!(TypeTag::from_tag_str("bool") == TypeTag::Bool);
+        assert!(TypeTag::from_tag_str("u64") == TypeTag::U64);
 
         let schema = tr.to_schema_value(a).expect("schema");
         assert_eq!(schema.get("kind").and_then(|v| v.as_str()), Some("struct"));

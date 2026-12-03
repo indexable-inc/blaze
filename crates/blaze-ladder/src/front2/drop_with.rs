@@ -1890,40 +1890,47 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                 &mut scratch_bindings,
                             ) {
                                 MultiResolveOutcome::Resolved { need_idx, local } => {
-                                    let matched = needs_buf[need_idx];
-                                    let ctx_local = bd::Local(local);
-                                    let ctx_l_ty = body.local(ctx_local).ty;
-                                    let (base_ty, form) = peel_binding_ty(tys, ctx_l_ty);
-                                    let ctx_base_tree = local_tree_ty[local as usize].map(|(_, bt, _)| bt);
-                                    let is_bump = if let Some(bt) = ctx_base_tree
-                                        && let Ok(tc::PNode::Adt(ctx_adt, _)) = out.tys.view().node(bt)
-                                    {
-                                        program.adt_is_bump_alloc(fn_index, ctx_adt, alloc)?
-                                    } else {
-                                        false
-                                    };
-                                    if is_bump
-                                        && payload_needs_drop(program, fn_index, out.tys.view(), pty_tree, alloc, 0)
-                                            == blaze_body_drops::NeedsDrop::No
-                                    {
-                                        DropWithPlan::Elide
-                                    } else {
-                                        let ctx_ty = match (matched.kind, form) {
-                                            (NeedKind::Shared, BindingForm::SharedRef) => DropWithCtxTy::Direct(ctx_l_ty),
-                                            (NeedKind::Shared, _) => DropWithCtxTy::SharedRef(base_ty),
-                                            (NeedKind::Exclusive, BindingForm::MutRef) => DropWithCtxTy::Direct(ctx_l_ty),
-                                            (NeedKind::Exclusive, _) => DropWithCtxTy::MutRef(base_ty),
-                                            (NeedKind::ByValue, _) => DropWithCtxTy::Direct(base_ty),
+                                    if let Some(matched) = needs_buf.get(need_idx).copied() {
+                                        let ctx_local = bd::Local(local);
+                                        let ctx_l_ty = body.local(ctx_local).ty;
+                                        let (base_ty, form) = peel_binding_ty(tys, ctx_l_ty);
+                                        let ctx_base_tree = local_tree_ty
+                                            .get(blaze_own::blaze_int::idx(local))
+                                            .copied()
+                                            .flatten()
+                                            .map(|(_, bt, _)| bt);
+                                        let is_bump = if let Some(bt) = ctx_base_tree
+                                            && let Ok(tc::PNode::Adt(ctx_adt, _)) = out.tys.view().node(bt)
+                                        {
+                                            program.adt_is_bump_alloc(fn_index, ctx_adt, alloc)?
+                                        } else {
+                                            false
                                         };
-                                        match context_pass_for(form, matched.kind, None) {
-                                            Some(pass) => DropWithPlan::Elaborate {
-                                                callee: DropWithCallee::Method { key: dw_fn, self_ty: pty, ctx_ty },
-                                                context_local: ctx_local,
-                                                pass,
-                                                unit_ty: None,
-                                            },
-                                            None => DropWithPlan::MissingContext { required_ty: pty },
+                                        if is_bump
+                                            && payload_needs_drop(program, fn_index, out.tys.view(), pty_tree, alloc, 0)
+                                                == blaze_body_drops::NeedsDrop::No
+                                        {
+                                            DropWithPlan::Elide
+                                        } else {
+                                            let ctx_ty = match (matched.kind, form) {
+                                                (NeedKind::Shared, BindingForm::SharedRef) => DropWithCtxTy::Direct(ctx_l_ty),
+                                                (NeedKind::Shared, _) => DropWithCtxTy::SharedRef(base_ty),
+                                                (NeedKind::Exclusive, BindingForm::MutRef) => DropWithCtxTy::Direct(ctx_l_ty),
+                                                (NeedKind::Exclusive, _) => DropWithCtxTy::MutRef(base_ty),
+                                                (NeedKind::ByValue, _) => DropWithCtxTy::Direct(base_ty),
+                                            };
+                                            match context_pass_for(form, matched.kind, None) {
+                                                Some(pass) => DropWithPlan::Elaborate {
+                                                    callee: DropWithCallee::Method { key: dw_fn, self_ty: pty, ctx_ty },
+                                                    context_local: ctx_local,
+                                                    pass,
+                                                    unit_ty: None,
+                                                },
+                                                None => DropWithPlan::MissingContext { required_ty: pty },
+                                            }
                                         }
+                                    } else {
+                                        DropWithPlan::MissingContext { required_ty: pty }
                                     }
                                 }
                                 MultiResolveOutcome::Ambiguous { first, second } => {
@@ -2139,7 +2146,9 @@ where
                 scratch_bindings,
             ) {
                 MultiResolveOutcome::Resolved { need_idx, local } => {
-                    let matched = needs[need_idx];
+                    let Some(matched) = needs.get(need_idx).copied() else {
+                        return Ok(StructuralBuild::Missing);
+                    };
                     let Some((ctx_l_ty, ctx_base_ty, form)) = local_tree_ty.get(local as usize).copied().flatten() else {
                         return Ok(StructuralBuild::Missing);
                     };

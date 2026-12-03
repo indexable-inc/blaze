@@ -1,41 +1,50 @@
 //! Open row-polymorphic structural records (`{ pos: Pos, vel: Vel, ..R }`) and `Lacks`
 //! disjointness bounds (`where R: Lacks<"hp">`, `where R: Lacks<hp>`, `fn f<R: Lacks<"hp">>`).
 
-use std::fmt::Write;
+use crate::{Edition, Extensions, LexedStr, StrStep, SyntaxKind, Tokens, TopEntryPoint};
 
-use super::has_run;
-use crate::{Edition, Extensions, LexedStr, Tokens, TopEntryPoint};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepExpect<'a> {
+    Enter(SyntaxKind),
+    Token(SyntaxKind, &'a str),
+}
 
-fn parse_records_lines(text: &str) -> (Vec<String>, Vec<String>) {
+fn check_records_parse(text: &str, expected_run: &[StepExpect<'_>]) {
     let edition = Edition::CURRENT;
     let lexed = LexedStr::new(edition, text);
     let input = lexed.to_input(edition);
     let tokens = Tokens::from(&input).with_extensions(Extensions::RECORDS);
     let output = TopEntryPoint::SourceFile.parse(tokens);
 
-    let mut tree = Vec::new();
-    let mut errors = Vec::new();
-    lexed.intersperse_trivia(&output, &mut |step| match step {
-        crate::StrStep::Token { kind, text } => {
-            let mut s = String::new();
-            let _ = write!(s, "{kind:?} {text:?}");
-            tree.push(s);
-        }
-        crate::StrStep::Enter { kind } => {
-            let mut s = String::new();
-            let _ = write!(s, "{kind:?}");
-            tree.push(s);
-        }
-        crate::StrStep::Exit => {}
-        crate::StrStep::Error { msg, pos } => {
-            errors.push(format!("error {pos}: {msg}"));
+    let mut matched = 0usize;
+    let mut found = expected_run.is_empty();
+    lexed.intersperse_trivia(&output, &mut |step| {
+        let cur = match step {
+            StrStep::Token { kind, text } => StepExpect::Token(kind, text),
+            StrStep::Enter { kind } => StepExpect::Enter(kind),
+            StrStep::Exit => return,
+            StrStep::Error { msg, pos } => {
+                panic!("{text}: parse error {pos}: {msg}");
+            }
+        };
+        if !found {
+            if expected_run.get(matched) == Some(&cur) {
+                matched += 1;
+                if matched == expected_run.len() {
+                    found = true;
+                }
+            } else if expected_run.first() == Some(&cur) {
+                matched = 1;
+            } else {
+                matched = 0;
+            }
         }
     });
     for (token, msg) in lexed.errors() {
         let pos = lexed.text_start(token);
-        errors.push(format!("error {pos}: {msg}"));
+        panic!("{text}: lex error {pos}: {msg}");
     }
-    (tree, errors)
+    assert!(found, "{text}: expected syntax run was not produced");
 }
 
 #[test]
@@ -52,16 +61,21 @@ fn open_row_record_types_and_lacks_predicates_parse_cleanly() {
         "fn tail_only<R>(e: { ..R }) -> { ..R } { e }",
         "fn closed_with_defaults(p: { a: u32, b: bool = false }) { let { a, .. } = p; }",
     ] {
-        let (tree, errors) = parse_records_lines(text);
-        assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+        check_records_parse(text, &[]);
     }
 
-    let (tree, errors) = parse_records_lines("fn move_sys<R>(e: &mut { pos: Pos, vel: Vel, ..R }) {}");
-    assert_eq!(errors, Vec::<String>::new());
-    assert!(has_run(&tree, &["RECORD_FIELD", "DOT2 \"..\"", "PATH_TYPE"]), "{tree:#?}");
+    check_records_parse(
+        "fn move_sys<R>(e: &mut { pos: Pos, vel: Vel, ..R }) {}",
+        &[
+            StepExpect::Enter(SyntaxKind::RECORD_FIELD),
+            StepExpect::Token(SyntaxKind::DOT2, ".."),
+            StepExpect::Enter(SyntaxKind::PATH_TYPE),
+        ],
+    );
 
     // Ensure `where T: Copy, { ... }` still treats `{` as the function body, NOT a where-predicate.
-    let (tree, errors) = parse_records_lines("fn body_after_where<T>() where T: Copy, { let x = 1; }");
-    assert_eq!(errors, Vec::<String>::new(), "{tree:#?}");
-    assert!(has_run(&tree, &["BLOCK_EXPR", "STMT_LIST"]), "{tree:#?}");
+    check_records_parse(
+        "fn body_after_where<T>() where T: Copy, { let x = 1; }",
+        &[StepExpect::Enter(SyntaxKind::BLOCK_EXPR), StepExpect::Enter(SyntaxKind::STMT_LIST)],
+    );
 }

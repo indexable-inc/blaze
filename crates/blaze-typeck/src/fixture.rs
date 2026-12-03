@@ -528,12 +528,18 @@ impl Fx {
 
     /// A closed structural record `{ a: A, b: B }` (fields sorted canonically by name bytes).
     pub fn record(&mut self, fields: &[(&str, PTy)]) -> PTy {
-        let mut sorted: Vec<(&str, PTy)> = fields.to_vec();
+        let alloc = self.t.alloc();
+        let mut sorted = blaze_own::Vec::with_capacity_in(fields.len(), alloc);
+        sorted.extend_from_slice(fields);
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let names: Vec<Name> = sorted.iter().map(|&(n, _)| Name::of(n)).collect();
-        let tys: Vec<PTy> = sorted.iter().map(|&(_, t)| t).collect();
+        let mut names = blaze_own::Vec::with_capacity_in(sorted.len(), alloc);
+        let mut tys = blaze_own::Vec::with_capacity_in(sorted.len(), alloc);
+        for &(n, t) in sorted.iter() {
+            names.push(Name::of(n));
+            tys.push(t);
+        }
         let schema = crate::ids::RecordSchema::of_sorted_names(&names);
-        self.t.register_record_schema(schema, &names).expect("register record schema");
+        assert!(self.t.register_record_schema(schema, &names).is_ok());
         let l = self.list(&tys);
         self.ty(PNode::Record(schema, l))
     }
@@ -541,13 +547,19 @@ impl Fx {
     /// An open row-polymorphic record `{ a: A, b: B, ..tail }` (explicit fields sorted canonically,
     /// `tail` stored as the final element of the field list).
     pub fn open_record(&mut self, fields: &[(&str, PTy)], tail: PTy) -> PTy {
-        let mut sorted: Vec<(&str, PTy)> = fields.to_vec();
+        let alloc = self.t.alloc();
+        let mut sorted = blaze_own::Vec::with_capacity_in(fields.len(), alloc);
+        sorted.extend_from_slice(fields);
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let names: Vec<Name> = sorted.iter().map(|&(n, _)| Name::of(n)).collect();
-        let mut tys: Vec<PTy> = sorted.iter().map(|&(_, t)| t).collect();
+        let mut names = blaze_own::Vec::with_capacity_in(sorted.len(), alloc);
+        let mut tys = blaze_own::Vec::with_capacity_in(sorted.len() + 1, alloc);
+        for &(n, t) in sorted.iter() {
+            names.push(Name::of(n));
+            tys.push(t);
+        }
         tys.push(tail);
         let schema = crate::ids::RecordSchema::of_open_sorted_names(&names);
-        self.t.register_record_schema(schema, &names).expect("register open record schema");
+        assert!(self.t.register_record_schema(schema, &names).is_ok());
         let l = self.list(&tys);
         self.ty(PNode::Record(schema, l))
     }
@@ -1499,12 +1511,14 @@ impl Bb {
 
     /// A structural record pattern `{ a: pat, .. }`.
     pub fn record_pat(&mut self, fields: &[(&str, PatId)], rest: bool) -> PatId {
-        let start = self.field_pats.len() as u32;
+        use blaze_own::blaze_int::Int;
+        // Fixture body builders hold far fewer than `u32::MAX` patterns and field patterns.
+        let start: u32 = self.field_pats.len().narrow_or_stop();
         for &(name, pat) in fields {
             self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
         }
-        let list = List { start, len: fields.len() as u32 };
-        let at = self.pats.len() as u32;
+        let list = List { start, len: fields.len().narrow_or_stop() };
+        let at: u32 = self.pats.len().narrow_or_stop();
         self.pats.push(Pat::Record { fields: list, rest });
         self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
         PatId(at)

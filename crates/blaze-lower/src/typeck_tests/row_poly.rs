@@ -11,8 +11,6 @@
 //! - Compatibility with partial-borrow field views (`&{ pos: f32, vel: f32, ..R }.{pos, mut vel}`).
 //! - Signature lowering of `{ vel: f32, pos: f32, ..R }` and `where R: Lacks<"hp">`.
 
-use std::vec::Vec as StdVec;
-
 use blaze_typeck::fixture::Fx;
 use blaze_typeck::{
     Checked, DiagCode, FloatTy, InferCtx, IntTy, ItemKey, LangItem, Mutbl, Name, Needs, Outcome,
@@ -64,7 +62,7 @@ struct EcsWorld {
 
 fn ecs_world() -> EcsWorld {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, StdVec::new(), &[]);
+    let sized = fx.tr("Sized", 1, core::iter::empty().collect(), &[]);
     fx.lang(LangItem::Sized, sized);
 
     let unit = fx.unit();
@@ -84,28 +82,28 @@ fn ecs_world() -> EcsWorld {
     let open_pos_hp = fx.open_record(&[("hp", i32_t), ("pos", f32_t)], r_param);
 
     // `fn move_sys<R>(e: &mut { pos: f32, vel: f32, ..R })`
-    let move_sys = fx.func("move_sys", 1, &[mut_open_pos_vel], unit, StdVec::new());
+    let move_sys = fx.func("move_sys", 1, &[mut_open_pos_vel], unit, core::iter::empty().collect());
 
     // `fn id_open<R>(e: { pos: f32, vel: f32, ..R }) -> { pos: f32, vel: f32, ..R }`
-    let id_open = fx.func("id_open", 1, &[open_pos_vel], open_pos_vel, StdVec::new());
+    let id_open = fx.func("id_open", 1, &[open_pos_vel], open_pos_vel, core::iter::empty().collect());
 
     // `fn step_with_hp<R>(e: { pos: f32, vel: f32, hp: i32, ..R }) -> { pos: f32, vel: f32, hp: i32, ..R }`
-    let step_with_hp = fx.func("step_with_hp", 1, &[open_pos_vel_hp], open_pos_vel_hp, StdVec::new());
+    let step_with_hp = fx.func("step_with_hp", 1, &[open_pos_vel_hp], open_pos_vel_hp, core::iter::empty().collect());
 
     // `fn add_hp<R>(e: { pos: f32, ..R }) -> { hp: i32, pos: f32, ..R } where R: Lacks<"hp">`
     let lacks_hp = fx.row_lacks(r_param, "hp");
-    let add_hp = fx.func("add_hp", 1, &[open_pos], open_pos_hp, std::vec![lacks_hp]);
+    let add_hp = fx.func("add_hp", 1, &[open_pos], open_pos_hp, core::iter::once(lacks_hp).collect());
 
     // `fn add_hp_unbounded<R>(e: { pos: f32, ..R }) -> { hp: i32, pos: f32, ..R }` (NO Lacks bound!)
-    let add_hp_unbounded = fx.func("add_hp_unbounded", 1, &[open_pos], open_pos_hp, StdVec::new());
+    let add_hp_unbounded = fx.func("add_hp_unbounded", 1, &[open_pos], open_pos_hp, core::iter::empty().collect());
 
     // `fn move_view<R>(e: &{ pos: f32, vel: f32, ..R }.{pos, mut vel})`
     // Canonical sorted order of `{ pos, vel, ..R }` is `[0: pos, 1: vel]`.
-    let move_view = fx.func("move_view", 1, &[mut_open_pos_vel], unit, StdVec::new());
+    let move_view = fx.func("move_view", 1, &[mut_open_pos_vel], unit, core::iter::empty().collect());
     fx.set_param_field_view(move_view, 0, &[0, 1], &[1]);
 
-    let caller_unit = fx.func("caller_unit", 0, &[], unit, StdVec::new());
-    let caller_i32 = fx.func("caller_i32", 0, &[], i32_t, StdVec::new());
+    let caller_unit = fx.func("caller_unit", 0, &[], unit, core::iter::empty().collect());
+    let caller_i32 = fx.func("caller_i32", 0, &[], i32_t, core::iter::empty().collect());
     fx.finish();
 
     EcsWorld {
@@ -321,7 +319,11 @@ fn signature_lowers_open_record_type_and_extracts_lacks_bounds() {
     assert!(view.diags.is_empty(), "diags in signature");
 
     let lacks = extract_lacks_bounds(&view, alloc).expect("extract lacks");
-    assert_eq!(lacks.as_slice(), &[LoweredLacks { row_name: "R", field: "hp" }]);
+    assert!(
+        lacks.as_slice() == [LoweredLacks { row_name: "R", field: "hp" }],
+        "unexpected lacks bounds count: {}",
+        lacks.len()
+    );
 
     struct SigTypes;
     impl Types for SigTypes {

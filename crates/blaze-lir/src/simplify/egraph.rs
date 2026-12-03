@@ -2234,7 +2234,7 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                 stats.constants_folded += 1;
                                 continue;
                             }
-                            let Some(inst_id) = u32::try_from(inst).ok() else { continue };
+                            let Ok(inst_id) = u32::try_from(inst) else { continue };
                             let key = ENodeKey {
                                 op: inst_op_byte(&view, inst),
                                 ty: ty.0,
@@ -10928,7 +10928,12 @@ mod tests {
         let opt_fold = aegraph_optimize(func_fold.view(), alloc).expect("aegraph");
         let after_fold = eval::run_in(opt_fold.func.view(), &[], 10_000, alloc).expect("eval after");
         assert_eq!(after_fold, before_fold);
-        assert_eq!(after_fold, Outcome::Returned(alloc::vec![Val::Int(0x3ca0_0000_0000_0000u128)]));
+        match &after_fold {
+            Outcome::Returned(vals) => {
+                assert_eq!(vals.as_slice(), &[Val::Int(0x3ca0_0000_0000_0000u128)]);
+            }
+            other => panic!("expected Returned, got {other:?}"),
+        }
         let v_fold = opt_fold.func.view();
         assert!(!(0..v_fold.len()).any(|i| matches!(v_fold.op(i), Op::Fdiv | Op::UitoFp)));
         assert!((0..v_fold.len()).any(|i| v_fold.op(i) == Op::FconstWide));
@@ -11047,7 +11052,12 @@ mod tests {
 
         let before = eval::run_in(func.view(), &[], 10_000, alloc).expect("eval before");
         // ((-2)*3 + -1) = -7; -7*3 + 0 = -21; -21*3 + 1 = -62; -62*3 + 2 = -184
-        assert_eq!(before, Outcome::Returned(alloc::vec![Val::Int((-184i32) as u32 as u128)]));
+        match &before {
+            Outcome::Returned(vals) => {
+                assert_eq!(vals.as_slice(), &[Val::Int((-184i32) as u32 as u128)]);
+            }
+            other => panic!("expected Returned, got {other:?}"),
+        }
 
         let lin = simplify_linear(func.view(), alloc).expect("simplify_linear");
         let sota = sota_optimize_fixpoint(lin.view(), RegBudget::AARCH64, 3, |_| 1, alloc)

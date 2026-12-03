@@ -779,7 +779,7 @@ fn is_length_mutating_method(name: Name) -> bool {
 
 /// Row shape backing a compiler-planned SoA container: either a named struct (`#[blaze::soa]`
 /// struct or `Soa<Struct, A>`) or a structural record (`Soa<{ x: f32, y: f32, active: bool }, A>`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SoaRowKind {
     Adt(ItemKey, TyList),
     Record(RecordSchema, TyList),
@@ -1096,12 +1096,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if n == 0 {
             return Ok(None);
         }
-        let mut names_copy: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
+        let n_usize = blaze_own::blaze_int::idx(n);
+        let mut names_copy: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(n_usize, self.alloc);
         {
             let Some(names) = self.record_names(schema) else {
                 return Ok(None);
             };
-            if names.len() != usize::try_from(n).unwrap_or(0) {
+            if names.len() != n_usize {
                 return Ok(None);
             }
             for &nm in names {

@@ -1218,9 +1218,9 @@ fn pty_type_tag<'n, S: NamesSource<'n>>(
                 };
             }
             Some(PNode::Param(i)) => {
-                return usize::try_from(*i)
-                    .ok()
-                    .and_then(|ix| param_tags.get(ix).copied())
+                return param_tags
+                    .get(blaze_own::blaze_int::idx(*i))
+                    .copied()
                     .unwrap_or("opaque");
             }
             _ => return "opaque",
@@ -1420,7 +1420,12 @@ fn pty_size_align<'n, S: NamesSource<'n>>(
             }
             Some(PNode::Array(elem, len_ty)) => {
                 let count = match active_tys.get(*len_ty) {
-                    Some(PNode::ConstValue { bits, .. }) => u64::try_from(*bits).unwrap_or(0),
+                    Some(PNode::ConstValue { bits, .. }) => {
+                        match blaze_own::blaze_int::Cast::<u128, u64>::narrow(*bits) {
+                            Ok(n) => n,
+                            Err(blaze_own::blaze_int::Narrowed { .. }) => 0,
+                        }
+                    }
                     _ => 0,
                 };
                 stack.push(Frame::Array { count });
@@ -1454,21 +1459,16 @@ fn pty_size_align<'n, S: NamesSource<'n>>(
                 }
             }
             Some(PNode::Param(i)) => {
-                let val = usize::try_from(*i)
-                    .ok()
-                    .and_then(|ix| param_layouts.get(ix).copied())
+                let val = param_layouts
+                    .get(blaze_own::blaze_int::idx(*i))
+                    .copied()
                     .unwrap_or((0, 1));
                 resolved = Some(val);
             }
             Some(PNode::Adt(k, _)) => {
-                let phantom = super::langs::find(
-                    r.index,
-                    crate::resolve::Paths { names: r.names },
-                    tc::LangItem::PhantomData,
-                )
-                .ok()
-                .flatten()
-                .map(super::keys::checker_of);
+                let phantom = super::langs::lang_name(tc::LangItem::PhantomData)
+                    .and_then(|n| r.index.lang(n))
+                    .map(super::keys::checker_of);
                 if phantom == Some(*k) {
                     resolved = Some((0, 1));
                     continue;
@@ -2513,7 +2513,7 @@ fn parse_fields_meta_pat<'v, 'a>(
             for &row in rows {
                 let fp = blaze_lower::FieldPat::decode(row)
                     .map_err(|_| "could not decode field pattern in `fields_of::<T>()`")?;
-                let field_name = view
+                let field_key = view
                     .name_text(fp.name)
                     .map_err(|_| "could not read field pattern name in `fields_of::<T>()`")?;
                 let pat_range = view
@@ -2522,7 +2522,7 @@ fn parse_fields_meta_pat<'v, 'a>(
                 let pat_src = view
                     .text_at(pat_range)
                     .map_err(|_| "could not slice field binding in `fields_of::<T>()`")?;
-                let kind = match field_name {
+                let kind = match field_key {
                     "name" => TypeFieldKind::Name,
                     "index" => TypeFieldKind::Index,
                     "offset" => TypeFieldKind::Offset,
@@ -2659,6 +2659,31 @@ fn write_body_with_reflected_fields(
     }
 }
 
+/// Pushes the decimal representation of `n` onto `out` without `core::fmt`.
+fn push_u64_decimal(out: &mut AString<'_>, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    while n != 0 {
+        let d = blaze_own::blaze_int::Cast::<u64, u8>::truncate(n % 10);
+        if let Some(slot) = digits.get_mut(len) {
+            *slot = b'0' + d;
+            len += 1;
+        }
+        n /= 10;
+    }
+    let mut i = len;
+    while i > 0 {
+        i -= 1;
+        if let Some(&b) = digits.get(i) {
+            out.push(char::from(b));
+        }
+    }
+}
+
 /// Formats one type-level `for const pat in fields_of::<T>() { body }` /
 /// `inline for pat in fields::<T>() { body }` into straight-line blocks binding
 /// `{ name, index, offset, ty_name }` (using `builtin # offset_of(T, field)`) and rewriting
@@ -2707,7 +2732,11 @@ fn render_fields_unrolled<'a>(
                 write_str_lit_escaped(&mut out, field.name.as_str());
                 let _ = write!(out, "\", index: {idx}usize, offset: builtin # offset_of({ty_src}, ");
                 write_field_accessor(&mut out, field.access.as_str());
-                let _ = write!(out, "), size: {}usize, align: {}usize, ty_name: \"", field.size, field.align);
+                out.push_str("), size: ");
+                push_u64_decimal(&mut out, field.size);
+                out.push_str("usize, align: ");
+                push_u64_decimal(&mut out, field.align);
+                out.push_str("usize, ty_name: \"");
                 write_str_lit_escaped(&mut out, field.ty_name.as_str());
                 out.push_str("\", type_tag: \"");
                 write_str_lit_escaped(&mut out, field.type_tag);
@@ -2730,10 +2759,18 @@ fn render_fields_unrolled<'a>(
                             out.push_str("); ");
                         }
                         TypeFieldKind::Size => {
-                            let _ = write!(out, "let {}: usize = {}usize; ", b.pat_src, field.size);
+                            out.push_str("let ");
+                            out.push_str(b.pat_src);
+                            out.push_str(": usize = ");
+                            push_u64_decimal(&mut out, field.size);
+                            out.push_str("usize; ");
                         }
                         TypeFieldKind::Align => {
-                            let _ = write!(out, "let {}: usize = {}usize; ", b.pat_src, field.align);
+                            out.push_str("let ");
+                            out.push_str(b.pat_src);
+                            out.push_str(": usize = ");
+                            push_u64_decimal(&mut out, field.align);
+                            out.push_str("usize; ");
                         }
                         TypeFieldKind::TyName => {
                             let _ = write!(out, "let {}: &'static str = \"", b.pat_src);
@@ -2741,7 +2778,9 @@ fn render_fields_unrolled<'a>(
                             out.push_str("\"; ");
                         }
                         TypeFieldKind::TypeTag => {
-                            let _ = write!(out, "let {}: &'static str = \"", b.pat_src);
+                            out.push_str("let ");
+                            out.push_str(b.pat_src);
+                            out.push_str(": &'static str = \"");
                             write_str_lit_escaped(&mut out, field.type_tag);
                             out.push_str("\"; ");
                         }

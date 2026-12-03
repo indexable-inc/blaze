@@ -1850,7 +1850,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                         let spread_r = place(v, v.type_range(f.ty)).unwrap_or(r);
                                         return Err(Why::Unsupported("record type cannot have more than one open row tail (`..R`)", spread_r));
                                     }
-                                    row_tail = Some(base_tys[explicit_n]);
+                                    let tail_ty = base_tys
+                                        .get(explicit_n)
+                                        .copied()
+                                        .ok_or(Why::Unsupported("record type spread open tail is missing", r))?;
+                                    row_tail = Some(tail_ty);
                                 } else if base_tys.len() != explicit_n {
                                     return Err(Why::Unsupported("record type spread field count mismatch", r));
                                 }

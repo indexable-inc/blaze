@@ -31,6 +31,7 @@
 
 use core::mem::{align_of, size_of};
 
+use blaze_int::Int;
 use blaze_machine::Request;
 
 use crate::digest::Blake3;
@@ -78,7 +79,7 @@ pub const MAX_STAGED_OPS: usize = 12;
 
 /// Logical Block Address (4 KiB block index).
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Lba(pub u64);
 
 impl Lba {
@@ -158,7 +159,7 @@ impl Block4K {
 }
 
 /// One hardware block volume operation inside an [`IoBatch`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IoOp {
     /// Read 4 KiB from `lba` into DMA buffer `slot`.
     Read { lba: Lba, slot: u16 },
@@ -169,13 +170,13 @@ pub enum IoOp {
 }
 
 /// Typed error returned when pushing into a full [`IoBatchWriter`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BatchFull {
     pub capacity: usize,
 }
 
 /// Bounded inline batch of block IO operations (`CAP` entries, zero heap allocation).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IoBatch<const CAP: usize> {
     ops: [IoOp; CAP],
     len: usize,
@@ -299,14 +300,14 @@ impl<const CAP: usize> IoBatchWriter<'_, CAP> {
 }
 
 /// Typed completion summary of a [`BlockBatchReq`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BatchDone {
     /// Number of operations completed in the batch.
     pub completed: u16,
 }
 
 /// Typed error surface for `bstd::storage` operations and integrity checks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     /// Volume has no free blocks left to allocate fresh CoW pages.
     OutOfSpace,
@@ -343,7 +344,7 @@ impl From<BatchFull> for StorageError {
 
 /// Linear request submitting an [`IoBatch<CAP>`] to a block volume driver.
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct BlockBatchReq<const CAP: usize> {
     batch: IoBatch<CAP>,
 }
@@ -371,7 +372,7 @@ impl<const CAP: usize> Request for BlockBatchReq<CAP> {
 
 /// Linear request enforcing a hardware durability barrier (`fsync` / `F_FULLFSYNC` / NVMe Flush).
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct BlockSyncReq {
     _private: (),
 }
@@ -389,7 +390,7 @@ impl Request for BlockSyncReq {
 
 /// Linear request reclaiming `count` blocks starting at `start` (`FALLOC_FL_PUNCH_HOLE` / NVMe DSM).
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct BlockTrimReq {
     pub start: Lba,
     pub count: u32,
@@ -411,7 +412,7 @@ impl Request for BlockTrimReq {
 
 /// Unified linear block volume request for driving sans-IO [`blaze_machine::Machine`]s.
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub enum BlockReq<const CAP: usize> {
     Batch(BlockBatchReq<CAP>),
     Sync(BlockSyncReq),
@@ -419,7 +420,7 @@ pub enum BlockReq<const CAP: usize> {
 }
 
 /// Unified completion answer matching [`BlockReq`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BlockAns {
     Batch(Result<BatchDone, StorageError>),
     Sync(Result<(), StorageError>),
@@ -436,7 +437,7 @@ impl<const CAP: usize> Request for BlockReq<CAP> {
 /// [`BlockVol::grant_for_host`] and threads it explicitly (Rule 75). It never stores state inside
 /// sans-IO cores and produces only typed linear [`Request`] values.
 #[blaze::capability]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BlockVol<const CAPACITY_BLOCKS: u64 = DEFAULT_VOLUME_BLOCKS> {
     _private: (),
 }
@@ -537,7 +538,7 @@ pub const PAGE_MAX_PAYLOAD: usize = BLOCK_SIZE - PAGE_HEADER_LEN - PAGE_TRAILER_
 const PAGE_HASH_DOMAIN: &[u8; 32] = b"bstd.storage.checked_page.v1\0\0\0\0";
 
 /// Discriminant identifying the role of a checksummed 4 KiB page.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PageKind {
     Superblock,
     Directory,
@@ -828,7 +829,7 @@ const _: () = {
 /// Planted-bug seam for Rule-43 negative controls proving the DST oracle catches durability bugs.
 ///
 /// Always [`CowPlant::None`] in production.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CowPlant {
     /// Production behavior: enforces `sync()` durability barrier between data writes and superblock.
     None,
@@ -838,7 +839,7 @@ pub enum CowPlant {
 }
 
 /// On-disk alternating superblock payload stored at LBA 0 and LBA 1 (`generation & 1`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Superblock {
     pub generation: u64,
     pub root_lba: Lba,
@@ -891,7 +892,7 @@ impl Superblock {
 }
 
 /// Phase of the sans-IO 2-phase atomic CoW commit state machine.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommitPhase {
     /// Phase 1: submit batch writing all newly allocated value, directory, and free-bitmap pages.
     WriteDataPages,
@@ -908,7 +909,7 @@ pub enum CommitPhase {
 }
 
 /// Summary returned when a CoW commit finishes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CommitReceipt {
     pub generation: u64,
     pub root_lba: Lba,
@@ -1065,12 +1066,28 @@ impl CowBlockStore {
         driver.read_block(Lba::SUPERBLOCK_A, &mut blk_a)?;
         driver.read_block(Lba::SUPERBLOCK_B, &mut blk_b)?;
 
-        let sb_a = CheckedPage::verify(Lba::SUPERBLOCK_A, &blk_a)
+        let sb_a = match CheckedPage::verify(Lba::SUPERBLOCK_A, &blk_a)
             .and_then(|vp| Superblock::decode_verified(&vp))
-            .ok();
-        let sb_b = CheckedPage::verify(Lba::SUPERBLOCK_B, &blk_b)
+        {
+            Ok(sb) => Some(sb),
+            Err(
+                StorageError::TornWrite { .. }
+                | StorageError::CorruptPage { .. }
+                | StorageError::UnexpectedPageKind { .. },
+            ) => None,
+            Err(other) => return Err(other),
+        };
+        let sb_b = match CheckedPage::verify(Lba::SUPERBLOCK_B, &blk_b)
             .and_then(|vp| Superblock::decode_verified(&vp))
-            .ok();
+        {
+            Ok(sb) => Some(sb),
+            Err(
+                StorageError::TornWrite { .. }
+                | StorageError::CorruptPage { .. }
+                | StorageError::UnexpectedPageKind { .. },
+            ) => None,
+            Err(other) => return Err(other),
+        };
 
         let winning = match (sb_a, sb_b) {
             (Some(a), Some(b)) => {
@@ -1234,10 +1251,14 @@ impl CowBlockStore {
         // the tail after all data/metadata LBAs they reference.
         let mut idx = 0usize;
         while idx < self.dirty_len {
-            if self.dirty_lbas[idx] == lba {
+            if self.dirty_lbas.get(idx).copied() == Some(lba) {
                 let mut shift = idx;
                 while shift + 1 < self.dirty_len {
-                    self.dirty_lbas[shift] = self.dirty_lbas[shift + 1];
+                    if let Some(next_lba) = self.dirty_lbas.get(shift + 1).copied()
+                        && let Some(dst) = self.dirty_lbas.get_mut(shift)
+                    {
+                        *dst = next_lba;
+                    }
                     shift += 1;
                 }
                 self.dirty_len -= 1;
@@ -1249,16 +1270,26 @@ impl CowBlockStore {
             // Keep non-superblock LBAs (`>= 2`) strictly before superblock LBAs (`0` or `1`) so
             // streaming replication always writes children before superblock pointers.
             if lba.as_u64() < 2 {
-                self.dirty_lbas[self.dirty_len] = lba;
-                self.dirty_len += 1;
+                if let Some(dst) = self.dirty_lbas.get_mut(self.dirty_len) {
+                    *dst = lba;
+                    self.dirty_len += 1;
+                }
             } else {
                 let mut insert_at = self.dirty_len;
-                while insert_at > 0 && self.dirty_lbas[insert_at - 1].as_u64() < 2 {
-                    self.dirty_lbas[insert_at] = self.dirty_lbas[insert_at - 1];
+                while insert_at > 0
+                    && self.dirty_lbas.get(insert_at - 1).is_some_and(|it| it.as_u64() < 2)
+                {
+                    if let Some(prev) = self.dirty_lbas.get(insert_at - 1).copied()
+                        && let Some(dst) = self.dirty_lbas.get_mut(insert_at)
+                    {
+                        *dst = prev;
+                    }
                     insert_at -= 1;
                 }
-                self.dirty_lbas[insert_at] = lba;
-                self.dirty_len += 1;
+                if let Some(dst) = self.dirty_lbas.get_mut(insert_at) {
+                    *dst = lba;
+                    self.dirty_len += 1;
+                }
             }
         }
     }
@@ -1429,7 +1460,7 @@ impl PreparedCommit {
     #[inline]
     #[must_use]
     pub fn receipt(&self) -> CommitReceipt {
-        let written = u16::try_from(self.data_page_count + 1).unwrap_or(u16::MAX);
+        let written = (self.data_page_count + 1).saturate::<u16>();
         CommitReceipt {
             generation: self.next_superblock.generation,
             root_lba: self.next_superblock.root_lba,
@@ -1493,7 +1524,7 @@ impl CowKv {
         let mut entries = [DirEntry::EMPTY; MAX_KV_ENTRIES];
         let entry_count = decode_directory_verified(&verified_root, &mut entries)?;
 
-        let expected_live = 4u64 + u64::try_from(entry_count).unwrap_or(0);
+        let expected_live = 4u64 + entry_count.widen_to::<u64>();
         if store.live_blocks() != expected_live {
             return Err(StorageError::CorruptPage {
                 lba: store.root_lba(),
@@ -1612,7 +1643,7 @@ impl CowKv {
     #[must_use]
     pub fn key_at(&self, idx: usize) -> Option<&[u8]> {
         if idx < self.entry_count {
-            Some(self.entries[idx].key_slice())
+            self.entries.get(idx).map(DirEntry::key_slice)
         } else {
             None
         }
@@ -1622,11 +1653,13 @@ impl CowKv {
     /// the committed CoW `Data` [`CheckedPage`] from `driver`.
     pub fn get(&self, driver: &impl BlockDriver, key: &[u8]) -> Result<KvValue, StorageError> {
         validate_key(key)?;
-        if let Some(staged_idx) = self.find_staged(key) {
-            return match self.staged[staged_idx].kind {
+        if let Some(staged_idx) = self.find_staged(key)
+            && let Some(op) = self.staged.get(staged_idx)
+        {
+            return match op.kind {
                 StagedKind::Put => {
                     let mut out = KvValue::EMPTY;
-                    let src = self.staged[staged_idx].val_slice();
+                    let src = op.val_slice();
                     if let Some(dst) = out.data.get_mut(..src.len()) {
                         dst.copy_from_slice(src);
                     }
@@ -1650,7 +1683,9 @@ impl CowKv {
         let Some(idx) = self.find_committed(key) else {
             return Err(StorageError::KeyNotFound);
         };
-        let entry = self.entries[idx];
+        let Some(&entry) = self.entries.get(idx) else {
+            return Err(StorageError::KeyNotFound);
+        };
         let mut blk = Block4K::ZERO;
         driver.read_block(entry.val_lba, &mut blk)?;
         let verified = CheckedPage::verify(entry.val_lba, &blk)?;
@@ -1691,8 +1726,9 @@ impl CowKv {
             return Err(StorageError::PayloadTooLarge { len: val.len(), max: MAX_KV_VAL_LEN });
         };
 
-        if let Some(idx) = self.find_staged(key) {
-            let op = &mut self.staged[idx];
+        if let Some(idx) = self.find_staged(key)
+            && let Some(op) = self.staged.get_mut(idx)
+        {
             op.kind = StagedKind::Put;
             op.val.fill(0);
             if let Some(dst) = op.val.get_mut(..val.len()) {
@@ -1702,9 +1738,9 @@ impl CowKv {
             return Ok(());
         }
 
-        if self.staged_len >= MAX_STAGED_OPS {
+        let Some(slot) = self.staged.get_mut(self.staged_len) else {
             return Err(StorageError::TableFull);
-        }
+        };
         let mut op = StagedOp::EMPTY;
         op.kind = StagedKind::Put;
         if let Some(dst) = op.key.get_mut(..key.len()) {
@@ -1715,7 +1751,7 @@ impl CowKv {
             dst.copy_from_slice(val);
         }
         op.val_len = val_len_u16;
-        self.staged[self.staged_len] = op;
+        *slot = op;
         self.staged_len += 1;
         Ok(())
     }
@@ -1725,12 +1761,17 @@ impl CowKv {
         validate_key(key)?;
         let committed = self.find_committed(key);
         if let Some(staged_idx) = self.find_staged(key) {
-            match self.staged[staged_idx].kind {
+            let Some(kind) = self.staged.get(staged_idx).map(|op| op.kind) else {
+                return Err(StorageError::KeyNotFound);
+            };
+            match kind {
                 StagedKind::Put => {
                     if committed.is_some() {
-                        self.staged[staged_idx].kind = StagedKind::Delete;
-                        self.staged[staged_idx].val.fill(0);
-                        self.staged[staged_idx].val_len = 0;
+                        if let Some(op) = self.staged.get_mut(staged_idx) {
+                            op.kind = StagedKind::Delete;
+                            op.val.fill(0);
+                            op.val_len = 0;
+                        }
                     } else {
                         // Cancel a staged insert of a key that never existed on disk.
                         self.remove_staged_at(staged_idx);
@@ -1749,13 +1790,16 @@ impl CowKv {
         let Ok(key_len_u8) = u8::try_from(key.len()) else {
             return Err(StorageError::InvalidKeyLen { len: key.len(), max: MAX_KEY_LEN });
         };
+        let Some(slot) = self.staged.get_mut(self.staged_len) else {
+            return Err(StorageError::TableFull);
+        };
         let mut op = StagedOp::EMPTY;
         op.kind = StagedKind::Delete;
         if let Some(dst) = op.key.get_mut(..key.len()) {
             dst.copy_from_slice(key);
         }
         op.key_len = key_len_u8;
-        self.staged[self.staged_len] = op;
+        *slot = op;
         self.staged_len += 1;
         Ok(())
     }
@@ -1788,57 +1832,66 @@ impl CowKv {
         let mut dirty_lbas = [Lba(0); MAX_TX_WRITES];
         let mut dirty_len = 0usize;
 
-        for staged_idx in 0..self.staged_len {
-            let op = &self.staged[staged_idx];
+        for op in self.staged.get(..self.staged_len).unwrap_or(&[]) {
             let key = op.key_slice();
             match op.kind {
                 StagedKind::Empty => {}
                 StagedKind::Put => {
                     let new_lba = alloc_free_lba(&mut alloc_bitmap, capacity)?;
-                    if data_page_count >= MAX_TX_WRITES {
-                        return Err(StorageError::BatchFull);
-                    }
                     let slot = u16::try_from(data_page_count).map_err(|_| StorageError::BatchFull)?;
+                    let Some(page_dst) = data_pages.get_mut(data_page_count) else {
+                        return Err(StorageError::BatchFull);
+                    };
                     CheckedPage::encode_into(
                         PageKind::Data,
                         new_lba,
                         next_gen,
                         op.val_slice(),
-                        &mut data_pages[data_page_count],
+                        page_dst,
                     )?;
                     data_batch.writer().push_write(new_lba, slot)?;
                     data_page_count += 1;
                     push_lba(&mut dirty_lbas, &mut dirty_len, new_lba)?;
 
                     if let Some(pos) = find_dir_entry(&next_entries, next_entry_count, key) {
-                        let old_lba = next_entries[pos].val_lba;
-                        push_lba(&mut trim_lbas, &mut trim_len, old_lba)?;
-                        next_entries[pos].val_lba = new_lba;
-                        next_entries[pos].val_len = op.val_len;
-                    } else {
-                        if next_entry_count >= MAX_KV_ENTRIES {
+                        let Some(existing) = next_entries.get_mut(pos) else {
                             return Err(StorageError::TableFull);
-                        }
+                        };
+                        let old_lba = existing.val_lba;
+                        push_lba(&mut trim_lbas, &mut trim_len, old_lba)?;
+                        existing.val_lba = new_lba;
+                        existing.val_len = op.val_len;
+                    } else {
+                        let Some(dst_entry) = next_entries.get_mut(next_entry_count) else {
+                            return Err(StorageError::TableFull);
+                        };
                         let mut entry = DirEntry::EMPTY;
                         entry.key = op.key;
                         entry.key_len = op.key_len;
                         entry.val_len = op.val_len;
                         entry.val_lba = new_lba;
-                        next_entries[next_entry_count] = entry;
+                        *dst_entry = entry;
                         next_entry_count += 1;
                     }
                 }
                 StagedKind::Delete => {
-                    if let Some(pos) = find_dir_entry(&next_entries, next_entry_count, key) {
-                        let old_lba = next_entries[pos].val_lba;
+                    if let Some(pos) = find_dir_entry(&next_entries, next_entry_count, key)
+                        && let Some(old_lba) = next_entries.get(pos).map(|e| e.val_lba)
+                    {
                         push_lba(&mut trim_lbas, &mut trim_len, old_lba)?;
                         let mut shift = pos;
                         while shift + 1 < next_entry_count {
-                            next_entries[shift] = next_entries[shift + 1];
+                            if let Some(next_entry) = next_entries.get(shift + 1).copied()
+                                && let Some(dst) = next_entries.get_mut(shift)
+                            {
+                                *dst = next_entry;
+                            }
                             shift += 1;
                         }
                         next_entry_count -= 1;
-                        next_entries[next_entry_count] = DirEntry::EMPTY;
+                        if let Some(tail) = next_entries.get_mut(next_entry_count) {
+                            *tail = DirEntry::EMPTY;
+                        }
                     }
                 }
             }
@@ -1863,12 +1916,15 @@ impl CowKv {
         let mut dir_buf = [0u8; DIR_HEADER_LEN + MAX_KV_ENTRIES * DIR_ENTRY_WIRE_LEN];
         let dir_wire_len = encode_directory_payload(&next_entries, next_entry_count, &mut dir_buf);
         let dir_slot = u16::try_from(data_page_count).map_err(|_| StorageError::BatchFull)?;
+        let Some(dir_page_dst) = data_pages.get_mut(data_page_count) else {
+            return Err(StorageError::BatchFull);
+        };
         CheckedPage::encode_into(
             PageKind::Directory,
             new_root_lba,
             next_gen,
             dir_buf.get(..dir_wire_len).unwrap_or(&[]),
-            &mut data_pages[data_page_count],
+            dir_page_dst,
         )?;
         data_batch.writer().push_write(new_root_lba, dir_slot)?;
         data_page_count += 1;
@@ -1878,19 +1934,22 @@ impl CowKv {
         let mut bm_wire = [0u8; BITMAP_PAYLOAD_LEN];
         encode_bitmap_payload(capacity, &next_bitmap, &mut bm_wire);
         let bm_slot = u16::try_from(data_page_count).map_err(|_| StorageError::BatchFull)?;
+        let Some(bm_page_dst) = data_pages.get_mut(data_page_count) else {
+            return Err(StorageError::BatchFull);
+        };
         CheckedPage::encode_into(
             PageKind::FreeBitmap,
             new_bitmap_lba,
             next_gen,
             &bm_wire,
-            &mut data_pages[data_page_count],
+            bm_page_dst,
         )?;
         data_batch.writer().push_write(new_bitmap_lba, bm_slot)?;
         data_page_count += 1;
         push_lba(&mut dirty_lbas, &mut dirty_len, new_bitmap_lba)?;
 
         // Encode alternating Superblock page at `Lba(next_gen & 1)`.
-        let live_blocks = 4u64 + u64::try_from(next_entry_count).unwrap_or(0);
+        let live_blocks = 4u64 + next_entry_count.widen_to::<u64>();
         let next_superblock = Superblock {
             generation: next_gen,
             root_lba: new_root_lba,
@@ -2010,7 +2069,7 @@ impl CowKv {
     fn find_staged(&self, key: &[u8]) -> Option<usize> {
         let mut idx = 0usize;
         while idx < self.staged_len {
-            if self.staged[idx].key_slice() == key {
+            if self.staged.get(idx).is_some_and(|op| op.key_slice() == key) {
                 return Some(idx);
             }
             idx += 1;
@@ -2021,12 +2080,18 @@ impl CowKv {
     fn remove_staged_at(&mut self, idx: usize) {
         let mut shift = idx;
         while shift + 1 < self.staged_len {
-            self.staged[shift] = self.staged[shift + 1];
+            if let Some(next_op) = self.staged.get(shift + 1).copied()
+                && let Some(dst) = self.staged.get_mut(shift)
+            {
+                *dst = next_op;
+            }
             shift += 1;
         }
         if self.staged_len > 0 {
             self.staged_len -= 1;
-            self.staged[self.staged_len] = StagedOp::EMPTY;
+            if let Some(tail) = self.staged.get_mut(self.staged_len) {
+                *tail = StagedOp::EMPTY;
+            }
         }
     }
 }
@@ -2036,7 +2101,7 @@ impl CowKv {
 // ============================================================================
 
 /// Summary of volatile-buffer fates during one simulated power loss ([`SimBlockVol::crash`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CrashReport {
     /// Unsynced writes lost completely in volatile device DRAM.
     pub dropped: usize,
@@ -2130,18 +2195,23 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
         let _ = lba_to_index(lba, BLOCKS)?;
         let mut idx = 0usize;
         while idx < self.unsynced_len {
-            if self.unsynced_lba[idx] == lba {
-                self.unsynced_data[idx] = *src;
+            if self.unsynced_lba.get(idx).copied() == Some(lba) {
+                if let Some(dst) = self.unsynced_data.get_mut(idx) {
+                    *dst = *src;
+                }
                 self.write_count += 1;
                 return Ok(());
             }
             idx += 1;
         }
-        if self.unsynced_len >= UNSYNCED_CAP {
+        let (Some(lba_slot), Some(data_slot)) = (
+            self.unsynced_lba.get_mut(self.unsynced_len),
+            self.unsynced_data.get_mut(self.unsynced_len),
+        ) else {
             return Err(StorageError::BatchFull);
-        }
-        self.unsynced_lba[self.unsynced_len] = lba;
-        self.unsynced_data[self.unsynced_len] = *src;
+        };
+        *lba_slot = lba;
+        *data_slot = *src;
         self.unsynced_len += 1;
         self.write_count += 1;
         Ok(())
@@ -2150,9 +2220,21 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
     /// Flushes all staged `unsynced` writes atomically onto the durable `platter`.
     pub fn sync_platter(&mut self) -> Result<(), StorageError> {
         for i in 0..self.unsynced_len {
-            let idx = lba_to_index(self.unsynced_lba[i], BLOCKS)?;
-            self.platter[idx] = self.unsynced_data[i];
-            self.platter_allocated[idx] = true;
+            let Some(&lba) = self.unsynced_lba.get(i) else {
+                break;
+            };
+            let Some(&data) = self.unsynced_data.get(i) else {
+                break;
+            };
+            let idx = lba_to_index(lba, BLOCKS)?;
+            let Some(platter_slot) = self.platter.get_mut(idx) else {
+                return Err(StorageError::OutOfBounds);
+            };
+            let Some(alloc_slot) = self.platter_allocated.get_mut(idx) else {
+                return Err(StorageError::OutOfBounds);
+            };
+            *platter_slot = data;
+            *alloc_slot = true;
         }
         self.unsynced_len = 0;
         self.sync_count += 1;
@@ -2163,7 +2245,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
     /// staged volatile writes for those LBAs.
     pub fn trim_range(&mut self, start: Lba, count: u32) -> Result<u32, StorageError> {
         let count_u64 = u64::from(count);
-        let blocks_u64 = u64::try_from(BLOCKS).unwrap_or(0);
+        let blocks_u64 = BLOCKS.widen_to::<u64>();
         let Some(end) = start.as_u64().checked_add(count_u64) else {
             return Err(StorageError::OutOfBounds);
         };
@@ -2176,9 +2258,15 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
             let lba = Lba(start.as_u64() + offset);
             let idx = lba_to_index(lba, BLOCKS)?;
             self.remove_unsynced(lba);
-            self.platter[idx] = Block4K::ZERO;
-            if self.platter_allocated[idx] {
-                self.platter_allocated[idx] = false;
+            let Some(platter_slot) = self.platter.get_mut(idx) else {
+                return Err(StorageError::OutOfBounds);
+            };
+            let Some(alloc_slot) = self.platter_allocated.get_mut(idx) else {
+                return Err(StorageError::OutOfBounds);
+            };
+            *platter_slot = Block4K::ZERO;
+            if *alloc_slot {
+                *alloc_slot = false;
                 reclaimed = reclaimed.saturating_add(1);
                 self.trimmed_blocks = self.trimmed_blocks.saturating_add(1);
             }
@@ -2196,7 +2284,10 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
         let mut report = CrashReport { dropped: 0, torn: 0, persisted: 0 };
 
         for i in 0..self.unsynced_len {
-            let Ok(idx) = lba_to_index(self.unsynced_lba[i], BLOCKS) else {
+            let Some(&lba) = self.unsynced_lba.get(i) else {
+                break;
+            };
+            let Ok(idx) = lba_to_index(lba, BLOCKS) else {
                 continue;
             };
             match rng.next_u64() % 3 {
@@ -2206,22 +2297,31 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
                 }
                 1 => {
                     // Tear: partial prefix [1..=4095] reaches the platter before power fails.
-                    let span = u64::try_from(BLOCK_SIZE - 1).unwrap_or(4095);
+                    let span = BLOCK_SIZE_U64 - 1;
                     let tear_u64 = 1 + (rng.next_u64() % span);
-                    let tear_len = usize::try_from(tear_u64).unwrap_or(1);
-                    if let (Some(dst), Some(src)) = (
-                        self.platter[idx].0.get_mut(..tear_len),
-                        self.unsynced_data[i].0.get(..tear_len),
-                    ) {
+                    let tear_len = tear_u64.saturate::<usize>();
+                    if let Some(dst_blk) = self.platter.get_mut(idx)
+                        && let Some(src_blk) = self.unsynced_data.get(i)
+                        && let (Some(dst), Some(src)) =
+                            (dst_blk.0.get_mut(..tear_len), src_blk.0.get(..tear_len))
+                    {
                         dst.copy_from_slice(src);
                     }
-                    self.platter_allocated[idx] = true;
+                    if let Some(alloc_slot) = self.platter_allocated.get_mut(idx) {
+                        *alloc_slot = true;
+                    }
                     report.torn += 1;
                 }
                 _ => {
                     // Persist: NVMe write reordering flushed this block early.
-                    self.platter[idx] = self.unsynced_data[i];
-                    self.platter_allocated[idx] = true;
+                    if let Some(src_blk) = self.unsynced_data.get(i).copied()
+                        && let Some(dst_blk) = self.platter.get_mut(idx)
+                    {
+                        *dst_blk = src_blk;
+                    }
+                    if let Some(alloc_slot) = self.platter_allocated.get_mut(idx) {
+                        *alloc_slot = true;
+                    }
                     report.persisted += 1;
                 }
             }
@@ -2234,7 +2334,10 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
     /// Injects a single-bit flip at `byte_idx` inside durable platter block `lba`.
     pub fn inject_bitflip(&mut self, lba: Lba, byte_idx: usize) -> Result<(), StorageError> {
         let idx = lba_to_index(lba, BLOCKS)?;
-        let Some(byte) = self.platter[idx].0.get_mut(byte_idx) else {
+        let Some(blk) = self.platter.get_mut(idx) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        let Some(byte) = blk.0.get_mut(byte_idx) else {
             return Err(StorageError::OutOfBounds);
         };
         *byte ^= 0x01;
@@ -2249,19 +2352,36 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
     ) -> Result<(), StorageError> {
         let src_idx = lba_to_index(src_lba, BLOCKS)?;
         let dst_idx = lba_to_index(dst_lba, BLOCKS)?;
-        self.platter[dst_idx] = self.platter[src_idx];
-        self.platter_allocated[dst_idx] = true;
+        let Some(&src_blk) = self.platter.get(src_idx) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        let Some(dst_blk) = self.platter.get_mut(dst_idx) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        let Some(alloc_slot) = self.platter_allocated.get_mut(dst_idx) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        *dst_blk = src_blk;
+        *alloc_slot = true;
         Ok(())
     }
 
     fn remove_unsynced(&mut self, lba: Lba) {
         let mut i = 0usize;
         while i < self.unsynced_len {
-            if self.unsynced_lba[i] == lba {
+            if self.unsynced_lba.get(i).copied() == Some(lba) {
                 let mut shift = i;
                 while shift + 1 < self.unsynced_len {
-                    self.unsynced_lba[shift] = self.unsynced_lba[shift + 1];
-                    self.unsynced_data[shift] = self.unsynced_data[shift + 1];
+                    if let Some(next_lba) = self.unsynced_lba.get(shift + 1).copied()
+                        && let Some(dst_lba) = self.unsynced_lba.get_mut(shift)
+                    {
+                        *dst_lba = next_lba;
+                    }
+                    if let Some(next_data) = self.unsynced_data.get(shift + 1).copied()
+                        && let Some(dst_data) = self.unsynced_data.get_mut(shift)
+                    {
+                        *dst_data = next_data;
+                    }
                     shift += 1;
                 }
                 self.unsynced_len -= 1;
@@ -2276,7 +2396,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> BlockDriver
     for SimBlockVol<BLOCKS, UNSYNCED_CAP>
 {
     fn capacity_blocks(&self) -> u64 {
-        u64::try_from(BLOCKS).unwrap_or(0)
+        BLOCKS.widen_to::<u64>()
     }
 
     fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
@@ -2285,12 +2405,17 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> BlockDriver
         let mut i = self.unsynced_len;
         while i > 0 {
             i -= 1;
-            if self.unsynced_lba[i] == lba {
-                *dst = self.unsynced_data[i];
+            if self.unsynced_lba.get(i).copied() == Some(lba)
+                && let Some(&data) = self.unsynced_data.get(i)
+            {
+                *dst = data;
                 return Ok(());
             }
         }
-        *dst = self.platter[idx];
+        let Some(&blk) = self.platter.get(idx) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        *dst = blk;
         Ok(())
     }
 
@@ -2376,10 +2501,10 @@ fn validate_key(key: &[u8]) -> Result<(), StorageError> {
 }
 
 fn push_lba(buf: &mut [Lba; MAX_TX_WRITES], len: &mut usize, lba: Lba) -> Result<(), StorageError> {
-    if *len >= MAX_TX_WRITES {
+    let Some(slot) = buf.get_mut(*len) else {
         return Err(StorageError::BatchFull);
-    }
-    buf[*len] = lba;
+    };
+    *slot = lba;
     *len += 1;
     Ok(())
 }
@@ -2387,7 +2512,7 @@ fn push_lba(buf: &mut [Lba; MAX_TX_WRITES], len: &mut usize, lba: Lba) -> Result
 fn find_dir_entry(entries: &[DirEntry; MAX_KV_ENTRIES], count: usize, key: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     while i < count {
-        if entries[i].key_slice() == key {
+        if entries.get(i).is_some_and(|e| e.key_slice() == key) {
             return Some(i);
         }
         i += 1;
@@ -2396,24 +2521,32 @@ fn find_dir_entry(entries: &[DirEntry; MAX_KV_ENTRIES], count: usize, key: &[u8]
 }
 
 fn bitmap_word_bit(lba: Lba) -> Option<(usize, u32)> {
-    let bit_idx = usize::try_from(lba.as_u64()).ok()?;
+    let raw = lba.as_u64();
+    if raw >= MAX_VOLUME_BLOCKS_U64 {
+        return None;
+    }
+    let bit_idx = raw.saturate::<usize>();
     let word = bit_idx / 64;
     if word >= BITMAP_WORDS {
         return None;
     }
-    let bit = u32::try_from(bit_idx % 64).ok()?;
+    let bit = (bit_idx % 64).saturate::<u32>();
     Some((word, bit))
 }
 
 fn bitmap_set(bitmap: &mut [u64; BITMAP_WORDS], lba: Lba) {
-    if let Some((word, bit)) = bitmap_word_bit(lba) {
-        bitmap[word] |= 1u64 << bit;
+    if let Some((word, bit)) = bitmap_word_bit(lba)
+        && let Some(slot) = bitmap.get_mut(word)
+    {
+        *slot |= 1u64 << bit;
     }
 }
 
 fn bitmap_clear(bitmap: &mut [u64; BITMAP_WORDS], lba: Lba) {
-    if let Some((word, bit)) = bitmap_word_bit(lba) {
-        bitmap[word] &= !(1u64 << bit);
+    if let Some((word, bit)) = bitmap_word_bit(lba)
+        && let Some(slot) = bitmap.get_mut(word)
+    {
+        *slot &= !(1u64 << bit);
     }
 }
 
@@ -2421,7 +2554,7 @@ fn bitmap_is_set(bitmap: &[u64; BITMAP_WORDS], lba: Lba) -> bool {
     let Some((word, bit)) = bitmap_word_bit(lba) else {
         return false;
     };
-    (bitmap[word] & (1u64 << bit)) != 0
+    bitmap.get(word).is_some_and(|&w| (w & (1u64 << bit)) != 0)
 }
 
 fn bitmap_count_ones(bitmap: &[u64; BITMAP_WORDS]) -> u64 {
@@ -2490,13 +2623,17 @@ fn encode_directory_payload(
     count: usize,
     dst: &mut [u8; DIR_HEADER_LEN + MAX_KV_ENTRIES * DIR_ENTRY_WIRE_LEN],
 ) -> usize {
-    let count_u16 = u16::try_from(count).unwrap_or(0);
+    let count_u16 = count.saturate::<u16>();
     write_u16_le(dst, 0, count_u16);
     write_u16_le(dst, 2, 0);
     let mut off = DIR_HEADER_LEN;
     for entry in entries.get(..count).unwrap_or(&[]) {
-        dst[off] = entry.key_len;
-        dst[off + 1] = 0;
+        if let Some(slot) = dst.get_mut(off) {
+            *slot = entry.key_len;
+        }
+        if let Some(slot) = dst.get_mut(off + 1) {
+            *slot = 0;
+        }
         write_u16_le(dst, off + 2, entry.val_len);
         if let Some(kdst) = dst.get_mut(off + 4..off + 4 + MAX_KEY_LEN) {
             kdst.copy_from_slice(&entry.key);
@@ -2537,7 +2674,13 @@ fn decode_directory_verified(
     }
     let mut off = DIR_HEADER_LEN;
     for slot in out.get_mut(..count).unwrap_or(&mut []) {
-        let key_len = p[off];
+        let Some(&key_len) = p.get(off) else {
+            return Err(StorageError::CorruptPage {
+                lba: page.lba(),
+                expected_lba: page.lba(),
+                checksum_mismatch: true,
+            });
+        };
         if key_len == 0 || usize::from(key_len) > MAX_KEY_LEN {
             return Err(StorageError::CorruptPage {
                 lba: page.lba(),
@@ -2568,22 +2711,19 @@ fn decode_directory_verified(
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice = bytes.get(off..off + 2)?;
-    let arr: [u8; 2] = slice.try_into().ok()?;
+    let &arr = bytes.get(off..)?.first_chunk::<2>()?;
     Some(u16::from_le_bytes(arr))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice = bytes.get(off..off + 4)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
+    let &arr = bytes.get(off..)?.first_chunk::<4>()?;
     Some(u32::from_le_bytes(arr))
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let slice = bytes.get(off..off + 8)?;
-    let arr: [u8; 8] = slice.try_into().ok()?;
+    let &arr = bytes.get(off..)?.first_chunk::<8>()?;
     Some(u64::from_le_bytes(arr))
 }
 
@@ -2614,6 +2754,7 @@ fn write_u64_le(bytes: &mut [u8], off: usize, v: u64) {
 
 #[cfg(test)]
 mod tests {
+    use core::fmt;
     use core::mem::size_of;
 
     use super::{
@@ -2621,6 +2762,79 @@ mod tests {
         CommitPhase, CowBlockStore, CowKv, CowPlant, IoBatch, Lba, MAX_KV_VAL_LEN,
         PAGE_HEADER_LEN, PAGE_TRAILER_OFFSET, PageKind, SimBlockVol, SplitMix64, StorageError,
     };
+
+    impl fmt::Debug for Lba {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("Lba").field(&self.0).finish()
+        }
+    }
+
+    impl fmt::Debug for BatchFull {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("BatchFull").field("capacity", &self.capacity).finish()
+        }
+    }
+
+    impl fmt::Debug for PageKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                PageKind::Superblock => f.write_str("Superblock"),
+                PageKind::Directory => f.write_str("Directory"),
+                PageKind::Data => f.write_str("Data"),
+                PageKind::FreeBitmap => f.write_str("FreeBitmap"),
+            }
+        }
+    }
+
+    impl fmt::Debug for CommitPhase {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                CommitPhase::WriteDataPages => f.write_str("WriteDataPages"),
+                CommitPhase::SyncDataBarrier => f.write_str("SyncDataBarrier"),
+                CommitPhase::WriteSuperblock => f.write_str("WriteSuperblock"),
+                CommitPhase::SyncSuperblock => f.write_str("SyncSuperblock"),
+                CommitPhase::TrimSuperseded => f.write_str("TrimSuperseded"),
+                CommitPhase::Committed => f.write_str("Committed"),
+            }
+        }
+    }
+
+    impl fmt::Debug for StorageError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                StorageError::OutOfSpace => f.write_str("OutOfSpace"),
+                StorageError::OutOfBounds => f.write_str("OutOfBounds"),
+                StorageError::BatchFull => f.write_str("BatchFull"),
+                StorageError::CorruptPage { lba, expected_lba, checksum_mismatch } => f
+                    .debug_struct("CorruptPage")
+                    .field("lba", lba)
+                    .field("expected_lba", expected_lba)
+                    .field("checksum_mismatch", checksum_mismatch)
+                    .finish(),
+                StorageError::TornWrite { lba } => {
+                    f.debug_struct("TornWrite").field("lba", lba).finish()
+                }
+                StorageError::NoValidSuperblock => f.write_str("NoValidSuperblock"),
+                StorageError::KeyNotFound => f.write_str("KeyNotFound"),
+                StorageError::TableFull => f.write_str("TableFull"),
+                StorageError::PayloadTooLarge { len, max } => {
+                    f.debug_struct("PayloadTooLarge").field("len", len).field("max", max).finish()
+                }
+                StorageError::InvalidKeyLen { len, max } => {
+                    f.debug_struct("InvalidKeyLen").field("len", len).field("max", max).finish()
+                }
+                StorageError::InvalidSlot { slot, slots } => {
+                    f.debug_struct("InvalidSlot").field("slot", slot).field("slots", slots).finish()
+                }
+                StorageError::UnexpectedPageKind { lba, expected, found } => f
+                    .debug_struct("UnexpectedPageKind")
+                    .field("lba", lba)
+                    .field("expected", expected)
+                    .field("found", found)
+                    .finish(),
+            }
+        }
+    }
 
     const ORACLE_KEYS: usize = 16;
 

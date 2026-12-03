@@ -386,7 +386,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 };
                 let n = self.ty.list_len(field_tys);
                 let is_open = self.is_open_record(t);
-                let explicit_count = self.record_names(schema).map_or(n, |ns| u32::try_from(ns.len()).unwrap_or(n));
+                let explicit_count = match self.record_names(schema) {
+                    Some(ns) => match blaze_own::blaze_int::len32(ns.len()) {
+                        Ok(count) => count,
+                        Err(blaze_own::blaze_int::Narrowed { .. }) => n,
+                    },
+                    None => n,
+                };
                 let mut tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(fps.len(), self.alloc);
                 for fp in fps {
                     match self.record_field_index(schema, fp.name) {

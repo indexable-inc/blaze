@@ -469,9 +469,9 @@ mod tests {
         assert_eq!(info.size, 4);
         assert_eq!(info.align, 4);
         assert_eq!(info.ty_name, "u32");
-        assert_eq!(info.type_tag, TypeTag::U32);
+        assert!(info.type_tag == TypeTag::U32);
         let from_raw = FieldDesc::from_raw("y", 1, 4, 8, 8, "f64", "f64");
-        assert_eq!(from_raw.type_tag, TypeTag::F64);
+        assert!(from_raw.type_tag == TypeTag::F64);
         let tr = TypeReflect::of::<NonCopy>("NonCopy", 0, &[]);
         assert_eq!(tr.size, 4);
         assert_eq!(tr.align, 4);

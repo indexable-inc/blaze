@@ -1482,8 +1482,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 if self.last_row_error.is_some()
                     && (self.ty_involves_record(found) || expected.is_some_and(|e| self.ty_involves_record(e))) =>
             {
-                let (row_code, field_name) = self.last_row_error.take().unwrap();
-                (row_code, About::Types { expected, found, name: Some(field_name) })
+                if let Some((row_code, field_name)) = self.last_row_error.take() {
+                    (row_code, About::Types { expected, found, name: Some(field_name) })
+                } else {
+                    (code, About::Types { expected, found, name: None })
+                }
             }
             _ => (code, about),
         };
