@@ -45,11 +45,14 @@ real code or tools depend on it (a program's behavior, a published crate's manif
 reading the JSON); everywhere else pick the better design and delete the copy. Their style is no
 constraint either: how cargo or rustc words, colours, lays out or orders a message, a progress line,
 a summary or a flag is not a reason for blaze to do the same; design it as blaze would from scratch
-(structured data first, rendered for a person on a terminal and as data for an agent) and change it
-freely when a better way is found. Tests check what makes the result useful and correct, never that
-it equals rustc's or cargo's. `superset-of-rust` still holds what blaze accepts: every program the
-pinned nightly builds still builds, and runs correctly by Rust's semantics, except one that only
-builds through a rustc soundness bug.
+— **everything LLM-first** with maximal high-bandwidth structured primitives (even when alien to
+normal human tools), and whenever a command or view IS something humans run or see directly, make it
+genuinely clear and great for humans while always also providing an optimal, full-power LLM-native
+interface to the exact same data/capabilities (`scripts-take-typed-input`, never weakening LLM power
+for human ergonomics) — and change it freely when a better way is found. Tests check what makes the
+result useful and correct, never that it equals rustc's or cargo's. `superset-of-rust` still holds
+what blaze accepts: every program the pinned nightly builds still builds, and runs correctly by
+Rust's semantics, except one that only builds through a rustc soundness bug.
 
 ## blaze-uses-its-extensions (rule 6)
 
