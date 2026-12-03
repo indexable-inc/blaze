@@ -5,6 +5,9 @@
 //! - **SHA-256**: [`Sha256`], [`SHA256_LEN`], [`sha256`] (from `blaze-sha256`, hardware SHA-NI /
 //!   ARMv8 SHA2 when enabled by the target).
 //! - **SHA-512**: [`sha512`] (from `blaze-ed25519`).
+//! - **SHA-3 & SHAKE (FIPS 202)**: [`Sha3_256`], [`SHA3_256_LEN`], [`sha3_256`], [`Sha3_512`],
+//!   [`SHA3_512_LEN`], [`sha3_512`], [`Shake128`], [`Shake256`], [`XofReader`], [`shake128`],
+//!   [`shake256`] (from `blaze-pqc`).
 //! - **HMAC-SHA256** (RFC 2104): [`HmacSha256`], [`hmac_sha256`], and constant-time comparison
 //!   [`ct_eq`].
 //! - **Checksums**: [`Crc32`] (IEEE / ISO 3309), [`Adler32`] (from `blaze-deflate`), hardware
@@ -15,6 +18,10 @@ pub use blaze_deflate::{Adler32, Crc32};
 pub use blaze_ed25519::sha512;
 pub use blaze_ids::b3::{Hasher as Blake3, OUT_LEN as BLAKE3_LEN, hash as blake3};
 pub use blaze_ids::crc32c::{crc32c, extend as crc32c_extend};
+pub use blaze_pqc::sha3::{
+    SHA3_256_LEN, SHA3_512_LEN, Sha3_256, Sha3_512, Shake128, Shake256, XofReader, sha3_256,
+    sha3_512, shake128, shake256,
+};
 pub use blaze_sha256::{Sha256, digest as sha256};
 
 /// Output length in bytes of SHA-256 and HMAC-SHA256.

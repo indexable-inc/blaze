@@ -121,6 +121,7 @@ std-allow-rust = [
     "blaze-native-macro",
     "blaze-new",
     "blaze-own",
+    "blaze-pqc",
     "blaze-proc-macro",
     "blaze-producers",
     "blaze-queue",
@@ -241,6 +242,7 @@ blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
 blaze-emit.opt-level = 2
 blaze-ed25519.opt-level = 2
+blaze-pqc.opt-level = 2
 blaze-bzip2.opt-level = 2
 blaze-deflate.opt-level = 2
 blaze-zstd.opt-level = 2
@@ -481,6 +483,7 @@ blaze-parquet = { path = "crates/blaze-parquet" }
 blaze-paths = { path = "crates/blaze-paths" }
 blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
+blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
 blaze-producers = { path = "crates/blaze-producers" }
 blaze-project = { path = "crates/blaze-project" }

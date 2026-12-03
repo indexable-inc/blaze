@@ -642,15 +642,29 @@ impl ExpectClientHello {
         .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
 
         // Finally, choose a key exchange group that is compatible with the selected cipher
-        // suite.
-        let maybe_skxg = supported_groups
-            .iter()
-            .find_map(|maybe_skxg| match maybe_skxg {
-                Some(skxg) => suite
-                    .usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
-                    .then_some(*skxg),
-                None => None,
-            });
+        // suite. When `ignore_client_order` is set, honor the server provider's `kx_groups`
+        // preference order (enabling Blaze servers to upgrade Blaze clients to 4-family
+        // Quad-Hybrid `0xFE01` while serving `X25519MLKEM768` to standard clients).
+        let maybe_skxg = if self.config.ignore_client_order {
+            self.config
+                .provider
+                .kx_groups
+                .iter()
+                .find(|skxg| {
+                    skxg.usable_for_version(selected_version)
+                        && client_groups.contains(&skxg.name())
+                        && suite.usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
+                })
+        } else {
+            supported_groups
+                .iter()
+                .find_map(|maybe_skxg| match maybe_skxg {
+                    Some(skxg) => suite
+                        .usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
+                        .then_some(*skxg),
+                    None => None,
+                })
+        };
 
         if selected_version == ProtocolVersion::TLSv1_3 {
             // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`

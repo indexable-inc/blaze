@@ -1009,6 +1009,7 @@ dependencies = [
  "blaze-h1",
  "blaze-hex",
  "blaze-own",
+ "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
  "blaze-url",
@@ -1499,6 +1500,16 @@ name = "blaze-pins"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-pqc"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-ed25519",
+ "blaze-sha256",
+ "rustls",
+]
+
+[[package]]
 name = "blaze-proc-macro"
 version = "0.0.0"
 dependencies = [
@@ -1944,6 +1955,7 @@ dependencies = [
  "blaze-own",
  "blaze-paths",
  "blaze-phf",
+ "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",
  "blaze-report",

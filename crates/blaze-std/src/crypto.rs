@@ -1,12 +1,50 @@
-//! Pure `#![no_std]` modern authenticated encryption, key exchange, key derivation, and Ed25519 verification:
+//! Pure `#![no_std]` modern post-quantum and classical authenticated encryption, key exchange,
+//! key derivation, and digital signatures:
 //!
+//! # Recommended Cryptography & Why
+//!
+//! Blaze's cryptographic defaults are chosen for long-term post-quantum resilience without
+//! sacrificing classical security guarantees:
+//!
+//! - **Symmetric AEAD & Hashes (256-bit)**: [`XChaCha20Poly1305`] / [`ChaCha20Poly1305`] (256-bit
+//!   keys) and 256-bit cryptographic hashes ([`crate::digest::blake3`], [`crate::digest::sha256`],
+//!   [`crate::digest::sha3_256`]) retain >=128 bits of post-quantum security even under Grover's
+//!   square-root speedup, and remain the recommended primitives for bulk encryption and integrity.
+//! - **Key Exchange — default to [`recommended::KeyExchange`] (X-Wing: `X25519 + ML-KEM-768`)**:
+//!   Classical ECDH (`X25519`) alone is vulnerable to "harvest-now, decrypt-later" quantum attacks.
+//!   X-Wing combines `X25519` and FIPS 203 `ML-KEM-768` so session secrecy holds as long as
+//!   *either* Curve25519 or module lattices remain hard. Whenever a 256-bit pre-shared key is
+//!   available, mix it in with [`recommended::encapsulate_with_psk`] /
+//!   [`recommended::decapsulate_with_psk`] for defense-in-depth against both classical and
+//!   post-quantum breaks.
+//! - **Long-Lived Signatures — [`recommended::HashSignatureKeyPair`] or [`recommended::HybridVerifyingKey`]**:
+//!   For code signing, trust roots, and long-lived artifacts, use
+//!   [`recommended::HashSignatureKeyPair`] (**SLH-DSA-SHAKE-128s**, FIPS 205), a stateless pure
+//!   hash-based signature scheme whose security rests solely on `SHAKE256` (zero lattice, ECC, or
+//!   factoring assumptions), or [`recommended::HybridVerifyingKey`] (`Ed25519 + SLH-DSA-SHAKE-128s`)
+//!   to require both classical and hash-based signatures simultaneously.
+//! - **Layered / Maximal-Skepticism Primitives (`bstd::crypto::{ct, aes_gcm, channel, frodokem, hqc, mceliece}`)**:
+//!   - [`ct`] (`Secret<T>`, `Choice`) enforces constant-time operations at the type level (no `Div`/`Rem`/`Index`/`PartialEq` on secrets).
+//!   - [`aes_gcm`] provides zero-table bitsliced `AES-256-GCM` and [`aes_gcm::CascadedAead`] (`ChaCha20-Poly1305` wrapped inside `AES-256-GCM`).
+//!   - [`channel`] provides a sans-IO `u32`-framed Blaze-to-Blaze encrypted channel with no 64 KiB TLS cap, wrapping **all 5 vetted KEM families** (`X25519` + `ML-KEM-1024` + `FrodoKEM-976` + `HQC-128` + 261 KiB `Classic McEliece`) + optional 256-bit `PSK` + multi-hash KDF (`SHA3-256 ⊕ BLAKE3 ⊕ SHA-256`) + `SLH-DSA-SHAKE-128s` authentication.
+//! - **Transport Security (TLS 1.3)**: `blaze-http` (HTTP/1.1 and HTTP/3/QUIC) and `bgit` default
+//!   to `X25519MLKEM768` hybrid post-quantum key exchange and 256-bit TLS 1.3 cipher suites via
+//!   `blaze-pqc`'s `rustls` provider; Blaze ↔ Blaze servers automatically upgrade to the 4-family
+//!   Quad-Hybrid group (`0xFE01`: `X25519 + ML-KEM-768 + FrodoKEM-976 + HQC-128`).
+//!
+//! # Primitives
+//!
+//! - **Post-quantum & hybrid cryptography**: re-exported from [`blaze_pqc`] as [`pqc`], with
+//!   direct re-exports for [`recommended`], [`ct`], [`aes_gcm`], [`channel`], [`hybrid`],
+//!   [`ml_kem`], [`frodokem`], [`hqc`], [`mceliece`], and [`slh_dsa`].
 //! - **Ed25519** signature verification: re-exported from [`blaze_ed25519`] as [`ed25519`].
 //! - **ChaCha20-Poly1305 AEAD** (RFC 8439): [`ChaCha20Poly1305`], [`KEY_LEN`], [`NONCE_LEN`],
 //!   [`TAG_LEN`], [`AuthError`], [`CryptoError`].
 //! - **XChaCha20-Poly1305 AEAD** (draft-irtf-cfrg-xchacha): [`hchacha20`], [`XChaCha20Poly1305`],
 //!   [`XNONCE_LEN`] (192-bit random-safe nonces).
-//! - **X25519** Diffie-Hellman key exchange (RFC 7748): [`x25519`], [`x25519_public_key`],
-//!   [`x25519_checked`], [`X25519_BASEPOINT`], [`WeakSharedSecret`].
+//! - **X25519** Diffie-Hellman key exchange (RFC 7748, re-exported from `blaze_pqc::x25519`):
+//!   [`x25519`], [`x25519_public_key`], [`x25519_checked`], [`X25519_BASEPOINT`],
+//!   [`WeakSharedSecret`].
 //! - **HKDF-SHA256** (RFC 5869): [`HkdfSha256`], [`hkdf_sha256`], [`HkdfError`].
 //! - **PBKDF2-HMAC-SHA256** (RFC 2898): [`pbkdf2_hmac_sha256`], [`Pbkdf2Error`].
 //!
@@ -18,6 +56,13 @@ use core::fmt;
 
 pub use blaze_ed25519 as ed25519;
 use blaze_own::{AllocFailure, Vec};
+pub use blaze_pqc as pqc;
+pub use blaze_pqc::x25519::{
+    WeakSharedSecret, X25519_BASEPOINT, x25519, x25519_checked, x25519_public_key,
+};
+pub use blaze_pqc::{
+    aes_gcm, channel, ct, frodokem, hqc, hybrid, mceliece, ml_kem, recommended, slh_dsa,
+};
 
 use crate::digest::{HmacSha256, SHA256_LEN, ct_eq, hmac_sha256, sha256};
 
@@ -32,23 +77,6 @@ pub const XNONCE_LEN: usize = 24;
 
 /// ChaCha20-Poly1305 Poly1305 authentication tag length in bytes (128 bits).
 pub const TAG_LEN: usize = 16;
-
-/// Canonical RFC 7748 X25519 basepoint (`u = 9`).
-pub const X25519_BASEPOINT: [u8; 32] = [
-    9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Returned by [`x25519_checked`] when the peer public key produces the all-zero low-order shared secret.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct WeakSharedSecret;
-
-impl fmt::Display for WeakSharedSecret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("bstd::crypto::x25519: peer public key produced an all-zero shared secret")
-    }
-}
-
-impl core::error::Error for WeakSharedSecret {}
 
 /// Maximum output length of RFC 5869 HKDF-SHA256 (`255 * 32 = 8160` bytes).
 pub const HKDF_MAX_OUTPUT_LEN: usize = 255 * SHA256_LEN;
@@ -728,311 +756,6 @@ impl XChaCha20Poly1305 {
 }
 
 // ---------------------------------------------------------------------------
-// X25519 Diffie-Hellman (RFC 7748) over GF(2^255 - 19) in 5x51-bit limbs
-// ---------------------------------------------------------------------------
-
-const MASK51: u64 = (1u64 << 51) - 1;
-const MASK51_128: u128 = (1u128 << 51) - 1;
-
-#[derive(Clone, Copy)]
-struct Fe([u64; 5]);
-
-#[inline]
-const fn u128_low51(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = (x & MASK51_128).to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn u128_low64(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-impl Fe {
-    const ZERO: Self = Self([0, 0, 0, 0, 0]);
-    const ONE: Self = Self([1, 0, 0, 0, 0]);
-
-    const fn from_bytes(bytes: &[u8; 32]) -> Self {
-        let [
-            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18,
-            b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
-        ] = *bytes;
-        let l0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-        let l1 = u64::from_le_bytes([b6, b7, b8, b9, b10, b11, b12, b13]);
-        let l2 = u64::from_le_bytes([b12, b13, b14, b15, b16, b17, b18, b19]);
-        let l3 = u64::from_le_bytes([b19, b20, b21, b22, b23, b24, b25, b26]);
-        let l4 = u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]);
-        // Mask top bit (bit 255) per RFC 7748 §5.
-        Self([
-            l0 & MASK51,
-            (l1 >> 3) & MASK51,
-            (l2 >> 6) & MASK51,
-            (l3 >> 1) & MASK51,
-            (l4 >> 12) & MASK51,
-        ])
-    }
-
-    const fn add(self, rhs: Self) -> Self {
-        let [a0, a1, a2, a3, a4] = self.0;
-        let [b0, b1, b2, b3, b4] = rhs.0;
-        Self([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
-    }
-
-    const fn sub(self, rhs: Self) -> Self {
-        // Add 2*p to prevent underflow (inputs bounded < 2^52).
-        const TWO_P0: u64 = 0x000f_ffff_ffff_ffda;
-        const TWO_P1234: u64 = 0x000f_ffff_ffff_fffe;
-        let [a0, a1, a2, a3, a4] = self.0;
-        let [b0, b1, b2, b3, b4] = rhs.0;
-        Self([
-            (a0 + TWO_P0) - b0,
-            (a1 + TWO_P1234) - b1,
-            (a2 + TWO_P1234) - b2,
-            (a3 + TWO_P1234) - b3,
-            (a4 + TWO_P1234) - b4,
-        ])
-    }
-
-    fn mul(self, rhs: Self) -> Self {
-        let [s0, s1, s2, s3, s4] = self.0;
-        let [o0, o1, o2, o3, o4] = rhs.0;
-        let a0 = u128::from(s0);
-        let a1 = u128::from(s1);
-        let a2 = u128::from(s2);
-        let a3 = u128::from(s3);
-        let a4 = u128::from(s4);
-
-        let b0 = u128::from(o0);
-        let b1 = u128::from(o1);
-        let b2 = u128::from(o2);
-        let b3 = u128::from(o3);
-        let b4 = u128::from(o4);
-
-        let b1_19 = b1 * 19;
-        let b2_19 = b2 * 19;
-        let b3_19 = b3 * 19;
-        let b4_19 = b4 * 19;
-
-        let t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-        let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-        let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-        let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-        let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-
-        t1 += t0 >> 51;
-        let mut r0 = u128_low51(t0);
-        t2 += t1 >> 51;
-        let mut r1 = u128_low51(t1);
-        t3 += t2 >> 51;
-        let r2 = u128_low51(t2);
-        t4 += t3 >> 51;
-        let r3 = u128_low51(t3);
-        let carry = u128_low64(t4 >> 51);
-        let r4 = u128_low51(t4);
-
-        r0 += carry * 19;
-        r1 += r0 >> 51;
-        r0 &= MASK51;
-
-        Self([r0, r1, r2, r3, r4])
-    }
-
-    fn sq(self) -> Self {
-        self.mul(self)
-    }
-
-    fn mul_a24(self) -> Self {
-        const A24: u128 = 121_665;
-        let [s0, s1, s2, s3, s4] = self.0;
-        let t0 = u128::from(s0) * A24;
-        let t1 = u128::from(s1) * A24 + (t0 >> 51);
-        let t2 = u128::from(s2) * A24 + (t1 >> 51);
-        let t3 = u128::from(s3) * A24 + (t2 >> 51);
-        let t4 = u128::from(s4) * A24 + (t3 >> 51);
-
-        let mut r0 = u128_low51(t0) + u128_low64(t4 >> 51) * 19;
-        let r1 = u128_low51(t1) + (r0 >> 51);
-        r0 &= MASK51;
-        Self([r0, r1, u128_low51(t2), u128_low51(t3), u128_low51(t4)])
-    }
-
-    fn pow2k(mut self, mut k: u32) -> Self {
-        while k > 0 {
-            self = self.sq();
-            k -= 1;
-        }
-        self
-    }
-
-    /// Compute `self^(p - 2) mod p` (multiplicative inverse in `GF(2^255 - 19)`).
-    fn invert(self) -> Self {
-        let t0 = self.sq();
-        let t1 = t0.sq().sq();
-        let t2 = self.mul(t1);
-        let t3 = t0.mul(t2);
-        let t4 = t3.sq();
-        let t5 = t2.mul(t4);
-        let t6 = t5.pow2k(5).mul(t5);
-        let t7 = t6.pow2k(10).mul(t6);
-        let t8 = t7.pow2k(20).mul(t7);
-        let t9 = t8.pow2k(10).mul(t6);
-        let t10 = t9.pow2k(50).mul(t9);
-        let t11 = t10.pow2k(100).mul(t10);
-        let t12 = t11.pow2k(50).mul(t9);
-        t12.pow2k(5).mul(t3)
-    }
-
-    /// Canonical little-endian encoding modulo `2^255 - 19`.
-    const fn to_bytes(self) -> [u8; 32] {
-        let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.0;
-
-        // Two full carry passes reduce h into [0, 2^255 + 19*2).
-        let mut pass = 0u8;
-        while pass < 2 {
-            h1 += h0 >> 51;
-            h0 &= MASK51;
-            h2 += h1 >> 51;
-            h1 &= MASK51;
-            h3 += h2 >> 51;
-            h2 &= MASK51;
-            h4 += h3 >> 51;
-            h3 &= MASK51;
-            h0 += (h4 >> 51) * 19;
-            h4 &= MASK51;
-            pass += 1;
-        }
-
-        // Subtract p if h >= p (constant-time).
-        let mut q = (h0 + 19) >> 51;
-        q = (h1 + q) >> 51;
-        q = (h2 + q) >> 51;
-        q = (h3 + q) >> 51;
-        q = (h4 + q) >> 51;
-
-        h0 += 19 * q;
-        h1 += h0 >> 51;
-        h0 &= MASK51;
-        h2 += h1 >> 51;
-        h1 &= MASK51;
-        h3 += h2 >> 51;
-        h2 &= MASK51;
-        h4 += h3 >> 51;
-        h3 &= MASK51;
-        h4 &= MASK51;
-
-        let [w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7] = (h0 | (h1 << 51)).to_le_bytes();
-        let [w1_0, w1_1, w1_2, w1_3, w1_4, w1_5, w1_6, w1_7] =
-            ((h1 >> 13) | (h2 << 38)).to_le_bytes();
-        let [w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7] =
-            ((h2 >> 26) | (h3 << 25)).to_le_bytes();
-        let [w3_0, w3_1, w3_2, w3_3, w3_4, w3_5, w3_6, w3_7] =
-            ((h3 >> 39) | (h4 << 12)).to_le_bytes();
-        [
-            w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7, w1_0, w1_1, w1_2, w1_3, w1_4, w1_5,
-            w1_6, w1_7, w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7, w3_0, w3_1, w3_2, w3_3,
-            w3_4, w3_5, w3_6, w3_7,
-        ]
-    }
-}
-
-#[inline]
-const fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
-    let mask = 0u64.wrapping_sub(swap);
-    let [mut a0, mut a1, mut a2, mut a3, mut a4] = a.0;
-    let [mut b0, mut b1, mut b2, mut b3, mut b4] = b.0;
-    let x0 = mask & (a0 ^ b0);
-    a0 ^= x0;
-    b0 ^= x0;
-    let x1 = mask & (a1 ^ b1);
-    a1 ^= x1;
-    b1 ^= x1;
-    let x2 = mask & (a2 ^ b2);
-    a2 ^= x2;
-    b2 ^= x2;
-    let x3 = mask & (a3 ^ b3);
-    a3 ^= x3;
-    b3 ^= x3;
-    let x4 = mask & (a4 ^ b4);
-    a4 ^= x4;
-    b4 ^= x4;
-    a.0 = [a0, a1, a2, a3, a4];
-    b.0 = [b0, b1, b2, b3, b4];
-}
-
-/// RFC 7748 X25519 scalar multiplication (`scalar * u_coord` on Curve25519) in constant time.
-///
-/// Applies RFC 7748 §5 clamping to `scalar` and clears bit 255 of `u_coord`. For authenticated
-/// key exchange where low-order peer keys must be refused, prefer [`x25519_checked`].
-#[must_use]
-pub fn x25519(mut scalar: [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
-    if let Some(first) = scalar.first_mut() {
-        *first &= 248;
-    }
-    if let Some(last) = scalar.last_mut() {
-        *last &= 127;
-        *last |= 64;
-    }
-
-    let x_1 = Fe::from_bytes(&u_coord);
-    let mut x_2 = Fe::ONE;
-    let mut z_2 = Fe::ZERO;
-    let mut x_3 = x_1;
-    let mut z_3 = Fe::ONE;
-    let mut swap = 0u64;
-
-    let mut t = 255usize;
-    while t > 0 {
-        t -= 1;
-        let byte = scalar.get(t >> 3).copied().unwrap_or(0);
-        let k_t = u64::from((byte >> (t & 7)) & 1);
-        swap ^= k_t;
-        cswap(swap, &mut x_2, &mut x_3);
-        cswap(swap, &mut z_2, &mut z_3);
-        swap = k_t;
-
-        let a = x_2.add(z_2);
-        let aa = a.sq();
-        let b = x_2.sub(z_2);
-        let bb = b.sq();
-        let e = aa.sub(bb);
-        let c = x_3.add(z_3);
-        let d = x_3.sub(z_3);
-        let da = d.mul(a);
-        let cb = c.mul(b);
-        x_3 = da.add(cb).sq();
-        z_3 = x_1.mul(da.sub(cb).sq());
-        x_2 = aa.mul(bb);
-        z_2 = e.mul(aa.add(e.mul_a24()));
-    }
-
-    cswap(swap, &mut x_2, &mut x_3);
-    cswap(swap, &mut z_2, &mut z_3);
-
-    x_2.mul(z_2.invert()).to_bytes()
-}
-
-/// Derive the 32-byte X25519 public key from a 32-byte secret key (`x25519(secret, X25519_BASEPOINT)`).
-#[inline]
-#[must_use]
-pub fn x25519_public_key(secret: [u8; 32]) -> [u8; 32] {
-    x25519(secret, X25519_BASEPOINT)
-}
-
-/// RFC 7748 X25519 Diffie-Hellman key agreement that refuses the all-zero low-order shared secret
-/// in constant time (RFC 7748 §6.1).
-pub fn x25519_checked(
-    secret: [u8; 32],
-    peer_public: [u8; 32],
-) -> Result<[u8; 32], WeakSharedSecret> {
-    let shared = x25519(secret, peer_public);
-    if ct_eq(&shared, &[0u8; 32]) {
-        return Err(WeakSharedSecret);
-    }
-    Ok(shared)
-}
-
-// ---------------------------------------------------------------------------
 // HKDF-SHA256 (RFC 5869)
 // ---------------------------------------------------------------------------
 
@@ -1630,5 +1353,105 @@ mod tests {
             let b_pub = x25519_public_key(b);
             assert_eq!(x25519(a, b_pub), x25519(b, a_pub));
         });
+    }
+
+    #[test]
+    fn recommended_xwing_key_exchange_and_psk_mixing() {
+        let seed = [0x3au8; hybrid::XWING_SEED_LEN];
+        let kp = recommended::KeyExchange::generate(seed);
+
+        let pk = recommended::PublicKey::from_bytes(kp.public_key().as_bytes()).expect("pk");
+        let sk = recommended::SecretKey::from_seed(seed);
+
+        let mut rand = [0u8; 64];
+        for (i, slot) in rand.iter_mut().enumerate() {
+            *slot = u8::try_from(i).unwrap_or(0).wrapping_mul(3).wrapping_add(1);
+        }
+
+        // Plain X-Wing encapsulation / decapsulation round-trip.
+        let (ct, ss_enc) = pk.encapsulate(rand).expect("xwing encapsulate");
+        let ct_wire = recommended::Ciphertext::from_bytes(ct.as_bytes()).expect("ct");
+        let ss_dec = sk.decapsulate(&ct_wire).expect("xwing decapsulate");
+        assert_eq!(ss_enc, ss_dec);
+        assert_eq!(kp.secret_key().decapsulate(&ct_wire).expect("kp decapsulate"), ss_enc);
+
+        // Tampering with the ciphertext yields a distinct shared secret (implicit rejection).
+        let mut bad_ct_bytes = *ct.as_bytes();
+        bad_ct_bytes[0] ^= 0x01;
+        let bad_ct = recommended::Ciphertext::from_bytes(&bad_ct_bytes).expect("bad ct");
+        let ss_tampered = sk.decapsulate(&bad_ct).expect("implicit rejection");
+        assert_ne!(ss_tampered, ss_enc);
+
+        // PSK defense-in-depth mixing: matching PSK & domain agree; wrong PSK or domain diverges.
+        let psk = recommended::PreSharedKey::from_bytes([0x5au8; 32]);
+        let domain = b"bstd-crypto-psk-test-v1";
+        let (psk_ct, psk_ss_enc) =
+            recommended::encapsulate_with_psk(&pk, rand, &psk, domain).expect("encaps with psk");
+        let psk_ss_dec = recommended::decapsulate_with_psk(&sk, &psk_ct, &psk, domain)
+            .expect("decaps with psk");
+        assert_eq!(psk_ss_enc, psk_ss_dec);
+        assert_ne!(psk_ss_enc, ss_enc);
+
+        let wrong_psk = recommended::PreSharedKey::from_bytes([0x5bu8; 32]);
+        let ss_wrong_psk = recommended::decapsulate_with_psk(&sk, &psk_ct, &wrong_psk, domain)
+            .expect("decaps wrong psk");
+        assert_ne!(psk_ss_enc, ss_wrong_psk);
+
+        let ss_wrong_domain =
+            recommended::decapsulate_with_psk(&sk, &psk_ct, &psk, b"other-domain")
+                .expect("decaps wrong domain");
+        assert_ne!(psk_ss_enc, ss_wrong_domain);
+    }
+
+    #[test]
+    fn recommended_slh_dsa_sign_verify_and_tamper_rejection() {
+        let mut seed = [0u8; slh_dsa::SLH_DSA_SHAKE_128S_SEED_LEN];
+        for (i, slot) in seed.iter_mut().enumerate() {
+            *slot = u8::try_from(i).unwrap_or(0).wrapping_add(0x11);
+        }
+        let kp = recommended::HashSignatureKeyPair::generate(seed);
+        let msg = b"blaze post-quantum release manifest v1";
+        let ctx = b"bstd.crypto.test";
+
+        let sig = kp.secret_key().sign(msg, ctx, None).expect("slh-dsa sign");
+        let vk = recommended::HashVerifyingKey::from_bytes(kp.public_key().as_bytes()).expect("vk");
+        let sig_rt = recommended::HashSignature::from_bytes(sig.as_bytes()).expect("sig");
+        vk.verify(msg, ctx, &sig_rt).expect("slh-dsa verify");
+
+        // Tampered message, wrong context, and tampered signature must all be rejected.
+        assert_eq!(
+            vk.verify(b"blaze post-quantum release manifest v2", ctx, &sig_rt),
+            Err(slh_dsa::SlhDsaError::VerificationFailed)
+        );
+        assert_eq!(
+            vk.verify(msg, b"wrong-ctx", &sig_rt),
+            Err(slh_dsa::SlhDsaError::VerificationFailed)
+        );
+        let mut bad_sig_bytes = *sig.as_bytes();
+        bad_sig_bytes[0] ^= 0x80;
+        let bad_sig = recommended::HashSignature::from_bytes(&bad_sig_bytes).expect("bad sig");
+        assert_eq!(vk.verify(msg, ctx, &bad_sig), Err(slh_dsa::SlhDsaError::VerificationFailed));
+    }
+
+    #[test]
+    fn recommended_hybrid_verifying_key_enforces_both_components() {
+        let seed = [0x7cu8; slh_dsa::SLH_DSA_SHAKE_128S_SEED_LEN];
+        let slh_kp = recommended::HashSignatureKeyPair::generate(seed);
+        let msg = b"hybrid signed release head";
+        let ctx = b"blaze.hybrid.test";
+        let digest = hybrid::hybrid_sign_digest(ctx, msg);
+        let valid_slh_sig = slh_kp.secret_key().sign(&digest, ctx, None).expect("slh sign");
+
+        // Even with a valid SLH-DSA signature over the shared digest, an invalid Ed25519
+        // component must fail verification (both classical and hash-based components required).
+        let hvk = recommended::HybridVerifyingKey {
+            ed25519: [0u8; 32],
+            slh_dsa: *slh_kp.public_key(),
+        };
+        let hsig = recommended::HybridSignature {
+            ed25519: [0u8; 64],
+            slh_dsa: valid_slh_sig,
+        };
+        assert_eq!(hvk.verify(msg, ctx, &hsig), Err(hybrid::HybridSignError::Ed25519Invalid));
     }
 }

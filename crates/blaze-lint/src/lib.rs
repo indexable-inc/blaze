@@ -427,6 +427,14 @@ pub enum Rule {
     /// `.clone()` / `Clone::clone(..)` inside `for`/`while`/`loop` bodies:
     /// `blaze::clone_in_loop`, rules/clone_in_loop.rs.
     CloneInLoop = 73,
+    /// In a constant-time scope (`#![blaze::constant_time]` or `#[blaze::constant_time]`, carried
+    /// by [`Scope::constant_time`]): variable-latency division/remainder operators (`/`, `/=`,
+    /// `%`, `%=`) that cause KyberSlash-class timing leaks unless explicitly annotated with
+    /// `#[expect(blaze::constant_time, reason = "..")]`. The lint `blaze::constant_time`.
+    ConstantTime = 74,
+    /// Manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices
+    /// by `i`: `blaze::indexed_slice_loop`, rules/indexed_slice_loop.rs.
+    IndexedSliceLoop = 75,
 }
 
 impl Rule {
@@ -471,7 +479,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 55] = [
+    const BUILT_IN: [Rule; 56] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -527,6 +535,7 @@ impl Rule {
         Rule::UnsafeDisallowed,
         Rule::PodInvariant,
         Rule::ZeroableInvariant,
+        Rule::ConstantTime,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -609,6 +618,7 @@ impl Rule {
             Rule::UnsafeDisallowed => "unsafe-disallowed",
             Rule::PodInvariant => "pod-invariant",
             Rule::ZeroableInvariant => "zeroable-invariant",
+            Rule::ConstantTime => "constant-time",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -665,6 +675,7 @@ impl Rule {
             Rule::UnsafeDisallowed => Some("unsafe_disallowed"),
             Rule::PodInvariant => Some("pod_invariant"),
             Rule::ZeroableInvariant => Some("zeroable_invariant"),
+            Rule::ConstantTime => Some("constant_time"),
             _ => None,
         }
     }
@@ -948,6 +959,8 @@ pub enum Template {
     LinearScanInLoop = 431,
     /// `unsafe` code disallowed when `--allow-unsafe` is not enabled.
     UnsafeDisallowed = 440,
+    /// Variable-latency `/` or `%` operator inside a `constant_time` scope (KyberSlash hazard).
+    ConstantTimeDiv = 450,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -968,6 +981,7 @@ pub enum Template {
     AllocInLoop = 1071,
     PointerChasingCollection = 1072,
     CloneInLoop = 1073,
+    IndexedSliceLoop = 1075,
 }
 
 impl Template {
@@ -1019,6 +1033,7 @@ impl Template {
             420 => Rule::ParallelVecs,
             430..=431 => Rule::LinearInLoop,
             440 => Rule::UnsafeDisallowed,
+            450 => Rule::ConstantTime,
             _ => match rules::by_template(self) {
                 Some(module) => module.rule,
                 None => Rule::VariantCount,
@@ -1123,6 +1138,7 @@ impl Template {
             Template::LinearShiftInLoop => "linear-shift-in-loop",
             Template::LinearScanInLoop => "linear-scan-in-loop",
             Template::UnsafeDisallowed => "unsafe-disallowed",
+            Template::ConstantTimeDiv => "constant-time-div",
             // A module rule's template: its rule's name (its kinds are its findings' first
             // argument, `kind_of`).
             module => match rules::by_template(module) {
@@ -1397,6 +1413,10 @@ pub struct Scope {
     /// The file marks (rules.rs `FILE_MARKS`: `#![blaze::host_glue]`, ..) the file's own top
     /// carries ([`RootMarks::scope`]): the module rules' named escapes.
     pub marks: FileMarks,
+    /// The item is in a constant-time scope: its crate/module root says `#![blaze::constant_time]`
+    /// ([`RootMarks::constant_time`]), or an ancestor item carries `#[blaze::constant_time]`.
+    /// What `constant-time` reads.
+    pub constant_time: bool,
     pub context: Context,
 }
 
@@ -1419,6 +1439,7 @@ impl Scope {
             in_hermetic: false,
             in_fmt_impl: false,
             marks: FileMarks::NONE,
+            constant_time: false,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1453,6 +1474,12 @@ impl Scope {
     /// `Rule::FmtIdiom` ([`is_fmt_impl_path`]).
     pub const fn in_fmt_impl(self) -> Scope {
         Scope { in_fmt_impl: true, ..self }
+    }
+
+    /// The same scope inside a constant-time region (`#![blaze::constant_time]` or
+    /// `#[blaze::constant_time]`, [`RootMarks::scope`]).
+    pub const fn in_constant_time(self) -> Scope {
+        Scope { constant_time: true, ..self }
     }
 
     /// The same scope in a file with these facts of its own text and crate: the IO module
@@ -1527,7 +1554,8 @@ impl Scope {
             | (seqcst_bits & 0xF) << 23
             | (c.recursion_above as u64) << 27
             | (self.sans_io as u64) << 35
-            | (self.own_heads.0 as u64) << 36
+            | ((self.own_heads.0 & 0x7F) as u64) << 36
+            | (self.constant_time as u64) << 43
             | ((self.statics & 0x7FFF) as u64) << 44
             | (self.in_hermetic as u64) << 59
             | (self.lock_reason as u64) << 60
@@ -1721,9 +1749,9 @@ pub enum Step {
 
 impl Step {
     /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
-    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`) are
-    /// defect classes in any Rust.
-    pub const SUGGEST: [Rule; 9] = [
+    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
+    /// `indexed-slice-loop`) are defect classes in any Rust.
+    pub const SUGGEST: [Rule; 10] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1733,9 +1761,10 @@ impl Step {
         Rule::AllocInLoop,
         Rule::PointerChasingCollection,
         Rule::CloneInLoop,
+        Rule::IndexedSliceLoop,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 18] = [
+    pub const EDITION: [Rule; 19] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1745,6 +1774,7 @@ impl Step {
         Rule::AllocInLoop,
         Rule::PointerChasingCollection,
         Rule::CloneInLoop,
+        Rule::IndexedSliceLoop,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1788,7 +1818,8 @@ impl Step {
                 .with(Rule::SharedLock)
                 .with(Rule::AllocInLoop)
                 .with(Rule::PointerChasingCollection)
-                .with(Rule::CloneInLoop),
+                .with(Rule::CloneInLoop)
+                .with(Rule::IndexedSliceLoop),
         }
     }
 

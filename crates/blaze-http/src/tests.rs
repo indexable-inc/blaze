@@ -502,7 +502,7 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
     let other = throwaway_root().1;
     let root: &[u8] = if trusted { &der } else { &other };
     let mut client = Client::new(config(crate::roots::with_der([root].into_iter()).unwrap()));
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -835,4 +835,171 @@ fn a_proxy_that_cannot_be_used_is_refused_naming_its_variable() {
     }
     let error = from_vars(&[("no_proxy", "10.0.0.0/33")], false).unwrap_err();
     assert_eq!(error.var, "no_proxy");
+}
+
+/// Drives an in-memory TLS handshake between `client` and `server` to completion, returning any
+/// TLS error raised by either side.
+fn drive_tls_handshake(
+    client: &mut rustls::ClientConnection,
+    server: &mut rustls::ServerConnection,
+) -> Result<(), rustls::Error> {
+    let mut c2s = std::vec::Vec::new();
+    let mut s2c = std::vec::Vec::new();
+    for _ in 0..32 {
+        c2s.clear();
+        while client.wants_write() {
+            client.write_tls(&mut c2s).unwrap();
+        }
+        if !c2s.is_empty() {
+            let mut slice = &c2s[..];
+            while !slice.is_empty() {
+                server.read_tls(&mut slice).unwrap();
+                server.process_new_packets()?;
+            }
+        }
+        s2c.clear();
+        while server.wants_write() {
+            server.write_tls(&mut s2c).unwrap();
+        }
+        if !s2c.is_empty() {
+            let mut slice = &s2c[..];
+            while !slice.is_empty() {
+                client.read_tls(&mut slice).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok(());
+        }
+    }
+    panic!("TLS handshake did not complete within 32 rounds");
+}
+
+/// The default TLS client and server negotiate TLS 1.3 with post-quantum hybrid
+/// `X25519MLKEM768` key exchange and a 256-bit cipher suite (`TLS13_AES_256_GCM_SHA384` or
+/// `TLS13_CHACHA20_POLY1305_SHA256`).
+#[test]
+fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
+    let (key, der) = throwaway_root();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+
+    let client_cfg = crate::roots::with_roots(roots).unwrap();
+    let server_provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_provider());
+    let server_cfg = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(server_provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                std::vec![der],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap(),
+    );
+
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap().to_owned();
+    let mut client = rustls::ClientConnection::new(client_cfg.0, server_name).unwrap();
+    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+    drive_tls_handshake(&mut client, &mut server).unwrap();
+
+    assert_eq!(client.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        client.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        server.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    let suite = client.negotiated_cipher_suite().expect("cipher suite").suite();
+    assert!(
+        matches!(
+            suite,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        ),
+        "expected a 256-bit TLS 1.3 cipher suite, got {suite:?}"
+    );
+}
+
+/// `TlsPolicy::PostQuantumRequired` refuses a classical-only server with zero fallback.
+#[test]
+fn post_quantum_required_refuses_classical_only_server() {
+    let (key, der) = throwaway_root();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+
+    let client_cfg =
+        crate::roots::with_roots_policy(roots, crate::TlsPolicy::PostQuantumRequired).unwrap();
+    let classical_provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(classical_provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                std::vec![der],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap(),
+    );
+
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap().to_owned();
+    let mut client = rustls::ClientConnection::new(client_cfg.0, server_name).unwrap();
+    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+    let err = drive_tls_handshake(&mut client, &mut server)
+        .expect_err("PostQuantumRequired client must refuse a classical-only ring server");
+    assert!(
+        client.negotiated_key_exchange_group().is_none(),
+        "handshake must fail without negotiating a key exchange group (err={err:?})"
+    );
+}
+
+/// A default Blaze client talking to a default Blaze server automatically upgrades to the
+/// 4-family Quad-Hybrid TLS 1.3 group (`0xFE01`: `X25519 + ML-KEM-768 + FrodoKEM-976 + HQC-128`)
+/// and a 256-bit TLS 1.3 cipher suite.
+#[test]
+fn blaze_client_and_blaze_server_upgrade_to_quad_hybrid_0xfe01() {
+    let (key, der) = throwaway_root();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+
+    let client_cfg = crate::roots::with_roots(roots).unwrap();
+    let server_provider = std::sync::Arc::new(blaze_pqc::rustls_provider::default_server_provider());
+    let mut server_cfg_raw = rustls::ServerConfig::builder_with_provider(server_provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            std::vec![der],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+    server_cfg_raw.ignore_client_order = true;
+    let server_cfg = std::sync::Arc::new(server_cfg_raw);
+
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap().to_owned();
+    let mut client = rustls::ClientConnection::new(client_cfg.0, server_name).unwrap();
+    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+    drive_tls_handshake(&mut client, &mut server).unwrap();
+
+    assert_eq!(client.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        client.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(blaze_pqc::rustls_provider::BLAZE_QUAD_HYBRID_GROUP)
+    );
+    assert_eq!(
+        server.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(blaze_pqc::rustls_provider::BLAZE_QUAD_HYBRID_GROUP)
+    );
+    let suite = client.negotiated_cipher_suite().expect("cipher suite").suite();
+    assert!(
+        matches!(
+            suite,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        ),
+        "expected a 256-bit TLS 1.3 cipher suite, got {suite:?}"
+    );
 }

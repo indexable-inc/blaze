@@ -177,6 +177,7 @@ blaze-fixed.opt-level = 2
 blaze-own.opt-level = 2
 blaze-ids.opt-level = 2
 blaze-ed25519.opt-level = 2
+blaze-pqc.opt-level = 2
 blaze-bzip2.opt-level = 2
 blaze-deflate.opt-level = 2
 blaze-zstd.opt-level = 2
@@ -313,6 +314,7 @@ blaze-own = { path = "../crates/blaze-own" }
 blaze-paths = { path = "../crates/blaze-paths" }
 blaze-pbr = { path = "../crates/blaze-pbr" }
 blaze-pg = { path = "../crates/blaze-pg" }
+blaze-pqc = { path = "../crates/blaze-pqc" }
 blaze-phf = { path = "../crates/blaze-phf", version = "0.0.0" }
 blaze-preview = { path = "../crates/blaze-preview" }
 blaze-script = { path = "../crates/blaze-script" }
