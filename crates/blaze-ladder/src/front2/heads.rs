@@ -1248,6 +1248,13 @@ pub struct AdtRow {
     /// place (`let x = ...` or `&out T`) and borrowed (`&T`/`&mut T`), never `Copy` and never
     /// moved after initialization. Answered as [`tc::TypeAttrs::IMMOVABLE`].
     pub immovable: bool,
+    /// Marked `#[blaze::reflect]`: comptime field reflection metadata (`name`, `index`, `offset`,
+    /// `size`, `align`, `ty_name`, `type_tag`) for `inline for`, `bstd::ecs::reflect`, and
+    /// zero-copy schema derivation. Answered as [`tc::TypeAttrs::REFLECT`].
+    pub reflect: bool,
+    /// Marked `#[blaze::soa]`: compiler-planned single-slab Structure-of-Arrays backed directly
+    /// by `blaze_ty::soa_ty::SoaLayoutPlan` and `SoaLenEnv`. Answered as [`tc::TypeAttrs::SOA`].
+    pub soa: bool,
     /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
     /// linearity check (borrow_linear.rs).
     pub linear: LinearMarks,
@@ -1395,6 +1402,16 @@ fn is_zeroable_attr(path: &str) -> bool {
 /// Whether an attribute's path, as written, is `blaze::immovable` (spaces around `::` allowed).
 fn is_immovable_attr(path: &str) -> bool {
     is_blaze_attr(path, "immovable")
+}
+
+/// Whether an attribute's path, as written, is `blaze::reflect` (spaces around `::` allowed).
+fn is_reflect_attr(path: &str) -> bool {
+    is_blaze_attr(path, "reflect")
+}
+
+/// Whether an attribute's path, as written, is `blaze::soa` (spaces around `::` allowed).
+fn is_soa_attr(path: &str) -> bool {
+    is_blaze_attr(path, "soa")
 }
 
 /// Whether an attribute's path, as written, is `blaze::hot_state` (spaces around `::` allowed) or
@@ -7078,6 +7095,8 @@ impl<'n> Store<'n> {
         let mut pod = false;
         let mut zeroable = false;
         let mut immovable = false;
+        let mut reflect = false;
+        let mut soa = false;
         let mut hot_state = false;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
@@ -7109,6 +7128,8 @@ impl<'n> Store<'n> {
             pod |= is_pod_attr(path);
             zeroable |= is_zeroable_attr(path);
             immovable |= is_immovable_attr(path);
+            reflect |= is_reflect_attr(path);
+            soa |= is_soa_attr(path);
             hot_state |= is_hot_state_attr(path);
             linear.attribute(path);
         }
@@ -7121,7 +7142,7 @@ impl<'n> Store<'n> {
         let auto_copy = !linear.linear() && !linear.must_handle() && !immovable && is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
         self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, linear, marks: coherence, always_sized, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks: coherence, always_sized, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }

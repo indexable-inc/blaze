@@ -12,7 +12,7 @@ use blaze_data::Value;
 
 use super::error::EcsError;
 use super::id::{ComponentId, TableId};
-use super::reflect::{ReflectComponent, ReflectError};
+use super::reflect::{ReflectComponent, ReflectError, TypeReflect};
 
 /// Optional safe reflection vtable stored per reflected [`TypedColumn`].
 pub(crate) struct ReflectVtable<T: 'static, A: Allocator + Copy> {
@@ -528,6 +528,9 @@ pub struct ComponentMeta<A: Allocator + Copy> {
     pub can_copy: bool,
     /// Whether live `bstd::data` reflection is enabled for this component.
     pub reflected: bool,
+    /// Optional deterministic comptime [`TypeReflect`] metadata (field names, offsets, sizes,
+    /// alignments, and canonical type tags).
+    pub type_reflect: Option<&'static TypeReflect>,
     pub(crate) schema_fn: Option<fn(A) -> Result<Value<A>, AllocFailure>>,
     pub(crate) validate_value_fn: Option<fn(&Value<A>, A) -> Result<(), ReflectError>>,
 }

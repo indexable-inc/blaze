@@ -555,8 +555,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub uniformity: crate::rules::uniformity::UniformityTracker<'a>,
     /// Flow-sensitive `Soa<T>` / `UnmanagedSoa<'id, T>` shared-length & bounds-elision environment.
     pub soa_len_env: crate::rules::soa_bounds::SoaLenEnv<'a>,
-    /// Locals typed as `Soa<T, A>` or `UnmanagedSoa<'id, T>`, mapping `PatId -> (row_adt_key, row_adt_args)`.
-    pub soa_locals: Vec<(PatId, ItemKey, TyList), Alloc<'a>>,
+    /// Locals typed as `Soa<T, A>`, `UnmanagedSoa<'id, T>`, or `#[blaze::soa]` structs, mapping
+    /// `PatId -> SoaRowKind`.
+    pub soa_locals: Vec<(PatId, crate::rules::soa_bounds::SoaRowKind), Alloc<'a>>,
     /// Synthesized column-slice expressions (`soa.col()` / `soa.col_mut()`), mapping
     /// `ExprId -> (soa_pat, field_name, field_id, is_mut)`.
     pub soa_col_exprs: Vec<(ExprId, PatId, Name, u16, bool), Alloc<'a>>,

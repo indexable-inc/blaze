@@ -86,7 +86,7 @@ where
     fn drop_with(self, cx: C) {
         // Destructure fields; tear down each field in declaration order with DropGuard
         // panic safety so every remaining linear field still runs drop_with on unwind.
-        for const f in fields_of::<T>() {
+        inline for f in fields_of::<T>() {
             DropWithOrDrop::teardown(self.[f], cx);
         }
     }
@@ -97,7 +97,7 @@ where
   a copy of `cx`; ordinary non-linear fields run their normal `Drop`.
 - **Exclusive contexts (`C = &uniq S`, e.g., `&uniq Slab<'s>`):** reflection reborrows `&uniq *cx`
   sequentially for each field in declaration order; panic safety runs via MIR unwind edges.
-- **Enums and std wrappers:** `for const v in variants_of::<T>()` dispatches on the active variant
+- **Enums and std wrappers:** `inline for v in variants_of::<T>()` dispatches on the active variant
   and tears down only its payload fields. Until full comptime derivation lands in the front end,
   `crates/blaze-own/src/brand.rs` ships explicit `DropWith<C>` impls for `Option<T>`, `Result<T, E>`
   (when `E` is non-linear), and panic-safe `(T, U)` (for `C: Copy`).

@@ -724,6 +724,12 @@ impl TypeAttrs {
     /// `core::mem::replace`, `core::mem::take`): forbidden for immovable `T` (`rules/immovable.rs`).
     /// Bit 51.
     pub const MOVES_POINTED_MUT: u64 = 1 << 51;
+    /// `#[blaze::reflect]` on an ADT: comptime field reflection metadata for `inline for`,
+    /// `bstd::ecs::reflect`, and zero-copy schema derivation. Bit 52.
+    pub const REFLECT: u64 = 1 << 52;
+    /// `#[blaze::soa]` on a struct: compiler-planned single-slab Structure-of-Arrays backed by
+    /// `blaze_ty::soa_ty::SoaLayoutPlan` and `rules/soa_bounds::SoaLenEnv`. Bit 53.
+    pub const SOA: u64 = 1 << 53;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
@@ -866,6 +872,16 @@ impl TypeAttrs {
     /// Whether this function moves values behind `&mut T` (`mem::swap`, `mem::replace`, `mem::take`).
     pub const fn is_moves_pointed_mut(self) -> bool {
         (self.0 & Self::MOVES_POINTED_MUT) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::reflect]`.
+    pub const fn is_reflect(self) -> bool {
+        (self.0 & Self::REFLECT) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::soa]`.
+    pub const fn is_soa(self) -> bool {
+        (self.0 & Self::SOA) != 0
     }
 
     /// Minimum control-flow uniformity required at call sites of this item, if any.

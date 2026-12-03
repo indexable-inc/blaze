@@ -463,7 +463,7 @@ operand is tainted by a secret, which this walk does not track. How it sits on t
 
 - `for` loops, and every loop but a counted `while`, need `diverge` (above): the `for` rule
   over ranges and slices is next, then `decreases`.
-- A `for const` loop of generic MIR (`ComptimeFor`) is a loop like any other to a generic
+- An `inline for` loop of generic MIR (`ComptimeFor`) is a loop like any other to a generic
   check, though it runs once per field.
 - Every call through a function pointer or an unlisted `dyn` needs `diverge`, whether or not
   its targets could reach the caller: no whole-program graph of indirect calls is built.

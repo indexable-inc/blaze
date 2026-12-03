@@ -2315,3 +2315,53 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
 fn dst_controls_catch_all_eight_hot_patch_plants() {
     blaze_sim::controls(Config::cases(256), run_hot_patch_dst);
 }
+
+#[test]
+fn raw_layout_from_type_reflect_derives_zero_copy_v1_to_v2_migration() {
+    use blaze_data::{FieldDesc as ReflectFieldDesc, TypeReflect, TypeTag};
+
+    #[repr(C)]
+    struct TenantSliceV1 {
+        tick: u64,
+        score: u32,
+        active: bool,
+    }
+
+    #[repr(C)]
+    struct TenantSliceV2 {
+        active: bool,
+        score: u32,
+        tick: u64,
+        bonus: u32,
+    }
+
+    const TR_V1: TypeReflect = TypeReflect::of::<TenantSliceV1>(
+        "TenantSlice",
+        0,
+        &[
+            ReflectFieldDesc::of::<u64>("tick", 0, core::mem::offset_of!(TenantSliceV1, tick), "u64", TypeTag::U64),
+            ReflectFieldDesc::of::<u32>("score", 1, core::mem::offset_of!(TenantSliceV1, score), "u32", TypeTag::U32),
+            ReflectFieldDesc::of::<bool>("active", 2, core::mem::offset_of!(TenantSliceV1, active), "bool", TypeTag::Bool),
+        ],
+    );
+    const TR_V2: TypeReflect = TypeReflect::of::<TenantSliceV2>(
+        "TenantSlice",
+        0,
+        &[
+            ReflectFieldDesc::of::<bool>("active", 0, core::mem::offset_of!(TenantSliceV2, active), "bool", TypeTag::Bool),
+            ReflectFieldDesc::of::<u32>("score", 1, core::mem::offset_of!(TenantSliceV2, score), "u32", TypeTag::U32),
+            ReflectFieldDesc::of::<u64>("tick", 2, core::mem::offset_of!(TenantSliceV2, tick), "u64", TypeTag::U64),
+            ReflectFieldDesc::of::<u32>("bonus", 3, core::mem::offset_of!(TenantSliceV2, bonus), "u32", TypeTag::U32),
+        ],
+    );
+
+    let h = heap();
+    let a = h.alloc();
+    let v1 = RawStructLayout::from_type_reflect(&TR_V1, LayoutFlags::POD, FieldFlags::POD.union(FieldFlags::ZEROABLE), a)
+        .expect("v1 layout");
+    let v2 = RawStructLayout::from_type_reflect(&TR_V2, LayoutFlags::POD, FieldFlags::POD.union(FieldFlags::ZEROABLE), a)
+        .expect("v2 layout");
+
+    let plan = diff_raw_layout(&v1, &v2, &NoConverters, a).expect("v1 -> v2 raw plan");
+    assert_eq!(plan.ops.len(), 4);
+}

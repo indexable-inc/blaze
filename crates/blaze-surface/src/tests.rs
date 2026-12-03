@@ -72,7 +72,8 @@ mod tool_attrs {
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
                     || (matches!(k.name, "cost" | "pod" | "zeroable")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
-                    || (k.name == "hot_state" && k.state == State::Checked(crate::tool_attrs::Stage::Comptime))
+                    || (matches!(k.name, "hot_state" | "reflect" | "soa")
+                        && k.state == State::Checked(crate::tool_attrs::Stage::Comptime))
                     || (matches!(k.name, "item_query" | "max_state_bytes" | "pure" | "syscalls")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
             }),

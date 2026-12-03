@@ -2226,3 +2226,179 @@ fn flecs_4_2_dont_fragment_ordered_children_and_traversable_traits() {
     w.set_child_order(parent, &[e3, e1, e2]).expect("reorder");
     assert_eq!(w.children_slice(parent), &[e3, e1, e2]);
 }
+
+#[test]
+fn reflect_attr_type_reflect_and_soa_columns_in_ecs_world() {
+    use super::reflect::{FieldDesc, ReflectComponent, ReflectType, TypeReflect, TypeTag};
+
+    #[blaze::reflect]
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct AutoParticle {
+        pub x: f32,
+        pub y: f32,
+        pub active: bool,
+        pub id: u64,
+    }
+
+    impl ReflectType for AutoParticle {
+        const TYPE_REFLECT: TypeReflect = TypeReflect::of::<Self>(
+            "AutoParticle",
+            0x2026_1203,
+            &[
+                FieldDesc::of::<f32>("x", 0, core::mem::offset_of!(Self, x), "f32", TypeTag::F32),
+                FieldDesc::of::<f32>("y", 1, core::mem::offset_of!(Self, y), "f32", TypeTag::F32),
+                FieldDesc::of::<bool>(
+                    "active",
+                    2,
+                    core::mem::offset_of!(Self, active),
+                    "bool",
+                    TypeTag::Bool,
+                ),
+                FieldDesc::of::<u64>(
+                    "id",
+                    3,
+                    core::mem::offset_of!(Self, id),
+                    "u64",
+                    TypeTag::U64,
+                ),
+            ],
+        );
+    }
+
+    impl ReflectComponent for AutoParticle {
+        fn reflect_to_value<A: core::alloc::Allocator + Copy>(
+            &self,
+            alloc: A,
+        ) -> Result<blaze_data::Value<A>, super::ReflectError> {
+            #[cfg(blaze)]
+            {
+                super::reflect::reflect_struct_to_value(self, alloc)
+            }
+            #[cfg(not(blaze))]
+            {
+                let mut m = blaze_data::Map::new_in(alloc);
+                let _ = m.insert(blaze_own::String::try_from_str_in("x", alloc)?, self.x.reflect_to_value(alloc)?);
+                let _ = m.insert(blaze_own::String::try_from_str_in("y", alloc)?, self.y.reflect_to_value(alloc)?);
+                let _ = m.insert(blaze_own::String::try_from_str_in("active", alloc)?, self.active.reflect_to_value(alloc)?);
+                let _ = m.insert(blaze_own::String::try_from_str_in("id", alloc)?, self.id.reflect_to_value(alloc)?);
+                Ok(blaze_data::Value::Map(m))
+            }
+        }
+
+        fn reflect_from_cursor<A: core::alloc::Allocator + Copy>(
+            c: &blaze_data::Cursor<'_, '_, A>,
+        ) -> Result<Self, blaze_data::ShapeError<A>> {
+            c.fields(|f| {
+                Ok(Self {
+                    x: <f32 as ReflectComponent>::reflect_from_cursor(&f.cursor("x")?)?,
+                    y: <f32 as ReflectComponent>::reflect_from_cursor(&f.cursor("y")?)?,
+                    active: <bool as ReflectComponent>::reflect_from_cursor(&f.cursor("active")?)?,
+                    id: <u64 as ReflectComponent>::reflect_from_cursor(&f.cursor("id")?)?,
+                })
+            })
+        }
+
+        fn schema<A: core::alloc::Allocator + Copy>(
+            alloc: A,
+        ) -> Result<blaze_data::Value<A>, blaze_own::AllocFailure> {
+            #[cfg(blaze)]
+            {
+                super::reflect::reflect_struct_schema::<Self, A>("AutoParticle", alloc)
+            }
+            #[cfg(not(blaze))]
+            {
+                super::reflect::struct_schema_from_reflect(&Self::TYPE_REFLECT, alloc)
+            }
+        }
+
+        fn type_reflect() -> Option<&'static TypeReflect> {
+            Some(&Self::TYPE_REFLECT)
+        }
+    }
+
+    let a = alloc();
+    let mut w = World::new_in(a).expect("world");
+    let cid = w.register_reflected_copy::<AutoParticle>().expect("register AutoParticle");
+
+    // 1. Static `TypeReflect` metadata is queryable directly from `World` with exact `offset_of!` offsets!
+    let tr = w.component_type_reflect_of::<AutoParticle>().expect("type_reflect");
+    assert_eq!(w.component_type_reflect(cid), Some(tr));
+    assert_eq!(tr.name, "AutoParticle");
+    assert_eq!(tr.size, core::mem::size_of::<AutoParticle>());
+    assert_eq!(tr.align, core::mem::align_of::<AutoParticle>());
+    assert_eq!(tr.field_count(), 4);
+    assert_eq!(tr.field_by_name("x").expect("x").offset, core::mem::offset_of!(AutoParticle, x));
+    assert_eq!(tr.field_by_name("y").expect("y").offset, core::mem::offset_of!(AutoParticle, y));
+    assert_eq!(tr.field_by_name("active").expect("active").offset, core::mem::offset_of!(AutoParticle, active));
+    assert_eq!(tr.field_by_name("id").expect("id").offset, core::mem::offset_of!(AutoParticle, id));
+
+    // Under Blaze (`cfg(blaze)`), verify `inline for f in fields_of::<AutoParticle>()` yields
+    // identical deterministic descriptors & offsets and `reflect_struct_patch` patches in place!
+    #[cfg(blaze)]
+    {
+        let fields = super::reflect::reflect_fields_in::<AutoParticle, _>(a).expect("inline for fields");
+        assert_eq!(fields.len(), 4);
+        for (got, want) in fields.as_slice().iter().zip(tr.fields.iter()) {
+            assert_eq!(got, want);
+        }
+        let mut p_local = AutoParticle { x: 1.0, y: 2.0, active: false, id: 7 };
+        let patch = blaze_json::read_in(b"{\"y\": 9.5, \"active\": true}", blaze_json::Limits::SHIPPED, a)
+            .expect("patch json");
+        super::reflect::reflect_struct_patch(&mut p_local, &patch, a).expect("inline for patch");
+        assert_eq!(p_local, AutoParticle { x: 1.0, y: 9.5, active: true, id: 7 });
+    }
+
+    // 2. Spawn entities, inspect via reflected `Value` & Explorer `/api/components`, and patch live!
+    let e1 = w.spawn_named("p1").expect("p1");
+    let e2 = w.spawn_named("p2").expect("p2");
+    w.set_reflected_copy(e1, AutoParticle { x: 1.0, y: 2.0, active: true, id: 10 }).expect("set e1");
+    w.set_reflected_copy(e2, AutoParticle { x: 3.0, y: 4.0, active: false, id: 20 }).expect("set e2");
+
+    let val1 = w.inspect_component_value(e1, cid, a).expect("inspect").expect("present");
+    assert_eq!(val1.get("id").and_then(|v| v.as_int()).and_then(|n| n.as_u64()), Some(10));
+    assert_eq!(val1.get("active").and_then(|v| v.as_bool()), Some(true));
+
+    let resp = super::handle_request(&mut w, "GET", "/api/world", &[], a).expect("explorer");
+    assert_eq!(resp.status, 200);
+    let body_val = parse_json_body(resp.body.as_slice());
+    let comps = body_val.get("components").and_then(|v| v.as_list()).expect("components list");
+    let found = comps
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("AutoParticle"))
+        .expect("AutoParticle listed in Explorer");
+    let schema_fields = found
+        .get("schema")
+        .and_then(|s| s.get("fields"))
+        .and_then(|f| f.as_list())
+        .expect("schema fields");
+    assert_eq!(schema_fields.len(), 4);
+    assert_eq!(
+        schema_fields
+            .get(3)
+            .and_then(|f| f.get("offset"))
+            .and_then(|v| v.as_int())
+            .and_then(|n| n.as_u64()),
+        Some(core::mem::offset_of!(AutoParticle, id) as u64),
+    );
+
+    // 3. Cache-hot contiguous SoA column iteration via `for_each_column_mut` and `for_each_column`!
+    w.for_each_column_mut::<AutoParticle, _>(|col| {
+        for item in col.iter_mut() {
+            item.x += 10.0;
+        }
+    })
+    .expect("for_each_column_mut");
+
+    let mut x_sum = 0.0f32;
+    let mut id_sum = 0u64;
+    w.for_each_column::<AutoParticle, _>(|col| {
+        for item in col {
+            x_sum += item.x;
+            id_sum += item.id;
+        }
+    })
+    .expect("for_each_column");
+    assert_eq!(x_sum, 24.0);
+    assert_eq!(id_sum, 30);
+}
