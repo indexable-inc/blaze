@@ -2119,10 +2119,10 @@ mod tests {
             FlagSpec { long: "allow-unsafe", help: "Allow unsafe code", .. },
         ],
         opts: &[OptSpec {
-            long: "allow-unsafe-script",
-            value_name: "PKG",
+            long: "allow-extra-path",
+            value_name: "PATH",
             multiple: true,
-            help: "Allow unsafe in a build script or proc-macro",
+            help: "Allow an extra path",
             ..
         }],
         positionals: &[PositionalSpec { name: "DIR", .. }],
@@ -2178,7 +2178,7 @@ mod tests {
         assert_eq!(damerau_levenshtein("RUN", "run"), Some(0));
         assert_eq!(damerau_levenshtein("cehk", "check"), Some(2));
         assert_eq!(damerau_levenshtein("alow-unsafe", "allow-unsafe"), Some(1));
-        assert_eq!(damerau_levenshtein("alow-unsafe-script", "allow-unsafe-script"), Some(1));
+        assert_eq!(damerau_levenshtein("alow-extra-path", "allow-extra-path"), Some(1));
         assert_eq!(damerau_levenshtein("verbos", "verbose"), Some(1));
         assert_eq!(damerau_levenshtein("zzzzzz", "run"), None);
         assert_eq!(damerau_levenshtein("", "run"), None);
@@ -2225,10 +2225,10 @@ mod tests {
             Err(CliError::UnknownFlag { flag: "alow-unsafe", suggestion: Some("allow-unsafe") })
         );
         assert_eq!(
-            parse_in(&UX_APP, &["check", "--alow-unsafe-script=cc"], h.alloc()),
+            parse_in(&UX_APP, &["check", "--alow-extra-path=cc"], h.alloc()),
             Err(CliError::UnknownFlag {
-                flag: "alow-unsafe-script",
-                suggestion: Some("allow-unsafe-script"),
+                flag: "alow-extra-path",
+                suggestion: Some("allow-extra-path"),
             })
         );
         assert_eq!(
@@ -2247,7 +2247,7 @@ mod tests {
             parse_in(&UX_APP, &["run", "--v"], h.alloc()),
             Err(CliError::UnknownFlag { flag: "v", suggestion: Some("verbose") })
         );
-        // Ambiguous `--allow` matches both `allow-unsafe` and `allow-unsafe-script` -> None.
+        // Ambiguous `--allow` matches both `allow-unsafe` and `allow-extra-path` -> None.
         assert_eq!(
             parse_in(&UX_APP, &["check", "--allow"], h.alloc()),
             Err(CliError::UnknownFlag { flag: "allow", suggestion: None })
@@ -2323,14 +2323,14 @@ mod tests {
         assert!(p.contains("run `blaze --help` for full usage"), "\n{p}");
 
         // 2. Flag typo with inline value preserves `=cc` and surrounding args.
-        let flag_args = &["check", "--alow-unsafe-script=cc", "src"];
+        let flag_args = &["check", "--alow-extra-path=cc", "src"];
         let flag_err = parse_in(&UX_APP, flag_args, h.alloc()).expect_err("unknown flag");
         let flag_rich =
             format_error_in(&UX_APP, flag_args, &flag_err, ErrorRenderOpts::RICH, h.alloc())
                 .expect("flag rich");
         let frp = crate::ansi::strip_in(flag_rich.as_str(), h.alloc()).expect("strip");
         assert!(
-            frp.as_str().contains("Did you mean   blaze check --allow-unsafe-script=cc src"),
+            frp.as_str().contains("Did you mean   blaze check --allow-extra-path=cc src"),
             "\n{}",
             frp.as_str()
         );

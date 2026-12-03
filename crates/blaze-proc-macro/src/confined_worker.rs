@@ -1,0 +1,1650 @@
+//! Pooled OS-confined proc-macro worker child host + worker entry over an FD-4 Unix `socketpair`
+//! (Rules 3, 9, 18, 20, 21).
+//!
+//! Any proc-macro module that contains `unsafe` (`MemUnsafeOnly` or `NativeFfi`, e.g.
+//! `thiserror-impl`, `serde_derive`, `syn`, `proc-macro2`, `displaydoc`) or lacks an explicit
+//! `verified-safe` closure proof executes inside a **pooled per-module OS-confined worker child
+//! process** instead of `dlopen`ing directly into the `blaze` compiler process:
+//!
+//! - **macOS:** Seatbelt SBPL via [`blaze_roots::seatbelt::render_sbpl`] + `/usr/bin/sandbox-exec`
+//!   (`(deny default)`, zero ambient filesystem writes, zero network, read+map-exec strictly on the
+//!   verified macro `.dylib`, exec on the worker binary, read-only on `MACOS_SYSTEM`, `/dev/null`).
+//! - **Linux:** Landlock ABI >= 3 + seccomp `Filter { processes: false }` + `Rlimit`s via
+//!   [`blaze_sys::linux::confine`] (zero ambient writes, zero network, zero process spawning).
+//! - **IPC:** Every `blaze_proc_macro_expand` invocation and all six [`BlazePmHostCallbacks`]
+//!   callbacks (`dispatch`, `reply`, `output`, `env_var`, `current_dir`, `comptime_frame`) are
+//!   framed over inherited FD [`PM_WORKER_FD`] (4) into the host's [`CallContext`] (`Server` +
+//!   `Sandbox`), preserving exact incremental read-lists (Rule 21) while isolating crashes
+//!   (`SIGSEGV`, `SIGABRT`, `SIGSYS`), hangs, and sandbox escape attempts from the `blaze` process
+//!   (Rule 9 + Rule 20).
+//! - **Fail-closed:** If OS confinement cannot be established, fails loudly with [`SandboxError`]
+//!   and NEVER silently falls back to unconfined in-process execution (Rule 3 & Rule 9).
+
+use core::fmt;
+use std::{
+    ffi::{CStr, CString, OsString, c_void},
+    os::{
+        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::ffi::OsStrExt as _,
+    },
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use blaze_core::{
+    linked::{
+        LinkedChild, Waited,
+        run::{ParentDeath, RunLink, Streams, start_run},
+    },
+    lock::Lock,
+    wait::Clock as _,
+};
+use blaze_own::Alloc;
+
+use crate::{
+    host::{BlazePmHostCallbacks, CallContext, NativeExpandFn, dispatch_from_host, handle_comptime_frame, output_from_host},
+    vfs::Stop,
+};
+
+/// Inherited Unix stream socket FD shared with `comptime_script::COMPTIME_FD` (4).
+pub const PM_WORKER_FD: u32 = 4;
+
+/// Sentinel CLI flag marking an internal confined proc-macro worker invocation:
+/// `<worker_exe> --blaze-proc-macro-worker <canonical_dylib_path> <decls_symbol>`.
+pub const PM_WORKER_FLAG: &str = "--blaze-proc-macro-worker";
+
+/// Maximum encoded frame payload bytes in either direction (64 MiB, Rule 18).
+pub const MAX_FRAME_BYTES: usize = 64 << 20;
+
+/// Maximum idle confined worker processes kept warm per proc-macro module (Rule 18).
+pub const MAX_POOLED_WORKERS: usize = 8;
+
+/// Deadline waiting for a newly spawned worker to `dlopen` + `dlsym` and send `ReadyOk` (Rule 18).
+pub const WORKER_INIT_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Default per-expansion wall-clock deadline for one confined worker call (Rule 18).
+pub const WORKER_EXPAND_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Bounded poll slice on the host socketpair FD so deadlines stay responsive (Rule 18).
+const POLL_SLICE: Duration = Duration::from_millis(10);
+
+/// Grace period waiting for an exited/crashed child's real `Exit` status before `SIGKILL` (Rule 18).
+const CRASH_REAP_GRACE: Duration = Duration::from_millis(500);
+
+/// Grace period waiting for a gracefully-shutdown pooled child before `SIGKILL` (Rule 18).
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
+
+/// Maximum raw stderr bytes retained per expansion for crash/sandbox diagnostics (Rule 18).
+const STDERR_CAP: usize = 32 << 10;
+
+/// Maximum non-blocking read iterations per poll tick on raw stdout/stderr pipes (Rule 18).
+const MOST_PIPE_READS: usize = 32;
+
+/// Why OS confinement for a proc-macro worker could not be established (Rules 3 & 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SandboxError {
+    /// Platform lacks supported OS confinement (only macOS Seatbelt and Linux Landlock + seccomp).
+    UnsupportedPlatform { os: &'static str },
+    /// macOS Seatbelt SBPL profile generation or `/usr/bin/sandbox-exec` availability failed.
+    Seatbelt { module: String, why: String },
+    /// Linux Landlock ABI < 3, ruleset setup, or seccomp/rlimit confinement failed.
+    Landlock { module: String, why: String },
+    /// Worker executable path could not be resolved or canonicalized.
+    WorkerExe { module: String, why: String },
+    /// Module shared library path could not be canonicalized for OS confinement rules.
+    ModulePath { module: String, why: String },
+    /// IPC `socketpair` creation or FD configuration failed.
+    Socket { module: String, op: &'static str, errno: i32 },
+    /// Spawning the confined worker child process failed.
+    Spawn { module: String, why: String },
+    /// The confined worker failed to load the module (`dlopen`/`dlsym`/handshake) before serving.
+    Init { module: String, why: String },
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SandboxError::UnsupportedPlatform { os } => write!(
+                f,
+                "OS proc-macro confinement is not supported on `{os}` (macOS Seatbelt or Linux Landlock+seccomp required; refusing unconfined execution)"
+            ),
+            SandboxError::Seatbelt { module, why } => {
+                write!(f, "macOS Seatbelt confinement for proc-macro `{module}` failed: {why}")
+            }
+            SandboxError::Landlock { module, why } => {
+                write!(f, "Linux Landlock/seccomp confinement for proc-macro `{module}` failed: {why}")
+            }
+            SandboxError::WorkerExe { module, why } => {
+                write!(f, "confined proc-macro worker executable for `{module}` could not be resolved: {why}")
+            }
+            SandboxError::ModulePath { module, why } => {
+                write!(f, "proc-macro module path for `{module}` could not be canonicalized for confinement: {why}")
+            }
+            SandboxError::Socket { module, op, errno } => {
+                write!(f, "confined proc-macro worker socketpair `{op}` for `{module}` failed (errno {errno})")
+            }
+            SandboxError::Spawn { module, why } => {
+                write!(f, "failed to spawn confined proc-macro worker for `{module}`: {why}")
+            }
+            SandboxError::Init { module, why } => {
+                write!(f, "confined proc-macro worker for `{module}` failed to initialize: {why}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for SandboxError {}
+
+/// Wire frame tags sent from host to confined worker over FD 4.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostTag {
+    Expand = 0x01,
+    DispatchReply = 0x02,
+    OutputAck = 0x03,
+    EnvVarReply = 0x04,
+    CurrentDirReply = 0x05,
+    ComptimeFrameReply = 0x06,
+    Abort = 0x07,
+    Shutdown = 0x08,
+}
+
+impl HostTag {
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0x01 => Some(Self::Expand),
+            0x02 => Some(Self::DispatchReply),
+            0x03 => Some(Self::OutputAck),
+            0x04 => Some(Self::EnvVarReply),
+            0x05 => Some(Self::CurrentDirReply),
+            0x06 => Some(Self::ComptimeFrameReply),
+            0x07 => Some(Self::Abort),
+            0x08 => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+}
+
+/// Wire frame tags sent from confined worker to host over FD 4.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerTag {
+    ReadyOk = 0x81,
+    ReadyErr = 0x82,
+    Dispatch = 0x83,
+    Output = 0x84,
+    EnvVar = 0x85,
+    CurrentDir = 0x86,
+    ComptimeFrame = 0x87,
+    ExpandDoneOk = 0x88,
+    ExpandDonePanic = 0x89,
+}
+
+impl WorkerTag {
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0x81 => Some(Self::ReadyOk),
+            0x82 => Some(Self::ReadyErr),
+            0x83 => Some(Self::Dispatch),
+            0x84 => Some(Self::Output),
+            0x85 => Some(Self::EnvVar),
+            0x86 => Some(Self::CurrentDir),
+            0x87 => Some(Self::ComptimeFrame),
+            0x88 => Some(Self::ExpandDoneOk),
+            0x89 => Some(Self::ExpandDonePanic),
+            _ => None,
+        }
+    }
+}
+
+/// Encodes one framed message `[body_len: u32 LE][tag: u8][payload...]` where `body_len = 1 + payload.len()`.
+pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let body_len = payload
+        .len()
+        .checked_add(1)
+        .filter(|&n| n <= MAX_FRAME_BYTES)
+        .ok_or_else(|| format!("IPC frame payload of {} bytes exceeds limit {MAX_FRAME_BYTES}", payload.len()))?;
+    let body_len_u32 = u32::try_from(body_len).map_err(|_| "IPC frame length exceeds u32".to_owned())?;
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&body_len_u32.to_le_bytes());
+    out.push(tag);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Tries to split one complete `[body_len: u32 LE][tag: u8][payload...]` frame from `buf`.
+///
+/// Returns `Ok(None)` when more bytes are needed, `Ok(Some((tag, payload, consumed)))` on a
+/// complete frame, or `Err(why)` on a malformed or oversized frame header.
+pub(crate) fn try_split_frame(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, String> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let body_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if body_len == 0 || body_len > MAX_FRAME_BYTES {
+        return Err(format!("invalid IPC frame length {body_len} (must be in 1..={MAX_FRAME_BYTES})"));
+    }
+    let total = 4usize.checked_add(body_len).ok_or_else(|| "IPC frame length overflow".to_owned())?;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let tag = buf[4];
+    let payload = &buf[5..total];
+    Ok(Some((tag, payload, total)))
+}
+
+/// Checks upfront that OS confinement is available on this host before admitting a
+/// [`crate::module::ProcMacroExecTier::ConfinedWorker`] module (Rule 3 & Rule 9: fail loudly,
+/// never fall back to unconfined execution).
+pub fn check_platform_confinement(module: &str) -> Result<(), SandboxError> {
+    #[cfg(target_os = "macos")]
+    {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return Err(SandboxError::Seatbelt {
+                module: module.to_owned(),
+                why: "/usr/bin/sandbox-exec is missing on this macOS host".to_owned(),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const LEAST_ABI: u32 = 3;
+        let abi = blaze_sys::linux::landlock_abi().map_err(|e| SandboxError::Landlock {
+            module: module.to_owned(),
+            why: format!("landlock_abi syscall failed (errno {})", e.raw()),
+        })?;
+        if abi < LEAST_ABI {
+            return Err(SandboxError::Landlock {
+                module: module.to_owned(),
+                why: format!("Landlock ABI {abi} is below required minimum {LEAST_ABI}"),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = module;
+        Err(SandboxError::UnsupportedPlatform { os: std::env::consts::OS })
+    }
+}
+
+/// One live OS-confined worker process serving expansions for a single compiled proc-macro module.
+struct ConfinedWorker {
+    host_fd: OwnedFd,
+    child: Option<LinkedChild>,
+    raw_stdout: Option<OwnedFd>,
+    raw_stderr: Option<OwnedFd>,
+    incoming: Vec<u8>,
+}
+
+impl ConfinedWorker {
+    /// Spawns a new OS-confined worker child process, waits for `dlopen`/`dlsym` + `ReadyOk`
+    /// within [`WORKER_INIT_DEADLINE`], and fails loudly with [`SandboxError`] on any failure.
+    fn spawn(
+        module: &str,
+        worker_exe: &str,
+        dylib_path: &str,
+        decls_sym: &str,
+        alloc: Alloc<'_>,
+    ) -> Result<Self, SandboxError> {
+        check_platform_confinement(module)?;
+
+        let [host_raw, child_raw] = blaze_sys::posix::net::socketpair(
+            blaze_sys::posix::net::AF_UNIX,
+            blaze_sys::posix::net::SOCK_STREAM,
+            0,
+        )
+        .map_err(|errno| SandboxError::Socket {
+            module: module.to_owned(),
+            op: "create",
+            errno: i32::from(errno.raw()),
+        })?;
+        // SAFETY: `socketpair` returned two newly allocated open FDs exclusively owned here.
+        let host_fd = unsafe { OwnedFd::from_raw_fd(host_raw.raw()) };
+        // SAFETY: `socketpair` returned two newly allocated open FDs exclusively owned here.
+        let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw.raw()) };
+
+        blaze_sys::posix::io::set_close_on_exec(host_raw, true).map_err(|errno| SandboxError::Socket {
+            module: module.to_owned(),
+            op: "cloexec(host)",
+            errno: i32::from(errno.raw()),
+        })?;
+        blaze_sys::posix::io::set_close_on_exec(child_raw, true).map_err(|errno| SandboxError::Socket {
+            module: module.to_owned(),
+            op: "cloexec(child)",
+            errno: i32::from(errno.raw()),
+        })?;
+        blaze_sys::posix::io::set_nonblocking(host_raw, true).map_err(|errno| SandboxError::Socket {
+            module: module.to_owned(),
+            op: "nonblock(host)",
+            errno: i32::from(errno.raw()),
+        })?;
+
+        let started = spawn_confined_worker_process(module, worker_exe, dylib_path, decls_sym, &child_fd, alloc)?;
+        // Close the child's end in the parent so abrupt child exit delivers EOF immediately.
+        drop(child_fd);
+
+        let raw_stdout = started.stdout;
+        let raw_stderr = started.stderr;
+        if let Some(ref fd) = raw_stdout {
+            let _ = blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd()), true);
+        }
+        if let Some(ref fd) = raw_stderr {
+            let _ = blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd()), true);
+        }
+
+        let mut worker = ConfinedWorker {
+            host_fd,
+            child: Some(started.child),
+            raw_stdout,
+            raw_stderr,
+            incoming: Vec::new(),
+        };
+
+        let mut stderr_tail = Vec::new();
+        let started_at = Instant::now();
+        match worker.read_frame(started_at, WORKER_INIT_DEADLINE, &mut stderr_tail) {
+            Ok((tag, payload)) => match WorkerTag::from_byte(tag) {
+                Some(WorkerTag::ReadyOk) => Ok(worker),
+                Some(WorkerTag::ReadyErr) => {
+                    let msg = String::from_utf8_lossy(&payload).into_owned();
+                    let status = worker.reap_after_failure(&mut stderr_tail);
+                    Err(SandboxError::Init {
+                        module: module.to_owned(),
+                        why: format_failure(&msg, status.as_deref(), &stderr_tail),
+                    })
+                }
+                _ => {
+                    let status = worker.reap_after_failure(&mut stderr_tail);
+                    Err(SandboxError::Init {
+                        module: module.to_owned(),
+                        why: format_failure(&format!("unexpected handshake tag 0x{tag:02x}"), status.as_deref(), &stderr_tail),
+                    })
+                }
+            },
+            Err(why) => {
+                let status = worker.reap_after_failure(&mut stderr_tail);
+                Err(SandboxError::Init {
+                    module: module.to_owned(),
+                    why: format_failure(&why, status.as_deref(), &stderr_tail),
+                })
+            }
+        }
+    }
+
+    /// Returns `true` when this pooled worker's socket has not received hangup/EOF.
+    fn is_alive(&self) -> bool {
+        let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
+        let mut pfd = [blaze_sys::posix::io::PollFd::new(fd, blaze_sys::posix::io::PollEvents::IN)];
+        match blaze_sys::posix::io::poll(&mut pfd, Some(blaze_sys::Timespec::from_duration(Duration::ZERO))) {
+            Ok(0) => true,
+            Ok(_) => {
+                let revents = pfd[0].found();
+                !revents.contains(blaze_sys::posix::io::PollEvents::HUP)
+                    && !revents.contains(blaze_sys::posix::io::PollEvents::ERR)
+                    && !revents.contains(blaze_sys::posix::io::PollEvents::NVAL)
+                    && !revents.contains(blaze_sys::posix::io::PollEvents::IN)
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn drain_pipes(&self, stderr_tail: &mut Vec<u8>) {
+        if let Some(ref fd) = self.raw_stdout {
+            drain_raw_pipe(fd, &mut |_| {});
+        }
+        if let Some(ref fd) = self.raw_stderr {
+            drain_raw_pipe(fd, &mut |chunk| push_tail(stderr_tail, chunk));
+        }
+    }
+
+    fn send_frame(&self, tag: HostTag, payload: &[u8], started_at: Instant, deadline: Duration) -> Result<(), String> {
+        let frame = encode_frame(tag as u8, payload)?;
+        let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
+        write_all_nonblocking(fd, &frame, started_at, deadline)
+    }
+
+    fn read_frame(
+        &mut self,
+        started_at: Instant,
+        deadline: Duration,
+        stderr_tail: &mut Vec<u8>,
+    ) -> Result<(u8, Vec<u8>), String> {
+        let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
+        let mut read_buf = [0u8; 16 * 1024];
+        loop {
+            self.drain_pipes(stderr_tail);
+            if let Some((tag, payload, consumed)) = try_split_frame(&self.incoming)? {
+                let owned = payload.to_vec();
+                self.incoming.drain(..consumed);
+                return Ok((tag, owned));
+            }
+            if started_at.elapsed() >= deadline {
+                return Err(format!("timed out after {:?}", deadline));
+            }
+            let mut fds = [blaze_sys::posix::io::PollFd::new(fd, blaze_sys::posix::io::PollEvents::IN)];
+            match blaze_sys::posix::io::poll(&mut fds, Some(blaze_sys::Timespec::from_duration(POLL_SLICE))) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(errno) => return Err(format!("poll failed (errno {})", errno.raw())),
+            }
+            loop {
+                match blaze_sys::posix::io::read(fd, &mut read_buf) {
+                    Ok(0) => return Err("worker closed IPC socket unexpectedly (EOF)".to_owned()),
+                    Ok(n) => {
+                        if let Some(chunk) = read_buf.get(..n) {
+                            self.incoming.extend_from_slice(chunk);
+                        }
+                        if self.incoming.len() > MAX_FRAME_BYTES.saturating_add(4) {
+                            return Err(format!("worker frame exceeded {MAX_FRAME_BYTES} byte limit"));
+                        }
+                    }
+                    Err(blaze_sys::Errno::Intr) => continue,
+                    Err(blaze_sys::Errno::Again) => break,
+                    Err(errno) => return Err(format!("read failed (errno {})", errno.raw())),
+                }
+            }
+        }
+    }
+
+    /// Reaps a failed/crashed child, waiting briefly first so a crashing signal (`SIGSEGV`,
+    /// `SIGABRT`, `SIGSYS`, etc.) is captured before force-killing its process group.
+    fn reap_after_failure(&mut self, stderr_tail: &mut Vec<u8>) -> Option<String> {
+        let child = self.child.take()?;
+        let grace = blaze_core::wait::Deadline::after(child.clock().now(), CRASH_REAP_GRACE);
+        let exit = match child.wait_until(grace) {
+            Ok(Waited::Ended(exit)) => Some(exit),
+            Ok(Waited::Running(still)) => still.kill_group().ok(),
+            Err(_) => None,
+        };
+        self.drain_pipes(stderr_tail);
+        exit.map(|e| describe_exit(&e))
+    }
+
+    /// Cleanly terminates a pooled worker on pool drop or overflow.
+    fn shutdown_and_reap(&mut self) {
+        let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
+        if let Ok(frame) = encode_frame(HostTag::Shutdown as u8, &[]) {
+            let _ = blaze_sys::posix::io::write(fd, &frame);
+        }
+        if let Some(child) = self.child.take() {
+            let grace = blaze_core::wait::Deadline::after(child.clock().now(), SHUTDOWN_GRACE);
+            match child.wait_until(grace) {
+                Ok(Waited::Ended(_)) => {}
+                Ok(Waited::Running(still)) => {
+                    let _ = still.kill_group();
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+impl Drop for ConfinedWorker {
+    fn drop(&mut self) {
+        self.shutdown_and_reap();
+    }
+}
+
+/// Per-module pool of warm OS-confined proc-macro worker children (Rule 12: `blaze_core::lock::Lock`,
+/// never held across I/O or spawns).
+pub(crate) struct ConfinedWorkerPool {
+    crate_name: String,
+    worker_exe: String,
+    dylib_path: String,
+    decls_sym: String,
+    idle: Lock<Vec<ConfinedWorker>>,
+}
+
+impl ConfinedWorkerPool {
+    pub(crate) fn new(
+        crate_name: String,
+        worker_exe: PathBuf,
+        dylib_path: PathBuf,
+        decls_sym: String,
+    ) -> Result<Self, SandboxError> {
+        check_platform_confinement(&crate_name)?;
+        let real_exe = std::fs::canonicalize(&worker_exe).map_err(|e| SandboxError::WorkerExe {
+            module: crate_name.clone(),
+            why: format!("{}: {e}", worker_exe.display()),
+        })?;
+        let exe_str = real_exe
+            .to_str()
+            .ok_or_else(|| SandboxError::WorkerExe {
+                module: crate_name.clone(),
+                why: format!("{}: path is not valid UTF-8", real_exe.display()),
+            })?
+            .to_owned();
+        let real_dylib = std::fs::canonicalize(&dylib_path).map_err(|e| SandboxError::ModulePath {
+            module: crate_name.clone(),
+            why: format!("{}: {e}", dylib_path.display()),
+        })?;
+        let dylib_str = real_dylib
+            .to_str()
+            .ok_or_else(|| SandboxError::ModulePath {
+                module: crate_name.clone(),
+                why: format!("{}: path is not valid UTF-8", real_dylib.display()),
+            })?
+            .to_owned();
+        Ok(Self {
+            crate_name,
+            worker_exe: exe_str,
+            dylib_path: dylib_str,
+            decls_sym,
+            idle: Lock::new("proc_macro.confined_worker_pool", Vec::new()),
+        })
+    }
+
+    fn checkout(&self, alloc: Alloc<'_>) -> Result<ConfinedWorker, SandboxError> {
+        loop {
+            let candidate = {
+                let mut guard = self.idle.lock();
+                guard.pop()
+            };
+            match candidate {
+                Some(worker) if worker.is_alive() => return Ok(worker),
+                Some(dead) => drop(dead),
+                None => {
+                    return ConfinedWorker::spawn(
+                        &self.crate_name,
+                        &self.worker_exe,
+                        &self.dylib_path,
+                        &self.decls_sym,
+                        alloc,
+                    );
+                }
+            }
+        }
+    }
+
+    fn checkin(&self, worker: ConfinedWorker) {
+        let overflow = {
+            let mut guard = self.idle.lock();
+            if guard.len() < MAX_POOLED_WORKERS {
+                guard.push(worker);
+                None
+            } else {
+                Some(worker)
+            }
+        };
+        drop(overflow);
+    }
+
+    /// Runs one proc-macro expansion inside a pooled OS-confined worker child process, driving
+    /// `call_ctx` (`Server` + `Sandbox`) synchronously over FD 4.
+    pub(crate) fn expand(
+        &self,
+        call_ctx: &mut CallContext,
+        index: u32,
+        run_input: &[u8],
+        deadline: Duration,
+        alloc: Alloc<'_>,
+    ) -> Result<Result<u32, Box<dyn std::any::Any + Send>>, SandboxError> {
+        let mut worker = self.checkout(alloc)?;
+        let started_at = Instant::now();
+        let mut stderr_tail = Vec::new();
+
+        let mut payload = Vec::with_capacity(4 + run_input.len());
+        payload.extend_from_slice(&index.to_le_bytes());
+        payload.extend_from_slice(run_input);
+
+        if let Err(why) = worker.send_frame(HostTag::Expand, &payload, started_at, deadline) {
+            let status = worker.reap_after_failure(&mut stderr_tail);
+            call_ctx.stop.get_or_insert_with(|| {
+                Stop(format!("confined proc-macro worker send failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+            });
+            return Ok(Ok(0));
+        }
+
+        let mut clean_done = false;
+        let mut call_result: Result<u32, Box<dyn std::any::Any + Send>> = Ok(0);
+
+        loop {
+            let (tag_byte, req) = match worker.read_frame(started_at, deadline, &mut stderr_tail) {
+                Ok(frame) => frame,
+                Err(why) => {
+                    let status = worker.reap_after_failure(&mut stderr_tail);
+                    call_ctx.stop.get_or_insert_with(|| {
+                        Stop(format!("confined proc-macro worker {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+                    });
+                    break;
+                }
+            };
+            let Some(tag) = WorkerTag::from_byte(tag_byte) else {
+                let status = worker.reap_after_failure(&mut stderr_tail);
+                call_ctx.stop.get_or_insert_with(|| {
+                    Stop(format!(
+                        "confined proc-macro worker sent unknown frame tag 0x{tag_byte:02x}{}",
+                        status.map_or(String::new(), |s| format!(" ({s})"))
+                    ))
+                });
+                break;
+            };
+
+            match tag {
+                WorkerTag::Dispatch => {
+                    let reply_len = dispatch_from_host(call_ctx, &req);
+                    let send_res = if call_ctx.stop.is_some() {
+                        worker.send_frame(HostTag::Abort, &[], started_at, deadline)
+                    } else {
+                        let reply_bytes = &call_ctx.reply[..reply_len.min(call_ctx.reply.len())];
+                        worker.send_frame(HostTag::DispatchReply, reply_bytes, started_at, deadline)
+                    };
+                    call_ctx.reply.clear();
+                    if let Err(why) = send_res {
+                        let status = worker.reap_after_failure(&mut stderr_tail);
+                        call_ctx.stop.get_or_insert_with(|| {
+                            Stop(format!("confined worker dispatch reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+                        });
+                        break;
+                    }
+                    if call_ctx.stop.is_some() {
+                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        break;
+                    }
+                }
+                WorkerTag::Output => {
+                    output_from_host(call_ctx, &req);
+                    let send_res = if call_ctx.stop.is_some() {
+                        worker.send_frame(HostTag::Abort, &[], started_at, deadline)
+                    } else {
+                        worker.send_frame(HostTag::OutputAck, &[], started_at, deadline)
+                    };
+                    if let Err(why) = send_res {
+                        let status = worker.reap_after_failure(&mut stderr_tail);
+                        call_ctx.stop.get_or_insert_with(|| {
+                            Stop(format!("confined worker output ack failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+                        });
+                        break;
+                    }
+                    if call_ctx.stop.is_some() {
+                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        break;
+                    }
+                }
+                WorkerTag::EnvVar => {
+                    let mut reply = Vec::new();
+                    if call_ctx.stop.is_none() {
+                        match core::str::from_utf8(&req) {
+                            Ok(name_str) => match call_ctx.sandbox.var(name_str) {
+                                Ok(Some(val)) => {
+                                    reply.push(1u8);
+                                    reply.extend_from_slice(val.as_bytes());
+                                }
+                                Ok(None) => reply.push(0u8),
+                                Err(refused) => {
+                                    call_ctx.stop = Some(Stop(refused.to_string()));
+                                }
+                            },
+                            Err(_) => {
+                                call_ctx.stop = Some(Stop(format!(
+                                    "read the variable {:?}, whose name is not UTF-8",
+                                    String::from_utf8_lossy(&req)
+                                )));
+                            }
+                        }
+                    }
+                    let send_res = if call_ctx.stop.is_some() {
+                        worker.send_frame(HostTag::Abort, &[], started_at, deadline)
+                    } else {
+                        worker.send_frame(HostTag::EnvVarReply, &reply, started_at, deadline)
+                    };
+                    if let Err(why) = send_res {
+                        let status = worker.reap_after_failure(&mut stderr_tail);
+                        call_ctx.stop.get_or_insert_with(|| {
+                            Stop(format!("confined worker env reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+                        });
+                        break;
+                    }
+                    if call_ctx.stop.is_some() {
+                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        break;
+                    }
+                }
+                WorkerTag::CurrentDir => {
+                    let mut reply = Vec::new();
+                    if call_ctx.stop.is_none() {
+                        let dir = call_ctx.sandbox.package().cwd();
+                        reply.push(1u8);
+                        reply.extend_from_slice(dir.as_bytes());
+                    } else {
+                        reply.push(0u8);
+                    }
+                    let send_res = if call_ctx.stop.is_some() {
+                        worker.send_frame(HostTag::Abort, &[], started_at, deadline)
+                    } else {
+                        worker.send_frame(HostTag::CurrentDirReply, &reply, started_at, deadline)
+                    };
+                    if let Err(why) = send_res {
+                        let status = worker.reap_after_failure(&mut stderr_tail);
+                        call_ctx.stop.get_or_insert_with(|| {
+                            Stop(format!("confined worker cwd reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+                        });
+                        break;
+                    }
+                }
+                WorkerTag::ComptimeFrame => {
+                    let rc = handle_comptime_frame(call_ctx, &req);
+                    let mut reply = Vec::new();
+                    if rc == 0 {
+                        reply.push(1u8);
+                        reply.extend_from_slice(call_ctx.comptime_reply.as_slice());
+                    } else {
+                        reply.push(0u8);
+                    }
+                    let fatal = call_ctx.stop.is_some()
+                        || call_ctx.sandbox.env_refused.is_some()
+                        || call_ctx.sandbox.refused.is_some();
+                    let send_res = if fatal {
+                        worker.send_frame(HostTag::Abort, &[], started_at, deadline)
+                    } else {
+                        worker.send_frame(HostTag::ComptimeFrameReply, &reply, started_at, deadline)
+                    };
+                    if let Err(why) = send_res {
+                        let status = worker.reap_after_failure(&mut stderr_tail);
+                        call_ctx.stop.get_or_insert_with(|| {
+                            Stop(format!("confined worker comptime reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
+                        });
+                        break;
+                    }
+                    if fatal {
+                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        break;
+                    }
+                }
+                WorkerTag::ExpandDoneOk => {
+                    if req.len() != 4 {
+                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        call_ctx.stop.get_or_insert_with(|| {
+                            Stop(format!("confined worker sent malformed ExpandDoneOk ({} bytes)", req.len()))
+                        });
+                        break;
+                    }
+                    let status = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+                    call_result = Ok(status);
+                    clean_done = true;
+                    break;
+                }
+                WorkerTag::ExpandDonePanic => {
+                    let msg = String::from_utf8_lossy(&req).into_owned();
+                    call_result = Err(Box::new(msg));
+                    clean_done = true;
+                    break;
+                }
+                WorkerTag::ReadyOk | WorkerTag::ReadyErr => {
+                    let _ = worker.reap_after_failure(&mut stderr_tail);
+                    call_ctx.stop.get_or_insert_with(|| {
+                        Stop("confined proc-macro worker sent duplicate Ready frame".to_owned())
+                    });
+                    break;
+                }
+            }
+        }
+
+        if clean_done
+            && call_ctx.stop.is_none()
+            && call_ctx.sandbox.env_refused.is_none()
+            && call_ctx.sandbox.refused.is_none()
+            && call_ctx.server_error.is_none()
+        {
+            self.checkin(worker);
+        } else {
+            drop(worker);
+        }
+        Ok(call_result)
+    }
+}
+
+fn describe_exit(exit: &blaze_core::linked::Exit) -> String {
+    match *exit {
+        blaze_core::linked::Exit::Signaled(sig) => {
+            let name = match sig {
+                4 => "SIGILL",
+                5 => "SIGTRAP",
+                6 => "SIGABRT",
+                7 => "SIGBUS",
+                8 => "SIGFPE",
+                9 => "SIGKILL",
+                10 => "SIGBUS",
+                11 => "SIGSEGV",
+                12 => "SIGSYS",
+                13 => "SIGPIPE",
+                15 => "SIGTERM",
+                24 => "SIGXCPU",
+                31 => "SIGSYS",
+                _ => "signal",
+            };
+            format!("terminated by {name} (signal {sig})")
+        }
+        blaze_core::linked::Exit::Exited(code) => format!("exited with status {code}"),
+    }
+}
+
+fn format_failure(why: &str, exit: Option<&str>, stderr_tail: &[u8]) -> String {
+    let mut out = why.to_owned();
+    if let Some(status) = exit {
+        out.push_str("; ");
+        out.push_str(status);
+    }
+    let stderr_str = String::from_utf8_lossy(stderr_tail);
+    let trimmed = stderr_str.trim();
+    if !trimmed.is_empty() {
+        out.push_str("; stderr: ");
+        out.push_str(trimmed);
+    }
+    out
+}
+
+fn write_all_nonblocking(fd: blaze_sys::Fd, mut bytes: &[u8], started_at: Instant, deadline: Duration) -> Result<(), String> {
+    while !bytes.is_empty() {
+        if started_at.elapsed() >= deadline {
+            return Err(format!("timed out after {:?} writing IPC frame", deadline));
+        }
+        match blaze_sys::posix::io::write(fd, bytes) {
+            Ok(0) => return Err("IPC socket closed on write (EOF)".to_owned()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(blaze_sys::Errno::Intr) => continue,
+            Err(blaze_sys::Errno::Again) => {
+                let mut fds = [blaze_sys::posix::io::PollFd::new(fd, blaze_sys::posix::io::PollEvents::OUT)];
+                let _ = blaze_sys::posix::io::poll(&mut fds, Some(blaze_sys::Timespec::from_duration(POLL_SLICE)));
+            }
+            Err(errno) => return Err(format!("IPC write failed (errno {})", errno.raw())),
+        }
+    }
+    Ok(())
+}
+
+fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
+    let mut buf = [0u8; 4096];
+    let raw = blaze_sys::Fd::new(fd.as_raw_fd());
+    for _ in 0..MOST_PIPE_READS {
+        match blaze_sys::posix::io::read(raw, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(chunk) = buf.get(..n) {
+                    take(chunk);
+                }
+            }
+            Err(blaze_sys::Errno::Intr) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+    tail.extend_from_slice(chunk);
+    if tail.len() > STDERR_CAP {
+        let drop_len = tail.len() - STDERR_CAP;
+        tail.drain(..drop_len);
+    }
+}
+
+/// Spawns `worker_exe --blaze-proc-macro-worker <dylib_path> <decls_sym>` on macOS under a
+/// `(deny default)` Seatbelt SBPL profile granting zero ambient filesystem writes, zero network,
+/// `Exec` on `worker_exe`, `MapExec` (`file-read*` + `file-map-executable`) strictly on
+/// `dylib_path`, `Read` on `MACOS_SYSTEM`, and `/dev/null`, with `child_fd` inherited as FD 4.
+#[cfg(target_os = "macos")]
+fn spawn_confined_worker_process(
+    module: &str,
+    worker_exe: &str,
+    dylib_path: &str,
+    decls_sym: &str,
+    child_fd: &OwnedFd,
+    alloc: Alloc<'_>,
+) -> Result<blaze_core::linked::Started, SandboxError> {
+    use blaze_roots::seatbelt::{MACOS_SYSTEM, SbplAccess, SbplRule, render_sbpl};
+
+    let rules = [
+        SbplRule { path: worker_exe, subtree: false, access: SbplAccess::Exec },
+        SbplRule { path: dylib_path, subtree: false, access: SbplAccess::MapExec },
+        SbplRule { path: MACOS_SYSTEM[0], subtree: true, access: SbplAccess::Read },
+        SbplRule { path: MACOS_SYSTEM[1], subtree: true, access: SbplAccess::Read },
+        SbplRule { path: MACOS_SYSTEM[2], subtree: true, access: SbplAccess::Read },
+        SbplRule { path: "/dev/null", subtree: false, access: SbplAccess::Write },
+    ];
+    let profile = render_sbpl(rules.into_iter(), alloc).map_err(|e| SandboxError::Seatbelt {
+        module: module.to_owned(),
+        why: format!("Seatbelt SBPL profile failed: {e:?}"),
+    })?;
+    let profile_text = core::str::from_utf8(&profile[..profile.len().saturating_sub(1)]).map_err(|_| {
+        SandboxError::Seatbelt {
+            module: module.to_owned(),
+            why: "Seatbelt SBPL profile is not UTF-8".to_owned(),
+        }
+    })?;
+
+    let command = blaze_core::Command {
+        program: PathBuf::from("/usr/bin/sandbox-exec"),
+        args: vec![
+            OsString::from("-p"),
+            OsString::from(profile_text),
+            OsString::from(worker_exe),
+            OsString::from(PM_WORKER_FLAG),
+            OsString::from(dylib_path),
+            OsString::from(decls_sym),
+        ],
+        env: Vec::new(),
+        dir: PathBuf::from("/"),
+        stdin: Vec::new(),
+        sandbox: blaze_core::Sandbox::Off,
+        memory: None,
+    };
+    let inherit = [(child_fd.as_fd(), PM_WORKER_FD)];
+    let link = RunLink {
+        inherit: &inherit,
+        own_group: true,
+        streams: Streams::PIPED,
+        arg0: None,
+        parent_death: ParentDeath::STRONGEST,
+        confine: None,
+    };
+    start_run(&command, &link).map_err(|e| SandboxError::Spawn {
+        module: module.to_owned(),
+        why: e.to_string(),
+    })
+}
+
+/// Spawns `worker_exe --blaze-proc-macro-worker <dylib_path> <decls_sym>` on Linux under
+/// Landlock ABI >= 3 + seccomp `Filter { processes: false }` + `Rlimit`s with zero ambient
+/// filesystem roots and `child_fd` inherited as FD 4.
+#[cfg(target_os = "linux")]
+fn spawn_confined_worker_process(
+    module: &str,
+    worker_exe: &str,
+    dylib_path: &str,
+    decls_sym: &str,
+    child_fd: &OwnedFd,
+    _alloc: Alloc<'_>,
+) -> Result<blaze_core::linked::Started, SandboxError> {
+    use blaze_sys::linux::{
+        AccessFs, AccessNet, CWD, OpenFlags, PathBeneath, RulesetAttr, SockFilter,
+        confine::{self, ChildConfine, Filter, MOST_FILTER, Resource, Rlimit},
+        landlock_abi, landlock_add_rule_path, landlock_create_ruleset, openat,
+    };
+
+    const LEAST_ABI: u32 = 3;
+    const SCOPES: u64 = 0b11;
+    #[cfg(target_arch = "x86_64")]
+    const LINUX_SYSTEM: &[&str] = &["/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"];
+    #[cfg(not(target_arch = "x86_64"))]
+    const LINUX_SYSTEM: &[&str] = &["/usr/lib", "/lib", "/etc/ld.so.cache"];
+
+    let confine_err = |why: String| SandboxError::Landlock { module: module.to_owned(), why };
+    let abi = landlock_abi().map_err(|e| confine_err(format!("landlock_abi failed (errno {})", e.raw())))?;
+    if abi < LEAST_ABI {
+        return Err(confine_err(format!("Landlock ABI {abi} is below required minimum {LEAST_ABI}")));
+    }
+    let handled = AccessFs::ALL_ABI1.with(AccessFs::REFER).with(AccessFs::TRUNCATE);
+    let attr = RulesetAttr {
+        handled_access_fs: handled.bits(),
+        handled_access_net: if abi >= 4 { AccessNet::BIND_TCP.with(AccessNet::CONNECT_TCP).bits() } else { 0 },
+        scoped: if abi >= 6 { SCOPES } else { 0 },
+    };
+    let ruleset = landlock_create_ruleset(&attr)
+        .map_err(|e| confine_err(format!("landlock_create_ruleset failed (errno {})", e.raw())))?;
+
+    let file_rights = AccessFs::EXECUTE
+        .with(AccessFs::WRITE_FILE)
+        .with(AccessFs::READ_FILE)
+        .with(AccessFs::TRUNCATE)
+        .bits();
+    let add_path = |path_str: &str, access: u64, optional: bool| -> Result<(), SandboxError> {
+        let c_path = CString::new(path_str)
+            .map_err(|_| confine_err(format!("path `{path_str}` contains interior NUL")))?;
+        let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
+        let (fd, is_dir) = match openat(CWD, blaze_sys::Path::new(&c_path), flags.with(OpenFlags::DIRECTORY), 0) {
+            Ok(fd) => (fd, true),
+            Err(blaze_sys::Errno::NotDir) => match openat(CWD, blaze_sys::Path::new(&c_path), flags, 0) {
+                Ok(fd) => (fd, false),
+                Err(blaze_sys::Errno::NoEnt) if optional => return Ok(()),
+                Err(e) => return Err(confine_err(format!("openat({path_str}) failed (errno {})", e.raw()))),
+            },
+            Err(blaze_sys::Errno::NoEnt) if optional => return Ok(()),
+            Err(e) => return Err(confine_err(format!("openat({path_str}) failed (errno {})", e.raw()))),
+        };
+        let allowed_access = if is_dir { access } else { access & file_rights };
+        let pb = PathBeneath { allowed_access, parent_fd: fd.fd().raw() };
+        landlock_add_rule_path(ruleset.fd(), &pb)
+            .map_err(|e| confine_err(format!("landlock_add_rule({path_str}) failed (errno {})", e.raw())))
+    };
+
+    let file_exec = AccessFs::EXECUTE.with(AccessFs::READ_FILE).bits();
+    add_path(worker_exe, file_exec, false)?;
+    add_path(dylib_path, file_exec, false)?;
+    let sys_access = AccessFs::EXECUTE.with(AccessFs::READ_FILE).with(AccessFs::READ_DIR).bits();
+    for &sys in LINUX_SYSTEM {
+        add_path(sys, sys_access, true)?;
+    }
+    let null_access = AccessFs::READ_FILE.with(AccessFs::WRITE_FILE).with(AccessFs::TRUNCATE).bits();
+    add_path("/dev/null", null_access, false)?;
+
+    let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
+    let filter_len = confine::build(Filter { processes: false }, &mut filter).len();
+    // Pooled worker CPU budget (300s) + per-expansion host wall-clock deadline + 4 GiB VA cap.
+    let limits = [
+        (Resource::Cpu, Rlimit { soft: 300, hard: 301 }),
+        (Resource::AddressSpace, Rlimit { soft: 4 << 30, hard: 4 << 30 }),
+        (Resource::Core, Rlimit { soft: 0, hard: 0 }),
+    ];
+    let confine = ChildConfine {
+        ruleset: ruleset.fd(),
+        filter: filter.get(..filter_len).unwrap_or(&[]),
+        limits: &limits,
+        exec_fd: None,
+    };
+
+    let command = blaze_core::Command {
+        program: PathBuf::from(worker_exe),
+        args: vec![
+            OsString::from(PM_WORKER_FLAG),
+            OsString::from(dylib_path),
+            OsString::from(decls_sym),
+        ],
+        env: Vec::new(),
+        dir: PathBuf::from("/"),
+        stdin: Vec::new(),
+        sandbox: blaze_core::Sandbox::Off,
+        memory: None,
+    };
+    let inherit = [(child_fd.as_fd(), PM_WORKER_FD)];
+    let link = RunLink {
+        inherit: &inherit,
+        own_group: true,
+        streams: Streams::PIPED,
+        arg0: None,
+        parent_death: ParentDeath::STRONGEST,
+        confine: Some(&confine),
+    };
+    start_run(&command, &link).map_err(|e| SandboxError::Spawn {
+        module: module.to_owned(),
+        why: e.to_string(),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn spawn_confined_worker_process(
+    _module: &str,
+    _worker_exe: &str,
+    _dylib_path: &str,
+    _decls_sym: &str,
+    _child_fd: &OwnedFd,
+    _alloc: Alloc<'_>,
+) -> Result<blaze_core::linked::Started, SandboxError> {
+    Err(SandboxError::UnsupportedPlatform { os: std::env::consts::OS })
+}
+
+// ============================================================================
+// Worker child process side (runs INSIDE the OS Seatbelt / Landlock+seccomp jail)
+// ============================================================================
+
+/// Returns `true` when this process was started as an internal confined proc-macro worker
+/// (`argv[1] == "--blaze-proc-macro-worker"`).
+pub fn is_worker_invocation() -> bool {
+    std::env::args_os().nth(1).is_some_and(|arg| arg.as_bytes() == PM_WORKER_FLAG.as_bytes())
+}
+
+/// If this process was invoked as an internal confined proc-macro worker, executes the worker
+/// loop on FD 4 and terminates the process immediately without returning.
+pub fn maybe_run_worker_and_exit() {
+    if is_worker_invocation() {
+        std::process::exit(run_worker_main());
+    }
+}
+
+/// Platform `RTLD_LOCAL | RTLD_NOW` flags for `dlopen` inside the confined worker.
+#[cfg(target_os = "macos")]
+const fn worker_dlopen_flags() -> core::ffi::c_int {
+    use blaze_sys::posix::thread::RtldFlags;
+    RtldFlags::LOCAL.with(RtldFlags::NOW).bits()
+}
+
+#[cfg(target_os = "linux")]
+const fn worker_dlopen_flags() -> core::ffi::c_int {
+    blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
+}
+
+fn worker_last_dlerror() -> String {
+    // SAFETY: `dlerror()` returns null or a valid thread-local NUL-terminated C string.
+    let ptr = unsafe { blaze_sys::posix::thread::dlerror() };
+    if ptr.is_null() {
+        return "unknown dynamic loader error".to_owned();
+    }
+    // SAFETY: Checked non-null above; `dlerror` guarantees NUL termination.
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+struct WorkerLibGuard(*mut c_void);
+
+impl Drop for WorkerLibGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned non-null by `dlopen` and is closed once on worker exit.
+            unsafe {
+                blaze_sys::posix::thread::dlclose(self.0);
+            }
+        }
+    }
+}
+
+fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), ()> {
+    while !bytes.is_empty() {
+        match blaze_sys::posix::io::write(fd, bytes) {
+            Ok(0) => return Err(()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(blaze_sys::Errno::Intr) => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn worker_send_frame(fd: blaze_sys::Fd, tag: WorkerTag, payload: &[u8]) -> Result<(), ()> {
+    let frame = encode_frame(tag as u8, payload).map_err(|_| ())?;
+    worker_write_all(fd, &frame)
+}
+
+fn worker_read_exact(fd: blaze_sys::Fd, buf: &mut [u8]) -> Result<bool, ()> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match blaze_sys::posix::io::read(fd, &mut buf[read_total..]) {
+            Ok(0) => {
+                return if read_total == 0 { Ok(false) } else { Err(()) };
+            }
+            Ok(n) => read_total += n,
+            Err(blaze_sys::Errno::Intr) => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(true)
+}
+
+fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()> {
+    let mut hdr = [0u8; 4];
+    if !worker_read_exact(fd, &mut hdr)? {
+        return Ok(None);
+    }
+    let body_len = u32::from_le_bytes(hdr) as usize;
+    if body_len == 0 || body_len > MAX_FRAME_BYTES {
+        return Err(());
+    }
+    let mut body = vec![0u8; body_len];
+    if !worker_read_exact(fd, &mut body)? {
+        return Err(());
+    }
+    let tag = HostTag::from_byte(body[0]).ok_or(())?;
+    let payload = body.split_off(1);
+    Ok(Some((tag, payload)))
+}
+
+struct WorkerCallCtx {
+    fd: blaze_sys::Fd,
+    reply_buf: Vec<u8>,
+    comptime_reply: Vec<u8>,
+    /// Single-entry probe-then-fill cache for the shim's 2-call `answer()` pattern on `env_var`.
+    cached_env: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    /// Single-entry probe-then-fill cache for `current_dir`.
+    cached_cwd: Option<Vec<u8>>,
+    aborted: bool,
+}
+
+unsafe fn worker_write_sized(into: *mut u8, capacity: usize, value: &[u8]) -> isize {
+    let Ok(n) = isize::try_from(value.len()) else {
+        return -2;
+    };
+    if !value.is_empty() && value.len() <= capacity {
+        if into.is_null() {
+            return -2;
+        }
+        // SAFETY: Caller guarantees `[into..into+capacity]` is writable; checked non-null and in bounds.
+        let dst = unsafe { core::slice::from_raw_parts_mut(into, value.len()) };
+        dst.copy_from_slice(value);
+    }
+    n
+}
+
+unsafe extern "C" fn worker_cb_dispatch(ctx_ptr: *mut u8, request: *const u8, len: usize) -> usize {
+    if ctx_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
+    if ctx.aborted {
+        ctx.reply_buf.clear();
+        return 0;
+    }
+    let req = if len == 0 {
+        &[][..]
+    } else if request.is_null() {
+        ctx.aborted = true;
+        return 0;
+    } else {
+        // SAFETY: Guest guarantees `[request..request+len]` is readable for this call.
+        unsafe { core::slice::from_raw_parts(request, len) }
+    };
+    if worker_send_frame(ctx.fd, WorkerTag::Dispatch, req).is_err() {
+        ctx.aborted = true;
+        ctx.reply_buf.clear();
+        return 0;
+    }
+    match worker_read_frame(ctx.fd) {
+        Ok(Some((HostTag::DispatchReply, bytes))) => {
+            ctx.reply_buf = bytes;
+            ctx.reply_buf.len()
+        }
+        _ => {
+            ctx.aborted = true;
+            ctx.reply_buf.clear();
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn worker_cb_reply(ctx_ptr: *mut u8, into: *mut u8) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
+    if !ctx.reply_buf.is_empty() && !into.is_null() {
+        // SAFETY: Guest allocates at least `reply_buf.len()` bytes returned by preceding `dispatch`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(into, ctx.reply_buf.len()) };
+        dst.copy_from_slice(&ctx.reply_buf);
+    }
+    ctx.reply_buf.clear();
+}
+
+unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: usize) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
+    if ctx.aborted {
+        return;
+    }
+    let slice = if len == 0 {
+        &[][..]
+    } else if bytes.is_null() {
+        ctx.aborted = true;
+        return;
+    } else {
+        // SAFETY: Guest guarantees `[bytes..bytes+len]` is readable for this call.
+        unsafe { core::slice::from_raw_parts(bytes, len) }
+    };
+    if worker_send_frame(ctx.fd, WorkerTag::Output, slice).is_err() {
+        ctx.aborted = true;
+        return;
+    }
+    match worker_read_frame(ctx.fd) {
+        Ok(Some((HostTag::OutputAck, _))) => {}
+        _ => ctx.aborted = true,
+    }
+}
+
+unsafe extern "C" fn worker_cb_env_var(
+    ctx_ptr: *mut u8,
+    name: *const u8,
+    len: usize,
+    into: *mut u8,
+    capacity: usize,
+) -> isize {
+    if ctx_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
+    if ctx.aborted {
+        return -1;
+    }
+    let name_bytes = if len == 0 {
+        &[][..]
+    } else if name.is_null() {
+        ctx.aborted = true;
+        return -1;
+    } else {
+        // SAFETY: Guest guarantees `[name..name+len]` is readable for this call.
+        unsafe { core::slice::from_raw_parts(name, len) }
+    };
+
+    if let Some((cached_name, cached_val)) = ctx.cached_env.take() {
+        if cached_name.as_slice() == name_bytes {
+            return match cached_val {
+                Some(ref val) => {
+                    // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
+                    let n = unsafe { worker_write_sized(into, capacity, val) };
+                    if val.len() > capacity {
+                        ctx.cached_env = Some((cached_name, Some(val.clone())));
+                    }
+                    n
+                }
+                None => -1,
+            };
+        }
+    }
+
+    if worker_send_frame(ctx.fd, WorkerTag::EnvVar, name_bytes).is_err() {
+        ctx.aborted = true;
+        return -1;
+    }
+    match worker_read_frame(ctx.fd) {
+        Ok(Some((HostTag::EnvVarReply, payload))) => {
+            if payload.first().copied() == Some(1) {
+                let val = payload[1..].to_vec();
+                // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
+                let n = unsafe { worker_write_sized(into, capacity, &val) };
+                if val.len() > capacity {
+                    ctx.cached_env = Some((name_bytes.to_vec(), Some(val)));
+                }
+                n
+            } else {
+                -1
+            }
+        }
+        _ => {
+            ctx.aborted = true;
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn worker_cb_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity: usize) -> isize {
+    if ctx_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
+    if ctx.aborted {
+        return -1;
+    }
+    if let Some(val) = ctx.cached_cwd.take() {
+        // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
+        let n = unsafe { worker_write_sized(into, capacity, &val) };
+        if val.len() > capacity {
+            ctx.cached_cwd = Some(val);
+        }
+        return n;
+    }
+    if worker_send_frame(ctx.fd, WorkerTag::CurrentDir, &[]).is_err() {
+        ctx.aborted = true;
+        return -1;
+    }
+    match worker_read_frame(ctx.fd) {
+        Ok(Some((HostTag::CurrentDirReply, payload))) => {
+            if payload.first().copied() == Some(1) {
+                let val = payload[1..].to_vec();
+                // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
+                let n = unsafe { worker_write_sized(into, capacity, &val) };
+                if val.len() > capacity {
+                    ctx.cached_cwd = Some(val);
+                }
+                n
+            } else {
+                -1
+            }
+        }
+        _ => {
+            ctx.aborted = true;
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn worker_cb_comptime_frame(
+    ctx_ptr: *mut u8,
+    req_ptr: *const u8,
+    req_len: usize,
+    reply_ptr_out: *mut *const u8,
+    reply_len_out: *mut usize,
+) -> core::ffi::c_int {
+    if ctx_ptr.is_null() || reply_ptr_out.is_null() || reply_len_out.is_null() {
+        return -1;
+    }
+    // SAFETY: Checked non-null above; caller passes writable out-pointers.
+    unsafe {
+        *reply_ptr_out = core::ptr::null();
+        *reply_len_out = 0;
+    }
+    // SAFETY: `ctx_ptr` points to stack-local `WorkerCallCtx` alive during this expansion.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
+    if ctx.aborted || req_len == 0 || req_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: Checked `req_len > 0` and non-null; guest guarantees `[req_ptr..req_ptr+req_len]` readable.
+    let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
+    if worker_send_frame(ctx.fd, WorkerTag::ComptimeFrame, req).is_err() {
+        ctx.aborted = true;
+        return -1;
+    }
+    match worker_read_frame(ctx.fd) {
+        Ok(Some((HostTag::ComptimeFrameReply, payload))) if payload.first().copied() == Some(1) => {
+            ctx.comptime_reply = payload[1..].to_vec();
+            // SAFETY: Out-pointers verified non-null; `ctx.comptime_reply` stays live until next call.
+            unsafe {
+                *reply_ptr_out = ctx.comptime_reply.as_ptr();
+                *reply_len_out = ctx.comptime_reply.len();
+            }
+            0
+        }
+        _ => {
+            ctx.aborted = true;
+            ctx.comptime_reply.clear();
+            -1
+        }
+    }
+}
+
+fn worker_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic payload is not a string".to_owned()
+    }
+}
+
+/// Entry point of the OS-confined proc-macro worker child process.
+///
+/// Expects argv: `[<exe>, "--blaze-proc-macro-worker", <dylib_path>, <decls_sym>]` and an open
+/// Unix stream socket on FD [`PM_WORKER_FD`] (4). Returns process exit code.
+pub fn run_worker_main() -> i32 {
+    let fd = blaze_sys::Fd::new(PM_WORKER_FD as i32);
+    let mut args = std::env::args_os();
+    let _exe = args.next();
+    let Some(flag) = args.next() else {
+        return 2;
+    };
+    if flag.as_bytes() != PM_WORKER_FLAG.as_bytes() {
+        return 2;
+    }
+    let Some(dylib_os) = args.next() else {
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"missing dylib path argument");
+        return 1;
+    };
+    let Some(decls_os) = args.next() else {
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"missing decls symbol argument");
+        return 1;
+    };
+
+    let Ok(c_dylib) = CString::new(dylib_os.as_bytes()) else {
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"dylib path contains interior NUL");
+        return 1;
+    };
+    let Ok(c_expand) = CString::new("blaze_proc_macro_expand") else {
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"invalid expand symbol");
+        return 1;
+    };
+    let Ok(c_decls) = CString::new(decls_os.as_bytes()) else {
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"decls symbol contains interior NUL");
+        return 1;
+    };
+
+    // SAFETY: `c_dylib` is a NUL-terminated path granted `MapExec`/`EXECUTE+READ` by our OS jail.
+    let handle = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlopen(c_dylib.as_ptr(), worker_dlopen_flags())
+    };
+    if handle.is_null() {
+        let msg = format!("dlopen({}) failed: {}", dylib_os.to_string_lossy(), worker_last_dlerror());
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
+        return 1;
+    }
+    let _lib = WorkerLibGuard(handle);
+
+    // SAFETY: `handle` is a live `dlopen` handle and `c_expand` is NUL-terminated.
+    let expand_sym = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlsym(handle, c_expand.as_ptr())
+    };
+    if expand_sym.is_null() {
+        let msg = format!("dlsym(blaze_proc_macro_expand) failed: {}", worker_last_dlerror());
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
+        return 1;
+    }
+
+    // SAFETY: `handle` is a live `dlopen` handle and `c_decls` is NUL-terminated.
+    let decls_sym = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlsym(handle, c_decls.as_ptr())
+    };
+    if decls_sym.is_null() {
+        let msg = format!(
+            "dlsym({}) failed: {}",
+            decls_os.to_string_lossy(),
+            worker_last_dlerror()
+        );
+        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
+        return 1;
+    }
+
+    // SAFETY: Symbol resolved from the verified proc-macro shared library compiled to `NativeExpandFn`.
+    let expand_fn: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
+    let decls_ptr: *const c_void = decls_sym.cast_const();
+
+    if worker_send_frame(fd, WorkerTag::ReadyOk, &[]).is_err() {
+        return 1;
+    }
+
+    // Serve pooled expansion requests until `HostTag::Shutdown` or EOF.
+    loop {
+        let frame = match worker_read_frame(fd) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return 0,
+            Err(()) => return 1,
+        };
+        match frame {
+            (HostTag::Shutdown, _) | (HostTag::Abort, _) => return 0,
+            (HostTag::Expand, payload) => {
+                if payload.len() < 4 {
+                    return 1;
+                }
+                let index = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let input = &payload[4..];
+                let mut call_ctx = WorkerCallCtx {
+                    fd,
+                    reply_buf: Vec::new(),
+                    comptime_reply: Vec::new(),
+                    cached_env: None,
+                    cached_cwd: None,
+                    aborted: false,
+                };
+                let callbacks = BlazePmHostCallbacks {
+                    ctx: (&raw mut call_ctx).cast::<u8>(),
+                    dispatch: worker_cb_dispatch,
+                    reply: worker_cb_reply,
+                    output: worker_cb_output,
+                    env_var: worker_cb_env_var,
+                    current_dir: worker_cb_current_dir,
+                    comptime_frame: Some(worker_cb_comptime_frame),
+                };
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: `expand_fn` and `decls_ptr` stay valid for `_lib`'s lifetime,
+                    // `callbacks` and `call_ctx` stay live on this stack frame, and `input` is valid.
+                    unsafe { expand_fn(&callbacks, decls_ptr, index, input.as_ptr(), input.len()) }
+                }));
+                if call_ctx.aborted {
+                    return 0;
+                }
+                match result {
+                    Ok(status) => {
+                        if worker_send_frame(fd, WorkerTag::ExpandDoneOk, &status.to_le_bytes()).is_err() {
+                            return 1;
+                        }
+                    }
+                    Err(payload) => {
+                        let msg = worker_panic_message(&*payload);
+                        if worker_send_frame(fd, WorkerTag::ExpandDonePanic, msg.as_bytes()).is_err() {
+                            return 1;
+                        }
+                    }
+                }
+            }
+            _ => return 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_codec_round_trips_and_rejects_oversized_or_zero_frames() {
+        let encoded = encode_frame(HostTag::Expand as u8, b"hello").expect("encodes");
+        assert_eq!(try_split_frame(&encoded[..3]).expect("partial hdr"), None);
+        assert_eq!(try_split_frame(&encoded[..6]).expect("partial body"), None);
+        let (tag, payload, consumed) = try_split_frame(&encoded).expect("valid").expect("complete");
+        assert_eq!(tag, HostTag::Expand as u8);
+        assert_eq!(payload, b"hello");
+        assert_eq!(consumed, encoded.len());
+
+        // Zero-length body must be rejected.
+        let zero = 0u32.to_le_bytes();
+        assert!(try_split_frame(&zero).is_err());
+
+        // Oversized body (> MAX_FRAME_BYTES) must be rejected.
+        let huge = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
+        assert!(try_split_frame(&huge).is_err());
+    }
+
+    #[test]
+    fn safety_marker_classification_fails_closed_to_confined_worker() {
+        use crate::module::{ProcMacroExecTier, classify_safety_marker};
+        let hex = "ab".repeat(32);
+        assert_eq!(
+            classify_safety_marker(&format!("verified-safe {hex}\n")),
+            ProcMacroExecTier::InProcVerifiedSafe
+        );
+        assert_eq!(
+            classify_safety_marker("verified-safe\n"),
+            ProcMacroExecTier::InProcVerifiedSafe
+        );
+        assert_eq!(
+            classify_safety_marker(&format!("sfi-verified {hex}\n")),
+            ProcMacroExecTier::InProcSfiVerified
+        );
+        assert_eq!(
+            classify_safety_marker("mem-unsafe-only\n"),
+            ProcMacroExecTier::ConfinedWorker
+        );
+        assert_eq!(
+            classify_safety_marker("native-ffi\n"),
+            ProcMacroExecTier::ConfinedWorker
+        );
+        assert_eq!(
+            classify_safety_marker("allowlisted-unsafe\n"),
+            ProcMacroExecTier::ConfinedWorker
+        );
+        assert_eq!(
+            classify_safety_marker(""),
+            ProcMacroExecTier::ConfinedWorker
+        );
+        assert_eq!(
+            classify_safety_marker("verified-safe not-64-hex\n"),
+            ProcMacroExecTier::ConfinedWorker
+        );
+    }
+}

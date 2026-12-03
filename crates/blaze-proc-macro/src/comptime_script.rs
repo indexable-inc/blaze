@@ -759,7 +759,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             Route::Fact(fact) => {
                 if matches!(fact, facts::Fact::CcProbe { .. }) {
                     return Err(refused(
-                        "C compiler probes require the allowlisted-unsafe native runner, not VerifiedSafe traced mode".to_owned(),
+                        "C compiler probes require the hermetic native runner, not VerifiedSafe traced mode".to_owned(),
                     ));
                 }
                 let Some(pins) = self.pins else {

@@ -206,9 +206,53 @@ pub fn sdk_version(settings: &str) -> Option<&str> {
 /// The safety marker file written beside `script.bin` by `native_module_compile.rs`.
 pub const SAFETY_MARKER_FILE: &str = "safety";
 
-/// Safety marker value indicating the module was verified safe and linked against
-/// `blaze-comptime-sys` for traced FD 4 execution.
+/// Safety marker value indicating the module was verified zero-`unsafe`.
 pub const VERIFIED_SAFE_MARKER: &str = "verified-safe";
+
+/// Safety marker value indicating the module uses only memory-level `unsafe` (zero FFI/asm).
+pub const MEM_UNSAFE_ONLY_MARKER: &str = "mem-unsafe-only";
+
+/// Safety marker value indicating the module uses native FFI/extern/link/asm.
+pub const NATIVE_FFI_MARKER: &str = "native-ffi";
+
+/// Published safety classification read from `<module_dir>/safety`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PublishedSafetyKind {
+    VerifiedSafe,
+    MemUnsafeOnly,
+    NativeFfi,
+    Unknown,
+}
+
+/// Execution tier selected upfront for a build script from its published safety classification
+/// and linked transport artifact (Rules 3, 9, 74).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuildScriptExecTier {
+    /// Zero-`unsafe` build script with `script.dylib` / `script.so` (`InprocTransport`): fast
+    /// in-process traced execution via [`crate::comptime_script::run_traced_inproc`].
+    InProcVerifiedSafe,
+    /// Pure-Rust `VerifiedSafe` or `MemUnsafeOnly` build script linked with `comptime-traced`:
+    /// OS-confined zero-ambient-FS FD-4 child (`comptime_script::run_traced`) with exact read list.
+    TracedConfinedChild,
+    /// `NativeFfi` / C-compiling build script (e.g. `ring`, `blake3`) or build script without a
+    /// comptime transport: OS-confined `OUT_DIR`-only write jail via `native_script::run_script`
+    /// (`bstd::procs::hermetic`).
+    HermeticNative,
+}
+
+/// Parses `<module_dir>/safety` text into a [`PublishedSafetyKind`].
+pub fn parse_published_safety(text: &str) -> PublishedSafetyKind {
+    let trimmed = text.trim();
+    if is_verified_safe_marker(trimmed) {
+        PublishedSafetyKind::VerifiedSafe
+    } else if trimmed == MEM_UNSAFE_ONLY_MARKER {
+        PublishedSafetyKind::MemUnsafeOnly
+    } else if trimmed == NATIVE_FFI_MARKER {
+        PublishedSafetyKind::NativeFfi
+    } else {
+        PublishedSafetyKind::Unknown
+    }
+}
 
 /// Returns `true` when `text` is a valid `verified-safe` safety marker line: accepts either
 /// `"verified-safe"` (legacy/test marker) or `"verified-safe <64-hex-closure-proof>"` written
@@ -233,26 +277,60 @@ pub const COMPTIME_TRACED_MARKER_FILE: &str = "comptime-traced";
 
 /// Returns `true` iff `<module_dir>` carries a `blaze-comptime-sys` transport artifact
 /// (`script.dylib` / `script.so` for in-process `InprocTransport`, or `comptime-traced` for
-/// FD 4 `run_traced`). A `VerifiedSafe` module compiled without `blaze-comptime-sys` linked
-/// still uses the kernel-confined `native_script` runner so its build-script environment is
-/// delivered properly instead of failing with an empty environment.
+/// FD 4 `run_traced`).
 pub fn module_has_comptime_transport(module_dir: &str) -> bool {
     let dir = Path::new(module_dir);
     dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file()
         || dir.join(COMPTIME_TRACED_MARKER_FILE).is_file()
 }
 
-/// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"` (with or
-/// without its 64-hex closure proof digest).
-/// Returns `false` when the marker is absent (legacy/test modules) or holds another value
-/// (such as `"allowlisted-unsafe"`). Any other I/O error is returned explicitly (Rule 3).
-pub fn module_is_verified_safe(module_dir: &str) -> Result<bool, NativeUnitError> {
+/// Reads `<module_dir>/safety` into a [`PublishedSafetyKind`]. Missing files return
+/// [`PublishedSafetyKind::Unknown`] (fail-closed to hermetic native OS confinement); other I/O
+/// errors are returned explicitly (Rule 3).
+pub fn read_published_safety(module_dir: &str) -> Result<PublishedSafetyKind, NativeUnitError> {
     let path = Path::new(module_dir).join(SAFETY_MARKER_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(is_verified_safe_marker(&text)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(text) => Ok(parse_published_safety(&text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PublishedSafetyKind::Unknown),
         Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
     }
+}
+
+/// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"` (with or
+/// without its 64-hex closure proof digest).
+pub fn module_is_verified_safe(module_dir: &str) -> Result<bool, NativeUnitError> {
+    Ok(read_published_safety(module_dir)? == PublishedSafetyKind::VerifiedSafe)
+}
+
+/// Selects the automatic sandbox execution tier for a build script module directory:
+/// - `VerifiedSafe` + `script.dylib` -> [`BuildScriptExecTier::InProcVerifiedSafe`]
+/// - `VerifiedSafe` + `comptime-traced` -> [`BuildScriptExecTier::TracedConfinedChild`]
+/// - `MemUnsafeOnly` + `comptime-traced` -> [`BuildScriptExecTier::TracedConfinedChild`] (NEVER in-process)
+/// - `NativeFfi` or no comptime transport -> [`BuildScriptExecTier::HermeticNative`]
+pub fn select_build_script_tier(module_dir: &str) -> Result<BuildScriptExecTier, NativeUnitError> {
+    let safety = read_published_safety(module_dir)?;
+    let dir = Path::new(module_dir);
+    let has_inproc_lib = dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file();
+    let has_comptime_traced = dir.join(COMPTIME_TRACED_MARKER_FILE).is_file();
+    Ok(match safety {
+        PublishedSafetyKind::VerifiedSafe => {
+            if has_inproc_lib {
+                BuildScriptExecTier::InProcVerifiedSafe
+            } else if has_comptime_traced {
+                BuildScriptExecTier::TracedConfinedChild
+            } else {
+                BuildScriptExecTier::HermeticNative
+            }
+        }
+        PublishedSafetyKind::MemUnsafeOnly => {
+            if has_comptime_traced {
+                BuildScriptExecTier::TracedConfinedChild
+            } else {
+                BuildScriptExecTier::HermeticNative
+            }
+        }
+        PublishedSafetyKind::NativeFfi | PublishedSafetyKind::Unknown => BuildScriptExecTier::HermeticNative,
+    })
 }
 
 /// A file's bytes through an already-open `bstd` `(io, root)` handle.
@@ -616,43 +694,63 @@ pub fn native_outputs<'a>(
     // What the producers serve is in the key, as for a wasm reader (rule 21).
     let base: ContentId = viewed.views.key(key::base(&inputs, &mut scratch));
 
-    // When the module was compiled as `VerifiedSafe` (`<module>/safety == "verified-safe ..."`)
-    // AND linked with `blaze-comptime-sys` (`<module>/script.dylib` or `<module>/comptime-traced`),
-    // dispatch directly to the `blaze-comptime` traced runner:
-    // - If `<module>/script.dylib` (`.so` on Linux) is published alongside `script.bin`, execute
-    //   directly in-process over `InprocTransport` (0 `fork`/`exec`, 0 Seatbelt compile, 0 temp
-    //   staging, 0 socketpair syscalls; inside `panic::catch_unwind`, Rule 20).
-    // - Otherwise (`comptime-traced` present), run the binary-only path `run_traced` over FD 4
-    //   with zero ambient FS roots.
-    // Choice is made once upfront from the published artifact (Rule 3: never falls back on error).
-    if module_is_verified_safe(&module)? && module_has_comptime_transport(&module) {
-        let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
-        let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
-        let pkg_label = pkg();
-        let traced = crate::comptime_script::TracedScript {
-            key: base,
-            package: &pkg_label,
-            program: &program,
-            tree: &tree,
-            root: &root,
-            env: &env,
-            deps: &dep_views,
-            target: setting.target,
-            host: setting.host,
-            c_mode: setting.c_mode,
-            pins: setting.spawn_setting.pins.as_ref(),
-            table: &setting.table,
-            probes: setting.probes.as_ref(),
-            limits: RunLimits::STANDARD,
-            deadline: native.deadline,
-            fuel: blaze_comptime::Fuel::SCRIPT,
-        };
-        let inproc_lib = format!("{module}/{}", crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
-        if Path::new(&inproc_lib).is_file() {
+    // Automatic sandbox routing chosen once upfront from `<module>/safety` and transport artifacts
+    // (Rules 3, 9, 74):
+    // - `InProcVerifiedSafe`: fast in-process traced execution (`comptime_script::run_traced_inproc`)
+    // - `TracedConfinedChild`: OS-confined zero-ambient-FS FD-4 child (`comptime_script::run_traced`)
+    // - `HermeticNative`: OS-confined `OUT_DIR`-only write jail (`native_script::run_script`)
+    match select_build_script_tier(&module)? {
+        BuildScriptExecTier::InProcVerifiedSafe => {
+            let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
+            let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
+            let pkg_label = pkg();
+            let traced = crate::comptime_script::TracedScript {
+                key: base,
+                package: &pkg_label,
+                program: &program,
+                tree: &tree,
+                root: &root,
+                env: &env,
+                deps: &dep_views,
+                target: setting.target,
+                host: setting.host,
+                c_mode: setting.c_mode,
+                pins: setting.spawn_setting.pins.as_ref(),
+                table: &setting.table,
+                probes: setting.probes.as_ref(),
+                limits: RunLimits::STANDARD,
+                deadline: native.deadline,
+                fuel: blaze_comptime::Fuel::SCRIPT,
+            };
+            let inproc_lib = format!("{module}/{}", crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
             return crate::comptime_script::run_traced_inproc(&traced, &inproc_lib, alloc)
                 .map_err(NativeUnitError::Traced);
         }
-        return crate::comptime_script::run_traced(&traced, alloc).map_err(NativeUnitError::Traced);
+        BuildScriptExecTier::TracedConfinedChild => {
+            let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
+            let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
+            let pkg_label = pkg();
+            let traced = crate::comptime_script::TracedScript {
+                key: base,
+                package: &pkg_label,
+                program: &program,
+                tree: &tree,
+                root: &root,
+                env: &env,
+                deps: &dep_views,
+                target: setting.target,
+                host: setting.host,
+                c_mode: setting.c_mode,
+                pins: setting.spawn_setting.pins.as_ref(),
+                table: &setting.table,
+                probes: setting.probes.as_ref(),
+                limits: RunLimits::STANDARD,
+                deadline: native.deadline,
+                fuel: blaze_comptime::Fuel::SCRIPT,
+            };
+            return crate::comptime_script::run_traced(&traced, alloc).map_err(NativeUnitError::Traced);
+        }
+        BuildScriptExecTier::HermeticNative => {}
     }
 
     // The package on disk (a workspace member's folder as it is; a fetched package written out

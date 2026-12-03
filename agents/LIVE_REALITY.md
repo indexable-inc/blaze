@@ -19,10 +19,10 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
 - **Subcommands:** 22 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `deploy`, `version`) · 5 hidden internal
-- **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--allow-unsafe-script`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
-- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--target`, `-o/--output`, `--workers`, `--status-every`
-- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--live`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
-- **`test`:** `--lib`, `--doc`, `--fail-fast`, `--no-fail-fast`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
+- **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
+- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--workers`, `--status-every`
+- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--live`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--workers`
+- **`test`:** `--lib`, `--doc`, `--fail-fast`, `--no-fail-fast`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--workers`
 
 ## Active Pins (`blaze_pins` & `pins/*.json`)
 - **Core (`blaze_pins`, LIVE):** Rust `nightly-2026-10-27` (`1.101.0-nightly`) · LLVM `23.1.4` (`e152d9fa2bc2`) · Clang `23.1.4`

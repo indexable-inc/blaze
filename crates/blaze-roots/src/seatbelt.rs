@@ -28,6 +28,8 @@ const PREAMBLE: &[u8] = b"(version 1)\n(deny default)\n(allow process-fork)\n(al
 pub enum SbplAccess {
     /// Open to read (and stat, and list where it is a folder).
     Read,
+    /// Open to read and map executable (`dlopen` of a verified shared library under `(deny default)`).
+    MapExec,
     /// Read, create, write, remove.
     Write,
     /// Run (and read, which a run needs).
@@ -99,6 +101,7 @@ pub fn render_sbpl<'a, 'r>(rules: impl Iterator<Item = SbplRule<'r>>, alloc: All
         let ops: &[&[u8]] = match rule.access {
             SbplAccess::Exec => &[b"process-exec", b"file-read*"],
             SbplAccess::Read => &[b"file-read*"],
+            SbplAccess::MapExec => &[b"file-read*", b"file-map-executable"],
             SbplAccess::Write => &[b"file-read*", b"file-write*"],
         };
         for op in ops {

@@ -1744,10 +1744,6 @@ fn execute_single_doctest(
                 crate::engine_ready_edit::Driver::Ready => "ready".to_owned(),
             });
         }
-        for script in &flags.allow_unsafe_scripts {
-            argv.push("--allow-unsafe-script".to_owned());
-            argv.push((*script).to_owned());
-        }
         let refs: std::vec::Vec<&str> = argv.iter().map(std::string::String::as_str).collect();
         let arg_list = ArgList::from_slices_in(refs.as_slice(), heap.shared());
         let synthetic = Args::from_list(arg_list);
@@ -1807,10 +1803,6 @@ fn execute_single_doctest(
                 crate::engine_ready_edit::Driver::Phases => "phases".to_owned(),
                 crate::engine_ready_edit::Driver::Ready => "ready".to_owned(),
             });
-        }
-        for script in &flags.allow_unsafe_scripts {
-            argv.push("--allow-unsafe-script".to_owned());
-            argv.push((*script).to_owned());
         }
         for grant in &flags.raw_grants {
             argv.push("--grant".to_owned());

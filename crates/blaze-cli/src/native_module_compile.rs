@@ -98,10 +98,10 @@ pub(crate) enum CompileMode {
 }
 
 /// Partition key isolating compiled host-toolchain [`CodeRecord`] caches by `(mode, is_verified_safe)`
-/// so `VerifiedSafe` build scripts (comptime-instrumented), `AllowlistedUnsafe` build scripts
-/// (raw libc), and `ProcMacro` crates (`NATIVE_PROC_MACRO_SHIM`) share 100% of `std::sys`/`io`/`fs`/
-/// `env`/`__rust_*` records within their own partition while staying cryptographically disjoint
-/// across partitions (Rule 21).
+/// so `VerifiedSafe` build scripts (comptime-instrumented), `MemUnsafeOnly`/`NativeFfi` build
+/// scripts (OS-confined), and `ProcMacro` crates (`NATIVE_PROC_MACRO_SHIM`) share 100% of
+/// `std::sys`/`io`/`fs`/`env`/`__rust_*` records within their own partition while staying
+/// cryptographically disjoint across partitions (Rule 21).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(crate) struct NativeCodePartition {
     pub(crate) mode: CompileMode,
@@ -1286,108 +1286,29 @@ pub(crate) fn unit_has_dep_build_scripts(
     Ok(false)
 }
 
-/// One resolved unsafe-script allowlist entry frozen into a `Copy + Send + Sync` slice for
-/// worker threads (Rule 21, Rule 75).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedAllowlistEntry<'a> {
-    pub package: &'a str,
-    pub version: Option<&'a str>,
-    pub kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
-    pub source: blaze_build_script::safety::AllowlistSource,
-    pub reason: Option<&'a str>,
-}
-
-impl ResolvedAllowlistEntry<'_> {
-    #[inline]
-    pub(crate) fn matches(
-        &self,
-        package: &str,
-        version: &str,
-        kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
-    ) -> bool {
-        self.kind.allows(kind)
-            && self.package == package
-            && self.version.is_none_or(|pinned| pinned == version)
-    }
-}
-
-/// Command-level unsafe-script allowlist policy combining `[workspace.metadata.blaze.unsafe-scripts]`
-/// from the root manifest, repeatable CLI `--allow-unsafe-script=<pkg[@ver]>` entries, and
-/// `--allow-unsafe` / `GrantSpec.allow_unsafe` (Rule 21, Rule 75).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct UnsafeScriptCompilePolicy<'a> {
-    pub entries: &'a [ResolvedAllowlistEntry<'a>],
-    pub allow_all_unsafe: bool,
-}
-
-impl<'a> UnsafeScriptCompilePolicy<'a> {
-    /// Deterministic per-unit policy bit for Rule-21 `MacroModule` keys (ignores free-form
-    /// `reason` prose): `true` iff `(package, version, kind)` is authorized by `allow_all_unsafe`
-    /// or an explicit manifest / CLI allowlist entry.
-    #[inline]
-    pub(crate) fn allows_unit(
-        &self,
-        package: &str,
-        version: &str,
-        kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
-    ) -> bool {
-        self.allow_all_unsafe
-            || self.entries.iter().any(|entry| entry.matches(package, version, kind))
-    }
-
-    fn to_safety_grants<'b>(
-        &self,
-        kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
-        alloc: Alloc<'b>,
-    ) -> AVec<'b, blaze_build_script::safety::AllowlistGrant<'a>> {
-        let mut out = OwnVec::with_capacity_in(
-            self.entries.len() + usize::from(self.allow_all_unsafe),
-            alloc,
-        );
-        for entry in self.entries {
-            if entry.kind.allows(kind) {
-                out.push(blaze_build_script::safety::AllowlistGrant {
-                    package: entry.package,
-                    version: entry.version,
-                    source: entry.source,
-                    reason: entry.reason,
-                });
-            }
-        }
-        if self.allow_all_unsafe {
-            out.push(blaze_build_script::safety::AllowlistGrant {
-                package: "",
-                version: None,
-                source: blaze_build_script::safety::AllowlistSource::CliAllUnsafe,
-                reason: None,
-            });
-        }
-        out
-    }
-}
-
-/// Returns `true` iff `<record_dir>/safety` marks this cached module as `allowlisted-unsafe`
-/// (so callers refuse to reuse it if the package is no longer allowlisted).
-pub(crate) fn cached_module_is_allowlisted_unsafe(record_dir: &Path) -> bool {
-    std::fs::read_to_string(record_dir.join(SAFETY_MARKER_FILE))
-        .ok()
-        .is_some_and(|text| text.trim_start().starts_with("allowlisted-unsafe"))
-}
-
 /// Recorded safety classification published as `<module_dir>/safety` alongside `script.bin` /
-/// `module.dylib` so runtime loaders (`blaze-proc-macro` `native_unit.rs` / `host.rs`) know
-/// whether to execute traced via `blaze-comptime` or confined via `native_script` (Rules 73/74).
+/// `module.dylib` so runtime loaders (`blaze-proc-macro` `native_unit.rs` / `host.rs`) route each
+/// module automatically to the right execution tier:
+/// - `VerifiedSafe`: fast in-process execution (`InProcVerifiedSafe`).
+/// - `MemUnsafeOnly`: OS-confined zero-ambient-FS worker / traced child (`ConfinedWorker` / `TracedConfinedChild`).
+/// - `NativeFfi`: OS-confined worker / hermetic native jail (`ConfinedWorker` / `HermeticNative`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PublishedSafety {
     VerifiedSafe { closure_proof: ContentId },
-    AllowlistedUnsafe,
+    MemUnsafeOnly,
+    NativeFfi,
 }
 
 impl PublishedSafety {
-    fn from_proof(safety: &blaze_build_script::safety::ScriptSafety<'_>) -> Self {
-        match safety.closure_proof() {
-            Some(closure_proof) => PublishedSafety::VerifiedSafe { closure_proof },
-            None => PublishedSafety::AllowlistedUnsafe,
+    fn from_proof(safety: &blaze_build_script::safety::ScriptSafety) -> Self {
+        match *safety {
+            blaze_build_script::safety::ScriptSafety::VerifiedSafe { closure_proof, .. } => {
+                PublishedSafety::VerifiedSafe { closure_proof }
+            }
+            blaze_build_script::safety::ScriptSafety::MemUnsafeOnly { .. } => {
+                PublishedSafety::MemUnsafeOnly
+            }
+            blaze_build_script::safety::ScriptSafety::NativeFfi { .. } => PublishedSafety::NativeFfi,
         }
     }
 
@@ -1398,7 +1319,8 @@ impl PublishedSafety {
                 let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
                 std::format!("verified-safe {hex}\n")
             }
-            PublishedSafety::AllowlistedUnsafe => std::string::String::from("allowlisted-unsafe\n"),
+            PublishedSafety::MemUnsafeOnly => std::string::String::from("mem-unsafe-only\n"),
+            PublishedSafety::NativeFfi => std::string::String::from("native-ffi\n"),
         }
     }
 }
@@ -1423,8 +1345,6 @@ pub(crate) struct CompileInputs<'a> {
     pub heap: &'static blaze_own::Heap,
     /// Shared command-level lazy C-probe and derived-fact pin holder.
     pub probes: Option<crate::scripts::CommandProbes<'a>>,
-    /// Resolved workspace manifest + CLI unsafe-script allowlist policy (Rules 73/74).
-    pub unsafe_scripts: UnsafeScriptCompilePolicy<'a>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1432,7 +1352,6 @@ struct DepScriptProbes<'a> {
     shared: Option<crate::scripts::CommandProbes<'a>>,
     expected_probes: Option<Hex64>,
     wave: Option<&'a NativeWaveCache>,
-    unsafe_scripts: UnsafeScriptCompilePolicy<'a>,
 }
 
 impl<'a> DepScriptProbes<'a> {
@@ -1441,7 +1360,6 @@ impl<'a> DepScriptProbes<'a> {
             shared: inputs.probes,
             expected_probes: None,
             wave: None,
-            unsafe_scripts: inputs.unsafe_scripts,
         }
     }
 
@@ -1450,7 +1368,6 @@ impl<'a> DepScriptProbes<'a> {
             shared: self.shared,
             expected_probes,
             wave: self.wave,
-            unsafe_scripts: self.unsafe_scripts,
         }
     }
 
@@ -1462,7 +1379,6 @@ impl<'a> DepScriptProbes<'a> {
             shared: self.shared,
             expected_probes: self.expected_probes,
             wave: Some(wave),
-            unsafe_scripts: self.unsafe_scripts,
         }
     }
 }
@@ -2253,13 +2169,9 @@ fn sorted_features_match(unit: &Unit<'_>, want_sorted: &[&str]) -> bool {
 }
 
 /// Typed self-compilation failure so callers can distinguish unsupported native/host requirements
-/// from un-allowlisted `unsafe` closures, transient store errors, and general compiler failures.
+/// from transient store errors and general compiler failures.
 #[derive(Debug)]
 pub(crate) enum SelfCompileError {
-    /// Untrusted closure crate contains forbidden `unsafe`/FFI/asm construct(s) without an
-    /// explicit `[workspace.metadata.blaze.unsafe-scripts]` or `--allow-unsafe-script` grant
-    /// (Rules 73/74).
-    UnsafeNotAllowlisted(blaze_build_script::safety::SafetyRefusal<'static>),
     /// Unsupported native/host feature (e.g., external native C archive or tool dependency not
     /// linked by pure-Rust self-compilation).
     Tier2Unsupported {
@@ -2274,23 +2186,7 @@ pub(crate) enum SelfCompileError {
     Failed(std::string::String),
 }
 
-/// Rule tag attached to [`blaze_drive::Why::Refused`] for un-allowlisted `unsafe` refusals so
-/// `engine_check` stores them as `Class::UnsafeBlocked` and renders them natively via
-/// `blaze-report::frame::unsafe_blocked`.
-pub(crate) const UNSAFE_BLOCKED_RULE: &str = "unsafe-blocked";
-
 impl SelfCompileError {
-    pub(crate) fn is_unsafe_refusal(&self) -> bool {
-        matches!(self, SelfCompileError::UnsafeNotAllowlisted(_))
-    }
-
-    pub(crate) fn unsafe_refusal(&self) -> Option<&blaze_build_script::safety::SafetyRefusal<'static>> {
-        match self {
-            SelfCompileError::UnsafeNotAllowlisted(refusal) => Some(refusal),
-            _ => None,
-        }
-    }
-
     pub(crate) fn is_tier2(&self) -> bool {
         matches!(self, SelfCompileError::Tier2Unsupported { .. })
     }
@@ -2303,7 +2199,6 @@ impl SelfCompileError {
 impl core::fmt::Display for SelfCompileError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SelfCompileError::UnsafeNotAllowlisted(refusal) => core::fmt::Display::fmt(refusal, f),
             SelfCompileError::Tier2Unsupported { module, symbol, detail } => {
                 if symbol.is_empty() {
                     write!(
@@ -2456,14 +2351,10 @@ fn lookup_cached_build_script_module<'a>(
     feats: &[&str],
     host: &str,
     files_digest: Option<&str>,
-    allowlisted: bool,
     alloc: Alloc<'a>,
 ) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
     match script_unit::module_of_native_files(store, name, version, feats, host, files_digest) {
         Ok(Some(record_dir)) => {
-            if !allowlisted && cached_module_is_allowlisted_unsafe(&record_dir) {
-                return Ok(None);
-            }
             let digest = std::fs::read_to_string(record_dir.join("bin-sha256")).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(alloc);
                 let _ = write!(
@@ -2576,11 +2467,6 @@ fn ensure_build_script_unit(
         return Err(SelfCompileError::Failed(msg.as_str().into()));
     }
 
-    let allowlisted = dep_probes.unsafe_scripts.allows_unit(
-        unit.name.as_str(),
-        unit.version.as_str(),
-        blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
-    );
     if let Some(cached) = lookup_cached_build_script_module(
         store,
         unit.name.as_str(),
@@ -2588,7 +2474,6 @@ fn ensure_build_script_unit(
         &feats,
         host,
         files_digest,
-        allowlisted,
         heap.alloc(),
     )? {
         return Ok(std::string::String::from(cached.as_str()));
@@ -2738,22 +2623,6 @@ fn ensure_proc_macro_unit(
         )
     });
     let pm_key = blaze_proc_macro::hook::crate_key(&mod_key);
-    let pm_allowlisted = dep_probes.unsafe_scripts.allows_unit(
-        unit.name.as_str(),
-        unit.version.as_str(),
-        blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
-    );
-    let cached_dir = store.join("proc-macro/modules").join(&mod_key);
-    let existing = match existing {
-        Ok(_) if !pm_allowlisted && cached_module_is_allowlisted_unsafe(&cached_dir) => {
-            Err(blaze_proc_macro::module::ModuleError::Missing {
-                name: identity.package.clone(),
-                version: identity.version.clone(),
-                key: mod_key.clone(),
-            })
-        }
-        other => other,
-    };
     let record = match existing {
         Ok(rec) => rec,
         Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
@@ -3382,27 +3251,6 @@ fn compile_unit_to_native(
         }
     }
 
-    // Fast-fail static zero-`unsafe` preflight BEFORE compiling dep proc-macros, opening or
-    // resolving the host sysroot, running dep build scripts, or running `resolve_kept`
-    // (Rules 16, 73, 74): refuses un-allowlisted unsafe closures in ~5-15 ms with identical
-    // `SafetyRefusal` diagnostics; when preflight passes (or the unit is allowlisted), step 4b
-    // in `compile_unit_in` still runs the authoritative check over `kept_files` before codegen.
-    preflight_verify_closure_safety(
-        cx,
-        store,
-        graph,
-        lock,
-        checkout,
-        members,
-        dep_probes.unsafe_scripts,
-        root_unit,
-        unit_order.as_slice(),
-        mode,
-        heap,
-        &resolve_frame,
-        resolve_erased.bump(),
-    )?;
-
     // Ensure any dependency proc-macro crates are compiled and loaded into a per-compile `ProcMacros` runner.
     let mut dep_pm_records: AVec<
         '_,
@@ -3544,492 +3392,6 @@ fn unit_closure_needs_bstd(graph: &UnitGraph<'_>, unit_order: &[UnitId]) -> bool
                 || u.deps.iter().any(|d| d.name.as_str() == "bstd")
         })
     })
-}
-
-/// Hard cap on source files walked per unit during fast-fail safety preflight (Rule 18).
-const MOST_PREFLIGHT_FILES: usize = 2048;
-
-enum PreflightSource<'a> {
-    Checkout(PathBuf),
-    Pack { view: PackView<'a>, dir: &'a str },
-}
-
-impl<'a> PreflightSource<'a> {
-    fn read_file<'b>(&self, rel: &str, frame: &'b Frame, bump: Bump<'b>) -> Option<&'b str>
-    where
-        'a: 'b,
-    {
-        if !is_safe_checkout_rel(rel) {
-            return None;
-        }
-        match self {
-            PreflightSource::Checkout(pkg_dir) => {
-                let bytes = std::fs::read(pkg_dir.join(rel)).ok()?;
-                let s = core::str::from_utf8(&bytes).ok()?;
-                Some(bump.alloc_str(s))
-            }
-            PreflightSource::Pack { view, dir } => {
-                let full_rel = if dir.is_empty() {
-                    rel.to_owned()
-                } else {
-                    std::format!("{dir}/{rel}")
-                };
-                let entry = view.find_entry(&full_rel)?;
-                let bytes: &'b [u8] = match entry.read_in(frame).ok()? {
-                    FileBytes::Borrowed(b) => b,
-                    FileBytes::Owned(b) => bump.alloc_slice_copy(b.as_slice()),
-                };
-                core::str::from_utf8(bytes).ok()
-            }
-        }
-    }
-}
-
-fn normalize_pkg_rel<'a>(base_dir: &str, rel: &str, bump: Bump<'a>) -> Option<&'a str> {
-    let mut segs: std::vec::Vec<&str> = std::vec::Vec::new();
-    for seg in base_dir.split('/').chain(rel.split('/')) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segs.pop()?;
-            }
-            part => segs.push(part),
-        }
-    }
-    if segs.is_empty() {
-        return None;
-    }
-    let mut joined = std::string::String::new();
-    for (idx, seg) in segs.iter().enumerate() {
-        if idx > 0 {
-            joined.push('/');
-        }
-        joined.push_str(seg);
-    }
-    Some(bump.alloc_str(&joined))
-}
-
-fn strip_outer_attr_inner(raw: &str) -> Option<&str> {
-    let s = raw.trim();
-    let rest = s.strip_prefix("#[")?.strip_suffix(']')?;
-    Some(rest.trim())
-}
-
-fn parse_quoted_str(raw: &str) -> Option<std::string::String> {
-    let s = raw.trim();
-    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-        let mut out = std::string::String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next()? {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Some(out);
-    }
-    if let Some(rest) = s.strip_prefix('r') {
-        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-        let after = rest.get(hashes..)?;
-        let inner = after.strip_prefix('"')?;
-        let mut suffix = std::string::String::with_capacity(1 + hashes);
-        suffix.push('"');
-        for _ in 0..hashes {
-            suffix.push('#');
-        }
-        let body = inner.strip_suffix(suffix.as_str())?;
-        return Some(body.to_owned());
-    }
-    None
-}
-
-fn split_top_level_commas(input: &str) -> std::vec::Vec<&str> {
-    let mut parts = std::vec::Vec::new();
-    let bytes = input.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escape = false;
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                let piece = input[start..i].trim();
-                if !piece.is_empty() {
-                    parts.push(piece);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = input[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
-}
-
-/// Tri-state `#[cfg(...)]` evaluator over known host target atoms and unit features:
-/// - `Some(true)`: definitely active on this host target and feature set.
-/// - `Some(false)`: definitely inactive.
-/// - `None`: depends on an unknown / build-script-defined cfg (skipped conservatively in preflight
-///   so preflight never produces false positives; post-`resolve_kept` step 4b verifies it).
-fn eval_preflight_cfg_expr(expr: &str, features: &[&str]) -> Option<bool> {
-    let expr = expr.trim();
-    if let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
-        let mut saw_unknown = false;
-        for part in split_top_level_commas(inner) {
-            match eval_preflight_cfg_expr(part, features) {
-                Some(false) => return Some(false),
-                Some(true) => {}
-                None => saw_unknown = true,
-            }
-        }
-        return if saw_unknown { None } else { Some(true) };
-    }
-    if let Some(inner) = expr.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
-        let mut saw_unknown = false;
-        for part in split_top_level_commas(inner) {
-            match eval_preflight_cfg_expr(part, features) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => saw_unknown = true,
-            }
-        }
-        return if saw_unknown { None } else { Some(false) };
-    }
-    if let Some(inner) = expr.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
-        return eval_preflight_cfg_expr(inner, features).map(|b| !b);
-    }
-    if let Some((lhs, rhs)) = expr.split_once('=') {
-        let key = lhs.trim();
-        let val = parse_quoted_str(rhs)?;
-        let v = val.as_str();
-        return match key {
-            "feature" => Some(features.contains(&v)),
-            "target_os" => Some(v == std::env::consts::OS),
-            "target_arch" => Some(v == std::env::consts::ARCH),
-            "target_family" => Some(v == std::env::consts::FAMILY),
-            "target_endian" => Some(v == if cfg!(target_endian = "little") { "little" } else { "big" }),
-            "target_pointer_width" => Some(v == if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
-            "target_vendor" => Some(v == if cfg!(target_vendor = "apple") { "apple" } else { "unknown" }),
-            "target_env" => Some(
-                v == if cfg!(target_env = "gnu") {
-                    "gnu"
-                } else if cfg!(target_env = "musl") {
-                    "musl"
-                } else {
-                    ""
-                },
-            ),
-            _ => None,
-        };
-    }
-    match expr {
-        "unix" => Some(cfg!(unix)),
-        "windows" => Some(cfg!(windows)),
-        "debug_assertions" => Some(true),
-        "test" => Some(false),
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-fn preflight_item_cfg_active(
-    outline: &blaze_file_items::Outline<'_>,
-    item: &blaze_surface::Item,
-    text: &str,
-    features: &[&str],
-) -> bool {
-    for attr in outline.attrs(item) {
-        if attr.kind == blaze_surface::AttrKind::Doc || attr.inner {
-            continue;
-        }
-        let Some(body) = strip_outer_attr_inner(item.text(text, attr.range)) else {
-            continue;
-        };
-        if let Some(inner) = body.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')'))
-            && eval_preflight_cfg_expr(inner, features) != Some(true)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn preflight_mod_path_attr(
-    outline: &blaze_file_items::Outline<'_>,
-    item: &blaze_surface::Item,
-    text: &str,
-) -> Option<std::string::String> {
-    for attr in outline.attrs(item) {
-        if attr.kind == blaze_surface::AttrKind::Doc || attr.inner {
-            continue;
-        }
-        let Some(body) = strip_outer_attr_inner(item.text(text, attr.range)) else {
-            continue;
-        };
-        if let Some((lhs, rhs)) = body.split_once('=')
-            && lhs.trim() == "path"
-        {
-            return parse_quoted_str(rhs);
-        }
-    }
-    None
-}
-
-fn preflight_collect_unit_files<'a>(
-    source: &PreflightSource<'a>,
-    root_rel: &str,
-    edition: Edition,
-    features: &[&str],
-    frame: &'a Frame,
-    bump: Bump<'a>,
-    alloc: Alloc<'a>,
-) -> &'a [blaze_build_script::safety::ClosureFile<'a>] {
-    let norm_root = root_rel.trim_start_matches("./");
-    let Some(root_norm) = normalize_pkg_rel("", norm_root, bump) else {
-        return &[];
-    };
-    let mut visited: std::collections::BTreeSet<&'a str> = std::collections::BTreeSet::new();
-    let mut queue: std::collections::VecDeque<(&'a str, bool)> = std::collections::VecDeque::new();
-    let mut out: OwnVec<blaze_build_script::safety::ClosureFile<'a>, Bump<'a>> = OwnVec::new_in(bump);
-    visited.insert(root_norm);
-    queue.push_back((root_norm, true));
-
-    while let Some((file_rel, is_root)) = queue.pop_front() {
-        if out.len() >= MOST_PREFLIGHT_FILES {
-            break;
-        }
-        let Some(text) = source.read_file(file_rel, frame, bump) else {
-            continue;
-        };
-        out.push(blaze_build_script::safety::ClosureFile { path: file_rel, source: text });
-
-        let outline = blaze_file_items::outline_auto_extensions(
-            text,
-            edition,
-            blaze_file_items::Bodies::Skipped,
-            alloc,
-        );
-        let file_dir = file_rel.rsplit_once('/').map_or("", |(d, _)| d);
-        let file_name = file_rel.rsplit_once('/').map_or(file_rel, |(_, f)| f);
-        let base_mod_dir: std::string::String = if is_root || file_name == "mod.rs" {
-            file_dir.to_owned()
-        } else {
-            let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-            if file_dir.is_empty() {
-                stem.to_owned()
-            } else {
-                std::format!("{file_dir}/{stem}")
-            }
-        };
-
-        let mut mod_stack: std::vec::Vec<(Option<blaze_surface::ItemIndex>, std::string::String)> =
-            std::vec![(None, base_mod_dir)];
-        while let Some((parent, cur_dir)) = mod_stack.pop() {
-            for (idx, item) in outline.children(parent) {
-                let blaze_surface::ItemDetail::Mod { inline, .. } = item.detail else {
-                    continue;
-                };
-                if !preflight_item_cfg_active(&outline, item, text, features) {
-                    continue;
-                }
-                let Some(name_range) = item.name else {
-                    continue;
-                };
-                let raw_name = item.text(text, name_range);
-                let mod_name = raw_name.strip_prefix("r#").unwrap_or(raw_name);
-                if inline {
-                    let next_dir = if let Some(explicit) = preflight_mod_path_attr(&outline, item, text) {
-                        if cur_dir.is_empty() {
-                            explicit
-                        } else {
-                            std::format!("{cur_dir}/{explicit}")
-                        }
-                    } else if cur_dir.is_empty() {
-                        mod_name.to_owned()
-                    } else {
-                        std::format!("{cur_dir}/{mod_name}")
-                    };
-                    mod_stack.push((Some(idx), next_dir));
-                    continue;
-                }
-                let mut candidates: std::vec::Vec<&'a str> = std::vec::Vec::new();
-                if let Some(explicit) = preflight_mod_path_attr(&outline, item, text) {
-                    // Explicit `#[path = "..."]` resolves relative to the declaring file's directory
-                    // for top-level `mod`s, or the enclosing inline `mod`'s directory.
-                    let rel_base = if parent.is_none() { file_dir } else { cur_dir.as_str() };
-                    if let Some(cand) = normalize_pkg_rel(rel_base, &explicit, bump) {
-                        candidates.push(cand);
-                    }
-                } else {
-                    if let Some(cand) = normalize_pkg_rel(&cur_dir, &std::format!("{mod_name}.rs"), bump) {
-                        candidates.push(cand);
-                    }
-                    if let Some(cand) = normalize_pkg_rel(&cur_dir, &std::format!("{mod_name}/mod.rs"), bump) {
-                        candidates.push(cand);
-                    }
-                }
-                for cand in candidates {
-                    if !visited.contains(cand) && source.read_file(cand, frame, bump).is_some() {
-                        visited.insert(cand);
-                        queue.push_back((cand, false));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    out.sort_unstable_by_key(|f| f.path);
-    out.into_bump_slice()
-}
-
-/// Fast-fail closure safety preflight run BEFORE dep proc-macros, host sysroot loading/resolution,
-/// dep build scripts, or `resolve_kept`: scans active `.rs` files in the untrusted closure in
-/// ~5-15 ms so un-allowlisted unsafe closures fail immediately with PR #2943's rich `SafetyRefusal`
-/// instead of burning seconds on sysroot/resolve work.
-#[expect(clippy::too_many_arguments, reason = "fast-fail safety preflight over graph, lock, checkout, members, policy, and unit order")]
-fn preflight_verify_closure_safety<'a>(
-    cx: &bstd::cx::Cx,
-    store: &Path,
-    graph: &'a UnitGraph<'a>,
-    lock: &'a Lock<'a>,
-    checkout: &'a blaze_proc_macro::script_sandbox::RealRoot,
-    members: &[(LockId, &str, blaze_world::PathKind)],
-    unsafe_scripts: UnsafeScriptCompilePolicy<'_>,
-    root_unit: UnitId,
-    unit_order: &[UnitId],
-    mode: CompileMode,
-    heap: &'static blaze_own::Heap,
-    frame: &'a Frame,
-    bump: Bump<'a>,
-) -> Result<(), SelfCompileError> {
-    let _span = cx.span("native compile: preflight_verify_closure_safety");
-    let (safety_kind, target_kind) = match mode {
-        CompileMode::BuildScript => (
-            blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
-            blaze_build_script::safety::TargetKind::BuildScript,
-        ),
-        CompileMode::ProcMacro => (
-            blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
-            blaze_build_script::safety::TargetKind::ProcMacro,
-        ),
-    };
-    let root_package = graph.units.get(root_unit.index()).map(|u| u.package);
-    let (script_package, script_version) = graph
-        .units
-        .get(root_unit.index())
-        .map_or(("<unknown>", "0.0.0"), |u| (u.name.as_str(), u.version.as_str()));
-    // If the root script/proc-macro package is already explicitly allowlisted, preflight can
-    // never refuse — skip directly to compilation (step 4b still runs to mint the sealed proof).
-    if unsafe_scripts.allows_unit(script_package, script_version, safety_kind) {
-        return Ok(());
-    }
-
-    let alloc = bump.alloc();
-    let needs_packs = unit_order.iter().any(|&uid| {
-        graph.units.get(uid.index()).is_some_and(|u| {
-            !members.iter().any(|(id, _, _)| *id == u.package)
-        })
-    });
-    let mut store_sources = if needs_packs {
-        let pack_dir = PackDir { folder: store.join("sources"), frame };
-        Some(
-            StoreSources::new(lock, pack_dir, PackView::open_source_put, alloc)
-                .map_err(|e| std::format!("opening fetched sources store for safety preflight: {e}"))?,
-        )
-    } else {
-        None
-    };
-
-    let mut closure_crates: OwnVec<blaze_build_script::safety::ClosureCrate<'_>, Bump<'_>> =
-        OwnVec::with_capacity_in(unit_order.len(), bump);
-    for &uid in unit_order {
-        let Some(u) = graph.units.get(uid.index()) else {
-            continue;
-        };
-        // Exact same `build.rs`-only filter as step 4b: never audit a runtime `Lib` unit of the
-        // root package (e.g., `pcre2-sys`'s `src/lib.rs` / `src/bindings.rs`).
-        if mode == CompileMode::BuildScript
-            && uid != root_unit
-            && root_package == Some(u.package)
-            && u.kind != UnitKind::BuildScript
-        {
-            continue;
-        }
-        let source = if let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == u.package) {
-            let pkg_dir = if dir.is_empty() {
-                checkout.path().to_path_buf()
-            } else {
-                checkout.path().join(dir)
-            };
-            PreflightSource::Checkout(pkg_dir)
-        } else if let Some(sources) = store_sources.as_mut() {
-            let Ok((view, dir)) = sources.files(u.package) else {
-                continue;
-            };
-            let dir_s: &'a str = bump.alloc_str(dir.as_str());
-            PreflightSource::Pack { view, dir: dir_s }
-        } else {
-            continue;
-        };
-        let mut feats: OwnVec<&str, Bump<'_>> = OwnVec::with_capacity_in(u.features.len(), bump);
-        for f in u.features.iter() {
-            feats.push(f.as_str());
-        }
-        let files = preflight_collect_unit_files(
-            &source,
-            u.root.as_str(),
-            syntax_edition(u.edition),
-            feats.as_slice(),
-            frame,
-            bump,
-            alloc,
-        );
-        closure_crates.push(blaze_build_script::safety::ClosureCrate {
-            package: u.name.as_str(),
-            version: u.version.as_str(),
-            crate_name: u.crate_name.as_str(),
-            files,
-        });
-    }
-
-    let allowlist_grants = unsafe_scripts.to_safety_grants(safety_kind, alloc);
-    let safety_input = blaze_build_script::safety::ClosureSafetyInput {
-        target_kind,
-        script_package,
-        script_version,
-        crates: closure_crates.as_slice(),
-        untrusted_count: closure_crates.len(),
-        allowlist: allowlist_grants.as_slice(),
-    };
-    let _ = blaze_build_script::safety::verify_closure_safety(&safety_input, heap.alloc())
-        .map_err(SelfCompileError::UnsafeNotAllowlisted)?;
-    Ok(())
 }
 
 fn compute_native_unit_keys<'a>(
@@ -4717,17 +4079,12 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let crate_names_slice: &'a [&'a str] = crate_names.into_bump_slice();
     let lang_crates_slice: &'a [usize] = lang_crates.into_bump_slice();
 
-    // 4b. Static zero-`unsafe` closure verification across all untrusted crates `0..unit_order.len()`
-    //     (Rules 73/74: verify-once, sealed `ScriptSafety` proof before codegen or execution).
-    let (safety_kind, target_kind) = match mode {
-        CompileMode::BuildScript => (
-            blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
-            blaze_build_script::safety::TargetKind::BuildScript,
-        ),
-        CompileMode::ProcMacro => (
-            blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
-            blaze_build_script::safety::TargetKind::ProcMacro,
-        ),
+    // 4b. Static safety tier classification across all untrusted crates `0..unit_order.len()`
+    //     (Rules 9, 73, 74): selects `VerifiedSafe` (in-process fast path), `MemUnsafeOnly`
+    //     (OS-confined worker / traced child), or `NativeFfi` (OS-confined worker / hermetic jail).
+    let target_kind = match mode {
+        CompileMode::BuildScript => blaze_build_script::safety::TargetKind::BuildScript,
+        CompileMode::ProcMacro => blaze_build_script::safety::TargetKind::ProcMacro,
     };
     let root_package = graph.units.get(root_unit.index()).map(|u| u.package);
     let (script_package, script_version) = graph
@@ -4740,7 +4097,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         let Some(u) = graph.units.get(uid.index()) else {
             continue;
         };
-        // When auditing a `BuildScript`, scan ONLY the build-script root unit (`build.rs` & its
+        // When classifying a `BuildScript`, scan ONLY the build-script root unit (`build.rs` & its
         // resolved `mod` files) plus actual `build-dependencies` — never a runtime `Lib` unit of
         // the root package (e.g., `pcre2-sys`'s `src/lib.rs` / `src/bindings.rs`).
         if mode == CompileMode::BuildScript
@@ -4763,17 +4120,14 @@ fn compile_unit_in<'a, 'tc: 'a>(
             files: cfiles.into_bump_slice(),
         });
     }
-    let allowlist_grants = dep_probes.unsafe_scripts.to_safety_grants(safety_kind, alloc);
     let safety_input = blaze_build_script::safety::ClosureSafetyInput {
         target_kind,
         script_package,
         script_version,
         crates: closure_crates.as_slice(),
         untrusted_count: closure_crates.len(),
-        allowlist: allowlist_grants.as_slice(),
     };
-    let safety_proof = blaze_build_script::safety::verify_closure_safety(&safety_input, heap.alloc())
-        .map_err(SelfCompileError::UnsafeNotAllowlisted)?;
+    let safety_proof = blaze_build_script::safety::verify_closure_safety(&safety_input);
     let is_verified_safe = safety_proof.is_verified_safe();
     let published_safety = PublishedSafety::from_proof(&safety_proof);
 
@@ -6954,43 +6308,14 @@ mod tests {
     }
 
     #[test]
-    fn published_safety_marker_formats_verified_and_allowlisted_deterministically() {
+    fn published_safety_marker_formats_all_tiers_deterministically() {
         let verified = PublishedSafety::VerifiedSafe { closure_proof: ContentId([0xab; 32]) };
         let marker = verified.format_marker();
         assert!(marker.starts_with("verified-safe "));
         assert_eq!(marker.trim().len(), "verified-safe ".len() + 64);
 
-        let allowlisted = PublishedSafety::AllowlistedUnsafe;
-        assert_eq!(allowlisted.format_marker(), "allowlisted-unsafe\n");
-    }
-
-    #[test]
-    fn preflight_cfg_eval_handles_features_host_and_unknown_conservatively() {
-        use super::eval_preflight_cfg_expr;
-
-        let feats = ["default", "derive"];
-        assert_eq!(eval_preflight_cfg_expr(r#"feature = "derive""#, &feats), Some(true));
-        assert_eq!(eval_preflight_cfg_expr(r#"feature = "alloc""#, &feats), Some(false));
-        assert_eq!(eval_preflight_cfg_expr(r#"not(feature = "alloc")"#, &feats), Some(true));
-        assert_eq!(
-            eval_preflight_cfg_expr(r#"all(feature = "derive", not(test))"#, &feats),
-            Some(true)
-        );
-        assert_eq!(
-            eval_preflight_cfg_expr(r#"any(feature = "alloc", feature = "derive")"#, &feats),
-            Some(true)
-        );
-        // Unknown build-script cfgs evaluate to `None` (neither true nor false) so preflight
-        // skips conditionally-included modules conservatively instead of risking false positives.
-        assert_eq!(eval_preflight_cfg_expr("has_atomic_u64", &feats), None);
-        assert_eq!(
-            eval_preflight_cfg_expr(r#"all(feature = "derive", has_atomic_u64)"#, &feats),
-            None
-        );
-        assert_eq!(
-            eval_preflight_cfg_expr(r#"all(feature = "alloc", has_atomic_u64)"#, &feats),
-            Some(false)
-        );
+        assert_eq!(PublishedSafety::MemUnsafeOnly.format_marker(), "mem-unsafe-only\n");
+        assert_eq!(PublishedSafety::NativeFfi.format_marker(), "native-ffi\n");
     }
 
     #[test]

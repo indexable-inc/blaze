@@ -162,20 +162,6 @@ pin = "pins/llvm.json"
 env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
 
-# Audited build scripts and proc macros whose dependency closures use `unsafe` (memory-only syn/
-# proc-macro2 or native C/SIMD/producer build scripts). Every third-party entry is pinned to its
-# exact Cargo.lock version and scoped to its execution surface (`build-script` or `proc-macro`).
-[workspace.metadata.blaze.unsafe-scripts]
-asn1-rs-derive = { version = "0.6.0", reason = "audited memory-only dev-dep proc-macro over syn/synstructure/proc-macro2 (rcgen/x509-parser tests)", kind = "proc-macro" }
-asn1-rs-impl = { version = "0.2.0", reason = "audited memory-only dev-dep proc-macro over syn/proc-macro2 (rcgen/x509-parser tests)", kind = "proc-macro" }
-blake3 = { version = "1.8.9", reason = "audited dev-dep reference build script using cc to compile C/NEON SIMD (blaze-blake3 differential tests)", kind = "build-script" }
-blaze-cli = { reason = "workspace build.rs uses blaze-producers/blaze-own/blaze-sys/blaze-blake3 to compute compiler-stage source-closure digests (stage_producers.rs)", kind = "build-script" }
-blaze-emit = { reason = "workspace build.rs uses blaze-blake3 SIMD to verify committed table/arm64.bztab against table/arm64.json", kind = "build-script" }
-displaydoc = { version = "0.2.7", reason = "audited memory-only dev-dep proc-macro over syn/proc-macro2 (rcgen/x509-parser tests)", kind = "proc-macro" }
-ring = { version = "0.17.14", reason = "audited crypto build script using cc/shlex/find-msvc-tools to compile vendored C and assembly kernels", kind = "build-script" }
-serde_derive = { version = "1.0.229", reason = "audited memory-only proc-macro over syn/proc-macro2/unicode-ident (0 FFI)", kind = "proc-macro" }
-thiserror-impl = { version = "2.0.21", reason = "audited memory-only proc-macro over syn/proc-macro2/unicode-ident (0 FFI)", kind = "proc-macro" }
-
 [workspace.package]
 version = "0.0.0"
 rust-version = "1.101"

@@ -43,13 +43,19 @@ use blaze_own::Alloc;
 use bstd::sync::PublishOnce;
 
 use crate::{
+    confined_worker::{ConfinedWorkerPool, WORKER_EXPAND_DEADLINE},
     hook::AtomicList,
-    module::{Exported, ModuleRecord, sha256_hex},
+    module::{Exported, ModuleRecord, SAFETY_MARKER_FILE, sha256_hex},
     package_env::EnvRefused,
     parts::{Clock, Part, Parts},
     sandbox::{Package, Sandbox},
     server::{Outcome, ProduceError, Server, ServerError, ServerLimits, Tracked},
     vfs::{Errno, Stop},
+};
+
+pub use crate::{
+    confined_worker::{SandboxError, is_worker_invocation, maybe_run_worker_and_exit, run_worker_main},
+    module::ProcMacroExecTier,
 };
 
 /// Stack budget used for worker threads that load/expand proc macros.
@@ -128,6 +134,9 @@ pub enum RuntimeError {
     Spawn(std::io::Error),
     /// The module's shared library could not be read or did not match its recorded SHA-256 digest.
     Wasm(crate::module::ModuleError),
+    /// OS confinement for a [`ProcMacroExecTier::ConfinedWorker`] module could not be established
+    /// (Rules 3 & 9: never silently falls back to unconfined in-process execution).
+    Sandbox(SandboxError),
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -143,6 +152,7 @@ impl core::fmt::Display for RuntimeError {
             RuntimeError::Wait { module, waited } => write!(f, "the module of {module} was still being loaded by another worker after {waited:?}"),
             RuntimeError::Spawn(error) => write!(f, "a thread to load proc-macro modules could not be started: {error}"),
             RuntimeError::Wasm(error) => write!(f, "a proc-macro module's library could not be verified: {error}"),
+            RuntimeError::Sandbox(error) => write!(f, "{error}"),
         }
     }
 }
@@ -276,12 +286,23 @@ const fn dlopen_flags() -> core::ffi::c_int {
     blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
 }
 
-/// A native proc-macro shared library loaded via `dlopen` + `dlsym`, ready to expand directly
-/// in-process on any worker thread.
+/// Execution backend backing a [`Loaded`] proc-macro module.
+enum LoadedBackend {
+    /// Zero-`unsafe` verified closure: `dlopen` + `dlsym` directly in-process (~2 ns overhead).
+    InProcVerifiedSafe {
+        _lib: NativeLib,
+        expand: NativeExpandFn,
+        decls_ptr: *const c_void,
+    },
+    /// Reserved slot for Lean-4 SFI-verified in-process executor (Batch #14 Car #1).
+    InProcSfiVerified,
+    /// Pooled per-module OS-confined worker child process over FD 4 (Seatbelt / Landlock+seccomp).
+    ConfinedWorker(ConfinedWorkerPool),
+}
+
+/// A verified proc-macro module ready to expand on its selected [`ProcMacroExecTier`].
 pub struct Loaded {
-    _lib: NativeLib,
-    expand: NativeExpandFn,
-    decls_ptr: *const c_void,
+    backend: LoadedBackend,
     /// The crate, `name version`, for errors.
     pub crate_name: String,
     /// Whether this load compiled the module (always `false` for pre-compiled native `.dylib`/`.so`).
@@ -291,15 +312,28 @@ pub struct Loaded {
     pub load_time: Duration,
 }
 
-// SAFETY: `Loaded` holds an owned `NativeLib` (`Send + Sync`), an immutable `NativeExpandFn`
-// function pointer, and an immutable `decls_ptr` pointing to the library's static proc-macro
-// declarations table which remains valid for the lifetime of `_lib`.
+impl Loaded {
+    /// The execution tier selected upfront for this module from `<dir>/safety`.
+    pub fn tier(&self) -> ProcMacroExecTier {
+        match &self.backend {
+            LoadedBackend::InProcVerifiedSafe { .. } => ProcMacroExecTier::InProcVerifiedSafe,
+            LoadedBackend::InProcSfiVerified => ProcMacroExecTier::InProcSfiVerified,
+            LoadedBackend::ConfinedWorker(_) => ProcMacroExecTier::ConfinedWorker,
+        }
+    }
+}
+
+// SAFETY: `LoadedBackend::InProcVerifiedSafe` holds an owned `NativeLib` (`Send + Sync`), an
+// immutable `NativeExpandFn`, and an immutable `decls_ptr` valid for `_lib`'s lifetime;
+// `LoadedBackend::ConfinedWorker` holds a `ConfinedWorkerPool` guarded by `blaze_core::lock::Lock`.
 unsafe impl Send for Loaded {}
-// SAFETY: Concurrent worker threads may safely call `Loaded::expand` in parallel; each call uses
-// its own stack-local `CallContext`, `Server`, and `Sandbox`.
+// SAFETY: Concurrent worker threads may safely call `Runtime::expand` in parallel; each call uses
+// its own stack-local `CallContext` / `Server` / `Sandbox` (or checks out an exclusive pooled
+// confined worker child).
 unsafe impl Sync for Loaded {}
 
-/// The direct in-process native proc-macro runtime caching each `dlopen`ed module once per key.
+/// The native proc-macro runtime caching each verified module once per key, routing
+/// `VerifiedSafe` modules in-process and `unsafe` modules to pooled OS-confined workers.
 pub struct Runtime {
     code_id: String,
     /// Loaded modules keyed by `ModuleRecord::key` (wait-free reads, lock-free insert).
@@ -308,12 +342,15 @@ pub struct Runtime {
     compiles: AtomicU64,
     /// Cumulative compile time in nanoseconds (0 for direct native `dlopen`).
     compile_ns: AtomicU64,
-    /// Count of native shared libraries loaded directly via `dlopen`.
+    /// Count of native shared libraries loaded.
     taken: AtomicU64,
     /// Per-phase expansion timing ([`Runtime::timed`] gives the clock).
     parts: Parts,
     /// Heap each call's [`Server`] lexes in (D102).
     heap: &'static blaze_own::Heap,
+    /// Optional explicit worker executable path for [`ProcMacroExecTier::ConfinedWorker`]
+    /// (defaults to `std::env::current_exe()`).
+    worker_exe: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -387,7 +424,15 @@ impl Runtime {
             taken: AtomicU64::new(0),
             parts: Parts::counted(),
             heap,
+            worker_exe: None,
         })
+    }
+
+    /// Overrides the worker executable spawned for [`ProcMacroExecTier::ConfinedWorker`] modules
+    /// (defaults to `std::env::current_exe()`).
+    pub fn with_worker_exe(mut self, worker_exe: PathBuf) -> Self {
+        self.worker_exe = Some(worker_exe);
+        self
     }
 
     /// Creates a runtime with [`Settings::standard`], its calls' parts timed by `clock`.
@@ -582,10 +627,6 @@ impl Runtime {
             }));
         }
 
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| compile(format!("{}: path contains interior NUL byte", path.display())))?;
-        let c_expand = CString::new("blaze_proc_macro_expand")
-            .map_err(|_| compile("invalid expand symbol name".to_owned()))?;
         let decls_name = module.decls.trim();
         if decls_name.is_empty() {
             return Err(compile("module record has an empty `decls` symbol name".to_owned()));
@@ -593,48 +634,81 @@ impl Runtime {
         let c_decls = CString::new(decls_name)
             .map_err(|_| compile(format!("decls symbol `{decls_name}` contains interior NUL byte")))?;
 
-        // SAFETY: Clear any stale thread-local `dlerror`, then call `dlopen` on a NUL-terminated
-        // verified native shared library path with `RTLD_LOCAL | RTLD_NOW`.
-        let handle = unsafe {
-            let _ = blaze_sys::posix::thread::dlerror();
-            blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags())
-        };
-        if handle.is_null() {
-            let err = last_dlerror();
-            return Err(compile(format!("dlopen({}) failed: {err}", path.display())));
-        }
-        let lib = NativeLib { handle };
+        let tier = module.exec_tier().map_err(|error| RuntimeError::Io {
+            path: module.dir.join(SAFETY_MARKER_FILE),
+            error,
+        })?;
 
-        // SAFETY: `lib.handle` is a live `dlopen` handle and `c_expand` is NUL-terminated.
-        let expand_sym = unsafe {
-            let _ = blaze_sys::posix::thread::dlerror();
-            blaze_sys::posix::thread::dlsym(lib.handle, c_expand.as_ptr())
-        };
-        if expand_sym.is_null() {
-            let err = last_dlerror();
-            return Err(compile(format!("dlsym(blaze_proc_macro_expand) in {} failed: {err}", path.display())));
-        }
+        let backend = match tier {
+            ProcMacroExecTier::InProcVerifiedSafe => {
+                let c_path = CString::new(path.as_os_str().as_bytes())
+                    .map_err(|_| compile(format!("{}: path contains interior NUL byte", path.display())))?;
+                let c_expand = CString::new("blaze_proc_macro_expand")
+                    .map_err(|_| compile("invalid expand symbol name".to_owned()))?;
 
-        // SAFETY: `lib.handle` is a live `dlopen` handle and `c_decls` is NUL-terminated.
-        let decls_sym = unsafe {
-            let _ = blaze_sys::posix::thread::dlerror();
-            blaze_sys::posix::thread::dlsym(lib.handle, c_decls.as_ptr())
-        };
-        if decls_sym.is_null() {
-            let err = last_dlerror();
-            return Err(compile(format!("dlsym({decls_name}) in {} failed: {err}", path.display())));
-        }
+                // SAFETY: Clear any stale thread-local `dlerror`, then call `dlopen` on a
+                // NUL-terminated verified zero-`unsafe` shared library path with `RTLD_LOCAL | RTLD_NOW`.
+                let handle = unsafe {
+                    let _ = blaze_sys::posix::thread::dlerror();
+                    blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags())
+                };
+                if handle.is_null() {
+                    let err = last_dlerror();
+                    return Err(compile(format!("dlopen({}) failed: {err}", path.display())));
+                }
+                let lib = NativeLib { handle };
 
-        // SAFETY: `dlsym` returned a non-null symbol address for `blaze_proc_macro_expand` from
-        // the verified native proc-macro shared library compiled against the `NativeExpandFn` ABI.
-        let expand: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
-        let decls_ptr: *const c_void = decls_sym.cast_const();
+                // SAFETY: `lib.handle` is a live `dlopen` handle and `c_expand` is NUL-terminated.
+                let expand_sym = unsafe {
+                    let _ = blaze_sys::posix::thread::dlerror();
+                    blaze_sys::posix::thread::dlsym(lib.handle, c_expand.as_ptr())
+                };
+                if expand_sym.is_null() {
+                    let err = last_dlerror();
+                    return Err(compile(format!("dlsym(blaze_proc_macro_expand) in {} failed: {err}", path.display())));
+                }
+
+                // SAFETY: `lib.handle` is a live `dlopen` handle and `c_decls` is NUL-terminated.
+                let decls_sym = unsafe {
+                    let _ = blaze_sys::posix::thread::dlerror();
+                    blaze_sys::posix::thread::dlsym(lib.handle, c_decls.as_ptr())
+                };
+                if decls_sym.is_null() {
+                    let err = last_dlerror();
+                    return Err(compile(format!("dlsym({decls_name}) in {} failed: {err}", path.display())));
+                }
+
+                // SAFETY: `dlsym` returned a non-null symbol address for `blaze_proc_macro_expand`
+                // from the verified native proc-macro shared library compiled against `NativeExpandFn`.
+                let expand: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
+                let decls_ptr: *const c_void = decls_sym.cast_const();
+                LoadedBackend::InProcVerifiedSafe { _lib: lib, expand, decls_ptr }
+            }
+            ProcMacroExecTier::InProcSfiVerified => LoadedBackend::InProcSfiVerified,
+            ProcMacroExecTier::ConfinedWorker => {
+                let worker_exe = match &self.worker_exe {
+                    Some(exe) => exe.clone(),
+                    None => std::env::current_exe().map_err(|e| {
+                        RuntimeError::Sandbox(SandboxError::WorkerExe {
+                            module: crate_name.clone(),
+                            why: e.to_string(),
+                        })
+                    })?,
+                };
+                let pool = ConfinedWorkerPool::new(
+                    crate_name.clone(),
+                    worker_exe,
+                    path,
+                    decls_name.to_owned(),
+                )
+                .map_err(RuntimeError::Sandbox)?;
+                LoadedBackend::ConfinedWorker(pool)
+            }
+        };
 
         self.taken.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Loaded {
-            _lib: lib,
-            expand,
-            decls_ptr,
+            backend,
             crate_name,
             compiled: false,
             code_bytes,
@@ -693,25 +767,26 @@ fn private_dir(dir: &Path) -> Result<u32, RuntimeError> {
     Ok(meta.uid())
 }
 
-/// Stack-local state referenced by [`BlazePmHostCallbacks::ctx`] during one in-process expansion.
-struct CallContext {
-    server: Server,
-    sandbox: Sandbox,
-    output_limit: usize,
+/// Stack-local state referenced by [`BlazePmHostCallbacks::ctx`] during one in-process expansion
+/// or driven over FD 4 by [`ConfinedWorkerPool::expand`].
+pub(crate) struct CallContext {
+    pub(crate) server: Server,
+    pub(crate) sandbox: Sandbox,
+    pub(crate) output_limit: usize,
     /// Reply buffer filled by `host_dispatch` and drained by `host_reply`.
-    reply: Vec<u8>,
+    pub(crate) reply: Vec<u8>,
     /// Reply buffer filled by `host_comptime_frame`, kept live until the next `comptime_frame`
     /// call (matching `blaze_comptime_sys::c_export::InprocFrameFn`).
-    comptime_reply: blaze_own::AVec<'static, u8>,
+    pub(crate) comptime_reply: blaze_own::AVec<'static, u8>,
     /// Final expansion output frame written once by `host_output`.
-    output: Option<Vec<u8>>,
+    pub(crate) output: Option<Vec<u8>>,
     /// First fatal host-side stop recorded during the call.
-    stop: Option<Stop>,
-    server_error: Option<ServerError>,
-    over_output: bool,
-    requests: u64,
-    clock: Option<Clock>,
-    bridge_nanos: u64,
+    pub(crate) stop: Option<Stop>,
+    pub(crate) server_error: Option<ServerError>,
+    pub(crate) over_output: bool,
+    pub(crate) requests: u64,
+    pub(crate) clock: Option<Clock>,
+    pub(crate) bridge_nanos: u64,
 }
 
 impl CallContext {
@@ -755,6 +830,47 @@ unsafe fn write_sized_reply(ctx: &mut CallContext, into: *mut u8, capacity: usiz
     n
 }
 
+/// Shared bridge dispatch handler used by both in-process `host_dispatch` and confined worker IPC.
+pub(crate) fn dispatch_from_host(ctx: &mut CallContext, req: &[u8]) -> usize {
+    if ctx.stop.is_some() {
+        ctx.reply.clear();
+        return 0;
+    }
+    ctx.requests += 1;
+    let clock = ctx.clock;
+    let at = clock.map_or(0, |c| c());
+    let served = ctx.server.dispatch(req, &mut ctx.reply);
+    if let Some(c) = clock {
+        ctx.bridge_nanos += c().saturating_sub(at);
+    }
+    match served {
+        Ok(()) => ctx.reply.len(),
+        Err(error) => {
+            ctx.server_error = Some(error);
+            ctx.stop = Some(Stop(error.to_string()));
+            ctx.reply.clear();
+            0
+        }
+    }
+}
+
+/// Shared output frame handler used by both in-process `host_output` and confined worker IPC.
+pub(crate) fn output_from_host(ctx: &mut CallContext, slice: &[u8]) {
+    if ctx.stop.is_some() {
+        return;
+    }
+    if ctx.output.is_some() {
+        ctx.stop = Some(Stop("gave its output twice".to_owned()));
+        return;
+    }
+    if slice.len() > ctx.output_limit {
+        ctx.over_output = true;
+        ctx.stop = Some(Stop(format!("gave {} bytes of output, more than its {}", slice.len(), ctx.output_limit)));
+        return;
+    }
+    ctx.output = Some(slice.to_vec());
+}
+
 /// `BlazePmHostCallbacks::dispatch` trampoline.
 unsafe extern "C" fn host_dispatch(ctx_ptr: *mut u8, request: *const u8, len: usize) -> usize {
     if ctx_ptr.is_null() {
@@ -780,22 +896,7 @@ unsafe extern "C" fn host_dispatch(ctx_ptr: *mut u8, request: *const u8, len: us
         } else {
             unsafe { core::slice::from_raw_parts(request, len) }
         };
-        ctx.requests += 1;
-        let clock = ctx.clock;
-        let at = clock.map_or(0, |c| c());
-        let served = ctx.server.dispatch(req, &mut ctx.reply);
-        if let Some(c) = clock {
-            ctx.bridge_nanos += c().saturating_sub(at);
-        }
-        match served {
-            Ok(()) => ctx.reply.len(),
-            Err(error) => {
-                ctx.server_error = Some(error);
-                ctx.stop = Some(Stop(error.to_string()));
-                ctx.reply.clear();
-                0
-            }
-        }
+        dispatch_from_host(ctx, req)
     }));
     match res {
         Ok(n) => n,
@@ -845,15 +946,6 @@ unsafe extern "C" fn host_output(ctx_ptr: *mut u8, bytes: *const u8, len: usize)
         if ctx.stop.is_some() {
             return;
         }
-        if ctx.output.is_some() {
-            ctx.stop = Some(Stop("gave its output twice".to_owned()));
-            return;
-        }
-        if len > ctx.output_limit {
-            ctx.over_output = true;
-            ctx.stop = Some(Stop(format!("gave {len} bytes of output, more than its {}", ctx.output_limit)));
-            return;
-        }
         if len > 0 && bytes.is_null() {
             ctx.stop = Some(Stop("null output buffer passed to host output".to_owned()));
             return;
@@ -865,7 +957,7 @@ unsafe extern "C" fn host_output(ctx_ptr: *mut u8, bytes: *const u8, len: usize)
         } else {
             unsafe { core::slice::from_raw_parts(bytes, len) }
         };
-        ctx.output = Some(slice.to_vec());
+        output_from_host(ctx, slice);
     }));
     if let Err(payload) = res {
         ctx.record_panic(payload);
@@ -955,6 +1047,177 @@ fn write_comptime_answer(ctx: &mut CallContext, answer: &blaze_comptime::Answer<
     Ok(())
 }
 
+/// Shared `blaze-comptime` wire frame handler used by both in-process `host_comptime_frame`
+/// and confined worker IPC (`confined_worker.rs`), tracking every `open`/`stat`/`read_dir`/
+/// `getcwd`/`getenv` read through [`CallContext::sandbox`] with exact digests (Rule 21 & Rule 30).
+///
+/// On return `0`, the encoded reply frame (if any) sits in `ctx.comptime_reply`. On `-1`, the
+/// frame was refused and any fatal stop is recorded in `ctx.stop` / `ctx.sandbox`.
+pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::ffi::c_int {
+    use blaze_comptime::{
+        Answer, Call, FileKind, PROTOCOL, SysError, Want, WireLimits, Words,
+        wire::{read_call, split_frame},
+    };
+    use crate::sandbox::{ComptimeFound, ComptimeWant};
+
+    if ctx.stop.is_some() || ctx.sandbox.env_refused.is_some() || ctx.sandbox.refused.is_some() {
+        return -1;
+    }
+    let body = match split_frame(req, WireLimits::SHIPPED) {
+        Ok(Some((body, consumed))) if consumed == req.len() => body,
+        Ok(Some(_)) => {
+            ctx.stop.get_or_insert_with(|| Stop("trailing bytes in comptime_frame request".to_owned()));
+            return -1;
+        }
+        Ok(None) => {
+            ctx.stop.get_or_insert_with(|| Stop("truncated frame passed to host comptime_frame".to_owned()));
+            return -1;
+        }
+        Err(err) => {
+            ctx.stop.get_or_insert_with(|| Stop(format!("invalid comptime_frame header: {err:?}")));
+            return -1;
+        }
+    };
+    let call = match read_call(body, WireLimits::SHIPPED) {
+        Ok(call) => call,
+        Err(err) => {
+            ctx.stop.get_or_insert_with(|| Stop(format!("invalid comptime_frame call: {err:?}")));
+            return -1;
+        }
+    };
+
+    let wrote = match call {
+        Call::Hello { protocol } => {
+            if protocol != PROTOCOL {
+                ctx.stop.get_or_insert_with(|| Stop(format!("comptime protocol mismatch: guest={protocol}, host={PROTOCOL}")));
+                return -1;
+            }
+            write_comptime_answer(ctx, &Answer::Hello { protocol: PROTOCOL })
+        }
+        Call::Cwd => {
+            let cwd = ctx.sandbox.package().cwd();
+            write_comptime_answer(ctx, &Answer::Value { value: Some(cwd.as_bytes()) })
+        }
+        Call::Args => write_comptime_answer(ctx, &Answer::Words { words: Words::EMPTY }),
+        Call::Env { name } => {
+            let Ok(name_str) = core::str::from_utf8(name) else {
+                ctx.stop.get_or_insert_with(|| {
+                    Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name)))
+                });
+                return -1;
+            };
+            match ctx.sandbox.var(name_str) {
+                Ok(Some(value)) => write_comptime_answer(ctx, &Answer::Value { value: Some(value.as_bytes()) }),
+                Ok(None) => write_comptime_answer(ctx, &Answer::Value { value: None }),
+                Err(refused) => {
+                    ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
+                    return -1;
+                }
+            }
+        }
+        Call::EnvAll => {
+            let mut names: Vec<String> = ctx.sandbox.package().env.vars().map(|(k, _)| k.to_owned()).collect();
+            names.push("CARGO_MANIFEST_DIR".to_owned());
+            names.push("CARGO_MANIFEST_PATH".to_owned());
+            names.sort_unstable();
+            names.dedup();
+            let mut words = Vec::new();
+            for name in &names {
+                match ctx.sandbox.var(name) {
+                    Ok(Some(val)) => {
+                        words.extend_from_slice(name.as_bytes());
+                        words.push(b'=');
+                        words.extend_from_slice(val.as_bytes());
+                        words.push(0);
+                    }
+                    Ok(None) => {}
+                    Err(refused) => {
+                        ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
+                        return -1;
+                    }
+                }
+            }
+            write_comptime_answer(ctx, &Answer::Words { words: Words::new(&words).unwrap_or(Words::EMPTY) })
+        }
+        Call::Look { path, want } => {
+            let mapped = match want {
+                Want::Read => ComptimeWant::Read,
+                Want::Stat => ComptimeWant::Stat,
+                Want::List => ComptimeWant::List,
+            };
+            match ctx.sandbox.comptime_look(path, mapped) {
+                Ok(ComptimeFound::File(bytes)) => write_comptime_answer(ctx, &Answer::File { bytes: &bytes }),
+                Ok(ComptimeFound::StatFile(len)) => {
+                    write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::File, len })
+                }
+                Ok(ComptimeFound::StatDir) => {
+                    write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::Dir, len: 0 })
+                }
+                Ok(ComptimeFound::Listing(words)) => {
+                    write_comptime_answer(ctx, &Answer::Listing { names: Words::new(&words).unwrap_or(Words::EMPTY) })
+                }
+                Ok(ComptimeFound::NotFound) => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
+                Ok(ComptimeFound::IsADir) => write_comptime_answer(ctx, &Answer::Error(SysError::IsADir)),
+                Ok(ComptimeFound::NotADir) => write_comptime_answer(ctx, &Answer::Error(SysError::NotADir)),
+                Err(stop) => {
+                    ctx.stop.get_or_insert(stop);
+                    return -1;
+                }
+            }
+        }
+        Call::TrackPath { path } => {
+            let Ok(path_str) = core::str::from_utf8(path) else {
+                ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 path in comptime TrackPath".to_owned()));
+                return -1;
+            };
+            if let Err(stop) = ctx.sandbox.track_path(path_str) {
+                ctx.stop.get_or_insert(stop);
+                return -1;
+            }
+            write_comptime_answer(ctx, &Answer::Done)
+        }
+        Call::TrackEnv { name, .. } => {
+            let Ok(name_str) = core::str::from_utf8(name) else {
+                ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 variable in comptime TrackEnv".to_owned()));
+                return -1;
+            };
+            if let Err(refused) = ctx.sandbox.var(name_str) {
+                ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
+                return -1;
+            }
+            write_comptime_answer(ctx, &Answer::Done)
+        }
+        Call::Clock { .. } => write_comptime_answer(ctx, &Answer::Clock { ns: 0 }),
+        Call::Random { len } => {
+            if len > WireLimits::SHIPPED.most_random {
+                write_comptime_answer(ctx, &Answer::Error(SysError::TooLarge))
+            } else {
+                let zeros = vec![0u8; len as usize];
+                write_comptime_answer(ctx, &Answer::Random { bytes: &zeros })
+            }
+        }
+        Call::Write { .. } | Call::Sleep { .. } => write_comptime_answer(ctx, &Answer::Done),
+        Call::WriteFile { .. }
+        | Call::SetLen { .. }
+        | Call::CreateDir { .. }
+        | Call::Remove { .. }
+        | Call::Rename { .. } => write_comptime_answer(ctx, &Answer::Error(SysError::ReadOnly)),
+        Call::Spawn { .. } => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
+        Call::Thread | Call::Socket | Call::Denied { .. } | Call::Bridge { .. } => {
+            write_comptime_answer(ctx, &Answer::Error(SysError::Unsupported))
+        }
+        Call::Return { .. } | Call::Exit { .. } => {
+            ctx.comptime_reply.clear();
+            return 0;
+        }
+    };
+
+    if wrote.is_err() {
+        return -1;
+    }
+    0
+}
+
 /// `BlazePmHostCallbacks::comptime_frame` trampoline: serves `blaze-comptime` wire frames from a
 /// `VerifiedSafe` in-process proc macro directly through [`CallContext::sandbox`], tracking every
 /// `open`/`stat`/`read_dir`/`getcwd`/`getenv` read with exact digests matching `sandbox::answer_now`.
@@ -976,12 +1239,6 @@ unsafe extern "C" fn host_comptime_frame(
     // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| -> core::ffi::c_int {
-        use blaze_comptime::{
-            Answer, Call, FileKind, PROTOCOL, SysError, Want, WireLimits, Words,
-            wire::{read_call, split_frame},
-        };
-        use crate::sandbox::{ComptimeFound, ComptimeWant};
-
         if ctx.stop.is_some() || ctx.sandbox.env_refused.is_some() || ctx.sandbox.refused.is_some() {
             return -1;
         }
@@ -992,157 +1249,9 @@ unsafe extern "C" fn host_comptime_frame(
         // SAFETY: Checked `req_len > 0` and `req_ptr` non-null; guest guarantees `[req_ptr..req_ptr+req_len]`
         // is readable for the duration of this synchronous callback.
         let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
-        let body = match split_frame(req, WireLimits::SHIPPED) {
-            Ok(Some((body, consumed))) if consumed == req.len() => body,
-            Ok(Some(_)) => {
-                ctx.stop.get_or_insert_with(|| Stop("trailing bytes in comptime_frame request".to_owned()));
-                return -1;
-            }
-            Ok(None) => {
-                ctx.stop.get_or_insert_with(|| Stop("truncated frame passed to host comptime_frame".to_owned()));
-                return -1;
-            }
-            Err(err) => {
-                ctx.stop.get_or_insert_with(|| Stop(format!("invalid comptime_frame header: {err:?}")));
-                return -1;
-            }
-        };
-        let call = match read_call(body, WireLimits::SHIPPED) {
-            Ok(call) => call,
-            Err(err) => {
-                ctx.stop.get_or_insert_with(|| Stop(format!("invalid comptime_frame call: {err:?}")));
-                return -1;
-            }
-        };
-
-        let wrote = match call {
-            Call::Hello { protocol } => {
-                if protocol != PROTOCOL {
-                    ctx.stop.get_or_insert_with(|| Stop(format!("comptime protocol mismatch: guest={protocol}, host={PROTOCOL}")));
-                    return -1;
-                }
-                write_comptime_answer(ctx, &Answer::Hello { protocol: PROTOCOL })
-            }
-            Call::Cwd => {
-                let cwd = ctx.sandbox.package().cwd();
-                write_comptime_answer(ctx, &Answer::Value { value: Some(cwd.as_bytes()) })
-            }
-            Call::Args => write_comptime_answer(ctx, &Answer::Words { words: Words::EMPTY }),
-            Call::Env { name } => {
-                let Ok(name_str) = core::str::from_utf8(name) else {
-                    ctx.stop.get_or_insert_with(|| {
-                        Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name)))
-                    });
-                    return -1;
-                };
-                match ctx.sandbox.var(name_str) {
-                    Ok(Some(value)) => write_comptime_answer(ctx, &Answer::Value { value: Some(value.as_bytes()) }),
-                    Ok(None) => write_comptime_answer(ctx, &Answer::Value { value: None }),
-                    Err(refused) => {
-                        ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
-                        return -1;
-                    }
-                }
-            }
-            Call::EnvAll => {
-                let mut names: Vec<String> = ctx.sandbox.package().env.vars().map(|(k, _)| k.to_owned()).collect();
-                names.push("CARGO_MANIFEST_DIR".to_owned());
-                names.push("CARGO_MANIFEST_PATH".to_owned());
-                names.sort_unstable();
-                names.dedup();
-                let mut words = Vec::new();
-                for name in &names {
-                    match ctx.sandbox.var(name) {
-                        Ok(Some(val)) => {
-                            words.extend_from_slice(name.as_bytes());
-                            words.push(b'=');
-                            words.extend_from_slice(val.as_bytes());
-                            words.push(0);
-                        }
-                        Ok(None) => {}
-                        Err(refused) => {
-                            ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
-                            return -1;
-                        }
-                    }
-                }
-                write_comptime_answer(ctx, &Answer::Words { words: Words::new(&words).unwrap_or(Words::EMPTY) })
-            }
-            Call::Look { path, want } => {
-                let mapped = match want {
-                    Want::Read => ComptimeWant::Read,
-                    Want::Stat => ComptimeWant::Stat,
-                    Want::List => ComptimeWant::List,
-                };
-                match ctx.sandbox.comptime_look(path, mapped) {
-                    Ok(ComptimeFound::File(bytes)) => write_comptime_answer(ctx, &Answer::File { bytes: &bytes }),
-                    Ok(ComptimeFound::StatFile(len)) => {
-                        write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::File, len })
-                    }
-                    Ok(ComptimeFound::StatDir) => {
-                        write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::Dir, len: 0 })
-                    }
-                    Ok(ComptimeFound::Listing(words)) => {
-                        write_comptime_answer(ctx, &Answer::Listing { names: Words::new(&words).unwrap_or(Words::EMPTY) })
-                    }
-                    Ok(ComptimeFound::NotFound) => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
-                    Ok(ComptimeFound::IsADir) => write_comptime_answer(ctx, &Answer::Error(SysError::IsADir)),
-                    Ok(ComptimeFound::NotADir) => write_comptime_answer(ctx, &Answer::Error(SysError::NotADir)),
-                    Err(stop) => {
-                        ctx.stop.get_or_insert(stop);
-                        return -1;
-                    }
-                }
-            }
-            Call::TrackPath { path } => {
-                let Ok(path_str) = core::str::from_utf8(path) else {
-                    ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 path in comptime TrackPath".to_owned()));
-                    return -1;
-                };
-                if let Err(stop) = ctx.sandbox.track_path(path_str) {
-                    ctx.stop.get_or_insert(stop);
-                    return -1;
-                }
-                write_comptime_answer(ctx, &Answer::Done)
-            }
-            Call::TrackEnv { name, .. } => {
-                let Ok(name_str) = core::str::from_utf8(name) else {
-                    ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 variable in comptime TrackEnv".to_owned()));
-                    return -1;
-                };
-                if let Err(refused) = ctx.sandbox.var(name_str) {
-                    ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
-                    return -1;
-                }
-                write_comptime_answer(ctx, &Answer::Done)
-            }
-            Call::Clock { .. } => write_comptime_answer(ctx, &Answer::Clock { ns: 0 }),
-            Call::Random { len } => {
-                if len > WireLimits::SHIPPED.most_random {
-                    write_comptime_answer(ctx, &Answer::Error(SysError::TooLarge))
-                } else {
-                    let zeros = vec![0u8; len as usize];
-                    write_comptime_answer(ctx, &Answer::Random { bytes: &zeros })
-                }
-            }
-            Call::Write { .. } | Call::Sleep { .. } => write_comptime_answer(ctx, &Answer::Done),
-            Call::WriteFile { .. }
-            | Call::SetLen { .. }
-            | Call::CreateDir { .. }
-            | Call::Remove { .. }
-            | Call::Rename { .. } => write_comptime_answer(ctx, &Answer::Error(SysError::ReadOnly)),
-            Call::Spawn { .. } => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
-            Call::Thread | Call::Socket | Call::Denied { .. } | Call::Bridge { .. } => {
-                write_comptime_answer(ctx, &Answer::Error(SysError::Unsupported))
-            }
-            Call::Return { .. } | Call::Exit { .. } => {
-                ctx.comptime_reply.clear();
-                return 0;
-            }
-        };
-
-        if wrote.is_err() {
-            return -1;
+        let rc = handle_comptime_frame(ctx, req);
+        if rc != 0 {
+            return rc;
         }
         // SAFETY: `reply_ptr_out` and `reply_len_out` were verified non-null on entry, and
         // `ctx.comptime_reply` stays alive on this stack frame until the next `comptime_frame`
@@ -1175,7 +1284,10 @@ pub enum CallError {
     /// A variable read whose value this build does not know (package_env.rs): refused by name,
     /// never answered unset.
     EnvUnknown(EnvRefused),
-    /// The module broke the protocol, panicked across FFI, or stopped otherwise.
+    /// OS confinement for a [`ProcMacroExecTier::ConfinedWorker`] expansion could not be
+    /// established (Rules 3 & 9).
+    Sandbox(SandboxError),
+    /// The module broke the protocol, panicked across FFI, crashed inside its sandbox, or stopped otherwise.
     Failed(String),
 }
 
@@ -1185,7 +1297,7 @@ impl CallError {
         let why = match self {
             CallError::Limit { limit, .. } => HostWhy::Limit(*limit),
             CallError::Refused(_) | CallError::EnvUnknown(_) => HostWhy::Refused,
-            CallError::Failed(_) => HostWhy::Failed,
+            CallError::Sandbox(_) | CallError::Failed(_) => HostWhy::Failed,
         };
         HostError { ask: HostAsk::ProcMacro, why }
     }
@@ -1199,6 +1311,7 @@ impl core::fmt::Display for CallError {
             CallError::Limit { limit, why } => write!(f, "ran past its {limit:?} limit: {why}"),
             CallError::Refused(why) => write!(f, "asked what blaze does not answer: {why}"),
             CallError::EnvUnknown(refused) => write!(f, "{refused}"),
+            CallError::Sandbox(error) => write!(f, "failed OS confinement: {error}"),
             CallError::Failed(why) => write!(f, "failed: {why}"),
         }
     }
@@ -1231,8 +1344,11 @@ pub struct Ran<'a> {
 }
 
 impl Runtime {
-    /// Runs `export` of `loaded` on `call`, in `package`, within `limits`, directly in-process
-    /// via the loaded native shared library's `blaze_proc_macro_expand` symbol.
+    /// Runs `export` of `loaded` on `call`, in `package`, within `limits`, routing automatically
+    /// by `loaded.tier()`:
+    /// - [`ProcMacroExecTier::InProcVerifiedSafe`]: direct in-process `dlopen` call.
+    /// - [`ProcMacroExecTier::ConfinedWorker`]: pooled OS-confined worker child over FD 4.
+    /// - [`ProcMacroExecTier::InProcSfiVerified`]: reserved for Lean-4 SFI in-process executor.
     pub fn expand<'a>(
         &self,
         loaded: &Loaded,
@@ -1243,10 +1359,25 @@ impl Runtime {
         limits: Limits,
         alloc: Alloc<'a>,
     ) -> Result<Ran<'a>, ExpandError> {
-        // SAFETY: `loaded` owns the `NativeLib` handle keeping both `loaded.expand` and
-        // `loaded.decls_ptr` valid for the entire duration of this synchronous call.
-        unsafe {
-            self.expand_with_fn(&loaded.crate_name, loaded.expand, loaded.decls_ptr, export, call, edition, package, limits, alloc)
+        match &loaded.backend {
+            LoadedBackend::InProcVerifiedSafe { expand, decls_ptr, .. } => {
+                // SAFETY: `loaded` owns the `NativeLib` handle keeping both `expand` and
+                // `decls_ptr` valid for the entire duration of this synchronous call.
+                unsafe {
+                    self.expand_with_fn(&loaded.crate_name, *expand, *decls_ptr, export, call, edition, package, limits, alloc)
+                }
+            }
+            LoadedBackend::InProcSfiVerified => Err(ExpandError {
+                krate: loaded.crate_name.clone(),
+                name: format!("{} ({:?})", export.name, export.kind),
+                error: CallError::Sandbox(SandboxError::Init {
+                    module: loaded.crate_name.clone(),
+                    why: "InProcSfiVerified executor is not installed in this build (never falls back unconfined)".to_owned(),
+                }),
+            }),
+            LoadedBackend::ConfinedWorker(pool) => {
+                self.expand_confined(&loaded.crate_name, pool, export, call, edition, package, limits, alloc)
+            }
         }
     }
 
@@ -1262,6 +1393,63 @@ impl Runtime {
         alloc: Alloc<'a>,
     ) -> Result<Ran<'a>, ExpandError> {
         self.expand(loaded, export, call, edition, package, limits, alloc)
+    }
+
+    /// Runs `export` inside `pool`'s OS-confined worker child over FD 4, driving the exact same
+    /// [`CallContext`] (`Server` + `Sandbox` + `resolve_outcome` + `Reads`) as in-process runs.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_confined<'a>(
+        &self,
+        crate_name: &str,
+        pool: &ConfinedWorkerPool,
+        export: &Exported,
+        call: &ProcCall<'_>,
+        edition: Edition,
+        package: Arc<Package>,
+        limits: Limits,
+        alloc: Alloc<'a>,
+    ) -> Result<Ran<'a>, ExpandError> {
+        let named = |error| ExpandError {
+            krate: crate_name.to_owned(),
+            name: format!("{} ({:?})", export.name, export.kind),
+            error,
+        };
+        let failed = |why: String| named(CallError::Failed(why));
+        let mut mark = self.parts.start();
+        let mut run_input = Vec::new();
+        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| match error {
+            ServerError::Limit(limit) => named(CallError::Limit { limit, why: error.to_string() }),
+            _ => failed(format!("its input could not be served: {error}")),
+        })?;
+        mark.lap(Part::Serve);
+
+        let mut call_ctx = CallContext {
+            server,
+            sandbox: Sandbox::new(package),
+            output_limit: limits.output,
+            reply: Vec::new(),
+            comptime_reply: blaze_own::Vec::new_in(self.heap.alloc()),
+            output: None,
+            stop: None,
+            server_error: None,
+            over_output: false,
+            requests: 0,
+            clock: self.parts.clock(),
+            bridge_nanos: 0,
+        };
+        mark.lap(Part::Setup);
+
+        let call_result = pool
+            .expand(&mut call_ctx, export.index, &run_input, WORKER_EXPAND_DEADLINE, self.heap.alloc())
+            .map_err(|err| named(CallError::Sandbox(err)))?;
+
+        let in_call = mark.split();
+        let bridge = call_ctx.bridge_nanos.min(in_call);
+        self.parts.add(Part::Guest, in_call - bridge);
+        self.parts.add_many(Part::Bridge, bridge, call_ctx.requests);
+        mark.lap(Part::Free);
+
+        finish_expansion(&mut call_ctx, export, call, &mut mark, call_result, named, failed, alloc)
     }
 
     /// Runs `export` directly through a `NativeExpandFn` + `decls_ptr` pair using stack-local
@@ -1335,47 +1523,63 @@ impl Runtime {
         self.parts.add_many(Part::Bridge, bridge, call_ctx.requests);
         mark.lap(Part::Free);
 
-        let outcome = resolve_outcome(&mut call_ctx, export.index, call_result).map_err(named)?;
-        mark.lap(Part::Outcome);
-        // Record any tracked environment variables and paths from the bridge server.
-        for tracked in core::mem::take(&mut call_ctx.server.tracked) {
-            match tracked {
-                Tracked::Env(name) => {
-                    if let Err(refused) = call_ctx.sandbox.var(&name) {
-                        return Err(named(CallError::EnvUnknown(refused)));
-                    }
+        finish_expansion(&mut call_ctx, export, call, &mut mark, call_result, named, failed, alloc)
+    }
+}
+
+/// Shared post-execution finalization for both in-process and OS-confined proc-macro expansions
+/// (Rule 30: one outcome resolution, tracked-read collection, and token production path).
+#[allow(clippy::too_many_arguments)]
+fn finish_expansion<'a>(
+    call_ctx: &mut CallContext,
+    export: &Exported,
+    call: &ProcCall<'_>,
+    mark: &mut crate::parts::Mark<'_>,
+    call_result: Result<u32, Box<dyn std::any::Any + Send>>,
+    named: impl Fn(CallError) -> ExpandError,
+    failed: impl Fn(String) -> ExpandError,
+    alloc: Alloc<'a>,
+) -> Result<Ran<'a>, ExpandError> {
+    let outcome = resolve_outcome(call_ctx, export.index, call_result).map_err(&named)?;
+    mark.lap(Part::Outcome);
+    // Record any tracked environment variables and paths from the bridge server.
+    for tracked in core::mem::take(&mut call_ctx.server.tracked) {
+        match tracked {
+            Tracked::Env(name) => {
+                if let Err(refused) = call_ctx.sandbox.var(&name) {
+                    return Err(named(CallError::EnvUnknown(refused)));
                 }
-                Tracked::Path(path) => {
-                    if call_ctx.sandbox.track_path(&path).is_err()
-                        && let Some((limit, why)) = call_ctx.sandbox.refused.take()
-                    {
-                        return Err(named(CallError::Limit { limit, why }));
-                    }
+            }
+            Tracked::Path(path) => {
+                if call_ctx.sandbox.track_path(&path).is_err()
+                    && let Some((limit, why)) = call_ctx.sandbox.refused.take()
+                {
+                    return Err(named(CallError::Limit { limit, why }));
                 }
             }
         }
-        let mut reads = Reads::new_in(alloc);
-        for read in &call_ctx.sandbox.reads {
-            let answer = read.digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest);
-            reads.push(ReadKind::ProcMacro, &read.subject, answer).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
-        }
-        if let (true, Ok(file)) = (call_ctx.server.asked_file, call.file) {
-            let answer = ReadAnswer::Digest(crate::sandbox::call_file_digest(file));
-            reads.push(ReadKind::ProcMacro, crate::sandbox::CALL_FILE, answer).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
-        }
-        mark.lap(Part::Reads);
-
-        let (handle, panicked) = match &outcome {
-            Outcome::Tokens(handle) => (*handle, None),
-            Outcome::Panicked(message) => (None, Some(message.as_str())),
-        };
-        let produced = call_ctx.server.produce(handle, panicked, reads, alloc).map_err(|error| match error {
-            ProduceError::Server(ServerError::Limit(limit)) => named(CallError::Limit { limit, why: format!("{error:?}") }),
-            _ => failed(format!("its output does not make tokens: {error:?}")),
-        })?;
-        mark.lap(Part::Produce);
-        Ok(Ran { produced, fuel: 0, peak_memory: 0, requests: call_ctx.requests })
     }
+    let mut reads = Reads::new_in(alloc);
+    for read in &call_ctx.sandbox.reads {
+        let answer = read.digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest);
+        reads.push(ReadKind::ProcMacro, &read.subject, answer).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
+    }
+    if let (true, Ok(file)) = (call_ctx.server.asked_file, call.file) {
+        let answer = ReadAnswer::Digest(crate::sandbox::call_file_digest(file));
+        reads.push(ReadKind::ProcMacro, crate::sandbox::CALL_FILE, answer).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
+    }
+    mark.lap(Part::Reads);
+
+    let (handle, panicked) = match &outcome {
+        Outcome::Tokens(handle) => (*handle, None),
+        Outcome::Panicked(message) => (None, Some(message.as_str())),
+    };
+    let produced = call_ctx.server.produce(handle, panicked, reads, alloc).map_err(|error| match error {
+        ProduceError::Server(ServerError::Limit(limit)) => named(CallError::Limit { limit, why: format!("{error:?}") }),
+        _ => failed(format!("its output does not make tokens: {error:?}")),
+    })?;
+    mark.lap(Part::Produce);
+    Ok(Ran { produced, fuel: 0, peak_memory: 0, requests: call_ctx.requests })
 }
 
 /// Classifies the result of an in-process native `blaze_proc_macro_expand` call, prioritizing

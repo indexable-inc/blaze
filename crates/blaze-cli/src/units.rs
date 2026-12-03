@@ -175,9 +175,6 @@ pub struct Laid<'f> {
     /// Candidate declared dependencies of each workspace member, for unused-dependency detection
     /// (unused_deps.rs).
     pub(crate) member_deps: Vec<crate::unused_deps::MemberDeps<'f>, &'f Frame>,
-    /// Explicit `[workspace.metadata.blaze.unsafe-scripts]` allowlist read from the root manifest
-    /// (empty when absent, or when malformed after emitting a hard [`UNREAD`] finding).
-    pub unsafe_scripts: blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist<'static>,
 }
 
 impl Laid<'_> {
@@ -300,7 +297,6 @@ pub fn lay_with_manifest<'f, 'l>(
     let mut members = Vec::new_in(frame);
     let mut path_roots: Vec<(&'f str, u8), &'f Frame> = Vec::new_in(frame);
     let mut member_deps: Vec<crate::unused_deps::MemberDeps<'f>, &'f Frame> = Vec::new_in(frame);
-    let mut unsafe_scripts = blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap.alloc());
     let mut root_made = Made::new_in(Name::units(), frame);
     let mut facts = None;
     let mut laid_units: Option<layout::Units<'l>> = None;
@@ -308,8 +304,7 @@ pub fn lay_with_manifest<'f, 'l>(
         Ok(units) => {
             member_deps = crate::unused_deps::extract_from_layout(&units, &paths, frame);
             let root_text = usize::try_from(units.root.0).ok().filter(|&id| id < texts.len()).map_or("", |id| texts.text(id));
-            let (std_policy, parsed_unsafe_scripts) = parse_root_workspace_policies(root_text, &mut root_made, heap.alloc(), frame);
-            unsafe_scripts = parsed_unsafe_scripts;
+            let std_policy = parse_root_std_policy(root_text, &mut root_made, frame);
             // With no dependency outside the workspace and the toolchain there is no graph:
             // the lock is not read (nothing in it can change the answer), so a stale one costs
             // nothing and a lock edit moves no key.
@@ -440,7 +435,7 @@ pub fn lay_with_manifest<'f, 'l>(
     root_made.parts.sort_unstable_by_key(|part| part.name);
     root_made.parts.dedup_by_key(|part| part.name);
     root_made.out = parts_out(&root_made.parts);
-    Ok(Laid { root: root_made, members, path_roots, lock, parts, graph: None, rustflags, member_deps, unsafe_scripts })
+    Ok(Laid { root: root_made, members, path_roots, lock, parts, graph: None, rustflags, member_deps })
 }
 
 /// Emit `LeafKind::MacroFiles` (whole-package files digest) and `LeafKind::MacroFile`
@@ -1176,23 +1171,21 @@ fn span_u32(span: core::ops::Range<usize>) -> (u32, u32) {
     (u32::try_from(span.start).unwrap_or(u32::MAX), u32::try_from(span.end).unwrap_or(u32::MAX))
 }
 
-/// Parse `[workspace.metadata.blaze]` `std`, `std-allow-rust`, `std-vendored-upstream`, and
-/// `[workspace.metadata.blaze.unsafe-scripts]` from the root `Cargo.toml` text in one pass.
-/// Any malformed value emits a hard [`UNREAD`] finding on `root_made` at the TOML item's byte
-/// span (rules 3 and 19).
-fn parse_root_workspace_policies<'f>(
+/// Parse `[workspace.metadata.blaze]` `std`, `std-allow-rust`, and `std-vendored-upstream`
+/// from the root `Cargo.toml` text in one pass. Any malformed value emits a hard [`UNREAD`]
+/// finding on `root_made` at the TOML item's byte span (rules 3 and 19).
+fn parse_root_std_policy<'f>(
     manifest: &str,
     root_made: &mut Made<'f>,
-    heap_alloc: Alloc<'static>,
     frame: &'f Frame,
-) -> (StdPolicy<'f>, blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist<'static>) {
+) -> StdPolicy<'f> {
     match blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, frame, |doc| {
         let Some(blaze) = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze")) else {
-            return (StdPolicy::rust(frame), blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc));
+            return StdPolicy::rust(frame);
         };
         if !blaze.is_table() {
             root_made.find(UNREAD, span_u32(blaze.span()), &["`[workspace.metadata.blaze]` is not a table"]);
-            return (StdPolicy::rust(frame), blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc));
+            return StdPolicy::rust(frame);
         }
         let mut require_bstd = false;
         if let Some(item) = blaze.get("std") {
@@ -1211,36 +1204,16 @@ fn parse_root_workspace_policies<'f>(
         }
         let allow_rust = member_names(&blaze, "std-allow-rust", root_made, frame);
         let vendored_upstream = member_names(&blaze, "std-vendored-upstream", root_made, frame);
-        let unsafe_scripts = match blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(doc, heap_alloc) {
-            Ok(allowlist) => allowlist,
-            Err(refused) => {
-                let words = bstd::mem::format_in!(frame, "{refused}");
-                root_made.find(UNREAD, span_u32(refused.span), &[words.as_str()]);
-                blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc)
-            }
-        };
-        (StdPolicy { require_bstd, allow_rust, vendored_upstream }, unsafe_scripts)
+        StdPolicy { require_bstd, allow_rust, vendored_upstream }
     }) {
         Ok(result) => result,
         Err(error) => {
             let words = bstd::mem::format_in!(frame, "the root `Cargo.toml` could not be read for `[workspace.metadata.blaze]`: {error}");
             let at = u32::try_from(error.at).unwrap_or(u32::MAX);
             root_made.find(UNREAD, (at, at), &[words.as_str()]);
-            (StdPolicy::rust(frame), blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc))
+            StdPolicy::rust(frame)
         }
     }
-}
-
-/// Reads `[workspace.metadata.blaze.unsafe-scripts]` from raw root `Cargo.toml` text into `alloc`.
-pub(crate) fn read_unsafe_scripts_manifest<'a>(
-    manifest: &str,
-    alloc: Alloc<'a>,
-) -> Result<blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist<'a>, std::string::String> {
-    blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, alloc, |doc| {
-        blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(doc, alloc)
-            .map_err(|refused| std::format!("{refused}"))
-    })
-    .map_err(|error| std::format!("the root `Cargo.toml` could not be read for `[workspace.metadata.blaze.unsafe-scripts]`: {error}"))?
 }
 
 /// The member package names of the array `key` in `[workspace.metadata.blaze]` (`std-allow-rust`,
@@ -2821,57 +2794,6 @@ dev-dep = { path = \"../dev-dep\" }
         let (src_brs, sub_brs) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() { /* v2 */ }");
         assert_ne!(src0, src_brs, "editing build.rs must move units_source (rule 21)");
         assert_ne!(sub0, sub_brs, "editing build.rs must move script module subject (rule 21)");
-    }
-
-    #[test]
-    fn root_manifest_reads_unsafe_scripts_allowlist_and_refuses_malformed_entries() {
-        use blaze_manifest::unsafe_scripts::UnsafeScriptKind;
-
-        let valid_root = r#"
-[workspace]
-members = ["a"]
-
-[workspace.metadata.blaze.unsafe-scripts]
-cc = { reason = "invokes native C compiler", kind = "build-script" }
-"ring@0.17.8" = { reason = "links vendored asm" }
-"#;
-        laid_of(
-            &[
-                ("Cargo.toml", valid_root),
-                ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-                ("a/src/lib.rs", "pub fn f() {}\n"),
-            ],
-            |laid| {
-                assert!(laid.root.findings.is_empty(), "valid unsafe-scripts emits zero findings");
-                assert_eq!(laid.unsafe_scripts.len(), 2);
-                assert!(laid.unsafe_scripts.policy_digest_for("cc", "1.0.0", UnsafeScriptKind::BuildScript));
-                assert!(!laid.unsafe_scripts.policy_digest_for("cc", "1.0.0", UnsafeScriptKind::ProcMacro));
-                assert!(laid.unsafe_scripts.policy_digest_for("ring", "0.17.8", UnsafeScriptKind::BuildScript));
-                assert!(!laid.unsafe_scripts.policy_digest_for("ring", "0.17.7", UnsafeScriptKind::BuildScript));
-            },
-        );
-
-        let bad_root = r#"
-[workspace]
-members = ["a"]
-
-[workspace.metadata.blaze.unsafe-scripts]
-cc = { reason = "   " }
-"#;
-        laid_of(
-            &[
-                ("Cargo.toml", bad_root),
-                ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-                ("a/src/lib.rs", "pub fn f() {}\n"),
-            ],
-            |laid| {
-                assert!(laid.unsafe_scripts.is_empty(), "malformed unsafe-scripts falls back to empty allowlist");
-                assert!(
-                    laid.root.findings.iter().any(|f| f.0 == UNREAD),
-                    "malformed unsafe-scripts must emit a hard UNREAD finding"
-                );
-            },
-        );
     }
 
     #[test]

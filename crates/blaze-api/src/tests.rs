@@ -59,16 +59,15 @@ fn round_trip_all_request_and_target_variants() {
     let json = round_trip_request(&check_ws);
     assert_eq!(
         json.as_str(),
-        r#"{"cmd":"check","debug":{"causal_parquet":false,"plain":false,"stats":false},"safety":{"allow_all_unsafe":false,"allow_unsafe_scripts":[]},"target":{"kind":"workspace"}}"#
+        r#"{"cmd":"check","debug":{"causal_parquet":false,"plain":false,"stats":false},"safety":{"allow_all_unsafe":false},"target":{"kind":"workspace"}}"#
     );
 
     // 2. Check (Package, custom safety + debug)
-    let mut scripts = Vec::new_in(a);
-    scripts.push(String::from_str_in("ring", a));
-    scripts.push(String::from_str_in("zstd-sys", a));
+    let mut custom_safety = SafetyPolicy::strict_in(a);
+    custom_safety.allow_all_unsafe = true;
     let check_pkg = Request::Check {
         target: Target::package("blaze-api", a),
-        safety: SafetyPolicy { allow_unsafe_scripts: scripts, allow_all_unsafe: false },
+        safety: custom_safety,
         debug: DebugOpts { stats: true, causal_parquet: true, plain: false },
     };
     round_trip_request(&check_pkg);
@@ -84,7 +83,7 @@ fn round_trip_all_request_and_target_variants() {
     let json = round_trip_request(&build_jit_lazy);
     assert_eq!(
         json.as_str(),
-        r#"{"cmd":"build","debug":{"causal_parquet":false,"plain":false,"stats":false},"mode":{"eager":false,"kind":"jit"},"safety":{"allow_all_unsafe":false,"allow_unsafe_scripts":[]},"target":{"kind":"bin","name":"hello"}}"#
+        r#"{"cmd":"build","debug":{"causal_parquet":false,"plain":false,"stats":false},"mode":{"eager":false,"kind":"jit"},"safety":{"allow_all_unsafe":false},"target":{"kind":"bin","name":"hello"}}"#
     );
 
     // 4. Build (JIT eager, Bin with package, explicit out)
@@ -99,11 +98,13 @@ fn round_trip_all_request_and_target_variants() {
 
     // 5. Build (ExperimentalAot opt_all=false and opt_all=true)
     for opt_all in [false, true] {
+        let mut safety = SafetyPolicy::strict_in(a);
+        safety.allow_all_unsafe = true;
         let build_aot = Request::Build {
             target: Target::package("demo", a),
             mode: CompileMode::ExperimentalAot { opt_all },
             out: Some(String::from_str_in("/tmp/demo", a)),
-            safety: SafetyPolicy { allow_unsafe_scripts: Vec::new_in(a), allow_all_unsafe: true },
+            safety,
             debug: DebugOpts::NONE,
         };
         round_trip_request(&build_aot);
@@ -324,10 +325,10 @@ fn unknown_keys_and_illegal_variant_fields_refused_with_exact_paths() {
 
     // Nested element type error reports indexed dotted path.
     let (path, shape, msg) =
-        expect_schema_err(r#"{"cmd":"check","safety":{"allow_unsafe_scripts":["ok",42]}}"#);
-    assert_eq!(path.as_str(), "safety.allow_unsafe_scripts[1]");
+        expect_schema_err(r#"{"cmd":"run","args":["ok",42]}"#);
+    assert_eq!(path.as_str(), "args[1]");
     assert_eq!(shape, Shape::Expected { expected: Kind::Text, found: Kind::Int });
-    assert_eq!(msg.as_str(), "safety.allow_unsafe_scripts[1]: expected text, found integer");
+    assert_eq!(msg.as_str(), "args[1]: expected text, found integer");
 
     // Negative `limit` is refused as out of range for `u32`.
     let (path, shape, _) =
