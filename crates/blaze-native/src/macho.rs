@@ -62,6 +62,7 @@ const S_ZEROFILL: u32 = 0x1;
 const S_CSTRING_LITERALS: u32 = 0x2;
 const S_4BYTE_LITERALS: u32 = 0x3;
 const S_8BYTE_LITERALS: u32 = 0x4;
+const S_LITERAL_POINTERS: u32 = 0x5;
 const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
 const S_MOD_TERM_FUNC_POINTERS: u32 = 0xa;
 const S_COALESCED: u32 = 0xb;
@@ -245,7 +246,15 @@ fn read_section<'a>(
 }
 
 /// A section's kind: by name for the sections that mean something by name, then by
-/// `S_ATTR_DEBUG`, then by type.
+/// `S_ATTR_DEBUG`, then by type (`<mach-o/loader.h>` `SECTION_TYPE`).
+///
+/// Refused by number (`Unsupported`): indirect-symbol-table sections (`S_NON_LAZY_SYMBOL_POINTERS`
+/// `0x6`, `S_LAZY_SYMBOL_POINTERS` `0x7`, `S_SYMBOL_STUBS` `0x8`, `S_LAZY_DYLIB_SYMBOL_POINTERS`
+/// `0x10`, `S_THREAD_LOCAL_VARIABLE_POINTERS` `0x14`, which bind via `LC_DYSYMTAB` without
+/// relocations and are not emitted by arm64 clang in `MH_OBJECT`), linker-output-only
+/// `S_INIT_FUNC_OFFSETS` (`0x16`), and sections whose runtime semantics require preserving their
+/// section type in the linked image (`S_INTERPOSING` `0xd`, `S_DTRACE_DOF` `0xf`,
+/// `S_THREAD_LOCAL_INIT_FUNCTION_POINTERS` `0x15`).
 fn kind_of(segment: &[u8], name: &[u8], flags: u32, at: usize) -> Result<SectionKind, ReadError> {
     match (segment, name) {
         (b"__TEXT", b"__eh_frame") => return Ok(SectionKind::EhFrame),
@@ -261,7 +270,7 @@ fn kind_of(segment: &[u8], name: &[u8], flags: u32, at: usize) -> Result<Section
         return Ok(SectionKind::Other);
     }
     Ok(match flags & SECTION_TYPE {
-        S_REGULAR | S_COALESCED | S_4BYTE_LITERALS | S_8BYTE_LITERALS | S_16BYTE_LITERALS => {
+        S_REGULAR | S_COALESCED => {
             if flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0 {
                 SectionKind::Code
             } else if segment == b"__TEXT" {
@@ -270,6 +279,17 @@ fn kind_of(segment: &[u8], name: &[u8], flags: u32, at: usize) -> Result<Section
                 SectionKind::Data
             }
         }
+        S_4BYTE_LITERALS | S_8BYTE_LITERALS | S_16BYTE_LITERALS => {
+            if segment == b"__TEXT" {
+                SectionKind::ReadOnly
+            } else {
+                SectionKind::Data
+            }
+        }
+        // Pointer-sized references to literal sections (e.g. `__DATA,__objc_selrefs`,
+        // `__DATA_CONST,__objc_selrefs`): laid in writable data so their 64-bit relocations
+        // receive load-time rebase fixups.
+        S_LITERAL_POINTERS => SectionKind::Data,
         S_ZEROFILL | S_GB_ZEROFILL => SectionKind::ZeroFill,
         S_CSTRING_LITERALS => SectionKind::CStrings,
         S_THREAD_LOCAL_REGULAR => SectionKind::ThreadData,
