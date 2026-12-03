@@ -9,9 +9,11 @@ and execution at the hardware's floor.
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P cache
   (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache/allocate/invalidate per crate.
   Target 128-core servers & Apple Silicon Macs with cross-worktree sharing.
-- **LLM-first tooling:** weigh model costs, not typing. Schema-first (strict ADT via
-  `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` on `blaze-api`,
-  `blaze-tab`/Parquet; 0 TS/Py SDKs), not flag-first; use `blaze query`/`inspect`/`codemod`/`prof`.
+- **Everything is LLM-first (~95% of work):** give LLMs maximal high-bandwidth structured interfaces
+  (strict ADTs, multi-hypothesis/relational queries, batch ops, raw `blaze-tab`/Parquet, `blaze
+  repl`/`mcp`/`rpc`; 0 SDKs), even if **alien to human tools**. Make human-run/viewed surfaces great
+  for humans — while ALWAYS pairing a full-power LLM-native interface to the same data/capabilities
+  (never nerf LLM power). Use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
   graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager

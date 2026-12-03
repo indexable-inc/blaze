@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (LLMs run ~95% of work — give them maximal high-bandwidth structured primitives even when alien to human tools; make human-run/viewed surfaces genuinely great for humans while always pairing them with a full-power LLM-native interface that is never weakened for human ergonomics), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -119,24 +119,34 @@ check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`, never `clap`; `blaze-c
 
 ## scripts-take-typed-input (rule 42)
 
-**Schema-first for LLMs & REPLs, NOT CLI-flag-first** (rule id kept stable). Being CLI-flag-first is
-an anti-pattern whenever LLMs, REPLs, and automation are the primary callers: it breeds flag soup,
-shell quoting and escaping bugs, untyped stringly-typed arguments, hidden environment variables, and
-brittle stderr/stdout text scraping. Design every tool, compiler command, script, and subsystem
-around **one strict typed Algebraic Data Type (ADT) schema** as its single canonical interface
-(`one-concept-one-home`): (1) **Strict typed inputs** — decode a single typed value strictly via
-`bstd::data::decode_strict` in JSON or TAB (file path, stdin `-`, or inline; refusing unknown fields
-and ambient env vars; existing scripts using `blaze_script::Input` move onto this strict ADT
-decoding when next touched); (2) **Structured outputs** — emit structured `blaze-tab` / Parquet (and
-typed `Report`) data directly rather than prose meant to be scraped, with human terminal rendering
-purely as a presentation layer over the same structured data (`useful-not-parity`); (3) **JIT Rust
-REPL + thin MCP/RPC connector** — expose the same typed `blaze-api` ADT directly to humans and LLMs
-via the JIT-compiled Rust REPL (`blaze repl` against `blaze-api`/`bstd`), `blaze rpc`, and the thin
-zero-dep stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero
-multi-language TS/Py SDKs to drift and zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`);
-(4) **Thin CLI adapter only** — any CLI surface is strictly a thin adapter over that exact typed
-ADT, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and no separate
-CLI-only logic or flags that bypass the schema.
+**Everything is LLM-first (schema-first, NOT CLI-flag-first; rule id kept stable):** (1) **LLM-first
+(~95% of work):** LLMs run ~95% of work and can express far richer operations than humans — always
+give LLMs the most powerful, high-bandwidth structured interfaces possible (**strict typed ADT
+schemas**, **multi-hypothesis weighted queries**, **relational/AST constraints**, **faceted
+histograms**, **batch operations**, zero-ambiguity IRs, and raw structured columnar data), **even
+when they look alien or out-of-distribution compared to normal human tools**. (2) **Human surfaces
+never nerf LLM power:** whenever a command or view *is* something humans run or see directly (e.g. a
+CLI command, TUI/HUD, concise summary, or GUI), make it genuinely clear and great for humans — while
+**ALWAYS also providing an optimal, full-power LLM-native interface to the exact same underlying
+data and capabilities** (never weaken, flatten, or dumb down LLM power for human ergonomics;
+`useful-not-parity`). Being CLI-flag-first is an anti-pattern whenever LLMs, REPLs, and automation
+are primary callers: it breeds flag soup, shell quoting and escaping bugs, untyped stringly-typed
+arguments, hidden environment variables, and brittle stderr/stdout text scraping. Design every tool,
+query language, IR, compiler command, script, and subsystem around **one strict typed Algebraic Data
+Type (ADT) schema** as its single canonical core (`one-concept-one-home`): (a) **Strict typed
+inputs** — decode a single typed value strictly via `bstd::data::decode_strict` in JSON or TAB (file
+path, stdin `-`, or inline; refusing unknown fields and ambient env vars; existing scripts using
+`blaze_script::Input` move onto this strict ADT decoding when next touched); (b) **Raw
+high-bandwidth structured outputs** — emit structured `blaze-tab` / Parquet (and typed `Report`)
+data, faceted histograms, and batch results directly rather than prose meant to be scraped; (c)
+**JIT Rust REPL + thin MCP/RPC connector** — expose the same typed `blaze-api` ADT directly via the
+JIT-compiled Rust REPL (`blaze repl` against `blaze-api`/`bstd`), `blaze rpc`, and the thin zero-dep
+stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero multi-language
+TS/Py SDKs to drift and zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`); (d)
+**Human-facing adapters over the same core** — any human CLI/TUI/GUI surface is a clean, genuinely
+great presentation/adapter over that exact underlying core, with zero flag soup, zero aliases
+(`whole-ports`, `one-concept-one-home`), and never stripping capabilities from the LLM-native
+interface.
 
 ## guard-the-cause (rule 54)
 
@@ -189,80 +199,87 @@ primitive, and product/UX decision to **how things should be in 2040** — build
 primitives, and ergonomics that people and agents will expect in 2040, never incremental 2026
 patches or legacy workflows carried forward out of habit. Before designing or editing anything, ask:
 *"If we were building this clean-slate for 2040 with no legacy baggage, what would the architecture,
-primitives, and UX look like?"* and build that directly. **Architecture-first before ANY
-optimization (avoid *micro-optimizing a flawed design*):** Whenever tasked with optimizing or
-speeding up anything — or whenever a profile shows unexpected cost — STOP before tuning the existing
-implementation and explicitly ask: *"Is the underlying approach, data model, or set of primitives
-fundamentally wrong?"* State specifically what better architecture or primitives reach a
-fundamentally higher ceiling or lower hardware floor, and replace the flawed architecture outright
-in one sweep (`whole-ports`, `own-the-language`) instead of polishing a broken one. This applies
-across every subsystem class: (a) **lint/checker primitives** — replacing ad-hoc regex/text or
-per-file AST rescans with a single incremental semantic/Datalog/comptime-typed pass or making the
-invariant structural in the type system; (b) **incremental caching & indexing vs brute-force scans**
-— replacing full-tree walks, crate-wide revalidation, or `O(N)`/`O(N^2)` linear scans with
-item-grained content-addressed records, inverted indexes, and SoA packed tables
-(`incremental-first`, `granular-caching`); and (c) **startup, IPC, and execution pipelines** —
-replacing repeated process spawns, redundant deserialization/copy hops, or heavy runtime/VM
-indirections with zero-copy `mmap` records, direct in-process native/JIT execution, or batched
-sans-IO protocols. Never settle for squeezing 20% out of an approach whose ceiling is 10x–100x worse
-than the right primitives. **LLM era = infinite engineering time — ALWAYS build the true 2040 SOTA
-end-state, even if unconventional** — never reject rewriting dependencies, frontends, or whole
-layers cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental
-workarounds when the end-design is cleaner. Target the **latest specs, hardware features, and OS/API
-versions** (e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, C23, LLVM 23, modern `io_uring`)
-rather than legacy 2023/2024 baselines unless an explicit compatibility floor is required. You own
-and may modify **ANY layer we vertically control** (language, type system, `bstd`, MIR/LIR, ABI,
-JIT/SOTA, runtime, builder, CLI/REPL/MCP; `own-the-language`), and you **dogfood in apps/PoCs and
-graduate every proven general primitive straight into `bstd`** (`one-concept-one-home`). Whenever
-measurement, profiling, or architectural analysis shows an objective improvement with no contested
-tradeoff, **immediately implement the full SOTA design, verify with proof/DST/oracles/smoke, and
-admin-merge via PR without waiting to ask.** Whenever comparing or ranking options or work items,
-ALWAYS show two unitless proportional bars for each item — **Effort** and **Impact** (e.g. `Effort
-[███░░░░░░░] · Impact [█████████░]`), never Effort alone. Go straight to the ideal end-state in one
-parallel sweep (`agents-are-a-cost`, `fan-out-write-only`) and test everything all at once at the
-end — never step through piecemeal intermediate versions or per-wave check/profile loops. Build only
-what you are proud of, on the first iteration too: the first version of a design is already the one
-you would defend, never a placeholder. When something is behind the state of the art, do not improve
-it a notch at a time. (1) Aim at the floor from the start; missing it is allowed, aiming lower is
-not. The floor is what an oracle that already knows exactly which results changed would do: redo
-those and the direct readers of each changed value (a reader must rerun to learn whether its own
-value changed), plus unavoidable I/O (a process start, a socket round trip, the bytes of the
-result). The bar is bookkeeping of at most max(10% of that work, a few milliseconds). Before
-building, write the floor for each operation the design serves (no-op, comment edit, body edit,
-interface edit under many dependents, restart, idle memory, peak memory, bytes on disk) and the
-design's cost beside it as a formula in the things that grow (entries, reads, files, dependents);
-reject a cost that grows with what is reachable where the floor grows with what changed; count
-constants too (a check that costs microseconds where a mark costs nanoseconds is off by a hundred);
-where two measures trade, pick the point and say which pays; say plainly what no design reaches
-(direct readers rerun; every instantiation of an edited generic is recompiled; a restart on Linux
-stats every file). After building, every edit-loop measurement reports results changed, direct
-readers rerun, everything else touched, and the ratio of the last to the first two; a ratio over 1.1
-is a defect with an owner. The compiler's own throughput (type checking, codegen) has no theoretical
-floor and is compared with the best existing tools instead. (2) Work out the best known design (read
-the competitor's code, the literature, the profile) and build that ideal end state directly in one
-sweep: split it into disjoint write-only lanes running in parallel (`agents-are-a-cost`), wire all
-pieces together, and then build, verify, and measure everything all at once. Never build
-intermediate stopgap waves. Delete what the end state replaces in the same piece of work: a new
-mechanism beside the old ones (a fourth validity check, a third store for one thing, a second way a
-crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer than the
-build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes
-can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the
-second fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or
-for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that
-misses) stops all work on it, yours and every lane's, before that second fix lands. The stop ends
-only with an outside verdict: someone outside the work (a fresh agent given the code and the best
-competing system's source but not your reasoning, or a person) says whether the mechanism should
-exist at all; one that should not is deleted with what made it needed, not fixed. Other signs to
-stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
-a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
-fix whose explanation was a guess. The speed of the next fix is never a reason to keep the design.
-(4) Prove the result where it counts, judged by end-to-end measurements on a quiet machine before
-and after: the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
-paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants are tested and simulated
-(`testing` skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best
-competitor on the same machine is won on every row (`incremental-first` says which rows come first).
-A change is not finished at "the micro-benchmark improved"; it is finished when the real targets
-work and the comparison is won, or when what still blocks that is written down with its evidence.
+primitives, and UX look like?"* and build that directly. **Everything is LLM-first
+(`scripts-take-typed-input`):** LLMs run ~95% of work and can express far richer operations than
+humans — always give LLMs the most powerful, high-bandwidth structured interfaces possible (typed
+schemas, multi-hypothesis/relational queries, batch ops, raw structured data), even when alien or
+out-of-distribution to normal human tools. Whenever a command or view *is* something humans run or
+see directly, make it genuinely clear and great for humans — while ALWAYS also providing an optimal,
+full-power LLM-native interface to the exact same underlying data/capabilities (never weaken LLM
+power for human ergonomics). **Architecture-first before ANY optimization (avoid *micro-optimizing a
+flawed design*):** Whenever tasked with optimizing or speeding up anything — or whenever a profile
+shows unexpected cost — STOP before tuning the existing implementation and explicitly ask: *"Is the
+underlying approach, data model, or set of primitives fundamentally wrong?"* State specifically what
+better architecture or primitives reach a fundamentally higher ceiling or lower hardware floor, and
+replace the flawed architecture outright in one sweep (`whole-ports`, `own-the-language`) instead of
+polishing a broken one. This applies across every subsystem class: (a) **lint/checker primitives** —
+replacing ad-hoc regex/text or per-file AST rescans with a single incremental
+semantic/Datalog/comptime-typed pass or making the invariant structural in the type system; (b)
+**incremental caching & indexing vs brute-force scans** — replacing full-tree walks, crate-wide
+revalidation, or `O(N)`/`O(N^2)` linear scans with item-grained content-addressed records, inverted
+indexes, and SoA packed tables (`incremental-first`, `granular-caching`); and (c) **startup, IPC,
+and execution pipelines** — replacing repeated process spawns, redundant deserialization/copy hops,
+or heavy runtime/VM indirections with zero-copy `mmap` records, direct in-process native/JIT
+execution, or batched sans-IO protocols. Never settle for squeezing 20% out of an approach whose
+ceiling is 10x–100x worse than the right primitives. **LLM era = infinite engineering time — ALWAYS
+build the true 2040 SOTA end-state, even if unconventional** — never reject rewriting dependencies,
+frontends, or whole layers cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship
+band-aid or incremental workarounds when the end-design is cleaner. Target the **latest specs,
+hardware features, and OS/API versions** (e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, C23,
+LLVM 23, modern `io_uring`) rather than legacy 2023/2024 baselines unless an explicit compatibility
+floor is required. You own and may modify **ANY layer we vertically control** (language, type
+system, `bstd`, MIR/LIR, ABI, JIT/SOTA, runtime, builder, CLI/REPL/MCP; `own-the-language`), and you
+**dogfood in apps/PoCs and graduate every proven general primitive straight into `bstd`**
+(`one-concept-one-home`). Whenever measurement, profiling, or architectural analysis shows an
+objective improvement with no contested tradeoff, **immediately implement the full SOTA design,
+verify with proof/DST/oracles/smoke, and admin-merge via PR without waiting to ask.** Whenever
+comparing or ranking options or work items, ALWAYS show two unitless proportional bars for each item
+— **Effort** and **Impact** (e.g. `Effort [███░░░░░░░] · Impact [█████████░]`), never Effort alone.
+Go straight to the ideal end-state in one parallel sweep (`agents-are-a-cost`, `fan-out-write-only`)
+and test everything all at once at the end — never step through piecemeal intermediate versions or
+per-wave check/profile loops. Build only what you are proud of, on the first iteration too: the
+first version of a design is already the one you would defend, never a placeholder. When something
+is behind the state of the art, do not improve it a notch at a time. (1) Aim at the floor from the
+start; missing it is allowed, aiming lower is not. The floor is what an oracle that already knows
+exactly which results changed would do: redo those and the direct readers of each changed value (a
+reader must rerun to learn whether its own value changed), plus unavoidable I/O (a process start, a
+socket round trip, the bytes of the result). The bar is bookkeeping of at most max(10% of that work,
+a few milliseconds). Before building, write the floor for each operation the design serves (no-op,
+comment edit, body edit, interface edit under many dependents, restart, idle memory, peak memory,
+bytes on disk) and the design's cost beside it as a formula in the things that grow (entries, reads,
+files, dependents); reject a cost that grows with what is reachable where the floor grows with what
+changed; count constants too (a check that costs microseconds where a mark costs nanoseconds is off
+by a hundred); where two measures trade, pick the point and say which pays; say plainly what no
+design reaches (direct readers rerun; every instantiation of an edited generic is recompiled; a
+restart on Linux stats every file). After building, every edit-loop measurement reports results
+changed, direct readers rerun, everything else touched, and the ratio of the last to the first two;
+a ratio over 1.1 is a defect with an owner. The compiler's own throughput (type checking, codegen)
+has no theoretical floor and is compared with the best existing tools instead. (2) Work out the best
+known design (read the competitor's code, the literature, the profile) and build that ideal end
+state directly in one sweep: split it into disjoint write-only lanes running in parallel
+(`agents-are-a-cost`), wire all pieces together, and then build, verify, and measure everything all
+at once. Never build intermediate stopgap waves. Delete what the end state replaces in the same
+piece of work: a new mechanism beside the old ones (a fourth validity check, a third store for one
+thing, a second way a crate is loaded), or an open `tools/switches.txt` row (old path beside new)
+kept longer than the build of the new one, fails this rule. (3) Stop on the second fix. A sequence
+of correct local fixes can stay inside a wrong design for weeks. Count fixes by mechanism and by
+symptom, not by cause: the second fix in one week to one mechanism (the memory gate, admission, a
+validity check, a loader) or for one symptom (a no-op that walks, memory that grows, a restart that
+recomputes, a cache that misses) stops all work on it, yours and every lane's, before that second
+fix lands. The stop ends only with an outside verdict: someone outside the work (a fresh agent given
+the code and the best competing system's source but not your reasoning, or a person) says whether
+the mechanism should exist at all; one that should not is deleted with what made it needed, not
+fixed. Other signs to stop on: a fast path that is an exception to a slower default and must survive
+a list of conditions; a list of special cases that keeps growing; a second mechanism added to cover
+the first one's gap; a fix whose explanation was a guess. The speed of the next fix is never a
+reason to keep the design. (4) Prove the result where it counts, judged by end-to-end measurements
+on a quiet machine before and after: the real target projects build and pass their own tests under
+blaze (tempoxyz/tempo and paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants
+are tested and simulated (`testing` skill), parsers of hostile bytes are fuzzed, and the
+head-to-head against the best competitor on the same machine is won on every row
+(`incremental-first` says which rows come first). A change is not finished at "the micro-benchmark
+improved"; it is finished when the real targets work and the comparison is won, or when what still
+blocks that is written down with its evidence.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
