@@ -286,10 +286,9 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let func = b.finish_checked().expect("builds");
     let linux_isa = Isa { os: Os::Linux, ..crate::tests::ISA };
     let refused = emitted_for(func.view(), &[Via::Address], linux_isa).err();
-    assert_eq!(
-        refused,
-        Some(EmitError::Signature { why: crate::pass::variadic::VARIADIC_DEFINITION }),
-        "a Linux variadic definition stays refused by name"
+    assert!(
+        matches!(refused, Some(EmitError::Unsupported { why: "`blaze.va_start` outside an Apple arm64 C-variadic function", .. })),
+        "Apple-only `blaze.va_start` is refused on Linux: {refused:?}"
     );
     let mac_code = emitted_for(func.view(), &[], Isa { os: Os::MacOs, ..crate::tests::ISA }).expect("Mac variadic definition emits");
     #[cfg(target_os = "macos")]
@@ -300,4 +299,39 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
         assert_eq!(unsafe { f(100, 23u32, 4000u64) }, 4123);
     }
     let _ = mac_code;
+
+    // Linux AAPCS64 C-variadic definition via `blaze.va_start_aapcs64(dst)` (32-byte VaListInner):
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let own = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(own);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let ap_slot = b.slot(32, 3, blaze_lir::func::SlotKind::Temp);
+    let ap = b.slot_addr(ap_slot);
+    let va_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    let va_intr = b.intrinsic("blaze.va_start_aapcs64", va_sig);
+    let _ = b.target_intrinsic(va_intr, &[ap]);
+    let gr_top = b.load(Ty::PTR, Flags::NONE, ap, 8, MemAttrs::aligned(3));
+    let gr_offs = b.load(Ty::I32, Flags::NONE, ap, 24, MemAttrs::aligned(2));
+    let offs64 = b.convert(Op::Sext, Flags::NONE, Ty::I64, gr_offs);
+    let first_ptr = b.ptr_add(Flags::NONE, gr_top, offs64);
+    let first = b.load(Ty::I32, Flags::NONE, first_ptr, 0, MemAttrs::aligned(2));
+    let first64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, first);
+    let eight = b.iconst(Ty::I64, 8);
+    let second_ptr = b.ptr_add(Flags::NONE, first_ptr, eight);
+    let second = b.load(Ty::I64, Flags::NONE, second_ptr, 0, MemAttrs::aligned(3));
+    let sum1 = b.binary(Op::Add, Flags::NONE, x, first64);
+    let sum2 = b.binary(Op::Add, Flags::NONE, sum1, second);
+    b.ret(&[sum2]);
+    let linux_func = b.finish_checked().expect("Linux AAPCS64 variadic fn verifies");
+    let linux_code = emitted_for(linux_func.view(), &[], linux_isa).expect("Linux AAPCS64 variadic definition emits");
+    #[cfg(target_os = "linux")]
+    {
+        let exec = run::place(&linux_code, |_| unreachable!());
+        // SAFETY: an emitted Linux AAPCS64 C-variadic fn `(u64, ...) -> u64` reading `(u32, u64)` from x1/x2.
+        let f = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(u64, ...) -> u64>(exec.code_address() as usize) };
+        assert_eq!(unsafe { f(100, 23u32, 4000u64) }, 4123);
+    }
+    let _ = linux_code;
 }
