@@ -139,6 +139,7 @@ mod env_shadow_projection;
 mod promote;
 mod reborrow_capture;
 mod repeat_copy;
+mod row_poly;
 mod impl_for_object;
 mod blanket_beside_own_impl;
 mod coerce_many_lub;

@@ -1600,7 +1600,8 @@ fn file_clauses(
             | blaze_typeck::PClause::ForFields { trait_, .. } => file_key(trait_)?,
             blaze_typeck::PClause::Const { .. }
             | blaze_typeck::PClause::TypeOutlives { .. }
-            | blaze_typeck::PClause::RegionOutlives { .. } => {}
+            | blaze_typeck::PClause::RegionOutlives { .. }
+            | blaze_typeck::PClause::RowLacks { .. } => {}
         }
     }
     Ok(())

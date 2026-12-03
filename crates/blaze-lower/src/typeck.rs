@@ -3062,3 +3062,203 @@ pub fn pattern_type(
     }
     Ok(tys.pattern(base, base, bits, &pairs[..n])?)
 }
+
+/// One `R: Lacks<field>` row-disjointness bound extracted from a signature's generic parameters
+/// or `where` clauses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoweredLacks<'a> {
+    /// Text of the row type parameter (e.g. `"R"`).
+    pub row_name: &'a str,
+    /// Unquoted field name proven absent from the row tail (e.g. `"hp"`).
+    pub field: &'a str,
+}
+
+/// Unquotes a Rust string literal (`"hp"` -> `Some("hp")`); returns `None` if not a quoted string.
+fn unquote_str_lit(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        if !inner.is_empty() && !inner.contains('\\') && !inner.contains('"') {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// If `bound` is a `Lacks<...>` bound (`Lacks<"hp">`, `Lacks<hp>`, `Lacks<"a", "b">`), appends
+/// each lacked field name to `out` and returns `true`; otherwise returns `false`.
+pub fn lacks_fields_of_bound<'a>(
+    view: &View<'a>,
+    bound: Bound,
+    out: &mut Vec<&'a str, Alloc<'a>>,
+) -> Result<bool, Refused> {
+    let Bound::Trait { ty, .. } = bound else { return Ok(false) };
+    let TypeRef::Path(path_idx) = view.ty(ty)? else { return Ok(false) };
+    let path = view.path(path_idx)?;
+    let segs = view.rows(path.segments)?;
+    let Some(&last_row) = segs.last() else { return Ok(false) };
+    let seg = Segment::decode(last_row)?;
+    let Some(seg_name) = seg.name else { return Ok(false) };
+    if view.name_text(seg_name)? != "Lacks" {
+        return Ok(false);
+    }
+    for &arg_row in view.rows(seg.args)? {
+        match GenericArg::decode(arg_row)? {
+            GenericArg::Const(c) => {
+                let raw = view.text_at(view.const_range(c)?)?;
+                if let Some(field) = unquote_str_lit(raw) {
+                    out.push(field);
+                }
+            }
+            GenericArg::Type(t) => {
+                let raw = view.text_at(view.type_range(t)?)?.trim();
+                if let Some(field) = unquote_str_lit(raw) {
+                    out.push(field);
+                } else if !raw.is_empty() {
+                    out.push(raw);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+/// Extracts every `Lacks<field>` row-disjointness predicate declared on `view`'s generic
+/// parameters (`fn f<R: Lacks<"hp">>`) and `where` clauses (`where R: Lacks<"hp">`).
+pub fn extract_lacks_bounds<'a>(
+    view: &View<'a>,
+    alloc: Alloc<'a>,
+) -> Result<Vec<LoweredLacks<'a>, Alloc<'a>>, Refused> {
+    let mut out = Vec::new_in(alloc);
+    let mut scratch = Vec::new_in(alloc);
+
+    for &row in view.rows(view.list(head::GENERICS))? {
+        if let GenericParam::Type { name, bounds, .. } = GenericParam::decode(row)? {
+            let row_name = view.name_text(name)?;
+            for &brow in view.rows(bounds)? {
+                scratch.clear();
+                if lacks_fields_of_bound(view, Bound::decode(brow)?, &mut scratch)? {
+                    for &field in scratch.iter() {
+                        out.push(LoweredLacks { row_name, field });
+                    }
+                }
+            }
+        }
+    }
+
+    for &row in view.rows(view.list(head::WHERE))? {
+        if let WherePred::Type { ty, bounds, .. } = WherePred::decode(row)? {
+            let row_name = view.text_at(view.type_range(ty)?)?.trim();
+            for &brow in view.rows(bounds)? {
+                scratch.clear();
+                if lacks_fields_of_bound(view, Bound::decode(brow)?, &mut scratch)? {
+                    for &field in scratch.iter() {
+                        out.push(LoweredLacks { row_name, field });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Lowers a `TypeRef::Record(fields)` (closed `{ a: A, b: B }`, spread `{ ..Base, c: C }`, or
+/// open row-polymorphic `{ a: A, b: B, ..R }`) into `tys` in deterministic canonical UTF-8 field
+/// order, registering its [`tc::RecordSchema`] (closed or open) on `tys`.
+///
+/// Closed records intern `PNode::Record(closed_schema, [f0, .., fn])`; open records intern
+/// `PNode::Record(open_schema, [f0, .., fn, tail_ty])` where `tail_ty` is the row variable `R`.
+pub fn lower_record_type_ref(
+    view: &View<'_>,
+    fields: List,
+    range: blaze_surface::Range,
+    types: &mut dyn Types,
+    tys: &mut PortableTys<'_>,
+) -> Result<PTy, Refused> {
+    let rows = view.rows(fields)?;
+    let alloc = tys.alloc();
+    let mut merged: Vec<(&str, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(rows.len(), alloc);
+    let mut row_tail: Option<PTy> = None;
+
+    for &row in rows {
+        let f = Field::decode(row)?;
+        let kid_ty = types.ty(view, f.ty, tys)?;
+        match f.name {
+            Some(nm) => {
+                let text = view.name_text(nm)?;
+                let name = Name::of(text);
+                if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == name) {
+                    *slot = (text, name, kid_ty);
+                } else {
+                    merged.push((text, name, kid_ty));
+                }
+            }
+            None => {
+                let tv = tys.view();
+                if let Ok(tc::PNode::Record(base_schema, base_list)) = tv.node(kid_ty) {
+                    let base_names = tv.record_names(base_schema).ok_or(Refused::Form {
+                        what: "record spread target has no registered schema",
+                        range,
+                    })?;
+                    let base_tys = tv.list(base_list)?;
+                    let explicit_n = base_names.len();
+                    if tc::RecordSchema::is_open_arity(explicit_n, base_list.len) {
+                        if row_tail.is_some() {
+                            return Err(Refused::Form {
+                                what: "record type cannot have more than one open row tail (`..R`)",
+                                range,
+                            });
+                        }
+                        row_tail = Some(base_tys[explicit_n]);
+                    } else if base_tys.len() != explicit_n {
+                        return Err(Refused::Form {
+                            what: "record spread field count mismatch",
+                            range,
+                        });
+                    }
+                    // Copy base field pairs out before dropping `tv`.
+                    let mut spread_fields: Vec<(Name, PTy), Alloc<'_>> = Vec::with_capacity_in(explicit_n, alloc);
+                    for (&bnm, &bty) in base_names.iter().zip(base_tys.iter()) {
+                        spread_fields.push((bnm, bty));
+                    }
+                    for (bnm, bty) in spread_fields {
+                        if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == bnm) {
+                            slot.2 = bty;
+                        } else {
+                            merged.push(("", bnm, bty));
+                        }
+                    }
+                } else {
+                    if row_tail.is_some() {
+                        return Err(Refused::Form {
+                            what: "record type cannot have more than one open row tail (`..R`)",
+                            range,
+                        });
+                    }
+                    row_tail = Some(kid_ty);
+                }
+            }
+        }
+    }
+
+    merged.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sorted_names: Vec<Name, Alloc<'_>> = Vec::with_capacity_in(merged.len(), alloc);
+    let mut sorted_tys: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(merged.len() + usize::from(row_tail.is_some()), alloc);
+    for &(_, nm, fty) in merged.iter() {
+        sorted_names.push(nm);
+        sorted_tys.push(fty);
+    }
+    let schema = match row_tail {
+        Some(tail_ty) => {
+            sorted_tys.push(tail_ty);
+            tc::RecordSchema::of_open_sorted_names(&sorted_names)
+        }
+        None => tc::RecordSchema::of_sorted_names(&sorted_names),
+    };
+    tys.register_record_schema(schema, &sorted_names)
+        .map_err(|_| Refused::Check(tc::CheckError::Limit(tc::Limit::Table)))?;
+    let list = tys.intern_list(&sorted_tys)?;
+    Ok(tys.intern(tc::PNode::Record(schema, list))?)
+}

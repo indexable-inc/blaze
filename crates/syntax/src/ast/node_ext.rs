@@ -569,6 +569,18 @@ impl ast::Union {
     }
 }
 
+impl ast::RecordField {
+    /// The `..` token of a structural record spread or open row-polymorphism tail (`..R`).
+    pub fn dotdot_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, T![..])
+    }
+
+    /// Returns `true` iff this `RecordField` is a row tail / spread (`..R` with no field name).
+    pub fn is_row_tail(&self) -> bool {
+        self.name().is_none() && self.dotdot_token().is_some()
+    }
+}
+
 impl ast::RecordExprField {
     pub fn for_field_name(field_name: &ast::NameRef) -> Option<ast::RecordExprField> {
         let candidate = Self::for_name_ref(field_name)?;

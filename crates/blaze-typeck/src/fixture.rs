@@ -298,6 +298,13 @@ impl Fx {
         self.param_views.push((f, views.to_vec()));
     }
 
+    /// Declares a single parameter partial-borrow field view by field index slices.
+    pub fn set_param_field_view(&mut self, f: ItemKey, param_idx: u16, readable: &[u16], writable: &[u16]) {
+        use blaze_ty::view_ty::{FieldSet, FieldView};
+        let view = FieldView::new(FieldSet::from_fields(readable), FieldSet::from_fields(writable));
+        self.set_param_views(f, &[(param_idx, view)]);
+    }
+
     fn param_views_of(&self, f: ItemKey) -> &[(u16, blaze_ty::view_ty::FieldView)] {
         self.param_views.iter().find(|(k, _)| *k == f).map_or(&[], |(_, v)| v.as_slice())
     }
@@ -517,6 +524,37 @@ impl Fx {
     pub fn tuple(&mut self, ts: &[PTy]) -> PTy {
         let l = self.list(ts);
         self.ty(PNode::Tuple(l))
+    }
+
+    /// A closed structural record `{ a: A, b: B }` (fields sorted canonically by name bytes).
+    pub fn record(&mut self, fields: &[(&str, PTy)]) -> PTy {
+        let mut sorted: Vec<(&str, PTy)> = fields.to_vec();
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let names: Vec<Name> = sorted.iter().map(|&(n, _)| Name::of(n)).collect();
+        let tys: Vec<PTy> = sorted.iter().map(|&(_, t)| t).collect();
+        let schema = crate::ids::RecordSchema::of_sorted_names(&names);
+        self.t.register_record_schema(schema, &names).expect("register record schema");
+        let l = self.list(&tys);
+        self.ty(PNode::Record(schema, l))
+    }
+
+    /// An open row-polymorphic record `{ a: A, b: B, ..tail }` (explicit fields sorted canonically,
+    /// `tail` stored as the final element of the field list).
+    pub fn open_record(&mut self, fields: &[(&str, PTy)], tail: PTy) -> PTy {
+        let mut sorted: Vec<(&str, PTy)> = fields.to_vec();
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let names: Vec<Name> = sorted.iter().map(|&(n, _)| Name::of(n)).collect();
+        let mut tys: Vec<PTy> = sorted.iter().map(|&(_, t)| t).collect();
+        tys.push(tail);
+        let schema = crate::ids::RecordSchema::of_open_sorted_names(&names);
+        self.t.register_record_schema(schema, &names).expect("register open record schema");
+        let l = self.list(&tys);
+        self.ty(PNode::Record(schema, l))
+    }
+
+    /// A row-polymorphism `where row: Lacks<field>` predicate.
+    pub fn row_lacks(&mut self, row: PTy, field: &str) -> PClause {
+        PClause::RowLacks { row, field: Name::of(field) }
     }
 
     /// `<args[0] as trait_<args[1..]>>::name`.
@@ -1457,6 +1495,19 @@ impl Bb {
             self.record_expr_schemas.push((e, schema));
         }
         e
+    }
+
+    /// A structural record pattern `{ a: pat, .. }`.
+    pub fn record_pat(&mut self, fields: &[(&str, PatId)], rest: bool) -> PatId {
+        let start = self.field_pats.len() as u32;
+        for &(name, pat) in fields {
+            self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
+        }
+        let list = List { start, len: fields.len() as u32 };
+        let at = self.pats.len() as u32;
+        self.pats.push(Pat::Record { fields: list, rest });
+        self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
+        PatId(at)
     }
 
     /// Marks loop expression `e` with `cost` (`BodyView::loop_marks`, kept sorted by `ExprId`).

@@ -379,7 +379,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if ex.cached(x).is_some() {
                 continue;
             }
-            let x_res = self.ty.shallow_resolve(x);
+            let mut x_res = self.ty.shallow_resolve(x);
+            if matches!(self.ty.view(x_res), TyView::Record(..))
+                && let Ok(norm) = self.normalize_record_for_writeback(x_res)
+                && norm != x_res
+            {
+                if let TyView::Record(ns, _) = self.ty.view(norm)
+                    && let Some(names) = self.record_names(ns)
+                {
+                    let mut copied: Vec<crate::ids::Name, Alloc<'a>> = Vec::with_capacity_in(names.len(), self.alloc);
+                    copied.extend_from_slice(names);
+                    ex.out.register_record_schema(ns, &copied).map_err(|_| CheckError::Limit(Limit::Table))?;
+                }
+                x_res = norm;
+            }
             let v = self.ty.view(x_res);
             if !expanded {
                 stack.push((x, true));

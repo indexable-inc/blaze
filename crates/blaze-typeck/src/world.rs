@@ -389,6 +389,9 @@ pub enum PClause {
     /// `where for<F in fields(container)> F: trait_<args...>`: every field type `F` of
     /// `container` implements `trait_` with `args` (the trait's arguments after `Self`).
     ForFields { container: PTy, trait_: ItemKey, args: List },
+    /// `where R: Lacks<"field">` / `where R: Lacks<field>`: row-polymorphic disjointness
+    /// constraint proving that row variable `row` does not contain field `field`.
+    RowLacks { row: PTy, field: Name },
 }
 
 /// The value of a `where const` condition at ground arguments: blaze-solve's answer type,
@@ -1763,6 +1766,10 @@ fn clauses_shape(cs: &[PClause], h: &mut StableHasher) {
                 h.tag(5);
                 h.u128(trait_.0);
             }
+            PClause::RowLacks { field, .. } => {
+                h.tag(6);
+                h.u64(field.0);
+            }
         }
     }
 }
@@ -1779,6 +1786,7 @@ fn clause_roots(cs: &[PClause], roots: &mut Vec<Root, Alloc<'_>>) {
                 roots.push(Root::Ty(container));
                 roots.push(Root::List(args));
             }
+            PClause::RowLacks { row, .. } => roots.push(Root::Ty(row)),
             PClause::TypeOutlives { ty, .. } => roots.push(Root::Ty(ty)),
             PClause::RegionOutlives { .. } => {}
         }
@@ -2844,6 +2852,11 @@ impl ContentHash for PClause {
                 h.u128(trait_.0);
                 h.u32(args.start);
                 h.u32(args.len);
+            }
+            PClause::RowLacks { row, field } => {
+                h.tag(6);
+                h.u32(row.0);
+                h.u64(field.0);
             }
         }
     }

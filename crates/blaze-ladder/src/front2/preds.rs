@@ -744,6 +744,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                 PClause::TypeOutlives { ty, .. } => Some(ty),
                 PClause::RegionOutlives { .. } => None,
                 PClause::ForFields { container, .. } => Some(container),
+                PClause::RowLacks { row, .. } => Some(row),
                 PClause::Const { .. } => return Err(Why::Unsupported("a `where const` condition on an associated type", Range::new(0, 0))),
             };
             if let Some(s) = first

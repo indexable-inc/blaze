@@ -402,7 +402,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let args = self.lower_list_with(types, args, mode)?;
                 Goal::ForFields { container, trait_, args }
             }
-            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(()),
+            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(()),
         };
         self.ty.assume(goal)?;
         Ok(())
@@ -436,7 +436,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let args = lower_list(self, args)?;
                 Goal::ForFields { container, trait_, args }
             }
-            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(None),
+            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(None),
         };
         Ok(Some(goal))
     }

@@ -215,7 +215,7 @@ impl<'a> FactCache<'a> {
                 }
             }
             // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
-            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(None),
+            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(None),
         };
         Ok(Some(p))
     }

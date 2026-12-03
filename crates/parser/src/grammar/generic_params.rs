@@ -305,6 +305,8 @@ pub(super) fn opt_where_clause<S: Sink>(p: &mut Parser<'_, S>) {
             T![impl] => false,
             // `where const { .. }`; a `const` before anything else starts no predicate.
             T![const] => p.nth_at(1, T!['{']),
+            // `where { pos: f32, ..R }: Bound` under `#![blaze::records]`; never matches a fn body `{`.
+            T!['{'] => types::at_record_type_arg(p),
             token => types::TYPE_FIRST.contains(token),
         }
     }

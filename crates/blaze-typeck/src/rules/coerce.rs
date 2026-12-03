@@ -178,9 +178,14 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 self.adj_scratch.push((AdjustKind::UnsafeFnPointer, b));
                 Ok(Some(()))
             }
-            // Width-subtyping projection of structural records: `{ a, b, .. } -> { a }`.
+            // Width-subtyping projection of closed structural records: `{ a, b } -> { a }`.
+            // Open row-polymorphic records fall through to `unify_some` -> `unify_records_row_poly`
+            // so the tail variable `..R` receives the residual fields and `Lacks` is checked.
             (TyView::Record(src_schema, src_tys), TyView::Record(dst_schema, dst_tys))
-                if src_schema != dst_schema && self.ty.list_len(src_tys) > self.ty.list_len(dst_tys) =>
+                if src_schema != dst_schema
+                    && !self.is_open_record(a)
+                    && !self.is_open_record(b)
+                    && self.ty.list_len(src_tys) > self.ty.list_len(dst_tys) =>
             {
                 self.coerce_record_project(b, src_schema, src_tys, dst_schema, dst_tys)
             }

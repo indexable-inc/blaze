@@ -343,7 +343,7 @@ fn array_or_slice_type<S: Sink>(p: &mut Parser<'_, S>) {
 fn at_out_type<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at_contextual_kw(T![out])
         && !matches!(p.nth(1), T![<] | T![:] | T![!] | LIFETIME_IDENT)
-        && TYPE_FIRST.contains(p.nth(1))
+        && (TYPE_FIRST.contains(p.nth(1)) || (p.nth(1) == T!['{'] && p.records_gate()))
 }
 
 // test reference_type

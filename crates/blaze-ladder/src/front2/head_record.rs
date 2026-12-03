@@ -235,7 +235,7 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `FnHead` carries `const_unstable` (`#[rustc_const_unstable]`) and `allow_const_fn_unstable`
 /// (`#[rustc_allow_const_fn_unstable]`); `MemberFrame` carries `const_unstable`.
 /// 59: `AdtRow` carries `reflect` (`#[blaze::reflect]`) and `soa` (`#[blaze::soa]`) flags after
-/// `immovable`.
+/// `immovable`, and `PClause::RowLacks` is encoded with tag 6.
 pub const VERSION: u32 = 59;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
@@ -2078,6 +2078,11 @@ impl Out<'_, '_, '_, '_> {
                     self.key(trait_);
                     self.list(args, "a for-fields clause's arguments")?;
                 }
+                PClause::RowLacks { row, field } => {
+                    self.byte(6);
+                    self.ty(row)?;
+                    self.name(field);
+                }
             }
         }
         Ok(())
@@ -3400,6 +3405,11 @@ impl<'r> In<'r, '_, '_, '_> {
                 let trait_ = self.key("a for-fields clause's trait")?;
                 PClause::ForFields { container, trait_, args: self.list("a for-fields clause's arguments")? }
             }
+            6 => {
+                let row = self.ty("a row-lacks clause's row")?;
+                let field = self.name("a row-lacks clause's field")?;
+                PClause::RowLacks { row, field }
+            }
             byte => return Err(E::Byte { what: "a clause's tag", byte }),
         })
     }
@@ -4191,6 +4201,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     PClause::ForFields { container: c1, trait_: t1, args: a1 },
                     PClause::ForFields { container: c2, trait_: t2, args: a2 },
                 ) => c1 == c2 && t1 == t2 && l(a1, a2),
+                (PClause::RowLacks { row: r1, field: f1 }, PClause::RowLacks { row: r2, field: f2 }) => r1 == r2 && f1 == f2,
                 _ => false,
             })
     };
