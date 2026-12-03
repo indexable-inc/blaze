@@ -649,4 +649,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::clone_in_loop", Warn, "detects `.clone()` / `Clone::clone(..)` calls inside `for`/`while`/`loop` bodies where borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` avoids per-iteration copies or refcount traffic")
         .externally_loaded(),
+    l("blaze::indexed_slice_loop", Warn, "detects manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices by `i` where `.iter()`, `.iter().enumerate()`, `.windows()`, `bstd::iter::zip_exact()`, or `eq_ignore_ascii_case()` eliminates per-element bounds checks, avoids silent truncation, and improves auto-vectorization")
+        .externally_loaded(),
 ];

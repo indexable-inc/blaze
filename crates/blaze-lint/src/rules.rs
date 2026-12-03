@@ -37,6 +37,7 @@ pub(crate) mod discarded_error;
 pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
+pub(crate) mod indexed_slice_loop;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod parallel_buckets;
 pub(crate) mod parallel_maps;
@@ -73,6 +74,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &alloc_in_loop::RULE,
     &pointer_chasing_collection::RULE,
     &clone_in_loop::RULE,
+    &indexed_slice_loop::RULE,
 ];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
@@ -406,6 +408,13 @@ pub(crate) fn run_residual(
     {
         let mut sink = Sink { cands, template: Template::CloneInLoop };
         clone_in_loop::check(view, &mut sink);
+    }
+    if (saw & (crate::sequences::SAW_LOOP | crate::sequences::SAW_LEN))
+        == (crate::sequences::SAW_LOOP | crate::sequences::SAW_LEN)
+        && rules.runs(Rule::IndexedSliceLoop)
+    {
+        let mut sink = Sink { cands, template: Template::IndexedSliceLoop };
+        indexed_slice_loop::check(view, &mut sink);
     }
 }
 
