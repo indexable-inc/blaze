@@ -625,9 +625,9 @@ fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         let digit = match b {
-            b'0'..=b'9' => (b - b'0') as usize,
-            b'a'..=b'f' => (b - b'a' + 10) as usize,
-            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            b'0'..=b'9' => b.wrapping_sub(b'0') as usize,
+            b'a'..=b'f' => b.wrapping_sub(b'a').wrapping_add(10) as usize,
+            b'A'..=b'F' => b.wrapping_sub(b'A').wrapping_add(10) as usize,
             _ => return None,
         };
         value = value.checked_mul(16)?.checked_add(digit)?;

@@ -42,7 +42,7 @@ macro_rules! raw_calls {
             /// every pointer among them is valid for what that call reads or writes.
             #[inline]
             #[blaze::noalloc(trusted = "one system call instruction: the kernel runs on its own stack and calls no code of this process, so no allocator runs")]
-            #[blaze::nopanic]
+            #[blaze::nopanic(trusted = "one system call instruction: the kernel runs on its own stack and returns a register value, never unwinding or panicking")]
             pub(super) unsafe fn $name(nr: usize, $($arg: usize),*) -> usize {
                 let result: usize;
                 // SAFETY: the instruction and registers of this architecture's system call

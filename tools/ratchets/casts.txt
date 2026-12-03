@@ -133,7 +133,7 @@ blaze-std	700
 blaze-store-check	15
 blaze-surface	73
 blaze-swiss	13
-blaze-sys	598
+blaze-sys	595
 blaze-sysmon	3
 blaze-tar	42
 blaze-term-api	1

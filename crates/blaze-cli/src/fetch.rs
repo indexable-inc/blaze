@@ -281,6 +281,9 @@ pub struct FetchEnv<'f> {
     /// scripts' keys its identity (scripts.rs); a refusal fails only a script placed native,
     /// with its words.
     pub sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
+    /// Edge environment values (`PATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`) used to resolve a
+    /// `Sysroot::LinuxHost` sysroot for native build scripts on Linux (rule 75).
+    pub(crate) linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
     /// The folder of the running blaze, read once at the edge (rule 75; main's ruling for N7):
     /// the fact shim (`blaze-fact-shim`) is looked for beside it (scripts.rs). A native script
     /// is refused naming why when it is not known.

@@ -316,7 +316,7 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
 /// errno it negates, returned as it is ([`Errno::Inval`] for a clock the kernel lacks).
 /// replaces libc::clock_gettime (glibc's vDSO path)
 #[blaze::noalloc(trusted = "the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs")]
-#[blaze::nopanic]
+#[blaze::nopanic(trusted = "the vDSO's clock_gettime is the kernel's code: it reads the clock page or makes the system call and returns an integer, never unwinding or panicking")]
 pub fn clock_gettime_vdso(vdso: &super::vdso::Vdso, clock: ClockId) -> Result<Timespec, Errno> {
     let Some(read) = vdso.clock_gettime_fn() else { return clock_gettime(clock) };
     let mut now = Timespec::ZERO;

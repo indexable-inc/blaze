@@ -421,24 +421,25 @@ impl SockOpt {
     #[blaze::noalloc]
     #[blaze::nopanic]
     const fn raw(self) -> Result<(usize, usize, [i32; 2], usize), Errno> {
-        let int = size_of::<i32>();
+        const INT: usize = size_of::<i32>();
+        const LINGER: usize = size_of::<[i32; 2]>();
         let (level, name, value, len) = match self {
-            SockOpt::ReuseAddr(on) => (SOL_SOCKET, 2, flag(on), int),
-            SockOpt::ReusePort(on) => (SOL_SOCKET, 15, flag(on), int),
-            SockOpt::KeepAlive(on) => (SOL_SOCKET, 9, flag(on), int),
-            SockOpt::PassCred(on) => (SOL_SOCKET, 16, flag(on), int),
-            SockOpt::RecvBuf(bytes) => (SOL_SOCKET, 8, count(bytes), int),
-            SockOpt::SendBuf(bytes) => (SOL_SOCKET, 7, count(bytes), int),
-            SockOpt::Linger(None) => (SOL_SOCKET, 13, Ok([0, 0]), 2 * int),
+            SockOpt::ReuseAddr(on) => (SOL_SOCKET, 2, flag(on), INT),
+            SockOpt::ReusePort(on) => (SOL_SOCKET, 15, flag(on), INT),
+            SockOpt::KeepAlive(on) => (SOL_SOCKET, 9, flag(on), INT),
+            SockOpt::PassCred(on) => (SOL_SOCKET, 16, flag(on), INT),
+            SockOpt::RecvBuf(bytes) => (SOL_SOCKET, 8, count(bytes), INT),
+            SockOpt::SendBuf(bytes) => (SOL_SOCKET, 7, count(bytes), INT),
+            SockOpt::Linger(None) => (SOL_SOCKET, 13, Ok([0, 0]), LINGER),
             SockOpt::Linger(Some(secs)) => match count(secs) {
-                Ok([secs, _]) => (SOL_SOCKET, 13, Ok([1, secs]), 2 * int),
-                Err(errno) => (SOL_SOCKET, 13, Err(errno), 2 * int),
+                Ok([secs, _]) => (SOL_SOCKET, 13, Ok([1, secs]), LINGER),
+                Err(errno) => (SOL_SOCKET, 13, Err(errno), LINGER),
             },
-            SockOpt::NoDelay(on) => (IPPROTO_TCP, 1, flag(on), int),
-            SockOpt::KeepIdle(secs) => (IPPROTO_TCP, 4, count(secs), int),
-            SockOpt::KeepInterval(secs) => (IPPROTO_TCP, 5, count(secs), int),
-            SockOpt::KeepCount(n) => (IPPROTO_TCP, 6, count(n), int),
-            SockOpt::V6Only(on) => (IPPROTO_IPV6, 26, flag(on), int),
+            SockOpt::NoDelay(on) => (IPPROTO_TCP, 1, flag(on), INT),
+            SockOpt::KeepIdle(secs) => (IPPROTO_TCP, 4, count(secs), INT),
+            SockOpt::KeepInterval(secs) => (IPPROTO_TCP, 5, count(secs), INT),
+            SockOpt::KeepCount(n) => (IPPROTO_TCP, 6, count(n), INT),
+            SockOpt::V6Only(on) => (IPPROTO_IPV6, 26, flag(on), INT),
         };
         match value {
             Ok(value) => Ok((level, name, value, len)),

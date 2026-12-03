@@ -172,13 +172,15 @@ impl QueueFact {
 #[blaze::nopanic]
 pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Result<usize, Errno> {
     let mut path = [0u8; SYSFS_PATH];
-    let mut at = 0;
+    let mut at = 0usize;
     let mut put = |bytes: &[u8], path: &mut [u8; SYSFS_PATH]| {
         // Bounded by the type: every part fits (`SYSFS_PATH`'s sum, with the NUL).
         for &byte in bytes {
-            if at + 1 < SYSFS_PATH {
-                path[at] = byte;
-                at += 1;
+            if at.saturating_add(1) < SYSFS_PATH
+                && let Some(slot) = path.get_mut(at)
+            {
+                *slot = byte;
+                at = at.saturating_add(1);
             }
         }
     };
@@ -195,7 +197,15 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     };
     let fd: OwnedFd = owned(open_read(text))?;
     let n = super::read(fd.fd(), into)?;
-    let line = into[..n].iter().position(|&byte| byte == b'\n').unwrap_or(n);
+    let mut line = n;
+    let mut i = 0usize;
+    while i < n {
+        if into.get(i) == Some(&b'\n') {
+            line = i;
+            break;
+        }
+        i = i.saturating_add(1);
+    }
     Ok(line)
 }
 
@@ -216,12 +226,14 @@ fn open_read(path: &core::ffi::CStr) -> usize {
 fn decimal(mut n: u32, into: &mut [u8; 10]) -> &[u8] {
     let mut at = into.len();
     loop {
-        at -= 1;
-        into[at] = b'0' + (n % 10) as u8;
+        at = at.saturating_sub(1);
+        if let Some(slot) = into.get_mut(at) {
+            *slot = b'0'.wrapping_add((n % 10) as u8);
+        }
         n /= 10;
         if n == 0 || at == 0 {
             break;
         }
     }
-    &into[at..]
+    into.get(at..).unwrap_or(&[])
 }

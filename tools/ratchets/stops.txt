@@ -154,7 +154,7 @@ blaze-std	1030
 blaze-store-check	11
 blaze-surface	205
 blaze-swiss	38
-blaze-sys	32
+blaze-sys	26
 blaze-sysmon	93
 blaze-tar	28
 blaze-term-api	29

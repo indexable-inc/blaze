@@ -537,7 +537,11 @@ impl RingFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn supported_ops(&self) -> u16 {
-        self.ops.iter().fold(0u16, |count, byte| count.wrapping_add(byte.count_ones() as u16))
+        let mut count = 0u16;
+        for &byte in &self.ops {
+            count = count.wrapping_add(byte.count_ones() as u16);
+        }
+        count
     }
 
     /// Whether operation `op` (`IORING_OP_*`) is supported.
@@ -936,7 +940,7 @@ impl Mapping {
     #[blaze::nopanic]
     fn word(&self, offset: u32) -> Option<&AtomicU32> {
         let offset = offset as usize;
-        if offset % align_of::<AtomicU32>() != 0 || offset.checked_add(size_of::<u32>())? > self.len {
+        if offset & (align_of::<AtomicU32>() - 1) != 0 || offset.checked_add(size_of::<u32>())? > self.len {
             return None;
         }
         // SAFETY: in the mapping (checked above), aligned (the mapping is page-aligned and the
@@ -1328,7 +1332,16 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         // SAFETY: as above.
         end_within(unsafe { probe.enter(0, 1, RING_FUTEX_BOUND) }).map_err(failed)?;
         let got = probe.completions(&mut room);
-        match room.get(..got).and_then(|taken| taken.iter().find(|it| it.user_data == WAITED)) {
+        let mut found = None;
+        if let Some(taken) = room.get(..got) {
+            for &it in taken {
+                if it.user_data == WAITED {
+                    found = Some(it);
+                    break;
+                }
+            }
+        }
+        match found {
             Some(ended) if ended.res == 0 => {}
             Some(ended) => return Err(failed(Answer::Errno(ended.errno()))),
             None => return Err(failed(Answer::Errno(super::ETIME))),
@@ -1341,7 +1354,14 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         end_within(unsafe { probe.enter(1, 2, RING_FUTEX_BOUND) }).map_err(failed)?;
         let got = probe.completions(&mut room);
         let taken = room.get(..got).unwrap_or(&[]);
-        let ended = |user_data: u64| taken.iter().any(|it| it.user_data == user_data);
+        let ended = |user_data: u64| {
+            for &it in taken {
+                if it.user_data == user_data {
+                    return true;
+                }
+            }
+            false
+        };
         if !(ended(WAITED) && ended(CANCEL)) {
             return Err(failed(Answer::Errno(super::ETIME)));
         }
@@ -1385,7 +1405,7 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
     let result = unsafe { raw::syscall5(nr::FUTEX_WAITV, 0, 0, 0, 0, 0) };
     set(FUTEX_WAITV, answered(Fact::FutexWaitv, result, &[Errno::Inval])?);
     // SAFETY: `first > last`: refused with EINVAL before any descriptor is looked at.
-    let result = unsafe { raw::syscall3(nr::CLOSE_RANGE, UINT_ALL, UINT_ALL - 1, 0) };
+    let result = unsafe { raw::syscall3(nr::CLOSE_RANGE, UINT_ALL, UINT_ALL.wrapping_sub(1), 0) };
     set(CLOSE_RANGE, answered(Fact::CloseRange, result, &[Errno::Inval])?);
     // SAFETY: a size of 0 is below `CLONE_ARGS_SIZE_VER0`: refused with EINVAL before the
     // (null) arguments are read, so no child is made.
@@ -1492,8 +1512,8 @@ fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 const fn presence_bits(presence: Presence, at: u32) -> u8 {
     match presence {
         Presence::Absent => 0,
-        Presence::Present => 1 << at,
-        Presence::Denied => 1 << (at + 1),
+        Presence::Present => 1u8.wrapping_shl(at),
+        Presence::Denied => 1u8.wrapping_shl(at.wrapping_add(1)),
     }
 }
 
@@ -1501,7 +1521,7 @@ const fn presence_bits(presence: Presence, at: u32) -> u8 {
 #[blaze::noalloc]
 #[blaze::nopanic]
 const fn presence_of(flags: u8, at: u32) -> Option<Presence> {
-    match (flags >> at) & 0b11 {
+    match flags.wrapping_shr(at) & 0b11 {
         0 => Some(Presence::Absent),
         1 => Some(Presence::Present),
         2 => Some(Presence::Denied),
