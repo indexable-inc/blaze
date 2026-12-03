@@ -75,7 +75,7 @@ pub const DEFAULT_TCP_RECV_MAX: usize = 4096;
 pub const SIM_DEFAULT_MAX_ACTORS: usize = 16;
 
 /// Default bounded per-actor mailbox capacity in [`SimActorRuntime`] (rule 18 `bounded-progress`).
-pub const SIM_DEFAULT_MAILBOX_CAP: usize = 16;
+pub const SIM_DEFAULT_MAILBOX_CAP: usize = 64;
 
 /// Default bounded TCP connection-table capacity in [`SimActorRuntime`] (rule 18).
 pub const SIM_DEFAULT_MAX_CONNS: usize = 16;
@@ -387,6 +387,16 @@ impl Actors {
     pub const fn recv<M>(self) -> RecvReq<M> {
         RecvReq { _msg: PhantomData }
     }
+
+    /// Builds an [`OutboxBatchReq`] flushing all queued outbound messages in `outbox` in a single
+    /// sans-IO batch (`actors.send_batch(&mut outbox).do`).
+    #[inline]
+    pub fn send_batch<'a, M, const CAP: usize>(
+        self,
+        outbox: &'a mut Outbox<M, CAP>,
+    ) -> OutboxBatchReq<'a, M, CAP> {
+        outbox.flush_batch()
+    }
 }
 
 /// 0-byte `Copy` capability representing a compile-time port-bound TCP listen grant.
@@ -523,6 +533,16 @@ impl<M> Inbox<M> {
     pub const fn try_recv_req(&self) -> TryRecvReq<M> {
         TryRecvReq { _msg: PhantomData }
     }
+
+    /// Builds a [`DrainBatchReq`] draining all currently queued mailbox messages into the
+    /// contiguous [`EventBatch`] `out` in one bulk step (`inbox.drain_into(&mut batch).do`).
+    #[inline]
+    pub fn drain_into<'a, const CAP: usize>(
+        &self,
+        out: &'a mut EventBatch<M, CAP>,
+    ) -> DrainBatchReq<'a, M, CAP> {
+        DrainBatchReq { out }
+    }
 }
 
 impl<M> Clone for Inbox<M> {
@@ -617,6 +637,16 @@ impl Timer {
             period_ms: self.period_ms,
             repeating: self.repeating,
         }
+    }
+
+    /// Builds a [`DrainTimersReq`] draining all currently due timers into the contiguous
+    /// [`DueBatch`] `out` in one bulk step (`timer.drain_due(&mut tm_buf).do`).
+    #[inline]
+    pub fn drain_due<'a, const CAP: usize>(
+        &self,
+        out: &'a mut DueBatch<CAP>,
+    ) -> DrainTimersReq<'a, CAP> {
+        DrainTimersReq { out }
     }
 }
 
@@ -799,6 +829,10 @@ pub enum WaitError {
     TimerNotElapsed { timer_id: u64, now_ms: u64, due_ms: u64 },
     /// Bounded simulation timer table is full (rule 18 `bounded-progress`).
     TimerTableFull { max_timers: usize },
+    /// Repeating timer was armed with a zero millisecond period (rule 18 `bounded-progress`).
+    ZeroPeriod,
+    /// Target actor does not exist in the runtime table.
+    UnknownActor { actor: ActorId },
 }
 
 impl fmt::Display for WaitError {
@@ -812,6 +846,8 @@ impl fmt::Display for WaitError {
             WaitError::TimerTableFull { max_timers } => {
                 write!(f, "timer table full (bounded capacity {max_timers})")
             }
+            WaitError::ZeroPeriod => f.write_str("repeating timer period_ms must be non-zero"),
+            WaitError::UnknownActor { actor } => write!(f, "unknown actor {actor}"),
         }
     }
 }
@@ -829,11 +865,26 @@ pub struct HotSwapInfo {
     pub to_gen: u64,
     /// Elapsed nanoseconds spent swapping the actor's code slot at the quiescent safepoint.
     pub swap_ns: u64,
+    /// Bytes migrated in `TenantMemorySlice` (`0` for an instant zero-copy code-only pointer flip
+    /// when `state_schema_hash` is unchanged; `> 0` for a V1 -> V2 schema migration).
+    pub migrated_bytes: u64,
+}
+
+impl HotSwapInfo {
+    /// Returns `true` when this hot swap flipped code pointers in place with zero state copy.
+    #[inline]
+    pub const fn is_zero_copy(self) -> bool {
+        self.migrated_bytes == 0
+    }
 }
 
 impl fmt::Display for HotSwapInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "hot-swap gen {} -> {} ({} ns)", self.from_gen, self.to_gen, self.swap_ns)
+        write!(
+            f,
+            "hot-swap gen {} -> {} ({} ns, migrated {} B)",
+            self.from_gen, self.to_gen, self.swap_ns, self.migrated_bytes
+        )
     }
 }
 
@@ -883,6 +934,839 @@ impl Request for HotSafepoint {
 #[inline]
 pub fn hot_safepoint<S: ?Sized>(_state: &mut S) -> Option<HotSwapInfo> {
     None
+}
+
+// ---------------------------------------------------------------------------
+// 3d. Bulk ECS Event-Batch, TimerQueue, Single-Wake `wait_batch`, and `Outbox`
+// ---------------------------------------------------------------------------
+
+/// Linear-safe backpressure error returned when a bounded queue/batch/outbox is full (Rules 18,
+/// 73). Returns ownership of `value` to the caller so linear messages are never silently dropped.
+#[derive(PartialEq, Eq, Debug)]
+pub struct QueueFull<M> {
+    /// Ownership of the rejected message returned to the caller.
+    pub value: M,
+    /// Fixed capacity of the bounded queue or batch that refused the push.
+    pub capacity: usize,
+}
+
+impl<M> QueueFull<M> {
+    /// Consumes this backpressure error and recovers the unqueued value `M`.
+    #[blaze::consumes]
+    #[inline]
+    pub fn into_inner(self) -> M {
+        self.value
+    }
+}
+
+/// Typed failure returned by [`TimerQueue`] operations (Rules 3, 18, 73).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TimerError {
+    /// Bounded timer queue reached its compile-time slot capacity `max_timers`.
+    TableFull { max_timers: usize },
+    /// Repeating timer was armed with `period_ms == 0`.
+    ZeroPeriod,
+    /// Attempted to cancel or inspect a [`TimerId`] that is not currently armed.
+    UnknownTimer(TimerId),
+    /// Target actor does not exist in the runtime table.
+    UnknownActor(ActorId),
+}
+
+/// Contiguous, zero-heap, fixed-capacity inline batch buffer for bulk SoA/SIMD ECS processing
+/// (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 stored allocators).
+///
+/// Reused across loop iterations by [`wait_batch`], [`Inbox::drain_into`], and
+/// [`Timer::drain_due`] without allocating or freeing per event.
+#[derive(Debug)]
+pub struct EventBatch<M, const CAP: usize> {
+    items: FixedVec<M, CAP>,
+}
+
+impl<M, const CAP: usize> EventBatch<M, CAP> {
+    /// Creates an empty contiguous batch buffer with compile-time capacity `CAP`.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { items: FixedVec::new() }
+    }
+
+    /// Number of events currently held in this batch.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` when this batch holds zero events.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Compile-time capacity `CAP` of this batch.
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        CAP
+    }
+
+    /// Number of additional events that can be pushed before reaching `CAP`.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        CAP.saturating_sub(self.items.len())
+    }
+
+    /// Borrows all queued events as one contiguous slice for SoA/SIMD ECS loops.
+    #[inline]
+    pub fn as_slice(&self) -> &[M] {
+        self.items.as_slice()
+    }
+
+    /// Mutably borrows all queued events as one contiguous slice.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [M] {
+        self.items.as_mut_slice()
+    }
+
+    /// Appends one event; returns `Err(QueueFull { value: msg, capacity: CAP })` if full without
+    /// dropping `msg`.
+    #[inline]
+    pub fn push(&mut self, msg: M) -> Result<(), QueueFull<M>> {
+        self.items.try_push(msg).map_err(|value| QueueFull { value, capacity: CAP })
+    }
+
+    /// Clears all buffered events without freeing inline capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Returns a narrow push-only [`BatchSink`] view (Rule 91 `narrow-collection-views`).
+    #[inline]
+    pub fn sink(&mut self) -> BatchSink<'_, M, CAP> {
+        BatchSink { items: &mut self.items, pushed: 0 }
+    }
+
+    /// Returns a narrow drain-only [`BatchDrain`] view yielding owned events in FIFO order and
+    /// clearing any unconsumed tail on drop (Rule 91 `narrow-collection-views`).
+    #[inline]
+    pub fn drain(&mut self) -> BatchDrain<'_, M, CAP> {
+        BatchDrain { items: &mut self.items }
+    }
+}
+
+impl<M, const CAP: usize> Default for EventBatch<M, CAP> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Narrow push-only view over an [`EventBatch`] (Rule 91 `narrow-collection-views`): producers may
+/// append events and query remaining capacity, never read, clear, or mutate prior entries.
+pub struct BatchSink<'a, M, const CAP: usize> {
+    items: &'a mut FixedVec<M, CAP>,
+    pushed: usize,
+}
+
+impl<M, const CAP: usize> BatchSink<'_, M, CAP> {
+    /// Appends `msg` into the backing batch; returns `Err(QueueFull)` with `msg` owned back when
+    /// full.
+    #[inline]
+    pub fn try_push(&mut self, msg: M) -> Result<(), QueueFull<M>> {
+        self.items.try_push(msg).map_err(|value| QueueFull { value, capacity: CAP })?;
+        self.pushed += 1;
+        Ok(())
+    }
+
+    /// Number of events appended through this sink view.
+    #[inline]
+    pub const fn pushed(&self) -> usize {
+        self.pushed
+    }
+
+    /// Remaining inline slots available before hitting `CAP`.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        CAP.saturating_sub(self.items.len())
+    }
+
+    /// Returns `true` when no additional events can be appended.
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        self.items.len() >= CAP
+    }
+}
+
+/// Narrow drain-only FIFO iterator over an [`EventBatch`] (Rule 91 `narrow-collection-views`):
+/// consumers drain owned events without authority to push into the backing batch, and any
+/// unconsumed tail is cleared when the view drops.
+pub struct BatchDrain<'a, M, const CAP: usize> {
+    items: &'a mut FixedVec<M, CAP>,
+}
+
+impl<M, const CAP: usize> BatchDrain<'_, M, CAP> {
+    /// Number of unconsumed events remaining in this drain view.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        self.items.len()
+    }
+}
+
+impl<M, const CAP: usize> Iterator for BatchDrain<'_, M, CAP> {
+    type Item = M;
+
+    #[inline]
+    fn next(&mut self) -> Option<M> {
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(self.items.remove_shift(0))
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.items.len();
+        (len, Some(len))
+    }
+}
+
+impl<M, const CAP: usize> ExactSizeIterator for BatchDrain<'_, M, CAP> {}
+
+impl<M, const CAP: usize> Drop for BatchDrain<'_, M, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// Bounded, zero-heap, O(1) inline sans-IO event ring buffer (`#![no_std]`,
+/// `#![forbid(unsafe_code)]`, Rule 18 `bounded-progress`).
+///
+/// Accumulates inbound events without per-message wakeups and drains them in bulk into a
+/// contiguous [`EventBatch`] / [`BatchSink`] for SoA/SIMD ECS loops.
+pub struct EventQueue<M, const CAP: usize> {
+    inner: InlineQueue<M, CAP>,
+}
+
+impl<M, const CAP: usize> EventQueue<M, CAP> {
+    /// Creates an empty bounded event ring buffer.
+    pub fn new() -> Self {
+        Self { inner: InlineQueue::new() }
+    }
+
+    /// Number of events currently buffered.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` when zero events are buffered.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.inner.len() == 0
+    }
+
+    /// Compile-time capacity `CAP`.
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        CAP
+    }
+
+    /// Enqueues `msg` in O(1); returns `Err(QueueFull { value: msg, capacity: CAP })` if full
+    /// without dropping `msg`.
+    #[inline]
+    pub fn push(&mut self, msg: M) -> Result<(), QueueFull<M>> {
+        self.inner.push(msg).map_err(|value| QueueFull { value, capacity: CAP })
+    }
+
+    /// Pops the oldest event in O(1).
+    #[inline]
+    pub fn pop(&mut self) -> Option<M> {
+        self.inner.pop_front()
+    }
+
+    /// Drains all queued events (up to `sink.remaining()`) into `sink`, returning how many events
+    /// were transferred.
+    pub fn drain_into<const OUT_CAP: usize>(&mut self, sink: &mut BatchSink<'_, M, OUT_CAP>) -> usize {
+        let mut drained = 0usize;
+        while !sink.is_full() {
+            let Some(msg) = self.inner.pop_front() else { break };
+            if sink.try_push(msg).is_err() {
+                break;
+            }
+            drained += 1;
+        }
+        drained
+    }
+
+    /// Clears `out` and drains all queued events (up to `OUT_CAP`) into `out`, returning how many
+    /// events were transferred.
+    pub fn drain_all<const OUT_CAP: usize>(&mut self, out: &mut EventBatch<M, OUT_CAP>) -> usize {
+        out.clear();
+        let mut sink = out.sink();
+        self.drain_into(&mut sink)
+    }
+}
+
+impl<M, const CAP: usize> Default for EventQueue<M, CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Linear request draining all currently queued [`Inbox<M>`] messages into `out` in one contiguous
+/// bulk step (`inbox.drain_into(&mut ev_buf).do`).
+#[blaze::linear]
+#[derive(Debug)]
+pub struct DrainBatchReq<'a, M, const CAP: usize> {
+    out: &'a mut EventBatch<M, CAP>,
+}
+
+impl<'a, M, const CAP: usize> DrainBatchReq<'a, M, CAP> {
+    /// Consumes this request into its destination [`EventBatch`].
+    #[blaze::consumes]
+    #[inline]
+    pub fn into_batch(self) -> &'a mut EventBatch<M, CAP> {
+        self.out
+    }
+}
+
+impl<'a, M, const CAP: usize> Request for DrainBatchReq<'a, M, CAP> {
+    type Answer<'s> = usize;
+}
+
+/// Strong newtype identifying an armed timer inside a [`TimerQueue`] (Rule 73).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TimerId(pub u32);
+
+/// One due timer event emitted by [`TimerQueue::drain_due`] or [`wait_batch`].
+///
+/// For repeating fixed-timestep timers (e.g. a 50ms 20Hz ECS world tick), multiple elapsed
+/// intervals coalesce into one [`DueTimer`] carrying exact drift-free `missed_ticks` so the ECS
+/// loop never falls into a death spiral or drifts off phase.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DueTimer {
+    /// Identifier of the armed timer that fired.
+    pub id: TimerId,
+    /// Original phase-locked deadline in milliseconds for this firing.
+    pub scheduled_ms: u64,
+    /// Actual monotonic clock timestamp in milliseconds when the timer was drained.
+    pub fired_at_ms: u64,
+    /// Additional repeating intervals coalesced into this firing (`0` for on-time or one-shot).
+    pub missed_ticks: u32,
+}
+
+/// Schedule specification for an entry in [`TimerQueue`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TimerSchedule {
+    /// One-shot timer firing once when `now_ms >= deadline_ms`.
+    Once { deadline_ms: u64 },
+    /// Drift-free repeating fixed-timestep timer firing whenever `now_ms >= next_due_ms`, then
+    /// advancing `next_due_ms` by an exact integer multiple of `period_ms`.
+    Repeating { next_due_ms: u64, period_ms: u64 },
+}
+
+/// Contiguous zero-heap inline batch of [`DueTimer`]s drained in one bulk wake.
+pub type DueBatch<const CAP: usize> = EventBatch<DueTimer, CAP>;
+
+#[derive(Clone, Copy)]
+struct TimerQueueEntry {
+    id: TimerId,
+    schedule: TimerSchedule,
+}
+
+impl TimerQueueEntry {
+    #[inline]
+    const fn due_ms(&self) -> u64 {
+        match self.schedule {
+            TimerSchedule::Once { deadline_ms } => deadline_ms,
+            TimerSchedule::Repeating { next_due_ms, .. } => next_due_ms,
+        }
+    }
+}
+
+/// Bounded, zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` timer queue
+/// supporting both one-shot deadlines and drift-free fixed-timestep repeating ticks with
+/// `missed_ticks` coalescing and O(N) bounded cancellation (Rule 18 `bounded-progress`).
+pub struct TimerQueue<const CAP: usize = SIM_DEFAULT_MAX_TIMERS> {
+    entries: [Option<TimerQueueEntry>; CAP],
+    next_id: u32,
+    len: usize,
+}
+
+impl<const CAP: usize> TimerQueue<CAP> {
+    /// Creates an empty bounded timer queue.
+    pub fn new() -> Self {
+        Self { entries: [None; CAP], next_id: 1, len: 0 }
+    }
+
+    /// Number of currently armed timers.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when zero timers are armed.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Compile-time capacity `CAP`.
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        CAP
+    }
+
+    /// Arms a one-shot timer firing at absolute monotonic timestamp `deadline_ms`.
+    #[inline]
+    pub fn arm_once(&mut self, deadline_ms: u64) -> Result<TimerId, TimerError> {
+        self.arm(TimerSchedule::Once { deadline_ms })
+    }
+
+    /// Arms a drift-free fixed-timestep repeating timer firing every `period_ms` starting at
+    /// `now_ms + period_ms`. Refuses `period_ms == 0` loudly (`TimerError::ZeroPeriod`).
+    #[inline]
+    pub fn arm_repeating(&mut self, now_ms: u64, period_ms: u64) -> Result<TimerId, TimerError> {
+        if period_ms == 0 {
+            return Err(TimerError::ZeroPeriod);
+        }
+        self.arm(TimerSchedule::Repeating {
+            next_due_ms: now_ms.saturating_add(period_ms),
+            period_ms,
+        })
+    }
+
+    /// Arms a timer with an explicit [`TimerSchedule`].
+    pub fn arm(&mut self, schedule: TimerSchedule) -> Result<TimerId, TimerError> {
+        if let TimerSchedule::Repeating { period_ms: 0, .. } = schedule {
+            return Err(TimerError::ZeroPeriod);
+        }
+        let slot = self
+            .entries
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(TimerError::TableFull { max_timers: CAP })?;
+        let id = TimerId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        *slot = Some(TimerQueueEntry { id, schedule });
+        self.len += 1;
+        Ok(id)
+    }
+
+    /// Cancels an armed timer by [`TimerId`], returning `Err(TimerError::UnknownTimer(id))` if it
+    /// is not currently armed (Rule 3 `no-fallback`).
+    pub fn cancel(&mut self, id: TimerId) -> Result<(), TimerError> {
+        for slot in &mut self.entries {
+            if slot.is_some_and(|e| e.id == id) {
+                *slot = None;
+                self.len = self.len.saturating_sub(1);
+                return Ok(());
+            }
+        }
+        Err(TimerError::UnknownTimer(id))
+    }
+
+    /// Returns the earliest deadline in milliseconds across all armed timers, or `None` if empty.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for entry in self.entries.iter().flatten() {
+            let due = entry.due_ms();
+            earliest = Some(match earliest {
+                Some(cur) if cur <= due => cur,
+                _ => due,
+            });
+        }
+        earliest
+    }
+
+    /// Passively checks whether at least one armed timer is due at `now_ms` without mutating any
+    /// timer state.
+    pub fn has_due(&self, now_ms: u64) -> bool {
+        self.entries.iter().flatten().any(|e| now_ms >= e.due_ms())
+    }
+
+    /// Counts how many armed timers are currently due at `now_ms` without mutating any timer
+    /// state.
+    pub fn count_due(&self, now_ms: u64) -> usize {
+        self.entries.iter().flatten().filter(|e| now_ms >= e.due_ms()).count()
+    }
+
+    /// Drains all timers due at or before `now_ms` into `out` in deterministic `(due_ms, id)`
+    /// order, coalescing overdue repeating ticks without phase drift.
+    pub fn drain_due<const OUT_CAP: usize>(
+        &mut self,
+        now_ms: u64,
+        out: &mut DueBatch<OUT_CAP>,
+    ) -> usize {
+        out.clear();
+        let mut drained = 0usize;
+        while out.remaining() > 0 {
+            let mut best_idx: Option<usize> = None;
+            let mut best_key: (u64, TimerId) = (u64::MAX, TimerId(u32::MAX));
+            for (idx, slot) in self.entries.iter().enumerate() {
+                let Some(entry) = slot else { continue };
+                let due = entry.due_ms();
+                if now_ms < due {
+                    continue;
+                }
+                let key = (due, entry.id);
+                if best_idx.is_none() || key < best_key {
+                    best_idx = Some(idx);
+                    best_key = key;
+                }
+            }
+            let Some(idx) = best_idx else { break };
+            let Some(entry) = self.entries[idx] else { break };
+            let due_event = match entry.schedule {
+                TimerSchedule::Once { deadline_ms } => {
+                    self.entries[idx] = None;
+                    self.len = self.len.saturating_sub(1);
+                    DueTimer {
+                        id: entry.id,
+                        scheduled_ms: deadline_ms,
+                        fired_at_ms: now_ms,
+                        missed_ticks: 0,
+                    }
+                }
+                TimerSchedule::Repeating { next_due_ms, period_ms } => {
+                    let late_ms = now_ms.saturating_sub(next_due_ms);
+                    let extra_ticks = late_ms / period_ms;
+                    let missed_ticks = u32::try_from(extra_ticks).unwrap_or(u32::MAX);
+                    let advance = extra_ticks.saturating_add(1).saturating_mul(period_ms);
+                    let updated_due = next_due_ms.saturating_add(advance);
+                    self.entries[idx] = Some(TimerQueueEntry {
+                        id: entry.id,
+                        schedule: TimerSchedule::Repeating {
+                            next_due_ms: updated_due,
+                            period_ms,
+                        },
+                    });
+                    DueTimer {
+                        id: entry.id,
+                        scheduled_ms: next_due_ms,
+                        fired_at_ms: now_ms,
+                        missed_ticks,
+                    }
+                }
+            };
+            if out.push(due_event).is_err() {
+                break;
+            }
+            drained += 1;
+        }
+        drained
+    }
+}
+
+impl<const CAP: usize> Default for TimerQueue<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Linear request draining all currently due timers into `out` in one contiguous bulk step
+/// (`timer.drain_due(&mut tm_buf).do`).
+#[blaze::linear]
+#[derive(Debug)]
+pub struct DrainTimersReq<'a, const CAP: usize> {
+    out: &'a mut DueBatch<CAP>,
+}
+
+impl<'a, const CAP: usize> DrainTimersReq<'a, CAP> {
+    /// Consumes this request into its destination [`DueBatch`].
+    #[blaze::consumes]
+    #[inline]
+    pub fn into_batch(self) -> &'a mut DueBatch<CAP> {
+        self.out
+    }
+}
+
+impl<'a, const CAP: usize> Request for DrainTimersReq<'a, CAP> {
+    type Answer<'s> = usize;
+}
+
+/// Contiguous bulk-wake delivery returned by [`wait_batch`].
+///
+/// Delivers **all** currently queued inbound events AND **all** currently due timers together in
+/// a single wakeup through narrow read-only slice views (`events() -> &[M]`,
+/// `timers() -> &[DueTimer]`, Rule 91), paired with deterministic replay (`batch_seq`, `now_ms`)
+/// and backpressure (`remaining_events`, `remaining_timers`) metadata.
+#[derive(Debug)]
+pub struct BatchWake<'ev, 'tm, M> {
+    events: &'ev [M],
+    timers: &'tm [DueTimer],
+    /// Strictly monotonic per-actor wake sequence number for bit-for-bit `blaze-sim` replay.
+    pub batch_seq: u64,
+    /// Monotonic runtime timestamp in milliseconds at which this bulk wake fired.
+    pub now_ms: u64,
+    /// Number of inbound events delivered in this wake (`self.events().len()`).
+    pub events_len: usize,
+    /// Number of due timers delivered in this wake (`self.timers().len()`).
+    pub timers_len: usize,
+    /// Additional queued inbox events still waiting after filling `events` (backpressure signal).
+    pub remaining_events: u32,
+    /// Additional due timers still waiting after filling `timers` (backpressure signal).
+    pub remaining_timers: u32,
+}
+
+impl<M> BatchWake<'_, '_, M> {
+    /// Narrow read-only slice view of all inbound events drained in this wake (Rule 91).
+    #[inline]
+    pub fn events(&self) -> &[M] {
+        self.events
+    }
+
+    /// Narrow read-only slice view of all due timers drained in this wake (Rule 91).
+    #[inline]
+    pub fn timers(&self) -> &[DueTimer] {
+        self.timers
+    }
+
+    /// Returns `true` if both slices are empty.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.events_len == 0 && self.timers_len == 0
+    }
+
+    /// Returns `true` when additional events or due timers remain buffered for immediate follow-up.
+    #[inline]
+    pub const fn has_backlog(&self) -> bool {
+        self.remaining_events > 0 || self.remaining_timers > 0
+    }
+}
+
+/// Linear single-wake request suspending until EITHER `>= 1` inbox event arrives OR `>= 1` timer
+/// is due, then draining ALL queued events into `events` and ALL due timers into `timers` in one
+/// contiguous [`BatchWake`] (`wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf).do`).
+#[blaze::linear]
+#[derive(Debug)]
+pub struct WaitBatchReq<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> {
+    events: &'ev mut EventBatch<M, EV_CAP>,
+    timers: &'tm mut DueBatch<TM_CAP>,
+}
+
+impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>
+    WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
+{
+    /// Consumes this request into `(events, timers)`.
+    #[blaze::consumes]
+    #[inline]
+    pub fn into_buffers(self) -> (&'ev mut EventBatch<M, EV_CAP>, &'tm mut DueBatch<TM_CAP>) {
+        (self.events, self.timers)
+    }
+}
+
+impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> Request
+    for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
+{
+    type Answer<'s> = BatchWake<'ev, 'tm, M>;
+}
+
+/// Suspends the actor ONCE until either `>= 1` message is queued in `inbox` OR `>= 1` timer is
+/// due in `timer`, then drains ALL queued events into `events` and ALL due timers into `timers`
+/// as one contiguous [`BatchWake`]:
+///
+/// ```ignore
+/// #[blaze::hot_loop]
+/// loop {
+///     let wake = wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf).do;
+///     apply_events_soa(&mut ecs, wake.events());
+///     run_timers_soa(&mut ecs, wake.timers());
+///     outbox.flush_batch().do?;
+/// }
+/// ```
+#[inline]
+pub fn wait_batch<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>(
+    _inbox: &Inbox<M>,
+    _timer: &Timer,
+    events: &'ev mut EventBatch<M, EV_CAP>,
+    timers: &'tm mut DueBatch<TM_CAP>,
+) -> WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP> {
+    WaitBatchReq { events, timers }
+}
+
+/// One typed `(target, msg)` entry buffered inside a bulk [`Outbox`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutboxEntry<M> {
+    /// Destination actor handle.
+    pub target: ActorRef<M>,
+    /// Typed message value to deliver.
+    pub msg: M,
+}
+
+/// Bounded, zero-heap contiguous outbound message batch buffer for bulk ECS reply/broadcast
+/// flushing (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 stored allocators).
+#[derive(Debug)]
+pub struct Outbox<M, const CAP: usize> {
+    entries: FixedVec<OutboxEntry<M>, CAP>,
+}
+
+impl<M, const CAP: usize> Outbox<M, CAP> {
+    /// Creates an empty bounded outbound batch buffer.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { entries: FixedVec::new() }
+    }
+
+    /// Number of outbound messages queued for the next flush.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when zero outbound messages are queued.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Compile-time capacity `CAP`.
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        CAP
+    }
+
+    /// Remaining inline slots available before hitting `CAP`.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        CAP.saturating_sub(self.entries.len())
+    }
+
+    /// Appends `(target, msg)` to this outbound batch; returns `Err(QueueFull { value: msg, capacity: CAP })`
+    /// if full so linear messages are never dropped.
+    #[inline]
+    pub fn try_send(&mut self, target: ActorRef<M>, msg: M) -> Result<(), QueueFull<M>> {
+        self.entries
+            .try_push(OutboxEntry { target, msg })
+            .map_err(|entry| QueueFull { value: entry.msg, capacity: CAP })
+    }
+
+    /// Returns a narrow push-only [`OutboxWriter`] view for ECS systems (Rule 91): systems can
+    /// only append outbound messages, never inspect, mutate, or flush raw backing storage.
+    #[inline]
+    pub fn writer(&mut self) -> OutboxWriter<'_, M, CAP> {
+        OutboxWriter { entries: &mut self.entries, pushed: 0 }
+    }
+
+    /// Returns a narrow drain-only [`OutboxDrain`] iterator for drivers/handlers (Rule 91).
+    #[inline]
+    pub fn drain(&mut self) -> OutboxDrain<'_, M, CAP> {
+        OutboxDrain { entries: &mut self.entries }
+    }
+
+    /// Builds an [`OutboxBatchReq`] flushing all buffered replies/broadcasts in ONE sans-IO batch
+    /// (`outbox.flush_batch().do`).
+    #[inline]
+    pub fn flush_batch(&mut self) -> OutboxBatchReq<'_, M, CAP> {
+        OutboxBatchReq { outbox: self }
+    }
+}
+
+impl<M, const CAP: usize> Default for Outbox<M, CAP> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Narrow push-only view over an [`Outbox`] (Rule 91 `narrow-collection-views`): ECS systems can
+/// only append outbound replies/broadcasts without inspecting, mutating, or flushing the buffer.
+pub struct OutboxWriter<'a, M, const CAP: usize> {
+    entries: &'a mut FixedVec<OutboxEntry<M>, CAP>,
+    pushed: usize,
+}
+
+impl<M, const CAP: usize> OutboxWriter<'_, M, CAP> {
+    /// Enqueues `(target, msg)` into the outbound batch; returns `Err(QueueFull)` giving ownership
+    /// of `msg` back to the caller when full (Rules 18, 73).
+    #[inline]
+    pub fn push(&mut self, target: ActorRef<M>, msg: M) -> Result<(), QueueFull<M>> {
+        self.entries
+            .try_push(OutboxEntry { target, msg })
+            .map_err(|entry| QueueFull { value: entry.msg, capacity: CAP })?;
+        self.pushed += 1;
+        Ok(())
+    }
+
+    /// Number of messages appended through this writer view.
+    #[inline]
+    pub const fn pushed(&self) -> usize {
+        self.pushed
+    }
+
+    /// Remaining inline slots available before hitting `CAP`.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        CAP.saturating_sub(self.entries.len())
+    }
+
+    /// Returns `true` when no additional messages can be pushed.
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        self.entries.len() >= CAP
+    }
+}
+
+/// Narrow drain-only FIFO iterator over an [`Outbox`] (Rule 91 `narrow-collection-views`).
+pub struct OutboxDrain<'a, M, const CAP: usize> {
+    entries: &'a mut FixedVec<OutboxEntry<M>, CAP>,
+}
+
+impl<M, const CAP: usize> OutboxDrain<'_, M, CAP> {
+    /// Number of unconsumed outbound entries remaining.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl<M, const CAP: usize> Iterator for OutboxDrain<'_, M, CAP> {
+    type Item = OutboxEntry<M>;
+
+    #[inline]
+    fn next(&mut self) -> Option<OutboxEntry<M>> {
+        if self.entries.is_empty() {
+            None
+        } else {
+            Some(self.entries.remove_shift(0))
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.entries.len();
+        (len, Some(len))
+    }
+}
+
+impl<M, const CAP: usize> ExactSizeIterator for OutboxDrain<'_, M, CAP> {}
+
+impl<M, const CAP: usize> Drop for OutboxDrain<'_, M, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Linear request flushing an entire [`Outbox`] in ONE sans-IO batch (`outbox.flush_batch().do` /
+/// `actors.send_batch(&mut outbox).do`).
+#[blaze::linear]
+#[derive(Debug)]
+pub struct OutboxBatchReq<'a, M, const CAP: usize> {
+    outbox: &'a mut Outbox<M, CAP>,
+}
+
+impl<'a, M, const CAP: usize> OutboxBatchReq<'a, M, CAP> {
+    /// Consumes this request into a narrow drain-only [`OutboxDrain`] view (Rule 91).
+    #[blaze::consumes]
+    #[inline]
+    pub fn into_drain(self) -> OutboxDrain<'a, M, CAP> {
+        self.outbox.drain()
+    }
+}
+
+impl<'a, M, const CAP: usize> Request for OutboxBatchReq<'a, M, CAP> {
+    type Answer<'s> = Result<usize, ActorError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,8 +2057,10 @@ struct SimActorSlot<E, const MAILBOX_CAP: usize> {
     id: ActorId,
     alive: bool,
     code_gen: u64,
+    next_batch_seq: u64,
     staged_swap: Option<HotSwapInfo>,
     inbox: InlineQueue<E, MAILBOX_CAP>,
+    timer_queue: TimerQueue<SIM_DEFAULT_MAX_TIMERS>,
 }
 
 struct SimTimerSlot {
@@ -1317,16 +2203,28 @@ impl<
         Ok(due_ms)
     }
 
-    /// Stages a live machine-code hot-reload swap for `actor` to execute on its next loop-top
-    /// [`HotSafepoint`] without disconnecting any sockets.
+    /// Stages a zero-copy code-only live hot-reload swap (`migrated_bytes: 0`) for `actor` to
+    /// execute on its next loop-top [`HotSafepoint`] without disconnecting any sockets.
     pub fn stage_hot_reload(
         &mut self,
         actor: ActorId,
         to_gen: u64,
         swap_ns: u64,
     ) -> Result<HotSwapInfo, ActorError> {
+        self.stage_hot_reload_migrated(actor, to_gen, swap_ns, 0)
+    }
+
+    /// Stages a live hot-reload swap with explicit `migrated_bytes` (`0` for code-only flip;
+    /// `> 0` for V1 -> V2 `TenantMemorySlice` schema migration).
+    pub fn stage_hot_reload_migrated(
+        &mut self,
+        actor: ActorId,
+        to_gen: u64,
+        swap_ns: u64,
+        migrated_bytes: u64,
+    ) -> Result<HotSwapInfo, ActorError> {
         let slot = self.find_actor_mut(actor)?;
-        let info = HotSwapInfo { from_gen: slot.code_gen, to_gen, swap_ns };
+        let info = HotSwapInfo { from_gen: slot.code_gen, to_gen, swap_ns, migrated_bytes };
         slot.staged_swap = Some(info);
         Ok(info)
     }
@@ -1359,8 +2257,10 @@ impl<
             id,
             alive: true,
             code_gen: 1,
+            next_batch_seq: 1,
             staged_swap: None,
             inbox: InlineQueue::new(),
+            timer_queue: TimerQueue::new(),
         });
         self.actor_count += 1;
         Ok(ActorRef::new(program_id, instance_id))
@@ -1776,6 +2676,142 @@ impl<
         Ok(self.now_ms)
     }
 
+    /// Arms a one-shot timer in `actor`'s [`TimerQueue`] firing at `deadline_ms`.
+    pub fn arm_once_timer(
+        &mut self,
+        actor: ActorId,
+        deadline_ms: u64,
+    ) -> Result<TimerId, TimerError> {
+        let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        slot.timer_queue.arm_once(deadline_ms)
+    }
+
+    /// Arms a drift-free repeating timer in `actor`'s [`TimerQueue`] firing every `period_ms`
+    /// starting at `self.now_ms() + period_ms`.
+    pub fn arm_repeating_timer(
+        &mut self,
+        actor: ActorId,
+        period_ms: u64,
+    ) -> Result<TimerId, TimerError> {
+        let now_ms = self.now_ms;
+        let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        slot.timer_queue.arm_repeating(now_ms, period_ms)
+    }
+
+    /// Cancels an armed timer `id` inside `actor`'s [`TimerQueue`].
+    pub fn cancel_timer(&mut self, actor: ActorId, id: TimerId) -> Result<(), TimerError> {
+        let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        slot.timer_queue.cancel(id)
+    }
+
+    /// Returns the earliest armed deadline in milliseconds in `actor`'s [`TimerQueue`].
+    pub fn next_timer_deadline_ms(&self, actor: ActorId) -> Result<Option<u64>, ActorError> {
+        let slot = self.find_actor(actor)?;
+        Ok(slot.timer_queue.next_deadline_ms())
+    }
+
+    /// Executes a [`DrainBatchReq`] draining all currently queued messages for `caller` into `out`.
+    pub fn exec_drain_batch<M, const CAP: usize>(
+        &mut self,
+        caller: ActorId,
+        #[blaze::consumes] req: DrainBatchReq<'_, M, CAP>,
+    ) -> Result<usize, ActorError>
+    where
+        E: TryInto<M>,
+    {
+        let out = req.into_batch();
+        out.clear();
+        let slot = self.find_actor_mut(caller)?;
+        let mut drained = 0usize;
+        while out.remaining() > 0 {
+            let Some(env) = slot.inbox.pop_front() else { break };
+            let msg = env.try_into().map_err(|_| ActorError::MessageTypeMismatch { actor: caller })?;
+            if out.push(msg).is_err() {
+                break;
+            }
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
+    /// Executes a [`DrainTimersReq`] draining all timers due at `self.now_ms()` for `caller`.
+    pub fn exec_drain_timers<const CAP: usize>(
+        &mut self,
+        caller: ActorId,
+        #[blaze::consumes] req: DrainTimersReq<'_, CAP>,
+    ) -> Result<usize, ActorError> {
+        let now_ms = self.now_ms;
+        let out = req.into_batch();
+        let slot = self.find_actor_mut(caller)?;
+        Ok(slot.timer_queue.drain_due(now_ms, out))
+    }
+
+    /// Executes a single-wake [`WaitBatchReq`] (`wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf).do`):
+    /// returns `Err(WaitError::NoneReady)` if neither an inbox event nor a due timer is ready, or
+    /// drains ALL queued events and ALL due timers together into one contiguous [`BatchWake`].
+    pub fn exec_wait_batch<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>(
+        &mut self,
+        caller: ActorId,
+        #[blaze::consumes] req: WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>,
+    ) -> Result<BatchWake<'ev, 'tm, M>, WaitError>
+    where
+        E: TryInto<M>,
+    {
+        let now_ms = self.now_ms;
+        let (ev_buf, tm_buf) = req.into_buffers();
+        let slot = self
+            .find_actor_mut(caller)
+            .map_err(|_| WaitError::UnknownActor { actor: caller })?;
+        let has_events = slot.inbox.len() > 0;
+        let has_timers = slot.timer_queue.has_due(now_ms);
+        if !has_events && !has_timers {
+            return Err(WaitError::NoneReady);
+        }
+        ev_buf.clear();
+        let mut events_len = 0usize;
+        while ev_buf.remaining() > 0 {
+            let Some(env) = slot.inbox.pop_front() else { break };
+            let Ok(msg) = env.try_into() else { break };
+            if ev_buf.push(msg).is_err() {
+                break;
+            }
+            events_len += 1;
+        }
+        let timers_len = slot.timer_queue.drain_due(now_ms, tm_buf);
+        let batch_seq = slot.next_batch_seq;
+        slot.next_batch_seq = slot.next_batch_seq.saturating_add(1);
+        let remaining_events = u32::try_from(slot.inbox.len()).unwrap_or(u32::MAX);
+        let remaining_timers =
+            u32::try_from(slot.timer_queue.count_due(now_ms)).unwrap_or(u32::MAX);
+        Ok(BatchWake {
+            events: ev_buf.as_slice(),
+            timers: tm_buf.as_slice(),
+            batch_seq,
+            now_ms,
+            events_len,
+            timers_len,
+            remaining_events,
+            remaining_timers,
+        })
+    }
+
+    /// Executes an [`OutboxBatchReq`] (`outbox.flush_batch().do` / `actors.send_batch(&mut outbox).do`),
+    /// delivering all buffered outbound messages in FIFO order in one bulk step.
+    pub fn exec_send_batch<M, const CAP: usize>(
+        &mut self,
+        #[blaze::consumes] req: OutboxBatchReq<'_, M, CAP>,
+    ) -> Result<usize, ActorError>
+    where
+        E: From<M>,
+    {
+        let mut sent = 0usize;
+        for entry in req.into_drain() {
+            self.exec_send(entry.target.send(entry.msg))?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
     /// Executes a loop-top [`HotSafepoint`] for `caller`: swaps the actor's active `code_gen`
     /// atomically when a new generation is staged, leaving all owned sockets open and state intact.
     pub fn exec_hot_safepoint(
@@ -2181,6 +3217,113 @@ impl<
     }
 }
 
+impl<
+    'rt,
+    'a,
+    E,
+    M,
+    const CAP: usize,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<DrainBatchReq<'a, M, CAP>>
+    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+where
+    E: TryInto<M>,
+{
+    type Error = ActorError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: DrainBatchReq<'a, M, CAP>,
+        deliver: impl FnOnce(Perform<<DrainBatchReq<'a, M, CAP> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let drained = self.runtime.exec_drain_batch(self.caller, request)?;
+        Ok(deliver(Perform::Answered(drained)))
+    }
+}
+
+impl<
+    'rt,
+    'a,
+    E,
+    const CAP: usize,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<DrainTimersReq<'a, CAP>>
+    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = ActorError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: DrainTimersReq<'a, CAP>,
+        deliver: impl FnOnce(Perform<<DrainTimersReq<'a, CAP> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let drained = self.runtime.exec_drain_timers(self.caller, request)?;
+        Ok(deliver(Perform::Answered(drained)))
+    }
+}
+
+impl<
+    'rt,
+    'ev,
+    'tm,
+    E,
+    M,
+    const EV_CAP: usize,
+    const TM_CAP: usize,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>>
+    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+where
+    E: TryInto<M>,
+{
+    type Error = WaitError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>,
+        deliver: impl FnOnce(Perform<BatchWake<'ev, 'tm, M>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let wake = self.runtime.exec_wait_batch(self.caller, request)?;
+        Ok(deliver(Perform::Answered(wake)))
+    }
+}
+
+impl<
+    'rt,
+    'a,
+    E,
+    M,
+    const CAP: usize,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<OutboxBatchReq<'a, M, CAP>>
+    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+where
+    E: From<M>,
+{
+    type Error = core::convert::Infallible;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: OutboxBatchReq<'a, M, CAP>,
+        deliver: impl FnOnce(Perform<<OutboxBatchReq<'a, M, CAP> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ans = self.runtime.exec_send_batch(request);
+        Ok(deliver(Perform::Answered(ans)))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Zero-Heap Deterministic Unit Tests (`actors::tests`)
 // ---------------------------------------------------------------------------
@@ -2192,10 +3335,11 @@ mod tests {
     use blaze_machine::{DriveOpts, Handler, Machine, Perform, Request, Turn, drive};
 
     use super::{
-        AcceptReq, ActorError, ActorId, ActorRef, Actors, ConnHandle, HotSafepoint, HotSwapInfo,
-        Inbox, Ready2, Ready3, RebindConnReq, RecvNeed, SendReq, SimActorRuntime, SpawnReq, Tcp,
-        TcpCloseReq, TcpError, TcpListen, TcpRecvReq, TcpSendReq, Timer, WaitError, WaitSource,
-        Waitable, hot_safepoint, wait_any2, wait_any3,
+        AcceptReq, ActorError, ActorId, ActorRef, Actors, ConnHandle, DueBatch, DueTimer,
+        EventBatch, EventQueue, HotSafepoint, HotSwapInfo, Inbox, Outbox, QueueFull, Ready2,
+        Ready3, RebindConnReq, RecvNeed, SendReq, SimActorRuntime, SpawnReq, Tcp, TcpCloseReq,
+        TcpError, TcpListen, TcpRecvReq, TcpSendReq, Timer, TimerError, TimerId, TimerQueue,
+        WaitError, WaitSource, Waitable, hot_safepoint, wait_any2, wait_any3, wait_batch,
     };
 
     const WORLD_COORDINATOR_PROGRAM: u64 = 1;
@@ -2980,11 +4124,15 @@ mod tests {
         assert_eq!(rt.actor_code_gen(player.raw_id()), Ok(1));
         assert_eq!(rt.exec_hot_safepoint(player.raw_id(), HotSafepoint::new()), Ok(None));
 
-        // Stage live hot-reload from generation 1 -> 2.
+        // Stage zero-copy code-only live hot-reload from generation 1 -> 2 (`migrated_bytes == 0`).
         let staged = rt
             .stage_hot_reload(player.raw_id(), 2, 420)
             .expect("stage hot reload");
-        assert_eq!(staged, HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420 });
+        assert_eq!(
+            staged,
+            HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420, migrated_bytes: 0 }
+        );
+        assert!(staged.is_zero_copy());
 
         // Hit loop-top `HotSafepoint` through `blaze_machine::Handler`: swaps cleanly to gen 2
         // without disconnecting `conn` or touching `local_world_x`.
@@ -2996,7 +4144,10 @@ mod tests {
             })
             .expect("hot safepoint ok")
         };
-        assert_eq!(swapped, Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420 }));
+        assert_eq!(
+            swapped,
+            Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420, migrated_bytes: 0 })
+        );
         assert_eq!(rt.actor_code_gen(player.raw_id()), Ok(2));
         assert_eq!(local_world_x, 18);
         assert!(rt.conn_is_open(conn));
@@ -3005,5 +4156,365 @@ mod tests {
         // Next iteration continues writing on the exact same open TCP connection under gen 2!
         rt.exec_tcp_send(player.raw_id(), tcp.send(conn, b"+gen2")).expect("send gen2");
         assert_eq!(rt.sent_to_client(conn), Ok(&b"gen1+gen2"[..]));
+    }
+
+    #[test]
+    fn ecs_bulk_event_and_repeating_timer_batch_tick() {
+        const ENTITY_COUNT: usize = 32;
+        const ECS_WORLD_PROGRAM: u64 = 10;
+        const OBSERVER_PROGRAM: u64 = 11;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        struct EntityMove {
+            entity_idx: u8,
+            dx: i16,
+            dy: i16,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        struct PosSync {
+            entity_idx: u8,
+            x: i16,
+            y: i16,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum EcsEnvelope {
+            Move(EntityMove),
+            Sync(PosSync),
+        }
+
+        impl From<EntityMove> for EcsEnvelope {
+            fn from(m: EntityMove) -> Self {
+                EcsEnvelope::Move(m)
+            }
+        }
+
+        impl From<PosSync> for EcsEnvelope {
+            fn from(s: PosSync) -> Self {
+                EcsEnvelope::Sync(s)
+            }
+        }
+
+        impl TryFrom<EcsEnvelope> for EntityMove {
+            type Error = EcsEnvelope;
+
+            fn try_from(env: EcsEnvelope) -> Result<Self, Self::Error> {
+                match env {
+                    EcsEnvelope::Move(m) => Ok(m),
+                    other => Err(other),
+                }
+            }
+        }
+
+        impl TryFrom<EcsEnvelope> for PosSync {
+            type Error = EcsEnvelope;
+
+            fn try_from(env: EcsEnvelope) -> Result<Self, Self::Error> {
+                match env {
+                    EcsEnvelope::Sync(s) => Ok(s),
+                    other => Err(other),
+                }
+            }
+        }
+
+        // Pure SoA ECS world state (0 heap allocations, flat bounded slabs).
+        struct EcsWorldSoa {
+            pos_x: [i16; ENTITY_COUNT],
+            pos_y: [i16; ENTITY_COUNT],
+            mana: [u16; ENTITY_COUNT],
+            cooldown_active: [bool; ENTITY_COUNT],
+            world_ticks: u32,
+        }
+
+        impl EcsWorldSoa {
+            fn new() -> Self {
+                let mut cooldown_active = [false; ENTITY_COUNT];
+                cooldown_active[0] = true;
+                Self {
+                    pos_x: [0; ENTITY_COUNT],
+                    pos_y: [0; ENTITY_COUNT],
+                    mana: [10; ENTITY_COUNT],
+                    cooldown_active,
+                    world_ticks: 0,
+                }
+            }
+        }
+
+        // 1. Standalone `EventQueue` + linear-safe `QueueFull<M>` + narrow `BatchSink` /
+        //    `BatchDrain` and `TimerQueue` (`TimerError`) checks.
+        let mut q: EventQueue<u16, 4> = EventQueue::new();
+        assert_eq!(q.push(1), Ok(()));
+        assert_eq!(q.push(2), Ok(()));
+        assert_eq!(q.push(3), Ok(()));
+        assert_eq!(q.push(4), Ok(()));
+        let full_err = q.push(5).expect_err("bounded queue returns ownership on full");
+        assert_eq!(full_err, QueueFull { value: 5, capacity: 4 });
+        assert_eq!(full_err.into_inner(), 5);
+
+        let mut local_batch: EventBatch<u16, 4> = EventBatch::new();
+        {
+            let mut sink = local_batch.sink();
+            assert_eq!(q.drain_into(&mut sink), 4);
+            assert_eq!(sink.pushed(), 4);
+            assert!(sink.is_full());
+        }
+        assert_eq!(local_batch.as_slice(), &[1, 2, 3, 4]);
+        let mut sum: u16 = 0;
+        for val in local_batch.drain() {
+            sum += val;
+        }
+        assert_eq!(sum, 10);
+        assert!(local_batch.is_empty());
+
+        let mut tq: TimerQueue<1> = TimerQueue::new();
+        assert_eq!(tq.arm_repeating(0, 0), Err(TimerError::ZeroPeriod));
+        let cancelled_id = tq.arm_once(20).expect("arm cancelled");
+        assert_eq!(tq.arm_once(30), Err(TimerError::TableFull { max_timers: 1 }));
+        assert_eq!(tq.cancel(cancelled_id), Ok(()));
+        assert_eq!(tq.cancel(cancelled_id), Err(TimerError::UnknownTimer(cancelled_id)));
+        assert!(tq.is_empty());
+
+        // Verify linear-safe `QueueFull<M>` ownership return on `OutboxWriter::push`.
+        let mut small_outbox: Outbox<PosSync, 1> = Outbox::new();
+        let dummy_target = ActorRef::<PosSync>::new(OBSERVER_PROGRAM, 99);
+        {
+            let mut w = small_outbox.writer();
+            assert_eq!(w.push(dummy_target, PosSync { entity_idx: 0, x: 1, y: 2 }), Ok(()));
+            let overflow = PosSync { entity_idx: 1, x: 3, y: 4 };
+            let err = w.push(dummy_target, overflow).expect_err("outbox full returns M");
+            assert_eq!(err, QueueFull { value: overflow, capacity: 1 });
+            assert_eq!(err.into_inner(), overflow);
+        }
+
+        // 2. Full ECS bulk-tick simulation over `SimActorRuntime`:
+        //    32 entity move events + repeating 50ms 20Hz world tick + one-shot spell cooldown.
+        let mut rt: SimActorRuntime<EcsEnvelope, 8, 64, 8, 256> = SimActorRuntime::new(7);
+        let actors = rt.actors();
+        let inbox = rt.inbox::<EntityMove>();
+        let observer_inbox = rt.inbox::<PosSync>();
+        let tcp_listen = rt.tcp_listen::<WORLD_PORT>();
+        let tcp = rt.tcp();
+        let timer = Timer::interval_ms(50);
+
+        let world_ref: ActorRef<EntityMove> =
+            rt.register_actor(ECS_WORLD_PROGRAM).expect("register world");
+        let observer_ref: ActorRef<PosSync> =
+            rt.register_actor(OBSERVER_PROGRAM).expect("register observer");
+
+        // Attach a live TCP connection to the world actor so we verify zero disconnects across
+        // hot-reload between bulk ticks.
+        let conn = rt.inject_tcp_connect(WORLD_PORT).expect("connect");
+        rt.exec_accept(world_ref.raw_id(), tcp_listen.accept()).expect("accept");
+        rt.exec_tcp_send(world_ref.raw_id(), tcp.send(conn, b"t0")).expect("send t0");
+
+        let tick_id: TimerId =
+            rt.arm_repeating_timer(world_ref.raw_id(), 50).expect("arm 50ms tick");
+        let spell_id: TimerId =
+            rt.arm_once_timer(world_ref.raw_id(), 50).expect("arm 50ms spell cooldown");
+        let bogus_id: TimerId =
+            rt.arm_once_timer(world_ref.raw_id(), 40).expect("arm cancelled timer");
+        assert_eq!(rt.cancel_timer(world_ref.raw_id(), bogus_id), Ok(()));
+        assert_eq!(rt.next_timer_deadline_ms(world_ref.raw_id()), Ok(Some(50)));
+
+        // Enqueue a burst of 32 entity movement events.
+        for idx in 0..ENTITY_COUNT {
+            let entity_idx = u8::try_from(idx).expect("idx < 32");
+            let delta = i16::try_from(idx + 1).expect("delta fits i16");
+            rt.exec_send(world_ref.send(EntityMove {
+                entity_idx,
+                dx: delta,
+                dy: -delta,
+            }))
+            .expect("enqueue move");
+        }
+        assert_eq!(rt.mailbox_len(world_ref.raw_id()), ENTITY_COUNT);
+
+        // Advance virtual clock to 50ms so BOTH timers and all 32 events are ready together.
+        assert_eq!(rt.advance_clock_ms(50), 50);
+
+        let mut ecs = EcsWorldSoa::new();
+        let mut ev_buf: EventBatch<EntityMove, 64> = EventBatch::new();
+        let mut tm_buf: DueBatch<16> = DueBatch::new();
+        let mut outbox: Outbox<PosSync, 64> = Outbox::new();
+
+        // Bulk Tick #1: ONE `wait_batch` drains all 32 events + both due timers together!
+        {
+            let wake = rt
+                .exec_wait_batch(
+                    world_ref.raw_id(),
+                    wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf),
+                )
+                .expect("bulk wake #1");
+            assert_eq!(wake.batch_seq, 1);
+            assert_eq!(wake.now_ms, 50);
+            assert_eq!(wake.events_len, ENTITY_COUNT);
+            assert_eq!(wake.timers_len, 2);
+            assert_eq!(wake.remaining_events, 0);
+            assert_eq!(wake.remaining_timers, 0);
+            assert!(!wake.has_backlog());
+
+            // Apply all 32 events in one tight SoA loop and buffer replies in narrow `OutboxWriter`.
+            let mut reply_writer = outbox.writer();
+            for ev in wake.events() {
+                let idx = usize::from(ev.entity_idx);
+                ecs.pos_x[idx] += ev.dx;
+                ecs.pos_y[idx] += ev.dy;
+                reply_writer
+                    .push(
+                        observer_ref,
+                        PosSync {
+                            entity_idx: ev.entity_idx,
+                            x: ecs.pos_x[idx],
+                            y: ecs.pos_y[idx],
+                        },
+                    )
+                    .expect("outbox has room");
+            }
+            assert_eq!(reply_writer.pushed(), ENTITY_COUNT);
+
+            // Process all due timers in bulk: repeating 20Hz tick + one-shot spell cooldown.
+            assert_eq!(
+                wake.timers(),
+                &[
+                    DueTimer { id: tick_id, scheduled_ms: 50, fired_at_ms: 50, missed_ticks: 0 },
+                    DueTimer { id: spell_id, scheduled_ms: 50, fired_at_ms: 50, missed_ticks: 0 },
+                ]
+            );
+            for due in wake.timers() {
+                if due.id == tick_id {
+                    let ticks = due.missed_ticks.saturating_add(1);
+                    ecs.world_ticks += ticks;
+                    let regen = u16::try_from(ticks).unwrap_or(u16::MAX);
+                    for mana in &mut ecs.mana {
+                        *mana = mana.saturating_add(regen);
+                    }
+                } else if due.id == spell_id {
+                    ecs.cooldown_active[0] = false;
+                }
+            }
+        }
+
+        // Flush ALL 32 outbound position syncs in ONE sans-IO batch (`actors.send_batch`).
+        assert_eq!(outbox.len(), ENTITY_COUNT);
+        let flushed = rt
+            .exec_send_batch(actors.send_batch(&mut outbox))
+            .expect("flush outbox batch");
+        assert_eq!(flushed, ENTITY_COUNT);
+        assert!(outbox.is_empty());
+        assert_eq!(rt.mailbox_len(observer_ref.raw_id()), ENTITY_COUNT);
+
+        // Observer drains all 32 replies in ONE bulk `inbox.drain_into` step.
+        let mut sync_buf: EventBatch<PosSync, 64> = EventBatch::new();
+        let obs_drained = rt
+            .exec_drain_batch(observer_ref.raw_id(), observer_inbox.drain_into(&mut sync_buf))
+            .expect("observer drain batch");
+        assert_eq!(obs_drained, ENTITY_COUNT);
+        assert_eq!(sync_buf.len(), ENTITY_COUNT);
+        assert_eq!(sync_buf.as_slice()[0], PosSync { entity_idx: 0, x: 1, y: -1 });
+        assert_eq!(sync_buf.as_slice()[31], PosSync { entity_idx: 31, x: 32, y: -32 });
+        assert_eq!(ecs.world_ticks, 1);
+        assert!(!ecs.cooldown_active[0]);
+        assert_eq!(ecs.mana[0], 11);
+
+        // 3. Hot-reload cleanly at loop-top safepoint between bulk ticks (zero-copy, zero TCP
+        //    disconnects!).
+        rt.stage_hot_reload(world_ref.raw_id(), 2, 180).expect("stage hot reload");
+        let swap = rt
+            .exec_hot_safepoint(world_ref.raw_id(), HotSafepoint::new())
+            .expect("hot safepoint");
+        assert_eq!(
+            swap,
+            Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 180, migrated_bytes: 0 })
+        );
+        assert!(swap.expect("swapped").is_zero_copy());
+        assert_eq!(rt.actor_code_gen(world_ref.raw_id()), Ok(2));
+        assert!(rt.conn_is_open(conn));
+        assert_eq!(rt.conn_disconnect_count(conn), 0);
+
+        // 4. Advance virtual clock by 175ms (50 -> 225ms): spans ticks at 100, 150, 200ms!
+        //    Verify drift-free `missed_ticks == 2` coalescing, monotonic `batch_seq == 2`,
+        //    phase-locked next deadline at 250ms, and one-shot `spell_id` NOT firing again.
+        assert_eq!(rt.advance_clock_ms(175), 225);
+        {
+            let mut wctx = rt.context_for(world_ref.raw_id());
+            let timers_seen = wctx
+                .perform(wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf), |p| match p {
+                    Perform::Answered(wake) => {
+                        assert_eq!(wake.batch_seq, 2);
+                        assert_eq!(wake.now_ms, 225);
+                        assert_eq!(wake.events_len, 0);
+                        assert_eq!(wake.timers_len, 1);
+                        assert_eq!(wake.remaining_events, 0);
+                        assert_eq!(wake.remaining_timers, 0);
+                        let due = wake.timers()[0];
+                        assert_eq!(
+                            due,
+                            DueTimer {
+                                id: tick_id,
+                                scheduled_ms: 100,
+                                fired_at_ms: 225,
+                                missed_ticks: 2,
+                            }
+                        );
+                        let ticks = due.missed_ticks.saturating_add(1);
+                        ecs.world_ticks += ticks;
+                        wake.timers_len
+                    }
+                    Perform::Stopped(_) => unreachable!(),
+                })
+                .expect("bulk wake #2 via Handler");
+            assert_eq!(timers_seen, 1);
+        }
+
+        // Verify backpressure metadata (`remaining_events > 0`) when event buffer is smaller than
+        // the queued burst.
+        for idx in 0..5u8 {
+            rt.exec_send(world_ref.send(EntityMove { entity_idx: idx, dx: 1, dy: 0 }))
+                .expect("enqueue burst");
+        }
+        let mut tiny_ev: EventBatch<EntityMove, 2> = EventBatch::new();
+        {
+            let wake = rt
+                .exec_wait_batch(
+                    world_ref.raw_id(),
+                    wait_batch(&inbox, &timer, &mut tiny_ev, &mut tm_buf),
+                )
+                .expect("backpressure wake");
+            assert_eq!(wake.batch_seq, 3);
+            assert_eq!(wake.events_len, 2);
+            assert_eq!(wake.remaining_events, 3);
+            assert!(wake.has_backlog());
+        }
+        // Drain remaining 3 events so inbox is clean.
+        assert_eq!(
+            rt.exec_drain_batch(world_ref.raw_id(), inbox.drain_into(&mut ev_buf)),
+            Ok(3)
+        );
+
+        // Total ticks = 1 (at 50ms) + 3 (at 100, 150, 200ms) = 4, and next deadline is 250ms!
+        assert_eq!(ecs.world_ticks, 4);
+        assert_eq!(rt.next_timer_deadline_ms(world_ref.raw_id()), Ok(Some(250)));
+
+        // Advance to 250ms and verify `timer.drain_due(&mut tm_buf)` via `Handler<DrainTimersReq>`.
+        assert_eq!(rt.advance_clock_ms(25), 250);
+        let drained_timers = {
+            let mut wctx = rt.context_for(world_ref.raw_id());
+            wctx.perform(timer.drain_due(&mut tm_buf), |p| match p {
+                Perform::Answered(n) => n,
+                Perform::Stopped(_) => unreachable!(),
+            })
+            .expect("drain_due via Handler")
+        };
+        assert_eq!(drained_timers, 1);
+        assert_eq!(
+            tm_buf.as_slice(),
+            &[DueTimer { id: tick_id, scheduled_ms: 250, fired_at_ms: 250, missed_ticks: 0 }]
+        );
+
+        // Open TCP socket remains live after hot-reload and multiple bulk ticks.
+        rt.exec_tcp_send(world_ref.raw_id(), tcp.send(conn, b"+t5")).expect("send t5");
+        assert_eq!(rt.sent_to_client(conn), Ok(&b"t0+t5"[..]));
+        assert_eq!(rt.conn_disconnect_count(conn), 0);
     }
 }
