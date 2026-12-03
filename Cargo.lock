@@ -1300,6 +1300,7 @@ dependencies = [
  "blaze-file-items",
  "blaze-hash",
  "blaze-lex",
+ "blaze-lint-defs",
  "blaze-memchr",
  "blaze-own",
  "blaze-sim",

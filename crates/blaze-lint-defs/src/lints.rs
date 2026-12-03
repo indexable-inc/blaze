@@ -657,6 +657,8 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::collect_then_iter", Warn, "detects `.collect::<...>().into_iter()` / `.collect().into_iter()` / `.collect::<...>().iter()` allocating a temporary collection only to immediately iterate it, where chaining iterator adapters directly avoids allocation")
         .externally_loaded(),
+    l("blaze::prefer_bstd_battery", Warn, "detects third-party crates.io imports and qualified paths covered by audited first-party `bstd::*` batteries (registry in `blaze_lint_defs::batteries`), guiding users and agents to drop supply-chain risk without leaving `std`")
+        .externally_loaded(),
     l("blaze::sequential_float_accum", Warn, "detects sequential floating-point accumulation (`let mut acc = 0.0; for/while { acc += ...; }`) where IEEE-754 left-to-right serialization blocks SIMD/GPU tree reductions; suggests `gpu::worklist::reduce_tree` or `bstd::par::reduce` with an explicit `NumericContract`")
         .externally_loaded(),
     l("blaze::assert_instead_of_refinement", Warn, "detects leading function-entry guard `assert!(param > 0)` / `!= 0` / `< bound` / `<= bound` assertions where a zero-cost pattern/refinement type (`u32 is 1..`, `usize is 0..N`) or `where const { ... }` moves the check to compile time")
