@@ -157,10 +157,12 @@ dependencies = [
  "blaze-fetch",
  "blaze-hex",
  "blaze-json",
+ "blaze-lint-defs",
  "blaze-manifest",
  "blaze-own",
  "blaze-semver",
  "blaze-sim",
+ "blaze-tab",
  "blaze-toml",
 ]
 
