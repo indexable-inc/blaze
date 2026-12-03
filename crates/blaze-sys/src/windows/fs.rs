@@ -48,12 +48,18 @@ pub type MOVE_FILE_FLAGS = u32;
 /// `CREATE_NEW` (fileapi.h): create, failing if the file exists.
 /// replaces windows_sys::Win32::Storage::FileSystem::CREATE_NEW
 pub const CREATE_NEW: FILE_CREATION_DISPOSITION = 1u32;
+/// `CREATE_ALWAYS` (fileapi.h): create or truncate an existing file.
+/// replaces windows_sys::Win32::Storage::FileSystem::CREATE_ALWAYS
+pub const CREATE_ALWAYS: FILE_CREATION_DISPOSITION = 2u32;
 /// `OPEN_EXISTING` (fileapi.h).
 /// replaces windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING
 pub const OPEN_EXISTING: FILE_CREATION_DISPOSITION = 3u32;
 /// `OPEN_ALWAYS` (fileapi.h): open, creating it if absent.
 /// replaces windows_sys::Win32::Storage::FileSystem::OPEN_ALWAYS
 pub const OPEN_ALWAYS: FILE_CREATION_DISPOSITION = 4u32;
+/// `TRUNCATE_EXISTING` (fileapi.h): open an existing file and truncate it to zero bytes.
+/// replaces windows_sys::Win32::Storage::FileSystem::TRUNCATE_EXISTING
+pub const TRUNCATE_EXISTING: FILE_CREATION_DISPOSITION = 5u32;
 
 /// `ExtendedFileIdType` (winbase.h): a `FILE_ID_DESCRIPTOR` holding a `FILE_ID_128`.
 /// replaces windows_sys::Win32::Storage::FileSystem::ExtendedFileIdType
@@ -62,9 +68,22 @@ pub const ExtendedFileIdType: FILE_ID_TYPE = 2i32;
 /// `FILE_ACTION_ADDED` (winnt.h): a `FILE_NOTIFY_INFORMATION` action.
 /// replaces windows_sys::Win32::Storage::FileSystem::FILE_ACTION_ADDED
 pub const FILE_ACTION_ADDED: FILE_ACTION = 1u32;
+/// `FILE_ACTION_REMOVED` (winnt.h).
+/// replaces windows_sys::Win32::Storage::FileSystem::FILE_ACTION_REMOVED
+pub const FILE_ACTION_REMOVED: FILE_ACTION = 2u32;
+/// `FILE_ACTION_MODIFIED` (winnt.h).
+/// replaces windows_sys::Win32::Storage::FileSystem::FILE_ACTION_MODIFIED
+pub const FILE_ACTION_MODIFIED: FILE_ACTION = 3u32;
+/// `FILE_ACTION_RENAMED_OLD_NAME` (winnt.h).
+/// replaces windows_sys::Win32::Storage::FileSystem::FILE_ACTION_RENAMED_OLD_NAME
+pub const FILE_ACTION_RENAMED_OLD_NAME: FILE_ACTION = 4u32;
 /// `FILE_ACTION_RENAMED_NEW_NAME` (winnt.h).
 /// replaces windows_sys::Win32::Storage::FileSystem::FILE_ACTION_RENAMED_NEW_NAME
 pub const FILE_ACTION_RENAMED_NEW_NAME: FILE_ACTION = 5u32;
+
+/// `DELETE` (winnt.h): standard right to delete or rename an object.
+/// replaces windows_sys::Win32::Storage::FileSystem::DELETE
+pub const DELETE: FILE_ACCESS_RIGHTS = 0x0001_0000u32;
 
 /// `FILE_LIST_DIRECTORY` (winnt.h; the same bit as `FILE_READ_DATA`).
 /// replaces windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY
@@ -163,6 +182,40 @@ pub const FileIdBothDirectoryRestartInfo: FILE_INFO_BY_HANDLE_CLASS = 11i32;
 /// `FileIdInfo` (minwinbase.h): `FILE_ID_INFO`.
 /// replaces windows_sys::Win32::Storage::FileSystem::FileIdInfo
 pub const FileIdInfo: FILE_INFO_BY_HANDLE_CLASS = 18i32;
+/// `FileDispositionInfoEx` (minwinbase.h): `FILE_DISPOSITION_INFO_EX` (Windows 10 1709+, POSIX delete).
+/// replaces windows_sys::Win32::Storage::FileSystem::FileDispositionInfoEx
+pub const FileDispositionInfoEx: FILE_INFO_BY_HANDLE_CLASS = 21i32;
+/// `FileRenameInfoEx` (minwinbase.h): `FILE_RENAME_INFO` with flags (Windows 10 1709+, POSIX rename).
+/// replaces windows_sys::Win32::Storage::FileSystem::FileRenameInfoEx
+pub const FileRenameInfoEx: FILE_INFO_BY_HANDLE_CLASS = 22i32;
+
+/// `FILE_DISPOSITION_FLAG_DELETE` (winbase.h).
+pub const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001u32;
+/// `FILE_DISPOSITION_FLAG_POSIX_SEMANTICS` (winbase.h): unlink immediately even if handles are open.
+pub const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002u32;
+/// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS` (winbase.h).
+pub const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001u32;
+/// `FILE_RENAME_FLAG_POSIX_SEMANTICS` (winbase.h).
+pub const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002u32;
+
+/// NT `CreateDisposition` values for `NtCreateFile` (wdm.h).
+pub const FILE_OPEN: u32 = 1u32;
+pub const FILE_CREATE: u32 = 2u32;
+pub const FILE_OPEN_IF: u32 = 3u32;
+pub const FILE_OVERWRITE: u32 = 4u32;
+pub const FILE_OVERWRITE_IF: u32 = 5u32;
+
+/// NT `CreateOptions` flags for `NtCreateFile` (wdm.h).
+pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001u32;
+pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020u32;
+pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040u32;
+pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000u32;
+pub const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32;
+
+/// `NtFlushBuffersFileEx` flags (wdm.h).
+pub const FLUSH_FLAGS_FILE_DATA_ONLY: u32 = 1u32;
+pub const FLUSH_FLAGS_NO_SYNC: u32 = 2u32;
+pub const FLUSH_FLAGS_FILE_DATA_SYNC_ONLY: u32 = 4u32;
 
 /// `FILE_NAME_NORMALIZED` (fileapi.h): `GetFinalPathNameByHandleW`'s default.
 /// replaces windows_sys::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED
@@ -663,6 +716,65 @@ unsafe extern "system" {
     pub fn GetTempPathW(nbufferlength: u32, lpbuffer: PWSTR) -> u32;
 }
 
+/// `FILE_DISPOSITION_INFO_EX` (winbase.h): flags for POSIX-semantics handle deletion.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILE_DISPOSITION_INFO_EX {
+    pub Flags: u32,
+}
+
+/// `FILE_NOTIFY_INFORMATION` (winnt.h): one variable-length change record from `ReadDirectoryChangesW`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILE_NOTIFY_INFORMATION {
+    pub NextEntryOffset: u32,
+    pub Action: FILE_ACTION,
+    pub FileNameLength: u32,
+    pub FileName: [u16; 1],
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<FILE_DISPOSITION_INFO_EX>() == 4 && align_of::<FILE_DISPOSITION_INFO_EX>() == 4);
+    assert!(size_of::<FILE_NOTIFY_INFORMATION>() == 16 && align_of::<FILE_NOTIFY_INFORMATION>() == 4);
+    assert!(offset_of!(FILE_NOTIFY_INFORMATION, NextEntryOffset) == 0);
+    assert!(offset_of!(FILE_NOTIFY_INFORMATION, Action) == 4);
+    assert!(offset_of!(FILE_NOTIFY_INFORMATION, FileNameLength) == 8);
+    assert!(offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
+};
+
+// SAFETY: winbase.h pairs `FileDispositionInfoEx` with `FILE_DISPOSITION_INFO_EX` (one `u32`).
+unsafe impl FileInformation for FILE_DISPOSITION_INFO_EX {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileDispositionInfoEx;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// `NtCreateFile` (winternl.h): handle-relative file/directory open via `OBJECT_ATTRIBUTES::RootDirectory`.
+    pub fn NtCreateFile(
+        filehandle: *mut Handle,
+        desiredaccess: u32,
+        objectattributes: *const super::foundation::OBJECT_ATTRIBUTES,
+        iostatusblock: *mut super::foundation::IO_STATUS_BLOCK,
+        allocationsize: *const i64,
+        fileattributes: u32,
+        shareaccess: FILE_SHARE_MODE,
+        createdisposition: u32,
+        createoptions: u32,
+        eabuffer: *const c_void,
+        ealength: u32,
+    ) -> super::NTSTATUS;
+
+    /// `NtFlushBuffersFileEx` (wdm.h): barrier (`FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`) or data-only flush.
+    pub fn NtFlushBuffersFileEx(
+        filehandle: Handle,
+        flags: u32,
+        parameters: *const c_void,
+        parameterssize: u32,
+        iostatusblock: *mut super::foundation::IO_STATUS_BLOCK,
+    ) -> super::NTSTATUS;
+}
+
 // ---- Typed wrappers --------------------------------------------------------------------------
 
 /// A NUL-terminated UTF-16 string a call reads: a path, a pipe's or a mapping's name. Made only
@@ -907,4 +1019,292 @@ pub fn get_temp_path(buf: &mut [u16]) -> Result<usize, WinError> {
         return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
     }
     Ok(len as usize)
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn u32_to_usize(v: u32) -> usize {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    {
+        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes([b0, b1, b2, b3])
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn clamp_usize_to_u32(len: usize) -> u32 {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = len.to_le_bytes();
+        if (b4 | b5 | b6 | b7) != 0 {
+            u32::MAX
+        } else {
+            u32::from_le_bytes([b0, b1, b2, b3])
+        }
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        u32::from_le_bytes(len.to_le_bytes())
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn split_u64(v: u64) -> (u32, u32) {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+    (u32::from_le_bytes([b0, b1, b2, b3]), u32::from_le_bytes([b4, b5, b6, b7]))
+}
+
+/// Strictly opens `rel_utf16` beneath directory handle `dir` via `ntdll::NtCreateFile`.
+///
+/// Rejects empty paths, embedded NULs, leading `\`/`/`, drive/stream colons (`:`), `..` parent
+/// traversals, and `.` or empty segments BEFORE calling the kernel. Always includes
+/// `FILE_OPEN_REPARSE_POINT` unless the caller explicitly clears it so symlinks/junctions
+/// cannot escape `dir`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn open_beneath(
+    dir: Handle,
+    rel_utf16: &[u16],
+    access: u32,
+    share: FILE_SHARE_MODE,
+    disposition: u32,
+    create_options: u32,
+) -> Result<Handle, WinError> {
+    if crate::win_pure::validate_beneath_relative_utf16(rel_utf16).is_err() {
+        return Err(WinError(super::foundation::ERROR_BAD_PATHNAME));
+    }
+    let byte_len = match u16::try_from(rel_utf16.len().wrapping_mul(2)) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_FILENAME_EXCED_RANGE)),
+    };
+    let name = super::foundation::UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: rel_utf16.as_ptr().cast_mut(),
+    };
+    let obj_len = match u32::try_from(size_of::<super::foundation::OBJECT_ATTRIBUTES>()) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let oa = super::foundation::OBJECT_ATTRIBUTES {
+        Length: obj_len,
+        RootDirectory: dir,
+        ObjectName: &raw const name,
+        Attributes: super::foundation::OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut iosb = super::foundation::IO_STATUS_BLOCK {
+        Anonymous: super::foundation::IO_STATUS_BLOCK_0 { Status: super::foundation::STATUS_SUCCESS },
+        Information: 0,
+    };
+    let mut out = Handle::NULL;
+    // SAFETY: `oa` points to the live `UNICODE_STRING` whose `Buffer` holds `byte_len` readable
+    // bytes of UTF-16 for the duration of `NtCreateFile`; `out` and `iosb` are live stack outputs.
+    let status = unsafe {
+        NtCreateFile(
+            &raw mut out,
+            access,
+            &raw const oa,
+            &raw mut iosb,
+            core::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            disposition,
+            create_options | FILE_OPEN_REPARSE_POINT,
+            core::ptr::null(),
+            0,
+        )
+    };
+    super::foundation::check_ntstatus(status)?;
+    if out.is_null() || out.is_invalid() {
+        return Err(WinError(super::foundation::ERROR_INVALID_HANDLE));
+    }
+    Ok(out)
+}
+
+/// Positioned synchronous read (`ReadFile` with `OVERLAPPED` offset). Returns `Ok(0)` at EOF.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn read_at(file: Handle, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let want = clamp_usize_to_u32(dst.len());
+    let (lo, hi) = split_u64(offset);
+    let mut ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = lo;
+    ov.Anonymous.Anonymous.OffsetHigh = hi;
+    let mut got = 0u32;
+    // SAFETY: `dst` has at least `want` writable bytes, `got` and `ov` are live stack values,
+    // and on a synchronous file handle `ReadFile` completes before returning without retaining `ov`.
+    let ok = unsafe { ReadFile(file, dst.as_mut_ptr(), want, &raw mut got, &raw mut ov) };
+    if ok.is_true() {
+        return Ok(u32_to_usize(got));
+    }
+    let err = WinError::last();
+    if err.code() == super::foundation::ERROR_HANDLE_EOF {
+        Ok(0)
+    } else {
+        Err(err)
+    }
+}
+
+/// Positioned synchronous write (`WriteFile` with `OVERLAPPED` offset).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn write_at(file: Handle, offset: u64, src: &[u8]) -> Result<usize, WinError> {
+    if src.is_empty() {
+        return Ok(0);
+    }
+    let want = clamp_usize_to_u32(src.len());
+    let (lo, hi) = split_u64(offset);
+    let mut ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = lo;
+    ov.Anonymous.Anonymous.OffsetHigh = hi;
+    let mut wrote = 0u32;
+    // SAFETY: `src` has at least `want` readable bytes, `wrote` and `ov` are live stack values,
+    // and on a synchronous file handle `WriteFile` completes before returning without retaining `ov`.
+    super::foundation::check_bool(unsafe {
+        WriteFile(file, src.as_ptr(), want, &raw mut wrote, &raw mut ov)
+    })?;
+    Ok(u32_to_usize(wrote))
+}
+
+/// `NtFlushBuffersFileEx(FLUSH_FLAGS_FILE_DATA_SYNC_ONLY)`: data-sync barrier ordering prior
+/// writes without flushing unrelated metadata.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn flush_data_sync(file: Handle) -> Result<(), WinError> {
+    let mut iosb = super::foundation::IO_STATUS_BLOCK {
+        Anonymous: super::foundation::IO_STATUS_BLOCK_0 { Status: super::foundation::STATUS_SUCCESS },
+        Information: 0,
+    };
+    // SAFETY: `file` is a handle and `iosb` is a live stack `IO_STATUS_BLOCK`; no extra params.
+    let status = unsafe {
+        NtFlushBuffersFileEx(
+            file,
+            FLUSH_FLAGS_FILE_DATA_SYNC_ONLY,
+            core::ptr::null(),
+            0,
+            &raw mut iosb,
+        )
+    };
+    super::foundation::check_ntstatus(status)
+}
+
+/// `SetFileInformationByHandle(FileEndOfFileInfo)`: sets a file's logical byte length.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn set_end_of_file(file: Handle, len: u64) -> Result<(), WinError> {
+    let eof = match i64::try_from(len) {
+        Ok(v) => v,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let info = FILE_END_OF_FILE_INFO { EndOfFile: eof };
+    let size = match u32::try_from(size_of::<FILE_END_OF_FILE_INFO>()) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    // SAFETY: `info` is a live `FILE_END_OF_FILE_INFO` matching `FileEndOfFileInfo`.
+    super::foundation::check_bool(unsafe {
+        SetFileInformationByHandle(file, FileEndOfFileInfo, core::ptr::from_ref(&info).cast(), size)
+    })
+}
+
+/// `CreateDirectoryW`: creates a directory at `path` with default security attributes.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn create_directory(path: WideCStr<'_>) -> Result<(), WinError> {
+    // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`); null security attributes are default.
+    super::foundation::check_bool(unsafe { CreateDirectoryW(path.as_ptr(), core::ptr::null()) })
+}
+
+/// `RemoveDirectoryW`: removes an empty directory at `path`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn remove_directory(path: WideCStr<'_>) -> Result<(), WinError> {
+    // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`).
+    super::foundation::check_bool(unsafe { RemoveDirectoryW(path.as_ptr()) })
+}
+
+/// `SetFileInformationByHandle(FileDispositionInfoEx)`: marks an open handle (opened with `DELETE`)
+/// for POSIX-semantics unlink immediately on close.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn dispose_posix(file: Handle) -> Result<(), WinError> {
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let size = match u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    // SAFETY: `info` is a live `FILE_DISPOSITION_INFO_EX` matching `FileDispositionInfoEx`.
+    super::foundation::check_bool(unsafe {
+        SetFileInformationByHandle(
+            file,
+            FileDispositionInfoEx,
+            core::ptr::from_ref(&info).cast(),
+            size,
+        )
+    })
+}
+
+/// `DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE)`: zero-copy ReFS/Dev Drive block clone.
+///
+/// Never falls back to copying bytes (Rule 3): on filesystems without block cloning (NTFS/FAT),
+/// Windows returns `ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` / `ERROR_NOT_SAME_DEVICE`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn duplicate_extents(
+    source: Handle,
+    target: Handle,
+    source_offset: u64,
+    target_offset: u64,
+    byte_count: u64,
+) -> Result<(), WinError> {
+    let src_off = match i64::try_from(source_offset) {
+        Ok(v) => v,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let dst_off = match i64::try_from(target_offset) {
+        Ok(v) => v,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let count = match i64::try_from(byte_count) {
+        Ok(v) => v,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let req = super::io::DUPLICATE_EXTENTS_DATA {
+        FileHandle: source,
+        SourceFileOffset: src_off,
+        TargetFileOffset: dst_off,
+        ByteCount: count,
+    };
+    let in_size = match u32::try_from(size_of::<super::io::DUPLICATE_EXTENTS_DATA>()) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let mut returned = 0u32;
+    // SAFETY: `req` is a live `DUPLICATE_EXTENTS_DATA` read by `FSCTL_DUPLICATE_EXTENTS_TO_FILE`;
+    // `returned` is a live `u32`; no output buffer or overlapped state is passed.
+    super::foundation::check_bool(unsafe {
+        super::io::DeviceIoControl(
+            target,
+            super::io::FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            core::ptr::from_ref(&req).cast(),
+            in_size,
+            core::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            core::ptr::null_mut(),
+        )
+    })
 }

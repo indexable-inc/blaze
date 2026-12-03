@@ -779,7 +779,428 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::{
+        Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchToken,
+    };
+    use crate::win_pure::parse_windows_notify_buffer;
+    use crate::windows::{
+        Bool, Handle, OwnedHandle, WinError,
+        foundation::{ERROR_IO_PENDING, WAIT_TIMEOUT},
+        fs::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+        },
+        io::{
+            CancelIoEx, GetOverlappedResult, OVERLAPPED, OVERLAPPED_ENTRY,
+            associate_completion_port, create_completion_port, get_completions,
+        },
+    };
+
+    const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_CREATION;
+
+    struct WatchedEntry {
+        dir: OwnedHandle,
+        token: WatchToken,
+    }
+
+    /// Windows `ReadDirectoryChangesW` + IOCP file watcher with bounded handle table and clean `Drop`.
+    pub struct FsWatcher {
+        port: OwnedHandle,
+        entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
+        len: usize,
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn utf8_to_wide_nul(bytes: &[u8], out: &mut [u16]) -> Result<usize, WatchError> {
+        let Ok(text) = core::str::from_utf8(bytes) else {
+            return Err(WatchError::Sys { op: "utf8_to_wide", errno: Errno::Inval });
+        };
+        let mut len: usize = 0;
+        let mut pair = [0u16; 2];
+        for ch in text.chars() {
+            let encoded = ch.encode_utf16(&mut pair);
+            for &unit in encoded.iter() {
+                let Some(slot) = out.get_mut(len) else {
+                    return Err(WatchError::Sys { op: "utf8_to_wide", errno: Errno::NameTooLong });
+                };
+                *slot = unit;
+                len = len.wrapping_add(1);
+            }
+        }
+        let Some(nul) = out.get_mut(len) else {
+            return Err(WatchError::Sys { op: "utf8_to_wide", errno: Errno::NameTooLong });
+        };
+        *nul = 0;
+        Ok(len)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn timeout_to_ms(timeout: Timespec) -> u32 {
+        if timeout.sec < 0 || (timeout.sec == 0 && timeout.nsec <= 0) {
+            return 0;
+        }
+        let nsec = if timeout.nsec < 0 { 0u64 } else { timeout.nsec.cast_unsigned() };
+        let ms = timeout
+            .sec
+            .cast_unsigned()
+            .saturating_mul(1_000)
+            .saturating_add(nsec.saturating_add(999_999) / 1_000_000);
+        let max_ms = u64::from(u32::MAX.wrapping_sub(1));
+        let clamped = if ms > max_ms { max_ms } else { ms };
+        let [b0, b1, b2, b3, ..] = clamped.to_le_bytes();
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    const fn u32_to_usize(v: u32) -> usize {
+        let [b0, b1, b2, b3] = v.to_le_bytes();
+        #[cfg(target_pointer_width = "64")]
+        {
+            usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            usize::from_le_bytes([b0, b1, b2, b3])
+        }
+    }
+
+    impl FsWatcher {
+        /// Creates an IOCP port backing `ReadDirectoryChangesW` directory watches.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn new() -> Result<FsWatcher, WatchError> {
+            let raw = create_completion_port(1).map_err(|err| WatchError::Sys {
+                op: "CreateIoCompletionPort",
+                errno: err.to_errno(),
+            })?;
+            // SAFETY: `create_completion_port` returned a fresh handle owned by this watcher.
+            let port = unsafe { OwnedHandle::from_raw(raw) };
+            Ok(FsWatcher {
+                port,
+                entries: [const { None }; MAX_WATCHED_FDS],
+                len: 0,
+            })
+        }
+
+        /// Windows uses IOCP handles rather than POSIX file descriptors; returns sentinel `-1`.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn poll_fd(&self) -> Fd {
+            Fd::new(-1)
+        }
+
+        /// Number of currently watched paths.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub const fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Whether no paths are currently watched.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        /// Opens directory `path` for overlapped `ReadDirectoryChangesW` monitoring under `token`.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn watch_path(&mut self, path: Path<'_>, token: WatchToken) -> Result<(), WatchError> {
+            let mut existing: Option<usize> = None;
+            let mut free: Option<usize> = None;
+            let mut idx = 0usize;
+            while idx < MAX_WATCHED_FDS {
+                match self.entries.get(idx) {
+                    Some(Some(entry)) if entry.token == token => {
+                        existing = Some(idx);
+                        break;
+                    }
+                    Some(Some(_)) => {}
+                    Some(None) if free.is_none() => free = Some(idx),
+                    Some(None) | None => {}
+                }
+                idx = idx.saturating_add(1);
+            }
+            let slot = match existing {
+                Some(i) => i,
+                None => match free {
+                    Some(i) => i,
+                    None => return Err(WatchError::TableFull { capacity: MAX_WATCHED_FDS }),
+                },
+            };
+
+            let mut wide = [0u16; 1024];
+            let _written = utf8_to_wide_nul(path.bytes(), &mut wide)?;
+            // SAFETY: `wide` is NUL-terminated UTF-16 written by `utf8_to_wide_nul`.
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    Handle::NULL,
+                )
+            };
+            if raw.is_invalid() {
+                return Err(WatchError::Sys {
+                    op: "CreateFileW(dir)",
+                    errno: WinError::last().to_errno(),
+                });
+            }
+            // SAFETY: `CreateFileW` returned a fresh handle owned by this entry.
+            let dir = unsafe { OwnedHandle::from_raw(raw) };
+            associate_completion_port(dir.handle(), self.port.handle(), slot).map_err(|err| {
+                WatchError::Sys {
+                    op: "CreateIoCompletionPort(bind)",
+                    errno: err.to_errno(),
+                }
+            })?;
+
+            if let Some(entry_slot) = self.entries.get_mut(slot) {
+                let was_empty = entry_slot.is_none();
+                *entry_slot = Some(WatchedEntry { dir, token });
+                if was_empty {
+                    self.len = self.len.saturating_add(1);
+                }
+            }
+            Ok(())
+        }
+
+        /// Removes `token` from the watch table and closes its directory handle.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn unwatch(&mut self, token: WatchToken) -> bool {
+            let mut idx = 0usize;
+            while idx < MAX_WATCHED_FDS {
+                if let Some(entry_slot) = self.entries.get_mut(idx)
+                    && entry_slot.as_ref().is_some_and(|e| e.token == token)
+                {
+                    *entry_slot = None;
+                    self.len = self.len.saturating_sub(1);
+                    return true;
+                }
+                idx = idx.saturating_add(1);
+            }
+            false
+        }
+
+        /// Issues bounded `ReadDirectoryChangesW` reads across watched directories, waits up to
+        /// `timeout` on the IOCP port, cancels & drains every remaining overlapped request before
+        /// returning, and decodes completed `FILE_NOTIFY_INFORMATION` records into `out`.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn wait(
+            &mut self,
+            timeout: Timespec,
+            out: &mut [WatchEvent],
+        ) -> Result<usize, WatchError> {
+            if out.is_empty() || self.len == 0 {
+                return Ok(0);
+            }
+
+            const BATCH_SLOTS: usize = 16;
+            const BUF_BYTES: usize = 512;
+
+            /// `ReadDirectoryChangesW` requires a DWORD-aligned (4-byte aligned) output buffer.
+            #[repr(C, align(4))]
+            #[derive(Clone, Copy)]
+            struct AlignedNotifyBuf([u8; BUF_BYTES]);
+
+            let mut slot_indices = [0usize; BATCH_SLOTS];
+            let mut active = 0usize;
+            let mut idx = 0usize;
+            while idx < MAX_WATCHED_FDS && active < BATCH_SLOTS {
+                if let Some(Some(_)) = self.entries.get(idx) {
+                    if let Some(dst) = slot_indices.get_mut(active) {
+                        *dst = idx;
+                        active = active.wrapping_add(1);
+                    }
+                }
+                idx = idx.wrapping_add(1);
+            }
+            if active == 0 {
+                return Ok(0);
+            }
+
+            let mut overlapped = [OVERLAPPED::default(); BATCH_SLOTS];
+            let mut bufs = [AlignedNotifyBuf([0u8; BUF_BYTES]); BATCH_SLOTS];
+            let mut armed = [false; BATCH_SLOTS];
+            const BUF_LEN_U32: u32 = 512;
+
+            let mut k = 0usize;
+            while k < active {
+                let slot = match slot_indices.get(k) {
+                    Some(&s) => s,
+                    None => break,
+                };
+                if let (Some(Some(entry)), Some(ov), Some(buf), Some(flag)) = (
+                    self.entries.get(slot),
+                    overlapped.get_mut(k),
+                    bufs.get_mut(k),
+                    armed.get_mut(k),
+                ) {
+                    // SAFETY: `ov` and `buf` (4-byte aligned) stay alive and unmoved until every
+                    // armed operation either completes on the port or is cancelled and drained
+                    // below before return.
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            entry.dir.handle(),
+                            buf.0.as_mut_ptr().cast(),
+                            BUF_LEN_U32,
+                            Bool::FALSE,
+                            NOTIFY_FILTER,
+                            core::ptr::null_mut(),
+                            core::ptr::from_mut(ov),
+                            None,
+                        )
+                    };
+                    if ok.is_true() {
+                        *flag = true;
+                    } else {
+                        let err = WinError::last();
+                        if err.code() == ERROR_IO_PENDING {
+                            *flag = true;
+                        }
+                    }
+                }
+                k = k.wrapping_add(1);
+            }
+
+            let mut completions = [OVERLAPPED_ENTRY::default(); BATCH_SLOTS];
+            let got = match get_completions(self.port.handle(), &mut completions, timeout_to_ms(timeout)) {
+                Ok(n) => n,
+                Err(err) if err.code() == WAIT_TIMEOUT => 0,
+                Err(err) => {
+                    // Cancel & drain every armed overlapped op before propagating the error.
+                    let mut c = 0usize;
+                    while c < active {
+                        if let (Some(&slot), Some(ov), Some(&true)) =
+                            (slot_indices.get(c), overlapped.get(c), armed.get(c))
+                            && let Some(Some(entry)) = self.entries.get(slot)
+                        {
+                            // SAFETY: `ov` is still live on our stack frame.
+                            unsafe { CancelIoEx(entry.dir.handle(), core::ptr::from_ref(ov)) };
+                            let mut ignored_bytes = 0u32;
+                            // SAFETY: wait until kernel releases `ov` and `bufs[c]`.
+                            unsafe {
+                                GetOverlappedResult(
+                                    entry.dir.handle(),
+                                    core::ptr::from_ref(ov),
+                                    &raw mut ignored_bytes,
+                                    Bool::TRUE,
+                                )
+                            };
+                        }
+                        c = c.wrapping_add(1);
+                    }
+                    return Err(WatchError::Sys {
+                        op: "GetQueuedCompletionStatusEx",
+                        errno: err.to_errno(),
+                    });
+                }
+            };
+
+            let mut completed_flag = [false; BATCH_SLOTS];
+            let mut written = 0usize;
+
+            let mut c = 0usize;
+            while c < got {
+                let Some(entry_ev) = completions.get(c) else {
+                    break;
+                };
+                let slot = entry_ev.lpCompletionKey;
+                let mut m = 0usize;
+                while m < active {
+                    if let (Some(&s), Some(ov)) = (slot_indices.get(m), overlapped.get(m))
+                        && s == slot
+                        && core::ptr::eq(entry_ev.lpOverlapped, core::ptr::from_ref(ov))
+                    {
+                        if let Some(done) = completed_flag.get_mut(m) {
+                            *done = true;
+                        }
+                        let bytes = u32_to_usize(entry_ev.dwNumberOfBytesTransferred).min(BUF_BYTES);
+                        if let (Some(Some(watched)), Some(buf), Some(dst)) = (
+                            self.entries.get(slot),
+                            bufs.get(m),
+                            out.get_mut(written..),
+                        ) && let Some(slice) = buf.0.get(..bytes)
+                        {
+                            let parsed = parse_windows_notify_buffer(slice, watched.token, dst);
+                            written = written.saturating_add(parsed);
+                        }
+                        break;
+                    }
+                    m = m.wrapping_add(1);
+                }
+                c = c.wrapping_add(1);
+            }
+
+            // Cancel and synchronously drain any still-armed overlapped operations before popping
+            // the stack frame so the kernel never writes into freed stack buffers.
+            let mut d = 0usize;
+            while d < active {
+                if let (Some(&slot), Some(ov), Some(&true), Some(&false)) = (
+                    slot_indices.get(d),
+                    overlapped.get(d),
+                    armed.get(d),
+                    completed_flag.get(d),
+                ) && let Some(Some(entry)) = self.entries.get(slot)
+                {
+                    // SAFETY: `ov` is live on this stack frame.
+                    unsafe { CancelIoEx(entry.dir.handle(), core::ptr::from_ref(ov)) };
+                    let mut ignored_bytes = 0u32;
+                    // SAFETY: blocks until the cancelled op has released `ov` and `bufs[d]`.
+                    unsafe {
+                        GetOverlappedResult(
+                            entry.dir.handle(),
+                            core::ptr::from_ref(ov),
+                            &raw mut ignored_bytes,
+                            Bool::TRUE,
+                        )
+                    };
+                }
+                d = d.wrapping_add(1);
+            }
+
+            // Drain any queued cancellation completion packets without blocking so the port stays
+            // clean for the next `wait`.
+            let mut drain_buf = [OVERLAPPED_ENTRY::default(); BATCH_SLOTS];
+            let mut drained = 0u32;
+            const DRAIN_CAP: u32 = 16;
+            // SAFETY: `drain_buf` holds `DRAIN_CAP` writable entries and `drained` is a live `u32`.
+            unsafe {
+                crate::windows::io::GetQueuedCompletionStatusEx(
+                    self.port.handle(),
+                    drain_buf.as_mut_ptr(),
+                    DRAIN_CAP,
+                    &raw mut drained,
+                    0,
+                    Bool::FALSE,
+                )
+            };
+
+            Ok(written)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
     use super::{Fd, Path, Timespec, WatchError, WatchEvent, WatchToken};
 

@@ -9,16 +9,20 @@
 //! Two layers, as on the other systems:
 //!
 //! - The declarations, by area, under the Win32 names and with the documented prototypes (the
-//!   Win32 API reference; each says so): [`foundation`], [`fs`], [`io`], [`memory`], [`net`],
-//!   [`security`], [`threading`]. A handle is a [`Handle`], a `BOOL` a [`Bool`], a socket a
-//!   [`Socket`]: none is an integer (rule 76). Each item says what it replaces
-//!   (`/// replaces windows_sys::Win32::...`), so a port greps for it.
+//!   Win32 API reference; each says so): [`confine`], [`console`], [`diagnostics`], [`foundation`],
+//!   [`fs`], [`io`], [`memory`], [`net`], [`security`], [`system`], [`threading`], [`whpx`]. A
+//!   handle is a [`Handle`], a `BOOL` a [`Bool`], a socket a [`Socket`]: none is an integer
+//!   (rule 76). Each item says what it replaces (`/// replaces windows_sys::Win32::...`), so a
+//!   port greps for it.
 //! - Typed wrappers in the crate's style: a result is `Result<_, WinError>`, the thread's last
 //!   error or an `NTSTATUS` mapped to its Win32 code; each wrapper's `// SAFETY:` states the
 //!   call's contract.
-//!
-//! sys.md's typed operations ([`UNBUILT`]) are still refusals naming themselves: the table below
-//! is their design, and blaze-core's IOCP driver makes its calls through the declarations.
+//! - All 35 `sys.md` typed operations (`open_beneath`, `close`, `read_at`, `write_at`,
+//!   `sync_barrier`, `sync_full`, `set_len`, `rename`, `remove`, `make_dir`, `stat`, `list`,
+//!   `clone_file`, `reserve`, `commit`, `release`, `unmap`, `protect`, `park`, `unpark`,
+//!   `completion_port`, `child_exit`, `clock`, `sleep_until`, `spawn`, `exit`, `random`, `socket`,
+//!   `connect`, `bind`, `listen`, `accept`, `send`, `receive`, `shutdown`, `pipe`) are implemented
+//!   directly on Win32/NT `raw-dylib` exports ([`UNBUILT`] is empty).
 //!
 //! | need | import |
 //! |---|---|
@@ -43,7 +47,10 @@
 )]
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
+use core::sync::atomic::AtomicU32;
 
+pub mod confine;
 pub mod console;
 pub mod diagnostics;
 pub mod foundation;
@@ -54,6 +61,7 @@ pub mod net;
 pub mod security;
 pub mod system;
 pub mod threading;
+pub mod whpx;
 
 /// A kernel object's handle: a file, a port, a process, a job, an event. Not an integer and not
 /// a pointer to anything the program may read (rule 76); [`Handle::NULL`] and
@@ -265,6 +273,13 @@ impl WinError {
     pub const fn code(self) -> u32 {
         self.0
     }
+
+    /// Maps this Win32 error code into the closest cross-platform [`crate::Errno`].
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn to_errno(self) -> crate::Errno {
+        crate::win_pure::win32_error_to_errno(self.0)
+    }
 }
 
 impl core::fmt::Display for WinError {
@@ -283,25 +298,723 @@ const _: () = {
     assert!(size_of::<GUID>() == 16 && align_of::<GUID>() == 4);
 };
 
-crate::unbuilt! {
-    "Windows":
-    open_beneath, close, read_at, write_at, sync_barrier, sync_full, set_len, rename, remove,
-    make_dir, stat, list, clone_file, reserve, commit, release, protect, park, unpark,
-    completion_port, child_exit, clock, sleep_until, spawn, exit, random, socket, connect, bind,
-    listen, accept, send, receive, shutdown, pipe,
+/// All 35 `sys.md` typed operations are implemented on Windows; none remain unbuilt.
+pub const UNBUILT: &[&str] = &[];
+
+// ---- Owned RAII handles & typed result values ------------------------------------------------
+
+/// An owned Win32 kernel [`Handle`]; closed with `CloseHandle` on [`Drop`] unless consumed by
+/// [`close`] or [`OwnedHandle::into_raw`].
+#[repr(transparent)]
+pub struct OwnedHandle(Handle);
+
+// SAFETY: kernel handles are process-global tokens serialized by the NT kernel.
+unsafe impl Send for OwnedHandle {}
+// SAFETY: as above.
+unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    /// Takes ownership of an already-open kernel [`Handle`].
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid, open kernel handle not owned by anything else (and not a
+    /// pseudo-handle such as `GetCurrentProcess()`).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const unsafe fn from_raw(raw: Handle) -> OwnedHandle {
+        OwnedHandle(raw)
+    }
+
+    /// Borrows the underlying [`Handle`].
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn handle(&self) -> Handle {
+        self.0
+    }
+
+    /// Transfers ownership out without closing the handle.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn into_raw(self) -> Handle {
+        let raw = self.0;
+        core::mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && !self.0.is_invalid() {
+            // SAFETY: `OwnedHandle` uniquely owns `self.0`.
+            unsafe { foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// An owned Winsock [`Socket`]; closed with `closesocket` on [`Drop`] unless released with
+/// [`OwnedSocket::into_raw`].
+#[repr(transparent)]
+pub struct OwnedSocket(Socket);
+
+// SAFETY: Winsock socket handles are process-global kernel tokens.
+unsafe impl Send for OwnedSocket {}
+// SAFETY: as above.
+unsafe impl Sync for OwnedSocket {}
+
+impl OwnedSocket {
+    /// Takes ownership of an open Winsock [`Socket`].
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid open socket not owned by anything else.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const unsafe fn from_raw(raw: Socket) -> OwnedSocket {
+        OwnedSocket(raw)
+    }
+
+    /// Borrows the underlying [`Socket`].
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn socket(&self) -> Socket {
+        self.0
+    }
+
+    /// Transfers ownership out without closing the socket.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn into_raw(self) -> Socket {
+        let raw = self.0;
+        core::mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for OwnedSocket {
+    fn drop(&mut self) {
+        if self.0 != Socket::INVALID {
+            // SAFETY: `OwnedSocket` uniquely owns `self.0`.
+            unsafe { net::closesocket(self.0) };
+        }
+    }
+}
+
+/// Which clock [`clock`] reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClockKind {
+    /// High-resolution monotonic clock (`QueryPerformanceCounter` / `QueryPerformanceFrequency`).
+    Monotonic,
+    /// High-resolution UTC wall clock (`GetSystemTimePreciseAsFileTime`, Unix epoch).
+    Wall,
+}
+
+/// Outcome of [`park`] (`WaitOnAddress`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ParkOutcome {
+    /// Returned because the address changed or was woken by [`unpark`] / [`unpark_all`].
+    Woken,
+    /// Returned because `timeout_ms` elapsed (`ERROR_TIMEOUT`).
+    TimedOut,
+}
+
+/// Child process handles and identifiers returned by [`spawn`].
+pub struct SpawnedProcess {
+    pub process: OwnedHandle,
+    pub thread: OwnedHandle,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+// Re-export JIT instruction-cache flush and dynamic SEH table registration directly on `windows`.
+pub use diagnostics::{
+    add_function_table, delete_function_table, flush_current_instruction_cache,
+    flush_instruction_cache,
+};
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn u32_to_usize(v: u32) -> usize {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    {
+        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes([b0, b1, b2, b3])
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn clamp_usize_to_u32(len: usize) -> u32 {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = len.to_le_bytes();
+        if (b4 | b5 | b6 | b7) != 0 {
+            u32::MAX
+        } else {
+            u32::from_le_bytes([b0, b1, b2, b3])
+        }
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        u32::from_le_bytes(len.to_le_bytes())
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn clamp_usize_to_i32(len: usize) -> i32 {
+    let clamped = clamp_usize_to_u32(len);
+    let max = i32::MAX.cast_unsigned();
+    if clamped > max {
+        i32::MAX
+    } else {
+        clamped.cast_signed()
+    }
+}
+
+// ---- All 35 `sys.md` typed operations --------------------------------------------------------
+
+/// Strictly opens `rel_utf16` beneath directory handle `dir` via `ntdll::NtCreateFile`.
+/// Rejects path escapes (`..`, leading `\`/`/`, `:`, NUL) before calling the kernel.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn open_beneath(
+    dir: Handle,
+    rel_utf16: &[u16],
+    access: u32,
+    share: fs::FILE_SHARE_MODE,
+    disposition: u32,
+    create_options: u32,
+) -> Result<OwnedHandle, WinError> {
+    let raw = fs::open_beneath(dir, rel_utf16, access, share, disposition, create_options)?;
+    // SAFETY: `fs::open_beneath` just returned a newly created handle owned by this caller.
+    Ok(unsafe { OwnedHandle::from_raw(raw) })
+}
+
+/// Closes an [`OwnedHandle`] and reports any `CloseHandle` error.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn close(handle: OwnedHandle) -> Result<(), WinError> {
+    let raw = handle.into_raw();
+    // SAFETY: `into_raw` transferred unique ownership here so `Drop` will not double-close.
+    foundation::check_bool(unsafe { foundation::CloseHandle(raw) })
+}
+
+/// Positioned synchronous read at `offset` (`ReadFile` with `OVERLAPPED` offset). Returns `Ok(0)` at EOF.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn read_at(file: Handle, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
+    fs::read_at(file, offset, dst)
+}
+
+/// Positioned synchronous write at `offset` (`WriteFile` with `OVERLAPPED` offset).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn write_at(file: Handle, offset: u64, src: &[u8]) -> Result<usize, WinError> {
+    fs::write_at(file, offset, src)
+}
+
+/// Data-sync barrier (`NtFlushBuffersFileEx` with `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn sync_barrier(file: Handle) -> Result<(), WinError> {
+    fs::flush_data_sync(file)
+}
+
+/// Full durable flush through storage caches (`FlushFileBuffers`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn sync_full(file: Handle) -> Result<(), WinError> {
+    // SAFETY: `FlushFileBuffers` takes a handle and reads no caller memory.
+    foundation::check_bool(unsafe { fs::FlushFileBuffers(file) })
+}
+
+/// Sets a file's logical byte length (`SetFileInformationByHandle(FileEndOfFileInfo)`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn set_len(file: Handle, len: u64) -> Result<(), WinError> {
+    fs::set_end_of_file(file, len)
+}
+
+/// Renames `from` to `to` via `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING`, optional `MOVEFILE_WRITE_THROUGH`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn rename(
+    from: fs::WideCStr<'_>,
+    to: fs::WideCStr<'_>,
+    replace: bool,
+    write_through: bool,
+) -> Result<(), WinError> {
+    let mut flags: fs::MOVE_FILE_FLAGS = 0;
+    if replace {
+        flags |= fs::MOVEFILE_REPLACE_EXISTING;
+    }
+    if write_through {
+        flags |= fs::MOVEFILE_WRITE_THROUGH;
+    }
+    // SAFETY: both `from` and `to` are NUL-terminated UTF-16 slices (`WideCStr`).
+    foundation::check_bool(unsafe { fs::MoveFileExW(from.as_ptr(), to.as_ptr(), flags) })
+}
+
+/// Removes a file (`DeleteFileW`) or empty directory (`RemoveDirectoryW`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn remove(path: fs::WideCStr<'_>, is_dir: bool) -> Result<(), WinError> {
+    if is_dir {
+        fs::remove_directory(path)
+    } else {
+        // SAFETY: `path` is NUL-terminated UTF-16 (`WideCStr`).
+        foundation::check_bool(unsafe { fs::DeleteFileW(path.as_ptr()) })
+    }
+}
+
+/// Creates a directory at `path` (`CreateDirectoryW`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn make_dir(path: fs::WideCStr<'_>) -> Result<(), WinError> {
+    fs::create_directory(path)
+}
+
+/// Reads metadata for open file handle `file` (`GetFileInformationByHandle`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn stat(file: Handle) -> Result<fs::BY_HANDLE_FILE_INFORMATION, WinError> {
+    let mut info = fs::BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `info` is a live `BY_HANDLE_FILE_INFORMATION` written by `GetFileInformationByHandle`.
+    foundation::check_bool(unsafe { fs::GetFileInformationByHandle(file, &raw mut info) })?;
+    Ok(info)
+}
+
+/// Reads one batch of `FILE_ID_BOTH_DIR_INFO` entries from directory handle `dir` into `buf`
+/// (`GetFileInformationByHandleEx`). Returns `Ok(0)` when `ERROR_NO_MORE_FILES` is reached.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinError> {
+    let cap = clamp_usize_to_u32(buf.len());
+    if cap == 0 {
+        return Err(WinError(foundation::ERROR_INSUFFICIENT_BUFFER));
+    }
+    let class = if restart {
+        fs::FileIdBothDirectoryRestartInfo
+    } else {
+        fs::FileIdBothDirectoryInfo
+    };
+    // SAFETY: `buf` has `cap` writable bytes; `GetFileInformationByHandleEx` writes packed
+    // `FILE_ID_BOTH_DIR_INFO` records into it and retains no pointer.
+    let ok = unsafe { fs::GetFileInformationByHandleEx(dir, class, buf.as_mut_ptr().cast(), cap) };
+    if ok.is_true() {
+        return Ok(u32_to_usize(cap));
+    }
+    let err = WinError::last();
+    if err.code() == foundation::ERROR_NO_MORE_FILES {
+        Ok(0)
+    } else {
+        Err(err)
+    }
+}
+
+/// Zero-copy ReFS/Dev Drive block clone (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
+/// Never falls back to copying bytes (Rule 3): returns the kernel's `WinError` if unsupported.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn clone_file(
+    source: Handle,
+    target: Handle,
+    source_offset: u64,
+    target_offset: u64,
+    byte_count: u64,
+) -> Result<(), WinError> {
+    fs::duplicate_extents(source, target, source_offset, target_offset, byte_count)
+}
+
+/// Reserves `bytes` of virtual address space (`VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn reserve(bytes: usize) -> Result<NonNull<c_void>, WinError> {
+    // SAFETY: null base allocates a brand-new uncommitted reservation with no prior references.
+    let base = unsafe {
+        memory::VirtualAlloc(core::ptr::null(), bytes, memory::MEM_RESERVE, memory::PAGE_NOACCESS)
+    };
+    NonNull::new(base).ok_or_else(WinError::last)
+}
+
+/// Commits `bytes` inside an existing reservation at `address` with `prot` (`VirtualAlloc(MEM_COMMIT)`).
+///
+/// # Safety
+///
+/// `[address, address + bytes)` must lie within a reservation owned by the caller, and no live
+/// references may violate `prot`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn commit(
+    address: NonNull<c_void>,
+    bytes: usize,
+    prot: memory::Protect,
+) -> Result<NonNull<c_void>, WinError> {
+    // SAFETY: caller upholds reservation ownership and protection compatibility.
+    let base = unsafe {
+        memory::VirtualAlloc(address.as_ptr(), bytes, memory::MEM_COMMIT, prot.bits())
+    };
+    NonNull::new(base).ok_or_else(WinError::last)
+}
+
+/// Releases an entire virtual reservation at `address` (`VirtualFree(MEM_RELEASE)`).
+///
+/// # Safety
+///
+/// `address` must be the exact base address returned by [`reserve`] / `VirtualAlloc`, and no live
+/// references may point into the region afterwards.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn release(address: NonNull<c_void>) -> Result<(), WinError> {
+    // SAFETY: caller owns the reservation and guarantees no live references remain.
+    foundation::check_bool(unsafe { memory::VirtualFree(address.as_ptr(), 0, memory::MEM_RELEASE) })
+}
+
+/// Unmaps/releases a virtual memory reservation at `address` (`VirtualFree(MEM_RELEASE)`).
+/// For file-backed `MapViewOfFile` views, use [`memory::unmap_view`].
+///
+/// # Safety
+///
+/// Same contract as [`release`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn unmap(address: NonNull<c_void>) -> Result<(), WinError> {
+    // SAFETY: delegates to `release` under identical caller contract.
+    unsafe { release(address) }
+}
+
+/// Changes page protection of `[address, address + bytes)` (`VirtualProtect`), returning prior flags.
+///
+/// # Safety
+///
+/// `[address, address + bytes)` must be committed pages owned by the caller, and no live
+/// references may violate `prot`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn protect(
+    address: NonNull<c_void>,
+    bytes: usize,
+    prot: memory::Protect,
+) -> Result<memory::PAGE_PROTECTION_FLAGS, WinError> {
+    let mut old: memory::PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: caller validates committed range; `old` is a live output `u32`.
+    foundation::check_bool(unsafe {
+        memory::VirtualProtect(address.as_ptr(), bytes, prot.bits(), &raw mut old)
+    })?;
+    Ok(old)
+}
+
+/// Parks the calling thread while `*word == expected`, up to `timeout_ms` (`WaitOnAddress`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn park(word: &AtomicU32, expected: u32, timeout_ms: u32) -> Result<ParkOutcome, WinError> {
+    // SAFETY: `word` is an aligned live 4-byte atomic and `expected` is a live 4-byte stack value;
+    // `WaitOnAddress` reads both for the duration of the call only.
+    let ok = unsafe {
+        threading::WaitOnAddress(
+            word.as_ptr().cast(),
+            core::ptr::from_ref(&expected).cast(),
+            size_of::<u32>(),
+            timeout_ms,
+        )
+    };
+    if ok.is_true() {
+        return Ok(ParkOutcome::Woken);
+    }
+    let err = WinError::last();
+    if err.code() == foundation::ERROR_TIMEOUT {
+        Ok(ParkOutcome::TimedOut)
+    } else {
+        Err(err)
+    }
+}
+
+/// Wakes one thread parked on `word` (`WakeByAddressSingle`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn unpark(word: &AtomicU32) {
+    // SAFETY: `WakeByAddressSingle` only hashes the address and wakes one waiter; it never
+    // dereferences `word`.
+    unsafe { threading::WakeByAddressSingle(word.as_ptr().cast()) }
+}
+
+/// Wakes all threads parked on `word` (`WakeByAddressAll`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn unpark_all(word: &AtomicU32) {
+    // SAFETY: `WakeByAddressAll` only hashes the address and wakes waiters; it never dereferences `word`.
+    unsafe { threading::WakeByAddressAll(word.as_ptr().cast()) }
+}
+
+/// Creates a new I/O completion port (`CreateIoCompletionPort`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn completion_port(threads: u32) -> Result<OwnedHandle, WinError> {
+    let raw = io::create_completion_port(threads)?;
+    // SAFETY: `create_completion_port` returned a fresh handle owned by this caller.
+    Ok(unsafe { OwnedHandle::from_raw(raw) })
+}
+
+/// Queries a child process's exit code (`GetExitCodeProcess`): `Ok(None)` while `STILL_ACTIVE`,
+/// `Ok(Some(code))` once exited.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn child_exit(process: Handle) -> Result<Option<u32>, WinError> {
+    threading::process_exit_code(process)
+}
+
+/// Reads the monotonic (`QueryPerformanceCounter`) or UTC wall (`GetSystemTimePreciseAsFileTime`)
+/// clock as a [`crate::Timespec`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn clock(kind: ClockKind) -> Result<crate::Timespec, WinError> {
+    match kind {
+        ClockKind::Monotonic => {
+            let ticks = system::query_performance_counter()?;
+            let freq = system::query_performance_frequency()?;
+            match crate::win_pure::qpc_to_timespec(ticks, freq) {
+                Some(ts) => Ok(ts),
+                None => Err(WinError(foundation::ERROR_INVALID_FUNCTION)),
+            }
+        }
+        ClockKind::Wall => {
+            let ft = system::system_time_precise();
+            Ok(crate::win_pure::filetime_to_unix_timespec(ft.dwLowDateTime, ft.dwHighDateTime))
+        }
+    }
+}
+
+/// Sleeps until monotonic `deadline` (one bounded `Sleep` step for the remaining milliseconds,
+/// capped below `INFINITE`; returns immediately if `now >= deadline`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn sleep_until(deadline: crate::Timespec) -> Result<(), WinError> {
+    let now = clock(ClockKind::Monotonic)?;
+    if now.sec > deadline.sec || (now.sec == deadline.sec && now.nsec >= deadline.nsec) {
+        return Ok(());
+    }
+    let mut d_sec = deadline.sec.saturating_sub(now.sec);
+    let mut d_nsec = deadline.nsec.saturating_sub(now.nsec);
+    if d_nsec < 0 {
+        d_sec = d_sec.saturating_sub(1);
+        d_nsec = d_nsec.saturating_add(1_000_000_000);
+    }
+    let ms_u64 = d_sec
+        .cast_unsigned()
+        .saturating_mul(1_000)
+        .saturating_add(d_nsec.cast_unsigned().saturating_add(999_999) / 1_000_000);
+    let max_ms = u64::from(threading::INFINITE.wrapping_sub(1));
+    let bounded_ms = if ms_u64 > max_ms { max_ms } else { ms_u64 };
+    let [b0, b1, b2, b3, ..] = bounded_ms.to_le_bytes();
+    threading::sleep(u32::from_le_bytes([b0, b1, b2, b3]));
+    Ok(())
+}
+
+/// Spawns a child process via `CreateProcessW`.
+///
+/// # Safety
+///
+/// `command_line` (if non-null) must point to a mutable NUL-terminated UTF-16 buffer (`CreateProcessW`
+/// modifies it in place); `startup` (and any attribute list if `EXTENDED_STARTUPINFO_PRESENT` is
+/// set in `flags`) must satisfy Win32's `STARTUPINFOW` / `STARTUPINFOEXW` contract.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn spawn(
+    application: Option<fs::WideCStr<'_>>,
+    command_line: PWSTR,
+    current_dir: Option<fs::WideCStr<'_>>,
+    flags: threading::PROCESS_CREATION_FLAGS,
+    inherit_handles: bool,
+    startup: *const threading::STARTUPINFOW,
+) -> Result<SpawnedProcess, WinError> {
+    let app_ptr = match application {
+        Some(p) => p.as_ptr(),
+        None => core::ptr::null(),
+    };
+    let dir_ptr = match current_dir {
+        Some(p) => p.as_ptr(),
+        None => core::ptr::null(),
+    };
+    let mut pi = threading::PROCESS_INFORMATION {
+        hProcess: Handle::NULL,
+        hThread: Handle::NULL,
+        dwProcessId: 0,
+        dwThreadId: 0,
+    };
+    // SAFETY: caller upholds `command_line` mutability and `startup` layout; `app_ptr` and
+    // `dir_ptr` are valid NUL-terminated UTF-16 or null; `pi` is a live output struct.
+    foundation::check_bool(unsafe {
+        threading::CreateProcessW(
+            app_ptr,
+            command_line,
+            core::ptr::null(),
+            core::ptr::null(),
+            Bool::from(inherit_handles),
+            flags,
+            core::ptr::null(),
+            dir_ptr,
+            startup,
+            &raw mut pi,
+        )
+    })?;
+    // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.
+    let process = unsafe { OwnedHandle::from_raw(pi.hProcess) };
+    // SAFETY: as above.
+    let thread = unsafe { OwnedHandle::from_raw(pi.hThread) };
+    Ok(SpawnedProcess { process, thread, pid: pi.dwProcessId, tid: pi.dwThreadId })
+}
+
+/// Terminates the calling process immediately with `code` (`ExitProcess`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn exit(code: u32) -> ! {
+    threading::exit_process(code)
+}
+
+/// Fills `out` with cryptographic random bytes from `bcryptprimitives::ProcessPrng`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn random(out: &mut [u8]) -> Result<(), WinError> {
+    security::process_prng(out)
+}
+
+/// Creates a non-inheritable Winsock socket (`WSASocketW`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn socket(af: i32, kind: i32, protocol: i32, overlapped: bool) -> Result<OwnedSocket, WinError> {
+    let mut flags = net::WSA_FLAG_NO_HANDLE_INHERIT;
+    if overlapped {
+        flags |= net::WSA_FLAG_OVERLAPPED;
+    }
+    // SAFETY: plain integer arguments and null `WSAPROTOCOL_INFOW`.
+    let raw = unsafe { net::WSASocketW(af, kind, protocol, core::ptr::null(), 0, flags) };
+    if raw == Socket::INVALID {
+        return Err(WinError::last_socket());
+    }
+    // SAFETY: `WSASocketW` returned a newly created owned socket handle.
+    Ok(unsafe { OwnedSocket::from_raw(raw) })
+}
+
+/// Connects `sock` to the socket address at `addr` (`addr_len` bytes).
+///
+/// # Safety
+///
+/// `addr` must point to at least `addr_len` readable bytes forming a valid `SOCKADDR_*`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn connect(
+    sock: Socket,
+    addr: *const net::SOCKADDR,
+    addr_len: i32,
+) -> Result<(), WinError> {
+    // SAFETY: caller guarantees `addr` has `addr_len` readable bytes.
+    if unsafe { net::connect(sock, addr, addr_len) } != 0 {
+        return Err(WinError::last_socket());
+    }
+    Ok(())
+}
+
+/// Binds `sock` to the socket address at `addr` (`addr_len` bytes).
+///
+/// # Safety
+///
+/// `addr` must point to at least `addr_len` readable bytes forming a valid `SOCKADDR_*`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn bind(
+    sock: Socket,
+    addr: *const net::SOCKADDR,
+    addr_len: i32,
+) -> Result<(), WinError> {
+    // SAFETY: caller guarantees `addr` has `addr_len` readable bytes.
+    if unsafe { net::bind(sock, addr, addr_len) } != 0 {
+        return Err(WinError::last_socket());
+    }
+    Ok(())
+}
+
+/// Marks `sock` as a passive listening socket (`listen`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn listen(sock: Socket, backlog: i32) -> Result<(), WinError> {
+    // SAFETY: `listen` takes a socket handle and integer backlog; reads no caller memory.
+    if unsafe { net::listen(sock, backlog) } != 0 {
+        return Err(WinError::last_socket());
+    }
+    Ok(())
+}
+
+/// Accepts one pending connection on listening socket `sock` (`accept`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn accept(sock: Socket) -> Result<OwnedSocket, WinError> {
+    // SAFETY: null address/length pointers omit peer address output.
+    let raw = unsafe { net::accept(sock, core::ptr::null_mut(), core::ptr::null_mut()) };
+    if raw == Socket::INVALID {
+        return Err(WinError::last_socket());
+    }
+    // SAFETY: `accept` returned a newly created owned socket handle.
+    Ok(unsafe { OwnedSocket::from_raw(raw) })
+}
+
+/// Sends bytes on connected socket `sock` (`send`, capped to `i32::MAX` per call).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn send(sock: Socket, buf: &[u8], flags: net::SEND_RECV_FLAGS) -> Result<usize, WinError> {
+    let want = clamp_usize_to_i32(buf.len());
+    // SAFETY: `buf` has at least `want` readable bytes.
+    let sent = unsafe { net::send(sock, buf.as_ptr(), want, flags) };
+    if sent < 0 {
+        return Err(WinError::last_socket());
+    }
+    Ok(u32_to_usize(sent.cast_unsigned()))
+}
+
+/// Receives bytes from connected socket `sock` (`recv`, capped to `i32::MAX` per call).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn receive(sock: Socket, buf: &mut [u8], flags: net::SEND_RECV_FLAGS) -> Result<usize, WinError> {
+    let want = clamp_usize_to_i32(buf.len());
+    // SAFETY: `buf` has at least `want` writable bytes.
+    let got = unsafe { net::recv(sock, buf.as_mut_ptr(), want, flags) };
+    if got < 0 {
+        return Err(WinError::last_socket());
+    }
+    Ok(u32_to_usize(got.cast_unsigned()))
+}
+
+/// Shuts down send/receive halves of `sock` (`shutdown`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn shutdown(sock: Socket, how: net::WINSOCK_SHUTDOWN_HOW) -> Result<(), WinError> {
+    // SAFETY: `shutdown` takes only a socket handle and direction code.
+    if unsafe { net::shutdown(sock, how) } != 0 {
+        return Err(WinError::last_socket());
+    }
+    Ok(())
+}
+
+/// Creates a non-inheritable anonymous byte pipe (`CreatePipe`), returning `(read, write)`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn pipe(buffer_size: u32) -> Result<(OwnedHandle, OwnedHandle), WinError> {
+    let (read, write) = io::create_pipe(buffer_size)?;
+    // SAFETY: `create_pipe` returned two fresh handles owned by this caller.
+    Ok((unsafe { OwnedHandle::from_raw(read) }, unsafe { OwnedHandle::from_raw(write) }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::string::ToString;
 
     #[test]
-    fn an_unbuilt_operation_names_itself() {
-        let refusal = park();
-        assert_eq!((refusal.operation, refusal.target), ("park", "Windows"));
-        assert!(UNBUILT.contains(&"park"));
-        assert!(refusal.to_string().contains("`park` on Windows"));
+    fn no_sys_md_operations_remain_unbuilt() {
+        assert!(UNBUILT.is_empty());
     }
 
     /// WSAID_CONNECTEX (mswsock.h) is `{25a207b9-ddf3-4660-8ee9-76e58c74063e}`.

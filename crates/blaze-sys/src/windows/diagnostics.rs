@@ -745,4 +745,163 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Diagnostics::ToolHelp::Thread32Next
     pub fn Thread32Next(hsnapshot: Handle, lpte: *mut THREADENTRY32) -> Bool;
+
+    /// `RtlAddFunctionTable` (winnt.h, x64): registers dynamic `.pdata` unwind entries for JIT
+    /// code (`BOOLEAN`: nonzero on success).
+    ///
+    /// replaces windows_sys::Win32::System::Diagnostics::Debug::RtlAddFunctionTable
+    #[cfg(target_arch = "x86_64")]
+    pub fn RtlAddFunctionTable(
+        functiontable: *mut IMAGE_RUNTIME_FUNCTION_ENTRY,
+        entrycount: u32,
+        baseaddress: u64,
+    ) -> u8;
+
+    /// `RtlDeleteFunctionTable` (winnt.h, x64): removes a dynamic `.pdata` table registered with
+    /// `RtlAddFunctionTable` (`BOOLEAN`: nonzero on success).
+    ///
+    /// replaces windows_sys::Win32::System::Diagnostics::Debug::RtlDeleteFunctionTable
+    #[cfg(target_arch = "x86_64")]
+    pub fn RtlDeleteFunctionTable(functiontable: *mut IMAGE_RUNTIME_FUNCTION_ENTRY) -> u8;
+
+    /// `RtlAddFunctionTable` (winnt.h, ARM64): registers dynamic `.pdata` unwind entries for JIT
+    /// code (`BOOLEAN`: nonzero on success).
+    ///
+    /// replaces windows_sys::Win32::System::Diagnostics::Debug::RtlAddFunctionTable
+    #[cfg(target_arch = "aarch64")]
+    pub fn RtlAddFunctionTable(
+        functiontable: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY,
+        entrycount: u32,
+        baseaddress: usize,
+    ) -> u8;
+
+    /// `RtlDeleteFunctionTable` (winnt.h, ARM64): removes a dynamic `.pdata` table registered
+    /// with `RtlAddFunctionTable` (`BOOLEAN`: nonzero on success).
+    ///
+    /// replaces windows_sys::Win32::System::Diagnostics::Debug::RtlDeleteFunctionTable
+    #[cfg(target_arch = "aarch64")]
+    pub fn RtlDeleteFunctionTable(functiontable: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY) -> u8;
+}
+
+// ---- Typed wrappers --------------------------------------------------------------------------
+
+/// `FlushInstructionCache`: flushes the CPU instruction cache over `[base, base + bytes)` in
+/// `process`. Required after emitting or patching JIT code on ARM64 Windows.
+///
+/// # Safety
+///
+/// `process` is a valid process handle (or `GetCurrentProcess()`) and `[base, base + bytes)`
+/// names a valid mapped code range (or `base` is null with `bytes == 0` to flush the entire
+/// process cache).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn flush_instruction_cache(
+    process: Handle,
+    base: *const c_void,
+    bytes: usize,
+) -> Result<(), super::WinError> {
+    // SAFETY: caller guarantees `process` and `[base, base + bytes)` satisfy Win32's contract.
+    super::foundation::check_bool(unsafe { FlushInstructionCache(process, base, bytes) })
+}
+
+/// `FlushInstructionCache` on the current process (`GetCurrentProcess()`).
+///
+/// # Safety
+///
+/// `[base, base + bytes)` names a valid mapped code range in this process (or null with 0).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn flush_current_instruction_cache(
+    base: *const c_void,
+    bytes: usize,
+) -> Result<(), super::WinError> {
+    // SAFETY: `Handle::INVALID` is the current-process pseudo-handle; caller validates range.
+    unsafe { flush_instruction_cache(Handle::INVALID, base, bytes) }
+}
+
+/// `RtlAddFunctionTable` (x64): registers dynamic SEH unwind entries for JIT code starting at
+/// `base_address`.
+///
+/// # Safety
+///
+/// `entries` must remain pinned and valid until unregistered with [`delete_function_table`], and
+/// every RVA inside `entries` must lie within the code image rooted at `base_address`.
+#[cfg(target_arch = "x86_64")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn add_function_table(
+    entries: *mut IMAGE_RUNTIME_FUNCTION_ENTRY,
+    entry_count: u32,
+    base_address: u64,
+) -> Result<(), super::WinError> {
+    // SAFETY: caller upholds `entries` lifetime and RVA validity until `delete_function_table`.
+    if unsafe { RtlAddFunctionTable(entries, entry_count, base_address) } != 0 {
+        Ok(())
+    } else {
+        Err(super::WinError(super::foundation::ERROR_INVALID_PARAMETER))
+    }
+}
+
+/// `RtlDeleteFunctionTable` (x64): unregisters a dynamic SEH table added with
+/// [`add_function_table`].
+///
+/// # Safety
+///
+/// `entries` must be the exact pointer previously passed to [`add_function_table`], and no active
+/// call stack frame may be executing inside the removed code range during unwind.
+#[cfg(target_arch = "x86_64")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn delete_function_table(
+    entries: *mut IMAGE_RUNTIME_FUNCTION_ENTRY,
+) -> Result<(), super::WinError> {
+    // SAFETY: caller guarantees `entries` matches a live registered dynamic function table.
+    if unsafe { RtlDeleteFunctionTable(entries) } != 0 {
+        Ok(())
+    } else {
+        Err(super::WinError(super::foundation::ERROR_INVALID_PARAMETER))
+    }
+}
+
+/// `RtlAddFunctionTable` (ARM64): registers dynamic SEH unwind entries for JIT code starting at
+/// `base_address`.
+///
+/// # Safety
+///
+/// `entries` must remain pinned and valid until unregistered with [`delete_function_table`], and
+/// every RVA inside `entries` must lie within the code image rooted at `base_address`.
+#[cfg(target_arch = "aarch64")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn add_function_table(
+    entries: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY,
+    entry_count: u32,
+    base_address: usize,
+) -> Result<(), super::WinError> {
+    // SAFETY: caller upholds `entries` lifetime and RVA validity until `delete_function_table`.
+    if unsafe { RtlAddFunctionTable(entries, entry_count, base_address) } != 0 {
+        Ok(())
+    } else {
+        Err(super::WinError(super::foundation::ERROR_INVALID_PARAMETER))
+    }
+}
+
+/// `RtlDeleteFunctionTable` (ARM64): unregisters a dynamic SEH table added with
+/// [`add_function_table`].
+///
+/// # Safety
+///
+/// `entries` must be the exact pointer previously passed to [`add_function_table`].
+#[cfg(target_arch = "aarch64")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn delete_function_table(
+    entries: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY,
+) -> Result<(), super::WinError> {
+    // SAFETY: caller guarantees `entries` matches a live registered dynamic function table.
+    if unsafe { RtlDeleteFunctionTable(entries) } != 0 {
+        Ok(())
+    } else {
+        Err(super::WinError(super::foundation::ERROR_INVALID_PARAMETER))
+    }
 }

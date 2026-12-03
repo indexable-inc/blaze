@@ -392,6 +392,15 @@ unsafe extern "system" {
     /// replaces windows_sys::Win32::System::Pipes::WaitNamedPipeW
     pub fn WaitNamedPipeW(lpnamedpipename: PCWSTR, ntimeout: u32) -> Bool;
 
+    /// `CreatePipe` (namedpipeapi.h): creates an anonymous pipe and returns its read and write handles.
+    /// replaces windows_sys::Win32::System::Pipes::CreatePipe
+    pub fn CreatePipe(
+        hreadpipe: *mut Handle,
+        hwritepipe: *mut Handle,
+        lppipeattributes: *const SECURITY_ATTRIBUTES,
+        nsize: u32,
+    ) -> Bool;
+
     /// `CreateNamedPipeW` (winbase.h): [`Handle::INVALID`] on failure.
     /// replaces windows_sys::Win32::System::Pipes::CreateNamedPipeW
     pub fn CreateNamedPipeW(
@@ -540,4 +549,18 @@ pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_m
 pub fn post_completion(port: Handle, bytes: u32, key: usize, overlapped: *const OVERLAPPED) -> Result<(), WinError> {
     // SAFETY: the pointer is carried, not read, by the kernel (ioapiset.h); the rest are numbers.
     unsafe { PostQueuedCompletionStatus(port, bytes, key, overlapped) }.ok()
+}
+
+/// `CreatePipe`: creates a non-inheritable anonymous byte pipe and returns `(read, write)` handles.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn create_pipe(buffer_size: u32) -> Result<(Handle, Handle), WinError> {
+    let mut read = Handle::NULL;
+    let mut write = Handle::NULL;
+    // SAFETY: `read` and `write` are live `Handle` outputs; null security attributes produce
+    // default non-inheritable handles.
+    super::foundation::check_bool(unsafe {
+        CreatePipe(&raw mut read, &raw mut write, core::ptr::null(), buffer_size)
+    })?;
+    Ok((read, write))
 }

@@ -136,14 +136,43 @@ pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
         Ok(parse_linux_proc_stat(slice, out))
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let sys = crate::windows::threading::get_system_times().map_err(|err| err.to_errno())?;
+        if let Some(dst) = out.first_mut() {
+            *dst = crate::win_pure::windows_times_to_core_ticks(
+                sys.idle_100ns,
+                sys.kernel_100ns,
+                sys.user_100ns,
+            );
+            return Ok(1);
+        }
+        Ok(0)
+    }
+
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "windows",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     )))]
     {
         let _ = out;
         Err(Errno::NoSys)
     }
+}
+
+/// Samples the current process's cumulative `(kernel_100ns, user_100ns)` CPU times on Windows
+/// via `GetProcessTimes(GetCurrentProcess())`.
+#[cfg(target_os = "windows")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn sample_windows_process_times() -> Result<(u64, u64), Errno> {
+    let me = crate::windows::threading::get_current_process();
+    let times = crate::windows::threading::get_process_times(me).map_err(|err| err.to_errno())?;
+    Ok((times.kernel_100ns, times.user_100ns))
 }
 
 /// Parses Linux `/proc/stat` bytes into per-core [`CoreTicks`], skipping the aggregate `cpu `

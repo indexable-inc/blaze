@@ -139,6 +139,35 @@ unsafe extern "system" {
     /// `GetSystemTimePreciseAsFileTime` (sysinfoapi.h): high-resolution UTC wall time in 100 ns ticks.
     /// replaces windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime
     pub fn GetSystemTimePreciseAsFileTime(lpsystemtimeasfiletime: *mut FILETIME);
+
+    /// `IsProcessorFeaturePresent` (processthreadsapi.h): nonzero if processor feature `PF_*` is supported.
+    /// replaces windows_sys::Win32::System::Threading::IsProcessorFeaturePresent
+    pub fn IsProcessorFeaturePresent(processorfeature: u32) -> Bool;
+}
+
+/// `PF_ARM_V8_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8-A base instructions.
+pub const PF_ARM_V8_INSTRUCTIONS_AVAILABLE: u32 = 29;
+/// `PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8 AES/PMULL/SHA1/SHA256 crypto.
+pub const PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE: u32 = 30;
+/// `PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8 CRC32 instructions.
+pub const PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE: u32 = 31;
+/// `PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8.1 LSE atomics.
+pub const PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE: u32 = 34;
+/// `PF_ARM_SVE_INSTRUCTIONS_AVAILABLE` (winnt.h): ARM SVE instructions.
+pub const PF_ARM_SVE_INSTRUCTIONS_AVAILABLE: u32 = 46;
+/// `PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE` (winnt.h): ARM SVE2 instructions.
+pub const PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE: u32 = 47;
+/// `PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8.2 SHA3 instructions.
+pub const PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE: u32 = 64;
+/// `PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE` (winnt.h): ARMv8.2 SHA512 instructions.
+pub const PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE: u32 = 65;
+
+/// `IsProcessorFeaturePresent`: returns `true` when Windows reports feature `pf_code` present.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn is_processor_feature_present(pf_code: u32) -> bool {
+    // SAFETY: `IsProcessorFeaturePresent` takes a plain feature index and reads kernel shared data.
+    unsafe { IsProcessorFeaturePresent(pf_code) }.is_true()
 }
 
 // ---- Typed wrappers --------------------------------------------------------------------------
