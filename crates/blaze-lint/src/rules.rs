@@ -45,6 +45,7 @@ pub(crate) mod parallel_buckets;
 pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
 pub(crate) mod pointer_chasing_collection;
+pub(crate) mod prefer_bstd_battery;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
 pub(crate) mod scope_track;
@@ -81,6 +82,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &zip_truncating::RULE,
     &compile_in_loop::RULE,
     &collect_then_iter::RULE,
+    &prefer_bstd_battery::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -356,6 +358,11 @@ impl Sink<'_, '_> {
         self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::None });
     }
 
+    /// A finding carrying a typed `u32` payload (e.g. a registry row index) at `range`.
+    pub(crate) fn report_arg(&mut self, range: Span, arg: u32) {
+        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None });
+    }
+
     /// The same, with one mechanical fix: `edit` replaced by `text`.
     pub(crate) fn report_fixed(&mut self, range: Span, kind: u8, edit: Span, text: &'static str) {
         self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
@@ -405,6 +412,9 @@ pub(crate) fn show<P: blaze_text::Put + ?Sized>(module: &Module, range: &str, ar
 
 /// The kind name of a module rule's finding, from its first argument.
 pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
+    if template == Template::PreferBstdBattery {
+        return Some("prefer-bstd-battery");
+    }
     let module = by_template(template)?;
     match args.first() {
         Some(Arg::Int(at)) => module.kinds.get(*at as usize).map(|kind| kind.name),
