@@ -26,24 +26,46 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 
+pub mod codedb;
 pub mod ir;
 pub mod plant;
+pub mod proof_db;
 pub mod smtlib2;
 pub mod solver;
+pub mod unsafe_prove;
 pub mod vc;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_2040;
 
+pub use codedb::{
+    AddItemOpts, CallEdge, CodeDb, CodeDbError, CodeDbLimits, HotUnverifiedEntry,
+    HotUnverifiedResult, ItemProofStatus, ItemRecord, NameSpan, ObligationSpan,
+    ProofCoverageSummary, SpecChange, SpecImpactResult, UnprovenUnsafeHit, UnprovenUnsafeResult,
+};
 pub use ir::{
     CmpOp, Expr, ExprId, FnContract, FuncArity, FuncSymId, FuncSymInfo, IntSort, Model,
     ModelBinding, ModelKey, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VarInfo, VcId,
     VerifyError, VerifyIr, VerifyLimits,
 };
 pub use plant::VerifyPlant;
+pub use proof_db::{
+    BodyDigest, BoundsWitnessData, CertDigest, DigestComponent, InductiveInvariantWitnessData,
+    InsertOutcome, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert, ProofDb,
+    ProofDbError, ProofDbLimits, ProofKernel, ProofKey, ProofObligation, ProofWitness, QueryDigest,
+    RefinementWitnessData, SmtUnsatCoreWitnessData, SpecDigest, UnsafeDischargeWitnessData,
+    compute_smt_unsat_commitment, rule_bits, witness_tags,
+};
 pub use smtlib2::{SmtEmitError, SmtLogic, emit_smtlib2};
 pub use solver::{
     AssumeWitness, ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred,
     prove_pred_planted, verify_contract, verify_contract_planted,
+};
+pub use unsafe_prove::{
+    AxiomReasonDigest, RefinementCounterexample, RefinementOutcome, RefinementSpec,
+    UnsafeDischargeOutcome, UnsafeObligation, UnsafeObligationKind, UnsafeProofStatus,
+    UnsafeProveError, check_refinement, write_unproven_diagnostic,
 };
 pub use vc::{VcKind, VcObligation, VcSet, generate_vcs, generate_vcs_planted};
