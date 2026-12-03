@@ -4,9 +4,9 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (258):** W1 `Cargo.toml` (Stage-0 compiler) 170 · W2 `apps/Cargo.toml` 88
-- **Roles:** `crates/*` 206 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 1
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 153 · `std-allow-rust` 104 · `std-vendored-upstream` 1
+- **Members (259):** W1 `Cargo.toml` (Stage-0 compiler) 171 · W2 `apps/Cargo.toml` 88
+- **Roles:** `crates/*` 207 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 1
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 153 · `std-allow-rust` 105 · `std-vendored-upstream` 1
 - **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 27 active switches · `tools/ratchets/orphans.txt` 29 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
@@ -15,7 +15,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 | `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `run_parent.rs`) |
 | `Fast` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/compose/fast.rs` | no |
 | `Optimized` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-llvm/src/tier.rs` | no |
-| `Sota` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/sota/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
+| `Optimizer` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/opt/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
 - **Subcommands:** 22 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `deploy`, `version`) · 5 hidden internal
@@ -36,4 +36,4 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **Unwired tiers:** 2/4 (`Fast`, `Optimized`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 27
-- **Docs front matter (`docs/`):** `current` 34 · `plan` 113 (6 with `unbuilt:`) · `record` 10 · `superseded` 0
+- **Docs front matter (`docs/`):** `current` 34 · `plan` 116 (7 with `unbuilt:`) · `record` 10 · `superseded` 0

@@ -91,7 +91,7 @@ fn plan_jit_build_pgo_warmup_selects_hot_symbols_and_refuses_corrupt_bpg1() {
     let hot_a = [0xAA; 32];
     let hot_b = [0xBB; 32];
 
-    // Cold-only profile (10 calls -> weight 10 < PGO_SOTA_PROMOTE_THRESHOLD = 400): empty warmup plan.
+    // Cold-only profile (10 calls -> weight 10 < PGO_OPT_PROMOTE_THRESHOLD = 400): empty warmup plan.
     let cold_bpg1 = crate::pgo_store::merge_jit_call_counts(None, &[(cold_sym, 10)], &[], alloc).expect("encode cold BPG1");
     let cold_plan = plan_jit_build_pgo_warmup(cold_bpg1.as_slice(), alloc).expect("plan cold");
     assert!(cold_plan.is_empty(), "cold-only BPG1 should not trigger build pre-warm");
@@ -102,9 +102,9 @@ fn plan_jit_build_pgo_warmup_selects_hot_symbols_and_refuses_corrupt_bpg1() {
     let hot_plan = plan_jit_build_pgo_warmup(hot_bpg1.as_slice(), alloc).expect("plan hot");
     assert_eq!(hot_plan.len(), 2);
     assert_eq!(hot_plan[0].symbol, hot_a);
-    assert!(hot_plan[0].want_sota);
+    assert!(hot_plan[0].want_opt);
     assert_eq!(hot_plan[1].symbol, hot_b);
-    assert!(hot_plan[1].want_sota);
+    assert!(hot_plan[1].want_opt);
 
     // Corrupt BPG1 bytes must be refused cleanly (Rule 3).
     let truncated = &hot_bpg1.as_slice()[..hot_bpg1.len().saturating_sub(1)];

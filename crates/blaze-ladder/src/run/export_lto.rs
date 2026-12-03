@@ -74,16 +74,16 @@ const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AotTierPolicy {
     /// Default `--aot-experimental`: `EmitProfile::Fast` for cold ~95%, full ThinLTO + Zero-ABI +
-    /// `EmitProfile::Sota` only for PGO-hot symbols (or static hot loops when no PGO exists).
+    /// `EmitProfile::Opt` only for PGO-hot symbols (or static hot loops when no PGO exists).
     PgoGated {
         /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
-        /// to promote to Sota (default: `100`, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        /// to promote to opt (default: `100`, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
         min_pgo_weight: u64,
         /// When `pgo_bytes.is_none()`, promote functions containing loops (`loop_heat.max_depth > 0`)
-        /// or `#[inline(always)]` to Sota so zero-PGO `--aot-experimental` still optimizes hot loops.
+        /// or `#[inline(always)]` to opt so zero-PGO `--aot-experimental` still optimizes hot loops.
         promote_static_loops_without_pgo: bool,
     },
-    /// `--opt-all`: run Sota on every non-cold, non-noreturn function.
+    /// `--opt-all`: run opt on every non-cold, non-noreturn function.
     OptAll,
 }
 
@@ -105,7 +105,7 @@ pub struct ExportLtoOpts<'b> {
     /// Maximum LIR instruction count for keeping a reachable non-cold library caller (e.g.
     /// `serde_json::Deserializer::parse_value`, derived `Visitor::visit_map`,
     /// `core::slice::sort::drift::sort`, `hashbrown::RawTable::find`) in the LTO module so its
-    /// own small callees inline bottom-up into it and it emits with host-ISA SOTA codegen.
+    /// own small callees inline bottom-up into it and it emits with host-ISA opt codegen.
     pub max_caller_insts: usize,
     /// Cross-function inlining policy handed to `blaze_lir::lto::lto_optimize_module_par`.
     pub policy: InlinePolicy,
@@ -113,7 +113,7 @@ pub struct ExportLtoOpts<'b> {
     /// via exponential decay before LTO inlining and hot-function layout ranking.
     pub pgo_bytes: Option<&'b [u8]>,
     /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
-    /// `EmitProfile::Sota` per body (default: [`AotTierPolicy::pgo_gated_default`]).
+    /// `EmitProfile::Opt` per body (default: [`AotTierPolicy::pgo_gated_default`]).
     pub tier_policy: AotTierPolicy,
 }
 
@@ -883,9 +883,9 @@ fn op_byte(op: Op) -> Option<u8> {
 }
 
 /// Maps an IEEE-754 C libm symbol name (with or without a leading `_`) to its exact hardware LIR
-/// op, gated strictly to ops supported by `blaze-emit`'s `sota` backend for `machine`.
+/// op, gated strictly to ops supported by `blaze-emit`'s `opt` backend for `machine`.
 ///
-/// (`Op::Fcopysign` is intentionally omitted because neither `sota/isel.rs` nor `sota/x86_64.rs`
+/// (`Op::Fcopysign` is intentionally omitted because neither `opt/isel.rs` nor `opt/x86_64.rs`
 /// supports it yet.)
 fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
     let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
@@ -917,7 +917,7 @@ fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
 }
 
 /// Checks whether instruction `inst` is a non-variadic `Conv::C` `Op::Call` or `Op::Invoke` to an
-/// exact IEEE-754 libm function supported by `sota` on `machine` with matching signature and types.
+/// exact IEEE-754 libm function supported by `opt` on `machine` with matching signature and types.
 fn detect_libm_call<A: core::alloc::Allocator>(built: &BuiltLir<A>, inst: usize, machine: Machine) -> Option<LoweredLibmCall> {
     let view = built.func.view();
     let op = Op::from_byte(*view.ops.get(inst)?)?;
@@ -1123,7 +1123,7 @@ fn copy_remapped_extra<'a>(
 }
 
 /// Lowers hardware-exact IEEE-754 libm `Op::Call` / `Op::Invoke` instructions in `built` to native
-/// LIR float ops supported by `sota` on `machine`, rebuilding `extra` contiguously and preserving
+/// LIR float ops supported by `opt` on `machine`, rebuilding `extra` contiguously and preserving
 /// SSA numbering across `Op::Invoke -> [Op::Fma/Sqrt/..., Op::Jump(normal)]` expansions.
 ///
 /// Running this immediately after `maker.build_lir` turns `std::f32::mul_add` / `std::f64::mul_add`
@@ -1713,7 +1713,7 @@ fn should_expand_non_seed(attrs: u32) -> bool {
 /// the LTO module. Non-cold, non-noreturn library callers up to `opts.max_caller_insts` (including
 /// `#[inline(never)]` hot algorithms such as `core::slice::sort::drift::sort` and derived
 /// `serde::de::Visitor::visit_map`) are kept so their own small callees inline bottom-up into them
-/// and they emit with host-ISA SOTA codegen, while `lto_optimize_module_par` continues enforcing
+/// and they emit with host-ISA opt codegen, while `lto_optimize_module_par` continues enforcing
 /// `Inline::Never` and `opts.policy.max_callee_insts` when deciding whether to inline them into
 /// their own callers. Cold and noreturn bodies stay out unless explicitly `#[inline(always)]`.
 fn should_keep_non_seed(
@@ -1743,7 +1743,7 @@ fn should_keep_non_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_emit::{ScratchOrder, SotaRecordAbiOpts};
+    use blaze_emit::{ScratchOrder, OptRecordAbiOpts};
     use blaze_lir::{
         Builder, Full,
         builder::{Param, Variadic},
@@ -1952,7 +1952,7 @@ mod tests {
     fn leaves_unknown_mismatched_variadic_and_unsupported_targets_untouched() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        // Unknown C functions and ops unsupported by `sota` (`copysignf`/`copysign`) stay untouched.
+        // Unknown C functions and ops unsupported by `opt` (`copysignf`/`copysign`) stay untouched.
         for (name, params, ret, variadic) in [
             ("sinf", &[Ty::F32][..], Ty::F32, Variadic::No),
             ("printf", &[Ty::PTR][..], Ty::I32, Variadic::Yes),
@@ -1978,7 +1978,7 @@ mod tests {
             );
         }
 
-        // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 sota.
+        // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 opt.
         let mut fma_no_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
         assert!(!lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0), alloc));
 
@@ -2117,7 +2117,7 @@ mod tests {
             &names,
             crate::front2::builtins_shim::Routines::NONE,
             &[],
-            SotaRecordAbiOpts {
+            OptRecordAbiOpts {
                 machine,
                 is_hot: false,
                 scratch_order: Some(ScratchOrder::DEFAULT),
@@ -2134,7 +2134,7 @@ mod tests {
             &names,
             crate::front2::builtins_shim::Routines::NONE,
             &[],
-            SotaRecordAbiOpts {
+            OptRecordAbiOpts {
                 machine,
                 is_hot: true,
                 scratch_order: None,
@@ -2167,7 +2167,7 @@ mod tests {
             &names,
             crate::front2::builtins_shim::Routines::NONE,
             &[],
-            SotaRecordAbiOpts {
+            OptRecordAbiOpts {
                 machine,
                 is_hot: false,
                 scratch_order: Some(ScratchOrder::DEFAULT),

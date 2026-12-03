@@ -60,8 +60,8 @@ pub struct BceHoistOpts {
 }
 
 impl BceHoistOpts {
-    /// SOTA default budgets for 1D vectorizable loops and 2D/3D matrix nests.
-    pub const fn default_sota() -> Self {
+    /// Optimizer default budgets for 1D vectorizable loops and 2D/3D matrix nests.
+    pub const fn default_opt() -> Self {
         Self {
             max_loop_blocks: 64,
             max_loop_insts: 512,
@@ -72,7 +72,7 @@ impl BceHoistOpts {
 
 impl Default for BceHoistOpts {
     fn default() -> Self {
-        Self::default_sota()
+        Self::default_opt()
     }
 }
 
@@ -3425,7 +3425,7 @@ mod tests {
         assert_eq!(pre_vec.stats.loops_vectorized, 0);
 
         // Hoist both slice bounds checks out of the loop.
-        let hoisted = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+        let hoisted = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
         verify(hoisted.func.view()).unwrap();
         assert_eq!(hoisted.stats.loops_versioned, 1);
         assert_eq!(hoisted.stats.checks_hoisted, 2);
@@ -3488,7 +3488,7 @@ mod tests {
         assert_eq!(pre_gemm.stats.gemms_detected, 0);
 
         // Hoist ALL THREE 2D row-major bounds checks (`i*n+k`, `k*n+j`, `i*n+j`) in one versioning!
-        let hoisted = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+        let hoisted = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
         verify(hoisted.func.view()).unwrap();
         assert_eq!(hoisted.stats.loops_versioned, 1);
         assert_eq!(hoisted.stats.checks_hoisted, 3);
@@ -3508,12 +3508,12 @@ mod tests {
     fn hoisting_is_strictly_idempotent() {
         // Test idempotence on both 1D saxpy and 3D matmul.
         for func in [build_safe_saxpy_f32(), build_safe_matmul_f32()] {
-            let first = hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+            let first = hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
             assert_eq!(first.stats.loops_versioned, 1);
             assert!(first.stats.checks_hoisted >= 2);
 
             let second =
-                hoist_loop_bounds_checks(first.func.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+                hoist_loop_bounds_checks(first.func.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
             verify(second.func.view()).unwrap();
             assert_eq!(second.stats.loops_versioned, 0, "second pass must not re-version");
             assert_eq!(second.stats.checks_hoisted, 0, "second pass must hoist 0 checks");
@@ -3601,7 +3601,7 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_checked().unwrap();
 
-        let hoisted = hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+        let hoisted = hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
         verify(hoisted.func.view()).unwrap();
         assert_eq!(hoisted.stats.loops_versioned, 1);
         assert_eq!(hoisted.stats.checks_hoisted, 3);
@@ -3777,7 +3777,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().unwrap();
 
-        let hoisted = hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+        let hoisted = hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
         verify(hoisted.func.view()).unwrap();
         assert_eq!(hoisted.stats.loops_versioned, 1);
         assert_eq!(hoisted.stats.checks_hoisted, 3);
@@ -3865,7 +3865,7 @@ mod tests {
         b.ret(&[]);
         let saxpy_min = b.finish_checked().unwrap();
 
-        let hoisted = hoist_loop_bounds_checks(saxpy_min.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+        let hoisted = hoist_loop_bounds_checks(saxpy_min.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
         verify(hoisted.func.view()).unwrap();
         assert_eq!(hoisted.stats.loops_versioned, 1);
         assert_eq!(hoisted.stats.checks_hoisted, 2);
@@ -3922,7 +3922,7 @@ mod tests {
         r.ret(&[rres]);
         let rot = r.finish_checked().unwrap();
 
-        let rot_hoisted = hoist_loop_bounds_checks(rot.view(), BceHoistOpts::default_sota(), TestHeap).unwrap();
+        let rot_hoisted = hoist_loop_bounds_checks(rot.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
         verify(rot_hoisted.func.view()).unwrap();
         assert_eq!(rot_hoisted.stats.loops_versioned, 1);
         assert_eq!(rot_hoisted.stats.checks_hoisted, 1);
@@ -4160,7 +4160,7 @@ mod tests {
             (true, SME2_GEMM_I8_I32_INTRINSIC),
         ] {
             let orig = build_showdown_matmul(is_i8, false, alloc);
-            let hoisted = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_sota(), alloc).unwrap();
+            let hoisted = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_opt(), alloc).unwrap();
             verify(hoisted.func.view()).unwrap();
             assert_eq!(hoisted.stats.loops_versioned, 1, "outer i_hdr must be versioned once (is_i8={is_i8})");
             assert_eq!(hoisted.stats.checks_hoisted, 4, "all 4 bounds checks must hoist (is_i8={is_i8})");
@@ -4195,7 +4195,7 @@ mod tests {
         //    back to `i_hdr(i + 1)` and `j_hdr` branches directly back to `k_hdr(k + 1)`).
         for is_i8 in [false, true] {
             let collapsed = build_showdown_matmul(is_i8, true, alloc);
-            let hoisted = hoist_loop_bounds_checks(collapsed.view(), BceHoistOpts::default_sota(), alloc).unwrap();
+            let hoisted = hoist_loop_bounds_checks(collapsed.view(), BceHoistOpts::default_opt(), alloc).unwrap();
             verify(hoisted.func.view()).unwrap();
             assert_eq!(hoisted.stats.loops_versioned, 1);
             assert_eq!(hoisted.stats.checks_hoisted, 4);
@@ -4273,7 +4273,7 @@ mod tests {
         b.ret(&[out]);
         let win_fn = b.finish_checked().unwrap();
 
-        let win_hoisted = hoist_loop_bounds_checks(win_fn.view(), BceHoistOpts::default_sota(), alloc).unwrap();
+        let win_hoisted = hoist_loop_bounds_checks(win_fn.view(), BceHoistOpts::default_opt(), alloc).unwrap();
         verify(win_hoisted.func.view()).unwrap();
         assert_eq!(win_hoisted.stats.loops_versioned, 1);
         assert_eq!(win_hoisted.stats.checks_hoisted, 1);

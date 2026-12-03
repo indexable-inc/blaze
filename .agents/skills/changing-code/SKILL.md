@@ -401,7 +401,7 @@ Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
 **Generics vs capabilities (`<T>` vs `using`/`&dyn`):** use `<T>` generics for data layout,
 constructors, value types, `comptime`, and static strategy/oracle seams (planted-bug controls,
 equality-tested pairs); use `using` / `&dyn` for runtime capabilities, IO drivers, and dynamic seams
-(`Sota` CHA/PIC devirtualizes hot sites, avoiding monomorphization bloat without paying
+(`Optimizer` CHA/PIC devirtualizes hot sites, avoiding monomorphization bloat without paying
 indirect-call overhead on hot paths). Where blaze can do one thing several ways (keep results
 resident or not, run a task here or on a remote worker, how outputs are placed, or a planted-bug
 control), put the choice behind one seam so code on either side does not know which implementation

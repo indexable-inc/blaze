@@ -1,0 +1,23 @@
+[package]
+name = "blaze-hw-probe"
+description = "Automated hardware microbenchmark prober and constraint-driven schedule synthesizer over a general N-level probed memory-hierarchy and execution-unit model"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+
+[lints]
+workspace = true

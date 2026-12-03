@@ -1,6 +1,6 @@
 //! [`JitScheduler`]: sans-IO multi-threaded tiered JIT scheduler (Optimal-Architecture Piece 4).
 //!
-//! Coordinates a parallel Tier-0 compile worker pool and a parallel Tier-1 SOTA optimization
+//! Coordinates a parallel Tier-0 compile worker pool and a parallel Tier-1 opt optimization
 //! worker pool across one or more live runs (`RunId`), with zero ambient state, zero `unsafe`,
 //! and explicit allocation (`Alloc<'a>`):
 //!
@@ -20,7 +20,7 @@
 //!   (or fails transitively if the dependency fails).
 //! - **Bounded demand deadlines** (`Tick`, Rule 18): any trapped waiter past `demand_bound`
 //!   fails with [`DemandFailWhy::Overran`] rather than hanging indefinitely.
-//! - **Tier-1 SOTA singleflight & skip accounting**: bounded by `max_tier_up_inflight` (Rule 18);
+//! - **Tier-1 opt singleflight & skip accounting**: bounded by `max_tier_up_inflight` (Rule 18);
 //!   non-proactive tier-up requests that fail or exceed capacity emit [`JitEffect::EmitTierUpSkip`]
 //!   so the child frees its `MAX_INFLIGHT_TIERUP` slot without leaking.
 
@@ -43,7 +43,7 @@ pub struct RunId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct JitWorkerId(pub u32);
 
-/// Identifies one Tier-1 background SOTA optimization worker (`0..config.tier_up_workers`).
+/// Identifies one Tier-1 background opt optimization worker (`0..config.tier_up_workers`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TierUpWorkerId(pub u32);
 
@@ -77,13 +77,13 @@ pub struct Waiter {
 pub struct JitConfig {
     /// Number of parallel Tier-0 compile workers (must be >= 1).
     pub compile_workers: u32,
-    /// Number of parallel Tier-1 background SOTA tier-up workers (may be 0).
+    /// Number of parallel Tier-1 background opt tier-up workers (may be 0).
     pub tier_up_workers: u32,
     /// Minimum Tier-0 workers reserved exclusively for `Demand` traps when `compile_workers >= 2`.
     pub reserve_demand_workers: u32,
     /// Maximum speculative Tier-0 jobs kept queued awaiting a worker (Rule 18).
     pub max_speculative_queued: usize,
-    /// Maximum concurrent queued + running Tier-1 SOTA tier-up jobs (Rule 18).
+    /// Maximum concurrent queued + running Tier-1 opt tier-up jobs (Rule 18).
     pub max_tier_up_inflight: usize,
     /// Maximum wall-clock duration a trapped waiter may wait before failing with `Overran` (Rule 18).
     pub demand_bound: Nanos,
@@ -148,10 +148,10 @@ pub enum DemandFailWhy {
     Overran { bound: Nanos },
 }
 
-/// Why a Tier-1 SOTA tier-up request emitted `TierUpDown::Skip`.
+/// Why a Tier-1 opt tier-up request emitted `TierUpDown::Skip`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TierUpSkipWhy {
-    /// Background LIR lowering or SOTA emission failed or was ineligible (e.g. positions/panic).
+    /// Background LIR lowering or opt emission failed or was ineligible (e.g. positions/panic).
     Failed,
     /// Tier-1 pool is disabled (`tier_up_workers == 0`) or at `max_tier_up_inflight`.
     OverCapacity,
@@ -246,7 +246,7 @@ pub enum JitEvent {
         ok: bool,
         now: Nanos,
     },
-    /// Request background Tier-1 SOTA optimization for `(run, slot, symbol)`.
+    /// Request background Tier-1 opt optimization for `(run, slot, symbol)`.
     /// Set `proactive = true` for PGO startup pre-promotions (child did not consume an inflight
     /// slot) and `proactive = false` for child `TierUpUp::Request` frames (child consumed an
     /// inflight slot and must receive `EmitTierUpReady` or `EmitTierUpSkip`).
@@ -258,7 +258,7 @@ pub enum JitEvent {
         proactive: bool,
         now: Nanos,
     },
-    /// Tier-1 SOTA worker `worker` finished optimizing `(run, symbol)`.
+    /// Tier-1 opt worker `worker` finished optimizing `(run, symbol)`.
     TierUpFinished {
         worker: TierUpWorkerId,
         run: RunId,
@@ -333,20 +333,20 @@ pub enum JitEffect {
         run: RunId,
         symbol: Symbol,
     },
-    /// Dispatch Tier-1 SOTA optimization of `(run, slot, symbol)` onto idle worker `worker`.
+    /// Dispatch Tier-1 opt optimization of `(run, slot, symbol)` onto idle worker `worker`.
     DispatchTierUp {
         worker: TierUpWorkerId,
         run: RunId,
         slot: SlotId,
         symbol: Symbol,
     },
-    /// Deliver compiled SOTA code record to the child for `(run, slot, symbol)`.
+    /// Deliver compiled opt code record to the child for `(run, slot, symbol)`.
     EmitTierUpReady {
         run: RunId,
         slot: SlotId,
         symbol: Symbol,
     },
-    /// Notify the child to skip SOTA tier-up for `(run, slot, symbol)` so it frees its
+    /// Notify the child to skip opt tier-up for `(run, slot, symbol)` so it frees its
     /// `MAX_INFLIGHT_TIERUP` slot.
     EmitTierUpSkip {
         run: RunId,
@@ -519,7 +519,7 @@ impl<'a> JitScheduler<'a> {
         })
     }
 
-    /// Returns `true` whenever any Tier-0 compile or Tier-1 SOTA tier-up job is queued or running,
+    /// Returns `true` whenever any Tier-0 compile or Tier-1 opt tier-up job is queued or running,
     /// or any blocked demand is active. Drivers use this to select `ACTIVE_POLL_TICK`.
     pub fn has_inflight(&self) -> bool {
         self.busy_demand_count > 0
@@ -541,7 +541,7 @@ impl<'a> JitScheduler<'a> {
         self.tier_up_jobs.contains_key(&JobKey { run, symbol })
     }
 
-    /// Current number of queued + running Tier-1 SOTA tier-up jobs.
+    /// Current number of queued + running Tier-1 opt tier-up jobs.
     pub fn tier_up_inflight(&self) -> usize {
         self.tier_up_inflight
     }
@@ -1772,7 +1772,7 @@ mod tests {
                             .map_err(harness)?;
                     }
                 }
-                // Request Tier-1 SOTA tier-up (proactive or runtime).
+                // Request Tier-1 opt tier-up (proactive or runtime).
                 5 => {
                     let proactive = tape.one_in(3, "proactive_tierup");
                     let prio = tape.range(100..2000, "tierup_prio");

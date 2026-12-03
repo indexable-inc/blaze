@@ -2,7 +2,7 @@
 //! execution classifier, exact read-tracing session, and O(log N) module dispatch table.
 //!
 //! Blaze compiles pure-Rust proc macros and pure-Rust `build.rs` scripts through its own
-//! `blaze-lir -> blaze-emit` native ARM64 JIT/SOTA pipeline and executes them via direct
+//! `blaze-lir -> blaze-emit` native ARM64 JIT/opt pipeline and executes them via direct
 //! in-process native function calls ([`ExecTier::InProcessNative`]) — zero Wasm, zero Wasmtime,
 //! zero Cranelift, zero LFI, and zero child-process IPC overhead. Only `build.rs` scripts that
 //! spawn host commands (`cc`/`clang`/`cmake`) or link native C route to [`ExecTier::MicroVm`].

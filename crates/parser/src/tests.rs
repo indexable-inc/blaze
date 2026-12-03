@@ -1,4 +1,5 @@
 mod comptime;
+mod compute;
 mod do_expr;
 mod lex_once;
 mod nightly_items;

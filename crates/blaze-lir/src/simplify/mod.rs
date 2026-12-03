@@ -68,9 +68,9 @@ pub use coro_opt::{
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
 pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
 pub use egraph::{
-    AegraphOutput, AegraphStats, LoopSummary, OpportunisticInlineSite, RegBudget, SotaFeedbackOutput, SsaRegPlan,
+    AegraphOutput, AegraphStats, LoopSummary, OpportunisticInlineSite, RegBudget, OptFeedbackOutput, SsaRegPlan,
     aegraph_optimize, hoist_loop_invariants, materialize_strength_reduction, plan_opportunistic_inlining,
-    plan_ssa_regalloc, sota_optimize_fixpoint,
+    plan_ssa_regalloc, opt_optimize_fixpoint,
 };
 pub use escape::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape};
 pub use gemm::{

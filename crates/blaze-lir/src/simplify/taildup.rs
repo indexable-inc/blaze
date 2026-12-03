@@ -1170,7 +1170,7 @@ mod tests {
 
     fn build_bounded_bytecode_vm(decode_in_then: bool) -> Func<TestHeap> {
         // Exact 2-block bounded interpreter loop shape (`dispatch -> Br -> decode(Switch) -> arms -> dispatch`)
-        // matching `sota_vs_llvm::lir_bytecode_vm`, reading opcodes from an embedded 32-byte datum.
+        // matching `opt_vs_llvm::lir_bytecode_vm`, reading opcodes from an embedded 32-byte datum.
         let opcodes: [u8; 32] = [
             0, 2, 5, 1, 4, 3, 6, 7, 2, 0, 4, 6, 1, 5, 7, 3,
             3, 6, 0, 4, 2, 7, 5, 1, 6, 1, 3, 0, 5, 2, 4, 7,

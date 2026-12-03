@@ -52,6 +52,7 @@ mod relate;
 pub mod context_ty;
 pub mod effect_ty;
 pub mod inline_closure;
+pub mod numeric_contract;
 pub mod out_ref_ty;
 pub mod pat_ty;
 pub mod pod_ty;
@@ -79,6 +80,9 @@ pub use fold::{AllInvariant, BoundTo, VarianceOf};
 pub use ids::{
     Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, UintTy, Universe,
     VarKind, Variance,
+};
+pub use numeric_contract::{
+    AccumTy, MonoidKind, NumericContract, NumericContractError, NumericFlags, NumericProof, check_numeric_refinement,
 };
 pub use print::{DefaultNames, Names, Out, decimal, print};
 pub use quant_ty::{CastKind, NumericTy, SmallFloat, SubByteInt, classify_cast};

@@ -453,8 +453,9 @@ pub(crate) fn run_with<'a>(
         pm_skip_until: 0,
         pb_skip_until: 0,
         nema_skip_until: 0,
+        has_holes: !unit.holes.is_empty(),
         battery_reported: 0,
-        battery_bound: 0,
+        battery_bound: unit.scope.battery_bound,
     };
     pass.lex(unit.holes)?;
     pass.walk();
@@ -545,8 +546,9 @@ pub(crate) fn run_file_imports<'a>(
         pm_skip_until: 0,
         pb_skip_until: 0,
         nema_skip_until: 0,
+        has_holes: false,
         battery_reported: 0,
-        battery_bound: 0,
+        battery_bound: scope.battery_bound,
     };
     pass.lex(&[])?;
     if (pass.saw & SAW_USE) != 0 {
@@ -618,6 +620,7 @@ pub(crate) struct Pass<'u, 's, 'a> {
     pm_skip_until: usize,
     pb_skip_until: usize,
     nema_skip_until: usize,
+    has_holes: bool,
     battery_reported: u128,
     battery_bound: u128,
 }
@@ -1648,6 +1651,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             in_fmt_impl: self.scope.in_fmt_impl,
             marks: self.scope.marks,
             constant_time: self.scope.constant_time || self.in_ct_region(t.start),
+            battery_bound: self.battery_bound,
             context,
         };
         self.children.push(scope);
@@ -1677,31 +1681,44 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if !self.frames.is_empty() {
                         self.saw_inner_use = true;
                     }
-                    if rules.runs(Rule::PreferBstdBattery)
-                        && !t.in_attr()
-                        && !t.after_dot()
-                        && !t.after_colons()
-                    {
-                        let in_test = self.test_at(t.start) != TestBits::NONE;
-                        let view = crate::rules::View {
-                            text: self.text,
-                            toks: &self.toks[..],
-                            match_pos: &self.match_pos[..],
-                            saw_allow_attr: self.saw_allow_attr,
-                            scope: self.scope,
-                        };
-                        let mut sink = crate::rules::Sink {
-                            cands: self.cands,
-                            template: Template::PreferBstdBattery,
-                        };
-                        crate::rules::prefer_bstd_battery::check_use_at(
-                            &view,
-                            &mut sink,
-                            i,
-                            in_test,
-                            &mut self.battery_reported,
-                            &mut self.battery_bound,
-                        );
+                    if !t.in_attr() && !t.after_dot() && !t.after_colons() {
+                        if rules.runs(Rule::PreferBstdBattery) {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            let mut sink = crate::rules::Sink {
+                                cands: self.cands,
+                                template: Template::PreferBstdBattery,
+                            };
+                            crate::rules::prefer_bstd_battery::check_use_at(
+                                &view,
+                                &mut sink,
+                                i,
+                                in_test,
+                                &mut self.battery_reported,
+                                &mut self.battery_bound,
+                            );
+                        } else if self.has_holes {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            crate::rules::prefer_bstd_battery::record_use_bound_at(
+                                &view,
+                                i,
+                                in_test,
+                                &mut self.battery_bound,
+                            );
+                        }
                     }
                 }
                 W_AS => {
@@ -1880,7 +1897,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.header_query = false;
                         self.header = Some(Block::Module);
                     }
-                    if rules.runs(Rule::PreferBstdBattery) && !t.in_attr() {
+                    if (rules.runs(Rule::PreferBstdBattery) || self.has_holes) && !t.in_attr() {
                         let in_test = self.test_at(t.start) != TestBits::NONE;
                         let view = crate::rules::View {
                             text: self.text,
@@ -2056,26 +2073,44 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.cost.add(Rule::UnsafeDisallowed);
                         self.unsafe_disallowed_extern(i, t);
                     }
-                    if rules.runs(Rule::PreferBstdBattery) && !t.in_attr() {
-                        let in_test = self.test_at(t.start) != TestBits::NONE;
-                        let view = crate::rules::View {
-                            text: self.text,
-                            toks: &self.toks[..],
-                            match_pos: &self.match_pos[..],
-                            saw_allow_attr: self.saw_allow_attr,
-                            scope: self.scope,
-                        };
-                        let mut sink = crate::rules::Sink {
-                            cands: self.cands,
-                            template: Template::PreferBstdBattery,
-                        };
-                        crate::rules::prefer_bstd_battery::check_extern_crate_at(
-                            &view,
-                            &mut sink,
-                            i,
-                            in_test,
-                            &mut self.battery_reported,
-                        );
+                    if !t.in_attr() {
+                        if rules.runs(Rule::PreferBstdBattery) {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            let mut sink = crate::rules::Sink {
+                                cands: self.cands,
+                                template: Template::PreferBstdBattery,
+                            };
+                            crate::rules::prefer_bstd_battery::check_extern_crate_at(
+                                &view,
+                                &mut sink,
+                                i,
+                                in_test,
+                                &mut self.battery_reported,
+                                &mut self.battery_bound,
+                            );
+                        } else if self.has_holes {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            crate::rules::prefer_bstd_battery::record_extern_crate_bound_at(
+                                &view,
+                                i,
+                                in_test,
+                                &mut self.battery_bound,
+                            );
+                        }
                     }
                 }
                 W_LEAK if rules.runs(Rule::HeapLeak) => {
@@ -6186,7 +6221,7 @@ fn is_word_byte(b: u8) -> bool {
 
 /// The ratchet's `cfg_test` (`inner`: `inner_cfg_test`) at the start of `rest`: the attribute's
 /// length.
-fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
+pub(crate) fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
     let open = if inner { "#![cfg(" } else { "#[cfg(" };
     let r = rest.strip_prefix(open)?;
     if r.starts_with("test)]") {

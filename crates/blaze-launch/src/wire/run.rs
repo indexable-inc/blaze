@@ -206,7 +206,7 @@ pub enum Down<'a> {
     /// Live transactional atomic slot-table hot-patch: validates every bind's [`FnSigHash`]
     /// against the running slot first, installs fresh code pages (`Step::Copy -> Flush -> Register`),
     /// swaps slot words atomically (through a commit gate when `together && binds.len() > 1`),
-    /// retreats any SOTA caller that inlined an edited callee, and replies with
+    /// retreats any opt caller that inlined an edited callee, and replies with
     /// [`HotPatchUp::HotPatchAck`] or [`HotPatchUp::HotPatchRefused`].
     PatchSlot { txn: Txn, binds: List<'a, PatchBind>, together: bool },
     /// Atomically publishes a live comptime table or GPU shader blob under `asset_id` into the

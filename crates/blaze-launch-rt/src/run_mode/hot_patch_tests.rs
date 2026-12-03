@@ -10,7 +10,7 @@
 //!    (`SigMismatch`) and leaves `v2` (`42`) intact and running!
 //! 5. `Down::UpdateBlob` atomically swaps a live shader/comptime blob visible to the live process.
 //! 6. Multi-function transactional `together: true` hot-patch switches through a real
-//!    `arch::gate_entry` commit gate, retreats SOTA callers that inlined the edited callee, and
+//!    `arch::gate_entry` commit gate, retreats opt callers that inlined the edited callee, and
 //!    pins replaced bodies in the bounded retired-code generation ring.
 
 use core::ffi::{CStr, c_int};
@@ -392,9 +392,9 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
 }
 
 /// Tests multi-function transactional `together: true` gate commit on real `NativeMemory`,
-/// SOTA caller retreat when an inlined callee is hot-patched, and bounded retired-code pinning.
+/// opt caller retreat when an inlined callee is hot-patched, and bounded retired-code pinning.
 #[test]
-fn transactional_together_gate_retreats_sota_inliner_and_pins_retired_pages() {
+fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     use super::{Act, Event, Memory, NativeMemory, Plant, RunMode};
     use blaze_run::SlotId;
 
@@ -404,7 +404,7 @@ fn transactional_together_gate_retreats_sota_inliner_and_pins_retired_pages() {
     let (a_v2, a_v2_bytes) = encode_const_fn(100, alloc);
     let (b_v2, b_v2_bytes) = encode_const_fn(200, alloc);
     let (caller_fast, caller_fast_bytes) = encode_const_fn(1, alloc);
-    let (caller_sota, caller_sota_bytes) = encode_const_fn(2, alloc);
+    let (caller_opt, caller_opt_bytes) = encode_const_fn(2, alloc);
 
     let mut records = HashMap::new();
     for (id, bytes) in [
@@ -413,7 +413,7 @@ fn transactional_together_gate_retreats_sota_inliner_and_pins_retired_pages() {
         (a_v2, a_v2_bytes),
         (b_v2, b_v2_bytes),
         (caller_fast, caller_fast_bytes),
-        (caller_sota, caller_sota_bytes),
+        (caller_opt, caller_opt_bytes),
     ] {
         records.insert(id.0, bytes);
     }
@@ -454,9 +454,9 @@ fn transactional_together_gate_retreats_sota_inliner_and_pins_retired_pages() {
     Down::Publish { slot: Slot(0), tier: Tier::Zero, record: caller_fast }.encode(3, &mut wire).unwrap();
     Down::Publish { slot: Slot(1), tier: Tier::Zero, record: a_v1 }.encode(4, &mut wire).unwrap();
     Down::Publish { slot: Slot(2), tier: Tier::Zero, record: b_v1 }.encode(5, &mut wire).unwrap();
-    // Promote caller (slot 0) to SOTA having inlined callee A (slot 1)!
+    // Promote caller (slot 0) to opt having inlined callee A (slot 1)!
     let inlined = [Slot(1)];
-    Down::Promote { slot: Slot(0), record: caller_sota, inlined: List::of(&inlined), values: &[] }
+    Down::Promote { slot: Slot(0), record: caller_opt, inlined: List::of(&inlined), values: &[] }
         .encode(6, &mut wire)
         .unwrap();
 
@@ -480,7 +480,7 @@ fn transactional_together_gate_retreats_sota_inliner_and_pins_retired_pages() {
         f()
     };
 
-    assert_eq!(call_thunk(mem.thunk(SlotId(0))), 2, "caller is currently on promoted SOTA body (2)");
+    assert_eq!(call_thunk(mem.thunk(SlotId(0))), 2, "caller is currently on promoted opt body (2)");
     assert_eq!(call_thunk(mem.thunk(SlotId(1))), 10, "callee A is v1 (10)");
     assert_eq!(call_thunk(mem.thunk(SlotId(2))), 20, "callee B is v1 (20)");
 
@@ -505,10 +505,10 @@ fn transactional_together_gate_retreats_sota_inliner_and_pins_retired_pages() {
     );
     mode.sent();
 
-    // Both callees now execute v2 AND the SOTA caller that inlined A retreated to its fast body (1)!
+    // Both callees now execute v2 AND the opt caller that inlined A retreated to its fast body (1)!
     assert_eq!(call_thunk(mem.thunk(SlotId(1))), 100, "callee A swapped atomically to 100");
     assert_eq!(call_thunk(mem.thunk(SlotId(2))), 200, "callee B swapped atomically to 200");
-    assert_eq!(call_thunk(mem.thunk(SlotId(0))), 1, "SOTA caller that inlined A retreated to fast body (1)");
+    assert_eq!(call_thunk(mem.thunk(SlotId(0))), 1, "opt caller that inlined A retreated to fast body (1)");
     assert_eq!(mode.hot_generation(), 1);
     // 2 old bodies + 1 commit gate pinned in bounded retired ring = 3 entries.
     assert_eq!(mode.retired_code_count(), 3);

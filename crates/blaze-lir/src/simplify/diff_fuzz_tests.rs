@@ -1,6 +1,6 @@
 //! Differential optimization fuzzer & adversarial miscompilation regression suite for `blaze-lir`.
 //!
-//! Runs multi-seed `blaze-sim` differential fuzzing (`eval(unoptimized) == eval(full_sota_optimized)`
+//! Runs multi-seed `blaze-sim` differential fuzzing (`eval(unoptimized) == eval(full_opt_optimized)`
 //! plus `verify(optimized)`) over randomized well-defined LIR functions exercising:
 //! - Signed & unsigned integer edge cases (`0`, `1`, `-1`, `MIN`, `MAX`, `uMAX`, shift masking `>= width`,
 //!   `sdiv`/`udiv`/`srem`/`urem`, `shl`/`lshr`/`ashr`/`rotl`/`rotr`, `sext`/`zext`/`trunc`, `umin`/`umax`/`smin`/`smax`),
@@ -19,7 +19,7 @@ use blaze_sim::{Broken, Config, Tape, check};
 use super::{
     BceHoistOpts, MachEGraphOpts, RegBudget, SimplifyError, SuperoptOpts, aegraph_optimize,
     apply_semantic_proofs, dead, eliminate_redundant_checks, hoist_loop_bounds_checks, if_convert, optimize_mach_egraph, optimize_memssa,
-    propagate, rotate_loops, scalar_replace, sota_optimize_fixpoint, superopt_a64, thread_jumps,
+    propagate, rotate_loops, scalar_replace, opt_optimize_fixpoint, superopt_a64, thread_jumps,
     unroll_scalar_loops,
 };
 use crate::{
@@ -144,7 +144,7 @@ fn outcomes_match(
     }
 }
 
-/// Runs the full SOTA optimization pipeline, verifying after every stage so any miscompilation
+/// Runs the full optimizer pipeline, verifying after every stage so any miscompilation
 /// names the exact offending pass.
 fn run_and_check_pipeline(
     before: View<'_>,
@@ -226,13 +226,13 @@ fn run_and_check_pipeline(
     stage!("optimize_memssa", optimize_memssa(cur.view(), TestHeap).map(|o| o.func));
     stage!("thread_jumps", thread_jumps(cur.view(), TestHeap));
     stage!(
-        "sota_optimize_fixpoint",
-        sota_optimize_fixpoint(cur.view(), RegBudget::AARCH64, 3, |_| 10, TestHeap).map(|o| o.func)
+        "opt_optimize_fixpoint",
+        opt_optimize_fixpoint(cur.view(), RegBudget::AARCH64, 3, |_| 10, TestHeap).map(|o| o.func)
     );
     stage!("eliminate_redundant_checks", eliminate_redundant_checks(cur.view(), TestHeap).map(|o| o.func));
     stage!(
         "hoist_loop_bounds_checks",
-        hoist_loop_bounds_checks(cur.view(), BceHoistOpts::default_sota(), TestHeap).map(|o| o.func)
+        hoist_loop_bounds_checks(cur.view(), BceHoistOpts::default_opt(), TestHeap).map(|o| o.func)
     );
     stage!("rotate_loops", rotate_loops(cur.view(), TestHeap).map(|o| o.func));
     stage!("unroll_scalar_loops", unroll_scalar_loops(cur.view(), TestHeap).map(|o| o.func));
@@ -949,7 +949,7 @@ fn gen_float_func(tape: &Tape) -> Func<TestHeap> {
 }
 
 #[test]
-fn diff_fuzz_int_mem_loop_full_sota_512_seeds() {
+fn diff_fuzz_int_mem_loop_full_opt_512_seeds() {
     let pure_div = build_pure_div_callee();
     let pure_load = build_pure_load_callee();
     let callees = FuzzCallees { pure_div: pure_div.view(), pure_load: pure_load.view() };
@@ -981,7 +981,7 @@ fn diff_fuzz_int_mem_loop_full_sota_512_seeds() {
 }
 
 #[test]
-fn diff_fuzz_floats_full_sota_512_seeds() {
+fn diff_fuzz_floats_full_opt_512_seeds() {
     let pure_div = build_pure_div_callee();
     let pure_load = build_pure_load_callee();
     let callees = FuzzCallees { pure_div: pure_div.view(), pure_load: pure_load.view() };

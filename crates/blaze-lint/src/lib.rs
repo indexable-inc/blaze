@@ -80,6 +80,7 @@ pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
 pub use marks::{CrateMarks, LevelSet, LintLevels, MarksKey, OwnHeads, RootMarks};
 pub use message::show_message;
+pub use rules::prefer_bstd_battery::{module_battery_bound, top_level_battery_bound};
 pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
 pub use variants::{Geometry, Variants, VariantsView};
@@ -450,6 +451,30 @@ pub enum Rule {
     /// batteries (`blaze_lint_defs::batteries`): `blaze::prefer_bstd_battery`,
     /// rules/prefer_bstd_battery.rs.
     PreferBstdBattery = 79,
+    /// Sequential float accumulation (`let mut acc = 0.0; for/while { acc += ...; }`) that
+    /// serializes IEEE-754 addition and blocks SIMD/GPU tree reductions:
+    /// `blaze::sequential_float_accum`, rules/sequential_float_accum.rs.
+    SequentialFloatAccum = 80,
+    /// Leading function-entry guard `assert!(param > 0)` / `!= 0` / `< bound` / `<= bound` where a
+    /// refinement/pattern type or `where const { ... }` moves the check to compile time:
+    /// `blaze::assert_instead_of_refinement`, rules/assert_instead_of_refinement.rs.
+    AssertInsteadOfRefinement = 81,
+    /// Raw GPU thread-index stride arithmetic (`global().x * ... + ...`, `thread_id * ...`) or raw
+    /// `workgroup_barrier()` inside `#[gpu::kernel]` / `Thread`-taking functions:
+    /// `blaze::raw_thread_math`, rules/raw_thread_math.rs.
+    RawThreadMath = 82,
+    /// Unbounded/data-dependent `while` or `loop` inside `#[gpu::kernel]` / `#[gpu::fragment]`
+    /// causing warp/wavefront divergence: `blaze::branch_divergent_inner_loop`,
+    /// rules/branch_divergent_inner_loop.rs.
+    BranchDivergentInnerLoop = 83,
+    /// Dynamic dispatch (`&dyn`, `&mut dyn`, `&uniq dyn`, `Box<dyn>`) used/called inside a runtime
+    /// loop or GPU shader (`#[gpu::kernel]`/`#[gpu::fragment]`/`#[gpu::vertex]`):
+    /// `blaze::dyn_dispatch_in_hot_loop`, rules/dyn_dispatch_in_hot_loop.rs.
+    DynDispatchInHotLoop = 84,
+    /// Single-field Array-of-Structs traversal (`for item in slice.iter()` / `&slice` touching only
+    /// 1 distinct `.field`) where `bstd::soa` / `bstd::rows` columnar storage improves cache density
+    /// and GPU coalescing: `blaze::aos_hot_traversal`, rules/aos_hot_traversal.rs.
+    AosHotTraversal = 85,
 }
 
 impl Rule {
@@ -1001,6 +1026,12 @@ pub enum Template {
     CompileInLoop = 1077,
     CollectThenIter = 1078,
     PreferBstdBattery = 1079,
+    SequentialFloatAccum = 1080,
+    AssertInsteadOfRefinement = 1081,
+    RawThreadMath = 1082,
+    BranchDivergentInnerLoop = 1083,
+    DynDispatchInHotLoop = 1084,
+    AosHotTraversal = 1085,
 }
 
 impl Template {
@@ -1436,7 +1467,54 @@ pub struct Scope {
     /// ([`RootMarks::constant_time`]), or an ancestor item carries `#[blaze::constant_time]`.
     /// What `constant-time` reads.
     pub constant_time: bool,
+    /// Battery crate names shadowed in enclosing scope by a local `mod <name>` or `use`/`extern
+    /// crate` declaration ([`module_battery_bound`], [`top_level_battery_bound`]): one bit per
+    /// index in `blaze_lint_defs::batteries::BATTERY_REPLACEMENTS`. What `prefer-bstd-battery`
+    /// reads so item-grain passes never false-positive on `use bstd::url; fn f() { url::... }`.
+    pub battery_bound: u128,
     pub context: Context,
+}
+
+/// [`Scope::key`]: every fact of a [`Scope`] as canonical bytes, for a record's key. Two scopes
+/// with one key are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScopeKey(pub [u8; ScopeKey::BYTES]);
+
+impl ScopeKey {
+    /// 16 bytes for the packed base flags/context/marks, plus 16 bytes for `battery_bound`.
+    pub const BYTES: usize = 32;
+
+    /// The canonical little-endian bytes of this scope key.
+    #[inline]
+    pub const fn to_le_bytes(self) -> [u8; ScopeKey::BYTES] {
+        self.0
+    }
+
+    /// The low 128 bits (all scope facts other than `battery_bound`).
+    #[inline]
+    pub const fn base_bits(self) -> u128 {
+        let mut lo = [0u8; 16];
+        let mut i = 0;
+        // Bounded: 16 bytes.
+        while i < 16 {
+            lo[i] = self.0[i];
+            i += 1;
+        }
+        u128::from_le_bytes(lo)
+    }
+
+    /// The high 128 bits (`Scope::battery_bound`).
+    #[inline]
+    pub const fn battery_bound(self) -> u128 {
+        let mut hi = [0u8; 16];
+        let mut i = 0;
+        // Bounded: 16 bytes.
+        while i < 16 {
+            hi[i] = self.0[16 + i];
+            i += 1;
+        }
+        u128::from_le_bytes(hi)
+    }
 }
 
 impl Scope {
@@ -1459,6 +1537,7 @@ impl Scope {
             in_fmt_impl: false,
             marks: FileMarks::NONE,
             constant_time: false,
+            battery_bound: 0,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1522,10 +1601,17 @@ impl Scope {
         Scope { marks, ..self }
     }
 
-    /// Everything in the scope as one integer, for the record's key: two scopes with one key
-    /// are equal. The low 64 bits as before the file marks; the marks in bits 64..80;
-    /// `query` in bit 80.
-    pub const fn key(&self) -> u128 {
+    /// The same scope with `battery_bound`: battery crate names shadowed by enclosing local
+    /// `mod <name>` or `use`/`extern crate` declarations ([`module_battery_bound`],
+    /// [`top_level_battery_bound`]).
+    pub const fn with_battery_bound(self, battery_bound: u128) -> Scope {
+        Scope { battery_bound, ..self }
+    }
+
+    /// Everything in the scope as canonical bytes ([`ScopeKey`]), for the record's key: two
+    /// scopes with one key are equal. Bytes `0..16` hold the packed flags/context/marks (`u128`
+    /// little-endian); bytes `16..32` hold `battery_bound` (`u128` little-endian).
+    pub const fn key(&self) -> ScopeKey {
         let c = &self.context;
         let clone_above = if c.clone_above.dist == 0 {
             0u64
@@ -1580,10 +1666,21 @@ impl Scope {
             | (self.lock_reason as u64) << 60
             | (self.trust_unsafe as u64) << 61
             | (seqcst_bits >> 4) << 62;
-        (low as u128)
+        let base = (low as u128)
             | (self.marks.0 as u128) << 64
             | (self.query as u128) << 80
-            | (self.in_fmt_impl as u128) << 81
+            | (self.in_fmt_impl as u128) << 81;
+        let lo = base.to_le_bytes();
+        let hi = self.battery_bound.to_le_bytes();
+        let mut out = [0u8; ScopeKey::BYTES];
+        let mut i = 0;
+        // Bounded: 16 bytes for each half.
+        while i < 16 {
+            out[i] = lo[i];
+            out[16 + i] = hi[i];
+            i += 1;
+        }
+        ScopeKey(out)
     }
 }
 

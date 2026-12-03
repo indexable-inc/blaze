@@ -491,14 +491,14 @@ fn scan_cli_tiers(
     tests: &Tests,
 ) -> Result<BTreeMap<String, Vec<String>>, String> {
     let tier_dispatch_re = compile_regex(r"\btier\s*:\s*(?:[A-Za-z_]\w*::)*TierName::([A-Za-z_]\w*)");
-    let sota_dispatch_re = compile_regex(r"\b(?:SotaTierUp|sota_ptr_key)\b");
-    let has_sota = tier_names.iter().any(|name| name == "Sota");
+    let opt_dispatch_re = compile_regex(r"\b(?:OptTierUp|opt_ptr_key)\b");
+    let has_opt = tier_names.iter().any(|name| name == "Optimizer");
     let files = collect_rs_files(root, "crates/blaze-cli/src", &["target", "tests", "benches"])?;
     let mut wired: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for rel in files {
         let text = read_utf8(root, &rel)?;
         if !text.contains("TierName")
-            && (!has_sota || (!text.contains("SotaTierUp") && !text.contains("sota_ptr_key")))
+            && (!has_opt || (!text.contains("OptTierUp") && !text.contains("opt_ptr_key")))
         {
             continue;
         }
@@ -518,13 +518,13 @@ fn scan_cli_tiers(
                 wired.entry(variant.as_str().to_owned()).or_default().insert(short.to_owned());
             }
         }
-        if has_sota {
-            for m in sota_dispatch_re.find_iter(&code) {
+        if has_opt {
+            for m in opt_dispatch_re.find_iter(&code) {
                 let line = line_index_at(&code, m.start());
                 if file_tests.test.get(line).copied().unwrap_or(false) {
                     continue;
                 }
-                wired.entry("Sota".to_owned()).or_default().insert(short.to_owned());
+                wired.entry("Optimizer".to_owned()).or_default().insert(short.to_owned());
             }
         }
     }
@@ -1176,8 +1176,8 @@ std-vendored-upstream = ["rustc_abi"]
     Reference = 0,
     Fast = 1,
     Optimized = 2,
-    /// Non-LLVM SOTA tier.
-    Sota = 3,
+    /// Non-LLVM Optimizer tier.
+    Optimizer = 3,
 }
 "#,
     );
@@ -1193,8 +1193,8 @@ std-vendored-upstream = ["rustc_abi"]
     );
     put_file(
         root,
-        "crates/blaze-emit/src/sota/mod.rs",
-        "impl Tier for Sota {\n    const NAME: TierName = TierName::Sota;\n}\n",
+        "crates/blaze-emit/src/opt/mod.rs",
+        "impl Tier for Optimizer {\n    const NAME: TierName = TierName::Optimizer;\n}\n",
     );
     // Decoy local test trait `Tier` without `const NAME: TierName` must not be counted.
     put_file(
@@ -1202,7 +1202,7 @@ std-vendored-upstream = ["rustc_abi"]
         "crates/blaze-lir/src/tiers.rs",
         "trait Tier { fn name(&self) -> &'static str; }\nimpl Tier for Record { fn name(&self) -> &'static str { \"r\" } }\n",
     );
-    // CLI dispatch: Reference + Sota wired; comments/match arms/tests for Fast & Optimized ignored.
+    // CLI dispatch: Reference + Optimizer wired; comments/match arms/tests for Fast & Optimized ignored.
     put_file(
         root,
         "crates/blaze-cli/src/run_parent.rs",
@@ -1213,9 +1213,9 @@ fn baseline() {
         TierName::Reference => 0,
         TierName::Fast => 1,
         TierName::Optimized => 2,
-        TierName::Sota => 3,
+        TierName::Optimizer => 3,
     };
-    let _ig = Ignore::SotaTierUp;
+    let _ig = Ignore::OptTierUp;
 }
 #[cfg(test)]
 mod tests {
@@ -1338,8 +1338,8 @@ fn selftest() {
     );
     expect(
         SCRIPT,
-        tiers[3].name == "Sota" && tiers[3].impl_files == ["crates/blaze-emit/src/sota/mod.rs"] && tiers[3].cli_files == ["run_parent.rs"],
-        &format!("Sota row mismatch: {:?}", tiers[3]),
+        tiers[3].name == "Optimizer" && tiers[3].impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && tiers[3].cli_files == ["run_parent.rs"],
+        &format!("Optimizer row mismatch: {:?}", tiers[3]),
     );
 
     let written_lines = write_reality(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));

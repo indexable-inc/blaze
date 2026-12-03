@@ -15577,6 +15577,16 @@ fn try_resplit_outline<'h>(
         let marked_rules = marks.rules(rules);
         if marked_rules.runs(blaze_lint::Rule::UnusedImport)
             || (marked_rules.runs(blaze_lint::Rule::VariantCount) && text.contains("enum"))
+            || (marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
+                && changed_outline.items().iter().any(|item| {
+                    item.parent.is_none()
+                        && matches!(
+                            item.kind(),
+                            blaze_surface::ItemKind::Use
+                                | blaze_surface::ItemKind::Module
+                                | blaze_surface::ItemKind::ExternCrate
+                        )
+                }))
         {
             return None;
         }
@@ -15742,14 +15752,23 @@ fn try_resplit_outline<'h>(
 
     // Add fresh `Lint` unit parts from `changed_outline` and rebuild `file_part` in exact unit order.
     if let Some(rules) = lints.as_ref() {
+        let marked_rules = marks.rules(*rules);
+        let file_battery_bound = if marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
+            && marks.scope(crate::lints::file_scope(path)).test == blaze_lint::TestBits::NONE
+        {
+            blaze_lint::module_battery_bound(new_items.as_slice(), 0, text)
+        } else {
+            0
+        };
         let mut fresh_lints: blaze_own::Vec<blaze_drive::Part, &Frame> = blaze_own::Vec::new_in(scratch);
-        crate::lints::parts_with::<crate::lints::Keyed, _>(
+        crate::lints::parts_with_battery_bound::<crate::lints::Keyed, _>(
             &changed_outline,
             new_changed_text,
             path,
             file_subject,
             marks,
             rules,
+            file_battery_bound,
             erased.handle(),
             &mut fresh_lints,
         )
