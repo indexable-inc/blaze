@@ -427,6 +427,9 @@ pub enum Rule {
     /// `.clone()` / `Clone::clone(..)` inside `for`/`while`/`loop` bodies:
     /// `blaze::clone_in_loop`, rules/clone_in_loop.rs.
     CloneInLoop = 73,
+    /// Manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices
+    /// by `i`: `blaze::indexed_slice_loop`, rules/indexed_slice_loop.rs.
+    IndexedSliceLoop = 74,
 }
 
 impl Rule {
@@ -968,6 +971,7 @@ pub enum Template {
     AllocInLoop = 1071,
     PointerChasingCollection = 1072,
     CloneInLoop = 1073,
+    IndexedSliceLoop = 1074,
 }
 
 impl Template {
@@ -1721,9 +1725,9 @@ pub enum Step {
 
 impl Step {
     /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
-    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`) are
-    /// defect classes in any Rust.
-    pub const SUGGEST: [Rule; 9] = [
+    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
+    /// `indexed-slice-loop`) are defect classes in any Rust.
+    pub const SUGGEST: [Rule; 10] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1733,9 +1737,10 @@ impl Step {
         Rule::AllocInLoop,
         Rule::PointerChasingCollection,
         Rule::CloneInLoop,
+        Rule::IndexedSliceLoop,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 18] = [
+    pub const EDITION: [Rule; 19] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1745,6 +1750,7 @@ impl Step {
         Rule::AllocInLoop,
         Rule::PointerChasingCollection,
         Rule::CloneInLoop,
+        Rule::IndexedSliceLoop,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1788,7 +1794,8 @@ impl Step {
                 .with(Rule::SharedLock)
                 .with(Rule::AllocInLoop)
                 .with(Rule::PointerChasingCollection)
-                .with(Rule::CloneInLoop),
+                .with(Rule::CloneInLoop)
+                .with(Rule::IndexedSliceLoop),
         }
     }
 

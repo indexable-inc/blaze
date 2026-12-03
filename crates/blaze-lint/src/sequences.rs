@@ -377,6 +377,7 @@ pub(crate) const SAW_SHARED_LOCK: u32 = 1 << 25;
 pub(crate) const SAW_ALLOC_LOOP: u32 = 1 << 26;
 pub(crate) const SAW_POINTER_CHASE: u32 = 1 << 27;
 pub(crate) const SAW_CLONE: u32 = 1 << 28;
+pub(crate) const SAW_LEN: u32 = 1 << 29;
 
 /// Word indices in [`WORDS`] for O(1) integer dispatch without string comparisons.
 pub(crate) const W_USE: u8 = word("use");
@@ -559,6 +560,7 @@ pub(crate) const WORD_TRIGGERS: [u32; WORDS.len()] = {
     mark_all(&mut table, &["new", "with_capacity", "format", "to_string", "to_owned"], SAW_ALLOC_LOOP);
     mark_all(&mut table, &["LinkedList", "Box"], SAW_POINTER_CHASE);
     mark_all(&mut table, &["clone"], SAW_CLONE);
+    mark_all(&mut table, &["len"], SAW_LEN);
     // Any word that starts a sequence pattern sets `SAW_SEQ`.
     let mut k = 0;
     while k < SEQS.len() {

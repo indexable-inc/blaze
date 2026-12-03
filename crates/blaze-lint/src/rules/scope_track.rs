@@ -1,5 +1,6 @@
 //! Shared, zero-allocation scope, `#[allow]`/`#[expect]`, and loop-body tracking for module
-//! rules (`shared_lock`, `alloc_in_loop`, `pointer_chasing_collection`, `clone_in_loop`).
+//! rules (`shared_lock`, `alloc_in_loop`, `pointer_chasing_collection`, `clone_in_loop`,
+//! `indexed_slice_loop`).
 //!
 //! No recursion, no heap allocation, `#![no_std]`, `#![forbid(unsafe_code)]`.
 
@@ -85,6 +86,12 @@ impl ScopeTrack {
     #[inline]
     pub(crate) const fn in_loop(&self) -> bool {
         self.loop_depth > 0 || self.in_while_cond
+    }
+
+    /// True while scanning the header of an `impl` block before its `for` / `{`.
+    #[inline]
+    pub(crate) const fn in_impl_header(&self) -> bool {
+        self.in_impl_header && self.impl_group_depth == 0
     }
 
     /// Processes an attribute starting at `#` (`i`). Always skips past valid `[...]` brackets so

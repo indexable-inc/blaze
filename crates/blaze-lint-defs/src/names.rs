@@ -111,6 +111,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::alloc_in_loop",
             "blaze::pointer_chasing_collection",
             "blaze::clone_in_loop",
+            "blaze::indexed_slice_loop",
         ],
     ),
     (
