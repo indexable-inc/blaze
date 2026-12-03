@@ -2323,7 +2323,7 @@ fn reflect_attr_type_reflect_and_soa_columns_in_ecs_world() {
 
     // 1. Static `TypeReflect` metadata is queryable directly from `World` with exact `offset_of!` offsets!
     let tr = w.component_type_reflect_of::<AutoParticle>().expect("type_reflect");
-    assert_eq!(w.component_type_reflect(cid), Some(tr));
+    assert!(w.component_type_reflect(cid) == Some(tr));
     assert_eq!(tr.name, "AutoParticle");
     assert_eq!(tr.size, core::mem::size_of::<AutoParticle>());
     assert_eq!(tr.align, core::mem::align_of::<AutoParticle>());
@@ -2340,7 +2340,7 @@ fn reflect_attr_type_reflect_and_soa_columns_in_ecs_world() {
         let fields = super::reflect::reflect_fields_in::<AutoParticle, _>(a).expect("inline for fields");
         assert_eq!(fields.len(), 4);
         for (got, want) in fields.as_slice().iter().zip(tr.fields.iter()) {
-            assert_eq!(got, want);
+            assert!(got == want);
         }
         let mut p_local = AutoParticle { x: 1.0, y: 2.0, active: false, id: 7 };
         let patch = blaze_json::read_in(b"{\"y\": 9.5, \"active\": true}", blaze_json::Limits::SHIPPED, a)
