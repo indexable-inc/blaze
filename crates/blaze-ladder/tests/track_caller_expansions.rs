@@ -767,3 +767,91 @@ fn a_deep_tt_muncher_impl_member_past_64_levels_is_placed_at_the_outermost_call(
         "/// A doc comment",
     );
 }
+
+/// Regression for `--aot-experimental` `PositionRow { part: Relro }` export:
+/// `FrontEnd::caller_site_at` (used by `blaze-body-build::term::row_caller_site` for `DropWith`
+/// and unified `BZIR01` bodies) must produce the exact persistent source key + offset that cold
+/// `Records::source_position` resolves — matching `FrontEnd::caller_site` across inherent impl
+/// methods, trait impl methods, written local fns with doc comments, and macro-expanded locals.
+/// Control: passing the raw checker member key (the bug before the fix) is refused by cold
+/// `Records::source_position` with `PositionGap::NoItem`.
+#[test]
+fn caller_site_at_resolves_members_and_locals_via_cold_records() {
+    let text = format!(
+        "{SITE_HEAD}\
+         struct S;\n\
+         trait Tr {{ fn trait_call() -> u8; }}\n\
+         impl S {{\n\
+             fn impl_call() -> u8 {{ tracked(1) }}\n\
+         }}\n\
+         impl Tr for S {{\n\
+             fn trait_call() -> u8 {{ tracked(2) }}\n\
+         }}\n\
+         macro_rules! make_local {{ () => {{ fn exp_local() -> u8 {{ tracked(4) }} }}; }}\n\
+         fn outer() -> u8 {{\n\
+             /// doc comment before written local\n\
+             #[inline(never)]\n\
+             fn written_local() -> u8 {{ tracked(3) }}\n\
+             make_local!();\n\
+             written_local() + exp_local()\n\
+         }}\n\
+         #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 {{\n\
+             (S::impl_call() + <S as Tr>::trait_call() + outer()) as i32\n\
+         }}"
+    );
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    let cases: [(&str, &str, bool); 4] = [
+        ("impl_call", "tracked(1)", true),
+        ("trait_call", "tracked(2)", true),
+        ("written_local", "tracked(3)", false),
+        ("exp_local", "make_local!();", false),
+    ];
+    with_programs(text, move |names, whole, lazy| {
+        for (fn_name, expected_written, is_member) in cases {
+            let expected = line_col(text, expected_written);
+            let row = (0..whole.fn_count())
+                .map(|i| whole.function(i))
+                .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some(fn_name))
+                .unwrap_or_else(|| panic!("missing `{fn_name}` in whole program"));
+            let key = row.key;
+            lazy.check_one(key)
+                .unwrap_or_else(|e| panic!("check `{fn_name}`: {e:?}"))
+                .unwrap_or_else(|| panic!("`{fn_name}` has no body"));
+            let lazy_row = lazy.function(lazy.fn_index(key).expect("lazy row"));
+            let (body_view, _) = lazy_row.body.expect("live body");
+            let (call_idx, _) = body_view
+                .exprs
+                .iter()
+                .enumerate()
+                .find(|(_, e)| matches!(e, Expr::Call { .. }))
+                .unwrap_or_else(|| panic!("no call in `{fn_name}`"));
+            let expr = ExprId(call_idx as u32);
+            let span_lo = body_view.expr_ranges[call_idx].start;
+
+            let by_expr_lazy = lazy.caller_site(key, expr).expect("lazy caller_site");
+            let by_off_lazy = lazy.caller_site_at(key, span_lo).expect("lazy caller_site_at");
+            let by_off_whole = whole.caller_site_at(key, span_lo).expect("whole caller_site_at");
+
+            assert_eq!(by_off_lazy, by_expr_lazy, "`{fn_name}`: caller_site_at must equal caller_site");
+            assert_eq!(by_off_whole, by_expr_lazy, "`{fn_name}`: whole and lazy caller_site_at must agree");
+
+            // Cold `Records::source_position` (the exact path `--aot-experimental` assemble uses)
+            // must resolve the emitted `(item, offset)` to the exact `(line, col)`.
+            assert_eq!(
+                cold_position(names, text, by_off_lazy.item, by_off_lazy.offset),
+                Ok(expected),
+                "`{fn_name}`: cold Records::source_position must place `{expected_written}`"
+            );
+
+            // Control: raw checker member key is NOT a source key and fails cold lookup with `NoItem`.
+            if is_member {
+                assert_ne!(key, by_off_lazy.item, "`{fn_name}`: checker member key must differ from source key");
+                assert_eq!(
+                    cold_position(names, text, key, span_lo),
+                    Err(PositionGap::NoItem),
+                    "`{fn_name}`: control — raw checker key must fail cold lookup with NoItem"
+                );
+            }
+        }
+    });
+}

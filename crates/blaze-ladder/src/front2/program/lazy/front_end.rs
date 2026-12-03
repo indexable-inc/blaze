@@ -549,6 +549,20 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         super::seam_rules::caller_site(self.front.names, &self.front.keys, &self.store, anchor_owner, &live.made, expr, Some(&mut cache))
     }
 
+    /// By program/seam_rules.rs `caller_site_at`, for `blaze-body-build` statement spans.
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+        let (anchor_owner, offset) = match self.live_by_key(owner) {
+            Some(live) => {
+                let anchor_owner = live.made.param_subst.as_ref().map_or(owner, |(orig, _)| *orig);
+                let offset = if live.made.expanded_text.is_some() { 0 } else { offset };
+                (anchor_owner, offset)
+            }
+            None => (self.spec_orig(owner).unwrap_or(owner), offset),
+        };
+        let mut cache = self.site_cache.borrow_mut();
+        super::seam_rules::caller_site_at(self.front.names, &self.front.keys, &self.store, anchor_owner, offset, Some(&mut cache))
+    }
+
     /// By program/seam_rules.rs `def_site`, from `item`'s head and the names source: no body
     /// is read (a `Fn*` method has none).
     fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
