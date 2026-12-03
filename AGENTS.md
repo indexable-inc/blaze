@@ -9,9 +9,11 @@ and execution at the hardware's floor.
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P cache
   (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache/allocate/invalidate per crate.
   Target 128-core servers & Apple Silicon Macs with cross-worktree sharing.
-- **LLM-first tooling:** weigh model costs, not typing. Schema-first (strict ADT via
-  `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` on `blaze-api`,
-  `blaze-tab`/Parquet; 0 TS/Py SDKs), not flag-first; use `blaze query`/`inspect`/`codemod`/`prof`.
+- **Everything is LLM-first (~95% of work):** give LLMs maximal high-bandwidth structured interfaces
+  (strict ADTs, multi-hypothesis/relational queries, batch ops, raw `blaze-tab`/Parquet, `blaze
+  repl`/`mcp`/`rpc`; 0 SDKs), even if **alien to human tools**. Make human-run/viewed surfaces great
+  for humans — while ALWAYS pairing a full-power LLM-native interface to the same data/capabilities
+  (never nerf LLM power). Use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
   graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
@@ -20,13 +22,14 @@ and execution at the hardware's floor.
   Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
   ALL crates `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
   `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
-- **Autonomy (LLM era = infinite time):** Never pause for permission or option-picking: whenever
-  criticism, benchmark gaps, or follow-up fixes surface (from user or dogfooding), note tradeoffs
-  briefly and immediately execute ALL best long-term SOTA fixes in parallel subagents across
-  disjoint areas, verify (DST/oracle/smoke), and admin-merge (stop only for irreversible or
-  security/billing boundaries). Graduate proven PoCs to `bstd`; on suboptimal/WET/drifted code,
-  diagnose **why**, fix at the highest rung (**language/`#[comptime]` or `bstd` -> closed/proof type
-  -> lint/ratchet -> skill/rule**), and sweep the class. Show `Effort`/`Impact` bars.
+- **Autonomy (2040 SOTA; zero backcompat):** Design EVERY arch, primitive & UX for **2040** (no 2026
+  patches). **Zero backcompat:** lang, `bstd`, APIs, CLI, formats & wire break anytime — LLMs
+  rewrite callers trivially; delete old shapes/shims/aliases in 1 port. **Dogfood & grow `bstd` as
+  mega stdlib:** graduate ANY reusable primitive into `bstd` (never siloed). Never pause: note
+  tradeoffs, run parallel subagents for ALL SOTA fixes, verify & admin-merge (stop only on
+  irreversible/security/billing). Suboptimal/WET/drifted code: 5-Whys -> highest rung
+  (**lang/`#[comptime]`/`bstd` -> proof type -> lint -> skill/rule**) & sweep class. Show
+  `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
@@ -63,7 +66,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
-- **55. own-the-language**: Own every layer (lang/std/bstd/LIR/runtime/CLI): build primitives, graduate PoCs to bstd, no hacks.
+- **55. own-the-language**: Own every layer; dogfood & grow bstd as a mega stdlib (graduate ANY reusable primitive to bstd).
 - **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
 
 ### Runtime code (skill `runtime-code`)
@@ -85,9 +88,9 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 - **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
 
 ### Design and changing code (skill `changing-code`)
-- **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
+- **24. whole-ports**: Zero backcompat: break lang/bstd/API/CLI/formats/wire; delete shims/aliases (LLMs rewrite callers).
 - **30. one-concept-one-home**: DRY: one home/enum/const table per concept, vocab (wire/flag/env/key), & helper; zero aliases.
-- **62. sota-first**: Before optimizing, question & replace flawed arch/primitives; SOTA in 1 sweep (latest); 2-fix stop.
+- **62. sota-first**: Design for 2040 (no 2026 patches): question/replace flawed arch first; SOTA in 1 sweep; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
@@ -115,8 +118,8 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   trait resolution, MIR passes, borrowck, linking), unless rustc is wrong there, the change says so
   and a test shows it. Refusing a rustc soundness hole by name is correct; an opt-in extension
   changes no program that does not use it.
-- **Fallbacks.** Flag any fallback, stub, alias, or retry: a quiet alternative when blaze can't do
-  something (rustc/cargo, unbuilt trap stub, compat flag/API alias, full rebuild for refused patch,
+- **Fallbacks.** Flag any fallback, stub, compat shim/alias, or retry: a quiet alternative when
+  blaze can't do something (rustc/cargo, trap stub, compat wrapper, full rebuild for refused patch,
   slower backend, older record, second try). Safe path: an error naming what and where.
 - **Keys.** Flag a key that misses an input of its value (the text, what a name resolves to, cfg,
   features, target, toolchain, a type's layout, a late input such as `env!`) or holds anything of

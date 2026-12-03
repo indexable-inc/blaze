@@ -1,6 +1,6 @@
 ---
 name: docs-and-scripts
-description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), schema-first typed ADT interfaces (strict `bstd::data::decode_strict` JSON/TAB input, structured `blaze-tab`/Parquet outputs, JIT Rust REPL (`blaze repl`), thin zero-dep stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), `blaze rpc` over `blaze-api`, and thin CLI adapters with zero flag soup/aliases — NOT CLI-flag-first and zero multi-language TS/Py SDKs or MCP tool sprawl). Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, compiler command, REPL, MCP, or interface agents call."
+description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), and **everything is LLM-first** — LLMs run ~95% of work and express far richer ops than humans, so always give LLMs the most powerful, high-bandwidth structured interfaces possible (strict `bstd::data::decode_strict` ADT JSON/TAB input, multi-hypothesis/relational/AST queries, faceted histograms, batch ops, raw structured `blaze-tab`/Parquet outputs, JIT Rust REPL (`blaze repl`), thin zero-dep stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), `blaze rpc` over `blaze-api`, and thin CLI adapters with zero flag soup/aliases — NOT CLI-flag-first and zero multi-language TS/Py SDKs or MCP tool sprawl), even when alien or out-of-distribution to normal human tools; whenever a command or view IS something humans run or see directly, make it genuinely clear and great for humans while ALWAYS also providing an optimal, full-power LLM-native interface to the exact same data/capabilities (never weaken LLM power for human ergonomics). Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, query language, IR, compiler command, REPL, MCP, or interface agents call."
 ---
 
 # Docs, scripts and agent interfaces
@@ -33,24 +33,34 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 
 ## scripts-take-typed-input (rule 42)
 
-**Schema-first for LLMs & REPLs, NOT CLI-flag-first** (rule id kept stable). Being CLI-flag-first is
-an anti-pattern whenever LLMs, REPLs, and automation are the primary callers: it breeds flag soup,
-shell quoting and escaping bugs, untyped stringly-typed arguments, hidden environment variables, and
-brittle stderr/stdout text scraping. Design every tool, compiler command, script, and subsystem
-around **one strict typed Algebraic Data Type (ADT) schema** as its single canonical interface
-(`one-concept-one-home`): (1) **Strict typed inputs** — decode a single typed value strictly via
-`bstd::data::decode_strict` in JSON or TAB (file path, stdin `-`, or inline; refusing unknown fields
-and ambient env vars; existing scripts using `blaze_script::Input` move onto this strict ADT
-decoding when next touched); (2) **Structured outputs** — emit structured `blaze-tab` / Parquet (and
-typed `Report`) data directly rather than prose meant to be scraped, with human terminal rendering
-purely as a presentation layer over the same structured data (`useful-not-parity`); (3) **JIT Rust
-REPL + thin MCP/RPC connector** — expose the same typed `blaze-api` ADT directly to humans and LLMs
-via the JIT-compiled Rust REPL (`blaze repl` against `blaze-api`/`bstd`), `blaze rpc`, and the thin
-zero-dep stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero
-multi-language TS/Py SDKs to drift and zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`);
-(4) **Thin CLI adapter only** — any CLI surface is strictly a thin adapter over that exact typed
-ADT, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and no separate
-CLI-only logic or flags that bypass the schema.
+**Everything is LLM-first (schema-first, NOT CLI-flag-first; rule id kept stable):** (1) **LLM-first
+(~95% of work):** LLMs run ~95% of work and can express far richer operations than humans — always
+give LLMs the most powerful, high-bandwidth structured interfaces possible (**strict typed ADT
+schemas**, **multi-hypothesis weighted queries**, **relational/AST constraints**, **faceted
+histograms**, **batch operations**, zero-ambiguity IRs, and raw structured columnar data), **even
+when they look alien or out-of-distribution compared to normal human tools**. (2) **Human surfaces
+never nerf LLM power:** whenever a command or view *is* something humans run or see directly (e.g. a
+CLI command, TUI/HUD, concise summary, or GUI), make it genuinely clear and great for humans — while
+**ALWAYS also providing an optimal, full-power LLM-native interface to the exact same underlying
+data and capabilities** (never weaken, flatten, or dumb down LLM power for human ergonomics;
+`useful-not-parity`). Being CLI-flag-first is an anti-pattern whenever LLMs, REPLs, and automation
+are primary callers: it breeds flag soup, shell quoting and escaping bugs, untyped stringly-typed
+arguments, hidden environment variables, and brittle stderr/stdout text scraping. Design every tool,
+query language, IR, compiler command, script, and subsystem around **one strict typed Algebraic Data
+Type (ADT) schema** as its single canonical core (`one-concept-one-home`): (a) **Strict typed
+inputs** — decode a single typed value strictly via `bstd::data::decode_strict` in JSON or TAB (file
+path, stdin `-`, or inline; refusing unknown fields and ambient env vars; existing scripts using
+`blaze_script::Input` move onto this strict ADT decoding when next touched); (b) **Raw
+high-bandwidth structured outputs** — emit structured `blaze-tab` / Parquet (and typed `Report`)
+data, faceted histograms, and batch results directly rather than prose meant to be scraped; (c)
+**JIT Rust REPL + thin MCP/RPC connector** — expose the same typed `blaze-api` ADT directly via the
+JIT-compiled Rust REPL (`blaze repl` against `blaze-api`/`bstd`), `blaze rpc`, and the thin zero-dep
+stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero multi-language
+TS/Py SDKs to drift and zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`); (d)
+**Human-facing adapters over the same core** — any human CLI/TUI/GUI surface is a clean, genuinely
+great presentation/adapter over that exact underlying core, with zero flag soup, zero aliases
+(`whole-ports`, `one-concept-one-home`), and never stripping capabilities from the LLM-native
+interface.
 
 ## docs-stay-small (rule 49)
 

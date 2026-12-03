@@ -12,6 +12,7 @@
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use blaze_engine::code_pool::relay::{self as code_relay, Relay as PoolRelay, RelayError, Reply};
@@ -44,9 +45,9 @@ use crate::test_loop::SuiteId;
 
 use super::procs::{PROCS_HAND_WAIT, PoolClock, ProcsRelayError, ProcsSide, WorkerProcsRelay};
 use super::worker::{
-    CompileOutcome, CompileRequest, SuiteDone, SuiteRequest, SuiteSource, TierUpOutcome,
-    TierUpWork, WorkerDone, WorkerSource, run_suite_worker_loop, run_tier_up_worker_loop,
-    run_walk_worker_loop, shared_fmt,
+    CachedLirWork, CompileOutcome, CompileRequest, SuiteDone, SuiteRequest, SuiteSource,
+    TierUpOutcome, TierUpWork, WorkerDone, WorkerSource, run_cached_lir_worker_loop,
+    run_suite_worker_loop, run_tier_up_worker_loop, run_walk_worker_loop, shared_fmt,
 };
 
 /// Maximum concurrent workers in any `code_pool` mode (bounded per Rule 18).
@@ -244,6 +245,7 @@ impl BatchWalkDriver {
                     relay_ref,
                     jobs_ref,
                     done_ref,
+                    None,
                     None,
                     Some(slots_ref),
                     collect_sizes,
@@ -521,10 +523,23 @@ struct TieredJitChannels<'t, G, B> {
     tier_up_done: OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
     procs_relay: WorkerProcsRelay,
     wake: Arc<WakePipe, SharedAlloc<'static>>,
+    stop: AtomicBool,
 }
 
 impl<G, B> TieredJitChannels<'_, G, B> {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        for ch in self.compile_inboxes.iter() {
+            ch.close();
+        }
+        for ch in self.tier_up_inboxes.iter() {
+            ch.close();
+        }
+        self.procs_relay.close();
+    }
+
     fn close(&self) {
+        self.stop.store(true, Ordering::Release);
         for ch in self.compile_inboxes.iter() {
             ch.close();
         }
@@ -688,8 +703,49 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         }
     }
 
+    /// Cooperatively stops all workers (`stop = true`, closes worker inboxes and `procs_relay`)
+    /// while keeping `tier_up_done` and `compile_done` open so any in-flight worker that finishes
+    /// (or delivers captured `BLZLIR02` before exiting) never has its result dropped on the floor.
+    pub(crate) fn request_stop(&self) {
+        self.channels.request_stop();
+    }
+
+    /// Signals cooperative stop, joins every spawned worker within `end_wait`, delivers every
+    /// completed Tier-1 SOTA and Tier-0 outcome produced before/during stop (never discarding
+    /// completed SOTA / `BLZLIR02` / `WorkerTypedBatch` work), then closes remaining channels.
+    pub(crate) fn join_and_drain(
+        mut self,
+        end_wait: Duration,
+        mut on_tier_up: impl FnMut(TierUpOutcome<'t>),
+        mut on_compile: impl FnMut((JitWorkerId, CompileOutcome<B>)),
+    ) -> Result<(), TaskError> {
+        self.channels.request_stop();
+        let ending = self.cx.until(self.clock.deadline_after(end_wait));
+        let mut first_err: Option<TaskError> = None;
+        while let Some(task) = self.tasks.pop() {
+            if let Err(err) = task.join(&ending)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        while let Some(done) = self.try_recv_tier_up() {
+            on_tier_up(done);
+        }
+        while let Some(done) = self.try_recv_compile() {
+            on_compile(done);
+        }
+        self.channels.close();
+        let _ = self.channels.drain();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
     /// of unconsumed messages drained.
+    #[allow(dead_code, reason = "kept for pool teardown paths that discard remaining outputs")]
     pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {
         self.channels.close();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
@@ -740,6 +796,7 @@ impl TieredJitDriver {
         blzlir_cache: Option<&'s super::unified::BlzlirBodyCache>,
         machine: ExportLtoMachine,
         collect_sizes: bool,
+        wake_override: Option<Arc<WakePipe, SharedAlloc<'static>>>,
         heap: &'static Heap,
     ) -> Result<TieredJitPool<'s, 'n, 't, S::Grant, S::PendingBatch>, TieredJitError>
     where
@@ -766,7 +823,10 @@ impl TieredJitDriver {
         for _ in 0..tier_up_want {
             tier_up_inboxes.push(owned("blaze code_pool: Tier-1 SOTA inbox", inbox_cap, shared));
         }
-        let wake = Arc::new_in(WakePipe::new().map_err(TieredJitError::WakePipe)?, shared);
+        let wake = match wake_override {
+            Some(w) => w,
+            None => Arc::new_in(WakePipe::new().map_err(TieredJitError::WakePipe)?, shared),
+        };
         let channels = Arc::new_in(
             TieredJitChannels {
                 compile_inboxes,
@@ -775,6 +835,7 @@ impl TieredJitDriver {
                 tier_up_done: owned("blaze code_pool: Tier-1 SOTA done", tier_done_cap, shared),
                 procs_relay: WorkerProcsRelay::with_wake(total_slots, Some(Arc::clone(&wake)), shared),
                 wake,
+                stop: AtomicBool::new(false),
             },
             shared,
         );
@@ -804,6 +865,7 @@ impl TieredJitDriver {
                     inbox,
                     &chans.compile_done,
                     Some(&chans.wake),
+                    Some(&chans.stop),
                     None,
                     collect_sizes,
                     true,
@@ -848,6 +910,7 @@ impl TieredJitDriver {
                         inbox,
                         &chans.tier_up_done,
                         Some(&chans.wake),
+                        Some(&chans.stop),
                         tier_arena,
                         blzlir_cache,
                         machine,
@@ -872,6 +935,221 @@ impl TieredJitDriver {
             channels,
             compile_spawned,
             tier_up_spawned,
+            tasks,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Frontend Cached-LIR Tier-1 Pool (`FromCachedLir` without waking front end)
+// ---------------------------------------------------------------------------
+
+struct CachedLirChannels<'t> {
+    inboxes: Vec<OwnedChan<CachedLirWork<'t>, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    done: OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    wake: Arc<WakePipe, SharedAlloc<'static>>,
+    stop: AtomicBool,
+}
+
+impl CachedLirChannels<'_> {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        for ch in self.inboxes.iter() {
+            ch.close();
+        }
+    }
+
+    fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        for ch in self.inboxes.iter() {
+            ch.close();
+        }
+        self.done.close();
+    }
+
+    fn drain(&self) {
+        for ch in self.inboxes.iter() {
+            while ch.try_recv().is_ok() {}
+        }
+        while self.done.try_recv().is_ok() {}
+    }
+}
+
+/// Lightweight Tier-1 SOTA worker pool for `BLZLIR02` CAS hits (`FromCachedLir`).
+///
+/// Spawns ONLY Tier-1 workers (0 Tier-0 workers, 0 front-end `WorkerSource` / `NamesRecords` /
+/// `Maker`), so warm `Held::Today` runs with cached `BLZLIR02` stay 100% zero-frontend.
+pub(crate) struct CachedLirTierPool<'s, 't> {
+    cx: &'s Cx,
+    clock: PoolClock<'s>,
+    hand_wait: Duration,
+    shared: SharedAlloc<'static>,
+    channels: Arc<CachedLirChannels<'t>, SharedAlloc<'static>>,
+    spawned: usize,
+    tasks: Vec<Task<'s, ()>, Alloc<'static>>,
+}
+
+impl Drop for CachedLirTierPool<'_, '_> {
+    fn drop(&mut self) {
+        self.channels.close();
+    }
+}
+
+impl<'s, 't> CachedLirTierPool<'s, 't> {
+    #[inline]
+    pub(crate) fn workers(&self) -> usize {
+        self.spawned
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        worker: TierUpWorkerId,
+        work: CachedLirWork<'t>,
+    ) -> Result<bool, TieredJitError> {
+        if self.spawned == 0 {
+            return Ok(false);
+        }
+        let slot = (worker.0 as usize) % self.spawned;
+        let Some(ch) = self.channels.inboxes.get(slot) else {
+            return Ok(false);
+        };
+        let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
+        let handing = by.span("blaze code_pool: hand cached-LIR Tier-1 SOTA work");
+        ch.send(&handing, work).map_err(|err| {
+            let why = match err {
+                SendError::Closed(_) => shared_fmt(format_args!("channel closed"), self.shared),
+                SendError::Full { .. } => shared_fmt(format_args!("channel full"), self.shared),
+                SendError::Stopped { stopped, .. } => {
+                    shared_fmt(format_args!("bounded send stopped ({stopped})"), self.shared)
+                }
+            };
+            TieredJitError::HandOff { channel: ch.name(), worker: slot, why }
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn try_recv_tier_up(&self) -> Option<TierUpOutcome<'t>> {
+        self.channels.done.try_recv().ok()
+    }
+
+    pub(crate) fn close_inboxes(&self) {
+        for ch in self.channels.inboxes.iter() {
+            ch.close();
+        }
+    }
+
+    pub(crate) fn recv_tier_up_slice(&self, wait: Duration) -> Result<Option<TierUpOutcome<'t>>, ()> {
+        let slice_cx = self.cx.until(self.clock.deadline_after(wait));
+        match self.channels.done.recv(&slice_cx) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(RecvError::Stopped { .. } | RecvError::Empty { .. }) => Ok(None),
+            Err(RecvError::Closed { .. }) => Err(()),
+        }
+    }
+
+    pub(crate) fn join_and_drain(
+        mut self,
+        end_wait: Duration,
+        mut on_tier_up: impl FnMut(TierUpOutcome<'t>),
+    ) -> Result<(), TaskError> {
+        self.channels.request_stop();
+        let ending = self.cx.until(self.clock.deadline_after(end_wait));
+        let mut first_err: Option<TaskError> = None;
+        while let Some(task) = self.tasks.pop() {
+            if let Err(err) = task.join(&ending)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        while let Some(done) = self.try_recv_tier_up() {
+            on_tier_up(done);
+        }
+        self.channels.close();
+        self.channels.drain();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Spawns a zero-frontend [`CachedLirTierPool`] on `scope`.
+pub(crate) struct CachedLirTierDriver;
+
+impl CachedLirTierDriver {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawns zero-frontend Tier-1 SOTA workers sharing a wake pipe over scope, arena, and BLZLIR cache"
+    )]
+    pub(crate) fn start<'s, 'p, 't>(
+        cx: &'s Cx,
+        scope: &'s Scope<'p>,
+        clock: PoolClock<'s>,
+        worker_want: usize,
+        tier_arena: &'t Arena,
+        blzlir_cache: Option<&'s super::unified::BlzlirBodyCache>,
+        machine: ExportLtoMachine,
+        wake: Arc<WakePipe, SharedAlloc<'static>>,
+        heap: &'static Heap,
+    ) -> Result<CachedLirTierPool<'s, 't>, TieredJitError>
+    where
+        't: 's,
+    {
+        let shared = heap.shared();
+        let want = worker_want.clamp(1, MAX_WORKERS);
+        let inbox_cap = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
+        let done_cap = NonZeroUsize::new(want.saturating_mul(4).max(16)).unwrap_or(NonZeroUsize::MIN);
+        let mut inboxes = Vec::with_capacity_in(want, shared);
+        for _ in 0..want {
+            inboxes.push(owned("blaze code_pool: cached-LIR Tier-1 inbox", inbox_cap, shared));
+        }
+        let channels = Arc::new_in(
+            CachedLirChannels {
+                inboxes,
+                done: owned("blaze code_pool: cached-LIR Tier-1 done", done_cap, shared),
+                wake,
+                stop: AtomicBool::new(false),
+            },
+            shared,
+        );
+        let mut tasks: Vec<Task<'s, ()>, Alloc<'static>> = Vec::with_capacity_in(want, heap.alloc());
+        let mut spawned = 0usize;
+        for tw in 0..want {
+            let chans = Arc::clone(&channels);
+            let worker_id = TierUpWorkerId(u32::try_from(tw).unwrap_or(0));
+            match scope.must_overlap(
+                "blaze code_pool: cached-LIR Tier-1 worker",
+                WORKER_SCRATCH,
+                move |wcx| {
+                    let inbox = &chans.inboxes[tw];
+                    run_cached_lir_worker_loop(
+                        worker_id,
+                        wcx,
+                        inbox,
+                        &chans.done,
+                        Some(&chans.wake),
+                        &chans.stop,
+                        tier_arena,
+                        blzlir_cache,
+                        machine,
+                    )
+                },
+            ) {
+                Ok(task) => {
+                    tasks.push(task);
+                    spawned += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(CachedLirTierPool {
+            cx,
+            clock,
+            hand_wait: INTERACTIVE_HAND_WAIT,
+            shared,
+            channels,
+            spawned,
             tasks,
         })
     }
