@@ -1170,17 +1170,36 @@ impl blaze_fetch::auth::EnvLookup for BstdEnvLookup<'_> {
 }
 
 /// Typed error returned by [`resolve_registry_credentials`]; guaranteed secret-free.
-#[derive(Debug)]
-pub(crate) enum RegistryAuthError<'a> {
+pub(crate) enum RegistryAuthError {
     Io(CliError),
-    Auth(blaze_fetch::auth::AuthError<'a>),
+    Auth(blaze_fetch::auth::AuthError),
 }
 
-impl core::fmt::Display for RegistryAuthError<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl blaze_text::Show for RegistryAuthError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
         match self {
-            RegistryAuthError::Io(err) => core::fmt::Display::fmt(err, f),
-            RegistryAuthError::Auth(err) => core::fmt::Display::fmt(err, f),
+            RegistryAuthError::Io(err) => {
+                blaze_text::PutDisplay::put_display(out, err);
+            }
+            RegistryAuthError::Auth(err) => {
+                out.show(err);
+            }
+        }
+    }
+}
+
+/// Explicit ignore reasons for non-fatal credential-process driver edge cases.
+#[derive(Clone, Copy)]
+enum AuthIgnore {
+    BaseEnvDenied,
+    StderrUtf8Truncate,
+}
+
+impl bstd::error::Why for AuthIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            AuthIgnore::BaseEnvDenied => "credential-process: optional base env var denied or invalid in narrowed Env",
+            AuthIgnore::StderrUtf8Truncate => "credential-process: truncated stderr slice was not valid UTF-8",
         }
     }
 }
@@ -1199,8 +1218,10 @@ fn open_cargo_home_dir(
     let Some(slash) = trimmed.rfind(['/', '\\']) else {
         return Ok(None);
     };
-    let parent = if slash == 0 { "/" } else { &trimmed[..slash] };
-    let leaf = &trimmed[slash + 1..];
+    let (parent, leaf) = match trimmed.split_at_checked(slash) {
+        Some((head, tail)) => (if head.is_empty() { "/" } else { head }, tail.strip_prefix(['/', '\\']).unwrap_or("")),
+        None => return Ok(None),
+    };
     if leaf.is_empty() {
         return Ok(None);
     }
@@ -1230,7 +1251,7 @@ fn read_optional_cargo_file<'f>(
     if meta.dir {
         return Ok(None);
     }
-    if usize::try_from(meta.len).map_or(true, |n| n > blaze_fetch::auth::MAX_CREDENTIALS_BYTES) {
+    if meta.len > blaze_own::Int::widen_to::<u64>(blaze_fetch::auth::MAX_CREDENTIALS_BYTES) {
         return Err(CliError::Text { what: "a cargo credentials/config file exceeds the 1 MiB safety limit" });
     }
     let mut bytes = Bytes::new_in(frame, "cargo registry credentials/config file");
@@ -1262,7 +1283,7 @@ impl<'d, 'e, D: blaze_core::Driver> CoreCredentialProcess<'d, 'e, D> {
 }
 
 impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredentialProcess<'_, '_, D> {
-    fn run<'a>(
+    fn run<'id>(
         &mut self,
         program: &str,
         args: &[&str],
@@ -1270,56 +1291,55 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
         extra_env: &[(&str, &str)],
         timeout_ms: u64,
         max_output_bytes: usize,
-        alloc: Alloc<'a>,
-    ) -> Result<blaze_fetch::auth::ProcessOutput<'a>, blaze_fetch::auth::ProcessFailure> {
+        alloc: &blaze_own::BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<blaze_fetch::auth::ProcessOutput<'id>, blaze_fetch::auth::ProcessFailure> {
         use core::time::Duration;
-        use std::ffi::OsString;
-        use std::path::PathBuf;
 
         use blaze_core::wait::Deadline;
         use blaze_core::{Command, Done, Effect, Sandbox, Tag};
         use blaze_fetch::auth::{MAX_STDERR_SNIPPET_BYTES, ProcessFailure, ProcessOutput};
 
-        let mut env_pairs: std::vec::Vec<(OsString, OsString)> = std::vec::Vec::new();
+        let mut command = Command {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).into()).collect(),
+            env: Default::default(),
+            dir: self.dir.into(),
+            stdin: stdin.iter().copied().collect(),
+            sandbox: Sandbox::Off,
+            memory: None,
+        };
         // Forward only minimal explicit base env vars from `self.env` (never ambient `std::env`).
         if let Some(env) = self.env {
             for base in ["PATH", "HOME", "CARGO_HOME", "USER", "TMPDIR"] {
-                if let Ok(key) = bstd::env::VarName::new(base) {
-                    if let Ok(Some(val)) = env.get(&key) {
-                        env_pairs.push((OsString::from(base), OsString::from(val)));
-                    }
+                match bstd::env::VarName::new(base) {
+                    Ok(key) => match env.get(&key) {
+                        Ok(Some(val)) => command.env.push((base.into(), val.into())),
+                        Ok(None) => {}
+                        Err(err) => bstd::error::ignored(err, AuthIgnore::BaseEnvDenied),
+                    },
+                    Err(err) => bstd::error::ignored(err, AuthIgnore::BaseEnvDenied),
                 }
             }
         }
         for (k, v) in extra_env {
-            env_pairs.push((OsString::from(*k), OsString::from(*v)));
+            command.env.push(((*k).into(), (*v).into()));
         }
-
-        let command = Command {
-            program: PathBuf::from(program),
-            args: args.iter().map(OsString::from).collect(),
-            env: env_pairs,
-            dir: PathBuf::from(self.dir),
-            stdin: stdin.to_vec(),
-            sandbox: Sandbox::Off,
-            memory: None,
-        };
         let tag = Tag(self.next_tag);
         self.next_tag = self.next_tag.wrapping_add(1).max(1);
 
         let deadline = Deadline::after(self.driver.now(), Duration::from_millis(timeout_ms));
-        let mut effects = std::vec![Effect::Spawn { command: std::boxed::Box::new(command), tag }];
+        let mut effects = core::iter::once(Effect::Spawn { command: command.into(), tag }).collect();
         self.driver.submit(&mut effects);
 
-        let mut completions = std::vec::Vec::new();
+        let mut completions = Default::default();
         for _ in 0..4096 {
             let now = self.driver.now();
             if deadline.passed(now) {
-                let mut kill = std::vec![Effect::Kill { tag }];
+                let mut kill = core::iter::once(Effect::Kill { tag }).collect();
                 self.driver.submit(&mut kill);
                 // Reap best-effort within a short grace window.
                 let grace = Deadline::after(now, Duration::from_millis(50));
-                let _ = self.driver.poll(&mut completions, grace);
+                self.driver.poll(&mut completions, grace);
                 return Err(ProcessFailure::TimedOut { timeout_ms });
             }
             self.driver.poll(&mut completions, deadline);
@@ -1335,15 +1355,27 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                         let Some(code) = exit.code else {
                             return Err(ProcessFailure::Signaled { signal: exit.signal });
                         };
-                        let mut stdout = blaze_own::Vec::with_capacity_in(exit.stdout.len(), alloc);
-                        stdout.extend_from_slice(exit.stdout.as_slice());
+                        let mut stdout = blaze_own::UnmanagedVec::with_capacity_in(alloc, exit.stdout.len());
+                        stdout.extend_from_slice(alloc, exit.stdout.as_slice());
                         let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
-                        let stderr_slice = &exit.stderr[..stderr_len];
+                        let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
                         let stderr_str = match core::str::from_utf8(stderr_slice) {
                             Ok(s) => s,
-                            Err(e) => core::str::from_utf8(&stderr_slice[..e.valid_up_to()]).unwrap_or(""),
+                            Err(e) => match stderr_slice.get(..e.valid_up_to()) {
+                                Some(valid) => match core::str::from_utf8(valid) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
+                                        ""
+                                    }
+                                },
+                                None => "",
+                            },
                         };
-                        let stderr = blaze_own::String::from_str_in(stderr_str, alloc);
+                        let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+                        match stderr.try_push_str(stderr_str) {
+                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                        }
                         return Ok(ProcessOutput { exit_code: code, stdout, stderr });
                     }
                     Done::Failed(_) => return Err(ProcessFailure::SpawnFailed),
@@ -1351,7 +1383,7 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                 }
             }
         }
-        let mut kill = std::vec![Effect::Kill { tag }];
+        let mut kill = core::iter::once(Effect::Kill { tag }).collect();
         self.driver.submit(&mut kill);
         Err(ProcessFailure::TimedOut { timeout_ms })
     }
@@ -1362,7 +1394,7 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
 /// `.cargo/config.toml`, and an explicit [`blaze_fetch::auth::CredentialProcess`] runner (rules
 /// 14 and 75: zero ambient `std::env::var` or `std::fs`).
 #[expect(clippy::too_many_arguments, reason = "explicit capabilities for non-ambient registry auth resolution")]
-pub(crate) fn resolve_registry_credentials<'a>(
+pub(crate) fn resolve_registry_credentials(
     cx: &Cx,
     fs: &bstd::fs::Fs,
     env: Option<&bstd::env::Env>,
@@ -1371,8 +1403,8 @@ pub(crate) fn resolve_registry_credentials<'a>(
     registry_name: &str,
     index_url: &str,
     process: &mut impl blaze_fetch::auth::CredentialProcess,
-    alloc: Alloc<'a>,
-) -> Result<blaze_fetch::auth::ResolveOutcome<'a>, RegistryAuthError<'a>> {
+    alloc: Alloc<'_>,
+) -> Result<blaze_fetch::auth::ResolveOutcome, RegistryAuthError> {
     let scratch = Frame::with_reserve(4 << 20, bstd::mem::Tag::Other).map_err(|_| {
         RegistryAuthError::Io(CliError::Text {
             what: "the frame for reading cargo credentials could not be reserved",

@@ -83,8 +83,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Expr::Call { callee, .. } => {
                         if ctor_exprs.binary_search(&callee).is_ok() {
                             // Tuple struct and tuple variant constructors are always const.
-                        } else if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
-                            let (_, k, _) = callees[i];
+                        } else if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
+                            && let Some(&(_, k, _)) = callees.get(i)
+                        {
                             self.check_const_callee(e, k)?;
                         } else if let Some(ty) = self.expr_ty.get(callee.ix()).copied()
                             && self.is_non_const_indirect_callee(ty)?
@@ -97,17 +98,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     Expr::MethodCall { .. } => {
-                        if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
-                            let (_, k, _) = callees[i];
+                        if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
+                            && let Some(&(_, k, _)) = callees.get(i)
+                        {
                             self.check_const_callee(e, k)?;
                         }
                     }
                     Expr::Binary { .. } | Expr::Unary { .. } | Expr::AssignOp { .. } => {
-                        if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
-                            let (_, k, args) = callees[i];
-                            if !self.operator_settled_builtin(e, args)? {
-                                self.check_const_callee(e, k)?;
-                            }
+                        if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
+                            && let Some(&(_, k, args)) = callees.get(i)
+                            && !self.operator_settled_builtin(e, args)?
+                        {
+                            self.check_const_callee(e, k)?;
                         }
                     }
                     _ => {}

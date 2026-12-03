@@ -20,20 +20,19 @@
 
 use std::{
     path::Path,
+    ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
-
-use blaze_core::lock::Lock;
 
 use blaze_expand::{
     Edition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, MacroKind, Place, PlaceOf, ProcCall, ProcKind,
     Produced, TokenStream,
 };
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, SharedAlloc};
 use bstd::sync::PublishOnce;
 
 use crate::{
@@ -190,13 +189,247 @@ impl MacroCrate {
     }
 }
 
+/// Lock-free Treiber stack allocated in `SharedAlloc<'static>` for single-direction reporting
+/// (`push` + `take_all`). Requires only `T: Send` (never dereferences `&T` concurrently).
+struct AtomicStack<T> {
+    head: AtomicPtr<AtomicNode<T>>,
+    alloc: SharedAlloc<'static>,
+}
+
+// SAFETY: `AtomicStack<T>` transfers ownership of `T` across threads via Acquire/Release CAS on `head`.
+unsafe impl<T: Send> Send for AtomicStack<T> {}
+// SAFETY: Concurrent callers only push unlinked nodes or atomically swap out the whole chain;
+// no shared `&T` reference is ever created.
+unsafe impl<T: Send> Sync for AtomicStack<T> {}
+
+impl<T> AtomicStack<T> {
+    fn new(alloc: SharedAlloc<'static>) -> Self {
+        Self { head: AtomicPtr::new(ptr::null_mut()), alloc }
+    }
+
+    fn push(&self, value: T) {
+        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
+            AtomicNode { value, next: ptr::null_mut() },
+            self.alloc,
+        ));
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: `node` is exclusively owned by this thread until the CAS below publishes it.
+            unsafe { (*node).next = head };
+            match self.head.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(seen) => head = seen,
+            }
+        }
+    }
+
+    fn drain_into(&self, mut emit: impl FnMut(T)) {
+        let mut cur = self.head.swap(ptr::null_mut(), Ordering::AcqRel);
+        while !cur.is_null() {
+            // SAFETY: `swap(null_mut(), AcqRel)` transferred exclusive ownership of the entire
+            // chain to this call; each node was allocated with `self.alloc`.
+            let boxed = unsafe { blaze_own::Box::from_raw_in(cur, self.alloc) };
+            let node = blaze_own::Box::into_inner(boxed);
+            cur = node.next;
+            emit(node.value);
+        }
+    }
+}
+
+impl<T> Drop for AtomicStack<T> {
+    fn drop(&mut self) {
+        let mut cur = *self.head.get_mut();
+        while !cur.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access; every node came from `self.alloc`.
+            let boxed = unsafe { blaze_own::Box::from_raw_in(cur, self.alloc) };
+            cur = boxed.next;
+        }
+    }
+}
+
+/// Lock-free append-only list allocated in `SharedAlloc<'static>`, supporting wait-free lookup
+/// and iteration, and deduplicated concurrent insert (one home shared across `hook`, `host`, and
+/// `probe_clang`, Rule 30).
+struct AtomicNode<T> {
+    value: T,
+    next: *mut AtomicNode<T>,
+}
+
+pub(crate) struct AtomicList<T> {
+    head: AtomicPtr<AtomicNode<T>>,
+    count: core::sync::atomic::AtomicUsize,
+    alloc: SharedAlloc<'static>,
+}
+
+// SAFETY: `AtomicList<T>` transfers ownership of `T` across threads via Acquire/Release CAS on `head`.
+unsafe impl<T: Send> Send for AtomicList<T> {}
+// SAFETY: Concurrent readers traverse immutable nodes published with Release; nodes are only
+// freed in `Drop` once exclusive `&mut self` is held.
+unsafe impl<T: Send + Sync> Sync for AtomicList<T> {}
+
+impl<T> AtomicList<T> {
+    pub(crate) fn new(alloc: SharedAlloc<'static>) -> Self {
+        Self {
+            head: AtomicPtr::new(ptr::null_mut()),
+            count: core::sync::atomic::AtomicUsize::new(0),
+            alloc,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn find(&self, mut pred: impl FnMut(&T) -> bool) -> Option<&T> {
+        let mut cur = self.head.load(Ordering::Acquire);
+        while !cur.is_null() {
+            // SAFETY: Published nodes live until `self` is dropped (never unlinked).
+            let node = unsafe { &*cur };
+            if pred(&node.value) {
+                return Some(&node.value);
+            }
+            cur = node.next;
+        }
+        None
+    }
+
+    /// Inserts `value` if no existing entry matches `same`, returning `(&entry, inserted_here)`.
+    pub(crate) fn insert_if_absent(&self, value: T, mut same: impl FnMut(&T, &T) -> bool) -> (&T, bool) {
+        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
+            AtomicNode { value, next: ptr::null_mut() },
+            self.alloc,
+        ));
+        let mut checked_to: *mut AtomicNode<T> = ptr::null_mut();
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            let mut cur = head;
+            while cur != checked_to {
+                // SAFETY: Published nodes in `head..checked_to` stay valid until `self` drops;
+                // `node` is exclusively owned by this thread while unlinked.
+                let existing = unsafe { &*cur };
+                let candidate = unsafe { &(*node).value };
+                if same(&existing.value, candidate) {
+                    // SAFETY: `node` was never published; drop it in `self.alloc`.
+                    drop(unsafe { blaze_own::Box::from_raw_in(node, self.alloc) });
+                    return (&existing.value, false);
+                }
+                cur = existing.next;
+            }
+            // SAFETY: `node` is still unlinked and exclusively owned here.
+            unsafe { (*node).next = head };
+            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.count.fetch_add(1, Ordering::Release);
+                    // SAFETY: `node` is now permanently published until `self` drops.
+                    return (unsafe { &(*node).value }, true);
+                }
+                Err(_) => checked_to = head,
+            }
+        }
+    }
+
+    /// Inserts `value` if `check(existing, candidate)` returns `None` for all existing entries;
+    /// otherwise drops `value` and returns the first `Some(result)`.
+    pub(crate) fn try_insert_with<E>(
+        &self,
+        value: T,
+        mut check: impl FnMut(&T, &T) -> Option<Result<(), E>>,
+    ) -> Result<(), E> {
+        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
+            AtomicNode { value, next: ptr::null_mut() },
+            self.alloc,
+        ));
+        let mut checked_to: *mut AtomicNode<T> = ptr::null_mut();
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            let mut cur = head;
+            while cur != checked_to {
+                // SAFETY: Published nodes stay valid until `self` drops; `node` is unlinked.
+                let existing = unsafe { &*cur };
+                let candidate = unsafe { &(*node).value };
+                if let Some(res) = check(&existing.value, candidate) {
+                    // SAFETY: `node` was never published; drop it in `self.alloc`.
+                    drop(unsafe { blaze_own::Box::from_raw_in(node, self.alloc) });
+                    return res;
+                }
+                cur = existing.next;
+            }
+            // SAFETY: `node` is still unlinked and exclusively owned here.
+            unsafe { (*node).next = head };
+            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.count.fetch_add(1, Ordering::Release);
+                    return Ok(());
+                }
+                Err(_) => checked_to = head,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepend(&self, value: T, count_as_new: bool) {
+        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
+            AtomicNode { value, next: ptr::null_mut() },
+            self.alloc,
+        ));
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: `node` is unlinked and exclusively owned here.
+            unsafe { (*node).next = head };
+            match self.head.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => {
+                    if count_as_new {
+                        self.count.fetch_add(1, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(seen) => head = seen,
+            }
+        }
+    }
+
+    pub(crate) fn iter(&self) -> AtomicListIter<'_, T> {
+        AtomicListIter { cur: self.head.load(Ordering::Acquire), _marker: core::marker::PhantomData }
+    }
+}
+
+impl<T> Drop for AtomicList<T> {
+    fn drop(&mut self) {
+        let mut cur = *self.head.get_mut();
+        while !cur.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access; every node came from `self.alloc`.
+            let boxed = unsafe { blaze_own::Box::from_raw_in(cur, self.alloc) };
+            cur = boxed.next;
+        }
+    }
+}
+
+pub(crate) struct AtomicListIter<'a, T> {
+    cur: *mut AtomicNode<T>,
+    _marker: core::marker::PhantomData<&'a T>,
+}
+
+impl<'a, T> Iterator for AtomicListIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: Node lives for `'a` (borrowed from `&'a AtomicList<T>`).
+        let node = unsafe { &*self.cur };
+        self.cur = node.next;
+        Some(&node.value)
+    }
+}
+
 /// The hook: see the module's doc.
 pub struct ProcMacros<'r> {
     runtime: &'r Runtime,
     store: &'r DirStore,
     limits: Limits,
     crates: Vec<MacroCrate>,
-    findings: Lock<Vec<Finding>>,
+    findings: AtomicStack<Finding>,
     /// Whether the built-in comptime patch library (`crate::comptime_patch`: `serde_derive`,
     /// `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) is consulted:
     /// the caller's choice ([`ProcMacrosOpts::comptime_patch`]), never read from the environment.
@@ -207,16 +440,14 @@ pub struct ProcMacros<'r> {
     patch_declined: AtomicU64,
     patch_bugs: AtomicU64,
     /// Each package a call was expanded in, with its crate name's results and its own
-    /// verdicts on them: sorted by the package's address, which a slot keeps alive, so a
-    /// package is found by identity with no hash of it a call.
-    /// DEBT: prelude `Vec`s here and in the table's rows, not blaze-own's with an allocator
-    /// passed: `ProcMacros::new` takes none (its callers are other lanes' drivers).
-    slots: Lock<Vec<Arc<CrateSlot>>>,
+    /// verdicts on them: keyed by the package's address, which a slot keeps alive, so a
+    /// package is found lock-free by identity with no hash of it a call.
+    slots: AtomicList<Arc<CrateSlot>>,
     /// Each crate name's results as this command found them, with the rows it ran
-    /// ([`crate::record::table`]): sorted by the name, one for every package of that name
+    /// ([`crate::record::table`]): one for every package of that name
     /// (two packages with a table each would each write it, the second without the first's
     /// rows).
-    tables: Lock<Vec<Arc<CrateResults>>>,
+    tables: AtomicList<Arc<CrateResults>>,
 }
 
 /// One package's results: see [`ProcMacros::slots`].
@@ -259,18 +490,19 @@ pub struct ProcMacrosOpts<'r> {
 impl<'r> ProcMacros<'r> {
     pub fn new(opts: ProcMacrosOpts<'r>) -> ProcMacros<'r> {
         let ProcMacrosOpts { runtime, store, limits, comptime_patch } = opts;
+        let shared = runtime.heap().shared();
         ProcMacros {
             runtime,
             store,
             limits,
-            crates: Vec::new(),
-            findings: Lock::new("proc_macro.hook.findings", Vec::new()),
+            crates: Default::default(),
+            findings: AtomicStack::new(shared),
             comptime_patch,
             patch_hits: AtomicU64::new(0),
             patch_declined: AtomicU64::new(0),
             patch_bugs: AtomicU64::new(0),
-            slots: Lock::new("proc_macro.hook.slots", Vec::new()),
-            tables: Lock::new("proc_macro.hook.tables", Vec::new()),
+            slots: AtomicList::new(shared),
+            tables: AtomicList::new(shared),
         }
     }
 
@@ -296,26 +528,15 @@ impl<'r> ProcMacros<'r> {
     /// The results filed under the crate name `krate`: opened at the name's first call (one
     /// read of its table, proved once), shared after.
     fn results(&self, krate: blaze_ids::ContentId) -> Result<Arc<CrateResults>, RecordError> {
-        let held = |tables: &Vec<Arc<CrateResults>>| {
-            let at = tables.partition_point(|it| it.krate().0 < krate.0);
+        if let Some(results) = self.tables.find(|it| it.krate() == krate) {
             // clone: the table, a refcount.
-            (at, tables.get(at).filter(|it| it.krate() == krate).map(Arc::clone))
-        };
-        if let (_, Some(results)) = held(&self.tables.lock()) {
-            return Ok(results);
+            return Ok(Arc::clone(results));
         }
-        // Opened outside the lock: another worker's calls do not wait on this crate's read.
+        // Opened lock-free: another worker's calls do not wait on this crate's read.
         let made = Arc::new(table::open(self.store, krate, self.runtime.heap().shared())?);
-        let mut tables = self.tables.lock();
-        match held(&tables) {
-            // Another worker opened it meanwhile: its table is the name's, this one is dropped.
-            (_, Some(results)) => Ok(results),
-            (at, None) => {
-                // clone: the table, a refcount.
-                tables.insert(at, Arc::clone(&made));
-                Ok(made)
-            }
-        }
+        let (kept, _) = self.tables.insert_if_absent(made, |a, b| a.krate() == b.krate());
+        // clone: the table, a refcount.
+        Ok(Arc::clone(kept))
     }
 
     /// The results of the crate `package` is: opened at the package's first call (one read
@@ -323,26 +544,16 @@ impl<'r> ProcMacros<'r> {
     fn slot(&self, package: &Arc<Package>) -> Result<Arc<CrateSlot>, RecordError> {
         let address = |slot: &Arc<CrateSlot>| Arc::as_ptr(&slot.package).addr();
         let wanted = Arc::as_ptr(package).addr();
-        {
-            let slots = self.slots.lock();
-            let at = slots.partition_point(|slot| address(slot) < wanted);
-            if let Some(slot) = slots.get(at).filter(|slot| address(slot) == wanted) {
-                // clone: the slot, a refcount.
-                return Ok(Arc::clone(slot));
-            }
+        if let Some(slot) = self.slots.find(|slot| address(slot) == wanted) {
+            // clone: the slot, a refcount.
+            return Ok(Arc::clone(slot));
         }
         let results = self.results(table::crate_name(package))?;
         let verdicts = Verdicts::of(&results);
         // clone: the package, a refcount the slot holds so its address stays this package's.
         let made = Arc::new(CrateSlot { package: Arc::clone(package), results, verdicts });
-        let mut slots = self.slots.lock();
-        let at = slots.partition_point(|slot| address(slot) < wanted);
-        if let Some(slot) = slots.get(at).filter(|slot| address(slot) == wanted) {
-            // Another worker opened it meanwhile: its slot is the crate's, this one is dropped.
-            return Ok(Arc::clone(slot));
-        }
-        slots.insert(at, Arc::clone(&made));
-        Ok(made)
+        let (kept, _) = self.slots.insert_if_absent(made, |a, b| address(a) == address(b));
+        Ok(Arc::clone(kept))
     }
 
     /// Writes the results table of every crate this command ran a new call in: each whole,
@@ -350,13 +561,15 @@ impl<'r> ProcMacros<'r> {
     /// are expanded (and may again: a crate with nothing new since is not written).
     pub fn keep_all(&self) -> Result<KeptAll, RecordError> {
         let mut mark = self.runtime.parts().start();
-        // clone: the slots and tables, a refcount each: no table is written under a lock.
-        use crate::ShareArc;
-        let (slots, tables): (Vec<_>, Vec<_>) = (self.slots.lock().iter().map(ShareArc::share_arc).collect(), self.tables.lock().iter().map(ShareArc::share_arc).collect());
         let mut kept = KeptAll::default();
-        for results in &tables {
-            let verdicts: Vec<&Verdicts> = slots.iter().filter(|slot| Arc::ptr_eq(&slot.results, results)).map(|slot| &slot.verdicts).collect();
-            if let Kept::Written { rows, bytes } = results.keep(self.store, &verdicts)? {
+        for results in self.tables.iter() {
+            let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
+            for slot in self.slots.iter() {
+                if Arc::ptr_eq(&slot.results, results) {
+                    verdicts.push(&slot.verdicts);
+                }
+            }
+            if let Kept::Written { rows, bytes } = results.keep(self.store, verdicts.as_slice())? {
                 kept.tables += 1;
                 kept.rows += rows;
                 kept.bytes += bytes;
@@ -432,7 +645,9 @@ impl<'r> ProcMacros<'r> {
 
     /// The findings so far, taken, with the compiled records the runtime refused.
     pub fn take_findings(&self) -> Vec<Finding> {
-        let mut findings = core::mem::take(&mut *self.findings.lock());
+        let mut findings: Vec<Finding> = Default::default();
+        self.findings.drain_into(|finding| findings.push(finding));
+        findings.reverse();
         findings.extend(self.runtime.take_findings().into_iter().map(Finding::Compiled));
         findings
     }
@@ -470,7 +685,7 @@ impl<'r> ProcMacros<'r> {
     }
 
     fn report(&self, finding: Finding) {
-        self.findings.lock().push(finding);
+        self.findings.push(finding);
     }
 
     /// A call of a patched macro, routed once by the patch's predicate and counted by route:

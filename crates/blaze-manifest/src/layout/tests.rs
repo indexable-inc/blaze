@@ -700,9 +700,12 @@ plain-tool = { workspace = true, artifact = "cdylib", lib = false }
             ("other/src/lib.rs", "pub fn ok() {}\n"),
         ],
     };
+    let alloc = blaze_own::testing::heap().alloc();
     let (units, _) = tree.read("").expect("workspace with artifact deps loads cleanly");
-    let names: std::vec::Vec<&str> = units.members.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(names, ["app", "tool", "other"]);
+    assert_eq!(units.members.len(), 3);
+    assert_eq!(units.members[0].name.as_str(), "app");
+    assert_eq!(units.members[1].name.as_str(), "tool");
+    assert_eq!(units.members[2].name.as_str(), "other");
 
     let app = &units.members[0];
     assert_eq!(app.dependencies.len(), 4);
@@ -714,18 +717,18 @@ plain-tool = { workspace = true, artifact = "cdylib", lib = false }
     assert_eq!(spec.kinds.as_slice(), &[ArtifactKind::Bin]);
     assert!(!spec.lib);
     assert!(spec.target.is_none());
-    assert_eq!(std::format!("{spec}"), "artifact = \"bin\"");
+    assert_eq!(spec.describe_in(alloc).as_str(), "artifact = \"bin\"");
 
     let multi_dep = &app.dependencies[1];
     let multi_spec = multi_dep.artifact.as_ref().expect("multi artifact spec");
     assert_eq!(multi_spec.kinds.len(), 3);
-    assert_eq!(std::format!("{}", multi_spec.kinds[0]), "bin:cli");
+    assert_eq!(multi_spec.kinds[0].describe_in(alloc).as_str(), "bin:cli");
     assert_eq!(multi_spec.kinds[1], ArtifactKind::Cdylib);
     assert_eq!(multi_spec.kinds[2], ArtifactKind::Staticlib);
     assert!(multi_spec.lib);
     assert_eq!(multi_spec.target.as_ref().map(|s| s.as_str()), Some("wasm32-unknown-unknown"));
     assert_eq!(
-        std::format!("{multi_spec}"),
+        multi_spec.describe_in(alloc).as_str(),
         "artifact = [\"bin:cli\", \"cdylib\", \"staticlib\"], lib = true, target = \"wasm32-unknown-unknown\""
     );
 
@@ -761,7 +764,12 @@ plain-tool = { workspace = true, artifact = "cdylib", lib = false }
         ("lib non-bool", "tool = { path = \"../tool\", artifact = \"bin\", lib = \"yes\" }"),
     ];
     for &(label, dep_line) in invalid_cases {
-        let bad_manifest = std::format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dep_line}\n");
+        let mut bad_manifest = blaze_own::String::from_str_in(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+            alloc,
+        );
+        bad_manifest.push_str(dep_line);
+        bad_manifest.push('\n');
         let bad_tree = Tree {
             files: &[
                 ("app/Cargo.toml", bad_manifest.as_str()),
@@ -802,20 +810,23 @@ fn profile_opt_level_settings_overrides_and_inherits() {
     let parse = |text: &str| Profiles::parse(text, ManifestId(0), "Cargo.toml", alloc);
 
     // 1. Defaults when no `[profile]` table is present.
-    let empty = parse("[package]\nname = \"app\"\n").expect("empty profile manifest");
-    assert_eq!(empty.resolve_opt_level("dev", "any"), Ok(OptLevel::Zero));
-    assert_eq!(empty.resolve_opt_level("test", "any"), Ok(OptLevel::Zero));
-    assert_eq!(empty.resolve_opt_level("release", "any"), Ok(OptLevel::Three));
-    assert_eq!(empty.resolve_opt_level("bench", "any"), Ok(OptLevel::Three));
-    assert_eq!(empty.resolve_debug("dev", "any"), Ok(DebugInfo::Full));
-    assert_eq!(empty.resolve_debug("release", "any"), Ok(DebugInfo::None));
-    assert_eq!(empty.resolve_lto("release"), Ok(Lto::ThinLocal));
-    assert_eq!(empty.resolve_overflow_checks("dev", "any"), Ok(true));
-    assert_eq!(empty.resolve_overflow_checks("release", "any"), Ok(false));
-    assert_eq!(empty.resolve_codegen_units("release", "any"), Ok(None));
-    assert_eq!(
-        empty.resolve_opt_level("nonexistent", "any"),
-        Err(UnknownProfileError::UnknownProfile { profile: "nonexistent" })
+    let empty = match parse("[package]\nname = \"app\"\n") {
+        Ok(p) => p,
+        Err(err) => panic!("empty profile manifest: {}", err.describe_in(alloc).as_str()),
+    };
+    assert!(empty.resolve_opt_level("dev", "any") == Ok(OptLevel::Zero));
+    assert!(empty.resolve_opt_level("test", "any") == Ok(OptLevel::Zero));
+    assert!(empty.resolve_opt_level("release", "any") == Ok(OptLevel::Three));
+    assert!(empty.resolve_opt_level("bench", "any") == Ok(OptLevel::Three));
+    assert!(empty.resolve_debug("dev", "any") == Ok(DebugInfo::Full));
+    assert!(empty.resolve_debug("release", "any") == Ok(DebugInfo::None));
+    assert!(empty.resolve_lto("release") == Ok(Lto::ThinLocal));
+    assert!(empty.resolve_overflow_checks("dev", "any") == Ok(true));
+    assert!(empty.resolve_overflow_checks("release", "any") == Ok(false));
+    assert!(empty.resolve_codegen_units("release", "any") == Ok(None));
+    assert!(
+        empty.resolve_opt_level("nonexistent", "any")
+            == Err(UnknownProfileError::UnknownProfile { profile: "nonexistent" })
     );
 
     // 2. All valid `opt-level` forms (`0..=3`, `"0".."3"`, `"s"`, `"z"`), `debug`, `lto`,
@@ -866,69 +877,45 @@ inherits = "release"
 lto = true
 opt-level = 3
 "#;
-    let profiles = parse(FULL).expect("full profiles parse");
+    let profiles = match parse(FULL) {
+        Ok(p) => p,
+        Err(err) => panic!("full profiles parse: {}", err.describe_in(alloc).as_str()),
+    };
 
     // `[profile.dev]` + overrides + workspace member vs dependency scope.
-    assert_eq!(profiles.resolve_opt_level("dev", "foo"), Ok(OptLevel::Two));
-    assert_eq!(profiles.resolve_opt_level("dev", "some-dep"), Ok(OptLevel::Three));
-    assert_eq!(
-        profiles.resolve_opt_level_for("dev", "app", PackageScope::WorkspaceMember),
-        Ok(OptLevel::One)
-    );
-    assert_eq!(
-        profiles.resolve_opt_level_for("dev", "foo", PackageScope::WorkspaceMember),
-        Ok(OptLevel::Two)
-    );
-    assert_eq!(profiles.resolve_debug("dev", "some-dep"), Ok(DebugInfo::None));
-    assert_eq!(
-        profiles.resolve_debug_for("dev", "app", PackageScope::WorkspaceMember),
-        Ok(DebugInfo::Limited)
-    );
-    assert_eq!(profiles.resolve_codegen_units("dev", "foo"), Ok(NonZeroU32::new(1)));
-    assert_eq!(profiles.resolve_codegen_units("dev", "some-dep"), Ok(NonZeroU32::new(16)));
+    assert!(profiles.resolve_opt_level("dev", "foo") == Ok(OptLevel::Two));
+    assert!(profiles.resolve_opt_level("dev", "some-dep") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level_for("dev", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::One));
+    assert!(profiles.resolve_opt_level_for("dev", "foo", PackageScope::WorkspaceMember) == Ok(OptLevel::Two));
+    assert!(profiles.resolve_debug("dev", "some-dep") == Ok(DebugInfo::None));
+    assert!(profiles.resolve_debug_for("dev", "app", PackageScope::WorkspaceMember) == Ok(DebugInfo::Limited));
+    assert!(profiles.resolve_codegen_units("dev", "foo") == Ok(NonZeroU32::new(1)));
+    assert!(profiles.resolve_codegen_units("dev", "some-dep") == Ok(NonZeroU32::new(16)));
 
     // Built-in `test` inherits `dev` automatically!
-    assert_eq!(profiles.resolve_opt_level("test", "foo"), Ok(OptLevel::Two));
-    assert_eq!(profiles.resolve_opt_level("test", "some-dep"), Ok(OptLevel::Three));
-    assert_eq!(
-        profiles.resolve_opt_level_for("test", "app", PackageScope::WorkspaceMember),
-        Ok(OptLevel::One)
-    );
+    assert!(profiles.resolve_opt_level("test", "foo") == Ok(OptLevel::Two));
+    assert!(profiles.resolve_opt_level("test", "some-dep") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level_for("test", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::One));
 
     // `[profile.release]` + `"s"` / `"z"` / `"3"` + built-in `bench`.
-    assert_eq!(profiles.resolve_opt_level("release", "hot-crate"), Ok(OptLevel::Three));
-    assert_eq!(profiles.resolve_opt_level("release", "other-dep"), Ok(OptLevel::MinSize));
-    assert_eq!(
-        profiles.resolve_opt_level_for("release", "app", PackageScope::WorkspaceMember),
-        Ok(OptLevel::Size)
-    );
-    assert_eq!(profiles.resolve_lto("release"), Ok(Lto::Thin));
-    assert_eq!(profiles.resolve_debug("release", "app"), Ok(DebugInfo::LineTablesOnly));
-    assert_eq!(profiles.resolve_opt_level("bench", "other-dep"), Ok(OptLevel::MinSize));
+    assert!(profiles.resolve_opt_level("release", "hot-crate") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level("release", "other-dep") == Ok(OptLevel::MinSize));
+    assert!(profiles.resolve_opt_level_for("release", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Size));
+    assert!(profiles.resolve_lto("release") == Ok(Lto::Thin));
+    assert!(profiles.resolve_debug("release", "app") == Ok(DebugInfo::LineTablesOnly));
+    assert!(profiles.resolve_opt_level("bench", "other-dep") == Ok(OptLevel::MinSize));
 
     // Multi-level `inherits`: `fast-dev-child -> fast-dev -> dev`.
-    assert_eq!(profiles.resolve_opt_level("fast-dev", "bar"), Ok(OptLevel::One));
-    assert_eq!(profiles.resolve_opt_level("fast-dev", "foo"), Ok(OptLevel::Two));
-    assert_eq!(profiles.resolve_opt_level("fast-dev", "dep"), Ok(OptLevel::Three));
-    assert_eq!(
-        profiles.resolve_opt_level_for("fast-dev", "app", PackageScope::WorkspaceMember),
-        Ok(OptLevel::Zero)
-    );
-    assert_eq!(profiles.resolve_lto("fast-dev"), Ok(Lto::Off));
-    assert_eq!(profiles.resolve_opt_level("fast-dev-child", "bar"), Ok(OptLevel::One));
-    assert_eq!(
-        profiles.resolve_opt_level_for("fast-dev-child", "app", PackageScope::WorkspaceMember),
-        Ok(OptLevel::Zero)
-    );
-    assert_eq!(
-        profiles.resolve_debug_for("fast-dev-child", "app", PackageScope::WorkspaceMember),
-        Ok(DebugInfo::None)
-    );
-    assert_eq!(profiles.resolve_lto("release-fat"), Ok(Lto::Fat));
-    assert_eq!(
-        profiles.resolve_opt_level_for("release-fat", "app", PackageScope::WorkspaceMember),
-        Ok(OptLevel::Three)
-    );
+    assert!(profiles.resolve_opt_level("fast-dev", "bar") == Ok(OptLevel::One));
+    assert!(profiles.resolve_opt_level("fast-dev", "foo") == Ok(OptLevel::Two));
+    assert!(profiles.resolve_opt_level("fast-dev", "dep") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level_for("fast-dev", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero));
+    assert!(profiles.resolve_lto("fast-dev") == Ok(Lto::Off));
+    assert!(profiles.resolve_opt_level("fast-dev-child", "bar") == Ok(OptLevel::One));
+    assert!(profiles.resolve_opt_level_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero));
+    assert!(profiles.resolve_debug_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(DebugInfo::None));
+    assert!(profiles.resolve_lto("release-fat") == Ok(Lto::Fat));
+    assert!(profiles.resolve_opt_level_for("release-fat", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Three));
 
     // 3. Loud refusals for invalid values, bad inherits, cycles, and forbidden package keys.
     assert!(matches!(parse("[profile.dev]\nopt-level = 4\n"), Err(ProfileError::InvalidOptLevel { .. })));

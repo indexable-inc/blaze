@@ -1169,7 +1169,7 @@ pub enum InteriorIs {
 
 /// Result of checking whether a callee may be called from a `const` context in a body
 /// (`Question::ConstCall`, `rules/const_check.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConstCallStatus {
     /// Allowed: `callee` is a `const fn`, tuple constructor, const intrinsic, or panic entry, and
     /// either const-stable or its `#[rustc_const_unstable]` feature is enabled for this caller.
@@ -1685,7 +1685,7 @@ fn hash_of(domain: &str, v: &impl ContentHash) -> u64 {
 }
 
 /// A handle of a record into its table: a term or a list of terms.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) enum Root {
     Ty(PTy),
     List(List),

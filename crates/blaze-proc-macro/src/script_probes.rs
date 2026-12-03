@@ -17,9 +17,13 @@
 //! new front end, a new list of implemented features or new target definitions run the
 //! scripts that probe again (rule 21).
 
-use std::sync::Arc;
-
-use blaze_core::lock::Lock;
+use std::{
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicPtr, AtomicUsize, Ordering},
+    },
+};
 
 use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
 use blaze_build_script::probe_ask::Snippet;
@@ -92,22 +96,45 @@ impl ProbeStore for DirStore {
     }
 }
 
+struct ProbeRow {
+    key: ProbeKey,
+    bytes: Vec<u8>,
+    next: *mut ProbeRow,
+}
+
 /// Answers held in memory, for a run without a store folder and for tests; [`Self::len`] is
 /// how many records were written.
 pub struct MemProbeStore {
-    rows: Lock<Vec<(ProbeKey, Vec<u8>)>>,
+    head: AtomicPtr<ProbeRow>,
+    count: AtomicUsize,
 }
+
+// SAFETY: `ProbeRow` owns `(ProbeKey, Vec<u8>)` and moves across threads via Acquire/Release CAS.
+unsafe impl Send for MemProbeStore {}
+// SAFETY: Published nodes are immutable until `Drop` frees them under exclusive `&mut self`.
+unsafe impl Sync for MemProbeStore {}
 
 impl Default for MemProbeStore {
     fn default() -> Self {
-        Self { rows: Lock::new("proc_macro.probe_store", Vec::new()) }
+        Self { head: AtomicPtr::new(ptr::null_mut()), count: AtomicUsize::new(0) }
+    }
+}
+
+impl Drop for MemProbeStore {
+    fn drop(&mut self) {
+        let mut cur = *self.head.get_mut();
+        while !cur.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive ownership; every node came from `Box::into_raw`.
+            let row = unsafe { Box::from_raw(cur) };
+            cur = row.next;
+        }
     }
 }
 
 impl MemProbeStore {
     /// How many records are held.
     pub fn len(&self) -> usize {
-        self.rows.lock().len()
+        self.count.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -117,22 +144,49 @@ impl MemProbeStore {
 
 impl ProbeStore for MemProbeStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError> {
-        let rows = self.rows.lock();
-        Ok(rows.iter().find(|(have, _)| have == key).map(|(_, bytes)| {
-            let mut out = AVec::with_capacity_in(bytes.len(), alloc);
-            out.extend_from_slice(bytes);
-            out
-        }))
+        let mut cur = self.head.load(Ordering::Acquire);
+        while !cur.is_null() {
+            // SAFETY: Published nodes live until `self` is dropped.
+            let row = unsafe { &*cur };
+            if row.key == *key {
+                let mut out = AVec::with_capacity_in(row.bytes.len(), alloc);
+                out.extend_from_slice(&row.bytes);
+                return Ok(Some(out));
+            }
+            cur = row.next;
+        }
+        Ok(None)
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError> {
-        let mut rows = self.rows.lock();
-        match rows.iter().find(|(have, _)| have == key) {
-            Some((_, held)) if held[..] == *bytes => Ok(()),
-            Some(_) => Err(ProbeStoreError::Twice(*key)),
-            None => {
-                rows.push((*key, bytes.to_vec()));
-                Ok(())
+        let node = Box::into_raw(Box::new(ProbeRow {
+            key: *key,
+            bytes: bytes.to_vec(),
+            next: ptr::null_mut(),
+        }));
+        let mut checked_to: *mut ProbeRow = ptr::null_mut();
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            let mut cur = head;
+            while cur != checked_to {
+                // SAFETY: Published nodes in `head..checked_to` live until `self` drops.
+                let row = unsafe { &*cur };
+                if row.key == *key {
+                    let equal = row.bytes.as_slice() == bytes;
+                    // SAFETY: `node` was never published; reclaim it here.
+                    drop(unsafe { Box::from_raw(node) });
+                    return if equal { Ok(()) } else { Err(ProbeStoreError::Twice(*key)) };
+                }
+                cur = row.next;
+            }
+            // SAFETY: `node` is unlinked and exclusively owned here.
+            unsafe { (*node).next = head };
+            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.count.fetch_add(1, Ordering::Release);
+                    return Ok(());
+                }
+                Err(_) => checked_to = head,
             }
         }
     }

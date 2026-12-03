@@ -43,10 +43,10 @@ use core::net::{IpAddr, SocketAddr};
 
 use blaze_git_fetch::PktWhy;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String, Vec, VecDeque};
+use blaze_own::{Alloc, Box, FixedString, Int as _, String, Vec, VecDeque};
 use blaze_text::{Put, Show, Writes as _};
 
-use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo};
+use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo, fixed_truncate};
 use crate::index::request;
 use crate::local::{self, AdoptRefused, Miss, Try};
 use crate::pack::{Fixed, Sink};
@@ -139,46 +139,45 @@ pub enum Method {
 
 /// Download origin and optional credentials for registry `.crate` downloads (issue #315).
 ///
-/// `Debug` is guaranteed secret-free because [`ResolvedCredential`] redacts its [`AuthToken`].
-#[derive(Debug)]
-pub struct CrateOrigin<'a> {
+/// [`blaze_text::DebugForm`] is guaranteed secret-free because [`AuthToken`] redacts itself.
+pub struct CrateOrigin {
     /// Human-readable registry name (e.g. `"my-private"`, `"crates-io"`), used in 401 errors.
-    pub registry: String<Alloc<'a>>,
+    pub registry: FixedString<128>,
     /// Sparse index URL (e.g. `"sparse+https://registry.example.com/index/"`).
-    pub index_url: String<Alloc<'a>>,
+    pub index_url: FixedString<512>,
     /// `dl` template from the registry's `config.json` (expanded via [`request::crate_url_in`]).
-    pub dl: String<Alloc<'a>>,
+    pub dl: FixedString<512>,
     /// Whether `config.json` declared `"auth-required": true`.
     pub auth_required: bool,
     /// Resolved credential, sent when [`request::should_authenticate`] holds.
-    pub credential: Option<ResolvedCredential<'a>>,
+    pub credential: Option<ResolvedCredential>,
     /// Description of credential sources checked when `credential` is `None`.
-    pub checked_sources: String<Alloc<'a>>,
+    pub checked_sources: FixedString<256>,
 }
 
-impl<'a> CrateOrigin<'a> {
+impl CrateOrigin {
     /// Builds a [`CrateOrigin`] from a registry's `config.json` `dl` template, `auth_required`,
     /// and credential resolution [`ResolveOutcome`].
     pub fn from_outcome(
         index_url: &str,
         dl: &str,
         auth_required: bool,
-        outcome: ResolveOutcome<'a>,
-        alloc: Alloc<'a>,
-    ) -> CrateOrigin<'a> {
+        outcome: ResolveOutcome,
+        _alloc: Alloc<'_>,
+    ) -> CrateOrigin {
         match outcome {
             ResolveOutcome::Found(cred) => CrateOrigin {
-                registry: String::from_str_in(cred.registry.as_str(), alloc),
-                index_url: String::from_str_in(index_url, alloc),
-                dl: String::from_str_in(dl, alloc),
+                registry: cred.registry,
+                index_url: fixed_truncate(index_url),
+                dl: fixed_truncate(dl),
                 auth_required,
                 credential: Some(cred),
-                checked_sources: String::new_in(alloc),
+                checked_sources: FixedString::new(),
             },
             ResolveOutcome::Missing { registry, checked_sources } => CrateOrigin {
                 registry,
-                index_url: String::from_str_in(index_url, alloc),
-                dl: String::from_str_in(dl, alloc),
+                index_url: fixed_truncate(index_url),
+                dl: fixed_truncate(dl),
                 auth_required,
                 credential: None,
                 checked_sources,
@@ -188,7 +187,6 @@ impl<'a> CrateOrigin<'a> {
 }
 
 /// What the machine asks its driver to do.
-#[derive(Debug)]
 pub enum Effect<'a> {
     /// Whether the store holds `key`: answer with [`Machine::looked`].
     Lookup { unit: u32, key: ContentId },
@@ -203,7 +201,7 @@ pub enum Effect<'a> {
         method: Method,
         url: String<Alloc<'a>>,
         headers: &'static [(&'static str, &'static str)],
-        authorization: Option<AuthToken<'a>>,
+        authorization: Option<Box<AuthToken, Alloc<'a>>>,
         body: Vec<u8, Alloc<'a>>,
         most: u64,
         deadline_ns: u64,
@@ -472,10 +470,10 @@ pub struct Machine<'p, 'l, 'a> {
     limits: Limits,
     /// Optional per-unit registry download origin and credentials (for private/auth-required
     /// sparse registries).
-    crate_origins: Vec<Option<CrateOrigin<'a>>, Alloc<'a>>,
+    crate_origins: Vec<Option<Box<CrateOrigin, Alloc<'a>>>, Alloc<'a>>,
     /// Optional default registry download origin and credentials applied to any crate unit
     /// without a per-unit entry in `crate_origins`.
-    default_crate_origin: Option<CrateOrigin<'a>>,
+    default_crate_origin: Option<Box<CrateOrigin, Alloc<'a>>>,
     /// Structured secret-free 401 diagnostic for units that received HTTP 401.
     unauthorized: Vec<Option<UnauthorizedInfo>, Alloc<'a>>,
     /// Units wanted and not yet looked up, in the order wanted.
@@ -585,31 +583,30 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     }
 
     /// Configures a per-unit registry download origin and optional credentials for `unit`.
-    pub fn set_crate_origin(&mut self, unit: u32, origin: CrateOrigin<'a>) {
-        if let Ok(idx) = usize::try_from(unit)
-            && let Some(slot) = self.crate_origins.get_mut(idx)
-        {
-            *slot = Some(origin);
+    pub fn set_crate_origin(&mut self, unit: u32, origin: CrateOrigin) {
+        let idx = unit.widen_to::<usize>();
+        if let Some(slot) = self.crate_origins.get_mut(idx) {
+            *slot = Some(Box::new_in(origin, self.alloc));
         }
     }
 
     /// Configures a default registry download origin and optional credentials used for any crate
     /// unit without a per-unit override in [`Machine::set_crate_origin`].
-    pub fn set_default_crate_origin(&mut self, origin: CrateOrigin<'a>) {
-        self.default_crate_origin = Some(origin);
+    pub fn set_default_crate_origin(&mut self, origin: CrateOrigin) {
+        self.default_crate_origin = Some(Box::new_in(origin, self.alloc));
     }
 
     /// Structured, secret-free 401 diagnostic for `unit` when its request received HTTP 401.
     pub fn unauthorized(&self, unit: u32) -> Option<&UnauthorizedInfo> {
-        let idx = usize::try_from(unit).ok()?;
+        let idx = unit.widen_to::<usize>();
         self.unauthorized.get(idx)?.as_ref()
     }
 
-    fn origin_for(&self, idx: usize) -> Option<&CrateOrigin<'a>> {
+    fn origin_for(&self, idx: usize) -> Option<&CrateOrigin> {
         self.crate_origins
             .get(idx)
-            .and_then(Option::as_ref)
-            .or(self.default_crate_origin.as_ref())
+            .and_then(|o| o.as_deref())
+            .or(self.default_crate_origin.as_deref())
     }
 
     fn is_private_or_authenticated(&self, idx: usize) -> bool {
@@ -1401,12 +1398,12 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             unreachable!("only a ready unit is queued")
         };
         let alloc = self.alloc;
-        let idx = unit as usize;
+        let idx = unit.widen_to::<usize>();
         let mut url = String::new_in(alloc);
         let mut body = Vec::new_in(alloc);
-        let mut authorization: Option<AuthToken<'a>> = None;
-        let (method, headers): (Method, &'static [(&'static str, &'static str)]) = match (&self.units[idx], step) {
-            (Unit::Crate { name, version, sha256, .. }, _) => {
+        let mut authorization: Option<Box<AuthToken, Alloc<'a>>> = None;
+        let (method, headers): (Method, &'static [(&'static str, &'static str)]) = match (self.units.get(idx), step) {
+            (Some(Unit::Crate { name, version, sha256, .. }), _) => {
                 if let Some(origin) = self.origin_for(idx) {
                     if request::crate_url_in(origin.dl.as_str(), name, version.as_str(), sha256, &mut url).is_err() {
                         url.clear();
@@ -1420,33 +1417,36 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                         )
                         && let Some(cred) = origin.credential.as_ref()
                     {
-                        authorization = Some(cred.token.clone_in(alloc));
+                        authorization = Some(Box::new_in(cred.token.clone_in(alloc), alloc));
                     }
                 } else {
                     url.str(CRATES).str(name).str("/").str(name).str("-").str(version).str(".crate");
                 }
                 (Method::Get, &[])
             }
-            (Unit::Git { repo, .. }, Step::Advert) => {
+            (Some(Unit::Git { repo, .. }), Step::Advert) => {
                 url.str(repo.trim_end_matches('/')).str("/info/refs?service=git-upload-pack");
                 (Method::Get, &ADVERTISE)
             }
-            (Unit::Git { repo, commit, .. }, _) => {
+            (Some(Unit::Git { repo, commit, .. }), _) => {
                 url.str(repo.trim_end_matches('/')).str("/git-upload-pack");
                 blaze_git_fetch::fetch_request(*commit, 1, &mut body).expect("a fetch request of one commit fits any limit");
                 (Method::Post, &UPLOAD)
             }
+            (None, _) => (Method::Get, &[]),
         };
         let token_sent = authorization.is_some();
         let deadline = now.saturating_add(self.limits.ask_ns);
         let most = self.next_most(unit);
         self.hold(most);
-        let state = &mut self.states[idx];
-        state.most = most;
-        state.seq += 1;
-        state.token_sent = token_sent;
-        state.phase = Phase::Asked { step, seq: state.seq, deadline };
-        let ask = Ask { unit, seq: state.seq };
+        let mut ask = Ask { unit, seq: 0 };
+        if let Some(state) = self.states.get_mut(idx) {
+            state.most = most;
+            state.seq += 1;
+            state.token_sent = token_sent;
+            state.phase = Phase::Asked { step, seq: state.seq, deadline };
+            ask = Ask { unit, seq: state.seq };
+        }
         self.asked.push(unit);
         Effect::Http {
             ask,
@@ -1581,5 +1581,55 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         self.outcomes[unit as usize] = outcome;
         self.left -= 1;
         self.settled += 1;
+    }
+}
+
+#[cfg(test)]
+mod test_debug {
+    use core::fmt;
+
+    use super::*;
+
+    impl fmt::Debug for Effect<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Effect::Lookup { unit, key } => f.debug_struct("Lookup").field("unit", unit).field("key", key).finish(),
+                Effect::Http {
+                    ask,
+                    method,
+                    url,
+                    headers,
+                    authorization,
+                    body,
+                    most,
+                    deadline_ns,
+                    https_only,
+                    redirects,
+                } => f
+                    .debug_struct("Http")
+                    .field("ask", ask)
+                    .field("method", method)
+                    .field("url", &url.as_str())
+                    .field("headers", headers)
+                    .field("authorization", &authorization.as_deref())
+                    .field("body_len", &body.len())
+                    .field("most", most)
+                    .field("deadline_ns", deadline_ns)
+                    .field("https_only", https_only)
+                    .field("redirects", redirects)
+                    .finish(),
+                Effect::PeerProbe { nonce, hashes } => {
+                    f.debug_struct("PeerProbe").field("nonce", nonce).field("hashes_len", &hashes.len()).finish()
+                }
+                Effect::Cancel { ask } => f.debug_struct("Cancel").field("ask", ask).finish(),
+                Effect::Put { unit, key, record } => {
+                    f.debug_struct("Put").field("unit", unit).field("key", key).field("record_len", &record.len()).finish()
+                }
+                Effect::Reserve { unit, key, room } => {
+                    f.debug_struct("Reserve").field("unit", unit).field("key", key).field("room", room).finish()
+                }
+                Effect::Local { unit } => f.debug_struct("Local").field("unit", unit).finish(),
+            }
+        }
     }
 }

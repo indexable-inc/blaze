@@ -601,7 +601,10 @@ impl<'f> Scripts<'f> {
             || crate::sdk::resolve_linux_host_sysroot(&env.linux_sysroot_env, frame),
         );
         let native_opts = match native_sdk {
-            Err(refused) => Err(said(frame, format_args!("{}", blaze_text::Shown(&refused)))),
+            Err(refused) => {
+                let text = blaze_text::text_in(frame, |out| blaze_text::Writes::show(out, &refused));
+                Err(crate::work::held_str(text.as_str(), frame))
+            }
             Ok(resolved) => {
                 let shelf_ready = blaze_proc_macro::clang_shelf::ensure_clang_shelf(
                     blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
@@ -672,7 +675,7 @@ impl<'f> Scripts<'f> {
             blaze_proc_macro::clang_shelf::resolve_shelf_paths("", host),
             Ok(paths) if matches!(paths.sysroot, blaze_build_script::toolchain::Sysroot::MacosSdk)
         );
-        let no_sdk = is_macos_sysroot && env.sdk.is_err();
+        let no_sdk = env.sdk.is_err() && is_macos_sysroot;
         let c_probes = match probes.c_probes(cx) {
             Ok(Some(c_probes)) => c_probes,
             Ok(None) => return Err(SetupError::NoHome),

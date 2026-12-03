@@ -58,7 +58,7 @@ blaze-emit	528
 blaze-engine	106
 blaze-expand	284
 blaze-export	324
-blaze-fetch	191
+blaze-fetch	188
 blaze-file-items	111
 blaze-flow	343
 blaze-flow-lower	435
@@ -113,7 +113,7 @@ blaze-remote	313
 blaze-report	147
 blaze-rng	3
 blaze-run	134
-blaze-scope	924
+blaze-scope	922
 blaze-screen	12
 blaze-script	11
 blaze-sh	145

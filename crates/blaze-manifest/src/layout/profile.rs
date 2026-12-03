@@ -16,7 +16,6 @@
 //! - Profiles in a member's manifest are not read (Cargo: "profiles ... are only read from the
 //!   root of the workspace").
 
-use core::fmt;
 use core::num::NonZeroU32;
 
 use blaze_own::{Alloc, SortedMap, String, Vec};
@@ -26,7 +25,7 @@ use super::{LayoutError, ManifestId, Span, Text};
 
 /// A built-in root profile a command builds with: `run` and `test` take `Dev`, `export` takes
 /// `Release`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinProfile {
     Dev,
     Release,
@@ -72,7 +71,7 @@ impl BuiltinProfile {
 }
 
 /// Typed `opt-level` setting (`0 | 1 | 2 | 3 | "0" | "1" | "2" | "3" | "s" | "z"`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OptLevel {
     Zero,
     One,
@@ -120,15 +119,9 @@ impl OptLevel {
     }
 }
 
-impl fmt::Display for OptLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Typed `debug` setting (`false | 0 | "none"`, `"line-directives-only"`, `"line-tables-only"`,
 /// `1 | "limited"`, `true | 2 | "full"`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DebugInfo {
     None,
     LineDirectivesOnly,
@@ -138,7 +131,7 @@ pub enum DebugInfo {
 }
 
 /// Typed `lto` setting (`"off"`, `false` -> thin-local, `"thin"`, `true | "fat"` -> fat).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lto {
     Off,
     ThinLocal,
@@ -149,14 +142,14 @@ pub enum Lto {
 /// Whether a package being resolved is an external/dependency package or a workspace member.
 /// Cargo applies `[profile.<name>.package."*"]` to non-workspace-member dependencies, whereas
 /// named `[profile.<name>.package.<pkg>]` overrides apply to any matching package.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackageScope {
     Dependency,
     WorkspaceMember,
 }
 
 /// Per-package override settings under `[profile.<name>.package.<spec>]`.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct PackageProfile {
     pub opt_level: Option<OptLevel>,
     pub debug: Option<DebugInfo>,
@@ -165,7 +158,7 @@ pub struct PackageProfile {
 }
 
 /// One `[profile.<name>]` table as parsed from the workspace root manifest.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProfileTable<'a> {
     pub name: Text<'a>,
     pub inherits: Option<Text<'a>>,
@@ -182,7 +175,6 @@ pub struct ProfileTable<'a> {
 }
 
 /// Why parsing or validating `[profile.*]` tables failed.
-#[derive(Debug)]
 pub enum ProfileError<'a> {
     /// The manifest is no TOML, or a table/value has the wrong TOML type.
     Layout(LayoutError<'a>),
@@ -208,121 +200,133 @@ pub enum ProfileError<'a> {
     EmptyPackageSpec { manifest: Text<'a>, profile: Text<'a>, at: Span },
 }
 
-impl fmt::Display for ProfileError<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let at = |f: &mut fmt::Formatter<'_>, manifest: &Text<'_>, span: &Span| {
-            write!(f, "{} bytes {}..{}: ", manifest.as_str(), span.start, span.end)
+impl ProfileError<'_> {
+    /// Renders this profile error as text in `alloc`.
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+        let prefix = |manifest: &Text<'_>, span: &Span| {
+            blaze_own::format_in!(alloc, "{} bytes {}..{}: ", manifest.as_str(), span.start, span.end)
         };
-        let key_prefix = |f: &mut fmt::Formatter<'_>, profile: &Text<'_>, package: Option<&Text<'_>>| match package {
-            Some(pkg) => write!(f, "profile.{}.package.{}", profile.as_str(), pkg.as_str()),
-            None => write!(f, "profile.{}", profile.as_str()),
+        let push_key_prefix = |out: &mut Text<'b>, profile: &Text<'_>, package: Option<&Text<'_>>| {
+            out.push_str("profile.");
+            out.push_str(profile.as_str());
+            if let Some(pkg) = package {
+                out.push_str(".package.");
+                out.push_str(pkg.as_str());
+            }
         };
         match self {
-            ProfileError::Layout(error) => write!(f, "{error}"),
+            ProfileError::Layout(error) => blaze_own::format_in!(alloc, "{error}"),
             ProfileError::InvalidOptLevel { manifest, profile, package, written, at: span } => {
-                at(f, manifest, span)?;
-                f.write_str("`")?;
-                key_prefix(f, profile, package.as_ref())?;
-                write!(
-                    f,
-                    ".opt-level = {}` is invalid: expected `0`, `1`, `2`, `3`, `\"s\"`, or `\"z\"`",
-                    written.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push('`');
+                push_key_prefix(&mut out, profile, package.as_ref());
+                out.push_str(".opt-level = ");
+                out.push_str(written.as_str());
+                out.push_str("` is invalid: expected `0`, `1`, `2`, `3`, `\"s\"`, or `\"z\"`");
+                out
             }
             ProfileError::InvalidDebug { manifest, profile, package, written, at: span } => {
-                at(f, manifest, span)?;
-                f.write_str("`")?;
-                key_prefix(f, profile, package.as_ref())?;
-                write!(
-                    f,
-                    ".debug = {}` is invalid: expected `bool`, `0..=2`, `\"none\"`, `\"line-directives-only\"`, `\"line-tables-only\"`, `\"limited\"`, or `\"full\"`",
-                    written.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push('`');
+                push_key_prefix(&mut out, profile, package.as_ref());
+                out.push_str(".debug = ");
+                out.push_str(written.as_str());
+                out.push_str("` is invalid: expected `bool`, `0..=2`, `\"none\"`, `\"line-directives-only\"`, `\"line-tables-only\"`, `\"limited\"`, or `\"full\"`");
+                out
             }
             ProfileError::InvalidLto { manifest, profile, written, at: span } => {
-                at(f, manifest, span)?;
-                write!(
-                    f,
-                    "`profile.{}.lto = {}` is invalid: expected `bool`, `\"off\"`, `\"thin\"`, or `\"fat\"`",
-                    profile.as_str(),
-                    written.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str(".lto = ");
+                out.push_str(written.as_str());
+                out.push_str("` is invalid: expected `bool`, `\"off\"`, `\"thin\"`, or `\"fat\"`");
+                out
             }
             ProfileError::InvalidCodegenUnits { manifest, profile, package, written, at: span } => {
-                at(f, manifest, span)?;
-                f.write_str("`")?;
-                key_prefix(f, profile, package.as_ref())?;
-                write!(f, ".codegen-units = {written}` is invalid: expected an integer in `1..={}`", u32::MAX)
+                let mut out = prefix(manifest, span);
+                out.push('`');
+                push_key_prefix(&mut out, profile, package.as_ref());
+                let tail = blaze_own::format_in!(alloc, ".codegen-units = {written}` is invalid: expected an integer in `1..={}`", u32::MAX);
+                out.push_str(tail.as_str());
+                out
             }
             ProfileError::InheritsInRoot { manifest, profile, at: span } => {
-                at(f, manifest, span)?;
-                write!(
-                    f,
-                    "`profile.{}.inherits`: `{}` is a root profile and inherits from none",
-                    profile.as_str(),
-                    profile.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str(".inherits`: `");
+                out.push_str(profile.as_str());
+                out.push_str("` is a root profile and inherits from none");
+                out
             }
             ProfileError::MissingInherits { manifest, profile, at: span } => {
-                at(f, manifest, span)?;
-                write!(
-                    f,
-                    "`profile.{}`: custom profiles must specify `inherits`",
-                    profile.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str("`: custom profiles must specify `inherits`");
+                out
             }
             ProfileError::UnknownInherits { manifest, profile, target, at: span } => {
-                at(f, manifest, span)?;
-                write!(
-                    f,
-                    "`profile.{}.inherits = \"{}\"` names an unknown profile",
-                    profile.as_str(),
-                    target.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str(".inherits = \"");
+                out.push_str(target.as_str());
+                out.push_str("\"` names an unknown profile");
+                out
             }
             ProfileError::InheritsCycle { manifest, profile, at: span } => {
-                at(f, manifest, span)?;
-                write!(f, "`profile.{}.inherits` forms a cycle", profile.as_str())
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str(".inherits` forms a cycle");
+                out
             }
             ProfileError::ForbiddenInPackageOverride { manifest, profile, package, key, at: span } => {
-                at(f, manifest, span)?;
-                write!(
-                    f,
-                    "`profile.{}.package.{}.{key}` may not be set in a package override",
-                    profile.as_str(),
-                    package.as_str()
-                )
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str(".package.");
+                out.push_str(package.as_str());
+                out.push('.');
+                out.push_str(key);
+                out.push_str("` may not be set in a package override");
+                out
             }
             ProfileError::EmptyPackageSpec { manifest, profile, at: span } => {
-                at(f, manifest, span)?;
-                write!(f, "`profile.{}.package.\"\"`: package override key must not be empty", profile.as_str())
+                let mut out = prefix(manifest, span);
+                out.push_str("`profile.");
+                out.push_str(profile.as_str());
+                out.push_str(".package.\"\"`: package override key must not be empty");
+                out
             }
         }
     }
 }
 
-impl core::error::Error for ProfileError<'_> {}
-
 /// Why resolving a profile on a validated [`Profiles`] failed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum UnknownProfileError<'p> {
     UnknownProfile { profile: &'p str },
 }
 
-impl fmt::Display for UnknownProfileError<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl UnknownProfileError<'_> {
+    /// Renders this lookup error as text in `alloc`.
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
         match self {
             UnknownProfileError::UnknownProfile { profile } => {
-                write!(f, "unknown profile `{profile}`: not a built-in profile (`dev`, `release`, `test`, `bench`) or defined under `[profile]`")
+                let mut out = String::from_str_in("unknown profile `", alloc);
+                out.push_str(profile);
+                out.push_str("`: not a built-in profile (`dev`, `release`, `test`, `bench`) or defined under `[profile]`");
+                out
             }
         }
     }
 }
 
-impl core::error::Error for UnknownProfileError<'_> {}
-
 /// All `[profile.*]` tables parsed and validated from a workspace root manifest.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Profiles<'a> {
     tables: SortedMap<Text<'a>, ProfileTable<'a>, Alloc<'a>>,
 }
@@ -902,18 +906,18 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
                 kind: "a positive integer (`>= 1`)",
             }));
         };
-        if let Ok(u) = u32::try_from(n)
-            && let Some(nz) = NonZeroU32::new(u)
-        {
-            return Ok(nz);
-        }
-        Err(ProfileError::InvalidCodegenUnits {
+        let invalid = || ProfileError::InvalidCodegenUnits {
             manifest: self.manifest(),
             profile: self.text(profile),
             package: package.map(|p| self.text(p)),
             written: n,
             at,
-        })
+        };
+        let u = match u32::try_from(n) {
+            Ok(u) => u,
+            Err(_) => return Err(invalid()),
+        };
+        NonZeroU32::new(u).ok_or_else(invalid)
     }
 }
 

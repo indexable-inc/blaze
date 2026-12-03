@@ -154,15 +154,15 @@ pub struct Fx {
     /// permissive.
     const_strict: bool,
     /// Functions marked `const fn` in this fixture (`Fx::set_const_fn`).
-    const_fns: Vec<ItemKey>,
+    const_fns: blaze_own::Vec<ItemKey, Alloc<'static>>,
     /// Functions explicitly marked non-`const` in this fixture (`Fx::set_non_const_fn`).
-    non_const_fns: Vec<ItemKey>,
+    non_const_fns: blaze_own::Vec<ItemKey, Alloc<'static>>,
     /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` entries on callees.
-    const_unstable: Vec<(ItemKey, Name, Option<Name>)>,
+    const_unstable: blaze_own::Vec<(ItemKey, Name, Option<Name>), Alloc<'static>>,
     /// `#[rustc_allow_const_fn_unstable(..)]` entries on caller `const fn`s.
-    allow_const_fn_unstable: Vec<(ItemKey, Name)>,
+    allow_const_fn_unstable: blaze_own::Vec<(ItemKey, Name), Alloc<'static>>,
     /// Crate-level `#![feature(..)]` names enabled in this fixture.
-    crate_features: Vec<Name>,
+    crate_features: blaze_own::Vec<Name, Alloc<'static>>,
     /// Whether this fixture crate enables `#![feature(staged_api)]`.
     staged_api: bool,
 }
@@ -207,8 +207,9 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
 
 impl Fx {
     pub fn new() -> Fx {
+        let alloc = blaze_own::testing::heap().alloc();
         Fx {
-            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
+            t: PortableTys::new_in(alloc),
             next: 0x5157_0000,
             names: Vec::new(),
             withheld: Vec::new(),
@@ -244,11 +245,11 @@ impl Fx {
             fn_return_region: Vec::new(),
             hidden_members: Vec::new(),
             const_strict: false,
-            const_fns: Vec::new(),
-            non_const_fns: Vec::new(),
-            const_unstable: Vec::new(),
-            allow_const_fn_unstable: Vec::new(),
-            crate_features: Vec::new(),
+            const_fns: blaze_own::Vec::new_in(alloc),
+            non_const_fns: blaze_own::Vec::new_in(alloc),
+            const_unstable: blaze_own::Vec::new_in(alloc),
+            allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
+            crate_features: blaze_own::Vec::new_in(alloc),
             staged_api: false,
         }
     }

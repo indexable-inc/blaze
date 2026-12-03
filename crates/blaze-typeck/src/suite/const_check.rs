@@ -9,8 +9,6 @@
 //! - `#[rustc_do_not_const_check]` exemption;
 //! - `Question::ConstCall` recorded in the body's read list (rule 21).
 
-use std::vec::Vec;
-
 use super::check_body;
 use crate::body::{Expr, IntSuffix};
 use crate::diag::{Because, ConstCallOp, DiagCode};
@@ -39,15 +37,15 @@ struct Env {
 fn base_world() -> Env {
     let mut fx = Fx::new();
     fx.set_const_strict(true);
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
     fx.lang(LangItem::Sized, sized);
     let u32_ = fx.u32();
 
-    let non_const = fx.func("non_const", 0, &[], u32_, Vec::new());
-    let const_helper = fx.func("const_helper", 0, &[], u32_, Vec::new());
+    let non_const = fx.func("non_const", 0, &[], u32_, Default::default());
+    let const_helper = fx.func("const_helper", 0, &[], u32_, Default::default());
     fx.set_const_fn(const_helper);
 
-    let unstable_fn = fx.func("unstable_fn", 0, &[], u32_, Vec::new());
+    let unstable_fn = fx.func("unstable_fn", 0, &[], u32_, Default::default());
     fx.set_const_fn(unstable_fn);
     fx.set_const_unstable(unstable_fn, "foo", Some("bar"));
 
@@ -55,25 +53,25 @@ fn base_world() -> Env {
     fx.use_path("Pair", Def::Ctor { adt: pair_adt, variant: 0, kind: CtorKind::Tuple });
 
     let pair_ty = fx.adt(pair_adt, &[]);
-    let imp = fx.imp("impl Pair", 0, pair_ty, None, &[], Vec::new());
+    let imp = fx.imp("impl Pair", 0, pair_ty, None, &[], Default::default());
     let method_const = fx.impl_fn(imp, "get_const", true, &[pair_ty], u32_);
     fx.set_const_fn(method_const);
     let method_non_const = fx.impl_fn(imp, "get_rt", true, &[pair_ty], u32_);
 
-    let const_owner = fx.func("const_owner", 0, &[], u32_, Vec::new());
+    let const_owner = fx.func("const_owner", 0, &[], u32_, Default::default());
     fx.set_const_fn(const_owner);
 
-    let const_item = fx.func("CONST_ITEM", 0, &[], u32_, Vec::new());
+    let const_item = fx.func("CONST_ITEM", 0, &[], u32_, Default::default());
     fx.set_const_body(const_item);
 
-    let static_item = fx.func("STATIC_ITEM", 0, &[], u32_, Vec::new());
+    let static_item = fx.func("STATIC_ITEM", 0, &[], u32_, Default::default());
     fx.set_const_body(static_item);
 
-    let normal_owner = fx.func("normal_owner", 0, &[], u32_, Vec::new());
+    let normal_owner = fx.func("normal_owner", 0, &[], u32_, Default::default());
 
     let fp_list = fx.list(&[u32_]);
     let fp_ty = fx.ty(PNode::FnPtr(fp_list, FnPtrHeader::RUST));
-    let fn_ptr_owner = fx.func("fn_ptr_owner", 0, &[fp_ty], u32_, Vec::new());
+    let fn_ptr_owner = fx.func("fn_ptr_owner", 0, &[fp_ty], u32_, Default::default());
     fx.set_const_fn(fn_ptr_owner);
 
     Env {
@@ -193,7 +191,7 @@ fn defining_closure_in_const_is_allowed_but_calling_fn_ptr_or_closure_is_e0015()
     let u32_ = env.fx.u32();
     let fp_list = env.fx.list(&[u32_]);
     let fp_ty = env.fx.ty(PNode::FnPtr(fp_list, FnPtrHeader::RUST));
-    let def_closure_owner = env.fx.func("def_closure", 0, &[], fp_ty, Vec::new());
+    let def_closure_owner = env.fx.func("def_closure", 0, &[], fp_ty, Default::default());
     env.fx.set_const_fn(def_closure_owner);
     env.fx.finish();
 

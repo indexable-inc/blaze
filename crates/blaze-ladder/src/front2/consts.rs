@@ -266,7 +266,12 @@ impl core::fmt::Display for ConstFail {
             ConstFail::Projection { item, refused } => write!(f, "constant {item:?}: a type it lays out: {refused}"),
             ConstFail::SelectConst { refused } => write!(f, "{refused}"),
             ConstFail::NotConstFn { shown, .. } => write!(f, "a call of {shown}, which is not a `const fn` (its head was read and has no `const`)"),
-            ConstFail::UnstableConstFn { shown, feature, .. } => write!(f, "{shown} is not yet stable as a const fn (add `#![feature({feature})]` to enable)"),
+            ConstFail::UnstableConstFn { shown, feature, .. } => {
+                f.write_str(shown)?;
+                f.write_str(" is not yet stable as a const fn (add `#![feature(")?;
+                f.write_str(feature)?;
+                f.write_str(")]` to enable)")
+            }
             ConstFail::FnFact { shown, fact, made, why, .. } => {
                 write!(f, "a call of {shown}: its kind is not known: {fact}")?;
                 if let Some(w) = made {
@@ -1684,7 +1689,7 @@ impl<'n> Consts<'n> {
                         out = Err(ConstFail::UnstableConstFn {
                             callee,
                             shown: super::const_fn_fact::shown(r, callee),
-                            feature: Box::from(feat),
+                            feature: feat.into(),
                         });
                         break;
                     }

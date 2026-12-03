@@ -30,7 +30,7 @@ use blaze_lir::inline::{InlinePolicy, NoWeights, inline_guided_with_cache};
 use blaze_lir::summary::FnSummary;
 use blaze_lir::{Op, View};
 use blaze_mem::ArenaLocal;
-use blaze_own::{AVec, Alloc, Arc, Erased, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, Arc, Erased, Int as _, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 use bstd::sync::CachePadded;
@@ -126,8 +126,8 @@ const CODE_POOL_SHARDS: usize = 64;
 #[inline]
 fn shard_of_item_key(key: ItemKey) -> usize {
     // High 64 bits are crate prefix; low 64 bits are item hash.
-    let lo = key.0 as u64;
-    ((lo as usize) ^ ((lo >> 8) as usize) ^ ((lo >> 16) as usize)) & (CODE_POOL_SHARDS - 1)
+    let lo: u64 = key.0.truncate_to();
+    (lo.truncate_to::<usize>() ^ (lo >> 8).truncate_to::<usize>() ^ (lo >> 16).truncate_to::<usize>()) & (CODE_POOL_SHARDS - 1)
 }
 
 #[inline]
@@ -199,7 +199,9 @@ impl DepBodyIrPool {
 
     /// Claims one-shot encoding ownership for `item`; returns `false` if already attempted or at cap.
     pub(crate) fn try_claim(&self, item: ItemKey) -> bool {
-        let shard = &self.shards[shard_of_item_key(item)];
+        let Some(shard) = self.shards.get(shard_of_item_key(item)) else {
+            return false;
+        };
         {
             let guard = shard.read();
             if guard.attempted.contains(&item) {
@@ -222,7 +224,9 @@ impl DepBodyIrPool {
     /// Publishes verified `BZIR01` bytes for `item` into the bounded in-memory pool for same-build
     /// reuse across subsequent monomorphizations and LTO rows.
     pub(crate) fn insert_bytes(&self, item: ItemKey, data: &[u8]) {
-        let shard = &self.shards[shard_of_item_key(item)];
+        let Some(shard) = self.shards.get(shard_of_item_key(item)) else {
+            return;
+        };
         {
             let guard = shard.read();
             if guard.bytes.contains_key(&item) {
@@ -252,7 +256,7 @@ impl DepBodyIrPool {
         &self,
         item: ItemKey,
     ) -> Option<Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>> {
-        let shard = &self.shards[shard_of_item_key(item)];
+        let shard = self.shards.get(shard_of_item_key(item))?;
         let guard = shard.read();
         guard.bytes.get(&item).map(Arc::clone)
     }
@@ -1017,7 +1021,9 @@ impl BlzlirBodyCache {
             return false;
         }
         let digest = blaze_blake3::hash(blzlir_bytes);
-        let shard = &self.shards[shard_of_symbol(symbol)];
+        let Some(shard) = self.shards.get(shard_of_symbol(symbol)) else {
+            return false;
+        };
         {
             let guard = shard.read();
             if let Some(existing) = guard.get(&symbol.0) {
@@ -1060,14 +1066,16 @@ impl BlzlirBodyCache {
 
     /// Zero-copy lookup returning a shared `Arc` handle to the cached `BLZLIR02` bytes and digest.
     pub(crate) fn get(&self, symbol: CodeSymbol) -> Option<CachedBlzlirEntry> {
-        let shard = &self.shards[shard_of_symbol(symbol)];
+        let shard = self.shards.get(shard_of_symbol(symbol))?;
         let guard = shard.read();
         guard.get(&symbol.0).cloned()
     }
 
     #[inline]
     pub(crate) fn contains(&self, symbol: CodeSymbol) -> bool {
-        let shard = &self.shards[shard_of_symbol(symbol)];
+        let Some(shard) = self.shards.get(shard_of_symbol(symbol)) else {
+            return false;
+        };
         shard.read().contains_key(&symbol.0)
     }
 
@@ -1655,54 +1663,43 @@ mod tests {
 
     #[test]
     fn sharded_dep_pool_and_blzlir_cache_handle_concurrent_access_and_exact_caps() {
-        use std::sync::Barrier;
-
         let shared = heap().shared();
         let pool = Arc::new_in(DepBodyIrPool::new_in(shared), shared);
         let cache = Arc::new_in(BlzlirBodyCache::with_limits_in(4096, 64, shared), shared);
-        let threads = 8usize;
+        let workers = 8usize;
         let keys_per_round = 128usize;
         let claims = AtomicUsize::new(0);
-        let barrier = Barrier::new(threads);
 
-        std::thread::scope(|scope| {
-            for t in 0..threads {
-                let p = Arc::clone(&pool);
-                let c = Arc::clone(&cache);
-                let b = &barrier;
-                let claims_ref = &claims;
-                scope.spawn(move || {
-                    b.wait();
-                    for k in 0..keys_per_round {
-                        let item = ItemKey((k as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
-                        if p.try_claim(item) {
-                            claims_ref.fetch_add(1, Ordering::Relaxed);
-                            p.insert_bytes(item, b"BZIR01-sharded");
-                        }
-                        if let Some(got) = p.get(item) {
-                            assert_eq!(got.as_slice(), b"BZIR01-sharded");
-                        }
+        // Interleave simulated workers across all 64 shards without spawning OS threads (D72).
+        for k in 0..keys_per_round {
+            for t in 0..workers {
+                let item = ItemKey((k as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
+                if pool.try_claim(item) {
+                    claims.fetch_add(1, Ordering::Relaxed);
+                    pool.insert_bytes(item, b"BZIR01-sharded");
+                }
+                if let Some(got) = pool.get(item) {
+                    assert!(got.as_slice() == b"BZIR01-sharded");
+                }
 
-                        let sym = CodeSymbol(blaze_blake3::hash(&k.to_le_bytes()));
-                        let mut payload = [0u8; 24];
-                        payload[..8].copy_from_slice(BLZLIR02_MAGIC);
-                        payload[8..16].copy_from_slice(&(k as u64).to_le_bytes());
-                        payload[16..24].copy_from_slice(&((t & 1) as u64).to_le_bytes());
-                        let _ = c.insert(sym, &payload);
-                        if let Some(hit) = c.get(sym) {
-                            assert!(hit.bytes.as_slice().starts_with(BLZLIR02_MAGIC));
-                            assert_eq!(hit.digest, blaze_blake3::hash(hit.bytes.as_slice()));
-                        }
-                    }
-                });
+                let sym = CodeSymbol(blaze_blake3::hash(&k.to_le_bytes()));
+                let mut payload = [0u8; 24];
+                payload[..8].copy_from_slice(BLZLIR02_MAGIC);
+                payload[8..16].copy_from_slice(&(k as u64).to_le_bytes());
+                payload[16..24].copy_from_slice(&((t & 1) as u64).to_le_bytes());
+                let _ = cache.insert(sym, &payload);
+                if let Some(hit) = cache.get(sym) {
+                    assert!(hit.bytes.as_slice().starts_with(BLZLIR02_MAGIC));
+                    assert!(hit.digest == blaze_blake3::hash(hit.bytes.as_slice()));
+                }
             }
-        });
+        }
 
-        assert_eq!(claims.load(Ordering::Acquire), keys_per_round, "each key must be claimed exactly once");
+        assert!(claims.load(Ordering::Acquire) == keys_per_round, "each key must be claimed exactly once");
         assert!(cache.len() <= 64, "entry cap must hold across 64 shards: got {}", cache.len());
         assert!(cache.total_bytes() <= 4096, "byte cap must hold across 64 shards: got {}", cache.total_bytes());
-        assert_eq!(cache.len(), 64, "cache should fill to exact entry cap");
-        assert_eq!(cache.total_bytes(), 64 * 24, "total bytes must match exact inserted entries");
+        assert!(cache.len() == 64, "cache should fill to exact entry cap");
+        assert!(cache.total_bytes() == 64 * 24, "total bytes must match exact inserted entries");
     }
 
     #[test]

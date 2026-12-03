@@ -57,12 +57,15 @@ impl<'d, V: Copy> ShardedPreparesMap<'d, V> {
 
     #[inline]
     fn get(&self, item: ItemKey) -> Option<V> {
-        let shard = &self.shards[shard_of_item_key(item)].0;
+        let shard = &self.shards.get(shard_of_item_key(item))?.0;
         shard.map.read().get(&item).copied()
     }
 
     fn get_or_insert(&self, item: ItemKey, value: V) -> V {
-        let shard = &self.shards[shard_of_item_key(item)].0;
+        let Some(padded) = self.shards.get(shard_of_item_key(item)) else {
+            return value;
+        };
+        let shard = &padded.0;
         let mut guard = shard.map.write();
         if let Some(&existing) = guard.get(&item) {
             return existing;
@@ -297,34 +300,37 @@ mod tests {
         let keys: [ItemKey; 128] = core::array::from_fn(|i| {
             ItemKey(ContentId::of("sharded-prepares-test", &(i as u64).to_le_bytes()))
         });
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                let p = &prepares;
-                scope.spawn(move || {
-                    for (idx, &key) in keys.iter().enumerate() {
-                        let declares_struct = idx % 2 == 0;
-                        let body = if declares_struct {
-                            "() => { pub struct S; };"
-                        } else {
-                            "($x:expr) => { $x + 1 };"
-                        };
-                        assert_eq!(p.0.may_declare(key, &[body]), declares_struct);
-                        let eff = p.0.textual_effect(
-                            key,
-                            "m",
-                            false,
-                            crate::task::MacroBody::Rules(body),
-                        );
-                        let expected_eff = if declares_struct {
-                            TextualEffect::Never
-                        } else {
-                            TextualEffect::IfInputMay
-                        };
-                        assert_eq!(eff.effect, expected_eff);
-                    }
-                });
-            }
-        });
+        let par = crate::resolve::parallel_determinism_tests::ThreadPar::new(8);
+        let mut ran = AVec::new_in(Bump::of(&backing).alloc());
+        crate::task::Par::map(
+            &par,
+            8,
+            |_| {
+                for (idx, &key) in keys.iter().enumerate() {
+                    let declares_struct = idx % 2 == 0;
+                    let body = if declares_struct {
+                        "() => { pub struct S; };"
+                    } else {
+                        "($x:expr) => { $x + 1 };"
+                    };
+                    assert_eq!(prepares.0.may_declare(key, &[body]), declares_struct);
+                    let eff = prepares.0.textual_effect(
+                        key,
+                        "m",
+                        false,
+                        crate::task::MacroBody::Rules(body),
+                    );
+                    let expected_eff = if declares_struct {
+                        TextualEffect::Never
+                    } else {
+                        TextualEffect::IfInputMay
+                    };
+                    assert_eq!(eff.effect, expected_eff);
+                }
+            },
+            &mut ran,
+        );
+        assert_eq!(ran.len(), 8);
         assert_eq!(prepares.0.len(), 0);
         assert!(prepares.0.is_empty());
     }

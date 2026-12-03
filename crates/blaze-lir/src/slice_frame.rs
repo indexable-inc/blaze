@@ -90,6 +90,8 @@ pub const CAP_WAIT_SET: u32 = 1 << 11;
 
 /// Tool attribute name marking a structured zero-disconnect hot-reload loop safepoint.
 pub const HOT_LOOP_ATTR_NAME: &str = "blaze::hot_loop";
+/// Short (unqualified) attribute name for `#[blaze::hot_loop]` after the `blaze::` tool prefix.
+pub const HOT_LOOP_ATTR_SHORT: &str = "hot_loop";
 /// Maximum UTF-8 byte length of a persistent state field name in [`StateFieldDesc`].
 pub const MAX_FIELD_NAME_LEN: usize = 64;
 /// Bounded maximum number of persistent fields in one [`HotSafepointRecord`] (rule 18).
@@ -112,7 +114,7 @@ static HOT_SAFEPOINT_TABLE_DOMAIN: Domain = Domain::new("blaze serverless hot sa
 /// Returns `true` iff `attr_name` names the `#[blaze::hot_loop]` safepoint attribute.
 #[inline]
 pub fn is_hot_loop_attr(attr_name: &str) -> bool {
-    attr_name == HOT_LOOP_ATTR_NAME || attr_name == "hot_loop"
+    attr_name == HOT_LOOP_ATTR_NAME || attr_name == HOT_LOOP_ATTR_SHORT
 }
 
 /// Rounds `value` up to the next multiple of `align` (which must be a non-zero power of two),
@@ -217,7 +219,12 @@ impl SliceFrameLayout {
         }
 
         let layout_digest = layout.layout_digest();
-        let points_len = usize::try_from(layout.points).unwrap_or(usize::MAX);
+        let Ok(points_len) = usize::try_from(layout.points) else {
+            return Err(SliceLayoutError::ProofLayoutMismatch {
+                proof_digest: proof.layout_digest(),
+                layout_digest,
+            });
+        };
         if proof.layout_digest() != layout_digest
             || proof.state_bytes() != layout.size
             || proof.points() != layout.points
@@ -396,11 +403,14 @@ fn compute_frame_layout_digest<A: Allocator>(
         .field(KeyField::new(12), &scratch_top)
         .field(KeyField::new(13), &layout.points);
 
-    let points_len = usize::try_from(layout.points).unwrap_or(0);
-    let sp_ids = layout
-        .suspend_point_ids
-        .get(..points_len)
-        .unwrap_or(&layout.suspend_point_ids);
+    let sp_ids = if let Ok(points_len) = usize::try_from(layout.points) {
+        layout
+            .suspend_point_ids
+            .get(..points_len)
+            .unwrap_or(&layout.suspend_point_ids)
+    } else {
+        &layout.suspend_point_ids
+    };
     let Ok(_) = w.field_with(KeyField::new(14), |pw| -> Result<(), Infallible> {
         pw.seq_with(sp_ids, |pw, sp| {
             pw.part(&sp.0);
@@ -899,9 +909,20 @@ impl FieldName {
         {
             return Err(HotSafepointError::InvalidFieldName);
         }
+        let Ok(len) = u8::try_from(raw.len()) else {
+            return Err(HotSafepointError::FieldNameTooLong {
+                actual: raw.len(),
+                max: MAX_FIELD_NAME_LEN,
+            });
+        };
         let mut bytes = [0u8; MAX_FIELD_NAME_LEN];
-        bytes[..raw.len()].copy_from_slice(raw);
-        let len = u8::try_from(raw.len()).unwrap_or(0);
+        let Some(dst) = bytes.get_mut(..raw.len()) else {
+            return Err(HotSafepointError::FieldNameTooLong {
+                actual: raw.len(),
+                max: MAX_FIELD_NAME_LEN,
+            });
+        };
+        dst.copy_from_slice(raw);
         Ok(Self { bytes, len })
     }
 
@@ -909,7 +930,14 @@ impl FieldName {
     #[inline]
     pub fn as_str(&self) -> &str {
         let n = usize::from(self.len);
-        core::str::from_utf8(&self.bytes[..n]).unwrap_or("")
+        let Some(slice) = self.bytes.get(..n) else {
+            return "";
+        };
+        if let Ok(s) = core::str::from_utf8(slice) {
+            s
+        } else {
+            ""
+        }
     }
 }
 

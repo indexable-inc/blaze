@@ -113,75 +113,75 @@ mod tests {
 
     #[test]
     fn registration_metadata_and_steps() {
-        assert_eq!(R.name(), "shared-lock");
-        assert_eq!(Rule::from_name("shared-lock"), Some(R));
-        assert_eq!(R.lint(), Some("shared_lock"));
-        assert_eq!(Rule::from_lint("shared_lock"), Some(R));
-        assert_eq!(Template::SharedLock.rule(), R);
+        assert!(R.name() == "shared-lock");
+        assert!(Rule::from_name("shared-lock") == Some(R));
+        assert!(R.lint() == Some("shared_lock"));
+        assert!(Rule::from_lint("shared_lock") == Some(R));
+        assert!(Template::SharedLock.rule() == R);
         assert!(!R.typed());
         assert!(crate::pgo::is_perf_rule(R));
 
         assert!(!Step::Rust.rules().runs(R));
         for step in [Step::Suggest, Step::Edition, Step::Strict] {
             assert!(step.rules().runs(R), "{} must run {}", step.name(), R.name());
-            assert_eq!(step.levels().of(R), Level::Advice);
+            assert!(step.levels().of(R) == Level::Advice);
         }
 
         let allow = RootMarks::read("#![allow(blaze::shared_lock)]\nfn f() {}");
-        assert_eq!(allow.levels(Step::Suggest.levels()).of(R), Level::Off);
+        assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
         let deny = RootMarks::read("#![deny(blaze::shared_lock)]\nfn f() {}");
         assert!(deny.denies(R));
         assert!(deny.rules(Step::Rust.rules()).runs(R));
-        assert_eq!(deny.levels(Step::Rust.levels()).of(R), Level::Error);
+        assert!(deny.levels(Step::Rust.levels()).of(R) == Level::Error);
     }
 
     #[test]
     fn flags_mutex_and_rwlock_constructions_types_and_imports_without_double_fire() {
-        assert_eq!(found(R, "fn f() { let _ = Mutex::new(0); }", FILE), [("shared-lock", "Mutex::new")]);
-        assert_eq!(found(R, "fn f() { let _ = RwLock::new(0); }", FILE), [("shared-lock", "RwLock::new")]);
-        assert_eq!(
-            found(R, "fn f(m: Arc<Mutex<BTreeMap<K, V>>>) { let _ = m; }", FILE),
-            [("shared-lock", "Arc<Mutex<BTreeMap<K, V>>>")]
+        assert!(found(R, "fn f() { let _ = Mutex::new(0); }", FILE) == [("shared-lock", "Mutex::new")]);
+        assert!(found(R, "fn f() { let _ = RwLock::new(0); }", FILE) == [("shared-lock", "RwLock::new")]);
+        assert!(
+            found(R, "fn f(m: Arc<Mutex<BTreeMap<K, V>>>) { let _ = m; }", FILE)
+                == [("shared-lock", "Arc<Mutex<BTreeMap<K, V>>>")]
         );
-        assert_eq!(
-            found(R, "fn f(m: std::sync::Arc<std::sync::Mutex<u32>>) { let _ = m; }", FILE),
-            [("shared-lock", "std::sync::Arc<std::sync::Mutex<u32>>")]
+        assert!(
+            found(R, "fn f(m: std::sync::Arc<std::sync::Mutex<u32>>) { let _ = m; }", FILE)
+                == [("shared-lock", "std::sync::Arc<std::sync::Mutex<u32>>")]
         );
-        assert_eq!(
-            found(R, "fn f(m: Arc<RwLock<State>>) { let _ = m; }", FILE),
-            [("shared-lock", "Arc<RwLock<State>>")]
+        assert!(
+            found(R, "fn f(m: Arc<RwLock<State>>) { let _ = m; }", FILE)
+                == [("shared-lock", "Arc<RwLock<State>>")]
         );
-        assert_eq!(
-            found(R, "fn f(m: std::sync::Mutex<T>) { let _ = m; }", FILE),
-            [("shared-lock", "std::sync::Mutex<T>")]
+        assert!(
+            found(R, "fn f(m: std::sync::Mutex<T>) { let _ = m; }", FILE)
+                == [("shared-lock", "std::sync::Mutex<T>")]
         );
-        assert_eq!(
-            found(R, "fn f(m: parking_lot::RwLock<T>) { let _ = m; }", FILE),
-            [("shared-lock", "parking_lot::RwLock<T>")]
+        assert!(
+            found(R, "fn f(m: parking_lot::RwLock<T>) { let _ = m; }", FILE)
+                == [("shared-lock", "parking_lot::RwLock<T>")]
         );
-        assert_eq!(
-            found(R, "fn f(m: tokio::sync::Mutex<T>) { let _ = m; }", FILE),
-            [("shared-lock", "tokio::sync::Mutex<T>")]
+        assert!(
+            found(R, "fn f(m: tokio::sync::Mutex<T>) { let _ = m; }", FILE)
+                == [("shared-lock", "tokio::sync::Mutex<T>")]
         );
-        assert_eq!(
-            found(R, "fn f(m: spin::Mutex<u32>, r: async_lock::RwLock<u32>) {}", FILE),
-            [("shared-lock", "spin::Mutex<u32>"), ("shared-lock", "async_lock::RwLock<u32>")]
+        assert!(
+            found(R, "fn f(m: spin::Mutex<u32>, r: async_lock::RwLock<u32>) {}", FILE)
+                == [("shared-lock", "spin::Mutex<u32>"), ("shared-lock", "async_lock::RwLock<u32>")]
         );
-        assert_eq!(
-            found(R, "use std::sync::{Arc, Mutex, RwLock};", FILE),
-            [("shared-lock", "Mutex"), ("shared-lock", "RwLock")]
+        assert!(
+            found(R, "use std::sync::{Arc, Mutex, RwLock};", FILE)
+                == [("shared-lock", "Mutex"), ("shared-lock", "RwLock")]
         );
-        assert_eq!(
-            found(R, "use parking_lot::Mutex;", FILE),
-            [("shared-lock", "parking_lot::Mutex")]
+        assert!(
+            found(R, "use parking_lot::Mutex;", FILE)
+                == [("shared-lock", "parking_lot::Mutex")]
         );
-        assert_eq!(
-            found(R, "fn f() { let _ = Arc::new(Mutex::new(1)); }", FILE),
-            [("shared-lock", "Mutex::new")]
+        assert!(
+            found(R, "fn f() { let _ = Arc::new(Mutex::new(1)); }", FILE)
+                == [("shared-lock", "Mutex::new")]
         );
-        assert_eq!(
-            found(R, "fn f() { let _ = Mutex::<u32>::new(1); }", FILE),
-            [("shared-lock", "Mutex::<u32>::new")]
+        assert!(
+            found(R, "fn f() { let _ = Mutex::<u32>::new(1); }", FILE)
+                == [("shared-lock", "Mutex::<u32>::new")]
         );
 
         // Verify diagnostic message carries Andrew's exact guidance & allow hatch.
@@ -190,7 +190,7 @@ mod tests {
         let only = RuleSet::only(&[R]);
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
-        assert_eq!(out.list.len(), 1);
+        assert!(out.list.len() == 1);
         let mut msg = OwnString::new_in(alloc);
         show_message(&only, src, &out, &out.list[0], &mut msg);
         let s = msg.as_str();
@@ -232,10 +232,10 @@ mod tests {
 
         // Field-scoped allow suppresses only the annotated field, not a sibling field.
         let partial = "struct S { #[allow(blaze::shared_lock)] a: Arc<Mutex<BTreeMap<K, V>>>, b: RwLock<u32> }";
-        assert_eq!(found(R, partial, FILE), [("shared-lock", "RwLock<u32>")]);
+        assert!(found(R, partial, FILE) == [("shared-lock", "RwLock<u32>")]);
 
         // Test scope exemption check.
         assert!(found(R, "fn f() { let _ = Mutex::new(0); }", Scope::file(TestBits::CFG, false, false)).is_empty());
-        assert_eq!(kinds(R, "fn f() { let _ = Mutex::new(0); }"), ["shared-lock"]);
+        assert!(kinds(R, "fn f() { let _ = Mutex::new(0); }") == ["shared-lock"]);
     }
 }

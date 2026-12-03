@@ -117,7 +117,7 @@ pub enum Need<'a> {
 }
 
 /// One entry of a directory listing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Entry<'e> {
     pub name: &'e str,
     pub is_dir: bool,

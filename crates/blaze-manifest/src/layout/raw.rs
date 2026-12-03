@@ -162,16 +162,23 @@ impl<'a> ArtifactKind<'a> {
             ArtifactKind::Staticlib => ArtifactKind::Staticlib,
         }
     }
-}
 
-impl core::fmt::Display for ArtifactKind<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    pub fn push_to(&self, out: &mut Text<'_>) {
         match self {
-            ArtifactKind::Bin => f.write_str("bin"),
-            ArtifactKind::BinName(name) => write!(f, "bin:{}", name.as_str()),
-            ArtifactKind::Cdylib => f.write_str("cdylib"),
-            ArtifactKind::Staticlib => f.write_str("staticlib"),
+            ArtifactKind::Bin => out.push_str("bin"),
+            ArtifactKind::BinName(name) => {
+                out.push_str("bin:");
+                out.push_str(name.as_str());
+            }
+            ArtifactKind::Cdylib => out.push_str("cdylib"),
+            ArtifactKind::Staticlib => out.push_str("staticlib"),
         }
+    }
+
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+        let mut out = String::new_in(alloc);
+        self.push_to(&mut out);
+        out
     }
 }
 
@@ -202,29 +209,38 @@ impl<'a> ArtifactSpec<'a> {
             target: self.target.as_ref().map(|t| String::from_str_in(t.as_str(), alloc)),
         }
     }
-}
 
-impl core::fmt::Display for ArtifactSpec<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.kinds.len() == 1 {
-            write!(f, "artifact = \"{}\"", self.kinds[0])?;
+    pub fn push_to(&self, out: &mut Text<'_>) {
+        if let [only] = self.kinds.as_slice() {
+            out.push_str("artifact = \"");
+            only.push_to(out);
+            out.push('"');
         } else {
-            f.write_str("artifact = [")?;
+            out.push_str("artifact = [");
             for (i, kind) in self.kinds.iter().enumerate() {
                 if i > 0 {
-                    f.write_str(", ")?;
+                    out.push_str(", ");
                 }
-                write!(f, "\"{kind}\"")?;
+                out.push('"');
+                kind.push_to(out);
+                out.push('"');
             }
-            f.write_str("]")?;
+            out.push(']');
         }
         if self.lib {
-            f.write_str(", lib = true")?;
+            out.push_str(", lib = true");
         }
         if let Some(target) = &self.target {
-            write!(f, ", target = \"{}\"", target.as_str())?;
+            out.push_str(", target = \"");
+            out.push_str(target.as_str());
+            out.push('"');
         }
-        Ok(())
+    }
+
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+        let mut out = String::new_in(alloc);
+        self.push_to(&mut out);
+        out
     }
 }
 

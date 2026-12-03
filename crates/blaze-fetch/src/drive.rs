@@ -119,11 +119,17 @@ pub fn step<I: FetchIo + ?Sized>(machine: &mut Machine<'_, '_, '_>, io: &mut I, 
             Effect::Http { ask, method, url, headers, authorization, body, most, deadline_ns, https_only, .. } => {
                 if https_only {
                     if let Some(ref token) = authorization {
-                        let mut merged = [("", ""); 8];
-                        let count = headers.len().min(7);
-                        merged[..count].copy_from_slice(&headers[..count]);
-                        merged[count] = (crate::auth::AUTHORIZATION_HEADER, token.as_header_value());
-                        io.send(ask, method, url.as_str(), &merged[..=count], body.as_slice(), most, deadline_ns);
+                        let mut merged: blaze_own::FixedVec<(&str, &str), 8> = blaze_own::FixedVec::new();
+                        for &pair in headers.iter().take(7) {
+                            match merged.push(pair) {
+                                Ok(()) => {}
+                                Err(blaze_own::Full { value: _, cap: _ }) => break,
+                            }
+                        }
+                        match merged.push((crate::auth::AUTHORIZATION_HEADER, token.as_header_value())) {
+                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                        }
+                        io.send(ask, method, url.as_str(), merged.as_slice(), body.as_slice(), most, deadline_ns);
                     } else {
                         io.send(ask, method, url.as_str(), headers, body.as_slice(), most, deadline_ns);
                     }

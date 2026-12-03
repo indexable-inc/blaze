@@ -764,8 +764,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
                 if let Some(artifact) = &dep.artifact {
                     return Err(UnitError::ArtifactDependency {
-                        package: package.name.clone(),
-                        dep: dep.key.clone(),
+                        package: package.name.clone_in(self.alloc),
+                        dep: dep.key.clone_in(self.alloc),
                         kind: dep.kind,
                         artifact: artifact.clone_in(self.alloc),
                     });
@@ -943,8 +943,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
                 if let Some(artifact) = &dep.artifact {
                     return Err(UnitError::ArtifactDependency {
-                        package: package.name.clone(),
-                        dep: dep.key.clone(),
+                        package: package.name.clone_in(alloc),
+                        dep: dep.key.clone_in(alloc),
                         kind: dep.kind,
                         artifact: artifact.clone_in(alloc),
                     });

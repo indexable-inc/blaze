@@ -33,7 +33,7 @@ use std::process;
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
-use blaze_core::lock::Lock;
+use crate::hook::AtomicList;
 
 use blaze_build_script::c_tasks_probe::{
     self, ProbeAnswerer, ProbeKey, canonical_reply_digest, decode_answer,
@@ -188,7 +188,7 @@ impl CProbeStore for DirStore {
 
 /// In-memory [`CProbeStore`] for tests and isolated runs.
 pub struct MemCProbeStore {
-    rows: Lock<OwnVec<(ProbeKey, OwnVec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>>,
+    rows: AtomicList<(ProbeKey, OwnVec<u8, SharedAlloc<'static>>)>,
     /// Where each stored answer's bytes are copied: the caller's (a test's root).
     alloc: SharedAlloc<'static>,
 }
@@ -196,11 +196,11 @@ pub struct MemCProbeStore {
 impl MemCProbeStore {
     /// An empty store whose rows and answers live in `alloc`.
     pub fn new_in(alloc: SharedAlloc<'static>) -> Self {
-        Self { rows: Lock::new("c_probe.mem_store", OwnVec::new_in(alloc)), alloc }
+        Self { rows: AtomicList::new(alloc), alloc }
     }
 
     pub fn len(&self) -> usize {
-        self.rows.lock().len()
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -212,19 +212,14 @@ impl MemCProbeStore {
     pub fn overwrite(&self, key: ProbeKey, bytes: &[u8]) {
         let mut owned = OwnVec::with_capacity_in(bytes.len(), self.alloc);
         owned.extend_from_slice(bytes);
-        let mut rows = self.rows.lock();
-        if let Some((_, held)) = rows.iter_mut().find(|(have, _)| *have == key) {
-            *held = owned;
-        } else {
-            rows.push((key, owned));
-        }
+        let is_new = self.rows.find(|(have, _)| *have == key).is_none();
+        self.rows.prepend((key, owned), is_new);
     }
 }
 
 impl CProbeStore for MemCProbeStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, CProbeStoreError> {
-        let rows = self.rows.lock();
-        Ok(rows.iter().find(|(have, _)| have == key).map(|(_, bytes)| {
+        Ok(self.rows.find(|(have, _)| have == key).map(|(_, bytes)| {
             let mut out = AVec::with_capacity_in(bytes.len(), alloc);
             out.extend_from_slice(bytes.as_slice());
             out
@@ -232,17 +227,19 @@ impl CProbeStore for MemCProbeStore {
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), CProbeStoreError> {
-        let mut rows = self.rows.lock();
-        match rows.iter().find(|(have, _)| have == key) {
-            Some((_, held)) if held.as_slice() == bytes => Ok(()),
-            Some(_) => Err(CProbeStoreError::Twice(*key)),
-            None => {
-                let mut owned = OwnVec::with_capacity_in(bytes.len(), self.alloc);
-                owned.extend_from_slice(bytes);
-                rows.push((*key, owned));
-                Ok(())
+        let mut owned = OwnVec::with_capacity_in(bytes.len(), self.alloc);
+        owned.extend_from_slice(bytes);
+        self.rows.try_insert_with((*key, owned), |(have, held), (_, candidate)| {
+            if have == key {
+                Some(if held.as_slice() == candidate.as_slice() {
+                    Ok(())
+                } else {
+                    Err(CProbeStoreError::Twice(*key))
+                })
+            } else {
+                None
             }
-        }
+        })
     }
 }
 
@@ -481,7 +478,7 @@ pub struct HermeticClangProbe {
     work_root: SharedStr,
     deadline: Duration,
     verify_flight: bstd::sync::Flight<(), VerifiedClang, OwnArc<str, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    root_reader: Lock<Option<bstd::procs::hermetic::RootReader>>,
+    root_reader: bstd::sync::Swap<Option<bstd::procs::hermetic::RootReader>, SharedAlloc<'static>>,
     /// The command's shared allocator, handed in at the edge: the verified binary's handle and
     /// a verification's failure text are made in it.
     shared: SharedAlloc<'static>,
@@ -683,7 +680,7 @@ impl HermeticClangProbe {
             work_root: work_str,
             deadline: PROBE_DEADLINE,
             verify_flight: bstd::sync::Flight::with_capacity_in("c-probe.clang.verify", NonZeroUsize::MIN, shared),
-            root_reader: Lock::new("c_probe.root_reader", None),
+            root_reader: bstd::sync::Swap::new_in("c_probe.root_reader", None, shared),
             shared,
         };
         Ok((probe, pin.sha256))
@@ -739,7 +736,7 @@ impl HermeticClangProbe {
             work_root: work_str,
             deadline: PROBE_DEADLINE,
             verify_flight: bstd::sync::Flight::with_capacity_in("c-probe.clang.verify", NonZeroUsize::MIN, shared),
-            root_reader: Lock::new("c_probe.root_reader", None),
+            root_reader: bstd::sync::Swap::new_in("c_probe.root_reader", None, shared),
             shared,
         })
     }
@@ -1177,21 +1174,31 @@ impl HermeticClangProbe {
         cx: &bstd::cx::Cx,
         alloc: Alloc<'a>,
     ) -> Result<bstd::procs::hermetic::RootReader, AString<'a>> {
-        if let Some(existing) = self.root_reader.lock().as_ref()
-            && !existing.is_stalled()
         {
-            return Ok(existing.share());
+            let task = bstd::sync::reclaim::enter();
+            if let Some(existing) = self.root_reader.read(&task).as_ref()
+                && !existing.is_stalled()
+            {
+                return Ok(existing.share());
+            }
         }
         let created = bstd::procs::hermetic::RootReader::new(cx)
             .map_err(|fault| own_fmt(format_args!("c-probe root reader: {fault:?}"), alloc))?;
-        let mut slot = self.root_reader.lock();
-        if slot.as_ref().is_none_or(|r| r.is_stalled()) {
-            *slot = Some(created);
-        }
-        match slot.as_ref() {
-            Some(r) => Ok(r.share()),
-            None => Err(own_str("c-probe root reader unavailable", alloc)),
-        }
+        let mut chosen: Option<bstd::procs::hermetic::RootReader> = None;
+        self.root_reader
+            .update(cx, |cur| {
+                if let Some(existing) = cur.as_ref()
+                    && !existing.is_stalled()
+                {
+                    chosen = Some(existing.share());
+                    Some(existing.share())
+                } else {
+                    chosen = Some(created.share());
+                    Some(created)
+                }
+            })
+            .map_err(|_stopped| own_str("c-probe root reader stopped", alloc))?;
+        chosen.ok_or_else(|| own_str("c-probe root reader unavailable", alloc))
     }
 
     /// Dedicated `Io` for ELF inode-record lookups and live runtime-closure identity checks when
@@ -2341,7 +2348,11 @@ mod tests {
                     super::NonZeroUsize::MIN,
                     blaze_own::testing::heap().shared(),
                 ),
-                root_reader: super::Lock::new("c_probe.root_reader.test", None),
+                root_reader: bstd::sync::Swap::new_in(
+                    "c_probe.root_reader.test",
+                    None,
+                    blaze_own::testing::heap().shared(),
+                ),
                 shared: blaze_own::testing::heap().shared(),
             });
             let clock = tmp_io.need_clock().expect("clock");
@@ -3101,9 +3112,9 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_lock_runtime_dst(plant: bstd::procs::hermetic::LockPlant) -> Result<u64, &'static str> {
-        use blaze_core::lock::{Lock, LockGuard, Signal};
+        use blaze_core::lock::Lock;
         use bstd::procs::hermetic::{AttemptSignal, LockBackend, LockFault, LockRuntime, LockRuntimeOpts};
-        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::collections::VecDeque;
         use std::sync::Arc as StdArc;
 
@@ -3241,16 +3252,12 @@ mod tests {
                 }
             }
 
-            fn park_reaper<'a>(
-                &self,
-                _signal: &Signal,
-                _guard: LockGuard<'a, bstd::procs::hermetic::StandbyReaperCore<TrackedHandle>>,
-            ) -> Option<LockGuard<'a, bstd::procs::hermetic::StandbyReaperCore<TrackedHandle>>> {
+            fn park_reaper(&self, _wake_seq: &AtomicU64, _expected_seq: u64) -> bool {
                 self.state.lock().parked_reapers += 1;
-                None
+                false
             }
 
-            fn notify_reaper(&self, _signal: &Signal, all: bool) {
+            fn notify_reaper(&self, _wake_seq: &AtomicU64, all: bool) {
                 let mut st = self.state.lock();
                 let wake_count = if all { st.parked_reapers } else { st.parked_reapers.min(1) };
                 st.parked_reapers -= wake_count;
@@ -3403,7 +3410,6 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_locked_io_handshake_dst(plant: bstd::procs::hermetic::LockedIoPlant) -> Result<(), &'static str> {
-        use blaze_core::lock::Lock;
         use bstd::procs::hermetic::{AttemptSignal, LockedIoHandshake};
         use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3411,10 +3417,7 @@ mod tests {
         for iter in 0..100usize {
             let in_flight = blaze_own::Arc::new_in(AtomicUsize::new(1), blaze_own::testing::heap().shared());
             TEST_ACTIVE.store(1, Ordering::Release);
-            let slot = blaze_own::Arc::new_in(
-                Lock::new("c_probe.dst.locked_io_slot", Option::<usize>::None),
-                blaze_own::testing::heap().shared(),
-            );
+            let slot = LockedIoHandshake::<usize>::empty_slot(blaze_own::testing::heap().shared());
             let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::testing::heap().shared());
             let handshake = LockedIoHandshake::new(
                 blaze_own::Share::share(&in_flight),
@@ -3428,7 +3431,7 @@ mod tests {
             handshake.complete_with_hook(iter, || {
                 // Simulate a fast caller waking the instant `Some(res)` is published and
                 // immediately invoking `FileLock::unlock` BEFORE any post-publish worker teardown.
-                let taken = slot.lock().take();
+                let taken = slot.take();
                 assert_eq!(taken, Some(iter));
                 if in_flight.load(Ordering::Acquire) > 0 {
                     saw_in_flight_on_unlock = true;

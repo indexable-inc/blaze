@@ -3043,6 +3043,11 @@ impl<'r> In<'r, '_, '_, '_> {
         let bytes = self.take(n, what)?;
         core::str::from_utf8(bytes).map_err(|_| E::Shape { what })
     }
+    fn unstable(&mut self, what_feature: &'static str, what_implied_by: &'static str) -> Result<super::heads::Unstable, E> {
+        let feature = self.text(what_feature)?.into();
+        let implied_by = self.opt(what_implied_by, |r| Ok(r.text(what_implied_by)?.into()))?;
+        Ok(super::heads::Unstable { feature, implied_by })
+    }
     fn u8(&mut self, what: &'static str) -> Result<u8, E> {
         Ok(self.array::<1>(what)?[0])
     }
@@ -3663,11 +3668,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let bits = u16::from_le_bytes(self.array("a fn's qualifiers")?);
         let qualifiers = super::heads::FnQualifiers::from_bits(bits).ok_or(E::Shape { what: "a fn's qualifiers" })?;
         let const_unstable = self.opt("a fn's `rustc_const_unstable`", |r| {
-            let feature = Box::<str>::from(r.text("a fn's `rustc_const_unstable` feature")?);
-            let implied_by = r.opt("a fn's `rustc_const_unstable` `implied_by`", |r| {
-                Ok(Box::<str>::from(r.text("a fn's `rustc_const_unstable` `implied_by`")?))
-            })?;
-            Ok(super::heads::Unstable { feature, implied_by })
+            r.unstable("a fn's `rustc_const_unstable` feature", "a fn's `rustc_const_unstable` `implied_by`")
         })?;
         let allow_const_fn_unstable = self.own("a fn's `rustc_allow_const_fn_unstable` features", |r| {
             r.name("a `rustc_allow_const_fn_unstable` feature name")
@@ -4075,9 +4076,8 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let unstable = self.own("an impl's unstable members", |r| {
             let name = r.name("an unstable member's name")?;
-            let feature = Box::<str>::from(r.text("an unstable member's feature")?);
-            let implied_by = r.opt("an unstable member's `implied_by`", |r| Ok(Box::<str>::from(r.text("an unstable member's `implied_by`")?)))?;
-            Ok((name, super::heads::Unstable { feature, implied_by }))
+            let u = r.unstable("an unstable member's feature", "an unstable member's `implied_by`")?;
+            Ok((name, u))
         })?;
         let consts = self.named_keys_own("an impl's constants")?;
         let polarity = match self.u8("an impl's polarity")? {
@@ -4092,11 +4092,7 @@ impl<'r> In<'r, '_, '_, '_> {
             let generics = r.u32("a frame's generics")?;
             let is_const = r.flag("a frame's const")?;
             let const_unstable = r.opt("a frame's `rustc_const_unstable`", |r| {
-                let feature = Box::<str>::from(r.text("a frame's `rustc_const_unstable` feature")?);
-                let implied_by = r.opt("a frame's `rustc_const_unstable` `implied_by`", |r| {
-                    Ok(Box::<str>::from(r.text("a frame's `rustc_const_unstable` `implied_by`")?))
-                })?;
-                Ok(super::heads::Unstable { feature, implied_by })
+                r.unstable("a frame's `rustc_const_unstable` feature", "a frame's `rustc_const_unstable` `implied_by`")
             })?;
             let linear_type_params = u64::from_le_bytes(r.array("a frame's linear type parameters")?);
             let effect_type_params = r.own("a frame's type-parameter effect bounds", |r| {

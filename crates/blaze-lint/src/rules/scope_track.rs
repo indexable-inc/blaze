@@ -178,16 +178,15 @@ impl ScopeTrack {
                 } else {
                     FrameKind::Normal
                 };
-                if self.depth < MAX_BLOCK_DEPTH {
-                    self.stack[self.depth] = BlockFrame { kind, allow_inside: false };
+                if let Some(slot) = self.stack.get_mut(self.depth) {
+                    *slot = BlockFrame { kind, allow_inside: false };
                 }
                 self.depth += 1;
             }
             K::P(b'}') => {
                 if self.depth > 0 {
                     self.depth -= 1;
-                    if self.depth < MAX_BLOCK_DEPTH {
-                        let frame = self.stack[self.depth];
+                    if let Some(&frame) = self.stack.get(self.depth) {
                         if frame.allow_inside {
                             self.allow_block_depth = self.allow_block_depth.saturating_sub(1);
                         }

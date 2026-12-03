@@ -387,10 +387,54 @@ impl fmt::Display for UnitError<'_> {
                     DepKind::Dev => "dev-dependencies",
                     DepKind::Build => "build-dependencies",
                 };
-                write!(
-                    f,
-                    "package `{package}` depends on `{dep}` via `-Z bindeps` artifact dependency (`[{table}]`: {artifact}), which blaze does not build yet"
-                )
+                f.write_str("package `")?;
+                f.write_str(package.as_str())?;
+                f.write_str("` depends on `")?;
+                f.write_str(dep.as_str())?;
+                f.write_str("` via `-Z bindeps` artifact dependency (`[")?;
+                f.write_str(table)?;
+                f.write_str("]`: ")?;
+                if let [only] = artifact.kinds.as_slice() {
+                    f.write_str("artifact = \"")?;
+                    match only {
+                        ArtifactKind::Bin => f.write_str("bin")?,
+                        ArtifactKind::BinName(name) => {
+                            f.write_str("bin:")?;
+                            f.write_str(name.as_str())?;
+                        }
+                        ArtifactKind::Cdylib => f.write_str("cdylib")?,
+                        ArtifactKind::Staticlib => f.write_str("staticlib")?,
+                    }
+                    f.write_str("\"")?;
+                } else {
+                    f.write_str("artifact = [")?;
+                    for (i, k) in artifact.kinds.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("\"")?;
+                        match k {
+                            ArtifactKind::Bin => f.write_str("bin")?,
+                            ArtifactKind::BinName(name) => {
+                                f.write_str("bin:")?;
+                                f.write_str(name.as_str())?;
+                            }
+                            ArtifactKind::Cdylib => f.write_str("cdylib")?,
+                            ArtifactKind::Staticlib => f.write_str("staticlib")?,
+                        }
+                        f.write_str("\"")?;
+                    }
+                    f.write_str("]")?;
+                }
+                if artifact.lib {
+                    f.write_str(", lib = true")?;
+                }
+                if let Some(target) = &artifact.target {
+                    f.write_str(", target = \"")?;
+                    f.write_str(target.as_str())?;
+                    f.write_str("\"")?;
+                }
+                f.write_str("), which blaze does not build yet")
             }
         }
     }

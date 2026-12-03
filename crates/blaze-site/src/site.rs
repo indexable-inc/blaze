@@ -107,7 +107,7 @@ struct FindBarGeometry {
     close_btn: Rect,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TouchDragMode {
     None,
     StartHandle,
@@ -115,7 +115,7 @@ enum TouchDragMode {
     LongPressExtend,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct SelectionHandles {
     start_x: f32,
     start_top: f32,
@@ -128,7 +128,7 @@ struct SelectionHandles {
     bounds: Rect,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct SelectionMenuGeometry {
     bar: Rect,
     copy_btn: Rect,
@@ -540,7 +540,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     /// Two-finger trackpad scroll / horizontal pan when zoomed in.
     pub fn on_wheel(&mut self, dx: f32, dy: f32) {
         self.stop_touch_momentum();
-        let _ = self.apply_camera_delta(dx, dy);
+        self.apply_camera_delta(dx, dy);
     }
 
     /// Whether inertial touch momentum is currently gliding.
@@ -590,7 +590,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
             return false;
         }
         let dt = f64_to_f32((now_ms - self.touch_last_ms).max(1.0));
-        let _ = self.apply_camera_delta(dx, dy);
+        self.apply_camera_delta(dx, dy);
         self.touch_vx = self.touch_vx * 0.55 + (dx / dt) * 0.45;
         self.touch_vy = self.touch_vy * 0.55 + (dy / dt) * 0.45;
         self.touch_last_x = sx;

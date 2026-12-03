@@ -3085,7 +3085,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             header: orig_head.header,
             c_variadic: orig_head.c_variadic,
             qualifiers: orig_head.qualifiers,
-            const_unstable: orig_head.const_unstable.clone(),
+            const_unstable: orig_head.const_unstable.as_ref().map(super::heads::Unstable::copy_owned),
             allow_const_fn_unstable: OwnVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
             cost: orig_head.cost,
             effects: orig_head.effects,

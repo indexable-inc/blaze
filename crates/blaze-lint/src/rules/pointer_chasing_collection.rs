@@ -1,3 +1,4 @@
+#![blaze::spelling_table = "flat container type names checked by the token-level pointer-chasing-collection lint"]
 //! `pointer-chasing-collection` (`blaze::pointer_chasing_collection`): warns by default on
 //! cache-hostile pointer-chasing collections (`LinkedList` and `Vec<Box<dyn ...>>`) that incur
 //! pointer misses and defeat NEON vectorization and inlining, suggesting flat `Vec`/`VecDeque`,
@@ -163,52 +164,52 @@ mod tests {
 
     #[test]
     fn registration_metadata_and_steps() {
-        assert_eq!(R.name(), "pointer-chasing-collection");
-        assert_eq!(Rule::from_name("pointer-chasing-collection"), Some(R));
-        assert_eq!(R.lint(), Some("pointer_chasing_collection"));
-        assert_eq!(Rule::from_lint("pointer_chasing_collection"), Some(R));
-        assert_eq!(Template::PointerChasingCollection.rule(), R);
+        assert!(R.name() == "pointer-chasing-collection");
+        assert!(Rule::from_name("pointer-chasing-collection") == Some(R));
+        assert!(R.lint() == Some("pointer_chasing_collection"));
+        assert!(Rule::from_lint("pointer_chasing_collection") == Some(R));
+        assert!(Template::PointerChasingCollection.rule() == R);
         assert!(!R.typed());
         assert!(crate::pgo::is_perf_rule(R));
 
         assert!(!Step::Rust.rules().runs(R));
         for step in [Step::Suggest, Step::Edition, Step::Strict] {
             assert!(step.rules().runs(R), "{} must run {}", step.name(), R.name());
-            assert_eq!(step.levels().of(R), Level::Advice);
+            assert!(step.levels().of(R) == Level::Advice);
         }
         let allow = RootMarks::read("#![allow(blaze::pointer_chasing_collection)]\nfn f() {}");
-        assert_eq!(allow.levels(Step::Suggest.levels()).of(R), Level::Off);
+        assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
     }
 
     #[test]
     fn flags_linked_list_and_vec_box_dyn() {
-        assert_eq!(
-            found(R, "use std::collections::LinkedList;", FILE),
-            [("linked-list", "std::collections::LinkedList")]
+        assert!(
+            found(R, "use std::collections::LinkedList;", FILE)
+                == [("linked-list", "std::collections::LinkedList")]
         );
-        assert_eq!(
-            found(R, "struct Q { items: LinkedList<u64> }", FILE),
-            [("linked-list", "LinkedList<u64>")]
+        assert!(
+            found(R, "struct Q { items: LinkedList<u64> }", FILE)
+                == [("linked-list", "LinkedList<u64>")]
         );
-        assert_eq!(
-            found(R, "fn f() { let _ = LinkedList::new(); }", FILE),
-            [("linked-list", "LinkedList::new")]
+        assert!(
+            found(R, "fn f() { let _ = LinkedList::new(); }", FILE)
+                == [("linked-list", "LinkedList::new")]
         );
-        assert_eq!(
-            found(R, "struct Handlers { items: Vec<Box<dyn Handler>> }", FILE),
-            [("vec-box-dyn", "Vec<Box<dyn Handler>>")]
+        assert!(
+            found(R, "struct Handlers { items: Vec<Box<dyn Handler>> }", FILE)
+                == [("vec-box-dyn", "Vec<Box<dyn Handler>>")]
         );
-        assert_eq!(
-            found(R, "fn f(xs: std::vec::Vec<std::boxed::Box<dyn Send + Sync + 'static>>) {}", FILE),
-            [("vec-box-dyn", "std::vec::Vec<std::boxed::Box<dyn Send + Sync + 'static>>")]
+        assert!(
+            found(R, "fn f(xs: std::vec::Vec<std::boxed::Box<dyn Send + Sync + 'static>>) {}", FILE)
+                == [("vec-box-dyn", "std::vec::Vec<std::boxed::Box<dyn Send + Sync + 'static>>")]
         );
-        assert_eq!(
-            found(R, "struct S<'a> { h: AVec<'a, Box<dyn Pass>> }", FILE),
-            [("vec-box-dyn", "AVec<'a, Box<dyn Pass>>")]
+        assert!(
+            found(R, "struct S<'a> { h: AVec<'a, Box<dyn Pass>> }", FILE)
+                == [("vec-box-dyn", "AVec<'a, Box<dyn Pass>>")]
         );
-        assert_eq!(
-            found(R, "fn f() { let _ = Vec::<Box<dyn Fn()>>::new(); }", FILE),
-            [("vec-box-dyn", "Vec::<Box<dyn Fn()>>")]
+        assert!(
+            found(R, "fn f() { let _ = Vec::<Box<dyn Fn()>>::new(); }", FILE)
+                == [("vec-box-dyn", "Vec::<Box<dyn Fn()>>")]
         );
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -244,7 +245,7 @@ mod tests {
         );
 
         let partial = "struct S { #[allow(blaze::pointer_chasing_collection)] a: Vec<Box<dyn A>>, b: LinkedList<u32> }";
-        assert_eq!(found(R, partial, FILE), [("linked-list", "LinkedList<u32>")]);
+        assert!(found(R, partial, FILE) == [("linked-list", "LinkedList<u32>")]);
         assert!(found(R, "struct S { l: LinkedList<u32> }", Scope::file(TestBits::CFG, false, false)).is_empty());
     }
 }

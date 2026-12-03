@@ -33,13 +33,13 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, String, Vec, VecDeque};
+use blaze_own::{Alloc, Box, FixedString, Int as _, String, Vec, VecDeque};
 use blaze_text::{Put, Show, Writes as _};
 
 use super::line::{self, IndexLimits, IndexRefused};
 use super::record::{IndexView, Validator, ViewRefused};
 use super::request::{self, AnswerKind, INDEX_HEADERS, NameRefused, RegistryKey};
-use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo};
+use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo, fixed_truncate};
 use crate::fetch::{Limits, NetFailure, StoreFailure};
 
 /// The most spellings of one name an [`QueryKind::AlternativeNames`] ask reads (cargo's bound
@@ -84,38 +84,37 @@ pub struct FileAsk {
 
 /// Authentication configuration for a sparse index batch (issue #315).
 ///
-/// `Debug` is guaranteed secret-free because [`ResolvedCredential`] redacts its [`AuthToken`].
-#[derive(Debug)]
-pub struct IndexAuth<'a> {
+/// [`blaze_text::DebugForm`] is guaranteed secret-free because [`AuthToken`] redacts itself.
+pub struct IndexAuth {
     /// Human-readable registry name (e.g. `"my-private"`, `"crates-io"`), used in 401 errors.
-    pub registry: String<Alloc<'a>>,
+    pub registry: FixedString<128>,
     /// Whether `config.json` declared `"auth-required": true`.
     pub auth_required: bool,
     /// Resolved credential, attached when [`request::should_authenticate`] holds.
-    pub credential: Option<ResolvedCredential<'a>>,
+    pub credential: Option<ResolvedCredential>,
     /// Description of credential sources checked when `credential` is `None`.
-    pub checked_sources: String<Alloc<'a>>,
+    pub checked_sources: FixedString<256>,
 }
 
-impl<'a> IndexAuth<'a> {
+impl IndexAuth {
     /// Unauthenticated index access (default for anonymous public registries).
-    pub fn none(index_url: &str, alloc: Alloc<'a>) -> IndexAuth<'a> {
+    pub fn none(index_url: &str, _alloc: Alloc<'_>) -> IndexAuth {
         IndexAuth {
-            registry: String::from_str_in(index_url, alloc),
+            registry: fixed_truncate(index_url),
             auth_required: false,
             credential: None,
-            checked_sources: String::from_str_in("none configured", alloc),
+            checked_sources: fixed_truncate("none configured"),
         }
     }
 
     /// Builds an [`IndexAuth`] from a [`ResolveOutcome`] and `config.json`'s `auth_required`.
-    pub fn from_outcome(outcome: ResolveOutcome<'a>, auth_required: bool, alloc: Alloc<'a>) -> IndexAuth<'a> {
+    pub fn from_outcome(outcome: ResolveOutcome, auth_required: bool, _alloc: Alloc<'_>) -> IndexAuth {
         match outcome {
             ResolveOutcome::Found(cred) => IndexAuth {
-                registry: String::from_str_in(cred.registry.as_str(), alloc),
+                registry: cred.registry,
                 auth_required,
                 credential: Some(cred),
-                checked_sources: String::new_in(alloc),
+                checked_sources: FixedString::new(),
             },
             ResolveOutcome::Missing { registry, checked_sources } => IndexAuth {
                 registry,
@@ -128,7 +127,6 @@ impl<'a> IndexAuth<'a> {
 }
 
 /// What the machine asks its driver to do.
-#[derive(Debug)]
 pub enum IndexEffect<'a> {
     /// Read the cache record of `file` ([`Index::path`] under the registry's folder): answer
     /// with [`Index::read`].
@@ -142,7 +140,7 @@ pub enum IndexEffect<'a> {
         url: String<Alloc<'a>>,
         headers: &'static [(&'static str, &'static str)],
         condition: Option<(&'static str, String<Alloc<'a>>)>,
-        authorization: Option<AuthToken<'a>>,
+        authorization: Option<Box<AuthToken, Alloc<'a>>>,
         most: u64,
         deadline_ns: u64,
     },
@@ -160,7 +158,7 @@ pub enum IndexReply<'b> {
 }
 
 /// Why a file has no record.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum IndexWhy {
     /// The registry answered `status` to the one try (D172).
     Status { status: u16 },
@@ -198,7 +196,7 @@ impl Show for IndexWhy {
 }
 
 /// How a file ended, or that it has not.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FileEnd {
     Pending,
     /// The record the driver read stands (a 304, or [`Update::CacheFirst`]).
@@ -309,7 +307,7 @@ pub struct Index<'a> {
     /// The index's URL less `sparse+`, ending in `/`.
     base: String<Alloc<'a>>,
     registry: RegistryKey,
-    auth: IndexAuth<'a>,
+    auth: Box<IndexAuth, Alloc<'a>>,
     update: Update,
     limits: Limits,
     file_limits: IndexLimits,
@@ -353,7 +351,7 @@ impl<'a> Index<'a> {
         update: Update,
         limits: Limits,
         file_limits: IndexLimits,
-        auth: IndexAuth<'a>,
+        auth: IndexAuth,
         alloc: Alloc<'a>,
     ) -> Result<Index<'a>, Refused> {
         let Some(base) = index_url.strip_prefix("sparse+").filter(|it| it.starts_with("https://") && it.ends_with('/')) else {
@@ -363,7 +361,7 @@ impl<'a> Index<'a> {
             index_url: String::from_str_in(index_url, alloc),
             base: String::from_str_in(base, alloc),
             registry: RegistryKey::of(index_url),
-            auth,
+            auth: Box::new_in(auth, alloc),
             update,
             limits,
             file_limits,
@@ -519,7 +517,7 @@ impl<'a> Index<'a> {
             ),
             self.auth.credential.as_ref(),
         ) {
-            (false, true, Some(cred)) => Some(cred.token.clone_in(alloc)),
+            (false, true, Some(cred)) => Some(Box::new_in(cred.token.clone_in(alloc), alloc)),
             _ => None,
         };
         let token_sent = authorization.is_some();
@@ -582,7 +580,7 @@ impl<'a> Index<'a> {
             AnswerKind::NotModified => self.fail(file, IndexWhy::NotModifiedUnasked),
             AnswerKind::NoSuchCrate => self.finish(file, FileEnd::Absent),
             AnswerKind::Unauthorized => {
-                let token_sent = self.files[file as usize].token_sent;
+                let token_sent = self.files.get(file.widen_to::<usize>()).is_some_and(|f| f.token_sent);
                 let info = self.unauthorized_info(token_sent);
                 self.fail(file, IndexWhy::Unauthorized(info));
             }
@@ -725,5 +723,60 @@ impl<'a> Index<'a> {
         state.phase = Phase::Done;
         state.end = end;
         self.left -= 1;
+    }
+}
+
+#[cfg(test)]
+mod test_debug {
+    use core::fmt;
+
+    use super::*;
+
+    impl fmt::Debug for IndexEffect<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                IndexEffect::Read { file } => f.debug_struct("Read").field("file", file).finish(),
+                IndexEffect::Http { ask, url, headers, condition, authorization, most, deadline_ns } => f
+                    .debug_struct("Http")
+                    .field("ask", ask)
+                    .field("url", &url.as_str())
+                    .field("headers", headers)
+                    .field("condition", condition)
+                    .field("authorization", &authorization.as_deref())
+                    .field("most", most)
+                    .field("deadline_ns", deadline_ns)
+                    .finish(),
+                IndexEffect::Write { file, record } => {
+                    f.debug_struct("Write").field("file", file).field("record_len", &record.len()).finish()
+                }
+            }
+        }
+    }
+
+    impl fmt::Debug for IndexWhy {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                IndexWhy::Status { status } => f.debug_struct("Status").field("status", status).finish(),
+                IndexWhy::Net { failure } => f.debug_struct("Net").field("failure", failure).finish(),
+                IndexWhy::Unauthorized(info) => f.debug_tuple("Unauthorized").field(info).finish(),
+                IndexWhy::TooBig { most, got } => f.debug_struct("TooBig").field("most", most).field("got", got).finish(),
+                IndexWhy::NotModifiedUnasked => f.write_str("NotModifiedUnasked"),
+                IndexWhy::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+                IndexWhy::Cache(why) => f.debug_tuple("Cache").field(why).finish(),
+                IndexWhy::Store(why) => f.debug_tuple("Store").field(why).finish(),
+            }
+        }
+    }
+
+    impl fmt::Debug for FileEnd {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                FileEnd::Pending => f.write_str("Pending"),
+                FileEnd::Cached => f.write_str("Cached"),
+                FileEnd::Fetched => f.write_str("Fetched"),
+                FileEnd::Absent => f.write_str("Absent"),
+                FileEnd::Failed(why) => f.debug_tuple("Failed").field(why).finish(),
+            }
+        }
     }
 }

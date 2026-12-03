@@ -1067,6 +1067,15 @@ impl Marked {
 }
 
 impl Unstable {
+    /// Copies this stability attribute's owned feature names without implicit `.clone()`.
+    pub(crate) fn copy_owned(&self) -> Unstable {
+        let feature: &str = &self.feature;
+        Unstable {
+            feature: feature.into(),
+            implied_by: self.implied_by.as_deref().map(Into::into),
+        }
+    }
+
     /// `(feature = "x", issue = "n", implied_by = "y", soft)` (or the same without the
     /// parentheses), from its tokens: each meta item an identifier, then `= "value"` or
     /// nothing, separated by commas. A `feature` is required (rustc's E0546 "missing
@@ -1581,8 +1590,8 @@ impl FnQualifiers {
             TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u16,
             COMPTIME => Self::CONST.0,
             DEPRECATED_SAFE_2024 => Self::DEPRECATED_SAFE_2024,
-            "rustc_const_stable" | "rustc_const_stable_indirect" => Self::CONST_STABLE,
-            "rustc_do_not_const_check" => Self::DO_NOT_CONST_CHECK,
+            CONST_STABLE_ATTR | CONST_STABLE_INDIRECT_ATTR => Self::CONST_STABLE,
+            DO_NOT_CONST_CHECK_ATTR => Self::DO_NOT_CONST_CHECK,
             super::internal_symbol::ATTR => Self::INTERNAL_SYMBOL,
             _ if is_blaze_attr(path, "consumes") => Self::CONSUMES,
             _ if is_blaze_attr(path, "item_query") => Self::ITEM_QUERY,
@@ -1677,6 +1686,12 @@ impl FnQualifiers {
     }
 }
 
+const CONST_STABLE_ATTR: &str = "rustc_const_stable";
+const CONST_STABLE_INDIRECT_ATTR: &str = "rustc_const_stable_indirect";
+const DO_NOT_CONST_CHECK_ATTR: &str = "rustc_do_not_const_check";
+const CONST_UNSTABLE_ATTR: &str = "rustc_const_unstable";
+const ALLOW_CONST_FN_UNSTABLE_ATTR: &str = "rustc_allow_const_fn_unstable";
+
 /// Parses `#[rustc_allow_const_fn_unstable(feat1, feat2, ..)]` feature identifiers into `out`.
 fn parse_allow_const_fn_unstable(args: &str, out: &mut blaze_own::Vec<Name, Alloc<'static>>) {
     use parser::SyntaxKind as K;
@@ -1697,7 +1712,7 @@ fn const_unstable_of_view(v: &View<'_>) -> Result<Option<Unstable>, Why> {
     let mut found = None;
     for &row in v.rows(v.list(head::ATTRS))? {
         let attr = v.attr(row)?;
-        if v.text_at(attr.path)?.trim() == "rustc_const_unstable" {
+        if v.text_at(attr.path)?.trim() == CONST_UNSTABLE_ATTR {
             found = Some(Unstable::of_args(v.text_at(attr.args)?)?);
         }
     }
@@ -8670,9 +8685,9 @@ impl<'n> Store<'n> {
             if path == "rustc_legacy_const_generics" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
-            } else if path == "rustc_const_unstable" {
+            } else if path == CONST_UNSTABLE_ATTR {
                 const_unstable = Some(Unstable::of_args(v.text_at(a.args)?)?);
-            } else if path == "rustc_allow_const_fn_unstable" && a.meta == lf::AttrMeta::Tokens {
+            } else if path == ALLOW_CONST_FN_UNSTABLE_ATTR && a.meta == lf::AttrMeta::Tokens {
                 parse_allow_const_fn_unstable(v.text_at(a.args)?, &mut allow_const_fn_unstable);
             } else if super::fn_attrs::is_cost_attr(path) {
                 if saw_cost {
@@ -8690,7 +8705,7 @@ impl<'n> Store<'n> {
         if const_unstable.is_none() && !qualifiers.is_const_stable()
             && let Some(cu) = container_const_unstable
         {
-            const_unstable = Some(cu.clone());
+            const_unstable = Some(cu.copy_owned());
         }
         // Only a bodyless free declaration can bind a std-internal name. Compare every
         // active link_name against the name the binding rule uses, including a local

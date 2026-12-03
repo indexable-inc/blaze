@@ -3694,10 +3694,16 @@ fn note_sort_key(note: &NamesNote<'_>) -> (u8, Option<ItemKey>, u32, u32) {
 }
 
 #[inline]
+fn u32_to_usize(v: u32) -> usize {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    usize::from(u16::from_le_bytes([b0, b1])) | (usize::from(u16::from_le_bytes([b2, b3])) << 16)
+}
+
+#[inline]
 fn shard_of_note(note: &NamesNote<'_>) -> usize {
     let key = note_sort_key(note);
     let item_mix = key.1.map_or(0, shard_of_item_key);
-    (usize::from(key.0) ^ item_mix ^ (key.2 as usize) ^ ((key.3 as usize) >> 3)) & (RUN_SHARDS - 1)
+    (usize::from(key.0) ^ item_mix ^ u32_to_usize(key.2) ^ (u32_to_usize(key.3) >> 3)) & (RUN_SHARDS - 1)
 }
 
 struct ReadMapShard<'a, K, V> {
@@ -3727,7 +3733,7 @@ impl<'a, K: Eq + core::hash::Hash, V> ShardedReadMap<'a, K, V> {
     where
         K: core::borrow::Borrow<Q>,
     {
-        let guard = self.shards[shard & (RUN_SHARDS - 1)].0.map.read();
+        let guard = self.shards.get(shard & (RUN_SHARDS - 1))?.0.map.read();
         guard.get(key).map(f)
     }
 
@@ -3736,8 +3742,13 @@ impl<'a, K: Eq + core::hash::Hash, V> ShardedReadMap<'a, K, V> {
     where
         K: core::borrow::Borrow<Q>,
     {
-        let guard = self.shards[shard & (RUN_SHARDS - 1)].0.map.read();
-        f(guard.get(key))
+        match self.shards.get(shard & (RUN_SHARDS - 1)) {
+            Some(entry) => {
+                let guard = entry.0.map.read();
+                f(guard.get(key))
+            }
+            None => f(None),
+        }
     }
 
     #[inline]
@@ -3746,7 +3757,7 @@ impl<'a, K: Eq + core::hash::Hash, V> ShardedReadMap<'a, K, V> {
         K: core::borrow::Borrow<Q>,
         V: Copy,
     {
-        let guard = self.shards[shard & (RUN_SHARDS - 1)].0.map.read();
+        let guard = self.shards.get(shard & (RUN_SHARDS - 1))?.0.map.read();
         guard.get(key).copied()
     }
 
@@ -3755,13 +3766,19 @@ impl<'a, K: Eq + core::hash::Hash, V> ShardedReadMap<'a, K, V> {
     where
         K: core::borrow::Borrow<Q>,
     {
-        let guard = self.shards[shard & (RUN_SHARDS - 1)].0.map.read();
+        let Some(entry) = self.shards.get(shard & (RUN_SHARDS - 1)) else {
+            return false;
+        };
+        let guard = entry.0.map.read();
         guard.contains_key(key)
     }
 
     #[inline]
     fn insert(&self, shard: usize, key: K, value: V) {
-        let entry = &self.shards[shard & (RUN_SHARDS - 1)].0;
+        let Some(padded) = self.shards.get(shard & (RUN_SHARDS - 1)) else {
+            return;
+        };
+        let entry = &padded.0;
         let mut guard = entry.map.write();
         if guard.insert(key, value).is_none() {
             entry.count.fetch_add(1, Ordering::Relaxed);
@@ -3864,7 +3881,9 @@ impl<'a, T> ShardedLog<'a, T> {
 
     #[inline]
     fn push(&self, shard: usize, item: T) {
-        self.shards[shard & (RUN_SHARDS - 1)].0.lock().push(item);
+        if let Some(entry) = self.shards.get(shard & (RUN_SHARDS - 1)) {
+            entry.0.lock().push(item);
+        }
     }
 
     fn for_each(&self, mut f: impl FnMut(&T)) {
@@ -3934,16 +3953,16 @@ impl<'a> RunFiles<'a> {
 
     /// File `i`: lock-free for all walked/base files; shared read lock only for macro-added files.
     #[inline]
-    fn at(&self, i: usize) -> &'a SourceFile<'a> {
-        if i < self.base.len() {
-            return self.base[i];
+    fn get(&self, i: usize) -> Option<&'a SourceFile<'a>> {
+        if let Some(&file) = self.base.get(i) {
+            return Some(file);
         }
-        let after_base = i - self.base.len();
-        if after_base < self.initial_files.len() {
-            return self.initial_files[after_base];
+        let after_base = i.checked_sub(self.base.len())?;
+        if let Some(&file) = self.initial_files.get(after_base) {
+            return Some(file);
         }
-        let own = after_base - self.initial_files.len();
-        self.added_files.0.read()[own]
+        let own = after_base.checked_sub(self.initial_files.len())?;
+        self.added_files.0.read().get(own).copied()
     }
 
     /// Finds `path`: lock-free for walked/base files, sharded read lock for macro-added files.
@@ -3961,17 +3980,19 @@ impl<'a> RunFiles<'a> {
     /// Looks up `path`, or runs `load()` outside all locks and publishes the newly loaded file.
     fn get_or_add(&self, path: &str, load: impl FnOnce() -> Option<&'a SourceFile<'a>>) -> Option<(u32, &'a SourceFile<'a>)> {
         if let Some(at) = self.find(path) {
-            return Some((at, self.at(at as usize)));
+            return self.get(u32_to_usize(at)).map(|file| (at, file));
         }
         let file = load()?;
         let initial_len = self.initial_len();
         let shard = shard_of_str(file.path);
         let mut added = self.added_files.0.write();
         if let Some(at) = self.added_index.get_copied(shard, file.path) {
-            let own = (at as usize) - initial_len;
-            return Some((at, added[own]));
+            let own = u32_to_usize(at).checked_sub(initial_len)?;
+            return added.get(own).copied().map(|found| (at, found));
         }
-        let at = u32::try_from(initial_len + added.len()).expect("a crate's files are counted in u32");
+        let Ok(at) = u32::try_from(initial_len + added.len()) else {
+            return None;
+        };
         added.push(file);
         self.added_index.insert(shard, file.path, at);
         Some((at, file))
@@ -4089,8 +4110,8 @@ impl<'a> RunTables<'a> {
                 rest.join_members(owner, list);
             }
             rest.values.extend(values);
-            for (ord, entry) in proc_harness.into_iter().enumerate() {
-                rest.proc_harness.push((at, ord as u32, entry));
+            for (ord, entry) in (0u32..).zip(proc_harness) {
+                rest.proc_harness.push((at, ord, entry));
             }
             rest.ctors.extend(ctors.into_iter().map(|k| (k, ())));
             rest.impls.extend(impls);
@@ -4664,7 +4685,10 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     prepared.push(PrepCall::Serial);
                     continue;
                 };
-                let file = self.run.files.at(file_idx);
+                let Some(file) = self.run.files.get(file_idx) else {
+                    prepared.push(PrepCall::Serial);
+                    continue;
+                };
                 let (in_block, made_path) = self.run.made
                     .get_with(shard_of_item_key(src.module), &src.module, |m| {
                         (m.info.name.is_some_and(crate::blocks::is_block_module), m.path)
@@ -5431,7 +5455,9 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillEnv<&'a str> for FillCx<'r, 'a
     fn made(&self, out: &mut AVec<'_, ItemKey>) {
         let start = out.len();
         self.run.new_modules.drain_into_vec(out);
-        out[start..].sort_unstable();
+        if let Some(added) = out.get_mut(start..) {
+            added.sort_unstable();
+        }
     }
 
     fn derive_helpers(&self, derive: ItemKey) -> Option<&str> {
@@ -6800,7 +6826,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // builtin or a proc macro has nothing to compile and is built for its call's shape.
     let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
     seen(def_key, src.input);
-    let file = run.files.at(src.loc.file as usize);
+    let file = run.files.get(u32_to_usize(src.loc.file))?;
     // The file the call is written in ([`CallSrc::written`]): where its `include!` reads from.
     let calling: &'a str = src.written;
     // The calling module's path, for `module_path!()`: a walked module's, or one a macro made.
@@ -8374,7 +8400,7 @@ impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
 }
 
 #[cfg(test)]
-mod parallel_determinism_tests {
+pub(crate) mod parallel_determinism_tests {
     use super::*;
     use crate::crate_scope::resolve_crate_verified_with;
     use crate::task::Serial;
@@ -8431,14 +8457,14 @@ mod parallel_determinism_tests {
     // SAFETY: `Root` configured with `LiveAtDrop::Freed`.
     unsafe impl BumpAlloc for TestSharedBump {}
 
-    struct ThreadPar {
+    pub(crate) struct ThreadPar {
         workers: usize,
         in_map: AtomicUsize,
         map_calls: AtomicUsize,
     }
 
     impl ThreadPar {
-        fn new(workers: usize) -> Self {
+        pub(crate) fn new(workers: usize) -> Self {
             Self { workers, in_map: AtomicUsize::new(0), map_calls: AtomicUsize::new(0) }
         }
     }

@@ -433,12 +433,9 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
         true
     }
 
-    /// Returns a clone of the existing value for `key`, or constructs `make_val()` outside the
-    /// shard write lock, caches it if under [`Self::cap`], and returns the canonical value.
-    fn get_or_insert(&self, shard: usize, key: K, make_val: impl FnOnce() -> V) -> V
-    where
-        V: Clone,
-    {
+    /// Returns a shared handle to the existing value for `key`, or constructs `make_val()` outside
+    /// the shard write lock, caches it if under [`Self::cap`], and returns the canonical value.
+    fn get_or_insert(&self, shard: usize, key: K, make_val: impl FnOnce() -> V, share: impl Fn(&V) -> V) -> V {
         let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
             return make_val();
         };
@@ -446,16 +443,16 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
         {
             let guard = entry.map.read();
             if let Some(existing) = guard.get(&key) {
-                return existing.clone();
+                return share(existing);
             }
         }
         let val = make_val();
         let mut guard = entry.map.write();
         if let Some(existing) = guard.get(&key) {
-            return existing.clone();
+            return share(existing);
         }
         if !self.at_cap(entry) {
-            guard.insert(key, val.clone());
+            guard.insert(key, share(&val));
             entry.count.fetch_add(1, Ordering::Relaxed);
         }
         val
@@ -1449,7 +1446,7 @@ impl SharedLazyFront {
     ) -> Arc<SharedMemberIndex, SharedAlloc<'static>> {
         let shard = shard_of_crate_key(krate);
         let alloc = self.alloc;
-        let out = self.crate_members.get_or_insert(shard, krate, || Arc::new_in(ix, alloc));
+        let out = self.crate_members.get_or_insert(shard, krate, || Arc::new_in(ix, alloc), Arc::clone);
         self.crate_members_flight.finish(shard, &krate);
         out
     }
@@ -1518,7 +1515,7 @@ impl SharedLazyFront {
     ) -> Arc<SharedMemberIndex, SharedAlloc<'static>> {
         let shard = shard_of_crate_key(krate);
         let alloc = self.alloc;
-        self.lang_members.get_or_insert(shard, krate, || Arc::new_in(ix, alloc))
+        self.lang_members.get_or_insert(shard, krate, || Arc::new_in(ix, alloc), Arc::clone)
     }
 
     // ---- Shared on-the-fly checked dependency/toolchain `Typed` (`Checked`) records ----
@@ -1993,6 +1990,7 @@ impl VerifiedTextCache for SharedLazyFront {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
     use super::*;
     use blaze_build::InstanceKey;
 
@@ -2810,7 +2808,7 @@ mod tests {
         assert!(shared.put_track_caller(tc_yes, true));
         assert!(shared.put_track_caller(tc_no, false));
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for _ in 0..6 {
                 let s = Arc::clone(&shared);
                 scope.spawn(move || {
@@ -2841,39 +2839,40 @@ mod tests {
 
     #[test]
     fn sharded_crate_and_lang_members_share_canonical_arcs_concurrently() {
-        use std::sync::Barrier;
-
         let alloc = blaze_own::testing::heap().shared();
-        let shared = Arc::new_in(SharedLazyFront::new_in(alloc), alloc);
+        let shared = SharedLazyFront::new_in(alloc);
         let threads = 8usize;
         let crates = 96usize;
-        let barrier = Barrier::new(threads);
+        let arrived = AtomicUsize::new(0);
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for _ in 0..threads {
-                let s = Arc::clone(&shared);
-                let b = &barrier;
+                let s = &shared;
+                let a = &arrived;
                 scope.spawn(move || {
-                    b.wait();
+                    a.fetch_add(1, Ordering::AcqRel);
+                    while a.load(Ordering::Acquire) < threads {
+                        core::hint::spin_loop();
+                    }
                     for i in 0..crates {
                         let krate = CrateItemKey(ContentId::of("sharded-members-test", &i.to_le_bytes()));
                         let count = i as u32;
                         let cm = s.put_crate_members(krate, SharedMemberIndex::new_in(count, s.alloc()));
-                        assert_eq!(cm.containers, count);
+                        assert!(cm.containers == count);
                         let cm_got = s.get_crate_members(krate).expect("crate_members hit");
-                        assert!(Arc::ptr_eq(&cm, &cm_got));
+                        assert!(core::ptr::eq(&*cm, &*cm_got));
 
                         let lm = s.put_lang_members(krate, SharedMemberIndex::new_in(count + 1000, s.alloc()));
-                        assert_eq!(lm.containers, count + 1000);
+                        assert!(lm.containers == count + 1000);
                         let lm_got = s.get_lang_members(krate).expect("lang_members hit");
-                        assert!(Arc::ptr_eq(&lm, &lm_got));
+                        assert!(core::ptr::eq(&*lm, &*lm_got));
                     }
                 });
             }
         });
 
         let stats = shared.stats();
-        assert_eq!(stats.member_index_hits, (threads * crates * 2) as u64);
-        assert_eq!(stats.member_index_misses, 0);
+        assert!(stats.member_index_hits == (threads * crates * 2) as u64);
+        assert!(stats.member_index_misses == 0);
     }
 }

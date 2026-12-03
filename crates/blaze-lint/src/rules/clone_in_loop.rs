@@ -70,40 +70,40 @@ mod tests {
 
     #[test]
     fn registration_metadata_and_steps() {
-        assert_eq!(R.name(), "clone-in-loop");
-        assert_eq!(Rule::from_name("clone-in-loop"), Some(R));
-        assert_eq!(R.lint(), Some("clone_in_loop"));
-        assert_eq!(Rule::from_lint("clone_in_loop"), Some(R));
-        assert_eq!(Template::CloneInLoop.rule(), R);
+        assert!(R.name() == "clone-in-loop");
+        assert!(Rule::from_name("clone-in-loop") == Some(R));
+        assert!(R.lint() == Some("clone_in_loop"));
+        assert!(Rule::from_lint("clone_in_loop") == Some(R));
+        assert!(Template::CloneInLoop.rule() == R);
         assert!(!R.typed());
         assert!(crate::pgo::is_perf_rule(R));
 
         assert!(!Step::Rust.rules().runs(R));
         for step in [Step::Suggest, Step::Edition, Step::Strict] {
             assert!(step.rules().runs(R), "{} must run {}", step.name(), R.name());
-            assert_eq!(step.levels().of(R), Level::Advice);
+            assert!(step.levels().of(R) == Level::Advice);
         }
         let allow = RootMarks::read("#![allow(blaze::clone_in_loop)]\nfn f() {}");
-        assert_eq!(allow.levels(Step::Suggest.levels()).of(R), Level::Off);
+        assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
     }
 
     #[test]
     fn flags_clone_inside_all_loop_kinds() {
-        assert_eq!(
-            found(R, "fn f(xs: &[String]) { for x in xs { let _ = x.clone(); } }", FILE),
-            [("clone-in-loop", ".clone()")]
+        assert!(
+            found(R, "fn f(xs: &[String]) { for x in xs { let _ = x.clone(); } }", FILE)
+                == [("clone-in-loop", ".clone()")]
         );
-        assert_eq!(
-            found(R, "fn f(s: &String) { while cond() { let _ = s.clone(); } }", FILE),
-            [("clone-in-loop", ".clone()")]
+        assert!(
+            found(R, "fn f(s: &String) { while cond() { let _ = s.clone(); } }", FILE)
+                == [("clone-in-loop", ".clone()")]
         );
-        assert_eq!(
-            found(R, "fn f(s: &String) { loop { let _ = Clone::clone(s); break; } }", FILE),
-            [("clone-in-loop", "Clone::clone")]
+        assert!(
+            found(R, "fn f(s: &String) { loop { let _ = Clone::clone(s); break; } }", FILE)
+                == [("clone-in-loop", "Clone::clone")]
         );
-        assert_eq!(
-            found(R, "fn f(s: &String) { for _ in 0..4 { let _ = core::clone::Clone::clone(s); } }", FILE),
-            [("clone-in-loop", "core::clone::Clone::clone")]
+        assert!(
+            found(R, "fn f(s: &String) { for _ in 0..4 { let _ = core::clone::Clone::clone(s); } }", FILE)
+                == [("clone-in-loop", "core::clone::Clone::clone")]
         );
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -149,7 +149,7 @@ mod tests {
 
         // Statement-level allow suppresses only the annotated statement.
         let partial = "fn f(xs: &[String]) { for x in xs { #[allow(blaze::clone_in_loop)] let _ = x.clone(); let _ = Clone::clone(x); } }";
-        assert_eq!(found(R, partial, FILE), [("clone-in-loop", "Clone::clone")]);
+        assert!(found(R, partial, FILE) == [("clone-in-loop", "Clone::clone")]);
         assert!(found(R, "fn f(s: &String) { loop { let _ = s.clone(); break; } }", Scope::file(TestBits::CFG, false, false)).is_empty());
     }
 }

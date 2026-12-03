@@ -63,10 +63,12 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
-use core::{fmt, hash, marker::PhantomData, mem::size_of};
+use core::{hash, marker::PhantomData, mem::size_of};
 
+use blaze_int::Int as _;
 use blaze_machine::{Handler, Perform, Request};
 use blaze_own::FixedVec;
+use blaze_text::{Put, Show, Writes as _};
 
 /// Default maximum byte slice length requested by [`Tcp::recv`].
 pub const DEFAULT_TCP_RECV_MAX: usize = 4096;
@@ -93,7 +95,7 @@ pub const SIM_DEFAULT_MAX_TIMERS: usize = 16;
 /// Type-erased 16-byte actor identity `(program_id, instance_id)` used by drivers, error
 /// diagnostics, and [`SimActorRuntime`] routing tables.
 #[blaze::handle]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActorId {
     /// Content-addressed / registered program identifier for this actor's code.
     pub program_id: u64,
@@ -111,9 +113,9 @@ impl ActorId {
     }
 }
 
-impl fmt::Display for ActorId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "actor#{}:{}", self.program_id, self.instance_id)
+impl Show for ActorId {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("actor#").int(self.program_id).byte(b':').int(self.instance_id);
     }
 }
 
@@ -206,18 +208,9 @@ impl<M> hash::Hash for ActorRef<M> {
     }
 }
 
-impl<M> fmt::Debug for ActorRef<M> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ActorRef")
-            .field("program_id", &self.program_id)
-            .field("instance_id", &self.instance_id)
-            .finish()
-    }
-}
-
-impl<M> fmt::Display for ActorRef<M> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "actor#{}:{}", self.program_id, self.instance_id)
+impl<M> Show for ActorRef<M> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("actor#").int(self.program_id).byte(b':').int(self.instance_id);
     }
 }
 
@@ -227,7 +220,7 @@ impl<M> fmt::Display for ActorRef<M> {
 /// [`Tcp::rebind`], allowing zero-disconnect connection handoff from an accept coordinator to a
 /// dedicated per-player actor or shard without tearing down the peer TCP stream.
 #[blaze::handle]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnHandle {
     /// Host node identifier that owns the underlying OS socket descriptor.
     pub node_id: u32,
@@ -243,9 +236,9 @@ impl ConnHandle {
     }
 }
 
-impl fmt::Display for ConnHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "conn#{}:{}", self.node_id, self.conn_id)
+impl Show for ConnHandle {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("conn#").int(self.node_id).byte(b':').int(self.conn_id);
     }
 }
 
@@ -254,7 +247,7 @@ impl fmt::Display for ConnHandle {
 // ---------------------------------------------------------------------------
 
 /// Typed failure returned by actor spawn, send, and receive requests.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ActorError {
     /// Spawn requested a program identifier not registered with the host runtime.
     UnknownProgram { program_id: u64 },
@@ -272,30 +265,36 @@ pub enum ActorError {
     MessageTypeMismatch { actor: ActorId },
 }
 
-impl fmt::Display for ActorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Show for ActorError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             ActorError::UnknownProgram { program_id } => {
-                write!(f, "actor spawn failed: unknown program id {program_id}")
+                out.str("actor spawn failed: unknown program id ").int(program_id);
             }
-            ActorError::UnknownActor { actor } => write!(f, "unknown actor {actor}"),
+            ActorError::UnknownActor { actor } => {
+                out.str("unknown actor ").show(&actor);
+            }
             ActorError::ActorTableFull { max_actors } => {
-                write!(f, "actor table full (bounded capacity {max_actors})")
+                out.str("actor table full (bounded capacity ").int(max_actors).byte(b')');
             }
             ActorError::MailboxFull { actor, capacity } => {
-                write!(f, "mailbox full for {actor} (capacity {capacity})")
+                out.str("mailbox full for ").show(&actor).str(" (capacity ").int(capacity).byte(b')');
             }
-            ActorError::MailboxEmpty { actor } => write!(f, "mailbox empty for {actor}"),
-            ActorError::ActorStopped { actor } => write!(f, "actor {actor} has stopped"),
+            ActorError::MailboxEmpty { actor } => {
+                out.str("mailbox empty for ").show(&actor);
+            }
+            ActorError::ActorStopped { actor } => {
+                out.str("actor ").show(&actor).str(" has stopped");
+            }
             ActorError::MessageTypeMismatch { actor } => {
-                write!(f, "message type mismatch delivered to {actor}")
+                out.str("message type mismatch delivered to ").show(&actor);
             }
         }
     }
 }
 
 /// Typed failure returned by TCP listen, accept, rebind, and socket I/O requests.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TcpError {
     /// No incoming connection is currently queued on `port`.
     NoPendingConnection { port: u16 },
@@ -315,27 +314,33 @@ pub enum TcpError {
     WouldBlock { conn: ConnHandle },
 }
 
-impl fmt::Display for TcpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Show for TcpError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             TcpError::NoPendingConnection { port } => {
-                write!(f, "no pending TCP connection on port {port}")
+                out.str("no pending TCP connection on port ").int(port);
             }
-            TcpError::UnknownConnection { conn } => write!(f, "unknown TCP connection {conn}"),
-            TcpError::ConnectionClosed { conn } => write!(f, "TCP connection {conn} is closed"),
+            TcpError::UnknownConnection { conn } => {
+                out.str("unknown TCP connection ").show(&conn);
+            }
+            TcpError::ConnectionClosed { conn } => {
+                out.str("TCP connection ").show(&conn).str(" is closed");
+            }
             TcpError::NotOwner { conn, caller, owner } => {
-                write!(f, "actor {caller} does not own {conn} (owned by {owner})")
+                out.str("actor ").show(&caller).str(" does not own ").show(&conn).str(" (owned by ").show(&owner).byte(b')');
             }
             TcpError::TargetActorUnknown { target } => {
-                write!(f, "cannot rebind TCP connection to unknown actor {target}")
+                out.str("cannot rebind TCP connection to unknown actor ").show(&target);
             }
             TcpError::ConnTableFull { max_conns } => {
-                write!(f, "TCP connection table full (bounded capacity {max_conns})")
+                out.str("TCP connection table full (bounded capacity ").int(max_conns).byte(b')');
             }
             TcpError::BufferFull { conn, capacity } => {
-                write!(f, "TCP buffer full for {conn} (capacity {capacity} bytes)")
+                out.str("TCP buffer full for ").show(&conn).str(" (capacity ").int(capacity).str(" bytes)");
             }
-            TcpError::WouldBlock { conn } => write!(f, "TCP recv would block on {conn}"),
+            TcpError::WouldBlock { conn } => {
+                out.str("TCP recv would block on ").show(&conn);
+            }
         }
     }
 }
@@ -349,7 +354,7 @@ impl fmt::Display for TcpError {
 /// Declared directly in `fn main() using actors: Actors` (zero TOML wiring). Because it carries
 /// `#[blaze::capability]`, `#![blaze::sans_io]` ADTs cannot store it as a field.
 #[blaze::capability]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Actors {
     _priv: (),
 }
@@ -404,7 +409,7 @@ impl Actors {
 /// Declared directly in `fn main() using tcp: TcpListen<25565>` so the host runtime binds port
 /// `PORT` from the signature itself without external TOML service manifests.
 #[blaze::capability]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TcpListen<const PORT: u16> {
     _priv: (),
 }
@@ -440,7 +445,7 @@ impl<const PORT: u16> TcpListen<PORT> {
 
 /// 0-byte `Copy` capability granting socket I/O authority over actor-owned [`ConnHandle`]s.
 #[blaze::capability]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tcp {
     _priv: (),
 }
@@ -568,19 +573,13 @@ impl<M> hash::Hash for Inbox<M> {
     fn hash<H: hash::Hasher>(&self, _state: &mut H) {}
 }
 
-impl<M> fmt::Debug for Inbox<M> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Inbox")
-    }
-}
-
 /// Lightweight monotonic timer capability (`after_ms`, `interval_ms`, `tick_wait().do`).
 ///
 /// Implements [`Waitable`] for passive non-cancelling readiness waits ([`wait_any2`] /
 /// [`wait_any3`]) and is driven strictly by the runtime's injected/virtual monotonic clock (zero
 /// ambient wall clock, Rule 75 `nothing-ambient`).
 #[blaze::capability]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Timer {
     timer_id: u64,
     period_ms: u64,
@@ -655,7 +654,7 @@ impl Timer {
 // ---------------------------------------------------------------------------
 
 /// Pure sans-IO descriptor of a passive, non-cancelling readiness event source.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaitSource {
     /// Inbound TCP connection queued on compile-time port `port`.
     TcpAccept { port: u16 },
@@ -717,7 +716,7 @@ impl Waitable for Timer {
 ///
 /// Neither source has been consumed or cancelled; the caller then performs the matching `.do`
 /// operation (e.g. `tcp.accept().do?` or `inbox.recv().do`) cleanly.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ready2 {
     /// The first [`Waitable`] source is ready.
     First,
@@ -729,7 +728,7 @@ pub enum Ready2 {
 ///
 /// None of the three sources has been consumed or cancelled; linear `io_uring` buffers and
 /// in-flight state remain untouched.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ready3 {
     /// The first [`Waitable`] source is ready.
     First,
@@ -742,7 +741,7 @@ pub enum Ready3 {
 /// Linear request passively waiting until either `first` or `second` becomes ready (zero
 /// cancellation).
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct WaitAny2Req {
     /// First passive readiness source.
     pub first: WaitSource,
@@ -766,7 +765,7 @@ impl Request for WaitAny2Req {
 /// Linear request passively waiting until any of `first`, `second`, or `third` becomes ready
 /// (zero cancellation).
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct WaitAny3Req {
     /// First passive readiness source.
     pub first: WaitSource,
@@ -821,7 +820,7 @@ pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(
 
 /// Typed failure returned by [`SimActorContext`] when a passive wait or timer tick has no ready
 /// event yet on the virtual clock.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WaitError {
     /// None of the waited passive sources is currently ready.
     NoneReady,
@@ -835,19 +834,24 @@ pub enum WaitError {
     UnknownActor { actor: ActorId },
 }
 
-impl fmt::Display for WaitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Show for WaitError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
-            WaitError::NoneReady => f.write_str("no passive Waitable source is currently ready"),
-            WaitError::TimerNotElapsed { timer_id, now_ms, due_ms } => write!(
-                f,
-                "timer #{timer_id} has not elapsed yet (now={now_ms}ms, due={due_ms}ms)"
-            ),
-            WaitError::TimerTableFull { max_timers } => {
-                write!(f, "timer table full (bounded capacity {max_timers})")
+            WaitError::NoneReady => {
+                out.str("no passive Waitable source is currently ready");
             }
-            WaitError::ZeroPeriod => f.write_str("repeating timer period_ms must be non-zero"),
-            WaitError::UnknownActor { actor } => write!(f, "unknown actor {actor}"),
+            WaitError::TimerNotElapsed { timer_id, now_ms, due_ms } => {
+                out.str("timer #").int(timer_id).str(" has not elapsed yet (now=").int(now_ms).str("ms, due=").int(due_ms).str("ms)");
+            }
+            WaitError::TimerTableFull { max_timers } => {
+                out.str("timer table full (bounded capacity ").int(max_timers).byte(b')');
+            }
+            WaitError::ZeroPeriod => {
+                out.str("repeating timer period_ms must be non-zero");
+            }
+            WaitError::UnknownActor { actor } => {
+                out.str("unknown actor ").show(&actor);
+            }
         }
     }
 }
@@ -857,7 +861,7 @@ impl fmt::Display for WaitError {
 // ---------------------------------------------------------------------------
 
 /// Metadata returned when a live machine-code hot swap completes at a loop-top safepoint.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotSwapInfo {
     /// Previous code generation executing before the swap.
     pub from_gen: u64,
@@ -878,13 +882,17 @@ impl HotSwapInfo {
     }
 }
 
-impl fmt::Display for HotSwapInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "hot-swap gen {} -> {} ({} ns, migrated {} B)",
-            self.from_gen, self.to_gen, self.swap_ns, self.migrated_bytes
-        )
+impl Show for HotSwapInfo {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("hot-swap gen ")
+            .int(self.from_gen)
+            .str(" -> ")
+            .int(self.to_gen)
+            .str(" (")
+            .int(self.swap_ns)
+            .str(" ns, migrated ")
+            .int(self.migrated_bytes)
+            .str(" B)");
     }
 }
 
@@ -894,7 +902,7 @@ impl fmt::Display for HotSwapInfo {
 /// `io_uring` buffer is in flight, allowing the runtime to swap machine code between iterations
 /// without disconnecting any [`ConnHandle`].
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct HotSafepoint {
     _priv: (),
 }
@@ -942,7 +950,7 @@ pub fn hot_safepoint<S: ?Sized>(_state: &mut S) -> Option<HotSwapInfo> {
 
 /// Linear-safe backpressure error returned when a bounded queue/batch/outbox is full (Rules 18,
 /// 73). Returns ownership of `value` to the caller so linear messages are never silently dropped.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct QueueFull<M> {
     /// Ownership of the rejected message returned to the caller.
     pub value: M,
@@ -960,7 +968,7 @@ impl<M> QueueFull<M> {
 }
 
 /// Typed failure returned by [`TimerQueue`] operations (Rules 3, 18, 73).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimerError {
     /// Bounded timer queue reached its compile-time slot capacity `max_timers`.
     TableFull { max_timers: usize },
@@ -977,7 +985,6 @@ pub enum TimerError {
 ///
 /// Reused across loop iterations by [`wait_batch`], [`Inbox::drain_into`], and
 /// [`Timer::drain_due`] without allocating or freeing per event.
-#[derive(Debug)]
 pub struct EventBatch<M, const CAP: usize> {
     items: FixedVec<M, CAP>,
 }
@@ -1216,7 +1223,6 @@ impl<M, const CAP: usize> Default for EventQueue<M, CAP> {
 /// Linear request draining all currently queued [`Inbox<M>`] messages into `out` in one contiguous
 /// bulk step (`inbox.drain_into(&mut ev_buf).do`).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct DrainBatchReq<'a, M, const CAP: usize> {
     out: &'a mut EventBatch<M, CAP>,
 }
@@ -1235,7 +1241,7 @@ impl<'a, M, const CAP: usize> Request for DrainBatchReq<'a, M, CAP> {
 }
 
 /// Strong newtype identifying an armed timer inside a [`TimerQueue`] (Rule 73).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerId(pub u32);
 
 /// One due timer event emitted by [`TimerQueue::drain_due`] or [`wait_batch`].
@@ -1243,7 +1249,7 @@ pub struct TimerId(pub u32);
 /// For repeating fixed-timestep timers (e.g. a 50ms 20Hz ECS world tick), multiple elapsed
 /// intervals coalesce into one [`DueTimer`] carrying exact drift-free `missed_ticks` so the ECS
 /// loop never falls into a death spiral or drifts off phase.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DueTimer {
     /// Identifier of the armed timer that fired.
     pub id: TimerId,
@@ -1256,7 +1262,7 @@ pub struct DueTimer {
 }
 
 /// Schedule specification for an entry in [`TimerQueue`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimerSchedule {
     /// One-shot timer firing once when `now_ms >= deadline_ms`.
     Once { deadline_ms: u64 },
@@ -1416,10 +1422,12 @@ impl<const CAP: usize> TimerQueue<CAP> {
                 }
             }
             let Some(idx) = best_idx else { break };
-            let Some(entry) = self.entries[idx] else { break };
+            let Some(entry) = self.entries.get(idx).copied().flatten() else { break };
             let due_event = match entry.schedule {
                 TimerSchedule::Once { deadline_ms } => {
-                    self.entries[idx] = None;
+                    if let Some(slot) = self.entries.get_mut(idx) {
+                        *slot = None;
+                    }
                     self.len = self.len.saturating_sub(1);
                     DueTimer {
                         id: entry.id,
@@ -1431,16 +1439,18 @@ impl<const CAP: usize> TimerQueue<CAP> {
                 TimerSchedule::Repeating { next_due_ms, period_ms } => {
                     let late_ms = now_ms.saturating_sub(next_due_ms);
                     let extra_ticks = late_ms / period_ms;
-                    let missed_ticks = u32::try_from(extra_ticks).unwrap_or(u32::MAX);
+                    let missed_ticks = extra_ticks.saturate::<u32>();
                     let advance = extra_ticks.saturating_add(1).saturating_mul(period_ms);
                     let updated_due = next_due_ms.saturating_add(advance);
-                    self.entries[idx] = Some(TimerQueueEntry {
-                        id: entry.id,
-                        schedule: TimerSchedule::Repeating {
-                            next_due_ms: updated_due,
-                            period_ms,
-                        },
-                    });
+                    if let Some(slot) = self.entries.get_mut(idx) {
+                        *slot = Some(TimerQueueEntry {
+                            id: entry.id,
+                            schedule: TimerSchedule::Repeating {
+                                next_due_ms: updated_due,
+                                period_ms,
+                            },
+                        });
+                    }
                     DueTimer {
                         id: entry.id,
                         scheduled_ms: next_due_ms,
@@ -1467,7 +1477,6 @@ impl<const CAP: usize> Default for TimerQueue<CAP> {
 /// Linear request draining all currently due timers into `out` in one contiguous bulk step
 /// (`timer.drain_due(&mut tm_buf).do`).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct DrainTimersReq<'a, const CAP: usize> {
     out: &'a mut DueBatch<CAP>,
 }
@@ -1491,7 +1500,6 @@ impl<'a, const CAP: usize> Request for DrainTimersReq<'a, CAP> {
 /// a single wakeup through narrow read-only slice views (`events() -> &[M]`,
 /// `timers() -> &[DueTimer]`, Rule 91), paired with deterministic replay (`batch_seq`, `now_ms`)
 /// and backpressure (`remaining_events`, `remaining_timers`) metadata.
-#[derive(Debug)]
 pub struct BatchWake<'ev, 'tm, M> {
     events: &'ev [M],
     timers: &'tm [DueTimer],
@@ -1539,7 +1547,6 @@ impl<M> BatchWake<'_, '_, M> {
 /// is due, then draining ALL queued events into `events` and ALL due timers into `timers` in one
 /// contiguous [`BatchWake`] (`wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf).do`).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct WaitBatchReq<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> {
     events: &'ev mut EventBatch<M, EV_CAP>,
     timers: &'tm mut DueBatch<TM_CAP>,
@@ -1586,7 +1593,7 @@ pub fn wait_batch<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>(
 }
 
 /// One typed `(target, msg)` entry buffered inside a bulk [`Outbox`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct OutboxEntry<M> {
     /// Destination actor handle.
     pub target: ActorRef<M>,
@@ -1596,7 +1603,6 @@ pub struct OutboxEntry<M> {
 
 /// Bounded, zero-heap contiguous outbound message batch buffer for bulk ECS reply/broadcast
 /// flushing (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 stored allocators).
-#[derive(Debug)]
 pub struct Outbox<M, const CAP: usize> {
     entries: FixedVec<OutboxEntry<M>, CAP>,
 }
@@ -1751,7 +1757,6 @@ impl<M, const CAP: usize> Drop for OutboxDrain<'_, M, CAP> {
 /// Linear request flushing an entire [`Outbox`] in ONE sans-IO batch (`outbox.flush_batch().do` /
 /// `actors.send_batch(&mut outbox).do`).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct OutboxBatchReq<'a, M, const CAP: usize> {
     outbox: &'a mut Outbox<M, CAP>,
 }
@@ -1775,7 +1780,7 @@ impl<'a, M, const CAP: usize> Request for OutboxBatchReq<'a, M, CAP> {
 
 /// Linear request spawning a new typed actor running `program_id`.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct SpawnReq<M> {
     /// Program identifier for the spawned actor.
     pub program_id: u64,
@@ -1798,7 +1803,7 @@ impl<M> Request for SpawnReq<M> {
 
 /// Linear request sending a typed message `msg` to `target`.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct SendReq<M> {
     /// Location-transparent recipient handle.
     pub target: ActorRef<M>,
@@ -1821,7 +1826,7 @@ impl<M> Request for SendReq<M> {
 
 /// Linear request receiving the calling actor's next typed message `M`.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct RecvReq<M> {
     _msg: PhantomData<fn() -> M>,
 }
@@ -1839,7 +1844,7 @@ impl<M> Request for RecvReq<M> {
 
 /// Linear request accepting the next inbound TCP connection on compile-time port `PORT`.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct AcceptReq<const PORT: u16> {
     _priv: (),
 }
@@ -1857,7 +1862,7 @@ impl<const PORT: u16> Request for AcceptReq<PORT> {
 
 /// Linear request rebinding ownership of host-owned `conn` to `target` without disconnecting.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct RebindConnReq<M> {
     /// Host connection handle to transfer.
     pub conn: ConnHandle,
@@ -1883,7 +1888,7 @@ impl<M> Request for RebindConnReq<M> {
 /// Answer borrows `&'s [u8]` directly from the driver/runtime buffer with zero heap allocation;
 /// an empty slice `&[]` signals clean peer EOF.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct TcpRecvReq {
     /// Connection handle owned by the calling actor.
     pub conn: ConnHandle,
@@ -1906,7 +1911,7 @@ impl Request for TcpRecvReq {
 
 /// Linear request writing a borrowed byte slice onto `conn` with zero heap allocation.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct TcpSendReq<'a> {
     /// Connection handle owned by the calling actor.
     pub conn: ConnHandle,
@@ -1929,7 +1934,7 @@ impl<'a> Request for TcpSendReq<'a> {
 
 /// Linear request closing `conn` cleanly.
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct TcpCloseReq {
     /// Connection handle owned by the calling actor.
     pub conn: ConnHandle,
@@ -1951,7 +1956,7 @@ impl Request for TcpCloseReq {
 /// Linear request suspending on an actor's [`Inbox<M>`] and yielding `M` directly
 /// (`match inbox.recv().do { ... }`).
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct RecvNeed<M> {
     _msg: PhantomData<fn() -> M>,
 }
@@ -1969,7 +1974,7 @@ impl<M> Request for RecvNeed<M> {
 
 /// Linear request polling an actor's [`Inbox<M>`] non-blockingly (`Option<M>`).
 #[blaze::linear]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct TryRecvReq<M> {
     _msg: PhantomData<fn() -> M>,
 }
@@ -1988,7 +1993,7 @@ impl<M> Request for TryRecvReq<M> {
 /// Linear request suspending until a [`Timer`] deadline/interval elapses (`timer.tick_wait().do`),
 /// returning the monotonic timestamp in milliseconds at which the tick fired.
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq)]
 pub struct TimerTickReq {
     /// Timer identifier within the actor.
     pub timer_id: u64,
@@ -2037,7 +2042,10 @@ impl<T, const CAP: usize> InlineQueue<T, CAP> {
             return Err(value);
         }
         let tail = (self.head + self.len) % CAP;
-        self.slots[tail] = Some(value);
+        let Some(slot) = self.slots.get_mut(tail) else {
+            return Err(value);
+        };
+        *slot = Some(value);
         self.len += 1;
         Ok(())
     }
@@ -2046,7 +2054,7 @@ impl<T, const CAP: usize> InlineQueue<T, CAP> {
         if self.len == 0 || CAP == 0 {
             return None;
         }
-        let item = self.slots[self.head].take();
+        let item = self.slots.get_mut(self.head).and_then(Option::take);
         self.head = (self.head + 1) % CAP;
         self.len -= 1;
         item
@@ -2245,15 +2253,15 @@ impl<
 
     /// Registers a root actor (for example, `main`) directly in the runtime actor table.
     pub fn register_actor<M>(&mut self, program_id: u64) -> Result<ActorRef<M>, ActorError> {
-        let slot_idx = self
+        let slot = self
             .actors
-            .iter()
-            .position(Option::is_none)
+            .iter_mut()
+            .find(|s| s.is_none())
             .ok_or(ActorError::ActorTableFull { max_actors: MAX_ACTORS })?;
         let instance_id = self.next_instance_id;
         self.next_instance_id += 1;
         let id = ActorId::new(program_id, instance_id);
-        self.actors[slot_idx] = Some(SimActorSlot {
+        *slot = Some(SimActorSlot {
             id,
             alive: true,
             code_gen: 1,
@@ -2279,7 +2287,10 @@ impl<
         if self.pending_accepts.push(handle).is_err() {
             return Err(TcpError::ConnTableFull { max_conns: MAX_CONNS });
         }
-        self.conns[slot_idx] = Some(SimTcpConn {
+        let Some(slot) = self.conns.get_mut(slot_idx) else {
+            return Err(TcpError::ConnTableFull { max_conns: MAX_CONNS });
+        };
+        *slot = Some(SimTcpConn {
             handle,
             port,
             owner: None,
@@ -2304,7 +2315,9 @@ impl<
             return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
         }
         for &b in bytes {
-            let _ = slot.client_to_server.push(b);
+            if slot.client_to_server.push(b).is_err() {
+                return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
+            }
         }
         Ok(())
     }
@@ -2322,7 +2335,7 @@ impl<
 
     /// Returns the actor that currently owns `conn`, if accepted.
     pub fn conn_owner(&self, conn: ConnHandle) -> Option<ActorId> {
-        self.find_conn(conn).ok().and_then(|c| c.owner)
+        self.conns.iter().flatten().find(|c| c.handle == conn).and_then(|c| c.owner)
     }
 
     /// Returns how many times `conn` has been atomically rebound across actors.
@@ -2427,8 +2440,8 @@ impl<
             let matches_port = self.find_conn(handle).is_ok_and(|c| c.port == PORT && !c.closed);
             if matched.is_none() && matches_port {
                 matched = Some(handle);
-            } else {
-                let _ = self.pending_accepts.push(handle);
+            } else if self.pending_accepts.push(handle).is_err() {
+                return Err(TcpError::ConnTableFull { max_conns: MAX_CONNS });
             }
         }
         let handle = matched.ok_or(TcpError::NoPendingConnection { port: PORT })?;
@@ -2486,10 +2499,15 @@ impl<
             return Err(TcpError::WouldBlock { conn });
         }
         let take = available.min(max_bytes).min(scratch.len());
-        let src = &slot.client_to_server.as_slice()[slot.c2s_pos..slot.c2s_pos + take];
-        scratch[..take].copy_from_slice(src);
+        let Some(src) = slot.client_to_server.as_slice().get(slot.c2s_pos..slot.c2s_pos + take) else {
+            return Err(TcpError::WouldBlock { conn });
+        };
+        let Some(dst) = scratch.get_mut(..take) else {
+            return Err(TcpError::WouldBlock { conn });
+        };
+        dst.copy_from_slice(src);
         slot.c2s_pos += take;
-        Ok(&scratch[..take])
+        Ok(&*dst)
     }
 
     /// Executes a [`TcpSendReq`], verifying `caller` owns `conn` and appending `bytes` to the
@@ -2513,7 +2531,9 @@ impl<
             return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
         }
         for &b in bytes {
-            let _ = slot.server_to_client.push(b);
+            if slot.server_to_client.push(b).is_err() {
+                return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
+            }
         }
         Ok(bytes.len())
     }
@@ -2668,10 +2688,7 @@ impl<
             });
         }
         if repeating {
-            let _ = self.arm_timer(
-                caller,
-                Timer::interval_ms(period_ms).with_id(timer_id),
-            );
+            self.arm_timer(caller, Timer::interval_ms(period_ms).with_id(timer_id))?;
         }
         Ok(self.now_ms)
     }
@@ -2780,9 +2797,8 @@ impl<
         let timers_len = slot.timer_queue.drain_due(now_ms, tm_buf);
         let batch_seq = slot.next_batch_seq;
         slot.next_batch_seq = slot.next_batch_seq.saturating_add(1);
-        let remaining_events = u32::try_from(slot.inbox.len()).unwrap_or(u32::MAX);
-        let remaining_timers =
-            u32::try_from(slot.timer_queue.count_due(now_ms)).unwrap_or(u32::MAX);
+        let remaining_events = slot.inbox.len().saturate::<u32>();
+        let remaining_timers = slot.timer_queue.count_due(now_ms).saturate::<u32>();
         Ok(BatchWake {
             events: ev_buf.as_slice(),
             timers: tm_buf.as_slice(),
@@ -3330,7 +3346,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use core::mem::size_of;
+    use core::{fmt, mem::size_of};
 
     use blaze_machine::{DriveOpts, Handler, Machine, Perform, Request, Turn, drive};
 
@@ -3341,6 +3357,128 @@ mod tests {
         TcpError, TcpListen, TcpRecvReq, TcpSendReq, Timer, TimerError, TimerId, TimerQueue,
         WaitError, WaitSource, Waitable, hot_safepoint, wait_any2, wait_any3, wait_batch,
     };
+
+    impl fmt::Debug for ActorId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl<M> fmt::Debug for ActorRef<M> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ConnHandle {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ActorError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for TcpError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for WaitError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for HotSwapInfo {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl<M> fmt::Debug for Inbox<M> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Inbox")
+        }
+    }
+
+    impl fmt::Debug for WaitSource {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                WaitSource::TcpAccept { port } => f.debug_struct("TcpAccept").field("port", &port).finish(),
+                WaitSource::TcpReadable { conn } => f.debug_struct("TcpReadable").field("conn", &conn).finish(),
+                WaitSource::Inbox => f.write_str("Inbox"),
+                WaitSource::Timer { timer_id, period_ms, repeating } => f
+                    .debug_struct("Timer")
+                    .field("timer_id", &timer_id)
+                    .field("period_ms", &period_ms)
+                    .field("repeating", &repeating)
+                    .finish(),
+            }
+        }
+    }
+
+    impl fmt::Debug for Ready2 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match *self {
+                Ready2::First => "Ready2::First",
+                Ready2::Second => "Ready2::Second",
+            })
+        }
+    }
+
+    impl fmt::Debug for Ready3 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match *self {
+                Ready3::First => "Ready3::First",
+                Ready3::Second => "Ready3::Second",
+                Ready3::Third => "Ready3::Third",
+            })
+        }
+    }
+
+    impl<M: fmt::Debug> fmt::Debug for QueueFull<M> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("QueueFull")
+                .field("value", &self.value)
+                .field("capacity", &self.capacity)
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for TimerId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("TimerId").field(&self.0).finish()
+        }
+    }
+
+    impl fmt::Debug for TimerError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                TimerError::TableFull { max_timers } => {
+                    f.debug_struct("TableFull").field("max_timers", &max_timers).finish()
+                }
+                TimerError::ZeroPeriod => f.write_str("ZeroPeriod"),
+                TimerError::UnknownTimer(id) => f.debug_tuple("UnknownTimer").field(&id).finish(),
+                TimerError::UnknownActor(actor) => f.debug_tuple("UnknownActor").field(&actor).finish(),
+            }
+        }
+    }
+
+    impl fmt::Debug for DueTimer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("DueTimer")
+                .field("id", &self.id)
+                .field("scheduled_ms", &self.scheduled_ms)
+                .field("fired_at_ms", &self.fired_at_ms)
+                .field("missed_ticks", &self.missed_ticks)
+                .finish()
+        }
+    }
 
     const WORLD_COORDINATOR_PROGRAM: u64 = 1;
     const REGION_SHARD_PROGRAM: u64 = 2;

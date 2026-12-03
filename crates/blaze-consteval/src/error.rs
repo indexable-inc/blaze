@@ -170,7 +170,47 @@ impl fmt::Display for ConstError<'_> {
             Refusal::MutableStatic { item } => write!(f, "a constant reads mutable static {:#x}", item.0),
             Refusal::NotConstFn { item } => write!(f, "a call of {:#x}, which is not a `const fn`", item.0),
             Refusal::UnstableConstFn { item, feature } => {
-                write!(f, "a call of {:#x}, which is not yet stable as a `const fn` (feature {:#x})", item.0, feature.0)
+                const HEX: [&str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+                f.write_str("a call of 0x")?;
+                let mut parts = ["0"; 32];
+                let mut n = 0usize;
+                let mut v = item.0;
+                loop {
+                    let nibble = usize::from((v & 0xf).to_le_bytes()[0]);
+                    if let (Some(slot), Some(&digit)) = (parts.get_mut(n), HEX.get(nibble)) {
+                        *slot = digit;
+                        n += 1;
+                    }
+                    v >>= 4;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                if let Some(written) = parts.get(..n) {
+                    for s in written.iter().rev() {
+                        f.write_str(s)?;
+                    }
+                }
+                f.write_str(", which is not yet stable as a `const fn` (feature 0x")?;
+                let mut n = 0usize;
+                let mut v = u128::from(feature.0);
+                loop {
+                    let nibble = usize::from((v & 0xf).to_le_bytes()[0]);
+                    if let (Some(slot), Some(&digit)) = (parts.get_mut(n), HEX.get(nibble)) {
+                        *slot = digit;
+                        n += 1;
+                    }
+                    v >>= 4;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                if let Some(written) = parts.get(..n) {
+                    for s in written.iter().rev() {
+                        f.write_str(s)?;
+                    }
+                }
+                f.write_str(")")
             }
             Refusal::UnknownIntrinsic { item } => write!(f, "a call of {:#x}, an intrinsic blaze's intrinsics table does not hold", item.0),
             Refusal::FnFact { item, fact } => write!(f, "a call of {:#x}: its kind is not known: {fact}", item.0),

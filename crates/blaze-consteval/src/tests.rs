@@ -1985,9 +1985,9 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w.konst("K", "u32", "caller()");
     w.build();
     let err = w.eval("K").expect_err("unstable const fn without feature must fail");
-    assert_eq!(
-        err.refusal,
-        Refusal::UnstableConstFn { item: unstable, feature: blaze_typeck::Name::of("foo") }
+    assert!(
+        err.refusal
+            == Refusal::UnstableConstFn { item: unstable, feature: blaze_typeck::Name::of("foo") }
     );
 
     // 2. Adding `#[rustc_allow_const_fn_unstable(foo)]` on `caller` allows the call.
@@ -1998,7 +1998,7 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w2.allow_const_fn_unstable(caller2, "foo");
     w2.konst("K", "u32", "caller()");
     w2.build();
-    assert_eq!(eval_int(&mut w2, "K"), Ok(42));
+    assert!(eval_int(&mut w2, "K") == Ok(42));
 
     // 3. Enabling `#![feature(foo)]` on the crate allows the call.
     let mut w3 = world();
@@ -2008,7 +2008,7 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w3.const_fn("caller", &[], "u32", "{ unstable_foo() }");
     w3.konst("K", "u32", "caller()");
     w3.build();
-    assert_eq!(eval_int(&mut w3, "K"), Ok(42));
+    assert!(eval_int(&mut w3, "K") == Ok(42));
 
     // 4. Enabling `implied_by = "bar"` allows the call.
     let mut w4 = world();
@@ -2018,7 +2018,7 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w4.const_fn("caller", &[], "u32", "{ unstable_foo() }");
     w4.konst("K", "u32", "caller()");
     w4.build();
-    assert_eq!(eval_int(&mut w4, "K"), Ok(42));
+    assert!(eval_int(&mut w4, "K") == Ok(42));
 
     // 5. `#![feature(staged_api)]` allows the call.
     let mut w5 = world();
@@ -2028,7 +2028,7 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w5.const_fn("caller", &[], "u32", "{ unstable_foo() }");
     w5.konst("K", "u32", "caller()");
     w5.build();
-    assert_eq!(eval_int(&mut w5, "K"), Ok(42));
+    assert!(eval_int(&mut w5, "K") == Ok(42));
 
     // 6. Calling a non-const fn still fails with `Refusal::NotConstFn`.
     let mut w6 = world();
@@ -2036,6 +2036,6 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w6.konst("K_NC", "u32", "plain_rt()");
     w6.build();
     let err6 = w6.eval("K_NC").expect_err("non-const fn must fail with NotConstFn");
-    assert_eq!(err6.refusal, Refusal::NotConstFn { item: plain });
+    assert!(err6.refusal == Refusal::NotConstFn { item: plain });
     let _ = caller;
 }

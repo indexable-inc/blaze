@@ -63,7 +63,7 @@ blaze-emit	421
 blaze-engine	216
 blaze-expand	471
 blaze-export	222
-blaze-fetch	184
+blaze-fetch	182
 blaze-file-items	288
 blaze-flow	758
 blaze-flow-lower	420

@@ -1,3 +1,4 @@
+#![blaze::spelling_table = "standard heap-allocating container names checked by the token-level alloc-in-loop lint"]
 //! `alloc-in-loop` (`blaze::alloc_in_loop`): warns by default on fresh heap allocations directly
 //! inside `for`/`while`/`loop` bodies (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`,
 //! `HashSet::new`, `BTreeSet::new`, `VecDeque::new`, `::with_capacity`, `format!`, `.to_string()`,
@@ -131,52 +132,52 @@ mod tests {
 
     #[test]
     fn registration_metadata_and_steps() {
-        assert_eq!(R.name(), "alloc-in-loop");
-        assert_eq!(Rule::from_name("alloc-in-loop"), Some(R));
-        assert_eq!(R.lint(), Some("alloc_in_loop"));
-        assert_eq!(Rule::from_lint("alloc_in_loop"), Some(R));
-        assert_eq!(Template::AllocInLoop.rule(), R);
+        assert!(R.name() == "alloc-in-loop");
+        assert!(Rule::from_name("alloc-in-loop") == Some(R));
+        assert!(R.lint() == Some("alloc_in_loop"));
+        assert!(Rule::from_lint("alloc_in_loop") == Some(R));
+        assert!(Template::AllocInLoop.rule() == R);
         assert!(!R.typed());
         assert!(crate::pgo::is_perf_rule(R));
 
         assert!(!Step::Rust.rules().runs(R));
         for step in [Step::Suggest, Step::Edition, Step::Strict] {
             assert!(step.rules().runs(R), "{} must run {}", step.name(), R.name());
-            assert_eq!(step.levels().of(R), Level::Advice);
+            assert!(step.levels().of(R) == Level::Advice);
         }
         let allow = RootMarks::read("#![allow(blaze::alloc_in_loop)]\nfn f() {}");
-        assert_eq!(allow.levels(Step::Suggest.levels()).of(R), Level::Off);
+        assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
     }
 
     #[test]
     fn flags_heap_allocations_inside_all_loop_kinds() {
-        assert_eq!(
-            found(R, "fn f(xs: &[u32]) { for _ in xs { let mut v = Vec::new(); v.push(1); } }", FILE),
-            [("alloc-ctor", "Vec::new")]
+        assert!(
+            found(R, "fn f(xs: &[u32]) { for _ in xs { let mut v = Vec::new(); v.push(1); } }", FILE)
+                == [("alloc-ctor", "Vec::new")]
         );
-        assert_eq!(
-            found(R, "fn f() { while cond() { let s = String::new(); use_s(&s); } }", FILE),
-            [("alloc-ctor", "String::new")]
+        assert!(
+            found(R, "fn f() { while cond() { let s = String::new(); use_s(&s); } }", FILE)
+                == [("alloc-ctor", "String::new")]
         );
-        assert_eq!(
-            found(R, "fn f() { loop { let m = HashMap::new(); break; } }", FILE),
-            [("alloc-ctor", "HashMap::new")]
+        assert!(
+            found(R, "fn f() { loop { let m = HashMap::new(); break; } }", FILE)
+                == [("alloc-ctor", "HashMap::new")]
         );
-        assert_eq!(
-            found(R, "fn f(xs: &[u32]) { for _ in xs { let m = std::collections::BTreeMap::<u32, u32>::new(); } }", FILE),
-            [("alloc-ctor", "std::collections::BTreeMap::<u32, u32>::new")]
+        assert!(
+            found(R, "fn f(xs: &[u32]) { for _ in xs { let m = std::collections::BTreeMap::<u32, u32>::new(); } }", FILE)
+                == [("alloc-ctor", "std::collections::BTreeMap::<u32, u32>::new")]
         );
-        assert_eq!(
-            found(R, "fn f(xs: &[u32]) { for x in xs { let s = format!(\"{x}\"); } }", FILE),
-            [("format-macro", "format!")]
+        assert!(
+            found(R, "fn f(xs: &[u32]) { for x in xs { let s = format!(\"{x}\"); } }", FILE)
+                == [("format-macro", "format!")]
         );
-        assert_eq!(
-            found(R, "fn f(xs: &[&str]) { for x in xs { let _ = x.to_string(); let _ = x.to_owned(); } }", FILE),
-            [("to-owned-alloc", ".to_string()"), ("to-owned-alloc", ".to_owned()")]
+        assert!(
+            found(R, "fn f(xs: &[&str]) { for x in xs { let _ = x.to_string(); let _ = x.to_owned(); } }", FILE)
+                == [("to-owned-alloc", ".to_string()"), ("to-owned-alloc", ".to_owned()")]
         );
-        assert_eq!(
-            found(R, "fn f(xs: &[u32]) { for _ in xs { let _ = Vec::with_capacity(16); } }", FILE),
-            [("alloc-ctor", "Vec::with_capacity")]
+        assert!(
+            found(R, "fn f(xs: &[u32]) { for _ in xs { let _ = Vec::with_capacity(16); } }", FILE)
+                == [("alloc-ctor", "Vec::with_capacity")]
         );
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -224,7 +225,7 @@ mod tests {
 
         // Statement-level allow suppresses only the annotated statement.
         let partial = "fn f(xs: &[&str]) { for x in xs { #[allow(blaze::alloc_in_loop)] let _ = x.to_string(); let _ = x.to_owned(); } }";
-        assert_eq!(found(R, partial, FILE), [("to-owned-alloc", ".to_owned()")]);
+        assert!(found(R, partial, FILE) == [("to-owned-alloc", ".to_owned()")]);
         assert!(found(R, "fn f() { loop { let _ = Vec::new(); break; } }", Scope::file(TestBits::CFG, false, false)).is_empty());
     }
 }

@@ -114,7 +114,7 @@ impl<'n> Store<'n> {
             }
             let frame = self.member_frames.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: its head is made but its members' frame is not kept").into_boxed_str(), whole))?;
             let (module, generics, is_const, self_, parent_linear) = (frame.module, frame.generics, frame.is_const, frame.self_, frame.linear_type_params);
-            let container_const_unstable = frame.const_unstable.clone();
+            let container_const_unstable = frame.const_unstable.as_ref().map(super::Unstable::copy_owned);
             let mut parent_effects = blaze_own::Vec::with_capacity_in(frame.effect_type_params.len(), alloc);
             parent_effects.extend_from_slice(&frame.effect_type_params);
             let mut params = blaze_own::Vec::with_capacity_in(frame.params.len(), alloc);

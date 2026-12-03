@@ -1826,31 +1826,36 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         }
         Some(tc::Because::ConstCall(op)) => match op {
             tc::ConstCallOp::NonConst(Some(callee)) => {
-                format!("cannot call non-const fn {} in constant context", item_shown(r, callee))
+                let mut out = item_shown(r, callee);
+                out.insert_str(0, "cannot call non-const fn ");
+                out.push_str(" in constant context");
+                out
             }
             tc::ConstCallOp::NonConst(None) => {
-                String::from("cannot call non-const function pointer or closure in constant context")
+                "cannot call non-const function pointer or closure in constant context".into()
             }
             tc::ConstCallOp::Unstable { callee, feature } => {
-                let feat_str = r
+                let mut out = item_shown(r, callee);
+                out.push_str(" is not yet stable as a const fn");
+                let feat = match r
                     .store
                     .fns
                     .get(&callee)
                     .and_then(|f| f.const_unstable.as_ref())
-                    .map(|u| u.feature.as_ref());
-                match feat_str {
-                    Some(feat) => format!(
-                        "{} is not yet stable as a const fn; add `#![feature({feat})]` to the crate attributes to enable",
-                        item_shown(r, callee)
-                    ),
+                    .map(|u| u.feature.as_ref())
+                {
+                    Some(feat) => Some(feat),
                     None => match spell.get(feature) {
-                        Ok(feat) => format!(
-                            "{} is not yet stable as a const fn; add `#![feature({feat})]` to the crate attributes to enable",
-                            item_shown(r, callee)
-                        ),
-                        Err(_) => format!("{} is not yet stable as a const fn", item_shown(r, callee)),
+                        Ok(feat) => Some(feat),
+                        Err(super::spell::Unspelled(_)) => None,
                     },
+                };
+                if let Some(feat) = feat {
+                    out.push_str("; add `#![feature(");
+                    out.push_str(feat);
+                    out.push_str(")]` to the crate attributes to enable");
                 }
+                out
             }
         },
         // Every goal's finding (E0277, E0283) carries `Unmet`; what is left is about a node, not a
