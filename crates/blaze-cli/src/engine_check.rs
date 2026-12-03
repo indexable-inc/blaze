@@ -1255,15 +1255,16 @@ fn edge_at<'l, R>(
     };
     // Defer macOS SDK joining (`AsyncSdk::wait`) until a `Driver::Phases` script plan or a
     // native `run`/`test`/`export` actually needs the SDK.
+    let linux_sysroot_env = crate::sdk::LinuxSysrootEnv {
+        path: var("PATH")?,
+        nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
+        nix_ldflags: var("NIX_LDFLAGS")?,
+    };
     let lazy_sdk = LazySdk {
         fs,
         sdkroot,
         xcrun_env,
-        linux_sysroot_env: crate::sdk::LinuxSysrootEnv {
-            path: var("PATH")?,
-            nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
-            nix_ldflags: var("NIX_LDFLAGS")?,
-        },
+        linux_sysroot_env,
         async_sdk,
         frame,
         heap,
@@ -1295,6 +1296,7 @@ fn edge_at<'l, R>(
         cargo_home: cargo_home.as_ref().map(|cargo| cargo.as_str()),
         start: served.root_text(),
         sdk,
+        linux_sysroot_env,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode: if flags.offline || cx.is_simulated() {
@@ -3190,15 +3192,16 @@ pub(crate) fn open_pinned_standing<R>(
         heap,
         frame,
     );
+    let linux_sysroot_env = crate::sdk::LinuxSysrootEnv {
+        path: var("PATH")?,
+        nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
+        nix_ldflags: var("NIX_LDFLAGS")?,
+    };
     let lazy_sdk = LazySdk {
         fs,
         sdkroot,
         xcrun_env,
-        linux_sysroot_env: crate::sdk::LinuxSysrootEnv {
-            path: var("PATH")?,
-            nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
-            nix_ldflags: var("NIX_LDFLAGS")?,
-        },
+        linux_sysroot_env,
         async_sdk,
         frame,
         heap,
@@ -3220,6 +3223,7 @@ pub(crate) fn open_pinned_standing<R>(
         cargo_home: cargo_home_buf.as_ref().map(|c| c.as_str()),
         start: served.root_text().or(Some(checkout_abs)),
         sdk,
+        linux_sysroot_env,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode: if cx.is_simulated() {
@@ -4750,6 +4754,7 @@ pub(crate) struct Place<'f> {
     /// `PWD`, where the toolchain's shelf is.
     pub(crate) start: Option<&'f str>,
     pub(crate) sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
+    pub(crate) linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
@@ -4772,6 +4777,7 @@ impl<'f> Place<'f> {
             toolchain,
             fs,
             sdk: self.sdk,
+            linux_sysroot_env: self.linux_sysroot_env,
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
             shelf_mode: self.shelf_mode,
@@ -16237,6 +16243,7 @@ mod r4_tests {
                 cargo_home: None,
                 start: Some("/"),
                 sdk: crate::sdk::NONE_IN_TESTS,
+                linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

@@ -165,6 +165,7 @@
 // `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
 extern crate alloc;
 
+pub mod actors;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
 pub mod ansi;

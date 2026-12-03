@@ -23,5 +23,5 @@ echo "size $(du -sh "$dir" | cut -f1) in $dir"
 case "$job" in
   scripts) "$dir/changed" selftest ;;
   lean) "$dir/lean_gate" selftest ;;
-  release) [ -x "$dir/toolchain_cut" ] ;;
+  release) "$dir/library_archive" selftest && [ -x "$dir/toolchain_cut" ] ;;
 esac

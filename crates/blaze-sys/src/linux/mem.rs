@@ -132,9 +132,15 @@ pub unsafe fn mmap(
 
 /// The address the kernel mapped, as a pointer; `None` for address 0.
 #[blaze::noalloc]
-#[blaze::nopanic(trusted = "NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it")]
+#[blaze::nopanic]
 fn mapped(at: usize) -> Option<NonNull<u8>> {
-    NonNull::new(at as *mut u8)
+    if at == 0 {
+        None
+    } else {
+        // SAFETY: `at != 0`, and `NonNull<u8>` is `#[repr(transparent)]` over `*const u8`,
+        // sharing the exact size, alignment, and non-null niche of `*mut u8`.
+        Some(unsafe { core::mem::transmute::<*mut u8, NonNull<u8>>(at as *mut u8) })
+    }
 }
 
 /// `munmap`: the pages of `at..at + len` unmapped.

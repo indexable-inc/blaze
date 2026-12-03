@@ -216,8 +216,10 @@ impl WaitMany {
             }
             WaitMany::WakeWord => {
                 let seen = wake.load(Ordering::Acquire);
-                if words.iter().any(|each| each.word.load(Ordering::Acquire) != each.expected) {
-                    return Err(Errno::Again);
+                for each in words {
+                    if each.word.load(Ordering::Acquire) != each.expected {
+                        return Err(Errno::Again);
+                    }
                 }
                 // A waker stores its word before bumping `wake`: a change after the check
                 // above moved `wake` from `seen`, and this wait returns at once.
@@ -300,17 +302,18 @@ impl CloseRange {
                 let dir = openat(super::CWD, Path::new(PROC_SELF_FD), flags, 0)?;
                 let own = dir.fd().raw();
                 loop {
-                    let mut entries = getdents64(dir.fd(), buffer)?.peekable();
-                    if entries.peek().is_none() {
-                        return Ok(());
-                    }
-                    for entry in entries {
+                    let mut any = false;
+                    for entry in getdents64(dir.fd(), buffer)? {
+                        any = true;
                         let Some(number) = descriptor_number(entry.name) else { continue };
                         if number >= i64::from(first) && number != i64::from(own) {
                             // SAFETY: the call takes a number; the caller gave away every
                             // descriptor from `first` up, and the walk's own is skipped.
                             _ = unsafe { raw::syscall1(nr::CLOSE, number as usize) };
                         }
+                    }
+                    if !any {
+                        return Ok(());
                     }
                 }
             }
@@ -628,7 +631,7 @@ impl OpenBeneath {
         if path.is_empty() {
             return Err(Errno::NoEnt);
         }
-        if path.first() == Some(&b'/') || path.split(|&byte| byte == b'/').any(|part| part == b"..") {
+        if path.first() == Some(&b'/') || has_dotdot_component(path) {
             return Err(Errno::XDev);
         }
         let mut flags = flags.with(OpenFlags::CLOSE_ON_EXEC);
@@ -646,19 +649,58 @@ impl OpenBeneath {
     }
 }
 
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn has_dotdot_component(path: &[u8]) -> bool {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= path.len() {
+        if i == path.len() || path.get(i) == Some(&b'/') {
+            if path.get(start..i) == Some(b"..".as_slice()) {
+                return true;
+            }
+            start = i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn next_beneath_component<'a>(path: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    while *cursor < path.len() {
+        let start = *cursor;
+        let mut end = start;
+        while end < path.len() && path.get(end) != Some(&b'/') {
+            end = end.saturating_add(1);
+        }
+        *cursor = if end < path.len() { end.saturating_add(1) } else { path.len() };
+        if let Some(part) = path.get(start..end)
+            && !part.is_empty()
+            && part != b"."
+        {
+            return Some(part);
+        }
+    }
+    None
+}
+
 /// [`OpenBeneath::Walk`]: each directory opened `O_PATH | O_NOFOLLOW`, a link told apart from
 /// a file by `fstatat` where the open says `ENOTDIR`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn walk_beneath(dir: Fd, path: &[u8], flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
     let step = OpenFlags::PATH.with(OpenFlags::DIRECTORY).with(OpenFlags::NO_FOLLOW).with(OpenFlags::CLOSE_ON_EXEC);
-    let mut parts = path.split(|&byte| byte == b'/').filter(|part| !part.is_empty() && *part != b".").peekable();
+    let mut cursor = 0usize;
+    let mut next_part = next_beneath_component(path, &mut cursor);
     let mut held: Option<OwnedFd> = None;
     let mut room = [0u8; COMPONENT_MAX];
-    while let Some(part) = parts.next() {
+    while let Some(part) = next_part {
+        next_part = next_beneath_component(path, &mut cursor);
         let at = held.as_ref().map_or(dir, OwnedFd::fd);
         let name = Path::in_buffer(part, &mut room)?;
-        if parts.peek().is_none() {
+        if next_part.is_none() {
             return openat(at, name, flags.with(OpenFlags::NO_FOLLOW), mode);
         }
         match openat(at, name, step, 0) {
@@ -900,7 +942,7 @@ impl ResidentPages {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn count(self, file: Fd, at: u64, len: NonZeroUsize, page: NonZeroUsize, held: &mut [u8]) -> Result<u64, Errno> {
-        if at % page.get() as u64 != 0 {
+        if at.checked_rem(page.get() as u64) != Some(0) {
             return Err(Errno::Inval);
         }
         match self {
@@ -921,7 +963,12 @@ impl ResidentPages {
                 Ok(answer.nr_cache)
             }
             ResidentPages::Mincore => {
-                let pages = len.get().div_ceil(page.get());
+                let p = page.get();
+                let pages = len
+                    .get()
+                    .checked_div(p)
+                    .unwrap_or(0)
+                    .saturating_add(usize::from(len.get().checked_rem(p).unwrap_or(0) != 0));
                 let held = held.get_mut(..pages).ok_or(Errno::Inval)?;
                 // SAFETY: a new shared read-only mapping of `file`; nothing else is replaced
                 // (no hint), and it is only read by the kernel's `mincore` before the unmap.
@@ -933,7 +980,13 @@ impl ResidentPages {
                 let gone = unsafe { munmap(mapped, len.get()) };
                 asked?;
                 gone?;
-                Ok(held.iter().filter(|byte| **byte & 1 != 0).count() as u64)
+                let mut resident = 0u64;
+                for &byte in held.iter() {
+                    if byte & 1 != 0 {
+                        resident = resident.wrapping_add(1);
+                    }
+                }
+                Ok(resident)
             }
         }
     }
@@ -1025,7 +1078,11 @@ impl AtomicWrite {
     #[blaze::nopanic]
     pub fn write(&self, fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
         let len = bytes.len();
-        if !len.is_power_of_two() || len < self.min as usize || len > self.max as usize || at % len as u64 != 0 {
+        if !len.is_power_of_two()
+            || len < self.min as usize
+            || len > self.max as usize
+            || at & (len.wrapping_sub(1) as u64) != 0
+        {
             return Err(Errno::Inval);
         }
         pwrite_flagged(fd, bytes, at, RWF_ATOMIC)

@@ -111,15 +111,18 @@ impl Auxv {
     #[blaze::nopanic]
     pub fn from_bytes(bytes: &[u8]) -> Result<Auxv, AuxvError> {
         let mut table = Auxv { pairs: [(0, 0); CAP], len: 0 };
-        let (pairs, _partial) = bytes.as_chunks::<PAIR>();
-        for pair in pairs {
-            let (words, _) = pair.as_chunks::<8>();
-            let [key, value] = words else { return Err(AuxvError::Malformed) };
-            let (key, value) = (u64::from_ne_bytes(*key), u64::from_ne_bytes(*value));
+        let mut at = 0usize;
+        while let Some(pair) = bytes.get(at..at.saturating_add(PAIR)) {
+            let &[k0, k1, k2, k3, k4, k5, k6, k7, v0, v1, v2, v3, v4, v5, v6, v7] = pair else {
+                return Err(AuxvError::Malformed);
+            };
+            let key = u64::from_ne_bytes([k0, k1, k2, k3, k4, k5, k6, k7]);
+            let value = u64::from_ne_bytes([v0, v1, v2, v3, v4, v5, v6, v7]);
             if key == AT_NULL {
                 return Ok(table);
             }
             table.push(key, value)?;
+            at = at.saturating_add(PAIR);
         }
         Err(AuxvError::Malformed)
     }
@@ -138,7 +141,8 @@ impl Auxv {
         for pair in 0..=CAP {
             // SAFETY: the caller's contract: the pairs up to the end are readable and aligned;
             // the loop stops at the end, and at `CAP + 1` pairs at most.
-            let (key, value) = unsafe { (vector.add(2 * pair).read(), vector.add(2 * pair + 1).read()) };
+            let base = pair.wrapping_mul(2);
+            let (key, value) = unsafe { (vector.add(base).read(), vector.add(base.wrapping_add(1)).read()) };
             if key == AT_NULL {
                 return Ok(table);
             }
@@ -153,7 +157,7 @@ impl Auxv {
     fn push(&mut self, key: u64, value: u64) -> Result<(), AuxvError> {
         let slot = self.pairs.get_mut(self.len).ok_or(AuxvError::TooLong)?;
         *slot = (key, value);
-        self.len += 1;
+        self.len = self.len.saturating_add(1);
         Ok(())
     }
 
@@ -163,7 +167,12 @@ impl Auxv {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn get(&self, key: u64) -> Option<u64> {
-        self.pairs().iter().find(|(at, _)| *at == key).map(|(_, value)| *value)
+        for &(at, value) in self.pairs() {
+            if at == key {
+                return Some(value);
+            }
+        }
+        None
     }
 
     /// The pairs, in the kernel's order, [`AT_NULL`] not among them.

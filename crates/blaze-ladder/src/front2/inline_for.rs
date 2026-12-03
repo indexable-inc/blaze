@@ -3085,6 +3085,8 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             header: orig_head.header,
             c_variadic: orig_head.c_variadic,
             qualifiers: orig_head.qualifiers,
+            const_unstable: orig_head.const_unstable.as_ref().map(super::heads::Unstable::copy_owned),
+            allow_const_fn_unstable: OwnVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
             cost: orig_head.cost,
             effects: orig_head.effects,
             linear_type_params: orig_head.linear_type_params,
@@ -3106,6 +3108,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             self_: orig_head.self_,
             self_assoc: OwnVec::with_capacity_in(orig_head.self_assoc.len(), head_alloc),
         };
+        head.allow_const_fn_unstable.extend_from_slice(&orig_head.allow_const_fn_unstable);
         head.effect_type_params.extend_from_slice(&orig_head.effect_type_params);
         head.legacy_const_generics.extend_from_slice(&orig_head.legacy_const_generics);
         head.inputs.extend_from_slice(&orig_head.inputs);
@@ -3666,6 +3669,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         header,
         c_variadic,
         qualifiers,
+        const_unstable: None,
+        allow_const_fn_unstable: OwnVec::new_in(alloc),
         cost,
         effects,
         linear_type_params: 0,

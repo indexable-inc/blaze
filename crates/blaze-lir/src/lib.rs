@@ -110,6 +110,8 @@ pub mod quant;
 /// The linear simplify stage in front of the Fast tier (backend-next.md D100 point 1): scalar
 /// replacement of slots that do not escape, then (S2) propagation and dead code.
 pub mod simplify;
+/// `.do` coroutine frame layout onto `TenantMemorySlice` and `fn main() using ...` capability manifest.
+pub mod slice_frame;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.
 pub mod summary;
 /// Proof-Carrying Native Serverless isolation gate (`TenantCert`, fuel cycle coverage, SLH).

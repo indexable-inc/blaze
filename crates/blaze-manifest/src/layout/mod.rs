@@ -66,7 +66,7 @@ use raw::{Raw, RawBuild, RawDep, RawEdition, RawMeta, RawPackage, RawTarget, Raw
 
 pub use extra::{ExtraKind, ExtraTarget, RefusedTarget, TargetRefused};
 pub use meta::{META_KEYS, PackageMeta, PackageMetaVars};
-pub use raw::GitRef;
+pub use raw::{ArtifactKind, ArtifactSpec, GitRef};
 
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
@@ -117,7 +117,7 @@ pub enum Need<'a> {
 }
 
 /// One entry of a directory listing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Entry<'e> {
     pub name: &'e str,
     pub is_dir: bool,
@@ -185,6 +185,8 @@ pub struct Dependency<'a> {
     pub optional: bool,
     pub default_features: bool,
     pub features: Vec<Text<'a>, Alloc<'a>>,
+    /// `-Z bindeps` artifact dependency specification (`artifact = ...`, `lib`, `target`), if any.
+    pub artifact: Option<ArtifactSpec<'a>>,
     /// The member's own line, also for an inherited one.
     pub span: Span,
 }
@@ -1306,6 +1308,43 @@ impl<'l, 'a> Passing<'l, 'a> {
             true => from.default_features.unwrap_or(true),
             false => dep.default_features.unwrap_or(true),
         };
+        let artifact_kinds = match (&dep.artifact, dep.workspace) {
+            (Some(kinds), _) => Some(kinds),
+            (None, true) => from.artifact.as_ref(),
+            (None, false) => None,
+        };
+        let artifact_lib = match (dep.artifact_lib, dep.workspace) {
+            (Some(lib), _) => Some(lib),
+            (None, true) => from.artifact_lib,
+            (None, false) => None,
+        };
+        let artifact_target = match (&dep.artifact_target, dep.workspace) {
+            (Some(target), _) => Some(target),
+            (None, true) => from.artifact_target.as_ref(),
+            (None, false) => None,
+        };
+        let artifact = match artifact_kinds {
+            Some(raw_kinds) => {
+                let mut kinds = Vec::with_capacity_in(raw_kinds.len(), alloc);
+                for k in raw_kinds.iter() {
+                    kinds.push(k.clone_in(alloc));
+                }
+                Some(ArtifactSpec {
+                    kinds,
+                    lib: artifact_lib.unwrap_or(false),
+                    target: artifact_target.map(|t| t.clone_in(alloc)),
+                })
+            }
+            None => {
+                if artifact_lib.is_some() {
+                    return Err(LayoutError::Expected { at: dep.span, key: "lib", kind: "only valid alongside `artifact = ...`" });
+                }
+                if artifact_target.is_some() {
+                    return Err(LayoutError::Expected { at: dep.span, key: "target", kind: "only valid alongside `artifact = ...`" });
+                }
+                None
+            }
+        };
         Ok(Dependency {
             name: dep.key.clone_in(alloc),
             package,
@@ -1315,6 +1354,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             optional: dep.optional,
             default_features,
             features,
+            artifact,
             span: dep.span,
         })
     }

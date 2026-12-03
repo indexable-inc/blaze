@@ -451,3 +451,209 @@ fn flecs_script_ecs_scene_macro_declares_prefabs_relations_tags_singletons_and_h
         .expect("c");
     assert_eq!(orbiters, 1);
 }
+
+#[test]
+fn ios_touch_selection_long_press_handles_drag_copy_and_dismiss() {
+    let a = alloc();
+    let mut site = BlazeSite::new_in(a).expect("site");
+    site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
+    let _ = site.render_frame(390.0, 844.0, 2.0, 100.0).expect("render");
+    assert!(!site.has_selection());
+
+    // Find "Rust" in the title ("What if Rust compiled instantly?") and press the RIGHT HALF of 't'
+    // to verify word selection converts to the character under the touch (not the next separator).
+    let total_chars = site.layout.chars.len();
+    assert!(total_chars > 20, "expected laid out chars");
+    let r_idx = site
+        .layout
+        .chars
+        .as_slice()
+        .iter()
+        .position(|c| c.ch == 'R')
+        .expect("expected 'R' in sample page");
+    let last_of_rust = site.layout.chars.as_slice()[r_idx + 3];
+    assert_eq!(last_of_rust.ch, 't');
+    let right_half_x = last_of_rust.x0 + (last_of_rust.x1 - last_of_rust.x0) * 0.85;
+    let (sx, sy) = site.page_to_screen(right_half_x, (last_of_rust.top + last_of_rust.bottom) * 0.5);
+
+    // 1. Long-press on the right half of 't' selects "Rust" cleanly (never crossing space boundaries)
+    assert!(site.on_touch_long_press(sx, sy, 500.0).expect("long_press"));
+    assert!(site.has_selection());
+    let word_sel = site.selection_range().expect("word_sel");
+    let mut word_txt = OwnString::new_in(a);
+    crate::layout::copy_text(&site.layout, word_sel.from, word_sel.to, &mut word_txt).expect("copy");
+    assert_eq!(word_txt.as_str(), "Rust");
+
+    // 2. Dragging while still holding long-press extends selection to a later word
+    let last_c = site.layout.chars.as_slice()[word_sel.to + 4];
+    let (ex, ey) = site.page_to_screen((last_c.x0 + last_c.x1) * 0.5, (last_c.top + last_c.bottom) * 0.5);
+    assert!(site.on_touch_drag_selection(ex, ey, 550.0).expect("drag"));
+    let ext_sel = site.selection_range().expect("ext_sel");
+    assert!(ext_sel.to > word_sel.to, "expected extended selection");
+
+    // 3. Releasing drag reveals the floating Copy | Select All pill and handles
+    site.on_touch_end_selection();
+    let inst_before = site.insts.len();
+    let _ = site.render_frame(390.0, 844.0, 2.0, 600.0).expect("render with handles & pill");
+    assert!(site.insts.len() > inst_before, "expected handle + menu instances");
+
+    // 4. Hitting end handle grabs mode 2 and drags cleanly (and supports start handle grab too)
+    let end_char = site.layout.chars.as_slice()[ext_sel.to - 1];
+    let (hx, hy) = site.page_to_screen(end_char.x1, end_char.bottom + 5.0);
+    assert_eq!(site.on_touch_hit_selection(hx, hy), 2);
+    assert!(!site.has_touch_handle_moved());
+    let more_c = site.layout.chars.as_slice()[(ext_sel.to + 3).min(total_chars - 1)];
+    let (mx, my) = site.page_to_screen(more_c.x1, (more_c.top + more_c.bottom) * 0.5);
+    assert!(site.on_touch_drag_selection(mx, my + 8.0, 650.0).expect("handle drag"));
+    assert!(site.has_touch_handle_moved());
+    site.on_touch_end_selection();
+
+    // 5. Tapping the Copy button in the floating pill copies the selected text
+    let sel_now = site.selection_range().expect("sel_now");
+    let mut expected_copy = OwnString::new_in(a);
+    crate::layout::copy_text(&site.layout, sel_now.from, sel_now.to, &mut expected_copy).expect("expected");
+    let first_c = site.layout.chars.as_slice()[sel_now.from];
+    let (fx, fy) = site.page_to_screen(first_c.x0, first_c.top);
+    let pill_y = if fy - 54.0 >= 12.0 { fy - 36.0 } else { fy + 40.0 };
+    let mut hit_x = None;
+    for dx in (-120..=120).step_by(10) {
+        let test_x = (fx + f32::from(i16::try_from(dx).unwrap_or(0))).clamp(14.0, 376.0);
+        if site.on_touch_hit_selection(test_x, pill_y) == 3 {
+            hit_x = Some(test_x);
+            break;
+        }
+    }
+    let copy_tap_x = hit_x.expect("expected to hit floating Copy pill");
+    assert_eq!(site.on_touch_tap(copy_tap_x, pill_y, 700.0).expect("tap copy"), 1);
+    let mut copied = OwnString::new_in(a);
+    assert!(site.take_pending_copy(&mut copied).expect("pending copy"));
+    assert_eq!(copied.as_str(), expected_copy.as_str());
+
+    // 6. Tapping outside dismisses selection cleanly
+    assert_eq!(site.on_touch_tap(10.0, 800.0, 1200.0).expect("dismiss"), 1);
+    assert!(!site.has_selection());
+}
+
+#[test]
+fn ios_touch_double_tap_word_and_triple_tap_paragraph_selection() {
+    let a = alloc();
+    let mut site = BlazeSite::new_in(a).expect("site");
+    site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
+    let _ = site.render_frame(390.0, 844.0, 2.0, 100.0).expect("render");
+
+    let r_idx = site
+        .layout
+        .chars
+        .as_slice()
+        .iter()
+        .position(|c| c.ch == 'R')
+        .expect("expected 'R' in sample page");
+    let last_of_rust = site.layout.chars.as_slice()[r_idx + 3];
+    let (sx, sy) = site.page_to_screen(
+        last_of_rust.x0 + (last_of_rust.x1 - last_of_rust.x0) * 0.85,
+        (last_of_rust.top + last_of_rust.bottom) * 0.5,
+    );
+
+    // Tap 1 + Tap 2 => selects word "Rust"
+    let _ = site.on_touch_tap(sx, sy, 200.0).expect("tap1");
+    assert!(!site.has_selection());
+    assert_eq!(site.on_touch_tap(sx, sy, 320.0).expect("tap2"), 1);
+    let word_sel = site.selection_range().expect("word_sel");
+    let mut txt = OwnString::new_in(a);
+    crate::layout::copy_text(&site.layout, word_sel.from, word_sel.to, &mut txt).expect("copy");
+    assert_eq!(txt.as_str(), "Rust");
+
+    // Tap 3 (even if touchstart hit a nearby handle without moving) => upgrades to full paragraph/item
+    let hit = site.on_touch_hit_selection(sx, sy);
+    if hit == 1 || hit == 2 {
+        assert!(!site.has_touch_handle_moved());
+        site.on_touch_end_selection();
+    }
+    assert_eq!(site.on_touch_tap(sx, sy, 460.0).expect("tap3"), 1);
+    let para_sel = site.selection_range().expect("para_sel");
+    assert!(para_sel.from < word_sel.from && para_sel.to == word_sel.to);
+    crate::layout::copy_text(&site.layout, para_sel.from, para_sel.to, &mut txt).expect("copy");
+    assert_eq!(txt.as_str(), "Blaze Rust");
+}
+
+#[test]
+fn touch_scroll_inertia_friction_decay_and_overscroll_clamping() {
+    let a = alloc();
+    let mut site = BlazeSite::new_in(a).expect("site");
+    site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
+    // Use a short viewport so the page has plenty of scrollable height
+    let _ = site.render_frame(390.0, 260.0, 2.0, 100.0).expect("render");
+    assert!(site.layout.height > 320.0, "expected scrollable layout");
+    assert_eq!(site.scroll_y(), 0.0);
+
+    // Overscroll upward from top clamps cleanly at 0.0
+    site.on_touch_scroll_start(200.0, 100.0, 110.0);
+    assert!(site.on_touch_scroll_move(200.0, 180.0, 126.0));
+    assert_eq!(site.scroll_y(), 0.0);
+    let _ = site.on_touch_scroll_end(130.0, false);
+    site.stop_touch_momentum();
+
+    // Flick downward (finger moves up: sy decreases -> positive scroll_y)
+    site.on_touch_scroll_start(200.0, 220.0, 200.0);
+    assert!(site.on_touch_scroll_move(200.0, 180.0, 216.0));
+    assert!(site.on_touch_scroll_move(200.0, 130.0, 232.0));
+    let scroll_after_drag = site.scroll_y();
+    assert!(scroll_after_drag > 0.0, "expected downward scroll");
+    assert!(site.on_touch_scroll_end(240.0, false), "expected inertial momentum to start");
+    assert!(site.is_momentum_active());
+    let (_, vy0) = site.touch_momentum_velocity();
+    assert!(vy0 > 0.0 && vy0 <= crate::site::TOUCH_MOMENTUM_MAX_VEL);
+
+    // Stepping frames advances scroll while velocity monotonically decays until stopping
+    let wants = site.render_frame(390.0, 260.0, 2.0, 256.0).expect("step1");
+    assert!(wants);
+    let scroll_after_step = site.scroll_y();
+    assert!(scroll_after_step >= scroll_after_drag);
+    let (_, vy1) = site.touch_momentum_velocity();
+    assert!(vy1 < vy0, "expected friction decay");
+
+    let mut now = 256.0;
+    for _ in 0..200 {
+        now += 16.0;
+        if !site.step_touch_momentum(now) {
+            break;
+        }
+    }
+    assert!(!site.is_momentum_active(), "expected momentum to decay to rest");
+    let max_scroll = (site.layout.height - 260.0).max(0.0);
+    assert!(site.scroll_y() >= 0.0 && site.scroll_y() <= max_scroll + 1e-3);
+}
+
+#[test]
+fn touch_pinch_to_zoom_focal_scaling_and_zoom_bounds() {
+    let a = alloc();
+    let mut site = BlazeSite::new_in(a).expect("site");
+    site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
+    let _ = site.render_frame(390.0, 260.0, 2.0, 100.0).expect("render");
+    assert!((site.zoom() - 1.0).abs() < 1e-4);
+
+    // Pinch out around (200, 120): distance doubles from 100 -> 200 => zoom doubles to 2.0
+    // with focal point preserved on screen.
+    let (anchor_px, anchor_py) = site.screen_to_page(200.0, 120.0);
+    site.on_touch_pinch_start(150.0, 120.0, 250.0, 120.0);
+    assert!(site.on_touch_pinch_move(100.0, 120.0, 300.0, 120.0).expect("pinch_in"));
+    assert!((site.zoom() - 2.0).abs() < 0.02, "got zoom {}", site.zoom());
+    let (after_sx, after_sy) = site.page_to_screen(anchor_px, anchor_py);
+    assert!((after_sx - 200.0).abs() < 2.0, "expected focal x preserved, got {after_sx}");
+    assert!((after_sy - 120.0).abs() < 2.0, "expected focal y preserved, got {after_sy}");
+
+    // Repeated extreme pinch-out clamps strictly at MAX_ZOOM
+    for _ in 0..16 {
+        site.on_touch_pinch_start(150.0, 120.0, 250.0, 120.0);
+        let _ = site.on_touch_pinch_move(50.0, 120.0, 350.0, 120.0).expect("max_zoom");
+    }
+    assert!((site.zoom() - crate::MAX_ZOOM).abs() < 1e-4, "expected MAX_ZOOM clamp");
+
+    // Repeated extreme pinch-in clamps strictly at MIN_ZOOM
+    for _ in 0..24 {
+        site.on_touch_pinch_start(50.0, 120.0, 350.0, 120.0);
+        let _ = site.on_touch_pinch_move(150.0, 120.0, 250.0, 120.0).expect("min_zoom");
+    }
+    assert!((site.zoom() - crate::MIN_ZOOM).abs() < 1e-4, "expected MIN_ZOOM clamp");
+    site.on_touch_pinch_end();
+}

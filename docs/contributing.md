@@ -37,8 +37,7 @@ one level down:
     demo/                     small projects the harnesses build, and the live-reload demo
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
-    Cargo.toml, pyproject.toml, flake.nix
-                              the Rust, Python (uv) and Nix workspaces, each with its lock
+    Cargo.toml, flake.nix     the Rust and Nix workspaces, each with its lock
 
 The crates to know first:
 
@@ -307,7 +306,7 @@ yet); `blaze test` takes the `-p` list.
   back to the agent that wrote the code while it still has it in mind. `"dependents": false`
   checks the touched packages alone, for a first answer; the dependents follow.
 - A change to a file every package's check reads (the root manifest, the lock file,
-  `.clippy.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
+  `.rustfmt.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
   which `blaze test` does not take; run `blaze test` alone then.
 - The gate's workspace check does the same first, so a pull request's first compile error
   comes in minutes ([harness.md](harness.md#ci)).

@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-277 invariants, 51 refinements, 13 reference models.
-By level: 228 tested, 84 simulated, 1 model-checked, 15 proved.
+279 invariants, 51 refinements, 13 reference models.
+By level: 230 tested, 84 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -198,6 +198,10 @@ By level: 228 tested, 84 simulated, 1 model-checked, 15 proved.
 
 ### blaze-fetch
 
+- **`auth_required_sparse_index_attaches_authorization_and_catches_dropped_auth`** *tested* (`crates/blaze-fetch/src/tests/auth.rs`): authenticated sparse-index batches attach `Authorization` whenever credentials are required or configured for a private registry, redact secrets in Debug/errors, and surface typed `IndexWhy::Unauthorized` naming the registry and credential source on HTTP 401.
+  Controls: `dropped_sparse_index_authorization`, `dropped_crate_fetch_authorization`.
+- **`auth_required_crate_fetch_attaches_authorization_and_catches_dropped_auth`** *tested* (`crates/blaze-fetch/src/tests/auth.rs`): authenticated `.crate` downloads expand the registry's `dl` template, attach `Authorization` via `drive::step` -> `FetchIo::send`, never broadcast private hashes to LAN peers, store identical content-addressed records, and report secret-free `UnauthorizedInfo` on HTTP 401.
+  Controls: `dropped_sparse_index_authorization`, `dropped_crate_fetch_authorization`.
 - **`the_index_reads_each_file_once_cold_and_downloads_nothing_warm`** *tested* (`crates/blaze-fetch/src/tests/index.rs`): the sparse-index machine reads each crate index once cold, sends cached validators when warm, and downloads nothing when unchanged. A clean machine passes 300 cases; a failure prints the oracle's words and the tape, e.g. "asked again: se/rd/serde asked 2 times, not 1".
   Controls: `a_request_sent_without_its_validator`.
 - **`a_fetch_stores_only_verified_records_and_ends_whatever_the_origin_does`** *tested* (`crates/blaze-fetch/src/tests/sim.rs`): a fetch stores only checksum- and path-verified records within allocation bounds, never trusts an unverified commit or wire size, and terminates under any origin fault or crash.
@@ -936,7 +940,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5545 claims. By level: 32 none, 481 unverified, 398 obligation, 4585 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
+5555 claims. By level: 32 none, 481 unverified, 398 obligation, 4595 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -980,7 +984,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-std | 0 | 70 | 19 | 1616 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 90 | 1835 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 90 | 1845 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
@@ -1178,9 +1182,9 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::rng::fill#1`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is pure Unverified: SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state.
 - **`blaze-std::rng::fill#2`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is noalloc Unverified: SplitMix64::fill writes directly into out and never allocates.
 - **`blaze-std::rng::fill#3`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is nonblocking Unverified: SplitMix64::fill is in-memory PRNG arithmetic and never blocks.
-- **`blaze-std::rt::panicking#1`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1111`): `panicking` is nopanic Unverified: std::thread::panicking reads the per-thread panic counter without panicking.
-- **`blaze-std::rt::panicking#2`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1111`): `panicking` is noalloc Unverified: std::thread::panicking reads the per-thread panic counter without allocating.
-- **`blaze-std::rt::panicking#3`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1111`): `panicking` is nonblocking Unverified: std::thread::panicking reads the per-thread panic counter without blocking.
+- **`blaze-std::rt::panicking#1`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1116`): `panicking` is nopanic Unverified: std::thread::panicking reads the per-thread panic counter without panicking.
+- **`blaze-std::rt::panicking#2`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1116`): `panicking` is noalloc Unverified: std::thread::panicking reads the per-thread panic counter without allocating.
+- **`blaze-std::rt::panicking#3`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1116`): `panicking` is nonblocking Unverified: std::thread::panicking reads the per-thread panic counter without blocking.
 - **`blaze-std::streams::handler#1`** *unverified* trusted (`crates/blaze-std/src/streams.rs:94`): `handler` is pure Unverified: Arc::new allocates a fresh Arc for the handler and never mutates ambient state.
 - **`blaze-std::task::said#1`** *unverified* trusted (`crates/blaze-std/src/task.rs:859`): `said` is nopanic Unverified: Any::type_id is a compiler-generated constant TypeId read.
 - **`blaze-std::task::said#2`** *unverified* trusted (`crates/blaze-std/src/task.rs:859`): `said` is noalloc Unverified: Any::type_id allocates nothing.
@@ -1193,8 +1197,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::backtrace::registers#1`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is noalloc Unverified: inline register read touches no memory and never allocates.
 - **`blaze-sys::backtrace::registers#2`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nopanic Unverified: inline register read never panics.
 - **`blaze-sys::backtrace::registers#3`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nonblocking Unverified: inline register read never blocks.
-- **`blaze-sys::linux::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/linux/mem.rs:136`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
 - **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
+- **`blaze-sys::linux::wait::clock_gettime_vdso#2`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is nopanic Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page or makes the system call and returns an integer, never unwinding or panicking.
 - **`blaze-sys::macos::__error#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is noalloc Unverified: libSystem thread-local errno pointer.
 - **`blaze-sys::macos::__error#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is nopanic Unverified: libSystem thread-local errno pointer.
 - **`blaze-sys::macos::__error#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is nonblocking Unverified: libSystem thread-local errno pointer never blocks.

@@ -178,6 +178,7 @@ crates/blaze-launch/src/telemetry.rs	VERSION	not persisted: shared-memory ring f
 crates/blaze-launch/src/wire.rs	SCHEMA	not persisted: the launcher's messages
 crates/blaze-launch/src/wire/run.rs	RUN_SCHEMA	test previous_run_schema_6_is_rejected
 crates/blaze-lint/src/engine.rs	FORMAT_MACROS	none
+crates/blaze-lint/src/rules/alloc_in_loop.rs	FORMAT_MACRO	not persisted: lint finding kind index for format! macro
 crates/blaze-lir/src/legalize/mod.rs	VERSION	none
 crates/blaze-lir/src/lib.rs	VERSION	test previous_version_3_is_rejected
 crates/blaze-lir/src/persist.rs	SCHEMA	none
@@ -185,6 +186,11 @@ crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_deca
 crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
+crates/blaze-lir/src/slice_frame.rs	MANIFEST_VERSION	none
+crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_SCHEMA_VERSION	none
+crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_TABLE_VERSION	none
+crates/blaze-lir/src/slice_frame.rs	SLICE_MAGIC	none
+crates/blaze-lir/src/slice_frame.rs	SLICE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-macro-run/src/call.rs	FORMAT	test previous_format_1_is_refused
 crates/blaze-native/src/descriptor.rs	MAGIC	none

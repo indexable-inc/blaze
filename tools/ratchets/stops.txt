@@ -63,7 +63,7 @@ blaze-emit	421
 blaze-engine	216
 blaze-expand	471
 blaze-export	222
-blaze-fetch	184
+blaze-fetch	182
 blaze-file-items	288
 blaze-flow	758
 blaze-flow-lower	420
@@ -154,7 +154,7 @@ blaze-std	1030
 blaze-store-check	11
 blaze-surface	205
 blaze-swiss	38
-blaze-sys	32
+blaze-sys	26
 blaze-sysmon	93
 blaze-tar	28
 blaze-term-api	29

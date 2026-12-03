@@ -9,7 +9,7 @@
 //! written. The fields stay readable (front2 prints them) and a rule may add a `because` to the
 //! finding it just made (`d.because = Some(..)`), never take content away.
 
-use super::{At, Because, Diag, DiagCode, PendingDiag, PendingGoal, PendingUndecided, PendingWhy, Said, UndecidedVar, UnsafeOp, Why};
+use super::{At, Because, ConstCallOp, Diag, DiagCode, PendingDiag, PendingGoal, PendingUndecided, PendingWhy, Said, UndecidedVar, UnsafeOp, Why};
 use crate::ids::{Name, Range};
 use crate::portable::PTy;
 use crate::ty::Ty;
@@ -37,6 +37,8 @@ pub(crate) enum About {
     Rule { rule: &'static str, says: &'static str },
     /// An operation only `unsafe` code may do, met outside it ([`Because::Unsafe`], E0133).
     Unsafe(UnsafeOp),
+    /// A call refused inside a constant context ([`Because::ConstCall`], E0015 or unstable const fn).
+    ConstCall(ConstCallOp),
 }
 
 impl About {
@@ -94,6 +96,7 @@ impl PendingDiag {
             About::Count { expected, got, found } => (None, found, None, Some(Because::Count { expected, got })),
             About::Rule { rule, says } => (None, None, None, Some(Because::Reference { rule, says })),
             About::Unsafe(op) => (None, None, None, Some(Because::Unsafe(op))),
+            About::ConstCall(op) => (None, None, None, Some(Because::ConstCall(op))),
         };
         PendingDiag { code, at, expected, found, name, because, unmet: None, why: None, undecided: None, said: Said(()) }
     }

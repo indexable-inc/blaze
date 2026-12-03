@@ -149,6 +149,22 @@ pub struct Fx {
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
     /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
     hidden_members: Vec<(ItemKey, Name)>,
+    /// When `true`, `World::const_call` refuses any fn not in `const_fns` (and not a tuple ctor)
+    /// as `NotConst` (`E0015`); default `false` keeps existing non-const-check suite fixtures
+    /// permissive.
+    const_strict: bool,
+    /// Functions marked `const fn` in this fixture (`Fx::set_const_fn`).
+    const_fns: blaze_own::Vec<ItemKey, Alloc<'static>>,
+    /// Functions explicitly marked non-`const` in this fixture (`Fx::set_non_const_fn`).
+    non_const_fns: blaze_own::Vec<ItemKey, Alloc<'static>>,
+    /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` entries on callees.
+    const_unstable: blaze_own::Vec<(ItemKey, Name, Option<Name>), Alloc<'static>>,
+    /// `#[rustc_allow_const_fn_unstable(..)]` entries on caller `const fn`s.
+    allow_const_fn_unstable: blaze_own::Vec<(ItemKey, Name), Alloc<'static>>,
+    /// Crate-level `#![feature(..)]` names enabled in this fixture.
+    crate_features: blaze_own::Vec<Name, Alloc<'static>>,
+    /// Whether this fixture crate enables `#![feature(staged_api)]`.
+    staged_api: bool,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -191,8 +207,9 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
 
 impl Fx {
     pub fn new() -> Fx {
+        let alloc = blaze_own::testing::heap().alloc();
         Fx {
-            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
+            t: PortableTys::new_in(alloc),
             next: 0x5157_0000,
             names: Vec::new(),
             withheld: Vec::new(),
@@ -227,6 +244,13 @@ impl Fx {
             fn_using: Vec::new(),
             fn_return_region: Vec::new(),
             hidden_members: Vec::new(),
+            const_strict: false,
+            const_fns: blaze_own::Vec::new_in(alloc),
+            non_const_fns: blaze_own::Vec::new_in(alloc),
+            const_unstable: blaze_own::Vec::new_in(alloc),
+            allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
+            crate_features: blaze_own::Vec::new_in(alloc),
+            staged_api: false,
         }
     }
 
@@ -283,6 +307,65 @@ impl Fx {
     pub fn set_attrs(&mut self, item: ItemKey, a: TypeAttrs) {
         self.attrs.retain(|(k, _)| *k != item);
         self.attrs.push((item, a));
+    }
+
+    /// Enables strict const-call checking (`E0015` for any fn not marked via [`Fx::set_const_fn`]
+    /// and not a tuple constructor).
+    pub fn set_const_strict(&mut self, strict: bool) {
+        self.const_strict = strict;
+    }
+
+    /// Marks `item` as a const-checked body (`const`, `static`, or `const fn`).
+    pub fn set_const_body(&mut self, item: ItemKey) {
+        let cur = self.attrs.iter().find(|(k, _)| *k == item).map_or(TypeAttrs(0), |&(_, a)| a);
+        self.set_attrs(item, TypeAttrs(cur.0 | TypeAttrs::CONST_BODY));
+    }
+
+    /// Marks `item` with `#[rustc_do_not_const_check]`.
+    pub fn set_do_not_const_check(&mut self, item: ItemKey) {
+        let cur = self.attrs.iter().find(|(k, _)| *k == item).map_or(TypeAttrs(0), |&(_, a)| a);
+        self.set_attrs(item, TypeAttrs(cur.0 | TypeAttrs::DO_NOT_CONST_CHECK));
+    }
+
+    /// Marks `item` as a `const fn` (callable in const contexts and checked as a const body).
+    pub fn set_const_fn(&mut self, item: ItemKey) {
+        self.non_const_fns.retain(|&k| k != item);
+        if !self.const_fns.contains(&item) {
+            self.const_fns.push(item);
+        }
+        self.set_const_body(item);
+    }
+
+    /// Explicitly marks `item` as NOT a `const fn`.
+    pub fn set_non_const_fn(&mut self, item: ItemKey) {
+        self.const_fns.retain(|&k| k != item);
+        if !self.non_const_fns.contains(&item) {
+            self.non_const_fns.push(item);
+        }
+    }
+
+    /// Marks `callee` with `#[rustc_const_unstable(feature = feature, implied_by = implied_by)]`.
+    pub fn set_const_unstable(&mut self, callee: ItemKey, feature: &str, implied_by: Option<&str>) {
+        self.const_unstable.retain(|(k, _, _)| *k != callee);
+        self.const_unstable.push((callee, Name::of(feature), implied_by.map(Name::of)));
+    }
+
+    /// Adds `#[rustc_allow_const_fn_unstable(feature)]` to `caller`.
+    pub fn allow_const_fn_unstable(&mut self, caller: ItemKey, feature: &str) {
+        self.allow_const_fn_unstable.push((caller, Name::of(feature)));
+    }
+
+    /// Enables `#![feature(feature)]` on this fixture's crate.
+    pub fn enable_feature(&mut self, feature: &str) {
+        let n = Name::of(feature);
+        if !self.crate_features.contains(&n) {
+            self.crate_features.push(n);
+        }
+    }
+
+    /// Enables or disables `#![feature(staged_api)]` on this fixture's crate.
+    pub fn set_staged_api(&mut self, staged_api: bool) {
+        self.staged_api = staged_api;
     }
 
     /// Declares generic parameter `index` of `item` (over all its generics, the parent's
@@ -1153,6 +1236,31 @@ impl World for Fx {
     /// Visible unless [`Fx::hide_member`] hid it.
     fn member_visible(&self, _: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
         Ok(!self.hidden_members.contains(&(container, name)))
+    }
+
+    fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<crate::world::ConstCallStatus> {
+        use crate::world::ConstCallStatus;
+        if self.withheld.contains(&crate::world::Question::ConstCall(callee)) {
+            return Err(Missing);
+        }
+        // Tuple struct and tuple variant constructors are always const.
+        if self.adts.iter().any(|a| a.variants.iter().any(|v| v.key == callee && v.ctor == CtorKind::Tuple)) {
+            return Ok(ConstCallStatus::Allowed);
+        }
+        if self.non_const_fns.contains(&callee) || (self.const_strict && !self.const_fns.contains(&callee)) {
+            return Ok(ConstCallStatus::NotConst);
+        }
+        if let Some(&(_, feat, implied)) = self.const_unstable.iter().find(|(k, _, _)| *k == callee) {
+            let allows_owner = self.allow_const_fn_unstable.contains(&(caller, feat))
+                || implied.is_some_and(|g| self.allow_const_fn_unstable.contains(&(caller, g)));
+            let allows_crate = self.crate_features.contains(&feat)
+                || implied.is_some_and(|g| self.crate_features.contains(&g));
+            if allows_owner || allows_crate || self.staged_api {
+                return Ok(ConstCallStatus::Allowed);
+            }
+            return Ok(ConstCallStatus::Unstable(feat));
+        }
+        Ok(ConstCallStatus::Allowed)
     }
 
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {

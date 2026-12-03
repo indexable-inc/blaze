@@ -116,10 +116,25 @@ pub fn step<I: FetchIo + ?Sized>(machine: &mut Machine<'_, '_, '_>, io: &mut I, 
                     Reserved::Unkept(failure) => machine.stored(unit, Err(failure)),
                 }
             }
-            Effect::Http { ask, method, url, headers, body, most, deadline_ns, https_only, .. } => {
+            Effect::Http { ask, method, url, headers, authorization, body, most, deadline_ns, https_only, .. } => {
                 if https_only {
-                    io.send(ask, method, url.as_str(), headers, body.as_slice(), most, deadline_ns);
+                    if let Some(ref token) = authorization {
+                        let mut merged: blaze_own::FixedVec<(&str, &str), 8> = blaze_own::FixedVec::new();
+                        for &pair in headers.iter().take(7) {
+                            match merged.push(pair) {
+                                Ok(()) => {}
+                                Err(blaze_own::Full { value: _, cap: _ }) => break,
+                            }
+                        }
+                        match merged.push((crate::auth::AUTHORIZATION_HEADER, token.as_header_value())) {
+                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                        }
+                        io.send(ask, method, url.as_str(), merged.as_slice(), body.as_slice(), most, deadline_ns);
+                    } else {
+                        io.send(ask, method, url.as_str(), headers, body.as_slice(), most, deadline_ns);
+                    }
                 } else {
+                    // LAN peers NEVER receive `Authorization` credentials.
                     io.send_peer(ask, url.as_str(), most, deadline_ns);
                 }
             }

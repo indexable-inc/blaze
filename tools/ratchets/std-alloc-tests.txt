@@ -111,7 +111,7 @@ blaze-pbr	1	0	0	0	0	0	0	0	0	0
 blaze-pg	9	0	2	142	0	0	0	0	0	0
 blaze-phf	5	0	0	9	0	0	0	0	0	1
 blaze-preview	3	0	0	2	0	0	0	0	0	0
-blaze-proc-macro	470	3	0	366	226	5	4	17	0	1
+blaze-proc-macro	467	3	0	366	226	5	4	17	0	1
 blaze-query	1	0	0	0	0	0	0	0	0	0
 blaze-queue	3	0	0	26	0	0	4	0	0	0
 blaze-radix	10	0	0	30	0	0	1	0	0	0

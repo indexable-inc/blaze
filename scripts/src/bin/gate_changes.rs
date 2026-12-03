@@ -45,7 +45,6 @@ const CODE: &[&str] = &[
     ".cargo/",
     // Found by blaze-fmt's search up from a directory; not known to be unread by its tests.
     ".rustfmt.toml",
-    ".clippy.toml",
     // The pinned nightly the job runs, and every other fact of the pin (pins/README.md).
     "pins/",
     // The gate's jobs, and the actions they use.
@@ -64,7 +63,7 @@ const CODE: &[&str] = &[
 ];
 /// What the warm tier (a push to main) reads besides: the std cases of the smoke corpus, run
 /// against the blaze that build built.
-const WARM: &[&str] = &["harness/smoke.py", "harness/smoke/"];
+const WARM: &[&str] = &["harness/smoke/"];
 /// GitHub's comparison lists at most this many files; a longer one is cut short.
 const MOST_FILES: usize = 300;
 

@@ -79,6 +79,7 @@ fn env(io: &Io, checkout: &'static str) -> FetchEnv<'static> {
         toolchain: blaze_toolchain::PINNED,
         fs: io.need_fs().expect("files"),
         sdk: crate::sdk::NONE_IN_TESTS,
+        linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
@@ -580,6 +581,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         toolchain: blaze_toolchain::PINNED,
         fs: io.need_fs().expect("fs"),
         sdk: crate::sdk::NONE_IN_TESTS,
+        linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
@@ -1102,4 +1104,534 @@ fn fetch_step_budget_resets_on_progress_and_catches_stuck_unit() {
             );
         }
     }
+}
+
+#[cfg(test)]
+fn unwrap_auth_ok(
+    res: Result<blaze_fetch::auth::ResolveOutcome, super::RegistryAuthError>,
+    context: &str,
+) -> blaze_fetch::auth::ResolveOutcome {
+    match res {
+        Ok(outcome) => outcome,
+        Err(super::RegistryAuthError::Io(err)) => panic!("{context}: unexpected io error: {err}"),
+        Err(super::RegistryAuthError::Auth(err)) => {
+            panic!("{context}: unexpected auth error: {}", blaze_text::Shown(&err))
+        }
+    }
+}
+
+#[cfg(test)]
+fn unwrap_auth_err(
+    res: Result<blaze_fetch::auth::ResolveOutcome, super::RegistryAuthError>,
+    context: &str,
+) -> blaze_fetch::auth::AuthError {
+    match res {
+        Err(super::RegistryAuthError::Auth(err)) => err,
+        Err(super::RegistryAuthError::Io(err)) => panic!("{context}: expected AuthError, got io error: {err}"),
+        Ok(_) => panic!("{context}: expected AuthError, got Ok"),
+    }
+}
+
+/// Issue #315: Cargo registry credential resolution in `blaze-cli` reads ONLY explicit
+/// `bstd::env::Env` and confined `bstd::fs::Fs` (`$CARGO_HOME/credentials.toml`, legacy
+/// `$CARGO_HOME/credentials`, `$CARGO_HOME/config.toml`), enforces precedence
+/// (`CARGO_REGISTRIES_<NAME>_TOKEN` > `credentials.toml` > legacy `credentials`), redacts tokens
+/// in `Debug`/`Display`, and refuses unported OS keychain providers (`cargo:macos-keychain`,
+/// `cargo:libsecret`, `cargo:wincred`) and denied env variables loudly.
+#[test]
+fn registry_credentials_resolve_from_bstd_env_and_sim_cargo_home_without_ambient_io() {
+    use blaze_fetch::auth::{
+        AuthError, CredentialSource, EnvReadError, NoCredentialProcess, PROVIDER_LIBSECRET,
+        PROVIDER_MACOS_KEYCHAIN, PROVIDER_WINCRED, ResolveOutcome,
+    };
+
+    const INDEX_URL: &str = "sparse+https://private.corp.example/index/";
+    const ENV_SECRET: &str = "env_secret_token_alpha_999";
+    const FILE_SECRET: &str = "file_secret_token_beta_888";
+    const LEGACY_SECRET: &str = "legacy_secret_token_gamma_777";
+
+    let io = Io::simulated(SimWorld::new(315, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+    let fs = io.need_fs().expect("fs");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    // Populate simulated `$CARGO_HOME` (`/c`) with both `credentials.toml` and legacy `credentials`.
+    let creds_toml_text = blaze_text::text_in(alloc, |o| {
+        o.str("[registries.private-corp]\ntoken = \"").str(FILE_SECRET).str("\"\n")
+    });
+    write(&io, &cx, "c/credentials.toml", creds_toml_text.as_bytes());
+    let legacy_text = blaze_text::text_in(alloc, |o| {
+        o.str("[registries.private-corp]\ntoken = \"").str(LEGACY_SECRET).str("\"\n")
+    });
+    write(&io, &cx, "c/credentials", legacy_text.as_bytes());
+
+    // 1. `CARGO_REGISTRIES_PRIVATE_CORP_TOKEN` takes precedence over `$CARGO_HOME/credentials.toml`.
+    let vars = bstd::env::Vars::from_pairs_in(
+        &[("CARGO_REGISTRIES_PRIVATE_CORP_TOKEN", ENV_SECRET)],
+        heap.shared(),
+    );
+    let env_with_tok = bstd::env::Env::from_vars(vars);
+    let res = unwrap_auth_ok(
+        super::resolve_registry_credentials(
+            &cx,
+            &fs,
+            Some(&env_with_tok),
+            Some(CARGO_HOME),
+            None,
+            "private-corp",
+            INDEX_URL,
+            &mut NoCredentialProcess,
+            alloc,
+        ),
+        "env precedence resolves",
+    );
+    let ResolveOutcome::Found(cred) = res else { panic!("expected Found") };
+    assert!(cred.token.as_header_value() == ENV_SECRET);
+    assert!(cred.source == CredentialSource::env_var("CARGO_REGISTRIES_PRIVATE_CORP_TOKEN"));
+    let dbg = blaze_text::text_in(alloc, |o| o.debug(&cred));
+    assert!(dbg.as_str().contains("<redacted>"), "Debug must redact token: {}", dbg.as_str());
+    assert!(!dbg.as_str().contains(ENV_SECRET), "Debug leaked token: {}", dbg.as_str());
+
+    // 2. Without env var, `$CARGO_HOME/credentials.toml` wins over legacy `credentials`.
+    let empty_env = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(&[], heap.shared()));
+    let res = unwrap_auth_ok(
+        super::resolve_registry_credentials(
+            &cx,
+            &fs,
+            Some(&empty_env),
+            Some(CARGO_HOME),
+            None,
+            "private-corp",
+            INDEX_URL,
+            &mut NoCredentialProcess,
+            alloc,
+        ),
+        "credentials.toml resolves",
+    );
+    let ResolveOutcome::Found(cred) = res else { panic!("expected Found") };
+    assert!(cred.token.as_header_value() == FILE_SECRET);
+    assert!(cred.source == CredentialSource::CredentialsToml);
+
+    // 3. Removing `credentials.toml` reads legacy `$CARGO_HOME/credentials`.
+    fs.root()
+        .remove(&cx, &Path::new("c/credentials.toml").expect("path"), Durable::No)
+        .expect("remove credentials.toml");
+    let res = unwrap_auth_ok(
+        super::resolve_registry_credentials(
+            &cx,
+            &fs,
+            Some(&empty_env),
+            Some(CARGO_HOME),
+            None,
+            "private-corp",
+            INDEX_URL,
+            &mut NoCredentialProcess,
+            alloc,
+        ),
+        "legacy credentials resolves",
+    );
+    let ResolveOutcome::Found(cred) = res else { panic!("expected Found") };
+    assert!(cred.token.as_header_value() == LEGACY_SECRET);
+    assert!(cred.source == CredentialSource::LegacyCredentials);
+
+    // 4. Narrowed `bstd::env::Env` that forbids reading `CARGO_REGISTRIES_PRIVATE_CORP_TOKEN`
+    //    must fail loudly with `EnvReadError::NotAllowed` (never silently treated as unset).
+    let home_only = bstd::env::VarName::new("HOME").expect("var name");
+    let narrowed = env_with_tok.only(&[home_only]);
+    let err = unwrap_auth_err(
+        super::resolve_registry_credentials(
+            &cx,
+            &fs,
+            Some(&narrowed),
+            Some(CARGO_HOME),
+            None,
+            "private-corp",
+            INDEX_URL,
+            &mut NoCredentialProcess,
+            alloc,
+        ),
+        "narrowed env must refuse loudly",
+    );
+    assert!(
+        matches!(err, AuthError::EnvAccess { why: EnvReadError::NotAllowed, .. }),
+        "expected EnvAccess(NotAllowed), got {}",
+        blaze_text::Shown(&err)
+    );
+
+    // 5. Unported OS keychain providers in `$CARGO_HOME/config.toml` are refused loudly by name.
+    fs.root()
+        .remove(&cx, &Path::new("c/credentials").expect("path"), Durable::No)
+        .expect("remove legacy credentials");
+    for provider in [PROVIDER_MACOS_KEYCHAIN, PROVIDER_LIBSECRET, PROVIDER_WINCRED] {
+        let cfg_text = blaze_text::text_in(alloc, |o| {
+            o.str("[registries.private-corp]\ncredential-provider = \"").str(provider).str("\"\n")
+        });
+        write(&io, &cx, "c/config.toml", cfg_text.as_bytes());
+        let err = unwrap_auth_err(
+            super::resolve_registry_credentials(
+                &cx,
+                &fs,
+                Some(&empty_env),
+                Some(CARGO_HOME),
+                None,
+                "private-corp",
+                INDEX_URL,
+                &mut NoCredentialProcess,
+                alloc,
+            ),
+            "unported keychain provider must refuse loudly",
+        );
+        let rendered = blaze_text::text_in(alloc, |o| o.show(&err));
+        assert!(
+            matches!(err, AuthError::UnportedProvider { .. }),
+            "expected UnportedProvider, got {}",
+            rendered.as_str()
+        );
+        assert!(
+            rendered.as_str().contains(provider)
+                && rendered.as_str().contains("CARGO_REGISTRIES_PRIVATE_CORP_TOKEN")
+                && rendered.as_str().contains("credentials.toml"),
+            "error must name provider and actionable remedies: {}",
+            rendered.as_str()
+        );
+    }
+}
+
+/// Issue #315: `CoreCredentialProcess` drives `cargo:token-from-stdout` and external Cargo
+/// credential-process v1 providers over `blaze_core::sim::Sim` with bounded timeout, refusing
+/// non-zero exit codes, oversized stdout, and timeouts loudly without leaking secrets.
+#[test]
+fn credential_process_driver_runs_and_refuses_nonzero_and_timeout_under_sim() {
+    use core::time::Duration;
+
+    use blaze_core::sim::{Faults, Ran, Sim};
+    use blaze_core::Exit;
+    use blaze_fetch::auth::{
+        AuthError, CredentialSource, CredentialsFiles, ProcessFailure, ResolveInput, ResolveOutcome,
+        resolve_credential,
+    };
+
+    const INDEX_URL: &str = "sparse+https://private.corp.example/index/";
+    const STDOUT_TOK: &str = "sim_stdout_token_abc123";
+    const PROC_TOK: &str = "sim_credproc_v1_token_def456";
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let empty_env = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(&[], heap.shared()));
+
+    let mut sim = Sim::new(3150, Faults::default());
+    sim.program("/bin/vault-ok", |_cmd, _rng| Ran {
+        exit: Exit {
+            code: Some(0),
+            signal: None,
+            stdout: b"sim_stdout_token_abc123\n".iter().copied().collect(),
+            stderr: Default::default(),
+            traced: None,
+            peak_memory: 0,
+        },
+        takes: Duration::from_millis(5),
+    });
+    sim.program("/bin/cred-v1-ok", |cmd, _rng| {
+        let stdin_ok = core::str::from_utf8(&cmd.stdin)
+            .is_ok_and(|s| s.contains("\"v\":1") && s.contains(INDEX_URL) && s.contains("\"kind\":\"get\""));
+        let has_plugin_flag = cmd.args.iter().any(|a| a == "--cargo-plugin");
+        let (code, stdout, stderr) = if stdin_ok && has_plugin_flag {
+            (
+                0,
+                br#"{"v":1,"ok":true,"token":"sim_credproc_v1_token_def456"}"#.iter().copied().collect(),
+                Default::default(),
+            )
+        } else {
+            (2, Default::default(), b"bad protocol request".iter().copied().collect())
+        };
+        Ran {
+            exit: Exit { code: Some(code), signal: None, stdout, stderr, traced: None, peak_memory: 0 },
+            takes: Duration::from_millis(5),
+        }
+    });
+    sim.program("/bin/vault-fail", |_cmd, _rng| Ran {
+        exit: Exit {
+            code: Some(17),
+            signal: None,
+            stdout: b"LEAK_GUARD_SECRET_STDOUT".iter().copied().collect(),
+            stderr: b"authentication denied by vault".iter().copied().collect(),
+            traced: None,
+            peak_memory: 0,
+        },
+        takes: Duration::from_millis(2),
+    });
+    sim.program("/bin/vault-hang", |_cmd, _rng| Ran {
+        exit: Exit {
+            code: Some(0),
+            signal: None,
+            stdout: b"too_late".iter().copied().collect(),
+            stderr: Default::default(),
+            traced: None,
+            peak_memory: 0,
+        },
+        takes: Duration::from_secs(120),
+    });
+
+    let env_lookup = super::BstdEnvLookup(Some(&empty_env));
+    let mut runner = super::CoreCredentialProcess::new(&mut sim, Some(&empty_env), "/");
+
+    // 1. `cargo:token-from-stdout` succeeds cleanly.
+    let cfg1 = "[registries.corp]\ncredential-provider = [\"cargo:token-from-stdout\", \"/bin/vault-ok\"]\n";
+    let in1 = ResolveInput::new("corp", INDEX_URL, CredentialsFiles { project_config_toml: Some(cfg1), ..Default::default() });
+    let ResolveOutcome::Found(cred1) = resolve_credential(&in1, &env_lookup, &mut runner, alloc)
+        .unwrap_or_else(|e| panic!("stdout ok: {}", blaze_text::Shown(&e)))
+    else {
+        panic!("expected Found")
+    };
+    assert!(cred1.token.as_header_value() == STDOUT_TOK);
+    assert!(cred1.source == CredentialSource::token_from_stdout("/bin/vault-ok"));
+
+    // 2. External credential-process v1 succeeds cleanly.
+    let cfg2 = "[registries.corp]\ncredential-provider = \"/bin/cred-v1-ok\"\n";
+    let in2 = ResolveInput::new("corp", INDEX_URL, CredentialsFiles { project_config_toml: Some(cfg2), ..Default::default() });
+    let ResolveOutcome::Found(cred2) = resolve_credential(&in2, &env_lookup, &mut runner, alloc)
+        .unwrap_or_else(|e| panic!("cred v1 ok: {}", blaze_text::Shown(&e)))
+    else {
+        panic!("expected Found")
+    };
+    assert!(cred2.token.as_header_value() == PROC_TOK);
+    assert!(cred2.source == CredentialSource::credential_process("/bin/cred-v1-ok"));
+
+    // 3. Non-zero exit refused loudly without leaking stdout.
+    let cfg3 = "[registries.corp]\ncredential-provider = [\"cargo:token-from-stdout\", \"/bin/vault-fail\"]\n";
+    let in3 = ResolveInput::new("corp", INDEX_URL, CredentialsFiles { project_config_toml: Some(cfg3), ..Default::default() });
+    let err3 = resolve_credential(&in3, &env_lookup, &mut runner, alloc)
+        .err()
+        .expect("non-zero refused");
+    let rendered3 = blaze_text::text_in(alloc, |o| o.show(&err3));
+    assert!(matches!(err3, AuthError::ProcessExitedNonZero { exit_code: 17, .. }));
+    assert!(
+        rendered3.as_str().contains("17") && rendered3.as_str().contains("authentication denied by vault"),
+        "{}",
+        rendered3.as_str()
+    );
+    assert!(
+        !rendered3.as_str().contains("LEAK_GUARD_SECRET_STDOUT"),
+        "leaked stdout: {}",
+        rendered3.as_str()
+    );
+
+    // 4. Hung provider killed on bounded timeout and refused loudly.
+    let cfg4 = "[registries.corp]\ncredential-provider = [\"cargo:token-from-stdout\", \"/bin/vault-hang\"]\n";
+    let mut in4 = ResolveInput::new("corp", INDEX_URL, CredentialsFiles { project_config_toml: Some(cfg4), ..Default::default() });
+    in4.process_timeout_ms = 250;
+    let err4 = resolve_credential(&in4, &env_lookup, &mut runner, alloc)
+        .err()
+        .expect("timeout refused");
+    assert!(
+        matches!(err4, AuthError::ProcessFailed { failure: ProcessFailure::TimedOut { timeout_ms: 250 }, .. }),
+        "expected TimedOut(250), got {}",
+        blaze_text::Shown(&err4)
+    );
+}
+
+/// Issue #315: End-to-end `blaze-cli` `settle_unit` + `FetchIo` test verifying that a private
+/// `auth_required` sparse registry `.crate` fetch resolves credentials from simulated
+/// `$CARGO_HOME/credentials.toml`, attaches the `Authorization` header on `FetchIo::send`,
+/// stores a verified record on 200, and reports secret-free `UnauthorizedInfo` on 401.
+#[cfg(feature = "fetch")]
+#[test]
+fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() {
+    use blaze_fetch::auth::{AUTHORIZATION_HEADER, NoCredentialProcess};
+    use blaze_fetch::fetch::{Ask, CrateOrigin, Outcome, Why};
+    use blaze_fetch::{FetchIo, Limits as FetchLimits, Machine, Method, Reply, Reserved, StoreFailure, Woke};
+    use blaze_ids::ContentId;
+    use blaze_manifest::lock::LockId;
+    use blaze_own::SortedMap;
+
+    const INDEX_URL: &str = "sparse+https://private.corp.example/index/";
+    const DL_TEMPLATE: &str = "https://private.corp.example/crates/{crate}/{version}/download";
+    const GOOD_TOK: &str = "private_crate_tok_valid_777";
+    const BAD_TOK: &str = "private_crate_tok_expired_111";
+
+    struct AuthSpyIo<'a> {
+        alloc: Alloc<'a>,
+        archive: OwnVec<u8, Alloc<'a>>,
+        expected_tok: OwnString<Alloc<'a>>,
+        store: SortedMap<ContentId, OwnVec<u8, Alloc<'a>>, Alloc<'a>>,
+        in_flight: blaze_own::VecDeque<(Ask, Option<OwnString<Alloc<'a>>>), Alloc<'a>>,
+        seen_urls: OwnVec<OwnString<Alloc<'a>>, Alloc<'a>>,
+        seen_auths: OwnVec<Option<OwnString<Alloc<'a>>>, Alloc<'a>>,
+        last: Option<OwnVec<u8, Alloc<'a>>>,
+    }
+
+    impl FetchIo for AuthSpyIo<'_> {
+        fn now(&self) -> u64 {
+            0
+        }
+        fn lookup(&mut self, key: &ContentId) -> bool {
+            self.store.contains_key(key)
+        }
+        fn put(&mut self, key: &ContentId, record: &[u8]) -> Result<(), StoreFailure> {
+            let mut copy = OwnVec::with_capacity_in(record.len(), self.alloc);
+            copy.extend_from_slice(record);
+            self.store.insert(*key, copy);
+            Ok(())
+        }
+        fn send(
+            &mut self,
+            ask: Ask,
+            _method: Method,
+            url: &str,
+            headers: &[(&str, &str)],
+            _body: &[u8],
+            _most: u64,
+            _deadline_ns: u64,
+        ) {
+            self.seen_urls.push(OwnString::from_str_in(url, self.alloc));
+            let auth = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(AUTHORIZATION_HEADER))
+                .map(|(_, v)| OwnString::from_str_in(v, self.alloc));
+            let queued_auth = auth.as_ref().map(|s| OwnString::from_str_in(s.as_str(), self.alloc));
+            self.seen_auths.push(auth);
+            self.in_flight.push_back((ask, queued_auth));
+        }
+        fn wait(&mut self, _until_ns: Option<u64>) -> Woke<'_> {
+            self.last = None;
+            let Some((ask, sent)) = self.in_flight.pop_front() else {
+                return Woke::Due;
+            };
+            if sent.as_deref() == Some(self.expected_tok.as_str()) {
+                let mut copy = OwnVec::with_capacity_in(self.archive.len(), self.alloc);
+                copy.extend_from_slice(self.archive.as_slice());
+                let body = self.last.insert(copy);
+                Woke::Answer { ask, reply: Reply::Body { status: 200, bytes: body.as_slice() } }
+            } else {
+                Woke::Answer { ask, reply: Reply::Body { status: 401, bytes: b"Unauthorized" } }
+            }
+        }
+        fn keep(&mut self, _unit: u32) {}
+        fn reserve(
+            &mut self,
+            _unit: u32,
+            _key: &ContentId,
+            _room: u64,
+            _write: &mut dyn FnMut(&[u8], Result<&mut [u8], StoreFailure>) -> Option<u64>,
+        ) -> Reserved {
+            Reserved::Abandoned
+        }
+    }
+
+    let io_world = Io::simulated(SimWorld::new(316, Limits::USUAL));
+    let cx = io_world.cx(BUDGET, TASK_FRAME).expect("root cx");
+    let fs = io_world.need_fs().expect("fs");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let crate_bytes = archive();
+    let sha256 = blaze_sha256::digest(crate_bytes.as_slice());
+    let units = [Unit::Crate {
+        package: LockId(0),
+        name: "c",
+        version: OwnString::from_str_in("1.0.0", alloc),
+        sha256,
+    }];
+
+    // Write valid token in simulated `$CARGO_HOME/credentials.toml`.
+    let creds_text = blaze_text::text_in(alloc, |o| {
+        o.str("[registries.corp]\ntoken = \"").str(GOOD_TOK).str("\"\n")
+    });
+    write(&io_world, &cx, "c/credentials.toml", creds_text.as_bytes());
+    let empty_env = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(&[], heap.shared()));
+    let resolved = unwrap_auth_ok(
+        super::resolve_registry_credentials(
+            &cx,
+            &fs,
+            Some(&empty_env),
+            Some(CARGO_HOME),
+            None,
+            "corp",
+            INDEX_URL,
+            &mut NoCredentialProcess,
+            alloc,
+        ),
+        "resolve from credentials.toml",
+    );
+
+    let mut limits = FetchLimits::REAL;
+    limits.reserve_from = u64::MAX;
+    limits.peer_race = false;
+    let mut machine = Machine::wanting(&units, limits, alloc);
+    machine.set_crate_origin(0, CrateOrigin::from_outcome(INDEX_URL, DL_TEMPLATE, true, resolved, alloc));
+
+    let mut archive_copy = OwnVec::with_capacity_in(crate_bytes.len(), alloc);
+    archive_copy.extend_from_slice(crate_bytes.as_slice());
+    let mut spy = AuthSpyIo {
+        alloc,
+        archive: archive_copy,
+        expected_tok: OwnString::from_str_in(GOOD_TOK, alloc),
+        store: SortedMap::new_in(alloc),
+        in_flight: blaze_own::VecDeque::new_in(alloc),
+        seen_urls: OwnVec::new_in(alloc),
+        seen_auths: OwnVec::new_in(alloc),
+        last: None,
+    };
+    let outcome = match super::net::settle_unit(&mut machine, &mut spy, 0, 1_000_000, super::net::STEPS_MOST, heap) {
+        Ok(outcome) => outcome,
+        Err(err) => panic!("settle succeeds: {err}"),
+    };
+    assert!(matches!(outcome, Outcome::Fetched { .. }), "expected Fetched, got {outcome:?}");
+    assert!(spy.seen_urls.len() == 1);
+    assert!(spy.seen_urls[0].as_str() == "https://private.corp.example/crates/c/1.0.0/download");
+    assert!(spy.seen_auths.len() == 1);
+    assert!(spy.seen_auths[0].as_deref() == Some(GOOD_TOK));
+    assert!(spy.store.contains_key(&units[0].key()));
+
+    // Now test 401 with an invalid token from env var: typed UnauthorizedInfo names registry +
+    // env var source and NEVER contains the token bytes!
+    let bad_env = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(
+        &[("CARGO_REGISTRIES_CORP_TOKEN", BAD_TOK)],
+        heap.shared(),
+    ));
+    let bad_resolved = unwrap_auth_ok(
+        super::resolve_registry_credentials(
+            &cx,
+            &fs,
+            Some(&bad_env),
+            Some(CARGO_HOME),
+            None,
+            "corp",
+            INDEX_URL,
+            &mut NoCredentialProcess,
+            alloc,
+        ),
+        "resolve bad token from env",
+    );
+    let mut machine_401 = Machine::wanting(&units, limits, alloc);
+    machine_401.set_crate_origin(0, CrateOrigin::from_outcome(INDEX_URL, DL_TEMPLATE, true, bad_resolved, alloc));
+    let mut archive_copy2 = OwnVec::with_capacity_in(crate_bytes.len(), alloc);
+    archive_copy2.extend_from_slice(crate_bytes.as_slice());
+    let mut spy_401 = AuthSpyIo {
+        alloc,
+        archive: archive_copy2,
+        expected_tok: OwnString::from_str_in(GOOD_TOK, alloc),
+        store: SortedMap::new_in(alloc),
+        in_flight: blaze_own::VecDeque::new_in(alloc),
+        seen_urls: OwnVec::new_in(alloc),
+        seen_auths: OwnVec::new_in(alloc),
+        last: None,
+    };
+    let outcome_401 =
+        match super::net::settle_unit(&mut machine_401, &mut spy_401, 0, 1_000_000, super::net::STEPS_MOST, heap) {
+            Ok(outcome) => outcome,
+            Err(err) => panic!("settle completes with 401 failure: {err}"),
+        };
+    assert!(outcome_401 == Outcome::Failed(Why::Status { status: 401 }));
+    let info = machine_401.unauthorized(0).expect("UnauthorizedInfo recorded on 401");
+    let rendered = blaze_text::text_in(alloc, |o| o.show(info));
+    assert!(rendered.as_str().contains("corp"), "must name registry: {}", rendered.as_str());
+    assert!(
+        rendered.as_str().contains("CARGO_REGISTRIES_CORP_TOKEN"),
+        "must name credential source: {}",
+        rendered.as_str()
+    );
+    assert!(!rendered.as_str().contains(BAD_TOK), "must NEVER leak token bytes: {}", rendered.as_str());
+    assert!(!rendered.as_str().contains(GOOD_TOK), "must NEVER leak token bytes: {}", rendered.as_str());
 }

@@ -281,6 +281,9 @@ pub struct FetchEnv<'f> {
     /// scripts' keys its identity (scripts.rs); a refusal fails only a script placed native,
     /// with its words.
     pub sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
+    /// Edge environment values (`PATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`) used to resolve a
+    /// `Sysroot::LinuxHost` sysroot for native build scripts on Linux (rule 75).
+    pub(crate) linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
     /// The folder of the running blaze, read once at the edge (rule 75; main's ruling for N7):
     /// the fact shim (`blaze-fact-shim`) is looked for beside it (scripts.rs). A native script
     /// is refused naming why when it is not known.
@@ -382,6 +385,12 @@ pub(crate) fn run<'b>(
         match net.outcome(&cx, root, &mut lockfile.cargo, env, units, &lockfile.index, at)? {
             Ok(outcome) => {
                 let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or_else(|| CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
+                if let fetch_task::Made::Failed { message, .. } = &mut made
+                    && let Some(info) = net.unauthorized(at)
+                {
+                    message.str("; ");
+                    blaze_text::Show::show(info, message);
+                }
                 if let fetch_task::Made::Failed { message, .. } = &mut made
                     && let Some(tried) = net.tried(at)
                 {
@@ -1142,6 +1151,317 @@ fn adopt_local_git<'c>(
     Ok(false)
 }
 
+/// Explicit `bstd::env::Env` adapter for [`blaze_fetch::auth::EnvLookup`] (rule 75: zero ambient
+/// `std::env::var`).
+pub(crate) struct BstdEnvLookup<'e>(pub Option<&'e bstd::env::Env>);
+
+impl blaze_fetch::auth::EnvLookup for BstdEnvLookup<'_> {
+    fn get(&self, name: &str) -> Result<Option<&str>, blaze_fetch::auth::EnvReadError> {
+        let Some(env) = self.0 else { return Ok(None) };
+        let key = match bstd::env::VarName::new(name) {
+            Ok(key) => key,
+            Err(_) => return Err(blaze_fetch::auth::EnvReadError::InvalidName),
+        };
+        match env.get(&key) {
+            Ok(val) => Ok(val),
+            Err(_) => Err(blaze_fetch::auth::EnvReadError::NotAllowed),
+        }
+    }
+}
+
+/// Typed error returned by [`resolve_registry_credentials`]; guaranteed secret-free.
+pub(crate) enum RegistryAuthError {
+    Io(CliError),
+    Auth(blaze_fetch::auth::AuthError),
+}
+
+impl blaze_text::Show for RegistryAuthError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            RegistryAuthError::Io(err) => {
+                blaze_text::PutDisplay::put_display(out, err);
+            }
+            RegistryAuthError::Auth(err) => {
+                out.show(err);
+            }
+        }
+    }
+}
+
+/// Explicit ignore reasons for non-fatal credential-process driver edge cases.
+#[derive(Clone, Copy)]
+enum AuthIgnore {
+    BaseEnvDenied,
+    StderrUtf8Truncate,
+}
+
+impl bstd::error::Why for AuthIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            AuthIgnore::BaseEnvDenied => "credential-process: optional base env var denied or invalid in narrowed Env",
+            AuthIgnore::StderrUtf8Truncate => "credential-process: truncated stderr slice was not valid UTF-8",
+        }
+    }
+}
+
+/// Opens `<cargo_home>` read-only through `bstd::fs::Fs::home` (works in both `SimWorld` and
+/// native hosts without creating directories or calling `std::fs`).
+fn open_cargo_home_dir(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    cargo_home: &str,
+) -> Result<Option<Dir<ReadOnly>>, CliError> {
+    let trimmed = cargo_home.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(slash) = trimmed.rfind(['/', '\\']) else {
+        return Ok(None);
+    };
+    let (parent, leaf) = match trimmed.split_at_checked(slash) {
+        Some((head, tail)) => (if head.is_empty() { "/" } else { head }, tail.strip_prefix(['/', '\\']).unwrap_or("")),
+        None => return Ok(None),
+    };
+    if leaf.is_empty() {
+        return Ok(None);
+    }
+    let folder = Path::new(leaf)?;
+    match fs.home(cx, parent, &folder) {
+        Ok(dir) => Ok(Some(dir.read_only())),
+        Err(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(err), .. }) if err.kind == FsKind::NotFound => Ok(None),
+        Err(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(err), .. }) => Err(CliError::Fs(err)),
+        Err(_) => Err(CliError::Text {
+            what: "CARGO_HOME could not be opened for registry credentials (not absolute, dotted, or no second tree)",
+        }),
+    }
+}
+
+/// Reads an optional file from `dir` (such as `credentials.toml`, `credentials`, `config.toml`, or
+/// `config`) into `frame`, bounded by [`blaze_fetch::auth::MAX_CREDENTIALS_BYTES`].
+fn read_optional_cargo_file<'f>(
+    cx: &Cx,
+    dir: &Dir<ReadOnly>,
+    file_name: &str,
+    frame: &'f Frame,
+) -> Result<Option<Bytes<'f>>, CliError> {
+    let path = Path::new(file_name)?;
+    let Some(meta) = dir.stat(cx, &path)? else {
+        return Ok(None);
+    };
+    if meta.dir {
+        return Ok(None);
+    }
+    if meta.len > blaze_own::Int::widen_to::<u64>(blaze_fetch::auth::MAX_CREDENTIALS_BYTES) {
+        return Err(CliError::Text { what: "a cargo credentials/config file exceeds the 1 MiB safety limit" });
+    }
+    let mut bytes = Bytes::new_in(frame, "cargo registry credentials/config file");
+    match dir.read_all(cx, &path, &mut bytes) {
+        Ok(_) => {}
+        Err(err) if err.kind == FsKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Fs(err)),
+    }
+    Ok(Some(bytes))
+}
+
+/// Bounded-timeout [`blaze_fetch::auth::CredentialProcess`] driver backed by any
+/// `blaze_core::Driver` (`blaze_core::Native` in production, `blaze_core::sim::Sim` in DSTs).
+///
+/// Enforces an absolute deadline on the driver's clock (`blaze_core::wait::Deadline`), sends
+/// `Effect::Kill` on timeout, caps stdout at `max_output_bytes`, and passes ONLY explicit
+/// environment variables (zero ambient `std::env::vars`, zero `std::process::Command::new`).
+pub(crate) struct CoreCredentialProcess<'d, 'e, D: blaze_core::Driver> {
+    driver: &'d mut D,
+    env: Option<&'e bstd::env::Env>,
+    dir: &'e str,
+    next_tag: u64,
+}
+
+impl<'d, 'e, D: blaze_core::Driver> CoreCredentialProcess<'d, 'e, D> {
+    pub(crate) fn new(driver: &'d mut D, env: Option<&'e bstd::env::Env>, dir: &'e str) -> Self {
+        Self { driver, env, dir, next_tag: 1 }
+    }
+}
+
+impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredentialProcess<'_, '_, D> {
+    fn run<'id>(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        extra_env: &[(&str, &str)],
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        alloc: &blaze_own::BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<blaze_fetch::auth::ProcessOutput<'id>, blaze_fetch::auth::ProcessFailure> {
+        use core::time::Duration;
+
+        use blaze_core::wait::Deadline;
+        use blaze_core::{Command, Done, Effect, Sandbox, Tag};
+        use blaze_fetch::auth::{MAX_STDERR_SNIPPET_BYTES, ProcessFailure, ProcessOutput};
+
+        let mut command = Command {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).into()).collect(),
+            env: Default::default(),
+            dir: self.dir.into(),
+            stdin: stdin.iter().copied().collect(),
+            sandbox: Sandbox::Off,
+            memory: None,
+        };
+        // Forward only minimal explicit base env vars from `self.env` (never ambient `std::env`).
+        if let Some(env) = self.env {
+            for base in ["PATH", "HOME", "CARGO_HOME", "USER", "TMPDIR"] {
+                match bstd::env::VarName::new(base) {
+                    Ok(key) => match env.get(&key) {
+                        Ok(Some(val)) => command.env.push((base.into(), val.into())),
+                        Ok(None) => {}
+                        Err(err) => bstd::error::ignored(err, AuthIgnore::BaseEnvDenied),
+                    },
+                    Err(err) => bstd::error::ignored(err, AuthIgnore::BaseEnvDenied),
+                }
+            }
+        }
+        for (k, v) in extra_env {
+            command.env.push(((*k).into(), (*v).into()));
+        }
+        let tag = Tag(self.next_tag);
+        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+
+        let deadline = Deadline::after(self.driver.now(), Duration::from_millis(timeout_ms));
+        let mut effects = core::iter::once(Effect::Spawn { command: command.into(), tag }).collect();
+        self.driver.submit(&mut effects);
+
+        let mut completions = Default::default();
+        for _ in 0..4096 {
+            let now = self.driver.now();
+            if deadline.passed(now) {
+                let mut kill = core::iter::once(Effect::Kill { tag }).collect();
+                self.driver.submit(&mut kill);
+                // Reap best-effort within a short grace window.
+                let grace = Deadline::after(now, Duration::from_millis(50));
+                self.driver.poll(&mut completions, grace);
+                return Err(ProcessFailure::TimedOut { timeout_ms });
+            }
+            self.driver.poll(&mut completions, deadline);
+            for c in completions.drain(..) {
+                if c.tag != tag {
+                    continue;
+                }
+                match c.done {
+                    Done::Exited(exit) => {
+                        if exit.stdout.len() > max_output_bytes {
+                            return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
+                        }
+                        let Some(code) = exit.code else {
+                            return Err(ProcessFailure::Signaled { signal: exit.signal });
+                        };
+                        let mut stdout = blaze_own::UnmanagedVec::with_capacity_in(alloc, exit.stdout.len());
+                        stdout.extend_from_slice(alloc, exit.stdout.as_slice());
+                        let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
+                        let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
+                        let stderr_str = match core::str::from_utf8(stderr_slice) {
+                            Ok(s) => s,
+                            Err(e) => match stderr_slice.get(..e.valid_up_to()) {
+                                Some(valid) => match core::str::from_utf8(valid) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
+                                        ""
+                                    }
+                                },
+                                None => "",
+                            },
+                        };
+                        let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+                        match stderr.try_push_str(stderr_str) {
+                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                        }
+                        return Ok(ProcessOutput { exit_code: code, stdout, stderr });
+                    }
+                    Done::Failed(_) => return Err(ProcessFailure::SpawnFailed),
+                    _ => {}
+                }
+            }
+        }
+        let mut kill = core::iter::once(Effect::Kill { tag }).collect();
+        self.driver.submit(&mut kill);
+        Err(ProcessFailure::TimedOut { timeout_ms })
+    }
+}
+
+/// Resolves Cargo registry credentials using explicit `bstd::env::Env`, confined `bstd::fs::Fs`
+/// reads of `$CARGO_HOME/{credentials.toml,credentials,config.toml,config}`, optional project
+/// `.cargo/config.toml`, and an explicit [`blaze_fetch::auth::CredentialProcess`] runner (rules
+/// 14 and 75: zero ambient `std::env::var` or `std::fs`).
+#[expect(clippy::too_many_arguments, reason = "explicit capabilities for non-ambient registry auth resolution")]
+pub(crate) fn resolve_registry_credentials(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    cargo_home: Option<&str>,
+    project_config_toml: Option<&str>,
+    registry_name: &str,
+    index_url: &str,
+    process: &mut impl blaze_fetch::auth::CredentialProcess,
+    alloc: Alloc<'_>,
+) -> Result<blaze_fetch::auth::ResolveOutcome, RegistryAuthError> {
+    let scratch = Frame::with_reserve(4 << 20, bstd::mem::Tag::Other).map_err(|_| {
+        RegistryAuthError::Io(CliError::Text {
+            what: "the frame for reading cargo credentials could not be reserved",
+        })
+    })?;
+    let (credentials_bytes, legacy_bytes, config_bytes) = match cargo_home {
+        Some(home) => match open_cargo_home_dir(cx, fs, home).map_err(RegistryAuthError::Io)? {
+            Some(dir) => {
+                let creds_toml =
+                    read_optional_cargo_file(cx, &dir, "credentials.toml", &scratch).map_err(RegistryAuthError::Io)?;
+                let legacy_creds = if creds_toml.is_none() {
+                    read_optional_cargo_file(cx, &dir, "credentials", &scratch).map_err(RegistryAuthError::Io)?
+                } else {
+                    None
+                };
+                let cfg_toml = match read_optional_cargo_file(cx, &dir, "config.toml", &scratch)
+                    .map_err(RegistryAuthError::Io)?
+                {
+                    Some(bytes) => Some(bytes),
+                    None => read_optional_cargo_file(cx, &dir, "config", &scratch).map_err(RegistryAuthError::Io)?,
+                };
+                (creds_toml, legacy_creds, cfg_toml)
+            }
+            None => (None, None, None),
+        },
+        None => (None, None, None),
+    };
+
+    let utf8_err = || {
+        RegistryAuthError::Io(CliError::Text {
+            what: "a cargo credentials/config file is not valid UTF-8",
+        })
+    };
+    let credentials_toml = match credentials_bytes.as_ref() {
+        Some(b) => Some(core::str::from_utf8(b.as_slice()).map_err(|_| utf8_err())?),
+        None => None,
+    };
+    let legacy_credentials = match legacy_bytes.as_ref() {
+        Some(b) => Some(core::str::from_utf8(b.as_slice()).map_err(|_| utf8_err())?),
+        None => None,
+    };
+    let cargo_config_toml = match config_bytes.as_ref() {
+        Some(b) => Some(core::str::from_utf8(b.as_slice()).map_err(|_| utf8_err())?),
+        None => None,
+    };
+
+    let files = blaze_fetch::auth::CredentialsFiles {
+        credentials_toml,
+        legacy_credentials,
+        cargo_config_toml,
+        project_config_toml,
+    };
+    let input = blaze_fetch::auth::ResolveInput::new(registry_name, index_url, files);
+    let env_lookup = BstdEnvLookup(env);
+    blaze_fetch::auth::resolve_credential(&input, &env_lookup, process, alloc).map_err(RegistryAuthError::Auth)
+}
+
 /// The command adopts: cargo's archive taken by the lock's pin only (fetch.md piece 2; D78);
 /// the record in the home's sources store, shared by worktrees (piece 3).
 #[cfg(test)]
@@ -1319,6 +1639,11 @@ mod net {
         /// (`local::Tried`'s words), when its `lookup` found none that held it.
         pub(super) fn tried(&self, at: u32) -> Option<&str> {
             self.io.tried.iter().find(|(unit, _)| *unit == at).map(|(_, words)| words.as_str())
+        }
+
+        /// Structured, secret-free 401 diagnostic for unit `at` when its request returned HTTP 401.
+        pub(super) fn unauthorized(&self, at: u32) -> Option<&blaze_fetch::auth::UnauthorizedInfo> {
+            self.machine.unauthorized(at)
         }
 
         /// Steps the machine until unit `at` has its outcome; `Err` with the words when HTTPS

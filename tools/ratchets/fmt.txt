@@ -48,7 +48,7 @@ blaze-cbor	2	0	8	2	8
 blaze-cc	0	0	39	0	0
 blaze-cert	6	0	50	9	19
 blaze-check	6	15	29	56	85
-blaze-cli	272	3	779	3117	1206
+blaze-cli	272	3	779	3116	1206
 blaze-cli-spec	1	0	17	14	9
 blaze-code	10	0	38	81	38
 blaze-code-db	1	0	91	17	4
@@ -76,7 +76,7 @@ blaze-emit	13	1	175	134	98
 blaze-engine	10	1	97	153	41
 blaze-expand	27	0	181	171	126
 blaze-export	6	0	60	104	24
-blaze-fetch	11	4	112	91	62
+blaze-fetch	11	4	108	91	62
 blaze-file-items	4	1	30	73	16
 blaze-fixed	1	2	3	1	13
 blaze-flow	4	0	33	26	23

@@ -96,6 +96,8 @@ pub(crate) const WORDS: &[&str] = &[
     // `linear_in_loop` (`insert`, `remove`, `contains`, `find`, `position` above).
     "insert_shift", "remove_shift", "insert_slice_shift", "try_insert_slice_shift",
     "rposition", "any", "scan_for",
+    // `pointer_chasing_collection` (`Box` above).
+    "LinkedList",
 ];
 
 /// A token that is no word of [`WORDS`].
@@ -371,6 +373,10 @@ pub(crate) const SAW_BUCKET_VEC: u32 = 1 << 21;
 pub(crate) const SAW_TOO_MANY_ARGS: u32 = 1 << 22;
 pub(crate) const SAW_LINEAR_OP: u32 = 1 << 23;
 pub(crate) const SAW_FMT_MAGIC: u32 = 1 << 24;
+pub(crate) const SAW_SHARED_LOCK: u32 = 1 << 25;
+pub(crate) const SAW_ALLOC_LOOP: u32 = 1 << 26;
+pub(crate) const SAW_POINTER_CHASE: u32 = 1 << 27;
+pub(crate) const SAW_CLONE: u32 = 1 << 28;
 
 /// Word indices in [`WORDS`] for O(1) integer dispatch without string comparisons.
 pub(crate) const W_USE: u8 = word("use");
@@ -549,6 +555,10 @@ pub(crate) const WORD_TRIGGERS: [u32; WORDS.len()] = {
         ],
         SAW_LINEAR_OP,
     );
+    mark_all(&mut table, &["Mutex", "RwLock"], SAW_SHARED_LOCK);
+    mark_all(&mut table, &["new", "with_capacity", "format", "to_string", "to_owned"], SAW_ALLOC_LOOP);
+    mark_all(&mut table, &["LinkedList", "Box"], SAW_POINTER_CHASE);
+    mark_all(&mut table, &["clone"], SAW_CLONE);
     // Any word that starts a sequence pattern sets `SAW_SEQ`.
     let mut k = 0;
     while k < SEQS.len() {

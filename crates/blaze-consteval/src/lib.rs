@@ -273,6 +273,14 @@ pub trait ConstWorld: LayoutFacts {
     fn entered_body(&self, _item: ItemKey) {}
     /// What a call of fn item `item` does.
     fn fn_kind(&self, item: ItemKey) -> FnKind;
+    /// Checks `#[rustc_const_unstable]` stability when `caller` calls `callee` in const-eval.
+    /// Returns `Some(feature)` when `callee` is `#[rustc_const_unstable(feature = ..)]` and
+    /// `caller` does not enable that feature (via `#![feature(..)]`,
+    /// `#[rustc_allow_const_fn_unstable(..)]`, or `staged_api`). Mirrors `World::const_call`
+    /// in `blaze-typeck` so check-time and eval-time enforce the exact same stability gate.
+    fn const_unstable_denied(&self, _caller: ItemKey, _callee: ItemKey) -> Option<blaze_typeck::Name> {
+        None
+    }
     /// The item that runs for an associated fn or const at ground arguments `args` (impl
     /// selection: `blaze_typeck::resolve_instance`); an inherent item resolves to itself.
     fn resolve(&self, item: ItemKey, args: List, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<(ItemKey, List)> {

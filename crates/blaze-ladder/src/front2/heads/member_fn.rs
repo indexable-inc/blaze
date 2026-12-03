@@ -39,6 +39,9 @@ pub struct MemberFrame {
     pub module: LibKey,
     pub generics: u32,
     pub is_const: bool,
+    /// `#[rustc_const_unstable(..)]` on the enclosing `const impl`, inherited by member fns
+    /// unless overridden by their own const stability attribute.
+    pub const_unstable: Option<super::Unstable>,
     /// Bitmask of impl generic type parameter indices (`0..64`) carrying `#[blaze::linear]`.
     pub linear_type_params: u64,
     /// Effect bounds declared on impl generic type parameters `(param_index, row)`.
@@ -111,6 +114,7 @@ impl<'n> Store<'n> {
             }
             let frame = self.member_frames.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: its head is made but its members' frame is not kept").into_boxed_str(), whole))?;
             let (module, generics, is_const, self_, parent_linear) = (frame.module, frame.generics, frame.is_const, frame.self_, frame.linear_type_params);
+            let container_const_unstable = frame.const_unstable.as_ref().map(super::Unstable::copy_owned);
             let mut parent_effects = blaze_own::Vec::with_capacity_in(frame.effect_type_params.len(), alloc);
             parent_effects.extend_from_slice(&frame.effect_type_params);
             let mut params = blaze_own::Vec::with_capacity_in(frame.params.len(), alloc);
@@ -127,7 +131,7 @@ impl<'n> Store<'n> {
             inherited.extend_from_slice(&clauses.clauses);
             let env = Env { module, params: &params, bounds: Bounds::Done(&bounds), self_, self_assoc: &self_assoc, anon: &[], consts: &consts, body: None };
             let marks = super::super::item_site::member_marks(names, impl_, m.written_by, m.text).map_err(super::super::item_site::MarksLost::why)?;
-            return self.member_fn_head(names, keys, impl_, fn_, Some(ck), &env, generics, parent_linear, &parent_effects, &inherited, &v, m, marks, is_const);
+            return self.member_fn_head(names, keys, impl_, fn_, Some(ck), &env, generics, parent_linear, &parent_effects, &inherited, &v, m, marks, is_const, container_const_unstable.as_ref());
         }
         Err(Why::Program(format!("impl {ck:?} holds no fn `{name}` its crate's cfg keeps").into_boxed_str(), whole))
     }

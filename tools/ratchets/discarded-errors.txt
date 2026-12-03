@@ -36,7 +36,7 @@ blaze-cbor	3
 blaze-cc	20
 blaze-cert	50
 blaze-check	2
-blaze-cli	2444
+blaze-cli	2443
 blaze-cli-spec	17
 blaze-code	7
 blaze-code-db	43
@@ -130,7 +130,7 @@ blaze-solve	15
 blaze-sqlite	1
 blaze-ssh	1
 blaze-state	72
-blaze-std	487
+blaze-std	484
 blaze-surface	12
 blaze-swiss	1
 blaze-sys	56

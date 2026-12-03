@@ -74,7 +74,7 @@ pub type Handler = extern "C" fn(signal: i32, info: *mut c_void, context: *mut c
 #[blaze::nopanic]
 unsafe fn install_handler(signal: u32, handler: Handler) -> Result<(), Errno> {
     let action = super::signal::SigAction {
-        sa_sigaction: handler as usize,
+        sa_sigaction: (handler as *const ()).expose_provenance(),
         sa_flags: (SA_SIGINFO | SA_RESTART) as core::ffi::c_int,
         ..super::signal::SigAction::DEFAULT
     };
@@ -238,10 +238,6 @@ pub enum SampleError {
     NotInstalled,
 }
 
-fn call(call: &'static str) -> impl Fn(Errno) -> SampleError {
-    move |errno| SampleError::Call { call, errno }
-}
-
 /// The handler on `SIGPROF`, process-wide. A second call does nothing. `SIGPROF` is the
 /// sampler's from then on: nothing else in blaze installs or sends it.
 #[blaze::noalloc]
@@ -253,7 +249,9 @@ pub fn install() -> Result<(), SampleError> {
     // SAFETY: `on_tick` is async-signal-safe: atomics, one `gettid`, the slot's own ring (its
     // `write` never waits), reads of the interrupted thread's own in-use stack; no allocation,
     // no lock, no panic path.
-    unsafe { install_handler(SIGPROF, on_tick) }.map_err(call("rt_sigaction"))?;
+    if let Err(errno) = unsafe { install_handler(SIGPROF, on_tick) } {
+        return Err(SampleError::Call { call: "rt_sigaction", errno });
+    }
     INSTALLED.store(true, Ordering::Release);
     Ok(())
 }
@@ -291,9 +289,15 @@ pub fn enter(slot: &'static Slot, every: Timespec) -> Result<(), SampleError> {
     if every == Timespec::ZERO {
         return Ok(());
     }
-    let timer = timer_create_thread_cpu(SIGPROF, tid, index).map_err(call("timer_create"))?;
+    let timer = match timer_create_thread_cpu(SIGPROF, tid, index) {
+        Ok(timer) => timer,
+        Err(errno) => return Err(SampleError::Call { call: "timer_create", errno }),
+    };
     slot.timer.store(timer.0, Ordering::Release);
-    timer_settime(timer, every).map_err(call("timer_settime"))
+    match timer_settime(timer, every) {
+        Ok(()) => Ok(()),
+        Err(errno) => Err(SampleError::Call { call: "timer_settime", errno }),
+    }
 }
 
 /// The slot's timer deleted: no tick is sent for it from now on (one in flight may still run;
@@ -305,7 +309,10 @@ pub fn stop(slot: &Slot) -> Result<(), SampleError> {
     if timer < 0 {
         return Ok(());
     }
-    timer_delete(TimerId(timer)).map_err(call("timer_delete"))
+    match timer_delete(TimerId(timer)) {
+        Ok(()) => Ok(()),
+        Err(errno) => Err(SampleError::Call { call: "timer_delete", errno }),
+    }
 }
 
 /// The readable mapping of `/proc/self/maps` that holds `address`, as `(start, end)`: read
@@ -313,12 +320,18 @@ pub fn stop(slot: &Slot) -> Result<(), SampleError> {
 #[blaze::noalloc]
 fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     let flags = super::OpenFlags::READ | super::OpenFlags::CLOSE_ON_EXEC;
-    let file = super::openat(super::CWD, Path::new(c"/proc/self/maps"), flags, 0).map_err(call("openat /proc/self/maps"))?;
+    let file = match super::openat(super::CWD, Path::new(c"/proc/self/maps"), flags, 0) {
+        Ok(file) => file,
+        Err(errno) => return Err(SampleError::Call { call: "openat /proc/self/maps", errno }),
+    };
     let mut buf = [0u8; 4096];
     // Phase 0: the start's hex; 1: the end's; 2: the first permission; 3: the rest of the line.
     let (mut start, mut end, mut phase, mut readable) = (0u64, 0u64, 0u8, false);
     loop {
-        let n = super::read(file.fd(), &mut buf).map_err(call("read /proc/self/maps"))?;
+        let n = match super::read(file.fd(), &mut buf) {
+            Ok(n) => n,
+            Err(errno) => return Err(SampleError::Call { call: "read /proc/self/maps", errno }),
+        };
         if n == 0 {
             return Ok(None);
         }

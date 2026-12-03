@@ -125,6 +125,10 @@ pub enum Question {
     /// An ADT's lightweight declaration header ([`AdtHeader`]): its kind, generic count,
     /// guaranteed-sizedness, and enum variant names, without lowering field types.
     AdtHeader(ItemKey),
+    /// Whether calling `callee` from a `const` context in the checked body is allowed, non-const
+    /// (`E0015`), or gated by an unenabled `#[rustc_const_unstable]` feature
+    /// ([`World::const_call`]).
+    ConstCall(ItemKey),
 }
 
 /// Whether a question's record is made from items alone or from another body's check.
@@ -167,7 +171,8 @@ impl Question {
             | Question::FieldDefaults(_)
             | Question::MemberVisible(..)
             | Question::MemberUnstable(..)
-            | Question::AdtHeader(_) => RecordKind::Item,
+            | Question::AdtHeader(_)
+            | Question::ConstCall(_) => RecordKind::Item,
         }
     }
 }
@@ -724,6 +729,14 @@ impl TypeAttrs {
     /// `core::mem::replace`, `core::mem::take`): forbidden for immovable `T` (`rules/immovable.rs`).
     /// Bit 51.
     pub const MOVES_POINTED_MUT: u64 = 1 << 51;
+    /// Body owner is evaluated in a constant context (`const` item, `static` item, `const fn`,
+    /// `const impl` / `const trait` member fn, `#[rustc_comptime]` fn; `rules/const_check.rs`).
+    /// Bit 52.
+    pub const CONST_BODY: u64 = 1 << 52;
+    /// `#[rustc_do_not_const_check]` on a `const fn` whose body is hooked by const-eval
+    /// (`core::panicking::panic_fmt`, intrinsic fallback bodies; `rules/const_check.rs`).
+    /// Bit 53.
+    pub const DO_NOT_CONST_CHECK: u64 = 1 << 53;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
@@ -866,6 +879,16 @@ impl TypeAttrs {
     /// Whether this function moves values behind `&mut T` (`mem::swap`, `mem::replace`, `mem::take`).
     pub const fn is_moves_pointed_mut(self) -> bool {
         (self.0 & Self::MOVES_POINTED_MUT) != 0
+    }
+
+    /// Whether this item's body is checked in a constant context (`const`, `static`, `const fn`).
+    pub const fn is_const_body(self) -> bool {
+        (self.0 & Self::CONST_BODY) != 0
+    }
+
+    /// Whether this item carries `#[rustc_do_not_const_check]`.
+    pub const fn do_not_const_check(self) -> bool {
+        (self.0 & Self::DO_NOT_CONST_CHECK) != 0
     }
 
     /// Minimum control-flow uniformity required at call sites of this item, if any.
@@ -1144,6 +1167,39 @@ pub enum InteriorIs {
     Superset,
 }
 
+/// Result of checking whether a callee may be called from a `const` context in a body
+/// (`Question::ConstCall`, `rules/const_check.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConstCallStatus {
+    /// Allowed: `callee` is a `const fn`, tuple constructor, const intrinsic, or panic entry, and
+    /// either const-stable or its `#[rustc_const_unstable]` feature is enabled for this caller.
+    Allowed,
+    /// E0015: `callee` is not a `const fn` (nor a tuple constructor).
+    NotConst,
+    /// `callee` carries `#[rustc_const_unstable(feature = ..)]` and the caller does not enable
+    /// that feature (`#![feature(..)]`, `#[rustc_allow_const_fn_unstable(..)]`, or `staged_api`).
+    Unstable(Name),
+}
+
+impl Holed for ConstCallStatus {
+    fn hole() -> Self {
+        ConstCallStatus::Allowed
+    }
+}
+
+impl ContentHash for ConstCallStatus {
+    fn hash_into(&self, h: &mut StableHasher) {
+        match *self {
+            ConstCallStatus::Allowed => h.tag(0),
+            ConstCallStatus::NotConst => h.tag(1),
+            ConstCallStatus::Unstable(feat) => {
+                h.tag(2);
+                h.u64(feat.0);
+            }
+        }
+    }
+}
+
 /// Everything the driver may learn from outside the body. Implemented by the item layer over
 /// its records (`blaze-surface`'s `Items`), and by the tests' toy world. Each method answers
 /// one [`Question`], or `Missing`. It must be a function of the records: two calls with equal
@@ -1307,6 +1363,16 @@ pub trait World {
             always_sized: false,
             variants: AdtVariantNames::Variants(a.variants),
         }))
+    }
+    /// Whether `callee` may be called from a `const` context in `caller` (`Question::ConstCall`,
+    /// `rules/const_check.rs`): checks both `const fn` / constructor eligibility (`E0015`) and
+    /// `#[rustc_const_unstable]` feature gating against `caller`'s crate features,
+    /// `#[rustc_allow_const_fn_unstable]`, and `staged_api`.
+    /// DEFAULTED to [`ConstCallStatus::Allowed`] so minimal test/toy worlds stay unchanged; real
+    /// worlds (`blaze-ladder` front2 and `Fx` under const-check tests) answer accurately.
+    fn const_call(&self, seal: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<ConstCallStatus> {
+        let (_, _, _) = (seal, caller, callee);
+        Ok(ConstCallStatus::Allowed)
     }
     /// The questions the last check of this body asked, before the walk starts: fetch them in
     /// one batch. Answers nothing.
@@ -1619,7 +1685,7 @@ fn hash_of(domain: &str, v: &impl ContentHash) -> u64 {
 }
 
 /// A handle of a record into its table: a term or a list of terms.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) enum Root {
     Ty(PTy),
     List(List),
@@ -2610,6 +2676,13 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let asked_at = self.ask(Question::AdtHeader(item));
         let got = self.world.adt_header(Self::seal(), item);
         self.record(Question::AdtHeader(item), got, asked_at)
+    }
+
+    /// Whether `callee` may be called from a `const` context in `caller` ([`World::const_call`]).
+    pub fn const_call(&mut self, caller: ItemKey, callee: ItemKey) -> Result<ConstCallStatus, Stop> {
+        let asked_at = self.ask(Question::ConstCall(callee));
+        let got = self.world.const_call(Self::seal(), caller, callee);
+        self.record(Question::ConstCall(callee), got, asked_at)
     }
 
     /// The test build's one backdoor: an ADT read that is not recorded. Only the planted bug

@@ -50,6 +50,9 @@ mod checked_record_props;
 mod closure_identity;
 mod closures;
 mod const_args;
+/// Const-check enforcement (`E0015` and `#[rustc_const_unstable]` stability gating;
+/// `rules/const_check.rs`, issue #1440).
+mod const_check;
 mod const_enum;
 mod const_path_args;
 mod const_terms;

@@ -1067,6 +1067,15 @@ impl Marked {
 }
 
 impl Unstable {
+    /// Copies this stability attribute's owned feature names without implicit `.clone()`.
+    pub(crate) fn copy_owned(&self) -> Unstable {
+        let feature: &str = &self.feature;
+        Unstable {
+            feature: feature.into(),
+            implied_by: self.implied_by.as_deref().map(Into::into),
+        }
+    }
+
     /// `(feature = "x", issue = "n", implied_by = "y", soft)` (or the same without the
     /// parentheses), from its tokens: each meta item an identifier, then `= "value"` or
     /// nothing, separated by commas. A `feature` is required (rustc's E0546 "missing
@@ -1545,6 +1554,14 @@ impl FnQualifiers {
     const ITEM_QUERY: u16 = 1 << 9;
     /// `#[blaze::pure]`: pure function marker exposed on `TypeAttrs::PURE`.
     const PURE: u16 = 1 << 10;
+    /// `#[rustc_const_stable(..)]` or `#[rustc_const_stable_indirect]`.
+    const CONST_STABLE: u16 = 1 << 11;
+    /// `#[rustc_do_not_const_check]`: hooked by const-eval (`core::panicking::panic_fmt`,
+    /// intrinsic fallback bodies); skips const-checking of this body.
+    const DO_NOT_CONST_CHECK: u16 = 1 << 12;
+    /// `static` / `static mut` item head: its body is checked in a constant context
+    /// (`TypeAttrs::CONST_BODY`), while it is not a callable `const fn`.
+    const STATIC_ITEM: u16 = 1 << 13;
 
     fn of_flags(flags: u32) -> Self {
         Self(u16::from(flags & sig::CONST != 0))
@@ -1567,12 +1584,18 @@ impl FnQualifiers {
 
     fn attribute(&mut self, path: &str) {
         use super::fn_attrs::{COMPTIME, DEPRECATED_SAFE_2024, INTRINSIC, PROMOTABLE, TARGET_FEATURE};
+        if path == NON_CONST_TRAIT_METHOD_ATTR {
+            self.0 &= !Self::CONST.0;
+            return;
+        }
         self.0 |= match path {
             PROMOTABLE => tc::TypeAttrs::PROMOTABLE as u16,
             INTRINSIC => tc::TypeAttrs::INTRINSIC as u16,
             TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u16,
             COMPTIME => Self::CONST.0,
             DEPRECATED_SAFE_2024 => Self::DEPRECATED_SAFE_2024,
+            CONST_STABLE_ATTR | CONST_STABLE_INDIRECT_ATTR | INTRINSIC_CONST_STABLE_INDIRECT_ATTR => Self::CONST_STABLE,
+            DO_NOT_CONST_CHECK_ATTR => Self::DO_NOT_CONST_CHECK,
             super::internal_symbol::ATTR => Self::INTERNAL_SYMBOL,
             _ if is_blaze_attr(path, "consumes") => Self::CONSUMES,
             _ if is_blaze_attr(path, "item_query") => Self::ITEM_QUERY,
@@ -1613,7 +1636,10 @@ impl FnQualifiers {
             | Self::DEPRECATED_SAFE_2024
             | Self::CONSUMES
             | Self::ITEM_QUERY
-            | Self::PURE;
+            | Self::PURE
+            | Self::CONST_STABLE
+            | Self::DO_NOT_CONST_CHECK
+            | Self::STATIC_ITEM;
         let valid_rename = bits & Self::RENAMED_INTERNAL == 0 || bits & Self::INTERNAL_SYMBOL != 0;
         (bits & !allowed == 0 && valid_rename).then_some(Self(bits))
     }
@@ -1644,9 +1670,59 @@ impl FnQualifiers {
         self.0 & Self::RENAMED_INTERNAL != 0
     }
 
-    fn is_const(self) -> bool {
+    pub fn is_const(self) -> bool {
         self.0 & Self::CONST.0 != 0
     }
+
+    /// Whether this fn carries `#[rustc_const_stable(..)]` or `#[rustc_const_stable_indirect]`.
+    pub fn is_const_stable(self) -> bool {
+        self.0 & Self::CONST_STABLE != 0
+    }
+
+    /// Whether this fn carries `#[rustc_do_not_const_check]`.
+    pub fn do_not_const_check(self) -> bool {
+        self.0 & Self::DO_NOT_CONST_CHECK != 0
+    }
+
+    /// Whether this head belongs to a `static` / `static mut` item.
+    pub fn is_static_item(self) -> bool {
+        self.0 & Self::STATIC_ITEM != 0
+    }
+}
+
+const CONST_STABLE_ATTR: &str = "rustc_const_stable";
+const CONST_STABLE_INDIRECT_ATTR: &str = "rustc_const_stable_indirect";
+const INTRINSIC_CONST_STABLE_INDIRECT_ATTR: &str = "rustc_intrinsic_const_stable_indirect";
+const NON_CONST_TRAIT_METHOD_ATTR: &str = "rustc_non_const_trait_method";
+const DO_NOT_CONST_CHECK_ATTR: &str = "rustc_do_not_const_check";
+const CONST_UNSTABLE_ATTR: &str = "rustc_const_unstable";
+const ALLOW_CONST_FN_UNSTABLE_ATTR: &str = "rustc_allow_const_fn_unstable";
+
+/// Parses `#[rustc_allow_const_fn_unstable(feat1, feat2, ..)]` feature identifiers into `out`.
+fn parse_allow_const_fn_unstable(args: &str, out: &mut blaze_own::Vec<Name, Alloc<'static>>) {
+    use parser::SyntaxKind as K;
+    let lexed = parser::LexedStr::new(parser::Edition::Edition2024, args);
+    for i in 0..lexed.len() {
+        if lexed.kind(i) == K::IDENT && lexed.error(i).is_none() {
+            let name = Name::of(lexed.text(i));
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+}
+
+/// Reads an optional `#[rustc_const_unstable(feature = "..", ..)]` from a container (`impl` or
+/// `trait`) view so member fns inherit it unless they declare their own const stability.
+fn const_unstable_of_view(v: &View<'_>) -> Result<Option<Unstable>, Why> {
+    let mut found = None;
+    for &row in v.rows(v.list(head::ATTRS))? {
+        let attr = v.attr(row)?;
+        if v.text_at(attr.path)?.trim() == CONST_UNSTABLE_ATTR {
+            found = Some(Unstable::of_args(v.text_at(attr.args)?)?);
+        }
+    }
+    Ok(found)
 }
 
 /// A fn's signature: generics `0..parent` are its trait's or impl's, `parent..parent + own` its
@@ -1671,6 +1747,11 @@ pub struct FnHead<'n> {
     /// A C-variadic foreign fn (`...` last): `inputs` are the declared parameters only.
     pub c_variadic: bool,
     pub qualifiers: FnQualifiers,
+    /// `#[rustc_const_unstable(feature = "..", implied_by = "..")]` on this fn (or inherited
+    /// from its `const impl` / `const trait` container when unmarked), persisted in `K_FN`.
+    pub const_unstable: Option<Unstable>,
+    /// Feature names listed in `#[rustc_allow_const_fn_unstable(..)]` on this fn, persisted in `K_FN`.
+    pub allow_const_fn_unstable: blaze_own::Vec<Name, Alloc<'static>>,
     /// Opt-in checked complexity contract (`#[blaze::cost(...)]`), persisted in `K_FN` and
     /// exposed to `blaze-typeck` via `TypeAttrs::with_cost`.
     pub cost: tc::CostContract,
@@ -4346,6 +4427,8 @@ impl<'n> Store<'n> {
                 header: tc::FnPtrHeader::RUST,
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
+                const_unstable: None,
+                allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
@@ -4522,6 +4605,8 @@ impl<'n> Store<'n> {
                 header: tc::FnPtrHeader::RUST,
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(decl),
+                const_unstable: None,
+                allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
@@ -5212,14 +5297,14 @@ impl<'n> Store<'n> {
             (Want::Fn(_), ItemDetail::Fn { .. } | ItemDetail::Const { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
-                self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false)
+                self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false, None)
             }
             // A static's head is its type, as a const's, and its mutability (the Reference,
             // "Static items": "Mutable statics", `static mut`).
             (Want::Fn(_), ItemDetail::Static { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
-                let made = self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false);
+                let made = self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false, None);
                 if made.is_ok() {
                     let m = if v.head[head::FLAGS] & sig::MUT != 0 { tc::Mutbl::Mut } else { tc::Mutbl::Not };
                     self.statics.insert(ck, m);
@@ -6664,11 +6749,12 @@ impl<'n> Store<'n> {
                         let Some(mk) = pre_mk else { return Ok(()) };
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let trait_const = v.head.get(head::FLAGS).is_some_and(|&f| f & sig::CONST != 0);
+                        let trait_const_unstable = if trait_const { const_unstable_of_view(v)? } else { None };
                         let (trait_linear, trait_effects) = match self.maps.traits.get(&key) {
                             Some(th) => (th.linear_type_params, exact_in(&th.effect_type_params, alloc)),
                             None => (0, blaze_own::Vec::new_in(alloc)),
                         };
-                        match self.member_fn_head(names, keys, key, mk, Some(ck), &env, own + 1, trait_linear, &trait_effects, &inherited, mv, m, marks, trait_const) {
+                        match self.member_fn_head(names, keys, key, mk, Some(ck), &env, own + 1, trait_linear, &trait_effects, &inherited, mv, m, marks, trait_const, trait_const_unstable.as_ref()) {
                             Ok(()) => {}
                             Err(Why::Need(k)) if self.needs == NeedsMet::All => needs.push(k),
                             Err(why) => return Err(why),
@@ -6773,6 +6859,8 @@ impl<'n> Store<'n> {
                         let has_body = mv.head.get(head::FLAGS).copied().unwrap_or(0) & sig::HAS_BODY != 0;
                         let row = FnHead {
                             qualifiers: FnQualifiers::of(mv)?,
+                            const_unstable: None,
+                            allow_const_fn_unstable: blaze_own::Vec::new_in(head_alloc),
                             cost: tc::CostContract::NONE,
                             effects: blaze_effects::ItemRow::Unmarked,
                             linear_type_params: 0,
@@ -7029,6 +7117,8 @@ impl<'n> Store<'n> {
                 lib: key,
                 text,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
+                const_unstable: None,
+                allow_const_fn_unstable: blaze_own::Vec::new_in(head_alloc),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
@@ -7613,10 +7703,11 @@ impl<'n> Store<'n> {
         frame_consts.extend_from_slice(&cs);
         let self_ = env.self_;
         let is_const = v.head.get(head::FLAGS).is_some_and(|&f| f & sig::CONST != 0);
+        let const_unstable = if is_const { const_unstable_of_view(v)? } else { None };
         let mut linear_type_params = 0u64;
         let mut effect_type_params = blaze_own::Vec::new_in(alloc);
         type_param_marks(v, 0, &mut linear_type_params, &mut effect_type_params)?;
-        self.member_frames.insert(ck, member_fn::MemberFrame { module, generics, is_const, linear_type_params, effect_type_params, params: ps, consts: frame_consts, bounds: frame_bounds, self_ });
+        self.member_frames.insert(ck, member_fn::MemberFrame { module, generics, is_const, const_unstable, linear_type_params, effect_type_params, params: ps, consts: frame_consts, bounds: frame_bounds, self_ });
         self.preds.insert(ck, preds);
         self.impls.insert(ck, ImplHead { generics, self_ty, trait_, trait_args, assoc, fns, fn_self, fn_vis, unstable, consts, polarity });
         self.maps.const_params.insert(key, cs);
@@ -7658,6 +7749,8 @@ impl<'n> Store<'n> {
             let has_body = cv.head.get(head::FLAGS).copied().unwrap_or(0) & sig::HAS_BODY != 0;
             let row = FnHead {
                 qualifiers: FnQualifiers::of(cv)?,
+                const_unstable: None,
+                allow_const_fn_unstable: blaze_own::Vec::new_in(head_alloc),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
@@ -7759,9 +7852,9 @@ impl<'n> Store<'n> {
     /// `fn_gaps` and the container's head goes on (a need is passed up: the store makes the
     /// head it names and makes the container again).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool) -> Result<(), Why> {
+    fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
         names.read_member_signature(member.lib, member.written_by);
-        match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, parent_linear, parent_effects, inherited, v, member.text, member.detail, marks, container_const) {
+        match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, parent_linear, parent_effects, inherited, v, member.text, member.detail, marks, container_const, container_const_unstable) {
             Err(why @ (Why::Need(_) | Why::NeedConst(..))) => Err(why),
             Err(why) => {
                 self.fn_gaps.insert(key, why);
@@ -7955,6 +8048,8 @@ impl<'n> Store<'n> {
                     lib: owner_lib,
                     text,
                     qualifiers: FnQualifiers::CONST.note_lifetimes(text),
+                    const_unstable: None,
+                    allow_const_fn_unstable: blaze_own::Vec::new_in(head_alloc),
                     cost: tc::CostContract::NONE,
                     effects: blaze_effects::ItemRow::Unmarked,
                     linear_type_params: 0,
@@ -7997,7 +8092,7 @@ impl<'n> Store<'n> {
     /// `inherited` its container's clauses, `v` its own text's, `marks` its text's tokens'
     /// (front2 item_site.rs).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool) -> Result<(), Why> {
+    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::with_capacity_in(outer.params.len(), alloc);
         ps.extend_from_slice(outer.params);
@@ -8569,6 +8664,8 @@ impl<'n> Store<'n> {
         // of the call arguments that are the fn's own const generic arguments.
         let mut legacy_const_generics = blaze_own::Vec::new_in(alloc);
         let mut qualifiers = FnQualifiers::of_flags(flags).note_lifetimes(text);
+        let mut const_unstable: Option<Unstable> = None;
+        let mut allow_const_fn_unstable = blaze_own::Vec::new_in(alloc);
         let mut cost = tc::CostContract::NONE;
         let mut saw_cost = false;
         // Its declared effect row (effect-check.md, "Rows and marks"): a wrong form is kept as
@@ -8576,6 +8673,9 @@ impl<'n> Store<'n> {
         let mut effect_marks = blaze_effects::MarksReader::new();
         if container_const {
             qualifiers.0 |= FnQualifiers::CONST.0;
+        }
+        if matches!(detail, ItemDetail::Static { .. }) {
+            qualifiers.0 |= FnQualifiers::STATIC_ITEM;
         }
         let attrs = v.list(head::ATTRS);
         for (i, &n) in v.rows(attrs)?.iter().enumerate() {
@@ -8591,6 +8691,10 @@ impl<'n> Store<'n> {
             if path == "rustc_legacy_const_generics" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
+            } else if path == CONST_UNSTABLE_ATTR {
+                const_unstable = Some(Unstable::of_args(v.text_at(a.args)?)?);
+            } else if path == ALLOW_CONST_FN_UNSTABLE_ATTR && a.meta == lf::AttrMeta::Tokens {
+                parse_allow_const_fn_unstable(v.text_at(a.args)?, &mut allow_const_fn_unstable);
             } else if super::fn_attrs::is_cost_attr(path) {
                 if saw_cost {
                     cost = tc::CostContract::INVALID;
@@ -8603,6 +8707,11 @@ impl<'n> Store<'n> {
                     };
                 }
             }
+        }
+        if const_unstable.is_none() && qualifiers.is_const() && !qualifiers.is_const_stable()
+            && let Some(cu) = container_const_unstable
+        {
+            const_unstable = Some(cu.copy_owned());
         }
         // Only a bodyless free declaration can bind a std-internal name. Compare every
         // active link_name against the name the binding rule uses, including a local
@@ -8747,6 +8856,8 @@ impl<'n> Store<'n> {
                 header,
                 c_variadic,
                 qualifiers,
+                const_unstable,
+                allow_const_fn_unstable,
                 cost,
                 effects: effect_marks.finish(),
                 linear_type_params,

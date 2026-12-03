@@ -391,10 +391,10 @@ fn gnu_hash_count(image: &[u8], at: u64) -> Result<u64, VdsoError> {
     }
     let chains = entry(buckets, nbuckets, 4, WHAT)?;
     // `highest` is a `u32`'s value, so the range does not overflow; `symbol >= symoffset`.
-    for symbol in highest..highest + SYMBOL_CAP {
-        let link = u32_at(image, entry(chains, symbol - symoffset, 4, WHAT)?, 0, WHAT)?;
+    for symbol in highest..highest.saturating_add(SYMBOL_CAP) {
+        let link = u32_at(image, entry(chains, symbol.saturating_sub(symoffset), 4, WHAT)?, 0, WHAT)?;
         if link & 1 != 0 {
-            return Ok(symbol + 1);
+            return Ok(symbol.wrapping_add(1));
         }
     }
     Err(VdsoError::Malformed { what: WHAT })

@@ -107,6 +107,10 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::parallel_same_key_maps",
             "blaze::parallel_buckets",
             "blaze::no_expect_too_many_args",
+            "blaze::shared_lock",
+            "blaze::alloc_in_loop",
+            "blaze::pointer_chasing_collection",
+            "blaze::clone_in_loop",
         ],
     ),
     (

@@ -286,8 +286,9 @@ pub unsafe fn start_on_stack<T>(
     // which this call borrows mutably; `sp` is 16-aligned, so the word at `sp` and the
     // `Launch<T>` at `sp + 16` (align 8) are aligned. Plain writes of initialized values into
     // uninitialized bytes.
+    let launch_fn: unsafe extern "C" fn(*const u8) -> i32 = launch::<T>;
     unsafe {
-        sp.cast::<usize>().write((launch::<T> as unsafe extern "C" fn(*const u8) -> i32) as usize);
+        sp.cast::<usize>().write((launch_fn as *const ()).expose_provenance());
         sp.add(16).cast::<Launch<T>>().write(Launch { entry, arg: core::ptr::from_mut(arg) });
     }
     let sp_addr = sp.expose_provenance();

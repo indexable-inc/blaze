@@ -387,6 +387,11 @@ impl core::fmt::Display for TopologyError {
     }
 }
 
+/// One home for creating the monotonic clock inside `rt`.
+fn monotonic_clock() -> blaze_core::wait::Monotonic {
+    blaze_core::wait::Monotonic::new()
+}
+
 pub(crate) mod pool {
     //! Starting and stopping the pool's threads: the driver of task/threads.rs.
 
@@ -396,7 +401,7 @@ pub(crate) mod pool {
     use alloc::string::ToString as _;
     use core::time::Duration;
 
-    use blaze_core::wait::{Clock, Deadline, Monotonic};
+    use blaze_core::wait::{Clock, Deadline};
 
     use super::machine;
     use crate::task::threads::{Hung, Plants, Pool, Reader, Starter, Topology};
@@ -441,13 +446,13 @@ pub(crate) mod pool {
     /// [`lazy`] with its reader and starter given: a test's, to count starts or fix the
     /// topology.
     pub(crate) fn lazy_on(read: Reader, starter: Starter, plants: Plants) -> Running {
-        Running { pool: Pool::lazy(read, Monotonic::new(), plants, starter) }
+        Running { pool: Pool::lazy(read, super::monotonic_clock(), plants, starter) }
     }
 
     /// The pool of `topology`, every worker's thread started now (each parked until a wake
     /// reaches it): a test's pool, whose tests want every worker up.
     pub(crate) fn start(topology: &Topology, plants: Plants) -> Result<Running, StartError> {
-        let running = Running { pool: Pool::new(topology, Monotonic::new(), plants, starter) };
+        let running = Running { pool: Pool::new(topology, super::monotonic_clock(), plants, starter) };
         running.pool.start_all();
         Ok(running)
     }
@@ -1126,28 +1131,586 @@ pub(crate) enum ReaperReserveError {
     SpawnFailed,
 }
 
+/// Reasons an error is dropped on purpose inside `bstd::rt` (`crate::error::ignored`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum RtIgnore {
+    AttemptSignalPark,
+    ReaperWait,
+    ReaperUnlock,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl crate::error::Why for RtIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            RtIgnore::AttemptSignalPark => {
+                "attempt-signal-park: caller re-checks completion flag and deadline on next poll"
+            }
+            RtIgnore::ReaperWait => {
+                "reaper-wait: standby reaper worker re-polls queue on next loop turn"
+            }
+            RtIgnore::ReaperUnlock => {
+                "reaper-unlock: retired lock fd already closed; unlock failure cannot be reported to dropped owner"
+            }
+        }
+    }
+}
+
+/// Lock-free single-slot cell holding an optional `T` (written at most once, taken at most once).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct AtomicSlot<T> {
+    state: core::sync::atomic::AtomicU8,
+    value: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "AtomicSlot transfers exclusive ownership of `T` via atomic state transitions")]
+// SAFETY: `T` is moved across threads only through Acquire/Release state transitions.
+unsafe impl<T: Send> Send for AtomicSlot<T> {}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "AtomicSlot synchronizes single-writer/single-taker access via AtomicU8 CAS")]
+// SAFETY: `value` is only accessed exclusively by the thread that wins a CAS transition.
+unsafe impl<T: Send> Sync for AtomicSlot<T> {}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> AtomicSlot<T> {
+    const EMPTY: u8 = 0;
+    const WRITING: u8 = 1;
+    const FULL: u8 = 2;
+    const TAKING: u8 = 3;
+
+    pub const fn empty() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(Self::EMPTY),
+            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    pub fn full(value: T) -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(Self::FULL),
+            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::new(value)),
+        }
+    }
+
+    #[expect(unsafe_code, reason = "writes `value` exclusively after winning EMPTY -> WRITING CAS")]
+    pub fn put(&self, value: T) {
+        use core::sync::atomic::Ordering;
+        if self
+            .state
+            .compare_exchange(Self::EMPTY, Self::WRITING, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: We won `EMPTY -> WRITING`, so no other thread reads or writes `self.value`
+            // until we release `FULL`.
+            unsafe { (*self.value.get()).write(value) };
+            self.state.store(Self::FULL, Ordering::Release);
+        }
+    }
+
+    #[expect(unsafe_code, reason = "reads `value` out once after winning FULL -> TAKING CAS")]
+    pub fn take(&self) -> Option<T> {
+        use core::sync::atomic::Ordering;
+        loop {
+            match self
+                .state
+                .compare_exchange(Self::FULL, Self::TAKING, Ordering::Acquire, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    // SAFETY: `FULL` was published with Release after initialization, and winning
+                    // `FULL -> TAKING` grants exclusive ownership to move the value out once.
+                    let value = unsafe { (*self.value.get()).assume_init_read() };
+                    self.state.store(Self::EMPTY, Ordering::Release);
+                    return Some(value);
+                }
+                Err(Self::WRITING) => core::hint::spin_loop(),
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> Drop for AtomicSlot<T> {
+    #[expect(unsafe_code, reason = "drops initialized `value` on exclusive `&mut self` when state is FULL")]
+    fn drop(&mut self) {
+        if *self.state.get_mut() == Self::FULL {
+            // SAFETY: `&mut self` guarantees exclusive access and `FULL` guarantees initialization.
+            unsafe { self.value.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+/// Lock-free handshake cell for one off-thread lock attempt (`Running` -> `Done` or `Abandoned`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct AttemptCell<T> {
+    state: core::sync::atomic::AtomicU8,
+    value: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum AttemptPoll<T> {
+    StillRunning,
+    Done(T),
+    Abandoned,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "AttemptCell transfers ownership of `T` across threads via atomic state")]
+// SAFETY: `T` moves across threads only via Acquire/Release state transitions.
+unsafe impl<T: Send> Send for AttemptCell<T> {}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "AttemptCell grants exclusive slot access to the CAS winner")]
+// SAFETY: Only the thread winning `RUNNING -> WRITING` writes and only `DONE -> TAKEN` reads.
+unsafe impl<T: Send> Sync for AttemptCell<T> {}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> AttemptCell<T> {
+    const RUNNING: u8 = 0;
+    const WRITING: u8 = 1;
+    const DONE: u8 = 2;
+    const ABANDONED: u8 = 3;
+    const TAKEN: u8 = 4;
+
+    const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(Self::RUNNING),
+            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    #[expect(unsafe_code, reason = "writes attempt result exclusively after winning RUNNING -> WRITING CAS")]
+    fn worker_finish(&self, res: T) -> Option<T> {
+        use core::sync::atomic::Ordering;
+        match self
+            .state
+            .compare_exchange(Self::RUNNING, Self::WRITING, Ordering::Acquire, Ordering::Acquire)
+        {
+            Ok(_) => {
+                // SAFETY: Won `RUNNING -> WRITING`; caller spins while `WRITING` and never reads
+                // until `DONE` is stored with Release.
+                unsafe { (*self.value.get()).write(res) };
+                self.state.store(Self::DONE, Ordering::Release);
+                None
+            }
+            Err(_) => Some(res),
+        }
+    }
+
+    #[expect(unsafe_code, reason = "reads attempt result once after winning DONE -> TAKEN CAS")]
+    fn caller_poll(&self, abandon_if_running: bool) -> AttemptPoll<T> {
+        use core::sync::atomic::Ordering;
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                Self::DONE => {
+                    if self
+                        .state
+                        .compare_exchange(Self::DONE, Self::TAKEN, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // SAFETY: `DONE` was stored with Release after initialization and we won
+                        // the sole `DONE -> TAKEN` transition.
+                        let res = unsafe { (*self.value.get()).assume_init_read() };
+                        return AttemptPoll::Done(res);
+                    }
+                }
+                Self::WRITING => core::hint::spin_loop(),
+                Self::RUNNING => {
+                    if !abandon_if_running {
+                        return AttemptPoll::StillRunning;
+                    }
+                    if self
+                        .state
+                        .compare_exchange(Self::RUNNING, Self::ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return AttemptPoll::Abandoned;
+                    }
+                }
+                _ => return AttemptPoll::StillRunning,
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> Drop for AttemptCell<T> {
+    #[expect(unsafe_code, reason = "drops unconsumed attempt result on exclusive `&mut self` when state is DONE")]
+    fn drop(&mut self) {
+        if *self.state.get_mut() == Self::DONE {
+            // SAFETY: `&mut self` guarantees exclusive access and `DONE` guarantees initialization.
+            unsafe { self.value.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+/// One slot in the bounded lock-free MPMC [`PendingRing`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct RingSlot<T> {
+    seq: core::sync::atomic::AtomicUsize,
+    cell: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+/// Bounded Vyukov sequence-numbered lock-free MPMC queue for retired handles/drivers.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct PendingRing<T> {
+    slots: blaze_own::Vec<RingSlot<T>, blaze_own::SharedAlloc<'static>>,
+    mask: usize,
+    enqueue_pos: core::sync::atomic::AtomicUsize,
+    dequeue_pos: core::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "PendingRing transfers ownership of `T` via sequence-numbered atomics")]
+// SAFETY: `T` is moved between threads only via Acquire/Release slot sequence transitions.
+unsafe impl<T: Send> Send for PendingRing<T> {}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "PendingRing synchronizes concurrent producers/consumers via Vyukov sequence protocol")]
+// SAFETY: Each slot's `cell` is written only by the producer claiming `seq == pos` and read only
+// by the consumer claiming `seq == pos + 1`.
+unsafe impl<T: Send> Sync for PendingRing<T> {}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> PendingRing<T> {
+    fn new(min_cap: usize, alloc: blaze_own::SharedAlloc<'static>) -> Self {
+        let cap = min_cap.max(2).next_power_of_two();
+        let mut slots = blaze_own::Vec::with_capacity_in(cap, alloc);
+        for i in 0..cap {
+            slots.push(RingSlot {
+                seq: core::sync::atomic::AtomicUsize::new(i),
+                cell: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+            });
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+            enqueue_pos: core::sync::atomic::AtomicUsize::new(0),
+            dequeue_pos: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[expect(unsafe_code, reason = "writes into ring slot exclusively after claiming sequence number `pos`")]
+    fn push(&self, item: T) {
+        use core::sync::atomic::Ordering;
+        let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
+        loop {
+            let Some(slot) = self.slots.get(pos & self.mask) else {
+                return;
+            };
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos);
+            if diff == 0 {
+                if self
+                    .enqueue_pos
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    // SAFETY: Claimed unique `pos` with `slot.seq == pos`; no consumer reads until
+                    // `slot.seq` is released as `pos + 1`.
+                    unsafe { (*slot.cell.get()).write(item) };
+                    slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                    return;
+                }
+            } else if diff > usize::MAX / 2 {
+                core::hint::spin_loop();
+                pos = self.enqueue_pos.load(Ordering::Relaxed);
+            } else {
+                pos = self.enqueue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[expect(unsafe_code, reason = "reads out of ring slot exclusively after claiming sequence number `pos + 1`")]
+    fn pop(&self) -> Option<T> {
+        use core::sync::atomic::Ordering;
+        let cap = self.mask + 1;
+        let mut pos = self.dequeue_pos.load(Ordering::Relaxed);
+        loop {
+            let Some(slot) = self.slots.get(pos & self.mask) else {
+                return None;
+            };
+            let seq = slot.seq.load(Ordering::Acquire);
+            let expected = pos.wrapping_add(1);
+            let diff = seq.wrapping_sub(expected);
+            if diff == 0 {
+                if self
+                    .dequeue_pos
+                    .compare_exchange_weak(pos, expected, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    // SAFETY: Claimed unique `pos` with `slot.seq == pos + 1` (Acquire paired with
+                    // producer's Release after write); moving the value out once before recycling
+                    // the slot at `pos + cap`.
+                    let item = unsafe { (*slot.cell.get()).assume_init_read() };
+                    slot.seq.store(pos.wrapping_add(cap), Ordering::Release);
+                    return Some(item);
+                }
+            } else if diff > usize::MAX / 2 {
+                core::hint::spin_loop();
+                pos = self.dequeue_pos.load(Ordering::Relaxed);
+            } else {
+                pos = self.dequeue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> Drop for PendingRing<T> {
+    #[expect(unsafe_code, reason = "drops remaining initialized ring items under exclusive `&mut self`")]
+    fn drop(&mut self) {
+        let mut pos = *self.dequeue_pos.get_mut();
+        let tail = *self.enqueue_pos.get_mut();
+        while pos != tail {
+            if let Some(slot) = self.slots.get_mut(pos & self.mask) {
+                // SAFETY: Every index in `dequeue_pos..enqueue_pos` holds one initialized `T`.
+                unsafe { slot.cell.get_mut().assume_init_drop() };
+            }
+            pos = pos.wrapping_add(1);
+        }
+    }
+}
+
+/// Unpacked counters of [`LockFreeReaper`] (five 12-bit fields packed into one `AtomicU64`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct ReaperCounts {
+    active: usize,
+    idle: usize,
+    spawning: usize,
+    reserved: usize,
+    pending: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ReaperCounts {
+    fn pack(self) -> u64 {
+        use blaze_int::Int as _;
+        let a = self.active.widen_to::<u64>() & 0xfff;
+        let i = self.idle.widen_to::<u64>() & 0xfff;
+        let s = self.spawning.widen_to::<u64>() & 0xfff;
+        let r = self.reserved.widen_to::<u64>() & 0xfff;
+        let p = self.pending.widen_to::<u64>() & 0xfff;
+        a | (i << 12) | (s << 24) | (r << 36) | (p << 48)
+    }
+
+    fn unpack(bits: u64) -> Self {
+        use blaze_int::Int as _;
+        let field = |shift: u32| usize::from(((bits >> shift) & 0xfff).truncate_to::<u16>());
+        Self {
+            active: field(0),
+            idle: field(12),
+            spawning: field(24),
+            reserved: field(36),
+            pending: field(48),
+        }
+    }
+
+    fn needed_standby(self, max_workers: usize) -> usize {
+        let demand = self.pending.saturating_add(self.reserved);
+        demand.min(max_workers.saturating_sub(self.active))
+    }
+}
+
+/// Lock-free standby reaper pool state machine (zero locks: packed 60-bit atomic counters +
+/// bounded Vyukov MPMC ring + futex/ulock wake sequence word).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct LockFreeReaper<T> {
+    max_workers: usize,
+    total_cap: usize,
+    state: core::sync::atomic::AtomicU64,
+    wake_seq: core::sync::atomic::AtomicU64,
+    ring: PendingRing<T>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> LockFreeReaper<T> {
+    fn new(max_workers: usize, max_pending: usize, alloc: blaze_own::SharedAlloc<'static>) -> Self {
+        let max_workers = max_workers.clamp(1, 2047);
+        let max_pending = max_pending.clamp(1, 2047);
+        let total_cap = max_workers.saturating_add(max_pending);
+        Self {
+            max_workers,
+            total_cap,
+            state: core::sync::atomic::AtomicU64::new(0),
+            wake_seq: core::sync::atomic::AtomicU64::new(0),
+            ring: PendingRing::new(total_cap, alloc),
+        }
+    }
+
+    fn counts(&self) -> ReaperCounts {
+        ReaperCounts::unpack(self.state.load(core::sync::atomic::Ordering::Acquire))
+    }
+
+    fn wake_seq(&self) -> &core::sync::atomic::AtomicU64 {
+        &self.wake_seq
+    }
+
+    fn begin_reserve(&self) -> Result<bool, ()> {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let mut next = ReaperCounts::unpack(cur);
+            if next.active.saturating_add(next.pending).saturating_add(next.reserved) >= self.total_cap {
+                return Err(());
+            }
+            next.reserved += 1;
+            let needed = next.needed_standby(self.max_workers);
+            let need_spawn = next.idle.saturating_add(next.spawning) < needed;
+            if need_spawn {
+                next.spawning += 1;
+            }
+            match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Ok(need_spawn),
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    fn abort_spawn_failed(&self) {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let mut next = ReaperCounts::unpack(cur);
+            next.spawning = next.spawning.saturating_sub(1);
+            next.reserved = next.reserved.saturating_sub(1);
+            match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(seen) => cur = seen,
+            }
+        }
+        self.wake_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_worker_started(&self) {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let mut next = ReaperCounts::unpack(cur);
+            next.spawning = next.spawning.saturating_sub(1);
+            next.idle += 1;
+            match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    fn release_reservation(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        let wake_surplus = loop {
+            let mut next = ReaperCounts::unpack(cur);
+            next.reserved = next.reserved.saturating_sub(1);
+            let wake = next.idle > next.needed_standby(self.max_workers);
+            match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break wake,
+                Err(seen) => cur = seen,
+            }
+        };
+        if wake_surplus {
+            self.wake_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        wake_surplus
+    }
+
+    fn retire_reserved(&self, item: T) {
+        use core::sync::atomic::Ordering;
+        self.ring.push(item);
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let mut next = ReaperCounts::unpack(cur);
+            next.reserved = next.reserved.saturating_sub(1);
+            next.pending += 1;
+            match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(seen) => cur = seen,
+            }
+        }
+        self.wake_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn worker_poll(&self) -> crate::procs::hermetic::StandbyWorkerStep<T> {
+        use crate::procs::hermetic::StandbyWorkerStep;
+        use core::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let mut next = ReaperCounts::unpack(cur);
+            if next.active < self.max_workers && next.pending > 0 {
+                next.pending -= 1;
+                next.idle = next.idle.saturating_sub(1);
+                next.active += 1;
+                match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => {
+                        return match self.ring.pop() {
+                            Some(item) => StandbyWorkerStep::Work(item),
+                            None => StandbyWorkerStep::Wait,
+                        };
+                    }
+                    Err(seen) => cur = seen,
+                }
+            } else if next.pending == 0 && next.idle > next.needed_standby(self.max_workers) {
+                next.idle = next.idle.saturating_sub(1);
+                match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => return StandbyWorkerStep::Exit,
+                    Err(seen) => cur = seen,
+                }
+            } else {
+                return StandbyWorkerStep::Wait;
+            }
+        }
+    }
+
+    fn worker_finished_drop(&self) {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let mut next = ReaperCounts::unpack(cur);
+            next.active = next.active.saturating_sub(1);
+            next.idle += 1;
+            match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn park_on_wake_seq(wake_seq: &core::sync::atomic::AtomicU64, expected_seq: u64) {
+    use blaze_core::wait::Clock as _;
+    use blaze_int::Int as _;
+    let clock = monotonic_clock();
+    let deadline = blaze_core::wait::Deadline::after(clock.now(), core::time::Duration::from_secs(60));
+    match blaze_core::wait::wait_shared(
+        "bstd.rt.reaper.wake",
+        wake_seq,
+        expected_seq.truncate_to::<u32>(),
+        deadline,
+        &clock,
+    ) {
+        Ok(blaze_core::wait::Waited::Ready(()) | blaze_core::wait::Waited::Deadline) => {}
+        Err(error) => {
+            crate::error::ignored(error, RtIgnore::ReaperWait);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct ReaperPoolState {
-    core: self::std::sync::Mutex<crate::procs::hermetic::StandbyReaperCore<(crate::io::Io, crate::fs::Dir<crate::fs::ReadOnly>)>>,
-    wake: self::std::sync::Condvar,
+    reaper: LockFreeReaper<(crate::io::Io, crate::fs::Dir<crate::fs::ReadOnly>)>,
 }
 
 #[cfg(target_os = "linux")]
 fn reaper_pool_state() -> &'static ReaperPoolState {
-    use self::std::sync::{Condvar, Mutex, OnceLock};
-    use crate::procs::hermetic::{StandbyReaperCore, StandbyReaperPlant};
+    use self::std::sync::OnceLock;
     static STATE: OnceLock<ReaperPoolState> = OnceLock::new();
     STATE.get_or_init(|| ReaperPoolState {
         // AMBIENT, the one left here: a process-wide pool in a `static` has no maker to hand it a
         // heap. It goes when the pool moves into the world, as the lock runtime did
         // (`NativeRootDir::locks`), made from the world's heap.
-        core: Mutex::new(StandbyReaperCore::new(
-            MAX_REAPERS,
-            MAX_REAPER_PENDING,
-            StandbyReaperPlant::None,
-            blaze_own::SharedAlloc::global(),
-        )),
-        wake: Condvar::new(),
+        reaper: LockFreeReaper::new(MAX_REAPERS, MAX_REAPER_PENDING, blaze_own::SharedAlloc::global()),
     })
 }
 
@@ -1159,66 +1722,34 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
     use crate::procs::hermetic::StandbyWorkerStep;
 
     let state = reaper_pool_state();
-    let need_spawn = {
-        let mut guard = match state.core.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match guard.begin_reserve() {
-            Ok(need) => need,
-            Err(()) => return Err(ReaperReserveError::BacklogFull),
-        }
+    let need_spawn = match state.reaper.begin_reserve() {
+        Ok(need) => need,
+        Err(()) => return Err(ReaperReserveError::BacklogFull),
     };
     if need_spawn {
         let spawned = self::std::thread::Builder::new()
             .name(self::std::string::String::from("bstd-io-reaper"))
             .spawn(move || {
                 let state = reaper_pool_state();
-                {
-                    let mut guard = match state.core.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    guard.on_worker_started();
-                }
+                state.reaper.on_worker_started();
                 loop {
-                    let item = {
-                        let mut guard = match state.core.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        loop {
-                            match guard.worker_poll() {
-                                StandbyWorkerStep::Work(item) => break Some(item),
-                                StandbyWorkerStep::Exit => break None,
-                                StandbyWorkerStep::Wait => {
-                                    guard = match state.wake.wait(guard) {
-                                        Ok(g) => g,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
-                                }
-                            }
+                    let seq = state.reaper.wake_seq().load(core::sync::atomic::Ordering::SeqCst);
+                    match state.reaper.worker_poll() {
+                        StandbyWorkerStep::Work((retired_io, retired_root)) => {
+                            drop(retired_root);
+                            drop(retired_io);
+                            state.reaper.worker_finished_drop();
                         }
-                    };
-                    let Some((retired_io, retired_root)) = item else {
-                        break;
-                    };
-                    drop(retired_root);
-                    drop(retired_io);
-                    let mut guard = match state.core.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    guard.worker_finished_drop();
+                        StandbyWorkerStep::Exit => break,
+                        StandbyWorkerStep::Wait => {
+                            park_on_wake_seq(state.reaper.wake_seq(), seq);
+                        }
+                    }
                 }
             });
         if spawned.is_err() {
-            let mut guard = match state.core.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.abort_spawn_failed();
-            state.wake.notify_all();
+            state.reaper.abort_spawn_failed();
+            blaze_core::wait::wake_shared(state.reaper.wake_seq());
             return Err(ReaperReserveError::SpawnFailed);
         }
     }
@@ -1230,15 +1761,8 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
 #[cfg(target_os = "linux")]
 pub(crate) fn release_reaper_slot() {
     let state = reaper_pool_state();
-    let wake_surplus = {
-        let mut guard = match state.core.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.release_reservation()
-    };
-    if wake_surplus {
-        state.wake.notify_one();
+    if state.reaper.release_reservation() {
+        blaze_core::wait::wake_shared(state.reaper.wake_seq());
     }
 }
 
@@ -1254,14 +1778,8 @@ pub(crate) fn release_reaper_slot() {
 #[cfg(target_os = "linux")]
 pub(crate) fn retire_stalled_io(io: crate::io::Io, root: crate::fs::Dir<crate::fs::ReadOnly>) {
     let state = reaper_pool_state();
-    {
-        let mut guard = match state.core.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.retire_reserved((io, root));
-    }
-    state.wake.notify_one();
+    state.reaper.retire_reserved((io, root));
+    blaze_core::wait::wake_shared(state.reaper.wake_seq());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1425,47 +1943,45 @@ pub enum LockPlant {
 }
 
 /// Completion notification signal used by [`LockRuntime`] and [`LockBackend::wait_signal`]:
-/// in production uses a `Mutex<bool>` + `Condvar` (`wait_timeout`); in deterministic simulation
-/// lets the single-threaded scheduler step queued workers without OS threads or `thread::sleep`.
+/// in production uses a lock-free [`crate::sync::Flag`] fast path paired with a lock-free
+/// [`blaze_core::wait::Parker`]; in deterministic simulation lets the single-threaded scheduler
+/// step queued workers without OS threads or `thread::sleep`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct AttemptSignal {
-    done: self::std::sync::Mutex<bool>,
-    cvar: self::std::sync::Condvar,
+    done: crate::sync::Flag,
+    parker: blaze_core::wait::Parker,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl AttemptSignal {
     pub fn new() -> Self {
         Self {
-            done: self::std::sync::Mutex::new(false),
-            cvar: self::std::sync::Condvar::new(),
+            done: crate::sync::Flag::new(),
+            parker: blaze_core::wait::Parker::new(),
         }
     }
 
     fn notify(&self) {
-        let mut guard = match self.done.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = true;
-        self.cvar.notify_one();
+        self.done.set();
+        self.parker.unpark();
     }
 
     pub fn is_notified(&self) -> bool {
-        let guard = match self.done.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard
+        self.done.is_set()
     }
 
     pub fn wait_timeout(&self, timeout: core::time::Duration) {
-        let guard = match self.done.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if !*guard {
-            let _ = self.cvar.wait_timeout(guard, timeout);
+        use blaze_core::wait::Clock as _;
+        if self.done.is_set() {
+            return;
+        }
+        let clock = monotonic_clock();
+        let deadline = blaze_core::wait::Deadline::after(clock.now(), timeout);
+        match self.parker.park("bstd.rt.attempt_signal", Some(deadline), &clock) {
+            Ok(blaze_core::wait::Waited::Ready(()) | blaze_core::wait::Waited::Deadline) => {}
+            Err(error) => {
+                crate::error::ignored(error, RtIgnore::AttemptSignalPark);
+            }
         }
     }
 }
@@ -1480,26 +1996,17 @@ pub trait LockBackend<H: Send + 'static>: Send + Sync + 'static {
     fn wait_signal(&self, signal: &AttemptSignal);
 
     /// Parks a standby reaper worker waiting for retired handles or surplus exit. Real OS backends
-    /// block on `cvar.wait(guard)` and return `Some(guard)`; single-threaded DST backends record a
-    /// parked worker and return `None` to yield back to the deterministic scheduler.
-    fn park_reaper<'a>(
-        &self,
-        cvar: &self::std::sync::Condvar,
-        guard: self::std::sync::MutexGuard<'a, crate::procs::hermetic::StandbyReaperCore<H>>,
-    ) -> Option<self::std::sync::MutexGuard<'a, crate::procs::hermetic::StandbyReaperCore<H>>> {
-        Some(match cvar.wait(guard) {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        })
+    /// block on `wake_seq` until it moves from `expected_seq` and return `true`; single-threaded
+    /// DST backends record a parked worker and return `false` to yield back to the deterministic
+    /// scheduler.
+    fn park_reaper(&self, wake_seq: &core::sync::atomic::AtomicU64, expected_seq: u64) -> bool {
+        park_on_wake_seq(wake_seq, expected_seq);
+        true
     }
 
     /// Wakes one (`all == false`) or all (`all == true`) parked standby reaper workers.
-    fn notify_reaper(&self, cvar: &self::std::sync::Condvar, all: bool) {
-        if all {
-            cvar.notify_all();
-        } else {
-            cvar.notify_one();
-        }
+    fn notify_reaper(&self, wake_seq: &core::sync::atomic::AtomicU64, _all: bool) {
+        blaze_core::wait::wake_shared(wake_seq);
     }
 }
 
@@ -1521,8 +2028,7 @@ impl<H: Send + 'static, B: LockBackend<H>> Drop for RuntimeSlotGuard<'_, H, B> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LockRuntimeInner<H: Send + 'static> {
-    reaper: self::std::sync::Mutex<crate::procs::hermetic::StandbyReaperCore<H>>,
-    reaper_wake: self::std::sync::Condvar,
+    reaper: LockFreeReaper<H>,
     active_workers: core::sync::atomic::AtomicUsize,
     max_workers: usize,
     plant: LockPlant,
@@ -1545,7 +2051,7 @@ pub struct LockRuntimeOpts {
 
 /// Production off-thread advisory lock + pre-spawned standby reaper coordinator, generic over
 /// handle `H` and [`LockBackend`] so deterministic interleaving DSTs execute the exact production
-/// abandon handshake, `active_workers` cap, and [`StandbyReaperCore`] standby worker pool.
+/// abandon handshake, `active_workers` cap, and lock-free standby worker pool.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct LockRuntime<H: Send + 'static> {
     inner: blaze_own::Arc<LockRuntimeInner<H>, blaze_own::SharedAlloc<'static>>,
@@ -1568,13 +2074,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         Self {
             inner: blaze_own::Arc::new_in(
                 LockRuntimeInner {
-                    reaper: self::std::sync::Mutex::new(crate::procs::hermetic::StandbyReaperCore::new(
-                        max_workers,
-                        max_pending,
-                        crate::procs::hermetic::StandbyReaperPlant::None,
-                        alloc,
-                    )),
-                    reaper_wake: self::std::sync::Condvar::new(),
+                    reaper: LockFreeReaper::new(max_workers, max_pending, alloc),
                     active_workers: core::sync::atomic::AtomicUsize::new(0),
                     max_workers: max_workers.max(1),
                     plant,
@@ -1590,38 +2090,23 @@ impl<H: Send + 'static> LockRuntime<H> {
     }
 
     pub fn reaper_active(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.active(),
-            Err(p) => p.into_inner().active(),
-        }
+        self.inner.reaper.counts().active
     }
 
     pub fn reaper_idle(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.idle(),
-            Err(p) => p.into_inner().idle(),
-        }
+        self.inner.reaper.counts().idle
     }
 
     pub fn reaper_spawning(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.spawning(),
-            Err(p) => p.into_inner().spawning(),
-        }
+        self.inner.reaper.counts().spawning
     }
 
     pub fn reaper_pending(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.pending_len(),
-            Err(p) => p.into_inner().pending_len(),
-        }
+        self.inner.reaper.counts().pending
     }
 
     pub fn reaper_reserved(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.reserved(),
-            Err(p) => p.into_inner().reserved(),
-        }
+        self.inner.reaper.counts().reserved
     }
 
     /// Runs the standby lock-reaper loop for one already-started worker until it exits (or yields
@@ -1629,33 +2114,24 @@ impl<H: Send + 'static> LockRuntime<H> {
     pub fn run_standby_reaper_loop<B: LockBackend<H>>(&self, backend: &B) {
         use crate::procs::hermetic::StandbyWorkerStep;
         loop {
-            let item = {
-                let mut guard = match self.inner.reaper.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                loop {
-                    match guard.worker_poll() {
-                        StandbyWorkerStep::Work(item) => break Some(item),
-                        StandbyWorkerStep::Exit => break None,
-                        StandbyWorkerStep::Wait => {
-                            let Some(next_guard) = backend.park_reaper(&self.inner.reaper_wake, guard) else {
-                                return;
-                            };
-                            guard = next_guard;
+            let seq = self.inner.reaper.wake_seq().load(core::sync::atomic::Ordering::SeqCst);
+            match self.inner.reaper.worker_poll() {
+                StandbyWorkerStep::Work(retired) => {
+                    match backend.unlock_and_close(retired) {
+                        Ok(()) => {}
+                        Err(fault) => {
+                            crate::error::ignored(fault, RtIgnore::ReaperUnlock);
                         }
                     }
+                    self.inner.reaper.worker_finished_drop();
                 }
-            };
-            let Some(retired) = item else {
-                break;
-            };
-            let _ = backend.unlock_and_close(retired);
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.worker_finished_drop();
+                StandbyWorkerStep::Exit => break,
+                StandbyWorkerStep::Wait => {
+                    if !backend.park_reaper(self.inner.reaper.wake_seq(), seq) {
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -1663,37 +2139,20 @@ impl<H: Send + 'static> LockRuntime<H> {
         &self,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
     ) -> Result<(), NativeLockErr> {
-        let need_spawn = {
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            match guard.begin_reserve() {
-                Ok(need) => need,
-                Err(()) => return Err(lock_err_static(LockFault::ReaperBacklogFull)),
-            }
+        let need_spawn = match self.inner.reaper.begin_reserve() {
+            Ok(need) => need,
+            Err(()) => return Err(lock_err_static(LockFault::ReaperBacklogFull)),
         };
         if need_spawn {
             let rt_w = blaze_own::Share::share(self);
             let backend_w = blaze_own::Share::share(backend);
             let spawned = backend.spawn_worker("bstd-lock-reaper", move || {
-                {
-                    let mut guard = match rt_w.inner.reaper.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    guard.on_worker_started();
-                }
+                rt_w.inner.reaper.on_worker_started();
                 rt_w.run_standby_reaper_loop(&*backend_w);
             });
             if spawned.is_err() {
-                let mut guard = match self.inner.reaper.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                guard.abort_spawn_failed();
-                drop(guard);
-                backend.notify_reaper(&self.inner.reaper_wake, true);
+                self.inner.reaper.abort_spawn_failed();
+                backend.notify_reaper(self.inner.reaper.wake_seq(), true);
                 return Err(lock_err_static(LockFault::ReaperSpawnFailed));
             }
         }
@@ -1701,15 +2160,8 @@ impl<H: Send + 'static> LockRuntime<H> {
     }
 
     fn release_slot<B: LockBackend<H>>(&self, backend: &B) {
-        let wake_surplus = {
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.release_reservation()
-        };
-        if wake_surplus {
-            backend.notify_reaper(&self.inner.reaper_wake, false);
+        if self.inner.reaper.release_reservation() {
+            backend.notify_reaper(self.inner.reaper.wake_seq(), false);
         }
     }
 
@@ -1720,14 +2172,8 @@ impl<H: Send + 'static> LockRuntime<H> {
         handle: H,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
     ) {
-        {
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.retire_reserved(handle);
-        }
-        backend.notify_reaper(&self.inner.reaper_wake, false);
+        self.inner.reaper.retire_reserved(handle);
+        backend.notify_reaper(self.inner.reaper.wake_seq(), false);
     }
 
     pub fn lock_exclusive<B: LockBackend<H>>(
@@ -1737,15 +2183,8 @@ impl<H: Send + 'static> LockRuntime<H> {
         sleep_backoff: &mut dyn FnMut() -> Result<(), crate::Stopped>,
     ) -> Result<H, NativeLockErr> {
         use core::sync::atomic::Ordering;
-        use self::std::sync::Mutex;
 
         type LockMsg<H> = Result<Option<H>, LockFault>;
-        enum AttemptState<H> {
-            Running,
-            Done(LockMsg<H>),
-            Abandoned,
-            Taken,
-        }
 
         self.reserve_slot(backend)?;
         let mut slot_guard = RuntimeSlotGuard { rt: self, backend: &**backend, held: true };
@@ -1758,10 +2197,10 @@ impl<H: Send + 'static> LockRuntime<H> {
                 self.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
                 return Err(lock_err_static(LockFault::LockWorkersFull));
             }
-            // Single `Mutex<AttemptState<H>>` publishes `Done(res)` atomically in the exact same
-            // critical section as the state transition — impossible for cancellation to block on
+            // Single lock-free `AttemptCell<LockMsg<H>>` publishes `Done(res)` atomically in the
+            // exact same CAS as the state transition — impossible for cancellation to block on
             // separate channel delivery after the worker marks completion.
-            let attempt = blaze_own::Arc::new_in(Mutex::new(AttemptState::<H>::Running), self.inner.alloc);
+            let attempt = blaze_own::Arc::new_in(AttemptCell::<LockMsg<H>>::new(), self.inner.alloc);
             let signal = blaze_own::Arc::new_in(AttemptSignal::new(), self.inner.alloc);
             let attempt_w = blaze_own::Share::share(&attempt);
             let signal_w = blaze_own::Share::share(&signal);
@@ -1770,23 +2209,15 @@ impl<H: Send + 'static> LockRuntime<H> {
             let plant = self.inner.plant;
             let spawned = backend.spawn_worker("bstd-lock-op", move || {
                 let res: LockMsg<H> = backend_w.open_and_try_lock();
-                let abandoned = {
-                    let mut guard = match attempt_w.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    match *guard {
-                        AttemptState::Running => {
-                            *guard = AttemptState::Done(res);
-                            None
-                        }
-                        AttemptState::Abandoned | AttemptState::Done(_) | AttemptState::Taken => Some(res),
-                    }
-                };
-                if let Some(abandoned_res) = abandoned {
+                if let Some(abandoned_res) = attempt_w.worker_finish(res) {
                     if let Ok(Some(h)) = abandoned_res {
                         if plant != LockPlant::SkipAbandonUnlock {
-                            let _ = backend_w.unlock_and_close(h);
+                            match backend_w.unlock_and_close(h) {
+                                Ok(()) => {}
+                                Err(fault) => {
+                                    crate::error::ignored(fault, RtIgnore::ReaperUnlock);
+                                }
+                            }
                         } else {
                             drop(h);
                         }
@@ -1804,42 +2235,35 @@ impl<H: Send + 'static> LockRuntime<H> {
             loop {
                 backend.wait_signal(&signal);
                 let stopped = is_stopped();
-                let ready = {
-                    let mut guard = match attempt.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    if matches!(*guard, AttemptState::Done(_)) {
-                        match core::mem::replace(&mut *guard, AttemptState::Taken) {
-                            AttemptState::Done(res) => Some(res),
-                            AttemptState::Running | AttemptState::Abandoned | AttemptState::Taken => None,
+                match attempt.caller_poll(stopped.is_some()) {
+                    AttemptPoll::Done(res) => {
+                        if let Some(stopped) = stopped {
+                            if let Ok(Some(h)) = res {
+                                slot_guard.held = false;
+                                self.retire_handle(h, backend);
+                            }
+                            return Err(NativeLockErr::Stopped(stopped));
                         }
-                    } else if stopped.is_some() {
-                        *guard = AttemptState::Abandoned;
+                        match res {
+                            Ok(Some(h)) => {
+                                slot_guard.held = false;
+                                return Ok(h);
+                            }
+                            Ok(None) => break, // Contended: backoff and retry.
+                            Err(fault) => return Err(lock_err_static(fault)),
+                        }
+                    }
+                    AttemptPoll::Abandoned => {
                         slot_guard.held = false;
-                        None
-                    } else {
-                        None
-                    }
-                };
-                if let Some(res) = ready {
-                    if let Some(stopped) = stopped {
-                        if let Ok(Some(h)) = res {
-                            slot_guard.held = false;
-                            self.retire_handle(h, backend);
+                        if let Some(stopped) = stopped {
+                            return Err(NativeLockErr::Stopped(stopped));
                         }
-                        return Err(NativeLockErr::Stopped(stopped));
                     }
-                    match res {
-                        Ok(Some(h)) => {
-                            slot_guard.held = false;
-                            return Ok(h);
+                    AttemptPoll::StillRunning => {
+                        if let Some(stopped) = stopped {
+                            return Err(NativeLockErr::Stopped(stopped));
                         }
-                        Ok(None) => break, // Contended: backoff and retry.
-                        Err(fault) => return Err(lock_err_static(fault)),
                     }
-                } else if let Some(stopped) = stopped {
-                    return Err(NativeLockErr::Stopped(stopped));
                 }
             }
             sleep_backoff().map_err(NativeLockErr::Stopped)?;
@@ -1853,7 +2277,6 @@ impl<H: Send + 'static> LockRuntime<H> {
         is_stopped: &mut dyn FnMut() -> Option<crate::Stopped>,
     ) -> Result<(), NativeLockErr> {
         use core::sync::atomic::Ordering;
-        use self::std::sync::Mutex;
 
         type UnlockMsg = Result<(), LockFault>;
 
@@ -1868,40 +2291,28 @@ impl<H: Send + 'static> LockRuntime<H> {
             }
             return Err(lock_err_static(LockFault::UnlockWorkersFull));
         }
-        let result_slot = blaze_own::Arc::new_in(Mutex::new(Option::<UnlockMsg>::None), self.inner.alloc);
+        let result_slot = blaze_own::Arc::new_in(AtomicSlot::<UnlockMsg>::empty(), self.inner.alloc);
         let signal = blaze_own::Arc::new_in(AttemptSignal::new(), self.inner.alloc);
-        let fd_slot = blaze_own::Arc::new_in(Mutex::new(Some(handle)), self.inner.alloc);
+        let fd_slot = blaze_own::Arc::new_in(AtomicSlot::full(handle), self.inner.alloc);
         let result_w = blaze_own::Share::share(&result_slot);
         let signal_w = blaze_own::Share::share(&signal);
         let worker_slot = blaze_own::Share::share(&fd_slot);
         let rt_w = blaze_own::Share::share(self);
         let backend_w = blaze_own::Share::share(backend);
         let spawned = backend.spawn_worker("bstd-unlock-op", move || {
-            let owned = match worker_slot.lock() {
-                Ok(mut g) => g.take(),
-                Err(p) => p.into_inner().take(),
-            };
+            let owned = worker_slot.take();
             let res = match owned {
                 Some(h) => backend_w.unlock_and_close(h),
                 None => Ok(()),
             };
             rt_w.release_slot(&*backend_w);
             rt_w.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-            {
-                let mut g = match result_w.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                *g = Some(res);
-            }
+            result_w.put(res);
             signal_w.notify();
         });
         if spawned.is_err() {
             self.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-            let recovered = match fd_slot.lock() {
-                Ok(mut g) => g.take(),
-                Err(p) => p.into_inner().take(),
-            };
+            let recovered = fd_slot.take();
             if let Some(h) = recovered {
                 if self.inner.plant == LockPlant::SyncDropOnUnlockCap {
                     drop(h);
@@ -1916,14 +2327,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         }
         loop {
             backend.wait_signal(&signal);
-            let ready = {
-                let mut g = match result_slot.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                g.take()
-            };
-            if let Some(res) = ready {
+            if let Some(res) = result_slot.take() {
                 return res.map_err(lock_err_static);
             }
             if let Some(stopped) = is_stopped() {
@@ -1939,7 +2343,7 @@ impl<H: Send + 'static> LockRuntime<H> {
 /// caller thread even under worker-cap overflow or `thread::spawn` failure.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LockedFd {
-    fd: self::std::sync::Mutex<Option<blaze_sys::posix::io::OwnedFd>>,
+    fd: AtomicSlot<blaze_sys::posix::io::OwnedFd>,
     in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
     /// The root directory the lock was taken beneath: its runtime retires the handle on drop.
     root_dir: blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>,
@@ -1948,10 +2352,7 @@ struct LockedFd {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for LockedFd {
     fn drop(&mut self) {
-        let fd = match self.fd.lock() {
-            Ok(mut g) => g.take(),
-            Err(p) => p.into_inner().take(),
-        };
+        let fd = self.fd.take();
         if let Some(fd) = fd {
             self.root_dir.locks.retire_handle(fd, &self.root_dir.retire);
         }
@@ -2451,7 +2852,7 @@ pub(crate) fn lock_exclusive_off_thread(
     let fd = root_dir.locks.lock_exclusive(&backend, &mut is_stopped, &mut sleep_backoff)?;
     let locked = blaze_own::Arc::new_in(
         LockedFd {
-            fd: self::std::sync::Mutex::new(Some(fd)),
+            fd: AtomicSlot::full(fd),
             in_flight: blaze_own::Arc::new_in(core::sync::atomic::AtomicUsize::new(0), alloc),
             root_dir: blaze_own::Share::share(&root_dir),
         },
@@ -2473,13 +2874,7 @@ pub(crate) fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Re
         drop(locked);
         return Err(lock_err_static(LockFault::InFlightAfterStop));
     }
-    let fd = {
-        let mut guard = match locked.fd.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.take()
-    };
+    let fd = locked.fd.take();
     let Some(fd) = fd else {
         return Ok(());
     };
@@ -2664,17 +3059,23 @@ pub enum LockedIoPlant {
 pub struct LockedIoHandshake<R: Send + 'static> {
     in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
     active_workers: &'static core::sync::atomic::AtomicUsize,
-    slot: blaze_own::Arc<self::std::sync::Mutex<Option<R>>, blaze_own::SharedAlloc<'static>>,
+    slot: blaze_own::Arc<AtomicSlot<R>, blaze_own::SharedAlloc<'static>>,
     signal: blaze_own::Arc<AttemptSignal, blaze_own::SharedAlloc<'static>>,
     plant: LockedIoPlant,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<R: Send + 'static> LockedIoHandshake<R> {
+    pub fn empty_slot(
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> blaze_own::Arc<AtomicSlot<R>, blaze_own::SharedAlloc<'static>> {
+        blaze_own::Arc::new_in(AtomicSlot::empty(), alloc)
+    }
+
     pub fn new(
         in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
         active_workers: &'static core::sync::atomic::AtomicUsize,
-        slot: blaze_own::Arc<self::std::sync::Mutex<Option<R>>, blaze_own::SharedAlloc<'static>>,
+        slot: blaze_own::Arc<AtomicSlot<R>, blaze_own::SharedAlloc<'static>>,
         signal: blaze_own::Arc<AttemptSignal, blaze_own::SharedAlloc<'static>>,
         plant: LockedIoPlant,
     ) -> Self {
@@ -2691,24 +3092,12 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
             LockedIoPlant::None => {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 self.active_workers.fetch_sub(1, Ordering::AcqRel);
-                {
-                    let mut guard = match self.slot.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    *guard = Some(res);
-                }
+                self.slot.put(res);
                 self.signal.notify();
                 between();
             }
             LockedIoPlant::PublishBeforeDecrement => {
-                {
-                    let mut guard = match self.slot.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    *guard = Some(res);
-                }
+                self.slot.put(res);
                 self.signal.notify();
                 between();
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -2731,7 +3120,6 @@ where
         + 'static,
 {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use self::std::sync::Mutex;
 
     static ACTIVE_LOCKED_IO: AtomicUsize = AtomicUsize::new(0);
 
@@ -2780,8 +3168,8 @@ where
     let alloc = lock.root_dir.alloc;
     let signal = blaze_own::Arc::new_in(AttemptSignal::new(), alloc);
     let cancelled = blaze_own::Arc::new_in(AtomicBool::new(false), alloc);
-    let slot: blaze_own::Arc<Mutex<Option<Result<R, LockIoError>>>, blaze_own::SharedAlloc<'static>> =
-        blaze_own::Arc::new_in(Mutex::new(None), alloc);
+    let slot: blaze_own::Arc<AtomicSlot<Result<R, LockIoError>>, blaze_own::SharedAlloc<'static>> =
+        blaze_own::Arc::new_in(AtomicSlot::empty(), alloc);
 
     let root_w = blaze_own::Share::share(&lock.root_dir);
     let locked_w = blaze_own::Share::share(locked_fd);
@@ -2812,14 +3200,8 @@ where
     }
 
     loop {
-        {
-            let mut guard = match slot.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(res) = guard.take() {
-                return res.map_err(NativeLockErr::Driver);
-            }
+        if let Some(res) = slot.take() {
+            return res.map_err(NativeLockErr::Driver);
         }
         if let Err(stopped) = cx.stopped_by(cx.io().now()) {
             cancelled.store(true, Ordering::Release);

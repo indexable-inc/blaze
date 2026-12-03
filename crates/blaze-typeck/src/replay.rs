@@ -160,6 +160,9 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
         Question::AdtHeader(item) => {
             reads.adt_header(item)?;
         }
+        Question::ConstCall(callee) => {
+            reads.const_call(body.owner, callee)?;
+        }
     }
     Ok(Asked::Answered)
 }
