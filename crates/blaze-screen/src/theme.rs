@@ -200,29 +200,19 @@ impl ThemePreset {
         }
     }
 
-    /// Parses a preset name (case-insensitive ASCII; accepts common aliases such as
-    /// `"gruvbox-material"`, `"tokyo-night"`, `"catppuccin-mocha"`, `"monochrome"`).
+    /// Parses a canonical preset name (`"gruvbox"`, `"tokyo"`, `"catppuccin"`, `"nord"`, `"mono"`,
+    /// ASCII case-insensitive).
     pub fn parse(name: &str) -> Option<ThemePreset> {
         let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("gruvbox")
-            || trimmed.eq_ignore_ascii_case("gruvbox-material")
-            || trimmed.eq_ignore_ascii_case("gruvbox_material")
-        {
+        if trimmed.eq_ignore_ascii_case("gruvbox") {
             Some(ThemePreset::Gruvbox)
-        } else if trimmed.eq_ignore_ascii_case("tokyo")
-            || trimmed.eq_ignore_ascii_case("tokyo-night")
-            || trimmed.eq_ignore_ascii_case("tokyonight")
-            || trimmed.eq_ignore_ascii_case("tokyo_night")
-        {
+        } else if trimmed.eq_ignore_ascii_case("tokyo") {
             Some(ThemePreset::Tokyo)
-        } else if trimmed.eq_ignore_ascii_case("catppuccin")
-            || trimmed.eq_ignore_ascii_case("catppuccin-mocha")
-            || trimmed.eq_ignore_ascii_case("mocha")
-        {
+        } else if trimmed.eq_ignore_ascii_case("catppuccin") {
             Some(ThemePreset::Catppuccin)
         } else if trimmed.eq_ignore_ascii_case("nord") {
             Some(ThemePreset::Nord)
-        } else if trimmed.eq_ignore_ascii_case("mono") || trimmed.eq_ignore_ascii_case("monochrome") {
+        } else if trimmed.eq_ignore_ascii_case("mono") {
             Some(ThemePreset::Mono)
         } else {
             None
@@ -401,17 +391,19 @@ impl Theme {
 
     /// Applies simple TOML theme overrides (`preset = "gruvbox"` and `key = "#rrggbb"`).
     ///
+    /// Resolves any `preset` entry before applying individual color overrides so field order does
+    /// not matter, and updates `self` atomically only when the whole document parses cleanly.
     /// Accepts comments (`# ...`) and optional `[theme]` / `[hud]` section headers. Returns a
     /// typed [`ThemeParseError`] naming the 1-based line on malformed lines, unknown keys,
     /// unknown presets, or invalid hex colors.
     pub fn apply_toml(&mut self, src: &str) -> Result<(), ThemeParseError> {
+        let mut next = *self;
+
+        // Pass 1: validate syntax and resolve any canonical `preset` setting first.
         for (idx, raw_line) in src.lines().enumerate() {
             let line_no = idx + 1;
             let stripped = strip_toml_comment(raw_line).trim();
-            if stripped.is_empty() {
-                continue;
-            }
-            if stripped.starts_with('[') && stripped.ends_with(']') {
+            if stripped.is_empty() || (stripped.starts_with('[') && stripped.ends_with(']')) {
                 continue;
             }
             let Some((raw_key, raw_val)) = stripped.split_once('=') else {
@@ -421,33 +413,51 @@ impl Theme {
             let val = unquote_toml_str(raw_val.trim())
                 .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidValue })?;
 
-            if key == "preset" || key == "base" || key == "theme" {
+            if key == "preset" {
                 let preset = ThemePreset::parse(val)
                     .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::UnknownPreset })?;
-                *self = preset.theme();
+                next = preset.theme();
+            }
+        }
+
+        // Pass 2: apply canonical color overrides on top of the resolved base preset.
+        for (idx, raw_line) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let stripped = strip_toml_comment(raw_line).trim();
+            if stripped.is_empty() || (stripped.starts_with('[') && stripped.ends_with(']')) {
                 continue;
             }
-
+            let Some((raw_key, raw_val)) = stripped.split_once('=') else {
+                return Err(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::ExpectedEquals });
+            };
+            let key = raw_key.trim();
+            if key == "preset" {
+                continue;
+            }
+            let val = unquote_toml_str(raw_val.trim())
+                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidValue })?;
             let rgb = Rgb::from_hex(val)
                 .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidHex })?;
             match key {
-                "track" | "bg_track" => self.track = rgb,
-                "border" | "hairline" => self.border = rgb,
-                "text" | "fg" => self.text = rgb,
-                "muted" | "dim" => self.muted = rgb,
-                "accent" => self.accent = rgb,
-                "accent_alt" | "opt" => self.accent_alt = rgb,
-                "ok" | "running" => self.ok = rgb,
-                "thermal_low" | "low" => self.thermal_low = rgb,
-                "thermal_mid" | "mid" => self.thermal_mid = rgb,
-                "thermal_high" | "high" => self.thermal_high = rgb,
-                "thermal_peak" | "peak" => self.thermal_peak = rgb,
+                "track" => next.track = rgb,
+                "border" => next.border = rgb,
+                "text" => next.text = rgb,
+                "muted" => next.muted = rgb,
+                "accent" => next.accent = rgb,
+                "accent_alt" => next.accent_alt = rgb,
+                "ok" => next.ok = rgb,
+                "thermal_low" => next.thermal_low = rgb,
+                "thermal_mid" => next.thermal_mid = rgb,
+                "thermal_high" => next.thermal_high = rgb,
+                "thermal_peak" => next.thermal_peak = rgb,
                 _ => {
                     return Err(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::UnknownKey });
                 }
             }
-            self.mono = false;
+            next.mono = false;
         }
+
+        *self = next;
         Ok(())
     }
 
@@ -646,18 +656,19 @@ mod tests {
         for preset in ThemePreset::ALL {
             assert_eq!(ThemePreset::parse(preset.name()), Some(preset));
         }
-        assert_eq!(ThemePreset::parse("TOKYONIGHT"), Some(ThemePreset::Tokyo));
-        assert_eq!(ThemePreset::parse("gruvbox-material"), Some(ThemePreset::Gruvbox));
+        assert_eq!(ThemePreset::parse("TOKYO"), Some(ThemePreset::Tokyo));
+        assert_eq!(ThemePreset::parse("gruvbox-material"), None);
+        assert_eq!(ThemePreset::parse("tokyonight"), None);
         assert_eq!(ThemePreset::parse("unknown"), None);
 
         let mut theme = Theme::GRUVBOX;
         theme
             .apply_toml(
                 r##"
-                # User overrides
+                # User overrides (order-independent relative to `preset`)
                 [theme]
-                preset = "nord"
                 accent = "#7daea3" # inline comment after hex string
+                preset = "nord"
                 thermal_peak = "#ff5555"
                 "##,
             )

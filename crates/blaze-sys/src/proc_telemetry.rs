@@ -139,14 +139,10 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
         let (phys_footprint_bytes, status_threads) =
             parse_linux_proc_pid_status(data_buf.get(..status_len).unwrap_or(&[]));
 
-        let (disk_read_bytes, disk_write_bytes) = match format_proc_path(pid as u32, b"io", &mut path_buf)
-            .and_then(|io_path| read_proc_file(io_path, &mut data_buf))
-        {
-            Ok(io_len) => parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[])),
-            // Hardened kernels restrict `/proc/<pid>/io` with EACCES/EPERM; preserve CPU/mem/threads.
-            Err(Errno::Acces | Errno::Perm) => (0, 0),
-            Err(err) => return Err(err),
-        };
+        let io_path = format_proc_path(pid as u32, b"io", &mut path_buf)?;
+        let io_len = read_proc_file(io_path, &mut data_buf)?;
+        let (disk_read_bytes, disk_write_bytes) =
+            parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[]));
 
         let threads = if status_threads > 0 { status_threads } else { stat_threads };
         Ok(ProcTelemetry {

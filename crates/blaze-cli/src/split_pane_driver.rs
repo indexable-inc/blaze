@@ -139,8 +139,8 @@ impl HudTelemetrySampler {
         }
     }
 
-    /// Captures initial baseline counters for `child_pid` right after spawn so the first dock
-    /// redraw at 150 ms immediately displays live CPU & disk I/O deltas.
+    /// Records `child_pid` so the first `poll_sample(now_ms)` initializes baseline counters and
+    /// timestamps in the polling clock's own epoch (avoiding any startup-skew throughput spike).
     fn attach_child(&mut self, pid: u32) {
         let Ok(raw_pid) = i32::try_from(pid) else {
             return;
@@ -149,16 +149,9 @@ impl HudTelemetrySampler {
             return;
         }
         self.child_pid = Some(raw_pid);
-        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut self.prev_cores)
-            && n > 0
-        {
-            self.prev_core_count = n;
-            self.has_prev_cores = true;
-        }
-        if let Ok(proc_snap) = blaze_sys::sample_proc_telemetry(raw_pid) {
-            self.prev_proc = Some(proc_snap);
-            self.last_sample_ms = Some(0);
-        }
+        self.prev_proc = None;
+        self.has_prev_cores = false;
+        self.last_sample_ms = None;
     }
 
     /// Samples host per-core CPU deltas and child process footprint/CPU/I/O/threads when at least
