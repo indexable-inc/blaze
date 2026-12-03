@@ -1406,3 +1406,445 @@ fn emit_wgsl_omits_unused_gpu_sizes_and_emits_when_referenced() {
     emit_wgsl_pipeline(&mod_ref, &mut w2p).expect("wgsl pipeline fits");
     assert!(w2p.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;"));
 }
+
+// ---------------------------------------------------------------------------
+// Unified Compute Tests: Layout/Swizzle/BankProof/AsyncDMA, Multi-Vendor
+// Schedule Verification, Monoid Tree Reduction, Worklist, and FlashAttention
+// ---------------------------------------------------------------------------
+
+#[test]
+fn layout_swizzle_bank_conflicts_and_async_dma_round_trip() {
+    // 1. Sealed address-space markers.
+    assert_eq!(Global::KIND, SpaceKind::Global);
+    assert_eq!(Shared::KIND, SpaceKind::Shared);
+    assert_eq!(TensorMem::KIND, SpaceKind::TensorMem);
+    assert_eq!(Reg::KIND, SpaceKind::Reg);
+    assert_eq!((Global::NAME, Shared::NAME, TensorMem::NAME, Reg::NAME), ("global", "shared", "tmem", "reg"));
+
+    // 2. Row-major vs col-major, transpose, and bounds checks.
+    let rm = Layout::row_major(4, 8);
+    assert_eq!(rm.span_elems(), 32);
+    assert_eq!(rm.offset(2, 5), Some(21));
+    assert_eq!(rm.offset(4, 0), None);
+    assert_eq!(rm.offset(0, 8), None);
+
+    let cm = Layout::col_major(4, 8);
+    assert_eq!(cm.span_elems(), 32);
+    assert_eq!(cm.offset(2, 5), Some(22));
+
+    let rm_t = rm.transpose();
+    assert_eq!((rm_t.rows, rm_t.cols), (8, 4));
+    for r in 0..4 {
+        for c in 0..8 {
+            assert_eq!(rm_t.offset(c, r), rm.offset(r, c));
+        }
+    }
+
+    // 3. Naive 32x32 row-major tile: 1-way on rows, 32-way bank conflict on columns.
+    let naive32 = Layout::row_major(32, 32);
+    assert!(crate::check_bank_conflicts(naive32, 4, AccessAxis::Row, BankConfig::NVIDIA_32).is_ok());
+    assert!(crate::check_bank_conflicts(naive32, 4, AccessAxis::Row, BankConfig::AMD_32).is_ok());
+    assert!(crate::check_bank_conflicts(naive32, 4, AccessAxis::Row, BankConfig::APPLE_32).is_ok());
+    assert_eq!(
+        crate::check_bank_conflicts(naive32, 4, AccessAxis::Col, BankConfig::NVIDIA_32),
+        Err(crate::BankConflict { access_axis: AccessAxis::Col, worst_way: 32, bank: 0 })
+    );
+
+    // 4. XOR swizzle (5, 0, 5) proves BOTH row and column accesses 1-way conflict-free at compile time!
+    const SWIZZLED32: Layout = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
+    const ROW_PROOF: crate::ConflictFreeProof =
+        match crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Row, BankConfig::NVIDIA_32) {
+            Ok(proof) => proof,
+            Err(_) => panic!("swizzled 32x32 row access must be conflict-free"),
+        };
+    const COL_PROOF: crate::ConflictFreeProof =
+        match crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Col, BankConfig::NVIDIA_32) {
+            Ok(proof) => proof,
+            Err(_) => panic!("swizzled 32x32 col access must be conflict-free"),
+        };
+    assert_eq!(ROW_PROOF, COL_PROOF);
+    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Row, BankConfig::AMD_32).is_ok());
+    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Col, BankConfig::AMD_32).is_ok());
+    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Row, BankConfig::APPLE_32).is_ok());
+    assert!(crate::check_bank_conflicts(SWIZZLED32, 4, AccessAxis::Col, BankConfig::APPLE_32).is_ok());
+
+    // Swizzle is a strict bijection on 0..1024.
+    assert_eq!(SWIZZLED32.span_elems(), 1024);
+    let mut seen = [false; 1024];
+    for r in 0..32 {
+        for c in 0..32 {
+            let off = SWIZZLED32.offset(r, c).expect("in bounds");
+            assert!(!seen[off], "swizzle collision at ({r}, {c}) -> {off}");
+            seen[off] = true;
+        }
+    }
+
+    // 5. Typed TileView and linear AsyncCopyToken::wait() round-trip into Shared space.
+    let mut src = [0u32; 1024];
+    for r in 0..32u32 {
+        for c in 0..32u32 {
+            src[(r * 32 + c) as usize] = r * 100 + c;
+        }
+    }
+    let g_view = TileView::<u32, Global>::new(&src, naive32).expect("global tile view");
+    assert_eq!(g_view.space(), SpaceKind::Global);
+    assert_eq!(g_view.get(7, 13), Some(&713));
+    assert_eq!(g_view.transpose().get(13, 7), Some(&713));
+
+    let mut smem = [0u32; 1024];
+    let tok = crate::start_async_copy(&src, &mut smem, SWIZZLED32, 2).expect("async copy starts");
+    assert_eq!(tok.stage(), 2);
+    assert_eq!(tok.layout(), SWIZZLED32);
+    let s_view: TileView<'_, u32, Shared> = tok.wait();
+    assert_eq!(s_view.space(), SpaceKind::Shared);
+    assert_eq!((s_view.rows(), s_view.cols()), (32, 32));
+    for r in 0..32u32 {
+        for c in 0..32u32 {
+            assert_eq!(s_view.get(r, c), Some(&(r * 100 + c)));
+        }
+    }
+    // Verify backing shared buffer actually holds the XOR-swizzled element: (1, 0) -> 32 ^ 1 = 33.
+    assert_eq!(s_view.as_slice()[33], 100);
+
+    // Undersized buffers fail cleanly with None.
+    let mut tiny = [0u32; 16];
+    assert!(crate::start_async_copy(&src, &mut tiny, SWIZZLED32, 0).is_none());
+    assert!(TileView::<u32, Shared>::new(&tiny, SWIZZLED32).is_none());
+}
+
+#[test]
+fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
+    // 1. NVIDIA SM90 (Hopper): FP16 128x128x64, 3-stage TMA + warp specialization + 128B swizzle.
+    let sm90_sched = Schedule {
+        tile_m: 128,
+        tile_n: 128,
+        tile_k: 64,
+        elem_bytes: 2,
+        pipeline_stages: 3,
+        async_copy: true,
+        producer_warpgroups: 1,
+        consumer_warpgroups: 2,
+        vector_width: 8,
+        swizzle: Swizzle::xor(5, 1, 5),
+        goal: OptGoal::MaxThroughput,
+    };
+    let v_sm90 = crate::verify_schedule(sm90_sched, &TargetModel::NVIDIA_SM90).expect("SM90 schedule valid");
+    assert_eq!(v_sm90.target(), "nvidia-sm90");
+    assert_eq!(v_sm90.shared_bytes_used(), 98_304);
+    assert_eq!(v_sm90.total_threads(), 384);
+    assert_eq!(v_sm90.schedule(), sm90_sched);
+
+    // 2. NVIDIA SM100 (Blackwell): FP16 256x128x64, 3-stage TMA + warp specialization.
+    let sm100_sched = Schedule { tile_m: 256, ..sm90_sched };
+    let v_sm100 = crate::verify_schedule(sm100_sched, &TargetModel::NVIDIA_SM100).expect("SM100 schedule valid");
+    assert_eq!(v_sm100.target(), "nvidia-sm100");
+    assert_eq!(v_sm100.shared_bytes_used(), 147_456);
+    assert_eq!(v_sm100.total_threads(), 384);
+    assert_eq!(TargetModel::NVIDIA_SM100.tensor_mem_bytes, 256 * 1024);
+
+    // 3. AMD CDNA3 (MI300X): Wave64, FP32 64x64x32, 2-stage LDS async copy, no warp specialization.
+    let cdna3_sched = Schedule {
+        tile_m: 64,
+        tile_n: 64,
+        tile_k: 32,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: true,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 2,
+        vector_width: 4,
+        swizzle: Swizzle::xor(5, 0, 5),
+        goal: OptGoal::MaxThroughput,
+    };
+    let v_cdna3 = crate::verify_schedule(cdna3_sched, &TargetModel::AMD_CDNA3).expect("CDNA3 schedule valid");
+    assert_eq!(v_cdna3.target(), "amd-cdna3");
+    assert_eq!(v_cdna3.shared_bytes_used(), 32_768);
+    assert_eq!(v_cdna3.total_threads(), 512);
+
+    // 4. Apple M4: FP32 32x32x32, 2-stage threadgroup SRAM (16 KiB <= 32 KiB), swizzled.
+    let apple_sched = Schedule {
+        tile_m: 32,
+        tile_n: 32,
+        tile_k: 32,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: false,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 2,
+        vector_width: 4,
+        swizzle: Swizzle::xor(5, 0, 5),
+        goal: OptGoal::MinEnergy,
+    };
+    let v_apple = crate::verify_schedule(apple_sched, &TargetModel::APPLE_M4).expect("Apple M4 schedule valid");
+    assert_eq!(v_apple.target(), "apple-m4");
+    assert_eq!(v_apple.shared_bytes_used(), 16_384);
+    assert_eq!(v_apple.total_threads(), 256);
+
+    // 5. CPU NEON + SME: FP32 32x32x16, L1 working set without SRAM banks.
+    let cpu_sched = Schedule {
+        tile_m: 32,
+        tile_n: 32,
+        tile_k: 16,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: false,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 2,
+        vector_width: 4,
+        swizzle: Swizzle::NONE,
+        goal: OptGoal::MinLatency,
+    };
+    let v_cpu = crate::verify_schedule(cpu_sched, &TargetModel::CPU_NEON_SME).expect("CPU NEON/SME schedule valid");
+    assert_eq!(v_cpu.target(), "cpu-neon-sme");
+    assert_eq!(v_cpu.shared_bytes_used(), 8_192);
+    assert_eq!(v_cpu.total_threads(), 128);
+    assert_eq!(TargetModel::CPU_NEON_SME.vendor, Vendor::Cpu);
+
+    // 6. Typed error rejections.
+    assert_eq!(
+        crate::verify_schedule(Schedule { tile_m: 0, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::ZeroTileDim)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { pipeline_stages: 0, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::InvalidPipelineStages)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { async_copy: true, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::AsyncCopyUnsupported)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { producer_warpgroups: 1, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::WarpSpecializationUnsupported)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { producer_warpgroups: 1, ..cpu_sched }, &TargetModel::CPU_NEON_SME),
+        Err(crate::ScheduleError::WarpSpecializationUnsupported)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { consumer_warpgroups: 9, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::ExceedsMaxThreads { requested: 1152, max: 1024 })
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { tile_m: 30, tile_n: 30, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::UnalignedToWarp)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { consumer_warpgroups: 0, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::UnalignedToWarp)
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { pipeline_stages: 6, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::SharedMemExceeded { required: 49_152, available: 32_768 })
+    );
+    assert_eq!(
+        crate::verify_schedule(Schedule { swizzle: Swizzle::NONE, ..apple_sched }, &TargetModel::APPLE_M4),
+        Err(crate::ScheduleError::BankConflict(crate::BankConflict {
+            access_axis: AccessAxis::Col,
+            worst_way: 32,
+            bank: 0,
+        }))
+    );
+}
+
+#[test]
+fn worklist_monoid_reduction_and_ray_bounce_simulation() {
+    // 1. Monoid identities & reduce_tree vs reduce_seq across multiple lengths.
+    assert_eq!(crate::reduce_tree::<AddF32>(&[]), AddF32(0.0));
+    assert_eq!(crate::reduce_tree::<MinF32>(&[]), MinF32(f32::INFINITY));
+    assert_eq!(crate::reduce_tree::<MaxF32>(&[]), MaxF32(f32::NEG_INFINITY));
+    assert_eq!(crate::reduce_tree::<AddU32>(&[]), AddU32(0));
+
+    let mut u_vals = [AddU32(0); 65];
+    let mut f_vals = [AddF32(0.0); 65];
+    let mut min_vals = [MinF32(0.0); 65];
+    let mut max_vals = [MaxF32(0.0); 65];
+    for i in 0..65usize {
+        let v = ((i as u32).wrapping_mul(37).wrapping_add(11)) % 100;
+        let fv = (v as f32) * 0.25 - 10.0;
+        u_vals[i] = AddU32(v);
+        f_vals[i] = AddF32(fv);
+        min_vals[i] = MinF32(fv);
+        max_vals[i] = MaxF32(fv);
+    }
+
+    for len in [1usize, 2, 3, 4, 5, 7, 8, 13, 32, 65] {
+        assert_eq!(crate::reduce_tree(&u_vals[..len]), crate::reduce_seq(&u_vals[..len]));
+        assert_eq!(crate::reduce_tree(&min_vals[..len]), crate::reduce_seq(&min_vals[..len]));
+        assert_eq!(crate::reduce_tree(&max_vals[..len]), crate::reduce_seq(&max_vals[..len]));
+        let t_sum = crate::reduce_tree(&f_vals[..len]).0;
+        let s_sum = crate::reduce_seq(&f_vals[..len]).0;
+        assert!((t_sum - s_sum).abs() < 1e-5, "len={len}: tree={t_sum} vs seq={s_sum}");
+    }
+
+    // Non-commutative monoid (2x2 matrix product) proves reduce_tree preserves operand order!
+    #[derive(Copy, Clone, Debug)]
+    struct Mat2Mul(Mat2);
+    impl Monoid for Mat2Mul {
+        fn identity() -> Self {
+            Self(Mat2::IDENTITY)
+        }
+        fn combine(a: Self, b: Self) -> Self {
+            Self(a.0 * b.0)
+        }
+    }
+    let mats = [
+        Mat2Mul(Mat2::from_cols(vec2(1.0, 2.0), vec2(3.0, 4.0))),
+        Mat2Mul(Mat2::from_cols(vec2(0.5, -1.0), vec2(2.0, 1.5))),
+        Mat2Mul(Mat2::from_cols(vec2(2.0, 0.0), vec2(-0.5, 1.0))),
+        Mat2Mul(Mat2::from_cols(vec2(1.0, -0.5), vec2(0.25, 2.0))),
+        Mat2Mul(Mat2::from_cols(vec2(-1.0, 1.0), vec2(1.0, 0.5))),
+    ];
+    let mt = crate::reduce_tree(&mats).0;
+    let ms = crate::reduce_seq(&mats).0;
+    assert!((mt.cols[0] - ms.cols[0]).length() < 1e-5);
+    assert!((mt.cols[1] - ms.cols[1]).length() < 1e-5);
+
+    // 2. Bounded Worklist push/pop/compact_in_place.
+    let mut wl = Worklist::<u32, 4>::new();
+    assert!(wl.is_empty());
+    assert_eq!(wl.remaining(), 4);
+    for x in 1..=4u32 {
+        assert_eq!(wl.push(x), Ok(()));
+    }
+    assert_eq!(wl.push(5), Err(crate::WorklistFull));
+    assert_eq!(wl.compact_in_place(|x| x.is_multiple_of(2)), 2);
+    assert_eq!(wl.len(), 2);
+    assert_eq!(wl.remaining(), 2);
+    assert_eq!(wl.pop(), Some(4));
+    assert_eq!(wl.pop(), Some(2));
+    assert_eq!(wl.pop(), None);
+
+    // 3. Multi-wave ray-bounce wavefront simulation with exact wave stats & cap handling.
+    #[derive(Copy, Clone)]
+    struct BounceRay {
+        depth: u8,
+        energy: f32,
+    }
+    let primary = [BounceRay { depth: 0, energy: 1.0 }; 4];
+
+    // Uncapped (CAP=32): wave 1 processes 4 (spawns 8), wave 2 processes 8 (spawns 16), wave 3 processes 16.
+    let mut total_energy = 0.0f32;
+    let stats = crate::run_worklist::<BounceRay, 32, _>(&primary, 8, |ray, spawn| {
+        total_energy += ray.energy;
+        if ray.depth < 2 {
+            let child = BounceRay { depth: ray.depth + 1, energy: ray.energy * 0.5 };
+            assert!(spawn(child));
+            assert!(spawn(child));
+        }
+    });
+    assert_eq!(stats, WorklistStats { processed: 28, spawned: 24, waves: 3, dropped_on_cap: 0 });
+    assert!((total_energy - 12.0).abs() < 1e-6);
+
+    // Capped (CAP=6): wave 1 spawns 6/8 (drops 2), wave 2 spawns 6/12 (drops 6), wave 3 processes 6.
+    let capped = crate::run_worklist::<BounceRay, 6, _>(&primary, 8, |ray, spawn| {
+        if ray.depth < 2 {
+            let child = BounceRay { depth: ray.depth + 1, energy: ray.energy * 0.5 };
+            let _ = spawn(child);
+            let _ = spawn(child);
+        }
+    });
+    assert_eq!(capped, WorklistStats { processed: 16, spawned: 12, waves: 3, dropped_on_cap: 8 });
+
+    // Wave limit (max_waves=2) bounds execution cleanly without unbounded recursion.
+    let bounded = crate::run_worklist::<BounceRay, 32, _>(&primary, 2, |ray, spawn| {
+        if ray.depth < 2 {
+            let child = BounceRay { depth: ray.depth + 1, energy: ray.energy * 0.5 };
+            let _ = spawn(child);
+            let _ = spawn(child);
+        }
+    });
+    assert_eq!(bounded, WorklistStats { processed: 12, spawned: 24, waves: 2, dropped_on_cap: 0 });
+}
+
+#[test]
+fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() {
+    // Deterministic pseudo-random filler in [-2.0, 2.0] (zero heap allocation).
+    fn fill_deterministic(buf: &mut [f32], mut seed: u32) {
+        for slot in buf.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = ((seed >> 8) as f32) / ((1u32 << 24) as f32);
+            *slot = unit * 4.0 - 2.0;
+        }
+    }
+
+    // Case 1: Square self-attention (seq_q=16, seq_kv=16, head_dim=8), causal & non-causal,
+    // across exact, non-dividing, and oversized tile sizes `bc`.
+    let (seq_q, seq_kv, head_dim) = (16usize, 16usize, 8usize);
+    let mut q = [0.0f32; 16 * 8];
+    let mut k = [0.0f32; 16 * 8];
+    let mut v = [0.0f32; 16 * 8];
+    fill_deterministic(&mut q, 0x1234_5678);
+    fill_deterministic(&mut k, 0x9abc_def0);
+    fill_deterministic(&mut v, 0x0fed_cba9);
+    let scale = 1.0 / sqrt(head_dim as f32);
+
+    for causal in [false, true] {
+        let mut naive_out = [0.0f32; 16 * 8];
+        crate::naive_attention_f32(&q, &k, &v, &mut naive_out, seq_q, seq_kv, head_dim, scale, causal)
+            .expect("naive attention succeeds");
+
+        for bc in [1usize, 2, 3, 4, 5, 7, 8, 16, 32] {
+            let mut flash_out = [0.0f32; 16 * 8];
+            crate::flash_attention_f32(&q, &k, &v, &mut flash_out, seq_q, seq_kv, head_dim, scale, causal, bc)
+                .expect("flash attention succeeds");
+
+            for (idx, (&got, &want)) in flash_out.iter().zip(naive_out.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "self-attn mismatch causal={causal} bc={bc} idx={idx}: flash={got} naive={want}"
+                );
+            }
+        }
+    }
+
+    // Case 2: Rectangular cross-attention (seq_q=11, seq_kv=19, head_dim=6).
+    let (rq, rkv, rd) = (11usize, 19usize, 6usize);
+    let mut qr = [0.0f32; 11 * 6];
+    let mut kr = [0.0f32; 19 * 6];
+    let mut vr = [0.0f32; 19 * 6];
+    fill_deterministic(&mut qr, 0x55aa_1122);
+    fill_deterministic(&mut kr, 0x3344_7788);
+    fill_deterministic(&mut vr, 0xdead_beef);
+    let rscale = 1.0 / sqrt(rd as f32);
+
+    for causal in [false, true] {
+        let mut naive_r = [0.0f32; 11 * 6];
+        crate::naive_attention_f32(&qr, &kr, &vr, &mut naive_r, rq, rkv, rd, rscale, causal)
+            .expect("naive cross-attn succeeds");
+
+        for bc in [1usize, 3, 4, 7, 19] {
+            let mut flash_r = [0.0f32; 11 * 6];
+            crate::flash_attention_f32(&qr, &kr, &vr, &mut flash_r, rq, rkv, rd, rscale, causal, bc)
+                .expect("flash cross-attn succeeds");
+            for (idx, (&got, &want)) in flash_r.iter().zip(naive_r.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "cross-attn mismatch causal={causal} bc={bc} idx={idx}: flash={got} naive={want}"
+                );
+            }
+        }
+    }
+
+    // Case 3: Large logits (scale = 5.0) stress online-softmax rescaling without NaN/Inf.
+    let mut naive_hi = [0.0f32; 16 * 8];
+    let mut flash_hi = [0.0f32; 16 * 8];
+    crate::naive_attention_f32(&q, &k, &v, &mut naive_hi, seq_q, seq_kv, head_dim, 5.0, false)
+        .expect("naive high-logit");
+    crate::flash_attention_f32(&q, &k, &v, &mut flash_hi, seq_q, seq_kv, head_dim, 5.0, false, 3)
+        .expect("flash high-logit");
+    for (&got, &want) in flash_hi.iter().zip(naive_hi.iter()) {
+        assert!(got.is_finite() && (got - want).abs() < 1e-5, "high-logit flash={got} naive={want}");
+    }
+
+    // Case 4: Typed validation errors.
+    let mut dummy = [0.0f32; 4];
+    assert_eq!(
+        crate::flash_attention_f32(&q, &k, &v, &mut flash_hi, seq_q, seq_kv, head_dim, scale, false, 0),
+        Err(crate::AttentionError::ZeroTileSize)
+    );
+    assert_eq!(
+        crate::flash_attention_f32(&q, &k, &v, &mut dummy, seq_q, seq_kv, head_dim, scale, false, 4),
+        Err(crate::AttentionError::BufferTooSmall { name: "out", required: 128, actual: 4 })
+    );
+}

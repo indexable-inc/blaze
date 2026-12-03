@@ -446,6 +446,30 @@ pub enum Rule {
     /// Temporary `.collect()` immediately followed by `.into_iter()` / `.iter()` / `.iter_mut()`:
     /// `blaze::collect_then_iter`, rules/collect_then_iter.rs.
     CollectThenIter = 78,
+    /// Sequential float accumulation (`let mut acc = 0.0; for/while { acc += ...; }`) that
+    /// serializes IEEE-754 addition and blocks SIMD/GPU tree reductions:
+    /// `blaze::sequential_float_accum`, rules/sequential_float_accum.rs.
+    SequentialFloatAccum = 79,
+    /// Leading function-entry guard `assert!(param > 0)` / `!= 0` / `< bound` / `<= bound` where a
+    /// refinement/pattern type or `where const { ... }` moves the check to compile time:
+    /// `blaze::assert_instead_of_refinement`, rules/assert_instead_of_refinement.rs.
+    AssertInsteadOfRefinement = 80,
+    /// Raw GPU thread-index stride arithmetic (`global().x * ... + ...`, `thread_id * ...`) or raw
+    /// `workgroup_barrier()` inside `#[gpu::kernel]` / `Thread`-taking functions:
+    /// `blaze::raw_thread_math`, rules/raw_thread_math.rs.
+    RawThreadMath = 81,
+    /// Unbounded/data-dependent `while` or `loop` inside `#[gpu::kernel]` / `#[gpu::fragment]`
+    /// causing warp/wavefront divergence: `blaze::branch_divergent_inner_loop`,
+    /// rules/branch_divergent_inner_loop.rs.
+    BranchDivergentInnerLoop = 82,
+    /// Dynamic dispatch (`&dyn`, `&mut dyn`, `&uniq dyn`, `Box<dyn>`) used/called inside a runtime
+    /// loop or GPU shader (`#[gpu::kernel]`/`#[gpu::fragment]`/`#[gpu::vertex]`):
+    /// `blaze::dyn_dispatch_in_hot_loop`, rules/dyn_dispatch_in_hot_loop.rs.
+    DynDispatchInHotLoop = 83,
+    /// Single-field Array-of-Structs traversal (`for item in slice.iter()` / `&slice` touching only
+    /// 1 distinct `.field`) where `bstd::soa` / `bstd::rows` columnar storage improves cache density
+    /// and GPU coalescing: `blaze::aos_hot_traversal`, rules/aos_hot_traversal.rs.
+    AosHotTraversal = 84,
 }
 
 impl Rule {
@@ -996,6 +1020,12 @@ pub enum Template {
     ZipTruncating = 1076,
     CompileInLoop = 1077,
     CollectThenIter = 1078,
+    SequentialFloatAccum = 1079,
+    AssertInsteadOfRefinement = 1080,
+    RawThreadMath = 1081,
+    BranchDivergentInnerLoop = 1082,
+    DynDispatchInHotLoop = 1083,
+    AosHotTraversal = 1084,
 }
 
 impl Template {
