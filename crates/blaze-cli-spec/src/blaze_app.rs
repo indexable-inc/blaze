@@ -1249,6 +1249,12 @@ const DEPLOY_OPTS: &[OptSpec<'static>] = &[
         help: "Target deployment base domain (defaults to `app.ix.dev`)",
         ..
     },
+    OptSpec {
+        long: "token",
+        value_name: "TOKEN",
+        help: "Bearer auth token for deploy server (defaults to `$BLAZE_DEPLOY_TOKEN`)",
+        ..
+    },
 ];
 
 const DEPLOY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
@@ -1261,7 +1267,7 @@ const DEPLOY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
 const DEPLOY_CMD: CommandSpec<'static> = CommandSpec {
     name: "deploy",
     about: "Sync content-addressed source blobs and deploy via server-side proof-carrying build & hot-swap",
-    usage_args: "[path] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--dry-run]",
+    usage_args: "[path] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--token <token>] [--dry-run]",
     flags: DEPLOY_FLAGS,
     opts: DEPLOY_OPTS,
     positionals: DEPLOY_POSITIONALS,
@@ -2093,6 +2099,7 @@ mod tests {
         assert_eq!(bare.opt("app"), None);
         assert_eq!(bare.opt("server"), None);
         assert_eq!(bare.opt("domain"), None);
+        assert!(bare.opt("token").is_none());
         assert!(!bare.flag("dry-run"));
 
         let Ok(ParseOutcome::Matched(full)) = parse_in(
@@ -2106,6 +2113,8 @@ mod tests {
                 "http://127.0.0.1:9090",
                 "--domain",
                 "staging.ix.dev",
+                "--token",
+                "tok-test-secret",
                 "--dry-run",
             ],
             alloc,
@@ -2116,6 +2125,7 @@ mod tests {
         assert_eq!(full.opt("app"), Some("payments"));
         assert_eq!(full.opt("server"), Some("http://127.0.0.1:9090"));
         assert_eq!(full.opt("domain"), Some("staging.ix.dev"));
+        assert!(full.opt("token") == Some("tok-test-secret"));
         assert!(full.flag("dry-run"));
 
         assert!(matches!(
@@ -2128,6 +2138,7 @@ mod tests {
         assert!(help.as_str().contains("--app <NAME>"));
         assert!(help.as_str().contains("--server <URL>"));
         assert!(help.as_str().contains("--domain <DOMAIN>"));
+        assert!(help.as_str().contains("--token <TOKEN>"));
         assert!(help.as_str().contains("--dry-run"));
 
         let mut usage = String::new_in(alloc);
