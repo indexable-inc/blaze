@@ -30,8 +30,9 @@ time from an edit to its result, and execution at the hardware's floor.
   CDN/`path`/`height`).
 - **Before work:** **Root:** ONLY `invoke_subagent`/`send_message` (no read/edit/search/shell).
   **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in
-  `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md),
-  [README](docs/README.md), `.agents/skills/` (`authoring-prompts`, `releasing`).
+  `agents/feature-requests.md`; record lasting owner philosophy/direction insights in
+  [docs/philosophy.md](docs/philosophy.md) (crisp, non-redundant); ask if sandbox-blocked. Docs:
+  [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`.
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds;
   `blaze` builds all else (0 `rustc`/`cargo`). Tier 0: `#[blaze::reflect]` + `inline for` +
   `#[blaze::soa]` (0 proc macros). Tier 1: pure-Rust macros/`build.rs` in Lean-4 AArch64 SFI
