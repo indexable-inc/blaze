@@ -398,7 +398,7 @@ pub(crate) fn man(
         ));
     }
 
-    let source = bstd::mem::format_in!(frame, "blaze {}", crate::BLAZE_VERSION);
+    let source = bstd::mem::format_in!(frame, "blaze {}", crate::BLAZE_VERSION.trim());
     let opts = ManOptions {
         section: "1",
         date: "",

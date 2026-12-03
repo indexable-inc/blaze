@@ -23,7 +23,7 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use blaze_code::record::Symbol as CodeSymbol;
@@ -89,10 +89,10 @@ const SUITE_FRAME_HARD_RESET_AT: usize = 3 << 30;
 const SUITE_FRAME_KEEP: usize = 16 << 20;
 
 /// Virtual reservation for a Tier-1 worker's resettable per-function LIR/SOTA scratch frame.
-/// Untouched virtual pages cost zero RSS; 2 GiB matches `build/lto.rs::EXPORT_LTO_WORKER_FRAME`
+/// Untouched virtual pages cost zero RSS; 8 GiB matches `build/lto.rs::EXPORT_LTO_WORKER_FRAME`
 /// so large functions never exhaust bump space, while committed pages above `SCRATCH_TRIM_ABOVE`
 /// are trimmed back to `SCRATCH_TRIM_KEEP` after each function.
-const TIER1_LIR_SCRATCH_RESERVE: usize = 2 << 30;
+const TIER1_LIR_SCRATCH_RESERVE: usize = 8 << 30;
 
 // ---------------------------------------------------------------------------
 // THE ONE `Maker::of_start` site in `blaze-cli` (sealed via `PoolGrant`)
@@ -703,6 +703,14 @@ pub(crate) enum TierUpWork<'t, G> {
     },
 }
 
+/// Zero-frontend Tier-1 SOTA work item for [`CachedLirTierPool`] (`FromCachedLir` only).
+pub(crate) struct CachedLirWork<'t> {
+    pub slot: Slot,
+    pub symbol: [u8; 32],
+    pub base_key: [u8; 32],
+    pub blzlir_bytes: &'t [u8],
+}
+
 /// Completed Tier-1 SOTA tier-up outcome returned to the JIT coordinator.
 #[derive(Clone, Copy)]
 pub(crate) struct TierUpOutcome<'t> {
@@ -715,6 +723,9 @@ pub(crate) struct TierUpOutcome<'t> {
     /// Deterministic sorted `(callee_symbol, blzlir_digest)` pairs for every callee spliced into
     /// this SOTA record by `inline_guided_with_cache` (Rule 21 cache-key inputs).
     pub inlined_callees: &'t [([u8; 32], [u8; 32])],
+    /// `true` when cooperative shutdown interrupted SOTA codegen after `built_lir` was captured:
+    /// coordinator persists `built_lir` to CAS (`BLZLIR02`) without falsely marking `no_tierup`.
+    pub cancelled: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -993,6 +1004,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
     done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
     wake: Option<&WakePipe>,
+    stop: Option<&AtomicBool>,
     active_slots: Option<&ActiveWorkerSlots>,
     worker_frame: &'w Frame,
     carry: &mut Option<CompileRequest<S::Grant>>,
@@ -1001,6 +1013,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     enrich_refusals: bool,
     heap: &'static Heap,
 ) -> EpochEnd<CompileRequest<S::Grant>> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return EpochEnd::Done;
+    }
     let shared = heap.shared();
     let budget = source.epoch_budget();
     let worker_procs: &'w WorkerProcsClient<'w, 'w> =
@@ -1059,7 +1074,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     }
 
     loop {
-        if bstd::procs::CancelToken::active().is_cancelled() {
+        if bstd::procs::CancelToken::active().is_cancelled()
+            || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             return EpochEnd::Done;
         }
         let job = match carry.take() {
@@ -1069,6 +1086,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                 Err(_) => return EpochEnd::Done,
             },
         };
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return EpochEnd::Done;
+        }
         let last_tabled = job.order.tabled;
         scratch.clear();
         let was_warm = makes > 0;
@@ -1314,6 +1334,7 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
     jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
     done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
     wake: Option<&WakePipe>,
+    stop: Option<&AtomicBool>,
     active_slots: Option<&ActiveWorkerSlots>,
     collect_sizes: bool,
     enrich_refusals: bool,
@@ -1326,6 +1347,9 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
     let mut carry: Option<CompileRequest<S::Grant>> = None;
     let mut reset_at = budget.frame_headroom;
     loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         worker_frame.reset();
         worker_frame.trim(budget.frame_keep);
         match run_walk_worker_epoch(
@@ -1342,6 +1366,7 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
             jobs,
             done,
             wake,
+            stop,
             active_slots,
             &worker_frame,
             &mut carry,
@@ -1376,6 +1401,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
     done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
     wake: Option<&WakePipe>,
+    stop: Option<&AtomicBool>,
     out_local: &blaze_mem::ArenaLocal<'t>,
     blzlir_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
@@ -1385,6 +1411,10 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     reset_at: &mut usize,
     heap: &'static Heap,
 ) -> EpochEnd<TierUpWork<'t, S::Grant>> {
+    let is_stopped = || {
+        bstd::procs::CancelToken::active().is_cancelled()
+            || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
     let budget = source.epoch_budget();
     let tables = heap.alloc();
     // Lazily constructed on the FIRST `LowerAndOptimize` job of this epoch, then reused across
@@ -1395,7 +1425,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     let mut encoded_buf: AVec<'static, u8> = Vec::new_in(tables);
 
     loop {
-        if bstd::procs::CancelToken::active().is_cancelled() {
+        if is_stopped() {
             return EpochEnd::Done;
         }
         let job = match carry.take() {
@@ -1405,6 +1435,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                 Err(_) => return EpochEnd::Done,
             },
         };
+        if is_stopped() {
+            return EpochEnd::Done;
+        }
         match job {
             TierUpWork::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
                 if let Some(cache) = blzlir_cache {
@@ -1440,6 +1473,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             compiled,
                             built_lir: None,
                             inlined_callees,
+                            cancelled: false,
                         },
                     )
                     .is_err()
@@ -1466,6 +1500,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                 };
                 let was_warm = lowers > 0;
                 if maker_opt.is_none() {
+                    if is_stopped() {
+                        return EpochEnd::Done;
+                    }
                     let worker_procs: &'w WorkerProcsClient<'w, 'w> = names_frame.alloc(
                         procs_relay.client(relay_slot, wcx, clock, PROCS_WAIT, names_frame),
                     );
@@ -1504,6 +1541,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                         compiled: None,
                                         built_lir: None,
                                         inlined_callees: &[],
+                                        cancelled: false,
                                     },
                                 )
                                 .is_err()
@@ -1516,6 +1554,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             continue;
                         }
                     }
+                }
+                if is_stopped() {
+                    return EpochEnd::Done;
                 }
 
                 let outcome = {
@@ -1542,13 +1583,19 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             lir_scratch_frame,
                             &mut encoded_buf,
                         ) {
-                            return (None, None, &[][..]);
+                            return (None, None, &[][..], false);
                         }
                         let lir_bytes: &'t [u8] = out_local.alloc_slice_copy(encoded_buf.as_slice());
                         if let Some(cache) = blzlir_cache {
                             cache.insert(CodeSymbol(symbol), lir_bytes);
                         }
                         let built_lir = lir_cas_key.map(|k| (k, lir_bytes));
+                        // If the child already exited while `capture_built_lir_in` was running,
+                        // skip SOTA codegen immediately and still deliver `built_lir` (`BLZLIR02`)
+                        // with `cancelled: true` so the next run promotes via fast `FromCachedLir`.
+                        if is_stopped() {
+                            return (None, built_lir, &[][..], true);
+                        }
                         let (compiled, inlined_callees) = match compile_blzlir_to_sota_with_cache_in(
                             CodeSymbol(symbol),
                             lir_bytes,
@@ -1560,12 +1607,12 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
                             None => (None, &[][..]),
                         };
-                        (compiled, built_lir, inlined_callees)
+                        (compiled, built_lir, inlined_callees, false)
                     })
                 };
 
                 match outcome {
-                    Ok((compiled, built_lir, inlined_callees)) => {
+                    Ok((compiled, built_lir, inlined_callees, cancelled)) => {
                         lowers = lowers.saturating_add(1);
                         if lowers == 1 {
                             *reset_at = budget.first_make_reset_at(names_frame.used());
@@ -1581,6 +1628,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                     compiled,
                                     built_lir,
                                     inlined_callees,
+                                    cancelled,
                                 },
                             )
                             .is_err()
@@ -1589,6 +1637,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         }
                         if let Some(w) = wake {
                             w.notify();
+                        }
+                        if cancelled || is_stopped() {
+                            return EpochEnd::Done;
                         }
                         let (live_bodies, store_tys) = maker_opt
                             .as_ref()
@@ -1615,7 +1666,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                     }
                     Err(_panicked) => {
                         reset_and_trim_scratch(lir_scratch_frame);
-                        if was_warm {
+                        if was_warm && !is_stopped() {
                             return EpochEnd::Reset(Some(job));
                         }
                         if done_ch
@@ -1629,6 +1680,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                     compiled: None,
                                     built_lir: None,
                                     inlined_callees: &[],
+                                    cancelled: is_stopped(),
                                 },
                             )
                             .is_err()
@@ -1663,6 +1715,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
     done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
     wake: Option<&WakePipe>,
+    stop: Option<&AtomicBool>,
     tier_arena: &'t Arena,
     blzlir_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
@@ -1681,6 +1734,9 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     let mut carry: Option<TierUpWork<'t, S::Grant>> = None;
     let mut reset_at = budget.frame_headroom;
     loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         names_frame.reset();
         names_frame.trim(budget.frame_keep);
         reset_and_trim_scratch(&mut lir_scratch_frame);
@@ -1696,6 +1752,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
             inbox,
             done_ch,
             wake,
+            stop,
             &out_local,
             blzlir_cache,
             machine,
@@ -1707,6 +1764,88 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
         ) {
             EpochEnd::Done => return Ok(()),
             EpochEnd::Reset(next) => carry = next,
+        }
+    }
+}
+
+/// Zero-frontend Tier-1 SOTA worker loop for `BLZLIR02` CAS hits (`CachedLirTierPool`).
+///
+/// Compiles cached `BLZLIR02` payloads to SOTA machine code without touching `WorkerSource`,
+/// `SharedLazyFrontHandle`, `NamesRecords`, or `Maker`, keeping warm `Held::Today` runs 100% cold.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-frontend Tier-1 SOTA worker loop over channel, wake pipe, stop flag, arena, and cache"
+)]
+pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
+    worker: TierUpWorkerId,
+    wcx: &Cx,
+    inbox: &OwnedChan<CachedLirWork<'t>, SharedAlloc<'static>>,
+    done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    wake: Option<&WakePipe>,
+    stop: &AtomicBool,
+    tier_arena: &'t Arena,
+    blzlir_cache: Option<&BlzlirBodyCache>,
+    machine: ExportLtoMachine,
+) -> Result<(), core::convert::Infallible> {
+    let out_local = tier_arena.local();
+    let Ok(mut lir_scratch_frame) =
+        Frame::with_reserve(TIER1_LIR_SCRATCH_RESERVE, bstd::mem::Tag::Other)
+    else {
+        return Ok(());
+    };
+    loop {
+        if bstd::procs::CancelToken::active().is_cancelled() || stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let job = match inbox.recv(wcx) {
+            Ok(j) => j,
+            Err(_) => return Ok(()),
+        };
+        if bstd::procs::CancelToken::active().is_cancelled() || stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(cache) = blzlir_cache {
+            cache.insert(CodeSymbol(job.symbol), job.blzlir_bytes);
+        }
+        let sota = crate::work::unwinding(|| {
+            compile_blzlir_to_sota_with_cache_in(
+                CodeSymbol(job.symbol),
+                job.blzlir_bytes,
+                blzlir_cache,
+                machine,
+                &mut lir_scratch_frame,
+                &out_local,
+            )
+        })
+        .ok()
+        .flatten();
+        let (compiled, inlined_callees) = match sota {
+            Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
+            None => {
+                reset_and_trim_scratch(&mut lir_scratch_frame);
+                (None, &[][..])
+            }
+        };
+        if done_ch
+            .send(
+                wcx,
+                TierUpOutcome {
+                    worker,
+                    slot: job.slot,
+                    symbol: job.symbol,
+                    base_key: job.base_key,
+                    compiled,
+                    built_lir: None,
+                    inlined_callees,
+                    cancelled: false,
+                },
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
+        if let Some(w) = wake {
+            w.notify();
         }
     }
 }

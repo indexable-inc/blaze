@@ -24,7 +24,7 @@ on:
         default: true
         type: boolean
       bootstrap_linux_stage0:
-        description: "Temporary one-time Stage-0 -> Stage-1 Linux ARM64 bootstrap hop (removed after v0.20261202.1)"
+        description: "Temporary one-time Stage-0 -> Stage-1 Linux ARM64 bootstrap hop (removed after v0.2)"
         required: false
         default: false
         type: boolean
@@ -87,6 +87,10 @@ jobs:
           BOOTSTRAP_LINUX_STAGE0="false"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_BOOTSTRAP_LINUX_STAGE0:-false}" = "true" ]; then
             BOOTSTRAP_LINUX_STAGE0="true"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::release tag '$TAG' must match vMAJOR.MINOR[.PATCH] (e.g. v0.2, v0.2.1, v1.0, or canary v0.YYYYMMDD.N)" >&2
+            exit 1
           fi
           VER="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -227,16 +231,15 @@ jobs:
           else
             aot_flag="--release"
           fi
-          opt_args=()
-          if [ "$aot_flag" = "--aot-experimental" ] && blaze build --help 2>&1 | grep -q -- '--opt-all'; then
-            opt_args=(--opt-all)
-          fi
-          run_bounded 12000 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-cli --bin blaze -o target/release/blaze
+          # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
+          # release version (blaze does not expose ambient host env vars to `option_env!`).
+          printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
+          run_bounded 12000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
           # Reset incremental store between distinct binary roots to avoid cross-target read-list staleness.
           rm -rf "$HOME/.blaze/store" "$HOME/.blaze/v2/store"
           run_bounded 600 blaze warm-toolchain --offline
-          run_bounded 3600 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-          run_bounded 3600 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 3600 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
         run: |
           set -euo pipefail
@@ -251,7 +254,12 @@ jobs:
           chmod 644 "$NAME/toolchain/"*
           pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
           [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned" >&2; exit 1; }
-          "$NAME/blaze" --version
+          ver_line="$("$NAME/blaze" --version)"
+          echo "$ver_line"
+          case "$ver_line" in
+            "blaze ${BLAZE_RELEASE} "*) ;;
+            *) echo "::error::built blaze --version ($ver_line) does not match BLAZE_RELEASE (${BLAZE_RELEASE})" >&2; exit 1 ;;
+          esac
           "$NAME/blaze" toolchain
           if ! command -v xz >/dev/null 2>&1; then
             if command -v brew >/dev/null 2>&1; then
@@ -340,7 +348,7 @@ jobs:
               gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
             fi
           else
-            FLAGS=(--title "blaze $TAG" --notes "$NOTES")
+            FLAGS=(--title "blaze $TAG" --target "$GITHUB_SHA" --notes "$NOTES")
             if [ "$PROMOTE_STABLE" = "true" ]; then
               FLAGS+=(--latest)
             else

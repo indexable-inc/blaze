@@ -20,9 +20,9 @@ milestone numbers so users know *when* to re-try blaze and what unlocked.
 
 ### Current trajectory
 
-- **`0.1` (now):** Baseline early era (`0.1-dev` in `crates/blaze-cli/src/main.rs`).
-- **`0.2` (imminent):** Next big public release & X/HN launch — pairs the release tag `v0.2` with a
-  verified real-repo compatibility/speed scoreboard and split-screen demo.
+- **`0.1`:** Baseline early era.
+- **`0.2` (current):** First semantic public milestone drop (`v0.2`) — pairs the release tag `v0.2`
+  with a verified real-repo compatibility/speed scoreboard and split-screen demo.
 - **`0.3`, `0.4`, … → `1.0`:** Keep shipping fast `0.x` drops as major unlocks land; promote to
   `1.0` once the core drop-in experience has few bugs (do not wait for every moonshot feature, and
   do not burn `1.0` before random real Cargo workspaces build cleanly on the first try).
@@ -31,8 +31,10 @@ milestone numbers so users know *when* to re-try blaze and what unlocked.
 
 1. **Smoke the exact tree** (`landing` skill, rule 68) on the Mac and verify the real-project smoke
    corpus (`docs/release.md#the-smoke-corpus`).
-2. **Bump the dev default** in `crates/blaze-cli/src/main.rs` (`BLAZE_VERSION`, e.g. `"0.1-dev"` →
-   `"0.2-dev"`) at the start of the next `0.x` cycle so local builds always name the upcoming drop.
+2. **Bump the dev default** in `crates/blaze-cli/RELEASE` (read by `BLAZE_VERSION` in
+   `crates/blaze-cli/src/main.rs`, e.g. `0.2-dev` → `0.3-dev`) at the start of the next `0.x` cycle
+   so local builds always name the upcoming drop; `release.yaml` stamps `crates/blaze-cli/RELEASE`
+   with the release version before self-hosted `blaze build`.
 3. **Tag or dispatch `.github/workflows/release.yaml`:**
    - Public drop on `stable` + `canary`: push tag `v0.2` (or `v0.2.1`, `v1.0`), or dispatch
      `release.yaml` with `tag: v0.2`, `promote_stable: true`.

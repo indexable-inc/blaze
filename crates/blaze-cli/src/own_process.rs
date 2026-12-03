@@ -89,9 +89,10 @@ use bstd::procs::{
 
 use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_SOTA, SotaOverride, sota_digest_of};
 use crate::code_pool::{
-    BLZLIR02_MAGIC, BlzlirBodyCache, CodePool, CompileError, CompileRequest, CompileSuccess,
-    DepBodyIrPool, DepBodyIrRecord, PoolClock, RunCratesSource, TierUpOutcome, TierUpWork,
-    TieredJitError, TieredJitPool, WALK_END_WAIT, scan_blzlir_direct_callees,
+    BLZLIR02_MAGIC, BlzlirBodyCache, CachedLirTierPool, CachedLirWork, CodePool, CompileError,
+    CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, PoolClock, RunCratesSource,
+    TierUpOutcome, TierUpWork, TieredJitError, TieredJitPool, WALK_END_WAIT,
+    scan_blzlir_direct_callees,
 };
 use crate::code_store::HomeCodeStore;
 use crate::engine_body_record::WorkerTypedBatch;
@@ -3225,6 +3226,22 @@ enum TierUpDispatch<'t> {
     },
 }
 
+/// Controls whether Tier-1 SOTA dispatch may wake a cold front end to run full MIR/LIR lowering
+/// (`TierUpDispatch::LowerAndOptimize`), or must restrict itself to O(1) CAS hits (`SOTA` and
+/// `BLZLIR02` `FromCachedLir`) (Rules 60, 73, 86).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TierUpLoweringPolicy {
+    /// Zero-frontend policy for proactive PGO (startup and post-compile): serve SOTA CAS hits and
+    /// `BLZLIR02` `FromCachedLir` hits only; never call `lazy.begin_blzlir_job(...)` and never
+    /// mark CAS-absent symbols `no_tierup` so an actual runtime `TierUpUp::Request` can still
+    /// promote them when the current invocation executes them hotly.
+    CachedOnly,
+    /// Full lowering policy for actual runtime `TierUpUp::Request` frames from the running child:
+    /// falls through to `lazy.begin_blzlir_job(...)` -> `TierUpDispatch::LowerAndOptimize` when
+    /// neither SOTA nor `BLZLIR02` is in CAS.
+    AllowFrontendLower,
+}
+
 /// Worker-pool seam driven by [`drive_tiered`]: implemented by [`LiveTieredPool`] (over
 /// `crate::code_pool::CodePool::start_tiered_jit`) for real OS threads and by simulated pools in
 /// multi-thread `SimChild` DST tests.
@@ -3321,7 +3338,9 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     machine: ExportLtoMachine,
     pool_config: JitConfig,
     heap: &'static blaze_own::Heap,
+    wake: Option<blaze_own::Arc<WakePipe, SharedAlloc<'static>>>,
     pool: Option<TieredJitPool<'s, 'n, 't, crate::run_ids::Runnable, WorkerTypedBatch>>,
+    cached_lir_pool: Option<CachedLirTierPool<'s, 't>>,
     pending_typed: &'l mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
     pending_dep_bzir: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     next_row: usize,
@@ -3335,6 +3354,46 @@ where
     'n: 's,
     't: 's,
 {
+    fn ensure_wake(&mut self) -> Result<blaze_own::Arc<WakePipe, SharedAlloc<'static>>, LoopError> {
+        if let Some(wake) = self.wake.as_ref() {
+            return Ok(blaze_own::Arc::clone(wake));
+        }
+        let shared = self.heap.shared();
+        let wake = blaze_own::Arc::new_in(
+            WakePipe::new().map_err(|err| tiered_jit_error([0; 32], TieredJitError::WakePipe(err), shared))?,
+            shared,
+        );
+        self.wake = Some(blaze_own::Arc::clone(&wake));
+        Ok(wake)
+    }
+
+    fn ensure_cached_lir_pool(&mut self) -> Result<bool, LoopError> {
+        if self.cached_lir_pool.is_some() {
+            return Ok(true);
+        }
+        if self.pool_config.tier_up_workers == 0 {
+            return Ok(false);
+        }
+        let wake = self.ensure_wake()?;
+        let started = CodePool::start_cached_lir_tier(
+            self.cx,
+            self.scope,
+            self.pool_clock,
+            self.pool_config.tier_up_workers as usize,
+            self.tier_arena,
+            Some(self.blzlir_cache),
+            self.machine,
+            wake,
+            self.heap,
+        )
+        .map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
+        if started.workers() == 0 {
+            return Ok(false);
+        }
+        self.cached_lir_pool = Some(started);
+        Ok(true)
+    }
+
     fn ensure_pool<'r, 'a, 'm, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
         &mut self,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
@@ -3348,6 +3407,12 @@ where
         let backing = self.backing_slot.get_or_init(|| {
             build_pool_backing(&pctx, self.builder, self.dep_bzir_pool)
         });
+        let wake = self.ensure_wake()?;
+        let mut cfg = self.pool_config;
+        if let Some(cached) = self.cached_lir_pool.as_ref() {
+            let used = u32::try_from(cached.workers()).unwrap_or(0);
+            cfg.compile_workers = cfg.compile_workers.saturating_sub(used).max(1);
+        }
         let started = CodePool::start_tiered_jit(
             self.cx,
             self.scope,
@@ -3355,11 +3420,12 @@ where
             &backing.source,
             &backing.shared_front,
             self.procs,
-            self.pool_config,
+            cfg,
             self.tier_arena,
             Some(self.blzlir_cache),
             self.machine,
             true,
+            Some(wake),
             self.heap,
         )
         .map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
@@ -3463,6 +3529,26 @@ where
         dispatch: TierUpDispatch<'t>,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ) -> Result<bool, LoopError> {
+        // Zero-frontend fast path: when the full Tier-0 + Tier-1 pool has NOT been started yet
+        // (warm `Held::Today` run with `lazy.is_cold()`), serve `FromCachedLir` on lightweight
+        // Tier-1-only workers without calling `lazy.ensure_pooled_context()` or spawning Tier-0s.
+        if self.pool.is_none()
+            && let TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } = dispatch
+        {
+            if !self.ensure_cached_lir_pool()? {
+                return Ok(false);
+            }
+            let Some(cached) = self.cached_lir_pool.as_ref() else {
+                return Ok(false);
+            };
+            let dispatched = cached
+                .dispatch(worker, CachedLirWork { slot, symbol, base_key, blzlir_bytes })
+                .map_err(|err| tiered_jit_error(symbol, err, self.heap.shared()))?;
+            if dispatched {
+                self.tier_up_in_flight = self.tier_up_in_flight.saturating_add(1);
+            }
+            return Ok(dispatched);
+        }
         if !self.ensure_pool(lazy)? {
             return Ok(false);
         }
@@ -3498,7 +3584,11 @@ where
     }
 
     fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> {
-        let got = self.pool.as_ref().and_then(TieredJitPool::try_recv_tier_up);
+        let got = self
+            .pool
+            .as_ref()
+            .and_then(TieredJitPool::try_recv_tier_up)
+            .or_else(|| self.cached_lir_pool.as_ref().and_then(CachedLirTierPool::try_recv_tier_up));
         if got.is_some() {
             self.tier_up_in_flight = self.tier_up_in_flight.saturating_sub(1);
         }
@@ -3506,7 +3596,9 @@ where
     }
 
     fn wake_pipe(&self) -> Option<&WakePipe> {
-        self.pool.as_ref().map(TieredJitPool::wake_pipe)
+        self.wake
+            .as_deref()
+            .or_else(|| self.pool.as_ref().map(TieredJitPool::wake_pipe))
     }
 
     fn blzlir_cache(&self) -> Option<&BlzlirBodyCache> {
@@ -3752,6 +3844,7 @@ where
                         Some(&blzlir_cache),
                         machine,
                         true,
+                        None,
                         heap,
                     )
                     .map(Some)
@@ -3796,7 +3889,9 @@ where
                     machine,
                     pool_config,
                     heap,
+                    wake: None,
                     pool: eager_pool,
+                    cached_lir_pool: None,
                     pending_typed: pending_typed_batches,
                     pending_dep_bzir,
                     next_row: 0,
@@ -3833,9 +3928,13 @@ where
                 // was exiting before shutting down the pool so `BZBI01` and post-run roots keep them.
                 // When Tier-1 SOTA jobs were actually dispatched in flight (`tier_up_in_flight > 0`),
                 // close worker inboxes first and drain `tier_up_done` up to `POST_EXIT_TIER_UP_DRAIN`
-                // (250 ms, Rule 18 bounded; 0 ms on 100% warm runs) so short CLI runs persist SOTA!
+                // (250 ms, Rule 18 bounded; 0 ms on 100% warm runs) so short CLI runs persist SOTA,
+                // then cooperatively stop remaining workers via `join_and_drain` so NO completed
+                // SOTA or captured `BLZLIR02` outcome is ever discarded on shutdown.
                 let mut remaining_tier_up = live_pool.tier_up_in_flight;
-                if let Some(pool) = live_pool.pool.take() {
+                let pool_opt = live_pool.pool.take();
+                let cached_opt = live_pool.cached_lir_pool.take();
+                if pool_opt.is_some() || cached_opt.is_some() {
                     let mut persist_done = |done: TierUpOutcome<'t>, remaining: &mut usize| {
                         *remaining = remaining.saturating_sub(1);
                         if let Some((lir_key, lir_bytes)) = done.built_lir {
@@ -3871,20 +3970,39 @@ where
                             } else {
                                 tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                             }
-                        } else {
+                        } else if !done.cancelled {
                             tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                         }
                     };
-                    while let Some(done) = pool.try_recv_tier_up() {
-                        persist_done(done, &mut remaining_tier_up);
+                    if let Some(pool) = pool_opt.as_ref() {
+                        while let Some(done) = pool.try_recv_tier_up() {
+                            persist_done(done, &mut remaining_tier_up);
+                        }
+                    }
+                    if let Some(cached) = cached_opt.as_ref() {
+                        while let Some(done) = cached.try_recv_tier_up() {
+                            persist_done(done, &mut remaining_tier_up);
+                        }
                     }
                     if remaining_tier_up > 0 && result.is_ok() {
-                        pool.close_inboxes();
+                        if let Some(pool) = pool_opt.as_ref() {
+                            pool.close_inboxes();
+                        }
+                        if let Some(cached) = cached_opt.as_ref() {
+                            cached.close_inboxes();
+                        }
                         let drain_end = pool_clock.deadline_after(POST_EXIT_TIER_UP_DRAIN);
                         while remaining_tier_up > 0 {
-                            let _ = pool.serve_procs();
-                            while let Some(done) = pool.try_recv_tier_up() {
-                                persist_done(done, &mut remaining_tier_up);
+                            if let Some(pool) = pool_opt.as_ref() {
+                                let _ = pool.serve_procs();
+                                while let Some(done) = pool.try_recv_tier_up() {
+                                    persist_done(done, &mut remaining_tier_up);
+                                }
+                            }
+                            if let Some(cached) = cached_opt.as_ref() {
+                                while let Some(done) = cached.try_recv_tier_up() {
+                                    persist_done(done, &mut remaining_tier_up);
+                                }
                             }
                             if remaining_tier_up == 0 {
                                 break;
@@ -3893,23 +4011,43 @@ where
                             if drain_end.passed(now_drain) {
                                 break;
                             }
-                            let rem = drain_end.left(now_drain);
-                            match pool.recv_tier_up_slice(rem.min(Duration::from_millis(20))) {
-                                Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
-                                Ok(None) => {}
-                                Err(()) => break,
+                            let slice = drain_end.left(now_drain).min(Duration::from_millis(20));
+                            if let Some(pool) = pool_opt.as_ref() {
+                                match pool.recv_tier_up_slice(slice) {
+                                    Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
+                                    Ok(None) => {}
+                                    Err(()) => break,
+                                }
+                            } else if let Some(cached) = cached_opt.as_ref() {
+                                match cached.recv_tier_up_slice(slice) {
+                                    Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
+                                    Ok(None) => {}
+                                    Err(()) => break,
+                                }
+                            } else {
+                                break;
                             }
                         }
                     }
-                    while let Some((_, outcome)) = pool.try_recv_compile() {
-                        if let Some(batch) = outcome.pending {
-                            live_pool.pending_typed.push(batch);
-                        }
-                        if let Some(dep_ir) = outcome.dep_body_ir {
-                            live_pool.pending_dep_bzir.push(dep_ir);
-                        }
+                    if let Some(pool) = pool_opt {
+                        let _ = pool.join_and_drain(
+                            WALK_END_WAIT,
+                            |done| persist_done(done, &mut remaining_tier_up),
+                            |(_, outcome)| {
+                                if let Some(batch) = outcome.pending {
+                                    live_pool.pending_typed.push(batch);
+                                }
+                                if let Some(dep_ir) = outcome.dep_body_ir {
+                                    live_pool.pending_dep_bzir.push(dep_ir);
+                                }
+                            },
+                        );
                     }
-                    let _ = pool.shutdown(WALK_END_WAIT);
+                    if let Some(cached) = cached_opt {
+                        let _ = cached.join_and_drain(WALK_END_WAIT, |done| {
+                            persist_done(done, &mut remaining_tier_up);
+                        });
+                    }
                 }
                 drop(live_pool);
                 result
@@ -3939,6 +4077,7 @@ fn prepare_tier_up_dispatch<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
     slot: Slot,
     sym: [u8; 32],
     base_key: [u8; 32],
+    policy: TierUpLoweringPolicy,
     needs: &Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     lent: &'m Lent<StoreD, StoreAlloc>,
@@ -4031,19 +4170,25 @@ where
         }
         return Some(TierUpDispatch::FromCachedLir { slot, symbol: sym, base_key, blzlir_bytes });
     }
-    lazy.begin_blzlir_job(sym, base_key, producer, machine, shared)
-        .map(|job| TierUpDispatch::LowerAndOptimize { slot, job })
+    match policy {
+        TierUpLoweringPolicy::CachedOnly => None,
+        TierUpLoweringPolicy::AllowFrontendLower => lazy
+            .begin_blzlir_job(sym, base_key, producer, machine, shared)
+            .map(|job| TierUpDispatch::LowerAndOptimize { slot, job }),
+    }
 }
 
 /// Triggers proactive Tier-1 SOTA promotion for a published hot symbol (`weight >=
 /// PGO_SOTA_PROMOTE_THRESHOLD`) without waiting for `TIER_UP_CALL_THRESHOLD` runtime calls:
 /// hits SOTA CAS immediately when available, otherwise dispatches `RequestTierUp { proactive: true }`
-/// into `sched`. Shared by startup promotion and live `JitEffect::FinishSpeculative` (Rule 30).
+/// into `sched` under `policy` (`CachedOnly` never wakes a cold front end or poisons `no_tierup`).
+/// Shared by startup promotion and live `JitEffect::FinishSpeculative` (Rule 30).
 #[expect(clippy::too_many_arguments, reason = "proactive PGO Tier-1 SOTA trigger over CAS, Lazy, JitScheduler, and wire output")]
 fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Allocator>(
     sym: [u8; 32],
     weight: u64,
     now: Nanos,
+    policy: TierUpLoweringPolicy,
     needs: &Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     lent: &'m Lent<StoreD, StoreAlloc>,
@@ -4118,6 +4263,7 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
         slot,
         sym,
         base_key.0.0,
+        policy,
         needs,
         lazy,
         lent,
@@ -4140,7 +4286,7 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
             },
             out_effects,
         );
-    } else {
+    } else if policy == TierUpLoweringPolicy::AllowFrontendLower {
         tier_table.mark_newly_no_tierup(brand_alloc, sym);
     }
 }
@@ -4465,6 +4611,7 @@ where
                                         symbol.0,
                                         weight,
                                         now_ns,
+                                        TierUpLoweringPolicy::CachedOnly,
                                         needs,
                                         lazy,
                                         lent,
@@ -4648,6 +4795,7 @@ where
                             sym,
                             weight,
                             now_ns,
+                            TierUpLoweringPolicy::CachedOnly,
                             needs,
                             lazy,
                             lent,
@@ -4898,6 +5046,7 @@ where
                 cand.symbol,
                 cand.weight,
                 boot_now,
+                TierUpLoweringPolicy::CachedOnly,
                 needs,
                 lazy,
                 lent,
@@ -5009,7 +5158,9 @@ where
                     true
                 }
             } else {
-                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
+                if !done.cancelled {
+                    tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
+                }
                 false
             };
             dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Sota, ok, elapsed_ms_of(now));
@@ -5312,6 +5463,7 @@ where
                                                 req.slot,
                                                 sym,
                                                 base_key.0.0,
+                                                TierUpLoweringPolicy::AllowFrontendLower,
                                                 needs,
                                                 lazy,
                                                 lent,
@@ -6470,6 +6622,7 @@ mod tests {
                                     compiled,
                                     built_lir: None,
                                     inlined_callees: &[],
+                                    cancelled: false,
                                 }
                             }
                             TierUpDispatch::LowerAndOptimize { slot, job } => {
@@ -6493,6 +6646,7 @@ mod tests {
                                     compiled,
                                     built_lir: None,
                                     inlined_callees: &[],
+                                    cancelled: false,
                                 }
                             }
                         });
@@ -6719,7 +6873,9 @@ mod tests {
         };
         let mut groups = Vec::new_in(alloc);
         groups.extend(today_rows.groups());
-        needs.place_ahead(groups.as_slice(), &mut boot_out).expect("place_ahead");
+        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
+            panic!("place_ahead: {err:?}");
+        }
         assert_eq!(needs.symbol_slot_key(&a_sym), Some((Slot(0), CodeKey(ContentId(a_base_key)))));
 
         // Persist `BLZLIR02` under `blzlir_base_ptr_key` so proactive PGO finds it in O(1).
@@ -7253,6 +7409,7 @@ mod tests {
                                     compiled,
                                     built_lir: None,
                                     inlined_callees: &[],
+                                    cancelled: false,
                                 }
                             }
                             TierUpDispatch::LowerAndOptimize { slot, job } => TierUpOutcome {
@@ -7263,6 +7420,7 @@ mod tests {
                                 compiled: None,
                                 built_lir: None,
                                 inlined_callees: &[],
+                                cancelled: false,
                             },
                         });
                     }
@@ -8039,7 +8197,9 @@ mod tests {
         };
         let mut groups = Vec::new_in(alloc);
         groups.extend(today_rows.groups());
-        needs.place_ahead(groups.as_slice(), &mut boot_out).expect("place_ahead");
+        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
+            panic!("place_ahead: {err:?}");
+        }
         assert_eq!(needs.published_record(&sym), Some(rec_id));
 
         let mut code_store = MemoryStore::new_in(alloc);
@@ -8341,5 +8501,545 @@ mod tests {
         // Old magic `BZS1` (which collided with wire_segment) MUST be rejected.
         cur[0..4].copy_from_slice(b"BZS1");
         assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_none());
+    }
+
+    /// Regression DST for the 1.3–10 s warm JIT startup/teardown bug (`bfind --version`):
+    /// - When a warm `Held::Today` run (`lazy.is_cold() == true`) has PGO-hot symbols in `BPG1`
+    ///   that lack both SOTA CAS and `BLZLIR02` CAS, startup proactive PGO MUST NOT wake the cold
+    ///   front end (`lazy.is_cold()` stays `true`), MUST dispatch 0 `LowerAndOptimize` jobs, and
+    ///   MUST NOT falsely mark those symbols `no_tierup`.
+    /// - A sibling PGO-hot symbol WITH `BLZLIR02` in CAS still promotes proactively via
+    ///   `FromCachedLir` while keeping `lazy.is_cold() == true`.
+    /// - When the child actually executes the uncached symbol hotly and sends `TierUpUp::Request`,
+    ///   `TierUpLoweringPolicy::AllowFrontendLower` engages and promotes it on demand.
+    #[test]
+    fn drive_tiered_warm_proactive_pgo_keeps_cold_front_and_promotes_on_runtime_request() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ids::producer::{CodeBuilder, Producers};
+        use blaze_ladder::body_ids::{BodyId, DeclaredList, Make, Read};
+        use blaze_ladder::code_records::MemoryStore;
+        use blaze_ladder::run::special::{EntryLine, SpecialMade, StartHead};
+        use blaze_ladder::run::{OverflowChecks, Panic, RunError as LadderRunError};
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::procs::{Act, ProcId, Scripted, SimChild};
+        use crate::run_ids::{Checked, NotRunnable, Runnable};
+        use crate::run_parent::{Gate, Start, builder_for};
+        use crate::store::plain_place::{Facts, config, open};
+
+        const M_CACHED: u128 = 0x8101;
+        const M_UNCACHED: u128 = 0x8102;
+        const FACT: [u8; 32] = [0xee; 32];
+        const DIGEST: [u8; 32] = [0xff; 32];
+
+        fn name_of(item: u128) -> [u8; 20] {
+            let mut n = [0u8; 20];
+            n[..16].copy_from_slice(&item.to_le_bytes());
+            n
+        }
+        fn sym_of(item: u128) -> [u8; 32] {
+            blaze_ladder::symbols::fn_symbol_of_name(&name_of(item)).0
+        }
+
+        struct WarmForm;
+        impl Form for WarmForm {
+            fn declared(&self, _entry: &[u8], _out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+                Ok(())
+            }
+        }
+        static WARM_FORM: WarmForm = WarmForm;
+
+        struct WarmStart;
+        impl Start for WarmStart {
+            fn head(&self) -> StartHead {
+                StartHead {
+                    line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(sym_of(M_CACHED)) },
+                    personality: None,
+                }
+            }
+            fn root_count(&self) -> usize {
+                2
+            }
+            fn root_row(&self, i: usize) -> (ItemKey, &[u8]) {
+                static N0: [u8; 20] = [0x01, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                static N1: [u8; 20] = [0x02, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                if i == 0 { (ItemKey(M_CACHED), &N0) } else { (ItemKey(M_UNCACHED), &N1) }
+            }
+            fn maker_entry(&self) -> Option<ItemKey> {
+                Some(ItemKey(M_CACHED))
+            }
+            fn special(
+                &self,
+                _: &CodeSymbol,
+                _: &Builder,
+                _: &mut dyn CodeStore,
+                _: Alloc<'_>,
+            ) -> Result<Option<SpecialMade>, ParentError> {
+                Ok(None)
+            }
+        }
+
+        struct WarmIds {
+            reads: [Read; 1],
+        }
+        impl BodyIds for WarmIds {
+            fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+                Some(BodyId { key: ContentId([item.0 as u8; 32]), reads: &self.reads })
+            }
+            fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+                (*fact == FACT).then_some(DIGEST)
+            }
+            fn crate_fact(&self, _: ItemKey) -> Option<Read> {
+                Some(self.reads[0])
+            }
+        }
+        impl Gate for WarmIds {
+            fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+                Checked::Clean.runs(item)
+            }
+        }
+        struct WarmMaker;
+        impl Make for WarmMaker {
+            type Error = LadderRunError;
+            type Grant = crate::code_pool::PoolGrant<Runnable>;
+            fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("warm proactive PGO DST must not compile on main thread")
+            }
+            fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("warm proactive PGO DST must not compile statics on main thread")
+            }
+            fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("warm proactive PGO DST must not compile TLS on main thread")
+            }
+            fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
+                Ok(None)
+            }
+        }
+
+        struct CountingFront {
+            starts: core::cell::Cell<usize>,
+        }
+        impl Publication for CountingFront {
+            fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+                Ok(false)
+            }
+        }
+        impl Front for CountingFront {
+            type Start = WarmStart;
+            type Ids = WarmIds;
+            type Maker = WarmMaker;
+            fn start(&mut self) -> Result<WarmStart, ParentError> {
+                self.starts.set(self.starts.get() + 1);
+                Ok(WarmStart)
+            }
+            fn ids(&mut self) -> Result<WarmIds, ParentError> {
+                Ok(WarmIds { reads: [Read { fact: FACT, digest: DIGEST }] })
+            }
+            fn maker(&mut self, _: &WarmStart, _: &WarmIds) -> Result<WarmMaker, ParentError> {
+                Ok(WarmMaker)
+            }
+            fn form(&self) -> &dyn Form {
+                &WARM_FORM
+            }
+            fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
+                Ok(entry)
+            }
+            fn statics_named(&self, _: &[u8], _: &mut AVec<'_, WireSymbol>) -> Result<(), EntryError> {
+                Ok(())
+            }
+            fn each_vtable(
+                &self,
+                _: [u8; 32],
+                _: &[u8],
+                _: &mut dyn FnMut(WireSymbol, &[u8]) -> Result<(), ParentError>,
+            ) -> Result<(), ParentError> {
+                Ok(())
+            }
+        }
+
+        struct WarmPool<'a, 't> {
+            machine: ExportLtoMachine,
+            tier_local: blaze_mem::ArenaLocal<'t>,
+            leaf_blzlir: &'t [u8],
+            in_flight_tier_ups: AVec<'a, (TierUpWorkerId, TierUpDispatch<'t>)>,
+            cached_dispatches: usize,
+            lower_dispatches: usize,
+        }
+        impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, CountingFront, StoreD>
+            for WarmPool<'a, 't>
+        {
+            fn serve_procs(&mut self) -> Result<(), LoopError> {
+                Ok(())
+            }
+            fn dispatch_compile(
+                &mut self,
+                _: JitWorkerId,
+                _: run_parent::PooledJob,
+                _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, CountingFront, StoreD>, Chosen<'r, 'a>>,
+            ) -> Result<(), LoopError> {
+                panic!("warm run must dispatch 0 Tier-0 compiles");
+            }
+            fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
+                Ok(None)
+            }
+            fn dispatch_tier_up(
+                &mut self,
+                worker: TierUpWorkerId,
+                job: TierUpDispatch<'t>,
+                _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, CountingFront, StoreD>, Chosen<'r, 'a>>,
+            ) -> Result<bool, LoopError> {
+                match &job {
+                    TierUpDispatch::FromCachedLir { .. } => self.cached_dispatches += 1,
+                    TierUpDispatch::LowerAndOptimize { .. } => self.lower_dispatches += 1,
+                }
+                self.in_flight_tier_ups.push((worker, job));
+                Ok(true)
+            }
+            fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> {
+                if self.in_flight_tier_ups.is_empty() {
+                    return None;
+                }
+                let (worker, dispatch) = self.in_flight_tier_ups.remove_swap(0);
+                Some(match dispatch {
+                    TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
+                        let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+                        let compiled = compile_blzlir_to_sota_in(
+                            blzlir_bytes,
+                            self.machine,
+                            &mut wf,
+                            &self.tier_local,
+                        );
+                        TierUpOutcome {
+                            worker,
+                            slot,
+                            symbol,
+                            base_key,
+                            compiled,
+                            built_lir: None,
+                            inlined_callees: &[],
+                            cancelled: false,
+                        }
+                    }
+                    TierUpDispatch::LowerAndOptimize { slot, job } => {
+                        let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+                        let compiled = compile_blzlir_to_sota_in(
+                            self.leaf_blzlir,
+                            self.machine,
+                            &mut wf,
+                            &self.tier_local,
+                        );
+                        TierUpOutcome {
+                            worker,
+                            slot,
+                            symbol: job.symbol,
+                            base_key: job.base_key,
+                            compiled,
+                            built_lir: None,
+                            inlined_callees: &[],
+                            cancelled: false,
+                        }
+                    }
+                })
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let producer = Producers::for_tests(b"warm-proactive-cold-front").get::<CodeBuilder>();
+        let producer_bytes = producer.id().0;
+        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
+            Ok(b) => b,
+            Err(e) => panic!("builder: {e:?}"),
+        };
+        let leaf_encoded = test_leaf_blzlir(alloc);
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let leaf_blzlir: &[u8] = tier_arena.local().alloc_slice_copy(leaf_encoded.as_slice());
+
+        let io = Io::simulated(SimWorld::new(920, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let root_dir = fs.root();
+        let sim = Sim::new(921, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 42 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = match open(sim, cfg, alloc) {
+            Ok(l) => l,
+            Err(e) => panic!("open store: {e:?}"),
+        };
+        let mut code_store = MemoryStore::new_in(alloc);
+        let front = TierUpFront::new(
+            CountingFront { starts: core::cell::Cell::new(0) },
+            &lent,
+            isa,
+            machine,
+            producer_bytes,
+            alloc,
+        );
+        let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
+        let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
+        lazy.make_by(run_parent::Codes::Pooled);
+
+        // Pre-place BOTH hot PGO symbols, but seed `BLZLIR02` ONLY for `M_CACHED`.
+        let cached_sym = sym_of(M_CACHED);
+        let uncached_sym = sym_of(M_UNCACHED);
+        let cached_base = [0x51u8; 32];
+        let uncached_base = [0x52u8; 32];
+        let mut needs = Needs::new(alloc);
+        let mut boot_out = wire_out(alloc);
+        let cert = start_list::Certificate::for_tests([0x77; 32]);
+        let mut sl_bytes: AVec<'_, u8> = Vec::new_in(alloc);
+        start_list::encode_lines(
+            &cert,
+            StartHead {
+                line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(cached_sym) },
+                personality: None,
+            },
+            &[
+                start_list::Line::Code(start_list::Row {
+                    symbol: WireSymbol(cached_sym),
+                    key: CodeKey(ContentId(cached_base)),
+                    record: RecordId(blaze_blake3::hash(&M_CACHED.to_le_bytes())),
+                }),
+                start_list::Line::Code(start_list::Row {
+                    symbol: WireSymbol(uncached_sym),
+                    key: CodeKey(ContentId(uncached_base)),
+                    record: RecordId(blaze_blake3::hash(&M_UNCACHED.to_le_bytes())),
+                }),
+            ],
+            &mut sl_bytes,
+        )
+        .expect("encode start list");
+        let start_list::Held::Today(today_rows) =
+            start_list::read(sl_bytes.as_slice(), alloc).expect("read").under(&cert)
+        else {
+            panic!("expected Today");
+        };
+        let mut groups = Vec::new_in(alloc);
+        groups.extend(today_rows.groups());
+        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
+            panic!("place_ahead: {err:?}");
+        }
+        let lir_key = blaze_blake3::hash(leaf_blzlir);
+        lazy.image_sources().0.persist_blzlir_bytes(
+            CodeSymbol(cached_sym),
+            cached_base,
+            lir_key,
+            leaf_blzlir,
+        );
+
+        let ms = Duration::from_millis;
+        let bounds = Bounds {
+            tick: ms(20),
+            write: run_parent::WRITE_BOUND,
+            until: Deadline::at(Duration::from_secs(30)),
+            grace: Duration::from_secs(2),
+        };
+        let mut inbox = Vec::new_in(alloc);
+        let mut out = wire_out(alloc);
+        let mut signals = Scripted::new(&[]);
+        let mut startup_spec = Vec::new_in(alloc);
+        let mut sota_cas_keys = Vec::new_in(alloc);
+        let mut blzlir_cas_keys = Vec::new_in(alloc);
+        let mut pool = WarmPool {
+            machine,
+            tier_local: tier_arena.local(),
+            leaf_blzlir,
+            in_flight_tier_ups: Vec::new_in(alloc),
+            cached_dispatches: 0,
+            lower_dispatches: 0,
+        };
+
+        // Phase 1: short `--version`-like run exits after `M_CACHED`'s proactive `FromCachedLir`
+        // without calling `M_UNCACHED` — front end MUST stay 100% cold!
+        let short_acts = [Act::Await { answers: 1 }, Act::Exit { after: ms(1), status: 0 }];
+        let mut short_child = SimChild::new(&short_acts, 1, ProcId(301));
+        let (promoted_cached, promoted_uncached, uncached_no_tierup, still_cold) = with_brand(|brand| {
+            let brand_alloc = BrandedAlloc::new(alloc, brand);
+            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                t.drop_with(&brand_alloc);
+            });
+            tier_table.set_pgo_weight(&brand_alloc, cached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+            tier_table.set_pgo_weight(&brand_alloc, uncached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+            let ran = match drive_tiered(
+                &mut short_child,
+                &mut needs,
+                &mut lazy,
+                &[],
+                &bounds,
+                &mut signals,
+                &mut inbox,
+                &mut out,
+                &lent,
+                isa,
+                machine,
+                JitConfig::new(2, 2, DEMAND_BOUND),
+                &mut pool,
+                &mut crate::split_pane_driver::NoopJitDock,
+                shared,
+                &mut startup_spec,
+                &mut tier_table,
+                &brand_alloc,
+                &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
+                alloc,
+            ) {
+                Ok(ran) => ran,
+                Err(err) => panic!("warm proactive run: {err:?}"),
+            };
+            assert_eq!(ran.status, 0);
+            (
+                tier_table.promoted_of(&cached_sym).is_some(),
+                tier_table.promoted_of(&uncached_sym).is_some(),
+                tier_table.is_newly_no_tierup(&uncached_sym),
+                lazy.is_cold(),
+            )
+        });
+        assert!(still_cold, "startup proactive PGO MUST keep warm run front end 100% cold");
+        assert!(promoted_cached, "BLZLIR02-cached hot symbol must still proactively promote");
+        assert!(!promoted_uncached, "uncached hot symbol must not trigger startup LowerAndOptimize");
+        assert!(!uncached_no_tierup, "skipped startup proactive symbol must NOT be poisoned as no_tierup");
+        assert_eq!(pool.cached_dispatches, 1);
+        assert_eq!(pool.lower_dispatches, 0);
+
+        // Phase 2: a real run that actually calls `M_UNCACHED` hotly sends `TierUpUp::Request`,
+        // which MUST use `AllowFrontendLower` and promote `M_UNCACHED` via `LowerAndOptimize`.
+        let (uncached_slot, _) = needs.symbol_slot_key(&uncached_sym).expect("slot");
+        let mut req_frame: AVec<'_, u8> = Vec::new_in(alloc);
+        TierUpUp::Request(blaze_launch::wire::tier_up::TierUpRequest {
+            slot: uncached_slot,
+            symbol: WireSymbol(uncached_sym),
+        })
+        .encode(1, &mut req_frame)
+        .expect("encode TierUpUp::Request");
+        let hot_acts = [
+            Act::Send { after: ms(1), message: req_frame.as_slice() },
+            Act::Await { answers: 1 },
+            Act::Exit { after: ms(1), status: 0 },
+        ];
+        let mut hot_child = SimChild::new(&hot_acts, 2, ProcId(302));
+        let promoted_after_req = with_brand(|brand| {
+            let brand_alloc = BrandedAlloc::new(alloc, brand);
+            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                t.drop_with(&brand_alloc);
+            });
+            let ran = match drive_tiered(
+                &mut hot_child,
+                &mut needs,
+                &mut lazy,
+                &[],
+                &bounds,
+                &mut signals,
+                &mut inbox,
+                &mut out,
+                &lent,
+                isa,
+                machine,
+                JitConfig::new(2, 2, DEMAND_BOUND),
+                &mut pool,
+                &mut crate::split_pane_driver::NoopJitDock,
+                shared,
+                &mut startup_spec,
+                &mut tier_table,
+                &brand_alloc,
+                &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
+                alloc,
+            ) {
+                Ok(ran) => ran,
+                Err(err) => panic!("runtime TierUpUp::Request run: {err:?}"),
+            };
+            assert_eq!(ran.status, 0);
+            tier_table.promoted_of(&uncached_sym).is_some()
+        });
+        assert!(promoted_after_req, "actual runtime TierUpUp::Request must promote via LowerAndOptimize");
+        assert_eq!(pool.lower_dispatches, 1);
+    }
+
+    #[test]
+    fn cached_lir_tier_pool_compiles_and_drains_outcomes_on_stop() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let leaf_encoded = test_leaf_blzlir(alloc);
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let leaf_blzlir: &[u8] = tier_arena.local().alloc_slice_copy(leaf_encoded.as_slice());
+
+        let exit = bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| {
+            let clock = match io.need_clock() {
+                Ok(c) => c,
+                Err(err) => panic!("clock: {err:?}"),
+            };
+            let pool_clock = PoolClock::Bstd(&clock);
+            let wake = match WakePipe::new() {
+                Ok(w) => blaze_own::Arc::new_in(w, shared),
+                Err(err) => panic!("wake: {err:?}"),
+            };
+            let scope = cx.scope();
+
+            let pool = match CodePool::start_cached_lir_tier(
+                cx,
+                &scope,
+                pool_clock,
+                1,
+                &tier_arena,
+                None,
+                machine,
+                wake,
+                heap,
+            ) {
+                Ok(p) => p,
+                Err(err) => panic!("start cached-LIR pool: {err:?}"),
+            };
+            assert_eq!(pool.workers(), 1);
+
+            let sym = [0xABu8; 32];
+            let base_key = [0xCDu8; 32];
+            let dispatched = match pool.dispatch(
+                TierUpWorkerId(0),
+                CachedLirWork { slot: Slot(7), symbol: sym, base_key, blzlir_bytes: leaf_blzlir },
+            ) {
+                Ok(d) => d,
+                Err(err) => panic!("dispatch: {err:?}"),
+            };
+            assert!(dispatched);
+
+            let mut drained = 0usize;
+            let mut got_compiled = false;
+            let first = match pool.recv_tier_up_slice(Duration::from_secs(5)) {
+                Ok(f) => f,
+                Err(()) => panic!("recv slice closed"),
+            };
+            if let Some(done) = first {
+                assert_eq!(done.symbol, sym);
+                assert!(!done.cancelled);
+                got_compiled |= done.compiled.is_some();
+                drained += 1;
+            }
+            if let Err(err) = pool.join_and_drain(WALK_END_WAIT, |done| {
+                assert_eq!(done.symbol, sym);
+                assert!(!done.cancelled);
+                got_compiled |= done.compiled.is_some();
+                drained += 1;
+            }) {
+                panic!("join_and_drain: {err:?}");
+            }
+            if let Err(err) = scope.join(cx) {
+                panic!("scope.join: {err:?}");
+            }
+            assert_eq!(drained, 1, "completed cached-LIR Tier-1 outcome must be delivered exactly once");
+            assert!(got_compiled, "leaf BLZLIR02 must compile cleanly to SOTA without any front end");
+        });
+        assert_eq!(exit.0.0, 0);
     }
 }
