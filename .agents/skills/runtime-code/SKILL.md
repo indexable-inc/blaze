@@ -1,6 +1,6 @@
 ---
 name: runtime-code
-description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
+description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), 3 orthogonal direct-style actor primitives in `bstd::actors` — (1) straight-line `.do` in parameterless `fn main() using ...` (exclusive `TenantMemorySlice` & `BlockVolume` flat slabs), (2) share-nothing `actors.spawn` + `tcp.rebind` (zero TOML/threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling `wait_any` (NEVER destructive future-cancelling `select!`) + loop-top `#[blaze::hot_loop]` safepoints — <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, actors/services, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
 ---
 
 # Writing blaze's runtime code
@@ -371,5 +371,28 @@ parameter bags into one context/session struct, and replace implicit call-order 
 proof/typestate types (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`) — so
 every future reader understands the module in a fraction of the time and cannot express the wrong
 order.
+
+## direct-style-actors (rule 98)
+
+Write concurrent, networked, and serverless services (game/world shards, RPC gateways, stateful
+workers) with **share-nothing ownership** over Blaze's **3 minimal, orthogonal PL primitives** in
+`bstd::actors` — explicitly **forbidding destructive future-cancelling `select!`**: (1)
+**Straight-line `.do` for linear phases (free typestate):** write parameterless `fn main() using
+...` (`using tcp: TcpListen<25565>, actors: Actors`, zero `state: &mut S`, zero TOML actor wiring,
+zero callback-trait boilerplate) so normal locals (`let mut world = World::new();`) hoist
+automatically into `main`'s `.do` coroutine frame and pack into an exclusive relocatable
+`TenantMemorySlice` alongside an exclusive `BlockVolume` of flat bounded slabs/arrays. (2)
+**`actors.spawn` for independent concurrent lifecycles (share-nothing zero-sharing):** never reach
+for `Arc<Mutex<...>>`, raw OS threads, or shared global `BTreeMap` caches on hot paths; communicate
+across actors solely via typed `ActorRef<M>` messages or lock-free rings, transfer live TCP sockets
+via `tcp.rebind(conn, actor)`, and move entities linearly across shards with zero duplicates and
+zero disconnects. (3) **`Inbox<M>` + passive non-cancelling `wait_any` (`wait_any2`/`wait_any3`) +
+loop-top `#[blaze::hot_loop]` / `hot_safepoint()`:** for non-linear multi-input actors, match
+exhaustively on `inbox.recv().do` or wait passively on `Waitable` handles (`TcpListen<PORT>`,
+`ConnHandle`, `Inbox<M>`, `Timer`) without ever starting or cancelling an in-flight computation
+(eliminating Tokio cancellation-safety bugs and keeping linear `io_uring` buffers, `blaze-sim` DST,
+and zero-disconnect live machine-code hot-reload 100% sound). Reserve pure data-parallel `par_map` /
+`GpuDispatch` only for rare un-splittable compute hotspots where actor sharding cannot partition the
+work.
 
 <!-- End of the generated rules. Hand-written notes follow. -->

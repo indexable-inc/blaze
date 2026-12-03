@@ -75,6 +75,7 @@ const CORE_RULES: &[&str] = &[
     "no-fallback",
     "sans-io-cores",
     "nothing-ambient",
+    "direct-style-actors",
     // Testing and proof
     "test-the-cause",
     "dst-not-review",
@@ -169,7 +170,7 @@ const SKILLS: &[Skill] = &[
     Skill {
         id: "runtime-code",
         title: "Writing blaze's runtime code",
-        description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, the scheduler, the request loop, a build's helper process, the store or anything concurrent.",
+        description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), 3 orthogonal direct-style actor primitives in `bstd::actors` — (1) straight-line `.do` in parameterless `fn main() using ...` (exclusive `TenantMemorySlice` & `BlockVolume` flat slabs), (2) share-nothing `actors.spawn` + `tcp.rebind` (zero TOML/threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling `wait_any` (NEVER destructive future-cancelling `select!`) + loop-top `#[blaze::hot_loop]` safepoints — <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, actors/services, the scheduler, the request loop, a build's helper process, the store or anything concurrent.",
     },
     Skill {
         id: "perf-and-tracing",
@@ -239,10 +240,11 @@ blaze owns every layer of a Rust stack: language, comptime reflection, pinned st
 - **Before work:** **Root:** ONLY `invoke_subagent`/`send_message` (no read/edit/search/shell). **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/` (`authoring-prompts`, `releasing`).
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds; `blaze` compiles all else (never `rustc`/`cargo`). Tier 0: `#[comptime]`. Safe Rust (0 `unsafe`) runs natively (`native_module_compile.rs`, `blaze-comptime-sys`) with `RunCapabilities` + OS box; `unsafe`/C/FFI refused unless opt-in + kernel sandbox. 🚀
 - **Verification (3-tier):** 99% Blaze types (`Soa`, `region`, `using`, Views, `&out`, `Pod`, `GhostCell`, `Neon`, `Gpu`); 1% `requires`/`ensures` + `blaze-verify` (`Op::Assume`); 0.01% Lean 4 ONLY for 0-TCB checkers (`BinaryVerifier`) & Lean->Rust tables (no pass mirrors; `blaze-sim`).
+- **Direct-style actors (`bstd::actors`):** 3 orthogonal primitives — (1) straight-line `.do` in parameterless `fn main() using ...` (free typestate; exclusive relocatable `TenantMemorySlice` & `BlockVolume` flat slabs), (2) `actors.spawn` + `tcp.rebind` (share-nothing; zero TOML/OS threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling `wait_any` (NEVER destructive `select!`) & `#[blaze::hot_loop]` safepoints; reserve `par_map`/`GpuDispatch` for rare un-splittable hotspots.
 
 ## Core Rules
 
-The 30 rules below apply to every task. All 84 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
+The 31 rules below apply to every task. All 85 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 98, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
 
 const RULES: &[Rule<'static>] = &[
     Rule {
@@ -1116,6 +1118,15 @@ const RULES: &[Rule<'static>] = &[
         info: r#"Use Minecraft-style `MAJOR.MINOR` milestone numbers for public `stable` releases (`0.1` -> `0.2` -> `0.3`..., with `0.X.Y` for bugfix patches between drops), keeping dated `0.YYYYMMDD.N` builds on `canary` (`promote_stable=false`) so engineering ships continuously without slowing down or diluting public milestones. Cut `1.0` once the core Rust drop-in contract is stabilized with few bugs on real macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates), then continue `1.x` (or year-based drops) and reserve `2.0` for a genuine full-stack paradigm shift. Load `.agents/skills/releasing/SKILL.md` before cutting, tagging, or announcing a release."#,
         reason: Some(r#"Andrew, 2026-12-02: "i think right now it hsould be 0,.1 but SOON will be 0.2 or osmeithng and change from the year dates... and hten once we cut 0.2 which iwll be supoer super soon (a l ot of in past wia 0.1) we will do big relase on x... and hten once stabilized ish then 1.0 ? once few bugs"."#),
         link: Some("docs/release.md"),
+        also_in: &[],
+    },
+    Rule {
+        id: "direct-style-actors",
+        skill: "runtime-code",
+        line: "3 primitives: .do + actors.spawn + Inbox/passive wait_any (NO select!) + hot_loop; zero Arc<Mutex>.",
+        info: r#"Write concurrent, networked, and serverless services (game/world shards, RPC gateways, stateful workers) with **share-nothing ownership** over Blaze's **3 minimal, orthogonal PL primitives** in `bstd::actors` — explicitly **forbidding destructive future-cancelling `select!`**: (1) **Straight-line `.do` for linear phases (free typestate):** write parameterless `fn main() using ...` (`using tcp: TcpListen<25565>, actors: Actors`, zero `state: &mut S`, zero TOML actor wiring, zero callback-trait boilerplate) so normal locals (`let mut world = World::new();`) hoist automatically into `main`'s `.do` coroutine frame and pack into an exclusive relocatable `TenantMemorySlice` alongside an exclusive `BlockVolume` of flat bounded slabs/arrays. (2) **`actors.spawn` for independent concurrent lifecycles (share-nothing zero-sharing):** never reach for `Arc<Mutex<...>>`, raw OS threads, or shared global `BTreeMap` caches on hot paths; communicate across actors solely via typed `ActorRef<M>` messages or lock-free rings, transfer live TCP sockets via `tcp.rebind(conn, actor)`, and move entities linearly across shards with zero duplicates and zero disconnects. (3) **`Inbox<M>` + passive non-cancelling `wait_any` (`wait_any2`/`wait_any3`) + loop-top `#[blaze::hot_loop]` / `hot_safepoint()`:** for non-linear multi-input actors, match exhaustively on `inbox.recv().do` or wait passively on `Waitable` handles (`TcpListen<PORT>`, `ConnHandle`, `Inbox<M>`, `Timer`) without ever starting or cancelling an in-flight computation (eliminating Tokio cancellation-safety bugs and keeping linear `io_uring` buffers, `blaze-sim` DST, and zero-disconnect live machine-code hot-reload 100% sound). Reserve pure data-parallel `par_map` / `GpuDispatch` only for rare un-splittable compute hotspots where actor sharding cannot partition the work."#,
+        reason: Some(r#"Andrew, 2026-12-03 ("do the best long term PL thing"): establish Blaze's minimal, 3-primitive orthogonal concurrency foundation — (1) straight-line `.do` for linear phases (free typestate, exclusive `TenantMemorySlice` & `BlockVolume` flat slabs), (2) share-nothing `actors.spawn` + `tcp.rebind` (zero TOML/OS threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), and (3) `Inbox<M>` + passive non-cancelling `wait_any2`/`wait_any3` (explicitly forbidding destructive future-cancelling `select!` to eliminate cancellation-safety bugs and keep linear `io_uring` buffers, `blaze-sim` DST, and hot-reload sound) + loop-top `#[blaze::hot_loop]` / `hot_safepoint()` safepoints; reserve `par_map` / `GpuDispatch` for rare un-splittable hotspots."#),
+        link: None,
         also_in: &[],
     },
 ];
