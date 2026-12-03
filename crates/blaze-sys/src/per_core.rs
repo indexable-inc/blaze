@@ -10,7 +10,7 @@
 
 use crate::Errno;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-use crate::linux::fs::{CWD, OpenFlags, openat, read};
+use crate::linux::{CWD, OpenFlags, openat, read};
 
 /// Maximum logical CPU cores sampled in one call (Rule 18 bound; covers 128-core servers).
 pub const MAX_CORES: usize = 128;
