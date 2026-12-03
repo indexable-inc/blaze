@@ -49,8 +49,9 @@ pub use blaze_own::{
     Alloc, BBox, BString, BVec, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn,
     DefaultIn, DropWith, Erased, FrameDeque, FrameDrain, FrameIntoIter, FrameSink, FrameString,
     FrameVec, FromIn, FromStrIn, IntoIn, LargeUnmanagedString, LargeUnmanagedVec, LinearGuard,
-    LocalShare, ParseIn, Share, SharedAlloc, SmallUnmanagedString, SmallUnmanagedVec, ToOwnedIn,
-    UnmanagedString, UnmanagedVec, replace_linear, swap_linear, take_option, with_brand,
+    LocalShare, ParseIn, PatchSlot, Provide, ScratchBuf, ScratchFull, Share, SharedAlloc,
+    SliceWriter, SmallUnmanagedString, SmallUnmanagedVec, ToOwnedIn, UnmanagedString, UnmanagedVec,
+    replace_linear, swap_linear, take_option, with_alloc, with_brand,
 };
 /// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
 /// named so beside bstd's own [`Arena`] (a named arena with a limit, whose handle it is:
@@ -129,6 +130,20 @@ impl Heap {
 impl core::fmt::Debug for Heap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Heap")
+    }
+}
+
+impl<'a> Provide<'a, Alloc<'static>> for Heap {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'static> {
+        self.alloc()
+    }
+}
+
+impl<'a> Provide<'a, SharedAlloc<'static>> for Heap {
+    #[inline(always)]
+    fn provide(&'a self) -> SharedAlloc<'static> {
+        self.shared()
     }
 }
 
@@ -350,6 +365,7 @@ impl Mem {
 /// Memory for a result that outlives its task: named, with a limit, freed when dropped.
 /// Not linear: dropping it frees its memory and there is nothing else to finish, so leaving
 /// one is not a mistake the checker should refuse.
+#[blaze::bump_alloc]
 pub struct Arena {
     name: &'static str,
     limit: usize,
@@ -429,5 +445,106 @@ impl Arena {
 impl core::fmt::Debug for Arena {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Arena({}: {} of {})", self.name, self.used(), self.limit)
+    }
+}
+
+impl<'a> Provide<'a, Alloc<'a>> for Arena {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        Alloc::of(self.alloc())
+    }
+}
+
+impl<'a> Provide<'a, Bump<'a>> for Arena {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        Bump::of(self.alloc())
+    }
+}
+
+impl<'a> Provide<'a, FrameArena<'a>> for Arena {
+    #[inline(always)]
+    fn provide(&'a self) -> FrameArena<'a> {
+        self.as_arena()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use super::{Alloc, Frame, Provide, ScratchBuf, Tag, with_alloc};
+    use crate::cap::{Box as CapBox, String as CapString, Vec as CapVec};
+
+    fn build_packet_payload(count: u8) -> CapVec<u8> using alloc: Alloc<'_> {
+        let mut v = CapVec::with_capacity(usize::from(count));
+        for i in 0..count {
+            v.push(i);
+        }
+        v
+    }
+
+    fn format_label(prefix: &str, suffix: &str) -> CapString using alloc: Alloc<'_> {
+        let mut s = CapString::with_capacity(prefix.len() + suffix.len());
+        s.push_str(prefix);
+        s.push_str(suffix);
+        s
+    }
+
+    fn exercise_frame_vec(count: u8) -> (usize, u8, u8) using alloc: Alloc<'_> {
+        let v = build_packet_payload(count);
+        let summary = (v.len(), v[0], v[v.len() - 1]);
+        v.drop_in_bump();
+        summary
+    }
+
+    fn exercise_frame_string() -> (usize, bool) using alloc: Alloc<'_> {
+        let s = format_label("blaze-", "using-alloc");
+        let out = (s.len(), s.as_str() == "blaze-using-alloc");
+        s.drop_in_bump();
+        out
+    }
+
+    #[test]
+    fn bstd_cap_frame_using_alloc_and_o1_reset() {
+        assert_eq!(size_of::<CapVec<u8>>(), 3 * size_of::<usize>());
+        assert_eq!(size_of::<CapString>(), 3 * size_of::<usize>());
+        assert_eq!(size_of::<CapBox<u64>>(), size_of::<usize>());
+
+        let mut frame = Frame::with_reserve(64 * 1024, Tag::Other).expect("frame");
+        assert_eq!(frame.used(), 0);
+
+        // Scoped marker reset via `with_alloc` + `Provide<Alloc<'_>>`.
+        let mark = frame.mark();
+        let (len, first, last) = with_alloc(&frame, |a| {
+            with alloc = a {
+                exercise_frame_vec(32)
+            }
+        });
+        assert_eq!((len, first, last), (32, 0, 31));
+        assert!(frame.used() > 0);
+        frame.reset_to(mark);
+        assert_eq!(frame.used(), 0);
+
+        // Direct `Provide<Alloc<'_>>` binding with `using alloc: Alloc<'_>` string builder + O(1) reset.
+        let alloc_handle: Alloc<'_> = frame.provide();
+        let (slen, matched) = with alloc = alloc_handle {
+            exercise_frame_string()
+        };
+        assert_eq!(slen, "blaze-using-alloc".len());
+        assert!(matched);
+        assert!(frame.used() > 0);
+        frame.reset();
+        assert_eq!(frame.used(), 0);
+
+        // Zero-alloc reusable `ScratchBuf` hot packet encoder.
+        let mut raw = [0u8; 32];
+        let mut sb = ScratchBuf::new(&mut raw);
+        let slot = sb.reserve_patch::<2>().expect("patch");
+        sb.try_write_str("ok").expect("str");
+        assert!(sb.patch(slot, 2u16.to_be_bytes()));
+        assert_eq!(sb.as_slice(), &[0x00, 0x02, b'o', b'k']);
+        sb.reset();
+        assert!(sb.is_empty());
     }
 }

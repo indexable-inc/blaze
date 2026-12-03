@@ -285,6 +285,7 @@ pub(super) fn opt_where_clause<S: Sink>(p: &mut Parser<'_, S>) {
 
         match p.current() {
             T!['{'] | T![;] | T![=] => break,
+            _ if p.at_contextual_kw(T![using]) && !p.nth_at(1, T![:]) => break,
             _ => (),
         }
 
@@ -296,6 +297,9 @@ pub(super) fn opt_where_clause<S: Sink>(p: &mut Parser<'_, S>) {
     m.complete(p, WHERE_CLAUSE);
 
     fn is_where_predicate<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+        if p.at_contextual_kw(T![using]) && !p.nth_at(1, T![:]) {
+            return false;
+        }
         match p.current() {
             LIFETIME_IDENT => true,
             T![impl] => false,

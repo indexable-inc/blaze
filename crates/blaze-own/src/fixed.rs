@@ -279,6 +279,7 @@ impl<const N: usize> Hash for FixedString<N> {
 }
 
 /// An allocator over `BYTES` bytes inside itself (see the module).
+#[blaze::bump_alloc]
 pub struct Inline<const BYTES: usize> {
     /// Bytes `..top` are handed out or wasted; `top..` are free.
     top: Cell<usize>,

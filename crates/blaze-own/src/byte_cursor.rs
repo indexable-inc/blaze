@@ -1048,11 +1048,430 @@ impl<'a> SliceWriter<'a> {
         adv <= 8
     }
 
+    /// Write a single byte, returning `false` without mutating if no room remains.
+    #[inline(always)]
+    pub fn write_u8(&mut self, byte: u8) -> bool {
+        let taken = core::mem::take(&mut self.rest);
+        let Some((first, tail)) = taken.split_first_mut() else {
+            self.rest = taken;
+            return false;
+        };
+        *first = byte;
+        self.rest = tail;
+        true
+    }
+
+    /// Copy `bytes` into the remaining slice, returning `false` without mutating if room is insufficient.
+    #[inline(always)]
+    pub fn write_slice(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > self.rest.len() {
+            return false;
+        }
+        let taken = core::mem::take(&mut self.rest);
+        let Some((head, tail)) = taken.split_at_mut_checked(bytes.len()) else {
+            self.rest = taken;
+            return false;
+        };
+        head.copy_from_slice(bytes);
+        self.rest = tail;
+        true
+    }
+
+    /// Write a fixed-size byte array, returning `false` without mutating if room is insufficient.
+    #[inline(always)]
+    pub fn write_array<const N: usize>(&mut self, bytes: [u8; N]) -> bool {
+        let taken = core::mem::take(&mut self.rest);
+        let Some((head, tail)) = taken.split_first_chunk_mut::<N>() else {
+            self.rest = taken;
+            return false;
+        };
+        *head = bytes;
+        self.rest = tail;
+        true
+    }
+
+    /// Write a big-endian `u16`, returning `false` if fewer than 2 bytes remain.
+    #[inline(always)]
+    pub fn write_u16_be(&mut self, v: u16) -> bool {
+        self.write_array(v.to_be_bytes())
+    }
+
+    /// Write a little-endian `u16`, returning `false` if fewer than 2 bytes remain.
+    #[inline(always)]
+    pub fn write_u16_le(&mut self, v: u16) -> bool {
+        self.write_array(v.to_le_bytes())
+    }
+
+    /// Write a big-endian `u32`, returning `false` if fewer than 4 bytes remain.
+    #[inline(always)]
+    pub fn write_u32_be(&mut self, v: u32) -> bool {
+        self.write_array(v.to_be_bytes())
+    }
+
+    /// Write a little-endian `u32`, returning `false` if fewer than 4 bytes remain.
+    #[inline(always)]
+    pub fn write_u32_le(&mut self, v: u32) -> bool {
+        self.write_array(v.to_le_bytes())
+    }
+
+    /// Write a big-endian `u64`, returning `false` if fewer than 8 bytes remain.
+    #[inline(always)]
+    pub fn write_u64_be(&mut self, v: u64) -> bool {
+        self.write_array(v.to_be_bytes())
+    }
+
+    /// Write a little-endian `u64`, returning `false` if fewer than 8 bytes remain.
+    #[inline(always)]
+    pub fn write_u64_le(&mut self, v: u64) -> bool {
+        self.write_array(v.to_le_bytes())
+    }
+
     /// Consume the writer and return the remaining unwritten tail slice.
     #[inline(always)]
     #[must_use]
     pub fn into_rest(self) -> &'a mut [u8] {
         self.rest
+    }
+}
+
+/// Error returned by [`ScratchBuf`] when a write would exceed the caller-supplied scratch slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScratchFull {
+    /// Bytes already written before the refused write.
+    pub written: usize,
+    /// Total byte capacity of the scratch slice.
+    pub capacity: usize,
+    /// Bytes requested by the refused write.
+    pub wanted: usize,
+}
+
+impl core::fmt::Display for ScratchFull {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "scratch buffer full: {}/{} bytes used, {} more requested",
+            self.written, self.capacity, self.wanted
+        )
+    }
+}
+
+impl core::error::Error for ScratchFull {}
+
+/// Reserved byte-offset token returned by [`ScratchBuf::reserve_patch`] for back-patching a
+/// length prefix or header once the payload has been encoded (zero heap allocation, single pass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PatchSlot<const N: usize> {
+    offset: usize,
+}
+
+impl<const N: usize> PatchSlot<N> {
+    /// Byte offset inside the [`ScratchBuf`] where the `N`-byte patch will be written.
+    #[inline(always)]
+    #[must_use]
+    pub const fn offset(self) -> usize {
+        self.offset
+    }
+}
+
+/// Zero-allocation, reusable, `#![forbid(unsafe_code)]` write cursor over a caller-supplied
+/// `&'a mut [u8]` slice (e.g., a stack array, task frame slice, or `TenantMemorySlice` scratch
+/// arena).
+///
+/// Built for hot-path binary packet & NBT encoders (`encode_nbt_styled_components`, wire frames,
+/// varint codecs):
+/// - **Zero heap allocation** and **zero stored allocator**.
+/// - **O(1) reuse** across packets via [`ScratchBuf::reset`] / [`ScratchBuf::clear`].
+/// - **Single-pass length prefixing** via [`ScratchBuf::reserve_patch`] + [`ScratchBuf::patch`].
+/// - **Speculative rollback** via [`ScratchBuf::checkpoint`] + [`ScratchBuf::rewind`].
+pub struct ScratchBuf<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> ScratchBuf<'a> {
+    /// Opens a fresh reusable write cursor at offset 0 of `buf`.
+    #[inline(always)]
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    /// Number of bytes written so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.pos
+    }
+
+    /// Returns `true` when zero bytes have been written.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.pos == 0
+    }
+
+    /// Total capacity of the backing slice in bytes.
+    #[inline(always)]
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Remaining unwritten capacity in bytes.
+    #[inline(always)]
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    /// Resets the write cursor to 0 in O(1) for reusing the same scratch slice on the next packet.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    /// Alias for [`Self::reset`].
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.pos = 0;
+    }
+
+    /// Saves the current write position for later O(1) rollback via [`Self::rewind`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn checkpoint(&self) -> usize {
+        self.pos
+    }
+
+    /// Rolls the write cursor back to `mark` (clamped to `self.len()`).
+    #[inline(always)]
+    pub fn rewind(&mut self, mark: usize) {
+        if mark < self.pos {
+            self.pos = mark;
+        }
+    }
+
+    /// Borrows the written prefix `&buf[..len]`.
+    #[inline(always)]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.pos]
+    }
+
+    /// Mutably borrows the written prefix `&mut buf[..len]`.
+    #[inline(always)]
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.pos]
+    }
+
+    /// Consumes the cursor and returns the written slice `&'a [u8]`.
+    #[inline(always)]
+    #[must_use]
+    pub fn finish(self) -> &'a [u8] {
+        &self.buf[..self.pos]
+    }
+
+    /// Consumes the cursor and returns the written mutable slice `&'a mut [u8]`.
+    #[inline(always)]
+    #[must_use]
+    pub fn finish_mut(self) -> &'a mut [u8] {
+        &mut self.buf[..self.pos]
+    }
+
+    #[inline(always)]
+    fn full(&self, wanted: usize) -> ScratchFull {
+        ScratchFull { written: self.pos, capacity: self.buf.len(), wanted }
+    }
+
+    /// Appends a single byte, or returns [`ScratchFull`] without modifying the cursor.
+    #[inline(always)]
+    pub fn try_push_u8(&mut self, byte: u8) -> Result<(), ScratchFull> {
+        let Some(slot) = self.buf.get_mut(self.pos) else {
+            return Err(self.full(1));
+        };
+        *slot = byte;
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// Appends `bytes`, or returns [`ScratchFull`] without modifying the cursor.
+    #[inline(always)]
+    pub fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), ScratchFull> {
+        let Some(end) = self.pos.checked_add(bytes.len()) else {
+            return Err(self.full(bytes.len()));
+        };
+        let Some(dst) = self.buf.get_mut(self.pos..end) else {
+            return Err(self.full(bytes.len()));
+        };
+        dst.copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+
+    /// Appends a fixed-size byte array `[u8; N]`.
+    #[inline(always)]
+    pub fn try_write_array<const N: usize>(&mut self, bytes: [u8; N]) -> Result<(), ScratchFull> {
+        self.try_extend_from_slice(&bytes)
+    }
+
+    /// Appends UTF-8 bytes of `text`.
+    #[inline(always)]
+    pub fn try_write_str(&mut self, text: &str) -> Result<(), ScratchFull> {
+        self.try_extend_from_slice(text.as_bytes())
+    }
+
+    /// Appends a big-endian `u16`.
+    #[inline(always)]
+    pub fn try_write_u16_be(&mut self, v: u16) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a little-endian `u16`.
+    #[inline(always)]
+    pub fn try_write_u16_le(&mut self, v: u16) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_le_bytes())
+    }
+
+    /// Appends a big-endian `i16`.
+    #[inline(always)]
+    pub fn try_write_i16_be(&mut self, v: i16) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a big-endian `u32`.
+    #[inline(always)]
+    pub fn try_write_u32_be(&mut self, v: u32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a little-endian `u32`.
+    #[inline(always)]
+    pub fn try_write_u32_le(&mut self, v: u32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_le_bytes())
+    }
+
+    /// Appends a big-endian `i32`.
+    #[inline(always)]
+    pub fn try_write_i32_be(&mut self, v: i32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a big-endian `u64`.
+    #[inline(always)]
+    pub fn try_write_u64_be(&mut self, v: u64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a little-endian `u64`.
+    #[inline(always)]
+    pub fn try_write_u64_le(&mut self, v: u64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_le_bytes())
+    }
+
+    /// Appends a big-endian `i64`.
+    #[inline(always)]
+    pub fn try_write_i64_be(&mut self, v: i64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a big-endian `f32`.
+    #[inline(always)]
+    pub fn try_write_f32_be(&mut self, v: f32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends a big-endian `f64`.
+    #[inline(always)]
+    pub fn try_write_f64_be(&mut self, v: f64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
+
+    /// Appends an unsigned LEB128 / protocol VarInt `u32` (1..=5 bytes) atomically.
+    #[inline]
+    pub fn try_write_varint_u32(&mut self, mut value: u32) -> Result<(), ScratchFull> {
+        let mut tmp = [0u8; 5];
+        let mut n = 0usize;
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            tmp[n] = byte;
+            n += 1;
+            if value == 0 {
+                break;
+            }
+        }
+        self.try_extend_from_slice(&tmp[..n])
+    }
+
+    /// Appends an unsigned LEB128 / protocol VarInt `u64` (1..=10 bytes) atomically.
+    #[inline]
+    pub fn try_write_varint_u64(&mut self, mut value: u64) -> Result<(), ScratchFull> {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            tmp[n] = byte;
+            n += 1;
+            if value == 0 {
+                break;
+            }
+        }
+        self.try_extend_from_slice(&tmp[..n])
+    }
+
+    /// Appends a `u16` big-endian length prefix followed by `bytes` (NBT string/key wire format)
+    /// atomically (writes nothing if `bytes.len() > u16::MAX` or buffer space is insufficient).
+    #[inline]
+    pub fn try_write_len_prefixed_u16_be(&mut self, bytes: &[u8]) -> Result<(), ScratchFull> {
+        let Ok(len) = u16::try_from(bytes.len()) else {
+            return Err(self.full(bytes.len().saturating_add(2)));
+        };
+        let total = 2 + bytes.len();
+        if total > self.remaining() {
+            return Err(self.full(total));
+        }
+        self.try_write_u16_be(len)?;
+        self.try_extend_from_slice(bytes)
+    }
+
+    /// Reserves `N` zeroed placeholder bytes for single-pass length-prefix back-patching via
+    /// [`Self::patch`].
+    #[inline]
+    pub fn reserve_patch<const N: usize>(&mut self) -> Result<PatchSlot<N>, ScratchFull> {
+        let offset = self.pos;
+        self.try_write_array([0u8; N])?;
+        Ok(PatchSlot { offset })
+    }
+
+    /// Back-patches a slot previously reserved with [`Self::reserve_patch`]. Returns `false` if
+    /// the buffer was rewound past `slot`.
+    #[inline]
+    pub fn patch<const N: usize>(&mut self, slot: PatchSlot<N>, bytes: [u8; N]) -> bool {
+        let Some(end) = slot.offset.checked_add(N) else {
+            return false;
+        };
+        if end > self.pos {
+            return false;
+        }
+        let Some(dst) = self.buf.get_mut(slot.offset..end) else {
+            return false;
+        };
+        dst.copy_from_slice(&bytes);
+        true
+    }
+}
+
+impl core::fmt::Write for ScratchBuf<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.try_write_str(s).map_err(|_| core::fmt::Error)
     }
 }
 
@@ -1144,6 +1563,62 @@ mod tests {
             expected.push(b);
         }
         assert_eq!(out.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn scratch_buf_zero_alloc_packet_encoding_patch_rewind_and_reuse() {
+        use core::fmt::Write;
+        use super::{ScratchBuf, ScratchFull, SliceWriter};
+
+        // SliceWriter typed integer/slice writes.
+        let mut typed = [0u8; 16];
+        let mut sw2 = SliceWriter::new(&mut typed);
+        assert!(sw2.write_u8(0xAA));
+        assert!(sw2.write_u16_be(0x1234));
+        assert!(sw2.write_u32_le(0x7856_3412));
+        assert!(sw2.write_slice(b"OK"));
+        assert_eq!(sw2.rem(), 7);
+        assert_eq!(&typed[..9], &[0xAA, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, b'O', b'K']);
+
+        let mut backing = [0u8; 64];
+        let mut sb = ScratchBuf::new(&mut backing);
+
+        // Single-pass length-prefixed NBT-style compound packet with zero heap allocations.
+        let len_slot = sb.reserve_patch::<2>().expect("reserve patch");
+        let payload_start = sb.len();
+        sb.try_push_u8(0x0A).expect("compound tag");
+        sb.try_write_len_prefixed_u16_be(b"text").expect("nbt key");
+        sb.try_write_varint_u32(300).expect("varint 300"); // 0xAC, 0x02
+        write!(&mut sb, "hi").expect("fmt::Write");
+        let mark = sb.checkpoint();
+        sb.try_write_u32_be(0xDEAD_BEEF).expect("speculative");
+        sb.rewind(mark);
+        sb.try_push_u8(0x00).expect("compound end");
+        let payload_len = (sb.len() - payload_start) as u16;
+        assert!(sb.patch(len_slot, payload_len.to_be_bytes()));
+
+        let expected: &[u8] = &[
+            0x00, 0x0C, // patched payload len = 12
+            0x0A, // compound tag
+            0x00, 0x04, b't', b'e', b'x', b't', // len-prefixed "text"
+            0xAC, 0x02, // varint 300
+            b'h', b'i', // fmt::Write
+            0x00, // end tag
+        ];
+        assert_eq!(sb.as_slice(), expected);
+
+        // O(1) reset reuses the exact same backing slice with zero allocations.
+        sb.reset();
+        assert!(sb.is_empty());
+        assert_eq!(sb.remaining(), 64);
+        sb.try_write_u64_be(0x0102_0304_0506_0708).expect("u64");
+        assert_eq!(sb.len(), 8);
+
+        // Overflow is refused cleanly without advancing the cursor.
+        let before = sb.len();
+        let err = sb.try_extend_from_slice(&[0u8; 60]).unwrap_err();
+        assert_eq!(err, ScratchFull { written: before, capacity: 64, wanted: 60 });
+        assert_eq!(sb.len(), before);
     }
 
     #[test]

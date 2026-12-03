@@ -31,6 +31,30 @@ fn fn_using_clause_and_empty_using() {
         has_run(&pure_fn, &["USING_CLAUSE", "USING_KW \"using\"", "WHITESPACE \" \"", "L_CURLY \"{\"", "R_CURLY \"}\""]),
         "{pure_fn:#?}"
     );
+
+    let paren_single = clean!("fn build_msg() -> Vec<u8> using (alloc: Alloc) { Vec::new() }");
+    assert_eq!(paren_single.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{paren_single:#?}");
+    assert_eq!(paren_single.iter().filter(|it| *it == "USING_PARAM").count(), 1, "{paren_single:#?}");
+
+    let paren_multi = clean!("fn build_msg() -> Vec<u8> using (alloc: Alloc<'_>, mut clock: &mut Clock,) { Vec::new() }");
+    assert_eq!(paren_multi.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{paren_multi:#?}");
+    assert_eq!(paren_multi.iter().filter(|it| *it == "USING_PARAM").count(), 2, "{paren_multi:#?}");
+
+    let paren_empty = clean!("fn pure_sub(a: u32, b: u32) -> u32 using () { a - b }");
+    assert_eq!(paren_empty.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{paren_empty:#?}");
+    assert_eq!(paren_empty.iter().filter(|it| *it == "USING_PARAM").count(), 0, "{paren_empty:#?}");
+
+    let after_where_trailing_comma = clean!(
+        "fn from_slice<T>(s: &[T]) -> Vec<T> where T: Clone, using (alloc: Alloc<'_>) { Vec::new() }"
+    );
+    assert_eq!(after_where_trailing_comma.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 1);
+    assert_eq!(after_where_trailing_comma.iter().filter(|it| *it == "USING_CLAUSE").count(), 1);
+
+    let after_where_no_comma = clean!(
+        "fn from_slice<T>(s: &[T]) -> Vec<T> where T: Clone using (alloc: Alloc<'_>) { Vec::new() }"
+    );
+    assert_eq!(after_where_no_comma.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 1);
+    assert_eq!(after_where_no_comma.iter().filter(|it| *it == "USING_CLAUSE").count(), 1);
 }
 
 #[test]
@@ -39,10 +63,10 @@ fn with_expr_bare_and_paren_forms() {
     assert_eq!(bare.iter().filter(|it| *it == "WITH_EXPR").count(), 1, "{bare:#?}");
     assert_eq!(bare.iter().filter(|it| *it == "WITH_BINDING").count(), 2, "{bare:#?}");
 
-    let paren = clean!("fn f() { with(alloc = &a) { work(); } next(); }");
-    assert_eq!(paren.iter().filter(|it| *it == "WITH_EXPR").count(), 1, "{paren:#?}");
-    assert_eq!(paren.iter().filter(|it| *it == "WITH_BINDING").count(), 1, "{paren:#?}");
-    assert_eq!(paren.iter().filter(|it| *it == "CALL_EXPR").count(), 2, "{paren:#?}");
+    let paren = clean!("fn f() { with(alloc = &a) { work(); } with (alloc = &a) { work(); } next(); }");
+    assert_eq!(paren.iter().filter(|it| *it == "WITH_EXPR").count(), 2, "{paren:#?}");
+    assert_eq!(paren.iter().filter(|it| *it == "WITH_BINDING").count(), 2, "{paren:#?}");
+    assert_eq!(paren.iter().filter(|it| *it == "CALL_EXPR").count(), 3, "{paren:#?}");
 }
 
 #[test]

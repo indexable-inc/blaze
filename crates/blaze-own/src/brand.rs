@@ -14,7 +14,7 @@ use core::{
 pub use blaze_fixed::{Brand, with_brand};
 
 use crate::{
-    Alloc, Bump, BumpAlloc, Headed,
+    Alloc, Bump, BumpAlloc, Headed, Provide,
     alloc_ref::{ExtendTop, Extension},
     error::{AllocFailure, fail_in},
     vec::Refused,
@@ -60,6 +60,13 @@ impl<'id, A> BrandedAlloc<'id, A> {
     }
 }
 
+impl<'a, 'id, 'b> Provide<'a, Alloc<'b>> for BrandedAlloc<'id, Alloc<'b>> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc
+    }
+}
+
 /// A bulk-reclaimed bump/frame arena `A` paired with an invariant [`Brand<'id>`]: the one value
 /// is [`Arena<'a>`] (`BrandedBump<'a, Bump<'a>>`), whose brand is the arena borrow's own
 /// lifetime (see [`Arena`] for why that is sound).
@@ -73,6 +80,7 @@ impl<'id, A> BrandedAlloc<'id, A> {
 /// so `#![blaze::sans_io]` ADTs cannot store it as a field and must accept `&BrandedBump<'id, A>`
 /// as a method argument instead.
 #[blaze::capability]
+#[blaze::bump_alloc]
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedBump<'id, A> {
     alloc: A,
@@ -595,3 +603,17 @@ unsafe fn place<'a, T>(at: NonNull<T>, value: T) -> &'a mut T {
 }
 
 const _: () = assert!(size_of::<Arena<'static>>() == size_of::<usize>());
+
+impl<'a, 'b> Provide<'a, Alloc<'b>> for Arena<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc()
+    }
+}
+
+impl<'a, 'b> Provide<'a, Bump<'b>> for Arena<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'b> {
+        self.bump()
+    }
+}

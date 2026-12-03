@@ -198,16 +198,16 @@ const fn min_non_zero_cap<T>() -> usize {
 /// - Otherwise `ptr` points to a block allocated by the matching branded allocator/arena for
 ///   `Layout::array::<T>(cap.to_usize())`, `len <= cap`, and slots `0..len` hold initialized `T`s.
 ///   Evidence: [`tests::unmanaged_vec_every_failure_preserves_contents_and_zero_leaks`].
-struct RawParts<T, I: LenIdx> {
-    ptr: I::Ptr<T>,
-    len: I,
-    cap: I,
-    _owns: PhantomData<T>,
+pub(crate) struct RawParts<T, I: LenIdx> {
+    pub(crate) ptr: I::Ptr<T>,
+    pub(crate) len: I,
+    pub(crate) cap: I,
+    pub(crate) _owns: PhantomData<T>,
 }
 
 impl<T, I: LenIdx> RawParts<T, I> {
     #[inline]
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             ptr: I::Ptr::<T>::DANGLING,
             len: I::ZERO,
@@ -217,38 +217,38 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     #[inline(always)]
-    fn ptr_non_null(&self) -> NonNull<T> {
+    pub(crate) fn ptr_non_null(&self) -> NonNull<T> {
         self.ptr.into_non_null()
     }
 
     #[inline(always)]
-    fn as_ptr(&self) -> *const T {
+    pub(crate) fn as_ptr(&self) -> *const T {
         self.ptr_non_null().as_ptr()
     }
 
     #[inline(always)]
-    fn as_mut_ptr(&mut self) -> *mut T {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr_non_null().as_ptr()
     }
 
     #[inline(always)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len.to_usize()
     }
 
     #[inline(always)]
-    fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.cap.to_usize()
     }
 
     #[inline(always)]
-    fn needs_to_grow(&self, additional: usize) -> bool {
+    pub(crate) fn needs_to_grow(&self, additional: usize) -> bool {
         additional > self.capacity().wrapping_sub(self.len())
     }
 
     /// Layout of the currently allocated block, if any.
     #[inline]
-    fn current_layout(&self) -> Option<Layout> {
+    pub(crate) fn current_layout(&self) -> Option<Layout> {
         let cap = self.capacity();
         if is_zst::<T>() || cap == 0 {
             return None;
@@ -259,7 +259,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     /// Computes `(new_cap, new_layout)` for amortized (`exact == false`) or exact growth.
-    fn plan_grow(&self, additional: usize, exact: bool) -> Result<(I, Layout), AllocFailure> {
+    pub(crate) fn plan_grow(&self, additional: usize, exact: bool) -> Result<(I, Layout), AllocFailure> {
         let len = self.len();
         let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
         let Some(required) = len.checked_add(additional) else {
@@ -295,14 +295,14 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[T] {
+    pub(crate) fn as_slice(&self) -> &[T] {
         // SAFETY: slots `0..self.len()` hold initialized `T` values (invariant), and `self.ptr` is
         // non-null and properly aligned for `T` even when empty or ZST.
         unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [T] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: as `as_slice`, with exclusive `&mut self` access.
         unsafe { slice::from_raw_parts_mut(self.as_mut_ptr(), self.len()) }
     }
@@ -314,7 +314,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     /// `self.len() < self.capacity()`, so `self.len() + 1` fits in `I` and slot `self.len()` is
     /// within the allocated block (or `T` is zero-sized).
     #[inline]
-    unsafe fn push_unchecked(&mut self, value: T) {
+    pub(crate) unsafe fn push_unchecked(&mut self, value: T) {
         let len = self.len();
         debug_assert!(len < self.capacity());
         // SAFETY: caller guarantees `len < capacity`, so `ptr.add(len)` is valid for writes.
@@ -324,7 +324,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     #[inline]
-    fn pop(&mut self) -> Option<T> {
+    pub(crate) fn pop(&mut self) -> Option<T> {
         let len = self.len();
         if len == 0 {
             return None;
@@ -336,7 +336,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
         Some(unsafe { self.as_ptr().add(new_len).read() })
     }
 
-    fn truncate(&mut self, len: usize) {
+    pub(crate) fn truncate(&mut self, len: usize) {
         let cur = self.len();
         if len >= cur {
             return;
@@ -355,7 +355,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     #[inline]
-    fn remove_swap(&mut self, index: usize) -> T {
+    pub(crate) fn remove_swap(&mut self, index: usize) -> T {
         let len = self.len();
         assert!(index < len, "remove_swap index (is {index}) should be < len (is {len})");
         let last = len - 1;
@@ -374,7 +374,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
 
     #[track_caller]
     #[inline]
-    fn remove_shift(&mut self, index: usize) -> T {
+    pub(crate) fn remove_shift(&mut self, index: usize) -> T {
         let len = self.len();
         assert!(index < len, "removal index (is {index}) should be < len (is {len})");
         let base = self.as_mut_ptr();
@@ -389,6 +389,51 @@ impl<T, I: LenIdx> RawParts<T, I> {
         }
     }
 
+    /// Grows the backing block in `alloc` to accommodate at least `additional` more elements.
+    ///
+    /// # Safety
+    ///
+    /// If `self.current_layout()` is `Some(old)`, `self.ptr` must be a live block allocated by
+    /// `alloc` with `old`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn try_grow_in<A: Allocator>(
+        &mut self,
+        alloc: &A,
+        additional: usize,
+        exact: bool,
+    ) -> Result<(), AllocFailure> {
+        let (new_cap, new_layout) = self.plan_grow(additional, exact)?;
+        let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
+        let block = match self.current_layout() {
+            None => alloc.allocate(new_layout),
+            Some(old) => {
+                // SAFETY: caller guarantees `ptr` is a live block allocated by `alloc` with `old`,
+                // and `new_layout` has strictly larger size with identical alignment.
+                unsafe { alloc.grow(self.ptr_non_null().cast(), old, new_layout) }
+            }
+        }
+        .map_err(|_| refused)?;
+        self.ptr = I::Ptr::<T>::from_non_null(block.cast());
+        self.cap = new_cap;
+        Ok(())
+    }
+
+    /// Drops initialized elements in place without deallocating the backing block (for O(1)
+    /// bulk-reclaimed bump arenas). Compiles to 0 instructions when `!needs_drop::<T>()`.
+    #[inline]
+    pub(crate) fn drop_elements_only(mut self) {
+        let ptr = self.ptr_non_null();
+        let len = self.len();
+        self.len = I::ZERO;
+        self.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
+        self.ptr = I::Ptr::<T>::DANGLING;
+        if len > 0 && core::mem::needs_drop::<T>() {
+            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
+        }
+    }
+
     /// Drops all initialized elements and frees the backing block in `alloc`, even if an element's
     /// destructor unwinds.
     ///
@@ -396,7 +441,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     ///
     /// If `self.current_layout()` is `Some(layout)`, `self.ptr` must be a live block allocated by
     /// `alloc` with `layout`, freed at most once.
-    unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
+    pub(crate) unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
         let ptr = self.ptr_non_null();
         let len = self.len();
         let layout = self.current_layout();
@@ -426,7 +471,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     /// The caller has already ensured `self.capacity() - self.len() >= other.len()`, and
     /// `other` does not overlap the slots past `self.len()` (it may be the vector's own live
     /// slots: `extend_from_within`).
-    unsafe fn extend_from_slice_unchecked(&mut self, other: &[T])
+    pub(crate) unsafe fn extend_from_slice_unchecked(&mut self, other: &[T])
     where
         T: Clone,
     {
@@ -453,7 +498,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     ///
     /// `self.capacity() - self.len() >= more`, so slots `self.len()..self.len() + more` are
     /// within the allocated block (or `T` is zero-sized) and `self.len() + more <= I::MAX_USIZE`.
-    unsafe fn extend_elem_unchecked(&mut self, value: T, more: usize)
+    pub(crate) unsafe fn extend_elem_unchecked(&mut self, value: T, more: usize)
     where
         T: Clone,
     {
@@ -1287,21 +1332,9 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
-        let (new_cap, new_layout) = self.raw.plan_grow(additional, exact)?;
-        let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
-        let block = match self.raw.current_layout() {
-            None => alloc.alloc().allocate(new_layout),
-            Some(old) => {
-                // SAFETY: `ptr` is a live block allocated by `alloc.alloc()` with `old`
-                // (guaranteed by `'id` invariance and `RawParts` invariant), and `new_layout` has
-                // strictly larger size with identical alignment.
-                unsafe { alloc.alloc().grow(self.raw.ptr_non_null().cast(), old, new_layout) }
-            }
-        }
-        .map_err(|_| refused)?;
-        self.raw.ptr = I::Ptr::<T>::from_non_null(block.cast());
-        self.raw.cap = new_cap;
-        Ok(())
+        // SAFETY: `ptr` is a live block allocated by `alloc.alloc()` (guaranteed by `'id`
+        // invariance and `RawParts` invariant).
+        unsafe { self.raw.try_grow_in(alloc.alloc(), additional, exact) }
     }
 
     /// Shrinks capacity down to `max(min_capacity, self.len())`; frees the block if `0`.

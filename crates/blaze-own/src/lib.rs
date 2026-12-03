@@ -152,6 +152,7 @@ pub mod brand;
 pub mod btree;
 pub mod buckets;
 pub mod byte_cursor;
+pub mod cap;
 pub mod cow;
 pub mod deque;
 pub mod disjoint_ranges;
@@ -214,7 +215,7 @@ mod plant;
 pub use alloc_ref::{
     AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ALists, APaths, ARc, ASortedMap, ASortedSet, AString, ATexts,
     AThinArc, AThinArcSlice, AThinStr, AThinVec, AVec, Alloc, BBox, BString, BVec, Bump, BumpAlloc, Erased, ExtendTop,
-    Extension, Headed, Header, SharedAlloc,
+    Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
 pub use alloc_ref::Heap;
@@ -248,7 +249,8 @@ pub use frame_string::{
 };
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
-    ByteCursor, RevBitCursor, SeqExecCtx, SeqLeafResult, SeqOp, SliceWriter, common_prefix_len,
+    ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
+    SeqOp, SliceWriter, common_prefix_len,
 };
 pub use frame_vec::{
     FrameVec, FrameVecIdx, LargeFrameVec, LargeUnmanagedVec, LenIdx, SmallFrameVec, SmallUnmanagedVec,

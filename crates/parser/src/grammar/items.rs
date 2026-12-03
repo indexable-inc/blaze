@@ -559,7 +559,8 @@ fn at_using_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
 
 /// Optional `using` capability clause on a function signature:
 /// - `using alloc: Alloc, mut clock: &mut Clock`
-/// - `using {}` (explicitly empty / pure / sans-IO capability set)
+/// - `using (alloc: Alloc, mut clock: &mut Clock)`
+/// - `using {}` or `using ()` (explicitly empty / pure / sans-IO capability set)
 fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if !at_using_clause(p) {
         return false;
@@ -570,6 +571,21 @@ fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         if p.at(T!['{']) && p.nth_at(1, T!['}']) {
             p.bump(T!['{']);
             p.bump(T!['}']);
+        } else if p.eat(T!['(']) {
+            while !matches!(p.current(), EOF | T![')'] | T!['{'] | T![;] | T![where])
+                && !verify::at_clause_kw(p, 0)
+            {
+                let pm = p.start();
+                p.eat(T![mut]);
+                name(p);
+                p.expect(T![:]);
+                types::type_no_bounds(p);
+                pm.complete(p, USING_PARAM);
+                if !p.eat(T![,]) {
+                    break;
+                }
+            }
+            p.expect(T![')']);
         } else {
             while !matches!(p.current(), EOF | T!['{'] | T![;] | T![where])
                 && !verify::at_clause_kw(p, 0)

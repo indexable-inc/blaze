@@ -2651,6 +2651,20 @@ unsafe impl Allocator for Root {
 // `Root::new`, the only constructor, and never written after (the field is private).
 unsafe impl Headed for Root {}
 
+impl<'a> blaze_own::Provide<'a, blaze_own::Alloc<'a>> for Root {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Alloc<'a> {
+        blaze_own::Alloc::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::SharedAlloc<'a>> for Root {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::SharedAlloc<'a> {
+        blaze_own::SharedAlloc::of(self)
+    }
+}
+
 // Sound under `min_specialization`: a concrete type (blaze-own spec.rs's notes).
 impl Describe for Root {
     /// Its last refusal for want of room: its bound the reservation, its use the carved bytes.
@@ -2703,6 +2717,7 @@ impl fmt::Debug for Root {
 /// Thread-safe bump-style arena backed by a [`Root`] with [`LiveAtDrop::Freed`].
 /// Heap-allocate in a [`blaze_own::Box`] before calling [`blaze_own::Bump::of`] so its
 /// [`Header`] stays at a fixed address and never occupies a worker stack.
+#[blaze::bump_alloc]
 #[repr(C)]
 pub struct SharedBump {
     header: Header,
@@ -2800,6 +2815,27 @@ unsafe impl Allocator for SharedBump {
 // SAFETY: `#[repr(C)]` with `header: Header::of::<SharedBump>()` as its first field, immutable
 // after construction.
 unsafe impl Headed for SharedBump {}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Alloc<'a>> for SharedBump {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Alloc<'a> {
+        blaze_own::Alloc::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Bump<'a>> for SharedBump {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Bump<'a> {
+        blaze_own::Bump::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Arena<'a>> for SharedBump {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Arena<'a> {
+        self.arena()
+    }
+}
 
 // SAFETY: `self.root` is created with `LiveAtDrop::Freed`, so every frozen bump allocation is
 // reclaimed in bulk when `SharedBump` drops.

@@ -335,6 +335,21 @@ unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: 
     unsafe { ExtendTop::extend_top(this::<T>(header), ptr, old, new) }
 }
 
+/// Compiler-recognized capability provider trait (`#[blaze::provide]`, Wave 0A Gate G2):
+/// lets an owned or borrowed allocator capability (`Frame`, `Arena`, `Heap`, `Erased<A>`,
+/// `Bump`, `SharedAlloc`, `SharedBump`, `ArenaLocal`, `bstd::mem::Arena`) satisfy a callee's
+/// `using (alloc: Alloc<'_>)` (or `using alloc: Alloc<'_>`) requirement automatically with zero
+/// thread-local storage and zero ambient global state.
+///
+/// The lifetime `'a` binds the provided handle (`Alloc<'a>`, `Bump<'a>`, `Arena<'a>`) to the
+/// borrow of `self`, so owned regions (`region tmp = Frame::new(..);`) and borrowed capabilities
+/// (`with (alloc = frame)`) both coerce soundly with compile-time lifetime checking.
+#[blaze::provide]
+pub trait Provide<'a, C> {
+    /// Extracts capability `C` borrowed from `self` for `'a`.
+    fn provide(&'a self) -> C;
+}
+
 /// The allocator as a value: one word, `Copy`, borrowing the allocator it stands for for `'a`
 /// (see the module).
 #[derive(Clone, Copy)]
@@ -346,6 +361,23 @@ pub struct Alloc<'a> {
 
 const _: () = assert!(size_of::<Alloc<'static>>() == size_of::<usize>());
 const _: () = assert!(size_of::<Option<Alloc<'static>>>() == size_of::<usize>());
+
+impl<'a, 'b> Provide<'a, Alloc<'b>> for Alloc<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        *self
+    }
+}
+
+/// Runs `f` with an explicit [`Alloc`] capability handle derived from any [`Provide<'a, Alloc<'a>>`]
+/// allocator (`Frame`, `Arena`, `Heap`, `Erased<A>`, `Bump`, `SharedAlloc`, etc.) with zero TLS.
+#[inline]
+pub fn with_alloc<'a, P: Provide<'a, Alloc<'a>> + ?Sized, R>(
+    provider: &'a P,
+    f: impl FnOnce(Alloc<'a>) -> R,
+) -> R {
+    f(provider.provide())
+}
 
 impl<'a> Alloc<'a> {
     /// The handle of an allocator that carries its own header.
@@ -498,6 +530,20 @@ mod global {
     impl core::fmt::Debug for Heap {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.write_str("Heap")
+        }
+    }
+
+    impl<'a> super::Provide<'a, Alloc<'a>> for Heap {
+        #[inline(always)]
+        fn provide(&'a self) -> Alloc<'a> {
+            self.alloc()
+        }
+    }
+
+    impl<'a> super::Provide<'a, SharedAlloc<'a>> for Heap {
+        #[inline(always)]
+        fn provide(&'a self) -> SharedAlloc<'a> {
+            self.shared()
         }
     }
 }
@@ -658,6 +704,13 @@ impl<'a> From<SharedAlloc<'a>> for Alloc<'a> {
     }
 }
 
+impl<'a, 'b> Provide<'a, Alloc<'b>> for SharedAlloc<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc
+    }
+}
+
 impl fmt::Debug for SharedAlloc<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("SharedAlloc").field(&self.alloc.header).finish()
@@ -712,6 +765,7 @@ unsafe impl AllocatorClone for SharedAlloc<'_> {}
 /// slices/references via [`crate::Vec::into_bump_slice`], [`crate::String::into_bump_str`], and
 /// [`crate::Box::into_bump_ref`] with compile-time proof that memory is reclaimed in bulk when the
 /// arena drops.
+#[blaze::bump_alloc]
 #[derive(Clone, Copy)]
 pub struct Bump<'a> {
     alloc: Alloc<'a>,
@@ -791,6 +845,13 @@ impl<'a> From<Bump<'a>> for Alloc<'a> {
     #[inline]
     fn from(bump: Bump<'a>) -> Alloc<'a> {
         bump.alloc
+    }
+}
+
+impl<'a, 'b> Provide<'a, Alloc<'b>> for Bump<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc
     }
 }
 
@@ -1014,6 +1075,34 @@ unsafe impl<A: Allocator> Headed for Erased<A> {}
 // SAFETY: `Erased<A>` delegates every allocation directly to `A`; when `A: BumpAlloc`, bulk
 // reclamation holds identically.
 unsafe impl<A: BumpAlloc> BumpAlloc for Erased<A> {}
+
+impl<'a, A: Allocator> Provide<'a, Alloc<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        self.handle()
+    }
+}
+
+impl<'a, A: Allocator + Sync> Provide<'a, SharedAlloc<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> SharedAlloc<'a> {
+        self.shared()
+    }
+}
+
+impl<'a, A: BumpAlloc> Provide<'a, Bump<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        self.bump()
+    }
+}
+
+impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> Arena<'a> {
+        self.arena()
+    }
+}
 
 /// A [`Vec`] over a [`Bump`] arena handle.
 pub type BVec<'a, T> = Vec<T, Bump<'a>>;
