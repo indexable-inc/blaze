@@ -114,6 +114,9 @@ mod tls;
 mod tests;
 
 pub use blaze_h1::Range;
+pub use blaze_pqc::rustls_provider::{
+    TlsPolicy, default_provider as tls_provider, provider_with_policy as tls_provider_with_policy,
+};
 pub use client::{
     Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,
     IDLE_MOST, Io, IoWhy, Kind, REDIRECTS, Request, RequestId, Retries, Step, UrlRefused, WINDOW,

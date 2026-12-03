@@ -175,6 +175,8 @@ pub struct RootMarks {
     pub trust_unsafe: bool,
     /// `#![blaze::uniq]`: crate uses `&uniq` / `ref uniq`, turning on `blaze::mut_ref` deprecation.
     pub uniq: bool,
+    /// `#![blaze::constant_time]`: code under it is verified constant-time (enables `blaze::constant_time`).
+    pub constant_time: bool,
     /// The module was declared in test code by its parent ([`CrateMarks::in_test`]): never read
     /// from a text, a fact of where the file is.
     pub declared_test: bool,
@@ -193,6 +195,7 @@ impl RootMarks {
         driver: false,
         trust_unsafe: false,
         uniq: false,
+        constant_time: false,
         declared_test: false,
         levels: LintLevels::NONE,
         file_marks: FileMarks::NONE,
@@ -227,6 +230,7 @@ impl RootMarks {
             driver: self.driver || file.driver,
             trust_unsafe: self.trust_unsafe || file.trust_unsafe,
             uniq: self.uniq || file.uniq,
+            constant_time: self.constant_time || file.constant_time,
             declared_test: self.declared_test,
             levels: self.levels.under(file.levels),
             // A file mark is the file's own: a crate root's escapes the root file alone, never
@@ -253,7 +257,13 @@ impl RootMarks {
             out[at] = levels[at];
             at += 1;
         }
-        out[LintLevels::KEY_BYTES] = (self.uniq as u8) | (self.no_std as u8) << 1 | (self.sans_io as u8) << 2 | (self.driver as u8) << 3 | (self.trust_unsafe as u8) << 4 | (self.declared_test as u8) << 5;
+        out[LintLevels::KEY_BYTES] = (self.uniq as u8)
+            | (self.no_std as u8) << 1
+            | (self.sans_io as u8) << 2
+            | (self.driver as u8) << 3
+            | (self.trust_unsafe as u8) << 4
+            | (self.declared_test as u8) << 5
+            | (self.constant_time as u8) << 6;
         let file_marks = self.file_marks.0.to_le_bytes();
         out[LintLevels::KEY_BYTES + 1] = file_marks[0];
         out[LintLevels::KEY_BYTES + 2] = file_marks[1];
@@ -266,19 +276,22 @@ impl RootMarks {
     }
 
     /// `scope` as the marks make it: in a core where the file is one, test code where its parent
-    /// declared it in test code, and with `trust_unsafe` where the crate root carries a valid
-    /// `#![blaze::trust(unsafe, reason = "..")]`.
+    /// declared it in test code, with `trust_unsafe` where the crate root carries a valid
+    /// `#![blaze::trust(unsafe, reason = "..")]`, and in a constant-time scope where
+    /// `#![blaze::constant_time]` is present.
     pub const fn scope(&self, scope: Scope) -> Scope {
         let scope = if self.sans_io { scope.in_core() } else { scope };
         let scope = if self.declared_test { Scope { test: scope.test.union(TestBits::CFG), ..scope } } else { scope };
         let scope = scope.with_marks(scope.marks.union(self.file_marks));
-        if self.trust_unsafe { scope.with_trust_unsafe() } else { scope }
+        let scope = if self.trust_unsafe { scope.with_trust_unsafe() } else { scope };
+        if self.constant_time { scope.in_constant_time() } else { scope }
     }
 
     /// `base` and the rules the marks ask for: each rule whose lint is warned, denied or
-    /// forbidden, and `sans-io-core` in a core. An `allow` takes no rule out: it still runs and
-    /// its findings print at [`Level::Off`] ([`RootMarks::levels`]), so the set is the same
-    /// function of the marks whatever they allow.
+    /// forbidden, `sans-io-core` in a core, `mut-ref` when `uniq` is set, and `constant-time` in
+    /// a constant-time crate/mod. An `allow` takes no rule out: it still runs and its findings
+    /// print at [`Level::Off`] ([`RootMarks::levels`]), so the set is the same function of the
+    /// marks whatever they allow.
     pub const fn rules(&self, base: RuleSet) -> RuleSet {
         let mut rules = base;
         let mut at = 0;
@@ -294,6 +307,9 @@ impl RootMarks {
         }
         if self.uniq {
             rules = rules.with(Rule::MutRef);
+        }
+        if self.constant_time {
+            rules = rules.with(Rule::ConstantTime);
         }
         rules
     }
@@ -332,6 +348,7 @@ impl RootMarks {
                 Some("sans_io") if peek_is(sig, TokenKind::CloseBracket) => self.sans_io = true,
                 Some("driver") if peek_is(sig, TokenKind::CloseBracket) => self.driver = true,
                 Some("uniq") if peek_is(sig, TokenKind::CloseBracket) => self.uniq = true,
+                Some("constant_time") if peek_is(sig, TokenKind::CloseBracket) => self.constant_time = true,
                 Some("trust") if peek_is(sig, TokenKind::OpenParen) => {
                     if trust_unsafe(sig) {
                         self.trust_unsafe = true;

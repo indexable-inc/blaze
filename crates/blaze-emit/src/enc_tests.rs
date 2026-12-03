@@ -150,8 +150,22 @@ fn new_encodings() {
         (enc::svc(0x80), 0b11010100_000_0000000010000000_000_01, "svc #0x80"),
         (enc::brk(1), 0b11010100_001_0000000000000001_000_00, "brk #1"),
         (enc::cset(0, Cond::Hs), 0b1_0_0_11010100_11111_0011_0_1_11111_00000, "cset x0, cs"),
+        // ARMv8.4-DIT (FEAT_DIT, C5.2.4 / C6.2 MSR immediate & MRS/MSR register):
+        // MSR DIT, #imm: 1101010100 0 00 op1=011 0100 CRm=imm4 op2=010 11111.
+        (enc::msr_dit_enable(), 0b1101010100_0_00_011_0100_0001_010_11111, "msr dit, #1"),
+        (enc::msr_dit_disable(), 0b1101010100_0_00_011_0100_0000_010_11111, "msr dit, #0"),
+        // MRS/MSR DIT: op0=11 (o0=1), op1=011, CRn=0100, CRm=0010, op2=101, Rt.
+        (enc::mrs_dit(0), 0b1101010100_1_1_1_011_0100_0010_101_00000, "mrs x0, dit"),
+        (enc::mrs_dit(12), 0b1101010100_1_1_1_011_0100_0010_101_01100, "mrs x12, dit"),
+        (enc::msr_dit_reg(0), 0b1101010100_0_1_1_011_0100_0010_101_00000, "msr dit, x0"),
+        (enc::msr_dit_reg(12), 0b1101010100_0_1_1_011_0100_0010_101_01100, "msr dit, x12"),
     ];
     for &(got, want, text) in cases {
         assert_eq!(got, want, "{text}: {got:#010x}, the manual's is {want:#010x}");
     }
+    // Pin exact hex constants for ARMv8.4-DIT (verified against clang -march=armv8.4-a / objdump).
+    assert_eq!(enc::msr_dit_enable(), 0xd503_415f);
+    assert_eq!(enc::msr_dit_disable(), 0xd503_405f);
+    assert_eq!(enc::mrs_dit(0), 0xd53b_42a0);
+    assert_eq!(enc::msr_dit_reg(0), 0xd51b_42a0);
 }

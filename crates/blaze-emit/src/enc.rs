@@ -1151,6 +1151,9 @@ pub(crate) struct SysReg {
 
 impl SysReg {
     pub(crate) const TPIDRRO_EL0: SysReg = SysReg { op0: 3, op1: 3, crn: 13, crm: 0, op2: 3 };
+    /// ARMv8.4-DIT (`FEAT_DIT`, C5.2.4): Data Independent Timing register (`op0=3, op1=3, CRn=4, CRm=2, op2=5`).
+    #[allow(dead_code)]
+    pub(crate) const DIT: SysReg = SysReg { op0: 3, op1: 3, crn: 4, crm: 2, op2: 5 };
 
     const fn fields(self) -> u32 {
         (self.op0 << 19) | (self.op1 << 16) | (self.crn << 12) | (self.crm << 8) | (self.op2 << 5)
@@ -1174,10 +1177,45 @@ pub(crate) struct Pstate {
     pub(crate) op2: u32,
 }
 
+impl Pstate {
+    /// ARMv8.4-DIT (`FEAT_DIT`, C5.2.4): PSTATE.DIT immediate target (`op1=3, op2=2`).
+    #[allow(dead_code)]
+    pub(crate) const DIT: Pstate = Pstate { op1: 3, op2: 2 };
+}
+
 /// `msr <pstatefield>, #imm` (C6.2.230, immediate): `1101 0101 0000 0 op1 0100 CRm op2 11111`,
 /// the immediate in CRm.
 pub(crate) const fn msr_imm(field: Pstate, imm: u32) -> u32 {
     0xd500_401f | (field.op1 << 16) | (imm << 8) | (field.op2 << 5)
+}
+
+/// `msr dit, #1` (`FEAT_DIT`, Arm ARM C6.2 MSR immediate): sets `PSTATE.DIT = 1`, forcing
+/// hardware data-independent timing for arithmetic, bitwise, and select instructions on
+/// Apple Silicon (M1–M4) and ARMv8.4+ cores (`0xd503_415f`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn msr_dit_enable() -> u32 {
+    msr_imm(Pstate::DIT, 1)
+}
+
+/// `msr dit, #0` (`FEAT_DIT`, Arm ARM C6.2 MSR immediate): clears `PSTATE.DIT = 0` (`0xd503_405f`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn msr_dit_disable() -> u32 {
+    msr_imm(Pstate::DIT, 0)
+}
+
+/// `mrs xt, dit` (`FEAT_DIT`, Arm ARM C6.2 MRS): reads the current `PSTATE.DIT` bit (bit 24)
+/// into `xt` so nested constant-time functions can save and restore the caller's DIT state
+/// (`0xd53b_42a0 | (rt & 31)`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn mrs_dit(rt: Reg) -> u32 {
+    mrs(SysReg::DIT, rt & 31)
+}
+
+/// `msr dit, xt` (`FEAT_DIT`, Arm ARM C6.2 MSR register): restores `PSTATE.DIT` from bit 24
+/// of `xt` saved by [`mrs_dit`] (`0xd51b_42a0 | (rt & 31)`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn msr_dit_reg(rt: Reg) -> u32 {
+    msr(SysReg::DIT, rt & 31)
 }
 
 /// The offset of a branch's or literal's field, for patching once its target is placed.
