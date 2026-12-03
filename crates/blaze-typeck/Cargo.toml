@@ -28,6 +28,7 @@ blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
 blaze-format-core.workspace = true
+edition.workspace = true
 
 [features]
 # `fixture` (a hand-written world and body builder, on `std`, its allocator the test heap
