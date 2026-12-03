@@ -23,10 +23,13 @@ blaze-semver.workspace = true
 blaze-manifest = { workspace = true, default-features = false }
 # The advisories' front matter, blaze.lock's tables and the workspace's settings.
 blaze-toml.workspace = true
-# `--json`, and the sparse index's lines the yanked check reads.
+# `--json`, `--tab`, and the sparse index's lines the yanked check reads.
 blaze-data.workspace = true
 blaze-json.workspace = true
+blaze-tab.workspace = true
 blaze-own.workspace = true
+# Single declarative registry of audited first-party `bstd::*` battery replacements (rule 30).
+blaze-lint-defs.workspace = true
 # A locked commit's 40 or 64 lowercase digits checked (`pins::is_commit`).
 blaze-hex.workspace = true
 
