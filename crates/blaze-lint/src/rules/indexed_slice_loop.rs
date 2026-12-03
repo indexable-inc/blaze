@@ -16,8 +16,9 @@
 //!   / `#[expect(blaze::indexed_slice_loop)]` / `#![allow(blaze::indexed_slice_loop)]`).
 
 use crate::engine::K;
-use crate::rules::scope_track::{AttrStep, ScopeTrack, is_method_at};
+use crate::rules::scope_track::{is_locally_allowed, is_method_at};
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::{W_FOR, W_WHILE};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -99,38 +100,36 @@ struct LoopMatch<'u> {
     is_while: bool,
 }
 
+/// Fused single-pass entry point called from `Pass::on_word` on `W_FOR | W_WHILE` when
+/// `(self.saw & SAW_LEN) != 0 && !t.in_attr()`.
+#[inline]
+pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+    let Some(tok) = view.tok(i) else { return };
+    let matched = if word_id == W_FOR && !tok.in_impl_hdr() {
+        match_for_len_loop(view, i)
+    } else if word_id == W_WHILE {
+        match_while_len_loop(view, i)
+    } else {
+        None
+    };
+    if let Some(m) = matched
+        && let Some(kind) = analyze_body(view, &m)
+        && !is_locally_allowed(view, i, "indexed_slice_loop")
+    {
+        sink.report(view.span(i, m.header_end), kind);
+    }
+}
+
 pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let len = view.len();
-    let mut track = ScopeTrack::new();
     let mut i = 0;
-    // Bounded: each iteration advances `i` strictly forward up to `len`.
+    // Bounded: one turn per token.
     while i < len {
-        match track.step_attr(view, i, "indexed_slice_loop") {
-            AttrStep::AllowWholeUnit => return,
-            AttrStep::SkipTo(next) => {
-                i = next;
-                continue;
-            }
-            AttrStep::NotAttr => {}
-        }
-
-        let in_impl_header = track.in_impl_header();
-        track.step_token(view, i);
-
-        if !track.is_allowed(i) {
-            let matched = if !in_impl_header && view.is_ident(i, "for") {
-                match_for_len_loop(view, i)
-            } else if view.is_ident(i, "while") {
-                match_while_len_loop(view, i)
-            } else {
-                None
-            };
-
-            if let Some(m) = matched
-                && let Some(kind) = analyze_body(view, &m)
-            {
-                sink.report(view.span(i, m.header_end), kind);
-            }
+        if let Some(tok) = view.tok(i)
+            && !tok.in_attr()
+            && matches!(tok.word(), W_FOR | W_WHILE)
+        {
+            check_at(view, sink, i, tok.word());
         }
         i += 1;
     }

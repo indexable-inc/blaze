@@ -10,10 +10,9 @@
 //! `#![allow(blaze::pointer_chasing_collection)]`.
 
 use crate::engine::K;
-use crate::rules::scope_track::{
-    AttrStep, ScopeTrack, is_decl_name, is_method_at, matching_angle_close, path_start,
-};
+use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::{W_BOX, W_LINKED_LIST};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -55,34 +54,35 @@ const VEC_CONTAINERS: [&str; 8] = [
     "ADeque",
 ];
 
+/// Fused single-pass entry point called from `Pass::on_word` on `W_LINKED_LIST | W_BOX` when `!t.in_attr()`.
+#[inline]
+pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+    let Some(tok) = view.tok(i) else { return };
+    if tok.after_dot() || tok.is_decl_name() {
+        return;
+    }
+    if word_id == W_LINKED_LIST {
+        if !is_locally_allowed(view, i, "pointer_chasing_collection") {
+            sink.report(linked_list_span(view, i), LINKED_LIST);
+        }
+    } else if word_id == W_BOX
+        && let Some(span) = vec_box_dyn_span(view, i)
+        && !is_locally_allowed(view, i, "pointer_chasing_collection")
+    {
+        sink.report(span, VEC_BOX_DYN);
+    }
+}
+
 pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let len = view.len();
-    let mut track = ScopeTrack::new();
     let mut i = 0;
-    // Bounded: each iteration advances `i` strictly forward up to `len`.
+    // Bounded: one turn per token.
     while i < len {
-        match track.step_attr(view, i, "pointer_chasing_collection") {
-            AttrStep::AllowWholeUnit => return,
-            AttrStep::SkipTo(next) => {
-                i = next;
-                continue;
-            }
-            AttrStep::NotAttr => {}
-        }
-        track.step_token(view, i);
-
-        if !track.is_allowed(i)
-            && !is_method_at(view, i)
-            && !is_decl_name(view, i)
-            && let Some(word) = view.ident(i)
+        if let Some(tok) = view.tok(i)
+            && !tok.in_attr()
+            && matches!(tok.word(), W_LINKED_LIST | W_BOX)
         {
-            if word == "LinkedList" {
-                sink.report(linked_list_span(view, i), LINKED_LIST);
-            } else if word == "Box"
-                && let Some(span) = vec_box_dyn_span(view, i)
-            {
-                sink.report(span, VEC_BOX_DYN);
-            }
+            check_at(view, sink, i, tok.word());
         }
         i += 1;
     }
