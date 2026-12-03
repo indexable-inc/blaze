@@ -92,6 +92,7 @@ blaze-h2.workspace = true
 blaze-int.workspace = true
 blaze-math.workspace = true
 blaze-memchr.workspace = true
+blaze-search.workspace = true
 blaze-semver.workspace = true
 blaze-sort.workspace = true
 blaze-tab.workspace = true

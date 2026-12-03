@@ -1852,6 +1852,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-search"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-data",
+ "blaze-hash",
+ "blaze-json",
+ "blaze-math",
+ "blaze-own",
+ "blaze-tab",
+ "blaze-unicode",
+]
+
+[[package]]
 name = "blaze-semver"
 version = "0.0.0"
 dependencies = [
@@ -1986,6 +2000,7 @@ dependencies = [
  "blaze-report",
  "blaze-rng",
  "blaze-roots",
+ "blaze-search",
  "blaze-semver",
  "blaze-sha1",
  "blaze-sha256",
