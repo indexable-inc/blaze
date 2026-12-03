@@ -168,7 +168,7 @@ blaze-spin	0	0	0	4	0
 blaze-sql	12	0	91	95	104
 blaze-sqlite	11	1	11	46	47
 blaze-ssh	0	0	12	0	0
-blaze-state	6	26	44	48	109
+blaze-state	6	24	44	48	103
 blaze-std	212	157	788	1098	1681
 blaze-store-check	4	1	7	10	21
 blaze-surface	15	6	163	45	82

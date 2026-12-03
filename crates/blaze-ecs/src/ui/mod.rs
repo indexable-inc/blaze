@@ -67,11 +67,14 @@ enum MatchKind {
     Field,
 }
 
-struct FindMatch<A: Allocator + Copy> {
+#[derive(Clone, Copy)]
+struct FindMatch {
     slot: u32,
     kind: MatchKind,
-    comp: OwnString<A>,
-    field: OwnString<A>,
+    comp_start: usize,
+    comp_end: usize,
+    field_start: usize,
+    field_end: usize,
 }
 
 /// Complete client-side Relational ECS Explorer application state.
@@ -79,7 +82,8 @@ pub struct ExplorerApp<A: Allocator + Copy + 'static> {
     alloc: A,
     /// Client-side relational ECS mirroring entities, `ChildOf`/`IsA` pairs, and WebGPU scene state.
     pub world: World<A>,
-    entries: OwnVec<NodeEntry<A>, A>,
+    entries: OwnVec<NodeEntry, A>,
+    entry_names: OwnString<A>,
     snapshot: Option<Value<A>>,
     selected_slot: Option<u32>,
     active_view: ViewKind,
@@ -90,7 +94,8 @@ pub struct ExplorerApp<A: Allocator + Copy + 'static> {
     collapsed_comps: OwnVec<OwnString<A>, A>,
     find_open: bool,
     find_query: OwnString<A>,
-    find_matches: OwnVec<FindMatch<A>, A>,
+    find_matches: OwnVec<FindMatch, A>,
+    find_match_text: OwnString<A>,
     find_cur: Option<usize>,
     hovered_slot: Option<u32>,
     query_with: OwnString<A>,
@@ -112,6 +117,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             alloc,
             world,
             entries: OwnVec::new_in(alloc),
+            entry_names: OwnString::new_in(alloc),
             snapshot: None,
             selected_slot: None,
             active_view: ViewKind::Inspector,
@@ -123,6 +129,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             find_open: false,
             find_query: OwnString::new_in(alloc),
             find_matches: OwnVec::new_in(alloc),
+            find_match_text: OwnString::new_in(alloc),
             find_cur: None,
             hovered_slot: None,
             query_with: OwnString::new_in(alloc),
@@ -131,6 +138,16 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             gpu: GraphBuffers::new_in(alloc),
             out_buf: OwnString::new_in(alloc),
         })
+    }
+
+    #[inline]
+    fn match_comp(&self, m: &FindMatch) -> &str {
+        self.find_match_text.as_str().get(m.comp_start..m.comp_end).unwrap_or("")
+    }
+
+    #[inline]
+    fn match_field(&self, m: &FindMatch) -> &str {
+        self.find_match_text.as_str().get(m.field_start..m.field_end).unwrap_or("")
     }
 
     /// Number of mirrored entities currently live in the client-side relational [`World`].
@@ -376,7 +393,8 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         {
             return;
         }
-        let mut new_entries: OwnVec<NodeEntry<A>, A> = OwnVec::new_in(self.alloc);
+        let mut new_entries: OwnVec<NodeEntry, A> = OwnVec::new_in(self.alloc);
+        let mut new_entry_names = OwnString::new_in(self.alloc);
 
         if let Some(ents) = self.snapshot_entities() {
             let mut vis_idx = 0usize;
@@ -435,16 +453,18 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 let spatial = extract_spatial(em);
                 let _ = new_world.set_copy(ent, spatial);
 
-                let mut label = OwnString::new_in(self.alloc);
+                let name_start = new_entry_names.len();
                 if name_str.is_empty() {
-                    let _ = write!(label, "entity_{}", slot);
+                    let _ = write!(new_entry_names, "entity_{}", slot);
                 } else {
-                    let _ = label.try_push_str(name_str);
+                    let _ = new_entry_names.try_push_str(name_str);
                 }
+                let name_end = new_entry_names.len();
                 let _ = new_entries.try_push(NodeEntry {
                     entity: ent,
                     slot,
-                    name: label,
+                    name_start,
+                    name_end,
                     parent_slot,
                     prefab_slot,
                 });
@@ -469,6 +489,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
         self.world = new_world;
         self.entries = new_entries;
+        self.entry_names = new_entry_names;
     }
 
     /// Advance client-side relational ECS physics & pack WebGPU buffers.
@@ -486,6 +507,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         graph::step_and_pack(
             &mut self.world,
             self.entries.as_slice(),
+            self.entry_names.as_str(),
             self.graph_mode,
             dt,
             self.selected_slot,
@@ -1030,7 +1052,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         if let Some(cm) = comps_map {
             for (cname, cval) in cm.iter() {
                 let is_open = !self.collapsed_comps.iter().any(|c| c.as_str() == cname);
-                let is_comp_cur = cur_match.is_some_and(|m| m.slot == slot && m.comp.as_str() == cname);
+                let is_comp_cur = cur_match.is_some_and(|m| m.slot == slot && self.match_comp(m) == cname);
                 let size_bytes = self.comp_size(cname);
                 let c_ico = self.component_shape_icon(cname, cval);
 
@@ -1066,7 +1088,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         out: &mut OwnString<A>,
         cname: &str,
         cval: &Value<A>,
-        cur_match: Option<&FindMatch<A>>,
+        cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
     ) {
         if cval.as_str() == Some("<opaque>") {
@@ -1158,7 +1180,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 let _ = write!(out, r#"<div class="vec-row n{}">"#, run);
                 if let Some(vsl) = fields.get(i..i + run) {
                     for f in vsl {
-                        let is_fcur = is_comp_cur && cur_match.is_some_and(|m| m.field.as_str() == f.0);
+                        let is_fcur = is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
                         self.write_field_well(out, cname, f.0, f.1, f.2, is_fcur);
                     }
                 }
@@ -1185,12 +1207,12 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         out: &mut OwnString<A>,
         cname: &str,
         slice: &[(&str, &str, Option<&Value<A>>)],
-        cur_match: Option<&FindMatch<A>>,
+        cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
     ) {
         let _ = write!(out, r#"<div class="kv-grid{}">"#, if slice.len() == 1 { " n1" } else { "" });
         for &(fname, ftype, fval) in slice {
-            let is_fcur = is_comp_cur && cur_match.is_some_and(|m| m.field.as_str() == fname);
+            let is_fcur = is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == fname);
             self.write_field_well(out, cname, fname, ftype, fval, is_fcur);
         }
         let _ = out.try_push_str("</div>");
@@ -1477,7 +1499,8 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         } else {
             None
         };
-        let mut new_matches: OwnVec<FindMatch<A>, A> = OwnVec::new_in(self.alloc);
+        let mut new_matches: OwnVec<FindMatch, A> = OwnVec::new_in(self.alloc);
+        let mut new_match_text = OwnString::new_in(self.alloc);
         let q = self.find_query.as_str().trim();
         if !q.is_empty() {
             if let Some(ents) = self.snapshot_entities() {
@@ -1492,8 +1515,10 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                         let _ = new_matches.try_push(FindMatch {
                             slot,
                             kind: MatchKind::Entity,
-                            comp: OwnString::new_in(self.alloc),
-                            field: OwnString::new_in(self.alloc),
+                            comp_start: 0,
+                            comp_end: 0,
+                            field_start: 0,
+                            field_end: 0,
                         });
                     }
                     if let Some(tags) = em.get("tags").and_then(Value::as_list) {
@@ -1503,8 +1528,10 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                                     let _ = new_matches.try_push(FindMatch {
                                         slot,
                                         kind: MatchKind::Tag,
-                                        comp: OwnString::new_in(self.alloc),
-                                        field: OwnString::new_in(self.alloc),
+                                        comp_start: 0,
+                                        comp_end: 0,
+                                        field_start: 0,
+                                        field_end: 0,
                                     });
                                 }
                             }
@@ -1513,12 +1540,16 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     if let Some(cm) = em.get("components").and_then(Value::as_map) {
                         for (cn, cv) in cm.iter() {
                             if contains_icase(cn, q) {
-                                if let Ok(cs) = OwnString::try_from_str_in(cn, self.alloc) {
+                                let comp_start = new_match_text.len();
+                                if new_match_text.try_push_str(cn).is_ok() {
+                                    let comp_end = new_match_text.len();
                                     let _ = new_matches.try_push(FindMatch {
                                         slot,
                                         kind: MatchKind::Comp,
-                                        comp: cs,
-                                        field: OwnString::new_in(self.alloc),
+                                        comp_start,
+                                        comp_end,
+                                        field_start: 0,
+                                        field_end: 0,
                                     });
                                 }
                             }
@@ -1527,16 +1558,21 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                                     let mut val_str = OwnString::new_in(self.alloc);
                                     write_value_inline(&mut val_str, fv);
                                     if contains_icase(fk, q) || contains_icase(val_str.as_str(), q) {
-                                        if let (Ok(cs), Ok(fs)) = (
-                                            OwnString::try_from_str_in(cn, self.alloc),
-                                            OwnString::try_from_str_in(fk, self.alloc),
-                                        ) {
-                                            let _ = new_matches.try_push(FindMatch {
-                                                slot,
-                                                kind: MatchKind::Field,
-                                                comp: cs,
-                                                field: fs,
-                                            });
+                                        let comp_start = new_match_text.len();
+                                        if new_match_text.try_push_str(cn).is_ok() {
+                                            let comp_end = new_match_text.len();
+                                            let field_start = new_match_text.len();
+                                            if new_match_text.try_push_str(fk).is_ok() {
+                                                let field_end = new_match_text.len();
+                                                let _ = new_matches.try_push(FindMatch {
+                                                    slot,
+                                                    kind: MatchKind::Field,
+                                                    comp_start,
+                                                    comp_end,
+                                                    field_start,
+                                                    field_end,
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -1547,6 +1583,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             }
         }
         self.find_matches = new_matches;
+        self.find_match_text = new_match_text;
 
         if self.find_matches.is_empty() {
             self.find_cur = None;
@@ -1581,12 +1618,13 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
     fn reveal_current_match(&mut self) {
         let Some(idx) = self.find_cur else { return };
-        let Some(m) = self.find_matches.get(idx) else { return };
+        let Some(&m) = self.find_matches.get(idx) else { return };
         let slot = m.slot;
-        let comp_pos = if m.comp.as_str().is_empty() {
+        let comp = self.match_comp(&m);
+        let comp_pos = if comp.is_empty() {
             None
         } else {
-            self.collapsed_comps.iter().position(|c| c.as_str() == m.comp.as_str())
+            self.collapsed_comps.iter().position(|c| c.as_str() == comp)
         };
         if let Some(p) = comp_pos {
             let _ = self.collapsed_comps.remove_swap(p);

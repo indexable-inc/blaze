@@ -21,7 +21,8 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
 
 use crate::{Map, Value};
 
@@ -739,8 +740,13 @@ pub fn merge_patch<A: Allocator + Copy>(
 // Bounded Iterative JSONPath Subset
 // ------------------------------------------------------------------------------------------------
 
-enum Selector<A: Allocator> {
-    Field(String<A>),
+#[derive(Clone, Copy)]
+enum Selector {
+    /// Byte range `(start, end)` inside the parsed path's contiguous `CapString` name pool.
+    Field {
+        start: usize,
+        end: usize,
+    },
     Wildcard,
     Index(isize),
     Slice {
@@ -750,9 +756,26 @@ enum Selector<A: Allocator> {
     },
 }
 
-struct PathStep<A: Allocator> {
+#[derive(Clone, Copy)]
+struct PathStep {
     descendant: bool,
-    selector: Selector<A>,
+    selector: Selector,
+}
+
+#[blaze::linear]
+struct ParsedPath {
+    steps: CapVec<PathStep>,
+    names: CapString,
+}
+
+impl ParsedPath {
+    #[inline]
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        let Self { steps, names } = self;
+        steps.free();
+        names.free();
+    }
 }
 
 /// Evaluate a JSONPath expression over `root` within `limits`, returning matched value references.
@@ -768,10 +791,23 @@ pub fn query<'a, A: Allocator + Copy>(
     root: &'a Value<A>,
     expr: &str,
     limits: PathLimits,
+    out_alloc: A,
+) -> Result<Vec<&'a Value<A>, A>, PointerError> {
+    let erased = Erased::new(&out_alloc);
+    with alloc = erased.provide() {
+        let parsed = parse_jsonpath(expr, limits.most_segments)?;
+        let res = eval_parsed_path(root, &parsed, limits, out_alloc);
+        parsed.free();
+        res
+    }
+}
+
+fn eval_parsed_path<'a, A: Allocator + Copy>(
+    root: &'a Value<A>,
+    parsed: &ParsedPath,
+    limits: PathLimits,
     alloc: A,
 ) -> Result<Vec<&'a Value<A>, A>, PointerError> {
-    let steps = parse_jsonpath(expr, limits.most_segments, alloc)?;
-
     let mut current: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
     if limits.most_matches == 0 {
         return Err(PointerError::TooManyMatches { limit: 0 });
@@ -783,15 +819,17 @@ pub fn query<'a, A: Allocator + Copy>(
     let mut next: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
     let mut worklist: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
     let mut steps_used = 0usize;
+    let names = parsed.names.as_str();
 
-    for step in steps.as_slice() {
+    for &step in parsed.steps.as_slice() {
         next.clear();
         for &node in current.as_slice() {
             if !step.descendant {
                 tick_step(&mut steps_used, limits.most_steps)?;
                 apply_selector(
                     node,
-                    &step.selector,
+                    step.selector,
+                    names,
                     &mut next,
                     &mut steps_used,
                     limits,
@@ -805,7 +843,8 @@ pub fn query<'a, A: Allocator + Copy>(
                     tick_step(&mut steps_used, limits.most_steps)?;
                     apply_selector(
                         v,
-                        &step.selector,
+                        step.selector,
+                        names,
                         &mut next,
                         &mut steps_used,
                         limits,
@@ -876,15 +915,18 @@ fn push_match<'a, A: Allocator>(
 
 fn apply_selector<'a, A: Allocator>(
     node: &'a Value<A>,
-    selector: &Selector<A>,
+    selector: Selector,
+    names: &str,
     out: &mut Vec<&'a Value<A>, A>,
     steps_used: &mut usize,
     limits: PathLimits,
 ) -> Result<(), PointerError> {
     match selector {
-        Selector::Field(name) => match node {
+        Selector::Field { start, end } => match node {
             Value::Map(map) => {
-                if let Some(v) = map.get(name.as_str()) {
+                if let Some(name) = names.get(start..end)
+                    && let Some(v) = map.get(name)
+                {
                     push_match(out, v, limits.most_matches)?;
                 }
                 Ok(())
@@ -921,7 +963,7 @@ fn apply_selector<'a, A: Allocator>(
         },
         Selector::Index(idx) => match node {
             Value::List(items) => {
-                if let Some(target) = resolve_list_index(items.len(), *idx)
+                if let Some(target) = resolve_list_index(items.len(), idx)
                     && let Some(item) = items.get(target)
                 {
                     push_match(out, item, limits.most_matches)?;
@@ -938,7 +980,7 @@ fn apply_selector<'a, A: Allocator>(
         },
         Selector::Slice { start, end, step } => match node {
             Value::List(items) => {
-                apply_slice(items.as_slice(), *start, *end, *step, out, steps_used, limits)
+                apply_slice(items.as_slice(), start, end, step, out, steps_used, limits)
             }
             Value::Null
             | Value::Bool(_)
@@ -1030,17 +1072,17 @@ fn apply_slice<'a, A: Allocator>(
     Ok(())
 }
 
-fn parse_jsonpath<A: Allocator + Copy>(
+fn parse_jsonpath_into(
     expr: &str,
     most_segments: usize,
-    alloc: A,
-) -> Result<Vec<PathStep<A>, A>, PointerError> {
+    steps: &mut CapVec<PathStep>,
+    names: &mut CapString,
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
     let bytes = expr.as_bytes();
     if bytes.first() != Some(&b'$') {
         return Err(PointerError::InvalidPathSyntax { offset: 0 });
     }
 
-    let mut steps: Vec<PathStep<A>, A> = Vec::new_in(alloc);
     let mut pos = 1usize;
 
     while let Some(&b) = bytes.get(pos) {
@@ -1066,10 +1108,9 @@ fn parse_jsonpath<A: Allocator + Copy>(
                     pos += 1;
                     Selector::Wildcard
                 } else if descendant && next == b'[' {
-                    parse_bracket_selector(expr, &mut pos, alloc)?
+                    parse_bracket_selector(expr, &mut pos, names)?
                 } else {
-                    let field = parse_bare_field(expr, &mut pos, alloc)?;
-                    Selector::Field(field)
+                    parse_bare_field(expr, &mut pos, names)?
                 };
 
                 steps
@@ -1077,7 +1118,7 @@ fn parse_jsonpath<A: Allocator + Copy>(
                     .map_err(|r| PointerError::Alloc(r.why))?;
             }
             b'[' => {
-                let selector = parse_bracket_selector(expr, &mut pos, alloc)?;
+                let selector = parse_bracket_selector(expr, &mut pos, names)?;
                 steps
                     .try_push(PathStep { descendant: false, selector })
                     .map_err(|r| PointerError::Alloc(r.why))?;
@@ -1086,7 +1127,22 @@ fn parse_jsonpath<A: Allocator + Copy>(
         }
     }
 
-    Ok(steps)
+    Ok(())
+}
+
+fn parse_jsonpath(expr: &str, most_segments: usize) -> Result<ParsedPath, PointerError>
+using alloc: Alloc<'_>
+{
+    let mut steps = CapVec::new();
+    let mut names = CapString::new();
+    match parse_jsonpath_into(expr, most_segments, &mut steps, &mut names) {
+        Ok(()) => Ok(ParsedPath { steps, names }),
+        Err(err) => {
+            steps.free();
+            names.free();
+            Err(err)
+        }
+    }
 }
 
 fn skip_ascii_spaces(bytes: &[u8], pos: &mut usize) {
@@ -1099,11 +1155,11 @@ fn skip_ascii_spaces(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_bare_field<A: Allocator + Copy>(
+fn parse_bare_field(
     expr: &str,
     pos: &mut usize,
-    alloc: A,
-) -> Result<String<A>, PointerError> {
+    names: &mut CapString,
+) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
     let start = *pos;
     let Some(tail) = expr.get(start..) else {
         return Err(PointerError::InvalidPathSyntax { offset: start });
@@ -1129,14 +1185,16 @@ fn parse_bare_field<A: Allocator + Copy>(
     let Some(name) = expr.get(start..*pos) else {
         return Err(PointerError::InvalidPathSyntax { offset: start });
     };
-    Ok(String::try_from_str_in(name, alloc)?)
+    let buf_start = names.len();
+    names.try_push_str(name)?;
+    Ok(Selector::Field { start: buf_start, end: names.len() })
 }
 
-fn parse_bracket_selector<A: Allocator + Copy>(
+fn parse_bracket_selector(
     expr: &str,
     pos: &mut usize,
-    alloc: A,
-) -> Result<Selector<A>, PointerError> {
+    names: &mut CapString,
+) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
     let bytes = expr.as_bytes();
     if bytes.get(*pos) != Some(&b'[') {
         return Err(PointerError::InvalidPathSyntax { offset: *pos });
@@ -1161,34 +1219,34 @@ fn parse_bracket_selector<A: Allocator + Copy>(
         b'\'' | b'"' => {
             let quote = if b == b'\'' { '\'' } else { '"' };
             *pos += 1;
-            let field = parse_quoted_field(expr, pos, quote, alloc)?;
+            let field = parse_quoted_field(expr, pos, quote, names)?;
             skip_ascii_spaces(bytes, pos);
             if bytes.get(*pos) != Some(&b']') {
                 return Err(PointerError::InvalidPathSyntax { offset: *pos });
             }
             *pos += 1;
-            Ok(Selector::Field(field))
+            Ok(field)
         }
         b':' | b'-' | b'0'..=b'9' => parse_index_or_slice(bytes, pos),
         _ => Err(PointerError::InvalidPathSyntax { offset: *pos }),
     }
 }
 
-fn parse_quoted_field<A: Allocator + Copy>(
+fn parse_quoted_field(
     expr: &str,
     pos: &mut usize,
     quote: char,
-    alloc: A,
-) -> Result<String<A>, PointerError> {
+    names: &mut CapString,
+) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
     let start = *pos;
-    let mut out = String::new_in(alloc);
+    let buf_start = names.len();
     while let Some(tail) = expr.get(*pos..) {
         let Some(ch) = tail.chars().next() else {
             break;
         };
         *pos += ch.len_utf8();
         if ch == quote {
-            return Ok(out);
+            return Ok(Selector::Field { start: buf_start, end: names.len() });
         }
         if ch == '\\' {
             let esc_off = *pos;
@@ -1209,9 +1267,9 @@ fn parse_quoted_field<A: Allocator + Copy>(
                 '/' => '/',
                 _ => return Err(PointerError::InvalidPathSyntax { offset: esc_off }),
             };
-            out.try_push(decoded)?;
+            names.try_push(decoded)?;
         } else {
-            out.try_push(ch)?;
+            names.try_push(ch)?;
         }
     }
     Err(PointerError::InvalidPathSyntax { offset: start })
@@ -1263,10 +1321,10 @@ fn parse_optional_isize(bytes: &[u8], pos: &mut usize) -> Result<Option<isize>, 
     }
 }
 
-fn parse_index_or_slice<A: Allocator>(
+fn parse_index_or_slice(
     bytes: &[u8],
     pos: &mut usize,
-) -> Result<Selector<A>, PointerError> {
+) -> Result<Selector, PointerError> {
     let first = parse_optional_isize(bytes, pos)?;
     skip_ascii_spaces(bytes, pos);
 
