@@ -3245,6 +3245,7 @@ pub(crate) fn open_pinned_standing<R>(
         err,
         heap,
     )?;
+    phases.mark_cx(cx, "pinned_store_open", frame);
     let erased = blaze_own::Erased::new(frame);
     let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
     let request_mem = crate::engine_phase_mem::RequestMem::new()?;
@@ -3254,6 +3255,7 @@ pub(crate) fn open_pinned_standing<R>(
         Err(why) => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
     };
     crate::store::Store::map_all(&mut store, cx)?;
+    phases.mark_cx(cx, "pinned_open_root", frame);
     let snapshot = store.snapshot_in(alloc)?;
     let headers = blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(0) };
     let stored = crate::engine_answer::Stored::new(&stood_root, &snapshot, &headers, blaze_engine::pages::Check::Store, alloc);
