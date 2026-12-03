@@ -1102,6 +1102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-js"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-text",
+ "edition",
+ "parser",
+]
+
+[[package]]
 name = "blaze-json"
 version = "0.0.0"
 dependencies = [
