@@ -24,6 +24,9 @@ left-pad = { allow = ["fs"], reason = "reads its config", version = "=1.4.0" }
 - `version = "=x"` ends the grant at the next version: a new release is granted nothing until a
   person reads it and moves the pin. `blaze audit grants` always pins.
 - std, core, alloc, bstd, proc_macro and test are the toolchain's.
+- Removing a third-party crate in favor of an audited, compiler-bundled `bstd::*` battery deletes
+  both its trust grant and its transitive dependency surface; see
+  [std-bstd-bridge.md](std-bstd-bridge.md) for the single-core `std` ↔ `bstd` adoption strategy.
 
 ## Capabilities and the walk
 

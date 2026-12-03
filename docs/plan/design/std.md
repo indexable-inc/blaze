@@ -29,7 +29,9 @@ without `alloc`, so no global allocator is reachable and every heap is one the c
 
 Every blaze crate moves onto it, and later it is the `std` of the blaze edition. Built so far: the
 driver layer it starts from (`crates/blaze-core`) and S1's interface over it
-(`crates/blaze-std`).
+(`crates/blaze-std`). How existing Rust-edition `std` projects adopt `bstd` incrementally—sharing
+one `#![no_std]` battery core across both editions to strip third-party crates without a big-bang
+rewrite—is designed in [std-bstd-bridge.md](std-bstd-bridge.md).
 
 ```rust
 // Each grant is named in the signature (D104): the folder `data`, the variables `env`, the
