@@ -15,10 +15,10 @@ and execution at the hardware's floor.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
   graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
-  parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels,
-  Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
-  ALL crates `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
+  parallel, no link), `--aot-experimental` (Mach-O/ELF/PE); opt-in `std`; no migration.
+- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); macOS (arm64), Linux (arm64/x86_64),
+  Windows (x86_64/arm64), bare-metal/unikernels; `check`/`build`/`run`/`test`. End state: ALL crates
+  `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
   `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
 - **Autonomy (LLM era = infinite time):** Never pause for permission or option-picking: whenever
   criticism, benchmark gaps, or follow-up fixes surface (from user or dogfooding), note tradeoffs
@@ -94,7 +94,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
-- **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
+- **34. work-on-the-mac**: Agent builds/tests/smokes/benches run on Mac; Linux/Windows-only work runs in CI; no VM, no AWS.
 - **48. agents-are-a-cost**: Root: ONLY subagents; workers run crate tests only; ONE merge-train builds/smokes/merges the batch.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 

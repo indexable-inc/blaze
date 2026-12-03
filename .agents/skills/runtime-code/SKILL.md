@@ -300,7 +300,7 @@ type.
 
 `crates/blaze-sys` is the one home for all OS syscalls, Mach/libproc/sysctl/POSIX/Win32 kernel FFI,
 and raw kernel struct layouts (`one-concept-one-home`; Linux via raw syscalls with no libc, macOS
-via `libSystem`, Windows experimental v0.2 via `raw-dylib` Win32 exports). Every operation in
+via `libSystem`, Windows x86_64 & arm64 via `raw-dylib` Win32/ntdll exports). Every operation in
 `blaze-sys` is `#![no_std]`, zero-alloc, and typed per operation (`#[blaze::noalloc]`,
 `#[blaze::nopanic]`, returning `Result<T, Errno>` or `Result<T, WinError>`), never a raw passthrough
 or implicit retry. App, runtime, and driver crates MUST NOT declare inline `extern "C"`
@@ -311,7 +311,7 @@ a syscall or kernel query that `blaze-sys` does not yet expose, add the typed op
 recorded with its reason in `tools/ratchets/blaze-sys-libsystem.txt` (checked by
 `scripts/src/bin/sys_imports.rs`; private symbols also follow `macos-private-apis`). Higher-level OS
 framework bindings that are not kernel syscalls (UI/GPU/AppKit/Metal/IOKit/CoreGraphics) stay in
-their thin macOS host driver crate rather than `blaze-sys`.
+their thin host driver crate rather than `blaze-sys`.
 
 See [docs/plan/design/sys.md](../../../docs/plan/design/sys.md).
 

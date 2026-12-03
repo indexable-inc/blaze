@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF export), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), all agent work on the Mac (no VM, no AWS host; Linux/Windows-only work in CI), a timeout on every command, preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -64,15 +64,16 @@ committing. A result you can't tie to a tree is not evidence.
 Agent work runs on the Mac: builds, checks, one crate's tests or the whole test run, the smoke
 before a merge (`proof-before-merge`), benchmarks and real-project runs. There is no VM for agent
 work and no AWS host: no VM per lane, no shared build VM, no dev host (`fleet-ops`, `dev-aws-N`).
-Work only Linux can show (a Linux kernel behaviour, x86-64) runs in CI; where CI cannot do it
-either, stop and say what is missing. On the Mac a dedicated verifier/builder subagent runs the
-builds on behalf of the root coordinator (write-only coding lanes run none: `fan-out-write-only`,
-`agents-are-a-cost`): at most three heavy builds at once in all, niced, each with its own target
-directory, outputs kept outside `/tmp`, the disk watched (a 312 GB target filled it on 2026-11-13;
-the machine restarted under load on 2026-11-15). A measurement a claim rests on runs alone, since
-three runs at once made every number of a night unusable; it names the load it was taken under, and
-the edit-loop table compares base and new alternately in one window (`scripts/src/bin/bench_wave.rs`
-runs alternating isolated A/B trials and the rule 68 smoke in one command).
+Work only Linux or Windows can show (Linux/Win32 kernel behaviour, x86-64/Windows CI) runs in CI;
+where CI cannot do it either, stop and say what is missing. On the Mac a dedicated verifier/builder
+subagent runs the builds on behalf of the root coordinator (write-only coding lanes run none:
+`fan-out-write-only`, `agents-are-a-cost`): at most three heavy builds at once in all, niced, each
+with its own target directory, outputs kept outside `/tmp`, the disk watched (a 312 GB target filled
+it on 2026-11-13; the machine restarted under load on 2026-11-15). A measurement a claim rests on
+runs alone, since three runs at once made every number of a night unusable; it names the load it was
+taken under, and the edit-loop table compares base and new alternately in one window
+(`scripts/src/bin/bench_wave.rs` runs alternating isolated A/B trials and the rule 68 smoke in one
+command).
 
 See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel).
 

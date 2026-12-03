@@ -74,12 +74,12 @@ or bypass `std`, so the compiler enforces explicit `RunCapabilities` even on pla
 giving BOTH hermetic capability sandboxing AND exact file/env read-tracing at native speed. (3)
 **`unsafe` / C / FFI**: refused loudly by default everywhere unless explicitly opted in
 (`--allow-unsafe=<crate>` or `[workspace.metadata.blaze.unsafe]`), AND still confined at the kernel
-boundary (macOS Seatbelt / Linux Landlock + seccomp / micro-VM) with deterministic prefix maps and
-read tracing. Fail loudly if no sandbox can be made; **never** silently fall back to unconfined
-execution (`no-fallback`). There is no way out for external tools or libraries: a library or tool
-from outside the package is a pinned native input (`[workspace.metadata.blaze.native.<name>]`,
-docs/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered
-from the pinned tool's facts or refused by name.
+boundary (macOS Seatbelt / Linux Landlock + seccomp / Windows Job Objects + AppContainer + WHPX
+micro-VM) with deterministic prefix maps and read tracing. Fail loudly if no sandbox can be made;
+**never** silently fall back to unconfined execution (`no-fallback`). There is no way out for
+external tools or libraries: a library or tool from outside the package is a pinned native input
+(`[workspace.metadata.blaze.native.<name>]`, docs/plan/design/native-inputs.md) mounted read-only at
+`/native/<name>`, and a spawn is answered from the pinned tool's facts or refused by name.
 
 See [docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 

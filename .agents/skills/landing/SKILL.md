@@ -81,8 +81,8 @@ Use Minecraft-style `MAJOR.MINOR` milestone numbers for public `stable` releases
 `0.3`..., with `0.X.Y` for bugfix patches between drops), keeping dated `0.YYYYMMDD.N` builds on
 `canary` (`promote_stable=false`) so engineering ships continuously without slowing down or diluting
 public milestones. Cut `1.0` once the core Rust drop-in contract is stabilized with few bugs on real
-macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates), then continue `1.x` (or
-year-based drops) and reserve `2.0` for a genuine full-stack paradigm shift. Load
+macOS/Linux/Windows Cargo workspaces (including native `build.rs` / `-sys` crates), then continue
+`1.x` (or year-based drops) and reserve `2.0` for a genuine full-stack paradigm shift. Load
 `.agents/skills/releasing/SKILL.md` before cutting, tagging, or announcing a release.
 
 See [docs/release.md](../../../docs/release.md).

@@ -1,22 +1,34 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs experimental Windows builds of blaze (v0.2, x86_64-pc-windows-msvc).
+    Installs blaze on Windows (x86-64 and ARM64).
 
 .DESCRIPTION
-    Downloads the experimental Windows release archive from GitHub Releases
-    (indexable-inc/blaze), verifies its SHA-256 checksum, installs blaze.exe and
-    blaze-launcher.exe into $env:BLAZE_HOME\bin (default: $env:USERPROFILE\.blaze\bin),
-    and adds that folder to the current user's PATH.
+    Downloads the release built for this machine (x86_64-pc-windows-msvc or
+    aarch64-pc-windows-msvc) from https://blaze-releases.ix.dev (or GitHub Releases
+    when -Source github is requested), verifies its SHA-256 checksum against the
+    published SHA256SUMS, installs blaze.exe and its helper binaries into
+    %BLAZE_HOME%\bin (default: %USERPROFILE%\.blaze\bin), syncs any bundled
+    toolchain shelf, and adds that folder to the current user's PATH.
 
     Usage:
       irm https://ix.dev/blaze/install.ps1 | iex
       & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Channel canary
-      & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Version 0.2.0
+      & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Version 0.2
+      & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Source github
+
+    Environment variables (matching site/install.sh):
+      BLAZE_RELEASES        Base HTTPS URL laid out like https://blaze-releases.ix.dev
+      BLAZE_RELEASE_SOURCE  'releases' (default, https://blaze-releases.ix.dev) or 'github'
+      BLAZE_REPO            GitHub repo for -Source github (default: indexable-inc/blaze)
+      BLAZE_CHANNEL         'stable' (default) or 'canary'
+      BLAZE_VERSION         Specific release version (e.g. '0.2' or 'v0.2.0')
+      BLAZE_HOME            Installation root (default: %USERPROFILE%\.blaze)
+      BLAZE_ARCHIVE         Local .zip or .tar.gz release archive to install directly
+      BLAZE_NO_TOOLCHAIN    Set to '1' to skip initial toolchain warm-up
 
 .NOTES
-    Windows support is EXPERIMENTAL in v0.2.
-    Please report issues and feedback on:
+    Windows (x86_64 & ARM64) tracking and community support:
       - GitHub:  https://github.com/indexable-inc/blaze/issues/1389
       - Discord: https://discord.gg/KWnzdyJpZ3
       - X:       @andrewgazelka (https://x.com/andrewgazelka)
@@ -26,6 +38,8 @@
 param(
     [string]$Version = $env:BLAZE_VERSION,
     [string]$Channel = $env:BLAZE_CHANNEL,
+    [ValidateSet('releases', 'github')]
+    [string]$Source = $(if ($env:BLAZE_RELEASE_SOURCE) { $env:BLAZE_RELEASE_SOURCE } else { 'releases' }),
     [switch]$NoToolchain,
     [switch]$NoPathUpdate
 )
@@ -33,15 +47,15 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if ([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType]::Tls12) {
-    # TLS 1.2 already enabled.
-} else {
+if (([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType]::Tls12) -eq 0) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
 
 $Repo = if ($env:BLAZE_REPO) { $env:BLAZE_REPO } else { 'indexable-inc/blaze' }
+$Releases = if ($env:BLAZE_RELEASES) { $env:BLAZE_RELEASES.TrimEnd('/') } else { 'https://blaze-releases.ix.dev' }
 $ArchiveOverride = $env:BLAZE_ARCHIVE
 $SkipToolchain = $NoToolchain.IsPresent -or ($env:BLAZE_NO_TOOLCHAIN -eq '1')
+$IsVerbose = ($VerbosePreference -ne 'SilentlyContinue')
 
 function Fail([string]$Headline, [string]$Detail = '') {
     Write-Host "error: $Headline" -ForegroundColor Red
@@ -54,7 +68,14 @@ function Fail([string]$Headline, [string]$Detail = '') {
 }
 
 function Step([string]$Msg) {
-    Write-Host "  $Msg" -ForegroundColor DarkGray
+    if ($IsVerbose) {
+        Write-Host "  $Msg" -ForegroundColor DarkGray
+    }
+}
+
+if ($Source -eq 'releases' -and -not $Releases.StartsWith('https://')) {
+    Fail "BLAZE_RELEASES is '$Releases', which is not an https:// address." `
+        'A release and its checksums come from there together, so they are fetched over HTTPS only.'
 }
 
 # Normalize version / channel aliases (matching site/install.sh).
@@ -66,29 +87,65 @@ if (-not $Channel) {
     $Channel = 'stable'
 }
 if ($Channel -notin @('stable', 'canary')) {
-    Fail "blaze has no channel '$Channel'." 'Supported channels are stable (default) and canary.'
+    Fail "blaze has no channel '$Channel'." 'The channels are stable (the default) and canary.'
 }
 
-# Detect host architecture.
-$Arch = $env:PROCESSOR_ARCHITECTURE
-if ($env:PROCESSOR_ARCHITEW6432) {
-    $Arch = $env:PROCESSOR_ARCHITEW6432
+# Detect native Windows host architecture (including ARM64 under x64/x86 emulation).
+$Arch = ''
+try {
+    $RtArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    if ($RtArch) {
+        $Arch = $RtArch
+    }
+} catch {
+    # Older .NET Framework builds without RuntimeInformation; fall through to env vars.
 }
+if (-not $Arch) {
+    $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+}
+if (-not $Arch) {
+    Fail 'could not detect Windows CPU architecture.'
+}
+
 switch ($Arch.ToUpperInvariant()) {
     'AMD64' {
         $Target = 'x86_64-pc-windows-msvc'
-        $Machine = 'Windows on x86-64 (experimental v0.2)'
+        $Machine = 'Windows on x86-64'
+    }
+    'X64' {
+        $Target = 'x86_64-pc-windows-msvc'
+        $Machine = 'Windows on x86-64'
+    }
+    'ARM64' {
+        $Target = 'aarch64-pc-windows-msvc'
+        $Machine = 'Windows on ARM64'
     }
     default {
-        Fail "blaze has no experimental Windows build for architecture '$Arch' yet." `
-            "Currently experimental Windows builds target x86_64-pc-windows-msvc.`nTrack progress on https://github.com/indexable-inc/blaze/issues/1389 or https://discord.gg/KWnzdyJpZ3."
+        Fail "blaze has no Windows build for architecture '$Arch'." `
+            "Supported Windows architectures are x86-64 (AMD64) and ARM64.`nTrack Windows support: https://github.com/$Repo/issues/1389 or https://discord.gg/KWnzdyJpZ3"
     }
 }
 
-Write-Host ''
-Write-Host 'note: Windows support is EXPERIMENTAL in Blaze v0.2.' -ForegroundColor Yellow
-Write-Host '      Please report issues & feedback: https://discord.gg/KWnzdyJpZ3 | #1389 | @andrewgazelka | andrew@ix.dev' -ForegroundColor Yellow
-Write-Host ''
+function Parse-Sha256Sums([string]$Text) {
+    $Table = @{}
+    foreach ($line in ($Text -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed) { continue }
+        if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            $Table[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+        }
+    }
+    return $Table
+}
+
+function Verify-Sha256([string]$FilePath, [string]$ExpectedHash, [string]$AssetLabel) {
+    Step "verifying SHA-256 of $AssetLabel"
+    $GotHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($GotHash -ne $ExpectedHash) {
+        Fail 'the download is not the file the release published, so it was not installed. Running this again downloads it again.' `
+            "${AssetLabel}: sha256 $GotHash, expected $ExpectedHash"
+    }
+}
 
 # Create isolated temp directory.
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blaze-install-" + [System.Guid]::NewGuid().ToString('N'))
@@ -96,18 +153,85 @@ New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 
 try {
     $Tag = ''
+    $Shown = 'blaze'
     $AssetPath = ''
+    $AssetName = ''
+    $Headers = @{ 'User-Agent' = 'blaze-install-ps1' }
 
     if ($ArchiveOverride) {
         if (-not (Test-Path -LiteralPath $ArchiveOverride -PathType Leaf)) {
-            Fail "BLAZE_ARCHIVE file does not exist: $ArchiveOverride"
+            Fail "there is no file '$ArchiveOverride' to install blaze from." `
+                "BLAZE_ARCHIVE names a release archive, such as blaze-v0.2-$Target.zip or .tar.gz."
         }
         $AssetName = Split-Path -Leaf $ArchiveOverride
         Write-Host "Installing blaze from $AssetName for $Machine..."
         $AssetPath = Join-Path $TempDir $AssetName
         Copy-Item -LiteralPath $ArchiveOverride -Destination $AssetPath -Force
+    } elseif ($Source -eq 'releases') {
+        if ($Version) {
+            $Tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
+        } else {
+            $ChannelUrl = "$Releases/channels/$Channel"
+            $ChannelPath = Join-Path $TempDir 'channel'
+            Step "reading $ChannelUrl"
+            try {
+                Invoke-WebRequest -Uri $ChannelUrl -OutFile $ChannelPath -Headers $Headers -UseBasicParsing -TimeoutSec 30
+            } catch {
+                Fail "which release is blaze's $Channel could not be read; is the network up?" `
+                    "$($_.Exception.Message)`n$ChannelUrl"
+            }
+            $Named = (Get-Content -LiteralPath $ChannelPath -Raw).Trim()
+            if ($Named -notmatch '^[0-9]+(\.[0-9]+){1,2}$') {
+                Fail "blaze's $Channel channel names '$Named', which is not a version." $ChannelUrl
+            }
+            $Tag = "v$Named"
+        }
+        Step "release $Tag from $Releases ($Channel)"
+
+        $SumsUrl = "$Releases/$Tag/SHA256SUMS"
+        $SumsPath = Join-Path $TempDir 'SHA256SUMS'
+        try {
+            Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
+        } catch {
+            if ($Version) {
+                Fail "there is no blaze release $Version." "Releases: https://github.com/$Repo/releases"
+            }
+            Fail "the list of blaze's releases could not be read; is the network up?" `
+                "$($_.Exception.Message)`n$SumsUrl"
+        }
+
+        $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
+        $Candidates = @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.gz")
+        $WantHash = ''
+        foreach ($cand in $Candidates) {
+            if ($Sums.ContainsKey($cand)) {
+                $AssetName = $cand
+                $WantHash = $Sums[$cand]
+                break
+            }
+        }
+        if (-not $AssetName) {
+            Fail "blaze release $Tag has no build for $Machine ($Target) on $Releases." `
+                "Its files: https://github.com/$Repo/releases/tag/$Tag`nIf a Windows archive is published only on GitHub Releases, re-run with -Source github.`nTrack Windows releases: https://github.com/$Repo/issues/1389"
+        }
+
+        $Shown = "blaze $($Tag.TrimStart('v'))"
+        if (-not $Version -and $Channel -eq 'canary') {
+            $Shown = "$Shown (canary)"
+        }
+        Write-Host "Installing $Shown for $Machine..."
+        $AssetUrl = "$Releases/$Tag/$AssetName"
+        $AssetPath = Join-Path $TempDir $AssetName
+        Step "downloading $AssetUrl"
+        try {
+            Invoke-WebRequest -Uri $AssetUrl -OutFile $AssetPath -Headers $Headers -UseBasicParsing -TimeoutSec 300
+        } catch {
+            Fail 'the download of blaze stopped before it finished; running this again retries it.' `
+                "$($_.Exception.Message)`n$AssetUrl"
+        }
+        Verify-Sha256 -FilePath $AssetPath -ExpectedHash $WantHash -AssetLabel $AssetName
     } else {
-        $Headers = @{ 'User-Agent' = 'blaze-install-ps1' }
+        # Explicit -Source github: fetch release directly from GitHub Releases and verify its .sha256.
         if ($Version) {
             $Tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
         } else {
@@ -120,10 +244,10 @@ try {
             try {
                 $Resp = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -TimeoutSec 30
             } catch {
-                Fail "could not query GitHub releases for $Repo." "$($_.Exception.Message)`nURL: $ApiUrl"
+                Fail "could not query GitHub releases for $Repo." "$($_.Exception.Message)`n$ApiUrl"
             }
             if ($Channel -eq 'canary') {
-                $Picked = $Resp | Where-Object { $_.tag_name -ne 'channels' -and -not $_.draft } | Select-Object -First 1
+                $Picked = @($Resp | Where-Object { $_.tag_name -ne 'channels' -and -not $_.draft }) | Select-Object -First 1
                 if (-not $Picked) {
                     Fail "no published canary release found in $Repo."
                 }
@@ -139,16 +263,19 @@ try {
         $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
         $AssetName = "blaze-$Tag-$Target.zip"
         $ShaName = "$AssetName.sha256"
-        $AssetUrl = "$BaseUrl/$AssetName"
         $ShaUrl = "$BaseUrl/$ShaName"
-
-        Write-Host "Installing blaze $($Tag.TrimStart('v')) for $Machine..."
-        Step "downloading checksum $ShaUrl"
         $ShaPath = Join-Path $TempDir $ShaName
+
+        $Shown = "blaze $($Tag.TrimStart('v'))"
+        if (-not $Version -and $Channel -eq 'canary') {
+            $Shown = "$Shown (canary)"
+        }
+        Write-Host "Installing $Shown for $Machine..."
+        Step "downloading checksum $ShaUrl"
         try {
             Invoke-WebRequest -Uri $ShaUrl -OutFile $ShaPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
         } catch {
-            Fail "blaze release $Tag has no experimental Windows build ($AssetName) yet." `
+            Fail "blaze release $Tag has no GitHub Releases build for $Machine ($AssetName)." `
                 "Check https://github.com/$Repo/releases/tag/$Tag or follow https://github.com/$Repo/issues/1389."
         }
 
@@ -159,27 +286,36 @@ try {
             Fail "unexpected SHA-256 file format in $ShaName." $ShaText
         }
 
-        Step "downloading archive $AssetUrl"
+        $AssetUrl = "$BaseUrl/$AssetName"
         $AssetPath = Join-Path $TempDir $AssetName
+        Step "downloading $AssetUrl"
         try {
             Invoke-WebRequest -Uri $AssetUrl -OutFile $AssetPath -Headers $Headers -UseBasicParsing -TimeoutSec 300
         } catch {
-            Fail "downloading $AssetName failed." "$($_.Exception.Message)`nURL: $AssetUrl"
+            Fail 'the download of blaze stopped before it finished; running this again retries it.' `
+                "$($_.Exception.Message)`n$AssetUrl"
         }
-
-        Step 'verifying SHA-256 checksum'
-        $GotHash = (Get-FileHash -LiteralPath $AssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($GotHash -ne $WantHash) {
-            Fail 'downloaded archive checksum does not match published SHA-256; aborting installation.' `
-                "$AssetName`: got $GotHash, expected $WantHash"
-        }
+        Verify-Sha256 -FilePath $AssetPath -ExpectedHash $WantHash -AssetLabel $AssetName
     }
 
-    # Unpack archive.
+    # Unpack archive (.zip via Expand-Archive, .tar.gz/.tar.xz via Windows built-in tar.exe).
     $UnpackDir = Join-Path $TempDir 'unpacked'
     New-Item -ItemType Directory -Path $UnpackDir -Force | Out-Null
-    Step 'extracting archive'
-    Expand-Archive -LiteralPath $AssetPath -DestinationPath $UnpackDir -Force
+    Step "extracting $AssetName"
+    if ($AssetName.EndsWith('.zip', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Expand-Archive -LiteralPath $AssetPath -DestinationPath $UnpackDir -Force
+    } elseif ($AssetName -match '\.(tar\.gz|tgz|tar\.xz)$') {
+        $TarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue
+        if (-not $TarCmd) {
+            Fail 'unpacking a .tar archive requires Windows tar.exe, which was not found on PATH.'
+        }
+        & $TarCmd.Source -xf $AssetPath -C $UnpackDir
+        if ($LASTEXITCODE -ne 0) {
+            Fail "tar.exe failed to unpack $AssetName (exit code $LASTEXITCODE)."
+        }
+    } else {
+        Fail "unsupported archive format '$AssetName'." 'Expected a .zip or .tar.gz blaze release archive.'
+    }
 
     # Locate folder containing blaze.exe (either top-level or single nested release folder).
     $SourceDir = $UnpackDir
@@ -188,7 +324,8 @@ try {
         if ($SubDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $SubDirs[0].FullName 'blaze.exe') -PathType Leaf)) {
             $SourceDir = $SubDirs[0].FullName
         } else {
-            Fail 'archive does not contain blaze.exe.' "Check https://github.com/$Repo/releases."
+            Fail "$AssetName is not a blaze release archive: it contains no blaze.exe." `
+                "Check https://github.com/$Repo/releases."
         }
     }
 
@@ -206,12 +343,12 @@ try {
     $BinDir = Join-Path $BlazeHome 'bin'
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
-    function Install-Binary([string]$SrcFile, [string]$DestName) {
+    function Install-File([string]$SrcFile, [string]$DestName) {
         $DestPath = Join-Path $BinDir $DestName
         $StagingPath = Join-Path $BinDir (".$DestName.blaze-new")
         Copy-Item -LiteralPath $SrcFile -Destination $StagingPath -Force
         if (Test-Path -LiteralPath $DestPath) {
-            # Windows cannot overwrite a running executable directly; move the old one aside first.
+            # Windows refuses overwriting a running executable; move the old file aside first.
             $BackupPath = "$DestPath.old"
             try {
                 if (Test-Path -LiteralPath $BackupPath) {
@@ -233,28 +370,70 @@ try {
         }
     }
 
-    foreach ($BinName in @('blaze.exe', 'blaze-launcher.exe', 'blaze-fact-shim.exe')) {
-        $Src = Join-Path $SourceDir $BinName
-        if (Test-Path -LiteralPath $Src -PathType Leaf) {
-            Step "installing $BinName into $BinDir"
-            Install-Binary -SrcFile $Src -DestName $BinName
-        } elseif ($BinName -eq 'blaze.exe') {
-            Fail "archive is missing required binary $BinName."
-        }
+    $ExeFiles = @(Get-ChildItem -LiteralPath $SourceDir -File -Filter '*.exe')
+    if (-not ($ExeFiles | Where-Object { $_.Name -ieq 'blaze.exe' })) {
+        Fail 'archive is missing required binary blaze.exe.'
+    }
+    foreach ($Exe in $ExeFiles) {
+        Step "installing $($Exe.Name) into $BinDir"
+        Install-File -SrcFile $Exe.FullName -DestName $Exe.Name
     }
 
-    # Copy bundled toolchain shelf if included.
+    $ExploreWasm = Join-Path $SourceDir 'explore-core.wasm'
+    if (Test-Path -LiteralPath $ExploreWasm -PathType Leaf) {
+        Step 'installing explore-core.wasm'
+        Install-File -SrcFile $ExploreWasm -DestName 'explore-core.wasm'
+    }
+
+    # Sync bundled content-addressed toolchain shelf if included.
     $SrcToolchain = Join-Path $SourceDir 'toolchain'
     if (Test-Path -LiteralPath $SrcToolchain -PathType Container) {
         $DestToolchain = Join-Path $BlazeHome 'toolchain'
         New-Item -ItemType Directory -Path $DestToolchain -Force | Out-Null
-        foreach ($Item in Get-ChildItem -LiteralPath $SrcToolchain -File) {
+        $NewCount = 0
+        $KeptCount = 0
+        foreach ($Item in @(Get-ChildItem -LiteralPath $SrcToolchain -File)) {
             $DestFile = Join-Path $DestToolchain $Item.Name
-            if (-not (Test-Path -LiteralPath $DestFile -PathType Leaf)) {
-                Copy-Item -LiteralPath $Item.FullName -Destination $DestFile -Force
+            if (Test-Path -LiteralPath $DestFile -PathType Leaf) {
+                $KeptCount++
+                continue
             }
+            $TmpEntry = Join-Path $DestToolchain (".$($Item.Name).blaze-new")
+            Copy-Item -LiteralPath $Item.FullName -Destination $TmpEntry -Force
+            Move-Item -LiteralPath $TmpEntry -Destination $DestFile -Force
+            $NewCount++
         }
-        Step "synced bundled toolchain shelf into $DestToolchain"
+        Step "synced bundled toolchain shelf in $DestToolchain ($NewCount new, $KeptCount already there)"
+    }
+
+    # Remove stale default pointer and follow canary channel in config.toml when installed via canary.
+    $DefaultLink = Join-Path $BlazeHome 'default'
+    if (Test-Path -LiteralPath $DefaultLink) {
+        Remove-Item -LiteralPath $DefaultLink -Force -ErrorAction SilentlyContinue
+    }
+    if ($Channel -eq 'canary' -and -not $Version) {
+        $ConfigPath = Join-Path $BlazeHome 'config.toml'
+        $ConfigText = if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+            Get-Content -LiteralPath $ConfigPath -Raw
+        } else {
+            ''
+        }
+        $HasChannel = ($ConfigText -match '(?m)^[ \t]*update[ \t]*\.[ \t]*channel[ \t]*=') -or
+            ($ConfigText -match '(?ms)^[ \t]*\[[ \t]*update[ \t]*\][ \t]*(#[^\r\n]*)?\r?\n(?:(?![ \t]*\[)[^\r\n]*\r?\n)*?[ \t]*channel[ \t]*=')
+        if (-not $HasChannel) {
+            if ($ConfigText -match '(?m)^[ \t]*\[[ \t]*update[ \t]*\][ \t]*(#[^\r\n]*)?$') {
+                $Updated = [regex]::Replace(
+                    $ConfigText,
+                    '(?m)^([ \t]*\[[ \t]*update[ \t]*\][ \t]*(?:#[^\r\n]*)?)$',
+                    "`$1`r`nchannel = `"canary`"",
+                    1
+                )
+                Set-Content -LiteralPath $ConfigPath -Value $Updated -Encoding utf8 -NoNewline
+            } else {
+                Add-Content -LiteralPath $ConfigPath -Value "`r`n[update]`r`nchannel = `"canary`"" -Encoding utf8
+            }
+            Step "blaze update follows canary: [update] channel in $ConfigPath"
+        }
     }
 
     # Update user PATH idempotently.
@@ -263,44 +442,41 @@ try {
         $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         $Entries = @()
         if ($UserPath) {
-            $Entries = $UserPath -split ';' | Where-Object { $_ -ne '' }
+            $Entries = @($UserPath -split ';' | Where-Object { $_ -ne '' })
         }
         $NormalizedBin = $BinDir.TrimEnd('\')
-        $AlreadyInUserPath = $Entries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin }
+        $AlreadyInUserPath = @($Entries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin }).Count -gt 0
         if (-not $AlreadyInUserPath) {
             $NewUserPath = if ($Entries.Count -gt 0) { "$BinDir;$($Entries -join ';')" } else { $BinDir }
             [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
             $PathUpdated = $true
         }
-        $ProcEntries = ($env:Path -split ';') | Where-Object { $_ -ne '' }
-        if (-not ($ProcEntries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin })) {
+        $ProcEntries = @($env:Path -split ';' | Where-Object { $_ -ne '' })
+        if (@($ProcEntries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin }).Count -eq 0) {
             $env:Path = "$BinDir;$env:Path"
         }
     }
 
     $BlazeExe = Join-Path $BinDir 'blaze.exe'
-    if (-not $SkipToolchain) {
-        Step 'verifying installed blaze.exe --version'
-        & $BlazeExe --version
+    if ($SkipToolchain) {
+        Step 'Rust (the nightly blaze pins) is downloaded at the first build'
+    } else {
+        Step 'checking toolchain via blaze.exe toolchain'
+        & $BlazeExe toolchain | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Fail 'blaze is installed, but the Rust it builds with could not be prepared; the first build tries again.'
+        }
     }
 
     Write-Host ''
-    Write-Host "blaze is installed at $BlazeExe" -ForegroundColor Green
+    Write-Host "$Shown is installed at $BlazeExe" -ForegroundColor Green
     if ($PathUpdated) {
         Write-Host "Added $BinDir to your user PATH. Open a new terminal for PATH changes to apply everywhere."
     }
     Write-Host ''
-    Write-Host 'Experimental Windows v0.2 notes:' -ForegroundColor Yellow
-    Write-Host '  - Windows support is experimental and community-tested.'
-    Write-Host '  - Unsupported subsystems (e.g. Windows sandbox / JIT launcher / PE AOT) fail loudly rather than silently.'
-    Write-Host '  - Please share test results and bug reports:'
-    Write-Host '      GitHub:  https://github.com/indexable-inc/blaze/issues/1389'
-    Write-Host '      Discord: https://discord.gg/KWnzdyJpZ3'
-    Write-Host '      X:       @andrewgazelka (https://x.com/andrewgazelka)'
-    Write-Host '      Email:   andrew@ix.dev'
+    Write-Host 'In a Rust project, run:'
     Write-Host ''
-    Write-Host 'Try it in a Rust project:'
-    Write-Host '    blaze check'
+    Write-Host '    blaze run'
 } finally {
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
