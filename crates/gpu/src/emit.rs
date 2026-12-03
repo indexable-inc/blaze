@@ -593,9 +593,16 @@ fn write_stmt(
 }
 
 fn write_f32_lit(out: &mut dyn Write, v: f32) -> fmt::Result {
-    // Ensure a decimal point so MSL/WGSL always parse as float.
-    let mut tmp = StackWriter::<32>::new();
-    write!(&mut tmp, "{v}")?;
+    // Ensure a decimal point or exponent so MSL/WGSL always parse as float.
+    // Use scientific notation for very small or very large finite non-zero values so
+    // `1e-31_f32`, `f32::MIN_POSITIVE`, subnormals, and `f32::MAX` never overflow or bloat.
+    let mut tmp = StackWriter::<64>::new();
+    let abs_v = crate::math::abs(v);
+    if v != 0.0 && v.is_finite() && (abs_v < 1e-6 || abs_v >= 1e9) {
+        write!(&mut tmp, "{v:e}")?;
+    } else {
+        write!(&mut tmp, "{v}")?;
+    }
     let s = tmp.as_str();
     if s.contains('.') || s.contains('e') || s.contains('E') {
         write!(out, "{s}")
@@ -740,6 +747,10 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
 
 /// Emits `module` as **WGSL** into `out`, with exact `@group(0) @binding(N)` layout matching
 /// [`EntryDesc::wgsl_binding`] and [`EntryDesc::wgsl_sizes_binding`].
+///
+/// `_gpu_sizes` is emitted only if an entry or helper expression explicitly references
+/// [`IrExpr::Var`]`("_gpu_sizes")` (since [`IrExpr::BufferLen`] lowers directly to WGSL
+/// `arrayLength(&buf)`).
 pub fn emit_wgsl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     emit_wgsl_inner(module, out, false)
 }
@@ -750,12 +761,12 @@ pub fn emit_wgsl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result 
 /// Unlike [`emit_wgsl`], resource parameters across all entries are assigned sequential,
 /// collision-free `@group(0) @binding(0..N)` indices in order of first appearance, parameters with
 /// identical names shared across stages are emitted once, and `_gpu_sizes` is emitted only if any
-/// entry body actually reads [`IrExpr::BufferLen`].
+/// entry or helper expression explicitly references `_gpu_sizes`.
 pub fn emit_wgsl_pipeline(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     emit_wgsl_inner(module, out, true)
 }
 
-fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
+fn stmts_reference_var(stmts: &[IrStmt<'_>], var_name: &str) -> bool {
     let mut stack: [&[IrStmt<'_>]; 32] = [&[]; 32];
     let mut top: usize = 0;
     if let Some(slot) = stack.get_mut(top) {
@@ -768,17 +779,17 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
         for stmt in slice {
             match stmt {
                 IrStmt::Let { init, .. } => {
-                    if expr_uses_buffer_len(init) {
+                    if expr_references_var(init, var_name) {
                         return true;
                     }
                 }
                 IrStmt::Assign { target, value } => {
-                    if expr_uses_buffer_len(target) || expr_uses_buffer_len(value) {
+                    if expr_references_var(target, var_name) || expr_references_var(value, var_name) {
                         return true;
                     }
                 }
                 IrStmt::If { cond, then_body, else_body } => {
-                    if expr_uses_buffer_len(cond) {
+                    if expr_references_var(cond, var_name) {
                         return true;
                     }
                     if let Some(slot) = stack.get_mut(top) {
@@ -791,7 +802,7 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
                     }
                 }
                 IrStmt::ForRange { start, end, body, .. } => {
-                    if expr_uses_buffer_len(start) || expr_uses_buffer_len(end) {
+                    if expr_references_var(start, var_name) || expr_references_var(end, var_name) {
                         return true;
                     }
                     if let Some(slot) = stack.get_mut(top) {
@@ -800,7 +811,7 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
                     }
                 }
                 IrStmt::While { cond, body } => {
-                    if expr_uses_buffer_len(cond) {
+                    if expr_references_var(cond, var_name) {
                         return true;
                     }
                     if let Some(slot) = stack.get_mut(top) {
@@ -809,7 +820,7 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
                     }
                 }
                 IrStmt::Return(Some(e)) | IrStmt::Expr(e) => {
-                    if expr_uses_buffer_len(e) {
+                    if expr_references_var(e, var_name) {
                         return true;
                     }
                 }
@@ -820,7 +831,7 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
     false
 }
 
-fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
+fn expr_references_var(root: &IrExpr<'_>, var_name: &str) -> bool {
     let mut stack: [Option<&IrExpr<'_>>; 64] = [None; 64];
     let mut top: usize = 0;
     if let Some(slot) = stack.get_mut(top) {
@@ -831,7 +842,7 @@ fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
         top -= 1;
         let Some(Some(expr)) = stack.get(top).copied() else { break };
         match expr {
-            IrExpr::BufferLen(_) => return true,
+            IrExpr::Var(name) if *name == var_name => return true,
             IrExpr::Unary(_, a) | IrExpr::Field(a, _) | IrExpr::Cast(_, a) => {
                 if let Some(slot) = stack.get_mut(top) {
                     *slot = Some(a);
@@ -883,6 +894,7 @@ fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
             | IrExpr::LitI32(_)
             | IrExpr::LitBool(_)
             | IrExpr::Var(_)
+            | IrExpr::BufferLen(_)
             | IrExpr::ThreadGlobal(_)
             | IrExpr::ThreadLocal(_)
             | IrExpr::ThreadGroup(_) => {}
@@ -945,6 +957,11 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
         }
     }
 
+    let helpers_use_sizes = module
+        .helpers
+        .iter()
+        .any(|h| stmts_reference_var(h.body, "_gpu_sizes"));
+
     if unified_pipeline {
         let mut emitted_names: [&str; 64] = [""; 64];
         let mut emitted_len: usize = 0;
@@ -981,7 +998,9 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                 let elem_ty = entry.param_types.get(i).copied().unwrap_or(IrTy::U32);
                 write_wgsl_binding_decl(out, group, binding, p.name, p.kind, elem_ty)?;
             }
-            if d.wgsl_sizes_binding().is_some() && stmts_use_buffer_len(entry.body) {
+            if d.wgsl_sizes_binding().is_some()
+                && (helpers_use_sizes || stmts_reference_var(entry.body, "_gpu_sizes"))
+            {
                 uses_sizes = true;
             }
         }
@@ -1005,8 +1024,10 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                 write_wgsl_binding_decl(out, group, binding, p.name, p.kind, elem_ty)?;
             }
             if let Some((group, binding)) = d.wgsl_sizes_binding() {
-                any_binding = true;
-                writeln!(out, "@group({group}) @binding({binding}) var<storage, read> _gpu_sizes: array<u32>;")?;
+                if helpers_use_sizes || stmts_reference_var(entry.body, "_gpu_sizes") {
+                    any_binding = true;
+                    writeln!(out, "@group({group}) @binding({binding}) var<storage, read> _gpu_sizes: array<u32>;")?;
+                }
             }
             if any_binding {
                 writeln!(out)?;

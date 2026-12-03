@@ -9,7 +9,7 @@
 
 use core::ops::{
     Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign, Mul, MulAssign,
-    Neg, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
+    Neg, Not, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
 };
 
 /// Component-wise binary arithmetic operators with `Self` and with a scalar on either side.
@@ -57,9 +57,16 @@ macro_rules! ops {
     };
 }
 
-/// Component-wise bitwise operators (`&`, `|`, `^`, `<<`, `>>`) for integer vectors.
+/// Component-wise bitwise operators (`!`, `&`, `|`, `^`, `<<`, `>>`) for integer vectors.
 macro_rules! int_bit_ops {
     ($v:ident, $s:ty, $($f:ident),+) => {
+        impl Not for $v {
+            type Output = $v;
+            #[inline]
+            fn not(self) -> $v {
+                $v { $($f: !self.$f),+ }
+            }
+        }
         int_bit_ops!(@one $v, $s, BitAnd, bitand, BitAndAssign, bitand_assign, &, $($f),+);
         int_bit_ops!(@one $v, $s, BitOr, bitor, BitOrAssign, bitor_assign, |, $($f),+);
         int_bit_ops!(@one $v, $s, BitXor, bitxor, BitXorAssign, bitxor_assign, ^, $($f),+);
