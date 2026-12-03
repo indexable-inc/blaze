@@ -121,7 +121,7 @@ pub(crate) const COLD_DEPTH2_MAX_TEXT_BYTES: usize = 4096;
 /// Maximum cold (unweighted) speculative lookahead depth from any `Demand` or proven-executed
 /// root (Rule 18): depth 0 fans out to depth 1, depth 1 fans out to depth 2 (strictly capped at
 /// [`COLD_PREFETCH_FANOUT`] and [`COLD_DEPTH2_MAX_TEXT_BYTES`]), and depth >= 2 expands ONLY hot
-/// PGO-weighted callees (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) — zero unbounded BFS snowball.
+/// PGO-weighted callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) — zero unbounded BFS snowball.
 pub(crate) const COLD_SPEC_MAX_DEPTH: u8 = 2;
 
 /// Maximum cached `HomeCodeStore` wrapper rows expanded per [`Lazy::prefetch_direct_callees`]
@@ -168,8 +168,8 @@ enum Ignore {
     /// A speculative overlay pre-collection of cached symbols failed; the symbol stays stubbed
     /// and is resolved on demand if called.
     SpeculativeOverlay,
-    /// Background SOTA tier-up LIR build or cache read/write failed; execution continues on `-O0`.
-    SotaTierUp,
+    /// Background opt tier-up LIR build or cache read/write failed; execution continues on `-O0`.
+    OptTierUp,
     /// A `BZBI01` static table entry read failed inside `0..view.static_count()`.
     BootImageStaticEntry,
     /// Optional `BZIR01` unified fast-path CAS or body-IR decode failed; `Maker` lowers the body.
@@ -182,7 +182,7 @@ impl bstd::error::Why for Ignore {
             Ignore::NamingForReport => "naming-for-report: the names records failed while only naming an item in a report, which shows its key instead; the maker's own open stops the run with the same failure",
             Ignore::SpeculativePrewarm => "speculative-prewarm: speculative start-list pre-warm failed; the child still resolves any called symbol on demand and surfaces its real refusal there",
             Ignore::SpeculativeOverlay => "speculative-overlay: speculative overlay pre-collection skipped a symbol that did not resolve cleanly from CAS; it stays stubbed and resolves on demand if called",
-            Ignore::SotaTierUp => "sota-tier-up: background SOTA LIR build or CAS lookup/put failed; the function continues running at -O0",
+            Ignore::OptTierUp => "opt-tier-up: background optimizing LIR build or CAS lookup/put failed; the function continues running at -O0",
             Ignore::BootImageStaticEntry => "boot-image-static-entry: reading a validated BZBI01 static entry within static_count failed; the static will be sent on demand if referenced",
             Ignore::UnifiedFastPathFallback => "unified-fast-path-fallback: probing CAS or decoding BZIR01 on the optional unified fast path failed; lowering falls back to the standard Maker path",
         }
@@ -696,13 +696,13 @@ pub(crate) trait Resolve {
         &Unwatched
     }
     /// Canonical `start_list` record id for the last [`Self::publication`] answer when the wire
-    /// delivered a SOTA-upgraded `CodeRecord` whose bytes differ from the `-O0` entry stored under
+    /// delivered an opt-upgraded `CodeRecord` whose bytes differ from the `-O0` entry stored under
     /// `key` (so `start_list` persists the canonical `-O0` `RecordId` matching `store.get(key)`).
     fn last_start_list_record(&self) -> Option<RecordId> {
         None
     }
     /// Canonical `-O0` source-position values for `last_start_list_record()` when a positioned
-    /// function was served as SOTA on first `Need` (so `start_list` keeps exact `-O0` values).
+    /// function was served as opt on first `Need` (so `start_list` keeps exact `-O0` values).
     fn last_start_list_values(&self) -> &[u8] {
         &[]
     }
@@ -863,7 +863,7 @@ pub(crate) trait Front: Publication {
         None
     }
     /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload
-    /// appended to `out` (used by background SOTA tier-up for hot functions whose `BLZLIR02`
+    /// appended to `out` (used by background opt tier-up for hot functions whose `BLZLIR02`
     /// is not yet in CAS). Returns `false` when the front cannot or declines to lower LIR.
     fn build_blzlir(
         &self,
@@ -876,15 +876,15 @@ pub(crate) trait Front: Publication {
     ) -> bool {
         false
     }
-    /// Checks CAS for a SOTA-compiled `CodeRecord` for `(symbol, base_key)` on first `Need`
-    /// BEFORE falling back to the `-O0` JIT baseline entry. When present, appends the SOTA
+    /// Checks CAS for an opt-compiled `CodeRecord` for `(symbol, base_key)` on first `Need`
+    /// BEFORE falling back to the `-O0` JIT baseline entry. When present, appends the opt
     /// `CodeRecord` bytes to `out` and returns `true`.
-    fn sota_record_for(&mut self, _symbol: Symbol, _base_key: CodeKey, _out: &mut AVec<'_, u8>) -> bool {
+    fn opt_record_for(&mut self, _symbol: Symbol, _base_key: CodeKey, _out: &mut AVec<'_, u8>) -> bool {
         false
     }
-    /// Reads a SOTA-upgraded `CodeRecord` previously served by [`Self::sota_record_for`] for
+    /// Reads an opt-upgraded `CodeRecord` previously served by [`Self::opt_record_for`] for
     /// crash-report trap decoding (`Lazy::read_record`). Returns `true` when copied into `into`.
-    fn read_sota_record(&self, _record: &RecordId, _into: &mut bstd::mem::Bytes<'_>) -> bool {
+    fn read_opt_record(&self, _record: &RecordId, _into: &mut bstd::mem::Bytes<'_>) -> bool {
         false
     }
     /// O(1) / O(log N) source-text byte length of `item` (read from `ItemsRecord::TextSpan::len`
@@ -1880,7 +1880,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         let builder_ref: &'h Builder = &*names.frame.alloc(self.builder);
         // `run_roots` start by the rule (`MakerStart::ByRule`): what `Maker::new` did, sealed
         // through `CodePool::serial_maker_of_roots` (Rules 30, 73, 74). Cold Tier-0 compiles skip
-        // eager `EmitMode::Full` `BLZLIR02` deep-cloning; Tier-1 SOTA lowers LIR on demand only
+        // eager `EmitMode::Full` `BLZLIR02` deep-cloning; Tier-1 opt lowers LIR on demand only
         // for promoted hot functions.
         let inner = crate::code_pool::CodePool::serial_maker_of_roots(
             names,
@@ -2316,8 +2316,8 @@ pub(crate) struct RunTally {
     /// The run viewer's files in `.blaze/runs/`; `None` with telemetry off (own_process.rs).
     pub telemetry: Option<TelemetryFiles>,
     pub boot_image_hit: bool,
-    pub sota_hits: u32,
-    pub sota_promoted: u32,
+    pub opt_hits: u32,
+    pub opt_promoted: u32,
     /// Sub-phase wall times inside `program_run` (Rule 16): pre-spawn boot/front setup,
     /// child JIT loop, and post-exit `start_list`/`BZBI01`/`BPG1`/root persistence.
     pub pre_front_ms: u64,
@@ -2479,13 +2479,13 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     walked: usize,
     /// Under `Pooled`: the ready pass's work list (a row's statics, then theirs), reused.
     readying: AVec<'a, usize>,
-    /// Scratch buffer holding CAS-loaded SOTA `CodeRecord` bytes served on first `Need`.
-    sota_buf: AVec<'a, u8>,
-    /// Canonical `-O0` `RecordId` for `start_list` when the last `publication` served a SOTA
+    /// Scratch buffer holding CAS-loaded opt `CodeRecord` bytes served on first `Need`.
+    opt_buf: AVec<'a, u8>,
+    /// Canonical `-O0` `RecordId` for `start_list` when the last `publication` served an opt
     /// `CodeRecord` directly from CAS.
     last_start_record: Option<RecordId>,
     /// Canonical `-O0` source-position values matching `last_start_record` when `publication`
-    /// served a positioned SOTA `CodeRecord` directly from CAS.
+    /// served a positioned opt `CodeRecord` directly from CAS.
     last_start_values: AVec<'a, u8>,
     /// Bounded top-N per-function compilation timings collected from `maker.take_last_make()`
     /// (plus background prefetch workers) for `blaze run --stats`.
@@ -2708,7 +2708,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             held_errors: Vec::new_in(alloc),
             walked: 0,
             readying: Vec::new_in(alloc),
-            sota_buf: Vec::new_in(alloc),
+            opt_buf: Vec::new_in(alloc),
             last_start_record: None,
             last_start_values: Vec::new_in(alloc),
             top_compile: None,
@@ -3125,7 +3125,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// `(PooledJob, weight)` onto `out_callees` and each `CachedReady` symbol onto
     /// `out_cached_ready` for immediate unsolicited wire publication.
     ///
-    /// - Hot callees (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) prefetch up to `spec_limit` with no
+    /// - Hot callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) prefetch up to `spec_limit` with no
     ///   cold source-size gate (still bounded globally by `max_total_speculative(spec_limit)`).
     /// - Cold runs (`pgo_weights` absent or empty) use a strictly bounded 2-hop wavefront
     ///   ([`COLD_SPEC_MAX_DEPTH`] = 2, Rule 18):
@@ -3136,7 +3136,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     ///     (4), size-gated at [`COLD_DEPTH2_MAX_TEXT_BYTES`] (4 KiB), only while
     ///     `in_flight_speculative < cold_spec_limit(spec_limit)`.
     ///   - Depth >= [`COLD_SPEC_MAX_DEPTH`] (or depth >= 1 on PGO-weighted runs): ONLY hot
-    ///     PGO-weighted callees (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) — zero unbounded BFS
+    ///     PGO-weighted callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) — zero unbounded BFS
     ///     snowball.
     #[expect(clippy::too_many_arguments, reason = "bounded cold/PGO callee prefetch takes row, depth, weights, limit, shared alloc, and two sinks")]
     fn prefetch_direct_callees(
@@ -3164,7 +3164,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         {
             return;
         }
-        let hot_threshold = crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD;
+        let hot_threshold = crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD;
         let cold_fanout = if parent_depth == 0 { cold_limit } else { COLD_PREFETCH_FANOUT };
         let cold_max_bytes = if parent_depth == 0 { COLD_SPEC_MAX_TEXT_BYTES } else { COLD_DEPTH2_MAX_TEXT_BYTES };
         let next_depth = parent_depth.saturating_add(1);
@@ -3316,7 +3316,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 max_jobs: MAX_WARMUP_FRONTIER_STEPS,
                 max_frontier_steps: MAX_WARMUP_FRONTIER_STEPS,
                 min_weight: crate::pgo_store::PGO_WARMUP_MIN_WEIGHT,
-                sota_threshold: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
+                opt_threshold: crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD,
             };
             let planned = blaze_run::pgo_warmup::plan_pgo_warmup(
                 raw.as_slice(),
@@ -3797,10 +3797,10 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     }
 
     /// The bytes of code record `record` into `into`, from where the folder keeps them (a crash
-    /// report reads the record the pc is in, run_fault.rs). Checks SOTA records served directly
+    /// report reads the record the pc is in, run_fault.rs). Checks opt records served directly
     /// from CAS on first `Need` before falling back to the folder's `-O0` entries.
     pub(crate) fn read_record(&self, record: &RecordId, into: &mut bstd::mem::Bytes<'_>) -> Result<(), ParentError> {
-        if self.front.read_sota_record(record, into) {
+        if self.front.read_opt_record(record, into) {
             return Ok(());
         }
         self.folder.read(record, &self.front, &*self.store, into)
@@ -4204,9 +4204,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         (&self.front, &*self.store)
     }
 
-    /// Resolves late-bound `core::panic::Location` source-position values for a SOTA `CodeRecord`
+    /// Resolves late-bound `core::panic::Location` source-position values for an opt `CodeRecord`
     /// via `self.front.for_publication(...)` (no-op when `view.positions() == 0`).
-    pub(crate) fn resolve_sota_positions(
+    pub(crate) fn resolve_opt_positions(
         &mut self,
         symbol: [u8; 32],
         record: &[u8],
@@ -4252,7 +4252,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             Ok(Some(held_lir)) => held_lir,
             Ok(None) => return None,
             Err(why) => {
-                bstd::error::ignored(why, Ignore::SotaTierUp);
+                bstd::error::ignored(why, Ignore::OptTierUp);
                 return None;
             }
         };
@@ -4276,7 +4276,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let started = match ensure(&mut self.started, &mut self.front, self.alloc) {
             Ok(started) => started,
             Err(why) => {
-                bstd::error::ignored(why, Ignore::SotaTierUp);
+                bstd::error::ignored(why, Ignore::OptTierUp);
                 return None;
             }
         };
@@ -4310,7 +4310,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let heavy_ref = match heavy(&mut self.front, &mut started.heavy, &started.start) {
             Ok(heavy_ref) => heavy_ref,
             Err(why) => {
-                bstd::error::ignored(why, Ignore::SotaTierUp);
+                bstd::error::ignored(why, Ignore::OptTierUp);
                 return None;
             }
         };
@@ -4319,7 +4319,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             None => match Cleared::gated(&started.walk, &heavy_ref.ids, row) {
                 Ok(cleared) => cleared,
                 Err(why) => {
-                    bstd::error::ignored(why, Ignore::SotaTierUp);
+                    bstd::error::ignored(why, Ignore::OptTierUp);
                     return None;
                 }
             },
@@ -4377,7 +4377,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             let started = match ensure(&mut self.started, &mut self.front, self.alloc) {
                 Ok(started) => started,
                 Err(why) => {
-                    bstd::error::ignored(why, Ignore::SotaTierUp);
+                    bstd::error::ignored(why, Ignore::OptTierUp);
                     return None;
                 }
             };
@@ -4398,7 +4398,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         MOST_WALKED,
                         &mut started.scratch,
                     ) {
-                        bstd::error::ignored(why, Ignore::SotaTierUp);
+                        bstd::error::ignored(why, Ignore::OptTierUp);
                         return None;
                     }
                 }
@@ -4414,7 +4414,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let heavy = match heavy(&mut self.front, &mut started.heavy, &started.start) {
             Ok(heavy) => heavy,
             Err(why) => {
-                bstd::error::ignored(why, Ignore::SotaTierUp);
+                bstd::error::ignored(why, Ignore::OptTierUp);
                 return None;
             }
         };
@@ -4435,7 +4435,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             match lent.get(&cas_key) {
                 Ok(Some(held_lir)) => return Some((held_lir.bytes, Some(cas_key))),
                 Ok(None) => {}
-                Err(why) => bstd::error::ignored(why, Ignore::SotaTierUp),
+                Err(why) => bstd::error::ignored(why, Ignore::OptTierUp),
             }
         }
         let cleared = match Cleared::placed(&started.walk, self.placed.as_slice(), row) {
@@ -4443,7 +4443,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             None => match Cleared::gated(&started.walk, &heavy.ids, row) {
                 Ok(cleared) => cleared,
                 Err(why) => {
-                    bstd::error::ignored(why, Ignore::SotaTierUp);
+                    bstd::error::ignored(why, Ignore::OptTierUp);
                     return None;
                 }
             },
@@ -4472,7 +4472,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 encoded.as_slice(),
             ) {
                 Ok(_) => persisted_key = Some(cas_key),
-                Err(why) => bstd::error::ignored(why, Ignore::SotaTierUp),
+                Err(why) => bstd::error::ignored(why, Ignore::OptTierUp),
             }
         }
         let copied: &'t [u8] = out_local.alloc_slice_copy(encoded.as_slice());
@@ -4917,7 +4917,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     }
 
     fn publication(&mut self, symbol: &Symbol, values: &mut AVec<'_, u8>) -> Result<Resolved<'_>, ParentError> {
-        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, last_asked, held_errors, walked, readying, sota_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
+        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, last_asked, held_errors, walked, readying, opt_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
         *last_start_record = None;
         last_start_values.clear();
         *last_served_row = None;
@@ -5062,27 +5062,27 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         let under = stored(&served);
         // An unkeyed instance's row in the next list: its entry's content key.
         let key = listed_key(&served, entry);
-        // Check CAS for a SOTA-compiled CodeRecord BEFORE serving the -O0 baseline entry.
-        // Positioned SOTA records resolve their own late-bound `core::panic::Location` values via
+        // Check CAS for an opt-compiled CodeRecord BEFORE serving the -O0 baseline entry.
+        // Positioned opt records resolve their own late-bound `core::panic::Location` values via
         // `prepare_publication`, while canonical `-O0` `RecordId` + values stay recorded in
         // `start_list` (`last_start_record` / `last_start_values`) so `start_list` matches `store`.
-        sota_buf.clear();
-        let (record_to_send, sota_hit) = if front.sota_record_for(*symbol, key, sota_buf) {
-            (sota_buf.as_slice(), true)
+        opt_buf.clear();
+        let (record_to_send, opt_hit) = if front.opt_record_for(*symbol, key, opt_buf) {
+            (opt_buf.as_slice(), true)
         } else {
             (record, false)
         };
         prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
-        let id = if sota_hit {
+        let id = if opt_hit {
             let o0_id = RecordId(blaze_blake3::hash(record));
             *last_start_record = Some(o0_id);
-            let sota_id = folder.file(record_to_send)?;
-            if sota_id != o0_id
+            let opt_id = folder.file(record_to_send)?;
+            if opt_id != o0_id
                 && blaze_code::record::CodeView::read(record).is_ok_and(|view| view.positions() != 0)
             {
                 let _ = front.for_publication(symbol.0, record, false, last_start_values)?;
             }
-            sota_id
+            opt_id
         } else {
             folder.file_keyed(under, record_to_send)?
         };
@@ -5099,7 +5099,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             Ok(())
         })?;
         // Where the record and its vtables' data are kept: the entry, when it was put.
-        if sota_hit {
+        if opt_hit {
             folder.kept(id, Kept::Unkept, &mut **store)?;
         } else {
             folder.kept(id, Kept::Code(key), &mut **store)?;
@@ -5365,8 +5365,8 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     // The statics the groups kept so far send.
     let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
-    // Optional SOTA `(RecordId, values)` overrides aligned 1:1 with `kept` for groups whose
-    // SOTA `CodeRecord` hits CAS (`Front::sota_record_for`), matching `Lazy::publication`.
+    // Optional opt `(RecordId, values)` overrides aligned 1:1 with `kept` for groups whose
+    // opt `CodeRecord` hits CAS (`Front::opt_record_for`), matching `Lazy::publication`.
     let mut record_overrides: AVec<'_, Option<(RecordId, AVec<'_, u8>)>> = Vec::new_in(lazy.alloc);
     for _ in 0..kept.len() {
         record_overrides.push(None);
@@ -5382,41 +5382,41 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
         // A positioned group's values are invariant (either today's certificate or closed
         // toolchain/dep items under today's `closed_crates_digest`). Each record's bytes are
         // looked for through the folder (its file; or the store, queued to be sent inline),
-        // the code row by its key (substituting a cached SOTA record — positioned or
+        // the code row by its key (substituting a cached opt record — positioned or
         // position-free — when present and its position values resolve cleanly).
-        let Lazy { folder, front, store, sota_buf, alloc, .. } = &mut *lazy;
+        let Lazy { folder, front, store, opt_buf, alloc, .. } = &mut *lazy;
         folder.begin();
         let mut whole = true;
         for datum in view.data() {
             whole = whole && folder.ahead(datum.symbol, &datum.record, None, &*front, &**store)?;
         }
-        let mut sota_override: Option<(RecordId, AVec<'_, u8>)> = None;
+        let mut opt_override: Option<(RecordId, AVec<'_, u8>)> = None;
         if whole {
             let code = group.code();
-            sota_buf.clear();
-            if front.sota_record_for(code.symbol, code.key, sota_buf) && !sota_buf.is_empty() {
-                if let Ok(sota_view) = blaze_code::record::CodeView::read(sota_buf.as_slice()) {
-                    let mut sota_vals: AVec<'_, u8> = Vec::new_in(*alloc);
-                    let want = sota_view.positions().checked_mul(4);
-                    let vals_ok = if sota_view.positions() == 0 {
+            opt_buf.clear();
+            if front.opt_record_for(code.symbol, code.key, opt_buf) && !opt_buf.is_empty() {
+                if let Ok(opt_view) = blaze_code::record::CodeView::read(opt_buf.as_slice()) {
+                    let mut opt_vals: AVec<'_, u8> = Vec::new_in(*alloc);
+                    let want = opt_view.positions().checked_mul(4);
+                    let vals_ok = if opt_view.positions() == 0 {
                         true
                     } else {
-                        match front.for_publication(code.symbol.0, sota_buf.as_slice(), false, &mut sota_vals) {
-                            Ok(_) => Some(sota_vals.len()) == want,
+                        match front.for_publication(code.symbol.0, opt_buf.as_slice(), false, &mut opt_vals) {
+                            Ok(_) => Some(opt_vals.len()) == want,
                             Err(why) => {
-                                bstd::error::ignored(why, Ignore::SotaTierUp);
+                                bstd::error::ignored(why, Ignore::OptTierUp);
                                 false
                             }
                         }
                     };
                     if vals_ok {
-                        let id = folder.file(sota_buf.as_slice())?;
+                        let id = folder.file(opt_buf.as_slice())?;
                         folder.kept(id, Kept::Unkept, &mut **store)?;
-                        sota_override = Some((id, sota_vals));
+                        opt_override = Some((id, opt_vals));
                     }
                 }
             }
-            if sota_override.is_none() {
+            if opt_override.is_none() {
                 whole = folder.ahead(code.symbol, &code.record, Some(code.key), &*front, &**store)?;
             }
         }
@@ -5431,7 +5431,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             on.insert(datum.symbol.0);
         }
         kept.push(group);
-        record_overrides.push(sota_override);
+        record_overrides.push(opt_override);
     }
     needs.place_ahead_with_records(kept.as_slice(), record_overrides.as_slice(), out)?;
     lazy.placed(kept.as_slice());
@@ -5446,7 +5446,7 @@ enum Met {
     /// answered yet: a need of it resolves it.
     Declared(Slot),
     /// Resolved, or placed from today's start list: published through `slot`. `key` carries the
-    /// canonical `-O0` [`CodeKey`] when known so O(1) Tier-1 SOTA tier-up lookup never scans `first`.
+    /// canonical `-O0` [`CodeKey`] when known so O(1) Tier-1 opt tier-up lookup never scans `first`.
     Published { slot: Slot, record: RecordId, key: Option<CodeKey> },
     /// Resolved to nothing: every need of it is `Failed`. `slot`: its slot when one was
     /// declared (a record's target that no record answers), none when only a need named it.
@@ -5690,7 +5690,7 @@ impl<'a> Needs<'a> {
         matches!(self.met.get(&symbol.0), Some(Met::Published { .. } | Met::Unknown { .. }))
     }
 
-    /// O(1) lookup of `(Slot, CodeKey)` for a published symbol (used by Tier-1 SOTA tier-up and
+    /// O(1) lookup of `(Slot, CodeKey)` for a published symbol (used by Tier-1 opt tier-up and
     /// proactive PGO promotion without scanning `self.first`).
     pub(crate) fn symbol_slot_key(&self, symbol: &[u8; 32]) -> Option<(Slot, CodeKey)> {
         match self.met.get(symbol).copied() {
@@ -6094,7 +6094,7 @@ impl<'a> Needs<'a> {
         self.place_ahead_with_records(groups, &[], out)
     }
 
-    /// Like [`Self::place_ahead`], publishing `record_overrides[i]` (e.g. a CAS-loaded SOTA
+    /// Like [`Self::place_ahead`], publishing `record_overrides[i]` (e.g. a CAS-loaded opt
     /// `CodeRecord` with its own resolved position values) on the wire and in `self.met` when
     /// `Some`, while recording the canonical `-O0` `Row` and `-O0` position values into
     /// `self.first` so the persisted `start_list` stays canonical.
@@ -6123,7 +6123,7 @@ impl<'a> Needs<'a> {
             self.group_named.clear();
             self.group_named.extend(view.named());
             // A positioned group: keep canonical `-O0` values under `row.record.0` for `first_answer`,
-            // and store SOTA's own resolved position values under `record.0` when overridden.
+            // and store opt's own resolved position values under `record.0` when overridden.
             if view.values().next().is_some() {
                 let mut values: AVec<'a, u8> = Vec::new_in(self.alloc);
                 for chunk in view.values() {
@@ -6134,10 +6134,10 @@ impl<'a> Needs<'a> {
                     self.placed_positioned += 1;
                 }
             }
-            if let Some((sota_id, sota_vals)) = override_entry
-                && !sota_vals.is_empty()
+            if let Some((opt_id, opt_vals)) = override_entry
+                && !opt_vals.is_empty()
             {
-                self.positioned.insert(sota_id.0, Vec::from_slice_in(sota_vals.as_slice(), self.alloc));
+                self.positioned.insert(opt_id.0, Vec::from_slice_in(opt_vals.as_slice(), self.alloc));
                 self.placed_positioned += 1;
             }
             // The group's two lists out of `self` while the one writer borrows it, then back.

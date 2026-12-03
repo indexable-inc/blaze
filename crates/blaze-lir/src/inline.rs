@@ -280,7 +280,7 @@ pub fn inline_guided<A: Allocator + Copy>(
     inline_guided_with_cache(view, root, bodies, weights, policy, &mut summaries, alloc)
 }
 
-/// Shared-cache entry point used by [`crate::lto`] and Tier-1 SOTA inlining so callee summaries
+/// Shared-cache entry point used by [`crate::lto`] and Tier-1 optimizer inlining so callee summaries
 /// are computed at most once across an entire module or compile batch.
 pub fn inline_guided_with_cache<A: Allocator + Copy>(
     view: View<'_>,

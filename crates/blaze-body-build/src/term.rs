@@ -1082,7 +1082,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             return refuse(BecomeRefusal::Byval);
         }
         // Whether the arguments fit the target's argument registers is the emitter's check, for
-        // the target it emits for (blaze-emit pass.rs `tail_call`; sota/x86_64.rs
+        // the target it emits for (blaze-emit pass.rs `tail_call`; opt/x86_64.rs
         // `check_x64_sig`): this LIR is target-neutral, so no host `cfg!` decides it here.
         let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
         let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);

@@ -396,7 +396,7 @@ impl WorkerTypedBatch {
     }
 }
 
-/// Namespace for a persisted dependency/toolchain artifact (`Typed`, `BZIR01`, `BLZLIR02`, SOTA):
+/// Namespace for a persisted dependency/toolchain artifact (`Typed`, `BZIR01`, `BLZLIR02`, opt):
 /// `Namespace::PUBLIC` when `class == CodeClass::Toolchain && crate::store::TRUSTED_BUILDER`,
 /// `Namespace::LOCAL` otherwise.
 #[inline]

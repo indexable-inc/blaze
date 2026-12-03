@@ -1,4 +1,4 @@
-//! Proves that per-function build + LIR + SOTA emit inside `make_one.rs` routes transient
+//! Proves that per-function build + LIR + opt emit inside `make_one.rs` routes transient
 //! allocations through a per-worker resettable `blaze_mem::Frame` instead of `Global` heap
 //! `malloc`/`free` (Rule 11 / Rule 16 / Rule 61).
 
@@ -324,7 +324,7 @@ fn per_fn_make_uses_bump_frame_not_global_heap() {
     maker.make(&grant, mix_key, &encoded_names[0], &mut out).expect("warmup make");
     assert!(!out.is_empty());
 
-    // Measure 15 subsequent `maker.make` calls (pure per-fn build + LIR opt + SOTA emit + record seal).
+    // Measure 15 subsequent `maker.make` calls (pure per-fn build + LIR opt + opt emit + record seal).
     let measured_fns = encoded_names.len() - 1;
     let mut first_entry: Vec<u8> = Vec::new();
     let (_, used) = blaze_alloc_count::measure(|| {

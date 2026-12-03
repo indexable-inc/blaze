@@ -26,6 +26,7 @@
 extern crate alloc;
 pub mod advisory;
 pub mod audit;
+pub mod batteries;
 pub mod date;
 pub mod fetch;
 pub mod pins;
@@ -40,6 +41,10 @@ pub mod yanked;
 mod tests;
 
 pub use crate::audit::{Input, audit};
+pub use crate::batteries::{
+    BATTERY_REPORT_VERSION, BatteryAuditReport, BatteryCategory, BatteryFinding, BatteryReplacement,
+    audit_batteries, lookup_cargo_package,
+};
 
 /// A dependency source not pinned by a strong digest: a git package without its tree's
 /// BLAKE3 in `blaze.lock`, or whose tree is not that digest; a registry package without its
@@ -60,3 +65,5 @@ pub const NOTICE: &str = "notice";
 pub const YANKED: &str = "yanked";
 /// An acceptance that matched no finding.
 pub const STALE_ACCEPTANCE: &str = "stale_acceptance";
+/// A locked crates.io dependency replaceable by an audited first-party `bstd::*` battery.
+pub const REPLACEABLE_BATTERY: &str = "replaceable_battery";

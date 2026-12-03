@@ -136,7 +136,7 @@ jobs:
           tar -xzf "$tgz" -C "$RUNNER_TEMP" actionlint
       - run: '"$RUNNER_TEMP/actionlint" -color -shellcheck='
 
-  # Incremental workspace check and parallel sandboxed unit tests via blaze (zero cargo/rustc, non-LLVM Sota/JIT path).
+  # Incremental workspace check and parallel sandboxed unit tests via blaze (zero cargo/rustc, non-LLVM opt/JIT path).
   blaze:
     name: check and test, linux arm64
     needs: changes

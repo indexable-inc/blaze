@@ -2171,7 +2171,7 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         for i in 0..FAN_COUNT {
             pgo.insert(
                 fan_sym(FAN_BASE + (i as u128)).0,
-                crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD + (i as u64),
+                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + (i as u64),
             );
         }
         let mut callees = Vec::new_in(alloc);
@@ -2395,10 +2395,10 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
     }
 
     // 2. Partial PGO map (`pgo_weights = Some`): finishing speculative `A` skips unweighted `LEAF`
-    //    (weight 0) AND cold-weight `LEAF` (weight 250 < `PGO_SOTA_PROMOTE_THRESHOLD`), preventing
+    //    (weight 0) AND cold-weight `LEAF` (weight 250 < `PGO_OPT_PROMOTE_THRESHOLD`), preventing
     //    exponential speculative-from-speculative fan-out; ONLY hot PGO weight (`>= threshold`)
     //    fans out from a speculative completion!
-    for leaf_weight in [0u64, 250u64, crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD] {
+    for leaf_weight in [0u64, 250u64, crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD] {
         let mut store = MemoryStore::new_in(alloc);
         let mut folder = ToyFolder::default();
         let (calls, starts) = (Cell::new(0), Cell::new(0));
@@ -2436,10 +2436,10 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
             lazy.finish_pooled_symbol(a_job.symbol, a_entry.as_slice(), None, Some(&pgo), 136, shared, &mut a_callees, &mut cached_ready),
             "finish speculative A",
         ));
-        if leaf_weight < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD {
+        if leaf_weight < crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD {
             assert!(
                 a_callees.is_empty(),
-                "speculative completion must skip weight={leaf_weight} (< PGO_SOTA_PROMOTE_THRESHOLD) LEAF"
+                "speculative completion must skip weight={leaf_weight} (< PGO_OPT_PROMOTE_THRESHOLD) LEAF"
             );
             assert!(!lazy.has_in_flight(symbol_of(LEAF).0));
         } else {
@@ -2708,7 +2708,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         for i in 2..TOTAL_CALLEES {
             pgo.insert(
                 symbol_of(BASE + (i as u128)).0,
-                crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD + (i as u64) * 100,
+                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + (i as u64) * 100,
             );
         }
 
@@ -2731,27 +2731,27 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         assert_eq!(callees[0].1, 5000);
         assert!(
             !callees.iter().any(|(j, _)| j.symbol == symbol_of(BASE + 1).0),
-            "cold-weight (< PGO_SOTA_PROMOTE_THRESHOLD) giant callee 1 must remain gated by COLD_SPEC_MAX_TEXT_BYTES"
+            "cold-weight (< PGO_OPT_PROMOTE_THRESHOLD) giant callee 1 must remain gated by COLD_SPEC_MAX_TEXT_BYTES"
         );
         must_ok(lazy.withdraw_all_in_flight(), "withdraw");
     }
 }
 
 #[test]
-fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_start_list() {
+fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_start_list() {
     use core::cell::RefCell;
 
-    struct SotaFront<'t> {
+    struct OptFront<'t> {
         inner: ToyFront<'t>,
-        sota_map: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
-        sota_values: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
+        opt_map: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
+        opt_values: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
         hits: Cell<usize>,
         probed: RefCell<std::vec::Vec<Symbol>>,
     }
 
-    impl Publication for SotaFront<'_> {
+    impl Publication for OptFront<'_> {
         fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
-            if let Some(vals) = self.sota_values.get(&symbol)
+            if let Some(vals) = self.opt_values.get(&symbol)
                 && blaze_code::record::CodeView::read(record).is_ok_and(|v| v.positions() != 0)
             {
                 values.extend_from_slice(vals.as_slice());
@@ -2761,7 +2761,7 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
         }
     }
 
-    impl<'t> Front for SotaFront<'t> {
+    impl<'t> Front for OptFront<'t> {
         type Start = ToyStart;
         type Ids = ToyIds;
         type Maker = ToyMaker<'t>;
@@ -2787,9 +2787,9 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
         fn each_vtable(&self, symbol: [u8; 32], entry: &[u8], each: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
             self.inner.each_vtable(symbol, entry, each)
         }
-        fn sota_record_for(&mut self, symbol: Symbol, _base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
+        fn opt_record_for(&mut self, symbol: Symbol, _base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
             self.probed.borrow_mut().push(symbol);
-            if let Some(bytes) = self.sota_map.get(&symbol.0) {
+            if let Some(bytes) = self.opt_map.get(&symbol.0) {
                 self.hits.set(self.hits.get() + 1);
                 out.extend_from_slice(bytes.as_slice());
                 true
@@ -2836,21 +2836,21 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
     listed(&lines, &mut list_bytes);
     let today = today_rows(&list_bytes, alloc);
 
-    // 2. Provide real sealed SOTA `CodeRecord`s for BOTH position-free `MAIN` AND positioned `B`
-    //    (with a `Position` row resolved via `for_publication`); leave `A` without SOTA.
-    let sota_main_bytes = {
+    // 2. Provide real sealed opt `CodeRecord`s for BOTH position-free `MAIN` AND positioned `B`
+    //    (with a `Position` row resolved via `for_publication`); leave `A` without opt.
+    let opt_main_bytes = {
         let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         let mut out = Vec::new_in(alloc);
-        rec.seal().expect("seal main sota").encode(&mut out);
+        rec.seal().expect("seal main opt").encode(&mut out);
         out.as_slice().to_vec()
     };
-    let sota_main_id = RecordId(blaze_blake3::hash(&sota_main_bytes));
-    assert_ne!(sota_main_id, main_row.record, "SOTA record id must differ from canonical -O0 id");
+    let opt_main_id = RecordId(blaze_blake3::hash(&opt_main_bytes));
+    assert_ne!(opt_main_id, main_row.record, "opt record id must differ from canonical -O0 id");
 
-    let sota_b_values = [99u32.to_le_bytes()].concat();
-    let sota_b_bytes = {
+    let opt_b_values = [99u32.to_le_bytes()].concat();
+    let opt_b_bytes = {
         let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0100u32.to_le_bytes()); // mov x0, #8
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
@@ -2863,23 +2863,23 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
             field: blaze_code::record::PositionField::Line,
         });
         let mut out = Vec::new_in(alloc);
-        rec.seal().expect("seal positioned b sota").encode(&mut out);
+        rec.seal().expect("seal positioned b opt").encode(&mut out);
         out.as_slice().to_vec()
     };
-    let sota_b_id = RecordId(blaze_blake3::hash(&sota_b_bytes));
-    assert_ne!(sota_b_id, b_row.record, "SOTA positioned B record id must differ from -O0 id");
+    let opt_b_id = RecordId(blaze_blake3::hash(&opt_b_bytes));
+    assert_ne!(opt_b_id, b_row.record, "opt positioned B record id must differ from -O0 id");
 
-    let mut sota_map = std::collections::BTreeMap::new();
-    sota_map.insert(main_row.symbol.0, sota_main_bytes.clone());
-    sota_map.insert(b_row.symbol.0, sota_b_bytes.clone());
-    let mut sota_values = std::collections::BTreeMap::new();
-    sota_values.insert(b_row.symbol.0, sota_b_values.clone());
+    let mut opt_map = std::collections::BTreeMap::new();
+    opt_map.insert(main_row.symbol.0, opt_main_bytes.clone());
+    opt_map.insert(b_row.symbol.0, opt_b_bytes.clone());
+    let mut opt_values = std::collections::BTreeMap::new();
+    opt_values.insert(b_row.symbol.0, opt_b_values.clone());
 
     let (calls, starts) = (Cell::new(0), Cell::new(0));
-    let front = SotaFront {
+    let front = OptFront {
         inner: ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN },
-        sota_map,
-        sota_values,
+        opt_map,
+        opt_values,
         hits: Cell::new(0),
         probed: RefCell::new(std::vec::Vec::new()),
     };
@@ -2889,17 +2889,17 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
     let mut out = wire_out(alloc);
 
     let _head = ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut out).expect("ahead_of");
-    assert!(lazy.is_cold(), "place_groups SOTA replay must not build the front end");
+    assert!(lazy.is_cold(), "place_groups opt replay must not build the front end");
     assert_eq!(kept.len(), 3, "all 3 groups must be placed");
-    let (sota_front, _) = lazy.image_sources();
-    assert_eq!(sota_front.hits.get(), 2, "both position-free MAIN and positioned B must record SOTA hits");
+    let (opt_front, _) = lazy.image_sources();
+    assert_eq!(opt_front.hits.get(), 2, "both position-free MAIN and positioned B must record opt hits");
     assert!(
-        sota_front.probed.borrow().contains(&b_row.symbol),
-        "positioned group B must be probed for SOTA substitution"
+        opt_front.probed.borrow().contains(&b_row.symbol),
+        "positioned group B must be probed for opt substitution"
     );
 
-    // Inspect decoded wire frames: SOTA Publish for MAIN, -O0 Publish for A,
-    // and SOTA Positioned with B's resolved SOTA values for B; zero wasted -O0 bytes sent for MAIN or B.
+    // Inspect decoded wire frames: opt Publish for MAIN, -O0 Publish for A,
+    // and opt Positioned with B's resolved opt values for B; zero wasted -O0 bytes sent for MAIN or B.
     let mut sent_bytes: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>> = std::collections::BTreeMap::new();
     let mut published: std::vec::Vec<(Slot, RecordId)> = std::vec::Vec::new();
     let mut positioned: std::vec::Vec<(Slot, RecordId, std::vec::Vec<u8>)> = std::vec::Vec::new();
@@ -2916,12 +2916,12 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
         }
         at += len;
     }
-    assert_eq!(sent_bytes.get(&sota_main_id.0), Some(&sota_main_bytes), "SOTA bytes for MAIN must be sent inline");
-    assert_eq!(sent_bytes.get(&sota_b_id.0), Some(&sota_b_bytes), "SOTA bytes for positioned B must be sent inline");
+    assert_eq!(sent_bytes.get(&opt_main_id.0), Some(&opt_main_bytes), "opt bytes for MAIN must be sent inline");
+    assert_eq!(sent_bytes.get(&opt_b_id.0), Some(&opt_b_bytes), "opt bytes for positioned B must be sent inline");
     assert!(!sent_bytes.contains_key(&main_row.record.0), "superseded -O0 bytes for MAIN must not be sent");
     assert!(!sent_bytes.contains_key(&b_row.record.0), "superseded -O0 bytes for B must not be sent");
-    assert_eq!(published, [(Slot(0), sota_main_id), (Slot(1), a_row.record)], "MAIN must publish SOTA id and A must publish -O0 id");
-    assert_eq!(positioned, [(Slot(2), sota_b_id, sota_b_values)], "positioned B must publish SOTA Positioned frame with resolved SOTA values");
+    assert_eq!(published, [(Slot(0), opt_main_id), (Slot(1), a_row.record)], "MAIN must publish opt id and A must publish -O0 id");
+    assert_eq!(positioned, [(Slot(2), opt_b_id, opt_b_values)], "positioned B must publish opt Positioned frame with resolved opt values");
 
     // Persisted start list keeps canonical -O0 RecordIds AND canonical -O0 pos_values for B!
     assert_eq!(first_lines(&needs), lines, "start_list recorded by place_groups must retain canonical -O0 RecordIds and values");
@@ -2930,8 +2930,8 @@ fn place_groups_loads_sota_records_including_positioned_and_preserves_canonical_
     let (item, _) = split(&repeat).expect("repeat frame").expect("one frame");
     let (_, down) = Down::decode(item).expect("decode repeat");
     assert!(
-        matches!(down, Down::Publish { slot, record, .. } if slot == Slot(0) && record == sota_main_id),
-        "repeat need for SOTA-placed MAIN must re-publish SOTA record id"
+        matches!(down, Down::Publish { slot, record, .. } if slot == Slot(0) && record == opt_main_id),
+        "repeat need for opt-placed MAIN must re-publish opt record id"
     );
 }
 

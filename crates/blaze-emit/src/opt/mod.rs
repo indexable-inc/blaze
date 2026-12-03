@@ -1,0 +1,1995 @@
+//! Experimental Non-LLVM Optimizing Tier (`TierName::Optimizer`,
+//! `docs/plan/design/opt-a64-architecture.md`).
+//!
+//! Default optimizing tier on AArch64 (`blaze_tier::optimizing_tier`):
+//! 1. **Fixed-point LIR mid-end (`blaze_lir::egraph::opt_optimize_fixpoint`)**: SROA +
+//!    dominator-scoped Acyclic E-Graph (GVN + local store-to-load forwarding + algebraic
+//!    identities + constant folding) + associative constant reassociation + materialized strength
+//!    reduction + materialized LICM + DCE + optional bounded AArch64 e-graph superoptimization
+//!    (`blaze_lir::superopt::superopt_a64`) for hot loops / release export.
+//! 2. **Loop-Weighted, Coalescing Chordal-SSA Register Allocation (`regalloc`)**: allocates GPRs,
+//!    2-word GPR pairs (`{i64, i1}`, 2-reg returns), and scalar FPs with Belady loop-weighted
+//!    eviction, phi back-edge & return-value coalescing, `sret` (`X8`), and frameless leaves.
+//! 3. **ISLE-Style Pattern-Fusing AArch64 Emitter (`isel`)**:
+//!    - Fused `madd`/`msub`/`fmadd`/`fmsub`, `add/sub lsl/lsr`, `bic`/`orn`/`eon`, `csneg`/`csinc`/`csinv`
+//!    - Native 32-bit `W` ALU ops (zero redundant `zext`), general 13-bit logical immediates
+//!    - `tbz`/`tbnz` & `tst` branch fusion, scaled register-index `[base, idx, lsl #size]` loads/stores,
+//!      adjacent `ldp`/`stp` load/store pair fusion
+//!    - Granlund–Montgomery magic-multiply constant division/modulo (`umulh` + shift)
+//!    - Dense `Op::Switch` O(1) PC-relative jump tables, Tail-Call Optimization (`b` / `br`),
+//!      direct `Branch26` (`bl`) export mode (zero call-site NOPs), cold-block sinking & 16B loop alignment
+//!    - Full scalar coverage: bitops (`clz`/`ctz`/`popcnt`/`bswap`/`bitrev`/`rotl`/`rotr`),
+//!      `umulhi`/`smulhi`, `umin`/`umax`/`smin`/`smax`, saturating arithmetic, overflow pairs,
+//!      LSE atomics (`swp`/`ldadd`/`ldset`/`ldeor`/`ldclr`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`) & fences,
+//!      and 16-byte `ldp`/`stp` inline `memcpy`/`memset`.
+//! 4. **No fallback (rule 3, rule 78)**: every mid-end pass either changes the function, leaves
+//!    it unchanged (its own stats say so), or fails; a failure, and an output that does not
+//!    verify, stop the emit with [`crate::EmitError::Pass`] / [`crate::EmitError::PassBrokeVerify`]
+//!    naming the pass. Which selector makes the machine code ([`Selector`]) is chosen once, before
+//!    selection, from what the function contains ([`a64_covers`], a total predicate: [`Covers`]);
+//!    a function neither selector covers goes to the Reference record form as a stated route
+//!    ([`ReferenceRoute::NotCovered`], reported in [`RecordTier`]), decided before any selector
+//!    runs. The chosen selector's refusal is [`crate::EmitError::Selector`] (a bug of its subset
+//!    check), never a second selector or the Reference tier.
+
+pub mod abi;
+pub mod bolt;
+mod enc_x64;
+mod isel;
+mod layout;
+pub mod memitter;
+pub mod mfmt;
+pub mod mfunc;
+pub mod misel;
+pub mod mopt;
+pub mod mra;
+pub mod msched;
+pub mod module;
+mod regalloc;
+mod release_opts;
+pub mod sme2;
+mod x86_64;
+
+pub use module::{
+    CompiledModuleFn, ModuleDatum, ModuleFn, OptModuleOpts, OptModuleOut, compile_module_a64,
+    compile_module_a64_with_profiles,
+};
+
+#[cfg(test)]
+mod fallback_tests;
+#[cfg(test)]
+mod tests;
+
+use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, TrapRow, TrapSource, Word};
+use blaze_lir::{
+    Block, BlockKind, Op, Verified,
+    amac::{AmacOpts, interleave_amac_loops},
+    bce::eliminate_redundant_checks,
+    bce_hoist::{BceHoistOpts, hoist_loop_bounds_checks},
+    coldsplit::{partition_cold_blocks, reorder_blocks_rpo},
+    egraph::{RegBudget, opt_optimize_fixpoint_core},
+    func::{FnAttrs, RefId, RefKind},
+    gemm::{GemmOpts, optimize_gemm_loops},
+    ifconv::if_convert,
+    loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
+    mach_egraph::{MachEGraphOpts, optimize_mach_egraph_hot},
+    memopt::{optimize_memory, scalarize_small_memops},
+    modulo_sched::{ModuloSchedOpts, swing_modulo_schedule},
+    prefetch::insert_software_prefetch,
+    sched::schedule_dag,
+    simd_idioms::{SimdIdiomOpts, lower_simd_idioms},
+    simplify::{coalesce_cfg, dead, propagate, scalar_replace},
+    slp::{slp_vectorize, vectorize_memchr_loops},
+    superopt::{SuperoptOpts, superopt_a64},
+    taildup::tail_duplicate_dispatch,
+    thread_jumps,
+    unroll::{rotate_loops, unroll_scalar_loops},
+    unswitch::unswitch_loops,
+    vectorize::{auto_vectorize_loops_with_width, vectorize_iv_div_loops},
+    Func, VerifiedFunc, VerifyError, View,
+    legalize::LegalizeError,
+    simplify::{SimplifyError, dead_strip_assumes},
+};
+use blaze_own::Alloc;
+use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, RelocKind, Tier, TierError, TierName};
+
+use crate::{BULK_INLINE_MOST, Called, EmitError, Isa, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
+
+/// How AArch64 encodes `base ± off` for a frame offset `off` (any `u32`): the one home of that
+/// split, taken by misel's pre-RA `SP + off` addresses, its prologue/epilogue `SP` adjustments,
+/// far saves and incoming-argument loads, and mra's far spill slots. A frame of any size is
+/// addressed; nothing refuses a function for its frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FrameOffForm {
+    /// `add dst, base, #lo` (`off < 4096`).
+    Low(u16),
+    /// `add dst, base, #hi, lsl #12` (`off` a multiple of 4096 below 16 MiB).
+    High(u16),
+    /// `add mid, base, #hi, lsl #12; add dst, mid, #lo` (below 16 MiB).
+    HighLow(u16, u16),
+    /// `mov wMid, #off; add dst, base, wMid, uxtw` (16 MiB and up). The extended-register form
+    /// is the one register-operand `add`/`sub` whose `Rd` and `Rn` read register 31 as `SP`; the
+    /// shifted-register form reads it as `XZR`, so `add xD, sp, xM` cannot be written with it.
+    Reg(u32),
+}
+
+impl FrameOffForm {
+    fn of(off: u32) -> Self {
+        match (u16::try_from(off >> 12), u16::try_from(off & 0xfff)) {
+            (Ok(0), Ok(lo)) => Self::Low(lo),
+            (Ok(hi), Ok(0)) if hi <= 0xfff => Self::High(hi),
+            (Ok(hi), Ok(lo)) if hi <= 0xfff => Self::HighLow(hi, lo),
+            // A page count past `imm12` (16 MiB and up): the offset goes in a register.
+            _ => Self::Reg(off),
+        }
+    }
+
+    /// Whether the form writes a register besides `dst` (`HighLow`'s page sum, `Reg`'s offset).
+    const fn needs_mid(self) -> bool {
+        matches!(self, Self::HighLow(..) | Self::Reg(_))
+    }
+}
+
+/// The one or two instructions putting `base ± off` in `dst` ([`FrameOffForm`]), as an array
+/// and the count of it to emit. `base` and `dst` may be `SP`. `mid` is read only by the forms
+/// that [`FrameOffForm::needs_mid`]: for `HighLow` any register an immediate `add` writes (`SP`,
+/// `dst` itself, or a fresh vreg in SSA); for `Reg` a general register other than `base`.
+fn frame_off_ops(dst: mfunc::MReg, base: mfunc::MReg, off: u32, mid: mfunc::MReg, is_sub: bool) -> ([mfunc::MOp; 2], usize) {
+    use mfunc::{MExt, MOp};
+    let imm = |dst, rn, imm12, shift12| {
+        if is_sub {
+            MOp::SubImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
+        } else {
+            MOp::AddImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
+        }
+    };
+    match FrameOffForm::of(off) {
+        FrameOffForm::Low(lo) => {
+            let op = imm(dst, base, lo, false);
+            ([op, op], 1)
+        }
+        FrameOffForm::High(hi) => {
+            let op = imm(dst, base, hi, true);
+            ([op, op], 1)
+        }
+        FrameOffForm::HighLow(hi, lo) => ([imm(mid, base, hi, true), imm(dst, mid, lo, false)], 2),
+        FrameOffForm::Reg(off) => {
+            let ext = if is_sub {
+                MOp::SubExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
+            } else {
+                MOp::AddExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
+            };
+            ([MOp::MovImm { dst: mid, imm: u64::from(off), wide: false }, ext], 2)
+        }
+    }
+}
+
+/// Explicit compilation effort profile for AArch64 `Optimizer` / `misel` emission (Rule 3: never a
+/// silent fallback; callers and PGO select the tier explicitly).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmitProfile {
+    /// **Fast-tier (default for cold / unprofiled functions, `docs/plan/design/bottom.md`):**
+        /// Skips all expensive LIR mid-end optimization passes (SROA/jump-threading, fixed-point
+    /// `aegraph` GVN/LICM/strength-reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling,
+    /// modulo scheduling, mach-egraph, superopt, DAG scheduling, cold splitting), uses `O(V + E)`
+    /// RPO block layout (skipping Ext-TSP), skips pre-RA & post-RA `mopt` and `msched`, and runs
+    /// single-pass bitmask linear-scan `mra`.
+    ///
+    /// Preserves **100% identical runtime semantics**, AAPCS64 / `InternalFast` /
+    /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, call/import sites, trap rows,
+    /// and source positions.
+    Fast,
+    /// **Optimizing tier (for PGO-hot / loop-bearing / release-export hot functions):**
+    /// Runs the full LIR mid-end (`opt_optimize_fixpoint` + loop/vector/GEMM/SIMD/AMAC/SLP/
+    /// mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block layout, pre-RA & post-RA
+    /// `mopt` + `msched`, and full coalescing/remat/cold-exit-splitting `mra`.
+    Opt,
+}
+
+/// How `Optimizer` lowers direct `Op::Call` sites.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallMode {
+    /// JIT / in-process slot calls (`adrp x16; ldr x16; blr x16` via `GotPage21`/`GotPageOff12`)
+    /// supporting atomic live trampoline patching.
+    GotSlot,
+    /// Release AOT export calls (`bl #0` via `RelocKind::Branch26`): 1 instruction, zero dead NOPs,
+    /// plus direct tail-call optimization (`b #0`).
+    DirectBl,
+}
+
+/// The Non-LLVM AArch64 Optimizing Tier (`TierName::Optimizer`). A function outside its
+/// selector's subset is refused by name ([`TierError`]); no other tier is tried.
+pub struct Optimizer {
+    /// Maximum fixed-point rounds for the `aegraph` + strength-reduction + LICM + DCE loop.
+    pub max_rounds: u32,
+    /// Direct call lowering mode (`GotSlot` for JIT, `DirectBl` for AOT release export).
+    pub call_mode: CallMode,
+    /// Optional bounded e-graph superoptimizer (enabled for release/export & hot PGO JIT functions).
+    pub superopt: Option<SuperoptOpts>,
+    /// Whether to run 2x-unrolled 128-bit SIMD loop auto-vectorization (`NEON`/`SSE2`).
+    pub auto_vectorize: bool,
+}
+
+impl Optimizer {
+    /// Fast cold-tier standalone configuration (`EmitProfile::Fast`): skips mid-end optimization
+    /// and uses fast linear-scan codegen while keeping exact runtime semantics and ABI.
+    pub const fn fast() -> Self {
+        Self {
+            max_rounds: 0,
+            call_mode: CallMode::GotSlot,
+            superopt: None,
+            auto_vectorize: false,
+        }
+    }
+
+    /// Standalone optimizing tier (JIT `GotSlot` mode): compiles directly to fused AArch64/x86-64
+    /// machine code with Memory LICM/DSE + 128-bit SIMD auto-vectorization.
+    pub const fn standalone() -> Self {
+        Self {
+            max_rounds: 4,
+            call_mode: CallMode::GotSlot,
+            superopt: None,
+            auto_vectorize: true,
+        }
+    }
+
+    /// Hot PGO JIT tier: enables bounded e-graph superoptimization + 2x-unrolled 128-bit SIMD
+    /// auto-vectorization + Memory LICM/DSE while keeping `GotSlot` live-patchable calls.
+    pub const fn for_jit_hot() -> Self {
+        Self {
+            max_rounds: 3,
+            call_mode: CallMode::GotSlot,
+            superopt: Some(SuperoptOpts::apple_silicon()),
+            auto_vectorize: true,
+        }
+    }
+
+    /// Release AOT export optimizing tier: enables bounded e-graph superoptimization + 2x-unrolled
+    /// 128-bit SIMD auto-vectorization + direct `Branch26`/`Pc32` calls + Tail-Call Optimization.
+    pub const fn for_export() -> Self {
+        Self {
+            max_rounds: 3,
+            call_mode: CallMode::DirectBl,
+            superopt: Some(SuperoptOpts::apple_silicon()),
+            auto_vectorize: true,
+        }
+    }
+
+    /// IPRA-enabled AArch64 direct emission returning `(Emitted, CallClobbers)` so bottom-up
+    /// module compilation preserves caller-saved registers across internal calls with zero spills.
+    pub fn emit_a64_with_ipra<'a>(
+        &self,
+        func: Verified<'_>,
+        names: &dyn Names,
+        features: u64,
+        call_clobbers: impl Fn(usize) -> CallClobbers,
+        alloc: Alloc<'a>,
+    ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
+        isel::emit_opt_a64_with_ipra(func.view(), names, self.call_mode, features, cfg!(target_os = "macos"), call_clobbers, alloc)
+    }
+}
+
+/// Mega-function mid-end bound (rule 18, matching `value_info::MAX_BLOCKS` and
+/// `layout::EXACT_LOOP_MAX_BLOCKS`): above this size (e.g. generated `cranelift-isle` decision
+/// trees or functions expanded past the threshold by inlining/threading), skip expensive
+/// mid-end / late loop passes so compilation stays strictly linear end-to-end.
+const OPT_MIDEND_MAX_BLOCKS: usize = 4096;
+const OPT_MIDEND_MAX_INSTS: usize = 65_536;
+
+#[inline]
+fn is_mega_fn(view: blaze_lir::View<'_>) -> bool {
+    view.blocks() > OPT_MIDEND_MAX_BLOCKS || view.len() > OPT_MIDEND_MAX_INSTS
+}
+
+#[inline]
+fn has_slot_addr(view: blaze_lir::View<'_>) -> bool {
+    (0..view.len()).any(|i| view.op(i) == Op::SlotAddr)
+}
+
+/// One mid-end pass of the optimizing pipeline, by its blaze-lir function: what
+/// [`EmitError::Pass`], [`EmitError::PassBrokeVerify`] and their [`TierError`] twins name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MidendPass {
+    ScalarizeSmallMemops,
+    ScalarReplace,
+    Propagate,
+    ThreadJumps,
+    Dead,
+    CoalesceCfg,
+    ReorderBlocksRpo,
+    OptOptimizeFixpoint,
+    EliminateRedundantChecks,
+    HoistLoopBoundsChecks,
+    OptimizeGemmLoops,
+    UnswitchLoops,
+    IfConvert,
+    OptimizeMemory,
+    FuseAdjacentLoops,
+    InterchangeAndTileLoops,
+    LowerSimdIdioms,
+    InterleaveAmacLoops,
+    AutoVectorizeLoops,
+    VectorizeMemchrLoops,
+    SlpVectorize,
+    VectorizeIvDivLoops,
+    UnrollScalarLoops,
+    RotateLoops,
+    InsertSoftwarePrefetch,
+    SwingModuloSchedule,
+    TailDuplicateDispatch,
+    OptimizeMachEGraph,
+    SuperoptA64,
+    ScheduleDag,
+    PartitionColdBlocks,
+    DeadStripAssumes,
+    /// The whole-module inliner in front of the per-function passes ([`compile_module_a64`]).
+    LtoOptimizeModule,
+}
+
+impl MidendPass {
+    /// The pass's blaze-lir function name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MidendPass::ScalarizeSmallMemops => "scalarize_small_memops",
+            MidendPass::ScalarReplace => "scalar_replace",
+            MidendPass::Propagate => "propagate",
+            MidendPass::ThreadJumps => "thread_jumps",
+            MidendPass::Dead => "dead",
+            MidendPass::CoalesceCfg => "coalesce_cfg",
+            MidendPass::ReorderBlocksRpo => "reorder_blocks_rpo",
+            MidendPass::OptOptimizeFixpoint => "opt_optimize_fixpoint",
+            MidendPass::EliminateRedundantChecks => "eliminate_redundant_checks",
+            MidendPass::HoistLoopBoundsChecks => "hoist_loop_bounds_checks",
+            MidendPass::OptimizeGemmLoops => "optimize_gemm_loops",
+            MidendPass::UnswitchLoops => "unswitch_loops",
+            MidendPass::IfConvert => "if_convert",
+            MidendPass::OptimizeMemory => "optimize_memory",
+            MidendPass::FuseAdjacentLoops => "fuse_adjacent_loops",
+            MidendPass::InterchangeAndTileLoops => "interchange_and_tile_loops",
+            MidendPass::LowerSimdIdioms => "lower_simd_idioms",
+            MidendPass::InterleaveAmacLoops => "interleave_amac_loops",
+            MidendPass::AutoVectorizeLoops => "auto_vectorize_loops_with_width",
+            MidendPass::VectorizeMemchrLoops => "vectorize_memchr_loops",
+            MidendPass::SlpVectorize => "slp_vectorize",
+            MidendPass::VectorizeIvDivLoops => "vectorize_iv_div_loops",
+            MidendPass::UnrollScalarLoops => "unroll_scalar_loops",
+            MidendPass::RotateLoops => "rotate_loops",
+            MidendPass::InsertSoftwarePrefetch => "insert_software_prefetch",
+            MidendPass::SwingModuloSchedule => "swing_modulo_schedule",
+            MidendPass::TailDuplicateDispatch => "tail_duplicate_dispatch",
+            MidendPass::OptimizeMachEGraph => "optimize_mach_egraph",
+            MidendPass::SuperoptA64 => "superopt_a64",
+            MidendPass::ScheduleDag => "schedule_dag",
+            MidendPass::PartitionColdBlocks => "partition_cold_blocks",
+            MidendPass::DeadStripAssumes => "dead_strip_assumes",
+            MidendPass::LtoOptimizeModule => "lto_optimize_module",
+        }
+    }
+}
+
+/// Which instruction selector made (or was to make) a function's machine code: what
+/// [`EmitError::Selector`] names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Selector {
+    /// The pure-SSA `MFunc` AArch64 selector (`misel`).
+    Misel,
+    /// The ISLE-style fused AArch64 emitter (`isel`).
+    Isel,
+}
+
+impl Selector {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Selector::Misel => "misel",
+            Selector::Isel => "isel",
+        }
+    }
+}
+
+/// A failure a test plants in the optimizing pipeline, handed in explicitly as blaze-lir's
+/// `propagate_planted` takes its `Plant` (simplify/prop.rs): [`Plant::None`] on every path
+/// outside this crate's tests. Not a flag: nothing reads it but [`Staged`] and the selector run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Plant {
+    None,
+    /// `pass` answers [`PLANTED`] in place of its own answer.
+    PassFails(MidendPass),
+    /// `pass`'s output is given a signature row past the table before it is verified.
+    PassBreaksVerify(MidendPass),
+    /// The chosen selector answers a refusal in place of running.
+    SelectorFails(Selector),
+}
+
+/// The refusal a [`Plant::PassFails`] answers.
+pub(crate) const PLANTED: SimplifyError = SimplifyError::Refused { inst: 0, what: "a failure a test planted" };
+
+/// Why the mid-end made no function: a pass failed, or its output is not LIR. Neither is ever
+/// skipped or replaced by the function before the pass.
+///
+/// What is NOT here, on purpose: "this pass does not apply". Every pass the pipeline runs
+/// answers that with `Ok` and its own stats at zero (or `Ok(None)` for `scalarize_small_memops`
+/// and `reorder_blocks_rpo`), which [`run_opt_loop_and_late_passes`] reads to leave the
+/// function unchanged. No [`SimplifyError`] kind these passes return means "not applicable":
+/// read 2026-11-27, every `SimplifyError::Refused` they raise is either a bug of the pass (an
+/// unmapped operand, an edge to a removed block, edges a walk did not see, a reduction op the
+/// planner accepted and the rewrite has no form for, a latched type AMAC planned and cannot
+/// make) or a capacity limit of LIR (more values than LIR numbers, an output past its columns),
+/// and `Build`/`Verify` are bugs by their own docs. So there is no not-applicable class to match
+/// out of `Err`: every `Err` propagates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MidendError {
+    Pass { pass: MidendPass, error: SimplifyError },
+    BrokeVerify { pass: MidendPass, why: VerifyError },
+}
+
+impl MidendError {
+    pub(crate) fn into_emit(self) -> EmitError {
+        match self {
+            MidendError::Pass { pass, error } => EmitError::Pass { pass, error },
+            MidendError::BrokeVerify { pass, why } => EmitError::PassBrokeVerify { pass, why },
+        }
+    }
+
+    pub(crate) fn into_record(self) -> RecordEmitError {
+        RecordEmitError::Emit(self.into_emit())
+    }
+
+    pub(crate) fn into_tier(self) -> TierError {
+        match self {
+            MidendError::Pass { pass, error } => TierError::Pass { tier: TierName::Optimizer, pass: pass.as_str(), error },
+            MidendError::BrokeVerify { pass, why } => {
+                TierError::PassBrokeVerify { tier: TierName::Optimizer, pass: pass.as_str(), why }
+            }
+        }
+    }
+}
+
+/// The function a pass chain stands at: the verified input until a pass's output is taken, then
+/// that output, verified once when taken ([`Staged::take`]); the next pass and the selector read
+/// the proof, and nothing verifies it again (rule 74).
+pub(crate) struct Staged<'i, 'a> {
+    input: Verified<'i>,
+    cur: Option<VerifiedFunc<Alloc<'a>>>,
+    plant: Plant,
+}
+
+impl<'i, 'a> Staged<'i, 'a> {
+    pub(crate) fn new(input: Verified<'i>, plant: Plant) -> Self {
+        Self { input, cur: None, plant }
+    }
+
+    /// The function as it stands, with its proof.
+    pub(crate) fn verified(&self) -> Verified<'_> {
+        match &self.cur {
+            Some(f) => f.verified(),
+            None => self.input,
+        }
+    }
+
+    pub(crate) fn view(&self) -> View<'_> {
+        self.verified().view()
+    }
+
+    /// Pass `pass`'s answer: its output, or its failure named by the pass.
+    fn ran<T>(&self, pass: MidendPass, answer: Result<T, SimplifyError>) -> Result<T, MidendError> {
+        if self.plant == Plant::PassFails(pass) {
+            return Err(MidendError::Pass { pass, error: PLANTED });
+        }
+        answer.map_err(|error| MidendError::Pass { pass, error })
+    }
+
+    /// Takes `func`, `pass`'s output, as the function the chain stands at. One that does not
+    /// verify is a miscompile of `pass`: an error, never replaced by the function before it.
+    fn take(&mut self, pass: MidendPass, mut func: Func<Alloc<'a>>) -> Result<(), MidendError> {
+        if self.plant == Plant::PassBreaksVerify(pass) {
+            func.head.sig = u32::MAX;
+        }
+        let verified = VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
+        self.cur = Some(verified);
+        Ok(())
+    }
+}
+
+/// Runs `scalar_replace -> propagate -> thread_jumps -> propagate -> dead -> coalesce_cfg ->
+/// reorder_blocks_rpo` on `st` (each output verified as taken) so local stack slots
+/// (`Option<usize>`, `Option<&T>`, `Range<usize>`) promote into SSA block parameters,
+/// phi-discriminant `Switch`/`Br` chains thread away, and single-predecessor jump chains coalesce
+/// into canonical loop shapes before downstream loop/vector/GEMM passes inspect the CFG.
+fn run_sroa_thread_cleanup<'a>(st: &mut Staged<'_, 'a>, alloc: Alloc<'a>) -> Result<(), MidendError> {
+    let f = st.ran(MidendPass::ScalarReplace, scalar_replace(st.view(), alloc))?;
+    st.take(MidendPass::ScalarReplace, f)?;
+    let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+    st.take(MidendPass::Propagate, f)?;
+    let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
+    st.take(MidendPass::ThreadJumps, f)?;
+    let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+    st.take(MidendPass::Propagate, f)?;
+    let f = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
+    st.take(MidendPass::Dead, f)?;
+    let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+    st.take(MidendPass::CoalesceCfg, f)?;
+    // `None`: the blocks are already in reverse post-order.
+    if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
+        st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+    }
+    Ok(())
+}
+
+/// Lightweight post-fixpoint CFG cleanup used when `scalarize_small_memops` made no edits and
+/// `st` contains no `Op::SlotAddr`: skips redundant `scalar_replace` and pre-threading
+/// `propagate`, running `thread_jumps` and only invoking follow-up `propagate` + `dead` when
+/// jump threading actually modified the IR.
+fn run_post_fixpoint_thread_cleanup<'a>(
+    st: &mut Staged<'_, 'a>,
+    alloc: Alloc<'a>,
+) -> Result<(), MidendError> {
+    let mut threaded = false;
+    let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
+    if f.ops.as_slice() != st.view().ops || f.block_starts.as_slice() != st.view().block_starts {
+        threaded = true;
+        st.take(MidendPass::ThreadJumps, f)?;
+    }
+    if threaded {
+        let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+        st.take(MidendPass::Propagate, f)?;
+        let f = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
+        st.take(MidendPass::Dead, f)?;
+    }
+    let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+    if f.ops.as_slice() != st.view().ops || f.block_starts.as_slice() != st.view().block_starts {
+        st.take(MidendPass::CoalesceCfg, f)?;
+    }
+    if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
+        st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+    }
+    Ok(())
+}
+
+/// Fast `O(V + E)` iterative 3-color DFS check for any CFG cycle reachable from entry block `0`.
+/// Used when `AegraphStats::loops.natural_loops` is unavailable (e.g. `aegraph` was skipped or
+/// `run_opt_loop_and_late_passes` was called directly in tests).
+#[cfg(test)]
+fn has_cfg_cycle(view: blaze_lir::View<'_>, alloc: Alloc<'_>) -> bool {
+    let blocks = view.blocks();
+    if blocks == 0 {
+        return false;
+    }
+    if blocks == 1 {
+        let mut self_loop = false;
+        blaze_lir::cfg::for_each_succ(&view, 0, |s| {
+            if s == 0 {
+                self_loop = true;
+            }
+        });
+        return self_loop;
+    }
+    // 0 = unvisited, 1 = on active DFS stack (gray), 2 = finished (black).
+    let mut state: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::from_elem_in(0u8, blocks, alloc);
+    let mut stack: blaze_own::Vec<(u32, bool), Alloc<'_>> =
+        blaze_own::Vec::with_capacity_in(blocks, alloc);
+    stack.push((0, false));
+    while let Some((b, leaving)) = stack.pop() {
+        let Ok(bi) = usize::try_from(b) else {
+            continue;
+        };
+        if leaving {
+            if let Some(slot) = state.get_mut(bi) {
+                *slot = 2;
+            }
+            continue;
+        }
+        if state.get(bi).copied().unwrap_or(2) != 0 {
+            continue;
+        }
+        if let Some(slot) = state.get_mut(bi) {
+            *slot = 1;
+        }
+        stack.push((b, true));
+        let mut found_cycle = false;
+        blaze_lir::cfg::for_each_succ(&view, b, |s| {
+            if found_cycle {
+                return;
+            }
+            if let Ok(si) = usize::try_from(s)
+                && si < blocks
+            {
+                match state.get(si).copied().unwrap_or(2) {
+                    1 => found_cycle = true,
+                    0 => stack.push((s, false)),
+                    _ => {}
+                }
+            }
+        });
+        if found_cycle {
+            return true;
+        }
+    }
+    false
+}
+
+/// Shared Stage 1a–1g loop, vectorization, dispatch tail-duplication, superoptimization,
+/// scheduling, and hot/cold partitioning stack used by unit tests.
+#[cfg(test)]
+fn run_opt_loop_and_late_passes<'a>(
+    st: &mut Staged<'_, 'a>,
+    machine: Machine,
+    reg_budget: RegBudget,
+    auto_vectorize: bool,
+    superopt: Option<SuperoptOpts>,
+    alloc: Alloc<'a>,
+) -> Result<(), MidendError> {
+    let has_loops = has_cfg_cycle(st.view(), alloc);
+    run_opt_loop_and_late_passes_with_loops(
+        st,
+        machine,
+        reg_budget,
+        auto_vectorize,
+        superopt,
+        has_loops,
+        alloc,
+    )
+}
+
+/// Inner Stage 1a–1g pipeline with explicit `has_loops` (threaded from
+/// `AegraphStats::loops.natural_loops > 0` or `has_cfg_cycle`). When `!has_loops`, short-circuits
+/// all 15 loop-only passes, the redundant post-loop BCE pass, and both 1024-enode e-graph /
+/// superopt passes while keeping all straight-line passes intact.
+fn run_opt_loop_and_late_passes_with_loops<'a>(
+    st: &mut Staged<'_, 'a>,
+    machine: Machine,
+    reg_budget: RegBudget,
+    auto_vectorize: bool,
+    superopt: Option<SuperoptOpts>,
+    has_loops: bool,
+    alloc: Alloc<'a>,
+) -> Result<(), MidendError> {
+    let default_super_arch = match machine.arch {
+        Arch::Arm64 => blaze_lir::superopt::AArch64MicroArch::AppleSilicon,
+        Arch::X86_64 | Arch::Nvptx64 | Arch::Amdgpu => blaze_lir::superopt::AArch64MicroArch::X86_64Zen5,
+    };
+
+    // Stage 1a: Small-constant `Memcpy`/`Memmove` scalarization (`1, 2, 4, 8` bytes ->
+    // `Load` + `Store`) + post-fixpoint SROA + copy/const propagation + phi-discriminant jump
+    // threading + DCE + CFG coalescing so swap temporaries and `Option`/iterator `Switch`/`Br`
+    // discriminants exposed by `opt_optimize_fixpoint_core` collapse into canonical SSA loops
+    // before BCE hoisting, GEMM, SIMD idioms, vectorization, and AMAC inspect the CFG.
+    // `None`: no small constant bulk operation.
+    let mut scalarized = false;
+    if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+        scalarized = true;
+        st.take(MidendPass::ScalarizeSmallMemops, f)?;
+    }
+    if scalarized || has_slot_addr(st.view()) {
+        run_sroa_thread_cleanup(st, alloc)?;
+    } else {
+        run_post_fixpoint_thread_cleanup(st, alloc)?;
+    }
+
+    // Stage 1b-0: Dominating BCE + Safe-Rust Loop-Versioning Bounds-Check Hoisting + Triple-Nested
+    // GEMM recognition (Auto-SME2 FMOPA / 4x16 NEON register blocking) run BEFORE `unswitch_loops`
+    // so safe Rust slice loops hoist their panic checks and expose clean 1D/3D fast-path loops!
+    // Each pass below whose output is taken only when its stats are non-zero leaves the function
+    // unchanged otherwise: that is the pass not applying, never an `Err`.
+    let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
+    st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+    let mut did_hoist = false;
+    if has_loops && auto_vectorize {
+        let o = st.ran(
+            MidendPass::HoistLoopBoundsChecks,
+            hoist_loop_bounds_checks(st.view(), BceHoistOpts::default_opt(), alloc),
+        )?;
+        if o.stats.checks_hoisted > 0 {
+            did_hoist = true;
+            st.take(MidendPass::HoistLoopBoundsChecks, o.func)?;
+        }
+    }
+    let mut did_gemm = false;
+    if has_loops && auto_vectorize && machine.arch == Arch::Arm64 {
+        let gemm_opts = if (machine.features & Machine::SME2) != 0 {
+            GemmOpts::sme2()
+        } else {
+            GemmOpts::neon()
+        };
+        let o = st.ran(MidendPass::OptimizeGemmLoops, optimize_gemm_loops(st.view(), gemm_opts, alloc))?;
+        if o.stats.sme2_lowered > 0 || o.stats.neon_blocked > 0 {
+            did_gemm = true;
+            st.take(MidendPass::OptimizeGemmLoops, o.func)?;
+        }
+    }
+
+    // Stage 1b: Post-hoist/post-GEMM Dominating Bounds-Check Elimination (skipped when neither
+    // hoisting nor GEMM modified the IR) + Loop Unswitching + If-Conversion.
+    let mut gemm_ir_changed = false;
+    let bce_changed = if has_loops && (did_hoist || did_gemm) {
+        let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
+        let changed = o.stats.checks_eliminated > 0;
+        st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+        changed
+    } else {
+        false
+    };
+    let unsw_changed = if has_loops {
+        let o = st.ran(MidendPass::UnswitchLoops, unswitch_loops(st.view(), 2, alloc))?;
+        let changed = o.stats.loops_unswitched > 0;
+        st.take(MidendPass::UnswitchLoops, o.func)?;
+        changed
+    } else {
+        false
+    };
+    let o = st.ran(MidendPass::IfConvert, if_convert(st.view(), 32, alloc))?;
+    let ifc_changed = o.stats.branches_converted > 0;
+    st.take(MidendPass::IfConvert, o.func)?;
+    if bce_changed || unsw_changed || ifc_changed {
+        gemm_ir_changed = true;
+        let (func, _, _) = st.ran(
+            MidendPass::OptOptimizeFixpoint,
+            opt_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+        )?;
+        st.take(MidendPass::OptOptimizeFixpoint, func)?;
+    }
+
+    // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-memopt SROA/jump-thread
+    // cleanup + Loop Fusion & 2D Interchange.
+    let o = st.ran(MidendPass::OptimizeMemory, optimize_memory(st.view(), alloc))?;
+    let mem_changed = o.stats.loads_hoisted > 0 || o.stats.dead_stores_eliminated > 0;
+    st.take(MidendPass::OptimizeMemory, o.func)?;
+    if mem_changed {
+        gemm_ir_changed = true;
+        run_sroa_thread_cleanup(st, alloc)?;
+    }
+    if has_loops && auto_vectorize {
+        let o = st.ran(MidendPass::FuseAdjacentLoops, fuse_adjacent_loops(st.view(), alloc))?;
+        if o.stats.loops_fused > 0 {
+            gemm_ir_changed = true;
+            st.take(MidendPass::FuseAdjacentLoops, o.func)?;
+        }
+        let o = st.ran(MidendPass::InterchangeAndTileLoops, interchange_and_tile_loops(st.view(), 0, alloc))?;
+        if o.stats.loops_interchanged > 0 {
+            gemm_ir_changed = true;
+            st.take(MidendPass::InterchangeAndTileLoops, o.func)?;
+        }
+    }
+
+    // Stage 1d: High-performance GEMM (Auto-SME2 FMOPA / 4x16 NEON register blocking), SIMD Idioms
+    // (NEON TBL 16B/64B byte-LUTs, SDOT/UDOT, branchless sorting networks), AMAC 4-way
+    // interleaved pointer-chasing coroutine prefetching, 4x-unrolled SIMD Auto-Vectorization,
+    // SIMD `memchr`, SLP, IV-div NEON, 4x Scalar Unrolling, Loop Rotation, Indirect Prefetch,
+    // and Swing Modulo Scheduling.
+    let vec_bytes = if machine.arch == Arch::X86_64 && (machine.features & Machine::AVX512 != 0) {
+        64
+    } else if machine.arch == Arch::X86_64 && (machine.features & Machine::AVX2 != 0) {
+        32
+    } else {
+        16
+    };
+    let mut did_simd_idiom = false;
+    let mut did_amac = false;
+    let mut did_vectorize = false;
+    let mut did_unroll = false;
+    let mut did_modulo = false;
+    // Each repeating pass below runs again while it still changes the function, at most 8 times
+    // (rule 18); a round that changes nothing is the pass no longer applying.
+    const PASS_ROUNDS: usize = 8;
+    if auto_vectorize {
+        if has_loops {
+            if machine.arch == Arch::Arm64 {
+                // Retry GEMM recognition only when intervening passes (`unswitch_loops`,
+                // `if_convert`, `optimize_memory`, `fuse_adjacent_loops`, or
+                // `interchange_and_tile_loops`) actually modified the IR after Stage 1b-0's
+                // initial `optimize_gemm_loops` scan.
+                if !did_gemm && gemm_ir_changed {
+                    let gemm_opts = if (machine.features & Machine::SME2) != 0 {
+                        GemmOpts::sme2()
+                    } else {
+                        GemmOpts::neon()
+                    };
+                    let o = st.ran(MidendPass::OptimizeGemmLoops, optimize_gemm_loops(st.view(), gemm_opts, alloc))?;
+                    if o.stats.sme2_lowered > 0 || o.stats.neon_blocked > 0 {
+                        did_gemm = true;
+                        st.take(MidendPass::OptimizeGemmLoops, o.func)?;
+                    }
+                }
+
+                let idiom_opts = SimdIdiomOpts {
+                    enable_tbl: true,
+                    enable_dotprod: (machine.features & Machine::DOTPROD) != 0,
+                    enable_sort_net: true,
+                    enable_crc32: (machine.features & Machine::CRC32) != 0,
+                };
+                let o = st.ran(MidendPass::LowerSimdIdioms, lower_simd_idioms(st.view(), idiom_opts, alloc))?;
+                if o.stats.tbl_loops > 0
+                    || o.stats.dotprod_loops > 0
+                    || o.stats.crc32_loops > 0
+                    || o.stats.sort_swaps_canonicalized > 0
+                {
+                    did_simd_idiom = o.stats.tbl_loops > 0 || o.stats.dotprod_loops > 0 || o.stats.crc32_loops > 0;
+                    st.take(MidendPass::LowerSimdIdioms, o.func)?;
+                }
+
+                let o = st.ran(MidendPass::InterleaveAmacLoops, interleave_amac_loops(st.view(), AmacOpts::apple_silicon(), alloc))?;
+                if o.stats.nests_interleaved > 0 {
+                    did_amac = true;
+                    st.take(MidendPass::InterleaveAmacLoops, o.func)?;
+                }
+            }
+            if !did_gemm {
+                for _ in 0..PASS_ROUNDS {
+                    let o = st.ran(MidendPass::AutoVectorizeLoops, auto_vectorize_loops_with_width(st.view(), vec_bytes, alloc))?;
+                    if o.stats.loops_vectorized == 0 {
+                        break;
+                    }
+                    did_vectorize = true;
+                    st.take(MidendPass::AutoVectorizeLoops, o.func)?;
+                }
+            }
+            if did_vectorize || did_gemm || did_simd_idiom {
+                let (func, _, _) = st.ran(
+                    MidendPass::OptOptimizeFixpoint,
+                    opt_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+                )?;
+                st.take(MidendPass::OptOptimizeFixpoint, func)?;
+            }
+            for _ in 0..PASS_ROUNDS {
+                let o = st.ran(MidendPass::VectorizeMemchrLoops, vectorize_memchr_loops(st.view(), alloc))?;
+                if o.stats.loops_vectorized == 0 {
+                    break;
+                }
+                st.take(MidendPass::VectorizeMemchrLoops, o.func)?;
+            }
+        }
+        // Straight-line SLP vectorization applies to both loop-free and loop-bearing functions.
+        let o = st.ran(MidendPass::SlpVectorize, slp_vectorize(st.view(), alloc))?;
+        if o.stats.trees_vectorized > 0 {
+            st.take(MidendPass::SlpVectorize, o.func)?;
+        }
+        if has_loops {
+            if machine.arch == Arch::Arm64 {
+                for _ in 0..PASS_ROUNDS {
+                    let o = st.ran(MidendPass::VectorizeIvDivLoops, vectorize_iv_div_loops(st.view(), alloc))?;
+                    if o.stats.loops_vectorized == 0 {
+                        break;
+                    }
+                    did_vectorize = true;
+                    st.take(MidendPass::VectorizeIvDivLoops, o.func)?;
+                }
+            }
+            if !did_amac && !did_gemm {
+                for _ in 0..PASS_ROUNDS {
+                    let o = st.ran(MidendPass::UnrollScalarLoops, unroll_scalar_loops(st.view(), alloc))?;
+                    if o.stats.loops_unrolled == 0 {
+                        break;
+                    }
+                    did_unroll = true;
+                    st.take(MidendPass::UnrollScalarLoops, o.func)?;
+                }
+            }
+            for _ in 0..PASS_ROUNDS {
+                let o = st.ran(MidendPass::RotateLoops, rotate_loops(st.view(), alloc))?;
+                if o.stats.loops_rotated == 0 {
+                    break;
+                }
+                st.take(MidendPass::RotateLoops, o.func)?;
+            }
+            if machine.arch == Arch::Arm64 && !did_amac {
+                let o = st.ran(MidendPass::InsertSoftwarePrefetch, insert_software_prefetch(st.view(), 8, alloc))?;
+                if o.stats.prefetches_inserted > 0 {
+                    st.take(MidendPass::InsertSoftwarePrefetch, o.func)?;
+                }
+            }
+            if machine.arch == Arch::Arm64
+                && !did_gemm
+                && !did_simd_idiom
+                && !did_amac
+                && !did_vectorize
+                && !did_unroll
+            {
+                let o = st.ran(MidendPass::SwingModuloSchedule, swing_modulo_schedule(st.view(), ModuloSchedOpts::apple_m5(), alloc))?;
+                if o.stats.loops_pipelined > 0 {
+                    did_modulo = true;
+                    st.take(MidendPass::SwingModuloSchedule, o.func)?;
+                }
+            }
+        }
+    }
+
+    // Stage 1d-ii: Interpreter / State-Machine `Switch` Tail Duplication (both 1-block direct and
+    // 2-block bounded `dispatch -> decode(Switch)` loops).
+    let mut did_taildup = false;
+    if has_loops && auto_vectorize {
+        let o = st.ran(MidendPass::TailDuplicateDispatch, tail_duplicate_dispatch(st.view(), alloc))?;
+        if o.stats.arms_duplicated > 0 {
+            did_taildup = true;
+            st.take(MidendPass::TailDuplicateDispatch, o.func)?;
+        }
+    }
+
+    // Stage 1e: Joint Apple-M5 Machine-Op E-Graph + Bounded Multi-Round Superoptimization.
+    // Gated to loop blocks (`loop_depth > 0`) on loop-bearing functions; loop-free functions with
+    // no PGO-hot blocks skip both 1024-enode e-graph passes completely.
+    if has_loops && (machine.arch == Arch::Arm64 || superopt.is_some()) {
+        let loop_info = blaze_lir::cfg::CfgAnalysis::build(&st.view(), alloc).loops(alloc);
+        let any_loop_block = loop_info.depth.iter().any(|&d| d > 0);
+        if any_loop_block {
+            let mut mach_changed = false;
+            if machine.arch == Arch::Arm64 {
+                let mut mopts = MachEGraphOpts::apple_m5();
+                mopts.enable_synth = false; // Fast deterministic saturation in hot path; synth available via explicit cache.
+                mopts.hot_only = true;
+                let o = st.ran(
+                    MidendPass::OptimizeMachEGraph,
+                    optimize_mach_egraph_hot(st.view(), mopts, None, |b| loop_info.depth(b) > 0, alloc),
+                )?;
+                if o.stats.cost_after < o.stats.cost_before {
+                    mach_changed = true;
+                    st.take(MidendPass::OptimizeMachEGraph, o.func)?;
+                }
+            }
+            if let Some(mut sopts) = superopt {
+                if machine.arch == Arch::X86_64 {
+                    sopts.microarch = default_super_arch;
+                }
+                sopts.hot_only = true;
+                let o = if mach_changed {
+                    let post_mach_loops = blaze_lir::cfg::CfgAnalysis::build(&st.view(), alloc).loops(alloc);
+                    st.ran(
+                        MidendPass::SuperoptA64,
+                        superopt_a64(st.view(), sopts, |b| post_mach_loops.depth(b) > 0, alloc),
+                    )?
+                } else {
+                    st.ran(
+                        MidendPass::SuperoptA64,
+                        superopt_a64(st.view(), sopts, |b| loop_info.depth(b) > 0, alloc),
+                    )?
+                };
+                if o.stats.cost_after < o.stats.cost_before {
+                    st.take(MidendPass::SuperoptA64, o.func)?;
+                }
+            }
+        }
+    }
+
+    // Stage 1f: Pre-RA intra-block critical-path latency-aware DAG list scheduler.
+    // Provides register-pressure-bounded SSA ILP overlap before RA (while `mach_a64::mach_sched_m5`
+    // performs post-RA Apple-M5 microarchitectural scheduling on AArch64). Runs even when a cold
+    // inner loop was unrolled; skipped only after GEMM, AMAC, SIMD idioms, modulo pipelining, or
+    // dispatch tail-dup.
+    if !did_taildup && !did_gemm && !did_amac && !did_simd_idiom && !did_modulo {
+        let o = st.ran(MidendPass::ScheduleDag, schedule_dag(st.view(), alloc))?;
+        if o.stats.insts_reordered > 0 {
+            st.take(MidendPass::ScheduleDag, o.func)?;
+        }
+    }
+
+    // Stage 1g: Hot/Cold block partitioning (sinks trap/panic/cleanup blocks to tail for L1i density).
+    let o = st.ran(MidendPass::PartitionColdBlocks, partition_cold_blocks(st.view(), |_| false, alloc))?;
+    if o.stats.blocks_sunk > 0 {
+        st.take(MidendPass::PartitionColdBlocks, o.func)?;
+    }
+    Ok(())
+}
+
+/// Canonical opt mid-end optimization stack shared by single-function `Optimizer::emit`,
+/// `emit_opt_record_measured`, and whole-program `compile_module_a64`.
+pub(crate) fn optimize_opt_midend<'i, 'a>(
+    input: Verified<'i>,
+    machine: Machine,
+    max_rounds: u32,
+    auto_vectorize: bool,
+    superopt: Option<SuperoptOpts>,
+    plant: Plant,
+    alloc: Alloc<'a>,
+) -> Result<Staged<'i, 'a>, MidendError> {
+    let reg_budget = match machine.arch {
+        Arch::Arm64 => RegBudget::AARCH64,
+        Arch::X86_64 => RegBudget { hardware_fma: (machine.features & Machine::FMA) != 0, ..RegBudget::X86_64 },
+        Arch::Nvptx64 | Arch::Amdgpu => RegBudget::AARCH64,
+    };
+    let mut st = Staged::new(input, plant);
+
+    // Stage 0: Small-constant `Memcpy`/`Memmove` scalarization + SROA + copy/const propagation +
+    // phi-discriminant jump threading + DCE + CFG coalescing promotes swap temporaries and
+    // non-escaping local stack slots into SSA registers and collapses `Option`/iterator
+    // discriminants before Aegraph + LICM + Strength Reduction.
+    if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+        st.take(MidendPass::ScalarizeSmallMemops, f)?;
+    }
+    run_sroa_thread_cleanup(&mut st, alloc)?;
+
+    if is_mega_fn(st.view()) {
+        return Ok(st);
+    }
+
+    // Stage 1: Fixed-point Aegraph + Reassociation + Strength Reduction + LICM + DCE.
+    let (optimized_func, aegraph_stats, _) = st.ran(
+        MidendPass::OptOptimizeFixpoint,
+        opt_optimize_fixpoint_core(st.view(), reg_budget, max_rounds, alloc),
+    )?;
+    st.take(MidendPass::OptOptimizeFixpoint, optimized_func)?;
+
+    if is_mega_fn(st.view()) {
+        return Ok(st);
+    }
+
+    let has_loops = aegraph_stats.loops.natural_loops > 0;
+    run_opt_loop_and_late_passes_with_loops(
+        &mut st,
+        machine,
+        reg_budget,
+        auto_vectorize,
+        superopt,
+        has_loops,
+        alloc,
+    )?;
+    Ok(st)
+}
+
+impl Tier for Optimizer {
+    const NAME: TierName = TierName::Optimizer;
+
+    fn emit<'a>(
+        &self,
+        func: Verified<'_>,
+        names: &dyn Names,
+        machine: Machine,
+        alloc: Alloc<'a>,
+    ) -> Result<Emitted<'a>, TierError> {
+        let fast_mode = self.max_rounds == 0 && !self.auto_vectorize && self.superopt.is_none();
+        let staged = if fast_mode {
+            Staged::new(func, Plant::None)
+        } else {
+            optimize_opt_midend(
+                func,
+                machine,
+                self.max_rounds,
+                self.auto_vectorize,
+                self.superopt,
+                Plant::None,
+                alloc,
+            )
+            .map_err(MidendError::into_tier)?
+        };
+        let opt_verified = staged.verified();
+
+        // Stage 2 + 3: Register allocation + AArch64 or x86-64 emission using all enabled
+        // target-CPU hardware intrinsics (`LSE`/`CSSC` on AArch64; `BMI2`/`FMA`/`AVX2` on x86-64).
+        // The selector is the target's one; its refusal is the tier's answer, no other tier runs.
+        match machine.arch {
+            Arch::Arm64 => {
+                let is_macos = machine.os == blaze_tier::Os::MacOs;
+                if fast_mode {
+                    isel::emit_opt_a64_with_abi_profile(
+                        opt_verified.view(),
+                        names,
+                        self.call_mode,
+                        machine.features,
+                        is_macos,
+                        &|_| CallClobbers::C_ABI_ARM64,
+                        None,
+                        false,
+                        true,
+                        alloc,
+                    )
+                    .map(|(emitted, _)| emitted)
+                } else {
+                    isel::emit_opt_a64(opt_verified.view(), names, self.call_mode, machine.features, is_macos, alloc)
+                }
+            }
+            Arch::X86_64 => {
+                x86_64::emit_opt_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
+            }
+            Arch::Nvptx64 | Arch::Amdgpu => Err(TierError::Machine { tier: Self::NAME, machine }),
+        }
+    }
+}
+
+/// Converts an `Optimizer`-emitted AArch64 [`Emitted`] record into `blaze-code`'s [`CodeRecord`] (`bzcode07`)
+/// for direct use by `blaze-ladder` (`blaze run` / `blaze test`) on AArch64, wiring `TrapSource`
+/// rows to the exact emitted `brk #BRK_UNREACHABLE` offsets.
+fn emitted_to_code_record<'a>(
+    emitted: Emitted<'a>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32), RecordFault> {
+    blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
+
+    let mut rec = CodeRecord::new_in(alloc);
+    let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;
+    rec.code = emitted.code;
+    rec.relro = emitted.relro;
+    rec.frame = emitted.frame;
+    rec.pads = emitted.pads;
+    rec.code_align = emitted.code_align;
+    rec.relro_align = emitted.relro_align;
+    rec.positions = emitted.position_slots;
+
+    for source in traps {
+        for row in emitted.traps.iter().filter(|t| t.site == Some((0, source.ordinal))) {
+            rec.traps.push(TrapRow {
+                at: row.at,
+                kind: source.kind,
+                site: source.site,
+                held: row.held,
+                subject: source.subject,
+            });
+        }
+    }
+
+    let mut target_remap: blaze_own::Vec<u32, Alloc<'a>> =
+        blaze_own::Vec::with_capacity_in(emitted.targets.len(), alloc);
+    for (at, t) in emitted.targets.iter().enumerate() {
+        let target = u32::try_from(at).map_err(|_| RecordFault::Length { what: "targets" })?;
+        if t.space.is_outside() {
+            let no_name = RecordFault::OutsideName { target };
+            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol).ok_or(no_name)?;
+            let start_idx = usize::try_from(start).map_err(|_| no_name)?;
+            let end_idx = usize::try_from(start.checked_add(len).ok_or(no_name)?).map_err(|_| no_name)?;
+            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx).ok_or(no_name)?).map_err(|_| no_name)?;
+            let idx = if t.space == Space::WeakOutside { rec.weak_outside(s) } else { rec.outside(s) };
+            target_remap.push(idx);
+        } else {
+            let idx = u32::try_from(rec.targets.len()).map_err(|_| RecordFault::Length { what: "targets" })?;
+            rec.targets.push(*t);
+            target_remap.push(idx);
+        }
+    }
+
+    for w in emitted.words.iter() {
+        let target = if w.target == OWN_CODE || w.target == OWN_RELRO {
+            w.target
+        } else {
+            let past = RecordFault::WordTarget { at: w.at, target: w.target };
+            *target_remap.get(usize::try_from(w.target).map_err(|_| past)?).ok_or(past)?
+        };
+        rec.words.push(Word { at: w.at, target, addend: w.addend });
+    }
+
+    let mut i = 0;
+    while let Some(&r) = emitted.relocs.get(i) {
+        let next = emitted.relocs.get(i + 1).copied();
+        let unpaired = RecordFault::Reloc { at: r.at };
+        let r_at = usize::try_from(r.at).map_err(|_| unpaired)?;
+        if !r.in_relro
+            && r.kind == RelocKind::GotPage21
+            && r.addend == 0
+            && let Some(n) = next
+            && !n.in_relro
+            && n.kind == RelocKind::GotPageOff12
+            && n.at == r.at + 4
+            && n.target == r.target
+            && n.addend == 0
+            && r_at + 8 <= rec.code.len()
+        {
+            let target = *target_remap
+                .get(usize::try_from(r.target).map_err(|_| unpaired)?)
+                .ok_or(unpaired)?;
+            let ldr_at = r_at + 4;
+            let ldr_bytes = rec.code.get(ldr_at..ldr_at + 4).ok_or(unpaired)?;
+            let ldr_word = u32::from_le_bytes(ldr_bytes.try_into().map_err(|_| unpaired)?);
+            let ldr_rt = ldr_word & 0x1f;
+            let is_call = ldr_rt == 16 && blaze_tier::record::calls(&rec.code, r.at + 4);
+            let kind = if is_call { SiteKind::Call } else { SiteKind::Load };
+            rec.sites.push(Site { at: r.at, kind, target, addend: 0 });
+            i += 2;
+        } else if !r.in_relro
+            && r.kind == RelocKind::Page21
+            && r.target == OWN_RELRO
+            && let Ok(addend_u32) = u32::try_from(r.addend)
+            && let Ok(addend_usize) = usize::try_from(addend_u32)
+            && let Some(n) = next
+            && !n.in_relro
+            && n.kind == (RelocKind::PageOff12 { scale: 0 })
+            && n.at == r.at + 4
+            && n.target == OWN_RELRO
+            && n.addend == r.addend
+            && r_at + 8 <= rec.code.len()
+            && addend_usize < rec.relro.len()
+        {
+            rec.sites.push(Site { at: r.at, kind: SiteKind::Relro, target: NO_TARGET, addend: addend_u32 });
+            i += 2;
+        } else {
+            return Err(unpaired);
+        }
+    }
+    Ok((rec, insts))
+}
+
+/// Why a selector's machine code did not convert into a code record ([`emitted_to_code_record`]):
+/// a bug of the selector's output, named by the part of it the record has no form for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordFault {
+    /// The frame word does not decode (`blaze_code::unwind::Frame::of_word`).
+    Frame,
+    /// The `what` column is longer than a record's `u32` counts.
+    Length { what: &'static str },
+    /// Outside target `target` has no name row in the emitted text, or its row is not UTF-8.
+    OutsideName { target: u32 },
+    /// The relocated word at `at` names target `target`, past the emitted targets.
+    WordTarget { at: u32, target: u32 },
+    /// The relocation at code offset `at` is not one of the two instruction pairs a record site
+    /// takes (`GotPage21 + GotPageOff12`, `Page21 + PageOff12` of own relro).
+    Reloc { at: u32 },
+}
+
+impl core::fmt::Display for RecordFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            RecordFault::Frame => f.write_str("its frame word does not decode"),
+            RecordFault::Length { what } => write!(f, "its {what} column is past a record's u32 count"),
+            RecordFault::OutsideName { target } => write!(f, "outside target {target} has no name in the emitted text"),
+            RecordFault::WordTarget { at, target } => write!(f, "the word at {at} names target {target}, past the targets"),
+            RecordFault::Reloc { at } => write!(f, "the relocation at {at:#x} is not a pair a record site takes"),
+        }
+    }
+}
+
+/// Preferred caller-saved scratch allocation order for interprocedural register-avoidance
+/// coloring (from [`abi::CustomCallPlan::scratch_gpr_order`] and
+/// [`abi::CustomCallPlan::scratch_fp_order`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScratchOrder {
+    pub gpr: [u8; 16],
+    pub fp: [u8; 24],
+}
+
+impl ScratchOrder {
+    /// Default caller-saved allocation order matching AArch64 caller-saved pools.
+    pub const DEFAULT: Self = Self {
+        gpr: regalloc::ScratchOrder::DEFAULT.gpr,
+        fp: regalloc::ScratchOrder::DEFAULT.fp,
+    };
+
+    #[inline]
+    pub(crate) const fn to_regalloc(self) -> regalloc::ScratchOrder {
+        regalloc::ScratchOrder { gpr: self.gpr, fp: self.fp }
+    }
+}
+
+/// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).
+#[derive(Clone, Copy, Debug)]
+pub struct OptRecordAbiOpts<'a> {
+    /// Target host machine architecture, OS, and ISA feature flags.
+    pub machine: Machine,
+    /// 2-tier hot/cold classification:
+    /// - `true` ([`EmitProfile::Opt`]): runs the full LIR mid-end (`opt_optimize_fixpoint` +
+    ///   loop/vector/GEMM/AMAC/SLP/mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block
+    ///   layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
+    /// - `false` ([`EmitProfile::Fast`]): skips all LIR mid-end optimization passes, uses
+    ///   `O(V + E)` RPO block layout, skips `mopt` + `msched`, and runs single-pass bitmask
+    ///   linear-scan `mra` while keeping identical runtime semantics, ABI, unwind frames, traps,
+    ///   and IPRA `CallClobbers`.
+    pub is_hot: bool,
+    /// Optional interprocedural caller-avoidance register allocation order.
+    pub scratch_order: Option<ScratchOrder>,
+    /// When `true`, saves and restores modified caller-saved GPR/FP registers outside return
+    /// slots (`CallConvKind::ColdPreserveAll`) so hot callers keep loop values live across cold
+    /// calls with zero spills. Automatically suppressed if the body can unwind or tail-call.
+    pub preserve_all_cold: bool,
+    /// Sorted `(Outside::Func(place), CallClobbers)` table of already-emitted direct internal
+    /// callees for bottom-up Interprocedural Register Allocation (IPRA). Keyed by `RefRec::place`,
+    /// which stays invariant across intra-function LIR optimization passes.
+    pub callee_clobbers: &'a [(u32, CallClobbers)],
+    /// When `true`, this function's own signature uses `CallConvKind::InternalFast`
+    /// (`X0..X7, X9..X15` GPR args and `V0..V7, V16..V23` FP args, keeping `X8` for `Sret`).
+    pub internal_fast: bool,
+    /// Sorted slice of `RefRec::place` indices (`RefKind::Func`) whose callee uses
+    /// `CallConvKind::InternalFast`.
+    pub internal_fast_callees: &'a [u32],
+}
+
+impl OptRecordAbiOpts<'static> {
+    /// Full optimizing defaults matching [`emit_opt_record_for_machine`]: C ABI clobbers,
+    /// default scratch order, no `ColdPreserveAll`, full hot opt tier (`EmitProfile::Opt`).
+    pub const fn for_machine(machine: Machine) -> Self {
+        Self {
+            machine,
+            is_hot: true,
+            scratch_order: None,
+            preserve_all_cold: false,
+            callee_clobbers: &[],
+            internal_fast: false,
+            internal_fast_callees: &[],
+        }
+    }
+
+    /// Fast cold/unprofiled defaults (`EmitProfile::Fast`): C ABI clobbers, default scratch order,
+    /// no `ColdPreserveAll`, skipping mid-end opt passes + `mopt`/`msched` + Ext-TSP.
+    pub const fn for_machine_fast(machine: Machine) -> Self {
+        Self {
+            machine,
+            is_hot: false,
+            scratch_order: None,
+            preserve_all_cold: false,
+            callee_clobbers: &[],
+            internal_fast: false,
+            internal_fast_callees: &[],
+        }
+    }
+}
+
+impl OptRecordAbiOpts<'_> {
+    /// Returns the explicit [`EmitProfile`] selected by `self.is_hot`.
+    #[inline]
+    pub const fn emit_profile(&self) -> EmitProfile {
+        if self.is_hot { EmitProfile::Opt } else { EmitProfile::Fast }
+    }
+}
+
+/// Role a function plays in `CallConvKind::InternalFast` eligibility checking (Rule 85).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InternalFastRole {
+    /// Function may call `InternalFast` callees via `Op::Call` / `Op::Invoke` / `Op::TailCall`.
+    Caller,
+    /// Function's own entry signature uses `InternalFast` (`X0..X7, X9..X15`, `V0..V7, V16..V23`).
+    Callee,
+}
+
+/// Returns `true` iff `view` targets AArch64 and passes `misel`'s strict supported-subset check
+/// for `role` so it can soundly participate in `CallConvKind::InternalFast` without ever falling
+/// back to C-ABI emission.
+pub fn can_use_internal_fast_a64(
+    view: blaze_lir::View<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    role: InternalFastRole,
+) -> bool {
+    if machine.arch != Arch::Arm64 || (view.head.attrs & FnAttrs::NAKED) != 0 {
+        return false;
+    }
+    misel::check_misel_subset(
+        &view,
+        names,
+        misel::MIseOpts {
+            machine,
+            call_mode: CallMode::GotSlot,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: &[],
+            internal_fast: role == InternalFastRole::Callee,
+            internal_fast_calls: &[],
+            fast_mode: false,
+        },
+    )
+    .is_ok()
+}
+
+/// Returns `true` iff `view` can soundly use `CallConvKind::ColdPreserveAll` without breaking
+/// compact/DWARF unwinding or tail-call lowering:
+/// - no `Op::Invoke` / `Op::InvokeIndirect` / `Op::Resume` / non-normal landing-pad blocks,
+/// - no `Op::TailCall` / `Op::TailCallIndirect` (refused by `isel` under `preserve_all_cold`),
+/// - no inline `Op::Asm` / `Op::AsmBr`, and
+/// - either explicitly `FnAttrs::NOUNWIND` or a strict zero-call leaf that cannot unwind.
+fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
+    if (view.head.attrs & FnAttrs::NAKED) != 0 {
+        return false;
+    }
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else {
+            return false;
+        };
+        if view.block_kind(Block(b_u32)) != BlockKind::Normal {
+            return false;
+        }
+    }
+    let mut has_call = false;
+    for inst in 0..view.len() {
+        match view.op(inst) {
+            Op::Invoke
+            | Op::InvokeIndirect
+            | Op::Resume
+            | Op::TailCall
+            | Op::TailCallIndirect
+            | Op::Asm
+            | Op::AsmBr => return false,
+            Op::Call | Op::CallIndirect => {
+                has_call = true;
+            }
+            _ => {}
+        }
+    }
+    !has_call || (view.head.attrs & FnAttrs::NOUNWIND) != 0
+}
+
+/// The clobber set of a direct call whose callee has no IPRA summary in the caller's table
+/// ([`OptRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
+///
+/// Not a guess that such a callee speaks the C ABI. A summary exists only for a callee already
+/// emitted (bottom-up, lower SCCs first: blaze-ladder `run/export_lto_all.rs`, `module.rs`), so a
+/// callee in the caller's own SCC (recursion) has none whatever its convention, `InternalFast`
+/// included; refusing those would refuse every recursive `InternalFast` function. The C set is
+/// instead an upper bound on what a callee of ANY convention blaze assigns ([`abi::CallConvKind`])
+/// may clobber: `abi.rs` `compute_preserved_regs` gives `CAbi`, `InternalFast` and `PinnedScc`
+/// the C ABI's preserved set (`x19..x28`, `v8..v15`) less their return registers (all within
+/// `x0..x7` / `v0..v7`, which the C set clobbers) and `ColdPreserveAll` a larger one, and the
+/// selectors' prologues (misel.rs `insert_prologue_epilogue`) save each used `x19..x28` /
+/// `v8..v15` whatever the convention. A new convention that preserves less breaks
+/// `fallback_tests::every_planned_convention_clobbers_within_the_unsummarised_bound`.
+pub(crate) const UNSUMMARISED_CALLEE_CLOBBERS: CallClobbers = CallClobbers::C_ABI_ARM64;
+
+/// Looks up a direct `Op::Call` / `Op::Invoke` / `Op::TailCall` instruction's IPRA callee
+/// [`CallClobbers`] by its invariant `Outside::Func(place)` index in `callee_clobbers`. `None`:
+/// the callee has no summary ([`UNSUMMARISED_CALLEE_CLOBBERS`] is its bound).
+fn lookup_direct_callee_clobbers(
+    view: blaze_lir::View<'_>,
+    inst: usize,
+    callee_clobbers: &[(u32, CallClobbers)],
+) -> Option<CallClobbers> {
+    if callee_clobbers.is_empty() {
+        return None;
+    }
+    if !matches!(view.op(inst), Op::Call | Op::Invoke | Op::TailCall) {
+        return None;
+    }
+    let &data_at = view.data.get(inst)?;
+    let &ref_word = usize::try_from(data_at).ok().and_then(|at| view.extra.get(at))?;
+    let r = view.refs.get(RefId(ref_word).index())?;
+    if RefKind::from_word(r.kind) != Some(RefKind::Func) {
+        return None;
+    }
+    let pos = callee_clobbers.binary_search_by_key(&r.place, |&(p, _)| p).ok()?;
+    callee_clobbers.get(pos).map(|&(_, clob)| clob)
+}
+
+/// Collects sorted LIR instruction indices of direct `Op::Call` / `Op::Invoke` / `Op::TailCall`
+/// sites targeting any `RefKind::Func` whose invariant `RefRec::place` appears in sorted
+/// `internal_fast_callees`.
+fn collect_misel_fast_calls<'a>(
+    view: blaze_lir::View<'_>,
+    internal_fast_callees: &[u32],
+    alloc: Alloc<'a>,
+) -> blaze_own::Vec<u32, Alloc<'a>> {
+    let mut out: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
+    if internal_fast_callees.is_empty() {
+        return out;
+    }
+    for inst in 0..view.len() {
+        if !matches!(view.op(inst), Op::Call | Op::Invoke | Op::TailCall) {
+            continue;
+        }
+        let Some(&data_at) = view.data.get(inst) else {
+            continue;
+        };
+        let Some(&ref_word) = usize::try_from(data_at).ok().and_then(|at| view.extra.get(at)) else {
+            continue;
+        };
+        let Some(r) = view.refs.get(RefId(ref_word).index()) else {
+            continue;
+        };
+        if RefKind::from_word(r.kind) == Some(RefKind::Func)
+            && internal_fast_callees.binary_search(&r.place).is_ok()
+            && let Ok(inst_u32) = u32::try_from(inst)
+        {
+            out.push(inst_u32);
+        }
+    }
+    out
+}
+
+/// Why the record path hands a function to the Reference record form instead of the opt
+/// pipeline: a stated fact of the function, decided before any selector runs ([`choose_a64_route`]
+/// from the function as handed in, [`a64_covers`] from the function the selector would be
+/// given), never after a selector failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReferenceRoute {
+    /// The function is `#[naked]`: the Reference record form emits its body as written.
+    Naked,
+    /// Instruction `inst` is inline `asm` (`asm`/`asm_br`), which neither `misel` nor `isel`
+    /// selects: the Reference record form assembles it, unoptimized. Never chosen when the
+    /// function's ABI is `InternalFast` or it calls an `InternalFast` callee (only `misel` speaks
+    /// that convention): there `misel`'s refusal is the error.
+    Asm { inst: u32 },
+    /// Neither selector's subset covers the function ([`Covers::No`]): the Reference record form
+    /// makes it, with the reason. Never chosen under `InternalFast` (as for [`ReferenceRoute::Asm`]).
+    NotCovered(NotCovered),
+}
+
+impl ReferenceRoute {
+    /// The reason as a short stable name, for a count per reason (`--stats`, the profile):
+    /// `naked`, `asm`, or the refusal's own name (`isel`'s `what`, e.g. `fcopysign`).
+    pub const fn reason(self) -> &'static str {
+        match self {
+            ReferenceRoute::Naked => "naked",
+            ReferenceRoute::Asm { .. } => "asm",
+            ReferenceRoute::NotCovered(not) => not.what,
+        }
+    }
+}
+
+/// Why neither opt selector covers a function: `isel`'s subset refusal (the wider subset), at
+/// instruction `inst` of the function checked (`op` there) when the refusal names one, and
+/// `misel`'s, which came first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotCovered {
+    pub inst: Option<u32>,
+    pub op: Option<Op>,
+    pub what: &'static str,
+    pub misel_refused: TierError,
+}
+
+/// The opt tier's coverage of one function: the one predicate the record path's tier choice
+/// asks before any selector runs ([`a64_covers`]). Total: every function gets one of the two.
+/// After `Yes`, the chosen selector's refusal is a bug of its subset check
+/// ([`EmitError::Selector`]), never a reason to try anything else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Covers {
+    /// This selector covers it, for the stated reason.
+    Yes(SelectorChoice),
+    /// Neither covers it, for this reason: the Reference record form makes it.
+    No(NotCovered),
+}
+
+/// Which tier made a function's AArch64 record, and the stated fact that chose it: what a build
+/// counts per function (`--stats`, the profile) from [`OptRecordMade::tier`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordTier {
+    /// The opt pipeline, through this selector.
+    Opt(SelectorChoice),
+    /// The Reference record form, for this reason.
+    Reference(ReferenceRoute),
+}
+
+/// One function's AArch64 record from [`emit_opt_record_routed`]: the record, its instruction
+/// count, the soft-float routines it calls, its clobbers, and which tier made it and why.
+pub struct OptRecordMade<'a> {
+    pub record: CodeRecord<'a>,
+    pub insts: u32,
+    pub called: Called,
+    pub clobbers: CallClobbers,
+    pub tier: RecordTier,
+}
+
+/// The route from the function as handed in, before the mid-end: `Some` for the Reference
+/// record form ([`ReferenceRoute`]), `None` for the opt pipeline.
+pub fn choose_a64_route(view: View<'_>, must_use_misel: bool) -> Option<ReferenceRoute> {
+    if (view.head.attrs & FnAttrs::NAKED) != 0 {
+        return Some(ReferenceRoute::Naked);
+    }
+    if must_use_misel {
+        return None;
+    }
+    (0..view.len())
+        .find(|&i| matches!(view.op(i), Op::Asm | Op::AsmBr))
+        .and_then(|i| u32::try_from(i).ok())
+        .map(|inst| ReferenceRoute::Asm { inst })
+}
+
+/// Which opt selector makes a function's AArch64 code, and the stated fact that chose it:
+/// decided once, after the mid-end and before any selector runs, by [`a64_covers`]; never
+/// switched after (rule 78). The chosen selector's refusal is [`EmitError::Selector`] naming
+/// it: no second selector and no Reference tier runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelectorChoice {
+    /// `misel`'s subset check (`misel::check_misel_subset`, the check its entry runs first)
+    /// accepted the function.
+    Misel,
+    /// `misel`'s subset check refused it, `misel_refused` naming what, the function's ABI does
+    /// not need `misel`, and `isel`'s subset check (`isel::check_subset`) accepted it: `isel`
+    /// selects it.
+    Isel { misel_refused: TierError },
+}
+
+impl SelectorChoice {
+    pub const fn selector(self) -> Selector {
+        match self {
+            SelectorChoice::Misel => Selector::Misel,
+            SelectorChoice::Isel { .. } => Selector::Isel,
+        }
+    }
+}
+
+/// The opt tier's coverage of `view` (the function the mid-end made, exactly what a selector
+/// would be given), from the selectors' subset checks under the exact options each will run
+/// with: `misel` when its check (`misel::check_misel_subset`) covers the function, else `isel`
+/// when its check (`isel::check_subset`, on `opts.machine`'s features and system) does, else
+/// [`Covers::No`] with `isel`'s refusal and the op it names (both checks index `view`). Asked
+/// once per function, before either selector runs; the record path hands a `No` to the
+/// Reference record form as a stated route ([`ReferenceRoute::NotCovered`]), never after a
+/// selector failed.
+///
+/// `Err`, not `No`, when no tier can make the function: `must_use_misel` (`InternalFast` is the
+/// function's ABI or a callee's; only `misel` speaks it) and `misel` refuses; a name the caller
+/// lacks; and an `isel` check failure other than a subset refusal.
+pub(crate) fn a64_covers(
+    view: View<'_>,
+    names: &dyn Names,
+    opts: misel::MIseOpts<'_>,
+    must_use_misel: bool,
+) -> Result<Covers, RecordEmitError> {
+    let misel_refused = match misel::check_misel_subset(&view, names, opts) {
+        Ok(()) => return Ok(Covers::Yes(SelectorChoice::Misel)),
+        // A name the caller lacks is the caller's, whichever selector would run.
+        Err(TierError::NoName { of, .. }) => return Err(RecordEmitError::NoSymbol { of }),
+        Err(refused) if must_use_misel => return Err(selector_refused(Selector::Misel, Some(view), refused)),
+        Err(misel_refused) => misel_refused,
+    };
+    let machine = opts.machine;
+    let os = match machine.os {
+        blaze_tier::Os::MacOs => crate::Os::MacOs,
+        blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
+    };
+    let has_lse = machine.features & Machine::LSE != 0;
+    let has_crc32 = machine.features & Machine::CRC32 != 0;
+    match isel::check_subset(&view, has_lse, has_crc32, os) {
+        Ok(()) => Ok(Covers::Yes(SelectorChoice::Isel { misel_refused })),
+        Err(TierError::Refused { inst, what, .. }) => {
+            let op = inst.and_then(|inst| usize::try_from(inst).ok().filter(|&i| i < view.len()).map(|i| view.op(i)));
+            Ok(Covers::No(NotCovered { inst, op, what, misel_refused }))
+        }
+        Err(isel_failed) => Err(selector_refused(Selector::Isel, Some(view), isel_failed)),
+    }
+}
+
+/// `selector`'s refusal `error` as the record path's. `checked` is the view the refusal's
+/// instruction number indexes, when that is known (the subset check runs on the view it is
+/// given); a selector that reorders blocks before refusing gives no such view, and the op is
+/// then not named rather than named wrong.
+fn selector_refused(selector: Selector, checked: Option<View<'_>>, error: TierError) -> RecordEmitError {
+    match error {
+        TierError::NoName { of, .. } => RecordEmitError::NoSymbol { of },
+        TierError::Refused { inst, .. } => {
+            let op = checked
+                .zip(inst)
+                .and_then(|(view, inst)| usize::try_from(inst).ok().filter(|&i| i < view.len()).map(|i| view.op(i)));
+            RecordEmitError::Emit(EmitError::Selector { selector, inst, op, error })
+        }
+        TierError::Machine { .. }
+        | TierError::Table { .. }
+        | TierError::TooLarge { .. }
+        | TierError::Record { .. }
+        | TierError::Pass { .. }
+        | TierError::PassBrokeVerify { .. } => {
+            RecordEmitError::Emit(EmitError::Selector { selector, inst: None, op: None, error })
+        }
+    }
+}
+
+/// The refusal a [`Plant::SelectorFails`] answers in place of the selector.
+const PLANTED_SELECTOR: TierError =
+    TierError::Refused { tier: TierName::Optimizer, inst: None, what: "a failure a test planted" };
+
+/// Explicit-`Machine` + Zero-ABI / IPRA / 2-tier hot-cold AArch64 record emitter:
+/// - Under [`EmitProfile::Fast`] (`!opts.is_hot`, or mega-functions past the mid-end bound):
+///   skips all LIR mid-end opt passes (SROA/jump-threading, `aegraph` GVN/LICM/strength
+///   reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling, modulo scheduling, mach-egraph,
+///   superopt, DAG scheduling, cold splitting) and emits directly through `misel` / `isel` in
+///   fast mode (`O(V + E)` RPO layout, zero `mopt`/`msched`, single-pass bitmask `mra`).
+/// Returns `true` iff `view` contains any scalar (`f16`/`f128`) or non-128-bit vector type
+/// that neither AArch64 `misel` nor `isel` lowers natively, so it is legalized BEFORE the opt
+/// mid-end (decided once, from this fact) and SROA + GVN + `misel` optimize the scalarized form.
+///
+/// Preserves native 128-bit NEON vector types (`<16 x i8>`, `<8 x i16>`, `<4 x i32>`, `<2 x i64>`,
+/// `<4 x f32>`, `<2 x f64>`) and their 128-bit lane masks (`<2|4|8|16 x i1>`) untouched so native
+/// NEON SIMD and auto-vectorization keep full hardware throughput.
+fn needs_pre_opt_legalize(view: &blaze_lir::View<'_>) -> bool {
+    let is_non_native = |bits: u16| -> bool {
+        let ty = blaze_lir::Ty(bits);
+        match ty.form() {
+            blaze_lir::ty::Form::Scalar => {
+                matches!(ty.elem(), blaze_lir::Scalar::F16 | blaze_lir::Scalar::F128)
+            }
+            blaze_lir::ty::Form::Vector => {
+                let is_native_128 = ty.bits(64) == 128
+                    && !matches!(
+                        ty.elem(),
+                        blaze_lir::Scalar::F16 | blaze_lir::Scalar::F128 | blaze_lir::Scalar::Ptr
+                    );
+                let is_native_mask =
+                    matches!(ty.elem(), blaze_lir::Scalar::I1) && matches!(ty.lanes(), 2 | 4 | 8 | 16);
+                !is_native_128 && !is_native_mask
+            }
+            blaze_lir::ty::Form::Compound | blaze_lir::ty::Form::Scalable => false,
+        }
+    };
+    view.tys.iter().any(|&b| is_non_native(b))
+        || view.compound_tys.iter().any(|&b| is_non_native(b))
+        || view.sig_params.iter().any(|p| is_non_native(p.ty))
+}
+
+/// What [`try_emit_opt_a64_core`] made: the record by the selector [`a64_covers`] chose, or,
+/// when neither selector covers the function, that answer (no selector ran).
+enum CoreOut<'a> {
+    Made { record: CodeRecord<'a>, insts: u32, clobbers: CallClobbers, choice: SelectorChoice },
+    NotCovered(NotCovered),
+}
+
+/// Runs the AArch64 opt mid-end, asks [`a64_covers`] once, and runs the one selector it picks
+/// over `func`. A pass's failure, an output that does not verify and the chosen selector's
+/// refusal are each the error, naming the pass or the selector; a function neither covers is
+/// [`CoreOut::NotCovered`], decided before either selector runs.
+fn try_emit_opt_a64_core<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    plant: Plant,
+    alloc: Alloc<'a>,
+) -> Result<CoreOut<'a>, RecordEmitError> {
+    let machine = opts.machine;
+
+    let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { opts.emit_profile() };
+    let fast_mode = effective_profile == EmitProfile::Fast;
+
+    // Mid-end: off in `EmitProfile::Fast`, else the one canonical stack (`optimize_opt_midend`)
+    // with vectorization on. Vectorized code `misel` cannot select under `InternalFast` is that
+    // selector's refusal below, never a second mid-end run without vectorization.
+    let mut st = if fast_mode {
+        Staged::new(func, plant)
+    } else {
+        optimize_opt_midend(func, machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
+            .map_err(MidendError::into_record)?
+    };
+
+    // After all mid-end LIR analyses have consumed `Op::Assume` facts, strip `Op::Assume` and
+    // run DCE before machine lowering so pure proof trees (e.g. `core::simd::Mask::from_simd`
+    // and `assert_unchecked` checks) do not compile into dead machine instructions.
+    if (0..st.view().len()).any(|i| st.view().op(i) == Op::Assume) {
+        let f = st
+            .ran(MidendPass::DeadStripAssumes, dead_strip_assumes(st.view(), alloc))
+            .map_err(MidendError::into_record)?;
+        st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
+    }
+
+    let is_macos = machine.os == blaze_tier::Os::MacOs;
+    let emit_v = st.verified();
+    let full_view = emit_v.view();
+    let effective_preserve_all_cold =
+        opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(full_view);
+    let ra_order = opts.scratch_order.map(ScratchOrder::to_regalloc);
+    let lookup_clobbers = |inst: usize| -> Option<CallClobbers> {
+        lookup_direct_callee_clobbers(full_view, inst, opts.callee_clobbers)
+    };
+    // Primary V3 AArch64 pure-SSA `MFunc` pipeline (`fast_mode` skips Ext-TSP, `mopt`,
+    // `msched`, and multi-pass coalescing; opt runs the full backend optimization stack).
+    let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
+        blaze_own::Vec::new_in(alloc);
+    if !opts.callee_clobbers.is_empty() {
+        for inst in 0..full_view.len() {
+            if let Some(clob) = lookup_clobbers(inst)
+                && let Ok(inst_u32) = u32::try_from(inst)
+            {
+                misel_call_clobs.push((inst_u32, clob));
+            }
+        }
+    }
+    let misel_fast_calls = collect_misel_fast_calls(full_view, opts.internal_fast_callees, alloc);
+    let must_use_misel = opts.internal_fast || !misel_fast_calls.is_empty();
+    let backend_fast_mode = fast_mode || is_mega_fn(full_view);
+    let misel_opts = misel::MIseOpts {
+        machine,
+        call_mode: CallMode::GotSlot,
+        scratch_gpr_order: opts.scratch_order.map(|o| o.gpr),
+        preserve_all_cold: effective_preserve_all_cold,
+        call_clobbers: misel_call_clobs.as_slice(),
+        internal_fast: opts.internal_fast,
+        internal_fast_calls: misel_fast_calls.as_slice(),
+        fast_mode: backend_fast_mode,
+    };
+    // The one selector, chosen before any runs (rule 78); none covering the function is the
+    // record path's stated route to the Reference record form, not a failure caught.
+    let choice = match a64_covers(full_view, names, misel_opts, must_use_misel)? {
+        Covers::Yes(choice) => choice,
+        Covers::No(not) => return Ok(CoreOut::NotCovered(not)),
+    };
+    let selector = choice.selector();
+    if plant == Plant::SelectorFails(selector) {
+        return Err(selector_refused(selector, None, PLANTED_SELECTOR));
+    }
+    let (emitted, mut clobbers) = match choice {
+        SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
+            .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
+            .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
+        // `isel`'s subset refusals were met by `a64_covers`, op named. A refusal past
+        // its subset check comes after it reorders blocks into RPO, so its instruction number
+        // does not index `full_view`: no op is named for it.
+        SelectorChoice::Isel { misel_refused: _ } => isel::emit_opt_a64_with_abi_profile(
+            full_view,
+            names,
+            CallMode::GotSlot,
+            machine.features,
+            is_macos,
+            &|inst| lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS),
+            ra_order.as_ref(),
+            effective_preserve_all_cold,
+            backend_fast_mode,
+            alloc,
+        )
+        .map_err(|error| selector_refused(Selector::Isel, None, error))?,
+    };
+    let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
+        .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;
+    // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
+    // (which `regalloc` excludes from `call_positions` since they do not clobber locals).
+    // `effective_preserve_all_cold` disables TCO and saves/restores modified scratch regs.
+    if !effective_preserve_all_cold {
+        for inst in 0..full_view.len() {
+            match full_view.op(inst) {
+                Op::Call | Op::Invoke | Op::TailCall => {
+                    let callee_clob = lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS);
+                    clobbers.clobbered = clobbers.clobbered.union(callee_clob.clobbered);
+                }
+                Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
+                    clobbers.clobbered = clobbers.clobbered.union(CallClobbers::C_ABI_ARM64.clobbered);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(CoreOut::Made { record: rec, insts, clobbers, choice })
+}
+
+/// - Under [`EmitProfile::Opt`] (`opts.is_hot` below the mega-function bound): runs the full
+///   opt LIR mid-end + full `misel` / `isel` backend (`mopt`, `msched`, coalescing `mra`).
+///
+/// Both profiles preserve 100% identical runtime semantics, AAPCS64 / `InternalFast` /
+/// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, import sites, and trap rows.
+pub fn emit_opt_record_for_machine_with_abi<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+    let made = emit_opt_record_routed(func, names, routines, opts, traps, alloc)?;
+    Ok((made.record, made.insts, made.called, made.clobbers))
+}
+
+/// [`emit_opt_record_for_machine_with_abi`] with which tier made the record and why
+/// ([`OptRecordMade::tier`]): the form a build that counts its tiers per reason calls.
+pub fn emit_opt_record_routed<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    emit_opt_record_planted(func, names, routines, opts, traps, Plant::None, alloc)
+}
+
+/// [`emit_opt_record_routed`] with a test's `plant` ([`Plant`]).
+pub(crate) fn emit_opt_record_planted<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    plant: Plant,
+    alloc: Alloc<'a>,
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    let machine = opts.machine;
+    let isa = Isa {
+        lse: (machine.features & Machine::LSE) != 0,
+        os: match machine.os {
+            blaze_tier::Os::MacOs => crate::Os::MacOs,
+            blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
+        },
+    };
+    let has_fast_abi_req = opts.internal_fast
+        || !collect_misel_fast_calls(func.view(), opts.internal_fast_callees, alloc).is_empty();
+
+    // 0. The route, from the function as handed in (rule 78): a `#[naked]` function, or one
+    //    holding inline `asm` that need not speak `InternalFast`, is the Reference record
+    //    form's from the start; everything else is the opt pipeline's, start to end.
+    // The Reference record form for `route`, from the function as handed in (it legalizes on its
+    // own copy: record.rs `emit_record_sourced`).
+    let reference = |route: ReferenceRoute| -> Result<OptRecordMade<'a>, RecordEmitError> {
+        let (record, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
+        Ok(OptRecordMade { record, insts, called, clobbers: CallClobbers::C_ABI_ARM64, tier: RecordTier::Reference(route) })
+    };
+    if let Some(route) = choose_a64_route(func.view(), has_fast_abi_req) {
+        return reference(route);
+    }
+
+    // 1. If `func` contains non-native vector widths (e.g. `<64 x i8>`, `<32 x i8>`, `<8 x i8>`
+    //    from `core::str::pattern::simd_contains` / `core::simd`) or `f16`/`f128`, first prune
+    //    dead const-generic arms (e.g. `match N { 2 => ..., 4 => ..., 8 => ..., 16 => ... }` in
+    //    `blaze_blake3::lanes::rotate_bytes`) via `propagate -> dead` so dead non-native arms do
+    //    not force scalarization of live 128-bit NEON code. If non-native types remain, legalize
+    //    BEFORE opt mid-end so SROA + GVN + `misel` optimize the scalarized IR. Both decided
+    //    here, once, from what the function holds: no legalize-and-retry after a selector refuses
+    //    a vector op (that refusal is the error, naming the selector and the op).
+    let mut pruned = Staged::new(func, plant);
+    if !has_fast_abi_req && opts.emit_profile() == EmitProfile::Opt && needs_pre_opt_legalize(&func.view()) {
+        let p = pruned.ran(MidendPass::Propagate, propagate(pruned.view(), alloc)).map_err(MidendError::into_record)?;
+        pruned.take(MidendPass::Propagate, p).map_err(MidendError::into_record)?;
+        let d = pruned.ran(MidendPass::Dead, dead(pruned.view(), alloc)).map_err(MidendError::into_record)?;
+        pruned.take(MidendPass::Dead, d).map_err(MidendError::into_record)?;
+    }
+    let (legal_owned, called) = if !has_fast_abi_req && needs_pre_opt_legalize(&pruned.view()) {
+        crate::routines::legalized(pruned.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
+    } else {
+        (None, Called::NONE)
+    };
+    // `None` from `legalized`: no type of the function's instructions needs it (the non-native
+    // type is only in a signature), and the function goes on as it is.
+    let legal = match legal_owned {
+        Some(owned) => Some(
+            VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?,
+        ),
+        None => None,
+    };
+    let work_v = legal.as_ref().map_or(pruned.verified(), VerifiedFunc::verified);
+    match try_emit_opt_a64_core(work_v, names, opts, traps, plant, alloc)? {
+        CoreOut::Made { record, insts, clobbers, choice } => {
+            Ok(OptRecordMade { record, insts, called, clobbers, tier: RecordTier::Opt(choice) })
+        }
+        // Neither selector covers it (`a64_covers`, asked once before either ran): the stated
+        // route. The legalized copy and its `called` are the opt pipeline's and are not used;
+        // the Reference record form reports its own.
+        CoreOut::NotCovered(not) => reference(ReferenceRoute::NotCovered(not)),
+    }
+}
+
+/// Explicit-`Machine` + explicit-[`EmitProfile`] AArch64 code record emitter.
+pub fn emit_opt_record_with_profile<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    machine: Machine,
+    profile: EmitProfile,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+    let opts = match profile {
+        EmitProfile::Fast => OptRecordAbiOpts::for_machine_fast(machine),
+        EmitProfile::Opt => OptRecordAbiOpts::for_machine(machine),
+    };
+    let (rec, insts, called, _clobbers) = emit_opt_record_for_machine_with_abi(
+        func,
+        names,
+        routines,
+        opts,
+        traps,
+        alloc,
+    )?;
+    Ok((rec, insts, called))
+}
+
+/// Explicit-`Machine` AArch64 optimizing record emitter for `blaze export`: delegates to
+/// [`emit_opt_record_with_profile`] with [`EmitProfile::Opt`].
+pub fn emit_opt_record_for_machine<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    machine: Machine,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+    emit_opt_record_with_profile(func, names, routines, machine, EmitProfile::Opt, traps, alloc)
+}
+
+/// Default AArch64 cold/unprofiled record emitter for `blaze-ladder` (`blaze build` / `blaze run` /
+/// `blaze test`): derives the target [`Machine`] from `isa` and emits via [`EmitProfile::Fast`]
+/// (per `docs/plan/design/bottom.md`, "Tiers": first code is fast-tier; PGO-hot and release
+/// export functions explicitly opt into [`EmitProfile::Opt`]).
+pub fn emit_opt_record_measured<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    isa: Isa,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+    let made = emit_opt_record_measured_routed(func, names, routines, isa, traps, alloc)?;
+    Ok((made.record, made.insts, made.called))
+}
+
+/// [`emit_opt_record_measured`] with which tier made the record and why
+/// ([`OptRecordMade::tier`]): what `blaze run` / `build` / `test` count per reason.
+pub fn emit_opt_record_measured_routed<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    isa: Isa,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    let features = (if isa.lse { Machine::LSE } else { 0 })
+        | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+    let os = match isa.os {
+        crate::Os::MacOs => blaze_tier::Os::MacOs,
+        crate::Os::Linux => blaze_tier::Os::Linux,
+    };
+    let machine = Machine { arch: Arch::Arm64, os, features };
+    emit_opt_record_routed(func, names, routines, OptRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+}

@@ -17,7 +17,7 @@
 //! 3. **Bounded streaming wavefront batches + caller-refcounted `InlineBody` frontier**: missed
 //!    SCCs in each wavefront level are processed in bounded batches (`<= 4096` bodies), fetching
 //!    missing `BuiltLir`s in parallel via [`ExportLirBuilder`], moving `Func` without cloning,
-//!    inlining against self-contained lower-SCC `InlineBody`s, emitting with host-ISA SOTA +
+//!    inlining against self-contained lower-SCC `InlineBody`s, emitting with host-ISA opt +
 //!    bottom-up IPRA, writing `BLZOLT01` straight to `Namespace::LOCAL`, and evicting finished
 //!    `InlineBody`s once their callers complete (with a 128 MiB cap and lazy reload from mmap).
 
@@ -25,7 +25,7 @@ use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{CodeView, SiteKind, Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
     AbiFnInput, CallConvKind, InternalFastRole, Named, Names, Outside, RoutinePlaces, ScratchOrder,
-    SotaRecordAbiOpts, ZeroAbiOpts, can_use_internal_fast_a64, plan_module_abi,
+    OptRecordAbiOpts, ZeroAbiOpts, can_use_internal_fast_a64, plan_module_abi,
 };
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_lir::{
@@ -285,9 +285,9 @@ pub struct ExportAllLtoOut<'a> {
     /// Total callee bodies spliced across all optimized functions.
     pub total_inlined: usize,
     /// Tarjan SCCs whose canonical `BLZOLT01` digest hit the store in `O(|SCC|)` with zero LIR
-    /// decoding, zero PGO/CHA/inlining, and zero Zero-ABI / SOTA emission.
+    /// decoding, zero PGO/CHA/inlining, and zero Zero-ABI / opt emission.
     pub cached_sccs: usize,
-    /// Tarjan SCCs that missed `BLZOLT01` and entered LIR lowering, ThinLTO, and SOTA emission.
+    /// Tarjan SCCs that missed `BLZOLT01` and entered LIR lowering, ThinLTO, and opt emission.
     pub rebuilt_sccs: usize,
     /// Fine-grained sub-phase timings and cache hit/miss counts.
     pub times: ExportLtoTimes,
@@ -1332,13 +1332,13 @@ impl BatchOrigin {
 }
 
 /// Classifies whether a single function body qualifies for full ThinLTO + Zero-ABI +
-/// `EmitProfile::Sota` (`true`) or takes the fast cold-tier path (`EmitProfile::Fast`, `false`).
+/// `EmitProfile::Opt` (`true`) or takes the fast cold-tier path (`EmitProfile::Fast`, `false`).
 ///
 /// Pure and deterministic (Rule 21, Rule 25): depends only on `view`'s attributes/loops,
 /// `policy`, and the body's own persisted PGO weight (`persisted_pgo_weight`).
 /// Under partial PGO, missing/zero PGO (`pgo_w == 0`) is treated as unprofiled so static loops
 /// and `#[inline(always)]` bodies still promote when `promote_static_loops_without_pgo` is set.
-fn classify_body_hot_sota(
+fn classify_body_hot_opt(
     view: blaze_lir::View<'_>,
     policy: AotTierPolicy,
     persisted_pgo_weight: Option<u64>,
@@ -1365,14 +1365,14 @@ fn classify_body_hot_sota(
     }
 }
 
-/// Classifies every body in the current wavefront batch for SOTA vs Fast-tier codegen,
+/// Classifies every body in the current wavefront batch for opt vs Fast-tier codegen,
 /// returning `(batch_hot, pre_loop_heats)` in exact `0..bn` order (Rule 21, Rule 25).
 ///
 /// Under `PgoGated`, treats missing/zero PGO (`pgo_w == 0`) as unprofiled (even when a partial
 /// `persisted_pgo` table is present) and also promotes 1-hop direct callees within the same SCC
 /// of any hot body (strictly SCC-local so `compute_scc_lto_keys` covers every input).
 #[expect(clippy::too_many_arguments, reason = "pre-batch tiered hot/cold classification over mod_bodies, origins, SCC table, policy, persisted PGO, runner, and allocators")]
-fn classify_batch_hot_sota<'a, R: LtoRunner>(
+fn classify_batch_hot_opt<'a, R: LtoRunner>(
     mod_bodies: &[ModuleBody<SharedAlloc<'static>>],
     batch_origins: &[BatchOrigin],
     batch_by_sym: &SymIndexMap,
@@ -1422,7 +1422,7 @@ fn classify_batch_hot_sota<'a, R: LtoRunner>(
                     return (true, None);
                 }
                 let lh = compute_loop_heat(view, scratch);
-                let hot = classify_body_hot_sota(view, policy, pgo_w, lh);
+                let hot = classify_body_hot_opt(view, policy, pgo_w, lh);
                 (hot, Some(lh))
             })
             .map_err(ExportLtoError::Optimize)?;
@@ -1436,7 +1436,7 @@ fn classify_batch_hot_sota<'a, R: LtoRunner>(
             let hot = match (mod_bodies.get(b_idx), batch_origins.get(b_idx)) {
                 (Some(mb), Some(orig)) => {
                     let pgo_w = persisted_pgo.map(|pgo| pgo.body_weight(BodyId(orig.symbol.0)));
-                    classify_body_hot_sota(mb.func.view(), policy, pgo_w, zero_heat)
+                    classify_body_hot_opt(mb.func.view(), policy, pgo_w, zero_heat)
                 }
                 _ => false,
             };
@@ -1510,7 +1510,7 @@ fn inline_err_to_simplify(error: InlineError) -> SimplifyError {
     }
 }
 
-/// One post-B4 batch body: either full ThinLTO-optimized (`Hot`, emitted with `EmitProfile::Sota`)
+/// One post-B4 batch body: either full ThinLTO-optimized (`Hot`, emitted with `EmitProfile::Opt`)
 /// or trivial-leaf-inlined + linearly simplified (`ColdFast`, emitted with `EmitProfile::Fast`).
 enum BatchLtoBody {
     Hot(OptimizedBody<SharedAlloc<'static>>),
@@ -2814,14 +2814,14 @@ fn plan_batch_zero_abi<'a>(
         let Some(opt) = lto_slice.get(b_idx) else { break };
         let Some(orig) = origins_slice.get(b_idx) else { break };
         let view = opt.view();
-        let is_hot_sota = batch_hot.get(b_idx).copied().unwrap_or(false);
+        let is_hot_opt = batch_hot.get(b_idx).copied().unwrap_or(false);
         let is_root = walk.declarer(orig.row).is_none();
         // Cold bodies stay on standard C/Rust AAPCS64 ABI (`is_exported = true`), zero custom ABI mismatch.
-        let is_exported = is_root || orig.force_emitted || !is_hot_sota;
+        let is_exported = is_root || orig.force_emitted || !is_hot_opt;
         let is_addr_taken = address_taken.get(b_idx).copied().unwrap_or(false);
         let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
         let callees = direct_callees.get(b_idx).map_or(EMPTY_CALLEES, Vec::as_slice);
-        let (gpr_pressure, fp_pressure) = if is_hot_sota {
+        let (gpr_pressure, fp_pressure) = if is_hot_opt {
             estimate_caller_live_pressure(view)
         } else {
             (RegSet::EMPTY, RegSet::EMPTY)
@@ -2841,8 +2841,8 @@ fn plan_batch_zero_abi<'a>(
     // 3. Confirm `InternalFast` ONLY for strictly SCC-closed wide-arg hot helpers whose callee and
     //    every intra-SCC hot caller pass `can_use_internal_fast_a64` (zero ABI mismatch!).
     for b_idx in 0..bn {
-        let is_hot_sota = batch_hot.get(b_idx).copied().unwrap_or(false);
-        if !is_hot_sota {
+        let is_hot_opt = batch_hot.get(b_idx).copied().unwrap_or(false);
+        if !is_hot_opt {
             decisions.push(BatchFnAbiDecision {
                 scratch_order: None,
                 preserve_all_cold: false,
@@ -3096,8 +3096,8 @@ fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
     });
 }
 
-/// Builds a deterministic LPT dispatch permutation of `0..lto_bodies.len()` for parallel SOTA
-/// machine-code emission: hot SOTA bodies first, then descending by post-LTO `(insts, blocks)` so
+/// Builds a deterministic LPT dispatch permutation of `0..lto_bodies.len()` for parallel opt
+/// machine-code emission: hot opt bodies first, then descending by post-LTO `(insts, blocks)` so
 /// the largest post-inline functions always start at `t = 0`, breaking ties by `(node_idx, b_idx)`
 /// ascending (Rule 25).
 fn lpt_emit_order<'a, T: HasLirView>(
@@ -3132,13 +3132,13 @@ fn lpt_emit_order<'a, T: HasLirView>(
     order
 }
 
-/// Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission,
+/// Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA opt emission,
 /// taking a caller-supplied direct-call edge extractor (`direct_calls_of`) and LIR-only predicate
 /// (`is_lir_only`).
 ///
 /// Supports both baseline `CodeRecord` rows (`extract_direct_calls`) and lightweight `BLZLRS01`
 /// LIR-only walk stubs (pre-extracted `direct_calls`, zero throwaway `Reference` codegen).
-/// Guarantees every `is_lir_only` row in `eligible_rows` produces an emitted SOTA `CodeRecord`
+/// Guarantees every `is_lir_only` row in `eligible_rows` produces an emitted opt `CodeRecord`
 /// (`LtoRowResult::Cached` or `LtoRowResult::Inline`) or returns a typed [`ExportLtoError`]
 /// (Rule 3).
 #[expect(clippy::too_many_arguments, reason = "whole-program all-crate ThinLTO over walk, eligible rows, class predicates, LIR-only predicate, direct-call extractor, LIR builder, options, allocators, runner, and cache")]
@@ -3864,7 +3864,7 @@ where
 
                     let view = built.func.view();
                     let normal_keep = if is_ws {
-                        // Keep workspace functions unless strictly `#[noreturn]` or mega-sized past SOTA cap.
+                        // Keep workspace functions unless strictly `#[noreturn]` or mega-sized past opt cap.
                         let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
                         !is_noreturn && view.len() <= opts.max_caller_insts.max(65_536)
                     } else {
@@ -3933,7 +3933,7 @@ where
             //     lower-SCC `InlineBody`s into `frontier` ONLY when at least one SCC in this batch
             //     is hot (cold ~95% batches skip frontier reloads, devirt, ThinLTO, and Zero-ABI).
             let t_pgo = cache.now_ns();
-            let (batch_hot, pre_loop_heats) = classify_batch_hot_sota(
+            let (batch_hot, pre_loop_heats) = classify_batch_hot_opt(
                 mod_bodies.as_slice(),
                 batch_origins.as_slice(),
                 &batch_by_sym,
@@ -4177,7 +4177,7 @@ where
 
             // B5. Plan Zero-ABI (`ScratchOrder`, `ColdPreserveAll`, SCC-closed `InternalFast`) via
             //     `plan_module_abi` for hot bodies (cold bodies stay standard AAPCS64), then
-            //     parallel flatten imports + verify + host-ISA SOTA/Fast emit with bottom-up IPRA
+            //     parallel flatten imports + verify + host-ISA opt/Fast emit with bottom-up IPRA
             //     + self-contained `InlineBody` & `BLZOLT01` assembly!
             let t_emit = cache.now_ns();
             let bound_routines = lir_builder
@@ -4229,7 +4229,7 @@ where
                 inline_body: Option<InlineBody>,
             }
 
-            // Dispatch post-LTO SOTA emission in Longest-Processing-Time-first (LPT) order
+            // Dispatch post-LTO opt emission in Longest-Processing-Time-first (LPT) order
             // (descending by post-inline `(insts, blocks)`, tie-breaking by `(node_idx, b_idx)`
             // ascending) so giant functions start at `t = 0` across workers rather than tailing on
             // 1-2 cores, then scatter results back into exact `0..bn` order (Rule 25).
@@ -4536,10 +4536,10 @@ where
 
                     let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
                     let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
-                    let is_hot_sota = batch_hot_slice.get(b_idx).copied().unwrap_or(false);
+                    let is_hot_opt = batch_hot_slice.get(b_idx).copied().unwrap_or(false);
                     let loop_heat = if is_cold || is_noreturn {
                         LoopHeat { max_depth: 0, loop_blocks: 0 }
-                    } else if !is_hot_sota
+                    } else if !is_hot_opt
                         && let Some(Some(cached_lh)) = pre_loop_heats_slice.get(b_idx).copied()
                     {
                         cached_lh
@@ -4548,9 +4548,9 @@ where
                     };
                     // Tiered AOT emit gate (`AotTierPolicy`): `PgoGated` emits cold ~95% bodies
                     // with `EmitProfile::Fast` (`is_hot: false`) and reserves full
-                    // `EmitProfile::Sota` (`is_hot: true`) for PGO-hot / static-loop bodies;
-                    // `OptAll` (`--opt-all`) emits every non-cold, non-noreturn body with Sota.
-                    let is_hot = is_hot_sota;
+                    // `EmitProfile::Opt` (`is_hot: true`) for PGO-hot / static-loop bodies;
+                    // `OptAll` (`--opt-all`) emits every non-cold, non-noreturn body with opt.
+                    let is_hot = is_hot_opt;
                     let pgo_w = batch_pgo_ref.body_weight(BodyId(orig.symbol.0));
                     let heat = if is_cold || is_noreturn {
                         BodyHeat {
@@ -4629,7 +4629,7 @@ where
                     }
 
                     // Bottom-up IPRA: gather finalized `CallClobbers` strictly from lower SCCs
-                    // for hot SOTA bodies (cold Fast-tier bodies use sound C-ABI upper bound).
+                    // for hot opt bodies (cold Fast-tier bodies use sound C-ABI upper bound).
                     let mut callee_clobbers_buf: AVec<'_, (u32, CallClobbers)> = Vec::new_in(fn_alloc);
                     if is_arm64 && is_hot {
                         for (place, callee) in funcs_ref.iter().enumerate() {
@@ -4662,7 +4662,7 @@ where
                         }
                     }
 
-                    let abi_opts = SotaRecordAbiOpts {
+                    let abi_opts = OptRecordAbiOpts {
                         machine,
                         is_hot,
                         scratch_order: fn_abi.scratch_order,
@@ -5143,7 +5143,7 @@ where
     }
 
     // Verify hard invariant: every LIR-only row in `eligible_rows` MUST have produced emitted
-    // SOTA machine code (`LtoRowResult::Cached` or `LtoRowResult::Inline`); never leave a hole.
+    // opt machine code (`LtoRowResult::Cached` or `LtoRowResult::Inline`); never leave a hole.
     for (&flags, &sym) in nodes.flags().iter().zip(nodes.symbols().iter()) {
         if flags.has(NodeFlags::LIR_ONLY) && !flags.has(NodeFlags::EMITTED) {
             return Err(ExportLtoError::DecodeRecord {
@@ -5184,7 +5184,7 @@ where
     })
 }
 
-/// Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission over
+/// Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA opt emission over
 /// baseline `CodeRecord` slices. Delegates to [`optimize_export_all_par_with_calls`].
 #[expect(clippy::too_many_arguments, reason = "whole-program all-crate ThinLTO over walk, eligible rows, class predicates, zero-copy records, LIR builder, options, allocators, runner, and cache")]
 pub fn optimize_export_all_par_cached<'a, 'r, 'b, B, R, C>(
@@ -5991,7 +5991,7 @@ mod tests {
         assert_eq!(full_out.rows.len(), 1, "full mode skips cold non-workspace row");
 
         // 2. LirOnly mode over the SAME cache: MUST NOT accept the `Skipped` tombstone, MUST emit
-        //    SOTA machine code for the cold LirOnly row under `force_emit_lto_key` (no TwoValues!),
+        //    opt machine code for the cold LirOnly row under `force_emit_lto_key` (no TwoValues!),
         //    and MUST still hit `ws_entry` from `BLZOLT01`!
         let lir_out = optimize_export_all_par_with_calls(
             &walk,
@@ -6463,7 +6463,7 @@ mod tests {
             )
         };
 
-        // 1. Direct unit checks on `classify_body_hot_sota`.
+        // 1. Direct unit checks on `classify_body_hot_opt`.
         let normal_fn = build_straight_fn(FnAttrs(0));
         let always_fn = build_straight_fn(FnAttrs(0).with_inline(Inline::Always));
         let cold_fn = build_straight_fn(FnAttrs(FnAttrs::COLD));
@@ -6477,31 +6477,31 @@ mod tests {
         };
 
         // Without PGO: straight-line is cold (`false`), loop or `#[inline(always)]` is hot (`true`).
-        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, None, no_loop));
-        assert!(classify_body_hot_sota(normal_fn.view(), default_gated, None, with_loop));
-        assert!(classify_body_hot_sota(always_fn.view(), default_gated, None, no_loop));
-        assert!(!classify_body_hot_sota(normal_fn.view(), no_static_gated, None, with_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, None, no_loop));
+        assert!(classify_body_hot_opt(normal_fn.view(), default_gated, None, with_loop));
+        assert!(classify_body_hot_opt(always_fn.view(), default_gated, None, no_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), no_static_gated, None, with_loop));
 
         // With PGO: `pgo_w >= min_pgo_weight` promotes; `0 < pgo_w < min_pgo_weight` stays cold
         // (even with a loop); unprofiled/zero (`pgo_w == 0`) falls back to static-loop /
         // `#[inline(always)]` promotion when `promote_static_loops_without_pgo` is enabled.
-        assert!(classify_body_hot_sota(normal_fn.view(), default_gated, Some(100), no_loop));
-        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, Some(99), no_loop));
-        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, Some(99), with_loop));
-        assert!(classify_body_hot_sota(normal_fn.view(), default_gated, Some(0), with_loop));
-        assert!(classify_body_hot_sota(always_fn.view(), default_gated, Some(0), no_loop));
-        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, Some(0), no_loop));
-        assert!(!classify_body_hot_sota(normal_fn.view(), no_static_gated, Some(0), with_loop));
+        assert!(classify_body_hot_opt(normal_fn.view(), default_gated, Some(100), no_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, Some(99), no_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, Some(99), with_loop));
+        assert!(classify_body_hot_opt(normal_fn.view(), default_gated, Some(0), with_loop));
+        assert!(classify_body_hot_opt(always_fn.view(), default_gated, Some(0), no_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, Some(0), no_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), no_static_gated, Some(0), with_loop));
 
         // `#[cold]` and `#[noreturn]` always stay `false` even with PGO or `OptAll`.
-        assert!(!classify_body_hot_sota(cold_fn.view(), default_gated, Some(1000), with_loop));
-        assert!(!classify_body_hot_sota(noreturn_fn.view(), default_gated, Some(1000), with_loop));
-        assert!(!classify_body_hot_sota(cold_fn.view(), AotTierPolicy::OptAll, Some(1000), with_loop));
-        assert!(classify_body_hot_sota(normal_fn.view(), AotTierPolicy::OptAll, None, no_loop));
+        assert!(!classify_body_hot_opt(cold_fn.view(), default_gated, Some(1000), with_loop));
+        assert!(!classify_body_hot_opt(noreturn_fn.view(), default_gated, Some(1000), with_loop));
+        assert!(!classify_body_hot_opt(cold_fn.view(), AotTierPolicy::OptAll, Some(1000), with_loop));
+        assert!(classify_body_hot_opt(normal_fn.view(), AotTierPolicy::OptAll, None, no_loop));
 
         // Medium leaf (> COLD_LEAF_INLINE_POLICY.max_callee_insts = 16 insts) to verify that
         // `ColdFast` inlines tiny `<= 16`-inst leaves (Bug 1B) without pulling in medium callees,
-        // while hot/loop callers inline medium callees via SOTA ThinLTO (Bug 1A).
+        // while hot/loop callers inline medium callees via opt ThinLTO (Bug 1A).
         let build_medium_leaf_fn = || -> blaze_lir::Func<SharedAlloc<'static>> {
             let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
@@ -6705,7 +6705,7 @@ mod tests {
         assert_eq!(out_no_pgo.optimized_bodies, 6);
         assert!(
             row_inlined(out_no_pgo.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
-            "zero-PGO loop caller must statically promote to Sota and inline medium_leaf"
+            "zero-PGO loop caller must statically promote to opt and inline medium_leaf"
         );
         assert!(
             row_inlined(out_no_pgo.rows.as_slice(), r_cold_tiny).unwrap_or(0) >= 1,

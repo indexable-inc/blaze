@@ -11,7 +11,7 @@
 //!   `SharedTyping` + `reader_persisting`, `BZIR01` fast path, `BLZLIR02` side-car capture,
 //!   deferred `Maker::verify`, worker-side BLAKE3 hashing, `ActiveWorkerSlots`, and warm-epoch
 //!   panic isolation (Rule 20).
-//! - [`run_tier_up_worker_loop`]: persistent per-epoch Tier-1 SOTA worker reusing one `Frame` +
+//! - [`run_tier_up_worker_loop`]: persistent per-epoch Tier-1 opt worker reusing one `Frame` +
 //!   `NamesRecords` + `Maker` across all `LowerAndOptimize` jobs within an epoch (fixing the
 //!   58× per-job `Maker` rebuild bug), with lazy initialization so `FromCachedLir`-only runs
 //!   allocate zero front-end state.
@@ -72,7 +72,7 @@ use super::permit::PoolGrant;
 use super::procs::{PROCS_WAIT, PoolClock, ProcsSide, WorkerProcsClient, WorkerProcsRelay};
 use super::unified::{
     BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome,
-    UnifiedScratch, capture_built_lir_in, compile_blzlir_to_sota_with_cache_in,
+    UnifiedScratch, capture_built_lir_in, compile_blzlir_to_opt_with_cache_in,
     maybe_encode_dep_body_ir, reset_and_trim_scratch, try_make_unified,
 };
 
@@ -88,7 +88,7 @@ const SUITE_FRAME_HARD_RESET_AT: usize = 3 << 30;
 /// Warm bytes kept across multi-suite worker frame resets (16 MiB).
 const SUITE_FRAME_KEEP: usize = 16 << 20;
 
-/// Virtual reservation for a Tier-1 worker's resettable per-function LIR/SOTA scratch frame.
+/// Virtual reservation for a Tier-1 worker's resettable per-function LIR/opt scratch frame.
 /// Untouched virtual pages cost zero RSS; 8 GiB matches `build/lto.rs::EXPORT_LTO_WORKER_FRAME`
 /// so large functions never exhaust bump space, while committed pages above `SCRATCH_TRIM_ABOVE`
 /// are trimmed back to `SCRATCH_TRIM_KEEP` after each function.
@@ -100,7 +100,7 @@ const TIER1_LIR_SCRATCH_RESERVE: usize = 8 << 30;
 
 /// THE ONE canonical [`Maker`] constructor in `blaze-cli`, gated by [`PoolGrant`].
 ///
-/// Every worker pool (walk, Tier-0 JIT, Tier-1 SOTA, multi-suite test/bins, native self-compile)
+/// Every worker pool (walk, Tier-0 JIT, Tier-1 opt, multi-suite test/bins, native self-compile)
 /// and every coordinator [`SerialMaker`] flows through this single site.
 #[expect(
     clippy::too_many_arguments,
@@ -679,9 +679,9 @@ pub(in crate::code_pool) struct WorkerDone<B> {
     pub outcome: CompileOutcome<B>,
 }
 
-/// Tier-1 SOTA optimization work item dispatched to a persistent per-epoch Tier-1 worker.
+/// Tier-1 opt optimization work item dispatched to a persistent per-epoch Tier-1 worker.
 pub(crate) enum TierUpWork<'t, G> {
-    /// Fast path: compile a pre-cached `BLZLIR02` byte slice directly to SOTA machine code
+    /// Fast path: compile a pre-cached `BLZLIR02` byte slice directly to opt machine code
     /// without touching `NamesRecords` or `Maker`.
     FromCachedLir {
         slot: Slot,
@@ -690,7 +690,7 @@ pub(crate) enum TierUpWork<'t, G> {
         blzlir_bytes: &'t [u8],
     },
     /// Lower `(tabled, name)` through the worker's persistent per-epoch `Maker` to `BLZLIR02`,
-    /// then compile to SOTA machine code.
+    /// then compile to opt machine code.
     LowerAndOptimize {
         slot: Slot,
         symbol: [u8; 32],
@@ -703,7 +703,7 @@ pub(crate) enum TierUpWork<'t, G> {
     },
 }
 
-/// Zero-frontend Tier-1 SOTA work item for [`CachedLirTierPool`] (`FromCachedLir` only).
+/// Zero-frontend Tier-1 opt work item for [`CachedLirTierPool`] (`FromCachedLir` only).
 pub(crate) struct CachedLirWork<'t> {
     pub slot: Slot,
     pub symbol: [u8; 32],
@@ -711,7 +711,7 @@ pub(crate) struct CachedLirWork<'t> {
     pub blzlir_bytes: &'t [u8],
 }
 
-/// Completed Tier-1 SOTA tier-up outcome returned to the JIT coordinator.
+/// Completed Tier-1 opt tier-up outcome returned to the JIT coordinator.
 #[derive(Clone, Copy)]
 pub(crate) struct TierUpOutcome<'t> {
     pub worker: TierUpWorkerId,
@@ -721,9 +721,9 @@ pub(crate) struct TierUpOutcome<'t> {
     pub compiled: Option<([u8; 32], &'t [u8])>,
     pub built_lir: Option<([u8; 32], &'t [u8])>,
     /// Deterministic sorted `(callee_symbol, blzlir_digest)` pairs for every callee spliced into
-    /// this SOTA record by `inline_guided_with_cache` (Rule 21 cache-key inputs).
+    /// this opt record by `inline_guided_with_cache` (Rule 21 cache-key inputs).
     pub inlined_callees: &'t [([u8; 32], [u8; 32])],
-    /// `true` when cooperative shutdown interrupted SOTA codegen after `built_lir` was captured:
+    /// `true` when cooperative shutdown interrupted opt codegen after `built_lir` was captured:
     /// coordinator persists `built_lir` to CAS (`BLZLIR02`) without falsely marking `no_tierup`.
     pub cancelled: bool,
 }
@@ -1382,12 +1382,12 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
 }
 
 // ---------------------------------------------------------------------------
-// Worker Loop 2: Persistent Per-Epoch Tier-1 SOTA Worker (fixes 58× rebuild!)
+// Worker Loop 2: Persistent Per-Epoch Tier-1 opt Worker (fixes 58× rebuild!)
 // ---------------------------------------------------------------------------
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single persistent Tier-1 SOTA worker epoch over reusable names_frame and lir_scratch_frame"
+    reason = "single persistent Tier-1 opt worker epoch over reusable names_frame and lir_scratch_frame"
 )]
 fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     worker: TierUpWorkerId,
@@ -1443,8 +1443,8 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                 if let Some(cache) = blzlir_cache {
                     cache.insert(CodeSymbol(symbol), blzlir_bytes);
                 }
-                let sota = crate::work::unwinding(|| {
-                    compile_blzlir_to_sota_with_cache_in(
+                let opt = crate::work::unwinding(|| {
+                    compile_blzlir_to_opt_with_cache_in(
                         CodeSymbol(symbol),
                         blzlir_bytes,
                         blzlir_cache,
@@ -1455,7 +1455,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                 })
                 .ok()
                 .flatten();
-                let (compiled, inlined_callees) = match sota {
+                let (compiled, inlined_callees) = match opt {
                     Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
                     None => {
                         reset_and_trim_scratch(lir_scratch_frame);
@@ -1563,7 +1563,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                     let Some(maker) = maker_opt.as_mut() else {
                         unreachable!("maker_opt initialized above");
                     };
-                    let _span = wcx.span("blaze code_pool: Tier-1 SOTA lower and optimize");
+                    let _span = wcx.span("blaze code_pool: Tier-1 opt lower and optimize");
                     crate::work::unwinding(|| {
                         if let Some(prog) = maker.program() {
                             prog.attach_shared(shared_front);
@@ -1591,12 +1591,12 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         }
                         let built_lir = lir_cas_key.map(|k| (k, lir_bytes));
                         // If the child already exited while `capture_built_lir_in` was running,
-                        // skip SOTA codegen immediately and still deliver `built_lir` (`BLZLIR02`)
+                        // skip opt codegen immediately and still deliver `built_lir` (`BLZLIR02`)
                         // with `cancelled: true` so the next run promotes via fast `FromCachedLir`.
                         if is_stopped() {
                             return (None, built_lir, &[][..], true);
                         }
-                        let (compiled, inlined_callees) = match compile_blzlir_to_sota_with_cache_in(
+                        let (compiled, inlined_callees) = match compile_blzlir_to_opt_with_cache_in(
                             CodeSymbol(symbol),
                             lir_bytes,
                             blzlir_cache,
@@ -1698,10 +1698,10 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     }
 }
 
-/// Top-level entry point for a persistent per-epoch Tier-1 SOTA worker thread.
+/// Top-level entry point for a persistent per-epoch Tier-1 opt worker thread.
 #[expect(
     clippy::too_many_arguments,
-    reason = "outer epoch loop for a persistent Tier-1 SOTA worker thread"
+    reason = "outer epoch loop for a persistent Tier-1 opt worker thread"
 )]
 pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     worker: TierUpWorkerId,
@@ -1768,13 +1768,13 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     }
 }
 
-/// Zero-frontend Tier-1 SOTA worker loop for `BLZLIR02` CAS hits (`CachedLirTierPool`).
+/// Zero-frontend Tier-1 opt worker loop for `BLZLIR02` CAS hits (`CachedLirTierPool`).
 ///
-/// Compiles cached `BLZLIR02` payloads to SOTA machine code without touching `WorkerSource`,
+/// Compiles cached `BLZLIR02` payloads to opt machine code without touching `WorkerSource`,
 /// `SharedLazyFrontHandle`, `NamesRecords`, or `Maker`, keeping warm `Held::Today` runs 100% cold.
 #[expect(
     clippy::too_many_arguments,
-    reason = "zero-frontend Tier-1 SOTA worker loop over channel, wake pipe, stop flag, arena, and cache"
+    reason = "zero-frontend Tier-1 opt worker loop over channel, wake pipe, stop flag, arena, and cache"
 )]
 pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
     worker: TierUpWorkerId,
@@ -1807,8 +1807,8 @@ pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
         if let Some(cache) = blzlir_cache {
             cache.insert(CodeSymbol(job.symbol), job.blzlir_bytes);
         }
-        let sota = crate::work::unwinding(|| {
-            compile_blzlir_to_sota_with_cache_in(
+        let opt = crate::work::unwinding(|| {
+            compile_blzlir_to_opt_with_cache_in(
                 CodeSymbol(job.symbol),
                 job.blzlir_bytes,
                 blzlir_cache,
@@ -1819,7 +1819,7 @@ pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
         })
         .ok()
         .flatten();
-        let (compiled, inlined_callees) = match sota {
+        let (compiled, inlined_callees) = match opt {
             Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
             None => {
                 reset_and_trim_scratch(&mut lir_scratch_frame);

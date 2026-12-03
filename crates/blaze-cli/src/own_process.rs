@@ -87,7 +87,7 @@ use bstd::procs::{
     RunFault, RunSpec, Spawner, Started, Streams, WakePipe, Waited,
 };
 
-use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_SOTA, SotaOverride, sota_digest_of};
+use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT, OptOverride, opt_digest_of};
 use crate::code_pool::{
     BLZLIR02_MAGIC, BlzlirBodyCache, CachedLirTierPool, CachedLirWork, CodePool, CompileError,
     CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, PoolClock, RunCratesSource,
@@ -120,8 +120,8 @@ enum Ignore {
     /// An optional `BZBI01` warm-boot image build/load/materialize failed; execution proceeds via
     /// the standard lazy start-list path.
     WarmBootImageOptional,
-    /// An optional SOTA or `BLZLIR02` CAS lookup/put failed; execution continues at `-O0`.
-    OptionalSotaCas,
+    /// An optional opt or `BLZLIR02` CAS lookup/put failed; execution continues at `-O0`.
+    OptionalOptCas,
     /// Withdrawing speculative in-flight walk jobs when switching modes or after the child exited.
     WithdrawInFlight,
 }
@@ -132,7 +132,7 @@ impl bstd::error::Why for Ignore {
             Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
             Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
             Ignore::WarmBootImageOptional => "warm-boot-image-optional: building, loading, or materializing the optional BZBI01 warm-boot slab failed; the run proceeds via the standard lazy start-list path",
-            Ignore::OptionalSotaCas => "optional-sota-cas: reading or writing an optional SOTA or BLZLIR02 cache record failed; the function runs at -O0 without it",
+            Ignore::OptionalOptCas => "optional-opt-cas: reading or writing an optional opt or BLZLIR02 cache record failed; the function runs at -O0 without it",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
         }
     }
@@ -416,11 +416,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let pre_front_t0 = launch.clock.now().since_start();
         let pre_front_span = cx.span("program_run: pre_front");
         let toolchain = builder.toolchain;
-        // Trusted builders compile portable SOTA features so R2-published `Namespace::PUBLIC` code
+        // Trusted builders compile portable opt features so R2-published `Namespace::PUBLIC` code
         // runs on every machine of the target OS/ISA; developer runs target full host-native features
-        // while still hitting portable R2-fetched SOTA records via `load_sota_cas_for_machine`.
+        // while still hitting portable R2-fetched opt records via `load_opt_cas_for_machine`.
         let machine = if crate::store::TRUSTED_BUILDER {
-            portable_sota_machine(builder.isa)
+            portable_opt_machine(builder.isa)
         } else {
             export_machine(builder.isa)
         };
@@ -469,7 +469,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
             t.drop_with(&brand_alloc);
         });
-        let mut pre_sota_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
+        let mut pre_opt_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
         let shared = heap.shared();
         let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
         let startup_jit_config =
@@ -519,17 +519,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
                                 .then_some(view)
                         });
-                        // Fast pre-spawn check: if `existing` already embeds SOTA records, inspect ONLY
-                        // the tiny hot PGO set (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) to see if CAS
-                        // gained a newly promoted SOTA record not yet marked `SLOT_FLAG_SOTA` in `existing`
-                        // (0 CAS lookups on 100%-warm runs!). If `existing` is absent or has 0 SOTA slots,
-                        // scan CAS across `placed` so Run #1/#2 already mmap-boots SOTA code.
-                        let mut should_scan_sota = existing_view.is_none()
-                            || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
-                        if !should_scan_sota
+                        // Fast pre-spawn check: if `existing` already embeds opt records, inspect ONLY
+                        // the tiny hot PGO set (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) to see if CAS
+                        // gained a newly promoted opt record not yet marked `SLOT_FLAG_OPT` in `existing`
+                        // (0 CAS lookups on 100%-warm runs!). If `existing` is absent or has 0 opt slots,
+                        // scan CAS across `placed` so Run #1/#2 already mmap-boots opt code.
+                        let mut should_scan_opt = existing_view.is_none()
+                            || existing_view.is_some_and(|v| v.header.opt_slot_count == 0);
+                        if !should_scan_opt
                             && let Some(view) = existing_view
                         {
-                            should_scan_sota = boot_image_needs_sota_rescan(
+                            should_scan_opt = boot_image_needs_opt_rescan(
                                 view,
                                 placed.as_slice(),
                                 &tier_table,
@@ -539,69 +539,69 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 alloc,
                             );
                         }
-                    if should_scan_sota {
+                    if should_scan_opt {
                         let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
                             ByHash::with_capacity_in(placed.len(), alloc);
                         for group in placed.iter() {
                             let row = group.code();
                             base_keys.insert(row.symbol.0, row.key.0.0);
                         }
-                        let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-                        let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                        let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                        let mut opt_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
                         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                         for group in placed.iter() {
                             let row = group.code();
-                            if pre_sota.contains_key(&row.symbol.0) {
+                            if pre_opt.contains_key(&row.symbol.0) {
                                 continue;
                             }
-                            match load_sota_cas_for_machine_with_deps(
+                            match load_opt_cas_for_machine_with_deps(
                                 lent,
                                 row.symbol.0,
                                 row.key.0.0,
                                 builder.isa,
                                 machine.features,
                                 |s| base_keys.get(s).copied(),
-                                &mut pre_sota_cas_keys,
+                                &mut pre_opt_cas_keys,
                                 alloc,
                             ) {
-                                Ok(Some((p, r, sota_bytes))) => {
-                                    if let Some(values) = resolve_sota_values_slice(
+                                Ok(Some((p, r, opt_bytes))) => {
+                                    if let Some(values) = resolve_opt_values_slice(
                                         &mut lazy,
                                         row.symbol.0,
-                                        sota_bytes,
+                                        opt_bytes,
                                         frame,
                                         &mut val_scratch,
                                     ) {
-                                        let rec_id = blaze_blake3::hash(sota_bytes);
-                                        pre_sota_cas_keys.push((p, r));
-                                        sota_sig_entries.push((row.symbol.0, rec_id));
-                                        pre_sota.insert(
+                                        let rec_id = blaze_blake3::hash(opt_bytes);
+                                        pre_opt_cas_keys.push((p, r));
+                                        opt_sig_entries.push((row.symbol.0, rec_id));
+                                        pre_opt.insert(
                                             row.symbol.0,
-                                            SotaOverride { record_id: rec_id, code_bytes: sota_bytes, values },
+                                            OptOverride { record_id: rec_id, code_bytes: opt_bytes, values },
                                         );
                                     }
                                 }
                                 Ok(None) => {}
-                                Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                                Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
                             }
                         }
-                        let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
-                        let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
-                        let sota_changed = existing_view.is_none_or(|v| {
-                            new_sota_count > 0
-                                && (v.header.sota_slot_count != new_sota_count
-                                    || v.header.sota_digest != new_sota_digest)
+                        let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
+                        let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
+                        let opt_changed = existing_view.is_none_or(|v| {
+                            new_opt_count > 0
+                                && (v.header.opt_slot_count != new_opt_count
+                                    || v.header.opt_digest != new_opt_digest)
                         });
-                        if (existing_view.is_none() || sota_changed) && !placed.is_empty() {
+                        if (existing_view.is_none() || opt_changed) && !placed.is_empty() {
                             let (img_front, img_store) = lazy.image_sources();
-                            let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
+                            let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
                             let mut img_buf = Vec::new_in(alloc);
-                            match crate::boot_image::build_from_today_groups_with_sota(
+                            match crate::boot_image::build_from_today_groups_with_opt(
                                 today_head,
                                 placed.as_slice(),
                                 img_front,
                                 img_store,
-                                sota_arg,
+                                opt_arg,
                                 None,
                                 geom,
                                 false,
@@ -668,7 +668,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
         // Another certificate's list: derive today's fresh `StartHead` from `lazy.head()`, collect
         // proven closed groups PLUS unchanged workspace functions hitting CAS (so a 1-line
-        // workspace edit keeps ~99% of the program in the instant-load SOTA-first `BZBI01` slab),
+        // workspace edit keeps ~99% of the program in the instant-load opt-first `BZBI01` slab),
         // and leave edited/new functions stubbed for lazy on-demand compile.
         Some(start_list::Held::Other(symbols)) => {
             listed = run_parent::ListHeld::Other;
@@ -709,7 +709,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     };
 
                     if !unchanged_ws.is_empty() {
-                        // Build a combined SOTA-first `BZBI01` slab containing closed groups +
+                        // Build a combined opt-first `BZBI01` slab containing closed groups +
                         // unchanged workspace overlay groups; edited functions stay stubbed.
                         let mut combined_owned: Vec<crate::run_parent::OwnedGroup<'_>, _> =
                             Vec::with_capacity_in(closed_groups.len() + unchanged_ws.len(), alloc);
@@ -741,47 +741,47 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             builder.isa,
                             native_library,
                         );
-                        let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                        let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                         for code in combined_owned
                             .iter()
                             .map(|og| og.code)
                             .chain(unchanged_ws.iter().map(|(og, _)| og.code))
                         {
-                            if pre_sota.contains_key(&code.symbol.0) {
+                            if pre_opt.contains_key(&code.symbol.0) {
                                 continue;
                             }
-                            match load_sota_cas_for_machine(
+                            match load_opt_cas_for_machine(
                                 lent,
                                 code.symbol.0,
                                 code.key.0.0,
                                 builder.isa,
                                 machine.features,
                             ) {
-                                Ok(Some((p, r, sota_bytes))) => {
-                                    if let Some(values) = resolve_sota_values_slice(
+                                Ok(Some((p, r, opt_bytes))) => {
+                                    if let Some(values) = resolve_opt_values_slice(
                                         &mut lazy,
                                         code.symbol.0,
-                                        sota_bytes,
+                                        opt_bytes,
                                         frame,
                                         &mut val_scratch,
                                     ) {
-                                        pre_sota_cas_keys.push((p, r));
-                                        pre_sota.insert(
+                                        pre_opt_cas_keys.push((p, r));
+                                        pre_opt.insert(
                                             code.symbol.0,
-                                            SotaOverride {
-                                                record_id: blaze_blake3::hash(sota_bytes),
-                                                code_bytes: sota_bytes,
+                                            OptOverride {
+                                                record_id: blaze_blake3::hash(opt_bytes),
+                                                code_bytes: opt_bytes,
                                                 values,
                                             },
                                         );
                                     }
                                 }
                                 Ok(None) => {}
-                                Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                                Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
                             }
                         }
-                        let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
+                        let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
                         let name_buf = overlay_key.file_name();
                         let (img_front, img_store) = lazy.image_sources();
                         let mut img_buf = Vec::new_in(alloc);
@@ -793,12 +793,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             combined_groups.push(og.as_group());
                         }
                         if let Ok(name) = core::str::from_utf8(&name_buf) {
-                            match crate::boot_image::build_from_groups_with_sota(
+                            match crate::boot_image::build_from_groups_with_opt(
                                 fresh_head,
                                 combined_groups.iter().copied(),
                                 img_front,
                                 img_store,
-                                sota_arg,
+                                opt_arg,
                                 None,
                                 geom,
                                 true,
@@ -848,7 +848,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     }
 
                     // Fallback when no unchanged workspace groups overlaid (or overlay build skipped):
-                    // use or SOTA-prebuild the closed-prefix `BZBI01` slab.
+                    // use or opt-prebuild the closed-prefix `BZBI01` slab.
                     if hit_head.is_none() && !closed_groups.is_empty() {
                         let closed_key = crate::boot_image::ImageKey::closed_prefix(
                             closed_crates_digest,
@@ -872,11 +872,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     .then_some(view)
                             });
                             let mut should_scan_closed = existing_view.is_none()
-                                || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
+                                || existing_view.is_some_and(|v| v.header.opt_slot_count == 0);
                             if !should_scan_closed
                                 && let Some(view) = existing_view
                             {
-                                should_scan_closed = boot_image_needs_sota_rescan(
+                                should_scan_closed = boot_image_needs_opt_rescan(
                                     view,
                                     closed_groups.as_slice(),
                                     &tier_table,
@@ -893,66 +893,66 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     let row = g.code();
                                     base_keys.insert(row.symbol.0, row.key.0.0);
                                 }
-                                let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-                                let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                                let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                                let mut opt_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
                                 let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                 for g in closed_groups.iter() {
                                     let row = g.code();
-                                    if pre_sota.contains_key(&row.symbol.0) {
+                                    if pre_opt.contains_key(&row.symbol.0) {
                                         continue;
                                     }
-                                    match load_sota_cas_for_machine_with_deps(
+                                    match load_opt_cas_for_machine_with_deps(
                                         lent,
                                         row.symbol.0,
                                         row.key.0.0,
                                         builder.isa,
                                         machine.features,
                                         |s| base_keys.get(s).copied(),
-                                        &mut pre_sota_cas_keys,
+                                        &mut pre_opt_cas_keys,
                                         alloc,
                                     ) {
-                                        Ok(Some((p, r, sota_bytes))) => {
-                                            if let Some(values) = resolve_sota_values_slice(
+                                        Ok(Some((p, r, opt_bytes))) => {
+                                            if let Some(values) = resolve_opt_values_slice(
                                                 &mut lazy,
                                                 row.symbol.0,
-                                                sota_bytes,
+                                                opt_bytes,
                                                 frame,
                                                 &mut val_scratch,
                                             ) {
-                                                let rec_id = blaze_blake3::hash(sota_bytes);
-                                                pre_sota_cas_keys.push((p, r));
-                                                sota_sig_entries.push((row.symbol.0, rec_id));
-                                                pre_sota.insert(
+                                                let rec_id = blaze_blake3::hash(opt_bytes);
+                                                pre_opt_cas_keys.push((p, r));
+                                                opt_sig_entries.push((row.symbol.0, rec_id));
+                                                pre_opt.insert(
                                                     row.symbol.0,
-                                                    SotaOverride {
+                                                    OptOverride {
                                                         record_id: rec_id,
-                                                        code_bytes: sota_bytes,
+                                                        code_bytes: opt_bytes,
                                                         values,
                                                     },
                                                 );
                                             }
                                         }
                                         Ok(None) => {}
-                                        Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                                        Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
                                     }
                                 }
-                                let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
-                                let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
-                                let sota_changed = existing_view.is_none_or(|v| {
-                                    new_sota_count > 0
-                                        && (v.header.sota_slot_count != new_sota_count
-                                            || v.header.sota_digest != new_sota_digest)
+                                let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
+                                let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
+                                let opt_changed = existing_view.is_none_or(|v| {
+                                    new_opt_count > 0
+                                        && (v.header.opt_slot_count != new_opt_count
+                                            || v.header.opt_digest != new_opt_digest)
                                 });
-                                if existing_view.is_none() || sota_changed {
+                                if existing_view.is_none() || opt_changed {
                                     let (img_front, img_store) = lazy.image_sources();
-                                    let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
+                                    let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
                                     let mut img_buf = Vec::new_in(alloc);
-                                    match crate::boot_image::build_from_today_groups_with_sota(
+                                    match crate::boot_image::build_from_today_groups_with_opt(
                                         fresh_head,
                                         closed_groups.as_slice(),
                                         img_front,
                                         img_store,
-                                        sota_arg,
+                                        opt_arg,
                                         None,
                                         geom,
                                         true,
@@ -1167,9 +1167,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let arg0 = overrides.arg0.unwrap_or(package);
     let started = run_loop::Launch { launcher: launcher_path, arg0, args: launch.args, env: &vars, dir: WORKING_DIR };
     // 5. The loop, in the span that names its one exempt wait; today's list placed first.
-    // Non-comptime runs opt into background SOTA tier-up (`TierUpDown::Enable` appended after
+    // Non-comptime runs opt into background opt tier-up (`TierUpDown::Enable` appended after
     // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
-    let mut sota_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
+    let mut opt_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
     let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
     let mut pending_dep_bzir: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
@@ -1240,7 +1240,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 &mut startup_spec_jobs,
                 &mut tier_table,
                 &brand_alloc,
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 &mut pending_typed_batches,
                 &mut pending_dep_bzir,
@@ -1259,11 +1259,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let _post_span = cx.span("program_run: post_boot_image");
     let tally = lazy.tally();
     let start_tally = needs.start_tally(lazy.built(), listed);
-    let sota_hits = u32::try_from(
-        tier_table.loaded_sota_len().saturating_add(lazy.image_sources().0.loaded_sota_count()),
+    let opt_hits = u32::try_from(
+        tier_table.loaded_opt_len().saturating_add(lazy.image_sources().0.loaded_opt_count()),
     )
     .unwrap_or(u32::MAX);
-    let sota_promoted = u32::try_from(tier_table.promoted_len()).unwrap_or(u32::MAX);
+    let opt_promoted = u32::try_from(tier_table.promoted_len()).unwrap_or(u32::MAX);
     *counted = Some(run_parent::RunTally {
         codes: tally,
         start: start_tally,
@@ -1271,8 +1271,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walk: lazy.walk_counts(),
         telemetry: files,
         boot_image_hit: boot_image_path.is_some(),
-        sota_hits,
-        sota_promoted,
+        opt_hits,
+        opt_promoted,
         pre_front_ms,
         jit_loop_ms,
         post_boot_image_ms: 0,
@@ -1372,8 +1372,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         crate::run_fault::report(fault, &mut lazy, record)
     });
     // 100% warm hit fast path: when an existing `Held::Today` `BZBI01` slab was reused verbatim
-    // with zero newly resolved functions and zero newly SOTA-promoted functions, neither the start
-    // list nor the `BZBI01` slabs changed — skip re-encoding the start list, scanning 16k+ SOTA
+    // with zero newly resolved functions and zero newly opt-promoted functions, neither the start
+    // list nor the `BZBI01` slabs changed — skip re-encoding the start list, scanning 16k+ opt
     // CAS entries, and re-reading/rebuilding `full_key` and `closed_key` (retaining
     // `boot_image_keys` for GC rooting below).
     let warm_boot_unchanged = ran.is_ok()
@@ -1398,66 +1398,66 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && encoded_list.is_ok()
         && let Some(geom) = boot_geom
     {
-        let mut sota_overrides: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-        let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+        let mut opt_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+        let mut opt_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
         tier_table.for_each_promoted(|sym, prom| {
             if let Some(values) =
-                resolve_sota_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
+                resolve_opt_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
             {
-                sota_sig_entries.push((sym, prom.record_id));
-                sota_overrides.insert(
+                opt_sig_entries.push((sym, prom.record_id));
+                opt_overrides.insert(
                     sym,
-                    SotaOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values },
+                    OptOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values },
                 );
             }
         });
         for group in needs.first().groups() {
             let sym = group.code.symbol.0;
-            if sota_overrides.contains_key(&sym) {
+            if opt_overrides.contains_key(&sym) {
                 continue;
             }
-            match load_sota_cas_for_machine_with_deps(
+            match load_opt_cas_for_machine_with_deps(
                 lent,
                 sym,
                 group.code.key.0.0,
                 builder.isa,
                 machine.features,
                 |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 alloc,
             ) {
-                Ok(Some((ptr, rec, sota_bytes))) => {
+                Ok(Some((ptr, rec, opt_bytes))) => {
                     if let Some(values) =
-                        resolve_sota_values_slice(&mut lazy, sym, sota_bytes, frame, &mut val_scratch)
+                        resolve_opt_values_slice(&mut lazy, sym, opt_bytes, frame, &mut val_scratch)
                     {
-                        let rec_id = blaze_blake3::hash(sota_bytes);
-                        sota_cas_keys.push((ptr, rec));
-                        sota_sig_entries.push((sym, rec_id));
-                        sota_overrides.insert(
+                        let rec_id = blaze_blake3::hash(opt_bytes);
+                        opt_cas_keys.push((ptr, rec));
+                        opt_sig_entries.push((sym, rec_id));
+                        opt_overrides.insert(
                             sym,
-                            SotaOverride { record_id: rec_id, code_bytes: sota_bytes, values },
+                            OptOverride { record_id: rec_id, code_bytes: opt_bytes, values },
                         );
                     }
                 }
                 Ok(None) => {}
-                Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
             }
         }
         let (img_front, img_store) = lazy.image_sources();
-        let has_sota = !sota_overrides.is_empty();
-        let sota_arg = has_sota.then_some(&sota_overrides);
+        let has_opt = !opt_overrides.is_empty();
+        let opt_arg = has_opt.then_some(&opt_overrides);
         let mut all_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
         tier_table.for_each_no_tierup(|sym| {
-            if !sota_overrides.contains_key(&sym) {
+            if !opt_overrides.contains_key(&sym) {
                 all_no_tierup.insert(sym, ());
             }
         });
         let no_tierup_arg = (!all_no_tierup.is_empty()).then_some(&all_no_tierup);
         let has_new_no_tierup = tier_table.has_newly_no_tierup();
-        let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
-        let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
-        // 1. Full `Held::Today` warm-boot image (preferring SOTA records over -O0 when available).
+        let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
+        let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
+        // 1. Full `Held::Today` warm-boot image (preferring opt records over -O0 when available).
         let full_key = crate::boot_image::ImageKey::full(
             &today.certificate,
             head,
@@ -1468,25 +1468,25 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         );
         match crate::boot_image::load_cas(lent, full_key) {
             Ok(Some((ptr, rec, existing))) => {
-                let existing_matches_sota = match crate::boot_image::ImageView::read(existing) {
+                let existing_matches_opt = match crate::boot_image::ImageView::read(existing) {
                     Ok(view) => {
-                        view.header.sota_slot_count == new_sota_count
-                            && view.header.sota_digest == new_sota_digest
+                        view.header.opt_slot_count == new_opt_count
+                            && view.header.opt_digest == new_opt_digest
                     }
                     Err(why) => {
                         bstd::error::ignored(why, Ignore::KeptAfterRun);
                         false
                     }
                 };
-                if (has_sota && !existing_matches_sota) || has_new_no_tierup {
+                if (has_opt && !existing_matches_opt) || has_new_no_tierup {
                     let mut img_buf = Vec::new_in(alloc);
                     let upgraded: Result<Option<(CasKey, CasKey)>, crate::boot_image::BootImageError> = (|| {
-                        if !crate::boot_image::build_from_groups_with_sota(
+                        if !crate::boot_image::build_from_groups_with_opt(
                             head,
                             needs.first().groups(),
                             img_front,
                             img_store,
-                            sota_arg,
+                            opt_arg,
                             no_tierup_arg,
                             geom,
                             false,
@@ -1526,12 +1526,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             Ok(None) => {
                 let mut img_buf = Vec::new_in(alloc);
                 let built: Result<Option<(CasKey, CasKey)>, crate::boot_image::BootImageError> = (|| {
-                    if !crate::boot_image::build_from_groups_with_sota(
+                    if !crate::boot_image::build_from_groups_with_opt(
                         head,
                         needs.first().groups(),
                         img_front,
                         img_store,
-                        sota_arg,
+                        opt_arg,
                         no_tierup_arg,
                         geom,
                         false,
@@ -1578,31 +1578,31 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             let mut closed_sig: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
                             for g in closed_groups.iter() {
                                 let sym = g.code().symbol.0;
-                                if let Some(ov) = sota_overrides.get(&sym) {
+                                if let Some(ov) = opt_overrides.get(&sym) {
                                     closed_sig.push((sym, ov.record_id));
                                 }
                             }
-                            let closed_sota_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
-                            let closed_sota_digest = sota_digest_of(&mut closed_sig);
+                            let closed_opt_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
+                            let closed_opt_digest = opt_digest_of(&mut closed_sig);
                             let existing_matches_closed = match crate::boot_image::ImageView::read(existing) {
                                 Ok(view) => {
-                                    view.header.sota_slot_count == closed_sota_count
-                                        && view.header.sota_digest == closed_sota_digest
+                                    view.header.opt_slot_count == closed_opt_count
+                                        && view.header.opt_digest == closed_opt_digest
                                 }
                                 Err(why) => {
                                     bstd::error::ignored(why, Ignore::KeptAfterRun);
                                     false
                                 }
                             };
-                            if (closed_sota_count > 0 && !existing_matches_closed) || has_new_no_tierup {
+                            if (closed_opt_count > 0 && !existing_matches_closed) || has_new_no_tierup {
                                 let mut img_buf = Vec::new_in(alloc);
                                 let upgraded: Result<Option<(CasKey, CasKey)>, crate::boot_image::BootImageError> = (|| {
-                                    if !crate::boot_image::build_from_today_groups_with_sota(
+                                    if !crate::boot_image::build_from_today_groups_with_opt(
                                         head,
                                         closed_groups.as_slice(),
                                         img_front,
                                         img_store,
-                                        sota_arg,
+                                        opt_arg,
                                         no_tierup_arg,
                                         geom,
                                         true,
@@ -1642,12 +1642,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         Ok(None) => {
                             let mut img_buf = Vec::new_in(alloc);
                             let built: Result<Option<(CasKey, CasKey)>, crate::boot_image::BootImageError> = (|| {
-                                if !crate::boot_image::build_from_today_groups_with_sota(
+                                if !crate::boot_image::build_from_today_groups_with_opt(
                                     head,
                                     closed_groups.as_slice(),
                                     img_front,
                                     img_store,
-                                    sota_arg,
+                                    opt_arg,
                                     no_tierup_arg,
                                     geom,
                                     true,
@@ -1672,27 +1672,27 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    // Collect any SOTA and captured BLZLIR02 CAS keys (plus actually-executed SOTA symbols for
+    // Collect any opt and captured BLZLIR02 CAS keys (plus actually-executed opt symbols for
     // weighted PGO — never polluting `BPG1` with unexecuted speculative publishes) before
     // dropping `lazy`.
-    lazy.image_sources().0.collect_loaded_sota_keys(&mut sota_cas_keys);
+    lazy.image_sources().0.collect_loaded_opt_keys(&mut opt_cas_keys);
     lazy.image_sources().0.collect_captured_blzlir_keys(&mut blzlir_cas_keys);
-    let mut first_need_sota: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
-    lazy.image_sources().0.collect_loaded_sota_symbols(&mut first_need_sota);
-    let mut hot_sota_symbols: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
-    for sym in first_need_sota {
+    let mut first_need_opt: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
+    lazy.image_sources().0.collect_loaded_opt_symbols(&mut first_need_opt);
+    let mut hot_opt_symbols: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
+    for sym in first_need_opt {
         if needs.is_executed(&sym) {
-            hot_sota_symbols.push(sym);
+            hot_opt_symbols.push(sym);
         }
     }
-    tier_table.for_each_loaded_sota(|sym| {
+    tier_table.for_each_loaded_opt(|sym| {
         if needs.is_executed(&sym) {
-            hot_sota_symbols.push(sym);
+            hot_opt_symbols.push(sym);
         }
     });
     tier_table.for_each_promoted(|sym, _| {
         if needs.is_executed(&sym) {
-            hot_sota_symbols.push(sym);
+            hot_opt_symbols.push(sym);
         }
     });
     // The walk is over: what the code store served and made is final (the program root's half).
@@ -1710,11 +1710,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.push(ptr);
         walked.push(rec);
     }
-    for &(ptr, rec) in pre_sota_cas_keys.iter() {
+    for &(ptr, rec) in pre_opt_cas_keys.iter() {
         walked.push(ptr);
         walked.push(rec);
     }
-    for &(ptr, rec) in sota_cas_keys.iter() {
+    for &(ptr, rec) in opt_cas_keys.iter() {
         walked.push(ptr);
         walked.push(rec);
     }
@@ -1788,9 +1788,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
     }
     if crate::store::TRUSTED_BUILDER {
-        // Root `Namespace::PUBLIC` SOTA code records under `tool.<toolchain>` so
+        // Root `Namespace::PUBLIC` opt code records under `tool.<toolchain>` so
         // `blaze store publish` bundles them for R2 fetch.
-        for &(ptr, rec) in sota_cas_keys.iter() {
+        for &(ptr, rec) in opt_cas_keys.iter() {
             toolchain_made.push(ptr);
             if rec != ptr {
                 toolchain_made.push(rec);
@@ -1829,13 +1829,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // the profile always records `{tally}`.
     let _ = tally;
     // Persist cross-run weighted `BPG1` PGO profile from real observed per-slot call counts
-    // (`observed_heat`) and SOTA-promoted / hot bodies (`JIT_HOT_BODY_WEIGHT`), rooting both the
+    // (`observed_heat`) and opt-promoted / hot bodies (`JIT_HOT_BODY_WEIGHT`), rooting both the
     // pointer and the record under the program's CAS root.
     // On a 100% warm hit with an existing `BPG1` record and no newly hot symbols, skip rewriting
     // `BPG1` while keeping both keys rooted under `walked`.
     if let Some(pgo_key) = overrides.pgo_key {
         let observed_new_hot =
-            tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD);
+            tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD);
         if warm_boot_unchanged
             && !observed_new_hot
             && let Some(rec_key) = existing_pgo_rec
@@ -1851,7 +1851,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 lent,
                 &pgo_key,
                 call_counts.as_slice(),
-                hot_sota_symbols.as_slice(),
+                hot_opt_symbols.as_slice(),
                 alloc,
             ) {
                 Ok(Some((ptr_key, rec_key))) => {
@@ -2027,28 +2027,31 @@ fn apply_blaze_grants<'e>(
 }
 
 /// Documented `caches.md` code-record pointer domain (`=blaze-ladder code record key`), tagged
-/// internally with [`SOTA_CODE_TAG`] so SOTA tier-up records never collide with `-O0` entries.
-const SOTA_CODE_KEY_DOMAIN: &str = "blaze-ladder code record key 1";
+/// internally with [`OPT_CODE_TAG`] so opt tier-up records never collide with `-O0` entries.
+const OPT_CODE_KEY_DOMAIN: &str = "blaze-ladder code record key 1";
 /// Documented `caches.md` code-record payload domain (`=blaze-ladder code`), shared from `blaze-ladder`.
-const SOTA_CODE_REC_DOMAIN: &str = blaze_ladder::place::CODE_DOMAIN;
-/// Disambiguating tag inside [`sota_ptr_key`] so SOTA tier-up pointers stay disjoint from `-O0`
-/// (v2 invalidates pre-fix SOTA records whose `BuildSink::Lir` skipped `PolyReusePlan`).
-const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v2";
-/// Disambiguating tag inside [`sota_ptr_key_with_inlined`] for SOTA records that spliced one or
-/// more cross-function `BLZLIR02` callees (Rule 21: disjoint from non-inlined records and covers
-/// every inlined callee's `(symbol, blzlir_digest)`).
-const SOTA_INLINED_CODE_TAG: &[u8] = b"sota-tier-up-v2-inlined";
-/// CAS pointer domain mapping `(symbol, base_code_key, isa, features)` to a tiny `BZS1` manifest
+const OPT_CODE_REC_DOMAIN: &str = blaze_ladder::place::CODE_DOMAIN;
+/// Disambiguating tag inside [`opt_ptr_key`] so opt tier-up pointers stay disjoint from `-O0`
+/// (wire/R2-CAS tag preserved for published std/bstd compatibility).
+const OPT_CODE_TAG: &[u8] = b"sota-tier-up-v2";
+/// Disambiguating tag inside [`opt_ptr_key_with_inlined`] for opt records that spliced one or
+/// more cross-function `BLZLIR02` callees (wire/R2-CAS tag preserved for published std/bstd
+/// compatibility; Rule 21: disjoint from non-inlined records and covers every inlined callee's
+/// `(symbol, blzlir_digest)`).
+const OPT_INLINED_CODE_TAG: &[u8] = b"sota-tier-up-v2-inlined";
+/// CAS pointer domain mapping `(symbol, base_code_key, isa, features)` to a tiny `BZSI` manifest
 /// of `(callee_sym, callee_base_key, callee_blzlir_digest)` rows verified before serving an
-/// inlined SOTA `CodeRecord` (Rule 21: guarantees zero stale inlined bodies after a callee edit).
-const SOTA_DEPS_PTR_DOMAIN: &str = "blaze-cli sota inlined deps ptr 1";
-/// CAS payload domain for `BZS1` SOTA inline-dependency manifests.
-const SOTA_DEPS_REC_DOMAIN: &str = "blaze-cli sota inlined deps rec 1";
-/// Magic header for `BZSI` SOTA inline-dependency manifests.
-const SOTA_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZSI";
-/// Explicit upper bound on inlined callee dependencies persisted per SOTA record (Rule 18).
-const MAX_SOTA_INLINED_DEPS: usize = 256;
-/// Maximum direct callees probed from CAS per Tier-1 SOTA dispatch to warm [`BlzlirBodyCache`] (Rule 18).
+/// inlined opt `CodeRecord` (wire/CAS domain preserved for published/cache compatibility; see
+/// `docs/plan/design/caches.md`; Rule 21: guarantees zero stale inlined bodies after a callee edit).
+const OPT_DEPS_PTR_DOMAIN: &str = "blaze-cli sota inlined deps ptr 1";
+/// CAS payload domain for `BZSI` opt inline-dependency manifests (wire/CAS domain preserved for
+/// published/cache compatibility; see `docs/plan/design/caches.md`).
+const OPT_DEPS_REC_DOMAIN: &str = "blaze-cli sota inlined deps rec 1";
+/// Magic header for `BZSI` opt inline-dependency manifests.
+const OPT_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZSI";
+/// Explicit upper bound on inlined callee dependencies persisted per opt record (Rule 18).
+const MAX_OPT_INLINED_DEPS: usize = 256;
+/// Maximum direct callees probed from CAS per Tier-1 opt dispatch to warm [`BlzlirBodyCache`] (Rule 18).
 const MAX_TIER1_CALLEE_PROBES: usize = 32;
 /// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
 /// persisted `BLZLIR02` record so warm `BZBI01` runs hit `BLZLIR02` in O(1) with zero front-end work.
@@ -2094,7 +2097,7 @@ fn load_blzlir_by_base_key<'m, D: Driver>(
         Ok(Some(rec)) => rec,
         Ok(None) => return None,
         Err(why) => {
-            bstd::error::ignored(why, Ignore::OptionalSotaCas);
+            bstd::error::ignored(why, Ignore::OptionalOptCas);
             return None;
         }
     };
@@ -2102,7 +2105,7 @@ fn load_blzlir_by_base_key<'m, D: Driver>(
         Ok(Some(held)) => held,
         Ok(None) => return None,
         Err(why) => {
-            bstd::error::ignored(why, Ignore::OptionalSotaCas);
+            bstd::error::ignored(why, Ignore::OptionalOptCas);
             return None;
         }
     };
@@ -2110,9 +2113,9 @@ fn load_blzlir_by_base_key<'m, D: Driver>(
 }
 
 /// Portable baseline [`ExportLtoMachine`] for `isa` (no M4-only extensions like SME/SME2/CSSC/SHA3)
-/// so `TRUSTED_BUILDER` publishes `Namespace::PUBLIC` SOTA records usable on every machine of the
-/// target OS/ISA without SIGILL, while developer machines still hit them via [`load_sota_cas_for_machine`].
-pub(crate) fn portable_sota_machine(isa: Isa) -> ExportLtoMachine {
+/// so `TRUSTED_BUILDER` publishes `Namespace::PUBLIC` opt records usable on every machine of the
+/// target OS/ISA without SIGILL, while developer machines still hit them via [`load_opt_cas_for_machine`].
+pub(crate) fn portable_opt_machine(isa: Isa) -> ExportLtoMachine {
     let mut machine = export_machine(isa);
     machine.features = (if isa.lse { ExportLtoMachine::LSE } else { 0 })
         | (if isa.os == Os::MacOs { ExportLtoMachine::DOTPROD | ExportLtoMachine::CRC32 } else { 0 });
@@ -2120,10 +2123,10 @@ pub(crate) fn portable_sota_machine(isa: Isa) -> ExportLtoMachine {
 }
 
 /// Wraps a [`Front`] to:
-/// 1. Serve CAS-cached SOTA `CodeRecord`s on first `Need` BEFORE falling back to `-O0` baseline
-///    entries (`Front::sota_record_for`), keeping crash trap decoding working (`Front::read_sota_record`);
+/// 1. Serve CAS-cached opt `CodeRecord`s on first `Need` BEFORE falling back to `-O0` baseline
+///    entries (`Front::opt_record_for`), keeping crash trap decoding working (`Front::read_opt_record`);
 /// 2. Persist side-car `BLZLIR02` captured during `Up::Need` / prefetch compilation into CAS under
-///    both `built_lir_cache_key` and `blzlir_base_ptr_key` so background SOTA tier-up hits in O(1)
+///    both `built_lir_cache_key` and `blzlir_base_ptr_key` so background opt tier-up hits in O(1)
 ///    with zero front-end work.
 struct TierUpFront<'a, 'l, F, D: Driver> {
     inner: F,
@@ -2133,9 +2136,9 @@ struct TierUpFront<'a, 'l, F, D: Driver> {
     producer: [u8; 32],
     blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
     captured_blzlir_keys: RefCell<AVec<'a, CasKey>>,
-    loaded_sota_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
-    loaded_sota_keys: RefCell<AVec<'a, (CasKey, CasKey)>>,
-    loaded_sota_symbols: RefCell<ByHash<[u8; 32], (), Alloc<'a>>>,
+    loaded_opt_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
+    loaded_opt_keys: RefCell<AVec<'a, (CasKey, CasKey)>>,
+    loaded_opt_symbols: RefCell<ByHash<[u8; 32], (), Alloc<'a>>>,
 }
 
 impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
@@ -2155,9 +2158,9 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
             producer,
             blzlir_keys: RefCell::new(ByHash::new_in(alloc)),
             captured_blzlir_keys: RefCell::new(Vec::new_in(alloc)),
-            loaded_sota_records: RefCell::new(ByHash::new_in(alloc)),
-            loaded_sota_keys: RefCell::new(Vec::new_in(alloc)),
-            loaded_sota_symbols: RefCell::new(ByHash::new_in(alloc)),
+            loaded_opt_records: RefCell::new(ByHash::new_in(alloc)),
+            loaded_opt_keys: RefCell::new(Vec::new_in(alloc)),
+            loaded_opt_symbols: RefCell::new(ByHash::new_in(alloc)),
         }
     }
 
@@ -2169,22 +2172,22 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         self.producer
     }
 
-    fn is_sota_served_on_first_need(&self, symbol: &[u8; 32]) -> bool {
-        self.loaded_sota_symbols.borrow().contains_key(symbol)
+    fn is_opt_served_on_first_need(&self, symbol: &[u8; 32]) -> bool {
+        self.loaded_opt_symbols.borrow().contains_key(symbol)
     }
 
-    fn loaded_sota_count(&self) -> usize {
-        self.loaded_sota_symbols.borrow().len()
+    fn loaded_opt_count(&self) -> usize {
+        self.loaded_opt_symbols.borrow().len()
     }
 
-    fn collect_loaded_sota_keys(&self, out: &mut Vec<(CasKey, CasKey), Alloc<'_>>) {
-        for &pair in self.loaded_sota_keys.borrow().iter() {
+    fn collect_loaded_opt_keys(&self, out: &mut Vec<(CasKey, CasKey), Alloc<'_>>) {
+        for &pair in self.loaded_opt_keys.borrow().iter() {
             out.push(pair);
         }
     }
 
-    fn collect_loaded_sota_symbols(&self, out: &mut Vec<[u8; 32], Alloc<'_>>) {
-        for &sym in self.loaded_sota_symbols.borrow().keys() {
+    fn collect_loaded_opt_symbols(&self, out: &mut Vec<[u8; 32], Alloc<'_>>) {
+        for &sym in self.loaded_opt_symbols.borrow().keys() {
             out.push(sym);
         }
     }
@@ -2207,10 +2210,10 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
                 let base_ptr = blzlir_base_ptr_key(symbol.0, base_key, self.producer, self.isa, self.machine.features);
                 match self.lent.point(tag, &base_ptr, &cas_key) {
                     Ok(_) => self.captured_blzlir_keys.borrow_mut().push(base_ptr),
-                    Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                    Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
                 }
             }
-            Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+            Err(why) => bstd::error::ignored(why, Ignore::OptionalOptCas),
         }
     }
 }
@@ -2286,7 +2289,7 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         builder: &Builder,
     ) {
         // Cold Tier-0 compiles do NOT eagerly deep-clone/encode/persist `BLZLIR02` into CAS:
-        // Tier-1 SOTA workers lower LIR on demand ONLY for hot functions promoted past
+        // Tier-1 opt workers lower LIR on demand ONLY for hot functions promoted past
         // `TIER_UP_CALL_THRESHOLD` (or proactive PGO), persisting `BLZLIR02` once there.
         self.inner.record_made(maker, ids, symbol, tabled, name, entry, under, builder);
     }
@@ -2311,32 +2314,32 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         self.inner.build_blzlir(maker, grant, tabled, name, machine, out)
     }
 
-    fn sota_record_for(&mut self, symbol: WireSymbol, base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
-        match load_sota_cas_for_machine(
+    fn opt_record_for(&mut self, symbol: WireSymbol, base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
+        match load_opt_cas_for_machine(
             self.lent,
             symbol.0,
             base_key.0.0,
             self.isa,
             self.machine.features,
         ) {
-            Ok(Some((ptr, rec, sota_bytes))) if CodeView::read(sota_bytes).is_ok() => {
-                let rec_id = blaze_blake3::hash(sota_bytes);
-                self.loaded_sota_records.borrow_mut().insert(rec_id, sota_bytes);
-                self.loaded_sota_keys.borrow_mut().push((ptr, rec));
-                self.loaded_sota_symbols.borrow_mut().insert(symbol.0, ());
-                out.extend_from_slice(sota_bytes);
+            Ok(Some((ptr, rec, opt_bytes))) if CodeView::read(opt_bytes).is_ok() => {
+                let rec_id = blaze_blake3::hash(opt_bytes);
+                self.loaded_opt_records.borrow_mut().insert(rec_id, opt_bytes);
+                self.loaded_opt_keys.borrow_mut().push((ptr, rec));
+                self.loaded_opt_symbols.borrow_mut().insert(symbol.0, ());
+                out.extend_from_slice(opt_bytes);
                 true
             }
             Ok(_) => false,
             Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                bstd::error::ignored(why, Ignore::OptionalOptCas);
                 false
             }
         }
     }
 
-    fn read_sota_record(&self, record: &blaze_launch::wire::RecordId, into: &mut bstd::mem::Bytes<'_>) -> bool {
-        let map = self.loaded_sota_records.borrow();
+    fn read_opt_record(&self, record: &blaze_launch::wire::RecordId, into: &mut bstd::mem::Bytes<'_>) -> bool {
+        let map = self.loaded_opt_records.borrow();
         if let Some(&bytes) = map.get(&record.0) {
             into.clear();
             return into.try_extend(bytes).is_ok();
@@ -2379,21 +2382,21 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
     }
 }
 
-/// Hard bound on draining already-dispatched in-flight Tier-1 SOTA compiles after the child
+/// Hard bound on draining already-dispatched in-flight Tier-1 opt compiles after the child
 /// exits (Rule 18). Zero time is spent when `tier_up_in_flight == 0` (e.g. 100%-warm runs).
 const POST_EXIT_TIER_UP_DRAIN: Duration = Duration::from_millis(250);
 
-/// Resolves late-bound `core::panic::Location` source-position values for a SOTA `CodeRecord`
-/// into `out` via `lazy.resolve_sota_positions`. Returns `true` immediately with `out` empty when
-/// `view.positions() == 0` (zero `names()` work); returns `false` if `sota_bytes` is malformed or
+/// Resolves late-bound `core::panic::Location` source-position values for an opt `CodeRecord`
+/// into `out` via `lazy.resolve_opt_positions`. Returns `true` immediately with `out` empty when
+/// `view.positions() == 0` (zero `names()` work); returns `false` if `opt_bytes` is malformed or
 /// any position site cannot be resolved.
-fn resolve_sota_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
+fn resolve_opt_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     symbol: [u8; 32],
-    sota_bytes: &[u8],
+    opt_bytes: &[u8],
     out: &mut AVec<'_, u8>,
 ) -> bool {
-    let Ok(view) = CodeView::read(sota_bytes) else {
+    let Ok(view) = CodeView::read(opt_bytes) else {
         return false;
     };
     out.clear();
@@ -2404,7 +2407,7 @@ fn resolve_sota_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
     let Some(want_bytes) = count.checked_mul(4) else {
         return false;
     };
-    match lazy.resolve_sota_positions(symbol, sota_bytes, out) {
+    match lazy.resolve_opt_positions(symbol, opt_bytes, out) {
         Ok(()) if out.len() == want_bytes => true,
         Ok(()) => {
             out.clear();
@@ -2412,22 +2415,22 @@ fn resolve_sota_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
         }
         Err(why) => {
             out.clear();
-            bstd::error::ignored(why, Ignore::OptionalSotaCas);
+            bstd::error::ignored(why, Ignore::OptionalOptCas);
             false
         }
     }
 }
 
-/// Like [`resolve_sota_values_in`], copying non-empty resolved position bytes into `frame` so
-/// `SotaOverride.values` borrows cleanly from the command's arena.
-fn resolve_sota_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
+/// Like [`resolve_opt_values_in`], copying non-empty resolved position bytes into `frame` so
+/// `OptOverride.values` borrows cleanly from the command's arena.
+fn resolve_opt_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     symbol: [u8; 32],
-    sota_bytes: &[u8],
+    opt_bytes: &[u8],
     frame: &'f Frame,
     scratch: &mut AVec<'_, u8>,
 ) -> Option<&'f [u8]> {
-    if !resolve_sota_values_in(lazy, symbol, sota_bytes, scratch) {
+    if !resolve_opt_values_in(lazy, symbol, opt_bytes, scratch) {
         return None;
     }
     if scratch.is_empty() {
@@ -2440,15 +2443,15 @@ fn resolve_sota_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
 bstd::packed_flags! {
     /// Per-symbol tiering and execution flags packed into 1 byte per row of [`SymbolTierTable`].
     struct SymbolTierFlags: u8 {
-        /// Loaded at SOTA tier from `BZBI01` warm-boot slab.
-        LOADED_SOTA,
+        /// Loaded at opt tier from `BZBI01` warm-boot slab.
+        LOADED_OPT,
         /// Loaded with `SLOT_FLAG_NO_TIERUP` from `BZBI01` warm-boot slab.
         LOADED_NO_TIERUP,
         /// Newly found non-tierable or byte-identical to `-O0` during this run.
         NEWLY_NO_TIERUP,
-        /// SOTA output verified byte-identical to the currently published `-O0` record.
-        SOTA_VERIFIED_IDENTICAL,
-        /// Has a promoted SOTA payload in `SymbolTierTable::promoted`.
+        /// opt output verified byte-identical to the currently published `-O0` record.
+        OPT_VERIFIED_IDENTICAL,
+        /// Has a promoted opt payload in `SymbolTierTable::promoted`.
         HAS_PROMOTED,
         /// Observed executed by the child (`TierUpUp::Heat` with `calls > 0` or `TierUpUp::Request`).
         EXECUTED,
@@ -2470,25 +2473,25 @@ bstd::soa::soa! {
 }
 
 /// Zero-stored-allocator SoA table collapsing all 6 parallel `[u8; 32]` per-symbol tiering/PGO
-/// maps (`pgo_weights`, `loaded_sota_symbols`, `loaded_no_tierup_symbols`, `promoted_sota`,
-/// `newly_no_tierup`, `observed_heat`, plus `sota_verified_identical`) into ONE branded SwissTable
-/// index + packed SoA column slab + sparse `SotaPromoted` array (`DropWith`, Rule 11).
+/// maps (`pgo_weights`, `loaded_opt_symbols`, `loaded_no_tierup_symbols`, `promoted_opt`,
+/// `newly_no_tierup`, `observed_heat`, plus `opt_verified_identical`) into ONE branded SwissTable
+/// index + packed SoA column slab + sparse `OptPromoted` array (`DropWith`, Rule 11).
 #[blaze::linear]
 struct SymbolTierTable<'id, 't> {
     index: UnmanagedMap<'id, [u8; 32], u32, BuildKeyHasher>,
     cols: SymbolTierCols<'id>,
-    promoted: UnmanagedVec<'id, SotaPromoted<'t>>,
+    promoted: UnmanagedVec<'id, OptPromoted<'t>>,
     pgo_count: u32,
-    loaded_sota_count: u32,
+    loaded_opt_count: u32,
     newly_no_tierup_count: u32,
 }
 
 impl<'id, 't> SymbolTierTable<'id, 't> {
     const SKIP_TIERUP_MASK: SymbolTierFlags = SymbolTierFlags::from_bits(
-        SymbolTierFlags::LOADED_SOTA.bits()
+        SymbolTierFlags::LOADED_OPT.bits()
             | SymbolTierFlags::LOADED_NO_TIERUP.bits()
             | SymbolTierFlags::NEWLY_NO_TIERUP.bits()
-            | SymbolTierFlags::SOTA_VERIFIED_IDENTICAL.bits()
+            | SymbolTierFlags::OPT_VERIFIED_IDENTICAL.bits()
             | SymbolTierFlags::HAS_PROMOTED.bits(),
     );
 
@@ -2498,7 +2501,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             cols: SymbolTierCols::new(),
             promoted: UnmanagedVec::new(),
             pgo_count: 0,
-            loaded_sota_count: 0,
+            loaded_opt_count: 0,
             newly_no_tierup_count: 0,
         }
     }
@@ -2555,18 +2558,18 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         self.row_of(sym).map_or(0, |r| self.cols.pgo_weights()[r])
     }
 
-    fn mark_loaded_sota<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
+    fn mark_loaded_opt<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
         let row = self.ensure_row(alloc, sym);
         let flags = &mut self.cols.flags_mut()[row];
-        if (*flags & SymbolTierFlags::LOADED_SOTA).is_empty() {
-            *flags |= SymbolTierFlags::LOADED_SOTA;
-            self.loaded_sota_count = self.loaded_sota_count.saturating_add(1);
+        if (*flags & SymbolTierFlags::LOADED_OPT).is_empty() {
+            *flags |= SymbolTierFlags::LOADED_OPT;
+            self.loaded_opt_count = self.loaded_opt_count.saturating_add(1);
         }
     }
 
     #[inline]
-    fn loaded_sota_len(&self) -> usize {
-        self.loaded_sota_count as usize
+    fn loaded_opt_len(&self) -> usize {
+        self.loaded_opt_count as usize
     }
 
     fn mark_loaded_no_tierup<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
@@ -2588,13 +2591,13 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         self.newly_no_tierup_count > 0
     }
 
-    fn mark_sota_verified_identical<A: Allocator>(
+    fn mark_opt_verified_identical<A: Allocator>(
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
         sym: [u8; 32],
     ) {
         let row = self.ensure_row(alloc, sym);
-        self.cols.flags_mut()[row] |= SymbolTierFlags::SOTA_VERIFIED_IDENTICAL;
+        self.cols.flags_mut()[row] |= SymbolTierFlags::OPT_VERIFIED_IDENTICAL;
     }
 
     #[inline]
@@ -2607,12 +2610,12 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
         sym: [u8; 32],
-        prom: SotaPromoted<'t>,
+        prom: OptPromoted<'t>,
     ) {
         let row = self.ensure_row(alloc, sym);
         let pidx = self.cols.promoted_indices()[row];
         if pidx == PROMOTED_NONE {
-            let new_idx = u32::try_from(self.promoted.len()).expect("promoted SOTA index fits u32");
+            let new_idx = u32::try_from(self.promoted.len()).expect("promoted opt index fits u32");
             self.promoted.push(alloc, prom);
             self.cols.promoted_indices_mut()[row] = new_idx;
             self.cols.flags_mut()[row] |= SymbolTierFlags::HAS_PROMOTED;
@@ -2622,7 +2625,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     }
 
     #[inline]
-    fn promoted_of(&self, sym: &[u8; 32]) -> Option<SotaPromoted<'t>> {
+    fn promoted_of(&self, sym: &[u8; 32]) -> Option<OptPromoted<'t>> {
         let row = self.row_of(sym)?;
         let pidx = self.cols.promoted_indices()[row];
         (pidx != PROMOTED_NONE).then(|| self.promoted.as_slice()[pidx as usize])
@@ -2679,7 +2682,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         false
     }
 
-    fn for_each_promoted(&self, mut f: impl FnMut([u8; 32], SotaPromoted<'t>)) {
+    fn for_each_promoted(&self, mut f: impl FnMut([u8; 32], OptPromoted<'t>)) {
         let syms = self.cols.symbols();
         let pidxs = self.cols.promoted_indices();
         let proms = self.promoted.as_slice();
@@ -2702,11 +2705,11 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         }
     }
 
-    fn for_each_loaded_sota(&self, mut f: impl FnMut([u8; 32])) {
+    fn for_each_loaded_opt(&self, mut f: impl FnMut([u8; 32])) {
         let syms = self.cols.symbols();
         let flags = self.cols.flags();
         for i in 0..self.cols.len() {
-            if !(flags[i] & SymbolTierFlags::LOADED_SOTA).is_empty() {
+            if !(flags[i] & SymbolTierFlags::LOADED_OPT).is_empty() {
                 f(syms[i]);
             }
         }
@@ -2757,7 +2760,7 @@ impl PgoWeights for SymbolTierTable<'_, '_> {
     }
 }
 
-/// Records symbols whose `BZBI01` v2 slot carries [`SLOT_FLAG_SOTA`] or [`SLOT_FLAG_NO_TIERUP`]
+/// Records symbols whose `BZBI01` v2 slot carries [`SLOT_FLAG_OPT`] or [`SLOT_FLAG_NO_TIERUP`]
 /// into `tier_table` so redundant tier-up requests and front-end boots are skipped in O(N) without
 /// hashing `-O0` records.
 fn record_loaded_slot_flags<'id, A: Allocator>(
@@ -2767,18 +2770,18 @@ fn record_loaded_slot_flags<'id, A: Allocator>(
 ) {
     for i in 0..view.slot_count() {
         let entry = view.slot(i);
-        if (entry.flags & SLOT_FLAG_SOTA) != 0 {
-            tier_table.mark_loaded_sota(brand_alloc, entry.symbol);
+        if (entry.flags & SLOT_FLAG_OPT) != 0 {
+            tier_table.mark_loaded_opt(brand_alloc, entry.symbol);
         } else if (entry.flags & SLOT_FLAG_NO_TIERUP) != 0 {
             tier_table.mark_loaded_no_tierup(brand_alloc, entry.symbol);
         }
     }
 }
 
-/// Checks whether a `BZBI01` warm-boot slab is missing a newly available CAS SOTA record for any
-/// hot PGO symbol (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) in `groups`, using a single scan of
+/// Checks whether a `BZBI01` warm-boot slab is missing a newly available CAS opt record for any
+/// hot PGO symbol (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) in `groups`, using a single scan of
 /// `view` without allocating throwaway `[u8; 32]` hash maps.
-fn boot_image_needs_sota_rescan<'id, D: Driver>(
+fn boot_image_needs_opt_rescan<'id, D: Driver>(
     view: &crate::boot_image::ImageView<'_>,
     groups: &[crate::start_list::TodayGroup<'_>],
     tier_table: &SymbolTierTable<'id, '_>,
@@ -2798,7 +2801,7 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
         });
     for i in 0..view.slot_count() {
         let entry = view.slot(i);
-        if (entry.flags & (SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP)) != 0 {
+        if (entry.flags & (SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP)) != 0 {
             covered.insert(entry.symbol);
         }
     }
@@ -2811,11 +2814,11 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
     let mut ignored_roots: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     for group in groups.iter() {
         let row = group.code();
-        if tier_table.pgo_weight(&row.symbol.0) >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+        if tier_table.pgo_weight(&row.symbol.0) >= crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD
             && !covered.contains(&row.symbol.0)
         {
             ignored_roots.clear();
-            match load_sota_cas_for_machine_with_deps(
+            match load_opt_cas_for_machine_with_deps(
                 lent,
                 row.symbol.0,
                 row.key.0.0,
@@ -2827,17 +2830,17 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
             ) {
                 Ok(Some(_)) => return true,
                 Ok(None) => {}
-                Err(error) => bstd::error::ignored(error, Ignore::OptionalSotaCas),
+                Err(error) => bstd::error::ignored(error, Ignore::OptionalOptCas),
             }
         }
     }
     false
 }
 
-/// Deterministic, input-complete CAS key for a SOTA-tiered `CodeRecord` (Rule 21),
+/// Deterministic, input-complete CAS key for an opt-tiered `CodeRecord` (Rule 21),
 /// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
 /// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimized`.
-pub(crate) fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
+pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
     let os_byte: u8 = match isa.os {
         Os::MacOs => 1,
         Os::Linux => 2,
@@ -2846,10 +2849,10 @@ pub(crate) fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, 
         TierName::Reference => 0,
         TierName::Fast => 1,
         TierName::Optimized => 2,
-        TierName::Sota => 3,
+        TierName::Optimizer => 3,
     };
-    let mut h = Hasher::new(SOTA_CODE_KEY_DOMAIN);
-    h.part(SOTA_CODE_TAG);
+    let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
+    h.part(OPT_CODE_TAG);
     h.part(&symbol);
     h.part(&base_code_key);
     h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
@@ -2857,14 +2860,14 @@ pub(crate) fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, 
     CasKey(h.finish())
 }
 
-/// Rule 21 input-complete CAS key for a SOTA-tiered `CodeRecord` that spliced cross-function
+/// Rule 21 input-complete CAS key for an opt-tiered `CodeRecord` that spliced cross-function
 /// `inlined_callees` (`(callee_symbol, blzlir_digest)` pairs, sorted deterministically).
 ///
-/// When `inlined_callees.is_empty()`, returns the exact [`sota_ptr_key`] (preserving compatibility
-/// with non-inlined / R2-published `std` + `bstd` SOTA records). When non-empty, hashes
-/// [`SOTA_INLINED_CODE_TAG`] and every `(callee_symbol, blzlir_digest)` pair so any callee edit
+/// When `inlined_callees.is_empty()`, returns the exact [`opt_ptr_key`] (preserving compatibility
+/// with non-inlined / R2-published `std` + `bstd` opt records). When non-empty, hashes
+/// [`OPT_INLINED_CODE_TAG`] and every `(callee_symbol, blzlir_digest)` pair so any callee edit
 /// produces a strictly distinct CAS key.
-pub(crate) fn sota_ptr_key_with_inlined(
+pub(crate) fn opt_ptr_key_with_inlined(
     symbol: [u8; 32],
     base_code_key: [u8; 32],
     isa: Isa,
@@ -2872,7 +2875,7 @@ pub(crate) fn sota_ptr_key_with_inlined(
     inlined_callees: &[([u8; 32], [u8; 32])],
 ) -> CasKey {
     if inlined_callees.is_empty() {
-        return sota_ptr_key(symbol, base_code_key, isa, features);
+        return opt_ptr_key(symbol, base_code_key, isa, features);
     }
     let os_byte: u8 = match isa.os {
         Os::MacOs => 1,
@@ -2882,10 +2885,10 @@ pub(crate) fn sota_ptr_key_with_inlined(
         TierName::Reference => 0,
         TierName::Fast => 1,
         TierName::Optimized => 2,
-        TierName::Sota => 3,
+        TierName::Optimizer => 3,
     };
-    let mut h = Hasher::new(SOTA_CODE_KEY_DOMAIN);
-    h.part(SOTA_INLINED_CODE_TAG);
+    let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
+    h.part(OPT_INLINED_CODE_TAG);
     h.part(&symbol);
     h.part(&base_code_key);
     h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
@@ -2900,7 +2903,7 @@ pub(crate) fn sota_ptr_key_with_inlined(
 }
 
 /// CAS pointer key to the `BZS1` inline-dependency manifest for `(symbol, base_code_key, isa, features)`.
-pub(crate) fn sota_deps_ptr_key(
+pub(crate) fn opt_deps_ptr_key(
     symbol: [u8; 32],
     base_code_key: [u8; 32],
     isa: Isa,
@@ -2910,8 +2913,8 @@ pub(crate) fn sota_deps_ptr_key(
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let mut h = Hasher::new(SOTA_DEPS_PTR_DOMAIN);
-    h.part(SOTA_INLINED_CODE_TAG);
+    let mut h = Hasher::new(OPT_DEPS_PTR_DOMAIN);
+    h.part(OPT_INLINED_CODE_TAG);
     h.part(&symbol);
     h.part(&base_code_key);
     h.part(&[os_byte, u8::from(isa.lse)]);
@@ -2919,22 +2922,22 @@ pub(crate) fn sota_deps_ptr_key(
     CasKey(h.finish())
 }
 
-/// One verified cross-function callee dependency persisted in a `BZS1` SOTA inline-deps manifest.
+/// One verified cross-function callee dependency persisted in a `BZS1` opt inline-deps manifest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SotaInlinedDep {
+struct OptInlinedDep {
     callee_sym: [u8; 32],
     callee_base_key: [u8; 32],
     callee_lir_digest: [u8; 32],
 }
 
-fn encode_sota_inlined_deps_in<'a>(deps: &[SotaInlinedDep], alloc: Alloc<'a>) -> Option<AVec<'a, u8>> {
-    if deps.is_empty() || deps.len() > MAX_SOTA_INLINED_DEPS {
+fn encode_opt_inlined_deps_in<'a>(deps: &[OptInlinedDep], alloc: Alloc<'a>) -> Option<AVec<'a, u8>> {
+    if deps.is_empty() || deps.len() > MAX_OPT_INLINED_DEPS {
         return None;
     }
     let count = u32::try_from(deps.len()).ok()?;
     let total = 8usize.checked_add(deps.len().checked_mul(96)?)?;
     let mut out: AVec<'a, u8> = Vec::with_capacity_in(total, alloc);
-    out.extend_from_slice(&SOTA_INLINED_DEPS_MAGIC);
+    out.extend_from_slice(&OPT_INLINED_DEPS_MAGIC);
     out.extend_from_slice(&count.to_le_bytes());
     for d in deps {
         out.extend_from_slice(&d.callee_sym);
@@ -2944,19 +2947,19 @@ fn encode_sota_inlined_deps_in<'a>(deps: &[SotaInlinedDep], alloc: Alloc<'a>) ->
     Some(out)
 }
 
-fn decode_sota_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec<'a, SotaInlinedDep>> {
-    if bytes.len() < 8 || bytes[0..4] != SOTA_INLINED_DEPS_MAGIC {
+fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec<'a, OptInlinedDep>> {
+    if bytes.len() < 8 || bytes[0..4] != OPT_INLINED_DEPS_MAGIC {
         return None;
     }
     let count = usize::try_from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])).ok()?;
-    if count == 0 || count > MAX_SOTA_INLINED_DEPS {
+    if count == 0 || count > MAX_OPT_INLINED_DEPS {
         return None;
     }
     let expected = 8usize.checked_add(count.checked_mul(96)?)?;
     if bytes.len() != expected {
         return None;
     }
-    let mut out: AVec<'a, SotaInlinedDep> = Vec::with_capacity_in(count, alloc);
+    let mut out: AVec<'a, OptInlinedDep> = Vec::with_capacity_in(count, alloc);
     let mut cur = 8usize;
     for _ in 0..count {
         let mut callee_sym = [0u8; 32];
@@ -2966,16 +2969,16 @@ fn decode_sota_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVe
         callee_base_key.copy_from_slice(&bytes[cur + 32..cur + 64]);
         callee_lir_digest.copy_from_slice(&bytes[cur + 64..cur + 96]);
         cur += 96;
-        out.push(SotaInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+        out.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
     }
     Some(out)
 }
 
-/// Persists a SOTA `CodeRecord` into CAS, incorporating `inlined_callees` into the Rule 21 key
+/// Persists an opt `CodeRecord` into CAS, incorporating `inlined_callees` into the Rule 21 key
 /// and writing a verified `BZS1` dep-manifest whenever cross-function callees were spliced.
-/// Appends all persisted `(ptr, rec)` pairs to `sota_cas_keys` for GC rooting.
-#[expect(clippy::too_many_arguments, reason = "Rule 21 SOTA CAS save over lent, key inputs, inlined callees, base-key lookup, and root accumulator")]
-fn save_sota_cas_with_inlined<D: Driver>(
+/// Appends all persisted `(ptr, rec)` pairs to `opt_cas_keys` for GC rooting.
+#[expect(clippy::too_many_arguments, reason = "Rule 21 opt CAS save over lent, key inputs, inlined callees, base-key lookup, and root accumulator")]
+fn save_opt_cas_with_inlined<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     symbol: [u8; 32],
     base_key: [u8; 32],
@@ -2984,36 +2987,36 @@ fn save_sota_cas_with_inlined<D: Driver>(
     code_bytes: &[u8],
     inlined_callees: &[([u8; 32], [u8; 32])],
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
     alloc: Alloc<'_>,
 ) -> Result<(), LentError> {
     if inlined_callees.is_empty() {
-        let ptr = sota_ptr_key(symbol, base_key, isa, features);
-        let pair = save_sota_cas(lent, ptr, code_bytes)?;
-        sota_cas_keys.push(pair);
+        let ptr = opt_ptr_key(symbol, base_key, isa, features);
+        let pair = save_opt_cas(lent, ptr, code_bytes)?;
+        opt_cas_keys.push(pair);
         return Ok(());
     }
-    if inlined_callees.len() > MAX_SOTA_INLINED_DEPS {
+    if inlined_callees.len() > MAX_OPT_INLINED_DEPS {
         return Ok(());
     }
-    let mut deps: AVec<'_, SotaInlinedDep> = Vec::with_capacity_in(inlined_callees.len(), alloc);
+    let mut deps: AVec<'_, OptInlinedDep> = Vec::with_capacity_in(inlined_callees.len(), alloc);
     for &(callee_sym, callee_lir_digest) in inlined_callees {
         let Some(callee_base_key) = base_key_of(&callee_sym) else {
-            // Rule 21: never persist an inlined SOTA record without a verifiable base_key for
+            // Rule 21: never persist an inlined opt record without a verifiable base_key for
             // every spliced callee.
             return Ok(());
         };
-        deps.push(SotaInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+        deps.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
     }
-    let Some(manifest_bytes) = encode_sota_inlined_deps_in(deps.as_slice(), alloc) else {
+    let Some(manifest_bytes) = encode_opt_inlined_deps_in(deps.as_slice(), alloc) else {
         return Ok(());
     };
-    let inlined_ptr = sota_ptr_key_with_inlined(symbol, base_key, isa, features, inlined_callees);
-    let code_pair = save_sota_cas(lent, inlined_ptr, code_bytes)?;
-    sota_cas_keys.push(code_pair);
+    let inlined_ptr = opt_ptr_key_with_inlined(symbol, base_key, isa, features, inlined_callees);
+    let code_pair = save_opt_cas(lent, inlined_ptr, code_bytes)?;
+    opt_cas_keys.push(code_pair);
 
-    let deps_ptr = sota_deps_ptr_key(symbol, base_key, isa, features);
-    let deps_rec = CasKey(ContentId::of(SOTA_DEPS_REC_DOMAIN, manifest_bytes.as_slice()));
+    let deps_ptr = opt_deps_ptr_key(symbol, base_key, isa, features);
+    let deps_rec = CasKey(ContentId::of(OPT_DEPS_REC_DOMAIN, manifest_bytes.as_slice()));
     let tag = ReservedTag::Code.tag();
     let already = match lent.pointed(tag, &deps_ptr) {
         Ok(Some(cur)) => cur == deps_rec,
@@ -3024,26 +3027,26 @@ fn save_sota_cas_with_inlined<D: Driver>(
         lent.put(&deps_rec, Namespace::LOCAL, tag, manifest_bytes.as_slice())?;
         lent.point(tag, &deps_ptr, &deps_rec)?;
     }
-    sota_cas_keys.push((deps_ptr, deps_rec));
+    opt_cas_keys.push((deps_ptr, deps_rec));
     Ok(())
 }
 
-/// Loads a cached SOTA `CodeRecord` for `(symbol, base_code_key, isa, host_features)`, verifying
+/// Loads a cached opt `CodeRecord` for `(symbol, base_code_key, isa, host_features)`, verifying
 /// any `BZS1` cross-function inline-dependency manifest against `base_key_of` first (Rule 21:
 /// if ANY spliced callee's current `base_key` changed, returns `Ok(None)` so stale inlined machine
 /// code is NEVER served!).
-fn load_sota_cas_for_machine_with_deps<'m, D: Driver>(
+fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     symbol: [u8; 32],
     base_code_key: [u8; 32],
     isa: Isa,
     host_features: u64,
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
     alloc: Alloc<'_>,
 ) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
     let tag = ReservedTag::Code.tag();
-    let deps_ptr = sota_deps_ptr_key(symbol, base_code_key, isa, host_features);
+    let deps_ptr = opt_deps_ptr_key(symbol, base_code_key, isa, host_features);
     let deps_rec_opt = match lent.pointed(tag, &deps_ptr) {
         Ok(found) => found,
         Err(LentError::TargetGone { .. }) => None,
@@ -3052,36 +3055,36 @@ fn load_sota_cas_for_machine_with_deps<'m, D: Driver>(
     if let Some(deps_rec) = deps_rec_opt
         && let Some(held) = lent.get(&deps_rec)?
     {
-        let Some(deps) = decode_sota_inlined_deps_in(held.bytes, alloc) else {
+        let Some(deps) = decode_opt_inlined_deps_in(held.bytes, alloc) else {
             return Ok(None);
         };
         let mut pairs: AVec<'_, ([u8; 32], [u8; 32])> = Vec::with_capacity_in(deps.len(), alloc);
         for d in deps.iter() {
             if base_key_of(&d.callee_sym) != Some(d.callee_base_key) {
-                // Rule 21 invalidation: at least one inlined callee changed since this SOTA record
+                // Rule 21 invalidation: at least one inlined callee changed since this opt record
                 // was compiled -> refuse stale record and force fresh Tier-1 recompilation!
                 return Ok(None);
             }
             pairs.push((d.callee_sym, d.callee_lir_digest));
         }
         let inlined_ptr =
-            sota_ptr_key_with_inlined(symbol, base_code_key, isa, host_features, pairs.as_slice());
-        if let Some(hit) = load_sota_cas(lent, inlined_ptr)? {
-            sota_cas_keys.push((deps_ptr, deps_rec));
+            opt_ptr_key_with_inlined(symbol, base_code_key, isa, host_features, pairs.as_slice());
+        if let Some(hit) = load_opt_cas(lent, inlined_ptr)? {
+            opt_cas_keys.push((deps_ptr, deps_rec));
             return Ok(Some(hit));
         }
         return Ok(None);
     }
-    load_sota_cas_for_machine(lent, symbol, base_code_key, isa, host_features)
+    load_opt_cas_for_machine(lent, symbol, base_code_key, isa, host_features)
 }
 
-/// Looks up a previously cached SOTA `CodeRecord` in CAS under `ReservedTag::Code` and verifies
+/// Looks up a previously cached opt `CodeRecord` in CAS under `ReservedTag::Code` and verifies
 /// its `CodeView` header before returning `(ptr_key, rec_key, bytes)`.
 ///
 /// Supports BOTH direct `ReservedTag::Code` records stored at `ptr` (used for `Namespace::PUBLIC`
-/// R2-published `std` + `bstd` SOTA records, since `Lent::point` is `LOCAL`-only) and legacy
+/// R2-published `std` + `bstd` opt records, since `Lent::point` is `LOCAL`-only) and legacy
 /// `Namespace::LOCAL` pointer entries (`LentError::PointerTag`).
-pub(crate) fn load_sota_cas<'m, D: Driver>(
+pub(crate) fn load_opt_cas<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     ptr: CasKey,
 ) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
@@ -3111,33 +3114,33 @@ pub(crate) fn load_sota_cas<'m, D: Driver>(
     Ok(Some((ptr, rec, held.bytes)))
 }
 
-/// Looks up a SOTA `CodeRecord` in CAS for `(symbol, base_code_key, isa)`: tries exact
-/// `host_features` first, then falls back to [`portable_sota_machine`]`(isa).features` so
-/// developer machines (e.g. Apple M4) hit portable R2-fetched `std` + `bstd` SOTA records.
-pub(crate) fn load_sota_cas_for_machine<'m, D: Driver>(
+/// Looks up an opt `CodeRecord` in CAS for `(symbol, base_code_key, isa)`: tries exact
+/// `host_features` first, then falls back to [`portable_opt_machine`]`(isa).features` so
+/// developer machines (e.g. Apple M4) hit portable R2-fetched `std` + `bstd` opt records.
+pub(crate) fn load_opt_cas_for_machine<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     symbol: [u8; 32],
     base_code_key: [u8; 32],
     isa: Isa,
     host_features: u64,
 ) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
-    let host_ptr = sota_ptr_key(symbol, base_code_key, isa, host_features);
-    if let Some(hit) = load_sota_cas(lent, host_ptr)? {
+    let host_ptr = opt_ptr_key(symbol, base_code_key, isa, host_features);
+    if let Some(hit) = load_opt_cas(lent, host_ptr)? {
         return Ok(Some(hit));
     }
-    let portable = portable_sota_machine(isa).features;
+    let portable = portable_opt_machine(isa).features;
     if portable != host_features {
-        let port_ptr = sota_ptr_key(symbol, base_code_key, isa, portable);
-        if let Some(hit) = load_sota_cas(lent, port_ptr)? {
+        let port_ptr = opt_ptr_key(symbol, base_code_key, isa, portable);
+        if let Some(hit) = load_opt_cas(lent, port_ptr)? {
             return Ok(Some(hit));
         }
     }
     Ok(None)
 }
 
-/// Persists verified SOTA `CodeRecord` bytes directly at `ptr` in `Namespace::PUBLIC` under
+/// Persists verified opt `CodeRecord` bytes directly at `ptr` in `Namespace::PUBLIC` under
 /// `ReservedTag::Code` so `blaze store publish` bundles them for R2 fetch.
-pub(crate) fn save_sota_cas_public<D: Driver>(
+pub(crate) fn save_opt_cas_public<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
     code_bytes: &[u8],
@@ -3149,18 +3152,18 @@ pub(crate) fn save_sota_cas_public<D: Driver>(
     Ok((ptr, ptr))
 }
 
-/// Persists verified SOTA `CodeRecord` bytes into CAS under `ReservedTag::Code`: writes directly
+/// Persists verified opt `CodeRecord` bytes into CAS under `ReservedTag::Code`: writes directly
 /// into `Namespace::PUBLIC` when `TRUSTED_BUILDER` is set, and into `Namespace::LOCAL` otherwise.
 /// Returns `(ptr_key, rec_key)` for GC rooting.
-pub(crate) fn save_sota_cas<D: Driver>(
+pub(crate) fn save_opt_cas<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
     code_bytes: &[u8],
 ) -> Result<(CasKey, CasKey), LentError> {
     if crate::store::TRUSTED_BUILDER {
-        return save_sota_cas_public(lent, ptr, code_bytes);
+        return save_opt_cas_public(lent, ptr, code_bytes);
     }
-    let rec = CasKey(ContentId::of(SOTA_CODE_REC_DOMAIN, code_bytes));
+    let rec = CasKey(ContentId::of(OPT_CODE_REC_DOMAIN, code_bytes));
     let tag = ReservedTag::Code.tag();
     let already = match lent.pointed(tag, &ptr) {
         Ok(Some(cur)) => cur == rec,
@@ -3175,13 +3178,13 @@ pub(crate) fn save_sota_cas<D: Driver>(
 }
 
 #[derive(Clone, Copy)]
-struct SotaPromoted<'t> {
+struct OptPromoted<'t> {
     record_id: [u8; 32],
     code_bytes: &'t [u8],
 }
 
 /// Short socket poll tick whenever `JitScheduler::has_inflight()` is true so completed Tier-0
-/// compiles and Tier-1 SOTA promotions drain promptly with minimal latency.
+/// compiles and Tier-1 opt promotions drain promptly with minimal latency.
 const ACTIVE_POLL_TICK: Duration = Duration::from_millis(2);
 
 /// Maximum wall-clock execution duration a trapped child thread may wait for a single Tier-0
@@ -3226,19 +3229,19 @@ enum TierUpDispatch<'t> {
     },
 }
 
-/// Controls whether Tier-1 SOTA dispatch may wake a cold front end to run full MIR/LIR lowering
-/// (`TierUpDispatch::LowerAndOptimize`), or must restrict itself to O(1) CAS hits (`SOTA` and
+/// Controls whether Tier-1 opt dispatch may wake a cold front end to run full MIR/LIR lowering
+/// (`TierUpDispatch::LowerAndOptimize`), or must restrict itself to O(1) CAS hits (`opt` and
 /// `BLZLIR02` `FromCachedLir`) (Rules 60, 73, 86).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TierUpLoweringPolicy {
-    /// Zero-frontend policy for proactive PGO (startup and post-compile): serve SOTA CAS hits and
+    /// Zero-frontend policy for proactive PGO (startup and post-compile): serve opt CAS hits and
     /// `BLZLIR02` `FromCachedLir` hits only; never call `lazy.begin_blzlir_job(...)` and never
     /// mark CAS-absent symbols `no_tierup` so an actual runtime `TierUpUp::Request` can still
     /// promote them when the current invocation executes them hotly.
     CachedOnly,
     /// Full lowering policy for actual runtime `TierUpUp::Request` frames from the running child:
     /// falls through to `lazy.begin_blzlir_job(...)` -> `TierUpDispatch::LowerAndOptimize` when
-    /// neither SOTA nor `BLZLIR02` is in CAS.
+    /// neither opt nor `BLZLIR02` is in CAS.
     AllowFrontendLower,
 }
 
@@ -3266,7 +3269,7 @@ trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
     fn wake_pipe(&self) -> Option<&WakePipe> {
         None
     }
-    /// Optional shared bounded `BLZLIR02` body cache backing Tier-1 SOTA cross-function
+    /// Optional shared bounded `BLZLIR02` body cache backing Tier-1 opt cross-function
     /// `inline_guided_with_cache`.
     fn blzlir_cache(&self) -> Option<&BlzlirBodyCache> {
         None
@@ -3291,7 +3294,7 @@ where
     'h: 'b,
 {
     // Cold Tier-0 workers run with `lto_lir_mode: None` (no eager `EmitMode::Full` `BLZLIR02`
-    // deep-clone on every cold function); Tier-1 SOTA workers lower LIR on demand ONLY for hot
+    // deep-clone on every cold function); Tier-1 opt workers lower LIR on demand ONLY for hot
     // functions promoted past `TIER_UP_CALL_THRESHOLD` or proactive PGO.
     let source = RunCratesSource::new(
         pctx.root,
@@ -3738,7 +3741,7 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     tier_table: &mut SymbolTierTable<'id, 't>,
     brand_alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
     pending_dep_bzir: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
@@ -3800,7 +3803,7 @@ where
         let tier_up_inflight = base_jit_config.max_tier_up_inflight.max(MAX_INFLIGHT_TIERUP);
         // `Scope::must_overlap` reserves 1 worker for this coordinator thread, so at most
         // `scope.workers().saturating_sub(1)` Tier-0 + Tier-1 workers can overlap concurrently.
-        // Partition that budget upfront so Tier-1 SOTA workers are never starved by Tier-0 workers
+        // Partition that budget upfront so Tier-1 opt workers are never starved by Tier-0 workers
         // and `effective_compile_workers` stays exact even when `initial_pctx.is_none()`.
         let overlap_cap = scope.workers().saturating_sub(1);
         let (compile_want, tier_up_want) = if overlap_cap >= 2 && base_jit_config.tier_up_workers > 0 {
@@ -3918,20 +3921,20 @@ where
                     startup_spec_jobs,
                     tier_table,
                     brand_alloc,
-                    sota_cas_keys,
+                    opt_cas_keys,
                     blzlir_cas_keys,
                     live_reload.as_deref_mut().map(|s| (s, cx, err_stream)),
                     alloc,
                 );
                 split_driver.finish();
 
-                // Persist any SOTA / BLZLIR02 / worker typed-batch records finished while the child
+                // Persist any opt / BLZLIR02 / worker typed-batch records finished while the child
                 // was exiting before shutting down the pool so `BZBI01` and post-run roots keep them.
-                // When Tier-1 SOTA jobs were actually dispatched in flight (`tier_up_in_flight > 0`),
+                // When Tier-1 opt jobs were actually dispatched in flight (`tier_up_in_flight > 0`),
                 // close worker inboxes first and drain `tier_up_done` up to `POST_EXIT_TIER_UP_DRAIN`
-                // (250 ms, Rule 18 bounded; 0 ms on 100% warm runs) so short CLI runs persist SOTA,
+                // (250 ms, Rule 18 bounded; 0 ms on 100% warm runs) so short CLI runs persist opt,
                 // then cooperatively stop remaining workers via `join_and_drain` so NO completed
-                // SOTA or captured `BLZLIR02` outcome is ever discarded on shutdown.
+                // opt or captured `BLZLIR02` outcome is ever discarded on shutdown.
                 let mut remaining_tier_up = live_pool.tier_up_in_flight;
                 let pool_opt = live_pool.pool.take();
                 let cached_opt = live_pool.cached_lir_pool.take();
@@ -3948,7 +3951,7 @@ where
                             );
                         }
                         if let Some((record_id, code_bytes)) = done.compiled {
-                            if let Err(why) = save_sota_cas_with_inlined(
+                            if let Err(why) = save_opt_cas_with_inlined(
                                 lent,
                                 done.symbol,
                                 done.base_key,
@@ -3957,16 +3960,16 @@ where
                                 code_bytes,
                                 done.inlined_callees,
                                 |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-                                sota_cas_keys,
+                                opt_cas_keys,
                                 alloc,
                             ) {
-                                bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                                bstd::error::ignored(why, Ignore::OptionalOptCas);
                             }
                             if needs.published_record(&done.symbol) != Some(RecordId(record_id)) {
                                 tier_table.record_promoted(
                                     brand_alloc,
                                     done.symbol,
-                                    SotaPromoted { record_id, code_bytes },
+                                    OptPromoted { record_id, code_bytes },
                                 );
                             } else {
                                 tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
@@ -4068,12 +4071,12 @@ where
     ran
 }
 
-/// Resolves a Tier-1 SOTA tier-up dispatch payload for `(slot, sym, base_key)` without blocking
+/// Resolves a Tier-1 opt tier-up dispatch payload for `(slot, sym, base_key)` without blocking
 /// the parent thread on LIR lowering:
 /// - O(1) `BLZLIR02` CAS hit -> warms [`BlzlirBodyCache`] (root + bounded CAS-cached direct callees)
 ///   and returns `TierUpDispatch::FromCachedLir`
 /// - Otherwise -> `lazy.begin_blzlir_job(...)` -> `TierUpDispatch::LowerAndOptimize` (background worker!)
-#[expect(clippy::too_many_arguments, reason = "non-blocking Tier-1 SOTA job preparation over CAS, Lazy, Needs, and BlzlirBodyCache")]
+#[expect(clippy::too_many_arguments, reason = "non-blocking Tier-1 opt job preparation over CAS, Lazy, Needs, and BlzlirBodyCache")]
 fn prepare_tier_up_dispatch<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
     slot: Slot,
     sym: [u8; 32],
@@ -4103,7 +4106,7 @@ where
                 Ok(Some(held_lir)) => Some((held_lir.bytes, Some(cas_key), None)),
                 Ok(None) => None,
                 Err(why) => {
-                    bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                    bstd::error::ignored(why, Ignore::OptionalOptCas);
                     None
                 }
             }
@@ -4141,7 +4144,7 @@ where
                             Ok(Some(h)) => Some((h.bytes, Some(cas_key), None)),
                             Ok(None) => None,
                             Err(why) => {
-                                bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                                bstd::error::ignored(why, Ignore::OptionalOptCas);
                                 None
                             }
                         }
@@ -4179,12 +4182,12 @@ where
     }
 }
 
-/// Triggers proactive Tier-1 SOTA promotion for a published hot symbol (`weight >=
-/// PGO_SOTA_PROMOTE_THRESHOLD`) without waiting for `TIER_UP_CALL_THRESHOLD` runtime calls:
-/// hits SOTA CAS immediately when available, otherwise dispatches `RequestTierUp { proactive: true }`
+/// Triggers proactive Tier-1 opt promotion for a published hot symbol (`weight >=
+/// PGO_OPT_PROMOTE_THRESHOLD`) without waiting for `TIER_UP_CALL_THRESHOLD` runtime calls:
+/// hits opt CAS immediately when available, otherwise dispatches `RequestTierUp { proactive: true }`
 /// into `sched` under `policy` (`CachedOnly` never wakes a cold front end or poisons `no_tierup`).
 /// Shared by startup promotion and live `JitEffect::FinishSpeculative` (Rule 30).
-#[expect(clippy::too_many_arguments, reason = "proactive PGO Tier-1 SOTA trigger over CAS, Lazy, JitScheduler, and wire output")]
+#[expect(clippy::too_many_arguments, reason = "proactive PGO Tier-1 opt trigger over CAS, Lazy, JitScheduler, and wire output")]
 fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Allocator>(
     sym: [u8; 32],
     weight: u64,
@@ -4199,7 +4202,7 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     shared: SharedAlloc<'static>,
     tier_table: &mut SymbolTierTable<'id, 't>,
     brand_alloc: &BrandedAlloc<'id, BA>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_tier_up_jobs: &mut ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
     sched: &mut JitScheduler<'a>,
@@ -4211,9 +4214,9 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
 ) where
     'm: 't,
 {
-    if weight < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+    if weight < crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD
         || tier_table.should_skip_tier_up(&sym)
-        || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
+        || lazy.image_sources().0.is_opt_served_on_first_need(&sym)
         || sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym))
     {
         return;
@@ -4221,34 +4224,34 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     let Some((slot, base_key)) = needs.symbol_slot_key(&sym) else {
         return;
     };
-    let cached = match load_sota_cas_for_machine_with_deps(
+    let cached = match load_opt_cas_for_machine_with_deps(
         lent,
         sym,
         base_key.0.0,
         isa,
         machine.features,
         |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-        sota_cas_keys,
+        opt_cas_keys,
         alloc,
     ) {
         Ok(found) => found,
         Err(why) => {
-            bstd::error::ignored(why, Ignore::OptionalSotaCas);
+            bstd::error::ignored(why, Ignore::OptionalOptCas);
             None
         }
     };
     let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
     if let Some((p, r, cached_bytes)) = cached
-        && resolve_sota_values_in(lazy, sym, cached_bytes, &mut val_scratch)
+        && resolve_opt_values_in(lazy, sym, cached_bytes, &mut val_scratch)
     {
-        sota_cas_keys.push((p, r));
+        opt_cas_keys.push((p, r));
         let record_id = blaze_blake3::hash(cached_bytes);
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
-            tier_table.mark_sota_verified_identical(brand_alloc, sym);
+            tier_table.mark_opt_verified_identical(brand_alloc, sym);
             tier_table.mark_newly_no_tierup(brand_alloc, sym);
             return;
         }
-        tier_table.record_promoted(brand_alloc, sym, SotaPromoted { record_id, code_bytes: cached_bytes });
+        tier_table.record_promoted(brand_alloc, sym, OptPromoted { record_id, code_bytes: cached_bytes });
         out_flush.compact(out);
         append_tier_up_ready(
             tier_up_seq,
@@ -4314,7 +4317,7 @@ fn drain_tiered_effects<'r, 'a, 'm, 't, 'id, C, F, StoreD, P, D, BA>(
     shared: SharedAlloc<'static>,
     tier_table: &mut SymbolTierTable<'id, 't>,
     brand_alloc: &BrandedAlloc<'id, BA>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     sched: &mut JitScheduler<'a>,
     open: &mut bool,
@@ -4622,7 +4625,7 @@ where
                                         shared,
                                         tier_table,
                                         brand_alloc,
-                                        sota_cas_keys,
+                                        opt_cas_keys,
                                         blzlir_cas_keys,
                                         pending_tier_up_jobs,
                                         sched,
@@ -4720,12 +4723,12 @@ where
                                     format_dock_symbol(lazy, symbol.0, &mut lbl);
                                     dock.begin_worker(
                                         u16::try_from(worker.0).unwrap_or(0),
-                                        JitTier::Sota,
+                                        JitTier::Opt,
                                         lbl.as_str(),
                                         at_ms,
                                     );
                                 } else {
-                                    dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, "", at_ms);
+                                    dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Opt, "", at_ms);
                                 }
                             }
                         } else {
@@ -4747,7 +4750,7 @@ where
                         {
                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                             out_flush.compact(out);
-                            if resolve_sota_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
+                            if resolve_opt_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
                                 append_tier_up_ready(
                                     tier_up_seq,
                                     Slot(slot.0),
@@ -4806,7 +4809,7 @@ where
                             shared,
                             tier_table,
                             brand_alloc,
-                            sota_cas_keys,
+                            opt_cas_keys,
                             blzlir_cas_keys,
                             pending_tier_up_jobs,
                             sched,
@@ -4866,7 +4869,7 @@ fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     tier_table: &mut SymbolTierTable<'id, 't>,
     brand_alloc: &BrandedAlloc<'id, BA>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
@@ -4899,7 +4902,7 @@ where
         startup_spec_jobs,
         tier_table,
         brand_alloc,
-        sota_cas_keys,
+        opt_cas_keys,
         blzlir_cas_keys,
         None,
         alloc,
@@ -4926,7 +4929,7 @@ fn drive_tiered_with_live<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     tier_table: &mut SymbolTierTable<'id, 't>,
     brand_alloc: &BrandedAlloc<'id, BA>,
-    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     mut live_reload: Option<(&mut crate::hot_reload::LiveReloadSession, &Cx, &bstd::out::Out)>,
     alloc: Alloc<'a>,
@@ -4983,7 +4986,7 @@ where
                 shared,
                 tier_table,
                 brand_alloc,
-                sota_cas_keys,
+                opt_cas_keys,
                 blzlir_cas_keys,
                 &mut sched,
                 &mut open,
@@ -5024,7 +5027,7 @@ where
         );
     }
 
-    // 2. Proactive PGO Tier-1 SOTA promotion for already-placed hot symbols (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
+    // 2. Proactive PGO Tier-1 opt promotion for already-placed hot symbols (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
     if tier_table.has_pgo_weights() {
         let mut raw: AVec<'a, ([u8; 32], u64)> = Vec::new_in(alloc);
         tier_table.for_each(&mut |sym, weight| {
@@ -5033,8 +5036,8 @@ where
         let budget = blaze_run::pgo_warmup::WarmupBudget {
             max_jobs: raw.len().min(run_parent::MAX_WARMUP_FRONTIER_STEPS),
             max_frontier_steps: run_parent::MAX_WARMUP_FRONTIER_STEPS,
-            min_weight: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
-            sota_threshold: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
+            min_weight: crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD,
+            opt_threshold: crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD,
         };
         let planned = blaze_run::pgo_warmup::plan_pgo_warmup(
             raw.as_slice(),
@@ -5057,7 +5060,7 @@ where
                 shared,
                 tier_table,
                 brand_alloc,
-                sota_cas_keys,
+                opt_cas_keys,
                 blzlir_cas_keys,
                 &mut pending_tier_up_jobs,
                 &mut sched,
@@ -5123,7 +5126,7 @@ where
             drain_effects!(now_ns);
         }
 
-        // 3. Drain ALL completed Tier-1 SOTA optimizations non-blockingly and persist to CAS.
+        // 3. Drain ALL completed Tier-1 opt optimizations non-blockingly and persist to CAS.
         while let Some(done) = pool.try_recv_tier_up() {
             if let Some((lir_key, lir_bytes)) = done.built_lir {
                 if let Some(cache) = pool.blzlir_cache() {
@@ -5132,7 +5135,7 @@ where
                 lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(done.symbol), done.base_key, lir_key, lir_bytes);
             }
             let ok = if let Some((record_id, code_bytes)) = done.compiled {
-                if let Err(why) = save_sota_cas_with_inlined(
+                if let Err(why) = save_opt_cas_with_inlined(
                     lent,
                     done.symbol,
                     done.base_key,
@@ -5141,20 +5144,20 @@ where
                     code_bytes,
                     done.inlined_callees,
                     |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-                    sota_cas_keys,
+                    opt_cas_keys,
                     alloc,
                 ) {
-                    bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                    bstd::error::ignored(why, Ignore::OptionalOptCas);
                 }
                 if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
-                    tier_table.mark_sota_verified_identical(brand_alloc, done.symbol);
+                    tier_table.mark_opt_verified_identical(brand_alloc, done.symbol);
                     tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                     false
                 } else {
                     tier_table.record_promoted(
                         brand_alloc,
                         done.symbol,
-                        SotaPromoted { record_id, code_bytes },
+                        OptPromoted { record_id, code_bytes },
                     );
                     true
                 }
@@ -5164,7 +5167,7 @@ where
                 }
                 false
             };
-            dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Sota, ok, elapsed_ms_of(now));
+            dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Opt, ok, elapsed_ms_of(now));
             let _ = sched.step(
                 JitEvent::TierUpFinished {
                     worker: done.worker,
@@ -5398,7 +5401,7 @@ where
                                             );
                                         } else if let Some(prom) = tier_table.promoted_of(&sym) {
                                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
-                                            if resolve_sota_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
+                                            if resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
                                                 append_tier_up_ready(
                                                     &mut tier_up_seq,
                                                     req.slot,
@@ -5413,41 +5416,41 @@ where
                                                 append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                             }
                                         } else if tier_table.should_skip_tier_up(&sym)
-                                            || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
+                                            || lazy.image_sources().0.is_opt_served_on_first_need(&sym)
                                         {
                                             append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                         } else if let Some((_slot, base_key)) = needs.symbol_slot_key(&sym) {
-                                            let cached = match load_sota_cas_for_machine_with_deps(
+                                            let cached = match load_opt_cas_for_machine_with_deps(
                                                 lent,
                                                 sym,
                                                 base_key.0.0,
                                                 isa,
                                                 machine.features,
                                                 |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-                                                sota_cas_keys,
+                                                opt_cas_keys,
                                                 alloc,
                                             ) {
                                                 Ok(found) => found,
                                                 Err(why) => {
-                                                    bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                                                    bstd::error::ignored(why, Ignore::OptionalOptCas);
                                                     None
                                                 }
                                             };
                                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                             if let Some((p, r, cached_bytes)) = cached
-                                                && resolve_sota_values_in(lazy, sym, cached_bytes, &mut val_scratch)
+                                                && resolve_opt_values_in(lazy, sym, cached_bytes, &mut val_scratch)
                                             {
-                                                sota_cas_keys.push((p, r));
+                                                opt_cas_keys.push((p, r));
                                                 let record_id = blaze_blake3::hash(cached_bytes);
                                                 if needs.published_record(&sym) == Some(RecordId(record_id)) {
-                                                    tier_table.mark_sota_verified_identical(brand_alloc, sym);
+                                                    tier_table.mark_opt_verified_identical(brand_alloc, sym);
                                                     tier_table.mark_newly_no_tierup(brand_alloc, sym);
                                                     append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                                 } else {
                                                     tier_table.record_promoted(
                                                         brand_alloc,
                                                         sym,
-                                                        SotaPromoted { record_id, code_bytes: cached_bytes },
+                                                        OptPromoted { record_id, code_bytes: cached_bytes },
                                                     );
                                                     append_tier_up_ready(
                                                         &mut tier_up_seq,
@@ -5720,7 +5723,7 @@ mod tests {
     use blaze_mem::ArenaLocal;
     use bstd::sync::chan::owned as owned_chan;
 
-    use crate::code_pool::{compile_blzlir_to_sota_in, decode_built_lir_in};
+    use crate::code_pool::{compile_blzlir_to_opt_in, decode_built_lir_in};
 
     use super::*;
 
@@ -5859,22 +5862,22 @@ mod tests {
     }
 
     #[test]
-    fn sota_ptr_key_is_deterministic_and_sensitive_to_every_input() {
+    fn opt_ptr_key_is_deterministic_and_sensitive_to_every_input() {
         let sym = [0x11u8; 32];
         let base = [0x22u8; 32];
         let mac_lse = Isa { os: Os::MacOs, lse: true };
-        let k1 = sota_ptr_key(sym, base, mac_lse, 0x03);
-        let k2 = sota_ptr_key(sym, base, mac_lse, 0x03);
-        assert_eq!(k1, k2, "sota_ptr_key must be deterministic");
-        assert_ne!(k1, sota_ptr_key([0x12u8; 32], base, mac_lse, 0x03), "symbol must affect key");
-        assert_ne!(k1, sota_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03), "base_code_key must affect key");
-        assert_ne!(k1, sota_ptr_key(sym, base, Isa { os: Os::Linux, lse: true }, 0x03), "os must affect key");
-        assert_ne!(k1, sota_ptr_key(sym, base, Isa { os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
-        assert_ne!(k1, sota_ptr_key(sym, base, mac_lse, 0x07), "host features must affect key");
+        let k1 = opt_ptr_key(sym, base, mac_lse, 0x03);
+        let k2 = opt_ptr_key(sym, base, mac_lse, 0x03);
+        assert_eq!(k1, k2, "opt_ptr_key must be deterministic");
+        assert_ne!(k1, opt_ptr_key([0x12u8; 32], base, mac_lse, 0x03), "symbol must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03), "base_code_key must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { os: Os::Linux, lse: true }, 0x03), "os must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x07), "host features must affect key");
     }
 
     #[test]
-    fn sota_cas_round_trip_persists_and_verifies_code_record() {
+    fn opt_cas_round_trip_persists_and_verifies_code_record() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_code::record::CodeRecord;
         use blaze_core::FileName;
@@ -5891,8 +5894,8 @@ mod tests {
             Err(err) => panic!("open store: {err:?}"),
         };
 
-        let ptr = sota_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
-        assert!(load_sota_cas(&lent, ptr).expect("miss").is_none());
+        let ptr = opt_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
+        assert!(load_opt_cas(&lent, ptr).expect("miss").is_none());
 
         let mut rec = CodeRecord::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
@@ -5900,25 +5903,25 @@ mod tests {
         let mut code_bytes = Vec::new_in(alloc);
         rec.seal().expect("seal").encode(&mut code_bytes);
 
-        let (saved_ptr, saved_rec) = save_sota_cas(&lent, ptr, code_bytes.as_slice()).expect("save");
+        let (saved_ptr, saved_rec) = save_opt_cas(&lent, ptr, code_bytes.as_slice()).expect("save");
         assert_eq!(saved_ptr, ptr);
-        let (loaded_ptr, loaded_rec, loaded_bytes) = load_sota_cas(&lent, ptr).expect("load").expect("hit");
+        let (loaded_ptr, loaded_rec, loaded_bytes) = load_opt_cas(&lent, ptr).expect("load").expect("hit");
         assert_eq!(loaded_ptr, saved_ptr);
         assert_eq!(loaded_rec, saved_rec);
         assert_eq!(loaded_bytes, code_bytes.as_slice());
 
-        // Direct `Namespace::PUBLIC` SOTA persistence (used by TRUSTED_BUILDER / R2 publish)
-        // must hit via `load_sota_cas` AND `load_sota_cas_for_machine` portable fallback!
+        // Direct `Namespace::PUBLIC` opt persistence (used by TRUSTED_BUILDER / R2 publish)
+        // must hit via `load_opt_cas` AND `load_opt_cas_for_machine` portable fallback!
         let mac_isa = Isa { os: Os::MacOs, lse: true };
-        let portable_features = portable_sota_machine(mac_isa).features;
-        let pub_ptr = sota_ptr_key([0x66u8; 32], [0x77u8; 32], mac_isa, portable_features);
-        let (pp, pr) = save_sota_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
+        let portable_features = portable_opt_machine(mac_isa).features;
+        let pub_ptr = opt_ptr_key([0x66u8; 32], [0x77u8; 32], mac_isa, portable_features);
+        let (pp, pr) = save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
         assert_eq!(pp, pub_ptr);
         assert_eq!(pr, pub_ptr);
         assert_eq!(lent.get(&pub_ptr).expect("get public").expect("present").namespace, Namespace::PUBLIC);
         // Simulate an M4 host with extra feature bits hitting the portable PUBLIC record:
         let m4_features = portable_features | ExportLtoMachine::SME | ExportLtoMachine::SME2;
-        let (hp, hr, hbytes) = load_sota_cas_for_machine(&lent, [0x66u8; 32], [0x77u8; 32], mac_isa, m4_features)
+        let (hp, hr, hbytes) = load_opt_cas_for_machine(&lent, [0x66u8; 32], [0x77u8; 32], mac_isa, m4_features)
             .expect("load portable")
             .expect("portable hit");
         assert_eq!(hp, pub_ptr);
@@ -5926,9 +5929,9 @@ mod tests {
         assert_eq!(hbytes, code_bytes.as_slice());
 
         // Corrupt bytes stored under a separate pointer must be rejected by `CodeView::read`.
-        let bad_ptr = sota_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
-        let _ = save_sota_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad");
-        assert!(load_sota_cas(&lent, bad_ptr).expect("load bad").is_none());
+        let bad_ptr = opt_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
+        let _ = save_opt_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad");
+        assert!(load_opt_cas(&lent, bad_ptr).expect("load bad").is_none());
     }
 
     #[test]
@@ -5998,7 +6001,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_up_job_from_arena_blzlir_compiles_to_sota_and_persists_cas() {
+    fn tier_up_job_from_arena_blzlir_compiles_to_opt_and_persists_cas() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
@@ -6009,7 +6012,7 @@ mod tests {
         assert!(decode_built_lir_in(encoded.as_slice(), alloc).is_some(), "BLZLIR02 round-trip must decode");
 
         // Stage non-CAS `BLZLIR02` bytes in `tier_arena` (lifetime `'t`), send via `TierUpWork<'t>`,
-        // compile to a verified SOTA `CodeRecord`, save to CAS, and reload cleanly.
+        // compile to a verified opt `CodeRecord`, save to CAS, and reload cleanly.
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let producer_local = tier_arena.local();
         let arena_blzlir: &[u8] = producer_local.alloc_slice_copy(encoded.as_slice());
@@ -6047,10 +6050,10 @@ mod tests {
         let mut worker_frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
         let worker_out = tier_arena.local();
         let (record_id, code_bytes) =
-            compile_blzlir_to_sota_in(blzlir_bytes, machine, &mut worker_frame, &worker_out)
-                .expect("SOTA compilation of arena BLZLIR02 must succeed");
+            compile_blzlir_to_opt_in(blzlir_bytes, machine, &mut worker_frame, &worker_out)
+                .expect("opt compilation of arena BLZLIR02 must succeed");
         assert_eq!(blaze_blake3::hash(code_bytes), record_id);
-        let view = CodeView::read(code_bytes).expect("sealed SOTA CodeRecord");
+        let view = CodeView::read(code_bytes).expect("sealed opt CodeRecord");
         assert_eq!(view.positions(), 0);
         assert!(!view.code().is_empty());
 
@@ -6067,10 +6070,10 @@ mod tests {
             Ok(v) => v,
             Err(err) => panic!("open store: {err:?}"),
         };
-        let ptr = sota_ptr_key(symbol, got_base, isa, machine.features);
-        let (saved_ptr, saved_rec) = save_sota_cas(&lent, ptr, code_bytes).expect("save SOTA CAS");
+        let ptr = opt_ptr_key(symbol, got_base, isa, machine.features);
+        let (saved_ptr, saved_rec) = save_opt_cas(&lent, ptr, code_bytes).expect("save opt CAS");
         let (loaded_ptr, loaded_rec, loaded_bytes) =
-            load_sota_cas(&lent, ptr).expect("load SOTA CAS").expect("SOTA CAS hit");
+            load_opt_cas(&lent, ptr).expect("load opt CAS").expect("opt CAS hit");
         assert_eq!(loaded_ptr, saved_ptr);
         assert_eq!(loaded_rec, saved_rec);
         assert_eq!(loaded_bytes, code_bytes);
@@ -6251,7 +6254,7 @@ mod tests {
         let base_key = [0x99u8; 32];
 
         // 1. Cold run: `fetch_or_build_blzlir` lowers on demand, persists `BLZLIR02` into CAS,
-        //    copies into `tier_arena`, and produces bytes that compile cleanly to SOTA.
+        //    copies into `tier_arena`, and produces bytes that compile cleanly to opt.
         let cold_builds = Cell::new(0usize);
         let mut cold_store = MemoryStore::new_in(alloc);
         let cold_front = TierUpFront::new(
@@ -6276,13 +6279,13 @@ mod tests {
 
         let mut worker_frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
         let worker_out = tier_arena.local();
-        let (record_id, sota_bytes) =
-            compile_blzlir_to_sota_in(cold_bytes, machine, &mut worker_frame, &worker_out)
-                .expect("SOTA compilation from cold on-demand BLZLIR02 must succeed");
-        assert_eq!(blaze_blake3::hash(sota_bytes), record_id);
-        let ptr = sota_ptr_key(root_sym, base_key, isa, machine.features);
-        let _ = save_sota_cas(&lent, ptr, sota_bytes).expect("save SOTA CAS");
-        assert_eq!(load_sota_cas(&lent, ptr).expect("load SOTA").expect("hit").2, sota_bytes);
+        let (record_id, opt_bytes) =
+            compile_blzlir_to_opt_in(cold_bytes, machine, &mut worker_frame, &worker_out)
+                .expect("opt compilation from cold on-demand BLZLIR02 must succeed");
+        assert_eq!(blaze_blake3::hash(opt_bytes), record_id);
+        let ptr = opt_ptr_key(root_sym, base_key, isa, machine.features);
+        let _ = save_opt_cas(&lent, ptr, opt_bytes).expect("save opt CAS");
+        assert_eq!(load_opt_cas(&lent, ptr).expect("load opt").expect("hit").2, opt_bytes);
 
         // Unknown symbol returns `None` without lowering.
         assert!(
@@ -6323,7 +6326,7 @@ mod tests {
     ///   out-of-order worker completions.
     /// - Exercises both `TierUpUp::Request` success (`TierUpDown::Ready` persisted to CAS) and
     ///   tier-up failure (`TierUpDown::Skip` emitted cleanly so child frees `MAX_INFLIGHT_TIERUP`).
-    /// - Exercises proactive PGO Tier-1 SOTA promotion (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`)
+    /// - Exercises proactive PGO Tier-1 opt promotion (`weight >= PGO_OPT_PROMOTE_THRESHOLD`)
     ///   delivering `TierUpDown::Ready` without any child `TierUpUp::Request`.
     #[test]
     fn drive_tiered_multi_thread_sim_dst_parallel_demands_shared_static_and_tier_up() {
@@ -6609,7 +6612,7 @@ mod tests {
                         return Some(match dispatch {
                             TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
                                 let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                                let compiled = compile_blzlir_to_sota_in(
+                                let compiled = compile_blzlir_to_opt_in(
                                     blzlir_bytes,
                                     self.machine,
                                     &mut wf,
@@ -6630,7 +6633,7 @@ mod tests {
                                 // Simulate an ineligible / failed lowering for `M_B` -> must emit `TierUpDown::Skip`!
                                 let compiled = if job.symbol == sym_of(M_A) {
                                     let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                                    compile_blzlir_to_sota_in(
+                                    compile_blzlir_to_opt_in(
                                         self.leaf_blzlir,
                                         self.machine,
                                         &mut wf,
@@ -6743,7 +6746,7 @@ mod tests {
             let mut out = wire_out(alloc);
             let mut signals = Scripted::new(&[]);
             let mut startup_spec = Vec::new_in(alloc);
-            let mut sota_cas_keys = Vec::new_in(alloc);
+            let mut opt_cas_keys = Vec::new_in(alloc);
             let mut blzlir_cas_keys = Vec::new_in(alloc);
 
             let mut pool = SimPool {
@@ -6791,7 +6794,7 @@ mod tests {
                     &mut startup_spec,
                     &mut tier_table,
                     &brand_alloc,
-                    &mut sota_cas_keys,
+                    &mut opt_cas_keys,
                     &mut blzlir_cas_keys,
                     alloc,
                 )
@@ -6815,14 +6818,14 @@ mod tests {
             if pool.max_concurrent_compiles >= 2 {
                 saw_parallel = true;
             }
-            // A succeeded Tier-1 SOTA promotion; B failed and emitted Skip cleanly.
-            assert!(promoted_a, "seed {seed}: A must be promoted to SOTA");
-            assert!(!promoted_b, "seed {seed}: B failed and must not be in promoted_sota");
+            // A succeeded Tier-1 opt promotion; B failed and emitted Skip cleanly.
+            assert!(promoted_a, "seed {seed}: A must be promoted to opt");
+            assert!(!promoted_b, "seed {seed}: B failed and must not be in promoted_opt");
             assert_eq!(pool.tier_up_dispatches, 2, "seed {seed}: both A and B dispatched to Tier-1 pool");
         }
         assert!(saw_parallel, "DST must exercise parallel Tier-0 compilation (>= 2 concurrent workers)");
 
-        // Phase 2: Proactive PGO SOTA promotion at startup (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`)
+        // Phase 2: Proactive PGO opt promotion at startup (`weight >= PGO_OPT_PROMOTE_THRESHOLD`)
         // promotes an already-published hot symbol with ZERO child `TierUpUp::Request` frames!
         let io = Io::simulated(SimWorld::new(777, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
@@ -6892,7 +6895,7 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let mut sota_cas_keys = Vec::new_in(alloc);
+        let mut opt_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut pool = SimPool {
             seed: 1,
@@ -6938,7 +6941,7 @@ mod tests {
                 &mut startup_spec,
                 &mut tier_table,
                 &brand_alloc,
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
             )
@@ -6948,7 +6951,7 @@ mod tests {
         });
         assert_eq!(ran.status, 0);
         assert_eq!(pgo_child.answers(), 1, "proactive PGO must deliver TierUpDown::Ready without child request");
-        assert!(promoted_a, "hot PGO symbol must be proactively promoted to SOTA");
+        assert!(promoted_a, "hot PGO symbol must be proactively promoted to opt");
         assert_eq!(pool.tier_up_dispatches, 1);
 
         // Phase 3: Failure-injected compile-channel error during `dispatch_compile` must surface
@@ -6977,7 +6980,7 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let mut sota_cas_keys = Vec::new_in(alloc);
+        let mut opt_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut fail_pool = SimPool {
             seed: 9,
@@ -7024,7 +7027,7 @@ mod tests {
                 &mut startup_spec,
                 &mut tier_table,
                 &brand_alloc,
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
             )
@@ -7163,11 +7166,11 @@ mod tests {
     ///   `TierUpUp::Request` frames).
     /// - Speculatively compiled `M_HOT` and `M_WARM` push unsolicited `Down::Publish` frames via
     ///   `JitEffect::FinishSpeculative` -> `Needs::publish_unsolicited`.
-    /// - `M_HOT` (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) immediately chains proactive Tier-1
-    ///   SOTA promotion (`RequestTierUp { proactive: true }`) and delivers `TierUpDown::Ready`,
+    /// - `M_HOT` (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) immediately chains proactive Tier-1
+    ///   opt promotion (`RequestTierUp { proactive: true }`) and delivers `TierUpDown::Ready`,
     ///   while `M_WARM` (`weight < threshold`) stays at Tier-0.
     #[test]
-    fn drive_tiered_finish_speculative_pushes_unsolicited_slots_and_chains_proactive_sota() {
+    fn drive_tiered_finish_speculative_pushes_unsolicited_slots_and_chains_proactive_opt() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
@@ -7396,7 +7399,7 @@ mod tests {
                         return Some(match dispatch {
                             TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
                                 let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                                let compiled = compile_blzlir_to_sota_in(
+                                let compiled = compile_blzlir_to_opt_in(
                                     blzlir_bytes,
                                     self.machine,
                                     &mut wf,
@@ -7497,7 +7500,7 @@ mod tests {
             let mut out = wire_out(alloc);
             let mut signals = Scripted::new(&[]);
             let mut startup_spec = Vec::new_in(alloc);
-            let mut sota_cas_keys = Vec::new_in(alloc);
+            let mut opt_cas_keys = Vec::new_in(alloc);
             let mut blzlir_cas_keys = Vec::new_in(alloc);
 
             let mut pool = PushPool {
@@ -7545,7 +7548,7 @@ mod tests {
                     &mut startup_spec,
                     &mut tier_table,
                     &brand_alloc,
-                    &mut sota_cas_keys,
+                    &mut opt_cas_keys,
                     &mut blzlir_cas_keys,
                     alloc,
                 )
@@ -7565,7 +7568,7 @@ mod tests {
             assert!(!needs.is_executed(&sym_of(M_HOT)), "seed {seed}: unsolicited M_HOT must NOT pollute executed/start_list");
             assert!(!needs.is_executed(&sym_of(M_WARM)), "seed {seed}: unsolicited M_WARM must NOT pollute executed/start_list");
             assert_eq!(needs.first().len(), 1, "seed {seed}: start_list must contain only demanded M_MAIN, not speculative publishes");
-            assert!(promoted_hot, "seed {seed}: M_HOT must chain proactive SOTA promotion");
+            assert!(promoted_hot, "seed {seed}: M_HOT must chain proactive opt promotion");
             assert!(!promoted_warm, "seed {seed}: M_WARM below threshold must stay Tier-0");
             assert_eq!(pool.tier_up_dispatches, 1, "seed {seed}: exactly M_HOT dispatched to Tier-1");
         }
@@ -7865,7 +7868,7 @@ mod tests {
             let mut out = wire_out(alloc);
             let mut signals = Scripted::new(&[]);
             let mut startup_spec = Vec::new_in(alloc);
-            let mut sota_cas_keys = Vec::new_in(alloc);
+            let mut opt_cas_keys = Vec::new_in(alloc);
             let mut blzlir_cas_keys = Vec::new_in(alloc);
 
             let mut pool = ColdPool {
@@ -7914,7 +7917,7 @@ mod tests {
                     &mut startup_spec,
                     &mut tier_table,
                     &brand_alloc,
-                    &mut sota_cas_keys,
+                    &mut opt_cas_keys,
                     &mut blzlir_cas_keys,
                     alloc,
                 )
@@ -7954,12 +7957,12 @@ mod tests {
         }
     }
 
-    /// Regression test: when a SOTA `CodeRecord` in CAS is byte-identical to the `-O0` `CodeRecord`
+    /// Regression test: when an opt `CodeRecord` in CAS is byte-identical to the `-O0` `CodeRecord`
     /// already published in `needs` (same `RecordId`), neither startup proactive PGO promotion nor
-    /// a runtime `TierUpUp::Request` may re-trigger `promoted_sota` or send `TierUpDown::Ready`
+    /// a runtime `TierUpUp::Request` may re-trigger `promoted_opt` or send `TierUpDown::Ready`
     /// (preventing repeated post-exit `BZBI01` rebuilds on warm runs).
     #[test]
-    fn byte_identical_sota_record_skips_repromotion_and_emits_skip() {
+    fn byte_identical_opt_record_skips_repromotion_and_emits_skip() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
@@ -8101,7 +8104,7 @@ mod tests {
                 _: run_parent::PooledJob,
                 _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, EmptyFront, StoreD>, Chosen<'r, 'a>>,
             ) -> Result<(), LoopError> {
-                panic!("no Tier-0 compiles expected on warm byte-identical SOTA hit");
+                panic!("no Tier-0 compiles expected on warm byte-identical opt hit");
             }
             fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
                 Ok(None)
@@ -8125,7 +8128,7 @@ mod tests {
         let shared = heap.shared();
         let isa = Isa { os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"sota-identical-test").get::<CodeBuilder>();
+        let producer = Producers::for_tests(b"opt-identical-test").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
         let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
             Ok(b) => b,
@@ -8149,12 +8152,12 @@ mod tests {
             Err(err) => panic!("open store: {err:?}"),
         };
 
-        // Compile a real 0-position SOTA `CodeRecord` and use the exact same bytes for both the
-        // published `-O0` slot record and the cached SOTA CAS record.
+        // Compile a real 0-position opt `CodeRecord` and use the exact same bytes for both the
+        // published `-O0` slot record and the cached opt CAS record.
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-        let (rec_hash, rec_bytes) = compile_blzlir_to_sota_in(
+        let (rec_hash, rec_bytes) = compile_blzlir_to_opt_in(
             leaf_encoded.as_slice(),
             machine,
             &mut wf,
@@ -8163,15 +8166,15 @@ mod tests {
         .expect("compile test leaf CodeRecord");
         let rec_id = RecordId(rec_hash);
 
-        let sym = blaze_blake3::hash(b"byte-identical-sota-fn");
+        let sym = blaze_blake3::hash(b"byte-identical-opt-fn");
         let base_key = [0x77u8; 32];
 
-        // Seed SOTA CAS with the EXACT same bytes as the published `-O0` record.
-        let sota_ptr = sota_ptr_key(sym, base_key, isa, machine.features);
-        let _ = save_sota_cas(&lent, sota_ptr, rec_bytes).expect("save sota cas");
+        // Seed opt CAS with the EXACT same bytes as the published `-O0` record.
+        let opt_ptr = opt_ptr_key(sym, base_key, isa, machine.features);
+        let _ = save_opt_cas(&lent, opt_ptr, rec_bytes).expect("save opt cas");
 
         // Pre-populate `needs` with `sym` already published at `rec_id` (simulating BZBI01 load
-        // where `record_loaded_sota_symbols` skipped `sym` because `entry.record_id == o0_rec`).
+        // where `record_loaded_opt_symbols` skipped `sym` because `entry.record_id == o0_rec`).
         let mut needs = Needs::new(alloc);
         let mut boot_out = wire_out(alloc);
         let cert = start_list::Certificate::for_tests([0x55; 32]);
@@ -8226,7 +8229,7 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let mut sota_cas_keys = Vec::new_in(alloc);
+        let mut opt_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut pool = NoopPool { tier_up_dispatches: 0 };
         let bounds = Bounds {
@@ -8241,7 +8244,7 @@ mod tests {
             let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
                 t.drop_with(&brand_alloc);
             });
-            // Mark `sym` hot in PGO (`JIT_HOT_BODY_WEIGHT`) with empty `LOADED_SOTA` flag.
+            // Mark `sym` hot in PGO (`JIT_HOT_BODY_WEIGHT`) with empty `LOADED_OPT` flag.
             tier_table.set_pgo_weight(&brand_alloc, sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
             let ran = drive_tiered(
                 &mut child,
@@ -8262,11 +8265,11 @@ mod tests {
                 &mut startup_spec,
                 &mut tier_table,
                 &brand_alloc,
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
             )
-            .expect("drive_tiered byte-identical SOTA run");
+            .expect("drive_tiered byte-identical opt run");
             let promoted_empty = tier_table.promoted_len() == 0;
             (ran, promoted_empty)
         });
@@ -8274,28 +8277,28 @@ mod tests {
         assert_eq!(ran.status, 0);
         assert!(
             promoted_empty,
-            "byte-identical SOTA == -O0 CodeRecord must NOT re-trigger promoted_sota"
+            "byte-identical opt == -O0 CodeRecord must NOT re-trigger promoted_opt"
         );
         assert_eq!(
             child.answers(),
             1,
             "proactive startup must emit 0 Ready frames and runtime Request must emit 1 Skip frame"
         );
-        assert_eq!(pool.tier_up_dispatches, 0, "must not recompile byte-identical cached SOTA symbol");
-        assert!(!sota_cas_keys.is_empty(), "SOTA CAS record must still be collected for GC rooting");
+        assert_eq!(pool.tier_up_dispatches, 0, "must not recompile byte-identical cached opt symbol");
+        assert!(!opt_cas_keys.is_empty(), "opt CAS record must still be collected for GC rooting");
     }
 
     /// Zero-leak proof (`Counting::assert_empty`) for the zero-stored-allocator `SymbolTierTable`
     /// (`UnmanagedMap` + `UnmanagedSoa` + `UnmanagedVec` + `bstd::packed_flags!`), exercising all
-    /// six collapsed roles (`pgo_weight`, `loaded_sota`, `loaded_no_tierup`, `newly_no_tierup`,
-    /// `sota_verified_identical`, `promoted_sota`, `observed_heat`) across growth/rehash cycles.
+    /// six collapsed roles (`pgo_weight`, `loaded_opt`, `loaded_no_tierup`, `newly_no_tierup`,
+    /// `opt_verified_identical`, `promoted_opt`, `observed_heat`) across growth/rehash cycles.
     #[test]
     fn symbol_tier_table_zero_leak_on_counting() {
         use crate::run_parent::PgoWeights as _;
 
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
-        let code_a: &[u8] = b"sota-code-a";
-        let code_b: &[u8] = b"sota-code-b";
+        let code_a: &[u8] = b"opt-code-a";
+        let code_b: &[u8] = b"opt-code-b";
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
             let mut table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
@@ -8308,7 +8311,7 @@ mod tests {
                 let sym = blaze_blake3::hash(&i.to_le_bytes());
                 table.set_pgo_weight(&alloc, sym, u64::from(i) * 10);
                 if i % 3 == 0 {
-                    table.mark_loaded_sota(&alloc, sym);
+                    table.mark_loaded_opt(&alloc, sym);
                 }
                 if i % 5 == 0 {
                     table.mark_loaded_no_tierup(&alloc, sym);
@@ -8317,7 +8320,7 @@ mod tests {
                     table.mark_newly_no_tierup(&alloc, sym);
                 }
                 if i % 11 == 0 {
-                    table.mark_sota_verified_identical(&alloc, sym);
+                    table.mark_opt_verified_identical(&alloc, sym);
                 }
                 if i % 4 == 0 {
                     table.record_heat(&alloc, sym, i + 1);
@@ -8327,7 +8330,7 @@ mod tests {
                     table.record_promoted(
                         &alloc,
                         sym,
-                        SotaPromoted {
+                        OptPromoted {
                             record_id: [i as u8; 32],
                             code_bytes: if i % 12 == 0 { code_a } else { code_b },
                         },
@@ -8352,7 +8355,7 @@ mod tests {
     }
 
     #[test]
-    fn sota_inlined_cas_key_and_bzs1_manifest_invalidate_when_callee_changes() {
+    fn opt_inlined_cas_key_and_bzs1_manifest_invalidate_when_callee_changes() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_code::record::CodeRecord;
         use blaze_core::FileName;
@@ -8384,13 +8387,13 @@ mod tests {
         let digest_v2 = [0x56u8; 32];
 
         // Rule 21: keys with different inlined callee digests are strictly disjoint from each
-        // other AND from the non-inlined `sota_ptr_key`.
-        let k_plain = sota_ptr_key(sym_caller, base_caller, isa, features);
-        let k_v1 = sota_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[(sym_callee, digest_v1)]);
-        let k_v2 = sota_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[(sym_callee, digest_v2)]);
+        // other AND from the non-inlined `opt_ptr_key`.
+        let k_plain = opt_ptr_key(sym_caller, base_caller, isa, features);
+        let k_v1 = opt_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[(sym_callee, digest_v1)]);
+        let k_v2 = opt_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[(sym_callee, digest_v2)]);
         assert_ne!(k_plain, k_v1);
         assert_ne!(k_v1, k_v2);
-        assert_eq!(sota_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[]), k_plain);
+        assert_eq!(opt_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[]), k_plain);
 
         // Build two distinct valid minimal `CodeRecord` payloads representing v1 and v2.
         let make_rec = |ret_word: u32| -> AVec<'_, u8> {
@@ -8404,7 +8407,7 @@ mod tests {
         let code_v2 = make_rec(0xd503_201f);
 
         let mut rooted: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
-        match save_sota_cas_with_inlined(
+        match save_opt_cas_with_inlined(
             &lent,
             sym_caller,
             base_caller,
@@ -8417,13 +8420,13 @@ mod tests {
             alloc,
         ) {
             Ok(()) => {}
-            Err(err) => panic!("save v1 inlined SOTA: {err:?}"),
+            Err(err) => panic!("save v1 inlined opt: {err:?}"),
         }
         assert_eq!(rooted.len(), 2, "must root both inlined code record and BZS1 manifest");
 
         // Hit when callee `base_key` still equals `base_callee_v1`.
         let mut load_roots: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
-        let hit = match load_sota_cas_for_machine_with_deps(
+        let hit = match load_opt_cas_for_machine_with_deps(
             &lent,
             sym_caller,
             base_caller,
@@ -8440,7 +8443,7 @@ mod tests {
         assert_eq!(hit.2, code_v1.as_slice());
 
         // MISS (invalidated!) when callee was edited (`base_callee_v2 != base_callee_v1`).
-        let miss = match load_sota_cas_for_machine_with_deps(
+        let miss = match load_opt_cas_for_machine_with_deps(
             &lent,
             sym_caller,
             base_caller,
@@ -8453,10 +8456,10 @@ mod tests {
             Ok(v) => v,
             Err(err) => panic!("load after edit: {err:?}"),
         };
-        assert!(miss.is_none(), "Rule 21: edited callee MUST invalidate cached inlined SOTA record");
+        assert!(miss.is_none(), "Rule 21: edited callee MUST invalidate cached inlined opt record");
 
         // Saving v2 refreshes the manifest and serves `code_v2` for `base_callee_v2`.
-        match save_sota_cas_with_inlined(
+        match save_opt_cas_with_inlined(
             &lent,
             sym_caller,
             base_caller,
@@ -8469,9 +8472,9 @@ mod tests {
             alloc,
         ) {
             Ok(()) => {}
-            Err(err) => panic!("save v2 inlined SOTA: {err:?}"),
+            Err(err) => panic!("save v2 inlined opt: {err:?}"),
         }
-        let hit_v2 = match load_sota_cas_for_machine_with_deps(
+        let hit_v2 = match load_opt_cas_for_machine_with_deps(
             &lent,
             sym_caller,
             base_caller,
@@ -8489,24 +8492,24 @@ mod tests {
     }
 
     #[test]
-    fn sota_inlined_deps_previous_magic_is_rejected() {
+    fn opt_inlined_deps_previous_magic_is_rejected() {
         let alloc = blaze_own::testing::heap().alloc();
-        let dep = SotaInlinedDep {
+        let dep = OptInlinedDep {
             callee_sym: [0x11u8; 32],
             callee_base_key: [0x22u8; 32],
             callee_lir_digest: [0x33u8; 32],
         };
-        let mut cur = encode_sota_inlined_deps_in(&[dep], alloc).expect("encode current BZSI");
-        assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_some());
+        let mut cur = encode_opt_inlined_deps_in(&[dep], alloc).expect("encode current BZSI");
+        assert!(decode_opt_inlined_deps_in(cur.as_slice(), alloc).is_some());
 
         // Old magic `BZS1` (which collided with wire_segment) MUST be rejected.
         cur[0..4].copy_from_slice(b"BZS1");
-        assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_none());
+        assert!(decode_opt_inlined_deps_in(cur.as_slice(), alloc).is_none());
     }
 
     /// Regression DST for the 1.3–10 s warm JIT startup/teardown bug (`bfind --version`):
     /// - When a warm `Held::Today` run (`lazy.is_cold() == true`) has PGO-hot symbols in `BPG1`
-    ///   that lack both SOTA CAS and `BLZLIR02` CAS, startup proactive PGO MUST NOT wake the cold
+    ///   that lack both opt CAS and `BLZLIR02` CAS, startup proactive PGO MUST NOT wake the cold
     ///   front end (`lazy.is_cold()` stays `true`), MUST dispatch 0 `LowerAndOptimize` jobs, and
     ///   MUST NOT falsely mark those symbols `no_tierup`.
     /// - A sibling PGO-hot symbol WITH `BLZLIR02` in CAS still promotes proactively via
@@ -8705,7 +8708,7 @@ mod tests {
                 Some(match dispatch {
                     TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
                         let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                        let compiled = compile_blzlir_to_sota_in(
+                        let compiled = compile_blzlir_to_opt_in(
                             blzlir_bytes,
                             self.machine,
                             &mut wf,
@@ -8724,7 +8727,7 @@ mod tests {
                     }
                     TierUpDispatch::LowerAndOptimize { slot, job } => {
                         let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                        let compiled = compile_blzlir_to_sota_in(
+                        let compiled = compile_blzlir_to_opt_in(
                             self.leaf_blzlir,
                             self.machine,
                             &mut wf,
@@ -8848,7 +8851,7 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let mut sota_cas_keys = Vec::new_in(alloc);
+        let mut opt_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut pool = WarmPool {
             machine,
@@ -8889,7 +8892,7 @@ mod tests {
                 &mut startup_spec,
                 &mut tier_table,
                 &brand_alloc,
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
             ) {
@@ -8951,7 +8954,7 @@ mod tests {
                 &mut startup_spec,
                 &mut tier_table,
                 &brand_alloc,
-                &mut sota_cas_keys,
+                &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
             ) {
@@ -9039,7 +9042,7 @@ mod tests {
                 panic!("scope.join: {err:?}");
             }
             assert_eq!(drained, 1, "completed cached-LIR Tier-1 outcome must be delivered exactly once");
-            assert!(got_compiled, "leaf BLZLIR02 must compile cleanly to SOTA without any front end");
+            assert!(got_compiled, "leaf BLZLIR02 must compile cleanly to opt without any front end");
         });
         assert_eq!(exit.0.0, 0);
     }

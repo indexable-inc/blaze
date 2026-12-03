@@ -65,7 +65,7 @@ crates/blaze-cli/src/layout.rs	LAYOUT	test previous_layout_without_daemon_folder
 crates/blaze-cli/src/main.rs	BLAZE_VERSION	not persisted: binary release version string
 crates/blaze-cli/src/names/sections.rs	MAGIC	none
 crates/blaze-cli/src/native_module_compile.rs	NATIVE_CODE_CACHE_MAGIC	none
-crates/blaze-cli/src/own_process.rs	SOTA_INLINED_DEPS_MAGIC	test sota_inlined_deps_previous_magic_is_rejected
+crates/blaze-cli/src/own_process.rs	OPT_INLINED_DEPS_MAGIC	test opt_inlined_deps_previous_magic_is_rejected
 crates/blaze-cli/src/roster.rs	MAGIC	none
 crates/blaze-cli/src/roster.rs	VERSION	none
 crates/blaze-cli/src/run_ids.rs	TABLE_MAGIC	none
@@ -112,8 +112,8 @@ crates/blaze-drive/src/answers.rs	PAGE_MAGIC	none
 crates/blaze-drive/src/answers.rs	ROOT_MAGIC	none
 crates/blaze-drive/src/lib.rs	FORMATS	none
 crates/blaze-drive/src/record.rs	MAGIC	none
-crates/blaze-emit/src/sota/bolt.rs	BPG2_MAGIC	none
-crates/blaze-emit/src/sota/bolt.rs	BPG2_VERSION	none
+crates/blaze-emit/src/opt/bolt.rs	BPG2_MAGIC	none
+crates/blaze-emit/src/opt/bolt.rs	BPG2_VERSION	none
 crates/blaze-engine/src/pages.rs	FILE_SHARD_MAGIC	none
 crates/blaze-engine/src/pages.rs	PAGE_MAGIC	test previous_page_magic_bep5_is_rejected
 crates/blaze-engine/src/pages.rs	PLACES_MAGIC	none
@@ -395,7 +395,7 @@ crates/blaze-ladder/src/toolchain_image.rs	TOOLCHAIN_IMAGE_MAGIC	none
 crates/blaze-ladder/src/toolchain_image.rs	TOOLCHAIN_IMAGE_VERSION	none
 crates/blaze-launch-rt/src/run_mode.rs	MAGIC	none
 crates/blaze-launch-rt/src/run_mode.rs	VERSION	none
-crates/blaze-launch/src/wire/tier_up.rs	TIER_UP_SCHEMA	not persisted: live background SOTA tier-up wire protocol schema
+crates/blaze-launch/src/wire/tier_up.rs	TIER_UP_SCHEMA	not persisted: live background opt tier-up wire protocol schema
 crates/blaze-scope/src/held_bodies_record.rs	MAGIC	none
 crates/blaze-scope/src/held_bodies_record.rs	VERSION	none
 crates/blaze-ty/src/pod_ty.rs	MAX_LAYOUT_BYTES	not persisted: compile-time cap on PodTy layout byte map size

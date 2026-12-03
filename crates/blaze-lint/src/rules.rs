@@ -30,12 +30,16 @@ use crate::engine::{Cand, K, Plan, Tok};
 use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 
 pub(crate) mod alloc_in_loop;
+pub(crate) mod aos_hot_traversal;
+pub(crate) mod assert_instead_of_refinement;
+pub(crate) mod branch_divergent_inner_loop;
 pub(crate) mod capability_shadowed;
 pub(crate) mod clone_in_loop;
 pub(crate) mod collect_then_iter;
 pub(crate) mod compile_in_loop;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
+pub(crate) mod dyn_dispatch_in_hot_loop;
 pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
@@ -48,7 +52,9 @@ pub(crate) mod pointer_chasing_collection;
 pub(crate) mod prefer_bstd_battery;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
+pub(crate) mod raw_thread_math;
 pub(crate) mod scope_track;
+pub(crate) mod sequential_float_accum;
 pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
 pub(crate) mod thread_bound_cache;
@@ -83,6 +89,12 @@ pub(crate) const MODULES: &[&Module] = &[
     &compile_in_loop::RULE,
     &collect_then_iter::RULE,
     &prefer_bstd_battery::RULE,
+    &sequential_float_accum::RULE,
+    &assert_instead_of_refinement::RULE,
+    &raw_thread_math::RULE,
+    &branch_divergent_inner_loop::RULE,
+    &dyn_dispatch_in_hot_loop::RULE,
+    &aos_hot_traversal::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -398,6 +410,210 @@ pub(crate) fn run_residual(
         let mut sink = Sink { cands, template: Template::FreestandingBound };
         freestanding_bound::check_waits(view, &mut sink);
     }
+    if rules.runs(Rule::SequentialFloatAccum) {
+        let mut sink = Sink { cands, template: Template::SequentialFloatAccum };
+        sequential_float_accum::check(view, &mut sink);
+    }
+    if rules.runs(Rule::AssertInsteadOfRefinement) {
+        let mut sink = Sink { cands, template: Template::AssertInsteadOfRefinement };
+        assert_instead_of_refinement::check(view, &mut sink);
+    }
+    if rules.runs(Rule::RawThreadMath) {
+        let mut sink = Sink { cands, template: Template::RawThreadMath };
+        raw_thread_math::check(view, &mut sink);
+    }
+    if rules.runs(Rule::BranchDivergentInnerLoop) {
+        let mut sink = Sink { cands, template: Template::BranchDivergentInnerLoop };
+        branch_divergent_inner_loop::check(view, &mut sink);
+    }
+    if rules.runs(Rule::DynDispatchInHotLoop) {
+        let mut sink = Sink { cands, template: Template::DynDispatchInHotLoop };
+        dyn_dispatch_in_hot_loop::check(view, &mut sink);
+    }
+    if rules.runs(Rule::AosHotTraversal) {
+        let mut sink = Sink { cands, template: Template::AosHotTraversal };
+        aos_hot_traversal::check(view, &mut sink);
+    }
+}
+
+/// True when the `fn` at `fn_idx` carries an outer attribute matching `#[gpu::<name>]`
+/// (or `#[blaze::gpu::<name>]`, with optional `(...)` arguments) for any `name` in `attr_names`.
+pub(crate) fn fn_has_gpu_attr(view: &View<'_>, fn_idx: usize, attr_names: &[&str]) -> bool {
+    let mut p = fn_idx;
+    // 1. Walk backward past function qualifiers (`pub`, `pub(...)`, `const`, `async`, `unsafe`,
+    //    `default`, `extern`, `extern "ABI"`).
+    // Bounded: `p` strictly decreases each turn down to 0.
+    while p > 0 {
+        let prev = p - 1;
+        if let Some(word) = view.ident(prev) {
+            if matches!(word, "pub" | "default" | "const" | "async" | "unsafe" | "extern") {
+                p = prev;
+                continue;
+            }
+            break;
+        }
+        if view.kind(prev) == Some(K::Lit) && prev > 0 && view.is_ident(prev - 1, "extern") {
+            p = prev - 1;
+            continue;
+        }
+        if view.punct(prev, b')')
+            && let Some(open) = view.opening(prev)
+            && open > 0
+            && view.is_ident(open - 1, "pub")
+        {
+            p = open - 1;
+            continue;
+        }
+        break;
+    }
+
+    // 2. Walk backward across contiguous outer attributes `#[...]` (`open - 1 == '#'` excludes `#![...]`).
+    // Bounded: `p` strictly decreases past each attribute down to 0.
+    while p > 0 {
+        let close = p - 1;
+        if !view.punct(close, b']') {
+            break;
+        }
+        let Some(open) = view.opening(close) else { break };
+        if open == 0 || !view.punct(open - 1, b'#') {
+            break;
+        }
+        if attr_is_gpu(view, open, close, attr_names) {
+            return true;
+        }
+        p = open - 1;
+    }
+    false
+}
+
+fn attr_is_gpu(view: &View<'_>, open: usize, close: usize, attr_names: &[&str]) -> bool {
+    let mut k = open + 1;
+    if k + 2 < close && view.is_ident(k, "blaze") && view.colons(k + 1) {
+        k += 3;
+    }
+    if k + 3 < close
+        && view.is_ident(k, "gpu")
+        && view.colons(k + 1)
+        && let Some(name) = view.ident(k + 3)
+        && attr_names.contains(&name)
+    {
+        let after = k + 4;
+        return after == close || view.punct(after, b'(');
+    }
+    false
+}
+
+/// For a `fn <name>` declaration at `fn_idx` with a body, returns
+/// `(params_open, params_close, body_open, body_close)`. Returns `None` for function pointer types
+/// (`fn(u32)`), trait/extern declarations ending in `;`, or malformed tokens.
+pub(crate) fn find_fn_parts(view: &View<'_>, fn_idx: usize) -> Option<(usize, usize, usize, usize)> {
+    if view.ident(fn_idx + 1).is_none() {
+        return None;
+    }
+    let mut cur = fn_idx + 2;
+    if view.punct(cur, b'<') {
+        cur = scope_track::matching_angle_close(view, cur)? + 1;
+    }
+    if !view.punct(cur, b'(') {
+        return None;
+    }
+    let params_open = cur;
+    let params_close = view.closing(params_open)?;
+
+    let len = view.len();
+    let mut j = params_close + 1;
+    let mut group = 0u32;
+    // Bounded: advances `j` strictly forward up to `len`.
+    while j < len {
+        if view.punct(j, b'(') || view.punct(j, b'[') {
+            group = group.saturating_add(1);
+        } else if view.punct(j, b')') || view.punct(j, b']') {
+            group = group.checked_sub(1)?;
+        } else if group == 0 {
+            if view.punct(j, b';') || view.punct(j, b'}') {
+                return None;
+            }
+            if view.punct(j, b'{') {
+                // Skip `const { ... }` inside a `where const { ... }` clause.
+                if j > 0 && view.is_ident(j - 1, "const") {
+                    j = view.closing(j)? + 1;
+                    continue;
+                }
+                let body_close = view.closing(j)?;
+                return Some((params_open, params_close, j, body_close));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scans forward from `start` to the `{` opening a `for`/`while` loop body, respecting nested
+/// `()` and `[]` groups.
+pub(crate) fn find_loop_body_open(view: &View<'_>, start: usize) -> Option<usize> {
+    let len = view.len();
+    let mut j = start;
+    let mut group = 0u32;
+    // Bounded: advances `j` strictly forward up to `len`.
+    while j < len {
+        if view.punct(j, b'(') || view.punct(j, b'[') {
+            group = group.saturating_add(1);
+        } else if view.punct(j, b')') || view.punct(j, b']') {
+            group = group.checked_sub(1)?;
+        } else if group == 0 {
+            if view.punct(j, b'{') {
+                return Some(j);
+            }
+            if view.punct(j, b';') || view.punct(j, b'}') {
+                return None;
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// If token `i` starts a nested item (`fn <name>`, `impl`, `trait`, `mod`), returns the closing
+/// token index (`}` or `;`) of that item so callers scanning an enclosing body skip over it
+/// (`whole == split` parity).
+pub(crate) fn nested_item_end(view: &View<'_>, i: usize) -> Option<usize> {
+    let tok = view.tok(i)?;
+    if tok.in_attr() || tok.after_dot() || tok.after_colons() {
+        return None;
+    }
+    match view.ident(i)? {
+        "fn" => {
+            if view.ident(i + 1).is_none() {
+                return None;
+            }
+        }
+        "impl" | "trait" | "mod" => {}
+        _ => return None,
+    }
+    let len = view.len();
+    let mut j = i + 1;
+    let mut group = 0u32;
+    // Bounded: advances `j` strictly forward up to `len`.
+    while j < len {
+        if view.punct(j, b'(') || view.punct(j, b'[') {
+            group = group.saturating_add(1);
+        } else if view.punct(j, b')') || view.punct(j, b']') {
+            group = group.saturating_sub(1);
+        } else if group == 0 {
+            if view.punct(j, b';') {
+                return Some(j);
+            }
+            if view.punct(j, b'{') {
+                if j > 0 && view.is_ident(j - 1, "const") {
+                    j = view.closing(j)? + 1;
+                    continue;
+                }
+                return view.closing(j);
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 /// The message of a module rule's finding: its text, then its kind's words.

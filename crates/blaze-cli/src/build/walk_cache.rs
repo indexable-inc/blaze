@@ -101,14 +101,14 @@ pub(super) fn keep_export_roots<D: blaze_core::Driver>(
 }
 
 /// Selects the target [`ExportLtoMachine`] shared identically by `export_walk` (for `BLZLIR02`
-/// preparation and keying) and `run_export_lto_phase` (for `BLZLIR02` lookup and SOTA emission)
+/// preparation and keying) and `run_export_lto_phase` (for `BLZLIR02` lookup and opt emission)
 /// so trusted builders never suffer a host-vs-portable `BLZLIR02` key mismatch (Rule 21, Rule 30).
 #[inline]
 pub(super) fn export_lto_machine(isa: blaze_emit::Isa) -> ExportLtoMachine {
     if crate::store::TRUSTED_BUILDER {
-        // Trusted builders emit portable SOTA features so R2-published `std` + `bstd` SOTA
+        // Trusted builders emit portable opt features so R2-published `std` + `bstd` opt
         // records run on every arm64 Mac/Linux machine without SIGILL.
-        crate::own_process::portable_sota_machine(isa)
+        crate::own_process::portable_opt_machine(isa)
     } else {
         blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa).machine
     }

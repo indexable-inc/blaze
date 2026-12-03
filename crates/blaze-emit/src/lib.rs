@@ -210,21 +210,21 @@ mod routines;
 pub(crate) mod scratch;
 #[cfg(test)]
 mod scratch_tests;
-/// Experimental non-LLVM SOTA optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
+/// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
-mod sota;
+pub mod opt;
 pub mod table_gen;
 mod tier;
 pub use blaze_tier::Machine;
-pub use sota::{
+pub use opt::{
     CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered, RecordFault,
-    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, Sota, SotaModuleOpts, SotaModuleOut,
-    SotaRecordAbiOpts, SotaRecordMade,
+    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, Optimizer, OptModuleOpts, OptModuleOut,
+    OptRecordAbiOpts, OptRecordMade,
     choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
-    can_use_internal_fast_a64, compile_module_a64, compile_module_a64_with_profiles, emit_sota_record_for_machine,
-    emit_sota_record_for_machine_with_abi, emit_sota_record_measured, emit_sota_record_measured_routed,
-    emit_sota_record_routed, emit_sota_record_with_profile,
+    can_use_internal_fast_a64, compile_module_a64, compile_module_a64_with_profiles, emit_opt_record_for_machine,
+    emit_opt_record_for_machine_with_abi, emit_opt_record_measured, emit_opt_record_measured_routed,
+    emit_opt_record_routed, emit_opt_record_with_profile,
 };
 pub use tier::Reference;
 pub use asm::AsmToken;
@@ -573,13 +573,13 @@ pub enum EmitError {
     /// not assembled, for `why`, at `token` (a mnemonic, a directive, a label or an operand).
     Asm { inst: u32, line: u32, why: &'static str, token: AsmToken },
     /// The optimizing tier's mid-end pass `pass` failed on the function: a bug of the pass or a
-    /// form it does not take (sota/mod.rs `MidendError` says why no error means "does not
+    /// form it does not take (opt/mod.rs `MidendError` says why no error means "does not
     /// apply"). Never skipped: the function is not emitted without the pass.
     Pass { pass: MidendPass, error: blaze_lir::simplify::SimplifyError },
     /// The optimizing tier's mid-end pass `pass` made a function that is not LIR, breaking
     /// `why`: a miscompile of the pass, never replaced by the function before it.
     PassBrokeVerify { pass: MidendPass, why: blaze_lir::VerifyError },
-    /// The selector chosen for the function (sota/mod.rs `a64_covers`) refused it: `error` is
+    /// The selector chosen for the function (opt/mod.rs `a64_covers`) refused it: `error` is
     /// the selector's own, at instruction `inst` (`op`) where known. After its subset check
     /// covered the function, a bug of that check; no other selector, and no other tier, was run.
     Selector { selector: Selector, inst: Option<u32>, op: Option<Op>, error: blaze_tier::TierError },
@@ -604,13 +604,13 @@ impl fmt::Display for EmitError {
                 write!(f, "instruction {inst} (`asm`): line {line} of its template is not assembled: {why}: {token}")
             }
             EmitError::Pass { pass, error } => {
-                write!(f, "the sota tier's pass `{}` failed: {error}", pass.as_str())
+                write!(f, "the opt tier's pass `{}` failed: {error}", pass.as_str())
             }
             EmitError::PassBrokeVerify { pass, why } => {
-                write!(f, "the sota tier's pass `{}` made a function that is not LIR (a miscompile): {why}", pass.as_str())
+                write!(f, "the opt tier's pass `{}` made a function that is not LIR (a miscompile): {why}", pass.as_str())
             }
             EmitError::Selector { selector, inst, op, error } => {
-                write!(f, "the sota tier's selector `{}` refused the function", selector.as_str())?;
+                write!(f, "the opt tier's selector `{}` refused the function", selector.as_str())?;
                 match (inst, op) {
                     (Some(inst), Some(op)) => write!(f, " at instruction {inst} (`{}`)", op.name())?,
                     (Some(inst), None) => write!(f, " at instruction {inst}")?,
@@ -620,7 +620,7 @@ impl fmt::Display for EmitError {
                 write!(f, ": {error}")
             }
             EmitError::SelectorRecord { selector, why } => {
-                write!(f, "the sota tier's selector `{}` made code that is not a code record: {why}", selector.as_str())
+                write!(f, "the opt tier's selector `{}` made code that is not a code record: {why}", selector.as_str())
             }
         }
     }

@@ -121,7 +121,7 @@ fn emit_x86_64(built: &Built<Global>) -> Result<(), blaze_tier::TierError> {
     }
     let machine = blaze_emit::Machine { arch: blaze_tier::Arch::X86_64, os: blaze_tier::Os::Linux, features: 0 };
     let alloc = blaze_own::testing::heap().alloc();
-    blaze_emit::Sota::fast().emit(built.func.verified(), &NoNames, machine, alloc).map(|_| ())
+    blaze_emit::Optimizer::fast().emit(built.func.verified(), &NoNames, machine, alloc).map(|_| ())
 }
 
 /// The same `become` with seven integer arguments, built once on whatever host runs the test,

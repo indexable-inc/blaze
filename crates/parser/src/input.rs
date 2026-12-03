@@ -55,14 +55,18 @@ pub const JOINT: u32 = 1 << (EDITION_SHIFT + 3);
 pub const FRAGMENT: u32 = JOINT << 1;
 /// Where a word holds its token's syntax extensions ([`Extensions::bits`]), above [`FRAGMENT`].
 const EXTENSIONS_SHIFT: u32 = EDITION_SHIFT + 5;
-const EXTENSIONS_MASK: u32 = 0b1111;
+const EXTENSIONS_MASK: u32 = 0b111_1111;
 
 const _: () = assert!((SyntaxKind::__LAST as u32) <= KIND_MASK, "a kind fits in KIND_BITS");
 const _: () = assert!((Edition::LATEST as u32) <= EDITION_MASK, "an edition fits in 3 bits");
 const _: () = assert!(FRAGMENT << 1 == 1 << EXTENSIONS_SHIFT, "the extensions are above FRAGMENT");
 const _: () = assert!(
+    EXTENSIONS_SHIFT + EXTENSIONS_MASK.count_ones() <= 32,
+    "the syntax extensions fit inside the u32 token word"
+);
+const _: () = assert!(
     Extensions::BITS <= EXTENSIONS_MASK.count_ones(),
-    "the syntax extensions fit in a word's 4 bits"
+    "the syntax extensions fit in a word's 7 bits"
 );
 
 /// The extensions a word is marked with. Panics on a bit that is no extension's: a word is

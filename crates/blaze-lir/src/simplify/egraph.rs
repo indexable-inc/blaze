@@ -1,5 +1,5 @@
-//! SOTA Non-LLVM Acyclic E-Graph (`aegraph`) Optimizer & Chordal-SSA Register Planner
-//! (`docs/plan/design/sota-a64-architecture.md`).
+//! Non-LLVM Acyclic E-Graph (`aegraph`) Optimizer & Chordal-SSA Register Planner
+//! (`docs/plan/design/opt-a64-architecture.md`).
 //!
 //! Combines **Dominator-Scoped Hash-Consed GVN**, **Commutative Canonicalization**, **Algebraic
 //! Equivalence Rewrites**, **Exact Constant Folding**, and **Chordal-SSA Register Pressure
@@ -2900,10 +2900,10 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
     sites
 }
 
-/// Complete fixed-point SOTA mid-end feedback output: optimized LIR, loop/aegraph telemetry,
+/// Complete fixed-point optimizer mid-end feedback output: optimized LIR, loop/aegraph telemetry,
 /// chordal-SSA register pressure plan, and prioritized opportunistic JIT inline sites.
 #[derive(Debug)]
-pub struct SotaFeedbackOutput<A: Allocator> {
+pub struct OptFeedbackOutput<A: Allocator> {
     pub func: Func<A>,
     pub stats: AegraphStats,
     pub reg_plan: SsaRegPlan,
@@ -3059,14 +3059,14 @@ fn apply_val_fixups<A: Allocator>(
             ValFixup::Data { dst_inst, old_val } => {
                 let mapped = get_u32(val_map, u32_ix(old_val)).unwrap_or(NONE);
                 if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst: dst_inst, what: "unmapped operand during SOTA rewrite" });
+                    return Err(SimplifyError::Refused { inst: dst_inst, what: "unmapped operand during opt rewrite" });
                 }
                 set_at(&mut func.data, dst_inst, mapped);
             }
             ValFixup::Extra { dst_extra, old_val } => {
                 let mapped = get_u32(val_map, u32_ix(old_val)).unwrap_or(NONE);
                 if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst: dst_extra, what: "unmapped operand during SOTA rewrite" });
+                    return Err(SimplifyError::Refused { inst: dst_extra, what: "unmapped operand during opt rewrite" });
                 }
                 set_at(&mut func.extra, dst_extra, mapped);
             }
@@ -6018,11 +6018,11 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     Ok((func, total_hoisted))
 }
 
-/// Runs the core iterative SOTA optimization fixpoint:
+/// Runs the core iterative optimization fixpoint:
 /// `[aegraph (GVN + identities + const-fold)] -> [strength reduction] -> [LICM hoist] ->
 /// [propagate] -> [dead]` up to `max_rounds` until fixed point, without computing discarded
 /// chordal-SSA regalloc or opportunistic inlining plans.
-pub fn sota_optimize_fixpoint_core<A: Allocator + Copy>(
+pub fn opt_optimize_fixpoint_core<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
     max_rounds: u32,
@@ -6079,19 +6079,19 @@ pub fn sota_optimize_fixpoint_core<A: Allocator + Copy>(
     Ok((cur, total_stats, rounds_run))
 }
 
-/// Runs the iterative SOTA optimization feedback loop:
+/// Runs the iterative optimization feedback loop:
 /// `[aegraph (GVN + identities + const-fold)] -> [strength reduction] -> [LICM hoist] ->
 /// [propagate] -> [dead]` up to `max_rounds` until fixed point, then computes chordal-SSA register
 /// pressure and feeds that back into PGO + loop-guided opportunistic JIT inlining decisions.
-pub fn sota_optimize_fixpoint<A: Allocator + Copy>(
+pub fn opt_optimize_fixpoint<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
     max_rounds: u32,
     mut site_pgo_weight: impl FnMut(usize) -> u64,
     alloc: A,
-) -> Result<SotaFeedbackOutput<A>, SimplifyError> {
+) -> Result<OptFeedbackOutput<A>, SimplifyError> {
     let (cur, total_stats, rounds_run) =
-        sota_optimize_fixpoint_core(view, budget, max_rounds, alloc)?;
+        opt_optimize_fixpoint_core(view, budget, max_rounds, alloc)?;
 
     let reg_plan = plan_ssa_regalloc(cur.view(), budget, alloc);
     let inline_sites = plan_opportunistic_inlining(
@@ -6102,7 +6102,7 @@ pub fn sota_optimize_fixpoint<A: Allocator + Copy>(
         alloc,
     );
 
-    Ok(SotaFeedbackOutput {
+    Ok(OptFeedbackOutput {
         func: cur,
         stats: total_stats,
         reg_plan,
@@ -6219,7 +6219,7 @@ mod tests {
 
         let func = b.finish_checked().unwrap();
         // Simulate PGO counters: hot loop calls hit 500x, cold outer call hits 1x.
-        let res = sota_optimize_fixpoint(
+        let res = opt_optimize_fixpoint(
             func.view(),
             RegBudget::AARCH64,
             2,
@@ -6295,7 +6295,7 @@ mod tests {
         b.ret(&[acc]);
 
         let func = b.finish_checked().unwrap();
-        let res = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let res = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
 
         // No Udiv, Urem, or Mul left in the entire function!
         let mut all_ops = Vec::new_in(alloc);
@@ -6311,7 +6311,7 @@ mod tests {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(av))];
             let before = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
             let after = eval::run_in(res.func.view(), &args, 100_000, alloc).unwrap();
-            assert_eq!(before, after, "SOTA fixpoint changed semantics on ({nv}, {av})");
+            assert_eq!(before, after, "opt fixpoint changed semantics on ({nv}, {av})");
         }
     }
 
@@ -6504,7 +6504,7 @@ mod tests {
         b.ret(&[acc]);
 
         let func = b.finish_checked().unwrap();
-        let res = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let res = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let mut all_ops = Vec::new_in(alloc);
         for i in 0..res.func.ops.len() {
             all_ops.push(res.func.view().op(i));
@@ -6578,7 +6578,7 @@ mod tests {
         b.ret(&[out]);
         let func = b.finish_checked().unwrap();
 
-        let res = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let res = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v = res.func.view();
         let rotl_count = (0..v.len()).filter(|&i| v.op(i) == Op::Rotl).count();
         let shl_count = (0..v.len()).filter(|&i| v.op(i) == Op::Shl).count();
@@ -6643,7 +6643,7 @@ mod tests {
         b.ret(&[out]);
         let func = b.finish_checked().unwrap();
 
-        let res = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let res = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v = res.func.view();
         let umulhi_cnt = (0..v.len()).filter(|&i| v.op(i) == Op::Umulhi).count();
         let smulhi_cnt = (0..v.len()).filter(|&i| v.op(i) == Op::Smulhi).count();
@@ -7238,7 +7238,7 @@ mod tests {
         b1.ret(&[neg1]);
         let f1 = b1.finish_checked().unwrap();
 
-        let r1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let r1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = r1.func.view();
         verify(v1).unwrap();
         assert!(!(0..v1.len()).any(|i| v1.op(i) == Op::Xor), "expected Op::Xor eliminated for i1");
@@ -7265,7 +7265,7 @@ mod tests {
         b2.ret(&[neg2]);
         let f2 = b2.finish_checked().unwrap();
 
-        let r2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let r2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v2 = r2.func.view();
         verify(v2).unwrap();
         assert!(!(0..v2.len()).any(|i| v2.op(i) == Op::Xor), "expected Op::Xor eliminated for zext i8");
@@ -7293,7 +7293,7 @@ mod tests {
         b3.ret(&[cond3]);
         let f3 = b3.finish_checked().unwrap();
 
-        let r3 = sota_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let r3 = opt_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v3 = r3.func.view();
         verify(v3).unwrap();
         assert!(!(0..v3.len()).any(|i| v3.op(i) == Op::Xor), "expected Op::Xor eliminated");
@@ -7338,7 +7338,7 @@ mod tests {
         b1.ret(&[r1_val]);
         let f1 = b1.finish_checked().unwrap();
 
-        let opt1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = opt1.func.view();
         verify(v1).unwrap();
         assert!(!(0..v1.len()).any(|i| v1.op(i) == Op::Trunc), "expected redundant Op::Trunc eliminated for i32->i8->i64");
@@ -7369,7 +7369,7 @@ mod tests {
         b2.ret(&[r2_val]);
         let f2 = b2.finish_checked().unwrap();
 
-        let opt2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v2 = opt2.func.view();
         verify(v2).unwrap();
         assert!(!(0..v2.len()).any(|i| v2.op(i) == Op::Trunc), "expected Op::Trunc eliminated for i64->i8->i64");
@@ -7390,7 +7390,7 @@ mod tests {
         b3.ret(&[r3_val]);
         let f3 = b3.finish_checked().unwrap();
 
-        let opt3 = sota_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt3 = opt_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v3 = opt3.func.view();
         verify(v3).unwrap();
         assert!(
@@ -7624,7 +7624,7 @@ mod tests {
         b1.ret(&[bits2]);
         let f1 = b1.finish_checked().unwrap();
 
-        let opt1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = opt1.func.view();
         verify(v1).unwrap();
         let and_idx = (0..v1.len()).find(|&i| v1.op(i) == Op::And).unwrap();
@@ -7668,7 +7668,7 @@ mod tests {
         b2.ret(&[out2]);
         let f2 = b2.finish_checked().unwrap();
 
-        let opt2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v2 = opt2.func.view();
         verify(v2).unwrap();
         let mul_idx = (0..v2.len()).find(|&i| v2.op(i) == Op::Mul).unwrap();
@@ -7867,17 +7867,17 @@ mod tests {
             "expected cheap 1-inst logical bitmask MASK_7BYTES NOT hoisted out of multi-back-edge loop"
         );
 
-        let opt = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let ov = opt.func.view();
         verify(ov).unwrap();
         assert!(
             wide_val_in_block(ov, 0, HASH8_PRIME),
-            "expected HASH8_PRIME to remain hoisted in entry block 0 after sota_optimize_fixpoint"
+            "expected HASH8_PRIME to remain hoisted in entry block 0 after opt_optimize_fixpoint"
         );
         for blk in 1..ov.blocks() {
             assert!(
                 !wide_val_in_block(ov, blk, HASH8_PRIME),
-                "expected no HASH8_PRIME inside loop block {blk} after sota_optimize_fixpoint"
+                "expected no HASH8_PRIME inside loop block {blk} after opt_optimize_fixpoint"
             );
         }
 
@@ -7887,7 +7887,7 @@ mod tests {
             let after_hoist = eval::run_in(hv, &args, 100_000, alloc).unwrap();
             let after_opt = eval::run_in(ov, &args, 100_000, alloc).unwrap();
             assert_eq!(before, after_hoist, "hoist_loop_invariants mismatch on ({nv}, {sv})");
-            assert_eq!(before, after_opt, "sota_optimize_fixpoint mismatch on ({nv}, {sv})");
+            assert_eq!(before, after_opt, "opt_optimize_fixpoint mismatch on ({nv}, {sv})");
         }
     }
 
@@ -7919,7 +7919,7 @@ mod tests {
         b1.ret(&[out1]);
         let f1 = b1.finish_checked().unwrap();
 
-        let opt1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = opt1.func.view();
         verify(v1).unwrap();
         assert_eq!(
@@ -7976,7 +7976,7 @@ mod tests {
         b2.ret(&[out2]);
         let f2 = b2.finish_checked().unwrap();
 
-        let opt2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v2 = opt2.func.view();
         verify(v2).unwrap();
         assert_eq!(
@@ -8018,7 +8018,7 @@ mod tests {
         b3.ret(&[out3]);
         let f3 = b3.finish_checked().unwrap();
 
-        let opt3 = sota_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt3 = opt_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v3 = opt3.func.view();
         verify(v3).unwrap();
         assert_eq!(
@@ -8049,7 +8049,7 @@ mod tests {
         b4.ret(&[out4]);
         let f4 = b4.finish_checked().unwrap();
 
-        let opt4 = sota_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt4 = opt_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v4 = opt4.func.view();
         verify(v4).unwrap();
         assert_eq!(
@@ -8080,7 +8080,7 @@ mod tests {
         b5.ret(&[out5]);
         let f5 = b5.finish_checked().unwrap();
 
-        let opt5 = sota_optimize_fixpoint(f5.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt5 = opt_optimize_fixpoint(f5.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v5 = opt5.func.view();
         verify(v5).unwrap();
         assert_eq!(
@@ -8144,7 +8144,7 @@ mod tests {
         b1.ret(&[out1]);
         let f1 = b1.finish_checked().unwrap();
 
-        let opt1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = opt1.func.view();
         verify(v1).unwrap();
         assert_eq!(
@@ -8178,7 +8178,7 @@ mod tests {
         b1_add.ret(&[out_a]);
         let f1_add = b1_add.finish_checked().unwrap();
 
-        let opt1_add = sota_optimize_fixpoint(f1_add.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1_add = opt_optimize_fixpoint(f1_add.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1_add = opt1_add.func.view();
         verify(v1_add).unwrap();
         assert_eq!(
@@ -8213,7 +8213,7 @@ mod tests {
         b2.ret(&[out2]);
         let f2 = b2.finish_checked().unwrap();
 
-        let opt2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v2 = opt2.func.view();
         verify(v2).unwrap();
         assert_eq!(
@@ -8252,7 +8252,7 @@ mod tests {
         b3.ret(&[out3]);
         let f3 = b3.finish_checked().unwrap();
 
-        let opt3 = sota_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt3 = opt_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v3 = opt3.func.view();
         verify(v3).unwrap();
         assert_eq!(
@@ -8290,7 +8290,7 @@ mod tests {
         b4.ret(&[out4]);
         let f4 = b4.finish_checked().unwrap();
 
-        let opt4 = sota_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt4 = opt_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v4 = opt4.func.view();
         verify(v4).unwrap();
         assert_eq!(
@@ -8330,7 +8330,7 @@ mod tests {
         b1.ret(&[out1]);
         let f1 = b1.finish_checked().unwrap();
 
-        let opt1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = opt1.func.view();
         verify(v1).unwrap();
         assert_eq!(
@@ -8413,7 +8413,7 @@ mod tests {
         b2.ret(&[bits2]);
         let f2 = b2.finish_checked().unwrap();
 
-        let opt2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 4, |_| 1, alloc).unwrap();
+        let opt2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 4, |_| 1, alloc).unwrap();
         let v2 = opt2.func.view();
         verify(v2).unwrap();
         assert!(
@@ -8473,7 +8473,7 @@ mod tests {
         b3.ret(&[out3]);
         let f3 = b3.finish_checked().unwrap();
 
-        let opt3 = sota_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt3 = opt_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v3 = opt3.func.view();
         verify(v3).unwrap();
         let mut found_zext_reassoc = false;
@@ -8543,7 +8543,7 @@ mod tests {
         b4.ret(&[acc4]);
         let f4 = b4.finish_checked().unwrap();
 
-        let opt4 = sota_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt4 = opt_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v4 = opt4.func.view();
         verify(v4).unwrap();
         let pre_has_and_lshr_add = v4.block(Block(0)).any(|i| {
@@ -8624,7 +8624,7 @@ mod tests {
         b_i1_eq.ret(&[cmp]);
         let f_i1_eq = b_i1_eq.finish_checked().unwrap();
 
-        let opt_i1_eq = sota_optimize_fixpoint(f_i1_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_i1_eq = opt_optimize_fixpoint(f_i1_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_i1_eq = opt_i1_eq.func.view();
         verify(v_i1_eq).unwrap();
         assert!(!(0..v_i1_eq.len()).any(|i| v_i1_eq.op(i) == Op::Xor), "expected I1 Eq Xor eliminated");
@@ -8659,7 +8659,7 @@ mod tests {
         b_zext.ret(&[cmp]);
         let f_zext = b_zext.finish_checked().unwrap();
 
-        let opt_zext = sota_optimize_fixpoint(f_zext.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_zext = opt_optimize_fixpoint(f_zext.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_zext = opt_zext.func.view();
         verify(v_zext).unwrap();
         assert!(!(0..v_zext.len()).any(|i| v_zext.op(i) == Op::Xor), "expected Zext(I1) Xor eliminated");
@@ -8689,7 +8689,7 @@ mod tests {
         b_and.ret(&[cmp]);
         let f_and = b_and.finish_checked().unwrap();
 
-        let opt_and = sota_optimize_fixpoint(f_and.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_and = opt_optimize_fixpoint(f_and.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_and = opt_and.func.view();
         verify(v_and).unwrap();
         assert!(!(0..v_and.len()).any(|i| v_and.op(i) == Op::Xor), "expected And(_, 1) Xor eliminated");
@@ -8709,7 +8709,7 @@ mod tests {
         b_and_eq.ret(&[cmp]);
         let f_and_eq = b_and_eq.finish_checked().unwrap();
 
-        let opt_and_eq = sota_optimize_fixpoint(f_and_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_and_eq = opt_optimize_fixpoint(f_and_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_and_eq = opt_and_eq.func.view();
         verify(v_and_eq).unwrap();
         assert!(!(0..v_and_eq.len()).any(|i| v_and_eq.op(i) == Op::Xor), "expected swapped And(_, 1) Xor eliminated");
@@ -8775,7 +8775,7 @@ mod tests {
         b_param.ret(&[out_p]);
         let f_param = b_param.finish_checked().unwrap();
 
-        let opt_param = sota_optimize_fixpoint(f_param.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_param = opt_optimize_fixpoint(f_param.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_param = opt_param.func.view();
         verify(v_param).unwrap();
         assert!(
@@ -8804,7 +8804,7 @@ mod tests {
         b_cmp1_eq.ret(&[cmp]);
         let f_cmp1_eq = b_cmp1_eq.finish_checked().unwrap();
 
-        let opt_cmp1_eq = sota_optimize_fixpoint(f_cmp1_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_cmp1_eq = opt_optimize_fixpoint(f_cmp1_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_cmp1_eq = opt_cmp1_eq.func.view();
         verify(v_cmp1_eq).unwrap();
         assert!(!(0..v_cmp1_eq.len()).any(|i| v_cmp1_eq.op(i) == Op::Xor), "expected Eq Xor(x,1)==1 folded");
@@ -8822,7 +8822,7 @@ mod tests {
         b_cmp1_ne.ret(&[cmp]);
         let f_cmp1_ne = b_cmp1_ne.finish_checked().unwrap();
 
-        let opt_cmp1_ne = sota_optimize_fixpoint(f_cmp1_ne.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_cmp1_ne = opt_optimize_fixpoint(f_cmp1_ne.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_cmp1_ne = opt_cmp1_ne.func.view();
         verify(v_cmp1_ne).unwrap();
         assert!(!(0..v_cmp1_ne.len()).any(|i| v_cmp1_ne.op(i) == Op::Xor), "expected Ne 1!=Xor(1,x) folded");
@@ -8843,7 +8843,7 @@ mod tests {
         b_neg_ne.ret(&[cmp]);
         let f_neg_ne = b_neg_ne.finish_checked().unwrap();
 
-        let opt_neg_ne = sota_optimize_fixpoint(f_neg_ne.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_neg_ne = opt_optimize_fixpoint(f_neg_ne.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_neg_ne = opt_neg_ne.func.view();
         verify(v_neg_ne).unwrap();
         assert_eq!(
@@ -8866,7 +8866,7 @@ mod tests {
         b_neg_eq.ret(&[cmp]);
         let f_neg_eq = b_neg_eq.finish_checked().unwrap();
 
-        let opt_neg_eq = sota_optimize_fixpoint(f_neg_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_neg_eq = opt_optimize_fixpoint(f_neg_eq.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_neg_eq = opt_neg_eq.func.view();
         verify(v_neg_eq).unwrap();
         assert_eq!(
@@ -8930,7 +8930,7 @@ mod tests {
         b_neg_p.ret(&[out_np]);
         let f_neg_p = b_neg_p.finish_checked().unwrap();
 
-        let opt_neg_p = sota_optimize_fixpoint(f_neg_p.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt_neg_p = opt_optimize_fixpoint(f_neg_p.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v_neg_p = opt_neg_p.func.view();
         verify(v_neg_p).unwrap();
         assert_eq!(
@@ -8980,7 +8980,7 @@ mod tests {
         b1.ret(&[out1]);
         let f1 = b1.finish_checked().unwrap();
 
-        let opt1 = sota_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt1 = opt_optimize_fixpoint(f1.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v1 = opt1.func.view();
         verify(v1).unwrap();
         assert_eq!(materialize_strength_reduction(v1, alloc).unwrap().1, 0, "expected fixed point");
@@ -9034,7 +9034,7 @@ mod tests {
         b2.ret(&[out2]);
         let f2 = b2.finish_checked().unwrap();
 
-        let opt2 = sota_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt2 = opt_optimize_fixpoint(f2.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v2 = opt2.func.view();
         verify(v2).unwrap();
         assert_eq!(materialize_strength_reduction(v2, alloc).unwrap().1, 0, "expected fixed point");
@@ -9124,7 +9124,7 @@ mod tests {
         bl.ret(&[acc_l]);
         let fl = bl.finish_checked().unwrap();
 
-        let optl = sota_optimize_fixpoint(fl.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let optl = opt_optimize_fixpoint(fl.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let vl = optl.func.view();
         verify(vl).unwrap();
         assert_eq!(materialize_strength_reduction(vl, alloc).unwrap().1, 0, "expected loop fixed point");
@@ -9175,7 +9175,7 @@ mod tests {
             b3.ret(&[out3]);
             let f3 = b3.finish_checked().unwrap();
 
-            let opt3 = sota_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt3 = opt_optimize_fixpoint(f3.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v3 = opt3.func.view();
             verify(v3).unwrap();
             assert_eq!(materialize_strength_reduction(v3, alloc).unwrap().1, 0, "expected fixed point");
@@ -9208,7 +9208,7 @@ mod tests {
         b4.ret(&[out4]);
         let f4 = b4.finish_checked().unwrap();
 
-        let opt4 = sota_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let opt4 = opt_optimize_fixpoint(f4.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let v4 = opt4.func.view();
         verify(v4).unwrap();
         assert_eq!(materialize_strength_reduction(v4, alloc).unwrap().1, 0, "expected fixed point");
@@ -9273,7 +9273,7 @@ mod tests {
                     b.ret(&[out]);
                     let func = b.finish_checked().unwrap();
 
-                    let opt = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+                    let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
                     let v = opt.func.view();
                     verify(v).unwrap();
                     assert_eq!(
@@ -9307,7 +9307,7 @@ mod tests {
                 b.ret(&[out]);
                 let func = b.finish_checked().unwrap();
 
-                let opt = sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+                let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
                 let v = opt.func.view();
                 verify(v).unwrap();
                 assert_eq!(
@@ -9385,7 +9385,7 @@ mod tests {
             b.ret(&[out]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(
@@ -9431,7 +9431,7 @@ mod tests {
             b.ret(&[out]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -9473,7 +9473,7 @@ mod tests {
             b.ret(&[out]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -9532,7 +9532,7 @@ mod tests {
             bl.ret(&[acc_l]);
             let fl = bl.finish_checked().unwrap();
 
-            let optl = sota_optimize_fixpoint(fl.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let optl = opt_optimize_fixpoint(fl.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let vl = optl.func.view();
             verify(vl).unwrap();
             assert_eq!(materialize_strength_reduction(vl, alloc).unwrap().1, 0, "expected loop fixed point");
@@ -9602,7 +9602,7 @@ mod tests {
             bl.ret(&[acc_l]);
             let fl = bl.finish_checked().unwrap();
 
-            let optl = sota_optimize_fixpoint(fl.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let optl = opt_optimize_fixpoint(fl.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let vl = optl.func.view();
             verify(vl).unwrap();
             assert_eq!(materialize_strength_reduction(vl, alloc).unwrap().1, 0, "expected FSE loop fixed point");
@@ -9688,7 +9688,7 @@ mod tests {
             b.ret(&[chk]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -9736,7 +9736,7 @@ mod tests {
             b.ret(&[chk]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -9771,7 +9771,7 @@ mod tests {
             b.ret(&[chk]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -9803,7 +9803,7 @@ mod tests {
             b.ret(&[chk]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Select).count(), 0);
@@ -9833,7 +9833,7 @@ mod tests {
             b.ret(&[chk]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -9867,7 +9867,7 @@ mod tests {
             b.ret(&[chk]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(
@@ -9930,7 +9930,7 @@ mod tests {
             let f = b.finish_checked().unwrap();
 
             let before_plan = plan_ssa_regalloc(f.view(), RegBudget::AARCH64, alloc);
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -10016,7 +10016,7 @@ mod tests {
             b.ret(&[outer]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -10065,7 +10065,7 @@ mod tests {
             b.ret(&[inner, outer]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Select).count(), 2);
@@ -10108,7 +10108,7 @@ mod tests {
             let f = b.finish_checked().unwrap();
 
             let before_plan = plan_ssa_regalloc(f.view(), RegBudget::AARCH64, alloc);
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -10170,7 +10170,7 @@ mod tests {
             b.ret(&[s1]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -10254,7 +10254,7 @@ mod tests {
             }
         }
 
-        // 2. Generalized non-constant Rules A/B/C/D via `sota_optimize_fixpoint`:
+        // 2. Generalized non-constant Rules A/B/C/D via `opt_optimize_fixpoint`:
         //    - `And(Or(Shl(Zext(x), 8), y), 0xff)` -> `And(y, 0xff)`
         //    - `Trunc(Or(Shl(Zext(x), 8), y) -> i8)` -> `Trunc(y -> i8)`
         //    - `Trunc(Shl(y, 8) -> i8)` -> `0`
@@ -10294,7 +10294,7 @@ mod tests {
             b.ret(&[low_and, low_trunc, zero_trunc, mask_shl, drop_zext]);
             let f = b.finish_checked().unwrap();
 
-            let opt = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
             let v = opt.func.view();
             verify(v).unwrap();
             assert_eq!(materialize_strength_reduction(v, alloc).unwrap().1, 0, "expected fixed point");
@@ -10347,8 +10347,8 @@ mod tests {
             let f = b.finish_checked().unwrap();
 
             let ae = aegraph_optimize(f.view(), alloc).unwrap();
-            let sota = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
-            for v in [ae.func.view(), sota.func.view()] {
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            for v in [ae.func.view(), opt.func.view()] {
                 verify(v).unwrap();
                 assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Or).count(), 1);
                 assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Shl).count(), 1);
@@ -10384,8 +10384,8 @@ mod tests {
             let f = b.finish_checked().unwrap();
 
             let ae = aegraph_optimize(f.view(), alloc).unwrap();
-            let sota = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
-            for v in [ae.func.view(), sota.func.view()] {
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            for v in [ae.func.view(), opt.func.view()] {
                 verify(v).unwrap();
                 assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Lshr).count(), 1);
                 assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Or).count(), 1);
@@ -10432,8 +10432,8 @@ mod tests {
                 "Rule C must not drop mask when Zext width exceeds bits - k"
             );
 
-            let sota = sota_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
-            let sv = sota.func.view();
+            let opt = opt_optimize_fixpoint(f.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            let sv = opt.func.view();
             verify(sv).unwrap();
             assert_eq!((0..sv.len()).filter(|&i| sv.op(i) == Op::And).count(), 1);
             for &xv in &[0u16, 0x00ff, 0x0100, 0xabcd, 0xffff] {
@@ -10833,9 +10833,9 @@ mod tests {
         let ref_ra = ref_plan_ssa_regalloc(v, RegBudget::AARCH64);
         assert_eq!(fast_ra, ref_ra);
 
-        // Verify `sota_optimize_fixpoint_core` runs cleanly and verifies on the 256-way mega-CFG.
+        // Verify `opt_optimize_fixpoint_core` runs cleanly and verifies on the 256-way mega-CFG.
         let (opt_func, stats, rounds) =
-            sota_optimize_fixpoint_core(v, RegBudget::AARCH64, 2, alloc).unwrap();
+            opt_optimize_fixpoint_core(v, RegBudget::AARCH64, 2, alloc).unwrap();
         verify(opt_func.view()).unwrap();
         assert!(rounds >= 1);
         assert!(stats.loops.natural_loops >= 1);
@@ -11060,21 +11060,21 @@ mod tests {
         }
 
         let lin = simplify_linear(func.view(), alloc).expect("simplify_linear");
-        let sota = sota_optimize_fixpoint(lin.view(), RegBudget::AARCH64, 3, |_| 1, alloc)
-            .expect("sota_optimize_fixpoint");
-        verify(sota.func.view()).expect("verified after sota");
-        let after = eval::run_in(sota.func.view(), &[], 10_000, alloc).expect("eval after");
+        let opt = opt_optimize_fixpoint(lin.view(), RegBudget::AARCH64, 3, |_| 1, alloc)
+            .expect("opt_optimize_fixpoint");
+        verify(opt.func.view()).expect("verified after opt");
+        let after = eval::run_in(opt.func.view(), &[], 10_000, alloc).expect("eval after");
         assert_eq!(after, before);
 
-        let sv = sota.func.view();
+        let sv = opt.func.view();
         assert!(
             !(0..sv.len()).any(|idx| sv.op(idx) == Op::SaddOverflow),
             "non-overflowing SaddOverflow must lower away completely"
         );
         assert!(
-            sota.stats.loops.induction_vars >= 1,
+            opt.stats.loops.induction_vars >= 1,
             "expected basic induction variable detection after SaddOverflow -> Add lowering, got {:?}",
-            sota.stats.loops
+            opt.stats.loops
         );
 
         // Negative control: unbounded `i + 1` (can reach `i32::MAX`) MUST NOT fold `ov_flag` to `0`!
@@ -11091,8 +11091,8 @@ mod tests {
             b.ret(&[flag]);
             b.finish_checked().expect("builds unbounded SaddOverflow")
         };
-        let opt_unbounded = sota_optimize_fixpoint(func_unbounded.view(), RegBudget::AARCH64, 3, |_| 1, alloc)
-            .expect("sota unbounded");
+        let opt_unbounded = opt_optimize_fixpoint(func_unbounded.view(), RegBudget::AARCH64, 3, |_| 1, alloc)
+            .expect("opt unbounded");
         for xv in [0i32, 2, i32::MAX - 1, i32::MAX, i32::MIN] {
             let args = [Val::Int(xv as u32 as u128)];
             let b_out = eval::run_in(func_unbounded.view(), &args, 10_000, alloc).expect("eval before");

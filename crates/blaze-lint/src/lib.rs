@@ -451,6 +451,30 @@ pub enum Rule {
     /// batteries (`blaze_lint_defs::batteries`): `blaze::prefer_bstd_battery`,
     /// rules/prefer_bstd_battery.rs.
     PreferBstdBattery = 79,
+    /// Sequential float accumulation (`let mut acc = 0.0; for/while { acc += ...; }`) that
+    /// serializes IEEE-754 addition and blocks SIMD/GPU tree reductions:
+    /// `blaze::sequential_float_accum`, rules/sequential_float_accum.rs.
+    SequentialFloatAccum = 80,
+    /// Leading function-entry guard `assert!(param > 0)` / `!= 0` / `< bound` / `<= bound` where a
+    /// refinement/pattern type or `where const { ... }` moves the check to compile time:
+    /// `blaze::assert_instead_of_refinement`, rules/assert_instead_of_refinement.rs.
+    AssertInsteadOfRefinement = 81,
+    /// Raw GPU thread-index stride arithmetic (`global().x * ... + ...`, `thread_id * ...`) or raw
+    /// `workgroup_barrier()` inside `#[gpu::kernel]` / `Thread`-taking functions:
+    /// `blaze::raw_thread_math`, rules/raw_thread_math.rs.
+    RawThreadMath = 82,
+    /// Unbounded/data-dependent `while` or `loop` inside `#[gpu::kernel]` / `#[gpu::fragment]`
+    /// causing warp/wavefront divergence: `blaze::branch_divergent_inner_loop`,
+    /// rules/branch_divergent_inner_loop.rs.
+    BranchDivergentInnerLoop = 83,
+    /// Dynamic dispatch (`&dyn`, `&mut dyn`, `&uniq dyn`, `Box<dyn>`) used/called inside a runtime
+    /// loop or GPU shader (`#[gpu::kernel]`/`#[gpu::fragment]`/`#[gpu::vertex]`):
+    /// `blaze::dyn_dispatch_in_hot_loop`, rules/dyn_dispatch_in_hot_loop.rs.
+    DynDispatchInHotLoop = 84,
+    /// Single-field Array-of-Structs traversal (`for item in slice.iter()` / `&slice` touching only
+    /// 1 distinct `.field`) where `bstd::soa` / `bstd::rows` columnar storage improves cache density
+    /// and GPU coalescing: `blaze::aos_hot_traversal`, rules/aos_hot_traversal.rs.
+    AosHotTraversal = 85,
 }
 
 impl Rule {
@@ -1002,6 +1026,12 @@ pub enum Template {
     CompileInLoop = 1077,
     CollectThenIter = 1078,
     PreferBstdBattery = 1079,
+    SequentialFloatAccum = 1080,
+    AssertInsteadOfRefinement = 1081,
+    RawThreadMath = 1082,
+    BranchDivergentInnerLoop = 1083,
+    DynDispatchInHotLoop = 1084,
+    AosHotTraversal = 1085,
 }
 
 impl Template {
