@@ -388,6 +388,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         needs_drop: &needs_drop,
                         ub_checks: adts.ub_checks(),
                         overflow_checks: adts.overflow_checks(),
+                        va_list: blaze_build::intrinsics::VaListKind::Ptr,
                     };
                     blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
                 }
@@ -474,6 +475,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             out
         };
         let mut cargs: Vec<Arg, A> = Vec::with_capacity_in(ops.len(), self.alloc);
+        let mut va_list = blaze_build::intrinsics::VaListKind::Ptr;
         for (i, &o) in ops.iter().enumerate() {
             let (x, g) = self.operand(o)?;
             if which == Which::VaArg && i == 0 {
@@ -488,15 +490,16 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 };
                 let va_lay = self.layout(va_ty)?;
                 let va_l = *self.layouts.get(va_lay);
-                if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(Prim::Ptr) {
+                let Some(kind) = blaze_build::intrinsics::va_list_kind(va_l) else {
                     return Err(BuildError::Intrinsic {
                         stmt,
                         error: IntrinsicError::Unsupported {
                             which,
-                            why: "a non-pointer `VaList` layout (Linux AAPCS64 register save area)",
+                            why: "an unsupported `VaList` layout",
                         },
                     });
-                }
+                };
+                va_list = kind;
             }
             let lay = self.layout(g)?;
             let l = *self.layouts.get(lay);
@@ -534,6 +537,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 needs_drop: &needs_drop,
                 ub_checks: adts.ub_checks(),
                 overflow_checks: adts.overflow_checks(),
+                va_list,
             };
             blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
         }

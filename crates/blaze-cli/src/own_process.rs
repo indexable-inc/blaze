@@ -3771,6 +3771,7 @@ where
     };
     lazy.watch().see(Step::Started);
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
+    split_driver.set_child_pid(child.id().0);
     // Close parent's copy of the PTY slave immediately after spawn so child exit triggers EOF/EIO
     // on the PTY master without hanging.
     drop(pty_slave);

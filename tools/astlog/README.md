@@ -87,6 +87,8 @@ A comment containing `astlog-ignore` suppresses findings on its own line or the 
 
 - `expand-hand-extent.astlog`: a `','`, `'<'` or `'>'` character literal in crates/blaze-expand/src outside extent.rs, which is how a hand walk finds an element's end; every extent there is the parser's (extent.rs). Its fixtures name the path they are placed at (`rules/tests/expand-hand-extent/path`), since the rule is scoped by `file-path`.
 - `rust-locks.astlog` (from ix): the same lock taken twice in one statement while the first temporary guard still lives, which deadlocks.
+- `std-to-core.astlog`: mechanical Stage-3 codemod (`tools/std-map.json`'s `rename` class) rewriting pure-core `std::<mod>` paths to `core::<mod>` while leaving `std`-only and `alloc`-only modules untouched.
+- `bstd-dropin-batteries.astlog`: mechanical Stage-1 Bun-mode codemod rewriting verified 1-to-1 drop-in third-party crate imports and calls (`memchr` → `bstd::search`, `unicode_ident` → `bstd::unicode`, `crc32c` → `bstd::digest`) plus lint-only guidance for batteries whose API takes explicit buffers or allocators.
 
 Lints that need types (the locks, channels and hashers ports: `blaze::std_lock`, `blaze::std_mpsc`, `blaze::fx_hash`) are blaze-lints', with machine-applicable fixes that `blaze check --fix` applies, not astlog rules: syntax alone cannot tell a parking_lot lock from another.
 

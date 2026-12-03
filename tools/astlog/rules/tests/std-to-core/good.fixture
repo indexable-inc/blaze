@@ -1,0 +1,14 @@
+use core::mem::swap;
+use core::cmp::{min, max};
+use core::fmt::{self, Display, Formatter};
+use core::hash::{Hash, Hasher};
+use std::fs::read;
+use std::collections::HashMap;
+
+fn demo() -> std::io::Result<()> {
+    let _ = core::ptr::null_mut::<u8>();
+    let x: core::option::Option<u32> = core::option::Option::None;
+    let _ = core::mem::size_of::<u64>();
+    let _ = (x, min(1, 2), max(1, 2));
+    Ok(())
+}

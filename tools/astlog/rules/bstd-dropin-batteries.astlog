@@ -1,0 +1,346 @@
+;; bstd-dropin-batteries: mechanical Stage-1 Bun-mode codemod for verified 1-to-1 drop-in
+;; third-party crates, plus lint-only guidance for batteries whose API differs slightly
+;; (docs/plan/design/std-bstd-bridge.md).
+;;
+;; Mechanical rewrites (exact signature-compatible exports verified in `crates/blaze-std`):
+;;   - `memchr::{memchr, memchr2, memchr3, memrchr, memrchr2, memrchr3, memchr_iter, Memchr}`
+;;     and `memchr::memmem::{find, find_iter, FindIter, Finder}` -> `bstd::search::...`
+;;   - `unicode_ident::{is_xid_start, is_xid_continue, UNICODE_VERSION}` -> `bstd::unicode::...`
+;;   - `crc32c::crc32c` -> `bstd::digest::crc32c`
+;;   - qualified `crc32c::crc32c_append(...)` -> `bstd::digest::crc32c_extend(...)`
+;;
+;; Lint-only guidance (no rewrite, API takes explicit buffers/allocators or returns different
+;; wrapper types): `hex`, `base64`, `semver`, `glob`/`globset`, `blake3`, `sha2`, `crc32fast`,
+;; `bytemuck`, `serde_json`, `toml`/`toml_edit`, `flate2`/`zstd`/`bzip2`/`lz4`/`snap`/`tar`/`zip`,
+;; `uuid`/`url`/`regex`/`bitflags`/`libm`, and non-drop-in `memchr` / `use crc32c::crc32c_append`.
+
+;; ---------------------------------------------------------------------------
+;; Shared structural guards
+;; ---------------------------------------------------------------------------
+
+(rule (ident-node n)
+  (match rust "(identifier) @n"))
+
+(rule (scoped-ident-node n)
+  (match rust "(scoped_identifier) @n"))
+
+(rule (scoped-use-list-body list)
+  (match rust "(scoped_use_list path: (_) list: (use_list) @list)"))
+
+(rule (inside-scoped-use-list n)
+  (ident-node n)
+  (scoped-use-list-body list)
+  (ancestor list n))
+
+(rule (use-decl u)
+  (match rust "(use_declaration) @u"))
+
+(rule (inside-use-decl n)
+  (scoped-ident-node n)
+  (use-decl u)
+  (ancestor u n))
+
+;; Any crate-rooted reference (never inside a prefixed `use foo::{...}` list, never `crate::x`).
+(rule (crate-root-ref root)
+  (match rust "(scoped_identifier path: (identifier) @root)")
+  (not (inside-scoped-use-list root)))
+
+(rule (crate-root-ref root)
+  (match rust "(scoped_type_identifier path: (identifier) @root)")
+  (not (inside-scoped-use-list root)))
+
+(rule (crate-root-ref root)
+  (match rust "(scoped_use_list path: (identifier) @root)")
+  (not (inside-scoped-use-list root)))
+
+(rule (crate-root-ref root)
+  (match rust "(use_wildcard (identifier) @root)")
+  (not (inside-scoped-use-list root)))
+
+(rule (crate-root-ref root)
+  (match rust "(extern_crate_declaration name: (identifier) @root)"))
+
+;; ---------------------------------------------------------------------------
+;; 1. Mechanical drop-in: `memchr` -> `bstd::search` (`crates/blaze-memchr`)
+;; ---------------------------------------------------------------------------
+
+(rule (memchr-use-list-elem list elem)
+  (match rust "(scoped_use_list path: (identifier) @root list: (use_list (_) @elem) @list)")
+  (text root "memchr"))
+
+(rule (memchr-dropin-elem elem)
+  (match rust "(identifier) @elem")
+  (text-match elem "^(memchr|memchr2|memchr3|memrchr|memrchr2|memrchr3|memchr_iter|Memchr)$"))
+
+(rule (memchr-dropin-elem elem)
+  (match rust "(use_as_clause path: (identifier) @item) @elem")
+  (text-match item "^(memchr|memchr2|memchr3|memrchr|memrchr2|memrchr3|memchr_iter|Memchr)$"))
+
+(rule (memchr-list-has-unsupported list)
+  (memchr-use-list-elem list elem)
+  (not (memchr-dropin-elem elem)))
+
+(rule (memmem-use-list-elem list elem)
+  (match rust "(scoped_use_list path: (scoped_identifier path: (identifier) @root name: (identifier) @sub) list: (use_list (_) @elem) @list)")
+  (text root "memchr")
+  (text sub "memmem"))
+
+(rule (memmem-dropin-elem elem)
+  (match rust "(identifier) @elem")
+  (text-match elem "^(find|find_iter|FindIter|Finder)$"))
+
+(rule (memmem-dropin-elem elem)
+  (match rust "(use_as_clause path: (identifier) @item) @elem")
+  (text-match item "^(find|find_iter|FindIter|Finder)$"))
+
+(rule (memmem-list-has-unsupported list)
+  (memmem-use-list-elem list elem)
+  (not (memmem-dropin-elem elem)))
+
+;; `use memchr::memchr;`, `memchr::memchr2(a, b, hay)`, `memchr::memchr_iter(...)`, `memchr::Memchr::...`
+(rule (bstd-dropin-memchr root)
+  (match rust "(scoped_identifier path: (identifier) @root name: (identifier) @item)")
+  (text root "memchr")
+  (text-match item "^(memchr|memchr2|memchr3|memrchr|memrchr2|memrchr3|memchr_iter|Memchr)$")
+  (not (inside-scoped-use-list root)))
+
+;; Type position: `memchr::Memchr<'_>`
+(rule (bstd-dropin-memchr root)
+  (match rust "(scoped_type_identifier path: (identifier) @root name: (type_identifier) @item)")
+  (text root "memchr")
+  (text item "Memchr")
+  (not (inside-scoped-use-list root)))
+
+;; `use memchr::{memchr, memchr2, ...};` where every imported item is a verified drop-in
+(rule (bstd-dropin-memchr root)
+  (match rust "(scoped_use_list path: (identifier) @root list: (use_list) @list)")
+  (text root "memchr")
+  (not (inside-scoped-use-list root))
+  (not (memchr-list-has-unsupported list)))
+
+;; `memchr::memmem::{find, find_iter, FindIter, Finder}` in expression, use, or type position
+(rule (bstd-dropin-memchr root)
+  (match rust "(scoped_identifier path: (scoped_identifier path: (identifier) @root name: (identifier) @sub) name: (identifier) @item)")
+  (text root "memchr")
+  (text sub "memmem")
+  (text-match item "^(find|find_iter|FindIter|Finder)$")
+  (not (inside-scoped-use-list root)))
+
+(rule (bstd-dropin-memchr root)
+  (match rust "(scoped_type_identifier path: (scoped_identifier path: (identifier) @root name: (identifier) @sub) name: (type_identifier) @item)")
+  (text root "memchr")
+  (text sub "memmem")
+  (text-match item "^(FindIter|Finder)$")
+  (not (inside-scoped-use-list root)))
+
+(rule (bstd-dropin-memchr root)
+  (match rust "(scoped_use_list path: (scoped_identifier path: (identifier) @root name: (identifier) @sub) list: (use_list) @list)")
+  (text root "memchr")
+  (text sub "memmem")
+  (not (inside-scoped-use-list root))
+  (not (memmem-list-has-unsupported list)))
+
+(lint bstd-dropin-memchr warning
+  "replace `memchr` with compiler-bundled `bstd::search` (1-to-1 drop-in backed by `blaze-memchr`)")
+
+(rewrite bstd-dropin-memchr (bstd-dropin-memchr root)
+  (replace root "bstd::search"))
+
+;; ---------------------------------------------------------------------------
+;; 2. Mechanical drop-in: `unicode_ident` -> `bstd::unicode` (`crates/blaze-unicode`)
+;; ---------------------------------------------------------------------------
+
+(rule (unicode-ident-use-list-elem list elem)
+  (match rust "(scoped_use_list path: (identifier) @root list: (use_list (_) @elem) @list)")
+  (text root "unicode_ident"))
+
+(rule (unicode-ident-dropin-elem elem)
+  (match rust "(identifier) @elem")
+  (text-match elem "^(is_xid_start|is_xid_continue|UNICODE_VERSION)$"))
+
+(rule (unicode-ident-dropin-elem elem)
+  (match rust "(use_as_clause path: (identifier) @item) @elem")
+  (text-match item "^(is_xid_start|is_xid_continue|UNICODE_VERSION)$"))
+
+(rule (unicode-ident-list-has-unsupported list)
+  (unicode-ident-use-list-elem list elem)
+  (not (unicode-ident-dropin-elem elem)))
+
+(rule (bstd-dropin-unicode-ident root)
+  (match rust "(scoped_identifier path: (identifier) @root name: (identifier) @item)")
+  (text root "unicode_ident")
+  (text-match item "^(is_xid_start|is_xid_continue|UNICODE_VERSION)$")
+  (not (inside-scoped-use-list root)))
+
+(rule (bstd-dropin-unicode-ident root)
+  (match rust "(scoped_use_list path: (identifier) @root list: (use_list) @list)")
+  (text root "unicode_ident")
+  (not (inside-scoped-use-list root))
+  (not (unicode-ident-list-has-unsupported list)))
+
+(lint bstd-dropin-unicode-ident warning
+  "replace `unicode_ident` with compiler-bundled `bstd::unicode` (1-to-1 drop-in backed by `blaze-unicode`)")
+
+(rewrite bstd-dropin-unicode-ident (bstd-dropin-unicode-ident root)
+  (replace root "bstd::unicode"))
+
+;; ---------------------------------------------------------------------------
+;; 3. Mechanical drop-in: `crc32c` -> `bstd::digest` (`crates/blaze-ids/src/crc32c.rs`)
+;; ---------------------------------------------------------------------------
+
+(rule (crc32c-use-list-elem list elem)
+  (match rust "(scoped_use_list path: (identifier) @root list: (use_list (_) @elem) @list)")
+  (text root "crc32c"))
+
+(rule (crc32c-dropin-elem elem)
+  (match rust "(identifier) @elem")
+  (text elem "crc32c"))
+
+(rule (crc32c-dropin-elem elem)
+  (match rust "(use_as_clause path: (identifier) @item) @elem")
+  (text item "crc32c"))
+
+(rule (crc32c-list-has-unsupported list)
+  (crc32c-use-list-elem list elem)
+  (not (crc32c-dropin-elem elem)))
+
+(rule (bstd-dropin-crc32c root)
+  (match rust "(scoped_identifier path: (identifier) @root name: (identifier) @item)")
+  (text root "crc32c")
+  (text item "crc32c")
+  (not (inside-scoped-use-list root)))
+
+(rule (bstd-dropin-crc32c root)
+  (match rust "(scoped_use_list path: (identifier) @root list: (use_list) @list)")
+  (text root "crc32c")
+  (not (inside-scoped-use-list root))
+  (not (crc32c-list-has-unsupported list)))
+
+(lint bstd-dropin-crc32c warning
+  "replace `crc32c::crc32c` with compiler-bundled `bstd::digest::crc32c` (1-to-1 drop-in)")
+
+(rewrite bstd-dropin-crc32c (bstd-dropin-crc32c root)
+  (replace root "bstd::digest"))
+
+;; Qualified `crc32c::crc32c_append(crc, bytes)` -> `bstd::digest::crc32c_extend(crc, bytes)`.
+;; Restricted outside `use` declarations so bare `crc32c_append(...)` calls are never orphaned.
+(rule (bstd-dropin-crc32c-append path)
+  (match rust "(scoped_identifier path: (identifier) @root name: (identifier) @item) @path")
+  (text root "crc32c")
+  (text item "crc32c_append")
+  (not (inside-use-decl path))
+  (not (inside-scoped-use-list root)))
+
+(lint bstd-dropin-crc32c-append warning
+  "replace `crc32c::crc32c_append` with compiler-bundled `bstd::digest::crc32c_extend` (1-to-1 drop-in)")
+
+(rewrite bstd-dropin-crc32c-append (bstd-dropin-crc32c-append path)
+  (replace path "bstd::digest::crc32c_extend"))
+
+;; ---------------------------------------------------------------------------
+;; 4. Guided lint-only rules (API differs; no mechanical rewrite)
+;; ---------------------------------------------------------------------------
+
+;; Non-drop-in `memchr` items (e.g. `memchr2_iter`, `memmem::rfind`, `use memchr::{self, ...}`).
+(rule (bstd-battery-memchr-manual root)
+  (crate-root-ref root)
+  (text root "memchr")
+  (not (bstd-dropin-memchr root)))
+
+(lint bstd-battery-memchr-manual warning
+  "`memchr` can be replaced with `bstd::search` (`blaze-memchr`), but this item has no 1-to-1 drop-in; migrate manually")
+
+;; `use crc32c::crc32c_append;` (renaming the import alone would orphan bare `crc32c_append` calls).
+(rule (bstd-battery-crc32c-manual root)
+  (match rust "(scoped_identifier path: (identifier) @root name: (identifier) @item) @path")
+  (text root "crc32c")
+  (text item "crc32c_append")
+  (inside-use-decl path)
+  (not (inside-scoped-use-list root)))
+
+(lint bstd-battery-crc32c-manual warning
+  "replace `use crc32c::crc32c_append` with `use bstd::digest::crc32c_extend` and update call sites")
+
+(rule (bstd-battery-hex root)
+  (crate-root-ref root)
+  (text root "hex"))
+
+(lint bstd-battery-hex warning
+  "replace `hex` with `bstd::hex` (`encode_into`, `encode_array`, `encode_in`, `decode_into`, `decode_array`, `decode_in`)")
+
+(rule (bstd-battery-base64 root)
+  (crate-root-ref root)
+  (text root "base64"))
+
+(lint bstd-battery-base64 warning
+  "replace `base64` with `bstd::base64` (`STANDARD`, `STANDARD_NO_PAD`, `URL_SAFE`, `URL_SAFE_NO_PAD`)")
+
+(rule (bstd-battery-semver root)
+  (crate-root-ref root)
+  (text root "semver"))
+
+(lint bstd-battery-semver warning
+  "replace `semver` with `bstd::semver` (`Version`, `VersionReq`, `Limits`)")
+
+(rule (bstd-battery-glob root)
+  (crate-root-ref root)
+  (text-match root "^(glob|globset)$"))
+
+(lint bstd-battery-glob warning
+  "replace `{root}` with `bstd::glob` (`Pattern::new_in`, `GlobSet`)")
+
+(rule (bstd-battery-blake3 root)
+  (crate-root-ref root)
+  (text root "blake3"))
+
+(lint bstd-battery-blake3 warning
+  "replace `blake3` with `bstd::digest::Blake3` / `bstd::digest::blake3` (`bstd::digest::blake3` returns `[u8; 32]`)")
+
+(rule (bstd-battery-sha2 root)
+  (crate-root-ref root)
+  (text root "sha2"))
+
+(lint bstd-battery-sha2 warning
+  "replace `sha2` with `bstd::digest::Sha256` / `bstd::digest::sha256` / `bstd::digest::sha512`")
+
+(rule (bstd-battery-crc32fast root)
+  (crate-root-ref root)
+  (text root "crc32fast"))
+
+(lint bstd-battery-crc32fast warning
+  "replace `crc32fast` with `bstd::digest::Crc32`")
+
+(rule (bstd-battery-bytemuck root)
+  (crate-root-ref root)
+  (text root "bytemuck"))
+
+(lint bstd-battery-bytemuck warning
+  "replace `bytemuck` with `bstd::pod` (`Pod`, `Zeroable`, `from_bytes`, `cast_slice`, `as_bytes`)")
+
+(rule (bstd-battery-json root)
+  (crate-root-ref root)
+  (text root "serde_json"))
+
+(lint bstd-battery-json warning
+  "replace `serde_json` with `bstd::json` (strict RFC 8259 streaming reader/writer and `bstd::data::Value`)")
+
+(rule (bstd-battery-toml root)
+  (crate-root-ref root)
+  (text-match root "^(toml|toml_edit)$"))
+
+(lint bstd-battery-toml warning
+  "replace `{root}` with `bstd::toml`")
+
+(rule (bstd-battery-compress root)
+  (crate-root-ref root)
+  (text-match root "^(flate2|miniz_oxide|zstd|ruzstd|bzip2|lz4_flex|lz4|snap|tar|zip)$"))
+
+(lint bstd-battery-compress warning
+  "replace `{root}` with the audited `bstd` compression/archive battery (`bstd::compress`, `bstd::zstd`, `bstd::bzip2`, `bstd::lz4`, `bstd::snappy`, `bstd::tar`, `bstd::zip`)")
+
+(rule (bstd-battery-text-id root)
+  (crate-root-ref root)
+  (text-match root "^(uuid|url|regex|bitflags|libm)$"))
+
+(lint bstd-battery-text-id warning
+  "replace `{root}` with the audited `bstd` battery (`bstd::uuid`, `bstd::url`, `bstd::regex`, `bstd::bitflags`, `bstd::math`)")
