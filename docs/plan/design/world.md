@@ -1,15 +1,16 @@
 ---
 status: plan
-summary: "The world interface, W0: a world is a value (a tree digest), and seven calls (open, patch, read, check, diff, commit, explain) on it, one request and one response a connection, in one versioned schema of deterministic CBOR, the same bytes over a Unix socket or HTTP POST. The schema and a TypeScript client are in tools/world/, with golden vectors; the Rust schema crate, which nothing called, was deleted on 2026-11-27; W1-W3 and the helper fill the calls in behind it."
+summary: "The world interface, W0: a world is a value (a tree digest), and seven calls (open, patch, read, check, diff, commit, explain) on it, one request and one response a connection, in one versioned schema of deterministic CBOR, the same bytes over a Unix socket or HTTP POST. Both the unused Rust schema crate (deleted 2026-11-27) and the zero-CI TypeScript prototype in tools/world/ (deleted 2026-12-03) are in git history; W1-W3 and the helper will implement it directly in Rust."
 date: 2026-11-17
 ---
 # The world interface (W0)
 
-An agent edits, checks and commits a program through seven calls on worlds. W0 is the schema and
-a client; nothing answers yet. TypeScript: `tools/world/` (`schema.ts`, `cbor.ts`, `client.ts`).
-Golden vectors: `tools/world/vectors.json`. The Rust schema crate (types, encode, decode, the
-JSON rendering, a sans-IO `Session` for one connection) was called by nothing and was deleted on
-2026-11-27; it is in git (`git show 50dac12595:crates/blaze-world-api/src/lib.rs`).
+An agent edits, checks and commits a program through seven calls on worlds. W0 is the schema
+design; nothing answers yet. The Rust schema crate (types, encode, decode, the JSON rendering,
+a sans-IO `Session` for one connection) was called by nothing and was deleted on 2026-11-27
+(`git show 50dac12595:crates/blaze-world-api/src/lib.rs`); the zero-CI TypeScript prototype
+(`schema.ts`, `cbor.ts`, `client.ts`, and golden `vectors.json`) was deleted on 2026-12-03 and
+remains in git history.
 
 ## Decisions
 
