@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "blaze-mcp-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Standalone thin stdio MCP JSON-RPC 2.0 server binary driving blaze-mcp, blaze-repl, and blaze-api"
+
+[[bin]]
+name = "blaze-mcp"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-own = { path = "../../crates/blaze-own" }
+blaze-data = { path = "../../crates/blaze-data" }
+blaze-api = { path = "../../crates/blaze-api" }
+blaze-repl = { path = "../../crates/blaze-repl" }
+blaze-mcp = { path = "../../crates/blaze-mcp" }

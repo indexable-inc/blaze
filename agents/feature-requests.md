@@ -444,3 +444,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ### 2026-12-03 — `blaze check` / `blaze test` `--features` CLI flag for non-default Cargo features
 
 - **`--features` / `--all-features` / `--no-default-features` on `blaze check`/`test`/`build` (`ergonomics/cli`)**: `crates/blaze-cli/src/graph.rs:317` currently constructs `Ask` with `features: Vec::new_in(..)`, `all_features: false`, `no_default_features: false`, and `blaze test --help` / `blaze check --help` do not yet accept `--features <LIST>`. Testing an opt-in non-default feature (such as `blaze-std`'s `std-bridge`) currently requires a separate consumer crate whose `Cargo.toml` enables the feature. Request: wire `--features` / `-F`, `--all-features`, and `--no-default-features` through `blaze-cli` into `Ask`.
+
+### 2026-12-03 — `blaze journal-helper` inherits parent stdout/stderr pipe FDs on spawn
+
+- **Area**: `crates/blaze-cli/src/journal_helper.rs`, `tools/blaze-mcp/src/main.rs`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: When a caller spawns `blaze run --quiet` with piped `stdout`/`stderr` (e.g. `blaze-mcp`), `blaze` daemonizes a long-lived `blaze journal-helper` child that inherits the pipe write descriptors, causing the parent's pipe reader threads to block indefinitely after `blaze` itself has exited (until `journal-helper` times out).
+- **Request**: Explicitly redirect `stdin`/`stdout`/`stderr` to `/dev/null` (and set `CLOEXEC` on non-IPC FDs) when spawning `blaze journal-helper`, and add a regression test asserting piped `blaze run` closes stdout/stderr immediately on command exit.

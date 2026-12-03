@@ -28,15 +28,15 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::mem;
 
-use blaze_api::{Request, decode_request_json};
+use blaze_api::{DiagnosticSeverity, Request, Response, decode_request_json};
 use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
 };
 use blaze_own::{
-    BrandedAlloc, DropWith, String, UnmanagedString, Vec, format_in,
+    BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec, format_in,
 };
-use blaze_repl::ReplEdition;
+use blaze_repl::{EvalDiagnostic, EvalResponse, ReplEdition};
 
 #[cfg(test)]
 mod tests;
@@ -865,5 +865,220 @@ fn clone_value_in<A: Allocator, B: Allocator + Clone>(val: &Value<A>, alloc: B) 
             Value::List(out)
         }
         Value::Map(map) => Value::Map(clone_map_in(map, alloc)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sans-IO helpers shared with the thin stdio driver (`src/bin/blaze-mcp.rs`)
+// ---------------------------------------------------------------------------
+
+/// Resolve the `HOME` directory passed to spawned `blaze` subprocesses from a `BLAZE_HOME` value.
+///
+/// `blaze` locates its store at `$HOME/.blaze`, so if `BLAZE_HOME` ends with `/.blaze` (or
+/// `/.blaze/`), this returns its parent directory; otherwise it returns `blaze_home` trimmed of
+/// trailing slashes so `<blaze_home>/.blaze` becomes the isolated store root.
+pub fn resolve_blaze_home_dir(blaze_home: &str) -> &str {
+    let trimmed = blaze_home.trim_end_matches('/');
+    if let Some(parent) = trimmed.strip_suffix("/.blaze") {
+        if !parent.is_empty() {
+            return parent;
+        }
+    }
+    trimmed
+}
+
+/// Parse compiler/runtime diagnostic lines emitted by `blaze` (e.g. `src/cell_1.rs:10:5: error[E0308]: ...`
+/// or `error: ...`) into branded [`EvalDiagnostic`] records.
+pub fn parse_blaze_diagnostics<'id, A: Allocator>(
+    text: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> UnmanagedVec<'id, EvalDiagnostic<'id>> {
+    let mut out = UnmanagedVec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(diag) = parse_single_diag_line(line, alloc) {
+            out.push(alloc, diag);
+        }
+    }
+    out
+}
+
+fn parse_single_diag_line<'id, A: Allocator>(
+    line: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Option<EvalDiagnostic<'id>> {
+    // Form 1: `<file>:<line>:<col>: <severity>[<code>]: <message>`
+    if let Some((loc, rest)) = split_file_line_col_prefix(line) {
+        if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
+            return Some(EvalDiagnostic {
+                severity,
+                code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
+                message: UnmanagedString::from_str_in(alloc, msg),
+                file: Some(UnmanagedString::from_str_in(alloc, loc.0)),
+                line: Some(loc.1),
+                column: Some(loc.2),
+            });
+        }
+    }
+    // Form 2: `<severity>[<code>]: <message>`
+    if let Some((severity, code, msg)) = parse_severity_prefix(line) {
+        return Some(EvalDiagnostic {
+            severity,
+            code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
+            message: UnmanagedString::from_str_in(alloc, msg),
+            file: None,
+            line: None,
+            column: None,
+        });
+    }
+    None
+}
+
+fn split_file_line_col_prefix(line: &str) -> Option<((&str, u32, u32), &str)> {
+    let mut parts = line.splitn(4, ':');
+    let file = parts.next()?;
+    let line_str = parts.next()?;
+    let col_str = parts.next()?;
+    let rest = parts.next()?.trim_start();
+    if file.is_empty() || file.contains(' ') {
+        return None;
+    }
+    let line_no = line_str.parse::<u32>().ok()?;
+    let col_no = col_str.parse::<u32>().ok()?;
+    Some(((file, line_no, col_no), rest))
+}
+
+fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &str)> {
+    let (severity, after_sev) = if let Some(r) = s.strip_prefix("error") {
+        (DiagnosticSeverity::Error, r)
+    } else if let Some(r) = s.strip_prefix("warning") {
+        (DiagnosticSeverity::Warning, r)
+    } else if let Some(r) = s.strip_prefix("note") {
+        (DiagnosticSeverity::Note, r)
+    } else if let Some(r) = s.strip_prefix("help") {
+        (DiagnosticSeverity::Help, r)
+    } else {
+        return None;
+    };
+
+    if let Some(after_bracket) = after_sev.strip_prefix('[') {
+        let close = after_bracket.find(']')?;
+        let code = &after_bracket[..close];
+        let rest = after_bracket[close + 1..].strip_prefix(':')?.trim();
+        return Some((severity, (!code.is_empty()).then_some(code), rest));
+    }
+    if let Some(rest) = after_sev.strip_prefix(':') {
+        return Some((severity, None, rest.trim()));
+    }
+    None
+}
+
+/// Format concise human-readable MCP `content[0].text` for an [`EvalResponse`].
+pub fn format_eval_summary_in<'id, A: Allocator>(
+    resp: &EvalResponse<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> UnmanagedString<'id> {
+    let mut out = UnmanagedString::new();
+    if !resp.stdout.is_empty() {
+        out.push_str(alloc, resp.stdout.as_str());
+        if !out.as_str().ends_with('\n') {
+            out.push(alloc, '\n');
+        }
+    }
+    if let Some(val) = &resp.value {
+        out.push_str(alloc, val.as_str());
+    } else if !resp.ok {
+        if !resp.diagnostics.is_empty() {
+            for (idx, d) in resp.diagnostics.iter().enumerate() {
+                if idx > 0 {
+                    out.push(alloc, '\n');
+                }
+                out.push_str(alloc, d.severity.as_str());
+                if let Some(code) = &d.code {
+                    out.push(alloc, '[');
+                    out.push_str(alloc, code.as_str());
+                    out.push(alloc, ']');
+                }
+                out.push_str(alloc, ": ");
+                out.push_str(alloc, d.message.as_str());
+            }
+        } else if !resp.stderr.is_empty() {
+            out.push_str(alloc, resp.stderr.as_str().trim());
+        } else {
+            out.push_str(alloc, "evaluation failed");
+        }
+    } else if out.is_empty() {
+        out.push_str(alloc, "()");
+    }
+    out
+}
+
+/// Format concise human-readable MCP `content[0].text` for a [`blaze_api::Response`].
+pub fn format_rpc_summary_in<'id, A: Allocator>(
+    resp: &Response<A>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> UnmanagedString<'id> {
+    let mut out = UnmanagedString::new();
+    match resp {
+        Response::Ok { exit_code, diagnostics, artifact, stdout, stderr, tab, .. } => {
+            if let Some(t) = tab {
+                out.push_str(alloc, t.as_str());
+            } else if let Some(s) = stdout {
+                out.push_str(alloc, s.as_str());
+            } else if let Some(art) = artifact {
+                out.push_str(alloc, "built artifact: ");
+                out.push_str(alloc, art.as_str());
+            } else if !diagnostics.is_empty() {
+                for (idx, d) in diagnostics.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(alloc, '\n');
+                    }
+                    out.push_str(alloc, d.severity.as_str());
+                    out.push_str(alloc, ": ");
+                    out.push_str(alloc, d.message.as_str());
+                }
+            } else if let Some(e) = stderr {
+                out.push_str(alloc, e.as_str().trim());
+            } else {
+                out.push_str(alloc, "ok (exit_code=");
+                push_i32(&mut out, alloc, *exit_code);
+                out.push(alloc, ')');
+            }
+        }
+        Response::Err { error, diagnostics } => {
+            out.push_str(alloc, error.code.as_str());
+            out.push_str(alloc, ": ");
+            out.push_str(alloc, error.message.as_str());
+            for d in diagnostics.iter() {
+                out.push(alloc, '\n');
+                out.push_str(alloc, d.severity.as_str());
+                out.push_str(alloc, ": ");
+                out.push_str(alloc, d.message.as_str());
+            }
+        }
+    }
+    out
+}
+
+fn push_i32<'id, A: Allocator>(out: &mut UnmanagedString<'id>, alloc: &BrandedAlloc<'id, A>, val: i32) {
+    if val < 0 {
+        out.push(alloc, '-');
+    }
+    let mut n = val.unsigned_abs();
+    let mut buf = [0u8; 12];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(alloc, s);
     }
 }
