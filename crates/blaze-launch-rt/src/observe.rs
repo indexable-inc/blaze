@@ -61,7 +61,7 @@ pub struct Counter {
     _pad: u32,
 }
 
-/// Default call count at which a `-O0` JIT'd function queues a non-blocking SOTA tier-up.
+/// Default call count at which a `-O0` JIT'd function queues a non-blocking opt tier-up.
 pub const TIER_UP_CALL_THRESHOLD: u32 = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
 
 impl Counter {

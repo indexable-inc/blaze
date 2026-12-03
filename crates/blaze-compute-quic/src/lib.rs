@@ -1,6 +1,6 @@
 //! Stateless QUIC Merkle-task compute shipping protocol and sans-IO cluster scheduler.
 //!
-//! Ships deterministic `Heads`, `Bodies`, `BZIR01`, and `SotaScc` task slices to heterogeneous
+//! Ships deterministic `Heads`, `Bodies`, `BZIR01`, and `OptScc` task slices to heterogeneous
 //! build fleets (`Local`, `LanMac`, `RemoteFleet`) with zero source-tree sync:
 //!
 //! - [`protocol`]: bounded canonical wire framing (`b"BZQC01\0\0"`), Merkle subtree blob

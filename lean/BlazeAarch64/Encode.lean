@@ -4,7 +4,7 @@ import BlazeAarch64.Armv8Isa
 # Bit-for-Bit Mirror of Blaze's `blaze-emit` AArch64 32-Bit Encoders & Flag Soundness
 
 Mirrors every core 64-bit AArch64 encoder in `crates/blaze-emit/src/enc.rs` and
-`crates/blaze-emit/src/sota/mfunc.rs` bit-for-bit, proves universal encode-decode round-trip
+`crates/blaze-emit/src/opt/mfunc.rs` bit-for-bit, proves universal encode-decode round-trip
 soundness (`decode (encInst inst) = some inst`) with zero bit-field collisions, and proves
 exact 64-bit unsigned and signed two's-complement `AddWithCarry` / `NZCV` condition-code
 theorems (including `i64::MIN` / `u64::MAX` boundaries).

@@ -1,4 +1,4 @@
-//! Native System V AMD64 (`x86_64`) Non-LLVM SOTA Optimizing Emitter (`TierName::Sota`).
+//! Native System V AMD64 (`x86_64`) Non-LLVM Optimizing Emitter (`TierName::Optimizer`).
 //!
 //! Shares the exact same `blaze-lir` mid-end (`SROA -> aegraph -> reassociation -> strength
 //! reduction -> LICM -> bounded x86-64 e-graph superoptimizer`), then lowers directly to
@@ -33,7 +33,7 @@ use super::layout::compute_block_layout;
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
 
-const TIER: TierName = TierName::Sota;
+const TIER: TierName = TierName::Optimizer;
 
 /// System V AMD64 integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
 const SYSV_ARG_GPR: [XReg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
@@ -49,8 +49,8 @@ const CALLER_SAVED_XMM: &[XReg] = &[8, 9, 10, 11, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7
 
 const XMM14: XReg = 14;
 const XMM15: XReg = 15;
-/// Maximum byte length for x86-64 `Sota`'s inline overlap-safe `Op::Memmove`.
-const SOTA_X64_MEMMOVE_INLINE_MOST: u64 = 32;
+/// Maximum byte length for x86-64 `Optimizer`'s inline overlap-safe `Op::Memmove`.
+const OPT_X64_MEMMOVE_INLINE_MOST: u64 = 32;
 
 #[inline]
 fn to_idx<T>(n: T) -> usize
@@ -650,7 +650,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             let at = to_idx(at_u32(view.data, inst));
             let len_v = to_idx(at_u32(view.extra, at + 2));
             if flags.contains(Flags::VOLATILE)
-                || !extract_const_u64(view, len_v).is_some_and(|n| n <= SOTA_X64_MEMMOVE_INLINE_MOST)
+                || !extract_const_u64(view, len_v).is_some_and(|n| n <= OPT_X64_MEMMOVE_INLINE_MOST)
             {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-inline x86-64 memmove" });
             }
@@ -883,7 +883,7 @@ fn emit_parallel_x64_xmm<A: Allocator>(
     }
 }
 
-/// Shared read-only emission context for Phase 4 of [`emit_sota_x64`].
+/// Shared read-only emission context for Phase 4 of [`emit_opt_x64`].
 struct X64EmitCtx<'b, 'a> {
     view: View<'b>,
     names: &'b dyn Names,
@@ -1110,7 +1110,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
 }
 
 /// Emits native System V AMD64 machine code for verified, optimized `view`.
-pub(crate) fn emit_sota_x64<'a>(
+pub(crate) fn emit_opt_x64<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
@@ -1524,7 +1524,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         Op::Memmove => {
                             let at = to_idx(at_u32(view.data, inst));
                             let len_v = to_idx(at_u32(view.extra, at + 2));
-                            if at_opt(const_u64, len_v).is_some_and(|n| n <= SOTA_X64_MEMMOVE_INLINE_MOST) {
+                            if at_opt(const_u64, len_v).is_some_and(|n| n <= OPT_X64_MEMMOVE_INLINE_MOST) {
                                 inc_u32(imm_uses, len_v);
                             }
                         }
@@ -3134,7 +3134,7 @@ fn emit_x64_alu_mem_inst<'a>(
                     let len_v = at_u32(view.extra, at + 2);
                     let orig_len = to_idx(
                         at_opt(const_u64, to_idx(len_v))
-                            .filter(|&n| n <= SOTA_X64_MEMMOVE_INLINE_MOST)
+                            .filter(|&n| n <= OPT_X64_MEMMOVE_INLINE_MOST)
                             .ok_or(TierError::Refused {
                                 tier: TIER,
                                 inst: Some(u32_of(inst)),
@@ -4469,7 +4469,7 @@ mod tests {
     use blaze_own::Alloc;
     use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
 
-    use super::{CallMode, emit_sota_x64};
+    use super::{CallMode, emit_opt_x64};
 
     struct NoNames;
 
@@ -4529,7 +4529,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("vector Fma LIR builds");
 
-            let emitted = emit_sota_x64(
+            let emitted = emit_opt_x64(
                 func.view(),
                 &NoNames,
                 CallMode::DirectBl,
@@ -4545,7 +4545,7 @@ mod tests {
 
             // Strict `Op::Fma` without `Machine::FMA` must refuse (single-rounding semantics).
             assert!(
-                emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc).is_err(),
+                emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc).is_err(),
                 "Op::Fma without Machine::FMA must be refused"
             );
         }
@@ -4574,7 +4574,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("vector Fmuladd LIR builds");
 
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
             .expect("Op::Fmuladd without Machine::FMA lowers to vmulps + vaddps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x59), "expected vmulps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x58), "expected vaddps");
@@ -4612,7 +4612,7 @@ mod tests {
                 b.ret(&[]);
                 let func = b.finish_checked().expect("vector min/max LIR builds");
 
-                let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
                     .expect("vector min/max emits");
                 assert!(
                     has_vex3(&emitted.code, 2, false, l256, expected_opc),
@@ -4638,7 +4638,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("prefetch LIR builds");
 
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
             .expect("blaze.prefetch.r1 emits on baseline x86-64");
         assert!(
             emitted.code.windows(2).any(|w| w == [0x0f, 0x18]),
@@ -4679,7 +4679,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("tbl16 LIR builds");
 
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
             .expect("blaze.neon.tbl16 emits with AVX2");
         assert!(
             has_vex3(&emitted.code, 1, false, false, 0xdc),
@@ -4727,7 +4727,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("sdot/udot LIR builds");
 
-            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
                 .expect("blaze.neon.sdot/udot emits with AVX2");
             assert!(has_vex3(&emitted.code, 2, false, true, ext_opc), "expected vpmov[sz]xbw ymm for {name}");
             assert!(has_vex3(&emitted.code, 1, false, true, 0xf5), "expected vpmaddwd ymm for {name}");
@@ -4770,7 +4770,7 @@ mod tests {
                 b.ret(&[elem]);
                 let func = b.finish_checked().expect("extract LIR builds");
 
-                let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
                     .expect("baseline SSE2 Op::Extract must emit cleanly");
                 assert!(emitted.relocs.is_empty(), "extract must emit zero relocs");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3), "extract fn must end in ret");
@@ -4815,7 +4815,7 @@ mod tests {
             b.ret(&[elem]);
             let func = b.finish_checked().expect("avx2 extract LIR builds");
 
-            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
                 .expect("AVX2 256-bit Op::Extract must emit cleanly");
             assert!(
                 has_vex3(&emitted.code, 3, false, true, 0x39),
@@ -4844,7 +4844,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("x64 small memmove LIR builds");
 
-            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
                 .expect("x64 small const memmove must emit cleanly");
             assert!(emitted.relocs.is_empty(), "n={n}: inline x64 memmove must have zero relocs");
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
@@ -4863,7 +4863,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("x64 large memmove LIR builds");
         assert!(
-            emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).is_err(),
+            emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).is_err(),
             "x64 memmove > 32B must refuse cleanly"
         );
     }

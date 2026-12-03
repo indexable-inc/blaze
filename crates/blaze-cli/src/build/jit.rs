@@ -81,8 +81,8 @@ impl<'a> JitRootBudget<'a> {
 const JIT_BUILD_PGO_WARMUP_BUDGET: blaze_run::pgo_warmup::WarmupBudget = blaze_run::pgo_warmup::WarmupBudget {
     max_jobs: 64,
     max_frontier_steps: 256,
-    min_weight: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
-    sota_threshold: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
+    min_weight: crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD,
+    opt_threshold: crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD,
 };
 
 /// Decodes persisted `BPG1` bytes and plans the bounded, deterministic batch of hot symbols for

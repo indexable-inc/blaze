@@ -37,7 +37,7 @@ use crate::{
 pub const FUEL_EXHAUSTED_TRAP: u32 = 0xfe12;
 
 /// AArch64 callee-saved register pinned for the tenant fuel pointer / remaining budget across
-/// internal SCC call chains (`blaze_emit::sota::abi::PINNED_SCC_GPRS = [28, 27, 26, 25]`:
+/// internal SCC call chains (`blaze_emit::opt::abi::PINNED_SCC_GPRS = [28, 27, 26, 25]`:
 /// `x28` carries the task/state arena pointer and `x27` carries the tenant fuel pointer with
 /// zero argument moves or spills on the hot path).
 pub const A64_FUEL_PINNED_REG: u8 = 27;
@@ -318,7 +318,7 @@ impl FuelConfig {
     }
 
     /// Standard trap-on-exhaustion policy appending a hidden trailing `fuel_ptr: ptr` param
-    /// (lowered in AArch64 Sota PinnedScc to callee-saved `x27`) with
+    /// (lowered in AArch64 opt PinnedScc to callee-saved `x27`) with
     /// [`FuelCostModel::WeightedSuperblock`] static instruction-weighted accounting.
     pub const fn trap_with_hidden_param() -> Self {
         Self {

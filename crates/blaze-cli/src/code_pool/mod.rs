@@ -5,7 +5,7 @@
 //!
 //! 1. `build/walk` (standalone AOT reachability walk) -> [`CodePool::run_walk`]
 //! 2. `native_module_compile` (proc-macro & `build.rs` self-compilation) -> [`CodePool::run_walk`]
-//! 3. `own_process` (Tier-0 JIT + persistent per-epoch Tier-1 SOTA tier-up) ->
+//! 3. `own_process` (Tier-0 JIT + persistent per-epoch Tier-1 opt tier-up) ->
 //!    [`CodePool::start_tiered_jit`]
 //! 4. `test_drive` (multi-suite parallel test serving) -> [`CodePool::start_multi_suite`]
 //! 5. `test_bins` (`CARGO_BIN_EXE_*` helper binary serving, sharing the same [`MultiSuitePool`]) ->
@@ -40,10 +40,10 @@ pub(crate) use sched::{
     WALK_RECV_SLICE, WORKER_SCRATCH, item_home_worker,
 };
 pub(crate) use unified::{
-    BLZLIR02_MAGIC, BlzlirBodyCache, CachedBlzlirEntry, CompiledSota, DepBodyIrPool,
+    BLZLIR02_MAGIC, BlzlirBodyCache, CachedBlzlirEntry, CompiledOpt, DepBodyIrPool,
     DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome, UnifiedScratch,
-    capture_built_lir_in, compile_blzlir_to_sota_in, compile_blzlir_to_sota_shared,
-    compile_blzlir_to_sota_with_cache_in, decode_built_lir_in, encode_built_lir_in,
+    capture_built_lir_in, compile_blzlir_to_opt_in, compile_blzlir_to_opt_shared,
+    compile_blzlir_to_opt_with_cache_in, decode_built_lir_in, encode_built_lir_in,
     maybe_encode_dep_body_ir, probe_shared_extended_head, scan_blzlir_direct_callees,
     snapshot_probe, try_make_unified, try_make_unified_with_cas,
 };
@@ -115,7 +115,7 @@ impl CodePool {
     }
 
     /// Spawns a live tiered JIT worker pool (Tier-0 compile workers + persistent per-epoch Tier-1
-    /// SOTA tier-up workers) over [`TieredJitDriver`] (`own_process`).
+    /// opt tier-up workers) over [`TieredJitDriver`] (`own_process`).
     #[expect(
         clippy::too_many_arguments,
         reason = "entry point for tiered JIT worker pool forwarding directly to TieredJitDriver::start"
@@ -157,7 +157,7 @@ impl CodePool {
         )
     }
 
-    /// Spawns a zero-frontend Tier-1 SOTA pool (`FromCachedLir` only) over [`CachedLirTierDriver`]
+    /// Spawns a zero-frontend Tier-1 opt pool (`FromCachedLir` only) over [`CachedLirTierDriver`]
     /// so warm `Held::Today` runs with cached `BLZLIR02` never wake a cold front end.
     #[expect(
         clippy::too_many_arguments,

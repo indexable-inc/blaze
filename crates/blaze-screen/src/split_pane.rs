@@ -12,8 +12,8 @@
 //! - **Bottom docked `btop`-grade HUD:** Compact 2–4 rows (`(top_rows + 1)..=term_rows`) themed
 //!   through [`crate::theme::Theme`] (Gruvbox Material warm sunset default, user-modifiable via
 //!   `BLAZE_THEME` or `~/.config/blaze/theme.toml`):
-//!   - **Row 0 (hairline):** `─── blaze jit · CPU [█████░░] 84% · C ▁▃▇██▇▆▅██▇▃██▇███ · IO 479 MB/s · MEM 68 MB · 32 syms (32 sota) · 11.6s ───`
-//!   - **Rows 1–2:** Active `[jit]`/`[sota]` worker rows on the left paired with dense thermal
+//!   - **Row 0 (hairline):** `─── blaze jit · CPU [█████░░] 84% · C ▁▃▇██▇▆▅██▇▃██▇███ · IO 479 MB/s · MEM 68 MB · 32 syms (32 opt) · 11.6s ───`
+//!   - **Rows 1–2:** Active `[jit]`/`[opt]` worker rows on the left paired with dense thermal
 //!     CPU & Disk I/O rolling sparklines on the right; when JIT workers are idle, renders a crisp
 //!     live execution line (`running · 14 thr · cpu ▁▂▄▆██▇█▇█ · io ▁▃▆██▇█▆ · R 479 MB/s · W 0 B/s · mem 68 MB`).
 //!   - Wrapped in DEC synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`), `DECSC`/`DECRC` cursor
@@ -487,8 +487,8 @@ impl<const N: usize> Default for OutputRing<N> {
 pub enum JitTier {
     /// Tier-0 baseline JIT demand/speculative compilation (`[jit]`).
     Jit,
-    /// Tier-1 background optimizing SOTA promotion (`[sota]`).
-    Sota,
+    /// Tier-1 background optimizing promotion (`[opt]`).
+    Opt,
 }
 
 impl JitTier {
@@ -496,7 +496,7 @@ impl JitTier {
     pub const fn badge(self) -> &'static str {
         match self {
             JitTier::Jit => "[jit]",
-            JitTier::Sota => "[sota]",
+            JitTier::Opt => "[opt]",
         }
     }
 }
@@ -546,14 +546,14 @@ impl WorkerSlot {
     }
 }
 
-/// Fixed-capacity snapshot of active JIT/SOTA workers and symbol counters feeding the bottom dock.
+/// Fixed-capacity snapshot of active JIT/opt workers and symbol counters feeding the bottom dock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ActiveWorkerSlots {
     slots: [Option<WorkerSlot>; MAX_DOCK_WORKERS],
     active_count: u16,
     total_workers: u16,
     compiled_syms: u32,
-    sota_syms: u32,
+    opt_syms: u32,
     version: u64,
 }
 
@@ -564,7 +564,7 @@ impl ActiveWorkerSlots {
         active_count: 0,
         total_workers: 0,
         compiled_syms: 0,
-        sota_syms: 0,
+        opt_syms: 0,
         version: 0,
     };
 
@@ -630,7 +630,7 @@ impl ActiveWorkerSlots {
     pub fn record_symbol(&mut self, tier: JitTier) {
         match tier {
             JitTier::Jit => self.compiled_syms = self.compiled_syms.saturating_add(1),
-            JitTier::Sota => self.sota_syms = self.sota_syms.saturating_add(1),
+            JitTier::Opt => self.opt_syms = self.opt_syms.saturating_add(1),
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -657,9 +657,9 @@ impl ActiveWorkerSlots {
         self.compiled_syms
     }
 
-    /// Total Tier-1 SOTA symbols optimized so far.
-    pub const fn sota_syms(&self) -> u32 {
-        self.sota_syms
+    /// Total Tier-1 optimizing symbols compiled so far.
+    pub const fn opt_syms(&self) -> u32 {
+        self.opt_syms
     }
 
     /// Monotonic mutation counter for dirty-checking dock redraws.
@@ -667,11 +667,11 @@ impl ActiveWorkerSlots {
         self.version
     }
 
-    /// Iterates visible active worker slots (`[jit]` demand/compile slots first, then `[sota]`).
+    /// Iterates visible active worker slots (`[jit]` demand/compile slots first, then `[opt]`).
     pub fn visible_slots(&self) -> [Option<WorkerSlot>; MAX_DOCK_WORKERS] {
         let mut out = [None; MAX_DOCK_WORKERS];
         let mut count = 0usize;
-        for tier in [JitTier::Jit, JitTier::Sota] {
+        for tier in [JitTier::Jit, JitTier::Opt] {
             for slot in self.slots.iter().flatten() {
                 if slot.tier == tier && count < MAX_DOCK_WORKERS {
                     out[count] = Some(*slot);
@@ -1207,7 +1207,7 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
     encode_divider_row(ctx, budget, out)?;
     out.write_str("\x1b[K")?;
 
-    // Remaining rows: active JIT/SOTA workers + right-aligned sparklines, or live execution line.
+    // Remaining rows: active JIT/opt workers + right-aligned sparklines, or live execution line.
     let visible = ctx.workers.visible_slots();
     let mut visible_count = 0usize;
     for slot in &visible {
@@ -1229,7 +1229,7 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
                     encode_idle_row(ctx, budget, out)?;
                 }
             } else if row_idx == 1 && ctx.telemetry.is_some() {
-                let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
+                let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
                 if total_syms > 0 {
                     encode_jit_idle_secondary_row(ctx, budget, out)?;
                 }
@@ -1396,24 +1396,24 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
         }
     }
 
-    // Segment 6: Compiled / optimized symbol counters (` · 32 syms (32 sota)` -> fallback ` · 32 syms`).
-    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
+    // Segment 6: Compiled / optimized symbol counters (` · 32 syms (32 opt)` -> fallback ` · 32 syms`).
+    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
     if total_syms > 0 {
         let mut sym_main = LineBuf::<20>::new();
         let _ = write!(sym_main, "{total_syms} syms");
         let sym_s = sym_main.as_str();
-        let mut sota_tag = LineBuf::<20>::new();
-        if ctx.workers.sota_syms() > 0 {
-            let _ = write!(sota_tag, " ({} sota)", ctx.workers.sota_syms());
+        let mut opt_tag = LineBuf::<20>::new();
+        if ctx.workers.opt_syms() > 0 {
+            let _ = write!(opt_tag, " ({} opt)", ctx.workers.opt_syms());
         }
-        let sota_s = sota_tag.as_str();
-        let full_w = sep_w + sym_s.len() + sota_s.len();
+        let opt_s = opt_tag.as_str();
+        let full_w = sep_w + sym_s.len() + opt_s.len();
         let short_w = sep_w + sym_s.len();
-        if !sota_s.is_empty() && full_w <= avail(used) {
+        if !opt_s.is_empty() && full_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Dim, false, sym_s)?;
             ctx.theme
-                .write_styled(out, ctx.terminal, ctx.theme.accent_alt, Token::Waiting, false, sota_s)?;
+                .write_styled(out, ctx.terminal, ctx.theme.accent_alt, Token::Waiting, false, opt_s)?;
             used += full_w;
         } else if short_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
@@ -1436,7 +1436,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     fill_trailing_rule(out, ctx.theme, ctx.terminal, rule_char, budget, used)
 }
 
-/// Renders one active `[jit]`/`[sota]` worker row on the left, paired with a right-aligned dense
+/// Renders one active `[jit]`/`[opt]` worker row on the left, paired with a right-aligned dense
 /// thermal sparkline or live I/O + memory summary chip when terminal width permits.
 fn encode_worker_row(
     ctx: &DockRenderCtx<'_>,
@@ -1498,7 +1498,7 @@ fn encode_worker_row(
     let badge = slot.tier.badge();
     let (badge_rgb, badge_token) = match slot.tier {
         JitTier::Jit => (ctx.theme.accent, Token::Running),
-        JitTier::Sota => (ctx.theme.accent_alt, Token::Waiting),
+        JitTier::Opt => (ctx.theme.accent_alt, Token::Waiting),
     };
     let lead = "  ";
     let head_w = columns(lead) + columns(badge);
@@ -1719,9 +1719,9 @@ fn encode_idle_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt::Wr
     }
     let sep = if ctx.unicode { " · " } else { " - " };
     let mut line = LineBuf::<96>::new();
-    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
-    if ctx.workers.sota_syms() > 0 {
-        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} sota)", ctx.workers.sota_syms());
+    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
+    if ctx.workers.opt_syms() > 0 {
+        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} opt)", ctx.workers.opt_syms());
     } else if total_syms > 0 {
         let _ = write!(line, "  idle{sep}{total_syms} syms ready");
     } else {
@@ -1745,9 +1745,9 @@ fn encode_jit_idle_secondary_row(
     }
     let sep = if ctx.unicode { " · " } else { " - " };
     let mut line = LineBuf::<96>::new();
-    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.sota_syms());
-    if ctx.workers.sota_syms() > 0 {
-        let _ = write!(line, "  jit idle{sep}{total_syms} syms ready ({} sota)", ctx.workers.sota_syms());
+    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
+    if ctx.workers.opt_syms() > 0 {
+        let _ = write!(line, "  jit idle{sep}{total_syms} syms ready ({} opt)", ctx.workers.opt_syms());
     } else {
         let _ = write!(line, "  jit idle{sep}{total_syms} syms ready");
     }
@@ -2465,7 +2465,7 @@ mod tests {
         let mut workers = ActiveWorkerSlots::EMPTY;
         workers.set_total_workers(18);
         workers.begin_worker(0, JitTier::Jit, "regex_automata::meta::strategy::Core::new", 10);
-        workers.begin_worker(1, JitTier::Sota, "bstr::ext_slice::find", 20);
+        workers.begin_worker(1, JitTier::Opt, "bstr::ext_slice::find", 20);
         for _ in 0..412 {
             workers.record_symbol(JitTier::Jit);
         }
@@ -2494,7 +2494,7 @@ mod tests {
         assert!(out_str.contains("412 syms"));
         assert!(out_str.contains("[jit]"));
         assert!(out_str.contains("Core::new"));
-        assert!(out_str.contains("[sota]"));
+        assert!(out_str.contains("[opt]"));
         assert!(out_str.contains("bstr::ext_slice::find"));
         assert!(out_str.contains("line 1\n"));
 
@@ -2651,7 +2651,7 @@ mod tests {
         let mut workers = ActiveWorkerSlots::EMPTY;
         workers.set_total_workers(18);
         for _ in 0..32 {
-            workers.record_symbol(JitTier::Sota);
+            workers.record_symbol(JitTier::Opt);
         }
 
         // 1. Idle JIT workers -> live running telemetry row + secondary jit idle row.
@@ -2664,7 +2664,7 @@ mod tests {
         assert!(idle_lines[0].contains("C "), "header missing per-core strip: {:?}", idle_lines[0]);
         assert!(idle_lines[0].contains("IO 479 MB/s"), "header missing IO: {:?}", idle_lines[0]);
         assert!(idle_lines[0].contains("MEM 68 MB"), "header missing MEM: {:?}", idle_lines[0]);
-        assert!(idle_lines[0].contains("32 syms (32 sota)"), "header missing syms: {:?}", idle_lines[0]);
+        assert!(idle_lines[0].contains("32 syms (32 opt)"), "header missing syms: {:?}", idle_lines[0]);
         assert!(idle_lines[0].contains("11.6s"), "header missing timer: {:?}", idle_lines[0]);
         assert!(idle_lines[1].contains("running"), "row 1 missing running: {:?}", idle_lines[1]);
         assert!(idle_lines[1].contains("14 thr"), "row 1 missing threads: {:?}", idle_lines[1]);
@@ -2674,9 +2674,9 @@ mod tests {
         assert!(idle_lines[1].contains("mem 68 MB"), "row 1 missing mem: {:?}", idle_lines[1]);
         assert!(idle_lines[2].contains("jit idle"), "row 2 missing jit idle: {:?}", idle_lines[2]);
 
-        // 2. Active JIT workers -> `[jit]`/`[sota]` left + right-aligned thermal sparklines & IO/mem!
+        // 2. Active JIT workers -> `[jit]`/`[opt]` left + right-aligned thermal sparklines & IO/mem!
         workers.begin_worker(0, JitTier::Jit, "regex_automata::meta::strategy::Core::new", 11_650);
-        workers.begin_worker(1, JitTier::Sota, "bstr::ext_slice::find", 11_650);
+        workers.begin_worker(1, JitTier::Opt, "bstr::ext_slice::find", 11_650);
         sink.clear();
         pane.on_tick(11_750, &workers, Some(&telem), &term, &mut sink).unwrap();
         let active_lines = extract_dock_lines(sink.as_str(), 28, 3);
@@ -2684,7 +2684,7 @@ mod tests {
         assert!(active_lines[1].contains("Core::new"), "active row 1 missing symbol: {:?}", active_lines[1]);
         assert!(active_lines[1].contains("cpu "), "active row 1 missing right cpu sparkline: {:?}", active_lines[1]);
         assert!(active_lines[1].contains("io "), "active row 1 missing right io sparkline: {:?}", active_lines[1]);
-        assert!(active_lines[2].contains("[sota]"), "active row 2 missing [sota]: {:?}", active_lines[2]);
+        assert!(active_lines[2].contains("[opt]"), "active row 2 missing [opt]: {:?}", active_lines[2]);
         assert!(active_lines[2].contains("R 479 MB/s"), "active row 2 missing right IO/mem: {:?}", active_lines[2]);
 
         // 3. Non-UTF8 ASCII fallback (`unicode = false`): 100% pure ASCII across every row!
@@ -2712,9 +2712,9 @@ mod tests {
         let mut active_workers = ActiveWorkerSlots::EMPTY;
         active_workers.set_total_workers(18);
         active_workers.begin_worker(0, JitTier::Jit, "very::deep::module::path::SomeVeryLongSymbolName::execute", 0);
-        active_workers.begin_worker(1, JitTier::Sota, "another::deep::module::path::optimize_inner_loop", 0);
+        active_workers.begin_worker(1, JitTier::Opt, "another::deep::module::path::optimize_inner_loop", 0);
         for _ in 0..128 {
-            active_workers.record_symbol(JitTier::Sota);
+            active_workers.record_symbol(JitTier::Opt);
         }
 
         let idle_workers = ActiveWorkerSlots::EMPTY;
@@ -2845,7 +2845,7 @@ mod tests {
                     }
                     1 => {
                         let wid = tape.int_in(0u16..=7, "wid");
-                        let tier = if tape.bool("is_jit") { JitTier::Jit } else { JitTier::Sota };
+                        let tier = if tape.bool("is_jit") { JitTier::Jit } else { JitTier::Opt };
                         if tape.bool("begin") {
                             workers.begin_worker(wid, tier, "crate::mod::fn_item", now);
                         } else {

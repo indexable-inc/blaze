@@ -1,4 +1,4 @@
-//! Pure `#![no_std]` x86-64 System V AMD64 machine-code encoder for `TierName::Sota`.
+//! Pure `#![no_std]` x86-64 System V AMD64 machine-code encoder for `TierName::Optimizer`.
 //!
 //! Hardware register numbers match `blaze_tier::regs::x86_64` (and Intel/AMD SDM Vol. 2):
 //! `RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7, R8..R15=8..15`; `XMM0..XMM15=0..15`.
@@ -758,7 +758,7 @@ pub(crate) fn emit_nops<A: Allocator>(buf: &mut Vec<u8, A>, mut n: usize) {
 }
 
 // -----------------------------------------------------------------------------
-// 128-bit SSE2 Vector Encoders for `TierName::Sota` x86-64 Auto-Vectorization
+// 128-bit SSE2 Vector Encoders for `TierName::Optimizer` x86-64 Auto-Vectorization
 // -----------------------------------------------------------------------------
 
 /// `movdqu xmm, [base + disp]` (unaligned 128-bit vector load: `F3 [REX] 0F 6F /r`).

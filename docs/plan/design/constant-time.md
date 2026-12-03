@@ -50,7 +50,7 @@ Owning `crates/blaze-lir` and `crates/blaze-emit` lets blaze enforce CT-PC direc
 | --- | --- |
 | `crates/blaze-lir/src/simplify/` | In a `constant_time` function, no pass may turn `Op::Select` into `Op::Br`/`Op::Switch`, introduce `Op::Udiv`/`Op::Sdiv`/`Op::Urem`/`Op::Srem`, or synthesize a lookup table indexed by a secret value. |
 | `crates/blaze-lir/src/const_time.rs` | Runs **after** LIR simplification and inlining (immediately before codegen), so every transformed SSA instruction and stack spill is verified on the exact IR handed to the emitter. |
-| `crates/blaze-emit` (baseline & `sota`) | `Op::Select` lowers unconditionally to AArch64 `csel` / `csinc` / `csinv` / `csneg` (never `b.cond`, `cbz`, `cbnz`, `tbz`, or `tbnz`). Register spills and reloads use fixed frame offsets (`sp`/`fp + const`). |
+| `crates/blaze-emit` (baseline & `opt`) | `Op::Select` lowers unconditionally to AArch64 `csel` / `csinc` / `csinv` / `csneg` (never `b.cond`, `cbz`, `cbnz`, `tbz`, or `tbnz`). Register spills and reloads use fixed frame offsets (`sp`/`fp + const`). |
 
 ## 3. ARMv8.4 Hardware Data Independent Timing (`FEAT_DIT`)
 
@@ -98,5 +98,5 @@ Per Blaze's testing discipline (`testing` skill, rule 23), verification includes
 
 1. Add `FnAttrs::CONSTANT_TIME` in `crates/blaze-lir/src/func.rs` and lower `#[blaze::constant_time]` / `Secret<T>` parameter marks from MIR to LIR.
 2. Invoke `blaze_lir::const_time::verify_constant_time_in` as a hard gate before emission for any `FnAttrs::CONSTANT_TIME` function.
-3. Guard `crates/blaze-lir/src/simplify/` and `crates/blaze-emit/src/sota/` passes on `FnAttrs::CONSTANT_TIME` so no rewrite breaks CT-PC.
+3. Guard `crates/blaze-lir/src/simplify/` and `crates/blaze-emit/src/opt/` passes on `FnAttrs::CONSTANT_TIME` so no rewrite breaks CT-PC.
 4. Emit the nested `mrs dit` / `msr dit, #1` / `msr dit` prologue and epilogue automatically in `crates/blaze-emit` when `FEAT_DIT` is enabled on the target ISA.

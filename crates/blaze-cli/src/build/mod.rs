@@ -224,7 +224,7 @@ pub(crate) fn command(
             if flags.release {
                 err.line(
                     cx,
-                    "warning: `--release` is redundant with `--aot-experimental` (`--aot-experimental` already emits PGO/SOTA-optimized standalone binaries)",
+                    "warning: `--release` is redundant with `--aot-experimental` (`--aot-experimental` already emits PGO/opt-optimized standalone binaries)",
                 )?;
             }
         }

@@ -5098,14 +5098,14 @@ mod tests {
     use blaze_tier::{CallClobbers, Os, Reg, RegSet};
 
     use super::{MRaOpts, allocate_mfunc, mov_imm_inst_cost};
-    use crate::sota::mfunc::{
+    use crate::opt::mfunc::{
         DEFAULT_RET_LIVE_GPRS, MCond, MFunc, MFuncOpts, MInstFlags, MOp, MReg, MShift, PReg,
         VReg, VRegClass, mverify,
     };
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     use super::MRaOut;
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    use crate::sota::mfunc::{AddrMode, MemSize, NO_VFLAG, mencode};
+    use crate::opt::mfunc::{AddrMode, MemSize, NO_VFLAG, mencode};
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -7207,7 +7207,7 @@ mod tests {
             compute_sparse_vreg_liveness_with, range_list_add, range_list_shorten_def, slice_at,
             slice_set, subslice, to_idx, u32_of, visit_op_defs, visit_op_uses,
         };
-        use crate::sota::mfunc::MBlock;
+        use crate::opt::mfunc::MBlock;
 
         fn dense_bitset_set(bits: &mut [u64], base: usize, id: u32) {
             let idx = to_idx(id);
@@ -8193,7 +8193,7 @@ mod tests {
             alloc,
         });
 
-        let mut blocks: Vec<crate::sota::mfunc::MBlock, Alloc<'_>> =
+        let mut blocks: Vec<crate::opt::mfunc::MBlock, Alloc<'_>> =
             Vec::with_capacity_in(N_BLOCKS, alloc);
         for _ in 0..N_BLOCKS {
             blocks.push(func.new_block(false));
@@ -8327,7 +8327,7 @@ mod tests {
                 dst1: MReg::V(v_b),
                 base: MReg::V(v_ptr),
                 off: 0,
-                size: crate::sota::mfunc::MemSize::X64,
+                size: crate::opt::mfunc::MemSize::X64,
                 post_idx: false,
                 pre_idx: false,
             },
@@ -8411,7 +8411,7 @@ mod tests {
                     matches!(
                         *w,
                         MOp::FpAlu {
-                            op: crate::sota::mfunc::FpAluOp::MovFromGpr,
+                            op: crate::opt::mfunc::FpAluOp::MovFromGpr,
                             rn: MReg::P(PReg::X17),
                             double: true,
                             ..
@@ -8526,7 +8526,7 @@ mod tests {
     #[test]
     fn large_offset_fp_and_gpr_spilled_uses_and_writeback_fp_ldr_do_not_clobber_x16() {
         use super::{AllocLoc, RewriteOut, VRegMeta, rewrite_single_inst};
-        use crate::sota::mfunc::{AddrMode, MemSize};
+        use crate::opt::mfunc::{AddrMode, MemSize};
 
         let alloc = test_alloc();
         // 1. Pre-reload: `Str { src: fp_v0, addr: BaseOff { base: gpr_v1, off: 0 } }` where BOTH
@@ -8625,7 +8625,7 @@ mod tests {
     fn large_offset_parallel_copy_spill_swap_cycles_do_not_clobber_cycle_reg() {
         use blaze_own::CollectIn;
         use super::{AllocLoc, RewriteOut, VRegMeta, lower_parallel_copy};
-        use crate::sota::mfunc::{MInst, MemSize};
+        use crate::opt::mfunc::{MInst, MemSize};
 
         let alloc = test_alloc();
         // 1. GPR `Spill(0xa000) <-> Spill(0xa008)` swap cycle: `X16` holds the saved value of
@@ -8667,7 +8667,7 @@ mod tests {
         assert!(
             out.ops.iter().any(|o| matches!(
                 *o,
-                MOp::FpAlu { op: crate::sota::mfunc::FpAluOp::MovFromGpr, rn: MReg::P(PReg::X16), double: true, .. }
+                MOp::FpAlu { op: crate::opt::mfunc::FpAluOp::MovFromGpr, rn: MReg::P(PReg::X16), double: true, .. }
             )),
             "live X16 must be parked in FP scratch before large-offset store uses X16 as addr_sc: ops={:?}",
             out.ops
@@ -8715,7 +8715,7 @@ mod tests {
         assert!(n_blocks >= 2, "a chain has an entry and an exit");
         let mut func = new_ssa(Os::MacOs);
         let mut calls: Vec<(u32, CallClobbers), Alloc<'static>> = Vec::new_in(alloc);
-        let mut blocks: Vec<crate::sota::mfunc::MBlock, Alloc<'static>> = Vec::with_capacity_in(n_blocks, alloc);
+        let mut blocks: Vec<crate::opt::mfunc::MBlock, Alloc<'static>> = Vec::with_capacity_in(n_blocks, alloc);
         for _ in 0..n_blocks {
             blocks.push(func.new_block(false));
         }

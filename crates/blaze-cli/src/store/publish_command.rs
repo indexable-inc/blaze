@@ -165,11 +165,11 @@ pub(crate) mod trusted {
             out.line(
                 cx,
                 format_args!(
-                    "  std+bstd public closure: {} typed, {} bzir01, {} blzlir02, {} sota, {} code-entries, {} expansions, {} drive",
+                    "  std+bstd public closure: {} typed, {} bzir01, {} blzlir02, {} opt, {} code-entries, {} expansions, {} drive",
                     counts.typed,
                     counts.body_ir,
                     counts.lir,
-                    counts.sota_code,
+                    counts.opt_code,
                     counts.code_entries,
                     counts.expansions,
                     counts.drive_other,

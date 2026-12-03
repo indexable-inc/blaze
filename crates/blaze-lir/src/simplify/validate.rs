@@ -757,7 +757,7 @@ mod tests {
         func::{BlockKind, Conv, Func},
         simplify::{
             bce::eliminate_redundant_checks,
-            egraph::{RegBudget, sota_optimize_fixpoint},
+            egraph::{RegBudget, opt_optimize_fixpoint},
             ifconv::if_convert,
             superopt::{SuperoptOpts, superopt_a64},
             taildup::tail_duplicate_dispatch,
@@ -809,7 +809,7 @@ mod tests {
             b.binary(Op::Sub, Flags::NONE, a, c)
         });
         let e_mul_sub =
-            sota_optimize_fixpoint(mul_sub.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            opt_optimize_fixpoint(mul_sub.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let s_mul_sub =
             superopt_a64(e_mul_sub.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
                 .unwrap();
@@ -824,7 +824,7 @@ mod tests {
             b.binary(Op::Udiv, Flags::NONE, x, k10)
         });
         let e_udiv10 =
-            sota_optimize_fixpoint(udiv10.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            opt_optimize_fixpoint(udiv10.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let s_udiv10 =
             superopt_a64(e_udiv10.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
                 .unwrap();
@@ -839,7 +839,7 @@ mod tests {
             b.binary(Op::Xor, Flags::NONE, t, y)
         });
         let e_xor =
-            sota_optimize_fixpoint(xor_cancel.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            opt_optimize_fixpoint(xor_cancel.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let s_xor =
             superopt_a64(e_xor.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
                 .unwrap();
@@ -856,7 +856,7 @@ mod tests {
             b.binary(Op::Or, Flags::NONE, lhs, rhs)
         });
         let e_bs =
-            sota_optimize_fixpoint(bit_select.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+            opt_optimize_fixpoint(bit_select.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
         let s_bs =
             superopt_a64(e_bs.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
         let rep = prove_i8_rewrite_exact(bit_select.view(), s_bs.func.view(), 10_000, alloc);

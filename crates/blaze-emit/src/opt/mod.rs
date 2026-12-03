@@ -1,8 +1,8 @@
-//! Experimental Non-LLVM SOTA Optimizing Tier (`TierName::Sota`,
-//! `docs/plan/design/sota-a64-architecture.md`).
+//! Experimental Non-LLVM Optimizing Tier (`TierName::Optimizer`,
+//! `docs/plan/design/opt-a64-architecture.md`).
 //!
 //! Default optimizing tier on AArch64 (`blaze_tier::optimizing_tier`):
-//! 1. **Fixed-point LIR mid-end (`blaze_lir::egraph::sota_optimize_fixpoint`)**: SROA +
+//! 1. **Fixed-point LIR mid-end (`blaze_lir::egraph::opt_optimize_fixpoint`)**: SROA +
 //!    dominator-scoped Acyclic E-Graph (GVN + local store-to-load forwarding + algebraic
 //!    identities + constant folding) + associative constant reassociation + materialized strength
 //!    reduction + materialized LICM + DCE + optional bounded AArch64 e-graph superoptimization
@@ -51,7 +51,7 @@ pub mod sme2;
 mod x86_64;
 
 pub use module::{
-    CompiledModuleFn, ModuleDatum, ModuleFn, SotaModuleOpts, SotaModuleOut, compile_module_a64,
+    CompiledModuleFn, ModuleDatum, ModuleFn, OptModuleOpts, OptModuleOut, compile_module_a64,
     compile_module_a64_with_profiles,
 };
 
@@ -67,7 +67,7 @@ use blaze_lir::{
     bce::eliminate_redundant_checks,
     bce_hoist::{BceHoistOpts, hoist_loop_bounds_checks},
     coldsplit::{partition_cold_blocks, reorder_blocks_rpo},
-    egraph::{RegBudget, sota_optimize_fixpoint_core},
+    egraph::{RegBudget, opt_optimize_fixpoint_core},
     func::{FnAttrs, RefId, RefKind},
     gemm::{GemmOpts, optimize_gemm_loops},
     ifconv::if_convert,
@@ -164,7 +164,7 @@ fn frame_off_ops(dst: mfunc::MReg, base: mfunc::MReg, off: u32, mid: mfunc::MReg
     }
 }
 
-/// Explicit compilation effort profile for AArch64 `Sota` / `misel` emission (Rule 3: never a
+/// Explicit compilation effort profile for AArch64 `Optimizer` / `misel` emission (Rule 3: never a
 /// silent fallback; callers and PGO select the tier explicitly).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EmitProfile {
@@ -179,14 +179,14 @@ pub enum EmitProfile {
     /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, call/import sites, trap rows,
     /// and source positions.
     Fast,
-    /// **SOTA optimizing tier (for PGO-hot / loop-bearing / release-export hot functions):**
-    /// Runs the full LIR mid-end (`sota_optimize_fixpoint` + loop/vector/GEMM/SIMD/AMAC/SLP/
+    /// **Optimizing tier (for PGO-hot / loop-bearing / release-export hot functions):**
+    /// Runs the full LIR mid-end (`opt_optimize_fixpoint` + loop/vector/GEMM/SIMD/AMAC/SLP/
     /// mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block layout, pre-RA & post-RA
     /// `mopt` + `msched`, and full coalescing/remat/cold-exit-splitting `mra`.
-    Sota,
+    Opt,
 }
 
-/// How `Sota` lowers direct `Op::Call` sites.
+/// How `Optimizer` lowers direct `Op::Call` sites.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallMode {
     /// JIT / in-process slot calls (`adrp x16; ldr x16; blr x16` via `GotPage21`/`GotPageOff12`)
@@ -197,9 +197,9 @@ pub enum CallMode {
     DirectBl,
 }
 
-/// The Non-LLVM SOTA AArch64 Optimizing Tier (`TierName::Sota`). A function outside its
+/// The Non-LLVM AArch64 Optimizing Tier (`TierName::Optimizer`). A function outside its
 /// selector's subset is refused by name ([`TierError`]); no other tier is tried.
-pub struct Sota {
+pub struct Optimizer {
     /// Maximum fixed-point rounds for the `aegraph` + strength-reduction + LICM + DCE loop.
     pub max_rounds: u32,
     /// Direct call lowering mode (`GotSlot` for JIT, `DirectBl` for AOT release export).
@@ -210,7 +210,7 @@ pub struct Sota {
     pub auto_vectorize: bool,
 }
 
-impl Sota {
+impl Optimizer {
     /// Fast cold-tier standalone configuration (`EmitProfile::Fast`): skips mid-end optimization
     /// and uses fast linear-scan codegen while keeping exact runtime semantics and ABI.
     pub const fn fast() -> Self {
@@ -222,7 +222,7 @@ impl Sota {
         }
     }
 
-    /// Standalone SOTA tier (JIT `GotSlot` mode): compiles directly to fused AArch64/x86-64
+    /// Standalone optimizing tier (JIT `GotSlot` mode): compiles directly to fused AArch64/x86-64
     /// machine code with Memory LICM/DSE + 128-bit SIMD auto-vectorization.
     pub const fn standalone() -> Self {
         Self {
@@ -244,7 +244,7 @@ impl Sota {
         }
     }
 
-    /// Release AOT export SOTA tier: enables bounded e-graph superoptimization + 2x-unrolled
+    /// Release AOT export optimizing tier: enables bounded e-graph superoptimization + 2x-unrolled
     /// 128-bit SIMD auto-vectorization + direct `Branch26`/`Pc32` calls + Tail-Call Optimization.
     pub const fn for_export() -> Self {
         Self {
@@ -265,7 +265,7 @@ impl Sota {
         call_clobbers: impl Fn(usize) -> CallClobbers,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
-        isel::emit_sota_a64_with_ipra(func.view(), names, self.call_mode, features, cfg!(target_os = "macos"), call_clobbers, alloc)
+        isel::emit_opt_a64_with_ipra(func.view(), names, self.call_mode, features, cfg!(target_os = "macos"), call_clobbers, alloc)
     }
 }
 
@@ -273,12 +273,12 @@ impl Sota {
 /// `layout::EXACT_LOOP_MAX_BLOCKS`): above this size (e.g. generated `cranelift-isle` decision
 /// trees or functions expanded past the threshold by inlining/threading), skip expensive
 /// mid-end / late loop passes so compilation stays strictly linear end-to-end.
-const SOTA_MIDEND_MAX_BLOCKS: usize = 4096;
-const SOTA_MIDEND_MAX_INSTS: usize = 65_536;
+const OPT_MIDEND_MAX_BLOCKS: usize = 4096;
+const OPT_MIDEND_MAX_INSTS: usize = 65_536;
 
 #[inline]
 fn is_mega_fn(view: blaze_lir::View<'_>) -> bool {
-    view.blocks() > SOTA_MIDEND_MAX_BLOCKS || view.len() > SOTA_MIDEND_MAX_INSTS
+    view.blocks() > OPT_MIDEND_MAX_BLOCKS || view.len() > OPT_MIDEND_MAX_INSTS
 }
 
 #[inline]
@@ -297,7 +297,7 @@ pub enum MidendPass {
     Dead,
     CoalesceCfg,
     ReorderBlocksRpo,
-    SotaOptimizeFixpoint,
+    OptOptimizeFixpoint,
     EliminateRedundantChecks,
     HoistLoopBoundsChecks,
     OptimizeGemmLoops,
@@ -337,7 +337,7 @@ impl MidendPass {
             MidendPass::Dead => "dead",
             MidendPass::CoalesceCfg => "coalesce_cfg",
             MidendPass::ReorderBlocksRpo => "reorder_blocks_rpo",
-            MidendPass::SotaOptimizeFixpoint => "sota_optimize_fixpoint",
+            MidendPass::OptOptimizeFixpoint => "opt_optimize_fixpoint",
             MidendPass::EliminateRedundantChecks => "eliminate_redundant_checks",
             MidendPass::HoistLoopBoundsChecks => "hoist_loop_bounds_checks",
             MidendPass::OptimizeGemmLoops => "optimize_gemm_loops",
@@ -408,7 +408,7 @@ pub(crate) const PLANTED: SimplifyError = SimplifyError::Refused { inst: 0, what
 ///
 /// What is NOT here, on purpose: "this pass does not apply". Every pass the pipeline runs
 /// answers that with `Ok` and its own stats at zero (or `Ok(None)` for `scalarize_small_memops`
-/// and `reorder_blocks_rpo`), which [`run_sota_loop_and_late_passes`] reads to leave the
+/// and `reorder_blocks_rpo`), which [`run_opt_loop_and_late_passes`] reads to leave the
 /// function unchanged. No [`SimplifyError`] kind these passes return means "not applicable":
 /// read 2026-11-27, every `SimplifyError::Refused` they raise is either a bug of the pass (an
 /// unmapped operand, an edge to a removed block, edges a walk did not see, a reduction op the
@@ -436,9 +436,9 @@ impl MidendError {
 
     pub(crate) fn into_tier(self) -> TierError {
         match self {
-            MidendError::Pass { pass, error } => TierError::Pass { tier: TierName::Sota, pass: pass.as_str(), error },
+            MidendError::Pass { pass, error } => TierError::Pass { tier: TierName::Optimizer, pass: pass.as_str(), error },
             MidendError::BrokeVerify { pass, why } => {
-                TierError::PassBrokeVerify { tier: TierName::Sota, pass: pass.as_str(), why }
+                TierError::PassBrokeVerify { tier: TierName::Optimizer, pass: pass.as_str(), why }
             }
         }
     }
@@ -547,7 +547,7 @@ fn run_post_fixpoint_thread_cleanup<'a>(
 
 /// Fast `O(V + E)` iterative 3-color DFS check for any CFG cycle reachable from entry block `0`.
 /// Used when `AegraphStats::loops.natural_loops` is unavailable (e.g. `aegraph` was skipped or
-/// `run_sota_loop_and_late_passes` was called directly in tests).
+/// `run_opt_loop_and_late_passes` was called directly in tests).
 #[cfg(test)]
 fn has_cfg_cycle(view: blaze_lir::View<'_>, alloc: Alloc<'_>) -> bool {
     let blocks = view.blocks();
@@ -610,7 +610,7 @@ fn has_cfg_cycle(view: blaze_lir::View<'_>, alloc: Alloc<'_>) -> bool {
 /// Shared Stage 1a–1g loop, vectorization, dispatch tail-duplication, superoptimization,
 /// scheduling, and hot/cold partitioning stack used by unit tests.
 #[cfg(test)]
-fn run_sota_loop_and_late_passes<'a>(
+fn run_opt_loop_and_late_passes<'a>(
     st: &mut Staged<'_, 'a>,
     machine: Machine,
     reg_budget: RegBudget,
@@ -619,7 +619,7 @@ fn run_sota_loop_and_late_passes<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(), MidendError> {
     let has_loops = has_cfg_cycle(st.view(), alloc);
-    run_sota_loop_and_late_passes_with_loops(
+    run_opt_loop_and_late_passes_with_loops(
         st,
         machine,
         reg_budget,
@@ -634,7 +634,7 @@ fn run_sota_loop_and_late_passes<'a>(
 /// `AegraphStats::loops.natural_loops > 0` or `has_cfg_cycle`). When `!has_loops`, short-circuits
 /// all 15 loop-only passes, the redundant post-loop BCE pass, and both 1024-enode e-graph /
 /// superopt passes while keeping all straight-line passes intact.
-fn run_sota_loop_and_late_passes_with_loops<'a>(
+fn run_opt_loop_and_late_passes_with_loops<'a>(
     st: &mut Staged<'_, 'a>,
     machine: Machine,
     reg_budget: RegBudget,
@@ -651,7 +651,7 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
     // Stage 1a: Small-constant `Memcpy`/`Memmove` scalarization (`1, 2, 4, 8` bytes ->
     // `Load` + `Store`) + post-fixpoint SROA + copy/const propagation + phi-discriminant jump
     // threading + DCE + CFG coalescing so swap temporaries and `Option`/iterator `Switch`/`Br`
-    // discriminants exposed by `sota_optimize_fixpoint_core` collapse into canonical SSA loops
+    // discriminants exposed by `opt_optimize_fixpoint_core` collapse into canonical SSA loops
     // before BCE hoisting, GEMM, SIMD idioms, vectorization, and AMAC inspect the CFG.
     // `None`: no small constant bulk operation.
     let mut scalarized = false;
@@ -676,7 +676,7 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
     if has_loops && auto_vectorize {
         let o = st.ran(
             MidendPass::HoistLoopBoundsChecks,
-            hoist_loop_bounds_checks(st.view(), BceHoistOpts::default_sota(), alloc),
+            hoist_loop_bounds_checks(st.view(), BceHoistOpts::default_opt(), alloc),
         )?;
         if o.stats.checks_hoisted > 0 {
             did_hoist = true;
@@ -722,10 +722,10 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
     if bce_changed || unsw_changed || ifc_changed {
         gemm_ir_changed = true;
         let (func, _, _) = st.ran(
-            MidendPass::SotaOptimizeFixpoint,
-            sota_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+            MidendPass::OptOptimizeFixpoint,
+            opt_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
         )?;
-        st.take(MidendPass::SotaOptimizeFixpoint, func)?;
+        st.take(MidendPass::OptOptimizeFixpoint, func)?;
     }
 
     // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-memopt SROA/jump-thread
@@ -750,7 +750,7 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
         }
     }
 
-    // Stage 1d: Crazy-SOTA GEMM (Auto-SME2 FMOPA / 4x16 NEON register blocking), SIMD Idioms
+    // Stage 1d: High-performance GEMM (Auto-SME2 FMOPA / 4x16 NEON register blocking), SIMD Idioms
     // (NEON TBL 16B/64B byte-LUTs, SDOT/UDOT, branchless sorting networks), AMAC 4-way
     // interleaved pointer-chasing coroutine prefetching, 4x-unrolled SIMD Auto-Vectorization,
     // SIMD `memchr`, SLP, IV-div NEON, 4x Scalar Unrolling, Loop Rotation, Indirect Prefetch,
@@ -824,10 +824,10 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
             }
             if did_vectorize || did_gemm || did_simd_idiom {
                 let (func, _, _) = st.ran(
-                    MidendPass::SotaOptimizeFixpoint,
-                    sota_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+                    MidendPass::OptOptimizeFixpoint,
+                    opt_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
                 )?;
-                st.take(MidendPass::SotaOptimizeFixpoint, func)?;
+                st.take(MidendPass::OptOptimizeFixpoint, func)?;
             }
             for _ in 0..PASS_ROUNDS {
                 let o = st.ran(MidendPass::VectorizeMemchrLoops, vectorize_memchr_loops(st.view(), alloc))?;
@@ -968,9 +968,9 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
     Ok(())
 }
 
-/// Canonical SOTA mid-end optimization stack shared by single-function `Sota::emit`,
-/// `emit_sota_record_measured`, and whole-program `compile_module_a64`.
-pub(crate) fn optimize_sota_midend<'i, 'a>(
+/// Canonical opt mid-end optimization stack shared by single-function `Optimizer::emit`,
+/// `emit_opt_record_measured`, and whole-program `compile_module_a64`.
+pub(crate) fn optimize_opt_midend<'i, 'a>(
     input: Verified<'i>,
     machine: Machine,
     max_rounds: u32,
@@ -1001,17 +1001,17 @@ pub(crate) fn optimize_sota_midend<'i, 'a>(
 
     // Stage 1: Fixed-point Aegraph + Reassociation + Strength Reduction + LICM + DCE.
     let (optimized_func, aegraph_stats, _) = st.ran(
-        MidendPass::SotaOptimizeFixpoint,
-        sota_optimize_fixpoint_core(st.view(), reg_budget, max_rounds, alloc),
+        MidendPass::OptOptimizeFixpoint,
+        opt_optimize_fixpoint_core(st.view(), reg_budget, max_rounds, alloc),
     )?;
-    st.take(MidendPass::SotaOptimizeFixpoint, optimized_func)?;
+    st.take(MidendPass::OptOptimizeFixpoint, optimized_func)?;
 
     if is_mega_fn(st.view()) {
         return Ok(st);
     }
 
     let has_loops = aegraph_stats.loops.natural_loops > 0;
-    run_sota_loop_and_late_passes_with_loops(
+    run_opt_loop_and_late_passes_with_loops(
         &mut st,
         machine,
         reg_budget,
@@ -1023,8 +1023,8 @@ pub(crate) fn optimize_sota_midend<'i, 'a>(
     Ok(st)
 }
 
-impl Tier for Sota {
-    const NAME: TierName = TierName::Sota;
+impl Tier for Optimizer {
+    const NAME: TierName = TierName::Optimizer;
 
     fn emit<'a>(
         &self,
@@ -1037,7 +1037,7 @@ impl Tier for Sota {
         let staged = if fast_mode {
             Staged::new(func, Plant::None)
         } else {
-            optimize_sota_midend(
+            optimize_opt_midend(
                 func,
                 machine,
                 self.max_rounds,
@@ -1057,7 +1057,7 @@ impl Tier for Sota {
             Arch::Arm64 => {
                 let is_macos = machine.os == blaze_tier::Os::MacOs;
                 if fast_mode {
-                    isel::emit_sota_a64_with_abi_profile(
+                    isel::emit_opt_a64_with_abi_profile(
                         opt_verified.view(),
                         names,
                         self.call_mode,
@@ -1071,18 +1071,18 @@ impl Tier for Sota {
                     )
                     .map(|(emitted, _)| emitted)
                 } else {
-                    isel::emit_sota_a64(opt_verified.view(), names, self.call_mode, machine.features, is_macos, alloc)
+                    isel::emit_opt_a64(opt_verified.view(), names, self.call_mode, machine.features, is_macos, alloc)
                 }
             }
             Arch::X86_64 => {
-                x86_64::emit_sota_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
+                x86_64::emit_opt_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
             }
             Arch::Nvptx64 | Arch::Amdgpu => Err(TierError::Machine { tier: Self::NAME, machine }),
         }
     }
 }
 
-/// Converts a `Sota`-emitted AArch64 [`Emitted`] record into `blaze-code`'s [`CodeRecord`] (`bzcode07`)
+/// Converts an `Optimizer`-emitted AArch64 [`Emitted`] record into `blaze-code`'s [`CodeRecord`] (`bzcode07`)
 /// for direct use by `blaze-ladder` (`blaze run` / `blaze test`) on AArch64, wiring `TrapSource`
 /// rows to the exact emitted `brk #BRK_UNREACHABLE` offsets.
 fn emitted_to_code_record<'a>(
@@ -1244,13 +1244,13 @@ impl ScratchOrder {
     }
 }
 
-/// Configuration for [`emit_sota_record_for_machine_with_abi`] (Rule 83: one options struct).
+/// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
-pub struct SotaRecordAbiOpts<'a> {
+pub struct OptRecordAbiOpts<'a> {
     /// Target host machine architecture, OS, and ISA feature flags.
     pub machine: Machine,
     /// 2-tier hot/cold classification:
-    /// - `true` ([`EmitProfile::Sota`]): runs the full LIR mid-end (`sota_optimize_fixpoint` +
+    /// - `true` ([`EmitProfile::Opt`]): runs the full LIR mid-end (`opt_optimize_fixpoint` +
     ///   loop/vector/GEMM/AMAC/SLP/mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block
     ///   layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
     /// - `false` ([`EmitProfile::Fast`]): skips all LIR mid-end optimization passes, uses
@@ -1276,9 +1276,9 @@ pub struct SotaRecordAbiOpts<'a> {
     pub internal_fast_callees: &'a [u32],
 }
 
-impl SotaRecordAbiOpts<'static> {
-    /// Full optimizing SOTA defaults matching [`emit_sota_record_for_machine`]: C ABI clobbers,
-    /// default scratch order, no `ColdPreserveAll`, full hot SOTA tier (`EmitProfile::Sota`).
+impl OptRecordAbiOpts<'static> {
+    /// Full optimizing defaults matching [`emit_opt_record_for_machine`]: C ABI clobbers,
+    /// default scratch order, no `ColdPreserveAll`, full hot opt tier (`EmitProfile::Opt`).
     pub const fn for_machine(machine: Machine) -> Self {
         Self {
             machine,
@@ -1292,7 +1292,7 @@ impl SotaRecordAbiOpts<'static> {
     }
 
     /// Fast cold/unprofiled defaults (`EmitProfile::Fast`): C ABI clobbers, default scratch order,
-    /// no `ColdPreserveAll`, skipping mid-end SOTA passes + `mopt`/`msched` + Ext-TSP.
+    /// no `ColdPreserveAll`, skipping mid-end opt passes + `mopt`/`msched` + Ext-TSP.
     pub const fn for_machine_fast(machine: Machine) -> Self {
         Self {
             machine,
@@ -1306,11 +1306,11 @@ impl SotaRecordAbiOpts<'static> {
     }
 }
 
-impl SotaRecordAbiOpts<'_> {
+impl OptRecordAbiOpts<'_> {
     /// Returns the explicit [`EmitProfile`] selected by `self.is_hot`.
     #[inline]
     pub const fn emit_profile(&self) -> EmitProfile {
-        if self.is_hot { EmitProfile::Sota } else { EmitProfile::Fast }
+        if self.is_hot { EmitProfile::Opt } else { EmitProfile::Fast }
     }
 }
 
@@ -1390,7 +1390,7 @@ fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
 }
 
 /// The clobber set of a direct call whose callee has no IPRA summary in the caller's table
-/// ([`SotaRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
+/// ([`OptRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
 ///
 /// Not a guess that such a callee speaks the C ABI. A summary exists only for a callee already
 /// emitted (bottom-up, lower SCCs first: blaze-ladder `run/export_lto_all.rs`, `module.rs`), so a
@@ -1464,7 +1464,7 @@ fn collect_misel_fast_calls<'a>(
     out
 }
 
-/// Why the record path hands a function to the Reference record form instead of the SOTA
+/// Why the record path hands a function to the Reference record form instead of the opt
 /// pipeline: a stated fact of the function, decided before any selector runs ([`choose_a64_route`]
 /// from the function as handed in, [`a64_covers`] from the function the selector would be
 /// given), never after a selector failed.
@@ -1494,7 +1494,7 @@ impl ReferenceRoute {
     }
 }
 
-/// Why neither SOTA selector covers a function: `isel`'s subset refusal (the wider subset), at
+/// Why neither opt selector covers a function: `isel`'s subset refusal (the wider subset), at
 /// instruction `inst` of the function checked (`op` there) when the refusal names one, and
 /// `misel`'s, which came first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1505,7 +1505,7 @@ pub struct NotCovered {
     pub misel_refused: TierError,
 }
 
-/// The SOTA tier's coverage of one function: the one predicate the record path's tier choice
+/// The opt tier's coverage of one function: the one predicate the record path's tier choice
 /// asks before any selector runs ([`a64_covers`]). Total: every function gets one of the two.
 /// After `Yes`, the chosen selector's refusal is a bug of its subset check
 /// ([`EmitError::Selector`]), never a reason to try anything else.
@@ -1518,18 +1518,18 @@ pub enum Covers {
 }
 
 /// Which tier made a function's AArch64 record, and the stated fact that chose it: what a build
-/// counts per function (`--stats`, the profile) from [`SotaRecordMade::tier`].
+/// counts per function (`--stats`, the profile) from [`OptRecordMade::tier`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecordTier {
-    /// The SOTA pipeline, through this selector.
-    Sota(SelectorChoice),
+    /// The opt pipeline, through this selector.
+    Opt(SelectorChoice),
     /// The Reference record form, for this reason.
     Reference(ReferenceRoute),
 }
 
-/// One function's AArch64 record from [`emit_sota_record_routed`]: the record, its instruction
+/// One function's AArch64 record from [`emit_opt_record_routed`]: the record, its instruction
 /// count, the soft-float routines it calls, its clobbers, and which tier made it and why.
-pub struct SotaRecordMade<'a> {
+pub struct OptRecordMade<'a> {
     pub record: CodeRecord<'a>,
     pub insts: u32,
     pub called: Called,
@@ -1538,7 +1538,7 @@ pub struct SotaRecordMade<'a> {
 }
 
 /// The route from the function as handed in, before the mid-end: `Some` for the Reference
-/// record form ([`ReferenceRoute`]), `None` for the SOTA pipeline.
+/// record form ([`ReferenceRoute`]), `None` for the opt pipeline.
 pub fn choose_a64_route(view: View<'_>, must_use_misel: bool) -> Option<ReferenceRoute> {
     if (view.head.attrs & FnAttrs::NAKED) != 0 {
         return Some(ReferenceRoute::Naked);
@@ -1552,7 +1552,7 @@ pub fn choose_a64_route(view: View<'_>, must_use_misel: bool) -> Option<Referenc
         .map(|inst| ReferenceRoute::Asm { inst })
 }
 
-/// Which SOTA selector makes a function's AArch64 code, and the stated fact that chose it:
+/// Which opt selector makes a function's AArch64 code, and the stated fact that chose it:
 /// decided once, after the mid-end and before any selector runs, by [`a64_covers`]; never
 /// switched after (rule 78). The chosen selector's refusal is [`EmitError::Selector`] naming
 /// it: no second selector and no Reference tier runs.
@@ -1576,7 +1576,7 @@ impl SelectorChoice {
     }
 }
 
-/// The SOTA tier's coverage of `view` (the function the mid-end made, exactly what a selector
+/// The opt tier's coverage of `view` (the function the mid-end made, exactly what a selector
 /// would be given), from the selectors' subset checks under the exact options each will run
 /// with: `misel` when its check (`misel::check_misel_subset`) covers the function, else `isel`
 /// when its check (`isel::check_subset`, on `opts.machine`'s features and system) does, else
@@ -1644,22 +1644,22 @@ fn selector_refused(selector: Selector, checked: Option<View<'_>>, error: TierEr
 
 /// The refusal a [`Plant::SelectorFails`] answers in place of the selector.
 const PLANTED_SELECTOR: TierError =
-    TierError::Refused { tier: TierName::Sota, inst: None, what: "a failure a test planted" };
+    TierError::Refused { tier: TierName::Optimizer, inst: None, what: "a failure a test planted" };
 
 /// Explicit-`Machine` + Zero-ABI / IPRA / 2-tier hot-cold AArch64 record emitter:
 /// - Under [`EmitProfile::Fast`] (`!opts.is_hot`, or mega-functions past the mid-end bound):
-///   skips all LIR mid-end SOTA passes (SROA/jump-threading, `aegraph` GVN/LICM/strength
+///   skips all LIR mid-end opt passes (SROA/jump-threading, `aegraph` GVN/LICM/strength
 ///   reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling, modulo scheduling, mach-egraph,
 ///   superopt, DAG scheduling, cold splitting) and emits directly through `misel` / `isel` in
 ///   fast mode (`O(V + E)` RPO layout, zero `mopt`/`msched`, single-pass bitmask `mra`).
 /// Returns `true` iff `view` contains any scalar (`f16`/`f128`) or non-128-bit vector type
-/// that neither AArch64 `misel` nor `isel` lowers natively, so it is legalized BEFORE the SOTA
+/// that neither AArch64 `misel` nor `isel` lowers natively, so it is legalized BEFORE the opt
 /// mid-end (decided once, from this fact) and SROA + GVN + `misel` optimize the scalarized form.
 ///
 /// Preserves native 128-bit NEON vector types (`<16 x i8>`, `<8 x i16>`, `<4 x i32>`, `<2 x i64>`,
 /// `<4 x f32>`, `<2 x f64>`) and their 128-bit lane masks (`<2|4|8|16 x i1>`) untouched so native
 /// NEON SIMD and auto-vectorization keep full hardware throughput.
-fn needs_pre_sota_legalize(view: &blaze_lir::View<'_>) -> bool {
+fn needs_pre_opt_legalize(view: &blaze_lir::View<'_>) -> bool {
     let is_non_native = |bits: u16| -> bool {
         let ty = blaze_lir::Ty(bits);
         match ty.form() {
@@ -1684,21 +1684,21 @@ fn needs_pre_sota_legalize(view: &blaze_lir::View<'_>) -> bool {
         || view.sig_params.iter().any(|p| is_non_native(p.ty))
 }
 
-/// What [`try_emit_sota_a64_core`] made: the record by the selector [`a64_covers`] chose, or,
+/// What [`try_emit_opt_a64_core`] made: the record by the selector [`a64_covers`] chose, or,
 /// when neither selector covers the function, that answer (no selector ran).
 enum CoreOut<'a> {
     Made { record: CodeRecord<'a>, insts: u32, clobbers: CallClobbers, choice: SelectorChoice },
     NotCovered(NotCovered),
 }
 
-/// Runs the AArch64 SOTA mid-end, asks [`a64_covers`] once, and runs the one selector it picks
+/// Runs the AArch64 opt mid-end, asks [`a64_covers`] once, and runs the one selector it picks
 /// over `func`. A pass's failure, an output that does not verify and the chosen selector's
 /// refusal are each the error, naming the pass or the selector; a function neither covers is
 /// [`CoreOut::NotCovered`], decided before either selector runs.
-fn try_emit_sota_a64_core<'a>(
+fn try_emit_opt_a64_core<'a>(
     func: Verified<'_>,
     names: &dyn Names,
-    opts: SotaRecordAbiOpts<'_>,
+    opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
     plant: Plant,
     alloc: Alloc<'a>,
@@ -1708,13 +1708,13 @@ fn try_emit_sota_a64_core<'a>(
     let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { opts.emit_profile() };
     let fast_mode = effective_profile == EmitProfile::Fast;
 
-    // Mid-end: off in `EmitProfile::Fast`, else the one canonical stack (`optimize_sota_midend`)
+    // Mid-end: off in `EmitProfile::Fast`, else the one canonical stack (`optimize_opt_midend`)
     // with vectorization on. Vectorized code `misel` cannot select under `InternalFast` is that
     // selector's refusal below, never a second mid-end run without vectorization.
     let mut st = if fast_mode {
         Staged::new(func, plant)
     } else {
-        optimize_sota_midend(func, machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
+        optimize_opt_midend(func, machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
             .map_err(MidendError::into_record)?
     };
 
@@ -1738,7 +1738,7 @@ fn try_emit_sota_a64_core<'a>(
         lookup_direct_callee_clobbers(full_view, inst, opts.callee_clobbers)
     };
     // Primary V3 AArch64 pure-SSA `MFunc` pipeline (`fast_mode` skips Ext-TSP, `mopt`,
-    // `msched`, and multi-pass coalescing; SOTA runs the full backend optimization stack).
+    // `msched`, and multi-pass coalescing; opt runs the full backend optimization stack).
     let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
         blaze_own::Vec::new_in(alloc);
     if !opts.callee_clobbers.is_empty() {
@@ -1780,7 +1780,7 @@ fn try_emit_sota_a64_core<'a>(
         // `isel`'s subset refusals were met by `a64_covers`, op named. A refusal past
         // its subset check comes after it reorders blocks into RPO, so its instruction number
         // does not index `full_view`: no op is named for it.
-        SelectorChoice::Isel { misel_refused: _ } => isel::emit_sota_a64_with_abi_profile(
+        SelectorChoice::Isel { misel_refused: _ } => isel::emit_opt_a64_with_abi_profile(
             full_view,
             names,
             CallMode::GotSlot,
@@ -1816,46 +1816,46 @@ fn try_emit_sota_a64_core<'a>(
     Ok(CoreOut::Made { record: rec, insts, clobbers, choice })
 }
 
-/// - Under [`EmitProfile::Sota`] (`opts.is_hot` below the mega-function bound): runs the full
-///   SOTA LIR mid-end + full `misel` / `isel` backend (`mopt`, `msched`, coalescing `mra`).
+/// - Under [`EmitProfile::Opt`] (`opts.is_hot` below the mega-function bound): runs the full
+///   opt LIR mid-end + full `misel` / `isel` backend (`mopt`, `msched`, coalescing `mra`).
 ///
 /// Both profiles preserve 100% identical runtime semantics, AAPCS64 / `InternalFast` /
 /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, import sites, and trap rows.
-pub fn emit_sota_record_for_machine_with_abi<'a>(
+pub fn emit_opt_record_for_machine_with_abi<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    opts: SotaRecordAbiOpts<'_>,
+    opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
-    let made = emit_sota_record_routed(func, names, routines, opts, traps, alloc)?;
+    let made = emit_opt_record_routed(func, names, routines, opts, traps, alloc)?;
     Ok((made.record, made.insts, made.called, made.clobbers))
 }
 
-/// [`emit_sota_record_for_machine_with_abi`] with which tier made the record and why
-/// ([`SotaRecordMade::tier`]): the form a build that counts its tiers per reason calls.
-pub fn emit_sota_record_routed<'a>(
+/// [`emit_opt_record_for_machine_with_abi`] with which tier made the record and why
+/// ([`OptRecordMade::tier`]): the form a build that counts its tiers per reason calls.
+pub fn emit_opt_record_routed<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    opts: SotaRecordAbiOpts<'_>,
+    opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<SotaRecordMade<'a>, RecordEmitError> {
-    emit_sota_record_planted(func, names, routines, opts, traps, Plant::None, alloc)
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    emit_opt_record_planted(func, names, routines, opts, traps, Plant::None, alloc)
 }
 
-/// [`emit_sota_record_routed`] with a test's `plant` ([`Plant`]).
-pub(crate) fn emit_sota_record_planted<'a>(
+/// [`emit_opt_record_routed`] with a test's `plant` ([`Plant`]).
+pub(crate) fn emit_opt_record_planted<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    opts: SotaRecordAbiOpts<'_>,
+    opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
     plant: Plant,
     alloc: Alloc<'a>,
-) -> Result<SotaRecordMade<'a>, RecordEmitError> {
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     let isa = Isa {
         lse: (machine.features & Machine::LSE) != 0,
@@ -1869,12 +1869,12 @@ pub(crate) fn emit_sota_record_planted<'a>(
 
     // 0. The route, from the function as handed in (rule 78): a `#[naked]` function, or one
     //    holding inline `asm` that need not speak `InternalFast`, is the Reference record
-    //    form's from the start; everything else is the SOTA pipeline's, start to end.
+    //    form's from the start; everything else is the opt pipeline's, start to end.
     // The Reference record form for `route`, from the function as handed in (it legalizes on its
     // own copy: record.rs `emit_record_sourced`).
-    let reference = |route: ReferenceRoute| -> Result<SotaRecordMade<'a>, RecordEmitError> {
+    let reference = |route: ReferenceRoute| -> Result<OptRecordMade<'a>, RecordEmitError> {
         let (record, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
-        Ok(SotaRecordMade { record, insts, called, clobbers: CallClobbers::C_ABI_ARM64, tier: RecordTier::Reference(route) })
+        Ok(OptRecordMade { record, insts, called, clobbers: CallClobbers::C_ABI_ARM64, tier: RecordTier::Reference(route) })
     };
     if let Some(route) = choose_a64_route(func.view(), has_fast_abi_req) {
         return reference(route);
@@ -1885,17 +1885,17 @@ pub(crate) fn emit_sota_record_planted<'a>(
     //    dead const-generic arms (e.g. `match N { 2 => ..., 4 => ..., 8 => ..., 16 => ... }` in
     //    `blaze_blake3::lanes::rotate_bytes`) via `propagate -> dead` so dead non-native arms do
     //    not force scalarization of live 128-bit NEON code. If non-native types remain, legalize
-    //    BEFORE SOTA mid-end so SROA + GVN + `misel` optimize the scalarized IR. Both decided
+    //    BEFORE opt mid-end so SROA + GVN + `misel` optimize the scalarized IR. Both decided
     //    here, once, from what the function holds: no legalize-and-retry after a selector refuses
     //    a vector op (that refusal is the error, naming the selector and the op).
     let mut pruned = Staged::new(func, plant);
-    if !has_fast_abi_req && opts.emit_profile() == EmitProfile::Sota && needs_pre_sota_legalize(&func.view()) {
+    if !has_fast_abi_req && opts.emit_profile() == EmitProfile::Opt && needs_pre_opt_legalize(&func.view()) {
         let p = pruned.ran(MidendPass::Propagate, propagate(pruned.view(), alloc)).map_err(MidendError::into_record)?;
         pruned.take(MidendPass::Propagate, p).map_err(MidendError::into_record)?;
         let d = pruned.ran(MidendPass::Dead, dead(pruned.view(), alloc)).map_err(MidendError::into_record)?;
         pruned.take(MidendPass::Dead, d).map_err(MidendError::into_record)?;
     }
-    let (legal_owned, called) = if !has_fast_abi_req && needs_pre_sota_legalize(&pruned.view()) {
+    let (legal_owned, called) = if !has_fast_abi_req && needs_pre_opt_legalize(&pruned.view()) {
         crate::routines::legalized(pruned.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
     } else {
         (None, Called::NONE)
@@ -1909,19 +1909,19 @@ pub(crate) fn emit_sota_record_planted<'a>(
         None => None,
     };
     let work_v = legal.as_ref().map_or(pruned.verified(), VerifiedFunc::verified);
-    match try_emit_sota_a64_core(work_v, names, opts, traps, plant, alloc)? {
+    match try_emit_opt_a64_core(work_v, names, opts, traps, plant, alloc)? {
         CoreOut::Made { record, insts, clobbers, choice } => {
-            Ok(SotaRecordMade { record, insts, called, clobbers, tier: RecordTier::Sota(choice) })
+            Ok(OptRecordMade { record, insts, called, clobbers, tier: RecordTier::Opt(choice) })
         }
         // Neither selector covers it (`a64_covers`, asked once before either ran): the stated
-        // route. The legalized copy and its `called` are the SOTA pipeline's and are not used;
+        // route. The legalized copy and its `called` are the opt pipeline's and are not used;
         // the Reference record form reports its own.
         CoreOut::NotCovered(not) => reference(ReferenceRoute::NotCovered(not)),
     }
 }
 
 /// Explicit-`Machine` + explicit-[`EmitProfile`] AArch64 code record emitter.
-pub fn emit_sota_record_with_profile<'a>(
+pub fn emit_opt_record_with_profile<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
@@ -1931,10 +1931,10 @@ pub fn emit_sota_record_with_profile<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
     let opts = match profile {
-        EmitProfile::Fast => SotaRecordAbiOpts::for_machine_fast(machine),
-        EmitProfile::Sota => SotaRecordAbiOpts::for_machine(machine),
+        EmitProfile::Fast => OptRecordAbiOpts::for_machine_fast(machine),
+        EmitProfile::Opt => OptRecordAbiOpts::for_machine(machine),
     };
-    let (rec, insts, called, _clobbers) = emit_sota_record_for_machine_with_abi(
+    let (rec, insts, called, _clobbers) = emit_opt_record_for_machine_with_abi(
         func,
         names,
         routines,
@@ -1946,8 +1946,8 @@ pub fn emit_sota_record_with_profile<'a>(
 }
 
 /// Explicit-`Machine` AArch64 optimizing record emitter for `blaze export`: delegates to
-/// [`emit_sota_record_with_profile`] with [`EmitProfile::Sota`].
-pub fn emit_sota_record_for_machine<'a>(
+/// [`emit_opt_record_with_profile`] with [`EmitProfile::Opt`].
+pub fn emit_opt_record_for_machine<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
@@ -1955,14 +1955,14 @@ pub fn emit_sota_record_for_machine<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    emit_sota_record_with_profile(func, names, routines, machine, EmitProfile::Sota, traps, alloc)
+    emit_opt_record_with_profile(func, names, routines, machine, EmitProfile::Opt, traps, alloc)
 }
 
 /// Default AArch64 cold/unprofiled record emitter for `blaze-ladder` (`blaze build` / `blaze run` /
 /// `blaze test`): derives the target [`Machine`] from `isa` and emits via [`EmitProfile::Fast`]
 /// (per `docs/plan/design/bottom.md`, "Tiers": first code is fast-tier; PGO-hot and release
-/// export functions explicitly opt into [`EmitProfile::Sota`]).
-pub fn emit_sota_record_measured<'a>(
+/// export functions explicitly opt into [`EmitProfile::Opt`]).
+pub fn emit_opt_record_measured<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
@@ -1970,20 +1970,20 @@ pub fn emit_sota_record_measured<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    let made = emit_sota_record_measured_routed(func, names, routines, isa, traps, alloc)?;
+    let made = emit_opt_record_measured_routed(func, names, routines, isa, traps, alloc)?;
     Ok((made.record, made.insts, made.called))
 }
 
-/// [`emit_sota_record_measured`] with which tier made the record and why
-/// ([`SotaRecordMade::tier`]): what `blaze run` / `build` / `test` count per reason.
-pub fn emit_sota_record_measured_routed<'a>(
+/// [`emit_opt_record_measured`] with which tier made the record and why
+/// ([`OptRecordMade::tier`]): what `blaze run` / `build` / `test` count per reason.
+pub fn emit_opt_record_measured_routed<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
     isa: Isa,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<SotaRecordMade<'a>, RecordEmitError> {
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     let os = match isa.os {
@@ -1991,5 +1991,5 @@ pub fn emit_sota_record_measured_routed<'a>(
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
     let machine = Machine { arch: Arch::Arm64, os, features };
-    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+    emit_opt_record_routed(func, names, routines, OptRecordAbiOpts::for_machine_fast(machine), traps, alloc)
 }
