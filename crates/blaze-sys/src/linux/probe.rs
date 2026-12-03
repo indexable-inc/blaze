@@ -939,8 +939,9 @@ impl Mapping {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn word(&self, offset: u32) -> Option<&AtomicU32> {
+        const ALIGN_MASK: usize = align_of::<AtomicU32>() - 1;
         let offset = offset as usize;
-        if offset & (align_of::<AtomicU32>() - 1) != 0 || offset.checked_add(size_of::<u32>())? > self.len {
+        if offset & ALIGN_MASK != 0 || offset.checked_add(size_of::<u32>())? > self.len {
             return None;
         }
         // SAFETY: in the mapping (checked above), aligned (the mapping is page-aligned and the

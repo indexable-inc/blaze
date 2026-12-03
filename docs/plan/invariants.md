@@ -940,7 +940,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5556 claims. By level: 32 none, 481 unverified, 399 obligation, 4595 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
+5560 claims. By level: 32 none, 481 unverified, 399 obligation, 4599 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -984,7 +984,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-std | 0 | 70 | 19 | 1616 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 90 | 1845 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 90 | 1849 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
@@ -1552,7 +1552,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::seatbelt::sandbox_free_error#2`** *unverified* trusted (`crates/blaze-sys/src/seatbelt.rs:59`): `sandbox_free_error` is nopanic Unverified: libSystem seatbelt C call.
 - **`blaze-sys::seatbelt::sandbox_init_with_parameters#1`** *unverified* trusted (`crates/blaze-sys/src/seatbelt.rs:51`): `sandbox_init_with_parameters` is noalloc Unverified: libSystem seatbelt C call.
 - **`blaze-sys::seatbelt::sandbox_init_with_parameters#2`** *unverified* trusted (`crates/blaze-sys/src/seatbelt.rs:51`): `sandbox_init_with_parameters` is nopanic Unverified: libSystem seatbelt C call.
-- **`blaze-sys::types::to_duration#2`** *unverified* trusted (`crates/blaze-sys/src/types.rs:161`): `to_duration` is nopanic Unverified: Duration::new panics only when nanos of 1_000_000_000 or more carry the seconds past u64::MAX; nsec is refused above before it is called.
+- **`blaze-sys::types::to_duration#2`** *unverified* trusted (`crates/blaze-sys/src/types.rs:178`): `to_duration` is nopanic Unverified: Duration::new panics only when nanos of 1_000_000_000 or more carry the seconds past u64::MAX; nsec is refused above before it is called.
 - **`blaze-url::host::refused#1`** *unverified* trusted (`crates/blaze-url/src/host.rs:233`): `refused` is pure Unverified: slice::split_at returns sub-slices without mutating state.
 - **`blaze-url::host::socket_addr#1`** *unverified* trusted (`crates/blaze-url/src/host.rs:311`): `socket_addr` is noalloc Unverified: core::net::IpAddr::from_str parses into a stack [u16; 8] and never allocates.
 - **`blaze-url::host::socket_addr#2`** *unverified* trusted (`crates/blaze-url/src/host.rs:311`): `socket_addr` is nonblocking Unverified: core::net::IpAddr::from_str and ASCII bracket stripping never block.

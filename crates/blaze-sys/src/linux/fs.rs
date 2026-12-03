@@ -907,7 +907,18 @@ impl<'a> Iterator for Entries<'a> {
         };
         let record = self.left.get(..reclen)?;
         let padded = record.get(DIRENT_NAME..)?;
-        let len = padded.iter().position(|&byte| byte == 0)?;
+        let mut len = 0usize;
+        let mut found = false;
+        while let Some(&byte) = padded.get(len) {
+            if byte == 0 {
+                found = true;
+                break;
+            }
+            len = len.saturating_add(1);
+        }
+        if !found {
+            return None;
+        }
         let name = padded.get(..len)?;
         self.left = self.left.get(reclen..)?;
         Some(Entry { ino, kind, name })

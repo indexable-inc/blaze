@@ -272,9 +272,10 @@ pub fn exit_group(status: i32) -> ! {
 /// `getpid`: the process's id. `Host`'s pid.
 #[blaze::noalloc]
 #[blaze::nopanic]
+#[blaze::nonblocking]
 pub fn getpid() -> i32 {
-    // SAFETY: the call takes nothing and cannot fail.
-    (unsafe { raw::syscall0(nr::GETPID) }) as i32
+    // SAFETY: `getpid` takes nothing, cannot fail, and reads `current->tgid` without blocking.
+    (unsafe { raw::syscall0_nonblocking(nr::GETPID) }) as i32
 }
 
 /// `kill`: `signal` sent to the process `pid`. `Effect::Kill`.

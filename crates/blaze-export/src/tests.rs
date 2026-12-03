@@ -2056,11 +2056,12 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
     );
 }
 
-/// A standalone Linux AArch64 ELF exported with NO native image still declares both
-/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
-/// bind at load time without requiring an explicit `-lm` native library.
+/// A standalone Linux AArch64 ELF exported with NO native image still declares
+/// `DT_NEEDED libc.so.6`, `DT_NEEDED libm.so.6`, and `DT_NEEDED libgcc_s.so.1` so Rust math
+/// (`log2`, etc.) and unwinder/compiler-rt calls (`_Unwind_DeleteException`, `__*ti*`) bind at
+/// load time without requiring explicit native library flags.
 #[test]
-fn elf_without_native_image_needs_libc_and_libm() {
+fn elf_without_native_image_needs_libc_libm_and_libgcc_s() {
     let alloc = blaze_own::testing::heap().alloc();
     let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
     let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
@@ -2083,7 +2084,7 @@ fn elf_without_native_image_needs_libc_and_libm() {
     let mut out = Vec::new_in(alloc);
     export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
     let facts = check::elf(&out).expect("check::elf");
-    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
+    assert_eq!(facts.needed, 3, "DT_NEEDED: libc.so.6, libm.so.6, libgcc_s.so.1");
 
     let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
     let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
@@ -2133,7 +2134,7 @@ fn elf_without_native_image_needs_libc_and_libm() {
         let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
         needed_names.push(&out[start..start + len]);
     }
-    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
+    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..], &b"libgcc_s.so.1"[..]]);
 }
 
 /// Walks a Mach-O `LC_DYLD_EXPORTS_TRIE` blob to look up `name` -> `(flags, address)`.

@@ -53,9 +53,10 @@ pub struct TimerId(pub i32);
 /// replaces libc::SYS_gettid
 #[blaze::noalloc]
 #[blaze::nopanic]
+#[blaze::nonblocking]
 pub fn gettid() -> i32 {
-    // SAFETY: `gettid` takes nothing and cannot fail.
-    unsafe { raw::syscall0(numbers::GETTID) as i32 }
+    // SAFETY: `gettid` takes nothing, cannot fail, and reads `current->pid` without blocking.
+    unsafe { raw::syscall0_nonblocking(numbers::GETTID) as i32 }
 }
 
 /// The handler a sampling signal runs: the signal, its `siginfo_t`, its `ucontext_t`.

@@ -80,6 +80,23 @@ impl<'a> Path<'a> {
         }
     }
 
+    /// `bytes` as a [`Path`] when non-empty, ending in a single NUL with no interior NULs.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn from_bytes_with_nul(bytes: &'a [u8]) -> Option<Path<'a>> {
+        let [body @ .., 0] = bytes else {
+            return None;
+        };
+        let mut rest = body;
+        while let [byte, tail @ ..] = rest {
+            if *byte == 0 {
+                return None;
+            }
+            rest = tail;
+        }
+        Some(Path(bytes))
+    }
+
     /// `bytes` and a NUL written into `buffer`: [`Errno::NameTooLong`] where they do not fit,
     /// [`Errno::Inval`] where `bytes` holds a NUL.
     #[blaze::noalloc]

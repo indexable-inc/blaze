@@ -89,7 +89,7 @@ const DF_1_NOW: u64 = 0x1;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = DF_1_NOW | 0x0800_0000;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
-const DYN_COUNT: u64 = 15;
+const DYN_COUNT: u64 = 16;
 
 pub(crate) const R_AARCH64_ABS64: u64 = 257;
 pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
@@ -159,6 +159,7 @@ fn shdr(out: &mut AVec<'_, u8>, name: u32, kind: u32, flags: u64, offset: u64, s
 
 pub(crate) const LIBC: &str = "libc.so.6";
 pub(crate) const LIBM: &str = "libm.so.6";
+pub(crate) const LIBGCC_S: &str = "libgcc_s.so.1";
 const ID_DOMAIN: &str = "blaze-export elf build id 1";
 
 /// The layout plan an ELF file with no native image needs: the dynamic section heads the const region.
@@ -414,6 +415,9 @@ fn write_image_par<'a, R: ExportRunner>(
     let needed_libm = u32_of(dynstr.len(), "DT_STRTAB offset")?;
     dynstr.extend_from_slice(LIBM.as_bytes());
     dynstr.push(0);
+    let needed_libgcc_s = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+    dynstr.extend_from_slice(LIBGCC_S.as_bytes());
+    dynstr.push(0);
     let soname_at = match kind {
         ElfKind::Executable => None,
         ElfKind::Dylib { soname, .. } => {
@@ -625,9 +629,10 @@ fn write_image_par<'a, R: ExportRunner>(
     let total_file_len = shoff + 3 * SHDR;
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
-    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(17 + extra_needed.len(), alloc);
+    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(18 + extra_needed.len(), alloc);
     dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
     dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
+    dyn_entries.push((DT_NEEDED, u64::from(needed_libgcc_s)));
     for &at in extra_needed.iter() {
         dyn_entries.push((DT_NEEDED, u64::from(at)));
     }
