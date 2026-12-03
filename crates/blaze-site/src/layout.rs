@@ -1489,7 +1489,43 @@ pub fn char_at_point<A: Allocator + Copy>(layout: &PageLayout<A>, x: f32, y: f32
     best_idx.min(chars.len())
 }
 
-/// Word boundary range for double-click selection around `idx`.
+/// Hit-test a stage-local CSS point `(x, y)` to the nearest character index `0..chars.len()`.
+///
+/// Unlike [`char_at_point`], which returns an insertion caret index (advancing to `i + 1` on the
+/// right half of a glyph), this returns the index of the character actually under the point so
+/// word and paragraph selection never jump to the following separator or next word.
+pub fn char_index_at_point<A: Allocator + Copy>(layout: &PageLayout<A>, x: f32, y: f32) -> Option<usize> {
+    let chars = layout.chars.as_slice();
+    if chars.is_empty() {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_dist = f32::MAX;
+    for (i, c) in chars.iter().enumerate() {
+        let dy = if y < c.top {
+            c.top - y
+        } else if y > c.bottom {
+            y - c.bottom
+        } else {
+            0.0
+        };
+        let dx = if x < c.x0 {
+            c.x0 - x
+        } else if x > c.x1 {
+            x - c.x1
+        } else {
+            0.0
+        };
+        let score = dy * 1000.0 + dx;
+        if score < best_dist {
+            best_dist = score;
+            best_idx = i;
+        }
+    }
+    Some(best_idx)
+}
+
+/// Word boundary range for double-click / long-press selection around character index `idx`.
 pub fn word_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> CharRange {
     let chars = layout.chars.as_slice();
     if chars.is_empty() {
@@ -1504,6 +1540,10 @@ pub fn word_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> Ch
     let blk = ci.block;
     let mut from = i;
     while from > 0 {
+        let Some(cur) = chars.get(from) else { break };
+        if cur.before.is_some() {
+            break;
+        }
         let Some(prev) = chars.get(from - 1) else { break };
         if prev.block == blk && is_word(prev.ch) == kind {
             from -= 1;
@@ -1514,6 +1554,9 @@ pub fn word_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> Ch
     let mut to = i + 1;
     while to < chars.len() {
         let Some(next) = chars.get(to) else { break };
+        if next.before.is_some() {
+            break;
+        }
         if next.block == blk && is_word(next.ch) == kind {
             to += 1;
         } else {

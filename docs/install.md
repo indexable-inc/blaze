@@ -32,10 +32,12 @@ again: it builds only what the edit changed, from the records the last run kept.
   namespaces ([build-scripts.md](plan/design/build-scripts.md)), or, where a
   user may not make them (Ubuntu 23.10 on), confined with Landlock (Linux 5.13 on), or blaze's
   micro-VM.
-  Where neither can be had, as in a container whose seccomp profile refuses both: run the
-  container with `--security-opt seccomp=unconfined` (`options: --security-opt
-  seccomp=unconfined` for a GitHub Actions `container:` job). The error says so when it can
-  tell it runs in a container.
+  Where neither can be had, as in a container whose default seccomp profile refuses `io_uring` or
+  Landlock, pass the minimal profile in `examples/docker/seccomp-blaze.json` (see
+  [docker.md](docker.md) for the profile and a multi-stage BuildKit Dockerfile) rather than
+  disabling seccomp completely; where a managed runner forbids custom profiles, fall back to
+  `--security-opt seccomp=unconfined` (`options: --security-opt seccomp=unconfined` for a GitHub
+  Actions `container:` job). The error says so when it can tell it runs in a container.
 
 You do not need Rust or rustup. blaze is its own Rust toolchain ([toolchain.md](toolchain.md)):
 `blaze-2026-10-27` today, the nightly of that date (`rustc 1.101.0-nightly (16d1ffac1
