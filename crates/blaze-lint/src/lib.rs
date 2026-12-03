@@ -413,6 +413,20 @@ pub enum Rule {
     /// decided by `blaze-typeck` (`rules/pod_check.rs`). Error at every step ([`Step::levels`]).
     /// The lint `blaze::zeroable_invariant`.
     ZeroableInvariant = 69,
+    /// Shared mutable lock (`Mutex`, `RwLock`) in non-test code where share-nothing actors
+    /// (`bstd::actors`), per-core state, or lock-free atomics/SPSC rings belong:
+    /// `blaze::shared_lock`, rules/shared_lock.rs.
+    SharedLock = 70,
+    /// Fresh heap allocation (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`,
+    /// `format!`, `.to_string()`, `.to_owned()`) inside `for`/`while`/`loop` bodies:
+    /// `blaze::alloc_in_loop`, rules/alloc_in_loop.rs.
+    AllocInLoop = 71,
+    /// Cache-hostile pointer-chasing collection (`LinkedList`, `Vec<Box<dyn ...>>`):
+    /// `blaze::pointer_chasing_collection`, rules/pointer_chasing_collection.rs.
+    PointerChasingCollection = 72,
+    /// `.clone()` / `Clone::clone(..)` inside `for`/`while`/`loop` bodies:
+    /// `blaze::clone_in_loop`, rules/clone_in_loop.rs.
+    CloneInLoop = 73,
 }
 
 impl Rule {
@@ -950,6 +964,10 @@ pub enum Template {
     ParallelSameKeyMaps = 1065,
     ParallelBuckets = 1066,
     NoExpectTooManyArgs = 1067,
+    SharedLock = 1070,
+    AllocInLoop = 1071,
+    PointerChasingCollection = 1072,
+    CloneInLoop = 1073,
 }
 
 impl Template {
@@ -1702,17 +1720,31 @@ pub enum Step {
 }
 
 impl Step {
-    /// The rules of [`Step::Suggest`]. `variant-count` and `linear-in-loop` are defect classes in
-    /// any Rust (a count that a new variant leaves stale; an `O(N)` collection shift or scan
-    /// inside a loop creating `O(N²)` blowup).
-    pub const SUGGEST: [Rule; 5] = [Rule::UnsafeComment, Rule::Untyped, Rule::Recursion, Rule::VariantCount, Rule::LinearInLoop];
-    /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 14] = [
+    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
+    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`) are
+    /// defect classes in any Rust.
+    pub const SUGGEST: [Rule; 9] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
         Rule::VariantCount,
         Rule::LinearInLoop,
+        Rule::SharedLock,
+        Rule::AllocInLoop,
+        Rule::PointerChasingCollection,
+        Rule::CloneInLoop,
+    ];
+    /// The rules of [`Step::Edition`].
+    pub const EDITION: [Rule; 18] = [
+        Rule::UnsafeComment,
+        Rule::Untyped,
+        Rule::Recursion,
+        Rule::VariantCount,
+        Rule::LinearInLoop,
+        Rule::SharedLock,
+        Rule::AllocInLoop,
+        Rule::PointerChasingCollection,
+        Rule::CloneInLoop,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1750,7 +1782,13 @@ impl Step {
             Step::Rust => RuleSet::only(&[]),
             Step::Suggest => RuleSet::only(&Step::SUGGEST),
             Step::Edition => RuleSet::only(&Step::EDITION),
-            Step::Strict => RuleSet::only(&Rule::HOUSE).with(Rule::VariantCount).with(Rule::LinearInLoop),
+            Step::Strict => RuleSet::only(&Rule::HOUSE)
+                .with(Rule::VariantCount)
+                .with(Rule::LinearInLoop)
+                .with(Rule::SharedLock)
+                .with(Rule::AllocInLoop)
+                .with(Rule::PointerChasingCollection)
+                .with(Rule::CloneInLoop),
         }
     }
 

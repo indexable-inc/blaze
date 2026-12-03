@@ -193,6 +193,10 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::LinearInLoop
             | Rule::ParallelSameKeyMaps
             | Rule::ParallelBuckets
+            | Rule::SharedLock
+            | Rule::AllocInLoop
+            | Rule::PointerChasingCollection
+            | Rule::CloneInLoop
     )
 }
 
