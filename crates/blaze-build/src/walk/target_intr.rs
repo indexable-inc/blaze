@@ -38,11 +38,21 @@ use crate::intrinsics::target::sha3::Sha3Call;
 /// The most operands a generic float function takes (`llvm.fma`).
 const MOST_OPERANDS: usize = 3;
 
+/// Optional trailing constant immediate of a whole-vector target intrinsic.
+#[derive(Clone, Copy)]
+enum TrailImm {
+    None,
+    /// `llvm.aarch64.crypto.xar`: trailing `i64` rotate amount in `0..64`.
+    Sha3Rotate,
+    /// NEON narrowing right shift: trailing `i32` shift amount in `1..=max`.
+    NeonShift(u32),
+}
+
 /// Shape and arity description of a whole-vector target intrinsic (`neon`, `sha3`, `sha2`).
 struct VectorIntrinsic<'a> {
     operands: &'a [IntShape],
     result: IntShape,
-    takes_imm: bool,
+    imm: TrailImm,
     arity_why: &'static str,
 }
 
@@ -171,7 +181,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     ) -> Result<(), BuildError> {
         let refuse = move |why: &'static str| BuildError::Target { target: t, expr: Some(e), why };
         let vectors = spec.operands.len();
-        let n = vectors + usize::from(spec.takes_imm);
+        let takes_imm = !matches!(spec.imm, TrailImm::None);
+        let n = vectors + usize::from(takes_imm);
         if list.len() != n {
             return Err(refuse(spec.arity_why));
         }
@@ -189,16 +200,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let (p, off) = self.place(v, repr)?;
             loaded[i] = self.b.load(shape.ty(), Flags::NONE, p, off, MemAttrs::aligned(align));
         }
-        let imm = if spec.takes_imm {
-            let a = list[vectors];
-            let v = self.vals[base + vectors];
-            let at = self.adjusted_ty(a)?;
-            let repr = self.repr_at(a, at)?;
-            let ty = repr.scalar().ok_or(refuse("a rotate amount that is not a scalar"))?;
-            let x = self.scalar(v, ty)?;
-            intrinsics::target::sha3::rotate_amount(&self.b, x).map_err(|r| refuse(r.why()))?
-        } else {
-            0
+        let imm = match spec.imm {
+            TrailImm::None => 0,
+            TrailImm::Sha3Rotate => {
+                let a = list[vectors];
+                let v = self.vals[base + vectors];
+                let at = self.adjusted_ty(a)?;
+                let repr = self.repr_at(a, at)?;
+                let ty = repr.scalar().ok_or(refuse("a rotate amount that is not a scalar"))?;
+                let x = self.scalar(v, ty)?;
+                intrinsics::target::sha3::rotate_amount(&self.b, x).map_err(|r| refuse(r.why()))?
+            }
+            TrailImm::NeonShift(max) => {
+                let a = list[vectors];
+                let v = self.vals[base + vectors];
+                let at = self.adjusted_ty(a)?;
+                let repr = self.repr_at(a, at)?;
+                let ty = repr.scalar().ok_or(refuse("a shift amount that is not a scalar"))?;
+                let x = self.scalar(v, ty)?;
+                intrinsics::target::neon::shift_amount(&self.b, x, max).map_err(|r| refuse(r.why()))?
+            }
         };
         self.truncate_vals(base);
         let rt = self.expr_ty(e)?;
@@ -216,20 +237,67 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     }
 
     /// NEON integer call `e` (`t` is `Target::Neon(call)`): each operand loaded whole as the
-    /// LIR vector of its shape from its place, the call's operations applied
-    /// ([`intrinsics::target::neon::build`]), the result stored whole into a temporary.
+    /// LIR vector of its shape from its place (or scalar `i64 -> i32` for `.i32` narrowing
+    /// shifts), the call's operations applied ([`intrinsics::target::neon::build`]), the result
+    /// stored whole into a temporary.
     fn neon_intrinsic(&mut self, e: ExprId, list: &[ExprId], t: Target, call: NeonCall) -> Result<(), BuildError> {
+        if call.is_scalar() {
+            return self.neon_scalar_narrow_shift(e, list, t, call);
+        }
         let operands = call.operands();
+        let result = call.vec_shape().ok_or(malformed("a non-scalar NEON call without a vector shape (a build bug)"))?;
+        let imm = match call.shift_imm_max() {
+            Some(max) => TrailImm::NeonShift(max),
+            None => TrailImm::None,
+        };
         let spec = VectorIntrinsic {
             operands,
-            result: call.shape(),
-            takes_imm: false,
+            result,
+            imm,
             arity_why: "a call with other than its function's number of operands",
         };
-        self.vector_intrinsic(e, list, t, spec, |b, v, _| {
-            intrinsics::target::neon::build(b, call, v)
+        self.vector_intrinsic(e, list, t, spec, |b, v, imm| {
+            intrinsics::target::neon::build(b, call, v, imm)
                 .ok_or(malformed("a NEON call built with other than its operand count (a build bug)"))
         })
+    }
+
+    /// Scalar NEON narrowing shift `e` (`llvm.aarch64.neon.{sqshrn,uqshrn}.i32`):
+    /// `(a: i64|u64, n: i32) -> i32|u32`.
+    fn neon_scalar_narrow_shift(&mut self, e: ExprId, list: &[ExprId], t: Target, call: NeonCall) -> Result<(), BuildError> {
+        let refuse = move |why: &'static str| BuildError::Target { target: t, expr: Some(e), why };
+        let &[val_arg, imm_arg] = list else {
+            return Err(refuse("a call with other than its function's number of operands"));
+        };
+        let base = self.vals.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let val_v = self.vals[base];
+        let imm_v = self.vals[base + 1];
+        self.truncate_vals(base);
+        if !self.live {
+            self.push_val(V::None, None);
+            return Ok(());
+        }
+        let val_ty = self.adjusted_ty(val_arg)?;
+        let val_repr = self.repr_at(val_arg, val_ty)?;
+        if val_repr.scalar() != Some(Ty::I64) {
+            return Err(refuse("an operand that is not the 64-bit integer its name says"));
+        }
+        let imm_ty = self.adjusted_ty(imm_arg)?;
+        let imm_repr = self.repr_at(imm_arg, imm_ty)?;
+        let imm_scalar_ty = imm_repr.scalar().ok_or(refuse("a shift amount that is not a scalar"))?;
+        let val = self.scalar(val_v, Ty::I64)?;
+        let imm_val = self.scalar(imm_v, imm_scalar_ty)?;
+        let max = call.shift_imm_max().ok_or(malformed("a scalar NEON call without a shift bound (a build bug)"))?;
+        let shift = intrinsics::target::neon::shift_amount(&self.b, imm_val, max).map_err(|r| refuse(r.why()))?;
+        let rt = self.expr_ty(e)?;
+        let rrepr = self.repr_at(e, rt)?;
+        if rrepr.scalar() != Some(Ty::I32) {
+            return Err(refuse("a result that is not the 32-bit integer its name says"));
+        }
+        let res = intrinsics::target::neon::build(&mut self.b, call, &[val], shift)
+            .ok_or(malformed("a NEON call built with other than its operand count (a build bug)"))?;
+        self.push_val(V::Scalar(res), None);
+        Ok(())
     }
 
     /// SHA3 call `e` (`t` is `Target::Sha3(call)`): each vector operand loaded whole as the LIR
@@ -242,7 +310,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let spec = VectorIntrinsic {
             operands: &operands[..call.vectors()],
             result: shape,
-            takes_imm: call.takes_imm(),
+            imm: if call.takes_imm() { TrailImm::Sha3Rotate } else { TrailImm::None },
             arity_why: "a call with other than its function's number of operands",
         };
         self.vector_intrinsic(e, list, t, spec, |b, v, imm| {
@@ -260,7 +328,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let spec = VectorIntrinsic {
             operands: &operands[..f.vectors()],
             result: shape,
-            takes_imm: false,
+            imm: TrailImm::None,
             arity_why: "a call with other than its function's number of operands",
         };
         self.vector_intrinsic(e, list, t, spec, |b, v, _| {
