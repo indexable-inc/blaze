@@ -169,6 +169,9 @@ pub enum ConstFail {
     /// `const` (the Reference, "Constant evaluation": a call in a constant context is of a
     /// const fn or a tuple constructor).
     NotConstFn { callee: ItemKey, shown: Box<str> },
+    /// A call of `callee` (`shown`: its path) carrying `#[rustc_const_unstable(feature = ..)]`
+    /// without the caller enabling that feature.
+    UnstableConstFn { callee: ItemKey, shown: Box<str>, feature: Box<str> },
     /// A call of `callee` (`shown`: its path) whose kind needs `fact`, which front2 does not
     /// hold: `made` is the want made for it in this evaluation, if one was; `why` the store's or
     /// the head maker's own words, if any.
@@ -263,6 +266,7 @@ impl core::fmt::Display for ConstFail {
             ConstFail::Projection { item, refused } => write!(f, "constant {item:?}: a type it lays out: {refused}"),
             ConstFail::SelectConst { refused } => write!(f, "{refused}"),
             ConstFail::NotConstFn { shown, .. } => write!(f, "a call of {shown}, which is not a `const fn` (its head was read and has no `const`)"),
+            ConstFail::UnstableConstFn { shown, feature, .. } => write!(f, "{shown} is not yet stable as a const fn (add `#![feature({feature})]` to enable)"),
             ConstFail::FnFact { shown, fact, made, why, .. } => {
                 write!(f, "a call of {shown}: its kind is not known: {fact}")?;
                 if let Some(w) = made {
@@ -886,6 +890,16 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
     /// `answer`). `NotConst` only from a head read without `const`.
     fn fn_kind(&self, item: ItemKey) -> FnKind {
         super::const_fn_fact::fn_fact(self.names, self.keys, self.index, self.store, item)
+    }
+
+    fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_typeck::Name> {
+        let owner = self
+            .tables
+            .and_then(|t| t.body_roots.get(&caller))
+            .map_or(caller, |e| e.owner);
+        let owner_head = self.store.fns.get(&owner)?;
+        let callee_head = self.store.fns.get(&callee)?;
+        super::const_fn_fact::const_unstable_denied(self.names, self.store, owner, owner_head.module, callee_head)
     }
 
     fn resolve(&self, item: ItemKey, args: List, ground: &mut PortableTys<'_>, alloc: Alloc<'_>) -> Option<(ItemKey, List)> {
@@ -1660,6 +1674,20 @@ impl<'n> Consts<'n> {
                         Refusal::UnknownIntrinsic { item } => Some(item),
                         _ => None,
                     };
+                    if let Refusal::UnstableConstFn { item: callee, .. } = e.refusal {
+                        let feat = r
+                            .store
+                            .fns
+                            .get(&callee)
+                            .and_then(|f| f.const_unstable.as_ref())
+                            .map_or("<unknown>", |u| u.feature.as_ref());
+                        out = Err(ConstFail::UnstableConstFn {
+                            callee,
+                            shown: super::const_fn_fact::shown(r, callee),
+                            feature: Box::from(feat),
+                        });
+                        break;
+                    }
                     let text = format!("{e}").into_boxed_str();
                     match (called, unknown, no_adt, no_opaque_owner, no_impl) {
                         (Some((callee, None)), _, _, _, _) => Err(ConstFail::NotConstFn { callee, shown: super::const_fn_fact::shown(r, callee) }),

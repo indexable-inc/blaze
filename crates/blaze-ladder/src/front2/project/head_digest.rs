@@ -102,6 +102,7 @@ pub const fn reads_a_head(kind: FactKind) -> bool {
             | FactKind::MemberVisible
             | FactKind::MemberUnstable
             | FactKind::AdtHeader
+            | FactKind::ConstCall
     )
 }
 

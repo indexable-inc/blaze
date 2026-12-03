@@ -662,6 +662,7 @@ impl Refusal<'_> {
             Refusal::WriteToImmutable => Refusal::WriteToImmutable,
             Refusal::MutableStatic { item } => Refusal::MutableStatic { item },
             Refusal::NotConstFn { item } => Refusal::NotConstFn { item },
+            Refusal::UnstableConstFn { item, feature } => Refusal::UnstableConstFn { item, feature },
             Refusal::UnknownIntrinsic { item } => Refusal::UnknownIntrinsic { item },
             Refusal::FnFact { item, fact } => Refusal::FnFact { item, fact },
             Refusal::InvalidBool { value } => Refusal::InvalidBool { value },
@@ -698,6 +699,7 @@ impl Refusal<'_> {
             Refusal::NoSize { item } => Refusal::NoSize { item: *item },
             Refusal::MutableStatic { item } => Refusal::MutableStatic { item: *item },
             Refusal::NotConstFn { item } => Refusal::NotConstFn { item: *item },
+            Refusal::UnstableConstFn { item, feature } => Refusal::UnstableConstFn { item: *item, feature: *feature },
             Refusal::UnknownIntrinsic { item } => Refusal::UnknownIntrinsic { item: *item },
             Refusal::Literal(e) => Refusal::Literal(*e),
             Refusal::Unreachable => Refusal::Unreachable,
@@ -2807,9 +2809,19 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic(Intrinsic),
         }
         let call_kind = match self.world.fn_kind(item) {
-            FnKind::Const => DerefCall::Const,
+            FnKind::Const => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
+                DerefCall::Const
+            }
             FnKind::Panic => DerefCall::Panic,
-            FnKind::Intrinsic(i) => DerefCall::Intrinsic(i),
+            FnKind::Intrinsic(i) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
+                DerefCall::Intrinsic(i)
+            }
             FnKind::NotConst => return Err(Stop::Refused(Refusal::NotConstFn { item })),
             FnKind::UnknownIntrinsic => return Err(Stop::Refused(Refusal::UnknownIntrinsic { item })),
             FnKind::Missing(fact) => return Err(Stop::Refused(Refusal::FnFact { item, fact })),
@@ -3101,6 +3113,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let ret = self.ety_c(cc, e)?;
         let dst = match self.world.fn_kind(item) {
             FnKind::Const => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 let regs = self.arg_regs(cc, code, &vals)?;
                 code.calls.push(Call { item, args, regs, link: Cell::new(u32::MAX), intrinsic: None, ret });
                 let dst = self.reg(cc, Kind::V);
@@ -3124,6 +3139,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.reg(cc, Kind::V)
             }
             FnKind::Intrinsic(Intrinsic::ConstEvalSelect) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 // `const_eval_select(args, const_fn, rt_fn)`: the const fn, called with the
                 // tuple's fields.
                 let (&(tuple, tt), &f) = (vals.first().ok_or(malformed("`const_eval_select` arguments"))?, exprs.get(1).ok_or(malformed("`const_eval_select` arguments"))?);
@@ -3141,6 +3159,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     inner.push((fp, ft));
                 }
                 let (k, l) = self.resolve(k, l)?;
+                if let Some(feature) = self.world.const_unstable_denied(code.item, k) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item: k, feature }));
+                }
                 let regs = self.arg_regs(cc, code, &inner)?;
                 code.calls.push(Call { item: k, args: l, regs, link: Cell::new(u32::MAX), intrinsic: None, ret });
                 let dst = self.reg(cc, Kind::V);
@@ -3148,6 +3169,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 dst
             }
             FnKind::Intrinsic(Intrinsic::DiscriminantValue) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 // `discriminant_value(&v)`: the referent's discriminant, read through its
                 // enum's facts as `as` reads it.
                 let &(v, t) = vals.first().ok_or(malformed("`discriminant_value` argument"))?;
@@ -3164,6 +3188,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 dst
             }
             FnKind::Intrinsic(i) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 let regs = self.arg_regs(cc, code, &vals)?;
                 code.calls.push(Call { item, args, regs, link: Cell::new(u32::MAX), intrinsic: Some(i), ret });
                 let dst = self.reg(cc, Kind::V);

@@ -1824,6 +1824,35 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
             let place = if v.edition >= tc::Edition::E2024 { "unsafe block" } else { "unsafe function or block" };
             format!("{} is unsafe and requires {place}", unsafe_op_shown(r, op))
         }
+        Some(tc::Because::ConstCall(op)) => match op {
+            tc::ConstCallOp::NonConst(Some(callee)) => {
+                format!("cannot call non-const fn {} in constant context", item_shown(r, callee))
+            }
+            tc::ConstCallOp::NonConst(None) => {
+                String::from("cannot call non-const function pointer or closure in constant context")
+            }
+            tc::ConstCallOp::Unstable { callee, feature } => {
+                let feat_str = r
+                    .store
+                    .fns
+                    .get(&callee)
+                    .and_then(|f| f.const_unstable.as_ref())
+                    .map(|u| u.feature.as_ref());
+                match feat_str {
+                    Some(feat) => format!(
+                        "{} is not yet stable as a const fn; add `#![feature({feat})]` to the crate attributes to enable",
+                        item_shown(r, callee)
+                    ),
+                    None => match spell.get(feature) {
+                        Ok(feat) => format!(
+                            "{} is not yet stable as a const fn; add `#![feature({feat})]` to the crate attributes to enable",
+                            item_shown(r, callee)
+                        ),
+                        Err(_) => format!("{} is not yet stable as a const fn", item_shown(r, callee)),
+                    },
+                }
+            }
+        },
         // Every goal's finding (E0277, E0283) carries `Unmet`; what is left is about a node, not a
         // goal: its reason by its content, then its types and the name it looked up, each only
         // where the finding has it (diag-names-something-1: blaze-typeck builds no finding with
@@ -1855,7 +1884,11 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                         branch_range.start, branch_range.end
                     )
                 }
-                tc::Because::Unmet { .. } | tc::Because::NoLangItem(_) | tc::Because::Path(_) | tc::Because::Unsafe(_) => format!("{other:?}"),
+                tc::Because::Unmet { .. }
+                | tc::Because::NoLangItem(_)
+                | tc::Because::Path(_)
+                | tc::Because::Unsafe(_)
+                | tc::Because::ConstCall(_) => format!("{other:?}"),
             };
             node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc())
         }

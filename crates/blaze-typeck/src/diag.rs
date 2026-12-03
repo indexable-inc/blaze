@@ -272,6 +272,15 @@ pub enum DiagCode {
     /// tuple/array) after initialization, or passed `&mut T` of an immovable type to `mem::swap`/
     /// `mem::replace`/`mem::take`, or implemented `Copy` for an immovable type (`rules/immovable.rs`).
     ImmovableMove,
+    /// E0015: calling a non-`const` function, method, function pointer, or closure in a constant
+    /// context (`const`, `static`, `const fn`, `const { ... }`, or array repeat count;
+    /// `rules/const_check.rs`).
+    NonConstCall,
+    /// Calling a `#[rustc_const_unstable(feature = ..)]` function or intrinsic from a constant
+    /// context without enabling its feature via `#![feature(..)]` or
+    /// `#[rustc_allow_const_fn_unstable(..)]` (`rules/const_check.rs`). rustc gives this no
+    /// error code.
+    UnstableConstFn,
 }
 
 impl DiagCode {
@@ -372,7 +381,9 @@ impl DiagCode {
             | DiagCode::AmbiguousCapability
             | DiagCode::RegionEscape
             | DiagCode::UnknownRegion
-            | DiagCode::ImmovableMove => "E0000",
+            | DiagCode::ImmovableMove
+            | DiagCode::UnstableConstFn => "E0000",
+            DiagCode::NonConstCall => "E0015",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
             DiagCode::ViewFieldOutside => "E0609",
@@ -431,6 +442,19 @@ pub enum Because {
     /// A convergent GPU operation was invoked under non-uniform control flow caused by the
     /// branch condition at `branch_range` (`rules/uniformity.rs`).
     DivergentBranch { branch_range: Range, actual: u8, required: u8 },
+    /// E0015 or unstable const fn: a call refused inside a constant context (`rules/const_check.rs`).
+    ConstCall(ConstCallOp),
+}
+
+/// What a call inside a constant context violated (`rules/const_check.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstCallOp {
+    /// E0015: calling a non-`const` function or method `Some(callee)`, or calling through a
+    /// function pointer or closure (`None`) in a constant context.
+    NonConst(Option<ItemKey>),
+    /// Calling a `#[rustc_const_unstable(feature = ..)]` function or intrinsic `callee` in a
+    /// constant context without enabling `feature`.
+    Unstable { callee: ItemKey, feature: Name },
 }
 
 /// An operation only `unsafe` code may do (the Reference, "Unsafety": "the following language
