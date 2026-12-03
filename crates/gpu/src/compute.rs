@@ -1,5 +1,6 @@
 //! Safe compute primitives: disjoint per-thread output views ([`Out`], [`Chunks`], [`Tiles`]),
-//! dispatch geometry & verification ([`Grid`], [`LaunchProof`], [`check_launch`]), and phased
+//! dispatch geometry & verification ([`Grid`], [`LaunchProof`], [`check_launch`],
+//! [`check_launch_covered`]), and phased
 //! workgroup shared memory ([`SharedMem`], [`SharedWrite`] → `.barrier()` → [`SharedRead`]) whose
 //! typestate prevents read-before-barrier and write-after-barrier at compile time.
 
@@ -143,14 +144,17 @@ pub enum LaunchError {
     ZeroWorkgroupAxis,
     TooManyThreadsPerGroup { got: u64, max: u32 },
     WorkgroupMismatch { expected: [u32; 3], got: [u32; 3] },
+    GridTooSmall { required: usize, actual: u64 },
     OutputTooSmall { required: usize, actual: usize },
 }
 
-/// Unforgeable proof token produced by [`check_launch`] or [`check_launch_grid`] certifying that
-/// the dispatch grid and output buffer satisfy all stage and bounds invariants.
+/// Unforgeable proof token produced by [`check_launch`], [`check_launch_grid`],
+/// [`check_launch_covered`], or [`check_launch_entry_covered`] certifying that the dispatch grid
+/// and output buffer satisfy all stage and bounds invariants.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LaunchProof {
     grid: Grid,
+    item_count: usize,
     output_len: usize,
 }
 
@@ -160,15 +164,30 @@ impl LaunchProof {
         self.grid
     }
 
+    /// Logical number of active items proven to be covered by both `grid` and the output buffer.
+    ///
+    /// For full-grid launches ([`check_launch`] / [`check_launch_grid`]), this equals
+    /// `grid.thread_count()`. For tail-guarded launches ([`check_launch_covered`]), threads with
+    /// linear index `>= item_count()` are inactive tail threads and must guard writes (e.g. via
+    /// [`Out::try_write`] or [`Out::try_write_proven`]).
+    #[inline]
+    pub const fn item_count(&self) -> usize {
+        self.item_count
+    }
+
     #[inline]
     pub const fn output_len(&self) -> usize {
         self.output_len
     }
+
+    /// Returns `true` when `grid.thread_count()` exceeds `item_count()` (i.e. tail threads exist).
+    #[inline]
+    pub const fn is_tail_guarded(&self) -> bool {
+        (self.item_count as u64) < self.grid.thread_count()
+    }
 }
 
-/// Verifies that `grid` matches `entry`'s compute workgroup size, respects [`MAX_THREADS`], and
-/// that an output buffer of `output_len` elements covers every invocation in `grid`.
-pub const fn check_launch(entry: &EntryDesc, grid: Grid, output_len: usize) -> Result<LaunchProof, LaunchError> {
+const fn check_entry_workgroup(entry: &EntryDesc, grid: Grid) -> Result<(), LaunchError> {
     let Stage::Compute { x, y, z } = entry.stage else {
         return Err(LaunchError::NotComputeStage);
     };
@@ -177,12 +196,10 @@ pub const fn check_launch(entry: &EntryDesc, grid: Grid, output_len: usize) -> R
     if got[0] != expected[0] || got[1] != expected[1] || got[2] != expected[2] {
         return Err(LaunchError::WorkgroupMismatch { expected, got });
     }
-    check_launch_grid(grid, output_len)
+    Ok(())
 }
 
-/// Verifies grid validity (`threads` non-zero, `<= MAX_THREADS`) and that `output_len` is at
-/// least `grid.thread_count()`.
-pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchProof, LaunchError> {
+const fn check_grid_shape(grid: Grid) -> Result<(), LaunchError> {
     if grid.threads.x == 0 || grid.threads.y == 0 || grid.threads.z == 0 {
         return Err(LaunchError::ZeroWorkgroupAxis);
     }
@@ -190,11 +207,66 @@ pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchPr
     if wg > MAX_THREADS as u64 {
         return Err(LaunchError::TooManyThreadsPerGroup { got: wg, max: MAX_THREADS });
     }
+    Ok(())
+}
+
+/// Verifies that `grid` matches `entry`'s compute workgroup size, respects [`MAX_THREADS`], and
+/// that an output buffer of `output_len` elements covers every invocation in `grid`.
+pub const fn check_launch(entry: &EntryDesc, grid: Grid, output_len: usize) -> Result<LaunchProof, LaunchError> {
+    if let Err(e) = check_entry_workgroup(entry, grid) {
+        return Err(e);
+    }
+    check_launch_grid(grid, output_len)
+}
+
+/// Verifies grid validity (`threads` non-zero, `<= MAX_THREADS`) and that `output_len` is at
+/// least `grid.thread_count()`.
+pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchProof, LaunchError> {
+    if let Err(e) = check_grid_shape(grid) {
+        return Err(e);
+    }
     let required = grid.thread_count();
     if (output_len as u64) < required {
         return Err(LaunchError::OutputTooSmall { required: required as usize, actual: output_len });
     }
-    Ok(LaunchProof { grid, output_len })
+    Ok(LaunchProof { grid, item_count: required as usize, output_len })
+}
+
+/// Verifies a tail-guarded covered launch: `grid` is valid (`threads` non-zero, `<= MAX_THREADS`),
+/// `grid.thread_count() >= item_count`, and `output_len >= item_count`.
+///
+/// Designed for kernels launched with [`Grid::cover`] and guarded writes ([`Out::try_write`] or
+/// [`Out::try_write_proven`]) on non-workgroup-multiple lengths without caller padding.
+pub const fn check_launch_covered(
+    grid: Grid,
+    item_count: usize,
+    output_len: usize,
+) -> Result<LaunchProof, LaunchError> {
+    if let Err(e) = check_grid_shape(grid) {
+        return Err(e);
+    }
+    let threads = grid.thread_count();
+    if threads < item_count as u64 {
+        return Err(LaunchError::GridTooSmall { required: item_count, actual: threads });
+    }
+    if output_len < item_count {
+        return Err(LaunchError::OutputTooSmall { required: item_count, actual: output_len });
+    }
+    Ok(LaunchProof { grid, item_count, output_len })
+}
+
+/// Verifies that `grid` matches `entry`'s compute workgroup size and satisfies
+/// [`check_launch_covered`] for `item_count` and `output_len`.
+pub const fn check_launch_entry_covered(
+    entry: &EntryDesc,
+    grid: Grid,
+    item_count: usize,
+    output_len: usize,
+) -> Result<LaunchProof, LaunchError> {
+    if let Err(e) = check_entry_workgroup(entry, grid) {
+        return Err(e);
+    }
+    check_launch_covered(grid, item_count, output_len)
 }
 
 /// Safe disjoint per-thread output view backed by a [`RawOut<T>`].
@@ -314,9 +386,30 @@ impl<'a, T: Pod> Out<'a, T> {
         let tot = proof.grid.total_threads();
         let g = t.global();
         let idx = ((g.z * tot.y + g.y) * tot.x + g.x) as usize;
-        assert!(idx < proof.output_len && idx < self.raw.len(), "LaunchProof output mismatch");
+        assert!(
+            idx < proof.item_count && idx < proof.output_len && idx < self.raw.len(),
+            "LaunchProof output mismatch"
+        );
         // SAFETY: Every thread's 3D global coordinate maps injectively to `idx`.
         unsafe { self.raw.write(idx, value) };
+    }
+
+    /// Writes `value` at the linear index guaranteed by a [`LaunchProof`] when the thread is an
+    /// active item (`idx < proof.item_count()`), returning `false` for tail threads from
+    /// [`check_launch_covered`] / [`Grid::cover`].
+    #[inline]
+    pub fn try_write_proven(&self, t: &Thread, proof: &LaunchProof, value: T) -> bool {
+        let tot = proof.grid.total_threads();
+        let g = t.global();
+        let idx = ((g.z * tot.y + g.y) * tot.x + g.x) as usize;
+        if idx >= proof.item_count {
+            return false;
+        }
+        assert!(idx < proof.output_len && idx < self.raw.len(), "LaunchProof output mismatch");
+        // SAFETY: Every thread's 3D global coordinate maps injectively to `idx`, and
+        // `idx < proof.item_count <= proof.output_len` is checked above.
+        unsafe { self.raw.write(idx, value) };
+        true
     }
 }
 
