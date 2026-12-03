@@ -337,6 +337,7 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
                             roots.push(container);
                             roots.extend_from_slice(tys.list(args).unwrap_or(&[]));
                         }
+                        blaze_typeck::PClause::RowLacks { row, .. } => roots.push(row),
                     }
                 }
                 s

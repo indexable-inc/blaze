@@ -203,7 +203,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     args: self.lower_list_for(preds.types, args, cause)?,
                 },
                 // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
+                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
             };
             self.ty.register(crate::ty::Obligation { goal, cause })?;
         }

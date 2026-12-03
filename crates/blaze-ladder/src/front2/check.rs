@@ -1791,6 +1791,19 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 "cannot move an `#[blaze::immovable]` value after initialization; pass `&T`, `&mut T`, or construct in place via `&out T`{suffix}"
             )
         }
+        None if d.code == tc::DiagCode::RowMissingField => {
+            let found = ty(d.found).map_or_else(String::new, |t| format!(" on `{t}`"));
+            let exp = ty(d.expected).map_or_else(String::new, |t| format!(" (required by `{t}`)"));
+            format!("record{found} is missing a required field{exp}")
+        }
+        None if d.code == tc::DiagCode::RowLacksViolated => {
+            let found = ty(d.found).map_or_else(String::new, |t| format!(" `{t}`"));
+            format!("row `Lacks` disjointness violated: record{found} already defines this field")
+        }
+        None if d.code == tc::DiagCode::RowMissingLacksBound => {
+            let found = ty(d.found).map_or_else(String::new, |t| format!(" `{t}`"));
+            format!("abstract row tail{found} is not proven to lack this field; add a `Lacks` bound to the `where` clause")
+        }
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
         Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {

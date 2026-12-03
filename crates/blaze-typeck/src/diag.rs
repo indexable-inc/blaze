@@ -272,6 +272,14 @@ pub enum DiagCode {
     /// tuple/array) after initialization, or passed `&mut T` of an immovable type to `mem::swap`/
     /// `mem::replace`/`mem::take`, or implemented `Copy` for an immovable type (`rules/immovable.rs`).
     ImmovableMove,
+    /// Row-polymorphic structural record is missing a required field (`name`; `rules/row_poly.rs`).
+    RowMissingField,
+    /// Row-polymorphic tail violated a `Lacks<name>` disjointness constraint or duplicated an
+    /// existing field during open record extension (`name`; `rules/row_poly.rs`).
+    RowLacksViolated,
+    /// Extending or forwarding an open row variable `..R` with field `name` requires a
+    /// `where R: Lacks<name>` bound in scope (`name`; `rules/row_poly.rs`).
+    RowMissingLacksBound,
 }
 
 impl DiagCode {
@@ -380,6 +388,9 @@ impl DiagCode {
             DiagCode::ViewInvalidNarrowing => "E0308",
             DiagCode::ViewConflict => "E0499",
             DiagCode::ViewUnknownField => "E0609",
+            DiagCode::RowMissingField => "E0609",
+            DiagCode::RowLacksViolated => "E0308",
+            DiagCode::RowMissingLacksBound => "E0277",
         }
     }
 }

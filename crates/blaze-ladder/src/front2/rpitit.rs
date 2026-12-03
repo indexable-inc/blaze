@@ -264,6 +264,7 @@ fn twin(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, o: ItemKey, args: List) 
             PClause::Const { cond, args } => PClause::Const { cond, args: swap_list(args)? },
             PClause::ForFields { container, trait_, args } => PClause::ForFields { container: swap(container)?, trait_, args: swap_list(args)? },
             PClause::TypeOutlives { ty, region } => PClause::TypeOutlives { ty: swap(ty)?, region },
+            PClause::RowLacks { row, field } => PClause::RowLacks { row: swap(row)?, field },
             c @ PClause::RegionOutlives { .. } => c,
         });
     }

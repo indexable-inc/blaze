@@ -221,7 +221,8 @@ pub(crate) fn capability_param_mask_in<'a, W: World>(
             | PClause::Const { .. }
             | PClause::TypeOutlives { .. }
             | PClause::RegionOutlives { .. }
-            | PClause::ForFields { .. } => {}
+            | PClause::ForFields { .. }
+            | PClause::RowLacks { .. } => {}
         }
     }
     Ok(mask)
@@ -272,7 +273,8 @@ fn is_capability_trait_in<'a, W: World>(
                     | PClause::Const { .. }
                     | PClause::TypeOutlives { .. }
                     | PClause::RegionOutlives { .. }
-                    | PClause::ForFields { .. } => {}
+                    | PClause::ForFields { .. }
+                    | PClause::RowLacks { .. } => {}
                 }
             }
         }

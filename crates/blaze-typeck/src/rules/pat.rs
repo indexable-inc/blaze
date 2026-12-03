@@ -385,13 +385,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 };
                 let n = self.ty.list_len(field_tys);
+                let is_open = self.is_open_record(t);
+                let explicit_count = self.record_names(schema).map_or(n, |ns| u32::try_from(ns.len()).unwrap_or(n));
                 let mut tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(fps.len(), self.alloc);
                 for fp in fps {
                     match self.record_field_index(schema, fp.name) {
-                        Some(idx) if idx < n => tys.push(self.ty.list_get(field_tys, idx)),
+                        Some(idx) if idx < explicit_count && idx < n => tys.push(self.ty.list_get(field_tys, idx)),
                         _ => {
-                            self.diag(DiagCode::NoField, At::Pat(fp.pat), About::found_named(t, fp.name));
-                            tys.push(self.common.err);
+                            if let Some((tail_fty, _)) = self.open_record_tail_field(t, fp.name)? {
+                                tys.push(tail_fty);
+                            } else {
+                                self.diag(DiagCode::NoField, At::Pat(fp.pat), About::found_named(t, fp.name));
+                                tys.push(self.common.err);
+                            }
                         }
                     }
                 }
@@ -402,6 +408,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     });
                     if let Some(nm) = missing {
                         self.diag(DiagCode::MissingFields, at, About::found_named(t, nm));
+                    } else if is_open {
+                        // Open row `{ a: A, ..R }` has unknown tail fields; destructuring without `..` is non-exhaustive.
+                        self.diag(DiagCode::MissingFields, at, About::found_named(t, Name::of("..")));
                     }
                 }
                 for (fp, &ft) in fps.iter().zip(tys.iter()).rev() {

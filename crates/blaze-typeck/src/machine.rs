@@ -451,6 +451,7 @@ pub(crate) struct MachineSnapshot<S> {
     deferred_try_obs: usize,
     tail_calls: usize,
     deferred_dyn_unsizes: usize,
+    required_row_lacks: usize,
 }
 
 /// Per-match narrowing state for a structural union scrutinee (`rules/control.rs`).
@@ -679,6 +680,12 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub record_schemas: Vec<(RecordSchema, List), Alloc<'a>>,
     /// Canonical sorted field names referenced by `record_schemas`.
     pub record_names: Vec<Name, Alloc<'a>>,
+    /// Owner-assumed `where R: Lacks<field>` row-polymorphism bounds (`rules/row_poly.rs`).
+    pub(crate) assumed_row_lacks: Vec<(Ty, Name), Alloc<'a>>,
+    /// Required `row: Lacks<field>` obligations from callee bounds or open-record extensions.
+    pub(crate) required_row_lacks: Vec<(Ty, Name, Cause), Alloc<'a>>,
+    /// Most recent typed row-unification failure (upgrading `DiagCode::Mismatch` in `Machine::diag`).
+    pub(crate) last_row_error: Option<(DiagCode, Name)>,
     /// What the unsafety pass could not decide (rules/unsafety.rs): written back as
     /// `Checked::undecided`, never a pass and never an error.
     pub undecided: Vec<crate::rules::unsafety::Undecided, Alloc<'a>>,
@@ -885,6 +892,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 rn
             },
+            assumed_row_lacks: Vec::new_in(alloc),
+            required_row_lacks: Vec::new_in(alloc),
+            last_row_error: None,
             undecided: Vec::new_in(alloc),
             coerce_many: Vec::new_in(alloc),
             coerce_sources: Vec::new_in(alloc),
@@ -1440,11 +1450,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // first would lose the obligation's place if its output disagrees with that constraint.
         let a = self.normalize_aliases(a, AliasUse::Equality)?;
         let b = self.normalize_aliases(b, AliasUse::Equality)?;
-        Ok(self.ty.unify_at(a, b, cause)?)
+        if self.ty.unify_at(a, b, cause)? {
+            self.last_row_error = None;
+            return Ok(true);
+        }
+        self.unify_with_rows(a, b, cause, 0)
     }
 
     /// Unifies, reporting a mismatch at `at`, and what the relation defers there too.
     pub(crate) fn demand_eq(&mut self, at: At, expected: Ty, found: Ty) -> Result<bool, Stop> {
+        self.last_row_error = None;
         let ok = self.unify_at(expected, found, at.cause())?;
         if !ok {
             self.diag(DiagCode::Mismatch, at, About::types(expected, found));
@@ -1456,13 +1471,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// is tainted by errors from now on.
     pub(crate) fn diag(&mut self, code: DiagCode, at: At, about: About) {
         self.errors += 1;
-        let code = match (code, about) {
+        let (code, about) = match (code, about) {
             (DiagCode::Mismatch, About::Types { expected: Some(e), found: f, .. })
                 if self.pattern_over(e, f) || self.pattern_over(f, e) =>
             {
-                DiagCode::PatternNotBase
+                (DiagCode::PatternNotBase, about)
             }
-            _ => code,
+            (DiagCode::Mismatch, About::Types { expected, found, name: None })
+                if self.last_row_error.is_some()
+                    && (self.ty_involves_record(found) || expected.is_some_and(|e| self.ty_involves_record(e))) =>
+            {
+                let (row_code, field_name) = self.last_row_error.take().unwrap();
+                (row_code, About::Types { expected, found, name: Some(field_name) })
+            }
+            _ => (code, about),
         };
         self.diags.push(PendingDiag::new(code, at, about));
     }
@@ -2402,6 +2424,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             deferred_try_obs: self.deferred_try_obs.len(),
             tail_calls: self.tail_calls.len(),
             deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
+            required_row_lacks: self.required_row_lacks.len(),
         }
     }
 
@@ -2436,6 +2459,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.deferred_try_obs.truncate(s.deferred_try_obs);
         self.tail_calls.truncate(s.tail_calls);
         self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
+        self.required_row_lacks.truncate(s.required_row_lacks);
     }
 
     /// Runs `f` in a snapshot that is always rolled back (`probe`).
@@ -3051,6 +3075,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         let preds = self.reads.predicates(item)?;
         for (nth, clause) in preds.clauses.iter().enumerate() {
+            if let PClause::RowLacks { row, field } = *clause {
+                let row_ty = self.lower(preds.types, row, Lower::Args(args), cause)?;
+                self.required_row_lacks.push((row_ty, field, cause));
+                continue;
+            }
             let Some(goal) = self.clause_goal(preds.types, *clause, args, cause)? else { continue };
             // A use's clause is filed, if unmet, where its text is (rules/obligation_site.rs).
             let ob_cause = match cause {
@@ -3084,7 +3113,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 trait_,
                 args: self.lower_list(types, l, args, cause)?,
             },
-            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(None),
+            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(None),
         }))
     }
 

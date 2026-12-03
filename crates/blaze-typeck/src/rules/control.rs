@@ -57,6 +57,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     trait_,
                     args: self.lower_body_list(preds.types, args)?,
                 },
+                PClause::RowLacks { row, field } => {
+                    let row_ty = self.lower(preds.types, row, Lower::Assumed, Cause::Body)?;
+                    self.assumed_row_lacks.push((row_ty, field));
+                    continue;
+                }
                 // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
                 PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
             };

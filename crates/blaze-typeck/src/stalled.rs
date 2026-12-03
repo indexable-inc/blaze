@@ -854,7 +854,7 @@ fn assume_where_clauses<W: World>(cx: &mut InferCtx<'_>, reads: &mut Reads<'_, '
                 args: import_list(cx, &mut NoClosures, preds.types, args, &[], 0)?,
             },
             // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
-            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
+            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
         };
         cx.assume(goal)?;
     }

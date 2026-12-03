@@ -18,6 +18,8 @@ mod infer_const;
 mod let_closure;
 /// Structural record literals: the schema `to_typeck` files for each, by base form.
 mod records;
+/// End-to-end row-polymorphic open records (`{ pos: f32, vel: f32, ..R }`) and `Lacks` bounds.
+mod row_poly;
 
 struct NoCfg;
 

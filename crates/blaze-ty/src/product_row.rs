@@ -122,6 +122,124 @@ impl fmt::Display for ProductRowError<'_> {
     }
 }
 
+/// One canonical sorted row passed to [`plan_row_unify`].
+#[derive(Clone, Copy, Debug)]
+pub struct RowSide<'a, K, T> {
+    /// Slots strictly ascending by `K`.
+    pub slots: &'a [(K, T)],
+    /// Whether this row carries an open tail variable (`..R`).
+    pub open: bool,
+    /// Sorted keys required absent from the open tail (`R: Lacks<K>`).
+    pub lacks: &'a [K],
+}
+
+/// Planned result of matching two canonical sorted rows in O(N + M) time.
+#[derive(Debug)]
+pub struct RowUnifyPlan<'a, K, T> {
+    /// Slots present on both sides whose value types must unify element-wise.
+    pub matched: AVec<'a, (K, T, T)>,
+    /// Slots present only in `lhs` (to be absorbed by `rhs`'s open tail).
+    pub lhs_only: AVec<'a, (K, T)>,
+    /// Slots present only in `rhs` (to be absorbed by `lhs`'s open tail).
+    pub rhs_only: AVec<'a, (K, T)>,
+}
+
+/// Typed failure produced by [`plan_row_unify`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowPlanError<K> {
+    /// `lhs` is closed and lacks required slot `key` present in `rhs`.
+    MissingInLhs { key: K },
+    /// `rhs` is closed and lacks required slot `key` present in `lhs`.
+    MissingInRhs { key: K },
+    /// Slot `key` from `rhs` would enter `lhs`'s tail, violating `lhs`'s `Lacks<key>` constraint.
+    LacksViolatedOnLhs { key: K },
+    /// Slot `key` from `lhs` would enter `rhs`'s tail, violating `rhs`'s `Lacks<key>` constraint.
+    LacksViolatedOnRhs { key: K },
+}
+
+/// Canonical O(N + M) sorted-merge planner for unifying two product rows (`lhs` and `rhs`),
+/// supporting closed-closed, open-closed, closed-open, and Remy-style open-open row unification
+/// while checking `Lacks` disjointness constraints on every residual slot absorbed into an open tail.
+///
+/// This is the single shared row-unification core used by both `blaze-ty::ProductRow` and
+/// `blaze-typeck` (Rule 30: one concept, one home).
+pub fn plan_row_unify<'a, K: Ord + Copy, T: Copy>(
+    lhs: RowSide<'_, K, T>,
+    rhs: RowSide<'_, K, T>,
+    alloc: Alloc<'a>,
+) -> Result<RowUnifyPlan<'a, K, T>, RowPlanError<K>> {
+    let mut matched = AVec::with_capacity_in(lhs.slots.len().min(rhs.slots.len()), alloc);
+    let mut lhs_only = AVec::new_in(alloc);
+    let mut rhs_only = AVec::new_in(alloc);
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < lhs.slots.len() && j < rhs.slots.len() {
+        let (Some(&(lk, lt)), Some(&(rk, rt))) = (lhs.slots.get(i), rhs.slots.get(j)) else {
+            break;
+        };
+        match lk.cmp(&rk) {
+            Ordering::Equal => {
+                matched.push((lk, lt, rt));
+                i += 1;
+                j += 1;
+            }
+            Ordering::Less => {
+                if !rhs.open {
+                    return Err(RowPlanError::MissingInRhs { key: lk });
+                }
+                if rhs.lacks.binary_search(&lk).is_ok() {
+                    return Err(RowPlanError::LacksViolatedOnRhs { key: lk });
+                }
+                lhs_only.push((lk, lt));
+                i += 1;
+            }
+            Ordering::Greater => {
+                if !lhs.open {
+                    return Err(RowPlanError::MissingInLhs { key: rk });
+                }
+                if lhs.lacks.binary_search(&rk).is_ok() {
+                    return Err(RowPlanError::LacksViolatedOnLhs { key: rk });
+                }
+                rhs_only.push((rk, rt));
+                j += 1;
+            }
+        }
+    }
+
+    while let Some(&(lk, lt)) = lhs.slots.get(i) {
+        if !rhs.open {
+            return Err(RowPlanError::MissingInRhs { key: lk });
+        }
+        if rhs.lacks.binary_search(&lk).is_ok() {
+            return Err(RowPlanError::LacksViolatedOnRhs { key: lk });
+        }
+        lhs_only.push((lk, lt));
+        i += 1;
+    }
+
+    while let Some(&(rk, rt)) = rhs.slots.get(j) {
+        if !lhs.open {
+            return Err(RowPlanError::MissingInLhs { key: rk });
+        }
+        if lhs.lacks.binary_search(&rk).is_ok() {
+            return Err(RowPlanError::LacksViolatedOnLhs { key: rk });
+        }
+        rhs_only.push((rk, rt));
+        j += 1;
+    }
+
+    Ok(RowUnifyPlan { matched, lhs_only, rhs_only })
+}
+
+/// Bindings produced by unifying two potentially open [`ProductRow`]s via [`ProductRow::unify_rows`].
+#[derive(Debug)]
+pub struct OpenRowBindings<'a, 's> {
+    /// Residual binding for `lhs`'s open tail, if `lhs` was open.
+    pub lhs_binding: Option<(RowVar, ProductRow<'a, 's>)>,
+    /// Residual binding for `rhs`'s open tail, if `rhs` was open.
+    pub rhs_binding: Option<(RowVar, ProductRow<'a, 's>)>,
+}
+
 /// Deterministic byte layout of a [`ProductRow`].
 #[derive(Debug)]
 pub struct ProductLayout<'a> {
@@ -335,59 +453,132 @@ impl<'a, 's> ProductRow<'a, 's> {
         if let (Some(lhs), Some(rhs)) = (self.tail, concrete.tail) {
             return Err(ProductRowError::BothOpen { lhs, rhs });
         }
-        if let Some(row) = self.tail {
-            for &lk in self.lacks.iter() {
-                if concrete.slot_index(lk).is_some() {
-                    return Err(ProductRowError::LacksViolated { row, slot: lk });
-                }
+        let mut lhs_pairs = AVec::with_capacity_in(self.slots.len(), alloc);
+        for &s in self.slots.iter() {
+            lhs_pairs.push((s.key, s));
+        }
+        let mut rhs_pairs = AVec::with_capacity_in(concrete.slots.len(), alloc);
+        for &s in concrete.slots.iter() {
+            rhs_pairs.push((s.key, s));
+        }
+        let plan = plan_row_unify(
+            RowSide { slots: &lhs_pairs, open: self.tail.is_some(), lacks: &self.lacks },
+            RowSide { slots: &rhs_pairs, open: false, lacks: &[] },
+            alloc,
+        )
+        .map_err(|err| match err {
+            RowPlanError::MissingInRhs { key } => ProductRowError::MissingSlot { key },
+            RowPlanError::MissingInLhs { key } => ProductRowError::UnexpectedSlot { key },
+            RowPlanError::LacksViolatedOnLhs { key } => ProductRowError::LacksViolated {
+                row: self.tail.unwrap_or(RowVar(0)),
+                slot: key,
+            },
+            RowPlanError::LacksViolatedOnRhs { key } => ProductRowError::LacksViolated {
+                row: concrete.tail.unwrap_or(RowVar(0)),
+                slot: key,
+            },
+        })?;
+        for &(key, ps, cs) in plan.matched.iter() {
+            if ps.erased_ty != cs.erased_ty {
+                return Err(ProductRowError::TypeMismatch {
+                    key,
+                    expected: ps.erased_ty,
+                    found: cs.erased_ty,
+                });
             }
         }
-
-        let mut residual = AVec::new_in(alloc);
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < self.slots.len() && j < concrete.slots.len() {
-            let (Some(ps), Some(cs)) = (self.slots.get(i), concrete.slots.get(j)) else {
-                break;
-            };
-            match ps.key.cmp(&cs.key) {
-                Ordering::Equal => {
-                    if ps.erased_ty != cs.erased_ty {
-                        return Err(ProductRowError::TypeMismatch {
-                            key: ps.key,
-                            expected: ps.erased_ty,
-                            found: cs.erased_ty,
-                        });
-                    }
-                    i += 1;
-                    j += 1;
-                }
-                Ordering::Less => {
-                    return Err(ProductRowError::MissingSlot { key: ps.key });
-                }
-                Ordering::Greater => {
-                    if self.tail.is_none() {
-                        return Err(ProductRowError::UnexpectedSlot { key: cs.key });
-                    }
-                    residual.push(*cs);
-                    j += 1;
-                }
-            }
+        let mut residual = AVec::with_capacity_in(plan.rhs_only.len(), alloc);
+        for &(_, cs) in plan.rhs_only.iter() {
+            residual.push(cs);
         }
-
-        if let Some(ps) = self.slots.get(i) {
-            return Err(ProductRowError::MissingSlot { key: ps.key });
-        }
-        while let Some(cs) = concrete.slots.get(j) {
-            if self.tail.is_none() {
-                return Err(ProductRowError::UnexpectedSlot { key: cs.key });
-            }
-            residual.push(*cs);
-            j += 1;
-        }
-
         Ok(self.tail.map(|row| {
             (row, ProductRow { slots: residual, tail: None, lacks: AVec::new_in(alloc) })
         }))
+    }
+
+    /// Unifies two potentially open [`ProductRow`]s (`self` and `other`) via [`plan_row_unify`],
+    /// introducing `fresh_tail` when both rows are open and have disjoint extra slots.
+    pub fn unify_rows<'b>(
+        &self,
+        other: &ProductRow<'_, 's>,
+        fresh_tail: RowVar,
+        alloc: Alloc<'b>,
+    ) -> Result<OpenRowBindings<'b, 's>, ProductRowError<'s>> {
+        let mut lhs_pairs = AVec::with_capacity_in(self.slots.len(), alloc);
+        for &s in self.slots.iter() {
+            lhs_pairs.push((s.key, s));
+        }
+        let mut rhs_pairs = AVec::with_capacity_in(other.slots.len(), alloc);
+        for &s in other.slots.iter() {
+            rhs_pairs.push((s.key, s));
+        }
+        let plan = plan_row_unify(
+            RowSide { slots: &lhs_pairs, open: self.tail.is_some(), lacks: &self.lacks },
+            RowSide { slots: &rhs_pairs, open: other.tail.is_some(), lacks: &other.lacks },
+            alloc,
+        )
+        .map_err(|err| match err {
+            RowPlanError::MissingInRhs { key } => ProductRowError::MissingSlot { key },
+            RowPlanError::MissingInLhs { key } => ProductRowError::UnexpectedSlot { key },
+            RowPlanError::LacksViolatedOnLhs { key } => ProductRowError::LacksViolated {
+                row: self.tail.unwrap_or(RowVar(0)),
+                slot: key,
+            },
+            RowPlanError::LacksViolatedOnRhs { key } => ProductRowError::LacksViolated {
+                row: other.tail.unwrap_or(RowVar(0)),
+                slot: key,
+            },
+        })?;
+        for &(key, ps, cs) in plan.matched.iter() {
+            if ps.erased_ty != cs.erased_ty {
+                return Err(ProductRowError::TypeMismatch {
+                    key,
+                    expected: ps.erased_ty,
+                    found: cs.erased_ty,
+                });
+            }
+        }
+
+        let mut merged_lacks = AVec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
+        merged_lacks.extend_from_slice(&self.lacks);
+        merged_lacks.extend_from_slice(&other.lacks);
+        merged_lacks.sort_unstable();
+        merged_lacks.dedup();
+
+        let make_row = |entries: &[(SlotKey<'s>, ProductSlot<'s>)], tail: Option<RowVar>, lacks: &[SlotKey<'s>]| {
+            let mut slots = AVec::with_capacity_in(entries.len(), alloc);
+            for &(_, s) in entries {
+                slots.push(s);
+            }
+            let mut lk = AVec::with_capacity_in(lacks.len(), alloc);
+            lk.extend_from_slice(lacks);
+            ProductRow { slots, tail, lacks: lk }
+        };
+
+        let (lhs_binding, rhs_binding) = match (self.tail, other.tail) {
+            (None, None) => (None, None),
+            (Some(l), None) => (Some((l, make_row(&plan.rhs_only, None, &[]))), None),
+            (None, Some(r)) => (None, Some((r, make_row(&plan.lhs_only, None, &[])))),
+            (Some(l), Some(r)) => {
+                if plan.lhs_only.is_empty() && plan.rhs_only.is_empty() {
+                    if l == r {
+                        (None, None)
+                    } else {
+                        (Some((l, make_row(&[], Some(r), &merged_lacks))), None)
+                    }
+                } else if plan.lhs_only.is_empty() {
+                    (Some((l, make_row(&plan.rhs_only, Some(r), &merged_lacks))), None)
+                } else if plan.rhs_only.is_empty() {
+                    (None, Some((r, make_row(&plan.lhs_only, Some(l), &merged_lacks))))
+                } else {
+                    (
+                        Some((l, make_row(&plan.rhs_only, Some(fresh_tail), &merged_lacks))),
+                        Some((r, make_row(&plan.lhs_only, Some(fresh_tail), &merged_lacks))),
+                    )
+                }
+            }
+        };
+        Ok(OpenRowBindings { lhs_binding, rhs_binding })
     }
 
     /// Checks whether two slot borrows (e.g. `(&uniq r.name, &r.[Health])`) are disjoint.
@@ -545,5 +736,72 @@ mod tests {
         assert_eq!(lifted_ts.len(), 2);
         assert_eq!(lifted_ts.tail(), Some(RowVar(1)));
         assert_eq!(lifted_ts.lacks(), &[SlotKey::ByType(Ty::BOOL)]);
+    }
+
+    #[test]
+    fn open_to_open_row_unification_and_lacks_propagation() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let f32_ty = Ty::float(crate::ids::FloatTy::F32);
+        let i32_ty = Ty::int(IntTy::I32);
+
+        let r1 = RowVar(1);
+        let r2 = RowVar(2);
+        let r_join = RowVar(3);
+
+        // 1. Disjoint extra fields on both sides: `{ pos: f32, ..R1 }` vs `{ vel: f32, ..R2 }`
+        //    binds `R1 = { vel: f32, ..R3 }` and `R2 = { pos: f32, ..R3 }`.
+        let lhs = ProductRow::from_entries(&mut cx, &[(Some("pos"), f32_ty)], Some(r1), &[], a).unwrap();
+        let rhs = ProductRow::from_entries(&mut cx, &[(Some("vel"), f32_ty)], Some(r2), &[], a).unwrap();
+        let bindings = lhs.unify_rows(&rhs, r_join, a).expect("open-open unifies");
+        let (lv, lrow) = bindings.lhs_binding.expect("lhs tail bound");
+        let (rv, rrow) = bindings.rhs_binding.expect("rhs tail bound");
+        assert_eq!(lv, r1);
+        assert_eq!(rv, r2);
+        assert_eq!(lrow.tail(), Some(r_join));
+        assert_eq!(rrow.tail(), Some(r_join));
+        assert_eq!(lrow.slot_index(SlotKey::Named("vel")), Some(0));
+        assert_eq!(rrow.slot_index(SlotKey::Named("pos")), Some(0));
+
+        // 2. Transitive open forwarding: `{ pos: f32, vel: f32, hp: i32, ..R1 }` into `{ pos: f32, vel: f32, ..R2 }`
+        //    binds `R2 = { hp: i32, ..R1 }`.
+        let wider_open = ProductRow::from_entries(
+            &mut cx,
+            &[(Some("pos"), f32_ty), (Some("vel"), f32_ty), (Some("hp"), i32_ty)],
+            Some(r1),
+            &[],
+            a,
+        )
+        .unwrap();
+        let pattern_open = ProductRow::from_entries(
+            &mut cx,
+            &[(Some("pos"), f32_ty), (Some("vel"), f32_ty)],
+            Some(r2),
+            &[],
+            a,
+        )
+        .unwrap();
+        let fwd = wider_open.unify_rows(&pattern_open, r_join, a).expect("wider open forwards cleanly");
+        assert!(fwd.lhs_binding.is_none());
+        let (bound_r2, res_r2) = fwd.rhs_binding.expect("R2 bound");
+        assert_eq!(bound_r2, r2);
+        assert_eq!(res_r2.tail(), Some(r1));
+        assert_eq!(res_r2.len(), 1);
+        assert_eq!(res_r2.slot_index(SlotKey::Named("hp")), Some(0));
+
+        // 3. `Lacks` violation in open-to-open unification: `R2: Lacks<"hp">` rejects `wider_open`.
+        let pattern_lacks_hp = ProductRow::from_entries(
+            &mut cx,
+            &[(Some("pos"), f32_ty), (Some("vel"), f32_ty)],
+            Some(r2),
+            &[SlotKey::Named("hp")],
+            a,
+        )
+        .unwrap();
+        assert_eq!(
+            wider_open.unify_rows(&pattern_lacks_hp, r_join, a).unwrap_err(),
+            ProductRowError::LacksViolated { row: r2, slot: SlotKey::Named("hp") }
+        );
     }
 }

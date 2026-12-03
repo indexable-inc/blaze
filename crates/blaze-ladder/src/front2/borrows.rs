@@ -3222,6 +3222,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         }
                         tc::PClause::Const { args, .. } => self.walk_list(args, trait_counts, alias_counts),
                         tc::PClause::TypeOutlives { ty, .. } => self.walk_ty(ty, trait_counts, alias_counts),
+                        tc::PClause::RowLacks { row, .. } => self.walk_ty(row, trait_counts, alias_counts),
                         tc::PClause::RegionOutlives { .. } => {}
                     }
                 }

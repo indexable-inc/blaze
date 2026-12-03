@@ -47,7 +47,7 @@ pub(crate) fn clause_goal(cx: &mut InferCtx<'_>, types: PTys<'_>, c: PClause, su
             trait_,
             args: import_list(cx, &mut NoClosures, types, args, subst, 0)?,
         },
-        PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(None),
+        PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(None),
     }))
 }
 
