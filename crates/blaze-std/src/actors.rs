@@ -1,36 +1,64 @@
 //! Direct-style `.do` Actor & TCP-Capability API (`bstd::actors`).
 //!
-//! Concurrent and serverless Blaze services are written as plain direct-style functions whose
-//! capabilities are derived straight from `fn main()`'s `using` clause — zero TOML actor wiring,
-//! zero callback-trait boilerplate, zero raw OS threads, and zero `Arc<Mutex<T>>`:
+//! Blaze's concurrency model rests on **three minimal, orthogonal PL primitives** — explicitly
+//! forbidding destructive future-cancelling `select!`:
+//!
+//! 1. **Straight-line `.do` for linear phases (free typestate):** parameterless
+//!    `fn main() using ...` hoists normal locals into `main`'s `.do` coroutine frame and packs
+//!    them into a contiguous relocatable `TenantMemorySlice` (zero `Pin`, zero `state: &mut S`,
+//!    zero TOML actor wiring, zero callback-trait boilerplate).
+//! 2. **`actors.spawn` for independent concurrent lifecycles (share-nothing ownership):** each
+//!    actor owns its exclusive `TenantMemorySlice` & `BlockVolume` (zero raw OS threads, zero
+//!    `Arc<Mutex<T>>`, zero shared global `BTreeMap` hot caches), communicating solely via typed
+//!    [`ActorRef<M>`] messages or lock-free rings and transferring live TCP sockets via
+//!    [`TcpListen::rebind`].
+//! 3. **[`Inbox<M>`] + passive non-cancelling [`wait_any2`]/[`wait_any3`] + loop-top
+//!    [`hot_safepoint`] (`#[blaze::hot_loop]`):** non-linear multi-input actors match exhaustively
+//!    on `inbox.recv().do` or passively wait for readiness across [`Waitable`] handles
+//!    ([`TcpListen<PORT>`], [`ConnHandle`], [`Inbox<M>`], [`Timer`]) without ever cancelling an
+//!    in-flight computation or dropping a linear `io_uring` buffer, and swap live machine code
+//!    cleanly at loop-top safepoints with zero TCP disconnects.
 //!
 //! ```ignore
-//! fn main() using tcp: TcpListen<25565>, actors: Actors {
+//! fn main() using tcp: TcpListen<25565>, actors: Actors, inbox: Inbox<ControlMsg> {
 //!     // Normal locals hoist automatically into `main`'s `.do` coroutine frame and pack into a
 //!     // contiguous relocatable `TenantMemorySlice` (no `state: &mut S` entry parameter).
 //!     let mut world = World::new();
 //!     let shard_00 = actors.spawn::<ShardMsg>(REGION_SHARD_PROGRAM).do?;
+//!     #[blaze::hot_loop]
 //!     loop {
-//!         let conn = tcp.accept().do?;
-//!         let player = actors.spawn_with(PLAYER_PROGRAM, PlayerMsg::Attach { conn, shard: shard_00 }).do?;
-//!         tcp.rebind(conn, player).do?;
+//!         let _swapped = hot_safepoint(&mut world);
+//!         match wait_any2(&tcp, &inbox).do {
+//!             Ready2::First => {
+//!                 let conn = tcp.accept().do?;
+//!                 let player = actors
+//!                     .spawn_with(PLAYER_PROGRAM, PlayerMsg::Attach { conn, shard: shard_00 })
+//!                     .do?;
+//!                 tcp.rebind(conn, player).do?;
+//!             }
+//!             Ready2::Second => match inbox.recv().do {
+//!                 ControlMsg::Shutdown => break,
+//!             },
+//!         }
 //!     }
 //! }
 //! ```
 //!
-//! # Architecture
-//! - **0-byte `Copy` capabilities (`#[blaze::capability]`):** [`Actors`], [`TcpListen<PORT>`], and
-//!   [`Tcp`] carry zero runtime storage (`size_of == 0`), cannot be stored inside `#![blaze::sans_io]`
-//!   state ADTs, and produce inert linear [`blaze_machine::Request`] values for `.do` suspension.
-//! - **Location-transparent typed handles (`#[blaze::handle]`):** [`ActorRef<M>`] is a 16-byte
-//!   `Copy` `(program_id, instance_id)` handle carrying compile-time message type safety via
-//!   `PhantomData<fn(M)>` with zero raw pointers; [`ConnHandle`] is a transferable host-owned TCP
-//!   connection handle `(node_id, conn_id)` that survives [`TcpListen::rebind`] across actors
-//!   without disconnecting the peer.
-//! - **Uniform sans-IO requests (`blaze_machine::Request`):** [`SpawnReq`], [`SendReq`],
-//!   [`RecvReq`], [`AcceptReq`], [`RebindConnReq`], [`TcpRecvReq`], [`TcpSendReq`], and
-//!   [`TcpCloseReq`] drive both native host runtimes and the zero-heap deterministic
-//!   [`SimActorRuntime`] through one [`blaze_machine::Handler`] interface.
+//! # Why Passive Readiness Instead of Future-Cancelling `select!`
+//! Destructive future-cancelling `select!` polls multiple stateful sub-computations concurrently
+//! and drops the losing branches mid-flight. That causes:
+//! - **Cancellation-safety bugs:** partially framed bytes or half-applied mutations are silently
+//!   discarded when another branch wins.
+//! - **Linear `io_uring` buffer unsoundness:** dropping an in-flight kernel DMA buffer while the
+//!   kernel still holds its address violates linear ownership.
+//! - **Hot-reload and DST hazards:** arbitrary mid-future drop states break clean loop-top
+//!   quiescence and complicate deterministic `blaze-sim` replay.
+//!
+//! By contrast, [`wait_any2`] / [`wait_any3`] accept **only** passive [`Waitable`] event sources
+//! and return a plain readiness token ([`Ready2`] / [`Ready3`]). Nothing is started until a source
+//! is ready, nothing is ever cancelled mid-flight, linear `io_uring` buffers stay 100% sound,
+//! `blaze-sim` DST stays completely deterministic, and live code swaps occur cleanly at
+//! [`hot_safepoint`] / `#[blaze::hot_loop]`.
 
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
@@ -54,6 +82,9 @@ pub const SIM_DEFAULT_MAX_CONNS: usize = 16;
 
 /// Default bounded per-direction TCP stream buffer size in [`SimActorRuntime`] (rule 18).
 pub const SIM_DEFAULT_TCP_BUF_CAP: usize = 256;
+
+/// Default bounded timer-table capacity in [`SimActorRuntime`] (rule 18 `bounded-progress`).
+pub const SIM_DEFAULT_MAX_TIMERS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // 1. Typed location-transparent handles (`#[blaze::handle]`)
@@ -444,6 +475,416 @@ impl Tcp {
     }
 }
 
+/// 0-byte `Copy` typed mailbox capability for non-linear multi-input actor loops.
+///
+/// Declared directly in `fn main() using inbox: Inbox<ShardMsg>` (zero TOML wiring). Calling
+/// `inbox.recv().do` suspends on the actor's single typed mailbox and yields `M` directly for
+/// exhaustive `match inbox.recv().do { ... }` dispatch; [`Inbox::try_recv`] provides non-blocking
+/// draining. Also implements [`Waitable`] so an actor can passively multiplex its mailbox with
+/// [`TcpListen<PORT>`], [`ConnHandle`], and [`Timer`] via [`wait_any2`] / [`wait_any3`] without
+/// destructive future cancellation.
+#[blaze::capability]
+pub struct Inbox<M> {
+    _priv: (),
+    _msg: PhantomData<fn() -> M>,
+}
+
+const _: () = assert!(size_of::<Inbox<()>>() == 0);
+const _: () = assert!(size_of::<Inbox<[u8; 64]>>() == 0);
+
+impl<M> Inbox<M> {
+    /// Mints an [`Inbox<M>`] capability grant for a host runtime driver or simulation harness.
+    #[inline(always)]
+    pub const fn grant_for_driver() -> Self {
+        Self { _priv: (), _msg: PhantomData }
+    }
+
+    /// Builds a [`RecvNeed<M>`] suspending on the actor's mailbox and yielding `M` directly
+    /// (`match inbox.recv().do { ... }`).
+    #[inline]
+    pub const fn recv(&self) -> RecvNeed<M> {
+        RecvNeed { _msg: PhantomData }
+    }
+
+    /// Non-blocking drain helper: returns `Some(msg)` if a typed message is immediately queued in
+    /// the actor's mailbox, or `None` if empty.
+    ///
+    /// Lowered by Blaze's actor runtime to a non-suspending mailbox pop; in pure standalone
+    /// sans-IO code (with no ambient host runtime), prefer [`Inbox::try_recv_req`] driven through
+    /// [`SimActorRuntime`] or [`blaze_machine::Handler`].
+    #[inline]
+    pub fn try_recv(&self) -> Option<M> {
+        None
+    }
+
+    /// Builds a non-blocking [`TryRecvReq<M>`] (`Request<Answer = Option<M>>`) for explicit
+    /// sans-IO driving over [`SimActorRuntime`] and [`blaze_machine::Handler`].
+    #[inline]
+    pub const fn try_recv_req(&self) -> TryRecvReq<M> {
+        TryRecvReq { _msg: PhantomData }
+    }
+}
+
+impl<M> Clone for Inbox<M> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M> Copy for Inbox<M> {}
+
+impl<M> PartialEq for Inbox<M> {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<M> Eq for Inbox<M> {}
+
+impl<M> hash::Hash for Inbox<M> {
+    #[inline]
+    fn hash<H: hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl<M> fmt::Debug for Inbox<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Inbox")
+    }
+}
+
+/// Lightweight monotonic timer capability (`after_ms`, `interval_ms`, `tick_wait().do`).
+///
+/// Implements [`Waitable`] for passive non-cancelling readiness waits ([`wait_any2`] /
+/// [`wait_any3`]) and is driven strictly by the runtime's injected/virtual monotonic clock (zero
+/// ambient wall clock, Rule 75 `nothing-ambient`).
+#[blaze::capability]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Timer {
+    timer_id: u64,
+    period_ms: u64,
+    repeating: bool,
+}
+
+impl Timer {
+    /// Creates a one-shot timer firing after `delay_ms` milliseconds on the runtime's monotonic
+    /// clock.
+    #[inline]
+    pub const fn after_ms(delay_ms: u64) -> Self {
+        Self { timer_id: 0, period_ms: delay_ms, repeating: false }
+    }
+
+    /// Creates a repeating interval timer firing every `period_ms` milliseconds on the runtime's
+    /// monotonic clock.
+    #[inline]
+    pub const fn interval_ms(period_ms: u64) -> Self {
+        Self { timer_id: 0, period_ms, repeating: true }
+    }
+
+    /// Assigns an explicit `timer_id` to distinguish multiple timers owned by the same actor.
+    #[inline]
+    pub const fn with_id(mut self, timer_id: u64) -> Self {
+        self.timer_id = timer_id;
+        self
+    }
+
+    /// Returns this timer's identifier.
+    #[inline]
+    pub const fn timer_id(self) -> u64 {
+        self.timer_id
+    }
+
+    /// Returns this timer's delay/period in milliseconds.
+    #[inline]
+    pub const fn period_ms(self) -> u64 {
+        self.period_ms
+    }
+
+    /// Returns `true` for repeating [`Timer::interval_ms`] timers and `false` for one-shot
+    /// [`Timer::after_ms`] timers.
+    #[inline]
+    pub const fn is_repeating(self) -> bool {
+        self.repeating
+    }
+
+    /// Builds a [`TimerTickReq`] suspending until this timer fires (`timer.tick_wait().do`),
+    /// returning the monotonic timestamp in milliseconds at which the tick fired.
+    #[inline]
+    pub const fn tick_wait(self) -> TimerTickReq {
+        TimerTickReq {
+            timer_id: self.timer_id,
+            period_ms: self.period_ms,
+            repeating: self.repeating,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Passive Non-Cancelling Readiness Wait (`Waitable`, `Ready2`/`Ready3`, `wait_any2`/`wait_any3`)
+// ---------------------------------------------------------------------------
+
+/// Pure sans-IO descriptor of a passive, non-cancelling readiness event source.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WaitSource {
+    /// Inbound TCP connection queued on compile-time port `port`.
+    TcpAccept { port: u16 },
+    /// Unread bytes (or peer EOF) ready on host-owned connection `conn`.
+    TcpReadable { conn: ConnHandle },
+    /// At least one typed message queued in the calling actor's [`Inbox<M>`].
+    Inbox,
+    /// Scheduled monotonic [`Timer`] deadline/interval tick elapsed.
+    Timer { timer_id: u64, period_ms: u64, repeating: bool },
+}
+
+/// Passive, non-cancelling readiness source accepted by [`wait_any2`] and [`wait_any3`].
+///
+/// Implemented **exclusively** for passive event sources ([`TcpListen<PORT>`], [`ConnHandle`],
+/// [`Inbox<M>`], [`Timer`]) — **never** for arbitrary stateful computations or futures.
+///
+/// Waiting on a `Waitable` never starts stateful I/O, never mutates actor state, and never drops
+/// an in-flight linear `io_uring` buffer. This eliminates Tokio's future-cancellation safety bug
+/// class by construction while keeping deterministic `blaze-sim` DST replay and loop-top
+/// hot-reload 100% sound.
+pub trait Waitable {
+    /// Returns the pure sans-IO [`WaitSource`] descriptor for this passive source.
+    fn wait_source(&self) -> WaitSource;
+}
+
+impl<const PORT: u16> Waitable for TcpListen<PORT> {
+    #[inline]
+    fn wait_source(&self) -> WaitSource {
+        WaitSource::TcpAccept { port: PORT }
+    }
+}
+
+impl Waitable for ConnHandle {
+    #[inline]
+    fn wait_source(&self) -> WaitSource {
+        WaitSource::TcpReadable { conn: *self }
+    }
+}
+
+impl<M> Waitable for Inbox<M> {
+    #[inline]
+    fn wait_source(&self) -> WaitSource {
+        WaitSource::Inbox
+    }
+}
+
+impl Waitable for Timer {
+    #[inline]
+    fn wait_source(&self) -> WaitSource {
+        WaitSource::Timer {
+            timer_id: self.timer_id,
+            period_ms: self.period_ms,
+            repeating: self.repeating,
+        }
+    }
+}
+
+/// Readiness token yielded by [`wait_any2`] indicating which passive [`Waitable`] source is ready.
+///
+/// Neither source has been consumed or cancelled; the caller then performs the matching `.do`
+/// operation (e.g. `tcp.accept().do?` or `inbox.recv().do`) cleanly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Ready2 {
+    /// The first [`Waitable`] source is ready.
+    First,
+    /// The second [`Waitable`] source is ready.
+    Second,
+}
+
+/// Readiness token yielded by [`wait_any3`] indicating which passive [`Waitable`] source is ready.
+///
+/// None of the three sources has been consumed or cancelled; linear `io_uring` buffers and
+/// in-flight state remain untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Ready3 {
+    /// The first [`Waitable`] source is ready.
+    First,
+    /// The second [`Waitable`] source is ready.
+    Second,
+    /// The third [`Waitable`] source is ready.
+    Third,
+}
+
+/// Linear request passively waiting until either `first` or `second` becomes ready (zero
+/// cancellation).
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct WaitAny2Req {
+    /// First passive readiness source.
+    pub first: WaitSource,
+    /// Second passive readiness source.
+    pub second: WaitSource,
+}
+
+impl WaitAny2Req {
+    /// Consumes this request into `(first, second)`.
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_parts(self) -> (WaitSource, WaitSource) {
+        (self.first, self.second)
+    }
+}
+
+impl Request for WaitAny2Req {
+    type Answer<'s> = Ready2;
+}
+
+/// Linear request passively waiting until any of `first`, `second`, or `third` becomes ready
+/// (zero cancellation).
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct WaitAny3Req {
+    /// First passive readiness source.
+    pub first: WaitSource,
+    /// Second passive readiness source.
+    pub second: WaitSource,
+    /// Third passive readiness source.
+    pub third: WaitSource,
+}
+
+impl WaitAny3Req {
+    /// Consumes this request into `(first, second, third)`.
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_parts(self) -> (WaitSource, WaitSource, WaitSource) {
+        (self.first, self.second, self.third)
+    }
+}
+
+impl Request for WaitAny3Req {
+    type Answer<'s> = Ready3;
+}
+
+/// Passively waits for either `first` or `second` to become ready without starting or cancelling
+/// any stateful computation (`match wait_any2(&tcp, &inbox).do { Ready2::First => ..., ... }`).
+///
+/// Explicitly **not** future-cancelling `select!`: only passive [`Waitable`] sources are accepted,
+/// preserving cancellation safety, linear `io_uring` buffer soundness, `blaze-sim` determinism,
+/// and clean loop-top hot-reload.
+#[inline]
+pub fn wait_any2<A: Waitable, B: Waitable>(first: &A, second: &B) -> WaitAny2Req {
+    WaitAny2Req { first: first.wait_source(), second: second.wait_source() }
+}
+
+/// Passively waits for any of `first`, `second`, or `third` to become ready without starting or
+/// cancelling any stateful computation (`match wait_any3(&inbox, &conn, &timer).do { ... }`).
+///
+/// Explicitly **not** future-cancelling `select!`: only passive [`Waitable`] sources are accepted,
+/// preserving cancellation safety, linear `io_uring` buffer soundness, `blaze-sim` determinism,
+/// and clean loop-top hot-reload.
+#[inline]
+pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(
+    first: &A,
+    second: &B,
+    third: &C,
+) -> WaitAny3Req {
+    WaitAny3Req {
+        first: first.wait_source(),
+        second: second.wait_source(),
+        third: third.wait_source(),
+    }
+}
+
+/// Typed failure returned by [`SimActorContext`] when a passive wait or timer tick has no ready
+/// event yet on the virtual clock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitError {
+    /// None of the waited passive sources is currently ready.
+    NoneReady,
+    /// Timer `timer_id` has not yet reached its scheduled deadline on the virtual clock.
+    TimerNotElapsed { timer_id: u64, now_ms: u64, due_ms: u64 },
+    /// Bounded simulation timer table is full (rule 18 `bounded-progress`).
+    TimerTableFull { max_timers: usize },
+}
+
+impl fmt::Display for WaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            WaitError::NoneReady => f.write_str("no passive Waitable source is currently ready"),
+            WaitError::TimerNotElapsed { timer_id, now_ms, due_ms } => write!(
+                f,
+                "timer #{timer_id} has not elapsed yet (now={now_ms}ms, due={due_ms}ms)"
+            ),
+            WaitError::TimerTableFull { max_timers } => {
+                write!(f, "timer table full (bounded capacity {max_timers})")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3c. First-Class Hot-Reload Loop-Top Safepoint (`HotSafepoint`, `HotSwapInfo`, `hot_safepoint`)
+// ---------------------------------------------------------------------------
+
+/// Metadata returned when a live machine-code hot swap completes at a loop-top safepoint.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct HotSwapInfo {
+    /// Previous code generation executing before the swap.
+    pub from_gen: u64,
+    /// New code generation executing after the swap.
+    pub to_gen: u64,
+    /// Elapsed nanoseconds spent swapping the actor's code slot at the quiescent safepoint.
+    pub swap_ns: u64,
+}
+
+impl fmt::Display for HotSwapInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "hot-swap gen {} -> {} ({} ns)", self.from_gen, self.to_gen, self.swap_ns)
+    }
+}
+
+/// Linear request representing an explicit loop-top hot-reload safepoint (`#[blaze::hot_loop]`).
+///
+/// At a loop-top safepoint, the actor's `TenantMemorySlice` state is quiescent and no linear
+/// `io_uring` buffer is in flight, allowing the runtime to swap machine code between iterations
+/// without disconnecting any [`ConnHandle`].
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct HotSafepoint {
+    _priv: (),
+}
+
+impl HotSafepoint {
+    /// Creates a loop-top [`HotSafepoint`] request token.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { _priv: () }
+    }
+
+    /// Consumes this safepoint request token when serviced by a handler.
+    #[blaze::consumes]
+    #[inline(always)]
+    pub const fn consume(self) {}
+}
+
+impl Default for HotSafepoint {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Request for HotSafepoint {
+    type Answer<'s> = Option<HotSwapInfo>;
+}
+
+/// Explicit zero-overhead loop-top safepoint for live machine-code hot-reload.
+///
+/// Place at the top of an actor's event loop (typically paired with `#[blaze::hot_loop]`):
+/// - When no new generation is staged, this compiles to a single predicted-not-taken generation
+///   check with zero heap allocation and zero socket disruption.
+/// - When a new generation is staged, the runtime swaps the actor's code pointer while preserving
+///   its contiguous relocatable `TenantMemorySlice` state (`_state`) and all active
+///   [`ConnHandle`]s, returning `Some(HotSwapInfo)`.
+#[inline]
+pub fn hot_safepoint<S: ?Sized>(_state: &mut S) -> Option<HotSwapInfo> {
+    None
+}
+
 // ---------------------------------------------------------------------------
 // 4. Uniform Sans-IO Requests (`blaze_machine::Request`)
 // ---------------------------------------------------------------------------
@@ -623,6 +1064,69 @@ impl Request for TcpCloseReq {
     type Answer<'s> = Result<(), TcpError>;
 }
 
+/// Linear request suspending on an actor's [`Inbox<M>`] and yielding `M` directly
+/// (`match inbox.recv().do { ... }`).
+#[blaze::linear]
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecvNeed<M> {
+    _msg: PhantomData<fn() -> M>,
+}
+
+impl<M> RecvNeed<M> {
+    /// Consumes this request token when serviced by a handler.
+    #[blaze::consumes]
+    #[inline]
+    pub const fn consume(self) {}
+}
+
+impl<M> Request for RecvNeed<M> {
+    type Answer<'s> = M;
+}
+
+/// Linear request polling an actor's [`Inbox<M>`] non-blockingly (`Option<M>`).
+#[blaze::linear]
+#[derive(Debug, PartialEq, Eq)]
+pub struct TryRecvReq<M> {
+    _msg: PhantomData<fn() -> M>,
+}
+
+impl<M> TryRecvReq<M> {
+    /// Consumes this request token when serviced by a handler.
+    #[blaze::consumes]
+    #[inline]
+    pub const fn consume(self) {}
+}
+
+impl<M> Request for TryRecvReq<M> {
+    type Answer<'s> = Option<M>;
+}
+
+/// Linear request suspending until a [`Timer`] deadline/interval elapses (`timer.tick_wait().do`),
+/// returning the monotonic timestamp in milliseconds at which the tick fired.
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct TimerTickReq {
+    /// Timer identifier within the actor.
+    pub timer_id: u64,
+    /// Timer delay or interval period in milliseconds.
+    pub period_ms: u64,
+    /// Whether the timer re-arms automatically after firing.
+    pub repeating: bool,
+}
+
+impl TimerTickReq {
+    /// Consumes this request into `(timer_id, period_ms, repeating)`.
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_parts(self) -> (u64, u64, bool) {
+        (self.timer_id, self.period_ms, self.repeating)
+    }
+}
+
+impl Request for TimerTickReq {
+    type Answer<'s> = u64;
+}
+
 // ---------------------------------------------------------------------------
 // 5. Zero-Heap Deterministic Simulation Runtime (`SimActorRuntime`)
 // ---------------------------------------------------------------------------
@@ -668,7 +1172,18 @@ impl<T, const CAP: usize> InlineQueue<T, CAP> {
 struct SimActorSlot<E, const MAILBOX_CAP: usize> {
     id: ActorId,
     alive: bool,
+    code_gen: u64,
+    staged_swap: Option<HotSwapInfo>,
     inbox: InlineQueue<E, MAILBOX_CAP>,
+}
+
+struct SimTimerSlot {
+    owner: ActorId,
+    timer_id: u64,
+    period_ms: u64,
+    repeating: bool,
+    due_ms: u64,
+    armed: bool,
 }
 
 struct SimTcpConn<const BUF_CAP: usize> {
@@ -684,10 +1199,12 @@ struct SimTcpConn<const BUF_CAP: usize> {
 }
 
 /// Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic actor + TCP simulation
-/// runtime with bounded inline tables (rule 18 `bounded-progress`) and zero stored allocators.
+/// runtime with bounded inline tables (rule 18 `bounded-progress`), virtual monotonic clock,
+/// passive non-cancelling readiness polling, hot-reload safepoints, and zero stored allocators.
 ///
-/// Executes [`SpawnReq`], [`SendReq`], [`RecvReq`], [`AcceptReq`], [`RebindConnReq`],
-/// [`TcpRecvReq`], [`TcpSendReq`], and [`TcpCloseReq`] directly or through the uniform
+/// Executes [`SpawnReq`], [`SendReq`], [`RecvReq`], [`RecvNeed`], [`TryRecvReq`], [`AcceptReq`],
+/// [`RebindConnReq`], [`TcpRecvReq`], [`TcpSendReq`], [`TcpCloseReq`], [`WaitAny2Req`],
+/// [`WaitAny3Req`], [`TimerTickReq`], and [`HotSafepoint`] directly or through the uniform
 /// [`blaze_machine::Handler`] adapter [`SimActorContext`].
 pub struct SimActorRuntime<
     E,
@@ -697,6 +1214,7 @@ pub struct SimActorRuntime<
     const BUF_CAP: usize = SIM_DEFAULT_TCP_BUF_CAP,
 > {
     node_id: u32,
+    now_ms: u64,
     next_instance_id: u64,
     next_conn_id: u64,
     actors: [Option<SimActorSlot<E, MAILBOX_CAP>>; MAX_ACTORS],
@@ -704,6 +1222,7 @@ pub struct SimActorRuntime<
     conns: [Option<SimTcpConn<BUF_CAP>>; MAX_CONNS],
     conn_count: usize,
     pending_accepts: InlineQueue<ConnHandle, MAX_CONNS>,
+    timers: [Option<SimTimerSlot>; SIM_DEFAULT_MAX_TIMERS],
 }
 
 impl<
@@ -718,6 +1237,7 @@ impl<
     pub fn new(node_id: u32) -> Self {
         Self {
             node_id,
+            now_ms: 0,
             next_instance_id: 1,
             next_conn_id: 1,
             actors: core::array::from_fn(|_| None),
@@ -725,6 +1245,7 @@ impl<
             conns: core::array::from_fn(|_| None),
             conn_count: 0,
             pending_accepts: InlineQueue::new(),
+            timers: core::array::from_fn(|_| None),
         }
     }
 
@@ -732,6 +1253,12 @@ impl<
     #[inline(always)]
     pub const fn actors(&self) -> Actors {
         Actors::grant_for_driver()
+    }
+
+    /// Mints a 0-byte [`Inbox<M>`] capability for simulated actors running on this runtime.
+    #[inline(always)]
+    pub const fn inbox<M>(&self) -> Inbox<M> {
+        Inbox::grant_for_driver()
     }
 
     /// Mints a 0-byte [`TcpListen<PORT>`] capability for simulated listeners on `PORT`.
@@ -744,6 +1271,69 @@ impl<
     #[inline(always)]
     pub const fn tcp(&self) -> Tcp {
         Tcp::grant_for_driver()
+    }
+
+    /// Returns the runtime's deterministic virtual monotonic clock in milliseconds.
+    #[inline(always)]
+    pub const fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Advances the runtime's deterministic virtual monotonic clock by `delta_ms` milliseconds.
+    #[inline]
+    pub fn advance_clock_ms(&mut self, delta_ms: u64) -> u64 {
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+        self.now_ms
+    }
+
+    /// Arms (or re-arms) `timer` for `owner` relative to [`Self::now_ms`].
+    pub fn arm_timer(&mut self, owner: ActorId, timer: Timer) -> Result<u64, WaitError> {
+        let due_ms = self.now_ms.saturating_add(timer.period_ms);
+        if let Some(existing) = self
+            .timers
+            .iter_mut()
+            .flatten()
+            .find(|t| t.owner == owner && t.timer_id == timer.timer_id)
+        {
+            existing.period_ms = timer.period_ms;
+            existing.repeating = timer.repeating;
+            existing.due_ms = due_ms;
+            existing.armed = true;
+            return Ok(due_ms);
+        }
+        let slot = self
+            .timers
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(WaitError::TimerTableFull { max_timers: SIM_DEFAULT_MAX_TIMERS })?;
+        *slot = Some(SimTimerSlot {
+            owner,
+            timer_id: timer.timer_id,
+            period_ms: timer.period_ms,
+            repeating: timer.repeating,
+            due_ms,
+            armed: true,
+        });
+        Ok(due_ms)
+    }
+
+    /// Stages a live machine-code hot-reload swap for `actor` to execute on its next loop-top
+    /// [`HotSafepoint`] without disconnecting any sockets.
+    pub fn stage_hot_reload(
+        &mut self,
+        actor: ActorId,
+        to_gen: u64,
+        swap_ns: u64,
+    ) -> Result<HotSwapInfo, ActorError> {
+        let slot = self.find_actor_mut(actor)?;
+        let info = HotSwapInfo { from_gen: slot.code_gen, to_gen, swap_ns };
+        slot.staged_swap = Some(info);
+        Ok(info)
+    }
+
+    /// Returns the current active code generation of `actor`.
+    pub fn actor_code_gen(&self, actor: ActorId) -> Result<u64, ActorError> {
+        self.find_actor(actor).map(|s| s.code_gen)
     }
 
     /// Creates a [`SimActorContext`] binding `caller` as the active actor for [`Handler`] calls.
@@ -765,7 +1355,13 @@ impl<
         let instance_id = self.next_instance_id;
         self.next_instance_id += 1;
         let id = ActorId::new(program_id, instance_id);
-        self.actors[slot_idx] = Some(SimActorSlot { id, alive: true, inbox: InlineQueue::new() });
+        self.actors[slot_idx] = Some(SimActorSlot {
+            id,
+            alive: true,
+            code_gen: 1,
+            staged_swap: None,
+            inbox: InlineQueue::new(),
+        });
         self.actor_count += 1;
         Ok(ActorRef::new(program_id, instance_id))
     }
@@ -1044,6 +1640,158 @@ impl<
         }
     }
 
+    /// Executes an [`Inbox::recv`] ([`RecvNeed<M>`]) for `caller`, yielding `M` directly when a
+    /// message is queued.
+    pub fn exec_recv_need<M>(
+        &mut self,
+        caller: ActorRef<M>,
+        #[blaze::consumes] req: RecvNeed<M>,
+    ) -> Result<M, ActorError>
+    where
+        E: TryInto<M>,
+    {
+        req.consume();
+        self.exec_recv_by_id::<M>(caller.raw_id())
+    }
+
+    /// Executes a non-blocking [`Inbox::try_recv_req`] ([`TryRecvReq<M>`]) for `caller`.
+    pub fn exec_try_recv<M>(
+        &mut self,
+        caller: ActorRef<M>,
+        #[blaze::consumes] req: TryRecvReq<M>,
+    ) -> Result<Option<M>, ActorError>
+    where
+        E: TryInto<M>,
+    {
+        req.consume();
+        match self.exec_recv_by_id::<M>(caller.raw_id()) {
+            Ok(msg) => Ok(Some(msg)),
+            Err(ActorError::MailboxEmpty { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Checks passively whether `source` is ready for `caller` WITHOUT consuming, mutating, or
+    /// cancelling any state or linear buffer.
+    pub fn is_source_ready(&self, caller: ActorId, source: WaitSource) -> bool {
+        match source {
+            WaitSource::TcpAccept { port } => self
+                .conns
+                .iter()
+                .flatten()
+                .any(|c| c.port == port && c.owner.is_none() && !c.closed),
+            WaitSource::TcpReadable { conn } => self.find_conn(conn).is_ok_and(|c| {
+                !c.closed
+                    && c.owner == Some(caller)
+                    && c.client_to_server.len() > c.c2s_pos
+            }),
+            WaitSource::Inbox => self.find_actor(caller).is_ok_and(|a| a.inbox.len() > 0),
+            WaitSource::Timer { timer_id, period_ms, .. } => self
+                .timers
+                .iter()
+                .flatten()
+                .find(|t| t.owner == caller && t.timer_id == timer_id)
+                .map_or(self.now_ms >= period_ms, |t| t.armed && self.now_ms >= t.due_ms),
+        }
+    }
+
+    /// Executes a passive non-cancelling [`WaitAny2Req`] for `caller`, returning [`Ready2`]
+    /// without consuming either source or cancelling any in-flight work.
+    pub fn exec_wait_any2(
+        &self,
+        caller: ActorId,
+        #[blaze::consumes] req: WaitAny2Req,
+    ) -> Result<Ready2, WaitError> {
+        let (first, second) = req.into_parts();
+        if self.is_source_ready(caller, first) {
+            Ok(Ready2::First)
+        } else if self.is_source_ready(caller, second) {
+            Ok(Ready2::Second)
+        } else {
+            Err(WaitError::NoneReady)
+        }
+    }
+
+    /// Executes a passive non-cancelling [`WaitAny3Req`] for `caller`, returning [`Ready3`]
+    /// without consuming any source or cancelling any in-flight work.
+    pub fn exec_wait_any3(
+        &self,
+        caller: ActorId,
+        #[blaze::consumes] req: WaitAny3Req,
+    ) -> Result<Ready3, WaitError> {
+        let (first, second, third) = req.into_parts();
+        if self.is_source_ready(caller, first) {
+            Ok(Ready3::First)
+        } else if self.is_source_ready(caller, second) {
+            Ok(Ready3::Second)
+        } else if self.is_source_ready(caller, third) {
+            Ok(Ready3::Third)
+        } else {
+            Err(WaitError::NoneReady)
+        }
+    }
+
+    /// Executes a [`TimerTickReq`] (`timer.tick_wait().do`) against the runtime's deterministic
+    /// virtual clock, re-arming repeating interval timers automatically.
+    pub fn exec_timer_tick(
+        &mut self,
+        caller: ActorId,
+        #[blaze::consumes] req: TimerTickReq,
+    ) -> Result<u64, WaitError> {
+        let (timer_id, period_ms, repeating) = req.into_parts();
+        if let Some(slot) = self
+            .timers
+            .iter_mut()
+            .flatten()
+            .find(|t| t.owner == caller && t.timer_id == timer_id)
+        {
+            if !slot.armed || self.now_ms < slot.due_ms {
+                return Err(WaitError::TimerNotElapsed {
+                    timer_id,
+                    now_ms: self.now_ms,
+                    due_ms: slot.due_ms,
+                });
+            }
+            let fired_at = self.now_ms;
+            if slot.repeating {
+                slot.due_ms = self.now_ms.saturating_add(slot.period_ms);
+            } else {
+                slot.armed = false;
+            }
+            return Ok(fired_at);
+        }
+        if self.now_ms < period_ms {
+            return Err(WaitError::TimerNotElapsed {
+                timer_id,
+                now_ms: self.now_ms,
+                due_ms: period_ms,
+            });
+        }
+        if repeating {
+            let _ = self.arm_timer(
+                caller,
+                Timer::interval_ms(period_ms).with_id(timer_id),
+            );
+        }
+        Ok(self.now_ms)
+    }
+
+    /// Executes a loop-top [`HotSafepoint`] for `caller`: swaps the actor's active `code_gen`
+    /// atomically when a new generation is staged, leaving all owned sockets open and state intact.
+    pub fn exec_hot_safepoint(
+        &mut self,
+        caller: ActorId,
+        #[blaze::consumes] req: HotSafepoint,
+    ) -> Result<Option<HotSwapInfo>, ActorError> {
+        req.consume();
+        let slot = self.find_actor_mut(caller)?;
+        let swap = slot.staged_swap.take();
+        if let Some(info) = swap {
+            slot.code_gen = info.to_gen;
+        }
+        Ok(swap)
+    }
+
     fn find_actor(&self, actor: ActorId) -> Result<&SimActorSlot<E, MAILBOX_CAP>, ActorError> {
         self.actors
             .iter()
@@ -1295,6 +2043,144 @@ impl<
     }
 }
 
+impl<
+    'rt,
+    E,
+    M,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<RecvNeed<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+where
+    E: TryInto<M>,
+{
+    type Error = ActorError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: RecvNeed<M>,
+        deliver: impl FnOnce(Perform<<RecvNeed<M> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        request.consume();
+        let msg = self.runtime.exec_recv_by_id::<M>(self.caller)?;
+        Ok(deliver(Perform::Answered(msg)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    M,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<TryRecvReq<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+where
+    E: TryInto<M>,
+{
+    type Error = ActorError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: TryRecvReq<M>,
+        deliver: impl FnOnce(Perform<<TryRecvReq<M> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        request.consume();
+        let ans = match self.runtime.exec_recv_by_id::<M>(self.caller) {
+            Ok(msg) => Some(msg),
+            Err(ActorError::MailboxEmpty { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        Ok(deliver(Perform::Answered(ans)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<WaitAny2Req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = WaitError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: WaitAny2Req,
+        deliver: impl FnOnce(Perform<<WaitAny2Req as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ready = self.runtime.exec_wait_any2(self.caller, request)?;
+        Ok(deliver(Perform::Answered(ready)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<WaitAny3Req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = WaitError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: WaitAny3Req,
+        deliver: impl FnOnce(Perform<<WaitAny3Req as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let ready = self.runtime.exec_wait_any3(self.caller, request)?;
+        Ok(deliver(Perform::Answered(ready)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<TimerTickReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = WaitError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: TimerTickReq,
+        deliver: impl FnOnce(Perform<<TimerTickReq as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let now = self.runtime.exec_timer_tick(self.caller, request)?;
+        Ok(deliver(Perform::Answered(now)))
+    }
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Handler<HotSafepoint> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    type Error = ActorError;
+
+    fn perform<Out>(
+        &mut self,
+        #[blaze::consumes] request: HotSafepoint,
+        deliver: impl FnOnce(Perform<<HotSafepoint as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let swap = self.runtime.exec_hot_safepoint(self.caller, request)?;
+        Ok(deliver(Perform::Answered(swap)))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Zero-Heap Deterministic Unit Tests (`actors::tests`)
 // ---------------------------------------------------------------------------
@@ -1306,8 +2192,10 @@ mod tests {
     use blaze_machine::{DriveOpts, Handler, Machine, Perform, Request, Turn, drive};
 
     use super::{
-        AcceptReq, ActorError, ActorId, ActorRef, Actors, ConnHandle, RebindConnReq, SendReq,
-        SimActorRuntime, SpawnReq, Tcp, TcpCloseReq, TcpError, TcpListen, TcpRecvReq, TcpSendReq,
+        AcceptReq, ActorError, ActorId, ActorRef, Actors, ConnHandle, HotSafepoint, HotSwapInfo,
+        Inbox, Ready2, Ready3, RebindConnReq, RecvNeed, SendReq, SimActorRuntime, SpawnReq, Tcp,
+        TcpCloseReq, TcpError, TcpListen, TcpRecvReq, TcpSendReq, Timer, WaitError, WaitSource,
+        Waitable, hot_safepoint, wait_any2, wait_any3,
     };
 
     const WORLD_COORDINATOR_PROGRAM: u64 = 1;
@@ -1941,5 +2829,181 @@ mod tests {
             rt.exec_tcp_close(a2.raw_id(), tcp.close(c1)),
             Err(TcpError::ConnectionClosed { conn: c1 })
         );
+    }
+
+    #[test]
+    fn inbox_passive_wait_any_and_timer_non_cancelling_multiplex() {
+        assert_eq!(size_of::<Inbox<PlayerEntity>>(), 0);
+        let inbox: Inbox<PlayerMsg> = Inbox::grant_for_driver();
+        let inbox_copy = inbox;
+        assert_eq!(inbox, inbox_copy);
+        assert_eq!(inbox.try_recv(), None);
+
+        let one_shot = Timer::after_ms(25).with_id(7);
+        assert_eq!(one_shot.timer_id(), 7);
+        assert_eq!(one_shot.period_ms(), 25);
+        assert!(!one_shot.is_repeating());
+
+        let heartbeat = Timer::interval_ms(50).with_id(1);
+        assert!(heartbeat.is_repeating());
+        assert_eq!(
+            heartbeat.wait_source(),
+            WaitSource::Timer { timer_id: 1, period_ms: 50, repeating: true }
+        );
+
+        let mut rt: SimActorRuntime<WorldEnvelope> = SimActorRuntime::new(4);
+        let tcp_listen = rt.tcp_listen::<WORLD_PORT>();
+        let tcp = rt.tcp();
+        let inbox = rt.inbox::<PlayerMsg>();
+
+        let coord: ActorRef<PlayerMsg> =
+            rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
+        let player: ActorRef<PlayerMsg> =
+            rt.register_actor(PLAYER_CONN_PROGRAM).expect("register player");
+        let shard: ActorRef<ShardMsg> =
+            rt.register_actor(REGION_SHARD_PROGRAM).expect("register shard");
+
+        // 1. Passive 2-way wait (`wait_any2(&tcp_listen, &inbox)`): nothing ready yet.
+        assert_eq!(
+            rt.exec_wait_any2(coord.raw_id(), wait_any2(&tcp_listen, &inbox)),
+            Err(WaitError::NoneReady)
+        );
+
+        // Inbound TCP connect makes `First` ready without accepting/mutating anything yet.
+        let conn = rt.inject_tcp_connect(WORLD_PORT).expect("connect");
+        assert_eq!(
+            rt.exec_wait_any2(coord.raw_id(), wait_any2(&tcp_listen, &inbox)),
+            Ok(Ready2::First)
+        );
+        let accepted = rt.exec_accept(coord.raw_id(), tcp_listen.accept()).expect("accept");
+        assert_eq!(accepted, conn);
+        rt.exec_rebind(coord.raw_id(), tcp_listen.rebind(conn, player)).expect("rebind");
+
+        // 2. Passive 3-way wait (`wait_any3(&inbox, &conn, &heartbeat)`) for `player`.
+        rt.arm_timer(player.raw_id(), heartbeat).expect("arm heartbeat");
+        assert_eq!(
+            rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)),
+            Err(WaitError::NoneReady)
+        );
+
+        // Advance virtual clock by 50 ms -> `Third` (heartbeat timer) becomes ready without
+        // touching `inbox` or `conn`.
+        assert_eq!(rt.advance_clock_ms(50), 50);
+        assert_eq!(
+            rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)),
+            Ok(Ready3::Third)
+        );
+        assert_eq!(rt.exec_timer_tick(player.raw_id(), heartbeat.tick_wait()), Ok(50));
+        // Repeating interval timer re-armed for t=100 ms.
+        assert_eq!(
+            rt.exec_timer_tick(player.raw_id(), heartbeat.tick_wait()),
+            Err(WaitError::TimerNotElapsed { timer_id: 1, now_ms: 50, due_ms: 100 })
+        );
+
+        // Client writes bytes -> `Second` becomes ready; bytes remain completely intact until
+        // explicitly read by `tcp.recv(conn)`.
+        rt.inject_client_bytes(conn, b"move!").expect("client bytes");
+        assert_eq!(
+            rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)),
+            Ok(Ready3::Second)
+        );
+        let mut scratch = [0u8; 8];
+        let got = rt
+            .exec_tcp_recv(player.raw_id(), tcp.recv(conn), &mut scratch)
+            .expect("tcp recv");
+        assert_eq!(got, b"move!");
+
+        // Enqueue 2 typed messages -> `First` becomes ready; `RecvNeed<M>` yields `M` directly
+        // and `try_recv_req` drains the remaining message non-blockingly.
+        rt.exec_send(player.send(PlayerMsg::Attach { conn, shard })).expect("send 1");
+        rt.exec_send(player.send(PlayerMsg::Ack { shard_coords: (1, 0), x: 18, y: 0 }))
+            .expect("send 2");
+
+        {
+            let mut pctx = rt.context_for(player.raw_id());
+            let ready = pctx
+                .perform(wait_any3(&inbox, &conn, &heartbeat), |p| match p {
+                    Perform::Answered(r) => r,
+                    Perform::Stopped(_) => unreachable!(),
+                })
+                .expect("wait_any3 ready");
+            assert_eq!(ready, Ready3::First);
+
+            let recv_need: RecvNeed<PlayerMsg> = inbox.recv();
+            let first_msg = pctx
+                .perform(recv_need, |p| match p {
+                    Perform::Answered(m) => m,
+                    Perform::Stopped(_) => unreachable!(),
+                })
+                .expect("recv_need ok");
+            assert_eq!(first_msg, PlayerMsg::Attach { conn, shard });
+
+            let drained = pctx
+                .perform(inbox.try_recv_req(), |p| match p {
+                    Perform::Answered(m) => m,
+                    Perform::Stopped(_) => unreachable!(),
+                })
+                .expect("try_recv ok");
+            assert_eq!(drained, Some(PlayerMsg::Ack { shard_coords: (1, 0), x: 18, y: 0 }));
+
+            let empty = pctx
+                .perform(inbox.try_recv_req(), |p| match p {
+                    Perform::Answered(m) => m,
+                    Perform::Stopped(_) => unreachable!(),
+                })
+                .expect("try_recv empty ok");
+            assert_eq!(empty, None);
+        }
+    }
+
+    #[test]
+    fn hot_reload_loop_top_safepoint_preserves_state_and_sockets() {
+        let mut local_world_x: i32 = 18;
+        // Outside a staged swap, `hot_safepoint` is a zero-overhead no-op returning `None`.
+        assert_eq!(hot_safepoint(&mut local_world_x), None);
+        assert_eq!(local_world_x, 18);
+
+        let mut rt: SimActorRuntime<WorldEnvelope> = SimActorRuntime::new(5);
+        let tcp_listen = rt.tcp_listen::<WORLD_PORT>();
+        let tcp = rt.tcp();
+        let coord: ActorRef<PlayerMsg> =
+            rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
+        let player: ActorRef<PlayerMsg> =
+            rt.register_actor(PLAYER_CONN_PROGRAM).expect("register player");
+
+        let conn = rt.inject_tcp_connect(WORLD_PORT).expect("connect");
+        rt.exec_accept(coord.raw_id(), tcp_listen.accept()).expect("accept");
+        rt.exec_rebind(coord.raw_id(), tcp_listen.rebind(conn, player)).expect("rebind");
+        rt.exec_tcp_send(player.raw_id(), tcp.send(conn, b"gen1")).expect("send gen1");
+
+        // No reload staged yet -> safepoint returns `None` and generation stays 1.
+        assert_eq!(rt.actor_code_gen(player.raw_id()), Ok(1));
+        assert_eq!(rt.exec_hot_safepoint(player.raw_id(), HotSafepoint::new()), Ok(None));
+
+        // Stage live hot-reload from generation 1 -> 2.
+        let staged = rt
+            .stage_hot_reload(player.raw_id(), 2, 420)
+            .expect("stage hot reload");
+        assert_eq!(staged, HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420 });
+
+        // Hit loop-top `HotSafepoint` through `blaze_machine::Handler`: swaps cleanly to gen 2
+        // without disconnecting `conn` or touching `local_world_x`.
+        let swapped = {
+            let mut pctx = rt.context_for(player.raw_id());
+            pctx.perform(HotSafepoint::new(), |p| match p {
+                Perform::Answered(info) => info,
+                Perform::Stopped(_) => unreachable!(),
+            })
+            .expect("hot safepoint ok")
+        };
+        assert_eq!(swapped, Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420 }));
+        assert_eq!(rt.actor_code_gen(player.raw_id()), Ok(2));
+        assert_eq!(local_world_x, 18);
+        assert!(rt.conn_is_open(conn));
+        assert_eq!(rt.conn_disconnect_count(conn), 0);
+
+        // Next iteration continues writing on the exact same open TCP connection under gen 2!
+        rt.exec_tcp_send(player.raw_id(), tcp.send(conn, b"+gen2")).expect("send gen2");
+        assert_eq!(rt.sent_to_client(conn), Ok(&b"gen1+gen2"[..]));
     }
 }

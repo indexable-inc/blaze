@@ -39,11 +39,12 @@ and execution at the hardware's floor.
 - **Verification (3-tier):** 99% Blaze types (`Soa`, `region`, `using`, Views, `&out`, `Pod`,
   `GhostCell`, `Neon`, `Gpu`); 1% `requires`/`ensures` + `blaze-verify` (`Op::Assume`); 0.01% Lean 4
   ONLY for 0-TCB checkers (`BinaryVerifier`) & Lean->Rust tables (no pass mirrors; `blaze-sim`).
-- **Direct-style actors (`bstd::actors`):** share-nothing parameterless `fn main() using ...` +
-  `.do` (`ActorRef<M>`, `actors.spawn`, `tcp.rebind`) gives each actor its own exclusive relocatable
-  `TenantMemorySlice` & `BlockVolume` (flat bounded slabs/arrays; communicate via `ActorRef<M>` or
-  lock-free rings — zero TOML/callbacks/OS threads/`Arc<Mutex>`/shared global `BTreeMap` hot
-  caches); reserve `par_map`/`GpuDispatch` for rare un-splittable hotspots.
+- **Direct-style actors (`bstd::actors`):** 3 orthogonal primitives — (1) straight-line `.do` in
+  parameterless `fn main() using ...` (free typestate; exclusive relocatable `TenantMemorySlice` &
+  `BlockVolume` flat slabs), (2) `actors.spawn` + `tcp.rebind` (share-nothing; zero TOML/OS
+  threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling
+  `wait_any` (NEVER destructive `select!`) & `#[blaze::hot_loop]` safepoints; reserve
+  `par_map`/`GpuDispatch` for rare un-splittable hotspots.
 
 ## Core Rules
 
@@ -67,7 +68,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 - **3. no-fallback**: No fallback, legacy module, retry, or stub: always refuse unbuilt stubs; error naming what/where.
 - **14. sans-io-cores**: Functional-first #![blaze::sans_io] cores (Soa/transforms, using {}); mut only at stateful seams.
 - **75. nothing-ambient**: Pass in and name the allocator, clock, environment, randomness, hash seed and IO; no hidden default.
-- **98. direct-style-actors**: Share-nothing fn main() using + .do + bstd::actors (TenantMemorySlice/BlockVolume); no Arc<Mutex>.
+- **98. direct-style-actors**: 3 primitives: .do + actors.spawn + Inbox/passive wait_any (NO select!) + hot_loop; zero Arc<Mutex>.
 
 ### Testing and proof (skill `testing`)
 - **23. test-the-cause**: Test causal & cache claims directly (assert fast-path hits > 0, never just output equality).
