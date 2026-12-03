@@ -294,7 +294,18 @@ impl RootReader {
         mut pending: crate::pending::Pending<'buf, crate::fs::ReadInto<'buf>>,
         call: &'static str,
     ) -> Result<usize, Fault> {
-        let io = self.io_ref()?;
+        let io = match self.io_ref() {
+            Ok(io) => io,
+            Err(err) => {
+                if matches!(
+                    pending.cancel(read_cx, Deadline::PASSED),
+                    Err(crate::fs::FsError { kind: crate::fs::FsKind::Stopped(_), .. })
+                ) {
+                    self.inner.stalled.store(true, core::sync::atomic::Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
         loop {
             match pending.try_wait() {
                 Ok(res) => return res.map_err(|e| fs_err_to_fault(call, e)),
