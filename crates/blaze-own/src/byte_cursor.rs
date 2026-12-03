@@ -1051,14 +1051,17 @@ impl<'a> SliceWriter<'a> {
     /// Write a single byte, returning `false` without mutating if no room remains.
     #[inline(always)]
     pub fn write_u8(&mut self, byte: u8) -> bool {
-        let taken = core::mem::take(&mut self.rest);
-        let Some((first, tail)) = taken.split_first_mut() else {
-            self.rest = taken;
+        if self.rest.is_empty() {
             return false;
-        };
-        *first = byte;
-        self.rest = tail;
-        true
+        }
+        let taken = core::mem::take(&mut self.rest);
+        if let Some((first, tail)) = taken.split_first_mut() {
+            *first = byte;
+            self.rest = tail;
+            true
+        } else {
+            false
+        }
     }
 
     /// Copy `bytes` into the remaining slice, returning `false` without mutating if room is insufficient.
@@ -1068,26 +1071,29 @@ impl<'a> SliceWriter<'a> {
             return false;
         }
         let taken = core::mem::take(&mut self.rest);
-        let Some((head, tail)) = taken.split_at_mut_checked(bytes.len()) else {
-            self.rest = taken;
-            return false;
-        };
-        head.copy_from_slice(bytes);
-        self.rest = tail;
-        true
+        if let Some((head, tail)) = taken.split_at_mut_checked(bytes.len()) {
+            head.copy_from_slice(bytes);
+            self.rest = tail;
+            true
+        } else {
+            false
+        }
     }
 
     /// Write a fixed-size byte array, returning `false` without mutating if room is insufficient.
     #[inline(always)]
     pub fn write_array<const N: usize>(&mut self, bytes: [u8; N]) -> bool {
-        let taken = core::mem::take(&mut self.rest);
-        let Some((head, tail)) = taken.split_first_chunk_mut::<N>() else {
-            self.rest = taken;
+        if self.rest.len() < N {
             return false;
-        };
-        *head = bytes;
-        self.rest = tail;
-        true
+        }
+        let taken = core::mem::take(&mut self.rest);
+        if let Some((head, tail)) = taken.split_first_chunk_mut::<N>() {
+            *head = bytes;
+            self.rest = tail;
+            true
+        } else {
+            false
+        }
     }
 
     /// Write a big-endian `u16`, returning `false` if fewer than 2 bytes remain.

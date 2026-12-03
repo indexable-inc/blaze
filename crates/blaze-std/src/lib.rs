@@ -668,6 +668,7 @@ pub mod set {
 /// (`Vec`, `CompactVec`, `SmallVec`, `String`, `CompactString`, `SmallString`, `Box`),
 /// `Provide` / `with_alloc`, and zero-alloc `ScratchBuf` / `SliceWriter`
 /// (`docs/plan/design/using-alloc-unification.md`, Option A Wave 1).
+#[cfg(not(blaze_stage0_rustc))]
 pub mod cap {
     pub use blaze_own::cap::{
         Box, CompactString, CompactVec, SmallString, SmallVec, String, StringIdx, Vec, VecIdx,
