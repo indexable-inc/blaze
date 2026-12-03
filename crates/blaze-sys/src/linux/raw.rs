@@ -53,6 +53,27 @@ macro_rules! raw_calls {
             }
         )*
     };
+    (nonblocking $($name:ident();)*) => {
+        $(
+            /// One non-blocking zero-argument system call (such as `getpid` or `gettid`).
+            ///
+            /// # Safety
+            ///
+            /// `nr` must name a zero-argument Linux system call that reads kernel state without
+            /// sleeping, blocking, or touching user memory.
+            #[inline]
+            #[blaze::noalloc(trusted = "one system call instruction: the kernel runs on its own stack and calls no code of this process, so no allocator runs")]
+            #[blaze::nopanic(trusted = "one system call instruction: the kernel runs on its own stack and returns a register value, never unwinding or panicking")]
+            #[blaze::nonblocking(trusted = "caller-verified non-blocking zero-arg kernel query (getpid/gettid) reads current task fields and never sleeps or blocks")]
+            pub(super) unsafe fn $name(nr: usize) -> usize {
+                let result: usize;
+                // SAFETY: the instruction and registers of this architecture's system call ABI;
+                // the caller guarantees `nr` is a valid non-blocking zero-argument syscall.
+                unsafe { raw_asm!(nr, result,) };
+                result
+            }
+        )*
+    };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -100,4 +121,8 @@ raw_calls! {
     syscall4(a, b, c, d);
     syscall5(a, b, c, d, e);
     syscall6(a, b, c, d, e, f);
+}
+
+raw_calls! {
+    nonblocking syscall0_nonblocking();
 }
