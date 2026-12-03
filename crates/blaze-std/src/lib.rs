@@ -183,6 +183,11 @@ pub mod block;
 /// Safe single-threaded linear startup capability (`Boot`), `POSIX_SPAWN_SETSID` daemonization
 /// planner (`DaemonOpts`, `DaemonPlan`, `DaemonSpawnAction`), and deterministic `BootMachine`.
 pub mod boot;
+/// Opt-in bridge for ordinary `std` Rust crates (`edition = "2021"`/`"2024"`): exposes
+/// [`bridge::StdHeap`] (`STD_HEAP`) and `std::vec::Vec` / `std::string::String` adapters so
+/// `std` code can adopt audited `#![no_std]` `bstd::*` batteries without duplicating them.
+#[cfg(any(test, feature = "std-bridge"))]
+pub mod bridge;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
 pub mod budget;
 #[expect(

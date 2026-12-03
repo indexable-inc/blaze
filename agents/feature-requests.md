@@ -441,3 +441,6 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 
 
 
+### 2026-12-03 — `blaze check` / `blaze test` `--features` CLI flag for non-default Cargo features
+
+- **`--features` / `--all-features` / `--no-default-features` on `blaze check`/`test`/`build` (`ergonomics/cli`)**: `crates/blaze-cli/src/graph.rs:317` currently constructs `Ask` with `features: Vec::new_in(..)`, `all_features: false`, `no_default_features: false`, and `blaze test --help` / `blaze check --help` do not yet accept `--features <LIST>`. Testing an opt-in non-default feature (such as `blaze-std`'s `std-bridge`) currently requires a separate consumer crate whose `Cargo.toml` enables the feature. Request: wire `--features` / `-F`, `--all-features`, and `--no-default-features` through `blaze-cli` into `Ask`.
