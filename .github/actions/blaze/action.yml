@@ -1,10 +1,13 @@
 # Installs the pinned v2 `blaze` and `blaze-launcher` release (.github/blaze-cli-version) via
 # site/install.sh, configures Linux user namespaces and locked memory for sandboxing and io_uring,
-# caches the pinned tools + clang shelf + incremental home store ($HOME/.blaze/v2/store) via
-# actions/cache@v6 for GitHub-hosted runners, and pre-warms the pinned toolchain records
-# (`blaze warm-toolchain`). Zero cargo, zero rustc, zero rustup.
+# caches (1) pinned blaze binary + toolchain shelf, (2) pinned clang-23 shelf keyed solely by
+# pins/clang.json, and (3) real incremental home store directories (~/.blaze/store, sources,
+# proc-macro, build-script, native-code-v1, native-sysroot-v1, warm-toolchain, c-cache,
+# sdk-answers) via actions/cache/restore + actions/cache/save (saved immediately on install/unpack
+# so a red run never discards downloads; callers with save-store=true save the store with
+# `if: always()` using outputs.store-cache-key). Zero cargo, zero rustc, zero rustup.
 name: blaze
-description: Install pinned v2 blaze + blaze-launcher (.github/blaze-cli-version), cache tools/store, configure Linux sandbox/memlock, and warm toolchain records
+description: Install pinned v2 blaze + blaze-launcher (.github/blaze-cli-version), restore split tools/clang/store caches, configure Linux sandbox/memlock, and warm toolchain records
 inputs:
   warm-toolchain:
     description: run `blaze warm-toolchain` after install (true or false)
@@ -16,11 +19,18 @@ inputs:
     description: ensure pinned clang-23 shelf from pins/clang.json (true or false)
     default: "true"
   cache-store:
-    description: restore incremental ~/.blaze/v2/store via actions/cache (true or false)
+    description: restore incremental ~/.blaze store directories via actions/cache/restore (true or false)
     default: "true"
   save-store:
-    description: save updated ~/.blaze/v2/store at job end via actions/cache (true or false)
+    description: whether caller will save updated ~/.blaze store at job end (controls BLAZE_STORE_MAX_GB)
     default: "true"
+outputs:
+  store-cache-key:
+    description: exact cache key for saving ~/.blaze incremental store directories at job end
+    value: ${{ steps.store-key.outputs.key }}
+  store-cache-hit:
+    description: whether the exact incremental store key was already a cache hit
+    value: ${{ steps.store-cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -49,35 +59,17 @@ runs:
       run: |
         [ "$(ulimit -l)" = unlimited ] || { echo "::error::locked memory: RLIMIT_MEMLOCK is $(ulimit -l) KiB in a step after it was raised"; exit 1; }
 
-    - name: cache pinned blaze binary and toolchain shelf
-      uses: actions/cache@v6
+    # Cache 1: pinned blaze binary + stdlib toolchain packs (excludes clang shelf so clang is
+    # never invalidated by blaze-cli-version or PINNED bumps).
+    - name: restore pinned blaze binary and toolchain shelf
+      id: tools-cache
+      uses: actions/cache/restore@v6
       with:
         path: |
           ~/.blaze/bin
           ~/.blaze/toolchain
-        key: blaze-tools-${{ runner.os }}-${{ runner.arch }}-clang-${{ inputs.need-clang }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED', 'pins/clang.json') }}
-
-    - name: cache incremental blaze store
-      if: inputs.cache-store == 'true' && inputs.save-store == 'true'
-      uses: actions/cache@v6
-      with:
-        path: ~/.blaze/v2/store
-        key: blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-${{ github.ref_name }}-${{ github.sha }}
-        restore-keys: |
-          blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-${{ github.ref_name }}-
-          blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-main-
-          blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-
-
-    - name: restore incremental blaze store
-      if: inputs.cache-store == 'true' && inputs.save-store != 'true'
-      uses: actions/cache/restore@v6
-      with:
-        path: ~/.blaze/v2/store
-        key: blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-${{ github.ref_name }}-${{ github.sha }}
-        restore-keys: |
-          blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-${{ github.ref_name }}-
-          blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-main-
-          blaze-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}-
+          !~/.blaze/toolchain/clang
+        key: blaze-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}
 
     - name: install pinned v2 blaze (.github/blaze-cli-version)
       id: install
@@ -136,7 +128,7 @@ runs:
           # mid-job so multi-binary builds (e.g. gate scripts) never evict records mid-run.
           echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
         else
-          # Hosted job saving ~/.blaze/v2/store via actions/cache: 12 GiB uncompressed holds a full
+          # Hosted job saving ~/.blaze/store via actions/cache: 12 GiB uncompressed holds a full
           # workspace check+test without mid-build compaction and compresses to ~3-4 GiB with zstd.
           echo "BLAZE_STORE_MAX_GB=12" >> "$GITHUB_ENV"
         fi
@@ -145,8 +137,27 @@ runs:
           ln -s "$blaze_home/toolchain" "$blaze_home/v2/toolchain"
         fi
 
-    # Pinned clang-23 shelf for Linux ARM64 deferred C tasks and clang probes (pins/clang.json).
-    # Cached under $BLAZE_HOME/toolchain/clang/<sha256> via actions/cache@v6 above.
+    # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
+    - name: save pinned blaze binary and toolchain shelf
+      if: steps.tools-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.blaze/bin
+          ~/.blaze/toolchain
+          !~/.blaze/toolchain/clang
+        key: blaze-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}
+
+    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (never busted by PINNED,
+    # blaze-cli-version, or code edits) and saved immediately after unpack so red runs never lose it.
+    - name: restore pinned clang-23 shelf (pins/clang.json)
+      id: clang-cache
+      if: inputs.need-clang == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.blaze/toolchain/clang
+        key: blaze-clang-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins/clang.json') }}
+
     - name: ensure Linux ARM64 clang shelf (pins/clang.json)
       if: inputs.need-clang == 'true' && runner.os == 'Linux' && runner.arch == 'ARM64'
       shell: bash
@@ -178,7 +189,6 @@ runs:
           rm -f "$archive"
         fi
 
-    # Pinned clang-23 shelf for macOS ARM64 deferred C tasks and clang probes (pins/clang.json).
     - name: ensure macOS ARM64 clang shelf (pins/clang.json)
       if: inputs.need-clang == 'true' && runner.os == 'macOS' && runner.arch == 'ARM64'
       shell: bash
@@ -210,6 +220,56 @@ runs:
           rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
           rm -f "$archive"
         fi
+
+    - name: save pinned clang-23 shelf (pins/clang.json)
+      if: inputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.blaze/toolchain/clang
+        key: blaze-clang-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins/clang.json') }}
+
+    # Cache 3: real incremental Blaze home store directories (crates/blaze-paths/src/lib.rs).
+    # Restored here before `blaze warm-toolchain`; callers with save-store=true save at job end
+    # with `if: always()` so red runs preserve warm compiled records.
+    - name: compute incremental blaze store cache key
+      id: store-key
+      if: inputs.cache-store == 'true'
+      shell: bash
+      env:
+        OS: ${{ runner.os }}
+        ARCH: ${{ runner.arch }}
+        HASH: ${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}
+        REF: ${{ github.ref_name }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        safe_ref="${REF//,/-}"
+        prefix="blaze-store-v2-${OS}-${ARCH}-${HASH}"
+        echo "key=${prefix}-${safe_ref}-${SHA}" >> "$GITHUB_OUTPUT"
+        echo "branch-prefix=${prefix}-${safe_ref}-" >> "$GITHUB_OUTPUT"
+        echo "main-prefix=${prefix}-main-" >> "$GITHUB_OUTPUT"
+        echo "any-prefix=${prefix}-" >> "$GITHUB_OUTPUT"
+
+    - name: restore incremental blaze store
+      id: store-cache
+      if: inputs.cache-store == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.blaze/store
+          ~/.blaze/sources
+          ~/.blaze/proc-macro
+          ~/.blaze/build-script
+          ~/.blaze/native-code-v1
+          ~/.blaze/native-sysroot-v1
+          ~/.blaze/warm-toolchain
+          ~/.blaze/c-cache
+          ~/.blaze/sdk-answers
+        key: ${{ steps.store-key.outputs.key }}
+        restore-keys: |
+          ${{ steps.store-key.outputs.branch-prefix }}
+          ${{ steps.store-key.outputs.main-prefix }}
+          ${{ steps.store-key.outputs.any-prefix }}
 
     - name: warm toolchain records
       if: inputs.warm-toolchain == 'true'

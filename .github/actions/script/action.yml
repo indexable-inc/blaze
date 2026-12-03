@@ -1,8 +1,8 @@
 # The repository's scripts (scripts/src/bin/<name>.rs), job-scoped and built standalone with
 # pinned v2 `blaze` (.github/blaze-cli-version) and cached as BLAZE_SCRIPTS: a step runs one as
 # `"$BLAZE_SCRIPTS/<name>" '<json>'`. Cache hits cost only key hashing and restore; misses build
-# only the binaries `bins.sh <job>` needs with `blaze build --standalone` (zero cargo, zero rustc,
-# zero rustup) and cache the outputs.
+# only the binaries `bins.sh <job>` needs with `blaze build --aot-experimental` (zero cargo,
+# zero rustc, zero rustup) and cache the outputs.
 name: script
 description: the repository's job-scoped built scripts, from the Actions cache or built with pinned v2 blaze
 inputs:
@@ -29,10 +29,13 @@ runs:
       shell: bash
       run: |
         if [ "$(git config --bool core.sparseCheckout || echo false)" = true ]; then git sparse-checkout disable; fi
+    # `scripts/Cargo.toml` pulls `ring`/`libc` build scripts and `blaze warm-toolchain` ensures the
+    # clang shelf; setting `need-clang: "true"` reuses the shared `blaze-clang-<pins/clang.json>`
+    # cache (~3s) instead of letting `blaze` download the 1.8 GB tarball uncached.
     - if: steps.restore.outputs.cache-hit != 'true'
       uses: ./.github/actions/blaze
       with:
-        need-clang: ${{ inputs.job != 'lean' && 'true' || 'false' }}
+        need-clang: "true"
         save-store: "false"
     - if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
