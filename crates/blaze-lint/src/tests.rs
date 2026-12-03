@@ -663,6 +663,7 @@ fn new_rules_are_off_until_named() {
         Rule::UnusedMut,
         Rule::HeapLeak,
         Rule::ParallelVecs,
+        Rule::ConstantTime,
     ] {
         assert!(!Step::Strict.rules().runs(rule), "{} runs in strict", rule.name());
         assert!(Step::Strict.rules().with(rule).runs(rule));
@@ -3161,4 +3162,89 @@ fn word_phf_matches_every_word_and_rejects_near_misses() {
         padded.extend_from_slice(b"________padding_");
         assert_eq!(lookup_word_in(&padded, 0, b.len()), NO_WORD, "unexpected padded hit for {miss}");
     }
+}
+
+#[test]
+fn constant_time_scope_and_div_lint() {
+    let rule = Rule::ConstantTime;
+    let only = RuleSet::only(&[rule]);
+    assert_eq!(rule.name(), "constant-time");
+    assert_eq!(Rule::from_name("constant-time"), Some(rule));
+    assert_eq!(rule.lint(), Some("constant_time"));
+    assert_eq!(Rule::from_lint("constant_time"), Some(rule));
+    assert_eq!(Template::ConstantTimeDiv.rule(), rule);
+
+    // 1. `#![blaze::constant_time]` parses in RootMarks, joins, activates the rule, and updates keys.
+    let marks = RootMarks::read("// header\n#![no_std]\n#![blaze::constant_time]\n");
+    assert!(marks.no_std && marks.constant_time && !marks.sans_io);
+    assert_ne!(marks.key(), RootMarks::read("#![no_std]\n").key());
+    assert!(marks.rules(Step::Rust.rules()).runs(Rule::ConstantTime));
+    assert!(RootMarks::NONE.inherited().under(marks).constant_time);
+    let ct_scope = marks.scope(FILE);
+    assert!(ct_scope.constant_time);
+    assert_ne!(ct_scope.key(), FILE.key());
+    assert_eq!(ct_scope.key() ^ FILE.key(), 1 << 43);
+
+    // 2. Flags `/`, `/=`, `%`, `%=` inside a constant-time scope.
+    assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { a / b }", ct_scope), [("constant-time-div", "/")]);
+    assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { a % b }", ct_scope), [("constant-time-div", "%")]);
+    assert_eq!(
+        found(&only, "fn f(mut a: u32, b: u32) -> u32 { a /= b; a %= b; a }", ct_scope),
+        [("constant-time-div", "/="), ("constant-time-div", "%=")]
+    );
+
+    // 3. Item-level `#[blaze::constant_time]` enables the rule on that item only.
+    assert_eq!(
+        found(&only, "#[blaze::constant_time]\nfn f(a: u32) -> u32 { a / 3329 }\nfn g(a: u32) -> u32 { a / 3329 }", FILE),
+        [("constant-time-div", "/")]
+    );
+    // Inline `#![blaze::constant_time]` inside a module covers that module only.
+    assert_eq!(
+        found(&only, "mod ct {\n    #![blaze::constant_time]\n    fn f(a: u32) -> u32 { a % 3329 }\n}\nfn pub_fn(a: u32) -> u32 { a % 3329 }", FILE),
+        [("constant-time-div", "%")]
+    );
+
+    // 4. Explicit `#[expect(blaze::constant_time, reason = "..")]` suppresses, bare `#[expect]` does not.
+    let none_vec = StdVec::<(&str, &str)>::new();
+    assert_eq!(
+        found(&only, "fn f(n: usize) -> usize {\n    #[expect(blaze::constant_time, reason = \"public slice len\")]\n    let q = n / 8;\n    q\n}", ct_scope),
+        none_vec
+    );
+    assert_eq!(
+        found(&only, "fn f(n: usize) -> usize {\n    #[expect(blaze::constant_time)]\n    let q = n / 8;\n    q\n}", ct_scope),
+        [("constant-time-div", "/")]
+    );
+
+    // 5. Branchless bitwise/mul/Barrett arithmetic, comments, string literals, and outside-CT division stay silent.
+    for clean in [
+        "fn barrett(a: u32) -> u32 { let t = ((a as u64).wrapping_mul(20_159) >> 26) as u32; a.wrapping_sub(t.wrapping_mul(3329)) }",
+        "fn ct_select(mask: u64, a: u64, b: u64) -> u64 { (a & mask) | (b & !mask) }",
+        "fn with_comment(a: u32) -> u32 {\n    // a / 3329 and a % 3329 are avoided via Barrett\n    a ^ 1\n}",
+        "fn with_str() -> &'static str { \"a / b % c\" }",
+    ] {
+        assert_eq!(found(&only, clean, ct_scope), none_vec, "constant-time fired on {clean:?}");
+    }
+    assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { (a / b) + (a % b) }", FILE), none_vec);
+
+    // 6. Child scopes inherit `constant_time` from `#![blaze::constant_time]` and `#[blaze::constant_time]`.
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "mod m {\n    fn g() {}\n}";
+    let start = text.find("fn g").map_or(0, |at| at as u32);
+    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let mut out = Findings::new_in(alloc);
+    let linted = lint(&only, &Unit { text, holes: &holes, scope: ct_scope }, alloc, &mut out)
+        .expect("lint ct_scope parent");
+    assert_eq!(linted.children.len(), 1);
+    assert!(linted.children[0].constant_time, "child scope must inherit constant_time");
+
+    // 7. Diagnostic message mentions KyberSlash and Barrett multiplication.
+    out.clear();
+    let div_src = "fn f(a: u32) -> u32 { a / 3329 }";
+    let _ = lint(&only, &Unit { text: div_src, holes: &[], scope: ct_scope }, alloc, &mut out)
+        .expect("lint div_src");
+    assert_eq!(out.list.len(), 1);
+    let mut msg = OwnString::new_in(alloc);
+    show_message(&only, div_src, &out, &out.list[0], &mut msg);
+    assert!(msg.as_str().contains("KyberSlash"), "unexpected message: {}", msg.as_str());
+    assert!(msg.as_str().contains("Barrett"), "unexpected message: {}", msg.as_str());
 }

@@ -236,6 +236,8 @@ pub struct Scratch<'a> {
     fix_buf: AVec<'a, u8>,
     regions: AVec<'a, TestRegion>,
     reasons: AVec<'a, Span>,
+    ct_regions: AVec<'a, Span>,
+    ct_expects: AVec<'a, Span>,
     frames: AVec<'a, Frame>,
     bodies: AVec<'a, u32>,
     fns: AVec<'a, FnRec>,
@@ -252,6 +254,8 @@ impl<'a> Scratch<'a> {
             fix_buf: AVec::new_in(alloc),
             regions: AVec::new_in(alloc),
             reasons: AVec::new_in(alloc),
+            ct_regions: AVec::new_in(alloc),
+            ct_expects: AVec::new_in(alloc),
             frames: AVec::new_in(alloc),
             bodies: AVec::new_in(alloc),
             fns: AVec::new_in(alloc),
@@ -266,6 +270,8 @@ impl<'a> Scratch<'a> {
         self.fix_buf.clear();
         self.regions.clear();
         self.reasons.clear();
+        self.ct_regions.clear();
+        self.ct_expects.clear();
         self.frames.clear();
         self.bodies.clear();
         self.fns.clear();
@@ -317,6 +323,8 @@ pub(crate) fn run_with<'a>(
         fix_buf: &mut scratch.fix_buf,
         regions: &mut scratch.regions,
         reasons: &mut scratch.reasons,
+        ct_regions: &mut scratch.ct_regions,
+        ct_expects: &mut scratch.ct_expects,
         frames: &mut scratch.frames,
         bodies: &mut scratch.bodies,
         fns: &mut scratch.fns,
@@ -390,6 +398,8 @@ pub(crate) fn run_file_imports<'a>(
         fix_buf: &mut scratch.fix_buf,
         regions: &mut scratch.regions,
         reasons: &mut scratch.reasons,
+        ct_regions: &mut scratch.ct_regions,
+        ct_expects: &mut scratch.ct_expects,
         frames: &mut scratch.frames,
         bodies: &mut scratch.bodies,
         fns: &mut scratch.fns,
@@ -443,6 +453,10 @@ pub(crate) struct Pass<'u, 's, 'a> {
     /// What each `#[blaze::lock_exception(..)]` covers (D179): the statement, field, `static`,
     /// `const` or item after it ([`Pass::reason_end`]).
     reasons: &'s mut AVec<'a, Span>,
+    /// What each `#[blaze::constant_time]` / `#![blaze::constant_time]` covers.
+    ct_regions: &'s mut AVec<'a, Span>,
+    /// What each `#[expect(blaze::constant_time, reason = "..")]` covers.
+    ct_expects: &'s mut AVec<'a, Span>,
     frames: &'s mut AVec<'a, Frame>,
     /// The functions whose bodies are open, innermost last (indices of `fns`).
     bodies: &'s mut AVec<'a, u32>,
@@ -938,6 +952,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
+                K::P(b'/' | b'%') => {
+                    if self.rules.runs(Rule::ConstantTime)
+                        && (self.scope.constant_time || self.in_ct_region(t.start))
+                    {
+                        self.cost.add(Rule::ConstantTime);
+                        self.constant_time_div(i, t);
+                    }
+                }
                 K::P(b'&') => {
                     if self.rules.runs(Rule::MutRef) {
                         self.cost.add(Rule::MutRef);
@@ -1034,6 +1056,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             in_hermetic: self.scope.in_hermetic,
             in_fmt_impl: self.scope.in_fmt_impl,
             marks: self.scope.marks,
+            constant_time: self.scope.constant_time || self.in_ct_region(t.start),
             context,
         };
         self.children.push(scope);
@@ -1456,6 +1479,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// an `allow` or `expect` of `blaze::implicit_allocator` is allocs.rs's `expect`.
     fn attribute(&mut self, i: usize, t: Tok) {
         let pos = t.start as usize;
+        if self.constant_time_attr(i, t) {
+            return;
+        }
         if self.rules.runs(Rule::LockWithoutReason) && self.lock_exception(i, t) {
             return;
         }
@@ -3068,6 +3094,159 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Byte `pos` is in what a `lock_exception` of this item covers.
     fn reasoned(&self, pos: u32) -> bool {
         self.reasons.iter().any(|span| span.start <= pos && pos < span.end)
+    }
+
+    // ---- constant-time ------------------------------------------------------------------
+
+    /// Byte `pos` is inside a `#[blaze::constant_time]` / `#![blaze::constant_time]` region.
+    fn in_ct_region(&self, pos: u32) -> bool {
+        self.ct_regions.iter().any(|span| span.start <= pos && pos < span.end)
+    }
+
+    /// Byte `pos` is covered by a valid `#[expect(blaze::constant_time, reason = "..")]`.
+    fn in_ct_expect(&self, pos: u32) -> bool {
+        self.ct_expects.iter().any(|span| span.start <= pos && pos < span.end)
+    }
+
+    /// Skips stacked outer attributes `#[...]` starting at token `from`, returning the first
+    /// token after them.
+    fn skip_outer_attrs(&self, mut from: usize) -> usize {
+        // Bounded: each turn consumes at least one `[..]` attribute group.
+        while matches!(self.tok(from), Some(h) if h.k == K::P(b'#'))
+            && matches!(self.tok(from + 1), Some(b) if b.k == K::P(b'['))
+        {
+            let Some(close) = self.closing(from + 1) else { break };
+            from = close + 1;
+        }
+        from
+    }
+
+    /// The end byte of the innermost `{ ... }` block enclosing token `from`, or the end of the
+    /// unit's text when at top level.
+    fn enclosing_block_end(&self, from: usize) -> u32 {
+        let mut depth = 0usize;
+        let mut j = from;
+        // Bounded: one turn per token to the end of `self.toks`.
+        while let Some(tok) = self.tok(j) {
+            match tok.k {
+                K::P(b'{') => depth += 1,
+                K::P(b'}') => {
+                    if depth == 0 {
+                        return tok.end;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        u32::try_from(self.text.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Recognizes `#[blaze::constant_time]`, `#![blaze::constant_time]`, and
+    /// `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
+    fn constant_time_attr(&mut self, i: usize, t: Tok) -> bool {
+        let (inner, open_bracket) = match (self.tok(i + 1), self.tok(i + 2)) {
+            (Some(b), _) if b.k == K::P(b'[') => (false, i + 1),
+            (Some(bang), Some(b)) if bang.k == K::P(b'!') && b.k == K::P(b'[') => (true, i + 2),
+            _ => return false,
+        };
+        let head = open_bracket + 1;
+        // `#[blaze::constant_time]` / `#![blaze::constant_time]`.
+        if self.is_word(self.tok(head), "blaze")
+            && self.colons_at(head + 1)
+            && self.is_word(self.tok(head + 3), "constant_time")
+            && matches!(self.tok(head + 4), Some(c) if c.k == K::P(b']'))
+        {
+            let after = head + 5;
+            let end = if inner {
+                self.enclosing_block_end(after)
+            } else {
+                let target = self.skip_outer_attrs(after);
+                self.reason_end(target)
+            };
+            self.ct_regions.push(Span::new(t.start, end));
+            return true;
+        }
+        // `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
+        if self.rules.runs(Rule::ConstantTime)
+            && self.is_word(self.tok(head), "expect")
+            && matches!(self.tok(head + 1), Some(p) if p.k == K::P(b'('))
+        {
+            let Some(close_paren) = self.closing(head + 1) else { return false };
+            if !matches!(self.tok(close_paren + 1), Some(c) if c.k == K::P(b']')) {
+                return false;
+            }
+            if !self.ct_expect_well_formed(head + 1, close_paren) {
+                return false;
+            }
+            let after = close_paren + 2;
+            let end = if inner {
+                self.enclosing_block_end(after)
+            } else {
+                let target = self.skip_outer_attrs(after);
+                self.reason_end(target)
+            };
+            self.ct_expects.push(Span::new(t.start, end));
+            return true;
+        }
+        false
+    }
+
+    /// True iff tokens strictly between `open` (`(`) and `close` (`)`) name `blaze::constant_time`
+    /// and include a non-empty `reason = "<text>"` at depth 1.
+    fn ct_expect_well_formed(&self, open: usize, close: usize) -> bool {
+        let mut has_lint = false;
+        let mut has_reason = false;
+        let mut depth = 0usize;
+        let mut j = open + 1;
+        // Bounded: each turn advances `j` by at least one token up to `close`.
+        while j < close {
+            let Some(tok) = self.tok(j) else { break };
+            match tok.k {
+                K::P(b'(' | b'[' | b'{') => {
+                    depth += 1;
+                    j += 1;
+                }
+                K::P(b')' | b']' | b'}') => {
+                    depth = depth.saturating_sub(1);
+                    j += 1;
+                }
+                K::Ident if depth == 0 => {
+                    let w = self.str_of(tok);
+                    if w == "blaze"
+                        && self.colons_at(j + 1)
+                        && self.is_word(self.tok(j + 3), "constant_time")
+                    {
+                        has_lint = true;
+                        j += 4;
+                    } else if w == "reason"
+                        && matches!(self.tok(j + 1), Some(eq) if eq.k == K::P(b'='))
+                        && matches!(self.tok(j + 2), Some(lit) if lit.k == K::Lit && says_something(self.str_of(lit)))
+                    {
+                        has_reason = true;
+                        j += 3;
+                    } else {
+                        j += 1;
+                    }
+                }
+                _ => j += 1,
+            }
+        }
+        has_lint && has_reason
+    }
+
+    /// In a constant-time scope, flags `/` (`/=`) and `%` (`%=`) as variable-latency timing
+    /// hazards unless suppressed by `#[expect(blaze::constant_time, reason = "..")]`.
+    fn constant_time_div(&mut self, i: usize, t: Tok) {
+        if self.in_use || self.in_ct_expect(t.start) {
+            return;
+        }
+        let end = match self.tok(i + 1) {
+            Some(next) if next.k == K::P(b'=') && next.start == t.end => next.end,
+            _ => t.end,
+        };
+        self.push(Template::ConstantTimeDiv, t.start, end, None);
     }
 
     /// A word of [`LOCK_TYPES`]: `Type::ctor` (a turbofish between allowed, `Lock::<T>::new`)

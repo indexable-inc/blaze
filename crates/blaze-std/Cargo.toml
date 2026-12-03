@@ -72,9 +72,9 @@ blaze-sha1.workspace = true
 blaze-spin.workspace = true
 # Pure `#![no_std]` leaf battery crates re-exported under `bstd::*` (zero third-party deps):
 # `bstd::base64`, `bstd::toml`, `bstd::semver`, `bstd::tar`, `bstd::search`, `bstd::bitflags`,
-# `bstd::tab`, `bstd::crypto::ed25519`, `bstd::digest::sha512`, `bstd::glob`, `bstd::unicode`,
-# `bstd::math`, `bstd::units`, `bstd::int`, `bstd::h2`, `bstd::columns`, `bstd::arrow`,
-# `bstd::sort` (`blaze-sort` + `blaze-radix`), `bstd::hex`, and `bstd::compress` /
+# `bstd::tab`, `bstd::crypto::ed25519`, `bstd::crypto::pqc`, `bstd::digest::sha512`, `bstd::digest::sha3_256`,
+# `bstd::glob`, `bstd::unicode`, `bstd::math`, `bstd::units`, `bstd::int`, `bstd::h2`, `bstd::columns`,
+# `bstd::arrow`, `bstd::sort` (`blaze-sort` + `blaze-radix`), `bstd::hex`, and `bstd::compress` /
 # `bstd::digest::{Crc32, Adler32}`.
 blaze-arrow-ipc.workspace = true
 blaze-base64.workspace = true
@@ -86,6 +86,7 @@ blaze-columns.workspace = true
 blaze-deflate.workspace = true
 blaze-ecs.workspace = true
 blaze-ed25519.workspace = true
+blaze-pqc.workspace = true
 blaze-glob.workspace = true
 blaze-h2.workspace = true
 blaze-int.workspace = true

@@ -20,13 +20,13 @@ and execution at the hardware's floor.
   Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
   ALL crates `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
   `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
-- **Autonomy (LLM era = infinite time):** Act agentically end-to-end without pausing to ask for
-  permission — note any tradeoff briefly and proceed directly with the true SOTA end-state, stopping
-  only for truly irreversible or security/billing-boundary decisions. Graduate proven PoC primitives
-  into `bstd`; on suboptimal, WET, or drifted code, diagnose **why**, fix at the highest rung
-  (**language/`#[comptime]` or `bstd` primitive -> closed/proof type -> compiler lint/ratchet ->
-  skill/rule**), sweep the class, verify (DST/oracle/smoke), and admin-merge unprompted. Show
-  `Effort`/`Impact` bars.
+- **Autonomy (LLM era = infinite time):** Never pause for permission or option-picking: whenever
+  criticism, benchmark gaps, or follow-up fixes surface (from user or dogfooding), note tradeoffs
+  briefly and immediately execute ALL best long-term SOTA fixes in parallel subagents across
+  disjoint areas, verify (DST/oracle/smoke), and admin-merge (stop only for irreversible or
+  security/billing boundaries). Graduate proven PoCs to `bstd`; on suboptimal/WET/drifted code,
+  diagnose **why**, fix at the highest rung (**language/`#[comptime]` or `bstd` -> closed/proof type
+  -> lint/ratchet -> skill/rule**), and sweep the class. Show `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).

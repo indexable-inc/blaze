@@ -1,0 +1,27 @@
+[package]
+name = "blaze-pqc"
+description = "Pure no_std, zero-unsafe, sans-IO post-quantum and hybrid cryptography for blaze: FIPS 202 (SHA-3 / SHAKE), RFC 7748 (X25519), FIPS 203 (ML-KEM-768 / ML-KEM-1024), FIPS 205 (SLH-DSA-SHAKE-128s), X-Wing hybrid KEM, PSK defense-in-depth, hybrid Ed25519 + SLH-DSA verification, and an optional rustls post-quantum CryptoProvider"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-ed25519.workspace = true
+blaze-sha256.workspace = true
+rustls = { workspace = true, optional = true }
+
+[features]
+default = []
+rustls = ["dep:rustls"]
+
+[lints]
+workspace = true
