@@ -1,6 +1,6 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, and a speed PR quotes before and after from the spans. Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, adding tracing, or making a speed claim."
+description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, before tuning you first question whether the underlying architecture/primitives are fundamentally wrong and replace them when a better design hits a lower floor, and a speed PR quotes before and after from the spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, adding tracing, or making a speed claim."
 ---
 
 # Performance and tracing
@@ -13,23 +13,30 @@ Anything slow is a P0 until a span names it, and anything large until the profil
 (bytes by allocator tag, each task's peak, the allocation samples); the trace comes before the fix.
 Whenever anything seems slower than it should be or you are unsure why work is taking long,
 immediately spin up a subagent to sample/trace it and fix the root cause from first principles
-rather than waiting blindly or accepting slowness. Every command writes that profile through the one
-allocator, bstd's one telemetry report (`Report`, `crates/blaze-std/src/telemetry.rs`, end-state.md
-D178) and the command's `.blaze/profile.txt`: a new command, path or task kind that writes none is
-itself the P0, fixed before its numbers are discussed, and it gets no second accounting or summary
-line computed apart from the profile. Every stretch of worker time sits under a span (`cx.span`, or
-blaze-trace's `info_span!(target: "blaze", ...)`) that names the work: the macro path for a
-proc-macro expansion, the package, version and target kind for a unit, the query and key, the
-creator of a scope being waited on. Its own use (time, instructions, allocations, waits) is filled,
-so the report (`--stats`) says which item took the time and whether it was busy or waiting. A
-sampler stack or a guess from a log is a lead. Whenever proposing or reporting an algorithmic
-runtime or memory improvement, state what was wrong in the old algorithm (e.g. `O(N^2)` rescan,
-dense matrix over a sparse graph, or repeated per-instance work) and the exact replacement
-algorithm/data structure and its complexity alongside the before and after spans. **Always label
-cache state explicitly:** every reported timing, build, test run, or benchmark MUST state whether it
-is **cold** (fresh store/target), **warm no-op**, or **incremental** (naming what was edited), never
-an unlabeled bare duration. Every throughput or latency number reported (a benchmark, a commit, a
-PR, a reply) also names its core count and is stated per core (`MB/s/core`, `GB/s/core`,
+rather than waiting blindly or accepting slowness. **Question the architecture before tuning:** once
+the trace shows where time or memory goes, STOP before micro-optimizing the existing hot path and
+explicitly ask whether the underlying approach or primitives are fundamentally wrong (`sota-first`):
+state specifically what better architecture or primitives reach a fundamentally higher ceiling or
+lower hardware floor — across lint/checker primitives, incremental caching/indexing vs brute-force
+scans, and startup/IPC/execution pipelines — and replace the flawed architecture rather than
+polishing it. Every command writes that profile through the one allocator, bstd's one telemetry
+report (`Report`, `crates/blaze-std/src/telemetry.rs`, end-state.md D178) and the command's
+`.blaze/profile.txt`: a new command, path or task kind that writes none is itself the P0, fixed
+before its numbers are discussed, and it gets no second accounting or summary line computed apart
+from the profile. Every stretch of worker time sits under a span (`cx.span`, or blaze-trace's
+`info_span!(target: "blaze", ...)`) that names the work: the macro path for a proc-macro expansion,
+the package, version and target kind for a unit, the query and key, the creator of a scope being
+waited on. Its own use (time, instructions, allocations, waits) is filled, so the report (`--stats`)
+says which item took the time and whether it was busy or waiting. A sampler stack or a guess from a
+log is a lead. Whenever proposing or reporting an architectural, algorithmic, or memory improvement,
+state what was fundamentally wrong in the old design/primitives or algorithm (e.g. wrong primitive
+class, `O(N^2)` rescan, brute-force full-tree scan, repeated process/IPC hops, dense matrix over a
+sparse graph, or repeated per-instance work) and the exact replacement
+architecture/primitives/algorithm and its complexity alongside the before and after spans. **Always
+label cache state explicitly:** every reported timing, build, test run, or benchmark MUST state
+whether it is **cold** (fresh store/target), **warm no-op**, or **incremental** (naming what was
+edited), never an unlabeled bare duration. Every throughput or latency number reported (a benchmark,
+a commit, a PR, a reply) also names its core count and is stated per core (`MB/s/core`, `GB/s/core`,
 `ops/s/core`, `ns/op/core`); an aggregate shows both (`38.7 GB/s across 18 cores = 2.15 GB/s/core`),
 never a bare `MB/s` that hides whether the run was 1 core or 18.
 

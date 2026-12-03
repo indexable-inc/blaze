@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -184,15 +184,30 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 
 ## sota-first (rule 62)
 
-**LLM era = infinite engineering time — ALWAYS build the true SOTA end-state, even if
-unconventional** — never reject rewriting dependencies, frontends, or whole layers cleanly in
-`#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental workarounds when
-the end-design is cleaner. Target the **latest specs, hardware features, and OS/API versions**
-(e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, C23, LLVM 23, modern `io_uring`) rather than
-legacy 2023/2024 baselines unless an explicit compatibility floor is required. You own and may
-modify **ANY layer we vertically control** (language, type system, `bstd`, MIR/LIR, ABI, JIT/SOTA,
-runtime, builder, CLI/REPL/MCP; `own-the-language`), and you **dogfood in apps/PoCs and graduate
-every proven general primitive straight into `bstd`** (`one-concept-one-home`). Whenever
+**Architecture-first before ANY optimization (avoid *micro-optimizing a flawed design*):** Whenever
+tasked with optimizing or speeding up anything — or whenever a profile shows unexpected cost — STOP
+before tuning the existing implementation and explicitly ask: *"Is the underlying approach, data
+model, or set of primitives fundamentally wrong?"* State specifically what better architecture or
+primitives reach a fundamentally higher ceiling or lower hardware floor, and replace the flawed
+architecture outright in one sweep (`whole-ports`, `own-the-language`) instead of polishing a broken
+one. This applies across every subsystem class: (a) **lint/checker primitives** — replacing ad-hoc
+regex/text or per-file AST rescans with a single incremental semantic/Datalog/comptime-typed pass or
+making the invariant structural in the type system; (b) **incremental caching & indexing vs
+brute-force scans** — replacing full-tree walks, crate-wide revalidation, or `O(N)`/`O(N^2)` linear
+scans with item-grained content-addressed records, inverted indexes, and SoA packed tables
+(`incremental-first`, `granular-caching`); and (c) **startup, IPC, and execution pipelines** —
+replacing repeated process spawns, redundant deserialization/copy hops, or heavy runtime/VM
+indirections with zero-copy `mmap` records, direct in-process native/JIT execution, or batched
+sans-IO protocols. Never settle for squeezing 20% out of an approach whose ceiling is 10x–100x worse
+than the right primitives. **LLM era = infinite engineering time — ALWAYS build the true SOTA
+end-state, even if unconventional** — never reject rewriting dependencies, frontends, or whole
+layers cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental
+workarounds when the end-design is cleaner. Target the **latest specs, hardware features, and OS/API
+versions** (e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, C23, LLVM 23, modern `io_uring`)
+rather than legacy 2023/2024 baselines unless an explicit compatibility floor is required. You own
+and may modify **ANY layer we vertically control** (language, type system, `bstd`, MIR/LIR, ABI,
+JIT/SOTA, runtime, builder, CLI/REPL/MCP; `own-the-language`), and you **dogfood in apps/PoCs and
+graduate every proven general primitive straight into `bstd`** (`one-concept-one-home`). Whenever
 measurement, profiling, or architectural analysis shows an objective improvement with no contested
 tradeoff, **immediately implement the full SOTA design, verify with proof/DST/oracles/smoke, and
 admin-merge via PR without waiting to ask.** Whenever comparing or ranking options or work items,
