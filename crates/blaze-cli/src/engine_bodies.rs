@@ -3592,7 +3592,11 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
     let one = outlined.get(file as usize).ok_or(LabelLost::NoOutline { file })?;
     let path = core::str::from_utf8(&one.path).map_err(|_| LabelLost::NotText)?;
     let mut bytes = bstd::mem::Bytes::new_in(frame, "a source file whose refused bodies are named");
-    root.read_all(cx, &bstd::path::Path::new(path).map_err(LabelLost::Path)?, &mut bytes).map_err(LabelLost::Read)?;
+    crate::sweep::read_checkout_file(cx, root, path, &mut bytes).map_err(|err| match err {
+        crate::work::Unread::Path(error) => LabelLost::Path(error),
+        crate::work::Unread::Fs(error) => LabelLost::Read(error),
+        crate::work::Unread::Text(_) | crate::work::Unread::Changed => LabelLost::NotText,
+    })?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
     let edition = blaze_surface::Edition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
     let erased = blaze_own::Erased::new(frame);
@@ -12227,7 +12231,10 @@ fn left_found<'s>(
     scratch: &'s Frame,
 ) -> BodyFinding<'s> {
     fn cut(path: &str) -> &str {
-        path.strip_prefix("/0/").unwrap_or(path)
+        match path.trim_end_matches('/') {
+            "/0" => ".",
+            trimmed => trimmed.strip_prefix("/0/").unwrap_or(path),
+        }
     }
     let mut message: Vec<u8, &'s Frame> = Vec::new_in(scratch);
     let (before, after): (&[u8], &[u8]) = match shape {

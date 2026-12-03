@@ -434,7 +434,8 @@ pub(crate) fn made<'a>(read: &CheckoutRead, by: Name, tools: &Tools, alloc: Shar
 /// handed (`bytes`), as the sandbox digests a file ([`script_sandbox::file_answer`]), [`NONE`]
 /// when it had nothing. `None`: the path is no checkout-relative one, so no cell names it.
 pub(crate) fn file_read(path: &str, bytes: Option<&[u8]>) -> Option<(Name, ContentId)> {
-    (relative(path) && !path.is_empty()).then(|| (cell_name(ReadKind::File, path), bytes.map_or(NONE, script_sandbox::file_answer)))
+    ((relative(path) || crate::sweep::split_above(path).is_some()) && !path.is_empty())
+        .then(|| (cell_name(ReadKind::File, path), bytes.map_or(NONE, script_sandbox::file_answer)))
 }
 
 /// Pushes onto `out` the leaf rows of the checkout reads the answer still reads: each followed
@@ -540,7 +541,7 @@ pub(crate) fn now(
     }
     let meta = match path.is_empty() {
         true => None,
-        false => root.stat(cx, &Path::new(path)?)?,
+        false => crate::sweep::stat_checkout_entry(cx, root, path)?,
     };
     let is_dir = path.is_empty() || meta.as_ref().is_some_and(|meta| meta.dir);
     if !path.is_empty() && meta.is_none() {
@@ -563,9 +564,9 @@ pub(crate) fn now(
         (_, Some(id)) => Ok((0, stamp, id)),
         (ReadKind::File, None) => {
             let mut bytes = Bytes::new_in(frame, "a file a build script read");
-            match root.read_all(cx, &Path::new(path)?, &mut bytes) {
+            match crate::sweep::read_checkout_file(cx, root, path, &mut bytes) {
                 Ok(_) => Ok((0, stamp, script_sandbox::file_answer(bytes.as_slice()))),
-                Err(error) if error.kind == bstd::fs::FsKind::NotFound => Ok((0, None, NONE)),
+                Err(crate::work::Unread::Fs(error)) if error.kind == bstd::fs::FsKind::NotFound => Ok((0, None, NONE)),
                 Err(error) => Err(error.into()),
             }
         }

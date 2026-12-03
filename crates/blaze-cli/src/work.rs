@@ -841,7 +841,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             return Ok(Ok(made));
         }
         let mut bytes = Bytes::new_in(scratch, "an included data file");
-        root.read_all(cx, &Path::new(slot)?, &mut bytes)?;
+        crate::sweep::read_checkout_file(cx, root, slot, &mut bytes)?;
         made.out = crate::data_include::data_out(bytes.as_slice());
         return Ok(Ok(made));
     }
@@ -859,7 +859,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             let real = crate::sweep::real_path(slot, flags, scratch);
             let path = core::str::from_utf8(&real).map_err(|_| Unread::Text("a path is not UTF-8"))?;
             let mut bytes = Bytes::new_in(scratch, "a source file");
-            root.read_all(cx, &Path::new(path)?, &mut bytes)?;
+            crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
             let text = match verified_text(job, bytes.as_slice()) {
                 Ok(text) if u32::try_from(text.len()).is_ok() => text,
                 Ok(_) => return Ok(Ok(not_text(job.name, held, "a source file past 4 GiB"))),
@@ -927,7 +927,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             for found in crate::data_include::data_includes(text, scratch).iter() {
                 let mut child = Vec::new_in(scratch);
                 child.extend_from_slice(dir.as_bytes());
-                if path_literal(found.literal, scratch).and_then(|rel| join(&mut child, &rel)).is_err() {
+                if path_literal(found.literal, scratch).and_then(|rel| join_allow_above(&mut child, &rel)).is_err() {
                     continue;
                 }
                 let name = Name::file(&child);
@@ -1432,11 +1432,14 @@ fn included_file<'f>(path: &str, call: &str, input: &str, frame: &'f Frame) -> O
     if !(literal.starts_with('"') || literal.starts_with("r\"") || literal.starts_with("r#")) {
         return None;
     }
-    const REFUSED: &str = "an `include!` whose literal blaze does not read: an escape past `\\n`, an absolute path, or one that climbs out of the checkout";
     let dir = path.rfind('/').map_or("", |at| &path[..at]);
     let mut out = Vec::new_in(frame);
     out.extend_from_slice(dir.as_bytes());
-    Some(path_literal(literal, frame).and_then(|rel| join(&mut out, &rel)).map(|()| out).map_err(|_| REFUSED))
+    // Issue #1638: relative paths climbing above the workspace root normalize canonically
+    // (`../../far/code.rs`) and are outlined as parts; literals we cannot place statically
+    // (absolute paths, unsupported escapes, bare `..` chains) return `None` so this file still
+    // outlines cleanly and expansion diagnoses the `include!` at its call site.
+    path_literal(literal, frame).and_then(|rel| join_allow_above(&mut out, &rel)).ok().map(|()| Ok(out))
 }
 
 /// A `#[path]` string literal's value: `"..."` with its escapes, or a raw `r#"..."#`.
@@ -1494,6 +1497,47 @@ fn join(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
                 out.extend_from_slice(part);
             }
         }
+    }
+    Ok(())
+}
+
+/// `rel` joined onto `out` (which may itself begin with leading `..` segments when inside an
+/// included file above the checkout root), normalizing `.` and `..` lexically and preserving
+/// leading `..` segments that climb above the checkout root (issue #1638). Refuses absolute
+/// paths and paths that leave no filename beneath the reached ancestor.
+fn join_allow_above(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
+    if rel.first() == Some(&b'/') {
+        return Err("an absolute include path");
+    }
+    let frame = *out.allocator();
+    let mut up: usize = 0;
+    let mut segs: Vec<Vec<u8, &Frame>, &Frame> = Vec::new_in(frame);
+    for part in out.as_slice().split(|b| *b == b'/').chain(rel.split(|b| *b == b'/')) {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                if segs.pop().is_none() {
+                    up = up.checked_add(1).ok_or("include path climbs too far")?;
+                }
+            }
+            part => segs.push(Vec::from_slice_in(part, frame)),
+        }
+    }
+    if segs.is_empty() || up > usize::from(u8::MAX) {
+        return Err("include path names no file");
+    }
+    out.clear();
+    for _ in 0..up {
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(b"..");
+    }
+    for seg in segs.iter() {
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(seg.as_slice());
     }
     Ok(())
 }

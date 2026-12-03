@@ -209,17 +209,17 @@ pub(crate) enum CachedCheckout {
 
 impl CachedCheckout {
     fn load(cx: &Cx, root: &Dir<ReadWrite>, inner: &str, alloc: blaze_own::SharedAlloc<'static>) -> CachedCheckout {
-        if inner.split('/').any(|part| part == ".." || part == ".") {
+        if crate::sweep::split_above(inner).is_none() && inner.split('/').any(|part| part == ".." || part == ".") {
             return CachedCheckout::Absent;
         }
-        let Ok(at) = Path::new(inner) else {
-            return CachedCheckout::Absent;
-        };
         let mut raw = bstd::mem::Bytes::new_in(cx.frame(), "checkout file cache");
-        if let Err(error) = root.read_all(cx, &at, &mut raw) {
-            return match error.kind {
-                bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory => CachedCheckout::Absent,
-                _ => CachedCheckout::FsError(error),
+        if let Err(error) = crate::sweep::read_checkout_file(cx, root, inner, &mut raw) {
+            return match error {
+                crate::work::Unread::Path(_) | crate::work::Unread::Text(_) | crate::work::Unread::Changed => CachedCheckout::Absent,
+                crate::work::Unread::Fs(error) => match error.kind {
+                    bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory => CachedCheckout::Absent,
+                    _ => CachedCheckout::FsError(error),
+                },
             };
         }
         let slice = raw.as_slice();

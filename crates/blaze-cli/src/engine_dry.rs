@@ -474,7 +474,7 @@ impl<'d, 'a> Dry<'d, 'a> {
     fn name_rows(&self, text: &mut blaze_own::String<&Frame>, path: &str, parts: &[blaze_drive::Part], entering: &[(Name, Woken)]) -> Result<(), CliError> {
         const SHOWN: usize = 40;
         let mut bytes = Bytes::new_in(self.frame, "the edited file, for the report's names");
-        self.root.read_all(self.cx, &Path::new(path)?, &mut bytes)?;
+        crate::sweep::read_checkout_file(self.cx, self.root, path, &mut bytes)?;
         let source = bytes.as_slice();
         for &(name, why) in entering.iter().take(SHOWN) {
             let how = match why {
