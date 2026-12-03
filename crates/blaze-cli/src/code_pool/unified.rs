@@ -57,13 +57,13 @@ pub(crate) const MAX_DEP_BZIR_ATTEMPTED: usize = 131_072;
 /// pages cost zero RSS).
 pub(crate) const UNIFIED_CATALOG_FRAME_RESERVE: usize = 64 << 20;
 
-/// Virtual reservation for a reusable per-worker `MonoWorker` bump frame (2 GiB virtual, matching
+/// Virtual reservation for a reusable per-worker `MonoWorker` bump frame (8 GiB virtual, matching
 /// `build/lto.rs::EXPORT_LTO_WORKER_FRAME`; untouched pages cost zero RSS).
-pub(crate) const UNIFIED_MONO_FRAME_RESERVE: usize = 2 << 30;
+pub(crate) const UNIFIED_MONO_FRAME_RESERVE: usize = 8 << 30;
 
 /// Virtual reservation for a reusable per-worker `prepare_built_lir_in_place` scratch frame
-/// (2 GiB virtual; untouched pages cost zero RSS).
-pub(crate) const UNIFIED_SCRATCH_FRAME_RESERVE: usize = 2 << 30;
+/// (8 GiB virtual; untouched pages cost zero RSS).
+pub(crate) const UNIFIED_SCRATCH_FRAME_RESERVE: usize = 8 << 30;
 
 /// Committed-byte trim threshold for worker scratch frames reused across functions (Rule 18).
 pub(crate) const SCRATCH_TRIM_ABOVE: usize = 32 << 20;

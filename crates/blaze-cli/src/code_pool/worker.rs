@@ -89,10 +89,10 @@ const SUITE_FRAME_HARD_RESET_AT: usize = 3 << 30;
 const SUITE_FRAME_KEEP: usize = 16 << 20;
 
 /// Virtual reservation for a Tier-1 worker's resettable per-function LIR/SOTA scratch frame.
-/// Untouched virtual pages cost zero RSS; 2 GiB matches `build/lto.rs::EXPORT_LTO_WORKER_FRAME`
+/// Untouched virtual pages cost zero RSS; 8 GiB matches `build/lto.rs::EXPORT_LTO_WORKER_FRAME`
 /// so large functions never exhaust bump space, while committed pages above `SCRATCH_TRIM_ABOVE`
 /// are trimmed back to `SCRATCH_TRIM_KEEP` after each function.
-const TIER1_LIR_SCRATCH_RESERVE: usize = 2 << 30;
+const TIER1_LIR_SCRATCH_RESERVE: usize = 8 << 30;
 
 // ---------------------------------------------------------------------------
 // THE ONE `Maker::of_start` site in `blaze-cli` (sealed via `PoolGrant`)
