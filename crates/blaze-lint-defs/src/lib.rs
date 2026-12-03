@@ -29,6 +29,7 @@
 // The crate's own collections: `LintOptions`'s flags (options.rs), left for phase 2 of the
 // bstd wave (amendment 1: the unmanaged containers).
 extern crate alloc;
+pub mod batteries;
 mod index;
 mod lints;
 mod names;

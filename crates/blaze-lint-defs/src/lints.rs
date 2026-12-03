@@ -657,4 +657,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::collect_then_iter", Warn, "detects `.collect::<...>().into_iter()` / `.collect().into_iter()` / `.collect::<...>().iter()` allocating a temporary collection only to immediately iterate it, where chaining iterator adapters directly avoids allocation")
         .externally_loaded(),
+    l("blaze::prefer_bstd_battery", Warn, "detects third-party crates.io imports and qualified paths covered by audited first-party `bstd::*` batteries (registry in `blaze_lint_defs::batteries`), guiding users and agents to drop supply-chain risk without leaving `std`")
+        .externally_loaded(),
 ];

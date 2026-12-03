@@ -156,6 +156,9 @@ struct Frame {
     /// Token index of the `{` that opened this frame, for O(1) enclosing-scope bounds via
     /// `match_pos[open_tok]`.
     open_tok: u32,
+    /// Enclosing scope's locally-bound battery names (`mod <name>` / non-battery `use ...::<name>`),
+    /// restored on leaving a module/function/impl/trait block.
+    saved_battery_bound: u128,
 }
 
 /// A function seen by the recursion rule.
@@ -450,6 +453,8 @@ pub(crate) fn run_with<'a>(
         pm_skip_until: 0,
         pb_skip_until: 0,
         nema_skip_until: 0,
+        battery_reported: 0,
+        battery_bound: 0,
     };
     pass.lex(unit.holes)?;
     pass.walk();
@@ -540,6 +545,8 @@ pub(crate) fn run_file_imports<'a>(
         pm_skip_until: 0,
         pb_skip_until: 0,
         nema_skip_until: 0,
+        battery_reported: 0,
+        battery_bound: 0,
     };
     pass.lex(&[])?;
     if (pass.saw & SAW_USE) != 0 {
@@ -611,6 +618,8 @@ pub(crate) struct Pass<'u, 's, 'a> {
     pm_skip_until: usize,
     pb_skip_until: usize,
     nema_skip_until: usize,
+    battery_reported: u128,
+    battery_bound: u128,
 }
 
 /// Lightweight streaming state kept across `lex_run` gaps between holes to populate `Tok::wf`
@@ -1280,6 +1289,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && self.rules.runs(Rule::PathBySpelling)
             && !self.scope.marks.has(crate::rules::SPELLING_TABLE);
         let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
+        let run_battery = self.rules.runs(Rule::PreferBstdBattery);
         let mut seq_state: u16 = 0;
         let mut seq_skip_until: usize = 0;
         let mut std_table_at: usize = usize::MAX;
@@ -1332,10 +1342,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 K::P(b'{') => self.open_brace(i),
                 K::P(b'}') => {
-                    if let Some(frame) = self.frames.pop()
-                        && frame.block == Block::Fn
-                    {
-                        self.bodies.pop();
+                    if let Some(frame) = self.frames.pop() {
+                        if frame.block == Block::Fn {
+                            self.bodies.pop();
+                        }
+                        if matches!(
+                            frame.block,
+                            Block::Module | Block::Fn | Block::Impl | Block::TraitImpl | Block::Trait
+                        ) {
+                            self.battery_bound = frame.saved_battery_bound;
+                        }
                     }
                 }
                 K::P(b';') => {
@@ -1410,6 +1426,42 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
+                K::P(b':') if run_battery && !self.in_use => {
+                    if i >= 1 && i + 2 < n {
+                        let next_tok = self.toks[i + 1];
+                        if next_tok.k == K::P(b':') && t.end == next_tok.start {
+                            let prev = self.toks[i - 1];
+                            let rhs = self.toks[i + 2];
+                            if prev.k == K::Ident
+                                && rhs.k == K::Ident
+                                && !prev.after_colons()
+                                && !prev.after_dot()
+                                && !prev.in_attr()
+                            {
+                                let in_test = self.test_at(prev.start) != TestBits::NONE;
+                                let view = crate::rules::View {
+                                    text: self.text,
+                                    toks: &self.toks[..],
+                                    match_pos: &self.match_pos[..],
+                                    saw_allow_attr: self.saw_allow_attr,
+                                    scope: self.scope,
+                                };
+                                let mut sink = crate::rules::Sink {
+                                    cands: self.cands,
+                                    template: Template::PreferBstdBattery,
+                                };
+                                crate::rules::prefer_bstd_battery::check_qualified_at(
+                                    &view,
+                                    &mut sink,
+                                    i - 1,
+                                    in_test,
+                                    &mut self.battery_reported,
+                                    self.battery_bound,
+                                );
+                            }
+                        }
+                    }
+                }
                 K::Ident => self.on_word(i, t),
                 K::Raw => self.defining = false,
                 K::Lit => {
@@ -1458,7 +1510,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let query = block == Block::Trait && self.header_query;
         self.header = None;
         self.header_query = false;
-        self.frames.push(Frame { block, query, open_tok: open_tok as u32 });
+        self.frames.push(Frame {
+            block,
+            query,
+            open_tok: open_tok as u32,
+            saved_battery_bound: self.battery_bound,
+        });
     }
 
     /// A child item: its scope, from where it is in this item's text.
@@ -1619,6 +1676,32 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.in_use = true;
                     if !self.frames.is_empty() {
                         self.saw_inner_use = true;
+                    }
+                    if rules.runs(Rule::PreferBstdBattery)
+                        && !t.in_attr()
+                        && !t.after_dot()
+                        && !t.after_colons()
+                    {
+                        let in_test = self.test_at(t.start) != TestBits::NONE;
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink {
+                            cands: self.cands,
+                            template: Template::PreferBstdBattery,
+                        };
+                        crate::rules::prefer_bstd_battery::check_use_at(
+                            &view,
+                            &mut sink,
+                            i,
+                            in_test,
+                            &mut self.battery_reported,
+                            &mut self.battery_bound,
+                        );
                     }
                 }
                 W_AS => {
@@ -1792,9 +1875,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                W_MOD if self.sig.is_none() => {
-                    self.header_query = false;
-                    self.header = Some(Block::Module);
+                W_MOD => {
+                    if self.sig.is_none() {
+                        self.header_query = false;
+                        self.header = Some(Block::Module);
+                    }
+                    if rules.runs(Rule::PreferBstdBattery) && !t.in_attr() {
+                        let in_test = self.test_at(t.start) != TestBits::NONE;
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        crate::rules::prefer_bstd_battery::record_mod_at(
+                            &view,
+                            i,
+                            in_test,
+                            &mut self.battery_bound,
+                        );
+                    }
                 }
                 W_STRUCT => {
                     if (self.saw & SAW_CELL) != 0
@@ -1954,6 +2055,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if rules.runs(Rule::UnsafeDisallowed) {
                         self.cost.add(Rule::UnsafeDisallowed);
                         self.unsafe_disallowed_extern(i, t);
+                    }
+                    if rules.runs(Rule::PreferBstdBattery) && !t.in_attr() {
+                        let in_test = self.test_at(t.start) != TestBits::NONE;
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink {
+                            cands: self.cands,
+                            template: Template::PreferBstdBattery,
+                        };
+                        crate::rules::prefer_bstd_battery::check_extern_crate_at(
+                            &view,
+                            &mut sink,
+                            i,
+                            in_test,
+                            &mut self.battery_reported,
+                        );
                     }
                 }
                 W_LEAK if rules.runs(Rule::HeapLeak) => {
