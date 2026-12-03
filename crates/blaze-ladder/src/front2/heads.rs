@@ -1584,13 +1584,17 @@ impl FnQualifiers {
 
     fn attribute(&mut self, path: &str) {
         use super::fn_attrs::{COMPTIME, DEPRECATED_SAFE_2024, INTRINSIC, PROMOTABLE, TARGET_FEATURE};
+        if path == NON_CONST_TRAIT_METHOD_ATTR {
+            self.0 &= !Self::CONST.0;
+            return;
+        }
         self.0 |= match path {
             PROMOTABLE => tc::TypeAttrs::PROMOTABLE as u16,
             INTRINSIC => tc::TypeAttrs::INTRINSIC as u16,
             TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u16,
             COMPTIME => Self::CONST.0,
             DEPRECATED_SAFE_2024 => Self::DEPRECATED_SAFE_2024,
-            CONST_STABLE_ATTR | CONST_STABLE_INDIRECT_ATTR => Self::CONST_STABLE,
+            CONST_STABLE_ATTR | CONST_STABLE_INDIRECT_ATTR | INTRINSIC_CONST_STABLE_INDIRECT_ATTR => Self::CONST_STABLE,
             DO_NOT_CONST_CHECK_ATTR => Self::DO_NOT_CONST_CHECK,
             super::internal_symbol::ATTR => Self::INTERNAL_SYMBOL,
             _ if is_blaze_attr(path, "consumes") => Self::CONSUMES,
@@ -1688,6 +1692,8 @@ impl FnQualifiers {
 
 const CONST_STABLE_ATTR: &str = "rustc_const_stable";
 const CONST_STABLE_INDIRECT_ATTR: &str = "rustc_const_stable_indirect";
+const INTRINSIC_CONST_STABLE_INDIRECT_ATTR: &str = "rustc_intrinsic_const_stable_indirect";
+const NON_CONST_TRAIT_METHOD_ATTR: &str = "rustc_non_const_trait_method";
 const DO_NOT_CONST_CHECK_ATTR: &str = "rustc_do_not_const_check";
 const CONST_UNSTABLE_ATTR: &str = "rustc_const_unstable";
 const ALLOW_CONST_FN_UNSTABLE_ATTR: &str = "rustc_allow_const_fn_unstable";
@@ -8702,7 +8708,7 @@ impl<'n> Store<'n> {
                 }
             }
         }
-        if const_unstable.is_none() && !qualifiers.is_const_stable()
+        if const_unstable.is_none() && qualifiers.is_const() && !qualifiers.is_const_stable()
             && let Some(cu) = container_const_unstable
         {
             const_unstable = Some(cu.copy_owned());
