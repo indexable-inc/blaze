@@ -1791,6 +1791,51 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 "cannot move an `#[blaze::immovable]` value after initialization; pass `&T`, `&mut T`, or construct in place via `&out T`{suffix}"
             )
         }
+        None if d.code == tc::DiagCode::MissingCapability => {
+            let cap_name = d.name.and_then(|n| spell.get(n).ok());
+            let cap_ty = ty(d.expected);
+            match (cap_name, cap_ty) {
+                (Some(n), Some(t)) => format!(
+                    "missing `using` capability `{n}: {t}` in scope; add `using ({n}: {t})` to this function or bind one with `with ({n} = ...)` / `region`"
+                ),
+                (None, Some(t)) => format!(
+                    "missing `using` capability of type `{t}` in scope; add a `using` clause to this function or bind one with `with (...)` / `region`"
+                ),
+                (Some(n), None) => format!(
+                    "missing `using` capability `{n}` in scope; add it to this function's `using` clause or bind one with `with ({n} = ...)` / `region`"
+                ),
+                (None, None) => String::from(
+                    "missing `using` capability in scope; add a `using` clause or bind one with `with (...)` / `region`"
+                ),
+            }
+        }
+        None if d.code == tc::DiagCode::AmbiguousCapability => {
+            let cap_name = d.name.and_then(|n| spell.get(n).ok());
+            let cap_ty = ty(d.expected);
+            match (cap_name, cap_ty) {
+                (Some(n), Some(t)) => format!(
+                    "ambiguous `using` capability `{n}: {t}`: multiple bindings in scope satisfy `{t}`; disambiguate with `with ({n} = ...)` or a `T in r` region annotation"
+                ),
+                (None, Some(t)) => format!(
+                    "ambiguous `using` capability of type `{t}`: multiple bindings in scope satisfy `{t}`; disambiguate with `with (...)` or a `T in r` region annotation"
+                ),
+                _ => String::from(
+                    "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`"
+                ),
+            }
+        }
+        None if d.code == tc::DiagCode::RegionEscape => {
+            let suffix = ty(d.found).map_or_else(String::new, |t| format!(" of type `{t}`"));
+            format!(
+                "region-owned value{suffix} cannot escape its lexical `region` scope; allocate in a caller-provided region (`-> T in out using (out: ...)`) instead"
+            )
+        }
+        None if d.code == tc::DiagCode::UnknownRegion => {
+            match d.name.and_then(|n| spell.get(n).ok()) {
+                Some(n) => format!("unknown lexical region `{n}` in `in {n}` annotation"),
+                None => String::from("unknown lexical region in `in <region>` annotation"),
+            }
+        }
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
         Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {

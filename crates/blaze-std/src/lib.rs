@@ -660,6 +660,21 @@ pub mod set {
     pub use blaze_hash::FrameSet;
 }
 
+/// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers
+/// (`Vec`, `CompactVec`, `SmallVec`, `String`, `CompactString`, `SmallString`, `Box`),
+/// `Provide` / `with_alloc`, and zero-alloc `ScratchBuf` / `SliceWriter`
+/// (`docs/plan/design/using-alloc-unification.md`, Option A Wave 1).
+pub mod cap {
+    pub use blaze_own::cap::{
+        Box, CompactString, CompactVec, SmallString, SmallVec, String, StringIdx, Vec, VecIdx,
+    };
+    pub use blaze_own::{
+        Alloc, AllocFailure, Bump, BumpAlloc, DropWith, Erased, PatchSlot, Provide, ScratchBuf,
+        ScratchFull, SharedAlloc, SliceWriter, with_alloc,
+    };
+    pub use crate::mem::{Arena, Frame, FrameArena, Heap};
+}
+
 /// The arena collections under one path: data that lives in an arena borrow and holds no
 /// allocator (blaze-own's `UNMANAGED-RULES`). A method that may grow takes the arena first
 /// (`v.push(&arena, x)`, `m.insert(&arena, k, v)`); nothing frees, grows or shrinks a block
@@ -1057,7 +1072,7 @@ pub mod prelude {
             boxed::Box,
             cx::Cx,
             entry::Error,
-            mem::{Alloc, Frame, Heap, String, format_in},
+            mem::{Alloc, Frame, Heap, Provide, String, format_in},
             reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum},
             vec::Vec,
         };

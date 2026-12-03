@@ -215,6 +215,7 @@ fn data(block: *mut Block) -> *mut u8 {
 ///
 /// `#[repr(C)]` with its [`Header`] first, so a handle to it is its address ([`Headed`]):
 /// [`Frame::arena`], `Alloc::of(&frame)`, with no `Erased` around it.
+#[blaze::bump_alloc]
 #[repr(C)]
 pub struct Frame {
     /// The handles' table, made by `Header::of::<Frame>()` in `Frame::empty`, the one place a
@@ -1218,6 +1219,27 @@ unsafe impl blaze_own::BumpAlloc for Frame {}
 // `Frame::empty` (every constructor goes through it) and never written after: the field is
 // private, and no method replaces it. `Allocator`'s entries take `&Frame`, as a handle does.
 unsafe impl Headed for Frame {}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Alloc<'a>> for Frame {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Alloc<'a> {
+        blaze_own::Alloc::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, blaze_own::Bump<'a>> for Frame {
+    #[inline(always)]
+    fn provide(&'a self) -> blaze_own::Bump<'a> {
+        blaze_own::Bump::of(self)
+    }
+}
+
+impl<'a> blaze_own::Provide<'a, Arena<'a>> for Frame {
+    #[inline(always)]
+    fn provide(&'a self) -> Arena<'a> {
+        self.arena()
+    }
+}
 
 unsafe impl Allocator for Frame {
     #[inline]

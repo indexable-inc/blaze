@@ -2077,7 +2077,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
             USING_CLAUSE => {
-                let has_braces = self.has_tok(f, L_CURLY);
+                let has_empty_delim = self.has_tok(f, L_CURLY) || self.has_tok(f, L_PAREN);
                 let l = self.put_rows(f, ROW_PARAM);
                 self.done(f);
                 let parent = self.frames.last().copied();
@@ -2089,7 +2089,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 } else {
                     self.pending.truncate(f.pending as usize);
                 }
-                if l.len == 0 && has_braces {
+                if l.len == 0 && has_empty_delim {
                     self.push(V::EmptyUsing, NONE, r);
                 } else if l.len > 0 {
                     self.push_list(L::UsingParams, l, r);
