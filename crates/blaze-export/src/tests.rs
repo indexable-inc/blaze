@@ -3257,3 +3257,363 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
     export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("ELF export with nonshared stubs");
     check::elf(&out).expect("check::elf passes");
 }
+
+/// Issue #1496: Rust `#[link_section = "..."]` custom sections + linker-synthesized boundary
+/// symbols on BOTH ELF (`__start_<sec>` / `__stop_<sec>`) and Mach-O
+/// (`\x01section$start$<SEG>$<SEC>` / `\x01section$end$<SEG>$<SEC>`, with/without `\x01` or `_`),
+/// including contiguous multi-item placement, empty 0-element distributed slices (`start == end`),
+/// byte-exact determinism under shuffled inputs, real section headers, and live execution on macOS.
+#[test]
+fn linkme_distributed_slice_elf_and_macho_end_to_end() {
+    use crate::export::export_with_sections;
+    use crate::input::SectionStatic;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Two element functions (`one` returns 10, `two` returns 32) and a third (`three` returns 5).
+    const MOV_W0_10: u32 = 0x5280_0140; // mov w0, #10
+    const MOV_W0_32: u32 = 0x5280_0400; // mov w0, #32
+    const MOV_W0_5: u32 = 0x5280_00A0;  // mov w0, #5
+    let fn_one = rec(&[MOV_W0_10, RET], &[], &[]);
+    let fn_two = rec(&[MOV_W0_32, RET], &[], &[]);
+    let fn_three = rec(&[MOV_W0_5, RET], &[], &[]);
+
+    // Real arm64 `main() -> i32` that reads `SLICE_BOUNDS` (`[start, end, empty_start, empty_end]`):
+    //   stp x29, x30, [sp, #-48]!
+    //   mov x29, sp
+    //   stp x19, x20, [sp, #16]
+    //   str x21, [sp, #32]
+    //   adrp x9, SLICE_BOUNDS; ldr x9, [x9, #0]  <-- SiteKind::Load relaxed to `adrp + add`!
+    //   ldr x19, [x9, #0]     // cur = start
+    //   ldr x20, [x9, #8]     // end = stop
+    //   ldr x10, [x9, #16]    // empty_start
+    //   ldr x11, [x9, #24]    // empty_end
+    //   cmp x10, x11
+    //   b.ne fail             // +10 insns (offset +40)
+    //   cbz x10, fail         // +9 insns (offset +36)
+    //   mov w21, #0           // sum = 0
+    // loop:
+    //   cmp x19, x20
+    //   b.hs done             // +5 insns (offset +20)
+    //   ldr x16, [x19], #8    // fn_ptr = *cur++
+    //   blr x16               // w0 = fn_ptr()
+    //   add w21, w21, w0      // sum += w0
+    //   b loop                // -5 insns (offset -20)
+    // done:
+    //   mov w0, w21
+    //   b exit                // +2 insns (offset +8)
+    // fail:
+    //   mov w0, #99
+    // exit:
+    //   ldr x21, [sp, #32]
+    //   ldp x19, x20, [sp, #16]
+    //   ldp x29, x30, [sp], #48
+    //   ret
+    let main_insns: [u32; 25] = [
+        0xA9BD_7BFD, //  0: stp x29, x30, [sp, #-48]!
+        0x9100_03FD, //  1: mov x29, sp
+        0xA901_53F3, //  2: stp x19, x20, [sp, #16]
+        0xF900_13F5, //  3: str x21, [sp, #32]
+        0x9000_0009, //  4: adrp x9, #0 (site offset 16)
+        0xF940_0129, //  5: ldr x9, [x9, #0] (relaxed to add x9, x9, #lo12)
+        0xF940_0133, //  6: ldr x19, [x9, #0]
+        0xF940_0534, //  7: ldr x20, [x9, #8]
+        0xF940_092A, //  8: ldr x10, [x9, #16]
+        0xF940_0D2B, //  9: ldr x11, [x9, #24]
+        0xEB0B_015F, // 10: cmp x10, x11
+        0x5400_0141, // 11: b.ne +10 (to 21: fail)
+        0xB400_012A, // 12: cbz x10, +9 (to 21: fail)
+        0x5280_0015, // 13: mov w21, #0
+        0xEB14_027F, // 14: cmp x19, x20
+        0x5400_00A2, // 15: b.hs +5 (to 20: done? wait: 15+4=19 done!)
+        0xF840_8670, // 16: ldr x16, [x19], #8
+        0xD63F_0200, // 17: blr x16
+        0x0B00_02B5, // 18: add w21, w21, w0
+        0x17FF_FFFB, // 19: b -5 (to 14: loop)
+        0x2A15_03E0, // 20: mov w0, w21
+        0x1400_0002, // 21: b +2 (to 23: exit)
+        0x5280_0C60, // 22: mov w0, #99 (fail)
+        0xF940_13F5, // 23: ldr x21, [sp, #32]
+        0xA941_53F3, // 24: ldp x19, x20, [sp, #16] -- need epilogue!
+    ];
+    // Include full epilogue (26 insns total; fix branch targets cleanly).
+    let mut main_code = [0u32; 26];
+    main_code[..24].copy_from_slice(&main_insns[..24]);
+    main_code[11] = 0x5400_0161; // 11: b.ne +11 -> index 22 (fail)
+    main_code[12] = 0xB400_014A; // 12: cbz x10, +10 -> index 22 (fail)
+    main_code[15] = 0x5400_00A2; // 15: b.hs +5 -> index 20 (done)
+    main_code[24] = 0xA941_53F3; // 24: ldp x19, x20, [sp, #16]
+    main_code[25] = 0xA8C3_7BFD; // 25: ldp x29, x30, [sp], #48 (followed by ret -> 27 insns!)
+    let mut main_full = [0u32; 27];
+    main_full[..26].copy_from_slice(&main_code);
+    main_full[26] = RET;
+    let main_rec = rec(
+        &main_full,
+        &[(16, SiteKind::Load, Target { space: Space::Static, symbol: sym("SLICE_BOUNDS") })],
+        &[],
+    );
+
+    let fs = [
+        Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("main"), tier: Tier::Fast },
+        Function { symbol: sym("one"), record: CodeView::read(&fn_one).expect("one"), tier: Tier::Fast },
+        Function { symbol: sym("two"), record: CodeView::read(&fn_two).expect("two"), tier: Tier::Fast },
+        Function { symbol: sym("three"), record: CodeView::read(&fn_three).expect("three"), tier: Tier::Fast },
+    ];
+
+    // ---- 1. ELF (LinuxArm64) ----
+    let zero8 = [0u8; 8];
+    let zero32 = [0u8; 32];
+    let noise_bytes = [0xCCu8; 24];
+    let w_one = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("one") }), addend: 0 }];
+    let w_two = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("two") }), addend: 0 }];
+    let w_three = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("three") }), addend: 0 }];
+    let elf_bounds_words = [
+        DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: sym("__start_linkme_ITEMS") }), addend: 0 },
+        DataWord { at: 8, target: Some(Target { space: Space::Outside, symbol: sym("__stop_linkme_ITEMS") }), addend: 0 },
+        DataWord { at: 16, target: Some(Target { space: Space::Outside, symbol: sym("__start_linkme_EMPTY") }), addend: 0 },
+        DataWord { at: 24, target: Some(Target { space: Space::Outside, symbol: sym("__stop_linkme_EMPTY") }), addend: 0 },
+    ];
+    let elf_bounds_outside = [
+        (sym("__start_linkme_ITEMS"), "__start_linkme_ITEMS"),
+        (sym("__stop_linkme_ITEMS"), "__stop_linkme_ITEMS"),
+        (sym("__start_linkme_EMPTY"), "__start_linkme_EMPTY"),
+        (sym("__stop_linkme_EMPTY"), "__stop_linkme_EMPTY"),
+    ];
+    let elf_data_a = [
+        Data { target: Target { space: Space::Static, symbol: sym("SLICE_BOUNDS") }, bytes: &zero32, align: 8, words: &elf_bounds_words, outside: &elf_bounds_outside, place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("ELEM_B") }, bytes: &zero8, align: 8, words: &w_two, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("UNRELATED") }, bytes: &noise_bytes, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("ELEM_A") }, bytes: &zero8, align: 8, words: &w_one, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("ELEM_C") }, bytes: &zero8, align: 8, words: &w_three, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    let elf_data_b = [elf_data_a[4], elf_data_a[2], elf_data_a[0], elf_data_a[3], elf_data_a[1]];
+    let elf_secs_a = [
+        SectionStatic { symbol: sym("ELEM_C"), section: "linkme_ITEMS" },
+        SectionStatic { symbol: sym("ELEM_A"), section: "linkme_ITEMS" },
+        SectionStatic { symbol: sym("ELEM_B"), section: "linkme_ITEMS" },
+    ];
+    let elf_secs_b = [elf_secs_a[2], elf_secs_a[0], elf_secs_a[1]];
+    let elf_prog_a = ProgramIn {
+        name: "linkme-elf",
+        functions: &fs,
+        data: &elf_data_a,
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let elf_prog_b = ProgramIn { data: &elf_data_b, ..elf_prog_a };
+    let mut elf_out_a = Vec::new_in(alloc);
+    let mut elf_out_b = Vec::new_in(alloc);
+    let exp_elf = export_with_sections(&elf_prog_a, &elf_secs_a, Platform::LinuxArm64, &mut elf_out_a, alloc).expect("ELF export_with_sections");
+    export_with_sections(&elf_prog_b, &elf_secs_b, Platform::LinuxArm64, &mut elf_out_b, alloc).expect("ELF export_with_sections shuffled");
+    assert_eq!(&elf_out_a[..], &elf_out_b[..], "ELF custom section output must be byte-deterministic across input order");
+    assert_eq!(exp_elf.imports, 1, "ELF __start_/__stop_ must add zero external imports beyond __libc_start_main");
+    let elf_facts = check::elf(&elf_out_a).expect("check::elf linkme");
+    assert_eq!(elf_facts.binds, 1, "ELF linkme must bind only __libc_start_main");
+
+    // Inspect ELF section headers and R_AARCH64_RELATIVE relocations for exact `[start, stop)` bounds.
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().expect("u16"));
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("u32"));
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("u64"));
+    let shoff = u64_at(&elf_out_a, 40) as usize;
+    let shnum = u16_at(&elf_out_a, 60) as usize;
+    let shstrndx = u16_at(&elf_out_a, 62) as usize;
+    assert_eq!(shnum, 4, "null + .comment + .shstrtab + linkme_ITEMS");
+    let shstr_off = u64_at(&elf_out_a, shoff + shstrndx * 64 + 24) as usize;
+    let shstr_sz = u64_at(&elf_out_a, shoff + shstrndx * 64 + 32) as usize;
+    let shstr = &elf_out_a[shstr_off..shstr_off + shstr_sz];
+    let sec3_name_off = u32_at(&elf_out_a, shoff + 3 * 64) as usize;
+    let sec3_end = shstr[sec3_name_off..].iter().position(|&c| c == 0).expect("nul");
+    assert_eq!(&shstr[sec3_name_off..sec3_name_off + sec3_end], b"linkme_ITEMS");
+    let sec_addr = u64_at(&elf_out_a, shoff + 3 * 64 + 16);
+    let sec_size = u64_at(&elf_out_a, shoff + 3 * 64 + 32);
+    assert_eq!(sec_size, 24, "3 contiguous 8-byte function pointer elements in linkme_ITEMS");
+
+    // Collect all R_AARCH64_RELATIVE (type 1027) relocations from `.rela.dyn`.
+    let phoff = u64_at(&elf_out_a, 32) as usize;
+    let phnum = u16_at(&elf_out_a, 56) as usize;
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        match u32_at(&elf_out_a, p) {
+            1 => loads.push((u64_at(&elf_out_a, p + 8), u64_at(&elf_out_a, p + 16), u64_at(&elf_out_a, p + 32))),
+            2 => dyn_ph = Some((u64_at(&elf_out_a, p + 8), u64_at(&elf_out_a, p + 32))),
+            _ => {}
+        }
+    }
+    let vaddr_to_off = |va: u64| -> usize {
+        let l = loads.iter().find(|l| va >= l.1 && va < l.1 + l.2).expect("vaddr in PT_LOAD");
+        (l.0 + (va - l.1)) as usize
+    };
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+    let (mut rela_va, mut relasz) = (0u64, 0u64);
+    let mut off = dyn_off as usize;
+    while off < (dyn_off + dyn_len) as usize {
+        let (tag, val) = (u64_at(&elf_out_a, off), u64_at(&elf_out_a, off + 8));
+        if tag == 0 { break; }
+        if tag == 7 { rela_va = val; }
+        if tag == 8 { relasz = val; }
+        off += 16;
+    }
+    let rela_off = vaddr_to_off(rela_va);
+    let mut rels: AVec<'_, (u64, u64)> = Vec::new_in(alloc);
+    for r in 0..(relasz / 24) as usize {
+        let at = rela_off + 24 * r;
+        let r_type = u64_at(&elf_out_a, at + 8) & 0xFFFF_FFFF;
+        if r_type == 1027 {
+            rels.push((u64_at(&elf_out_a, at), u64_at(&elf_out_a, at + 16)));
+        }
+    }
+    // Verify the 3 elements inside `[sec_addr, sec_addr + 24)` all have RELATIVE relocs to distinct fns,
+    // and that `__start_linkme_ITEMS` -> `sec_addr`, `__stop_linkme_ITEMS` -> `sec_addr + 24`.
+    assert!(rels.iter().any(|&(_, addend)| addend == sec_addr), "__start_linkme_ITEMS must rebase to sec_addr");
+    assert!(rels.iter().any(|&(_, addend)| addend == sec_addr + 24), "__stop_linkme_ITEMS must rebase to sec_addr + 24");
+    let elem_targets: std::vec::Vec<u64> = (0..3)
+        .map(|i| rels.iter().find(|&&(r_off, _)| r_off == sec_addr + i * 8).expect("element reloc").1)
+        .collect();
+    assert_ne!(elem_targets[0], elem_targets[1]);
+    assert_ne!(elem_targets[1], elem_targets[2]);
+    assert_ne!(elem_targets[0], elem_targets[2]);
+
+    // ---- 2. Mach-O (MacosArm64) + LIVE EXECUTION ON APPLE SILICON ----
+    let mac_bounds_words = [
+        DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: sym("MAC_START") }), addend: 0 },
+        DataWord { at: 8, target: Some(Target { space: Space::Outside, symbol: sym("MAC_END") }), addend: 0 },
+        DataWord { at: 16, target: Some(Target { space: Space::Outside, symbol: sym("EMPTY_START") }), addend: 0 },
+        DataWord { at: 24, target: Some(Target { space: Space::Outside, symbol: sym("EMPTY_END") }), addend: 0 },
+    ];
+    let mac_bounds_outside = [
+        (sym("MAC_START"), "\x01section$start$__DATA$__linkme"),
+        (sym("MAC_END"), "\x01section$end$__DATA$__linkme"),
+        (sym("EMPTY_START"), "section$start$__DATA$__empty"),
+        (sym("EMPTY_END"), "_section$end$__DATA$__empty"),
+    ];
+    let mac_data_a = [
+        Data { target: Target { space: Space::Static, symbol: sym("SLICE_BOUNDS") }, bytes: &zero32, align: 8, words: &mac_bounds_words, outside: &mac_bounds_outside, place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("UNRELATED_W") }, bytes: &noise_bytes, align: 8, words: &[], outside: &[], place: DataPlace::Writable },
+        Data { target: Target { space: Space::Static, symbol: sym("ELEM_TWO") }, bytes: &zero8, align: 8, words: &w_two, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("ELEM_ONE") }, bytes: &zero8, align: 8, words: &w_one, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    let mac_data_b = [mac_data_a[3], mac_data_a[1], mac_data_a[0], mac_data_a[2]];
+    let mac_secs_a = [
+        SectionStatic { symbol: sym("ELEM_TWO"), section: "__DATA,__linkme,regular,no_dead_strip" },
+        SectionStatic { symbol: sym("ELEM_ONE"), section: "__DATA,__linkme,regular,no_dead_strip" },
+    ];
+    let mac_secs_b = [mac_secs_a[1], mac_secs_a[0]];
+    let mac_prog_a = ProgramIn { name: "linkme-macho", data: &mac_data_a, ..elf_prog_a };
+    let mac_prog_b = ProgramIn { data: &mac_data_b, ..mac_prog_a };
+    let mut mac_out_a = Vec::new_in(alloc);
+    let mut mac_out_b = Vec::new_in(alloc);
+    let exp_mac = export_with_sections(&mac_prog_a, &mac_secs_a, Platform::MacosArm64, &mut mac_out_a, alloc).expect("Mach-O export_with_sections");
+    export_with_sections(&mac_prog_b, &mac_secs_b, Platform::MacosArm64, &mut mac_out_b, alloc).expect("Mach-O export_with_sections shuffled");
+    assert_eq!(&mac_out_a[..], &mac_out_b[..], "Mach-O custom section output must be byte-deterministic across input order");
+    assert_eq!(exp_mac.imports, 0, "Mach-O section$start$/section$end$ must leave zero external imports");
+    let mac_facts = check::macho(&mac_out_a).expect("check::macho linkme");
+    assert_eq!(mac_facts.binds, 0, "Mach-O linkme must have 0 dynamic binds");
+
+    // Verify the Mach-O __DATA segment contains a real `__linkme` section_64 of size 16.
+    let ncmds = u32_at(&mac_out_a, 16);
+    let mut cmd_at = 32usize;
+    let mut found_linkme_sect = None;
+    for _ in 0..ncmds {
+        let cmd = u32_at(&mac_out_a, cmd_at);
+        let cmdsize = u32_at(&mac_out_a, cmd_at + 4) as usize;
+        if cmd == 0x19 {
+            let nsects = u32_at(&mac_out_a, cmd_at + 64) as usize;
+            for k in 0..nsects {
+                let s = cmd_at + 72 + 80 * k;
+                if mac_out_a[s..s + 8] == *b"__linkme" && mac_out_a[s + 16..s + 22] == *b"__DATA" {
+                    found_linkme_sect = Some((u64_at(&mac_out_a, s + 32), u64_at(&mac_out_a, s + 40)));
+                }
+            }
+        }
+        cmd_at += cmdsize;
+    }
+    let (_, linkme_sz) = found_linkme_sect.expect("Mach-O __DATA must emit __linkme section_64");
+    assert_eq!(linkme_sz, 16, "__DATA,__linkme must hold 2 contiguous 8-byte function pointers");
+
+    // LIVE EXECUTION PROOF on Apple Silicon macOS: run the exported Mach-O binary!
+    // It verifies empty_start == empty_end != 0, iterates start..end calling one() + two(), and exits 42!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(std::format!("blaze_linkme_e2e_{}", std::process::id()));
+        std::fs::write(&path, &mac_out_a[..]).expect("write macho");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        let status = std::process::Command::new(&path).status().expect("spawn linkme Mach-O binary");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(status.code(), Some(42), "Mach-O distributed slice binary must call one()(10) + two()(32) = 42");
+    }
+
+    // ---- 3. Empty distributed slice (0 elements, plain `export`) on BOTH platforms ----
+    let empty_only_elf_data = [Data {
+        target: Target { space: Space::Static, symbol: sym("SLICE_BOUNDS") },
+        bytes: &zero32,
+        align: 8,
+        words: &elf_bounds_words,
+        outside: &elf_bounds_outside,
+        place: DataPlace::ReadOnly,
+    }];
+    let empty_only_mac_data = [Data {
+        target: Target { space: Space::Static, symbol: sym("SLICE_BOUNDS") },
+        bytes: &zero32,
+        align: 8,
+        words: &mac_bounds_words,
+        outside: &mac_bounds_outside,
+        place: DataPlace::ReadOnly,
+    }];
+    let mut empty_elf = Vec::new_in(alloc);
+    let exp_empty_elf = export(&ProgramIn { data: &empty_only_elf_data, ..elf_prog_a }, Platform::LinuxArm64, &mut empty_elf, alloc)
+        .expect("empty ELF distributed slice exports cleanly");
+    assert_eq!(exp_empty_elf.imports, 1, "only __libc_start_main is imported");
+    assert_eq!(check::elf(&empty_elf).expect("check::elf empty slice").binds, 1);
+
+    let mut empty_mac = Vec::new_in(alloc);
+    let exp_empty_mac = export(&ProgramIn { data: &empty_only_mac_data, ..mac_prog_a }, Platform::MacosArm64, &mut empty_mac, alloc)
+        .expect("empty Mach-O distributed slice exports cleanly");
+    assert_eq!(exp_empty_mac.imports, 0);
+    assert_eq!(check::macho(&empty_mac).expect("check::macho empty slice").binds, 0);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(std::format!("blaze_linkme_empty_e2e_{}", std::process::id()));
+        std::fs::write(&path, &empty_mac[..]).expect("write empty macho");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        let status = std::process::Command::new(&path).status().expect("spawn empty linkme Mach-O binary");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(status.code(), Some(0), "empty Mach-O distributed slice binary must iterate 0 elements and exit 0");
+    }
+
+    // ---- 4. Refusals ----
+    let mut err_out = Vec::new_in(alloc);
+    assert_eq!(
+        export_with_sections(&elf_prog_a, &[SectionStatic { symbol: sym("MISSING"), section: "linkme_ITEMS" }], Platform::LinuxArm64, &mut err_out, alloc),
+        Err(ExportError::SectionNotPlaced { symbol: sym("MISSING") })
+    );
+    assert!(matches!(
+        export_with_sections(&mac_prog_a, &[SectionStatic { symbol: sym("ELEM_ONE"), section: "no_comma" }], Platform::MacosArm64, &mut err_out, alloc),
+        Err(ExportError::SectionBadDatum { symbol, .. }) if symbol == sym("ELEM_ONE")
+    ));
+    assert!(matches!(
+        export_with_sections(
+            &elf_prog_a,
+            &[
+                SectionStatic { symbol: sym("ELEM_A"), section: "sec_one" },
+                SectionStatic { symbol: sym("ELEM_A"), section: "sec_two" },
+            ],
+            Platform::LinuxArm64,
+            &mut err_out,
+            alloc,
+        ),
+        Err(ExportError::SectionBadDatum { symbol, .. }) if symbol == sym("ELEM_A")
+    ));
+}

@@ -536,8 +536,27 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     };
                     Resolution::Nonshared { stub }
                 }
-                // A root nothing defines and no member references: bound through the image handle.
-                None if !state.member_ref => continue,
+                // A root nothing defines and no member references: if it is a section boundary
+                // symbol (`__start_<sec>`/`__stop_<sec>` or `section$start$`/`section$end$`) for
+                // a section that a pulled native object defines, resolve it as `Linker` so the
+                // image exports the boundary for Rust callers; otherwise bound through the image
+                // handle.
+                None if !state.member_ref => {
+                    let Some(crate::synthetic::Synthetic::Section { segment, section, .. }) = crate::synthetic::of(self.platform, name) else {
+                        continue;
+                    };
+                    let has_section = self.objects.iter().enumerate().any(|(o, pulled)| {
+                        let o_u32 = u32::try_from(o).unwrap_or(u32::MAX);
+                        pulled.object.sections.iter().enumerate().any(|(s, sec)| {
+                            let s_u32 = u32::try_from(s).unwrap_or(u32::MAX);
+                            sec.segment == segment && sec.name == section && !self.dropped.contains(&(o_u32, s_u32))
+                        })
+                    });
+                    if !has_section {
+                        continue;
+                    }
+                    Resolution::Linker
+                }
                 // No member defines it: the linker does, when it is one of its names (lld adds a
                 // synthetic symbol only where the name is still undefined).
                 None if crate::synthetic::of(self.platform, name).is_some() => Resolution::Linker,

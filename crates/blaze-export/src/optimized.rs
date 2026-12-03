@@ -333,7 +333,14 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: start.tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
+    let init_plan = InitPlan {
+        tls_init_fn: start.tls_init,
+        bootstrap_init_fn: None,
+        statics: &[],
+        native_tail_len: 0,
+        platform,
+        sections: &[],
+    };
     let rows = rows_of(&members, alloc);
     let unwinds = unwinds(&members, &rows, alloc)?;
     let room = eh_room_rows(&unwinds, program.personality, platform, alloc)?;
@@ -470,7 +477,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
     plan: Plan,
     tail: u64,
     tls_plan: Option<TlsPlan>,
-    init_plan: InitPlan<'_>,
+    init_plan: InitPlan<'_, 'r>,
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
     let n = members.len();
