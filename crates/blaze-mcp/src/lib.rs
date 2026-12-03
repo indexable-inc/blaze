@@ -910,6 +910,11 @@ fn parse_single_diag_line<'id, A: Allocator>(
     line: &str,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Option<EvalDiagnostic<'id>> {
+    // Form 0: Blaze native format `<id>  <severity>[<code>]  <file>:<line>:<col>  <message>`
+    // (or `<id>  <severity>[<code>]  <message>` when no source span is attached).
+    if let Some(diag) = parse_blaze_native_diag_line(line, alloc) {
+        return Some(diag);
+    }
     // Form 1: `<file>:<line>:<col>: <severity>[<code>]: <message>`
     if let Some((loc, rest)) = split_file_line_col_prefix(line) {
         if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
@@ -935,6 +940,76 @@ fn parse_single_diag_line<'id, A: Allocator>(
         });
     }
     None
+}
+
+fn parse_blaze_native_diag_line<'id, A: Allocator>(
+    line: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Option<EvalDiagnostic<'id>> {
+    // Blaze emits: `<short-id>  <severity>[<kind>]  <file>:<line>:<col>  <message>`
+    let (id_tok, after_id) = line.split_once("  ")?;
+    if id_tok.is_empty() || id_tok.contains(' ') || id_tok.contains(':') {
+        return None;
+    }
+    let after_id = after_id.trim_start();
+    let (sev_tok, after_sev) = after_id.split_once("  ")?;
+    let (severity, code) = parse_severity_token(sev_tok)?;
+    let rest = after_sev.trim_start();
+    if let Some((loc_tok, msg)) = rest.split_once("  ") {
+        if let Some((file, line_no, col_no)) = parse_file_line_col_token(loc_tok) {
+            return Some(EvalDiagnostic {
+                severity,
+                code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
+                message: UnmanagedString::from_str_in(alloc, msg.trim()),
+                file: Some(UnmanagedString::from_str_in(alloc, file)),
+                line: Some(line_no),
+                column: Some(col_no),
+            });
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    Some(EvalDiagnostic {
+        severity,
+        code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
+        message: UnmanagedString::from_str_in(alloc, rest),
+        file: None,
+        line: None,
+        column: None,
+    })
+}
+
+fn parse_severity_token(tok: &str) -> Option<(DiagnosticSeverity, Option<&str>)> {
+    let (severity, after) = if let Some(r) = tok.strip_prefix("error") {
+        (DiagnosticSeverity::Error, r)
+    } else if let Some(r) = tok.strip_prefix("warning") {
+        (DiagnosticSeverity::Warning, r)
+    } else if let Some(r) = tok.strip_prefix("note") {
+        (DiagnosticSeverity::Note, r)
+    } else if let Some(r) = tok.strip_prefix("help") {
+        (DiagnosticSeverity::Help, r)
+    } else {
+        return None;
+    };
+    if after.is_empty() {
+        return Some((severity, None));
+    }
+    let code = after.strip_prefix('[')?.strip_suffix(']')?;
+    Some((severity, (!code.is_empty()).then_some(code)))
+}
+
+fn parse_file_line_col_token(tok: &str) -> Option<(&str, u32, u32)> {
+    let mut parts = tok.splitn(3, ':');
+    let file = parts.next()?;
+    let line_str = parts.next()?;
+    let col_str = parts.next()?;
+    if file.is_empty() || file.contains(' ') {
+        return None;
+    }
+    let line_no = line_str.parse::<u32>().ok()?;
+    let col_no = col_str.parse::<u32>().ok()?;
+    Some((file, line_no, col_no))
 }
 
 fn split_file_line_col_prefix(line: &str) -> Option<((&str, u32, u32), &str)> {

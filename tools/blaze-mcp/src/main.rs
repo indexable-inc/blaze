@@ -547,6 +547,7 @@ impl<'id> LiveReplDriver<'id> {
             if defs_changed {
                 self.cached_files.defs_rs.clear();
             }
+            let (clean_stdout, _) = split_repl_output(&run_out.stdout, TURN_MARKER, VALUE_MARKER);
             let msg = format!(
                 "blaze_eval timed out after {}s; session state rolled back",
                 cfg.timeout.as_secs()
@@ -554,7 +555,7 @@ impl<'id> LiveReplDriver<'id> {
             return error_eval_response(
                 self.session.turn(),
                 &msg,
-                &run_out.stdout,
+                clean_stdout,
                 &run_out.stderr,
                 wall_ms,
                 alloc,
@@ -568,9 +569,10 @@ impl<'id> LiveReplDriver<'id> {
             if defs_changed {
                 self.cached_files.defs_rs.clear();
             }
+            let (clean_stdout, _) = split_repl_output(&run_out.stdout, TURN_MARKER, VALUE_MARKER);
             let mut diags = parse_blaze_diagnostics(&run_out.stderr, alloc);
-            if diags.is_empty() && !run_out.stdout.is_empty() {
-                let extra = parse_blaze_diagnostics(&run_out.stdout, alloc);
+            if diags.is_empty() && !clean_stdout.is_empty() {
+                let extra = parse_blaze_diagnostics(clean_stdout, alloc);
                 diags.free_elements_with(alloc);
                 diags = extra;
             }
@@ -601,7 +603,7 @@ impl<'id> LiveReplDriver<'id> {
                 ok: false,
                 turn: self.session.turn(),
                 value: None,
-                stdout: UnmanagedString::from_str_in(alloc, &run_out.stdout),
+                stdout: UnmanagedString::from_str_in(alloc, clean_stdout),
                 stderr: UnmanagedString::from_str_in(alloc, &run_out.stderr),
                 diagnostics: diags,
                 wall_ms,

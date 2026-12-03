@@ -365,19 +365,26 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
-        let stderr = "src/cell_3.rs:12:9: error[E0308]: mismatched types\n\
+        let stderr = "xqz9m  error[types]  src/cell_4.rs:7:30  found `&str`, expected `i32` (E0308 Mismatch)\n\
+                      src/cell_3.rs:12:9: error[E0308]: mismatched types\n\
                       warning: unused variable\n\
                       error: aborting due to 1 previous error\n";
         let diags = parse_blaze_diagnostics(stderr, &alloc);
-        assert_eq!(diags.len(), 3);
+        assert_eq!(diags.len(), 4);
         assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
-        assert_eq!(diags[0].code.as_ref().map(|s| s.as_str()), Some("E0308"));
-        assert_eq!(diags[0].file.as_ref().map(|s| s.as_str()), Some("src/cell_3.rs"));
-        assert_eq!(diags[0].line, Some(12));
-        assert_eq!(diags[0].column, Some(9));
-        assert_eq!(diags[0].message.as_str(), "mismatched types");
-        assert_eq!(diags[1].severity, DiagnosticSeverity::Warning);
-        assert_eq!(diags[2].severity, DiagnosticSeverity::Error);
+        assert_eq!(diags[0].code.as_ref().map(|s| s.as_str()), Some("types"));
+        assert_eq!(diags[0].file.as_ref().map(|s| s.as_str()), Some("src/cell_4.rs"));
+        assert_eq!(diags[0].line, Some(7));
+        assert_eq!(diags[0].column, Some(30));
+        assert_eq!(diags[0].message.as_str(), "found `&str`, expected `i32` (E0308 Mismatch)");
+        assert_eq!(diags[1].severity, DiagnosticSeverity::Error);
+        assert_eq!(diags[1].code.as_ref().map(|s| s.as_str()), Some("E0308"));
+        assert_eq!(diags[1].file.as_ref().map(|s| s.as_str()), Some("src/cell_3.rs"));
+        assert_eq!(diags[1].line, Some(12));
+        assert_eq!(diags[1].column, Some(9));
+        assert_eq!(diags[1].message.as_str(), "mismatched types");
+        assert_eq!(diags[2].severity, DiagnosticSeverity::Warning);
+        assert_eq!(diags[3].severity, DiagnosticSeverity::Error);
 
         let err_eval = EvalResponse {
             ok: false,
