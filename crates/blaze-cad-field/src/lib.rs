@@ -27,11 +27,14 @@ extern crate std;
 
 mod error;
 mod eval;
+mod font3d;
 mod graph;
 mod inspect;
 mod level;
 mod lower;
+mod mech;
 mod node;
+mod nurbs;
 mod placement;
 mod plant;
 mod profile;
@@ -59,7 +62,12 @@ pub use graph::{
     SweepPolylineOpts, TaperOpts, TorusOpts, TwistOpts, VariableBlendOpts, VariableOffsetOpts,
 };
 pub use level::{AtLeastInside, AtLeastOutside, Bound, Ex, Exact, Inside, Join, Level, Lipschitz, Outside, Weakens};
+pub use font3d::Text3dOpts;
+pub use mech::{
+    GearOpts, ProfileWithHoles, ThreadOpts, ThreadProfile, gear_outer_radius, gear_pitch_radius, gear_root_radius,
+};
 pub use node::{Boolean, Detail, Digest, Edge, LoftContinuity, Node, NodeId, ProfileId, Shape};
+pub use nurbs::{BezierCurve3, MAX_NURBS_DEGREE, NurbsCurve3, clamped_uniform_knots};
 pub use placement::{Axis, LINEAR_GRID, Placement};
 pub use plant::CadPlant;
 pub use profile::{Cubic, Point2, Profile, Segment};

@@ -1671,3 +1671,75 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
 
     assert_eq!(pic_full.pixels[..], pic_tiled.pixels[..], "tiled parallel bands must match full frame bit-for-bit");
 }
+
+#[test]
+fn quad_preview_deterministic_and_ink_overlay() {
+    let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+    let body = g
+        .cuboid(BoxOpts {
+            size: [Length::mm(40.0), Length::mm(30.0), Length::mm(24.0)],
+            round: Length::mm(2.0),
+            ..
+        })
+        .unwrap();
+    let hole = g
+        .cylinder(blaze_cad_field::CylinderOpts {
+            radius: Length::mm(7.0),
+            height: Length::mm(30.0),
+            ..
+        })
+        .unwrap();
+    let part = g.difference(body, hole).unwrap();
+    let tape = compile(&g, part.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+
+    let opts = QuadOpts {
+        panel_width: 48,
+        panel_height: 48,
+        gap_px: 6,
+        ink_edges: true,
+        ..
+    };
+    let pic_a = quad_preview(&tape, opts, heap(), heap()).expect("quad_preview a");
+    let pic_b = quad_preview(&tape, opts, heap(), heap()).expect("quad_preview b");
+
+    let expected_dim = 2 * (48 + 2 * PANEL_BORDER_PX) + 6;
+    assert_eq!(pic_a.width, expected_dim);
+    assert_eq!(pic_a.height, expected_dim);
+    assert_eq!(&*pic_a.pixels, &*pic_b.pixels, "quad_preview must be byte-for-byte deterministic");
+
+    let png_a = pic_a
+        .png(blaze_cad_out::PngOpts {
+            level: blaze_deflate::Level::Fast,
+            limits: blaze_cad_out::Limits::SHIPPED,
+            alloc: heap(),
+            scratch: heap(),
+        })
+        .expect("encode png a");
+    let png_b = pic_b
+        .png(blaze_cad_out::PngOpts {
+            level: blaze_deflate::Level::Fast,
+            limits: blaze_cad_out::Limits::SHIPPED,
+            alloc: heap(),
+            scratch: heap(),
+        })
+        .expect("encode png b");
+    assert_eq!(&*png_a, &*png_b, "quad_preview PNG output must be deterministic");
+    assert_eq!(&png_a[..8], b"\x89PNG\r\n\x1a\n");
+
+    // Verify ink overlay visibly adds crisp dark edges compared to `ink_edges: false`.
+    let no_ink = quad_preview(
+        &tape,
+        QuadOpts {
+            panel_width: 48,
+            panel_height: 48,
+            gap_px: 6,
+            ink_edges: false,
+            ..
+        },
+        heap(),
+        heap(),
+    )
+    .expect("quad_preview without ink");
+    let diff = diff_pictures(&no_ink, &pic_a, 8, 2.0, heap()).expect("diff ink vs no-ink");
+    assert!(diff.changed_pixels > 50, "ink overlay must draw silhouette/crease edges: {} px", diff.changed_pixels);
+}

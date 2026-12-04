@@ -2433,3 +2433,252 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
         .expect("render_pbr_rows");
     assert_eq!(st.hits, pic_a.stats.hits, "PreparedMeshScene ray hits must match preview_pbr");
 }
+
+#[test]
+fn place_on_and_align_part_exact_contact() {
+    let alloc = heap();
+    let mut g = Graph::new(GraphOpts { alloc, .. });
+
+    let s_base = g
+        .cuboid(BoxOpts { size: mm3(40.0, 40.0, 10.0), round: Length::mm(1.0), .. })
+        .unwrap();
+    let s_top = g
+        .cuboid(BoxOpts { size: mm3(20.0, 20.0, 14.0), round: Length::mm(1.0), .. })
+        .unwrap();
+
+    let base = Part::new(&mut g, PartOpts { solid: s_base, name: "base" }).unwrap();
+    let top_raw = Part::new(&mut g, PartOpts { solid: s_top, name: "top" }).unwrap();
+    let orig_digest = g.digest(top_raw.solid.id());
+
+    // Place flush on top of base (`gap = 0`) and align X min to base X min.
+    let top_flush = place_on(&mut g, top_raw, &base, Length::ZERO, alloc).unwrap();
+    let top_aligned = align_part(&mut g, top_flush, AlignAxis::X, AlignAnchor::Min, Length::mm(-20.0), alloc).unwrap();
+    // Placement stays separate from geometry!
+    assert_eq!(g.digest(top_aligned.solid.id()), orig_digest);
+
+    let parts = [base.weaken(), top_aligned.weaken()];
+    let cg = contact_graph(&mut g, &parts, ContactOpts { .. }, alloc, alloc).unwrap();
+    assert_eq!(cg.len(), 1);
+    assert!(cg[0].kind == ContactKind::Contact, "expected Contact after place_on(..., 0)");
+    assert_eq!(cg[0].distance, Length::ZERO, "flush place_on must have exact contact distance == 0");
+
+    // Verify exact X-min alignment to -20 mm.
+    let t_top = placed_tape(&mut g, &top_aligned, Detail::Shape, alloc).unwrap();
+    let mut sc = Scratch::new(alloc);
+    let b_top = exact_bounds(&t_top, Length::nm(100), 1 << 14, &mut sc).unwrap();
+    assert!((b_top.lo.x - (-0.020)).abs() < 1e-5, "min X was {}", b_top.lo.x);
+    assert!((b_top.lo.z - 0.005).abs() < 1e-5, "min Z was {}", b_top.lo.z);
+
+    // Place with explicit 1.2 mm gap -> NearGap with exact distance.
+    let top_gap = place_on(&mut g, top_raw, &base, Length::mm(1.2), alloc).unwrap();
+    let cg_gap = contact_graph(&mut g, &[base.weaken(), top_gap.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    assert!(cg_gap[0].kind == ContactKind::NearGap);
+    assert!((cg_gap[0].distance.as_mm() - 1.2).abs() < 0.02, "gap was {} mm", cg_gap[0].distance.as_mm());
+}
+
+#[test]
+fn contact_graph_covers_all_four_states() {
+    let alloc = heap();
+    let mut g = Graph::new(GraphOpts { alloc, .. });
+
+    let cube = g
+        .cuboid(BoxOpts { size: mm3(10.0, 10.0, 10.0), round: Length::mm(1.0), .. })
+        .unwrap();
+    let p_base = Part::new(&mut g, PartOpts { solid: cube, name: "base" }).unwrap();
+    let s_overlap = g.place(cube, Placement::shift(Length::mm(5.0), Length::ZERO, Length::ZERO)).unwrap();
+    let p_overlap = Part::new(&mut g, PartOpts { solid: s_overlap, name: "overlap" }).unwrap();
+    let p_touch_raw = Part::new(&mut g, PartOpts { solid: cube, name: "touch" }).unwrap();
+    let p_touch = place_on(&mut g, p_touch_raw, &p_base, Length::ZERO, alloc).unwrap();
+    let p_near_raw = Part::new(&mut g, PartOpts { solid: cube, name: "near" }).unwrap();
+    let p_near = place_on(&mut g, p_near_raw, &p_base, Length::mm(0.8), alloc).unwrap();
+    let s_far = g.place(cube, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(40.0))).unwrap();
+    let p_far = Part::new(&mut g, PartOpts { solid: s_far, name: "far" }).unwrap();
+
+    // Test each pair against `p_base`.
+    let c_inter = contact_graph(&mut g, &[p_base.weaken(), p_overlap.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    assert!(c_inter[0].kind == ContactKind::Intersecting);
+    assert_eq!(c_inter[0].distance, Length::ZERO);
+
+    let c_touch = contact_graph(&mut g, &[p_base.weaken(), p_touch.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    assert!(c_touch[0].kind == ContactKind::Contact);
+    assert_eq!(c_touch[0].distance, Length::ZERO);
+
+    let c_near = contact_graph(&mut g, &[p_base.weaken(), p_near.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    assert!(c_near[0].kind == ContactKind::NearGap);
+    assert!((c_near[0].distance.as_mm() - 0.8).abs() < 0.02);
+
+    let c_far = contact_graph(&mut g, &[p_base.weaken(), p_far.weaken()], ContactOpts { .. }, alloc, alloc).unwrap();
+    assert!(c_far[0].kind == ContactKind::Disjoint);
+    assert!((c_far[0].distance.as_mm() - 30.0).abs() < 0.05);
+}
+
+#[test]
+fn section_metrics_solid_and_multi_loop_holes() {
+    let alloc = heap();
+    let mut g = Graph::new(GraphOpts { alloc, .. });
+
+    // Solid cylinder r = 10 mm -> 1 loop, area ~ 314.16 mm^2, perimeter ~ 62.83 mm.
+    let cyl = g.cylinder(CylinderOpts { radius: Length::mm(10.0), height: Length::mm(20.0), .. }).unwrap();
+    let rep = section_metrics(&g, cyl, Length::ZERO, SectionMetricsOpts { step: Length::mm(0.5), .. }, alloc).unwrap();
+    assert_eq!(rep.loop_count, 1);
+    let want_area = PI * 100.0;
+    let want_perim = 2.0 * PI * 10.0;
+    assert!((rep.area_mm2 - want_area).abs() / want_area < 0.02, "area={}", rep.area_mm2);
+    assert!((rep.perimeter_mm - want_perim).abs() / want_perim < 0.02, "perim={}", rep.perimeter_mm);
+    assert!((rep.bounds_xy[0].as_mm() + 10.0).abs() < 0.5);
+    assert!((rep.bounds_xy[2].as_mm() - 10.0).abs() < 0.5);
+
+    // Plate 40x30 mm with 2 circular holes r = 4 mm -> 3 closed loops (1 outer + 2 holes).
+    let h1 = [
+        [Length::mm(-12.0), Length::mm(-4.0)],
+        [Length::mm(-4.0), Length::mm(-4.0)],
+        [Length::mm(-4.0), Length::mm(4.0)],
+        [Length::mm(-12.0), Length::mm(4.0)],
+    ];
+    let h2 = [
+        [Length::mm(4.0), Length::mm(-4.0)],
+        [Length::mm(12.0), Length::mm(-4.0)],
+        [Length::mm(12.0), Length::mm(4.0)],
+        [Length::mm(4.0), Length::mm(4.0)],
+    ];
+    let plate = g
+        .extrude_profile_with_holes(
+            blaze_cad_field::ProfileWithHoles {
+                outer: blaze_cad_field::Profile::Rect { width: Length::mm(40.0), height: Length::mm(30.0) },
+                holes: &[
+                    blaze_cad_field::Profile::Polygon { points: &h1 },
+                    blaze_cad_field::Profile::Polygon { points: &h2 },
+                ],
+            },
+            blaze_cad_field::ExtrudeOpts { height: Length::mm(10.0), .. },
+        )
+        .unwrap();
+    let rep_h = section_metrics(&g, plate, Length::ZERO, SectionMetricsOpts { step: Length::mm(0.5), .. }, alloc).unwrap();
+    assert_eq!(rep_h.loop_count, 3, "outer + 2 holes = 3 loops");
+    let want_plate_area = 40.0 * 30.0 - 2.0 * (8.0 * 8.0);
+    assert!((rep_h.area_mm2 - want_plate_area).abs() / want_plate_area < 0.02, "plate area={}", rep_h.area_mm2);
+
+    // Slice outside solid height -> 0 loops, 0 area.
+    let rep_empty = section_metrics(&g, cyl, Length::mm(50.0), SectionMetricsOpts { step: Length::mm(1.0), .. }, alloc).unwrap();
+    assert_eq!(rep_empty.loop_count, 0);
+    assert_eq!(rep_empty.area_mm2, 0.0);
+}
+
+#[test]
+fn lint_model_clean_and_all_five_planted_controls() {
+    let alloc = heap();
+    let mut g = Graph::new(GraphOpts { alloc, .. });
+
+    // Clean assembly: two rounded boxes resting flush via `place_on`.
+    let b1 = g.cuboid(BoxOpts { size: mm3(40.0, 30.0, 20.0), round: Length::mm(2.0), .. }).unwrap();
+    let b2 = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 14.0), round: Length::mm(2.0), .. }).unwrap();
+    let p1 = Part::new(&mut g, PartOpts { solid: b1, name: "base" }).unwrap();
+    let p2_raw = Part::new(&mut g, PartOpts { solid: b2, name: "cap" }).unwrap();
+    let p2 = place_on(&mut g, p2_raw, &p1, Length::ZERO, alloc).unwrap();
+    let clean = lint_model(&mut g, &[p1.weaken(), p2.weaken()], LintOpts { .. }, alloc).unwrap();
+    assert!(clean.is_clean(), "clean assembly must produce 0 warnings, got {}", Shown(&clean));
+
+    // 1. RawUnbeveledBox + planted control
+    let raw_s = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 20.0), round: Length::ZERO, .. }).unwrap();
+    let raw_p = Part::new(&mut g, PartOpts { solid: raw_s, name: "raw" }).unwrap();
+    let r_raw = lint_model(&mut g, &[raw_p.weaken()], LintOpts { .. }, alloc).unwrap();
+    assert_eq!(r_raw.count(LintKind::RawUnbeveledBox), 1);
+    let r_raw_planted = lint_model_planted(&mut g, &[raw_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipRawUnbeveledBox).unwrap();
+    assert_eq!(r_raw_planted.count(LintKind::RawUnbeveledBox), 0);
+
+    // 2. ExtremeAspect + planted control
+    let needle_s = g.cuboid(BoxOpts { size: mm3(100.0, 2.0, 2.0), round: Length::mm(0.2), .. }).unwrap();
+    let needle_p = Part::new(&mut g, PartOpts { solid: needle_s, name: "needle" }).unwrap();
+    let r_asp = lint_model(&mut g, &[needle_p.weaken()], LintOpts { .. }, alloc).unwrap();
+    assert_eq!(r_asp.count(LintKind::ExtremeAspect), 1);
+    let r_asp_planted = lint_model_planted(&mut g, &[needle_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipExtremeAspect).unwrap();
+    assert_eq!(r_asp_planted.count(LintKind::ExtremeAspect), 0);
+
+    // 3. ThinWall + planted control
+    let thin_s = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 0.4), round: Length::mm(0.1), .. }).unwrap();
+    let thin_p = Part::new(&mut g, PartOpts { solid: thin_s, name: "wafer" }).unwrap();
+    let r_thin = lint_model(&mut g, &[thin_p.weaken()], LintOpts { min_wall: Length::mm(1.0), max_aspect_ratio: 100.0, .. }, alloc).unwrap();
+    assert_eq!(r_thin.count(LintKind::ThinWall), 1);
+    let r_thin_planted = lint_model_planted(
+        &mut g,
+        &[thin_p.weaken()],
+        LintOpts { min_wall: Length::mm(1.0), max_aspect_ratio: 100.0, .. },
+        alloc,
+        LintPlant::SkipThinWall,
+    )
+    .unwrap();
+    assert_eq!(r_thin_planted.count(LintKind::ThinWall), 0);
+
+    // 4. SelfOverlap + planted control
+    let s_ov = g.place(b2, Placement::shift(Length::mm(5.0), Length::ZERO, Length::ZERO)).unwrap();
+    let ov_p = Part::new(&mut g, PartOpts { solid: s_ov, name: "overlap" }).unwrap();
+    let r_ov = lint_model(&mut g, &[p1.weaken(), ov_p.weaken()], LintOpts { .. }, alloc).unwrap();
+    assert_eq!(r_ov.count(LintKind::SelfOverlap), 1);
+    let r_ov_planted = lint_model_planted(&mut g, &[p1.weaken(), ov_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipSelfOverlap).unwrap();
+    assert_eq!(r_ov_planted.count(LintKind::SelfOverlap), 0);
+
+    // 5. FloatingShell + planted control
+    let s_fl = g.place(b2, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(40.0))).unwrap();
+    let fl_p = Part::new(&mut g, PartOpts { solid: s_fl, name: "floater" }).unwrap();
+    let r_fl = lint_model(&mut g, &[p1.weaken(), fl_p.weaken()], LintOpts { .. }, alloc).unwrap();
+    assert_eq!(r_fl.count(LintKind::FloatingShell), 1);
+    let r_fl_planted = lint_model_planted(&mut g, &[p1.weaken(), fl_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipFloatingShell).unwrap();
+    assert_eq!(r_fl_planted.count(LintKind::FloatingShell), 0);
+}
+
+#[test]
+fn model_tx_checkpoint_rollback_and_undo() {
+    let alloc = heap();
+    blaze_own::with_brand(|brand| {
+        let ba = blaze_own::BrandedAlloc::new(alloc, brand);
+        let mut model = Model::new(ModelOpts { alloc, .. });
+        let mut tx = ModelTx::new(16);
+
+        let s1 = model.graph().cuboid(BoxOpts { size: mm3(20.0, 20.0, 10.0), round: Length::mm(1.0), .. }).unwrap();
+        let (id1, _) = model.add(PartOpts { solid: s1, name: "a" }).unwrap();
+        let cp0 = tx.checkpoint(&model, &ba).unwrap();
+        assert_eq!(tx.depth(), 1);
+        assert_eq!(tx.snapshot_parts(cp0).unwrap().len(), 1);
+
+        let s2 = model.graph().sphere(SphereOpts { radius: Length::mm(6.0), .. }).unwrap();
+        model.add(PartOpts { solid: s2, name: "b" }).unwrap();
+        model.move_part(id1, Placement::shift(Length::mm(15.0), Length::ZERO, Length::ZERO)).unwrap();
+        let cp1 = tx.checkpoint(&model, &ba).unwrap();
+        assert_eq!(tx.depth(), 2);
+
+        let s3 = model.graph().cylinder(CylinderOpts { radius: Length::mm(4.0), height: Length::mm(8.0), .. }).unwrap();
+        model.add(PartOpts { solid: s3, name: "c" }).unwrap();
+        assert_eq!(model.parts().len(), 3);
+
+        // Undo pops `cp1` and restores the 2-part moved state.
+        assert!(tx.undo(&mut model).unwrap());
+        assert_eq!(model.parts().len(), 2);
+        assert_eq!(model.part(id1).unwrap().placement, Placement::shift(Length::mm(15.0), Length::ZERO, Length::ZERO));
+        assert_eq!(tx.depth(), 1);
+
+        // Mutate again, then rollback directly to `cp0` -> restores original 1-part state.
+        model.add(PartOpts { solid: s3, name: "c2" }).unwrap();
+        assert_eq!(model.parts().len(), 3);
+        tx.rollback(&mut model, cp0).unwrap();
+        assert_eq!(model.parts().len(), 1);
+        assert_eq!(model.part(id1).unwrap().placement, Placement::IDENTITY);
+        assert_eq!(tx.depth(), 1);
+        assert!(tx.snapshot_parts(cp1).is_none());
+
+        // Hash-consed append-only graph keeps every solid compilable after rollback.
+        let _asm = model.assembly().unwrap();
+        let _png = quad_preview_png(
+            model.graph_ref(),
+            s1,
+            QuadOpts { panel_width: 32, panel_height: 32, .. },
+            alloc,
+            alloc,
+        )
+        .unwrap();
+
+        // Undo pops `cp0`; subsequent undo returns `false`.
+        assert!(tx.undo(&mut model).unwrap());
+        assert!(!tx.undo(&mut model).unwrap());
+        tx.free(&ba);
+    });
+}

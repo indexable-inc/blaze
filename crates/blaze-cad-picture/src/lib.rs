@@ -55,6 +55,7 @@ extern crate std;
 
 mod compare;
 mod mesh;
+mod quad;
 mod shade;
 
 #[cfg(test)]
@@ -62,6 +63,7 @@ mod tests;
 
 pub use blaze_pbr::{Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, SmartMaterial, SurfaceMasks, TextureView, ToneMap};
 pub use compare::{PANEL_BORDER_PX, PictureDiff, compose_grid, compose_side_by_side, diff_pictures};
+pub use quad::{QuadOpts, QuadView, quad_preview, quad_view};
 pub use mesh::{
     HighlightStyle, MaterialLook, MaterialMaps, MeshHighlight, MeshNormalSource, MeshPictureOpts, MeshPicturePlant,
     MeshScenePart, PbrRenderParams, PreparedMeshScene, PreparedMeshSceneRef, TextureMap, Wireframe, finish_pbr_frame,
