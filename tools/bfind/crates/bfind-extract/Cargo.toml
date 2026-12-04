@@ -1,0 +1,22 @@
+[package]
+name = "bfind-extract"
+description = "Pure no_std sans-IO multimodal content & metadata extractor for bfind: code symbols, PDFs (with FlateDecode via blaze-deflate), MP4/MOV/WebM videos, PNG/JPEG images, SRT/VTT transcripts, and 64-dim perceptual visual descriptors"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+authors = ["blaze contributors"]
+
+[lib]
+name = "bfind_extract"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+blaze-deflate = { path = "../../../../crates/blaze-deflate" }
+blaze-int = { path = "../../../../crates/blaze-int" }
+blaze-memchr = { path = "../../../../crates/blaze-memchr" }
+blaze-own = { path = "../../../../crates/blaze-own" }
+
+[dev-dependencies]
+blaze-own = { path = "../../../../crates/blaze-own", features = ["std", "testing"] }
