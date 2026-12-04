@@ -17,6 +17,104 @@ use blaze_typeck::{AdtKind, LangItem, PNode, PTy};
 
 use crate::{BuildError, Cx, Held, Pass, Track, V};
 
+/// Maximum floating-point argument registers in AAPCS64 (`s0..s7` / `d0..d7`).
+pub(crate) const HFA_MAX_FP_REGS: u8 = 8;
+
+/// How a parameter or return crosses an ABI boundary, extending [`Pass`] with AAPCS64
+/// homogeneous floating-point aggregates (`1..=4` contiguous `f32` or `f64` lanes mapped to
+/// consecutive scalar float LIR parameters in `s0..s7` / `d0..d7`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AbiPass {
+    Plain(Pass),
+    /// AAPCS64 HFA: `count` (`1..=4`) contiguous `ty` (`Ty::F32` or `Ty::F64`) lanes.
+    Hfa { ty: Ty, count: u8 },
+}
+
+impl AbiPass {
+    #[inline]
+    pub(crate) const fn is_indirect(self) -> bool {
+        matches!(self, AbiPass::Plain(Pass::Ref | Pass::Memory { .. }))
+    }
+}
+
+/// Byte stride and log2 alignment of one AAPCS64 HFA lane (`Ty::F32` -> 4B / align 4, `Ty::F64` -> 8B / align 8).
+#[inline]
+pub(crate) const fn hfa_lane_info(ty: Ty) -> (i32, u8) {
+    if ty.0 == Ty::F32.0 { (4, 2) } else { (8, 3) }
+}
+
+/// Validates and converts `cabi::Class::Hfa { count, size }` against the aggregate's layout
+/// (`layout_size`, `layout_align`) into [`AbiPass::Hfa`]. Refuses non-`f32`/`f64` HFAs and
+/// padded/over-aligned structs whose total size does not match `count * size` (AAPCS64 §5.9.5.1).
+pub(crate) fn classify_hfa(
+    count: u8,
+    size: u8,
+    layout_size: u64,
+    layout_align: u8,
+    refuse: impl FnOnce(&'static str) -> BuildError,
+) -> Result<AbiPass, BuildError> {
+    let (ty, elem_align) = match size {
+        4 => (Ty::F32, 2u8),
+        8 => (Ty::F64, 3u8),
+        _ => return Err(refuse("a non-f32/f64 homogeneous float aggregate")),
+    };
+    if !(1..=4).contains(&count) {
+        return Err(refuse("a homogeneous float aggregate outside 1..=4 lanes"));
+    }
+    let expected_size = u64::from(count) * u64::from(size);
+    if layout_size != expected_size || layout_align < elem_align {
+        return Err(refuse("a padded or over-aligned homogeneous float aggregate"));
+    }
+    Ok(AbiPass::Hfa { ty, count })
+}
+
+/// Flattens [`AbiPass`] inputs and return into scalar [`Pass`] lists for `abi::sig_of_in`
+/// according to AAPCS64 §6.8 (C.1–C.3) and §6.9:
+/// - Each `AbiPass::Hfa { ty, count }` consumes `count` consecutive FP registers (`s0..s7` / `d0..d7`)
+///   when `nsrn + count <= 8`, flattening to `count` scalar `Pass::Scalar { ty, ext: Ext::None, agg: false }`.
+/// - When `nsrn + count > 8` (AAPCS64 C.3: must spill atomically to the stack, never split across
+///   remaining FP registers + stack), returns an explicit typed refusal (`refuse`).
+/// - A multi-float HFA return (`count > 1`) returns an explicit typed refusal until `blaze-emit`
+///   supports multi-FP returns (`d0..d3` / `s0..s3`).
+pub(crate) fn flatten_abi_passes<A: Allocator + Copy>(
+    inputs: &[AbiPass],
+    ret: AbiPass,
+    refuse: impl Fn(&'static str) -> BuildError,
+    alloc: A,
+) -> Result<(Vec<Pass, A>, Pass), BuildError> {
+    let flat_ret = match ret {
+        AbiPass::Plain(p) => p,
+        AbiPass::Hfa { ty, count } => Pass::Hfa { ty, count },
+    };
+    let mut flat: Vec<Pass, A> = Vec::with_capacity_in(inputs.len().saturating_add(4), alloc);
+    let mut nsrn = 0u8;
+    for &p in inputs {
+        match p {
+            AbiPass::Plain(pass) => {
+                if matches!(
+                    pass,
+                    Pass::Scalar { ty: Ty::F16 | Ty::F32 | Ty::F64 | Ty::F128, .. }
+                ) {
+                    nsrn = nsrn.saturating_add(1).min(HFA_MAX_FP_REGS);
+                }
+                flat.push(pass);
+            }
+            AbiPass::Hfa { ty, count } => {
+                if nsrn.saturating_add(count) > HFA_MAX_FP_REGS {
+                    return Err(refuse(
+                        "a homogeneous float aggregate past the 8 floating-point argument registers (d0..d7 / s0..s7)",
+                    ));
+                }
+                nsrn += count;
+                for _ in 0..count {
+                    flat.push(Pass::Scalar { ty, ext: Ext::None, agg: false });
+                }
+            }
+        }
+    }
+    Ok((flat, flat_ret))
+}
+
 /// Integer width for C ABI `Pass::Words` power-of-two chunk loads/stores: log2 in 0..=3 -> 1, 2, 4, 8 bytes.
 fn word_width(log: u32) -> Ty {
     match log {
@@ -203,11 +301,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             .map_err(|why| BuildError::Layout { stmt: self.stmt, error: LayoutError { ty: g, why } })
     }
 
-    /// How ground type `g` crosses a call of `abi` (`Rust`, `RustCall`, or `C`), matching
-    /// `blaze-build`'s `walk.rs` `pass`.
-    pub(crate) fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<Pass, BuildError> {
+    /// How ground type `g` crosses a call of `abi` (`Rust`, `RustCall`, or `C`), including
+    /// AAPCS64 homogeneous floating-point aggregates ([`AbiPass::Hfa`]).
+    pub(crate) fn pass_of_abi_hfa(&mut self, g: PTy, abi: Abi) -> Result<AbiPass, BuildError> {
         if matches!(abi, Abi::Rust | Abi::RustCall) {
-            return self.pass_of(g);
+            return self.pass_of(g).map(AbiPass::Plain);
         }
         let stmt = self.stmt;
         let refuse = |why| BuildError::CAbi { stmt, why };
@@ -223,7 +321,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         })?;
         let l = *self.layouts.get(id);
         Ok(match class {
-            Class::Ignore => Pass::Ignore,
+            Class::Ignore => AbiPass::Plain(Pass::Ignore),
             Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
             Class::Int { size, signed } => {
                 let ext = match (size < 4, signed) {
@@ -232,29 +330,38 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     (false, _) => Ext::None,
                 };
                 let s = l.scalar.ok_or(self.malformed("a C integer class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext, agg: false }
+                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext, agg: false })
             }
             Class::Float { .. } => {
                 let s = l.scalar.ok_or(self.malformed("a C float class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false }
+                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false })
             }
-            Class::Hfa { count, size } => {
-                let ty = Pass::hfa_ty(size).ok_or(self.malformed("a C HFA with an unknown float element size"))?;
-                Pass::Hfa { ty, count }
-            }
+            Class::Hfa { count, size } => classify_hfa(count, size, l.size, l.align, refuse)?,
             Class::Composite { size, align } if size > 16 => {
                 let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
+                AbiPass::Plain(Pass::Memory { size, align })
             }
             Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
             Class::Composite { size, .. } => match self.pass_of(g)? {
-                wide @ Pass::Wide { .. } => wide,
+                wide @ Pass::Wide { .. } => AbiPass::Plain(wide),
                 _ => {
                     let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                    Pass::Words { size }
+                    AbiPass::Plain(Pass::Words { size })
                 }
             },
         })
+    }
+
+    /// How ground type `g` crosses a call of `abi` (`Rust`, `RustCall`, or `C`), matching
+    /// `blaze-build`'s `walk.rs` `pass`.
+    pub(crate) fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<Pass, BuildError> {
+        match self.pass_of_abi_hfa(g, abi)? {
+            AbiPass::Plain(p) => Ok(p),
+            AbiPass::Hfa { .. } => Err(BuildError::CAbi {
+                stmt: self.stmt,
+                why: "a homogeneous float aggregate (call-site `Pass::Hfa` lowering in term.rs/abi.rs is not wired yet)",
+            }),
+        }
     }
 
     /// Reads `size` (1..=8) bytes at `ptr + off + start` (aligned to `align`) into a zero-extended
@@ -367,8 +474,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         // into its field passes. For C-variadic definitions, the trailing `VaList` local is
         // materialized via `blaze.va_start` rather than taken as a fixed LIR parameter.
         let ret_ty = *self.tys.get(ret_local.index()).ok_or(self.malformed("a return local past the frame"))?;
-        self.ret = self.pass_of_abi(ret_ty, abi)?;
-        let mut passes: Vec<Pass, A> = Vec::with_capacity_in(args.len(), self.alloc);
+        let ret_abi_pass = self.pass_of_abi_hfa(ret_ty, abi)?;
+        let mut passes: Vec<AbiPass, A> = Vec::with_capacity_in(args.len() + 1, self.alloc);
         let mut rust_call_spread: Option<(Local, Vec<(u32, LayoutId, Pass), A>)> = None;
         let regular_count = if c_variadic || (abi == Abi::RustCall && !args.is_empty()) {
             args.len().saturating_sub(1)
@@ -378,7 +485,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         for a in args.iter().take(regular_count) {
             let a = a.ok_or(self.malformed("an argument without its local"))?;
             let a_ty = *self.tys.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
-            passes.push(self.pass_of_abi(a_ty, abi)?);
+            passes.push(self.pass_of_abi_hfa(a_ty, abi)?);
         }
         if !c_variadic
             && abi == Abi::RustCall
@@ -400,7 +507,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             for (idx, &fty) in field_tys.iter().enumerate() {
                 let flay = self.layout(fty)?;
                 let fpass = self.pass_of(fty)?;
-                passes.push(fpass);
+                passes.push(AbiPass::Plain(fpass));
                 let idx_u32 = u32::try_from(idx).map_err(|_| self.malformed("too many fields in a \"rust-call\" tuple"))?;
                 fields_plan.push((idx_u32, flay, fpass));
             }
@@ -418,7 +525,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     if c_variadic {
                         return Err(self.malformed("a C-variadic fn that is `#[track_caller]` (E0737)"));
                     }
-                    passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
+                    passes.push(AbiPass::Plain(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false }));
                     true
                 }
                 Some(false) => {
@@ -431,8 +538,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
             }
         };
-        abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { stmt: self.stmt, why })?;
-        let (params, rets) = abi::sig_of_in(&passes, self.ret, self.alloc);
+        let stmt = self.stmt;
+        let (flat_passes, flat_ret) = flatten_abi_passes(&passes, ret_abi_pass, |why| BuildError::CAbi { stmt, why }, self.alloc)?;
+        self.ret = flat_ret;
+        let (params, rets) = abi::sig_of_in(&flat_passes, self.ret, self.alloc);
         let variadic = if c_variadic { Variadic::Yes } else { Variadic::No };
         let sig = self.b.sig(Conv::C, variadic, &params, &rets);
         self.b.set_signature(sig);
@@ -462,8 +571,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         for (a, &pass) in args.iter().take(regular_count).zip(passes.iter()) {
             let a = a.ok_or(self.malformed("an argument without its local"))?;
             match pass {
-                Pass::Ignore => {}
-                pass @ (Pass::Scalar { .. } | Pass::Ref | Pass::Memory { .. }) => {
+                AbiPass::Plain(Pass::Ignore) => {}
+                AbiPass::Plain(pass @ (Pass::Scalar { .. } | Pass::Ref | Pass::Memory { .. })) => {
                     let x = next.next().ok_or(self.malformed("a parameter without its register"))?;
                     let is_mem = *memory.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
                     let indirect = matches!(pass, Pass::Ref | Pass::Memory { .. });
@@ -481,12 +590,12 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         given.push((a, V::One(x)));
                     }
                 }
-                Pass::Wide { .. } => {
+                AbiPass::Plain(Pass::Wide { .. }) => {
                     let lo = next.next().ok_or(self.malformed("a wide parameter without its address"))?;
                     let hi = next.next().ok_or(self.malformed("a wide parameter without its metadata"))?;
                     given.push((a, V::Two(lo, hi)));
                 }
-                Pass::Words { size } => {
+                AbiPass::Plain(Pass::Words { size }) => {
                     let w0 = next.next().ok_or(self.malformed("a C composite parameter without its first word"))?;
                     let w1 = if size > 8 {
                         Some(next.next().ok_or(self.malformed("a C composite parameter without its second word"))?)
@@ -495,7 +604,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     };
                     given_words.push((a, size, [Some(w0), w1]));
                 }
-                Pass::Hfa { ty, count } => {
+                AbiPass::Hfa { ty, count } => {
                     let mut lanes = [None; 4];
                     for slot in lanes.iter_mut().take(usize::from(count)) {
                         *slot = Some(next.next().ok_or(self.malformed("a C HFA parameter without its float register"))?);
@@ -581,6 +690,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
         for &(a, ty, count, lanes) in given_hfa.iter() {
             let lay = *self.lays.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
+            let align = self.layouts.get(lay).align;
+            let (stride, elem_align) = hfa_lane_info(ty);
+            let lane_align = align.min(elem_align);
             let held = *self.held.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
             let (ptr, temp_slot) = match held {
                 Held::Slot(_) | Held::At(_) | Held::AtOff(..) => (self.base(a)?, None),
@@ -589,12 +701,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     (self.b.slot_addr(slot), Some(slot))
                 }
             };
-            let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
-            let elem_align = Pass::hfa_elem_align(ty);
-            for (k, lane) in lanes.iter().take(usize::from(count)).enumerate() {
-                if let Some(v) = *lane {
-                    let off = i32::try_from(k).unwrap_or(0) * elem_bytes;
-                    self.b.store(Flags::NONE, v, ptr, off, MemAttrs::aligned(elem_align));
+            for (k, lane) in lanes.into_iter().take(usize::from(count)).enumerate() {
+                if let Some(v) = lane {
+                    let off = i32::try_from(k).unwrap_or(0) * stride;
+                    self.b.store(Flags::NONE, v, ptr, off, MemAttrs::aligned(lane_align));
                 }
             }
             if let Some(slot) = temp_slot {
@@ -893,5 +1003,203 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
         let by = self.b.iconst(Ty::I64, off as i64 as u64 as u128);
         self.b.ptr_add(Flags::NONE, ptr, by)
+    }
+}
+
+#[cfg(test)]
+mod hfa_frame_tests {
+    use super::{AbiPass, classify_hfa, flatten_abi_passes};
+    use crate::{BuildError, Pass, build};
+    use blaze_build::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use blaze_build::{Abi, Adts, OverflowChecks, Panic, Subst, UbChecks};
+    use blaze_lir::eval::{Outcome, Val, run_in};
+    use blaze_lir::func::{Ext, SigId};
+    use blaze_lir::Ty;
+    use blaze_own::Alloc;
+    use blaze_typeck::{Adt, AdtKind, CtorKind, Field, FloatTy, ItemKey, List, Name, PNode, PTy, PortableTys, Variant};
+
+    const ITEM_SUM_HFA: ItemKey = ItemKey(0xA100);
+    const ADT_CGPOINT: ItemKey = ItemKey(0xA101);
+    const ADT_CGSIZE: ItemKey = ItemKey(0xA102);
+    const ADT_CGRECT: ItemKey = ItemKey(0xA103);
+
+    fn heap() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    struct HfaWorld {
+        tys: PortableTys<'static>,
+        point_fields: [Field; 2],
+        point_variants: [Variant; 1],
+        size_fields: [Field; 2],
+        size_variants: [Variant; 1],
+        rect_fields: [Field; 2],
+        rect_variants: [Variant; 1],
+    }
+
+    impl HfaWorld {
+        fn new() -> Self {
+            let mut tys = PortableTys::new_in(heap());
+            let f64_t = tys.intern(PNode::Float(FloatTy::F64)).unwrap();
+            let empty = tys.intern_list(&[]).unwrap();
+            let point_t = tys.intern(PNode::Adt(ADT_CGPOINT, empty)).unwrap();
+            let size_t = tys.intern(PNode::Adt(ADT_CGSIZE, empty)).unwrap();
+            Self {
+                tys,
+                point_fields: [
+                    Field { name: Name::of("x"), ty: f64_t },
+                    Field { name: Name::of("y"), ty: f64_t },
+                ],
+                point_variants: [Variant {
+                    key: ADT_CGPOINT,
+                    name: Name::of("CGPoint"),
+                    fields: List { start: 0, len: 2 },
+                    ctor: CtorKind::Braces,
+                }],
+                size_fields: [
+                    Field { name: Name::of("width"), ty: f64_t },
+                    Field { name: Name::of("height"), ty: f64_t },
+                ],
+                size_variants: [Variant {
+                    key: ADT_CGSIZE,
+                    name: Name::of("CGSize"),
+                    fields: List { start: 0, len: 2 },
+                    ctor: CtorKind::Braces,
+                }],
+                rect_fields: [
+                    Field { name: Name::of("origin"), ty: point_t },
+                    Field { name: Name::of("size"), ty: size_t },
+                ],
+                rect_variants: [Variant {
+                    key: ADT_CGRECT,
+                    name: Name::of("CGRect"),
+                    fields: List { start: 0, len: 2 },
+                    ctor: CtorKind::Braces,
+                }],
+            }
+        }
+    }
+
+    impl LayoutFacts for HfaWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            let types = self.tys.view();
+            match key {
+                ADT_CGPOINT => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.point_variants, fields: &self.point_fields, types }),
+                ADT_CGSIZE => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.size_variants, fields: &self.size_fields, types }),
+                ADT_CGRECT => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.rect_variants, fields: &self.rect_fields, types }),
+                _ => None,
+            }
+        }
+        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+            match key {
+                ADT_CGPOINT | ADT_CGSIZE | ADT_CGRECT => Ok(ReprAttrs { c: true, ..ReprAttrs::RUST }),
+                _ => Ok(ReprAttrs::RUST),
+            }
+        }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+
+    impl Adts for HfaWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn panic(&self) -> Panic { Panic::Abort }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::C) }
+        fn lang_fn(&self, _: &str) -> Option<ItemKey> { None }
+    }
+
+    #[test]
+    fn hfa_classification_and_fp_register_budget() {
+        let refuse = |why| BuildError::CAbi { stmt: None, why };
+
+        // 1..=4 contiguous `f32` and `f64` HFAs classify cleanly.
+        for count in 1..=4u8 {
+            assert_eq!(
+                classify_hfa(count, 4, u64::from(count) * 4, 2, refuse).unwrap(),
+                AbiPass::Hfa { ty: Ty::F32, count }
+            );
+            assert_eq!(
+                classify_hfa(count, 8, u64::from(count) * 8, 3, refuse).unwrap(),
+                AbiPass::Hfa { ty: Ty::F64, count }
+            );
+        }
+        // Padded / over-aligned HFA (`layout_size != count * size`) and non-f32/f64 HFA refused explicitly.
+        assert!(matches!(classify_hfa(2, 4, 16, 4, refuse), Err(BuildError::CAbi { .. })));
+        assert!(matches!(classify_hfa(2, 2, 4, 1, refuse), Err(BuildError::CAbi { .. })));
+        assert!(matches!(classify_hfa(5, 8, 40, 3, refuse), Err(BuildError::CAbi { .. })));
+
+        // Exact 8-FP-register budget: `CGRect` (4 `f64`) + `CGRect` (4 `f64`) = 8 (`d0..d7`) succeeds,
+        // and interleaved GPRs do not consume FP registers.
+        let gpr = AbiPass::Plain(Pass::Scalar { ty: Ty::I64, ext: Ext::None, agg: false });
+        let f64_s = AbiPass::Plain(Pass::Scalar { ty: Ty::F64, ext: Ext::None, agg: false });
+        let cgrect = AbiPass::Hfa { ty: Ty::F64, count: 4 };
+        let cgsize = AbiPass::Hfa { ty: Ty::F64, count: 2 };
+        let (flat, ret) = flatten_abi_passes(&[gpr, cgrect, gpr, cgrect], AbiPass::Plain(Pass::Ignore), refuse, heap()).unwrap();
+        assert_eq!(flat.len(), 10);
+        assert_eq!(ret, Pass::Ignore);
+
+        // 9 FP registers (`f64` + `CGRect` + `CGRect`): explicit typed CAbi refusal (AAPCS64 C.3:
+        // never split an HFA across remaining FP registers and stack).
+        let over = flatten_abi_passes(&[f64_s, cgrect, cgrect], AbiPass::Plain(Pass::Ignore), refuse, heap());
+        assert!(matches!(over, Err(BuildError::CAbi { why, .. }) if why.contains("8 floating-point")));
+
+        // Multi-float HFA return (2..=4 lanes) is refused explicitly (no silent fallback).
+        let multi_ret = flatten_abi_passes(&[gpr], cgsize, refuse, heap());
+        assert!(matches!(multi_ret, Err(BuildError::CAbi { .. })));
+    }
+
+    #[test]
+    fn extern_c_fn_definition_accepts_nested_cgrect_and_cgsize_hfa_params() {
+        let w = HfaWorld::new();
+        let mut from = PortableTys::new_in(heap());
+        let _t0_f64 = from.intern(PNode::Float(FloatTy::F64)).unwrap(); // t0
+        let empty = from.intern_list(&[]).unwrap();
+        let _t1_point = from.intern(PNode::Adt(ADT_CGPOINT, empty)).unwrap(); // t1
+        let _t2_size = from.intern(PNode::Adt(ADT_CGSIZE, empty)).unwrap(); // t2
+        let _t3_rect = from.intern(PNode::Adt(ADT_CGRECT, empty)).unwrap(); // t3
+
+        // extern "C" fn(r: CGRect, s: CGSize) -> f64 { r.origin.x + r.origin.y + r.size.width + r.size.height + s.width + s.height }
+        let text = "\
+local _0: t0 return
+local _1: t3 arg 0
+local _2: t2 arg 1
+local _3: t0 temp e0 value
+local _4: t0 temp e1 value
+local _5: t0 temp e2 value
+local _6: t0 temp e3 value
+bb0:
+  _3 = add(copy _1.0:t1.0:t0, copy _1.0:t1.1:t0)
+  _4 = add(copy _3, copy _1.1:t2.0:t0)
+  _5 = add(copy _4, copy _1.1:t2.1:t0)
+  _6 = add(copy _5, copy _2.0:t0)
+  _0 = add(copy _6, copy _2.1:t0)
+  return
+";
+        let body = blaze_body::text::parse(text, heap()).unwrap();
+        let verified = blaze_body::verify(&body).unwrap();
+        let mut ground = PortableTys::new_in(heap());
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+        let built = build(verified, from.view(), ITEM_SUM_HFA, &mut subst, &w, heap()).expect("extern C HFA fn builds");
+
+        let view = built.func.view();
+        let sig = view.sig(SigId(view.head.sig));
+        assert_eq!(sig.params.len(), 6, "CGRect (4 f64) + CGSize (2 f64) flatten to 6 f64 params in d0..d5");
+        assert!(sig.params.iter().all(|p| Ty(p.ty) == Ty::F64));
+        assert_eq!(sig.rets.len(), 1);
+        assert_eq!(Ty(sig.rets[0].ty), Ty::F64);
+
+        let args = [1.0f64, 2.0, 3.0, 4.0, 10.0, 20.0].map(|x| Val::Int(u128::from(x.to_bits())));
+        let out = run_in(view, &args, 1000, heap()).unwrap();
+        match out {
+            Outcome::Returned(vals) => {
+                assert_eq!(vals.len(), 1);
+                let Val::Int(bits) = vals[0] else { panic!("expected float bits") };
+                assert_eq!(f64::from_bits(u64::try_from(bits).unwrap()), 40.0);
+            }
+            other => panic!("expected return, got {other:?}"),
+        }
     }
 }

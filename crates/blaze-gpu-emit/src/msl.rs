@@ -28,17 +28,94 @@ const TARGET: &str = "MSL 4.1";
 /// Compiler language-standard flag for Apple's Metal 4.1 compiler (`xcrun -sdk macosx metal`).
 pub const MSL_STD_FLAG: &str = "-std=metal4.1";
 
+const MSL_RAYTRACING_HELPERS: &str = "\
+struct RtHit {\n\
+  uint hit;\n\
+  float t;\n\
+  uint instance_id;\n\
+  uint primitive_id;\n\
+  float2 bary;\n\
+};\n\n\
+static inline RtHit _gpu_trace_closest(\n\
+  metal::raytracing::instance_acceleration_structure tlas,\n\
+  float3 origin, float3 dir, float t_min, float t_max, uint mask) {\n\
+  metal::raytracing::ray r(origin, dir, t_min, t_max);\n\
+  metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n\
+  isect.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n\
+  isect.force_opacity(metal::raytracing::forced_opacity::opaque);\n\
+  auto res = isect.intersect(r, tlas, mask);\n\
+  if (res.type == metal::raytracing::intersection_type::triangle) {\n\
+    return RtHit{ 1u, res.distance, res.instance_id, res.primitive_id, res.triangle_barycentric_coord };\n\
+  }\n\
+  return RtHit{ 0u, t_max, 0u, 0u, float2(0.0f) };\n\
+}\n\n\
+static inline bool _gpu_trace_occluded(\n\
+  metal::raytracing::instance_acceleration_structure tlas,\n\
+  float3 origin, float3 dir, float t_min, float t_max, uint mask) {\n\
+  metal::raytracing::ray r(origin, dir, t_min, t_max);\n\
+  metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n\
+  isect.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n\
+  isect.force_opacity(metal::raytracing::forced_opacity::opaque);\n\
+  isect.accept_any_intersection(true);\n\
+  auto res = isect.intersect(r, tlas, mask);\n\
+  return res.type != metal::raytracing::intersection_type::none;\n\
+}\n\n";
+
 /// Options controlling Metal 4 / MSL 4.1 emission.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MslOpts<'a> {
     /// Entry function name emitted in MSL source (e.g. `"main0"`).
     pub entry_name: &'a str,
+    /// Emit `#include <metal_raytracing>` along with `struct RtHit`, `_gpu_trace_closest`, and
+    /// `_gpu_trace_occluded` even when LIR does not contain `Op::RayQuery` / `Ty::TLAS`
+    /// (defaults to `false`).
+    pub has_raytracing: bool,
+    /// Bitmask of entry parameter indices whose `Ty::TEX2D` handles emit as writable storage
+    /// textures (`texture2d<float, access::write>`) rather than sampled `texture2d<float>`.
+    pub writable_texture_mask: u64,
 }
 
 impl<'a> MslOpts<'a> {
     pub const fn new(entry_name: &'a str) -> Self {
-        Self { entry_name }
+        Self { entry_name, has_raytracing: false, writable_texture_mask: 0 }
     }
+
+    /// Enables Metal hardware ray-tracing headers (`#include <metal_raytracing>`) and emits
+    /// `struct RtHit`, `_gpu_trace_closest`, and `_gpu_trace_occluded`.
+    pub const fn with_raytracing(mut self, has_raytracing: bool) -> Self {
+        self.has_raytracing = has_raytracing;
+        self
+    }
+
+    /// Marks entry parameter index `param_index` (`Ty::TEX2D`) as a writable storage texture
+    /// (`texture2d<float, access::write>`).
+    pub const fn with_writable_texture(mut self, param_index: u32) -> Self {
+        if param_index < 64 {
+            self.writable_texture_mask |= 1u64 << param_index;
+        }
+        self
+    }
+
+    /// Returns whether entry parameter index `param_index` is configured as a writable texture.
+    #[inline]
+    pub const fn is_writable_texture(self, param_index: u32) -> bool {
+        param_index < 64 && ((self.writable_texture_mask >> param_index) & 1) != 0
+    }
+}
+
+/// Appends a Metal 4 / MSL 4.1 writable 2D storage texture parameter declaration
+/// (`texture2d<float, access::write> <name> [[texture(<texture_slot>)]]`) into `out`.
+pub fn emit_msl_texture2d_write_binding<'id, A: Allocator>(
+    out: &mut UnmanagedString<'id>,
+    name: &str,
+    texture_slot: u32,
+    alloc: &BrandedAlloc<'id, A>,
+) {
+    out.push_str(alloc, "texture2d<float, access::write> ");
+    out.push_str(alloc, name);
+    out.push_str(alloc, " [[texture(");
+    push_u32(out, alloc, texture_slot);
+    out.push_str(alloc, ")]]");
 }
 
 /// Emits a **verified safe** Metal 4 / MSL 4.1 shader translation unit from a Rule-74
@@ -99,7 +176,7 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
     let sig = view.sig(SigId(view.head.sig));
 
     let mut used_builtins = [false; 9];
-    let mut uses_raytracing = false;
+    let mut uses_raytracing = opts.has_raytracing;
     for i in 0..view.len() {
         let ty = Ty(view.tys[i]);
         if ty == Ty::TLAS {
@@ -150,6 +227,9 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
             ctx.out.push_str(alloc, "#include <metal_raytracing>\nusing namespace metal::raytracing;\n");
         }
         ctx.out.push(alloc, '\n');
+        if uses_raytracing {
+            ctx.out.push_str(alloc, MSL_RAYTRACING_HELPERS);
+        }
 
         // 2. Compound struct declarations if any.
         for row in 0..view.compounds.len() {
@@ -213,14 +293,18 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
         let mut samp_slot = 0u32;
         let mut param_count = 0u32;
 
-        for p_inst in entry_params.clone() {
+        for (p_idx, p_inst) in entry_params.clone().enumerate() {
             if param_count > 0 {
                 ctx.out.push_str(alloc, ", ");
             }
             param_count += 1;
             let p_ty = Ty(view.tys[p_inst]);
             if conv == Conv::GpuDevice {
-                ctx.write_ty(p_ty, alloc)?;
+                if p_ty == Ty::TEX2D && opts.is_writable_texture(p_idx as u32) {
+                    ctx.out.push_str(alloc, "texture2d<float, access::write>");
+                } else {
+                    ctx.write_ty(p_ty, alloc)?;
+                }
                 ctx.out.push_str(alloc, " v");
                 push_u32(ctx.out, alloc, p_inst as u32);
             } else if p_ty.is_ptr() {
@@ -232,7 +316,11 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
                 ctx.out.push_str(alloc, ")]]");
                 buf_slot += 1;
             } else if p_ty == Ty::TEX2D {
-                ctx.out.push_str(alloc, "texture2d<float> v");
+                if opts.is_writable_texture(p_idx as u32) {
+                    ctx.out.push_str(alloc, "texture2d<float, access::write> v");
+                } else {
+                    ctx.out.push_str(alloc, "texture2d<float> v");
+                }
                 push_u32(ctx.out, alloc, p_inst as u32);
                 ctx.out.push_str(alloc, " [[texture(");
                 push_u32(ctx.out, alloc, tex_slot);

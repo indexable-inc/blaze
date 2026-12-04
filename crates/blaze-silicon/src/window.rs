@@ -7,10 +7,10 @@
 //! dispatches hardware TLAS rebuild + hardware RT compute kernels in one pipelined command buffer.
 
 #[cfg(target_os = "macos")]
-use core::ffi::CStr;
+use core::ffi::{CStr, c_char, c_void};
 
 use crate::error::{ErrorMsg, SiliconError};
-use crate::metal::{MetalBuffer, MetalDevice, MetalKernel};
+use crate::metal::{MetalBuffer, MetalDevice, MetalKernel, MetalTexture2d};
 use crate::rt::MetalAccelStruct;
 #[cfg(target_os = "macos")]
 use crate::objc::{
@@ -18,15 +18,61 @@ use crate::objc::{
     ns_string_from_str, release, retain, sel,
 };
 
+/// Triple-buffered command-buffer ring depth matching `CAMetalLayer.maximumDrawableCount = 3`.
+pub const FRAME_RING_LEN: usize = 3;
+
 #[cfg(target_os = "macos")]
 const APPKIT_PATH: &CStr = c"/System/Library/Frameworks/AppKit.framework/AppKit";
 
 #[cfg(target_os = "macos")]
 const QUARTZCORE_PATH: &CStr = c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore";
 
-/// `MTLPixelFormatBGRA8Unorm` (`80`).
 #[cfg(target_os = "macos")]
-const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+const COREGRAPHICS_PATH: &CStr =
+    c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// Swapchain color format & Extended Dynamic Range (EDR/XDR) presentation mode for [`LiveMetalWindow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowColorMode {
+    /// Standard 8-bit SDR swapchain (`MTLPixelFormatBGRA8Unorm = 80`).
+    SdrBgra8,
+    /// 16-bit linear floating-point XDR/EDR swapchain (`MTLPixelFormatRGBA16Float = 115`) with
+    /// `wantsExtendedDynamicRangeContent = YES` and extended linear Display P3 colorspace.
+    HdrRgba16FloatEdr,
+}
+
+impl WindowColorMode {
+    /// Returns the exact macOS `MTLPixelFormat` (`NSUInteger`) for this window color mode.
+    #[inline]
+    pub const fn raw_pixel_format(self) -> usize {
+        match self {
+            Self::SdrBgra8 => 80,
+            Self::HdrRgba16FloatEdr => 115,
+        }
+    }
+}
+
+/// One compute pass inside a multi-pass pipelined [`LiveMetalWindow::present_rt_passes`] frame.
+///
+/// Each pass receives its own `MTLComputeCommandEncoder` inside the single per-frame
+/// `MTLCommandBuffer`, ensuring Metal's automatic hazard tracking inserts exact GPU memory and
+/// texture barriers between passes (e.g. RT primary/bounce -> SVGF denoise -> XDR output) with
+/// zero CPU round-trips.
+pub struct RtComputePass<'a> {
+    pub kernel: &'a MetalKernel,
+    pub buffers: &'a [(usize, &'a MetalBuffer)],
+    pub read_textures: &'a [(usize, &'a MetalTexture2d)],
+    pub write_textures: &'a [(usize, &'a MetalTexture2d)],
+    pub bind_drawable_slot: Option<usize>,
+    pub tlas: Option<(usize, &'a MetalAccelStruct)>,
+    pub threadgroups: [usize; 3],
+    pub threads_per_tg: [usize; 3],
+}
 
 /// `MTLResourceUsageRead` (`1`).
 #[cfg(target_os = "macos")]
@@ -106,6 +152,14 @@ pub struct WindowInputState {
     pub toggle_pause: bool,
     /// True if R was pressed this frame (reset camera).
     pub reset_camera: bool,
+    /// True if D (`keyCode == 2`) was pressed this frame (toggle diff/diagnostic mode).
+    pub toggle_diff_mode: bool,
+    /// True if V (`keyCode == 9`) was pressed this frame (toggle SVGF denoiser).
+    pub toggle_denoise: bool,
+    /// True if H (`keyCode == 4`) was pressed this frame (toggle XDR HDR headroom boost).
+    pub toggle_hdr_boost: bool,
+    /// True if O (`keyCode == 31`) was pressed this frame (toggle optimization pass).
+    pub toggle_optimize: bool,
     /// Non-zero if `1`, `2`, or `4` was pressed to change samples-per-pixel live.
     pub requested_spp: u32,
     /// Current drawable pixel width (updated automatically on live window resize).
@@ -117,7 +171,7 @@ pub struct WindowInputState {
 /// GPU timing reported for the previously completed swapchain frame (pipelined, zero CPU stall).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FramePresentTiming {
-    /// Hardware `GPUEndTime - GPUStartTime` in nanoseconds from the last completed frame (`0` on frame 0).
+    /// Hardware `GPUEndTime - GPUStartTime` in nanoseconds from the completed frame `N - 3` (`0` during warmup).
     pub last_gpu_elapsed_ns: u64,
     /// True if a drawable was acquired and submitted; false if minimized/occluded.
     pub presented: bool,
@@ -132,22 +186,114 @@ pub struct LiveMetalWindow {
     #[cfg(target_os = "macos")]
     layer: Id,
     #[cfg(target_os = "macos")]
-    prev_cmd_buf: Id,
+    in_flight: [Id; FRAME_RING_LEN],
+    ring_cursor: usize,
     #[cfg(target_os = "macos")]
     left_down: bool,
+    color_mode: WindowColorMode,
     width_px: u32,
     height_px: u32,
 }
 
+/// Loads `CoreGraphics.framework` via `dlopen`/`dlsym`, creates an extended-linear Display P3
+/// (or sRGB fallback symbol) `CGColorSpaceRef`, enables `wantsExtendedDynamicRangeContent` on
+/// `layer`, attaches the colorspace, and releases our `CGColorSpaceRef`.
+#[cfg(target_os = "macos")]
+fn attach_edr_colorspace(layer: Id) -> Result<(), SiliconError> {
+    // SAFETY: `dlopen` on system `CoreGraphics.framework` is idempotent.
+    let cg = unsafe { objc::dlopen(COREGRAPHICS_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+    if cg.is_null() {
+        return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "failed to dlopen CoreGraphics.framework for XDR EDR colorspace",
+        )));
+    }
+    // SAFETY: Resolving standard C functions from loaded `CoreGraphics.framework`.
+    let create_sym = unsafe { dlsym(cg, c"CGColorSpaceCreateWithName".as_ptr()) };
+    // SAFETY: Resolving `CGColorSpaceRelease` from loaded `CoreGraphics.framework`.
+    let release_sym = unsafe { dlsym(cg, c"CGColorSpaceRelease".as_ptr()) };
+    if create_sym.is_null() || release_sym.is_null() {
+        return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "CoreGraphics CGColorSpaceCreateWithName/CGColorSpaceRelease symbols unavailable",
+        )));
+    }
+    // SAFETY: Resolving `kCGColorSpaceExtendedLinearDisplayP3` global `CFStringRef` symbol.
+    let mut name_sym = unsafe { dlsym(cg, c"kCGColorSpaceExtendedLinearDisplayP3".as_ptr()) };
+    if name_sym.is_null() {
+        // SAFETY: Resolving `kCGColorSpaceExtendedLinearSRGB` global `CFStringRef` symbol.
+        name_sym = unsafe { dlsym(cg, c"kCGColorSpaceExtendedLinearSRGB".as_ptr()) };
+    }
+    if name_sym.is_null() {
+        return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "CoreGraphics extended linear colorspace symbols unavailable",
+        )));
+    }
+    // SAFETY: `name_sym` is the address of `CG_EXTERN const CFStringRef kCGColorSpaceExtendedLinear*`.
+    let cs_name: *const c_void = unsafe { *(name_sym.cast::<*const c_void>()) };
+    if cs_name.is_null() {
+        return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "CoreGraphics extended linear colorspace CFStringRef is null",
+        )));
+    }
+    // SAFETY: `create_sym` matches `CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef)`.
+    let cs_create: unsafe extern "C" fn(*const c_void) -> Id =
+        unsafe { core::mem::transmute(create_sym) };
+    // SAFETY: `release_sym` matches `void CGColorSpaceRelease(CGColorSpaceRef)`.
+    let cs_release: unsafe extern "C" fn(Id) = unsafe { core::mem::transmute(release_sym) };
+
+    // SAFETY: `cs_name` is a valid CoreGraphics `CFStringRef`; returns owned (+1) `CGColorSpaceRef`.
+    let cs = unsafe { cs_create(cs_name) };
+    if cs.is_null() {
+        return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "CGColorSpaceCreateWithName returned null for extended linear colorspace",
+        )));
+    }
+    // SAFETY: `layer` is a live `CAMetalLayer*`; enabling EDR and attaching `cs` (retained by layer).
+    unsafe { msg1::<u8, ()>(layer, sel(c"setWantsExtendedDynamicRangeContent:"), 1u8) };
+    // SAFETY: `layer` is a live `CAMetalLayer*` and `cs` is a live `CGColorSpaceRef`.
+    unsafe { msg1::<Id, ()>(layer, sel(c"setColorspace:"), cs) };
+    // SAFETY: Balancing our +1 ownership of `cs` from `CGColorSpaceCreateWithName`.
+    unsafe { cs_release(cs) };
+    Ok(())
+}
+
 impl LiveMetalWindow {
-    /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered
-    /// `CAMetalLayer` bound to `metal` and brings it to the front immediately.
-    #[cfg(target_os = "macos")]
+    /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered SDR
+    /// (`BGRA8Unorm`) `CAMetalLayer` bound to `metal` and brings it to the front immediately.
     pub fn open(
         metal: &MetalDevice,
         title: &str,
         width_pts: u32,
         height_pts: u32,
+    ) -> Result<Self, SiliconError> {
+        Self::open_with_mode(metal, title, width_pts, height_pts, WindowColorMode::SdrBgra8)
+    }
+
+    /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered XDR/EDR
+    /// (`RGBA16Float` + Extended Linear Display P3) `CAMetalLayer` bound to `metal`.
+    pub fn open_hdr(
+        metal: &MetalDevice,
+        title: &str,
+        width_pts: u32,
+        height_pts: u32,
+    ) -> Result<Self, SiliconError> {
+        Self::open_with_mode(
+            metal,
+            title,
+            width_pts,
+            height_pts,
+            WindowColorMode::HdrRgba16FloatEdr,
+        )
+    }
+
+    /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered
+    /// `CAMetalLayer` configured for `mode` (`SdrBgra8` or `HdrRgba16FloatEdr`).
+    #[cfg(target_os = "macos")]
+    pub fn open_with_mode(
+        metal: &MetalDevice,
+        title: &str,
+        width_pts: u32,
+        height_pts: u32,
+        mode: WindowColorMode,
     ) -> Result<Self, SiliconError> {
         // SAFETY: `dlopen` on system AppKit & QuartzCore frameworks is idempotent.
         let appkit = unsafe { objc::dlopen(APPKIT_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
@@ -231,12 +377,25 @@ impl LiveMetalWindow {
         // SAFETY: Configuring `CAMetalLayer` for 120 Hz triple-buffered compute-direct presentation.
         unsafe {
             msg1::<Id, ()>(layer, sel(c"setDevice:"), metal.raw_device());
-            msg1::<usize, ()>(layer, sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_BGRA8_UNORM);
+            msg1::<usize, ()>(layer, sel(c"setPixelFormat:"), mode.raw_pixel_format());
             // `framebufferOnly = NO` lets our hardware RT compute shader write directly to `drawable.texture`.
             msg1::<u8, ()>(layer, sel(c"setFramebufferOnly:"), 0);
-            msg1::<usize, ()>(layer, sel(c"setMaximumDrawableCount:"), 3);
+            msg1::<usize, ()>(layer, sel(c"setMaximumDrawableCount:"), FRAME_RING_LEN);
             msg1::<u8, ()>(layer, sel(c"setDisplaySyncEnabled:"), 1);
+        }
 
+        if mode == WindowColorMode::HdrRgba16FloatEdr {
+            if let Err(err) = attach_edr_colorspace(layer) {
+                // SAFETY: Balance owned `layer` and `window` on error.
+                unsafe { release(layer) };
+                // SAFETY: Balance owned `window` on error.
+                unsafe { release(window) };
+                return Err(err);
+            }
+        }
+
+        // SAFETY: Attach `CAMetalLayer` to `contentView`, set scale/size, and present window.
+        unsafe {
             let content_view: Id = msg0(window, sel(c"contentView"));
             msg1::<u8, ()>(content_view, sel(c"setWantsLayer:"), 1);
             msg1::<Id, ()>(content_view, sel(c"setLayer:"), layer);
@@ -257,8 +416,10 @@ impl LiveMetalWindow {
             app,
             window,
             layer,
-            prev_cmd_buf: core::ptr::null_mut(),
+            in_flight: [core::ptr::null_mut(); FRAME_RING_LEN],
+            ring_cursor: 0,
             left_down: false,
+            color_mode: mode,
             width_px,
             height_px,
         })
@@ -266,11 +427,12 @@ impl LiveMetalWindow {
 
     /// Refuses cleanly on non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
-    pub fn open(
+    pub fn open_with_mode(
         _metal: &MetalDevice,
         _title: &str,
         _width_pts: u32,
         _height_pts: u32,
+        _mode: WindowColorMode,
     ) -> Result<Self, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "LiveMetalWindow requires macOS",
@@ -287,6 +449,49 @@ impl LiveMetalWindow {
     #[inline]
     pub fn height_px(&self) -> u32 {
         self.height_px
+    }
+
+    /// Active swapchain color mode (`SdrBgra8` or `HdrRgba16FloatEdr`).
+    #[inline]
+    pub fn color_mode(&self) -> WindowColorMode {
+        self.color_mode
+    }
+
+    /// Current triple-buffered frame ring slot (`0..FRAME_RING_LEN`) so callers can index
+    /// per-frame `[MetalBuffer; FRAME_RING_LEN]` uniform/instance rings without CPU/GPU hazards.
+    #[inline]
+    pub fn ring_slot(&self) -> usize {
+        self.ring_cursor
+    }
+
+    /// Reads `-[NSScreen maximumExtendedDynamicRangeColorComponentValue]` (`f32`, e.g. `16.0` on
+    /// MacBook Pro Liquid Retina XDR displays, `1.0` on SDR panels) from the window's active screen.
+    #[cfg(target_os = "macos")]
+    pub fn max_edr_headroom(&self) -> f32 {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `self.window` is a live `NSWindow*`; `-screen` returns nullable `NSScreen*`.
+        let mut screen: Id = unsafe { msg0(self.window, sel(c"screen")) };
+        if screen.is_null() {
+            let screen_cls = cls(c"NSScreen");
+            if !screen_cls.is_null() {
+                // SAFETY: `+[NSScreen mainScreen]` returns nullable `NSScreen*`.
+                screen = unsafe { msg0(screen_cls, sel(c"mainScreen")) };
+            }
+        }
+        if screen.is_null() {
+            return 1.0;
+        }
+        // SAFETY: `screen` is a live `NSScreen*`; `-maximumExtendedDynamicRangeColorComponentValue`
+        // returns `CGFloat` (`f64` in `d0`).
+        let val: f64 =
+            unsafe { msg0(screen, sel(c"maximumExtendedDynamicRangeColorComponentValue")) };
+        if val.is_finite() && val >= 1.0 { val as f32 } else { 1.0 }
+    }
+
+    /// Returns `1.0` (SDR) on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn max_edr_headroom(&self) -> f32 {
+        1.0
     }
 
     /// Updates the live macOS window title bar (e.g. live FPS / GPU ms / Grays/s HUD).
@@ -368,6 +573,10 @@ impl LiveMetalWindow {
                         53 | 12 => input.should_close = true, // Esc (53) or Q (12)
                         49 => input.toggle_pause = true,      // Space
                         15 => input.reset_camera = true,      // R
+                        2 => input.toggle_diff_mode = true,   // D (`kVK_ANSI_D = 0x02`)
+                        9 => input.toggle_denoise = true,     // V (`kVK_ANSI_V = 0x09`)
+                        4 => input.toggle_hdr_boost = true,   // H (`kVK_ANSI_H = 0x04`)
+                        31 => input.toggle_optimize = true,   // O (`kVK_ANSI_O = 0x1F`)
                         18 => input.requested_spp = 1,        // 1
                         19 => input.requested_spp = 2,        // 2
                         21 => input.requested_spp = 4,        // 4
@@ -391,41 +600,46 @@ impl LiveMetalWindow {
     }
 
     /// Acquires the next 120 Hz `CAMetalDrawable`, optionally rebuilds the hardware TLAS in the
-    /// same command buffer, binds each `(buffer_slot, &MetalBuffer)` + hardware TLAS at `tlas_slot`
-    /// + `drawable.texture` at `out_tex_slot`, dispatches the hardware RT compute shader, presents
-    /// the drawable, and commits with zero CPU sync stall (reading hardware GPU timing from the
-    /// previous completed frame).
+    /// same command buffer, encodes each [`RtComputePass`] sequentially in its own compute encoder
+    /// (automatic Metal read-after-write texture/memory barriers between passes with zero CPU
+    /// round-trips), presents the drawable, commits, and advances the triple-buffered frame ring.
+    ///
+    /// Waits ONLY on frame `N - 3` (`in_flight[ring_cursor]`) before reusing the ring slot so
+    /// CPU and GPU run with zero pipeline bubble.
     #[cfg(target_os = "macos")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn present_rt_frame(
+    pub fn present_rt_passes(
         &mut self,
         metal: &MetalDevice,
-        kernel: &MetalKernel,
-        buffers: &[(usize, &MetalBuffer)],
-        tlas_slot: usize,
-        tlas: &MetalAccelStruct,
+        passes: &[RtComputePass<'_>],
         blases: &[&MetalAccelStruct],
-        out_tex_slot: usize,
-        tlas_rebuild: Option<(&MetalBuffer, usize, &MetalBuffer)>,
-        threadgroups: [usize; 3],
-        threads_per_tg: [usize; 3],
+        tlas_rebuild: Option<(&MetalAccelStruct, &MetalBuffer, usize, &MetalBuffer)>,
     ) -> Result<FramePresentTiming, SiliconError> {
-        let _pool = AutoreleasePool::new();
+        if passes.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "present_rt_passes requires at least one compute pass",
+            )));
+        }
 
-        // Collect hardware GPU timing from the previous pipelined command buffer once completed.
+        let _pool = AutoreleasePool::new();
+        let slot = self.ring_cursor;
+
+        // Collect hardware GPU timing from frame `N - FRAME_RING_LEN` (already completed 2 frames ago).
         let mut last_gpu_elapsed_ns = 0u64;
-        if !self.prev_cmd_buf.is_null() {
-            // SAFETY: Wait only on the N-1 frame so CPU and GPU stay pipelined cleanly across 3 drawables.
-            unsafe {
-                msg0::<()>(self.prev_cmd_buf, sel(c"waitUntilCompleted"));
-                let start_s: f64 = msg0(self.prev_cmd_buf, sel(c"GPUStartTime"));
-                let end_s: f64 = msg0(self.prev_cmd_buf, sel(c"GPUEndTime"));
-                if end_s > start_s && start_s > 0.0 {
-                    last_gpu_elapsed_ns = ((end_s - start_s) * 1e9) as u64;
-                }
-                release(self.prev_cmd_buf);
+        if !self.in_flight[slot].is_null() {
+            let old_cmd = self.in_flight[slot];
+            // SAFETY: Wait only on frame `N - 3` before reusing `slot` so CPU and GPU stay fully
+            // pipelined across all 3 swapchain drawables with zero pipeline bubble.
+            unsafe { msg0::<()>(old_cmd, sel(c"waitUntilCompleted")) };
+            // SAFETY: `-GPUStartTime` returns `CFTimeInterval` (`f64` in `d0`).
+            let start_s: f64 = unsafe { msg0(old_cmd, sel(c"GPUStartTime")) };
+            // SAFETY: `-GPUEndTime` returns `CFTimeInterval` (`f64` in `d0`).
+            let end_s: f64 = unsafe { msg0(old_cmd, sel(c"GPUEndTime")) };
+            if end_s > start_s && start_s > 0.0 {
+                last_gpu_elapsed_ns = ((end_s - start_s) * 1e9) as u64;
             }
-            self.prev_cmd_buf = core::ptr::null_mut();
+            // SAFETY: Releasing our retained (+1) command buffer reference for `slot`.
+            unsafe { release(old_cmd) };
+            self.in_flight[slot] = core::ptr::null_mut();
         }
 
         // SAFETY: `-nextDrawable` acquires the next swapchain `id<CAMetalDrawable>` (paces to 120 Hz).
@@ -446,16 +660,16 @@ impl LiveMetalWindow {
             self.height_px = tex_h as u32;
         }
 
-        // SAFETY: Creating a command buffer on `metal.raw_queue()`.
+        // SAFETY: Creating ONE command buffer on `metal.raw_queue()` for TLAS + all compute passes.
         let cmd_buf: Id = unsafe { msg0(metal.raw_queue(), sel(c"commandBuffer")) };
         if cmd_buf.is_null() {
             return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
-                "commandBuffer returned nil during present_rt_frame",
+                "commandBuffer returned nil during present_rt_passes",
             )));
         }
 
         // 1. Rebuild hardware TLAS on GPU in the same command buffer (zero host round-trip!).
-        if let Some((instance_buf, instance_count, scratch_buf)) = tlas_rebuild {
+        if let Some((tlas, instance_buf, instance_count, scratch_buf)) = tlas_rebuild {
             metal.encode_tlas_rebuild_on_cmd_buf(
                 cmd_buf,
                 tlas,
@@ -466,73 +680,147 @@ impl LiveMetalWindow {
             )?;
         }
 
-        // 2. Encode hardware RT compute pass directly into `drawable.texture`.
-        // SAFETY: Creating compute command encoder on live `cmd_buf`.
-        let enc: Id = unsafe { msg0(cmd_buf, sel(c"computeCommandEncoder")) };
-        if enc.is_null() {
-            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
-                "computeCommandEncoder returned nil during present_rt_frame",
-            )));
+        // 2. Encode each compute pass in its own compute command encoder on `cmd_buf` so Metal
+        // automatically synchronizes texture/buffer read-after-write hazards between passes.
+        for pass in passes {
+            // SAFETY: Creating compute command encoder on live `cmd_buf`.
+            let enc: Id = unsafe { msg0(cmd_buf, sel(c"computeCommandEncoder")) };
+            if enc.is_null() {
+                return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                    "computeCommandEncoder returned nil during present_rt_passes",
+                )));
+            }
+            let tg_size = MtlSize {
+                width: pass.threadgroups[0].max(1),
+                height: pass.threadgroups[1].max(1),
+                depth: pass.threadgroups[2].max(1),
+            };
+            let tpg_size = MtlSize {
+                width: pass.threads_per_tg[0].max(1),
+                height: pass.threads_per_tg[1].max(1),
+                depth: pass.threads_per_tg[2].max(1),
+            };
+            // SAFETY: Binding compiled pipeline state, buffers, read/write private textures,
+            // optional swapchain drawable texture, optional TLAS + BLAS residency, and dispatching.
+            unsafe {
+                msg1::<Id, ()>(enc, sel(c"setComputePipelineState:"), pass.kernel.raw_pipeline());
+                for &(buf_slot, buf) in pass.buffers {
+                    msg3::<Id, usize, usize, ()>(
+                        enc,
+                        sel(c"setBuffer:offset:atIndex:"),
+                        buf.raw_buffer(),
+                        0,
+                        buf_slot,
+                    );
+                }
+                for &(tex_slot, tex) in pass.read_textures {
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"setTexture:atIndex:"),
+                        tex.raw_texture(),
+                        tex_slot,
+                    );
+                }
+                for &(tex_slot, tex) in pass.write_textures {
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"setTexture:atIndex:"),
+                        tex.raw_texture(),
+                        tex_slot,
+                    );
+                }
+                if let Some(out_tex_slot) = pass.bind_drawable_slot {
+                    msg2::<Id, usize, ()>(enc, sel(c"setTexture:atIndex:"), texture, out_tex_slot);
+                }
+                if let Some((tlas_slot, tlas)) = pass.tlas {
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"setAccelerationStructure:atBufferIndex:"),
+                        tlas.raw_accel(),
+                        tlas_slot,
+                    );
+                    for blas in blases {
+                        msg2::<Id, usize, ()>(
+                            enc,
+                            sel(c"useResource:usage:"),
+                            blas.raw_accel(),
+                            MTL_RESOURCE_USAGE_READ,
+                        );
+                    }
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"useResource:usage:"),
+                        tlas.raw_accel(),
+                        MTL_RESOURCE_USAGE_READ,
+                    );
+                }
+                msg2::<MtlSize, MtlSize, ()>(
+                    enc,
+                    sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+                    tg_size,
+                    tpg_size,
+                );
+                msg0::<()>(enc, sel(c"endEncoding"));
+            }
         }
-        let tg_size = MtlSize {
-            width: threadgroups[0].max(1),
-            height: threadgroups[1].max(1),
-            depth: threadgroups[2].max(1),
-        };
-        let tpg_size = MtlSize {
-            width: threads_per_tg[0].max(1),
-            height: threads_per_tg[1].max(1),
-            depth: threads_per_tg[2].max(1),
-        };
-        // SAFETY: Binding compiled pipeline, compile-time-verified buffer slots, TLAS at `tlas_slot`,
-        // swapchain drawable texture at `out_tex_slot`, and declaring BLAS/TLAS residency.
-        unsafe {
-            msg1::<Id, ()>(enc, sel(c"setComputePipelineState:"), kernel.raw_pipeline());
-            for &(slot, buf) in buffers {
-                msg3::<Id, usize, usize, ()>(
-                    enc,
-                    sel(c"setBuffer:offset:atIndex:"),
-                    buf.raw_buffer(),
-                    0,
-                    slot,
-                );
-            }
-            msg2::<Id, usize, ()>(
-                enc,
-                sel(c"setAccelerationStructure:atBufferIndex:"),
-                tlas.raw_accel(),
-                tlas_slot,
-            );
-            msg2::<Id, usize, ()>(enc, sel(c"setTexture:atIndex:"), texture, out_tex_slot);
 
-            for blas in blases {
-                msg2::<Id, usize, ()>(
-                    enc,
-                    sel(c"useResource:usage:"),
-                    blas.raw_accel(),
-                    MTL_RESOURCE_USAGE_READ,
-                );
-            }
-            msg2::<Id, usize, ()>(
-                enc,
-                sel(c"useResource:usage:"),
-                tlas.raw_accel(),
-                MTL_RESOURCE_USAGE_READ,
-            );
-            msg2::<MtlSize, MtlSize, ()>(
-                enc,
-                sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
-                tg_size,
-                tpg_size,
-            );
-            msg0::<()>(enc, sel(c"endEncoding"));
+        // SAFETY: Present swapchain drawable, commit `cmd_buf`, and retain it in ring `slot`.
+        unsafe {
             msg1::<Id, ()>(cmd_buf, sel(c"presentDrawable:"), drawable);
             msg0::<()>(cmd_buf, sel(c"commit"));
-            // Retain command buffer so we can read its hardware GPU timestamps on the next frame.
-            self.prev_cmd_buf = retain(cmd_buf);
+            self.in_flight[slot] = retain(cmd_buf);
         }
+        self.ring_cursor = (slot + 1) % FRAME_RING_LEN;
 
         Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: true })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn present_rt_passes(
+        &mut self,
+        _metal: &MetalDevice,
+        _passes: &[RtComputePass<'_>],
+        _blases: &[&MetalAccelStruct],
+        _tlas_rebuild: Option<(&MetalAccelStruct, &MetalBuffer, usize, &MetalBuffer)>,
+    ) -> Result<FramePresentTiming, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "LiveMetalWindow presentation requires macOS",
+        )))
+    }
+
+    /// Single-pass convenience wrapper around [`Self::present_rt_passes`]: acquires the next
+    /// 120 Hz `CAMetalDrawable`, optionally rebuilds the hardware TLAS in the same command buffer,
+    /// binds `buffers`, `tlas` at `tlas_slot`, and `drawable.texture` at `out_tex_slot`, dispatches
+    /// `kernel`, presents, and commits via the triple-buffered frame ring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_rt_frame(
+        &mut self,
+        metal: &MetalDevice,
+        kernel: &MetalKernel,
+        buffers: &[(usize, &MetalBuffer)],
+        tlas_slot: usize,
+        tlas: &MetalAccelStruct,
+        blases: &[&MetalAccelStruct],
+        out_tex_slot: usize,
+        tlas_rebuild: Option<(&MetalBuffer, usize, &MetalBuffer)>,
+        threadgroups: [usize; 3],
+        threads_per_tg: [usize; 3],
+    ) -> Result<FramePresentTiming, SiliconError> {
+        let pass = RtComputePass {
+            kernel,
+            buffers,
+            read_textures: &[],
+            write_textures: &[],
+            bind_drawable_slot: Some(out_tex_slot),
+            tlas: Some((tlas_slot, tlas)),
+            threadgroups,
+            threads_per_tg,
+        };
+        let rebuild = tlas_rebuild.map(|(instance_buf, instance_count, scratch_buf)| {
+            (tlas, instance_buf, instance_count, scratch_buf)
+        });
+        self.present_rt_passes(metal, &[pass], blases, rebuild)
     }
 }
 
@@ -540,12 +828,18 @@ impl LiveMetalWindow {
 impl Drop for LiveMetalWindow {
     fn drop(&mut self) {
         let _pool = AutoreleasePool::new();
-        // SAFETY: Drain any in-flight command buffer and release owned AppKit/QuartzCore handles.
-        unsafe {
-            if !self.prev_cmd_buf.is_null() {
-                msg0::<()>(self.prev_cmd_buf, sel(c"waitUntilCompleted"));
-                release(self.prev_cmd_buf);
+        // SAFETY: Drain all in-flight ring command buffers and release owned AppKit/QuartzCore handles.
+        for cmd in &mut self.in_flight {
+            if !cmd.is_null() {
+                // SAFETY: `*cmd` is a retained (+1) `id<MTLCommandBuffer>`.
+                unsafe { msg0::<()>(*cmd, sel(c"waitUntilCompleted")) };
+                // SAFETY: Releasing retained (+1) command buffer reference.
+                unsafe { release(*cmd) };
+                *cmd = core::ptr::null_mut();
             }
+        }
+        // SAFETY: Close owned `NSWindow*` and release `CAMetalLayer*` and `NSWindow*`.
+        unsafe {
             msg0::<()>(self.window, sel(c"close"));
             release(self.layer);
             release(self.window);

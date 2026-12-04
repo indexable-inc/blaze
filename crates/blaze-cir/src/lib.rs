@@ -15,6 +15,7 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 
+pub mod diff;
 pub mod egraph;
 pub mod eval;
 pub mod frontend;
@@ -28,6 +29,11 @@ pub mod placement;
 #[cfg(test)]
 mod tests;
 
+pub use diff::{
+    AuxInput, AuxInputKind, CotangentSeed, DiffError, DiffMode, ForwardDiffResult,
+    ForwardOutputEntry, GradEntry, ReverseDiffResult, TangentInputEntry, differentiate_forward,
+    differentiate_reverse, fill_aux_matrix,
+};
 pub use egraph::{EClassId, EGraph, MAX_SATURATION_ROUNDS, RewriteStats, optimize_graph};
 pub use eval::{EvalError, EvalOutputs, eval_f32, eval_f32_verified, exp_f32};
 pub use frontend::{

@@ -9,11 +9,12 @@ use blaze_own::{AString, AVec, Alloc};
 
 use crate::{
     ANE_IOSURFACE_ROW_ALIGN, AneEmitError, CirError, ComputeGraph, ComputeNode, ComputeOp,
-    DeviceCostModel, ElemOp, MonoidOp, Msl41ElemMode, MslTarget, NpuCostModel,
-    NpuIneligibleReason, NpuProof, NumericPolicy, Placement, PlacementGoal, PtxEmitOptions,
-    PtxTarget, ScalarTy, Shape, check_npu_eligible, choose_placement, choose_placement_3way,
-    compile_end_to_end, emit_cir_mil, emit_cir_msl, emit_cir_msl_for_target, emit_cir_ptx,
-    emit_cir_wgsl, eval_f32, iosurface_nchw64_for, lower_graph_to_lir, msl_dispatch_grid,
+    CotangentSeed, DeviceCostModel, DiffError, DiffMode, ElemOp, MonoidOp, Msl41ElemMode,
+    MslTarget, NodeId, NpuCostModel, NpuIneligibleReason, NpuProof, NumericPolicy, Placement,
+    PlacementGoal, PtxEmitOptions, PtxTarget, ScalarTy, Shape, check_npu_eligible,
+    choose_placement, choose_placement_3way, compile_end_to_end, differentiate_forward,
+    differentiate_reverse, emit_cir_mil, emit_cir_msl, emit_cir_msl_for_target, emit_cir_ptx,
+    emit_cir_wgsl, eval_f32, exp_f32, iosurface_nchw64_for, lower_graph_to_lir, msl_dispatch_grid,
     msl_dispatch_grid_for_target, optimize_graph, parse_and_lower_compute,
     policy_to_lir_contract_mask, synthesize_graph_schedule,
 };
@@ -1496,4 +1497,409 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
         ),
         msl_dispatch_grid(&fa_small, None)
     );
+}
+
+// ============================================================================
+// Symbolic Reverse-Mode (VJP) & Forward-Mode (JVP) Differentiation on CIR
+// ============================================================================
+
+/// Helper: computes `sum_i (cotangent[i] * out[i])` for central finite-difference verification.
+fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut acc = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc += f64::from(x) * f64::from(y);
+    }
+    acc as f32
+}
+
+fn eval_fd_objective(
+    graph: &ComputeGraph<'_>,
+    base_inputs: &[&[f32]],
+    target_slot: usize,
+    replacement: &[f32],
+    cotangent: Option<&[f32]>,
+    alloc: Alloc<'_>,
+) -> f32 {
+    let mut slices = AVec::with_capacity_in(base_inputs.len(), alloc);
+    for (i, &s) in base_inputs.iter().enumerate() {
+        if i == target_slot {
+            slices.push(replacement);
+        } else {
+            slices.push(s);
+        }
+    }
+    let out = eval_f32(graph, slices.as_slice(), alloc).expect("FD eval");
+    match cotangent {
+        Some(c) => dot_slice(out.output(0).unwrap(), c),
+        None => out.output(0).unwrap().iter().copied().sum::<f32>(),
+    }
+}
+
+/// Helper: central finite-difference gradient `(f(x + h e_i) - f(x - h e_i)) / (2h)` of
+/// `sum(cotangent * eval_f32(graph)[0])` with respect to input `target_slot`.
+fn central_fd_grad<'a>(
+    graph: &ComputeGraph<'_>,
+    base_inputs: &[&[f32]],
+    target_slot: usize,
+    cotangent: Option<&[f32]>,
+    h: f32,
+    alloc: Alloc<'a>,
+) -> AVec<'a, f32> {
+    let target = base_inputs[target_slot];
+    let mut grad = AVec::with_capacity_in(target.len(), alloc);
+    let mut perturbed = AVec::from_slice_in(target, alloc);
+
+    for idx in 0..target.len() {
+        let orig = target[idx];
+
+        perturbed[idx] = orig + h;
+        let fp = eval_fd_objective(graph, base_inputs, target_slot, perturbed.as_slice(), cotangent, alloc);
+
+        perturbed[idx] = orig - h;
+        let fm = eval_fd_objective(graph, base_inputs, target_slot, perturbed.as_slice(), cotangent, alloc);
+
+        perturbed[idx] = orig;
+        grad.push((fp - fm) / (2.0 * h));
+    }
+
+    grad
+}
+
+#[test]
+fn cir_diff_reverse_and_forward_elementwise_and_reduce_match_central_fd_and_emit_msl() {
+    let alloc = test_alloc();
+    assert_ne!(DiffMode::Reverse, DiffMode::Forward);
+
+    // f(x, y) = sum_i (exp(0.5 * x_i) * (x_i - y_i) + x_i * y_i)
+    let mut g = ComputeGraph::new(alloc);
+    let x = g.input(0, Shape::d1(8), ScalarTy::F32, NumericPolicy::STRICT);
+    let y = g.input(1, Shape::d1(8), ScalarTy::F32, NumericPolicy::STRICT);
+    let half_x = g.scale(x, 0.5, NumericPolicy::STRICT);
+    let ex = g.exp(half_x, NumericPolicy::STRICT);
+    let diff = g.map_binary(x, y, ElemOp::Sub, NumericPolicy::STRICT);
+    let term1 = g.map_binary(ex, diff, ElemOp::Mul, NumericPolicy::STRICT);
+    let term2 = g.map_binary(x, y, ElemOp::Mul, NumericPolicy::STRICT);
+    let sum_terms = g.map_binary(term1, term2, ElemOp::Add, NumericPolicy::STRICT);
+    let out = g.reduce(sum_terms, MonoidOp::Add, 0, NumericPolicy::STRICT);
+    g.set_output(out);
+
+    let x_data = deterministic_matrix(8, 101, alloc);
+    let y_data = deterministic_matrix(8, 202, alloc);
+    let vx_data = deterministic_matrix(8, 303, alloc);
+    let vy_data = deterministic_matrix(8, 404, alloc);
+    let primal_inputs = [x_data.as_slice(), y_data.as_slice()];
+    let tangent_inputs = [vx_data.as_slice(), vy_data.as_slice()];
+
+    // 1. Reverse-mode VJP with unit cotangent.
+    let rev = differentiate_reverse(&g, out, CotangentSeed::Unit, alloc)
+        .expect("reverse diff must succeed");
+    assert!(rev.simplifications > 0, "expected algebraic simplifications in reverse pass");
+    assert_eq!(rev.cotangent_slot, None);
+    assert!(rev.aux_inputs.is_empty());
+    assert!(rev.grad_of(x).is_some());
+    assert!(rev.grad_of(y).is_some());
+
+    let rev_eval = rev.eval_f32(&primal_inputs, None, alloc).expect("reverse eval");
+    let grad_x = rev_eval.output(0).unwrap();
+    let grad_y = rev_eval.output(1).unwrap();
+
+    let fd_x = central_fd_grad(&g, &primal_inputs, 0, None, 1e-3, alloc);
+    let fd_y = central_fd_grad(&g, &primal_inputs, 1, None, 1e-3, alloc);
+    assert!(
+        max_abs_diff(grad_x, fd_x.as_slice()) < 1e-3,
+        "reverse grad_x mismatch vs FD: {}",
+        max_abs_diff(grad_x, fd_x.as_slice())
+    );
+    assert!(
+        max_abs_diff(grad_y, fd_y.as_slice()) < 1e-3,
+        "reverse grad_y mismatch vs FD: {}",
+        max_abs_diff(grad_y, fd_y.as_slice())
+    );
+
+    // 2. Forward-mode JVP + inner-product adjoint check `<J v, 1> == <v, grad>`.
+    let fwd = differentiate_forward(&g, alloc).expect("forward diff must succeed");
+    assert_eq!(fwd.outputs.len(), 1);
+    let fwd_eval = fwd
+        .eval_f32(&primal_inputs, &tangent_inputs, alloc)
+        .expect("forward eval");
+    let jvp_val = fwd_eval.output(fwd.outputs[0].tangent_output_index).unwrap()[0];
+    let vjp_dot = dot_slice(grad_x, vx_data.as_slice()) + dot_slice(grad_y, vy_data.as_slice());
+    assert!(
+        (jvp_val - vjp_dot).abs() < 1e-4,
+        "JVP {jvp_val} must equal <grad, v> {vjp_dot}"
+    );
+
+    // 3. Lower both differentiated graphs directly to Metal MSL.
+    let mut rev_msl = AString::new_in(alloc);
+    emit_cir_msl(&rev.graph, None, "elem_grad_rev", &mut rev_msl)
+        .expect("emit_cir_msl on reverse-differentiated graph must succeed");
+    assert!(rev_msl.contains("kernel void elem_grad_rev("));
+
+    let mut fwd_msl = AString::new_in(alloc);
+    emit_cir_msl(&fwd.graph, None, "elem_jvp_fwd", &mut fwd_msl)
+        .expect("emit_cir_msl on forward-differentiated graph must succeed");
+    assert!(fwd_msl.contains("kernel void elem_jvp_fwd("));
+}
+
+#[test]
+fn cir_diff_second_order_reverse_and_forward_over_reverse_hvp() {
+    let alloc = test_alloc();
+
+    // Separable scalar objective: f(x) = sum_i (x_i * exp(x_i))
+    // f'(x_i) = (1 + x_i) * exp(x_i)
+    // f''(x_i) = (2 + x_i) * exp(x_i)
+    let mut g = ComputeGraph::new(alloc);
+    let x = g.input(0, Shape::d1(6), ScalarTy::F32, NumericPolicy::STRICT);
+    let ex = g.exp(x, NumericPolicy::STRICT);
+    let prod = g.map_binary(x, ex, ElemOp::Mul, NumericPolicy::STRICT);
+    let out = g.reduce(prod, MonoidOp::Add, 0, NumericPolicy::STRICT);
+    g.set_output(out);
+
+    let x_data = deterministic_matrix(6, 555, alloc);
+    let inputs = [x_data.as_slice()];
+
+    let rev1 = differentiate_reverse(&g, out, CotangentSeed::Unit, alloc)
+        .expect("1st-order reverse diff");
+    let grad1_node = rev1.grad_of(x).expect("grad1 node");
+    let rev1_out = rev1.eval_f32(&inputs, None, alloc).expect("rev1 eval");
+    for (i, &xi) in x_data.iter().enumerate() {
+        let exact_d1 = (1.0 + xi) * exp_f32(xi);
+        assert!(
+            (rev1_out.output(0).unwrap()[i] - exact_d1).abs() < 1e-5,
+            "1st derivative mismatch at {i}"
+        );
+    }
+
+    // Call differentiate_reverse a SECOND time directly on `rev1.graph`!
+    let rev2 = differentiate_reverse(&rev1.graph, grad1_node, CotangentSeed::Unit, alloc)
+        .expect("2nd-order reverse-over-reverse diff");
+    let rev2_out = rev2.eval_f32(&inputs, None, alloc).expect("rev2 eval");
+    for (i, &xi) in x_data.iter().enumerate() {
+        let exact_d2 = (2.0 + xi) * exp_f32(xi);
+        assert!(
+            (rev2_out.output(0).unwrap()[i] - exact_d2).abs() < 1e-5,
+            "2nd derivative mismatch at {i}: got {}, expected {exact_d2}",
+            rev2_out.output(0).unwrap()[i]
+        );
+    }
+
+    // Forward-over-reverse exact Hessian-Vector Product (HVP) on coupled f(x, y) = sum((x * y) * exp(0.25 * x)).
+    let mut g2 = ComputeGraph::new(alloc);
+    let gx = g2.input(0, Shape::d1(4), ScalarTy::F32, NumericPolicy::STRICT);
+    let gy = g2.input(1, Shape::d1(4), ScalarTy::F32, NumericPolicy::STRICT);
+    let xy = g2.map_binary(gx, gy, ElemOp::Mul, NumericPolicy::STRICT);
+    let sx = g2.scale(gx, 0.25, NumericPolicy::STRICT);
+    let esx = g2.exp(sx, NumericPolicy::STRICT);
+    let prod2 = g2.map_binary(xy, esx, ElemOp::Mul, NumericPolicy::STRICT);
+    let out2 = g2.reduce(prod2, MonoidOp::Add, 0, NumericPolicy::STRICT);
+    g2.set_output(out2);
+
+    let rev_g2 = differentiate_reverse(&g2, out2, CotangentSeed::Unit, alloc).expect("rev g2");
+    let hvp = differentiate_forward(&rev_g2.graph, alloc).expect("forward-over-reverse HVP");
+
+    let xv = deterministic_matrix(4, 701, alloc);
+    let yv = deterministic_matrix(4, 702, alloc);
+    let vx = deterministic_matrix(4, 703, alloc);
+    let vy = deterministic_matrix(4, 704, alloc);
+    let hvp_eval = hvp
+        .eval_f32(&[xv.as_slice(), yv.as_slice()], &[vx.as_slice(), vy.as_slice()], alloc)
+        .expect("HVP eval");
+    let hvp_x = hvp_eval.output(hvp.outputs[0].tangent_output_index).unwrap();
+    let hvp_y = hvp_eval.output(hvp.outputs[1].tangent_output_index).unwrap();
+
+    // Compare HVP against directional central finite differences of `rev_g2`.
+    let h = 1e-3_f32;
+    let mut xp = AVec::with_capacity_in(4, alloc);
+    let mut xm = AVec::with_capacity_in(4, alloc);
+    let mut yp = AVec::with_capacity_in(4, alloc);
+    let mut ym = AVec::with_capacity_in(4, alloc);
+    for i in 0..4 {
+        xp.push(xv[i] + h * vx[i]);
+        xm.push(xv[i] - h * vx[i]);
+        yp.push(yv[i] + h * vy[i]);
+        ym.push(yv[i] - h * vy[i]);
+    }
+    let gp = rev_g2.eval_f32(&[xp.as_slice(), yp.as_slice()], None, alloc).expect("gp");
+    let gm = rev_g2.eval_f32(&[xm.as_slice(), ym.as_slice()], None, alloc).expect("gm");
+    for i in 0..4 {
+        let fd_hx = (gp.output(0).unwrap()[i] - gm.output(0).unwrap()[i]) / (2.0 * h);
+        let fd_hy = (gp.output(1).unwrap()[i] - gm.output(1).unwrap()[i]) / (2.0 * h);
+        assert!((hvp_x[i] - fd_hx).abs() < 1e-3, "HVP x mismatch at {i}: {} vs {fd_hx}", hvp_x[i]);
+        assert!((hvp_y[i] - fd_hy).abs() < 1e-3, "HVP y mismatch at {i}: {} vs {fd_hy}", hvp_y[i]);
+    }
+
+    let mut msl = AString::new_in(alloc);
+    emit_cir_msl(&rev2.graph, None, "second_order_grad", &mut msl)
+        .expect("emit_cir_msl on 2nd-order graph must succeed");
+    assert!(msl.contains("kernel void second_order_grad("));
+}
+
+#[test]
+fn cir_diff_matmul_softmax_and_flash_attention_match_central_fd() {
+    let alloc = test_alloc();
+
+    // 1. Non-square MatMul backward (`transpose_rhs = false`): C [3, 2] = A [3, 4] @ B [4, 2].
+    let mut mm = ComputeGraph::new(alloc);
+    let a = mm.input(0, Shape::d2(3, 4), ScalarTy::F32, NumericPolicy::STRICT);
+    let b = mm.input(1, Shape::d2(4, 2), ScalarTy::F32, NumericPolicy::STRICT);
+    let c = mm.matmul(a, b, false, NumericPolicy::STRICT);
+    mm.set_output(c);
+
+    let a_data = deterministic_matrix(12, 11, alloc);
+    let b_data = deterministic_matrix(8, 22, alloc);
+    let dc_data = deterministic_matrix(6, 33, alloc);
+    let mm_inputs = [a_data.as_slice(), b_data.as_slice()];
+
+    let mm_rev = differentiate_reverse(&mm, c, CotangentSeed::ExplicitInput, alloc)
+        .expect("matmul reverse diff");
+    let mm_rev_out = mm_rev
+        .eval_f32(&mm_inputs, Some(dc_data.as_slice()), alloc)
+        .expect("matmul reverse eval");
+    let fd_da = central_fd_grad(&mm, &mm_inputs, 0, Some(dc_data.as_slice()), 1e-3, alloc);
+    let fd_db = central_fd_grad(&mm, &mm_inputs, 1, Some(dc_data.as_slice()), 1e-3, alloc);
+    assert!(max_abs_diff(mm_rev_out.output(0).unwrap(), fd_da.as_slice()) < 1e-3);
+    assert!(max_abs_diff(mm_rev_out.output(1).unwrap(), fd_db.as_slice()) < 1e-3);
+
+    let mut mm_msl = AString::new_in(alloc);
+    emit_cir_msl(&mm_rev.graph, None, "matmul_grad", &mut mm_msl)
+        .expect("emit_cir_msl on MatMul backward graph must succeed");
+    assert!(mm_msl.contains("kernel void matmul_grad("));
+
+    // 2. Non-square MatMul backward (`transpose_rhs = true`) with Unit cotangent:
+    //    C [3, 2] = A [3, 4] @ B^T where B is [2, 4].
+    let mut mmt = ComputeGraph::new(alloc);
+    let at = mmt.input(0, Shape::d2(3, 4), ScalarTy::F32, NumericPolicy::STRICT);
+    let bt = mmt.input(1, Shape::d2(2, 4), ScalarTy::F32, NumericPolicy::STRICT);
+    let ct = mmt.matmul(at, bt, true, NumericPolicy::STRICT);
+    mmt.set_output(ct);
+
+    let mmt_rev = differentiate_reverse(&mmt, ct, CotangentSeed::Unit, alloc)
+        .expect("transposed matmul reverse diff");
+    let mmt_out = mmt_rev.eval_f32(&mm_inputs, None, alloc).expect("transposed matmul eval");
+    let fd_dat = central_fd_grad(&mmt, &mm_inputs, 0, None, 1e-3, alloc);
+    let fd_dbt = central_fd_grad(&mmt, &mm_inputs, 1, None, 1e-3, alloc);
+    assert!(max_abs_diff(mmt_out.output(0).unwrap(), fd_dat.as_slice()) < 1e-3);
+    assert!(max_abs_diff(mmt_out.output(1).unwrap(), fd_dbt.as_slice()) < 1e-3);
+
+    // 3. Rectangular 2D Softmax VJP + JVP (`[3, 4]`).
+    let mut sm = ComputeGraph::new(alloc);
+    let sx = sm.input(0, Shape::d2(3, 4), ScalarTy::F32, NumericPolicy::STRICT);
+    let sy = sm.softmax(sx, 1, NumericPolicy::STRICT);
+    sm.set_output(sy);
+
+    let sm_x = deterministic_matrix(12, 44, alloc);
+    let sm_dy = deterministic_matrix(12, 55, alloc);
+    let sm_vx = deterministic_matrix(12, 66, alloc);
+    let sm_rev = differentiate_reverse(&sm, sy, CotangentSeed::ExplicitInput, alloc)
+        .expect("softmax reverse diff");
+    let sm_rev_out = sm_rev
+        .eval_f32(&[sm_x.as_slice()], Some(sm_dy.as_slice()), alloc)
+        .expect("softmax reverse eval");
+    let fd_sm = central_fd_grad(&sm, &[sm_x.as_slice()], 0, Some(sm_dy.as_slice()), 1e-3, alloc);
+    assert!(max_abs_diff(sm_rev_out.output(0).unwrap(), fd_sm.as_slice()) < 1e-3);
+
+    let sm_fwd = differentiate_forward(&sm, alloc).expect("softmax forward diff");
+    let sm_fwd_out = sm_fwd
+        .eval_f32(&[sm_x.as_slice()], &[sm_vx.as_slice()], alloc)
+        .expect("softmax forward eval");
+    let sm_jvp_dot = dot_slice(
+        sm_fwd_out.output(sm_fwd.outputs[0].tangent_output_index).unwrap(),
+        sm_dy.as_slice(),
+    );
+    let sm_vjp_dot = dot_slice(sm_rev_out.output(0).unwrap(), sm_vx.as_slice());
+    assert!((sm_jvp_dot - sm_vjp_dot).abs() < 1e-4);
+
+    // 4. Fused FlashAttention (causal = true) reverse VJP & forward JVP vs central FD.
+    let mut fa = build_attention_graph(4, 4, 0.5, true, NumericPolicy::FLASH_F32, alloc);
+    assert_eq!(optimize_graph(&mut fa).flash_attention_fused, 1);
+    let fa_out_id = fa.outputs()[0];
+
+    let q_data = deterministic_matrix(16, 71, alloc);
+    let k_data = deterministic_matrix(16, 72, alloc);
+    let v_data = deterministic_matrix(16, 73, alloc);
+    let do_data = deterministic_matrix(16, 74, alloc);
+    let fa_inputs = [q_data.as_slice(), k_data.as_slice(), v_data.as_slice()];
+
+    let fa_rev = differentiate_reverse(&fa, fa_out_id, CotangentSeed::ExplicitInput, alloc)
+        .expect("FlashAttention reverse diff");
+    let fa_rev_out = fa_rev
+        .eval_f32(&fa_inputs, Some(do_data.as_slice()), alloc)
+        .expect("FlashAttention reverse eval");
+
+    for slot in 0..3 {
+        let fd = central_fd_grad(&fa, &fa_inputs, slot, Some(do_data.as_slice()), 1e-3, alloc);
+        let err = max_abs_diff(fa_rev_out.output(slot).unwrap(), fd.as_slice());
+        assert!(err < 1e-3, "FlashAttention d(input {slot}) mismatch vs FD: {err}");
+    }
+
+    let fa_fwd = differentiate_forward(&fa, alloc).expect("FlashAttention forward diff");
+    assert!(fa_fwd.aux_inputs.is_empty(), "FlashAttention JVP needs zero aux inputs");
+    let dq_t = deterministic_matrix(16, 81, alloc);
+    let dk_t = deterministic_matrix(16, 82, alloc);
+    let dv_t = deterministic_matrix(16, 83, alloc);
+    let fa_fwd_out = fa_fwd
+        .eval_f32(&fa_inputs, &[dq_t.as_slice(), dk_t.as_slice(), dv_t.as_slice()], alloc)
+        .expect("FlashAttention forward eval");
+    let jvp_o = fa_fwd_out.output(fa_fwd.outputs[0].tangent_output_index).unwrap();
+    let lhs_ip = dot_slice(jvp_o, do_data.as_slice());
+    let rhs_ip = dot_slice(fa_rev_out.output(0).unwrap(), dq_t.as_slice())
+        + dot_slice(fa_rev_out.output(1).unwrap(), dk_t.as_slice())
+        + dot_slice(fa_rev_out.output(2).unwrap(), dv_t.as_slice());
+    assert!(
+        (lhs_ip - rhs_ip).abs() < 1e-4,
+        "FlashAttention JVP-VJP inner-product mismatch: {lhs_ip} vs {rhs_ip}"
+    );
+}
+
+#[test]
+fn cir_diff_fused_map_reduce_and_error_cases() {
+    let alloc = test_alloc();
+
+    // FusedMapReduce L2-norm-squared: sum(x * x) -> grad = 2 * x.
+    let mut sq = ComputeGraph::new(alloc);
+    let x = sq.input(0, Shape::d2(2, 4), ScalarTy::F32, NumericPolicy::STRICT);
+    let x2 = sq.map_binary(x, x, ElemOp::Mul, NumericPolicy::STRICT);
+    let sum_sq = sq.reduce(x2, MonoidOp::Add, 1, NumericPolicy::STRICT);
+    sq.set_output(sum_sq);
+    assert_eq!(optimize_graph(&mut sq).map_reduce_fused, 1);
+
+    let x_data = deterministic_matrix(8, 99, alloc);
+    let rev_sq = differentiate_reverse(&sq, sum_sq, CotangentSeed::Unit, alloc)
+        .expect("fused map-reduce reverse diff");
+    let rev_sq_out = rev_sq.eval_f32(&[x_data.as_slice()], None, alloc).expect("eval");
+    for (i, &xi) in x_data.iter().enumerate() {
+        assert!((rev_sq_out.output(0).unwrap()[i] - 2.0 * xi).abs() < 1e-6);
+    }
+
+    // Error handling: empty graph, invalid node, non-differentiable worklist & int cast, Reduce(Max).
+    let empty = ComputeGraph::new(alloc);
+    assert_eq!(
+        differentiate_reverse(&empty, NodeId(0), CotangentSeed::Unit, alloc).unwrap_err(),
+        DiffError::EmptyGraph
+    );
+    assert_eq!(differentiate_forward(&empty, alloc).unwrap_err(), DiffError::EmptyGraph);
+    assert_eq!(
+        differentiate_reverse(&sq, NodeId(999), CotangentSeed::Unit, alloc).unwrap_err(),
+        DiffError::InvalidNode
+    );
+
+    let mut wl = ComputeGraph::new(alloc);
+    let wi = wl.input(0, Shape::d1(4), ScalarTy::F32, NumericPolicy::STRICT);
+    let wo = wl.worklist(wi, 4, 16, NumericPolicy::STRICT);
+    wl.set_output(wo);
+    assert_eq!(
+        differentiate_reverse(&wl, wo, CotangentSeed::Unit, alloc).unwrap_err(),
+        DiffError::NonDifferentiableOp
+    );
+    assert_eq!(differentiate_forward(&wl, alloc).unwrap_err(), DiffError::NonDifferentiableOp);
+
+    let mut rmax = ComputeGraph::new(alloc);
+    let rx = rmax.input(0, Shape::d1(4), ScalarTy::F32, NumericPolicy::STRICT);
+    let ro = rmax.reduce(rx, MonoidOp::Max, 0, NumericPolicy::STRICT);
+    rmax.set_output(ro);
+    assert!(matches!(
+        differentiate_reverse(&rmax, ro, CotangentSeed::Unit, alloc),
+        Err(DiffError::UnsupportedOp(_))
+    ));
 }

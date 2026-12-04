@@ -796,6 +796,68 @@ fn emit_entry(
         push_punct(&mut body, ';', Spacing::Alone, pspan);
     }
 
+    // Companion `pub mod typed { pub const <param>: ::gpu::TypedSlot<Elem, Access> = ...; }`
+    push_doc_attr(&mut body, "Statically typed resource binding slots (`gpu::TypedSlot<T, Access>`).", span);
+    push_ident(&mut body, "pub", span);
+    push_ident(&mut body, "mod", span);
+    push_ident(&mut body, "typed", span);
+    let mut typed_body = TokenStream::new();
+    // use super::super::*;
+    push_ident(&mut typed_body, "use", span);
+    push_ident(&mut typed_body, "super", span);
+    push_colon2(&mut typed_body, span);
+    push_ident(&mut typed_body, "super", span);
+    push_colon2(&mut typed_body, span);
+    push_punct(&mut typed_body, '*', Spacing::Alone, span);
+    push_punct(&mut typed_body, ';', Spacing::Alone, span);
+
+    for (i, p) in f.params.iter().enumerate() {
+        let Some(pointee) = strip_shared_ref(&p.ty) else {
+            continue;
+        };
+        let pspan = p.ident.span();
+        push_doc_attr(&mut typed_body, "Statically typed resource binding slot.", pspan);
+        push_ident(&mut typed_body, "pub", pspan);
+        push_ident(&mut typed_body, "const", pspan);
+        typed_body.extend([TokenTree::Ident(p.ident.clone())]);
+        push_punct(&mut typed_body, ':', Spacing::Alone, pspan);
+        push_path(&mut typed_body, &["gpu", "TypedSlot"], pspan);
+        push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
+        // <Pointee as ::gpu::ResourceParam>::Elem
+        push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
+        push_tokens(&mut typed_body, pointee);
+        push_ident(&mut typed_body, "as", pspan);
+        push_path(&mut typed_body, &["gpu", "ResourceParam"], pspan);
+        push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
+        push_colon2(&mut typed_body, pspan);
+        push_ident(&mut typed_body, "Elem", pspan);
+        push_punct(&mut typed_body, ',', Spacing::Alone, pspan);
+        // <Pointee as ::gpu::ResourceParam>::Access
+        push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
+        push_tokens(&mut typed_body, pointee);
+        push_ident(&mut typed_body, "as", pspan);
+        push_path(&mut typed_body, &["gpu", "ResourceParam"], pspan);
+        push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
+        push_colon2(&mut typed_body, pspan);
+        push_ident(&mut typed_body, "Access", pspan);
+        push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
+        push_punct(&mut typed_body, '=', Spacing::Alone, pspan);
+        // ::gpu::TypedSlot::new(super::PARAMS[i].slot);
+        push_path(&mut typed_body, &["gpu", "TypedSlot", "new"], pspan);
+        let mut new_arg = TokenStream::new();
+        push_ident(&mut new_arg, "super", pspan);
+        push_colon2(&mut new_arg, pspan);
+        push_ident(&mut new_arg, "PARAMS", pspan);
+        let mut idx = TokenStream::new();
+        push_lit_usize(&mut idx, i, pspan);
+        push_group(&mut new_arg, Delimiter::Bracket, idx, pspan);
+        push_punct(&mut new_arg, '.', Spacing::Alone, pspan);
+        push_ident(&mut new_arg, "slot", pspan);
+        push_group(&mut typed_body, Delimiter::Parenthesis, new_arg, pspan);
+        push_punct(&mut typed_body, ';', Spacing::Alone, pspan);
+    }
+    push_group(&mut body, Delimiter::Brace, typed_body, span);
+
     if emit_ir {
         let ir_ts = ir::emit_ir_body_const(f.body_stream, is_vertex.then_some(name_s.as_str()), span);
         body.extend(ir_ts);
@@ -803,6 +865,24 @@ fn emit_entry(
 
     push_group(&mut out, Delimiter::Brace, body, span);
     out
+}
+
+/// If `ty` is a shared reference (`&T` or `&'a T`, excluding `&mut T`), returns the pointee tokens.
+fn strip_shared_ref(ty: &[TokenTree]) -> Option<&[TokenTree]> {
+    if ty.is_empty() || !is_punct(&ty[0], '&') {
+        return None;
+    }
+    let mut i = 1usize;
+    if i + 1 < ty.len()
+        && is_punct(&ty[i], '\'')
+        && matches!(&ty[i + 1], TokenTree::Ident(_))
+    {
+        i += 2;
+    }
+    if i >= ty.len() || is_ident(&ty[i], "mut") {
+        return None;
+    }
+    Some(&ty[i..])
 }
 
 // ---------------------------------------------------------------------------

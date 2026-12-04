@@ -83,6 +83,14 @@ const NO_EXPR: u32 = u32::MAX;
 /// A record type not grounded yet, in `Walk::grounded`.
 const UNGROUNDED: PTy = PTy(u32::MAX);
 
+/// Internal ABI pass classification inside `walk.rs`, extending [`Pass`] with AAPCS64 HFAs
+/// (`1..=4` contiguous `f32`/`f64` lanes flattened to scalar float args in `s0..s7` / `d0..d7`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WalkPass {
+    Plain(Pass),
+    Hfa { ty: Ty, count: u8 },
+}
+
 /// How a Rust type is held.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Repr {
@@ -4209,32 +4217,36 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         Ok(())
     }
 
-    /// How a value of ground type `g`, held as `repr`, crosses a call of `abi` (lib.rs, "Rust
-    /// ABI" and "The C ABI"); `item` is the fn a C refusal names (`None` through a pointer).
-    fn pass(&mut self, g: PTy, repr: Repr, abi: Abi, item: Option<ItemKey>) -> Result<Pass, BuildError> {
+    /// How a value of ground type `g`, held as `repr`, crosses a call of `abi`, extending [`Pass`]
+    /// with AAPCS64 homogeneous float aggregates (`1..=4` contiguous `f32`/`f64` lanes).
+    fn pass_with_hfa(&mut self, g: PTy, repr: Repr, abi: Abi, item: Option<ItemKey>) -> Result<WalkPass, BuildError> {
         // "rust-call" passes each parameter (its tuple's fields too) as the Rust ABI does.
         if let Abi::Rust | Abi::RustCall = abi {
-            return self.rust_pass(repr);
+            return self.rust_pass(repr).map(WalkPass::Plain);
         }
         let refuse = |why| BuildError::CAbi { item, why };
         let adts = self.adts;
-        let class = {
+        let (layout_size, layout_align, class) = {
             let mut cx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
-            self.ls.of(g, &mut cx).map_err(CAbiError::Layout).and_then(|id| {
-                let base = self.ls.get(id).call_ty;
-                cabi::class_of(&mut self.ls, base, &mut cx, self.alloc)
-            })
+            self.ls
+                .of(g, &mut cx)
+                .map_err(CAbiError::Layout)
+                .and_then(|id| {
+                    let l = *self.ls.get(id);
+                    let base = l.call_ty;
+                    cabi::class_of(&mut self.ls, base, &mut cx, self.alloc).map(|c| (l.size, l.align, c))
+                })
+                .map_err(|error| match error {
+                    CAbiError::Layout(error) => match layout_err(error) {
+                        TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
+                        TyErr::Other(error) => error,
+                    },
+                    CAbiError::Refused { why, .. } => refuse(why),
+                    CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
+                })?
         };
-        let class = class.map_err(|error| match error {
-            CAbiError::Layout(error) => match layout_err(error) {
-                TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
-                TyErr::Other(error) => error,
-            },
-            CAbiError::Refused { why, .. } => refuse(why),
-            CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
-        })?;
         Ok(match class {
-            Class::Ignore => Pass::Ignore,
+            Class::Ignore => WalkPass::Plain(Pass::Ignore),
             Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
             // A scalar, or a one-scalar aggregate (a newtype) read and written at offset 0;
             // Apple widens an integer under 32 bits (`cabi::Ext`).
@@ -4251,11 +4263,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                             TyErr::Other(error) => error,
                         })?;
                         let s = self.ls.get(id).scalar.ok_or(malformed("a C integer class of a type with no scalar"))?;
-                        Pass::Scalar { ty: prim_ty(s.prim), ext, agg: true }
+                        WalkPass::Plain(Pass::Scalar { ty: prim_ty(s.prim), ext, agg: true })
                     }
                     _ => {
                         let ty = repr.scalar().ok_or(malformed("a scalar of no type"))?;
-                        Pass::Scalar { ty, ext, agg: false }
+                        WalkPass::Plain(Pass::Scalar { ty, ext, agg: false })
                     }
                 }
             }
@@ -4269,28 +4281,47 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                         TyErr::Other(error) => error,
                     })?;
                     let s = self.ls.get(id).scalar.ok_or(malformed("a C float class of a type with no scalar"))?;
-                    Pass::Scalar { ty: prim_ty(s.prim), ext: Ext::None, agg: true }
+                    WalkPass::Plain(Pass::Scalar { ty: prim_ty(s.prim), ext: Ext::None, agg: true })
                 }
                 _ => {
                     let ty = repr.scalar().ok_or(malformed("a scalar of no type"))?;
-                    Pass::Scalar { ty, ext: Ext::None, agg: false }
+                    WalkPass::Plain(Pass::Scalar { ty, ext: Ext::None, agg: false })
                 }
             },
             Class::Hfa { count, size } => {
-                let ty = Pass::hfa_ty(size).ok_or(malformed("a C HFA with an unknown float element size"))?;
-                Pass::Hfa { ty, count }
+                let (ty, elem_align) = match size {
+                    4 => (Ty::F32, 2u8),
+                    8 => (Ty::F64, 3u8),
+                    _ => return Err(refuse("a non-f32/f64 homogeneous float aggregate")),
+                };
+                if !(1..=4).contains(&count) {
+                    return Err(refuse("a homogeneous float aggregate outside 1..=4 lanes"));
+                }
+                if layout_size != u64::from(count) * u64::from(size) || layout_align < elem_align {
+                    return Err(refuse("a padded or over-aligned homogeneous float aggregate"));
+                }
+                WalkPass::Hfa { ty, count }
             }
             Class::Composite { size, align } if size > 16 => {
                 let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
+                WalkPass::Plain(Pass::Memory { size, align })
             }
             // AAPCS64 C.8 starts it at an even register, which a run of `i64`s cannot say.
             Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
             Class::Composite { size, .. } => match self.rust_pass(repr)? {
-                wide @ Pass::Wide { .. } => wide,
-                _ => Pass::Words { size: size as u32 },
+                wide @ Pass::Wide { .. } => WalkPass::Plain(wide),
+                _ => WalkPass::Plain(Pass::Words { size: size as u32 }),
             },
         })
+    }
+
+    /// How a value of ground type `g`, held as `repr`, crosses a call of `abi` (lib.rs, "Rust
+    /// ABI" and "The C ABI"); `item` is the fn a C refusal names (`None` through a pointer).
+    fn pass(&mut self, g: PTy, repr: Repr, abi: Abi, item: Option<ItemKey>) -> Result<Pass, BuildError> {
+        match self.pass_with_hfa(g, repr, abi, item)? {
+            WalkPass::Plain(p) => Ok(p),
+            WalkPass::Hfa { ty, count } => Ok(Pass::Hfa { ty, count }),
+        }
     }
 
     /// The lowered signature of passes `inputs` and `ret`: a result pointer first (Rust's plain
@@ -8294,7 +8325,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
 
     /// Call `e` through a fn pointer of ABI `abi`: the pointer under the arguments `list` on
     /// the stack; the signature lowered from the arguments' and the result's types, by the
-    /// pointer's ABI (lib.rs, "Fn pointers").
+    /// pointer's ABI (lib.rs, "Fn pointers"). AAPCS64 HFA arguments (`1..=4` `f32`/`f64` lanes,
+    /// `<= 8` total FP registers) are flattened into consecutive scalar float LIR operands so they
+    /// land directly in `s0..s7` / `d0..d7`.
     fn call_pointer(&mut self, e: ExprId, list: &[ExprId], raw_abi: blaze_typeck::Abi, declared: Option<usize>) -> Result<(), BuildError> {
         let abi = pointer_abi(raw_abi).ok_or_else(|| unsupported(e, "a fn pointer outside the Rust, rust-call and C-family calling conventions"))?;
         let nounwind = matches!(raw_abi, blaze_typeck::Abi::C | blaze_typeck::Abi::System);
@@ -8303,27 +8336,106 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         let n = list.len();
         let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut wpasses = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut has_hfa = false;
+        let mut nsrn = 0u8;
         for (i, &a) in list.iter().enumerate() {
             let t = self.adjusted_ty(a)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
             let repr = self.repr_at(a, t)?;
             reprs.push(repr);
-            let pass = if declared.is_some_and(|d| i >= d) { Self::vararg_pass(a, repr)? } else { self.pass(g, repr, abi, None)? };
-            passes.push(pass);
-        }
-        if abi == Abi::RustCall {
-            self.spread_tuple(&mut reprs, &mut passes)?;
+            let wp = if declared.is_some_and(|d| i >= d) {
+                WalkPass::Plain(Self::vararg_pass(a, repr)?)
+            } else {
+                self.pass_with_hfa(g, repr, abi, None)?
+            };
+            match wp {
+                WalkPass::Plain(Pass::Scalar { ty: Ty::F16 | Ty::F32 | Ty::F64 | Ty::F128, .. }) => {
+                    if declared.is_none_or(|d| i < d) {
+                        nsrn = nsrn.saturating_add(1).min(8);
+                    }
+                }
+                WalkPass::Plain(_) => {}
+                WalkPass::Hfa { count, .. } => {
+                    if nsrn.saturating_add(count) > 8 {
+                        return Err(BuildError::CAbi {
+                            item: None,
+                            why: "a homogeneous float aggregate past the 8 floating-point argument registers (d0..d7 / s0..s7)",
+                        });
+                    }
+                    nsrn += count;
+                    has_hfa = true;
+                }
+            }
+            wpasses.push(wp);
         }
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, ty)?;
-        let rpass = self.pass(g, rrepr, abi, None)?;
-        // The pointer is under the arguments: taken out, so the arguments are the top ones.
-        let at = self.vals.len().checked_sub(reprs.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
-        let p = self.remove_val(at);
-        let p = self.scalar(p, Ty::PTR)?;
-        self.emit_call_from(Callee::Pointer(p), &reprs, &passes, declared, nounwind, rrepr, rpass)?;
+        let rpass = match self.pass_with_hfa(g, rrepr, abi, None)? {
+            WalkPass::Plain(p) => p,
+            WalkPass::Hfa { ty, count } => Pass::Hfa { ty, count },
+        };
+        if !has_hfa {
+            let mut passes = blaze_own::Vec::with_capacity_in(wpasses.len(), self.alloc);
+            for wp in wpasses {
+                if let WalkPass::Plain(p) = wp {
+                    passes.push(p);
+                }
+            }
+            if abi == Abi::RustCall {
+                self.spread_tuple(&mut reprs, &mut passes)?;
+            }
+            // The pointer is under the arguments: taken out, so the arguments are the top ones.
+            let at = self.vals.len().checked_sub(reprs.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
+            let p = self.remove_val(at);
+            let p = self.scalar(p, Ty::PTR)?;
+            self.emit_call_from(Callee::Pointer(p), &reprs, &passes, declared, nounwind, rrepr, rpass)?;
+        } else {
+            // Flatten HFA arguments into `1..=4` consecutive scalar float loads on `self.vals`
+            // so `emit_call_from` assigns them to the exact AAPCS64 `s0..s7` / `d0..d7` lanes.
+            let ptr_at = self.vals.len().checked_sub(n + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
+            let base = ptr_at + 1;
+            let mut raw_vals = blaze_own::Vec::with_capacity_in(n, self.alloc);
+            let arg_slice = self.vals.get(base..).ok_or(malformed("a call's arguments missing from the value stack (a build bug)"))?;
+            raw_vals.extend_from_slice(arg_slice);
+            self.truncate_vals(base);
+            let p = self.pop_val();
+            let p = self.scalar(p, Ty::PTR)?;
+            let mut flat_reprs = blaze_own::Vec::with_capacity_in(n + 4, self.alloc);
+            let mut flat_passes = blaze_own::Vec::with_capacity_in(n + 4, self.alloc);
+            let mut flat_declared = declared;
+            for (i, ((v, repr), wp)) in raw_vals.into_iter().zip(reprs.into_iter()).zip(wpasses.into_iter()).enumerate() {
+                match wp {
+                    WalkPass::Plain(pass) => {
+                        self.push_val(v, None);
+                        flat_reprs.push(repr);
+                        flat_passes.push(pass);
+                    }
+                    WalkPass::Hfa { ty, count } => {
+                        if let Some(d) = flat_declared.as_mut()
+                            && declared.is_some_and(|orig| i < orig)
+                        {
+                            *d += usize::from(count).saturating_sub(1);
+                        }
+                        let at = self.place(v, repr)?;
+                        let align = self.size_align(repr).1;
+                        let (stride, elem_align) = if ty.0 == Ty::F32.0 { (4i32, 2u8) } else { (8i32, 3u8) };
+                        let lane_align = align.min(elem_align);
+                        for k in 0..count {
+                            let lane = self.b.load(ty, Flags::NONE, at.0, at.1 + i32::from(k) * stride, MemAttrs::aligned(lane_align));
+                            self.push_val(V::Scalar(lane), None);
+                            flat_reprs.push(Repr::Float(ty));
+                            flat_passes.push(Pass::Scalar { ty, ext: Ext::None, agg: false });
+                        }
+                        if let Some(slot) = self.whole_slot(at) {
+                            self.end_temp_slot(slot);
+                        }
+                    }
+                }
+            }
+            self.emit_call_from(Callee::Pointer(p), &flat_reprs, &flat_passes, flat_declared, nounwind, rrepr, rpass)?;
+        }
         if let PNode::Never = self.node_at(e, ty)? {
             self.pop_val();
             self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));

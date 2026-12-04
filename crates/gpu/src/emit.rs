@@ -166,6 +166,13 @@ pub enum IrExpr<'a> {
     Construct(IrTy, &'a [IrExpr<'a>]),
     Call(&'a str, &'a [IrExpr<'a>]),
     Cast(IrTy, &'a IrExpr<'a>),
+    /// Conditional value selection (`((cond) ? (then_val) : (else_val))` in MSL,
+    /// `select(else_val, then_val, cond)` in WGSL).
+    Select {
+        cond: &'a IrExpr<'a>,
+        then_val: &'a IrExpr<'a>,
+        else_val: &'a IrExpr<'a>,
+    },
     Sample2d {
         tex: &'a str,
         smp: &'a str,
@@ -176,6 +183,12 @@ pub enum IrExpr<'a> {
         tex: &'a str,
         coord: &'a IrExpr<'a>,
         level: &'a IrExpr<'a>,
+    },
+    /// Unfiltered mip-0 texel load for storage/compute 2D textures (`Texture2d::load_texel`).
+    /// Emits `tex.read(uint2(coord))` (no mip level) in MSL and `textureLoad(tex, coord, 0)` in WGSL.
+    LoadTexel2d {
+        tex: &'a str,
+        coord: &'a IrExpr<'a>,
     },
     /// Write a pixel into a writable 2D storage texture (`Texture2dWrite::store`).
     Store2d {
@@ -686,6 +699,9 @@ fn msl_builtin_name(name: &str) -> &str {
         "dpdx" => "dfdx",
         "dpdy" => "dfdy",
         "ln" => "log",
+        "asuint" => "as_type<uint>",
+        "asfloat" => "as_type<float>",
+        "asint" => "as_type<int>",
         other => other,
     }
 }
@@ -763,21 +779,42 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
                 write!(out, ")")
             }
         }
-        IrExpr::Call(name, args) => {
-            write!(out, "{}(", msl_builtin_name(name))?;
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    write!(out, ", ")?;
-                }
+        IrExpr::Call(name, args) => match (*name, *args) {
+            ("f32tof16", [a]) => {
+                write!(out, "uint(as_type<ushort>(half(")?;
                 write_msl_expr(out, desc, a)?;
+                write!(out, ")))")
             }
-            write!(out, ")")
-        }
+            ("f16tof32", [a]) => {
+                write!(out, "float(as_type<half>(ushort(")?;
+                write_msl_expr(out, desc, a)?;
+                write!(out, ")))")
+            }
+            _ => {
+                write!(out, "{}(", msl_builtin_name(name))?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ")?;
+                    }
+                    write_msl_expr(out, desc, a)?;
+                }
+                write!(out, ")")
+            }
+        },
         IrExpr::Cast(ty, inner) => {
             write_msl_ty(out, *ty)?;
             write!(out, "(")?;
             write_msl_expr(out, desc, inner)?;
             write!(out, ")")
+        }
+        IrExpr::Select { cond, then_val, else_val } => {
+            write!(out, "((")?;
+            write_msl_expr(out, desc, cond)?;
+            write!(out, ") ? (")?;
+            write_msl_expr(out, desc, then_val)?;
+            write!(out, ") : (")?;
+            write_msl_expr(out, desc, else_val)?;
+            write!(out, "))")
         }
         IrExpr::Sample2d { tex, smp, uv, level } => {
             write!(out, "{tex}.sample({smp}, ")?;
@@ -795,6 +832,11 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
             write!(out, "), ")?;
             write_msl_expr(out, desc, level)?;
             write!(out, ")")
+        }
+        IrExpr::LoadTexel2d { tex, coord } => {
+            write!(out, "{tex}.read(uint2(")?;
+            write_msl_expr(out, desc, coord)?;
+            write!(out, "))")
         }
         IrExpr::Store2d { tex, coord, value } => {
             write!(out, "{tex}.write(")?;
@@ -972,6 +1014,14 @@ fn expr_references_var(root: &IrExpr<'_>, var_name: &str) -> bool {
                     }
                 }
             }
+            IrExpr::Select { cond, then_val, else_val } => {
+                for a in [cond, then_val, else_val] {
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = Some(a);
+                        top += 1;
+                    }
+                }
+            }
             IrExpr::Sample2d { uv, level, .. } => {
                 if let Some(slot) = stack.get_mut(top) {
                     *slot = Some(uv);
@@ -991,6 +1041,12 @@ fn expr_references_var(root: &IrExpr<'_>, var_name: &str) -> bool {
                 }
                 if let Some(slot) = stack.get_mut(top) {
                     *slot = Some(level);
+                    top += 1;
+                }
+            }
+            IrExpr::LoadTexel2d { coord, .. } => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = Some(coord);
                     top += 1;
                 }
             }
@@ -1298,6 +1354,9 @@ fn wgsl_builtin_name(name: &str) -> &str {
         "frac" => "fract",
         "rsqrt" => "inverseSqrt",
         "ln" => "log",
+        "asuint" => "bitcast<u32>",
+        "asfloat" => "bitcast<f32>",
+        "asint" => "bitcast<i32>",
         other => other,
     }
 }
@@ -1347,20 +1406,41 @@ fn write_wgsl_expr(out: &mut dyn Write, expr: &IrExpr<'_>) -> fmt::Result {
             }
             write!(out, ")")
         }
-        IrExpr::Call(name, args) => {
-            write!(out, "{}(", wgsl_builtin_name(name))?;
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    write!(out, ", ")?;
-                }
+        IrExpr::Call(name, args) => match (*name, *args) {
+            ("f32tof16", [a]) => {
+                write!(out, "(pack2x16float(vec2<f32>(")?;
                 write_wgsl_expr(out, a)?;
+                write!(out, ", 0.0)) & 0xffffu)")
             }
-            write!(out, ")")
-        }
+            ("f16tof32", [a]) => {
+                write!(out, "unpack2x16float(")?;
+                write_wgsl_expr(out, a)?;
+                write!(out, ").x")
+            }
+            _ => {
+                write!(out, "{}(", wgsl_builtin_name(name))?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ")?;
+                    }
+                    write_wgsl_expr(out, a)?;
+                }
+                write!(out, ")")
+            }
+        },
         IrExpr::Cast(ty, inner) => {
             write_wgsl_ty(out, *ty)?;
             write!(out, "(")?;
             write_wgsl_expr(out, inner)?;
+            write!(out, ")")
+        }
+        IrExpr::Select { cond, then_val, else_val } => {
+            write!(out, "select(")?;
+            write_wgsl_expr(out, else_val)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, then_val)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, cond)?;
             write!(out, ")")
         }
         IrExpr::Sample2d { tex, smp, uv, level } => match level {
@@ -1383,6 +1463,11 @@ fn write_wgsl_expr(out: &mut dyn Write, expr: &IrExpr<'_>) -> fmt::Result {
             write!(out, ", ")?;
             write_wgsl_expr(out, level)?;
             write!(out, ")")
+        }
+        IrExpr::LoadTexel2d { tex, coord } => {
+            write!(out, "textureLoad({tex}, ")?;
+            write_wgsl_expr(out, coord)?;
+            write!(out, ", 0)")
         }
         IrExpr::Store2d { tex, coord, value } => {
             write!(out, "textureStore({tex}, ")?;

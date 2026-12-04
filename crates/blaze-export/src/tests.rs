@@ -3617,3 +3617,213 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         Err(ExportError::SectionBadDatum { symbol, .. }) if symbol == sym("ELEM_A")
     ));
 }
+
+/// Regression for `--aot-experimental` Mach-O linking of `#[link(name = "objc")]` and macOS
+/// frameworks (`blaze-silicon`): when `ProgramIn::natives` brings extra `LC_LOAD_DYLIB` install
+/// names (`/usr/lib/libobjc.A.dylib`, `Metal.framework`), Rust program imports (`_sel_registerName`,
+/// `_objc_msgSend`, `_exit`) MUST bind via `FLAT_LOOKUP` (`0xFFFE` = `BIND_SPECIAL_DYLIB_FLAT_LOOKUP`)
+/// in `DYLD_CHAINED_IMPORT_ADDEND64` and `DYNAMIC_LOOKUP_ORDINAL` (`0xFE`) in `nlist_64::n_desc`,
+/// NOT ordinal `1` (`/usr/lib/libSystem.B.dylib`). Control: with `natives: None`, `_exit` keeps
+/// `DYLD_CHAINED_IMPORT` with ordinal `1` (`libSystem.B.dylib`).
+#[test]
+fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
+    use blaze_native::Platform as NativePlatform;
+    use blaze_native::image::{Image, Placed, Region};
+    use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
+
+    use crate::native_dylib::FLAT_LOOKUP;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let linked_stub = |kind: LibraryKind, name: &'static str, stub: &'static [u8]| -> Linked<'static> {
+        let Ok(Source::Stub(at)) = source(NativePlatform::MacosArm64, Library { kind, name }) else {
+            panic!("`{name}` must resolve via macOS SDK stub");
+        };
+        at.linked(stub).unwrap_or_else(|e| panic!("parse stub for `{name}`: {e}"))
+    };
+
+    const LIB_SYSTEM_TBD: &[u8] =
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+    const LIB_OBJC_TBD: &[u8] =
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libobjc.A.dylib'\n...\n";
+    const METAL_TBD: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'\n...\n";
+
+    // Build a pure-library macOS native image (0 bytes of C text, BNL2 descriptor in Data,
+    // `libSystem`, `libobjc.A.dylib`, and `Metal.framework` — the exact shape `export_native_for`
+    // produces for `blaze-silicon`).
+    const START: u64 = 0x4000;
+    const DESC_LEN: u64 = 48;
+    let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+    let rows: [(Region, u64, u64, u8); 12] = [
+        (Region::Text, START, 0, 2),
+        (Region::Const, START, 0, 0),
+        (Region::EhFrame, START, 0, 3),
+        (Region::UnwindInfo, START, 0, 2),
+        (Region::Got, START, 0, 3),
+        (Region::Data, START, DESC_LEN, 3),
+        (Region::Words, START + DESC_LEN, 0, 3),
+        (Region::Inits, START + DESC_LEN, 0, 3),
+        (Region::ThreadVars, START + DESC_LEN, 0, 3),
+        (Region::ThreadData, START + DESC_LEN, 0, 0),
+        (Region::ThreadZero, START + DESC_LEN, 0, 0),
+        (Region::Zero, START + DESC_LEN, 0, 3),
+    ];
+    for (region, at, len, align_log2) in rows {
+        regions.push(Placed { region, at, len, align_log2 });
+    }
+    let mut img_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+    img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
+    let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
+    exports.push((b"___blaze_native_v1", START));
+    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+    libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
+    libraries.push(linked_stub(LibraryKind::Dylib, "objc", LIB_OBJC_TBD));
+    libraries.push(linked_stub(LibraryKind::Framework, "Metal", METAL_TBD));
+    let img = Image {
+        platform: NativePlatform::MacosArm64,
+        regions,
+        bytes: img_bytes,
+        file_start: START,
+        end: START + DESC_LEN,
+        fixups: Vec::new_in(alloc),
+        tls: Vec::new_in(alloc),
+        imports: Vec::new_in(alloc),
+        exports,
+        words: Vec::new_in(alloc),
+        inits: 0,
+        descriptor_at: START,
+        libraries,
+        unwind: Vec::new_in(alloc),
+        frames: Vec::new_in(alloc),
+        eh_pointers: Vec::new_in(alloc),
+    };
+
+    // Rust `main` imports `sel_registerName`, `objc_msgSend`, and `exit`.
+    let main_rec = rec(
+        &[
+            STP, MOV_FP,
+            ADRP_X16, LDR_X16, BLR_X16, // 8: sel_registerName
+            ADRP_X16, LDR_X16, BLR_X16, // 20: objc_msgSend
+            ADRP_X16, LDR_X16, BLR_X16, // 32: exit
+            LDP, RET,
+        ],
+        &[],
+        &[(8, "sel_registerName"), (20, "objc_msgSend"), (32, "exit")],
+    );
+    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).unwrap(), tier: Tier::Fast }];
+    let prog = ProgramIn {
+        name: "objc-aot-test",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: Some(&img),
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+
+    let mut out = Vec::new_in(alloc);
+    let summary = export(&prog, Platform::MacosArm64, &mut out, alloc).expect("Mach-O export with libobjc");
+    assert_eq!(summary.imports, 3);
+
+    fn r16(buf: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(buf[at..at + 2].try_into().unwrap())
+    }
+    fn r32(buf: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+    }
+    fn r64(buf: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(buf[at..at + 8].try_into().unwrap())
+    }
+    fn rcstr(buf: &[u8], at: usize) -> &str {
+        let len = buf[at..].iter().position(|&b| b == 0).expect("NUL-terminated Mach-O string");
+        core::str::from_utf8(&buf[at..at + len]).expect("UTF-8 Mach-O string")
+    }
+
+    // Walk load commands: verify `LC_LOAD_DYLIB`, `LC_DYLD_CHAINED_FIXUPS`, and `LC_SYMTAB`.
+    let ncmds = usize::try_from(r32(&out, 16)).unwrap();
+    let mut off = 32usize;
+    let mut dylibs: AVec<'_, &str> = Vec::new_in(alloc);
+    let mut fixups_off = None;
+    let mut symtab = None;
+    for _ in 0..ncmds {
+        let cmd = r32(&out, off);
+        let sz = usize::try_from(r32(&out, off + 4)).unwrap();
+        if cmd == macho::LC_LOAD_DYLIB {
+            let name_off = usize::try_from(r32(&out, off + 8)).unwrap();
+            dylibs.push(rcstr(&out, off + name_off));
+        } else if cmd == macho::LC_DYLD_CHAINED_FIXUPS {
+            fixups_off = Some(usize::try_from(r32(&out, off + 8)).unwrap());
+        } else if cmd == macho::LC_SYMTAB {
+            symtab = Some((
+                usize::try_from(r32(&out, off + 8)).unwrap(),
+                usize::try_from(r32(&out, off + 12)).unwrap(),
+                usize::try_from(r32(&out, off + 16)).unwrap(),
+            ));
+        }
+        off += sz;
+    }
+    assert_eq!(
+        dylibs.as_slice(),
+        &[
+            "/usr/lib/libSystem.B.dylib",
+            "/usr/lib/libobjc.A.dylib",
+            "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+        ],
+        "Mach-O must emit LC_LOAD_DYLIB for libSystem, libobjc.A.dylib, and Metal"
+    );
+
+    // Chained fixups: `DYLD_CHAINED_IMPORT_ADDEND64` (3), every program import bound by `FLAT_LOOKUP` (0xFFFE).
+    let fx = fixups_off.expect("LC_DYLD_CHAINED_FIXUPS present");
+    let imports_off = fx + usize::try_from(r32(&out, fx + 8)).unwrap();
+    let symbols_off = fx + usize::try_from(r32(&out, fx + 12)).unwrap();
+    let imports_count = usize::try_from(r32(&out, fx + 16)).unwrap();
+    let imports_format = r32(&out, fx + 20);
+    assert_eq!(imports_format, 3, "expected DYLD_CHAINED_IMPORT_ADDEND64 when extra dylibs are loaded");
+    assert_eq!(imports_count, 3);
+    let mut seen_sel = false;
+    let mut seen_msg = false;
+    let mut seen_exit = false;
+    for k in 0..imports_count {
+        let row = r64(&out, imports_off + 16 * k);
+        let ordinal = u16::try_from(row & 0xFFFF).unwrap();
+        let name_off = usize::try_from(row >> 32).unwrap();
+        let name = rcstr(&out, symbols_off + name_off);
+        assert_eq!(
+            ordinal, FLAT_LOOKUP,
+            "import `{name}` must bind via BIND_SPECIAL_DYLIB_FLAT_LOOKUP (0xFFFE), not ordinal 1 (libSystem)"
+        );
+        match name {
+            "_sel_registerName" => seen_sel = true,
+            "_objc_msgSend" => seen_msg = true,
+            "_exit" => seen_exit = true,
+            other => panic!("unexpected chained import `{other}`"),
+        }
+    }
+    assert!(seen_sel && seen_msg && seen_exit);
+
+    // `LC_SYMTAB` `nlist_64`: undefined symbols carry `DYNAMIC_LOOKUP_ORDINAL` (`0xFE`), NOT libSystem (`1`).
+    let (symoff, nsyms, stroff) = symtab.expect("LC_SYMTAB present");
+    assert_eq!(nsyms, 3);
+    for k in 0..nsyms {
+        let row = symoff + 16 * k;
+        let strx = usize::try_from(r32(&out, row)).unwrap();
+        let n_desc = r16(&out, row + 6);
+        let lib_ord = (n_desc >> 8) & 0xFF;
+        let name = rcstr(&out, stroff + strx);
+        assert_eq!(lib_ord, 0xFE, "nlist_64 `{name}` must encode DYNAMIC_LOOKUP_ORDINAL (0xFE), got {lib_ord:#x}");
+    }
+
+    // Control: without extra native libraries (`natives: None`), `_exit` still uses `DYLD_CHAINED_IMPORT` ordinal 1.
+    let exit_only_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "exit")]);
+    let exit_fs = [Function { symbol: sym("main"), record: CodeView::read(&exit_only_rec).unwrap(), tier: Tier::Fast }];
+    let plain_prog = ProgramIn { natives: None, functions: &exit_fs, ..prog };
+    let plain_bytes = exported(&plain_prog, Platform::MacosArm64);
+    check::macho(&plain_bytes).expect("control plain Mach-O validates with ordinal 1");
+}

@@ -37,8 +37,9 @@ use crate::input::DEFAULT_PRODUCER;
 pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
 use crate::layout::{FixTo, Laid, Plan};
 use crate::native_dylib::{
-    DYLIB_VERSION, EXPORT_KIND_REGULAR, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB, MH_DYLDLINK, MH_DYLIB,
-    MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError, encode_export_trie,
+    DYLIB_VERSION, EXPORT_KIND_REGULAR, FLAT_LOOKUP, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
+    MH_DYLDLINK, MH_DYLIB, MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError,
+    encode_export_trie,
 };
 use crate::native_merge::{self, Merged, NATIVE_DATA, NATIVE_TEXT, Sect};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
@@ -113,6 +114,9 @@ const N_SECT: u8 = 0x0e;
 const N_UNDEF_EXT: u8 = 0x01;
 /// `SET_LIBRARY_ORDINAL(n_desc, 1)`: libSystem, the first `LC_LOAD_DYLIB`.
 const LIBSYSTEM_ORDINAL: u16 = 1 << 8;
+/// `SET_LIBRARY_ORDINAL(n_desc, DYNAMIC_LOOKUP_ORDINAL)` (`<mach-o/nlist.h>`): flat lookup across
+/// all loaded dylibs when the image loads libraries beyond libSystem (`#[link]` dylibs/frameworks).
+const DYNAMIC_LOOKUP_ORDINAL: u16 = 0xFE << 8;
 /// `N_WEAK_REF` (`<mach-o/nlist.h>`): undefined weak reference (`#[linkage = "extern_weak"]`).
 const N_WEAK_REF: u16 = 0x0040;
 /// `INDIRECT_SYMBOL_LOCAL` (`<mach-o/loader.h>`): GOT slot resolved locally (rebased, not imported).
@@ -630,9 +634,6 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
     Ok((blob, slots))
 }
 
-/// The chained fixups blob, and each fixup slot's encoded value by image offset: the
-/// program's imports are libSystem's (ordinal 1), named with the platform's `_`; a native
-/// image's (native_merge.rs) follow, by flat lookup, with their addends (`Addend64` rows then).
 /// Returns `(lead, name_bytes)` for a Mach-O symbol table / chained-import name: strips
 /// `VERBATIM` (`\x01`) with no leading `_`, otherwise prepends `_`.
 fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
@@ -661,6 +662,12 @@ fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_, '_>>, is
         .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::MacosArm64, is_dylib, imp.name))
 }
 
+/// The chained fixups blob, and each fixup slot's encoded value by image offset: the
+/// program's imports are named with the platform's `_` and bind to libSystem (ordinal 1) when
+/// libSystem is the sole dylib, or by flat lookup (`FLAT_LOOKUP`, `BIND_SPECIAL_DYLIB_FLAT_LOOKUP`)
+/// across all `LC_LOAD_DYLIB`s when a merged native image brings additional libraries (e.g.
+/// `libobjc.A.dylib`, frameworks); a native image's own imports (native_merge.rs) follow, by flat
+/// lookup, with their addends (`Addend64` rows then).
 fn chained_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     native: Option<&Merged<'_, '_>>,
@@ -746,13 +753,17 @@ fn chained_par<'a, R: ExportRunner>(
         None => (ImportRows::Plain, kept.len()),
         Some(m) => (ImportRows::Addend64, kept.len() + m.imports.len()),
     };
+    let program_ordinal = match native {
+        Some(m) if !m.libraries.is_empty() => FLAT_LOOKUP,
+        _ => 1,
+    };
     let mut all_imports: AVec<'a, ChainImport<'_>> = Vec::with_capacity_in(count, alloc);
     for &k in kept.iter() {
         let Some(imp) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
         };
         let (lead, name) = macho_sym_parts(imp.name);
-        all_imports.push(ChainImport { lead, name, ordinal: 1, weak: imp.weak, addend: 0 });
+        all_imports.push(ChainImport { lead, name, ordinal: program_ordinal, weak: imp.weak, addend: 0 });
     }
     if let Some(m) = native {
         all_imports.extend_from_slice(&m.imports);
@@ -1262,6 +1273,11 @@ fn write_image_par<'a, R: ExportRunner>(
         let kept_slice = kept_imports.as_slice();
         let imports_slice = laid.imports.as_slice();
         let extdef_end = n_local.saturating_add(n_extdef);
+        let import_ordinal_desc = if native.is_some_and(|m| !m.libraries.is_empty()) {
+            DYNAMIC_LOOKUP_ORDINAL
+        } else {
+            LIBSYSTEM_ORDINAL
+        };
         if let Some(nlist_region) = link.get_mut(nlist_start..nlist_start + nlist_bytes) {
             let (entries, _) = nlist_region.as_chunks_mut::<16>();
             runner.for_each_chunk_mut(entries, 512, |start, chunk| {
@@ -1294,7 +1310,7 @@ fn write_image_par<'a, R: ExportRunner>(
                         let Some(&s) = import_strx_slice.get(undef_idx) else { continue };
                         let Some(&orig_idx) = kept_slice.get(undef_idx) else { continue };
                         let Some(imp) = usize::try_from(orig_idx).ok().and_then(|j| imports_slice.get(j)) else { continue };
-                        let desc = LIBSYSTEM_ORDINAL | if imp.weak { N_WEAK_REF } else { 0 };
+                        let desc = import_ordinal_desc | if imp.weak { N_WEAK_REF } else { 0 };
                         let s_le = s.to_le_bytes();
                         let d_le = desc.to_le_bytes();
                         *slot = [
