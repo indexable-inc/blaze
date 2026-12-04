@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-279 invariants, 51 refinements, 13 reference models.
-By level: 230 tested, 84 simulated, 1 model-checked, 15 proved.
+281 invariants, 51 refinements, 13 reference models.
+By level: 230 tested, 86 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -36,6 +36,10 @@ By level: 230 tested, 84 simulated, 1 model-checked, 15 proved.
   Controls: `every_concurrent_compact_plant`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
+- **`already_named_never_resurrects_unlinked_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): an `already_named` commit (`start_write_par`, including `carry()` and `Pointer` re-commits) or compaction copy (`named_copy`) NEVER resurrects a segment whose file was retired and unlinked on disk — even when `now_ns - started_ns == 0`. Every fresh reader opens cleanly and reads every committed record byte-for-byte.
+  Controls: `already_named_resurrection`, `direct_canonical_segment_write`.
+- **`large_segment_crash_never_leaves_partial_canonical_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): multi-piece large segment writes (`> SMALL_SEGMENT_COALESCE_BYTES` or `> commit_piece_bytes`) stage into a unique temporary file, barrier it when durable, and only atomically rename to canonical `seg-<id>` once all pieces complete — so a crash or SIGKILL at any step NEVER leaves a 0-byte, partial, or torn canonical `seg-<id>` on disk.
+  Controls: `already_named_resurrection`, `direct_canonical_segment_write`.
 - **`a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`** *simulated* (`crates/blaze-cas/src/plain/snapshot_tests.rs`): through commits, compactions that replace the segments a live snapshot lists, process deaths and power cuts (one inside a commit), every key committed before a snapshot reads its exact bytes through it and every other key is absent; a new snapshot after a commit and a compaction reads everything committed.
   Controls: `every_snapshot_plant`.
 - **`two_writers_and_power_cuts_keep_every_committed_record_or_say_so`** *simulated* (`crates/blaze-cas/src/plain/tests.rs`): two writers interleaved over three namespaces, power cut anywhere, effects failing: every committed record reads back byte for byte under its namespace or is reported lost by name; nothing put and not committed is half there; nothing never put is found; no lookup finds a record of a namespace it did not ask; nothing corrupt is returned.

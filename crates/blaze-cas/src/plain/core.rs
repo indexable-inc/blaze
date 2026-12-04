@@ -44,7 +44,7 @@ type LaidVec<A> = Vec<Laid<A>, A>;
 type PieceVec<A> = Vec<(u64, Vec<u8>), A>;
 type ReusedVec<A> = Vec<(u64, ContentId), A>;
 type EntryVec<'a, A> = Vec<Entry, &'a A>;
-type SegDoneVec<A> = Vec<(Segment, FileName), A>;
+type SegDoneVec<A> = Vec<ReadySegment, A>;
 type RootEditVec<A> = Vec<RootEdit, A>;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts, hash_map::Entry as HashEntry};
 use blaze_ids::{ContentId, crc32c};
@@ -1354,6 +1354,16 @@ pub(crate) enum Plant {
     /// Planted bug: `Liveness::Reached` forces `prune = true` on `plan_tiered` merges and ignores
     /// `young` (`WINDOW = 16`) protection on brand-new 1-2 gen segments.
     ReachedIgnoresYoung,
+    /// Planted bug: allows `already_named` commits (and `named_copy` matches) to skip writing
+    /// bytes and blindly push `seg.id` into `m.segments` under the flip lock even after
+    /// concurrent compaction retired and unlinked `seg-<id>` from disk (`segment_resurrect_tests`
+    /// DST control).
+    AlreadyNamedResurrects,
+    /// Planted bug: writes large (`> SMALL_SEGMENT_COALESCE_BYTES`) segments directly to the
+    /// canonical `seg-<id>` path via `Truncate` + `WriteAt` instead of staging to a unique
+    /// temporary segment and atomically renaming after all pieces complete
+    /// (`segment_resurrect_tests` DST control).
+    DirectCanonicalWrite,
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -1671,20 +1681,31 @@ pub enum CommitRootMap {
     NeedAll,
 }
 
+/// A segment ready to be named in a commit's flip, carrying whether this operation wrote its
+/// bytes to disk (`written == true`) or skipped writing via [`Synced::already_named`] because
+/// `self.by_id` already mapped the identical content-addressed segment (`written == false`).
+struct ReadySegment {
+    seg: Segment,
+    file: FileName,
+    written: bool,
+}
+
 /// What a write of a segment is for.
 enum Why<A: Allocator + Clone> {
     /// A commit's segments are written one after another, one for each namespace with
     /// records, then flipped at once: `rest` still to write, `done` written.
-    Commit { started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<(Segment, FileName), A> },
+    Commit { started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<ReadySegment, A> },
     Compact { candidates: Vec<u64, A>, mode: SliceMode, stats: Sliced },
 }
 
 /// Next segment queued behind the current commit write: either a zero-copy streamed plan
-/// (`Planned`, used by `Driven::commit_records` and self-contained `Plain::commit`) or a
-/// materialized batch (`Laid`, used by carry-forward and external-batch `Plain::commit`).
+/// (`Planned`, used by `Driven::commit_records` and self-contained `Plain::commit`), a
+/// materialized batch (`Laid`, used by carry-forward and external-batch `Plain::commit`), or
+/// a re-materialization of an `already_named` segment from its open mapping (`Materialize`).
 enum NextCommit<A: Allocator + Clone> {
     Laid(Laid<A>),
     Planned(PlannedSegment<A>),
+    Materialize { seg: Segment, file: FileName, map: usize },
 }
 
 enum WriteBody<A: Allocator + Clone> {
@@ -1825,7 +1846,7 @@ type ReachOwner = blaze_own::Arc<Map<[u8; 32], u32, BuildKeyHasher, Kept>, Kept>
 /// state and wall-clock interval `[valid_from_ns, valid_until_ns)`. Reused across
 /// `live_and_evictions`, `plan_reached`, `copy_live`, and consecutive compaction slices whenever
 /// the manifest's roots and leases have not changed.
-struct ReachCache<A: Allocator + Clone> {
+struct ReachCache {
     epoch: u64,
     roots_hash: ContentId,
     leases_hash: ContentId,
@@ -1834,10 +1855,10 @@ struct ReachCache<A: Allocator + Clone> {
     sized: bool,
     /// Unexpired roots sorted from highest keep priority to lowest:
     /// `(manifest_root_idx, keep_tier, marginal_bytes)`.
-    order: blaze_own::Vec<(usize, u8, u64), A>,
+    order: blaze_own::Vec<(usize, u8, u64), Kept>,
     /// Row for row with `order`: the manifest index of the row's fate group's head
     /// ([`fate_head`]). A group's rows are contiguous in `order`, all at the group's tier.
-    fates: blaze_own::Vec<usize, A>,
+    fates: blaze_own::Vec<usize, Kept>,
     total_live: u64,
     /// Maps every reachable key to its first claiming index in `order` (OR'd with [`SIZED_BIT`]
     /// once sized). Shared zero-copy via `Arc` with [`Keep`] during streamed compaction copies.
@@ -1972,13 +1993,30 @@ impl<A: Allocator + Clone> Merge<A> {
 /// The BLAKE3 domain of a streamed copy's temporary file's id.
 const MERGE_TEMP_DOMAIN: &str = "blaze plain store merge temporary 1";
 
+/// Bounded-window streamer that re-materializes an unlinked `already_named` segment directly
+/// from its still-valid open mapping `self.maps[map]` into a temporary segment file.
+struct MapCopyStream {
+    map: usize,
+    at: u64,
+    len: u64,
+    piece_bytes: usize,
+    asked: u32,
+    flying: u32,
+}
+
 /// A segment being written, before its flip.
 struct Writing<A: Allocator + Clone> {
     /// Its row. A streamed copy's, while it streams, has no digest (zero) and so no id yet:
     /// [`Plain::named_copy`] makes its row once the stream sealed it.
     seg: Segment,
-    /// Its file: a streamed copy's temporary one while it streams.
+    /// Its file: a unique temporary segment while staging a multi-piece write or streamed
+    /// copy, or the canonical `seg-<id>` once renamed (or for small single-shot
+    /// `Effect::WriteUnsynced` segments).
     file: FileName,
+    /// Final canonical `seg-<id>` destination when `file` is a unique temporary segment
+    /// awaiting [`Effect::RenameUnsynced`] after all writes (and barrier, when durable)
+    /// complete.
+    rename_to: Option<FileName>,
     /// The writes at offsets, laid out by [`Plain::commit`] (a streamed copy's: its header),
     /// each moved into its effect.
     pieces: Vec<(u64, Vec<u8>), A>,
@@ -1990,6 +2028,9 @@ struct Writing<A: Allocator + Clone> {
     /// A commit's segment streamed through a bounded [`COMMIT_PIECES_IN_FLIGHT`] window from
     /// `(Plain::sealed, batches, records)` without copying all payloads upfront.
     commit: Option<CommitStream<A>>,
+    /// An `already_named` segment re-materialized through a bounded [`COMMIT_PIECES_IN_FLIGHT`]
+    /// window from its open mapping in `Plain::maps` after concurrent compaction unlinked it.
+    map_copy: Option<MapCopyStream>,
 }
 
 /// One record of a streamed copy: where its payload lies in a mapping of this process.
@@ -2139,36 +2180,57 @@ mod proof {
     /// completed: what [`super::Plain::segment_written`] takes, so no path hands a flip a
     /// durable store's segment before its sync. Made by [`Synced::by_sync`] at the sync's
     /// completion, by [`Synced::not_durable`] at the last write's when the store syncs nothing,
-    /// by [`Synced::already_named`] for bytes a row names already, and by
+    /// by [`Synced::already_named`] for bytes a row names already (with `written == false`, so
+    /// the flip lock verifies the file still exists on disk before naming it), and by
     /// [`Synced::for_a_plant`] for a planted control alone.
-    pub(super) struct Synced<A: Allocator + Clone>(Writing<A>);
+    pub(super) struct Synced<A: Allocator + Clone> {
+        writing: Writing<A>,
+        written: bool,
+    }
 
     impl<A: Allocator + Clone> Synced<A> {
         /// The segment's sync completed (its failure was taken first).
         pub(super) fn by_sync(writing: Writing<A>) -> Synced<A> {
-            Synced(writing)
+            Synced { writing, written: true }
         }
 
         /// Bytes a row of this generation names already, under this name, so nothing is
-        /// written: the row's own write was synced before the flip that named it.
+        /// written: the row's own write was synced before the flip that named it. Marked
+        /// `written == false` so the flip lock checks `m.segments`/`m.retired` and materializes
+        /// from `Plain::maps` if concurrent compaction already unlinked the file.
         pub(super) fn already_named(writing: Writing<A>) -> Synced<A> {
-            debug_assert!(writing.pieces.is_empty() && writing.stream.is_none() && writing.commit.is_none(), "nothing of a named segment is written again");
-            Synced(writing)
+            debug_assert!(
+                writing.pieces.is_empty()
+                    && writing.stream.is_none()
+                    && writing.commit.is_none()
+                    && writing.map_copy.is_none()
+                    && writing.rename_to.is_none(),
+                "nothing of a named segment is written again"
+            );
+            Synced { writing, written: false }
         }
 
         /// Every piece is written and the store is not durable: no sync is owed.
         pub(super) fn not_durable(writing: Writing<A>, durable: bool) -> Result<Synced<A>, Writing<A>> {
-            if durable { Err(writing) } else { Ok(Synced(writing)) }
+            if durable { Err(writing) } else { Ok(Synced { writing, written: true }) }
         }
 
         /// A planted control's segment, handed on before (or without) its sync: reached only
         /// when [`super::Plain::plant`] names one, which is never outside tests.
         pub(super) fn for_a_plant(writing: Writing<A>) -> Synced<A> {
-            Synced(writing)
+            Synced { writing, written: true }
         }
 
-        pub(super) fn into_writing(self) -> Writing<A> {
-            self.0
+        pub(super) fn writing(&self) -> &Writing<A> {
+            &self.writing
+        }
+
+        pub(super) fn writing_mut(&mut self) -> &mut Writing<A> {
+            &mut self.writing
+        }
+
+        pub(super) fn into_ready(self) -> (Writing<A>, bool) {
+            (self.writing, self.written)
         }
     }
 }
@@ -2176,7 +2238,7 @@ use proof::Synced;
 
 /// What a flip adds to the generation it builds on.
 enum Change<A: Allocator + Clone> {
-    Commit { segs: Vec<(Segment, FileName), A>, started_ns: u64, roots: Vec<RootEdit, A> },
+    Commit { segs: Vec<ReadySegment, A>, started_ns: u64, roots: Vec<RootEdit, A> },
     /// Only what an open found (segments checked or lost): [`Plain::pending_stamps`].
     Stamp,
     Compact { seg: Option<(Segment, FileName)>, candidates: Vec<u64, A>, orphans: Vec<(u64, bool), A>, evict: Option<EvictPlan<A>>, mode: SliceMode, stats: Sliced },
@@ -2236,6 +2298,10 @@ struct Flip<A: Allocator + Clone> {
     /// [`Plain::root_through_union`]: unlock, refresh to `refreshed`, map any delta segments,
     /// union the concurrent root's indexes with our delta, and retry the flip.
     union_retry: bool,
+    /// An `already_named` segment in this commit was retired and unlinked on disk since this
+    /// process opened: unlock, materialize its bytes from `Plain::maps` via temp+rename, and
+    /// retry the flip.
+    materialize: bool,
     /// [`Plant::UnlinkEarly`]: unlinks in flight before the log's write, which waits here.
     early: u32,
     deferred: Option<Effect>,
@@ -2288,8 +2354,8 @@ enum Phase<A: Allocator + Clone> {
     LoadingBloom,
     Ready,
     Writing(Box<Writing<A>>, Box<Why<A>>),
-    /// A streamed copy's temporary file renamed to its digest's name, before its sync.
-    Renaming(Box<Writing<A>>, Box<Why<A>>),
+    /// A temporary segment file (barriered when durable) renamed to its canonical digest name.
+    Renaming(Box<Synced<A>>, Box<Why<A>>),
     /// A streamed copy's temporary file (`temp`) removed: its bytes are named already.
     Unwriting { writing: Box<Writing<A>>, why: Box<Why<A>>, temp: FileName },
     /// The segment's sync, before the flip.
@@ -2399,7 +2465,7 @@ pub struct Plain<A: Allocator + Clone> {
     /// Monotonic epoch bumped whenever non-compaction state changes may affect reachability.
     reach_epoch: u64,
     /// Cached root reachability & marginal byte accounting reused across compaction slices.
-    reach_cache: Option<ReachCache<A>>,
+    reach_cache: Option<ReachCache>,
     /// This generation's local rows not lost, as indices into `manifest.segments`, in probe
     /// order (largest first, ties newest first: [`Plain::order_view`]). A row may be unmapped.
     pub(super) view: Vec<usize, A>,
@@ -2516,6 +2582,9 @@ pub struct Plain<A: Allocator + Clone> {
     /// The rounds the commit in flight refreshed and union-merged an indexed root: at most
     /// [`UNION_ROUNDS`].
     union_rounds: u32,
+    /// The rounds the commit in flight re-materialized an unlinked `already_named` segment
+    /// from `Plain::maps`: at most [`CARRY_ROUNDS`].
+    materialize_rounds: u32,
     /// Records carried forward by this process's commits, ever ([`Plain::carried`]).
     carried: u64,
     /// Parked commit change waiting for [`Then::RetryCommit`] after concurrent eviction.
@@ -2937,6 +3006,7 @@ impl<A: Allocator + Clone> Plain<A> {
             carried_in_commit: None,
             carry_rounds: 0,
             union_rounds: 0,
+            materialize_rounds: 0,
             carried: 0,
             retry_commit: None,
             written_here: 0,
@@ -3470,9 +3540,9 @@ impl<A: Allocator + Clone> Plain<A> {
             proj_segs.push(seg);
         }
         if let Change::Commit { segs, .. } = change {
-            for (seg, _) in segs.iter() {
-                if seg.local && !proj_segs.iter().any(|it| it.id == seg.id) {
-                    proj_segs.push(*seg);
+            for item in segs.iter() {
+                if item.seg.local && !proj_segs.iter().any(|it| it.id == item.seg.id) {
+                    proj_segs.push(item.seg);
                 }
             }
         }
@@ -5240,6 +5310,7 @@ impl<A: Allocator + Clone> Plain<A> {
             .map(|it| match it {
                 NextCommit::Laid(l) => l.pieces.iter().map(|(_, bytes)| bytes.len().widen_to::<u64>()).sum::<u64>(),
                 NextCommit::Planned(p) => p.sealed.described.index_at.saturating_sub(header_u64),
+                NextCommit::Materialize { seg, .. } => seg.file_len(),
             })
             .sum::<u64>();
         // A request larger than the cap alone can never fit under it: refused by name, as no
@@ -5250,6 +5321,7 @@ impl<A: Allocator + Clone> Plain<A> {
             .map(|it| match it {
                 NextCommit::Laid(l) => l.index_at.saturating_add(l.run.len().widen_to::<u64>()).saturating_add(footer_u64),
                 NextCommit::Planned(p) => p.sealed.len,
+                NextCommit::Materialize { seg, .. } => seg.file_len(),
             })
             .sum();
         if request > self.cfg.cap_bytes {
@@ -5263,6 +5335,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         self.carry_rounds = 0;
         self.union_rounds = 0;
+        self.materialize_rounds = 0;
         self.reused_now_ns = now_ns;
         // The roots this commit's records were put with: one set after it started is the next's.
         let empty_roots = self.alloc_vec();
@@ -5903,7 +5976,126 @@ impl<A: Allocator + Clone> Plain<A> {
                 let pieces = self.alloc_vec();
                 self.start_write_par(sealed, pieces, WriteBody::Stream { bloom, commit }, why, batches, records, par, effects);
             }
+            NextCommit::Materialize { seg, file, map } => {
+                self.start_materialize(seg, file, map, why, effects);
+            }
         }
+    }
+
+    /// Allocates a fresh unique temporary segment file (`seg-<temp>`) using this process's
+    /// nonce, monotonic sequence counter, and wall clock, verified not to collide with any
+    /// mapped, live, retired, or forbidden segment id.
+    fn fresh_temp_segment(&mut self, now_ns: u64, forbid: Option<u64>, what: &'static str) -> Result<FileName, StoreError> {
+        self.seq = self.seq.saturating_add(1);
+        let temp = format::id_of(
+            MERGE_TEMP_DOMAIN,
+            &[&self.cfg.nonce.to_le_bytes(), &self.seq.to_le_bytes(), &now_ns.to_le_bytes()],
+        );
+        if forbid == Some(temp)
+            || self.by_id.contains_key(&temp)
+            || self.manifest.segments.iter().any(|it| it.id == temp)
+            || self.manifest.retired.iter().any(|it| it.id == temp && !it.log)
+        {
+            return Err(StoreError::Unfinished { what });
+        }
+        Ok(self.segment_file(temp))
+    }
+
+    /// Streams the next bounded-window chunks of a [`MapCopyStream`] from `self.maps[copy.map]`
+    /// into its temporary segment file.
+    fn map_copy_on<E: Allocator>(&mut self, effects: &mut Vec<Effect, E>) {
+        let tags = self.cfg.tags;
+        let Phase::Writing(writing, _) = &mut self.phase else { return };
+        let Some(mut copy) = writing.map_copy.take() else { return };
+        let file = writing.file.share();
+        let mut asked = 0u32;
+        if let Some(mapped) = self.maps.get(copy.map) {
+            let src = mapped.bytes();
+            while copy.at < copy.len && copy.flying < COMMIT_PIECES_IN_FLIGHT {
+                let rem = copy.len.saturating_sub(copy.at);
+                let cap_u64 = copy.piece_bytes.widen_to::<u64>();
+                let take = rem.min(cap_u64).narrow_or_stop::<usize>();
+                let from = copy.at.narrow_or_stop::<usize>();
+                let mut bytes = effect_bytes!(take);
+                if let Some(slice) = src.get(from..from.saturating_add(take)) {
+                    bytes.extend_from_slice(slice);
+                }
+                let at = copy.at;
+                copy.at = copy.at.saturating_add(bytes.len().widen_to::<u64>());
+                copy.asked = copy.asked.saturating_add(1);
+                effects.push(Effect::WriteAt {
+                    file: file.share(),
+                    at,
+                    bytes,
+                    tag: tag_of(tags, SEG_PIECE, copy.asked),
+                });
+                copy.flying = copy.flying.saturating_add(1);
+                asked = asked.saturating_add(1);
+            }
+        }
+        let Phase::Writing(writing, _) = &mut self.phase else { return };
+        writing.left = writing.left.saturating_add(asked);
+        writing.map_copy = Some(copy);
+    }
+
+    /// Re-materializes an `already_named` segment from its still-valid open mapping in
+    /// `self.maps[map]` onto disk after the exclusive flip lock discovered concurrent compaction
+    /// had already retired and unlinked `seg-<id>`: small segments coalesce into one atomic
+    /// `Effect::WriteUnsynced`; large segments stage into a fresh unique temp file via
+    /// [`MapCopyStream`] and atomically rename to `seg-<id>` after all pieces (and barrier, when
+    /// durable) complete.
+    fn start_materialize(&mut self, seg: Segment, file: FileName, map: usize, why: Why<A>, effects: &mut EffectList) {
+        let len = seg.file_len();
+        let Some(mapped) = self.maps.get(map) else {
+            return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" });
+        };
+        if mapped.bytes().len().widen_to::<u64>() != len {
+            return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose mapping length disagrees with its row" });
+        }
+        self.put_path.segments_written += 1;
+        let coalesce_cap = SMALL_SEGMENT_COALESCE_BYTES.min(self.commit_piece_bytes().widen_to::<u64>());
+        if len <= coalesce_cap && self.plant() != Plant::CommitWholeWindow && self.plant() != Plant::SealBeforeBarrier {
+            let cap = len.narrow_or_stop::<usize>();
+            let mut whole = effect_bytes!(cap);
+            whole.extend_from_slice(mapped.bytes());
+            effects.push(Effect::WriteUnsynced { file: file.share(), bytes: whole, tag: self.tag(SEG_PIECE, 0) });
+            let empty = self.alloc_vec();
+            self.phase = Phase::Writing(
+                Box::new(Writing { seg, file, rename_to: None, pieces: empty, left: 1, stream: None, commit: None, map_copy: None }),
+                Box::new(why),
+            );
+            return;
+        }
+        let (write_file, rename_to) = if self.plant() == Plant::DirectCanonicalWrite {
+            (file, None)
+        } else {
+            let ts = match &why {
+                Why::Commit { started_ns, .. } => *started_ns,
+                Why::Compact { .. } => self.now_ns,
+            };
+            match self.fresh_temp_segment(
+                ts,
+                Some(seg.id),
+                "re-materializing an unlinked segment, whose fresh temporary name a named or retired segment holds (one 64-bit id met twice)",
+            ) {
+                Ok(temp) => (temp, Some(file)),
+                Err(why_err) => return self.stop(why_err),
+            }
+        };
+        effects.push(Effect::Truncate { file: write_file.share(), len, tag: self.tag(SEG_TRUNCATE, 0) });
+        let map_copy = MapCopyStream {
+            map,
+            at: 0,
+            len,
+            piece_bytes: self.commit_piece_bytes(),
+            asked: 0,
+            flying: 0,
+        };
+        let empty = self.alloc_vec();
+        self.phase = Phase::Writing(
+            Box::new(Writing { seg, file: write_file, rename_to, pieces: empty, left: 0, stream: None, commit: None, map_copy: Some(map_copy) }),
+            Box::new(why),
+        );
     }
 
     /// A streamed copy's next writes ([`Plain::stream_segment`]): payload chunks while fewer
@@ -5985,12 +6177,14 @@ impl<A: Allocator + Clone> Plain<A> {
         let header = format::header_of(namespace, count, lowest, highest, index_at);
         let len = index_at + u64::from(count) * ENTRY as u64 + FOOTER as u64;
         self.put_path.merged_bytes += len;
-        self.seq += 1;
-        let temp = format::id_of(MERGE_TEMP_DOMAIN, &[&self.cfg.nonce.to_le_bytes(), &self.seq.to_le_bytes(), &now_ns.to_le_bytes()]);
-        if self.by_id.contains_key(&temp) || self.manifest.segments.iter().any(|it| it.id == temp) || self.manifest.retired.iter().any(|it| it.id == temp && !it.log) {
-            return self.stop(StoreError::Unfinished { what: "a merge's copy, whose fresh temporary name a named or retired segment holds (one 64-bit id met twice)" });
-        }
-        let file = self.segment_file(temp);
+        let file = match self.fresh_temp_segment(
+            now_ns,
+            None,
+            "a merge's copy, whose fresh temporary name a named or retired segment holds (one 64-bit id met twice)",
+        ) {
+            Ok(file) => file,
+            Err(why_err) => return self.stop(why_err),
+        };
         merge.rewind(&self.maps);
         let mut hasher = blaze_ids::Hasher::new(format::SEGMENT_DIGEST);
         hasher.update(&header);
@@ -6023,15 +6217,15 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut pieces = self.alloc_vec();
         pieces.push((0, head));
         effects.extend(core::iter::once(Effect::Truncate { file: file.share(), len, tag: self.tag(SEG_TRUNCATE, 0) }));
-        self.phase = Phase::Writing(Box::new(Writing { seg, file, pieces, left: 0, stream: Some(stream), commit: None }), Box::new(why));
+        self.phase = Phase::Writing(Box::new(Writing { seg, file, rename_to: None, pieces, left: 0, stream: Some(stream), commit: None, map_copy: None }), Box::new(why));
     }
 
     /// A streamed copy every write of which completed ([`Plain::stream_segment`]): its row
     /// made from what its footer says. Bytes one of its own inputs holds (the slice would write
-    /// back what it read) or a named segment holds are here already: its temporary file is
-    /// removed, nothing else written ([`Phase::Unwriting`]). Else the file is renamed to its
-    /// digest's name ([`Phase::Renaming`]), then synced and flipped as a commit's segment
-    /// ([`Plain::segment_done`]).
+    /// back what it read) remove its temporary file and write nothing more ([`Phase::Unwriting`]).
+    /// Otherwise the already-written temporary file is barriered (when durable) and atomically
+    /// renamed to its digest's canonical name ([`Phase::Renaming`]), never skipping the rename
+    /// based on stale `self.by_id` (which could already be retired and unlinked on disk).
     fn named_copy(&mut self, writing: Writing<A>, why: Why<A>, effects: &mut Vec<Effect>) {
         let Writing { seg: unnamed, file: temp, stream, .. } = writing;
         let (described, bloom) = stream
@@ -6044,33 +6238,34 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let file = self.segment_file(seg.id);
         let back = matches!(&why, Why::Compact { candidates, .. } if candidates.contains(&seg.id));
-        let named = Writing { seg, file: file.share(), pieces: Vec::new_in(self.alloc.clone()), left: 0, stream: None, commit: None };
-        if back || self.by_id.contains_key(&seg.id) {
+        if back || (self.plant() == Plant::AlreadyNamedResurrects && self.by_id.contains_key(&seg.id)) {
+            let named = Writing { seg, file, rename_to: None, pieces: Vec::new_in(self.alloc.clone()), left: 0, stream: None, commit: None, map_copy: None };
             effects.push(Effect::Remove { file: temp.share(), tag: self.tag(SEG_UNWRITE, 0) });
             self.phase = Phase::Unwriting { writing: Box::new(named), why: Box::new(why), temp };
             return;
         }
-        // Unsynced: its bytes are made durable by its own sync next, and its name by the
-        // flip's sync of the directory before the slot that names it (`DIR_SYNC`), as a
-        // commit's segment's are; a durable rename would flush the drive a second time. A
-        // crash before that may put it back under its temporary name: an orphan either way.
-        effects.push(Effect::RenameUnsynced { from: temp, to: file, tag: self.tag(SEG_RENAME, 0) });
-        self.phase = Phase::Renaming(Box::new(named), Box::new(why));
+        // Barrier `temp` (when durable) BEFORE `RenameUnsynced` exposes `seg-<id>`, so neither a
+        // process kill nor a power cut can ever leave a partial or unbarriered inode at `seg-<id>`.
+        let staged = Writing { seg, file: temp, rename_to: Some(file), pieces: Vec::new_in(self.alloc.clone()), left: 0, stream: None, commit: None, map_copy: None };
+        self.segment_done(staged, why, &[], &[], effects);
     }
 
-    /// A segment every byte of which is written under its name: ordered by [`Effect::Barrier`]
-    /// (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux), then flipped; or, unsynced, flipped
-    /// (the planted controls hand some to the flip before their barrier).
+    /// A segment every byte of which is written: ordered by [`Effect::Barrier`]
+    /// (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux) when durable — BEFORE any
+    /// `RenameUnsynced` from a temporary file to canonical `seg-<id>` — then renamed (if staged)
+    /// and handed to [`Plain::segment_written`] (the planted controls hand some to the flip
+    /// before their barrier).
     fn segment_done(&mut self, writing: Writing<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
         // The planted controls: a segment handed to the flip before its barrier (every
         // segment's, or a merge's alone), or never barriered.
         let merge_early = self.plant() == Plant::MergeFlipsBeforeSync && matches!(why, Why::Compact { .. });
         let planted = self.plant() == Plant::SkipDataSync || self.plant() == Plant::FlipBeforeSync || merge_early;
-        let writing = match Synced::not_durable(writing, self.commit_durability.orders_before_flip()) {
+        let synced = match Synced::not_durable(writing, self.commit_durability.orders_before_flip()) {
             Ok(synced) => synced,
             Err(writing) if planted => {
                 if self.plant() != Plant::SkipDataSync {
-                    self.late_sync.push(writing.file.share());
+                    let canonical = writing.rename_to.as_ref().unwrap_or(&writing.file).share();
+                    self.late_sync.push(canonical);
                 }
                 Synced::for_a_plant(writing)
             }
@@ -6081,7 +6276,24 @@ impl<A: Allocator + Clone> Plain<A> {
                 return;
             }
         };
-        self.segment_written(writing, why, batches, records, effects);
+        self.segment_synced(synced, why, batches, records, effects);
+    }
+
+    /// A segment whose bytes are written (and barrier-ordered when durable): if staged under a
+    /// temporary name, atomically renames it to its canonical `seg-<id>` ([`Phase::Renaming`]);
+    /// otherwise hands it directly to [`Plain::segment_written`].
+    fn segment_synced(&mut self, mut synced: Synced<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
+        if let Some(canonical) = synced.writing_mut().rename_to.take() {
+            let temp = core::mem::replace(&mut synced.writing_mut().file, canonical.share());
+            // Unsynced: its bytes are already ordered by the barrier above (when durable), and
+            // its directory entry is made durable by the flip's `DIR_SYNC` before the slot that
+            // names it. A crash before `DIR_SYNC` either keeps the complete barriered file at
+            // `seg-<id>` or puts it back under its temporary orphan name.
+            effects.push(Effect::RenameUnsynced { from: temp, to: canonical, tag: self.tag(SEG_RENAME, 0) });
+            self.phase = Phase::Renaming(Box::new(synced), Box::new(why));
+            return;
+        }
+        self.segment_written(synced, why, batches, records, effects);
     }
 
     /// The write of a segment `sealed` describes (a commit's, or a carry's): small segments
@@ -6120,12 +6332,14 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         self.record_pending_bloom(sealed.described.digest, bloom_record);
         if self.by_id.contains_key(&seg.id) {
-            // These bytes are here already, under this name: flip without writing them. They
-            // are a named segment's, proved as its row is (synced before the flip that named
-            // them, when durable): nothing of them is written here, so no sync is owed.
+            // These bytes were mapped when this process opened: skip writing upfront, tagged
+            // `written == false` via `Synced::already_named`. Under the exclusive flip lock,
+            // `Plain::build` verifies `seg.id` is still live+local or in `m.retired`; if
+            // concurrent compaction already unlinked it, `Plain::materialize_already_named`
+            // writes it from `self.maps` via temp+rename before retrying the flip.
             let empty_pieces = self.alloc_vec();
             self.segment_written(
-                Synced::already_named(Writing { seg, file, pieces: empty_pieces, left: 0, stream: None, commit: None }),
+                Synced::already_named(Writing { seg, file, rename_to: None, pieces: empty_pieces, left: 0, stream: None, commit: None, map_copy: None }),
                 why,
                 batches,
                 records,
@@ -6135,7 +6349,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         self.put_path.segments_written += 1;
         let coalesce_cap = SMALL_SEGMENT_COALESCE_BYTES.min(self.commit_piece_bytes().widen_to::<u64>());
-        let (writing_pieces, left, writing_commit) = if len <= coalesce_cap
+        let (write_file, rename_to, writing_pieces, left, writing_commit) = if len <= coalesce_cap
             && self.plant() != Plant::CommitWholeWindow
             && self.plant() != Plant::SealBeforeBarrier
         {
@@ -6165,7 +6379,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             debug_assert_eq!(whole.len().widen_to::<u64>(), len, "coalesced small segment length must match sealed.len");
             effects.push(Effect::WriteUnsynced { file: file.share(), bytes: whole, tag: self.tag(SEG_PIECE, 0) });
-            (self.alloc_vec(), 1, None)
+            (file, None, self.alloc_vec(), 1, None)
         } else {
             let mut header = effect_bytes!(HEADER);
             header.extend_from_slice(&sealed.header);
@@ -6179,10 +6393,33 @@ impl<A: Allocator + Clone> Plain<A> {
             } else {
                 pieces.push((0, header));
             }
-            effects.extend(core::iter::once(Effect::Truncate { file: file.share(), len, tag: self.tag(SEG_TRUNCATE, 0) }));
-            (pieces, 0, commit)
+            // Stage multi-piece segments into a unique temporary file (`seg-<temp>`) and only
+            // atomically `RenameUnsynced` to canonical `seg-<id>` after every piece (and
+            // barrier, when durable) completes, so a crash/SIGKILL or concurrent identical
+            // writer can never leave a 0-byte or partial file at canonical `seg-<id>`.
+            let (write_file, rename_to) = if self.plant() == Plant::DirectCanonicalWrite {
+                (file, None)
+            } else {
+                let ts = match &why {
+                    Why::Commit { started_ns, .. } => *started_ns,
+                    Why::Compact { .. } => self.now_ns,
+                };
+                match self.fresh_temp_segment(
+                    ts,
+                    Some(seg.id),
+                    "a segment write, whose fresh temporary name a named or retired segment holds (one 64-bit id met twice)",
+                ) {
+                    Ok(temp) => (temp, Some(file)),
+                    Err(why_err) => return self.stop(why_err),
+                }
+            };
+            effects.extend(core::iter::once(Effect::Truncate { file: write_file.share(), len, tag: self.tag(SEG_TRUNCATE, 0) }));
+            (write_file, rename_to, pieces, 0, commit)
         };
-        self.phase = Phase::Writing(Box::new(Writing { seg, file, pieces: writing_pieces, left, stream: None, commit: writing_commit }), Box::new(why));
+        self.phase = Phase::Writing(
+            Box::new(Writing { seg, file: write_file, rename_to, pieces: writing_pieces, left, stream: None, commit: writing_commit, map_copy: None }),
+            Box::new(why),
+        );
     }
 
     /// Names segments fetched from a source (their files already written here, unchanged,
@@ -6342,7 +6579,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Pass B (only when `need_sizes` is true) sizes all uncounted keys in one sequential scan of
     /// mapped segment runs in `(reads, self.view)` order (or direct probes when very few keys are
     /// live), avoiding O(live_keys * segments) per-key binary searches.
-    fn compute_reach(&self, now_ns: u64, need_sizes: bool) -> Result<ReachCache<A>, StoreError> {
+    fn compute_reach(&self, now_ns: u64, need_sizes: bool) -> Result<ReachCache, StoreError> {
         let roots_hash = hash_roots(&self.manifest.roots);
         let leases_hash = hash_leases(&self.manifest.leases);
         let mut valid_from_ns = 0u64;
@@ -6419,7 +6656,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             superseded_tool_bases.sort_unstable();
         }
-        let mut order: blaze_own::Vec<(usize, u8, u64), A> = self.own_vec();
+        let mut order: blaze_own::Vec<(usize, u8, u64), Kept> = blaze_own::Vec::new_in(BLOOM_ALLOC);
         for (idx, root) in self.manifest.roots.iter().enumerate() {
             if root.expires_ns <= now_ns || (idx == 0 && skip_first) {
                 continue;
@@ -6603,7 +6840,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// then by the head's name, then by the member's. Returns each row's head (its manifest
     /// index), row for row: eviction from the back stops only between groups
     /// ([`Plain::evict_from_reach`]). Under [`Plant::FateSplit`] each root is its own group.
-    fn fate_order(&self, order: &mut blaze_own::Vec<(usize, u8, u64), A>, reverse_lru: bool) -> blaze_own::Vec<usize, A> {
+    fn fate_order(&self, order: &mut blaze_own::Vec<(usize, u8, u64), Kept>, reverse_lru: bool) -> blaze_own::Vec<usize, Kept> {
         struct FateRow {
             head: usize,
             idx: usize,
@@ -6658,7 +6895,7 @@ impl<A: Allocator + Clone> Plain<A> {
             a.tier.cmp(&b.tier).then(recency).then_with(|| name(a.head).cmp(name(b.head))).then_with(|| name(a.idx).cmp(name(b.idx)))
         });
         order.clear();
-        let mut fates = self.own_vec();
+        let mut fates = blaze_own::Vec::with_capacity_in(rows.len(), BLOOM_ALLOC);
         for row in rows.iter() {
             order.push((row.idx, row.tier, 0));
             fates.push(row.head);
@@ -6723,7 +6960,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Always prunes trailing [`KEEP_TIER_SUPERSEDED_TOOL_BASE`] roots first, then when over the
     /// high watermark continues LRU-evicting oldest non-protected roots down toward the 75% low
     /// watermark.
-    fn evict_from_reach(&self, cache: &ReachCache<A>) -> (u64, u64, Option<EvictPlan<A>>, u32) {
+    fn evict_from_reach(&self, cache: &ReachCache) -> (u64, u64, Option<EvictPlan<A>>, u32) {
         let total_live = cache.total_live;
         let kept_all = cache.order.len().saturate::<u32>();
         let framing = (HEADER + FOOTER).widen_to::<u64>();
@@ -7928,6 +8165,7 @@ impl<A: Allocator + Clone> Plain<A> {
             carry: false,
             map_all_retry: false,
             union_retry: false,
+            materialize: false,
             early: 0,
             deferred: None,
             bloom_staged,
@@ -8005,6 +8243,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut carry = false;
         let mut map_all_retry = false;
         let mut union_retry = false;
+        let mut materialize = false;
         // A slice's change, on the manifest being built: whether it aborted (a segment it
         // replaces is no longer named as this process planned it, a root it planned to
         // LRU-evict was concurrently renewed/updated or is now covered by an active lease, or
@@ -8052,7 +8291,10 @@ impl<A: Allocator + Clone> Plain<A> {
                     || (!split_fates && m.roots.iter().any(|it| !plan.contains(&it.name) && joins_planned(&it.name, |prefix| plan.contains(prefix))))
             });
             if roots_conflict || evict_conflict || candidates.iter().any(|id| !m.segments.iter().any(|it| it.id == *id && it.local && Some((it.generation, it.touched)) == planned(id))) {
-                if copy.is_some_and(|id| m.segments.iter().any(|it| it.id == id)) {
+                if copy.is_some_and(|id| {
+                    m.segments.iter().any(|it| it.id == id && it.local)
+                        || m.retired.iter().any(|it| it.id == id && !it.log)
+                }) {
                     *seg = None;
                 }
                 return true;
@@ -8235,19 +8477,45 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     true
                 };
+                let retired_unlinked_under = |seg_id: u64| -> bool {
+                    own_retired.iter().any(|it| it.id == seg_id && !it.log)
+                        && !m.segments.iter().any(|it| it.id == seg_id && it.local)
+                        && !m.retired.iter().any(|it| it.id == seg_id && !it.log)
+                };
                 let commit_too_slow = if self.plant() == Plant::CommitSkipsUnlinkGuard {
                     false
                 } else if self.plant() == Plant::CommitTooSlowBlind {
                     now_ns.saturating_sub(*started_ns) > GRACE_NS / 2
                 } else {
-                    now_ns.saturating_sub(*started_ns) > GRACE_NS / 2
-                        && segs.iter().any(|(seg, _)| seg_may_be_unlinked(seg.id))
+                    segs.iter().any(|item| {
+                        item.written
+                            && ((now_ns.saturating_sub(*started_ns) > GRACE_NS / 2 && seg_may_be_unlinked(item.seg.id))
+                                || retired_unlinked_under(item.seg.id))
+                    })
                 };
+                let needs_materialize = self.plant() != Plant::AlreadyNamedResurrects
+                    && segs.iter().any(|item| {
+                        !item.written
+                            && !m.segments.iter().any(|it| it.id == item.seg.id && it.local)
+                            && !m.retired.iter().any(|it| it.id == item.seg.id && !it.log)
+                    });
                 if refused.is_some() || map_all_retry {
                 } else if commit_too_slow {
                     // A concurrent compaction may have retired and unlinked one of this commit's
                     // segments as an orphan while we held no lease protecting it: do not flip.
                     refused = Some(StoreError::CommitTooSlow { took_s: now_ns.saturating_sub(*started_ns) / 1_000_000_000, grace_s: GRACE_NS / 1_000_000_000 });
+                } else if needs_materialize {
+                    // An `already_named` segment was retired and unlinked since this process
+                    // opened: never resurrect it into `m.segments` without its bytes on disk!
+                    // Unlock and materialize it from `self.maps` via temp+rename, then retry.
+                    if self.materialize_rounds >= CARRY_ROUNDS {
+                        refused = Some(StoreError::CommitTooSlow {
+                            took_s: now_ns.saturating_sub(*started_ns) / 1_000_000_000,
+                            grace_s: GRACE_NS / 1_000_000_000,
+                        });
+                    } else {
+                        materialize = true;
+                    }
                 } else if let Some(&(segment, key)) = self.touches.iter().find(|(id, _)| touch_missing(id)).or_else(|| extra_carry.first())
                     && self.plant() != Plant::CarrySkipped
                 {
@@ -8301,7 +8569,8 @@ impl<A: Allocator + Clone> Plain<A> {
                             it.touched = generation;
                         }
                     }
-                    for (seg, _) in segs.iter_mut() {
+                    for item in segs.iter_mut() {
+                        let seg = &mut item.seg;
                         m.retired.retain(|it| !(it.id == seg.id && !it.log));
                         seg.generation = generation;
                         match m.segments.iter().position(|it| it.id == seg.id) {
@@ -8428,16 +8697,17 @@ impl<A: Allocator + Clone> Plain<A> {
             let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
             m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
         }
-        if refused.is_some() || carry || map_all_retry || union_retry {
+        if refused.is_some() || carry || map_all_retry || union_retry || materialize {
             // Not flipped: the slice waits for the next commit (or the carry's flip), unchanged.
             self.folding = folded.take();
         }
-        if refused.is_some() || aborted || carry || map_all_retry || union_retry {
+        if refused.is_some() || aborted || carry || map_all_retry || union_retry || materialize {
             flip.refused = refused;
             flip.aborted = aborted;
             flip.carry = carry;
             flip.map_all_retry = map_all_retry;
             flip.union_retry = union_retry;
+            flip.materialize = materialize;
             if aborted || union_retry {
                 flip.refreshed = base_refresh;
             }
@@ -8674,6 +8944,11 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             return;
         }
+        if flip.materialize {
+            let Change::Commit { segs, started_ns, roots } = flip.change else { unreachable!("only a commit materializes") };
+            self.materialize_already_named(segs, started_ns, roots, effects);
+            return;
+        }
         if flip.carry {
             let Change::Commit { segs, started_ns, roots } = flip.change else { unreachable!("only a commit carries") };
             self.carry(segs, started_ns, roots, effects);
@@ -8761,7 +9036,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let then = match flip.change {
             Change::Commit { segs, .. } => {
                 self.committing.clear();
-                self.committing.extend(segs.iter().map(|(it, _)| it.id));
+                self.committing.extend(segs.iter().map(|it| it.seg.id));
                 if let Some(slice) = self.folding.take() {
                     self.sliced = Some(Sliced { removed: flip.removals.len() as u32, segments: if slice.stats.aborted { 0 } else { slice.stats.segments }, ..slice.stats });
                 }
@@ -8840,6 +9115,35 @@ impl<A: Allocator + Clone> Plain<A> {
         self.phase = Phase::Ready;
     }
 
+    /// Re-materializes every `already_named` (`written == false`) segment in `segs` onto disk
+    /// from its still-valid open mapping in `self.maps`, outside the flip lock, then retries
+    /// the commit's flip once every segment has `written == true`.
+    fn materialize_already_named(&mut self, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
+        self.materialize_rounds = self.materialize_rounds.saturating_add(1);
+        let mut done: SegDoneVec<A> = Vec::with_capacity_in(segs.len(), self.alloc.clone());
+        let mut rest: Vec<NextCommit<A>, A> = Vec::with_capacity_in(segs.len(), self.alloc.clone());
+        for item in segs {
+            if item.written {
+                done.push(item);
+                continue;
+            }
+            let Some(&map) = self.by_id.get(&item.seg.id) else {
+                return self.commit_refused(
+                    StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" },
+                    roots,
+                );
+            };
+            rest.push(NextCommit::Materialize { seg: item.seg, file: item.file, map });
+        }
+        let next_started = if done.is_empty() { self.now_ns } else { started_ns };
+        if rest.is_empty() {
+            self.start_flip(Change::Commit { segs: done, started_ns: next_started, roots }, effects);
+            return;
+        }
+        let first = rest.remove(0);
+        self.write_segment(first, Why::Commit { started_ns: next_started, roots, rest, done }, &[], &[], effects);
+    }
+
     /// One round of a commit carrying forward the records its roots name whose segment a
     /// slice replaced since this process read it (`carrying`, listed by the flip that found
     /// them, which unlocked without flipping): each copied from this process's own mapping of
@@ -8849,7 +9153,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// then asked again, naming the commit's segments and it. The records are the commit's
     /// own from then on: no longer reused, so nothing more is checked of them. Counted in
     /// [`Plain::carried`].
-    fn carry(&mut self, segs: Vec<(Segment, FileName), A>, started_ns: u64, roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
+    fn carry(&mut self, segs: SegDoneVec<A>, started_ns: u64, roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
         self.carry_rounds += 1;
         let carrying = core::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
         let mut out = Batch::new(Namespace::LOCAL);
@@ -9922,9 +10226,10 @@ impl<A: Allocator + Clone> Plain<A> {
                         tag: self.tag(SEG_PIECE, i.saturate::<u32>()),
                     });
                 }
-                // A streamed copy's or streamed commit's first chunks, behind its header.
+                // A streamed copy's, streamed commit's, or map-copy's first chunks, behind its header.
                 self.stream_on(effects);
                 self.commit_stream_on(batches, records, effects);
+                self.map_copy_on(effects);
                 Ok(())
             }
             SEG_PIECE => {
@@ -9950,10 +10255,13 @@ impl<A: Allocator + Clone> Plain<A> {
                         _ => commit.flying = commit.flying.saturating_sub(1),
                     }
                 }
-                // A streamed copy's or streamed commit's next chunk, as one completes; its index
-                // chunks once every payload chunk is asked, its footer after the last.
+                if let Some(copy) = &mut writing.map_copy {
+                    copy.flying = copy.flying.saturating_sub(1);
+                }
+                // A streamed copy's, streamed commit's, or map-copy's next chunk, as one completes.
                 self.stream_on(effects);
                 self.commit_stream_on(batches, records, effects);
+                self.map_copy_on(effects);
                 let Phase::Writing(writing, _) = &self.phase else {
                     return Err(StoreError::Unasked { op, index, phase: self.what() });
                 };
@@ -9988,17 +10296,17 @@ impl<A: Allocator + Clone> Plain<A> {
     ) -> Result<(), StoreError> {
         match op {
             SEG_RENAME => {
-                let Phase::Renaming(writing, _) = &self.phase else {
+                let Phase::Renaming(synced, _) = &self.phase else {
                     return Err(StoreError::Unasked { op, index, phase: self.what() });
                 };
-                if let Some(why) = io("renaming a merge's copy to its digest's name", &writing.file, done) {
+                if let Some(why) = io("renaming a segment to its digest's name", &synced.writing().file, done) {
                     return Err(why);
                 }
                 let phase_name = self.what();
-                let Phase::Renaming(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else {
+                let Phase::Renaming(synced, why) = core::mem::replace(&mut self.phase, Phase::Broken) else {
                     return Err(StoreError::Unasked { op, index, phase: phase_name });
                 };
-                self.segment_done(*writing, *why, batches, records, effects);
+                self.segment_written(*synced, *why, batches, records, effects);
                 Ok(())
             }
             SEG_UNWRITE => {
@@ -10050,7 +10358,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let Phase::SyncingSegment(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else {
                     return Err(StoreError::Unasked { op, index, phase: phase_name });
                 };
-                self.segment_written(Synced::by_sync(*writing), *why, batches, records, effects);
+                self.segment_synced(Synced::by_sync(*writing), *why, batches, records, effects);
                 Ok(())
             }
             _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
@@ -10374,11 +10682,10 @@ impl<A: Allocator + Clone> Plain<A> {
     /// A segment is written (and synced, when durable): a commit's next is written, or, with
     /// none left, the flip names them all.
     fn segment_written(&mut self, synced: Synced<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
-        let writing = synced.into_writing();
-        let seg = (writing.seg, writing.file);
+        let (writing, written) = synced.into_ready();
         match why {
             Why::Commit { started_ns, roots, mut rest, mut done } => {
-                done.push(seg);
+                done.push(ReadySegment { seg: writing.seg, file: writing.file, written });
                 if !rest.is_empty() {
                     let next = rest.remove(0);
                     self.write_segment(next, Why::Commit { started_ns, roots, rest, done }, batches, records, effects);
@@ -10390,7 +10697,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let empty_orphans = self.alloc_vec();
                 let orphans = core::mem::replace(&mut self.orphans_for_compact, empty_orphans);
                 let evict = self.evict_for_compact.take();
-                self.slice_ready(Some(seg), candidates, orphans, evict, mode, stats, effects);
+                self.slice_ready(Some((writing.seg, writing.file)), candidates, orphans, evict, mode, stats, effects);
             }
         }
     }
