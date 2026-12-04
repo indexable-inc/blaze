@@ -1,6 +1,6 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, before tuning you first question whether the underlying architecture/primitives are fundamentally wrong and replace them when a better design hits a lower floor, and a speed PR quotes before and after from the spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, adding tracing, or making a speed claim."
+description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, before tuning you first question whether the underlying architecture/primitives are fundamentally wrong and replace them when a better design hits a lower floor, pipeline independent IO/network/CPU stages (`Max`, never `Sum`) without phase-wide barriers, and a speed PR quotes before and after from the spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
 ---
 
 # Performance and tracing
@@ -137,6 +137,29 @@ fallbacks. LLMs handle platform specialization and explicit types effortlessly; 
 degradation are what cause bugs.
 
 See [docs/plan/design/std.md](../../../docs/plan/design/std.md).
+
+## pipeline-dont-barrier (rule 100)
+
+**Overlap independent IO, network, and CPU stages (`Max(stages)`, never `Sum(stages)`):** Never
+insert a phase-wide or stop-the-world barrier (`for level in levels`, fetch-all-then-run,
+compile-all-then-link, finish-all-then-upload) when dependencies exist only at item, key, or edge
+granularity. Apply this across every pipeline domain: (1) **Remote CAS, CI & network caches:**
+prefetch remote segments while scanning/parsing locally, coalesce concurrent pulls over
+streaming/range-GET requests, and push produced CAS/index deltas in flight as items finish (under
+bounded concurrency) instead of uploading only after the whole build or test suite completes. (2)
+**Compiler, LTO & DAG phases:** schedule multi-item front-end, typeck, codegen, and bottom-up SCC
+LTO work with Kahn in-degree ready queues and forward-wake notifications (each item wakes its
+immediate dependents the moment `in_degree == 0`) instead of lock-step topological level barriers
+where one straggler stalls every worker. (3) **Build scripts, subprocesses & OS IO:** drive
+independent `build.rs`/macro runs, directory walks, file reads, and `io_uring`/`kqueue`/`IOCP`
+submissions through non-blocking FIFO work queues and readiness rings so CPUs stay busy while
+kernel/disk/socket operations are in flight. (4) **Type-level streaming interfaces (mechanism over
+prose):** expose streaming contracts (`Need` parks, push-only `Sink`/drain-only queue views,
+per-item callbacks or ready-item channels) rather than stop-the-world batch signatures (`fn
+phase(all: Vec<A>) -> Vec<B>`) so callers cannot accidentally materialize a phase barrier.
+Synchronize only on a true semantic dependency (an item's exact inputs, an atomic commit/generation
+flip, or a user-requested final summary), and confirm in `.blaze/profile.txt` spans that IO/network
+waits overlap CPU busy time instead of stacking sequentially.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
