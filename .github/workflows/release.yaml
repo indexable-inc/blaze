@@ -28,6 +28,11 @@ on:
         required: false
         default: false
         type: boolean
+      blaze_version:
+        description: "Optional blaze release version override (empty uses .github/blaze-cli-version)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -49,6 +54,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       promote_stable: ${{ steps.meta.outputs.promote_stable }}
       bootstrap_stage0: ${{ steps.meta.outputs.bootstrap_stage0 }}
+      blaze_version: ${{ steps.meta.outputs.blaze_version }}
     steps:
       - uses: actions/checkout@v7
       - id: meta
@@ -58,6 +64,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_STABLE: ${{ inputs.promote_stable }}
           INPUT_BOOTSTRAP_STAGE0: ${{ inputs.bootstrap_stage0 }}
+          INPUT_BLAZE_VERSION: ${{ inputs.blaze_version }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -88,6 +95,10 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_BOOTSTRAP_STAGE0:-false}" = "true" ]; then
             BOOTSTRAP_STAGE0="true"
           fi
+          BLAZE_VERSION=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
+            BLAZE_VERSION="${INPUT_BLAZE_VERSION#v}"
+          fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::release tag '$TAG' must match vMAJOR.MINOR[.PATCH] (e.g. v0.2, v0.2.1, v1.0, or canary v0.YYYYMMDD.N)" >&2
             exit 1
@@ -97,10 +108,12 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
           echo "bootstrap_stage0=$BOOTSTRAP_STAGE0" >> "$GITHUB_OUTPUT"
+          echo "blaze_version=$BLAZE_VERSION" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/script
         if: steps.meta.outputs.bootstrap_stage0 != 'true'
         with:
           job: release
+          version: ${{ steps.meta.outputs.blaze_version }}
       - name: Build release scripts via pinned nightly (one-time Stage-0 bootstrap)
         if: steps.meta.outputs.bootstrap_stage0 == 'true'
         run: |
@@ -189,6 +202,7 @@ jobs:
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
+          version: ${{ needs.prepare.outputs.blaze_version }}
           warm-toolchain: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
           cache-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
           save-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
@@ -245,12 +259,32 @@ jobs:
           else
             aot_flag="--release"
           fi
+          # Temporary one-time pure-blaze bootstrap hop: blaze 0.20261202.1 predates #3036 (confined
+          # proc-macros + removal of `[workspace.metadata.blaze.unsafe-scripts]` from Cargo.toml).
+          # Pass the exact pre-#3036 allowlist ONLY when building with 0.20261202.1; remove once
+          # v0.20261203.0 ships.
+          extra_flags=()
+          case "$(blaze --version 2>/dev/null || true)" in
+            "blaze 0.20261202.1 "*|"blaze 0.20261202.1")
+              extra_flags=(
+                --allow-unsafe-script=asn1-rs-derive
+                --allow-unsafe-script=asn1-rs-impl
+                --allow-unsafe-script=blake3
+                --allow-unsafe-script=blaze-cli
+                --allow-unsafe-script=blaze-emit
+                --allow-unsafe-script=displaydoc
+                --allow-unsafe-script=ring
+                --allow-unsafe-script=serde_derive
+                --allow-unsafe-script=thiserror-impl
+              )
+              ;;
+          esac
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
-          run_bounded 3600 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-          run_bounded 3600 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 12000 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 3600 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
         run: |
           set -euo pipefail
@@ -329,6 +363,7 @@ jobs:
         if: needs.prepare.outputs.bootstrap_stage0 != 'true'
         with:
           job: release
+          version: ${{ needs.prepare.outputs.blaze_version }}
       - uses: actions/download-artifact@v8
         if: needs.prepare.outputs.bootstrap_stage0 == 'true'
         with:
