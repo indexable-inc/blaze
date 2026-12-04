@@ -407,7 +407,15 @@ fn native_code_cache_path(
 }
 
 /// Bounded wait cap for followers awaiting an in-flight `ModuleSingleflight` leader (Rule 18).
-const MODULE_SINGLEFLIGHT_WAIT: core::time::Duration = core::time::Duration::from_secs(300);
+/// Sized so a cold proc-macro leader (e.g. `serde_derive`) on a 3-vCPU CI runner does not fail
+/// duplicate followers while still bounding waits strictly (clamped by `cx.deadline()`).
+const MODULE_SINGLEFLIGHT_WAIT: core::time::Duration = core::time::Duration::from_secs(900);
+
+/// Bounded wait cap for callers queued on [`CompileGate`] (Rule 18).
+/// On 3-vCPU runners (`macos-15`) where `steady_worker_budget(3)` serializes native modules one at
+/// a time, a cold workspace wave can queue 10+ build scripts and proc-macros sequentially; 1800s
+/// bounds stalls while preventing spurious queue timeouts (always clamped by `cx.deadline()`).
+const COMPILE_GATE_WAIT: core::time::Duration = core::time::Duration::from_secs(1800);
 
 struct ModuleWaitClock<'a>(&'a bstd::clock::Clock);
 
@@ -670,9 +678,10 @@ impl Drop for CompileGateGuard<'_> {
                 inner.warmed[idx] = true;
             }
             let mut out = OwnVec::with_capacity_in(inner.waiters.len(), self.gate.shared);
-            while let Some(w) = inner.waiters.pop() {
-                out.push(w);
+            for w in inner.waiters.iter() {
+                out.push(OwnArc::clone(w));
             }
+            inner.waiters.clear();
             out
         };
         for waiter in to_wake {
@@ -714,9 +723,10 @@ impl CompileGate {
             }
             inner.warmed[idx] = true;
             let mut out = OwnVec::with_capacity_in(inner.waiters.len(), self.shared);
-            while let Some(w) = inner.waiters.pop() {
-                out.push(w);
+            for w in inner.waiters.iter() {
+                out.push(OwnArc::clone(w));
             }
+            inner.waiters.clear();
             out
         };
         for waiter in to_wake {
@@ -738,7 +748,7 @@ impl CompileGate {
         let wait_clock = ModuleWaitClock(clock);
         let cap = blaze_core::wait::Deadline::after(
             blaze_core::wait::Clock::now(&wait_clock),
-            MODULE_SINGLEFLIGHT_WAIT,
+            COMPILE_GATE_WAIT,
         );
         let deadline = match cx.deadline().finite() {
             Some(cx_dl) if cx_dl.get() < cap.get() => cx_dl,
@@ -791,7 +801,7 @@ impl CompileGate {
                 Ok(blaze_core::wait::Waited::Deadline) => {
                     return Err(SelfCompileError::Failed(std::format!(
                         "timed out after {}s waiting for native compile concurrency gate",
-                        MODULE_SINGLEFLIGHT_WAIT.as_secs()
+                        COMPILE_GATE_WAIT.as_secs()
                     )));
                 }
                 Err(error) => {

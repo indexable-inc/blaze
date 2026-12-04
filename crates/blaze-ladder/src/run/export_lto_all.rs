@@ -58,7 +58,7 @@ use blaze_typeck::ItemKey;
 use super::{
     AotTierPolicy, BodyHeat, BuiltCallee, BuiltForeignStatic, BuiltLir, ByteReader, DeclaredRow,
     ExportLtoCache, ExportLtoError, ExportLtoOpts, ExportLtoTimes, HotCandidate, HotTier,
-    LoopHeat, LtoBodyOut, Maker, ParLtoErr, RecordsProgram, SymIndexMap, Typing,
+    LoopHeat, LtoBodyOut, Maker, NoPgoBehavior, ParLtoErr, RecordsProgram, SymIndexMap, Typing,
     compute_loop_heat, decode_built_lir, encode_built_lir, find_body_idx,
     has_normal_return, is_zero_call_leaf, lower_ieee_libm_calls, push_len, push_u32, push_u64,
     push_u128, push_vtable_datum, put_at, should_expand_non_seed, should_keep_non_seed,
@@ -74,9 +74,9 @@ use crate::symbols::{static_symbol, tls_symbol};
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
-/// Bumped to v5 for partial-PGO static-loop promotion (`pgo_w == 0` treated as unprofiled)
-/// and `ColdFast` trivial leaf inlining + linear `simplify_linear` before `InlineBody` persistence.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 5";
+/// Bumped to v6 for zero-PGO `NoPgoBehavior::OptAll` default promotion (preventing silent
+/// `EmitProfile::Fast` cold-tier emission on unprofiled `--aot-experimental` builds).
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 6";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -979,17 +979,25 @@ fn hash_policy_and_opts(
     h.update(&p.max_depth.to_le_bytes());
     h.update(&p.max_growth.to_le_bytes());
     h.update(&[u8::from(p.allow_external_refs), u8::from(p.allow_loops)]);
-    match opts.tier_policy {
-        AotTierPolicy::PgoGated { min_pgo_weight, promote_static_loops_without_pgo } => {
+    let has_pgo = opts.pgo_bytes.is_some();
+    match opts.tier_policy.resolve(has_pgo) {
+        AotTierPolicy::PgoGated { min_pgo_weight, promote_unprofiled_loops, without_pgo } => {
             h.update(&[0u8]);
             h.update(&min_pgo_weight.to_le_bytes());
-            h.update(&[u8::from(promote_static_loops_without_pgo)]);
+            h.update(&[
+                u8::from(promote_unprofiled_loops),
+                match without_pgo {
+                    NoPgoBehavior::OptAll => 0u8,
+                    NoPgoBehavior::StaticLoopsOnly => 1u8,
+                    NoPgoBehavior::FastOnly => 2u8,
+                },
+            ]);
         }
         AotTierPolicy::OptAll => {
             h.update(&[1u8]);
         }
     }
-    h.update(&[u8::from(opts.pgo_bytes.is_some())]);
+    h.update(&[u8::from(has_pgo)]);
     match bound_routines {
         Some(bound) => {
             h.update(&[1]);
@@ -1388,8 +1396,11 @@ impl BatchOrigin {
 ///
 /// Pure and deterministic (Rule 21, Rule 25): depends only on `view`'s attributes/loops,
 /// `policy`, and the body's own persisted PGO weight (`persisted_pgo_weight`).
-/// Under partial PGO, missing/zero PGO (`pgo_w == 0`) is treated as unprofiled so static loops
-/// and `#[inline(always)]` bodies still promote when `promote_static_loops_without_pgo` is set.
+/// - Under `AotTierPolicy::pgo_gated_default()` with NO PGO profile (`persisted_pgo_weight.is_none()`),
+///   `without_pgo == NoPgoBehavior::OptAll` promotes every non-`#[cold]`, non-`#[noreturn]` body
+///   to full ThinLTO + `EmitProfile::Opt` (Rule 3, Rule 16).
+/// - Under partial PGO (`persisted_pgo_weight.is_some()`), missing/zero PGO (`Some(0)`) promotes
+///   static loops and `#[inline(always)]` bodies when `promote_unprofiled_loops` is set.
 fn classify_body_hot_opt(
     view: blaze_lir::View<'_>,
     policy: AotTierPolicy,
@@ -1401,28 +1412,38 @@ fn classify_body_hot_opt(
     if is_cold || is_noreturn {
         return false;
     }
-    match policy {
+    match policy.resolve(persisted_pgo_weight.is_some()) {
         AotTierPolicy::OptAll => true,
-        AotTierPolicy::PgoGated { min_pgo_weight, promote_static_loops_without_pgo } => {
-            if persisted_pgo_weight.is_some_and(|w| w >= min_pgo_weight) {
-                true
-            } else if promote_static_loops_without_pgo
-                && persisted_pgo_weight.unwrap_or(0) == 0
-            {
+        AotTierPolicy::PgoGated {
+            min_pgo_weight,
+            promote_unprofiled_loops,
+            without_pgo,
+        } => match persisted_pgo_weight {
+            Some(w) if w >= min_pgo_weight => true,
+            Some(0) if promote_unprofiled_loops => {
                 loop_heat.max_depth > 0 || FnAttrs(view.head.attrs).inline() == Inline::Always
-            } else {
-                false
             }
-        }
+            Some(_) => false,
+            None => match without_pgo {
+                NoPgoBehavior::OptAll => true,
+                NoPgoBehavior::StaticLoopsOnly => {
+                    loop_heat.max_depth > 0 || FnAttrs(view.head.attrs).inline() == Inline::Always
+                }
+                NoPgoBehavior::FastOnly => false,
+            },
+        },
     }
 }
 
 /// Classifies every body in the current wavefront batch for opt vs Fast-tier codegen,
 /// returning `(batch_hot, pre_loop_heats)` in exact `0..bn` order (Rule 21, Rule 25).
 ///
-/// Under `PgoGated`, treats missing/zero PGO (`pgo_w == 0`) as unprofiled (even when a partial
-/// `persisted_pgo` table is present) and also promotes 1-hop direct callees within the same SCC
-/// of any hot body (strictly SCC-local so `compute_scc_lto_keys` covers every input).
+/// Resolves `policy.resolve(persisted_pgo.is_some())` first so unprofiled default builds
+/// (`NoPgoBehavior::OptAll`) promote every non-`#[cold]`, non-`#[noreturn]` body without paying
+/// redundant `compute_loop_heat` or same-SCC promotion scans.
+/// Under active `PgoGated` tiering, treats missing/zero PGO (`pgo_w == 0`) as unprofiled and
+/// promotes 1-hop direct callees within the same SCC of any hot body (strictly SCC-local so
+/// `compute_scc_lto_keys` covers every input).
 #[expect(clippy::too_many_arguments, reason = "pre-batch tiered hot/cold classification over mod_bodies, origins, SCC table, policy, persisted PGO, runner, and allocators")]
 fn classify_batch_hot_opt<'a, R: LtoRunner>(
     mod_bodies: &[ModuleBody<SharedAlloc<'static>>],
@@ -1442,13 +1463,20 @@ fn classify_batch_hot_opt<'a, R: LtoRunner>(
         return Ok((batch_hot, pre_loop_heats));
     }
 
-    let need_static_loops = matches!(
-        policy,
-        AotTierPolicy::PgoGated { promote_static_loops_without_pgo: true, .. }
-    );
+    let effective_policy = policy.resolve(persisted_pgo.is_some());
+    let need_static_loops = match effective_policy {
+        AotTierPolicy::OptAll => false,
+        AotTierPolicy::PgoGated { promote_unprofiled_loops, without_pgo, .. } => {
+            if persisted_pgo.is_some() {
+                promote_unprofiled_loops
+            } else {
+                without_pgo == NoPgoBehavior::StaticLoopsOnly
+            }
+        }
+    };
 
     if need_static_loops {
-        let min_pgo_weight = match policy {
+        let min_pgo_weight = match effective_policy {
             AotTierPolicy::PgoGated { min_pgo_weight, .. } => min_pgo_weight,
             AotTierPolicy::OptAll => 0,
         };
@@ -1474,7 +1502,7 @@ fn classify_batch_hot_opt<'a, R: LtoRunner>(
                     return (true, None);
                 }
                 let lh = compute_loop_heat(view, scratch);
-                let hot = classify_body_hot_opt(view, policy, pgo_w, lh);
+                let hot = classify_body_hot_opt(view, effective_policy, pgo_w, lh);
                 (hot, Some(lh))
             })
             .map_err(ExportLtoError::Optimize)?;
@@ -1488,7 +1516,7 @@ fn classify_batch_hot_opt<'a, R: LtoRunner>(
             let hot = match (mod_bodies.get(b_idx), batch_origins.get(b_idx)) {
                 (Some(mb), Some(orig)) => {
                     let pgo_w = persisted_pgo.map(|pgo| pgo.body_weight(BodyId(orig.symbol.0)));
-                    classify_body_hot_opt(mb.func.view(), policy, pgo_w, zero_heat)
+                    classify_body_hot_opt(mb.func.view(), effective_policy, pgo_w, zero_heat)
                 }
                 _ => false,
             };
@@ -1497,10 +1525,10 @@ fn classify_batch_hot_opt<'a, R: LtoRunner>(
         }
     }
 
-    // Under `PgoGated`, also promote 1-hop direct callees within the SAME SCC of any hot body
+    // Under active `PgoGated`, also promote 1-hop direct callees within the SAME SCC of any hot body
     // (deterministic set-union; all same-SCC LIR keys and PGO weights are already folded into
     // `scc_digest` by `compute_scc_lto_keys`, Rule 21).
-    if matches!(policy, AotTierPolicy::PgoGated { .. }) {
+    if matches!(effective_policy, AotTierPolicy::PgoGated { .. }) {
         let mut promoted: AVec<'a, bool> = Vec::with_capacity_in(bn, alloc);
         promoted.resize(bn, false);
         for b_idx in 0..bn {
@@ -6609,34 +6637,62 @@ mod tests {
         let mut opts_opt_all = opts_pgo_gated;
         opts_opt_all.tier_policy = AotTierPolicy::OptAll;
 
-        let mut opts_higher_thresh = opts_pgo_gated;
-        opts_higher_thresh.tier_policy = AotTierPolicy::PgoGated {
-            min_pgo_weight: 250,
-            promote_static_loops_without_pgo: true,
+        let mut opts_static_loops = opts_pgo_gated;
+        opts_static_loops.tier_policy = AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
         };
 
-        let mut opts_no_static_loops = opts_pgo_gated;
-        opts_no_static_loops.tier_policy = AotTierPolicy::PgoGated {
+        let mut opts_fast_only = opts_pgo_gated;
+        opts_fast_only.tier_policy = AotTierPolicy::PgoGated {
             min_pgo_weight: 100,
-            promote_static_loops_without_pgo: false,
+            promote_unprofiled_loops: false,
+            without_pgo: NoPgoBehavior::FastOnly,
         };
 
         let dummy_pgo = [1u8];
         let mut opts_with_pgo_flag = opts_pgo_gated;
         opts_with_pgo_flag.pgo_bytes = Some(&dummy_pgo);
 
+        let mut opts_pgo_higher_thresh = opts_with_pgo_flag;
+        opts_pgo_higher_thresh.tier_policy = AotTierPolicy::PgoGated {
+            min_pgo_weight: 250,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::OptAll,
+        };
+
+        let mut opts_pgo_no_unprof_loops = opts_with_pgo_flag;
+        opts_pgo_no_unprof_loops.tier_policy = AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: false,
+            without_pgo: NoPgoBehavior::OptAll,
+        };
+
+        let mut opts_opt_all_with_pgo = opts_opt_all;
+        opts_opt_all_with_pgo.pgo_bytes = Some(&dummy_pgo);
+
         let k_gated = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_pgo_gated, None, None, alloc);
         let k_opt_all = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_opt_all, None, None, alloc);
-        let k_thresh = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_higher_thresh, None, None, alloc);
-        let k_no_loops = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_no_static_loops, None, None, alloc);
+        let k_static_loops = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_static_loops, None, None, alloc);
+        let k_fast_only = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_fast_only, None, None, alloc);
         let k_pgo_flag = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_with_pgo_flag, None, None, alloc);
+        let k_pgo_thresh = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_pgo_higher_thresh, None, None, alloc);
+        let k_pgo_no_loops = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_pgo_no_unprof_loops, None, None, alloc);
+        let k_opt_all_pgo = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_opt_all_with_pgo, None, None, alloc);
 
         for idx in 0..2 {
-            assert_ne!(k_gated[idx], k_opt_all[idx], "PgoGated and OptAll must produce distinct SCC keys (Rule 21)");
-            assert_ne!(k_gated[idx], k_thresh[idx], "min_pgo_weight change must invalidate SCC key");
-            assert_ne!(k_gated[idx], k_no_loops[idx], "promote_static_loops_without_pgo change must invalidate SCC key");
+            assert_eq!(
+                k_gated[idx], k_opt_all[idx],
+                "unprofiled pgo_gated_default (NoPgoBehavior::OptAll) canonicalizes to OptAll and shares SCC keys"
+            );
+            assert_ne!(k_gated[idx], k_static_loops[idx], "NoPgoBehavior::StaticLoopsOnly must isolate SCC key (Rule 21)");
+            assert_ne!(k_gated[idx], k_fast_only[idx], "NoPgoBehavior::FastOnly must isolate SCC key (Rule 21)");
+            assert_ne!(k_static_loops[idx], k_fast_only[idx], "distinct NoPgoBehavior variants must isolate SCC key");
             assert_ne!(k_gated[idx], k_pgo_flag[idx], "pgo_bytes presence bit must isolate SCC key");
-            assert_ne!(k_opt_all[idx], k_thresh[idx]);
+            assert_ne!(k_pgo_flag[idx], k_opt_all_pgo[idx], "PgoGated vs OptAll with PGO must isolate SCC key (Rule 21)");
+            assert_ne!(k_pgo_flag[idx], k_pgo_thresh[idx], "min_pgo_weight change must invalidate SCC key");
+            assert_ne!(k_pgo_flag[idx], k_pgo_no_loops[idx], "promote_unprofiled_loops change must invalidate SCC key");
         }
         });
     }
@@ -6758,27 +6814,44 @@ mod tests {
         let no_loop = LoopHeat { max_depth: 0, loop_blocks: 0 };
         let with_loop = LoopHeat { max_depth: 1, loop_blocks: 2 };
         let default_gated = AotTierPolicy::pgo_gated_default();
-        let no_static_gated = AotTierPolicy::PgoGated {
+        let static_loops_gated = AotTierPolicy::PgoGated {
             min_pgo_weight: 100,
-            promote_static_loops_without_pgo: false,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
+        };
+        let fast_only_gated = AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: false,
+            without_pgo: NoPgoBehavior::FastOnly,
         };
 
-        // Without PGO: straight-line is cold (`false`), loop or `#[inline(always)]` is hot (`true`).
-        assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, None, no_loop));
+        // Without PGO (`None`):
+        // - Default (`NoPgoBehavior::OptAll`) promotes EVERY non-`#[cold]`, non-`#[noreturn]` body
+        //   (straight-line, recursive, loop, `#[inline(always)]`) so unprofiled `--aot-experimental`
+        //   never silently emits unoptimized `EmitProfile::Fast` code (Rule 3, Rule 16, Rule 23).
+        // - Explicit `StaticLoopsOnly` keeps straight-line cold and promotes loops / `#[inline(always)]`.
+        // - Explicit `FastOnly` keeps even loops cold without PGO.
+        assert!(classify_body_hot_opt(normal_fn.view(), default_gated, None, no_loop));
         assert!(classify_body_hot_opt(normal_fn.view(), default_gated, None, with_loop));
         assert!(classify_body_hot_opt(always_fn.view(), default_gated, None, no_loop));
-        assert!(!classify_body_hot_opt(normal_fn.view(), no_static_gated, None, with_loop));
+        assert!(!classify_body_hot_opt(cold_fn.view(), default_gated, None, with_loop));
+        assert!(!classify_body_hot_opt(noreturn_fn.view(), default_gated, None, with_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), static_loops_gated, None, no_loop));
+        assert!(classify_body_hot_opt(normal_fn.view(), static_loops_gated, None, with_loop));
+        assert!(classify_body_hot_opt(always_fn.view(), static_loops_gated, None, no_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), fast_only_gated, None, with_loop));
 
-        // With PGO: `pgo_w >= min_pgo_weight` promotes; `0 < pgo_w < min_pgo_weight` stays cold
-        // (even with a loop); unprofiled/zero (`pgo_w == 0`) falls back to static-loop /
-        // `#[inline(always)]` promotion when `promote_static_loops_without_pgo` is enabled.
+        // With PGO (`Some(...)`): `pgo_w >= min_pgo_weight` promotes; `0 < pgo_w < min_pgo_weight`
+        // stays cold (even with a loop); unprofiled/zero (`Some(0)`) promotes static loops and
+        // `#[inline(always)]` when `promote_unprofiled_loops` is enabled, keeping unprofiled
+        // straight-line cold.
         assert!(classify_body_hot_opt(normal_fn.view(), default_gated, Some(100), no_loop));
         assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, Some(99), no_loop));
         assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, Some(99), with_loop));
         assert!(classify_body_hot_opt(normal_fn.view(), default_gated, Some(0), with_loop));
         assert!(classify_body_hot_opt(always_fn.view(), default_gated, Some(0), no_loop));
         assert!(!classify_body_hot_opt(normal_fn.view(), default_gated, Some(0), no_loop));
-        assert!(!classify_body_hot_opt(normal_fn.view(), no_static_gated, Some(0), with_loop));
+        assert!(!classify_body_hot_opt(normal_fn.view(), fast_only_gated, Some(0), with_loop));
 
         // `#[cold]` and `#[noreturn]` always stay `false` even with PGO or `OptAll`.
         assert!(!classify_body_hot_opt(cold_fn.view(), default_gated, Some(1000), with_loop));
@@ -6812,10 +6885,13 @@ mod tests {
         //      * `cold_tiny_caller` (straight-line cold) runs `ColdFast` trivial leaf inlining
         //        and inlines `small_leaf` (<= 16 insts, Bug 1B).
         //      * `cold_med_caller` (straight-line cold) skips `medium_leaf` (> 16 insts, `inlined_bodies == 0`).
-        //    - Zero-PGO (`pgo_bytes: None`):
-        //      * `loop_caller` promotes statically and inlines `medium_leaf`.
-        //      * `cold_tiny_caller` still inlines tiny `small_leaf` via `ColdFast` leaf pass.
-        //      * `hot_caller` and `cold_med_caller` stay cold and skip `medium_leaf` (`inlined_bodies == 0`).
+        //    - Zero-PGO (`pgo_bytes: None`) with `pgo_gated_default()` (`NoPgoBehavior::OptAll`):
+        //      * ALL non-`#[cold]`, non-`#[noreturn]` callers (`hot_caller`, `cold_med_caller`,
+        //        `loop_caller`, `cold_tiny_caller`) promote to full ThinLTO + `EmitProfile::Opt`
+        //        and inline `medium_leaf` / `small_leaf` (Rule 23).
+        //    - Explicit `NoPgoBehavior::StaticLoopsOnly`:
+        //      * `loop_caller` promotes and inlines `medium_leaf`; `cold_tiny_caller` inlines
+        //        tiny `small_leaf`; `cold_med_caller` skips `medium_leaf`.
         let mut walk = Walk::new_in(alloc);
         let r_hot = walk.root::<()>((ItemKey(600), b"hot_caller"), 16).unwrap();
         let r_cold_tiny = walk.root::<()>((ItemKey(601), b"cold_tiny_caller"), 16).unwrap();
@@ -6963,7 +7039,10 @@ mod tests {
             "cold straight-line caller must not inline >16-inst medium_leaf"
         );
 
-        // Case B: Zero-PGO (`pgo_bytes: None`).
+        // Case B: Zero-PGO (`pgo_bytes: None`) with default `AotTierPolicy::pgo_gated_default()`.
+        // MUST optimize EVERY non-`#[cold]`, non-`#[noreturn]` caller (including straight-line
+        // `hot_caller` and `cold_med_caller`) via full ThinLTO + `EmitProfile::Opt`, inlining
+        // `medium_leaf` (> 16 insts) instead of silently falling back to `ColdFast` (Rule 23).
         let mut opts_no_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
         opts_no_pgo.machine = arm64_machine();
         let mut builder_b = TierBuilder {
@@ -6988,25 +7067,68 @@ mod tests {
             &SequentialLtoRunner,
             &no_cache,
         )
-        .expect("PgoGated without PGO must succeed");
+        .expect("default --aot-experimental without PGO must succeed");
         assert_eq!(out_no_pgo.optimized_bodies, 6);
         assert!(
             row_inlined(out_no_pgo.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
-            "zero-PGO loop caller must statically promote to opt and inline medium_leaf"
+            "zero-PGO loop caller must inline medium_leaf via full ThinLTO"
         );
         assert!(
             row_inlined(out_no_pgo.rows.as_slice(), r_cold_tiny).unwrap_or(0) >= 1,
-            "zero-PGO cold straight-line caller must inline tiny <=16-inst small_leaf"
+            "zero-PGO straight-line caller must inline small_leaf via full ThinLTO"
+        );
+        assert!(
+            row_inlined(out_no_pgo.rows.as_slice(), r_cold_med).unwrap_or(0) >= 1,
+            "zero-PGO straight-line caller MUST NOT fall back to ColdFast — must inline >16-inst medium_leaf (Rule 23)"
+        );
+        assert!(
+            row_inlined(out_no_pgo.rows.as_slice(), r_hot).unwrap_or(0) >= 1,
+            "zero-PGO straight-line caller MUST promote to full ThinLTO + EmitProfile::Opt (Rule 23)"
+        );
+
+        // Case C: Explicit `NoPgoBehavior::StaticLoopsOnly` opt-in preserves loop-only static gating.
+        let mut opts_static_only = opts_no_pgo;
+        opts_static_only.tier_policy = AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
+        };
+        let mut builder_c = TierBuilder {
+            sym_small,
+            sym_med,
+            build_straight_caller: &build_straight_caller_fn,
+            build_loop_caller: &build_loop_caller_fn,
+            build_small_leaf: &build_straight_fn,
+            build_med_leaf: &build_medium_leaf_fn,
+        };
+        let out_static_only = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |_| true,
+            |_| false,
+            |_| true,
+            direct_calls,
+            &mut builder_c,
+            opts_static_only,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &no_cache,
+        )
+        .expect("explicit StaticLoopsOnly without PGO must succeed");
+        assert_eq!(out_static_only.optimized_bodies, 6);
+        assert!(
+            row_inlined(out_static_only.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
+            "StaticLoopsOnly loop caller must promote and inline medium_leaf"
+        );
+        assert!(
+            row_inlined(out_static_only.rows.as_slice(), r_cold_tiny).unwrap_or(0) >= 1,
+            "StaticLoopsOnly straight-line caller must inline tiny <=16-inst small_leaf"
         );
         assert_eq!(
-            row_inlined(out_no_pgo.rows.as_slice(), r_cold_med),
+            row_inlined(out_static_only.rows.as_slice(), r_cold_med),
             Some(0),
-            "zero-PGO cold straight-line caller must not inline >16-inst medium_leaf"
-        );
-        assert_eq!(
-            row_inlined(out_no_pgo.rows.as_slice(), r_hot),
-            Some(0),
-            "zero-PGO straight-line caller without PGO must stay cold and skip medium_leaf"
+            "StaticLoopsOnly straight-line caller must skip >16-inst medium_leaf"
         );
     }
 
