@@ -178,6 +178,11 @@ pub enum RefKind {
     TlsIeLo12,
     TlsLeHi12,
     TlsLeLo12,
+    Plt32,
+    GotPcRel32,
+    TlsIePcRel32,
+    TlsDescPcRel32,
+    TlsLe32,
 }
 
 /// One reference: at `at` (from the atom's first byte), write `kind` of `to` plus `addend`, less
@@ -369,7 +374,7 @@ fn c_name<'a>(platform: Platform, name: &'a [u8]) -> Result<&'a [u8], SplitError
             Some((b'_', rest)) => Ok(rest),
             _ => Err(SplitError::NoCName { symbol: Shown(name) }),
         },
-        Platform::LinuxArm64 => Ok(name),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => Ok(name),
     }
 }
 
@@ -406,6 +411,11 @@ fn kind_of(kind: object::RelocKind) -> RefKind {
         RelocKind::TlsIeLo12 => RefKind::TlsIeLo12,
         RelocKind::TlsLeHi12 => RefKind::TlsLeHi12,
         RelocKind::TlsLeLo12 => RefKind::TlsLeLo12,
+        RelocKind::Plt32 => RefKind::Plt32,
+        RelocKind::GotPcRel32 => RefKind::GotPcRel32,
+        RelocKind::TlsIePcRel32 => RefKind::TlsIePcRel32,
+        RelocKind::TlsDescPcRel32 => RefKind::TlsDescPcRel32,
+        RelocKind::TlsLe32 => RefKind::TlsLe32,
     }
 }
 
@@ -517,7 +527,7 @@ pub fn split<'a>(bytes: &'a [u8], opts: SplitOpts<'a>, plant: impl Planted<Split
         let first = starts.partition_point(|s| s.0 < number);
         let last = starts.partition_point(|s| s.0 <= number);
         let here = &starts[first..last];
-        if platform == Platform::LinuxArm64 {
+        if platform.is_linux() {
             // One atom a section: every symbol at its first byte (bytes before a symbol would be
             // a second atom the assembler may have reached with no relocation).
             if let Some(other) = here.iter().find(|s| s.1 != 0) {

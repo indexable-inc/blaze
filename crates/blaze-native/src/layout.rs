@@ -42,18 +42,21 @@ use crate::unwind::{self, Row, UnwindInfoError};
 pub const LAYOUT_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS: 0x4000, 0x4000; Linux: 0x10000, 0x10000
+pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS arm64: 0x4000; Linux arm64: 0x10000; Linux x86-64: 0x1000
 
 impl Layout {
     pub const MACOS_ARM64: Layout = Layout { page: 0x4000, header_reserve: 0x4000 };
     pub const LINUX_ARM64: Layout = Layout { page: 0x1_0000, header_reserve: 0x1_0000 };
+    pub const LINUX_X86_64: Layout = Layout { page: 0x1000, header_reserve: 0x1000 };
 
-    /// The platform a layout is for: the two pairs NATIVE.md W3 fixes, nothing else.
+    /// The platform a layout is for: the pairs NATIVE.md W3 fixes, nothing else.
     pub fn platform(self) -> Option<Platform> {
         if self == Layout::MACOS_ARM64 {
             Some(Platform::MacosArm64)
         } else if self == Layout::LINUX_ARM64 {
             Some(Platform::LinuxArm64)
+        } else if self == Layout::LINUX_X86_64 {
+            Some(Platform::LinuxX86_64)
         } else {
             None
         }
@@ -381,7 +384,12 @@ fn page_field(kind: RelocKind, insn: u32, place: u64, to: u64) -> Result<u32, Re
         | RelocKind::GotRel32
         | RelocKind::TlsDescCall
         | RelocKind::TlsLeHi12
-        | RelocKind::TlsLeLo12 => return Err(Reach::NoCell),
+        | RelocKind::TlsLeLo12
+        | RelocKind::Plt32
+        | RelocKind::GotPcRel32
+        | RelocKind::TlsIePcRel32
+        | RelocKind::TlsDescPcRel32
+        | RelocKind::TlsLe32 => return Err(Reach::NoCell),
     };
     lo12(insn, to, scale_log2).ok_or(Reach::Misaligned { to, scale_log2 })
 }
@@ -397,6 +405,12 @@ fn unreached(t: Target) -> Reach {
     }
 }
 
+
+/// Computes `to + addend - place` as a signed 32-bit PC-relative displacement (`u32` bits).
+fn pc_rel32(place: u64, to: u64, addend: i64) -> Option<u32> {
+    let delta = i128::from(to) + i128::from(addend) - i128::from(place);
+    i32::try_from(delta).ok().map(i32::cast_unsigned)
+}
 
 /// A branch's word offset into a field of `bits` at bit `shift`.
 fn branch(insn: u32, place: u64, to: u64, bits: u32, shift: u32) -> Option<u32> {
@@ -482,7 +496,7 @@ impl<'p, 'a> Lay<'p, 'a> {
             if s == stub {
                 return Some(self.nonshared_at + off);
             }
-            off += s.len();
+            off += s.len_for(self.platform);
         }
         None
     }
@@ -879,8 +893,26 @@ impl<'p, 'a> Lay<'p, 'a> {
                         Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => {}
                     }
                 }
+                RelocKind::Plt32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    match t {
+                        Target::Rust { .. } => push(&mut stubs, t)?,
+                        Target::Import { addend: 0, .. } => {
+                            push(&mut stubs, t)?;
+                            push(&mut cells, Cell::Plain(t))?;
+                        }
+                        Target::Import { .. } | Target::Absolute(_) => return Err(me.far(o, s, r, unreached(t))),
+                        Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => {}
+                    }
+                }
                 RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 => {
                     let (t, _) = me.target(o, r.to, r.addend)?;
+                    if !matches!(t, Target::Rust { .. }) {
+                        push(&mut cells, Cell::Plain(t))?;
+                    }
+                }
+                RelocKind::GotPcRel32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
                     if !matches!(t, Target::Rust { .. }) {
                         push(&mut cells, Cell::Plain(t))?;
                     }
@@ -889,11 +921,19 @@ impl<'p, 'a> Lay<'p, 'a> {
                     let (t, _) = me.target(o, r.to, r.addend)?;
                     push(&mut cells, Cell::TlsDesc(t))?;
                 }
+                RelocKind::TlsDescPcRel32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    push(&mut cells, Cell::TlsDesc(t))?;
+                }
                 RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 => {
                     let (t, _) = me.target(o, r.to, r.addend)?;
                     push(&mut cells, Cell::TlsIe(t))?;
                 }
-                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
+                RelocKind::TlsIePcRel32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    push(&mut cells, Cell::TlsIe(t))?;
+                }
+                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
                 _ => {}
             }
             Ok(())
@@ -1135,7 +1175,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         let code_end = self.place(Region::Text, at);
         self.stubs_at = align(code_end, 2);
         self.nonshared_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
-        let nonshared_bytes: u64 = self.nonshared.iter().map(|&(s, _)| s.len()).sum();
+        let nonshared_bytes: u64 = self.nonshared.iter().map(|&(s, _)| s.len_for(self.platform)).sum();
         self.veneers_at = self.nonshared_at + nonshared_bytes;
         let mut far: AVec<'a, u64> = Vec::new_in(self.alloc);
         self.each_reloc(|me, o, s, _, r| {
@@ -1258,7 +1298,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let len = unwind::unwind_info_len(&list).map_err(|e| self.unwind_error(&rows, e))?;
                 Ok(len as u64)
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 if self.eh.is_empty() {
                     return Ok(0);
                 }
@@ -1300,6 +1340,33 @@ impl<'p, 'a> Lay<'p, 'a> {
         self.put32(at, a);
         self.put32(at + 4, b);
         Some(())
+    }
+
+    fn put_bytes(&mut self, at: u64, data: &[u8]) -> Option<()> {
+        let i = usize::try_from(at.checked_sub(self.file_start)?).ok()?;
+        let dst = self.bytes.get_mut(i..i.checked_add(data.len())?)?;
+        dst.copy_from_slice(data);
+        Some(())
+    }
+
+    /// Writes an x86-64 6-byte `jmp qword ptr [rip + disp32]` at `at` targeting GOT cell `cell`.
+    fn write_x64_jmp_got(&mut self, at: u64, cell: u64) -> Option<()> {
+        let disp = pc_rel32(at + 6, cell, 0)?;
+        let d = disp.to_le_bytes();
+        self.put_bytes(at, &[0xFF, 0x25, d[0], d[1], d[2], d[3]])
+    }
+
+    /// Writes a 12-byte x86-64 PLT stub (`jmp qword ptr [rip + disp32]; int3 * 6`) at `at`.
+    fn write_x64_stub(&mut self, at: u64, cell: u64) -> Option<()> {
+        self.write_x64_jmp_got(at, cell)?;
+        self.put_bytes(at + 6, &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC])
+    }
+
+    /// Writes a 7-byte x86-64 `mov r64, qword ptr [rip + disp32]` at `at` loading GOT cell `cell`.
+    fn write_x64_mov_rip(&mut self, at: u64, rex: u8, modrm: u8, cell: u64) -> Option<()> {
+        let disp = pc_rel32(at + 7, cell, 0)?;
+        let d = disp.to_le_bytes();
+        self.put_bytes(at, &[rex, 0x8B, modrm, d[0], d[1], d[2], d[3]])
     }
 
     /// Applies relocation `r` of section (o, s) to the bytes, or records its fixup.
@@ -1482,7 +1549,42 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let patched = page_field(r.kind, i, place, cell).map_err(|reach| far(self, reach))?;
                 self.put32(place, patched);
             }
-            RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 => return Err(LayoutError::TlsLocalExec { from }),
+            RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from }),
+            RelocKind::Plt32 => {
+                let (t, name) = self.target(o, r.to, 0)?;
+                let dest = match t {
+                    Target::Rust { .. } | Target::Import { .. } => self.stub(t).ok_or_else(|| far(self, Reach::NoCell))?,
+                    Target::Place { object, section, .. } if self.sec(object, section).map(|x| x.class) == Some(Class::Lay(Region::Text)) => {
+                        self.address(t, o, name)?
+                    }
+                    Target::Nonshared { .. } => self.address(t, o, name)?,
+                    Target::Absolute(value) => return Err(far(self, Reach::Absolute(value))),
+                    Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => return Err(far(self, Reach::NotCode)),
+                };
+                let patched = pc_rel32(place, dest, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: dest }))?;
+                self.put32(place, patched);
+            }
+            RelocKind::GotPcRel32 => {
+                let (t, _) = self.target(o, r.to, 0)?;
+                let cell = match t {
+                    Target::Rust { word } => self.words_at + 8 * u64::from(word),
+                    _ => self.cell(Cell::Plain(t)).ok_or_else(|| far(self, Reach::NoCell))?,
+                };
+                let patched = pc_rel32(place, cell, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: cell }))?;
+                self.put32(place, patched);
+            }
+            RelocKind::TlsIePcRel32 => {
+                let (t, _) = self.target(o, r.to, 0)?;
+                let cell = self.cell(Cell::TlsIe(t)).ok_or_else(|| far(self, Reach::NoCell))?;
+                let patched = pc_rel32(place, cell, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: cell }))?;
+                self.put32(place, patched);
+            }
+            RelocKind::TlsDescPcRel32 => {
+                let (t, _) = self.target(o, r.to, 0)?;
+                let pair = self.cell(Cell::TlsDesc(t)).ok_or_else(|| far(self, Reach::NoCell))?;
+                let patched = pc_rel32(place, pair, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: pair }))?;
+                self.put32(place, patched);
+            }
         }
         Ok(())
     }
@@ -1679,15 +1781,21 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     let mut k = 0;
     while k < me.stubs.len() {
         let t = me.stubs[k];
-        let stub_at = me.stubs_at + STUB_LEN * k as u64;
+        let stub_at = me.stubs_at + STUB_LEN * u64::try_from(k).unwrap_or(u64::MAX);
         k += 1;
         let cell = match t {
             Target::Rust { word } => me.words_at + 8 * u64::from(word),
             // `collect` made a cell for every import a stub loads.
             _ => me.cell(Cell::Plain(t)).ok_or(LayoutError::Unplaced { name: b"", from: me.origin(0) })?,
         };
-        if me.write_x16(stub_at, X16_LDR, cell, 3).is_none() {
-            return Err(me.far_own(RelocKind::Page21, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
+        let wrote = if me.platform.is_x86_64() {
+            me.write_x64_stub(stub_at, cell)
+        } else {
+            me.write_x16(stub_at, X16_LDR, cell, 3)
+        };
+        if wrote.is_none() {
+            let kind = if me.platform.is_x86_64() { RelocKind::GotPcRel32 } else { RelocKind::Page21 };
+            return Err(me.far_own(kind, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
         }
     }
     // Linux glibc `libc_nonshared.a` stubs: load this image's `__dso_handle` from its rebased
@@ -1706,30 +1814,75 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 .cell(Cell::Plain(backing))
                 .ok_or(LayoutError::Unplaced { name: stub.backing(), from: NONSHARED_ORIGIN })?,
         };
-        let tail_at = if stub.needs_dso_handle() {
-            let dso_cell = me
-                .cell(Cell::DsoHandle)
-                .ok_or(LayoutError::Unplaced { name: b"__dso_handle", from: NONSHARED_ORIGIN })?;
-            let (load_at, adrp, ldr, next_at) = match stub {
-                NonsharedStub::PthreadAtfork => (nonshared_cur, ADRP_X3, LDR_X3, nonshared_cur + 8),
-                NonsharedStub::Atexit => {
-                    me.put32(nonshared_cur, MOVZ_X1_0);
-                    (nonshared_cur + 4, ADRP_X2, LDR_X2, nonshared_cur + 12)
+        if me.platform.is_x86_64() {
+            let tail_at = if stub.needs_dso_handle() {
+                let dso_cell = me
+                    .cell(Cell::DsoHandle)
+                    .ok_or(LayoutError::Unplaced { name: b"__dso_handle", from: NONSHARED_ORIGIN })?;
+                match stub {
+                    // mov rcx, [rip + dso_got] (arg4); jmp [rip + __register_atfork_got]; int3 * 3
+                    NonsharedStub::PthreadAtfork => {
+                        if me.write_x64_mov_rip(nonshared_cur, 0x48, 0x0D, dso_cell).is_none() {
+                            return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: nonshared_cur, to: dso_cell }));
+                        }
+                        nonshared_cur + 7
+                    }
+                    // xor esi, esi (arg2 = NULL); mov rdx, [rip + dso_got] (arg3); jmp [rip + __cxa_atexit_got]; int3
+                    NonsharedStub::Atexit => {
+                        let _ = me.put_bytes(nonshared_cur, &[0x31, 0xF6]);
+                        if me.write_x64_mov_rip(nonshared_cur + 2, 0x48, 0x15, dso_cell).is_none() {
+                            return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: nonshared_cur + 2, to: dso_cell }));
+                        }
+                        nonshared_cur + 9
+                    }
+                    // mov rsi, [rip + dso_got] (arg2); jmp [rip + __cxa_at_quick_exit_got]; int3 * 3
+                    NonsharedStub::AtQuickExit => {
+                        if me.write_x64_mov_rip(nonshared_cur, 0x48, 0x35, dso_cell).is_none() {
+                            return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: nonshared_cur, to: dso_cell }));
+                        }
+                        nonshared_cur + 7
+                    }
+                    NonsharedStub::StackChkFailLocal => nonshared_cur,
                 }
-                NonsharedStub::AtQuickExit => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur + 8),
-                NonsharedStub::StackChkFailLocal => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur),
+            } else {
+                nonshared_cur
             };
-            if me.write_got_load(load_at, adrp, ldr, dso_cell).is_none() {
-                return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: load_at, to: dso_cell }));
+            if me.write_x64_jmp_got(tail_at, cell).is_none() {
+                return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
             }
-            next_at
+            let end_at = nonshared_cur + stub.len_for(me.platform);
+            let mut pad_at = tail_at + 6;
+            while pad_at < end_at {
+                let _ = me.put_bytes(pad_at, &[0xCC]);
+                pad_at += 1;
+            }
+            nonshared_cur = end_at;
         } else {
-            nonshared_cur
-        };
-        if me.write_x16(tail_at, X16_LDR, cell, 3).is_none() {
-            return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
+            let tail_at = if stub.needs_dso_handle() {
+                let dso_cell = me
+                    .cell(Cell::DsoHandle)
+                    .ok_or(LayoutError::Unplaced { name: b"__dso_handle", from: NONSHARED_ORIGIN })?;
+                let (load_at, adrp, ldr, next_at) = match stub {
+                    NonsharedStub::PthreadAtfork => (nonshared_cur, ADRP_X3, LDR_X3, nonshared_cur + 8),
+                    NonsharedStub::Atexit => {
+                        me.put32(nonshared_cur, MOVZ_X1_0);
+                        (nonshared_cur + 4, ADRP_X2, LDR_X2, nonshared_cur + 12)
+                    }
+                    NonsharedStub::AtQuickExit => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur + 8),
+                    NonsharedStub::StackChkFailLocal => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur),
+                };
+                if me.write_got_load(load_at, adrp, ldr, dso_cell).is_none() {
+                    return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: load_at, to: dso_cell }));
+                }
+                next_at
+            } else {
+                nonshared_cur
+            };
+            if me.write_x16(tail_at, X16_LDR, cell, 3).is_none() {
+                return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
+            }
+            nonshared_cur += stub.len_for(me.platform);
         }
-        nonshared_cur += stub.len();
     }
     let mut k = 0;
     while k < me.veneers.len() {
@@ -1807,7 +1960,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 unwind::unwind_info(&list, &mut out).map_err(|e| me.unwind_error(&rows, e))?;
                 unwind_rows = list;
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 let i = (eh_at - layout.header_reserve) as usize;
                 let eh = &me.bytes[i..i + me.eh.len()];
                 unwind::eh_frame_hdr(eh, eh_at, unwind_at, &mut out).map_err(|e| me.unwind_error(&[], e))?;
@@ -1920,4 +2073,288 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         frames,
         eh_pointers: me.eh_pointers,
     })
+}
+
+#[cfg(test)]
+mod x86_64_tests {
+    use super::*;
+    use crate::object::{self, ReadError};
+    use crate::resolve::{Input, InputKind, Origin, plan};
+    use blaze_hash::FixedState;
+
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+    const R_X86_64_64: u32 = 1;
+    const R_X86_64_PC32: u32 = 2;
+    const R_X86_64_PLT32: u32 = 4;
+    const R_X86_64_GOTPCREL: u32 = 9;
+    const R_X86_64_GOTTPOFF: u32 = 22;
+    const R_X86_64_TPOFF32: u32 = 23;
+
+    struct ElfObjBuilder {
+        machine: u16,
+        text: std::vec::Vec<u8>,
+        rodata: std::vec::Vec<u8>,
+        data: std::vec::Vec<u8>,
+        tdata: std::vec::Vec<u8>,
+        syms: std::vec::Vec<(std::string::String, u8, u16, u64, u64)>,
+        text_relas: std::vec::Vec<(u64, u32, u32, i64)>,
+        data_relas: std::vec::Vec<(u64, u32, u32, i64)>,
+    }
+
+    impl ElfObjBuilder {
+        fn new(machine: u16) -> Self {
+            Self {
+                machine,
+                text: std::vec::Vec::new(),
+                rodata: std::vec::Vec::new(),
+                data: std::vec::Vec::new(),
+                tdata: std::vec::Vec::new(),
+                syms: std::vec::Vec::new(),
+                text_relas: std::vec::Vec::new(),
+                data_relas: std::vec::Vec::new(),
+            }
+        }
+
+        fn sym(&mut self, name: &str, bind: u8, typ: u8, shndx: u16, value: u64, size: u64) -> u32 {
+            self.syms.push((std::string::String::from(name), (bind << 4) | typ, shndx, value, size));
+            u32::try_from(self.syms.len()).expect("sym idx")
+        }
+
+        fn build(&self) -> std::vec::Vec<u8> {
+            // Sections:
+            // 0: NULL, 1: .text, 2: .rodata, 3: .data, 4: .tdata,
+            // 5: .rela.text, 6: .rela.data, 7: .symtab, 8: .strtab, 9: .shstrtab
+            let shstrtab: &[u8] = b"\0.text\0.rodata\0.data\0.tdata\0.rela.text\0.rela.data\0.symtab\0.strtab\0.shstrtab\0";
+            let mut strtab: std::vec::Vec<u8> = std::vec::Vec::new();
+            strtab.push(0);
+            let mut symtab: std::vec::Vec<u8> = std::vec::Vec::new();
+            symtab.extend_from_slice(&[0u8; 24]); // null sym
+            for (name, info, shndx, value, size) in &self.syms {
+                let name_off = u32::try_from(strtab.len()).expect("strtab off");
+                strtab.extend_from_slice(name.as_bytes());
+                strtab.push(0);
+                symtab.extend_from_slice(&name_off.to_le_bytes());
+                symtab.push(*info);
+                symtab.push(0);
+                symtab.extend_from_slice(&shndx.to_le_bytes());
+                symtab.extend_from_slice(&value.to_le_bytes());
+                symtab.extend_from_slice(&size.to_le_bytes());
+            }
+            let encode_relas = |relas: &[(u64, u32, u32, i64)]| -> std::vec::Vec<u8> {
+                let mut buf = std::vec::Vec::new();
+                for &(off, sym, kind, addend) in relas {
+                    buf.extend_from_slice(&off.to_le_bytes());
+                    let info = (u64::from(sym) << 32) | u64::from(kind);
+                    buf.extend_from_slice(&info.to_le_bytes());
+                    buf.extend_from_slice(&addend.to_le_bytes());
+                }
+                buf
+            };
+            let rela_text = encode_relas(&self.text_relas);
+            let rela_data = encode_relas(&self.data_relas);
+
+            let mut out = std::vec::Vec::new();
+            out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
+            out.extend_from_slice(&self.machine.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+            out.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+            out.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+            let shoff_at = out.len();
+            out.extend_from_slice(&0u64.to_le_bytes()); // e_shoff placeholder
+            out.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+            out.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+            out.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+            out.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+            out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+            out.extend_from_slice(&10u16.to_le_bytes()); // e_shnum
+            out.extend_from_slice(&9u16.to_le_bytes()); // e_shstrndx
+
+            let append = |out: &mut std::vec::Vec<u8>, data: &[u8], align: usize| -> (u64, u64) {
+                while !out.len().is_multiple_of(align) {
+                    out.push(0);
+                }
+                let off = u64::try_from(out.len()).expect("off");
+                out.extend_from_slice(data);
+                (off, u64::try_from(data.len()).expect("len"))
+            };
+
+            let (text_off, text_len) = append(&mut out, &self.text, 16);
+            let (ro_off, ro_len) = append(&mut out, &self.rodata, 8);
+            let (data_off, data_len) = append(&mut out, &self.data, 8);
+            let (tdata_off, tdata_len) = append(&mut out, &self.tdata, 8);
+            let (rt_off, rt_len) = append(&mut out, &rela_text, 8);
+            let (rd_off, rd_len) = append(&mut out, &rela_data, 8);
+            let (sym_off, sym_len) = append(&mut out, &symtab, 8);
+            let (str_off, str_len) = append(&mut out, &strtab, 1);
+            let (shstr_off, shstr_len) = append(&mut out, shstrtab, 1);
+
+            while !out.len().is_multiple_of(8) {
+                out.push(0);
+            }
+            let shoff = u64::try_from(out.len()).expect("shoff");
+            out[shoff_at..shoff_at + 8].copy_from_slice(&shoff.to_le_bytes());
+
+            let push_shdr = |out: &mut std::vec::Vec<u8>, name: u32, kind: u32, flags: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64| {
+                out.extend_from_slice(&name.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+                out.extend_from_slice(&off.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&link.to_le_bytes());
+                out.extend_from_slice(&info.to_le_bytes());
+                out.extend_from_slice(&align.to_le_bytes());
+                out.extend_from_slice(&entsize.to_le_bytes());
+            };
+            push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0); // 0: NULL
+            push_shdr(&mut out, 1, 1, 0x6, text_off, text_len, 0, 0, 16, 0); // 1: .text
+            push_shdr(&mut out, 7, 1, 0x2, ro_off, ro_len, 0, 0, 8, 0); // 2: .rodata
+            push_shdr(&mut out, 15, 1, 0x3, data_off, data_len, 0, 0, 8, 0); // 3: .data
+            push_shdr(&mut out, 21, 1, 0x403, tdata_off, tdata_len, 0, 0, 8, 0); // 4: .tdata
+            push_shdr(&mut out, 28, 4, 0, rt_off, rt_len, 7, 1, 8, 24); // 5: .rela.text
+            push_shdr(&mut out, 39, 4, 0, rd_off, rd_len, 7, 3, 8, 24); // 6: .rela.data
+            push_shdr(&mut out, 50, 2, 0, sym_off, sym_len, 8, 1, 8, 24); // 7: .symtab
+            push_shdr(&mut out, 58, 3, 0, str_off, str_len, 0, 0, 1, 0); // 8: .strtab
+            push_shdr(&mut out, 66, 3, 0, shstr_off, shstr_len, 0, 0, 1, 0); // 9: .shstrtab
+            out
+        }
+    }
+
+    #[test]
+    fn x86_64_elf_object_read_layout_stubs_got_and_tls() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = ElfObjBuilder::new(EM_X86_64);
+        // .text layout:
+        //  0..5:   call callee (PLT32, internal)
+        //  5..10:  call puts   (PLT32, external import -> PLT stub)
+        // 10..15:  call rust_cb (PLT32, Rust export word -> PLT stub)
+        // 15..20:  call atexit (PLT32, glibc libc_nonshared.a x86-64 stub)
+        // 20..27:  mov rax, [rip + ext_var@GOTPCREL] (disp at 23)
+        // 27..34:  lea rdx, [rip + msg] (PC32, disp at 30)
+        // 34..41:  mov rcx, [rip + tls_var@GOTTPOFF] (disp at 37)
+        // 41:      ret
+        // 48..54:  callee: mov eax, 42; ret
+        b.text.extend_from_slice(&[
+            0xE8, 0, 0, 0, 0, // 0: call callee
+            0xE8, 0, 0, 0, 0, // 5: call puts
+            0xE8, 0, 0, 0, 0, // 10: call rust_cb
+            0xE8, 0, 0, 0, 0, // 15: call atexit
+            0x48, 0x8B, 0x05, 0, 0, 0, 0, // 20: mov rax, [rip+ext_var@GOTPCREL]
+            0x48, 0x8D, 0x15, 0, 0, 0, 0, // 27: lea rdx, [rip+msg]
+            0x48, 0x8B, 0x0D, 0, 0, 0, 0, // 34: mov rcx, [rip+tls_var@GOTTPOFF]
+            0xC3, // 41: ret
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // pad to 48
+            0xB8, 42, 0, 0, 0, 0xC3, // 48: callee
+        ]);
+        b.rodata.extend_from_slice(b"hello-x64\0");
+        b.data.extend_from_slice(&[0u8; 16]); // 2 qwords: [callee, ext_var]
+        b.tdata.extend_from_slice(&0x1234_5678u64.to_le_bytes());
+
+        let s_entry = b.sym("entry", 1, 2, 1, 0, 42);
+        let s_callee = b.sym("callee", 1, 2, 1, 48, 6);
+        let s_msg = b.sym("msg", 1, 1, 2, 0, 10);
+        let s_tls = b.sym("tls_var", 1, 6, 4, 0, 8);
+        let s_puts = b.sym("puts", 1, 0, 0, 0, 0);
+        let s_rust = b.sym("rust_cb", 1, 0, 0, 0, 0);
+        let s_atexit = b.sym("atexit", 1, 0, 0, 0, 0);
+        let s_ext = b.sym("ext_var", 1, 0, 0, 0, 0);
+        let _ = s_entry;
+
+        b.text_relas.push((1, s_callee, R_X86_64_PLT32, -4));
+        b.text_relas.push((6, s_puts, R_X86_64_PLT32, -4));
+        b.text_relas.push((11, s_rust, R_X86_64_PLT32, -4));
+        b.text_relas.push((16, s_atexit, R_X86_64_PLT32, -4));
+        b.text_relas.push((23, s_ext, R_X86_64_GOTPCREL, -4));
+        b.text_relas.push((30, s_msg, R_X86_64_PC32, -4));
+        b.text_relas.push((37, s_tls, R_X86_64_GOTTPOFF, -4));
+        b.data_relas.push((0, s_callee, R_X86_64_64, 0));
+        b.data_relas.push((8, s_ext, R_X86_64_64, 0));
+
+        let bytes = b.build();
+
+        // Cross-arch guard: reading an EM_X86_64 object for LinuxArm64 MUST fail.
+        assert!(matches!(
+            object::read(Platform::LinuxArm64, &bytes, alloc),
+            Err(ReadError::Unsupported { value: 62, at: 18, .. })
+        ));
+        let obj = object::read(Platform::LinuxX86_64, &bytes, alloc).expect("x86_64 ET_REL read");
+        assert_eq!(obj.relocs.len(), 9);
+
+        let inputs = [Input {
+            from: Origin { package: "test", file: "x64.o" },
+            kind: InputKind::Object,
+            bytes: &bytes,
+        }];
+        let exports: [&[u8]; 1] = [b"rust_cb"];
+        let wanted = crate::resolve::Wanted { roots: &[], rust: &exports, libraries: &[] };
+        let resolved = plan(Platform::LinuxX86_64, &inputs, wanted, FixedState, alloc).expect("x86_64 resolve");
+        let img = lay(&resolved, &inputs, Layout::LINUX_X86_64, alloc).expect("x86_64 lay");
+        assert_eq!(img.platform, Platform::LinuxX86_64);
+        assert_eq!(img.file_start, 0x1000);
+        assert_eq!(img.words.as_slice(), &[b"rust_cb".as_slice()]);
+        assert_eq!(img.tls.len(), 1, "R_X86_64_GOTTPOFF must produce 1 TlsReloc::TpRel");
+        assert!(matches!(img.tls[0], TlsReloc::TpRel { offset: 0, .. }));
+
+        let text_reg = img.region(Region::Text).expect("text");
+        let ro_reg = img.region(Region::Const).expect("rodata");
+        let got_reg = img.region(Region::Got).expect("got");
+        let words_reg = img.region(Region::Words).expect("words");
+        let read_i32 = |addr: u64| -> i32 {
+            let off = usize::try_from(addr - img.file_start).expect("off");
+            i32::from_le_bytes([img.bytes[off], img.bytes[off + 1], img.bytes[off + 2], img.bytes[off + 3]])
+        };
+        let target_of_rel32 = |disp_addr: u64| -> u64 {
+            let disp = i64::from(read_i32(disp_addr));
+            (disp_addr + 4).wrapping_add_signed(disp)
+        };
+
+        // 1. Direct internal call `callee`
+        assert_eq!(target_of_rel32(text_reg.at + 1), text_reg.at + 48);
+        // 2. External `puts` call -> 12-byte x86-64 PLT stub (`FF 25 <disp32> CC*6`) targeting GOT
+        let puts_stub = target_of_rel32(text_reg.at + 6);
+        let puts_off = usize::try_from(puts_stub - img.file_start).expect("stub off");
+        assert_eq!(&img.bytes[puts_off..puts_off + 2], &[0xFF, 0x25], "x86-64 PLT stub must start with `jmp [rip+disp32]`");
+        assert_eq!(&img.bytes[puts_off + 6..puts_off + 12], &[0xCC; 6], "PLT stub tail padded with int3");
+        let puts_got = target_of_rel32(puts_stub + 2);
+        assert!(puts_got >= got_reg.at && puts_got < got_reg.at + got_reg.len);
+        // 3. Rust word `rust_cb` call -> PLT stub targeting Words cell
+        let rust_stub = target_of_rel32(text_reg.at + 11);
+        let rust_word_cell = target_of_rel32(rust_stub + 2);
+        assert_eq!(rust_word_cell, words_reg.at);
+        // 4. glibc `atexit` nonshared stub -> `31 F6` (xor esi, esi), `48 8B 15` (mov rdx, [rip+dso]), `FF 25` (jmp [rip+__cxa_atexit])
+        let atexit_stub = target_of_rel32(text_reg.at + 16);
+        let ax_off = usize::try_from(atexit_stub - img.file_start).expect("atexit off");
+        assert_eq!(&img.bytes[ax_off..ax_off + 2], &[0x31, 0xF6]);
+        assert_eq!(&img.bytes[ax_off + 2..ax_off + 5], &[0x48, 0x8B, 0x15]);
+        assert_eq!(&img.bytes[ax_off + 9..ax_off + 11], &[0xFF, 0x25]);
+        // 5. GOTPCREL -> GOT cell
+        let ext_got = target_of_rel32(text_reg.at + 23);
+        assert!(ext_got >= got_reg.at && ext_got < got_reg.at + got_reg.len);
+        // 6. PC32 -> .rodata `msg`
+        assert_eq!(target_of_rel32(text_reg.at + 30), ro_reg.at);
+        // 7. GOTTPOFF -> TLS GOT cell
+        let TlsReloc::TpRel { got_at: tls_got, .. } = img.tls[0] else { panic!("expected TpRel") };
+        assert_eq!(target_of_rel32(text_reg.at + 37), tls_got);
+
+        // Local-exec TLS (`R_X86_64_TPOFF32`) must be refused cleanly.
+        let mut le = ElfObjBuilder::new(EM_X86_64);
+        le.text.extend_from_slice(&[0x48, 0x8D, 0x80, 0, 0, 0, 0, 0xC3]);
+        le.tdata.extend_from_slice(&0u64.to_le_bytes());
+        let s_le = le.sym("le_var", 1, 6, 4, 0, 8);
+        le.text_relas.push((3, s_le, R_X86_64_TPOFF32, 0));
+        let le_bytes = le.build();
+        let le_inputs = [Input { from: Origin { package: "test", file: "le.o" }, kind: InputKind::Object, bytes: &le_bytes }];
+        let le_wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
+        let le_plan = plan(Platform::LinuxX86_64, &le_inputs, le_wanted, FixedState, alloc).expect("le resolve");
+        assert!(matches!(lay(&le_plan, &le_inputs, Layout::LINUX_X86_64, alloc), Err(LayoutError::TlsLocalExec { .. })));
+
+        // Cross-arch guard in the other direction: EM_AARCH64 rejected under LinuxX86_64.
+        let a64_bytes = ElfObjBuilder::new(EM_AARCH64).build();
+        assert!(matches!(
+            object::read(Platform::LinuxX86_64, &a64_bytes, alloc),
+            Err(ReadError::Unsupported { value: 183, at: 18, .. })
+        ));
+    }
 }

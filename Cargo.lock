@@ -808,10 +808,12 @@ version = "0.0.0"
 dependencies = [
  "blaze-build-script",
  "blaze-code",
+ "blaze-emit",
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
  "blaze-leb128",
+ "blaze-lir",
  "blaze-mem",
  "blaze-native",
  "blaze-own",

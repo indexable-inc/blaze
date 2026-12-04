@@ -43,7 +43,7 @@ pub enum Synthetic<'n> {
 /// `name` as a linker-defined name of `platform`'s images, or `None` for an ordinary name.
 pub fn of(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
     match platform {
-        Platform::LinuxArm64 => (name == b"__dso_handle").then_some(Synthetic::DsoHandle),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => (name == b"__dso_handle").then_some(Synthetic::DsoHandle),
         Platform::MacosArm64 => macho(name),
     }
 }
@@ -79,7 +79,7 @@ impl NonsharedStub {
 
     /// Matches a symbol name to its Linux glibc `libc_nonshared.a` stub, if any.
     pub fn of(platform: Platform, name: &[u8]) -> Option<NonsharedStub> {
-        if platform != Platform::LinuxArm64 {
+        if !platform.is_linux() {
             return None;
         }
         match name {
@@ -119,6 +119,18 @@ impl NonsharedStub {
     /// The encoded AArch64 stub size in bytes (4-byte aligned).
     pub const fn len(self) -> u64 {
         self.info().2
+    }
+
+    /// The encoded stub size in bytes for `platform`.
+    pub const fn len_for(self, platform: Platform) -> u64 {
+        if platform.is_x86_64() {
+            match self {
+                NonsharedStub::PthreadAtfork | NonsharedStub::Atexit | NonsharedStub::AtQuickExit => 16,
+                NonsharedStub::StackChkFailLocal => 8,
+            }
+        } else {
+            self.len()
+        }
     }
 }
 

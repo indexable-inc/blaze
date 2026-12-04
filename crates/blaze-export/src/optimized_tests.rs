@@ -324,7 +324,7 @@ fn optimized_equals_export_with_rust_tls() {
                 let facts = check::macho(&b).unwrap();
                 assert!(matches!(facts.mod_init, Some((_, 8))));
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 let facts = check::elf(&b).unwrap();
                 assert_eq!(facts.tls, Some((0, 8, 16)));
             }
@@ -429,4 +429,367 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let mut elf_out = Vec::new_in(alloc);
     export_optimized(&program, Platform::LinuxArm64, &mut elf_out, alloc).unwrap();
     check::elf(&elf_out).unwrap();
+}
+
+/// System V AMD64 (`Platform::LinuxX86_64`) ELF64 export via `export_optimized`:
+/// - `e_machine == EM_X86_64 (62)`, `PT_INTERP == "/lib64/ld-linux-x86-64.so.2\0"`
+/// - direct `call rel32` (`RelocKind::Pc32`) to internal `helper`
+/// - `GOTPCRELX` relaxations: `call [rip+disp32]` -> `nop; call rel32` (`90 E8`),
+///   `jmp [rip+disp32]` -> `nop; jmp rel32` (`90 E9`), `mov rax, [rip+disp32]` -> `lea rax, [rip+disp32]` (`48 8D`)
+/// - external `call rel32` (`exit`) routed through a 16-byte x86-64 PLT stub (`FF 25 <disp32>`) -> GOT (`R_X86_64_GLOB_DAT = 6`)
+/// - `DataWord` internal rebase (`R_X86_64_RELATIVE = 8`) and external data symbol (`R_X86_64_64 = 1`)
+/// - bit-for-bit determinism across repeated exports and reversed function input order
+/// - `Entry::RustMain`, `Entry::LangStart`, and Variant II `PT_TLS` + `tls_init`!
+#[test]
+fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
+    use crate::elf;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let st = Target { space: Space::Static, symbol: sym("ANSWER") };
+    let vt = Target { space: Space::Vtable, symbol: sym("VTABLE") };
+    let ext_exit = Target { space: Space::Outside, symbol: sym("exit") };
+    let ext_stdout = Target { space: Space::Outside, symbol: sym("stdout") };
+
+    let mut m = Emitted::new_in(alloc);
+    m.code.extend_from_slice(&[
+        0x55, // 0: push rbp
+        0x48, 0x89, 0xE5, // 1: mov rbp, rsp
+        0xE8, 0, 0, 0, 0, // 4: call helper (Pc32 disp at 5)
+        0xFF, 0x15, 0, 0, 0, 0, // 9: call [rip + tail_fn@GOTPCREL] (GotPc32 disp at 11 -> relax 90 E8)
+        0x48, 0x8B, 0x05, 0, 0, 0, 0, // 15: mov rax, [rip + ANSWER@GOTPCREL] (GotPc32 disp at 18 -> relax 48 8D)
+        0xE8, 0, 0, 0, 0, // 22: call exit (Pc32 disp at 23 -> PLT stub)
+        0x5D, // 27: pop rbp
+        0xC3, // 28: ret
+    ]);
+    m.targets.push(func("helper"));
+    m.targets.push(func("tail_fn"));
+    m.targets.push(st);
+    m.targets.push(ext_exit);
+    m.relocs.push(Reloc { at: 5, in_relro: false, kind: RelocKind::Pc32, target: 0, addend: -4 });
+    m.relocs.push(Reloc { at: 11, in_relro: false, kind: RelocKind::GotPc32, target: 1, addend: -4 });
+    m.relocs.push(Reloc { at: 18, in_relro: false, kind: RelocKind::GotPc32, target: 2, addend: -4 });
+    m.relocs.push(Reloc { at: 23, in_relro: false, kind: RelocKind::Pc32, target: 3, addend: -4 });
+    m.text.extend_from_slice(b"exit");
+    m.names.push((sym("exit"), 0, 4));
+    let main_rec = sealed(m);
+
+    let mut h = Emitted::new_in(alloc);
+    h.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]); // mov eax, 42; ret
+    let helper_rec = sealed(h);
+
+    let mut tf = Emitted::new_in(alloc);
+    tf.code.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip + helper@GOTPCREL] -> relax 90 E9
+    tf.targets.push(func("helper"));
+    tf.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
+    let tail_rec = sealed(tf);
+
+    let answer_bytes = 42u64.to_le_bytes();
+    let vtable_bytes = [0u8; 16];
+    let vt_words = [
+        DataWord { at: 0, target: Some(func("helper")), addend: 0 },
+        DataWord { at: 8, target: Some(ext_stdout), addend: 0 },
+    ];
+    let vt_outside = [(sym("stdout"), "stdout")];
+    let data = [
+        Data { target: st, bytes: &answer_bytes, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+        Data { target: vt, bytes: &vtable_bytes, align: 8, words: &vt_words, outside: &vt_outside, place: DataPlace::ReadOnly },
+    ];
+
+    let members = [
+        Member02 { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member02 { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member02 { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Some(Tier::Optimized) },
+    ];
+    let laid = lay_out_records(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc).unwrap();
+    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
+    let (mh, hh, th) = (home("main"), home("helper"), home("tail_fn"));
+    let ans_at = laid.data_home(st).unwrap();
+    let read_i32 = |pc: u64| -> i32 {
+        let off = usize::try_from(pc - laid.text_at).unwrap();
+        i32::from_le_bytes([laid.text[off], laid.text[off + 1], laid.text[off + 2], laid.text[off + 3]])
+    };
+    let rip_target = |disp_pc: u64| -> u64 { (disp_pc + 4).wrapping_add_signed(i64::from(read_i32(disp_pc))) };
+
+    // Verify direct call, relaxed call, relaxed mov->lea, relaxed tail jmp, and PLT stub.
+    assert_eq!(rip_target(mh + 5), hh, "direct Pc32 call must reach helper");
+    let call_relax_off = usize::try_from(mh + 9 - laid.text_at).unwrap();
+    assert_eq!(&laid.text[call_relax_off..call_relax_off + 2], &[0x90, 0xE8], "GotPc32 call relaxed to nop+call rel32");
+    assert_eq!(rip_target(mh + 11), th, "relaxed GotPc32 call must reach tail_fn");
+    let mov_relax_off = usize::try_from(mh + 15 - laid.text_at).unwrap();
+    assert_eq!(&laid.text[mov_relax_off..mov_relax_off + 3], &[0x48, 0x8D, 0x05], "GotPc32 mov relaxed to lea");
+    assert_eq!(rip_target(mh + 18), ans_at, "relaxed GotPc32 lea must reach ANSWER");
+    let tail_relax_off = usize::try_from(th - laid.text_at).unwrap();
+    assert_eq!(&laid.text[tail_relax_off..tail_relax_off + 2], &[0x90, 0xE9], "GotPc32 jmp relaxed to nop+jmp rel32");
+    assert_eq!(rip_target(th + 2), hh, "relaxed GotPc32 jmp must reach helper");
+
+    let exit_stub = rip_target(mh + 23);
+    assert_eq!(exit_stub % 16, 0, "x86-64 PLT stub must be 16-byte aligned");
+    let stub_off = usize::try_from(exit_stub - laid.text_at).unwrap();
+    assert_eq!(&laid.text[stub_off..stub_off + 2], &[0xFF, 0x25], "x86-64 PLT stub must be jmp [rip+disp32]");
+    let exit_got = rip_target(exit_stub + 2);
+    let exit_idx = laid.imports.iter().position(|it| it.name == "exit").unwrap();
+    assert_eq!(exit_got, laid.got_at + 8 * u64::try_from(exit_idx).unwrap());
+
+    // Full ELF64 export: determinism across repeat + reversed input order.
+    let fs = [
+        Function02 { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized },
+        Function02 { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
+        Function02 { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Tier::Optimized },
+    ];
+    let fs_rev = [fs[2], fs[1], fs[0]];
+    let prog = ProgramIn02 {
+        name: "tiny_x64",
+        functions: &fs,
+        data: &data,
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+    };
+    let prog_rev = ProgramIn02 { functions: &fs_rev, ..prog };
+    let mut out1 = Vec::new_in(alloc);
+    let mut out2 = Vec::new_in(alloc);
+    let mut out3 = Vec::new_in(alloc);
+    let summary = export_optimized(&prog, Platform::LinuxX86_64, &mut out1, alloc).unwrap();
+    export_optimized(&prog, Platform::LinuxX86_64, &mut out2, alloc).unwrap();
+    export_optimized(&prog_rev, Platform::LinuxX86_64, &mut out3, alloc).unwrap();
+    assert_eq!(out1.as_slice(), out2.as_slice(), "x86-64 ELF export must be deterministic");
+    assert_eq!(out1.as_slice(), out3.as_slice(), "x86-64 ELF export must be order-independent");
+    assert_eq!(summary.platform, Platform::LinuxX86_64);
+
+    let facts = check::elf_x86_64(&out1).expect("valid EM_X86_64 ELF64");
+    assert_eq!(facts.machine, elf::EM_X86_64);
+    assert_eq!(facts.relative, 1, "1 R_X86_64_RELATIVE for vtable->helper");
+    assert_eq!(facts.binds, 4, "4 binds: 3 R_X86_64_GLOB_DAT (__libc_start_main, exit, stdout) + 1 R_X86_64_64 (vtable->stdout)");
+
+    // Exercise RustMain, LangStart, and Variant II PT_TLS + tls_init on x86-64.
+    let mut ls = Emitted::new_in(alloc);
+    ls.code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+    let ls_rec = sealed(ls);
+    let mut ender = Emitted::new_in(alloc);
+    ender.code.extend_from_slice(&[0xC3]);
+    let ender_rec = sealed(ender);
+    let tls_fs = [
+        Function02 { symbol: sym("main"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
+        Function02 { symbol: sym("lang_start"), record: read(&ls_rec).unwrap(), tier: Tier::Optimized },
+        Function02 { symbol: sym("tls_ender"), record: read(&ender_rec).unwrap(), tier: Tier::Optimized },
+    ];
+    let tls_data = [Data {
+        target: Target { space: Space::Tls, symbol: sym("MY_TLS") },
+        bytes: &7u64.to_le_bytes(),
+        align: 8,
+        words: &[],
+        outside: &[],
+        place: DataPlace::Writable,
+    }];
+    let tls_rt = Some(TlsRuntime { descriptor: sym("TLS_DESC"), ender: sym("tls_ender") });
+    for entry in [
+        Entry::RustMain { main: sym("main") },
+        Entry::LangStart { lang_start: sym("lang_start"), main: sym("main") },
+    ] {
+        let mut out = Vec::new_in(alloc);
+        let p = ProgramIn02 {
+            name: "tls_x64",
+            functions: &tls_fs,
+            data: &tls_data,
+            entry,
+            panic: Panic::Abort,
+            personality: None,
+            tls: tls_rt,
+            profile: None,
+        };
+        export_optimized(&p, Platform::LinuxX86_64, &mut out, alloc).unwrap();
+        let f = check::elf_x86_64(&out).expect("valid x86-64 ELF with TLS");
+        assert_eq!(f.tls, Some((0, 8, 16)), "x86-64 PT_TLS must reserve 8-byte ROOT aligned to 16");
+    }
+}
+
+/// Planted-bug controls (Rule 53) proving `check::elf_x86_64` and `export_optimized` catch:
+/// 1. `Plant::WrongElfMachine` (`EM_AARCH64` stamped into an x86-64 ELF)
+/// 2. `Plant::WrongElfRelocArch` (AArch64 relocations inside an `EM_X86_64` `.rela.dyn`)
+/// 3. Corrupted `PT_INTERP` dynamic linker path
+/// 4. An AArch64 relocation (`Branch26`) fed into a `Platform::LinuxX86_64` export.
+#[test]
+fn x86_64_planted_bugs_are_caught_by_elf_checker() {
+    use crate::check::CheckError;
+    use crate::error::ExportError;
+    use crate::plant::{self, Plant};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut m = Emitted::new_in(alloc);
+    m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    let main_rec = sealed(m);
+    let fs = [Function02 { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized }];
+    let prog = ProgramIn02 {
+        name: "plant_x64",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+    };
+
+    // Baseline clean x86-64 ELF passes.
+    let mut clean = Vec::new_in(alloc);
+    export_optimized(&prog, Platform::LinuxX86_64, &mut clean, alloc).unwrap();
+    check::elf_x86_64(&clean).unwrap();
+
+    // Control 1: Wrong `e_machine`.
+    let mut wrong_machine = Vec::new_in(alloc);
+    plant::with(Plant::WrongElfMachine, || {
+        export_optimized(&prog, Platform::LinuxX86_64, &mut wrong_machine, alloc).unwrap();
+    });
+    assert!(check::elf_x86_64(&wrong_machine).is_err(), "WrongElfMachine must be caught by elf_x86_64");
+    assert!(check::elf(&wrong_machine).is_err(), "WrongElfMachine with x86-64 PT_INTERP/relocs must fail check::elf");
+
+    // Control 2: Wrong relocation architecture codes inside EM_X86_64.
+    let mut wrong_reloc = Vec::new_in(alloc);
+    plant::with(Plant::WrongElfRelocArch, || {
+        export_optimized(&prog, Platform::LinuxX86_64, &mut wrong_reloc, alloc).unwrap();
+    });
+    assert!(
+        matches!(check::elf_x86_64(&wrong_reloc), Err(CheckError::Field { what: "a relocation's type", .. })),
+        "WrongElfRelocArch must be caught by elf_x86_64"
+    );
+
+    // Control 3: Corrupted PT_INTERP path (swap `/lib64/ld-linux-x86-64.so.2` -> `/lib/ld-linux-aarch64.so.1`).
+    let mut bad_interp = Vec::new_in(alloc);
+    bad_interp.extend_from_slice(&clean);
+    let needle = b"/lib64/ld-linux-x86-64.so.2";
+    let at = bad_interp.windows(needle.len()).position(|w| w == needle).expect("interp in clean x86-64 ELF");
+    bad_interp[at..at + 6].copy_from_slice(b"/lib32");
+    assert!(
+        matches!(check::elf_x86_64(&bad_interp), Err(CheckError::Field { what: "PT_INTERP's dynamic linker path", .. })),
+        "corrupted PT_INTERP must be caught"
+    );
+
+    // Control 4: AArch64 `Branch26` relocation rejected on `Platform::LinuxX86_64`.
+    let mut arm_fn = Emitted::new_in(alloc);
+    code_of(&mut arm_fn, &[BL_0, RET]);
+    arm_fn.targets.push(func("main"));
+    arm_fn.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
+    let arm_rec = sealed(arm_fn);
+    let bad_fs = [Function02 { symbol: sym("main"), record: read(&arm_rec).unwrap(), tier: Tier::Optimized }];
+    let bad_prog = ProgramIn02 { functions: &bad_fs, ..prog };
+    let mut out = Vec::new_in(alloc);
+    assert!(matches!(export_optimized(&bad_prog, Platform::LinuxX86_64, &mut out, alloc), Err(ExportError::Place(_))));
+}
+
+/// Writes a Linux x86-64 native shared object (`.so`) via `native_so::write`, verifies `EM_X86_64`
+/// (62), `R_X86_64_RELATIVE` (8), `R_X86_64_GLOB_DAT` (6), `R_X86_64_64` (1), `R_X86_64_TPOFF64` (18),
+/// and round-trips its BNL2 descriptor via `blaze_native::descriptor::read(..., Platform::LinuxX86_64)`.
+#[test]
+fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
+    use blaze_native::Platform as NativePlatform;
+    use blaze_native::descriptor::{self, Descriptor, MAGIC};
+    use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
+    use blaze_native::layout::Layout;
+    use crate::{elf, native_so};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let page = Layout::LINUX_X86_64.page; // 0x1000
+    let text_at = page; // 0x1000
+    let got_at = 2 * page; // 0x2000
+    let data_at = 3 * page; // 0x3000
+    let tdata_at = data_at + 0x40;
+    let init_end = tdata_at + 8;
+
+    let mut bytes = Vec::new_in(alloc);
+    bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
+    // Write BNL2 descriptor at `data_at`.
+    let desc = Descriptor {
+        magic: MAGIC,
+        words: 0,
+        inits: 0,
+        pointers: 0,
+        word_at: data_at + 0x30,
+        init_at: data_at + 0x30,
+        pointer_at: data_at + 0x30,
+        name_at: data_at + 48,
+    };
+    let d_off = usize::try_from(data_at - page).unwrap();
+    bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
+
+    let mut regions = Vec::new_in(alloc);
+    for r in [
+        Placed { region: Region::Text, at: text_at, len: 16, align_log2: 4 },
+        Placed { region: Region::Const, at: text_at + 16, len: 0, align_log2: 0 },
+        Placed { region: Region::EhFrame, at: text_at + 16, len: 0, align_log2: 0 },
+        Placed { region: Region::UnwindInfo, at: text_at + 16, len: 0, align_log2: 0 },
+        Placed { region: Region::Got, at: got_at, len: 24, align_log2: 3 },
+        Placed { region: Region::Data, at: data_at, len: 0x40, align_log2: 3 },
+        Placed { region: Region::Words, at: data_at + 0x40, len: 0, align_log2: 3 },
+        Placed { region: Region::Inits, at: data_at + 0x40, len: 0, align_log2: 3 },
+        Placed { region: Region::ThreadVars, at: data_at + 0x40, len: 0, align_log2: 0 },
+        Placed { region: Region::ThreadData, at: tdata_at, len: 8, align_log2: 3 },
+        Placed { region: Region::ThreadZero, at: tdata_at + 8, len: 0, align_log2: 3 },
+        Placed { region: Region::Zero, at: init_end, len: 0, align_log2: 0 },
+    ] {
+        regions.push(r);
+    }
+    let mut imports = Vec::new_in(alloc);
+    imports.push(NativeImport { name: b"puts", weak: false });
+    let mut exports = Vec::new_in(alloc);
+    exports.push((b"__blaze_native_v1".as_slice(), data_at));
+    let mut fixups = Vec::new_in(alloc);
+    fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
+    fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
+    fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
+    let mut tls = Vec::new_in(alloc);
+    tls.push(TlsReloc::TpRel { got_at: got_at + 16, offset: 0 });
+
+    let img = Image {
+        platform: NativePlatform::LinuxX86_64,
+        regions,
+        bytes,
+        file_start: page,
+        end: init_end,
+        fixups,
+        tls,
+        imports,
+        exports,
+        words: Vec::new_in(alloc),
+        inits: 0,
+        descriptor_at: data_at,
+        libraries: Vec::new_in(alloc),
+        unwind: Vec::new_in(alloc),
+        frames: Vec::new_in(alloc),
+        eh_pointers: Vec::new_in(alloc),
+    };
+
+    let mut so = Vec::new_in(alloc);
+    native_so::write(&img, "libx64test.so", &mut so, alloc).expect("x86-64 native_so::write");
+    assert_eq!(u16::from_le_bytes([so[18], so[19]]), elf::EM_X86_64, "native .so must stamp EM_X86_64");
+
+    // Round-trip BNL2 descriptor through `blaze_native::descriptor::read`.
+    let (got_desc, names) = descriptor::read(&so, NativePlatform::LinuxX86_64).expect("x86-64 descriptor::read");
+    assert_eq!(got_desc, desc);
+    assert!(names.is_empty());
+
+    // Verify `.rela.dyn` contains x86-64 relocation codes (RELATIVE=8, GLOB_DAT=6, 64=1, TPOFF64=18).
+    let shoff = usize::try_from(u64::from_le_bytes(so[40..48].try_into().unwrap())).unwrap();
+    let shnum = usize::from(u16::from_le_bytes([so[60], so[61]]));
+    let mut rel_types = Vec::new_in(alloc);
+    for s in 0..shnum {
+        let h = shoff + s * 64;
+        let kind = u32::from_le_bytes(so[h + 4..h + 8].try_into().unwrap());
+        if kind == 4 {
+            // SHT_RELA
+            let off = usize::try_from(u64::from_le_bytes(so[h + 24..h + 32].try_into().unwrap())).unwrap();
+            let sz = usize::try_from(u64::from_le_bytes(so[h + 32..h + 40].try_into().unwrap())).unwrap();
+            let mut cur = off;
+            while cur < off + sz {
+                let info = u64::from_le_bytes(so[cur + 8..cur + 16].try_into().unwrap());
+                rel_types.push(info & 0xFFFF_FFFF);
+                cur += 24;
+            }
+        }
+    }
+    assert_eq!(
+        rel_types.as_slice(),
+        &[elf::R_X86_64_RELATIVE, elf::R_X86_64_GLOB_DAT, elf::R_X86_64_TPOFF64, elf::R_X86_64_64]
+    );
 }

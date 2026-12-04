@@ -70,7 +70,7 @@ use crate::layout::{
     FixTo, Fixup, Import, InitPlan, Laid, LayoutMember, Placed, Plan, TlsPlan, bolt_order_members, check_data, find_member, lay_out_const_and_data, pad_to,
     rebase_target, target_home,
 };
-use crate::start::{main_of, start};
+use crate::start::{main_of, start, start_x86_64};
 use crate::{elf, macho};
 
 const FOLD_DOMAIN: &str = "blaze-export fold bzcode02 1";
@@ -148,6 +148,7 @@ impl LayoutMember for Member02<'_> {
     }
     fn for_each_direct_call(&self, mut f: impl FnMut(Symbol)) {
         let r = self.record;
+        let code = r.code();
         for k in 0..r.relocs() {
             let reloc = r.reloc(k);
             if reloc.in_relro || in_poll(&r, reloc.at) {
@@ -155,7 +156,9 @@ impl LayoutMember for Member02<'_> {
             }
             let is_call = match reloc.kind {
                 RelocKind::Branch26 => true,
-                RelocKind::GotPageOff12 => calls(r.code(), reloc.at),
+                RelocKind::GotPageOff12 => calls(code, reloc.at),
+                RelocKind::Pc32 => x64_is_pc32_branch(code, reloc.at),
+                RelocKind::GotPc32 => x64_is_got_branch(code, reloc.at),
                 _ => false,
             };
             if is_call
@@ -168,14 +171,17 @@ impl LayoutMember for Member02<'_> {
     }
     fn for_each_code_func_load(&self, mut f: impl FnMut(Symbol)) {
         let r = self.record;
+        let code = r.code();
         for k in 0..r.relocs() {
             let reloc = r.reloc(k);
             if reloc.in_relro || in_poll(&r, reloc.at) {
                 continue;
             }
             let is_load = match reloc.kind {
-                RelocKind::GotPageOff12 => !calls(r.code(), reloc.at),
+                RelocKind::GotPageOff12 => !calls(code, reloc.at),
                 RelocKind::Page21 => true,
+                RelocKind::Pc32 => !x64_is_pc32_branch(code, reloc.at),
+                RelocKind::GotPc32 => !x64_is_got_branch(code, reloc.at),
                 _ => false,
             };
             if is_load
@@ -313,13 +319,22 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
     }
-    let start = start(program.entry, program.tls, platform, alloc)?;
-    let mut made: AVec<'a, (Symbol, AVec<'a, u8>)> = Vec::with_capacity_in(start.records.len(), alloc);
-    for (symbol, view) in start.views() {
-        let mut bytes: AVec<'a, u8> = Vec::new_in(alloc);
-        v1_to_v2(view, &StartBound, &mut bytes, alloc).map_err(|error| ExportError::Record { symbol, error })?;
-        made.push((symbol, bytes));
-    }
+    let (made, start_entry, start_tls_init): (AVec<'a, (Symbol, AVec<'a, u8>)>, Symbol, Option<Symbol>) = match platform {
+        Platform::LinuxX86_64 => {
+            let start = start_x86_64(program.entry, program.tls, alloc)?;
+            (start.records, start.entry, start.tls_init)
+        }
+        Platform::MacosArm64 | Platform::LinuxArm64 => {
+            let start = start(program.entry, program.tls, platform, alloc)?;
+            let mut made: AVec<'a, (Symbol, AVec<'a, u8>)> = Vec::with_capacity_in(start.records.len(), alloc);
+            for (symbol, view) in start.views() {
+                let mut bytes: AVec<'a, u8> = Vec::new_in(alloc);
+                v1_to_v2(view, &StartBound, &mut bytes, alloc).map_err(|error| ExportError::Record { symbol, error })?;
+                made.push((symbol, bytes));
+            }
+            (made, start.entry, start.tls_init)
+        }
+    };
     let mut members: AVec<'_, Member02<'_>> = Vec::with_capacity_in(program.functions.len() + made.len(), alloc);
     for f in program.functions {
         members.push(Member02 { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
@@ -331,17 +346,32 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let (plan, initial_root) = match platform {
         Platform::MacosArm64 => (macho::plan(), 0u64),
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
+        Platform::LinuxX86_64 => {
+            let root_off = elf::tls_root_offset_for(elf::ElfArch::X86_64, None).map_err(ExportError::Native)?;
+            (elf::plan_x86_64(), root_off | blaze_code::tls::ROOT_OWN)
+        }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: start.tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
+    let init_plan = InitPlan { tls_init_fn: start_tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
     let rows = rows_of(&members, alloc);
     let unwinds = unwinds(&members, &rows, alloc)?;
     let room = eh_room_rows(&unwinds, program.personality, platform, alloc)?;
     let ver_tail = match platform {
         Platform::MacosArm64 => u64::try_from(crate::input::DEFAULT_PRODUCER.len() + 1).unwrap_or(u64::MAX),
-        Platform::LinuxArm64 => 0,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => 0,
     };
-    let laid = lay_out_records_with_tls(&members, program.data, start.entry, program.profile, plan, room.saturating_add(ver_tail), tls_plan, init_plan, alloc)?;
+    let laid = lay_out_records_with_tls(
+        &members,
+        program.data,
+        start_entry,
+        program.profile,
+        plan,
+        room.saturating_add(ver_tail),
+        tls_plan,
+        init_plan,
+        platform.is_x86_64(),
+        alloc,
+    )?;
     let eh = eh_sections_rows(&laid, &unwinds, program.personality, platform, alloc)?;
     let panics = match program.panic {
         Panic::Unwind => Panics::Unwind { functions: eh.functions },
@@ -351,6 +381,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let identity = match platform {
         Platform::MacosArm64 => macho::write(&laid, &eh, program.name, &seed, out, alloc)?,
         Platform::LinuxArm64 => elf::write(&laid, &eh, &seed, out, alloc)?,
+        Platform::LinuxX86_64 => elf::write_for(elf::ElfArch::X86_64, &laid, &eh, &seed, out, alloc)?,
     };
     let (mut functions, mut folded, mut fast, mut optimized, mut made_count) = (0u32, 0u32, 0u32, 0u32, 0u32);
     for p in laid.placed.iter() {
@@ -433,6 +464,32 @@ fn call_triple(r: &RecordView<'_>, k: usize) -> bool {
     ldr & LDR64.0 == LDR64.1 && (ldr >> 5) & 0x1F == rd && ldr & 0x1F == rd && calls(code, off.at)
 }
 
+/// Whether an x86-64 `RelocKind::Pc32` displacement at `at` belongs to `call rel32` (`0xE8`) or
+/// `jmp rel32` (`0xE9`).
+fn x64_is_pc32_branch(code: &[u8], at: u32) -> bool {
+    let Some(prev) = at.checked_sub(1).and_then(|o| usize::try_from(o).ok()) else {
+        return false;
+    };
+    matches!(code.get(prev), Some(0xE8 | 0xE9))
+}
+
+/// Whether an x86-64 `RelocKind::GotPc32` displacement at `at` belongs to `call [rip + disp32]`
+/// (`FF 15`) or `jmp [rip + disp32]` (`FF 25`).
+fn x64_is_got_branch(code: &[u8], at: u32) -> bool {
+    let Some(prev) = at.checked_sub(2).and_then(|o| usize::try_from(o).ok()) else {
+        return false;
+    };
+    matches!(code.get(prev..prev + 2), Some([0xFF, 0x15] | [0xFF, 0x25]))
+}
+
+/// Computes `to + addend - pc` as a signed 32-bit x86-64 PC-relative displacement.
+fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, ExportError> {
+    let delta = i128::from(to) + i128::from(addend) - i128::from(pc);
+    i32::try_from(delta)
+        .map(i32::cast_unsigned)
+        .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "x86-64 pc32 (±2 GiB)" }))
+}
+
 /// `inst`, a `b` or `bl` at `pc`, made to reach `to`.
 fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
     let delta = to as i64 - pc as i64;
@@ -456,7 +513,7 @@ pub fn lay_out_records<'a, 'r>(
     tail: u64,
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
-    lay_out_records_with_tls(members, data, entry, profile, plan, tail, None, InitPlan::default(), alloc)
+    lay_out_records_with_tls(members, data, entry, profile, plan, tail, None, InitPlan::default(), plan.page == elf::PAGE_X86_64, alloc)
 }
 
 /// [`lay_out_records`] with optional Rust thread-local runtime ([`TlsPlan`]) and initializer table
@@ -471,6 +528,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
     tail: u64,
     tls_plan: Option<TlsPlan>,
     init_plan: InitPlan<'_>,
+    is_x86_64: bool,
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
     let n = members.len();
@@ -589,7 +647,8 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
     crate::layout::dedup_imports(&mut imports);
     let import_of = |symbol: Symbol| imports.binary_search_by(|it| it.symbol.cmp(&symbol)).ok();
 
-    // The stubs: one per C name some `b`/`bl` reaches, after the code, in import order.
+    // The stubs: one per C name some direct branch (`b`/`bl` on arm64, `call`/`jmp rel32` on
+    // x86-64) reaches, after the code, in import order.
     let mut stub_at: AVec<'_, u64> = Vec::from_elem_in(NO_STUB, imports.len(), alloc);
     for (pos, &i) in order.iter().enumerate() {
         if rep[pos] as usize != pos {
@@ -598,7 +657,12 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         let r = members[i as usize].record;
         for k in 0..r.relocs() {
             let reloc = r.reloc(k);
-            if reloc.kind != RelocKind::Branch26 || in_poll(&r, reloc.at) {
+            let needs_stub = match reloc.kind {
+                RelocKind::Branch26 if !is_x86_64 => true,
+                RelocKind::Pc32 if is_x86_64 && x64_is_pc32_branch(r.code(), reloc.at) => true,
+                _ => false,
+            };
+            if !needs_stub || in_poll(&r, reloc.at) {
                 continue;
             }
             if let Some(t) = named(&r, reloc.target)
@@ -615,8 +679,14 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         }
         pad_to(&mut text, plan.text_at, STUB_LEN);
         stub_at[k] = plan.text_at + text.len() as u64;
-        for inst in [STUB_ADRP_X16, STUB_LDR_X16, BR_X16, NOP] {
-            text.extend_from_slice(&inst.to_le_bytes());
+        if is_x86_64 {
+            // 16-byte x86-64 PLT stub: `jmp qword ptr [rip + disp32]` (6B) + `int3` * 10.
+            let stub_bytes: [u8; 16] = [0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+            text.extend_from_slice(&stub_bytes);
+        } else {
+            for inst in [STUB_ADRP_X16, STUB_LDR_X16, BR_X16, NOP] {
+                text.extend_from_slice(&inst.to_le_bytes());
+            }
         }
     }
     let text_end = plan.text_at + text.len() as u64;
@@ -630,17 +700,22 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         }
     };
 
-    // The stubs' GOT pairs.
+    // The stubs' GOT pairs (arm64) or RIP-relative GOT jumps (x86-64).
     for k in 0..imports.len() {
         let at = stub_at[k];
         if at == NO_STUB {
             continue;
         }
-        let word = regions.got_at + 8 * k as u64;
+        let word = regions.got_at + 8 * u64::try_from(k).unwrap_or(u64::MAX);
         let x = at - plan.text_at;
         let stub = imports[k].symbol;
-        write32(&mut text, x, adrp(STUB_ADRP_X16, at, word, stub)?);
-        write32(&mut text, x + 4, ldr_lo12(STUB_LDR_X16, word));
+        if is_x86_64 {
+            let disp = x64_disp32(at + 6, word, 0, stub)?;
+            write32(&mut text, x + 2, disp);
+        } else {
+            write32(&mut text, x, adrp(STUB_ADRP_X16, at, word, stub)?);
+            write32(&mut text, x + 4, ldr_lo12(STUB_LDR_X16, word));
+        }
     }
 
     // Every word the loader fixes: the GOT's first, then the relocations' and words' of each
@@ -712,6 +787,19 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
             let pc = at_home + u64::from(reloc.at);
             let x = pc - plan.text_at;
             match reloc.kind {
+                RelocKind::Branch26
+                | RelocKind::Page21
+                | RelocKind::PageOff12 { .. }
+                | RelocKind::GotPage21
+                | RelocKind::GotPageOff12
+                    if is_x86_64 =>
+                {
+                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                        symbol,
+                        at: u64::from(reloc.at),
+                        want: "x86-64 relocation (Pc32 or GotPc32; arm64 relocations are refused in an x86-64 export)",
+                    })));
+                }
                 RelocKind::Branch26 => {
                     let inst = expect(&text, x, B_OR_BL, symbol, "b or bl")?;
                     let to = match named(&r, reloc.target) {
@@ -808,12 +896,107 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                         }
                     }
                 }
-                RelocKind::Pc32 | RelocKind::GotPc32 => {
-                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                        symbol,
-                        at: u64::from(reloc.at),
-                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
-                    })));
+                RelocKind::Pc32 => {
+                    if !is_x86_64 {
+                        return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                            symbol,
+                            at: u64::from(reloc.at),
+                            want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                        })));
+                    }
+                    let disp = match named(&r, reloc.target) {
+                        Some(t) if t.space.is_outside() => {
+                            if !x64_is_pc32_branch(r.code(), reloc.at) {
+                                return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                            }
+                            let stub = match import_of(t.symbol) {
+                                Some(index) if stub_at[index] != NO_STUB => stub_at[index],
+                                _ => unreachable!("every outside target a pc32 branch reaches was given a stub above"),
+                            };
+                            x64_disp32(pc, stub, reloc.addend, symbol)?
+                        }
+                        _ => {
+                            if x64_is_pc32_branch(r.code(), reloc.at)
+                                && (reloc.target == OWN_RELRO
+                                    || named(&r, reloc.target).is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
+                            {
+                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                            }
+                            // `address()` already includes `reloc.addend` (e.g. `-4`).
+                            let to = address(reloc, &regions)?;
+                            x64_disp32(pc, to, 0, symbol)?
+                        }
+                    };
+                    write32(&mut text, x, disp);
+                }
+                RelocKind::GotPc32 => {
+                    if !is_x86_64 {
+                        return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                            symbol,
+                            at: u64::from(reloc.at),
+                            want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                        })));
+                    }
+                    let target_idx = usize::try_from(reloc.target).unwrap_or(usize::MAX);
+                    let t = r.target(target_idx);
+                    let x_idx = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 text offset", len: x })?;
+                    match t.space {
+                        Space::Outside | Space::WeakOutside => {
+                            let disp = x64_disp32(pc, word_of(t.symbol), reloc.addend, symbol)?;
+                            write32(&mut text, x, disp);
+                        }
+                        Space::Tls => {
+                            if x64_is_got_branch(r.code(), reloc.at) {
+                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                            }
+                            let Some(index) = regions.tls_index_of(t.symbol) else {
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            let word = regions.tls_indices_at + 8 * u64::from(index);
+                            let disp = x64_disp32(pc, word, reloc.addend, symbol)?;
+                            write32(&mut text, x, disp);
+                        }
+                        Space::Func | Space::Static | Space::Vtable => {
+                            let Some(to) = target_home(members, &by_symbol, &home, data, &by_target, &regions.data_home, regions.tls_desc, t) else {
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            // Relax x86-64 `GOTPCRELX` to direct PC-relative instructions in place:
+                            // - `call [rip+disp32]` (`FF 15`) -> `nop; call rel32` (`90 E8`)
+                            // - `jmp  [rip+disp32]` (`FF 25`) -> `nop; jmp  rel32` (`90 E9`)
+                            // - `mov  r64, [rip+disp32]` (`48/4C 8B modrm`) -> `lea r64, [rip+disp32]` (`48/4C 8D modrm`)
+                            if x_idx >= 2 && text.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x15][..]) {
+                                if t.space != Space::Func {
+                                    return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                }
+                                text[x_idx - 2] = 0x90;
+                                text[x_idx - 1] = 0xE8;
+                                let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                write32(&mut text, x, disp);
+                            } else if x_idx >= 2 && text.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x25][..]) {
+                                if t.space != Space::Func {
+                                    return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                }
+                                text[x_idx - 2] = 0x90;
+                                text[x_idx - 1] = 0xE9;
+                                let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                write32(&mut text, x, disp);
+                            } else if x_idx >= 3
+                                && text.get(x_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
+                                && text.get(x_idx - 2) == Some(&0x8B)
+                                && text.get(x_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
+                            {
+                                text[x_idx - 2] = 0x8D;
+                                let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                write32(&mut text, x, disp);
+                            } else {
+                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                    symbol,
+                                    at: u64::from(reloc.at),
+                                    want: "x86-64 GOTPCRELX call/jmp/mov [rip + disp32]",
+                                })));
+                            }
+                        }
+                    }
                 }
                 RelocKind::Abs64 => unreachable!("Abs64 was completed above"),
             }

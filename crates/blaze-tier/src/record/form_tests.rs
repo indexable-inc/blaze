@@ -437,3 +437,25 @@ fn weak_outside_round_trips_through_bzcode10_and_from_v1() {
     bad.words.push(Word { at: 0, target: 0, addend: 4 });
     assert_eq!(seal(bad).err(), Some(FormError::OutsideAddend { at: 0 }));
 }
+
+#[test]
+fn x86_64_pc32_and_got_pc32_require_minus_four_addend_for_imports_and_outside() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let sym = Symbol::of_name("puts");
+    let make = |kind: RelocKind, addend: i64| {
+        let mut e = Emitted::new_in(alloc);
+        e.code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0, 0xC3]);
+        e.targets.push(Target { space: Space::Outside, symbol: sym });
+        e.text.extend_from_slice(b"puts");
+        e.names.push((sym, 0, 4));
+        e.relocs.push(Reloc { at: 2, in_relro: false, kind, target: 0, addend });
+        seal(e)
+    };
+
+    assert!(make(RelocKind::GotPc32, -4).is_ok(), "GotPc32 with ELF -4 next-RIP addend must seal");
+    assert!(make(RelocKind::Pc32, -4).is_ok(), "outside Pc32 with ELF -4 next-RIP addend must seal");
+    assert_eq!(make(RelocKind::GotPc32, 0).err(), Some(FormError::RelocImport { at: 2 }));
+    assert_eq!(make(RelocKind::GotPc32, 4).err(), Some(FormError::RelocImport { at: 2 }));
+    assert_eq!(make(RelocKind::Pc32, 0).err(), Some(FormError::OutsideAddend { at: 2 }));
+    assert_eq!(make(RelocKind::Pc32, 4).err(), Some(FormError::OutsideAddend { at: 2 }));
+}

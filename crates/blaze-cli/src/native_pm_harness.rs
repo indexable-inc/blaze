@@ -906,7 +906,7 @@ mod tests {
                     assert_ne!(slot0, slot2);
                     assert_ne!(slot0, slot3);
                 }
-                Platform::LinuxArm64 => {
+                Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                     let elf = blaze_export::check::elf(out.as_slice()).expect("valid elf");
                     let (init_vaddr, init_sz) = elf.init_array.expect("ELF DT_INIT_ARRAY present");
                     assert_eq!(init_sz, 32, "4 init pointers (bootstrap + 3 user inits) in ELF DT_INIT_ARRAY");

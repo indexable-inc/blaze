@@ -116,6 +116,7 @@ pub fn ingest_object_planted<'a, P: Planted<OptPlant>>(
     let platform = match (machine.arch, machine.os) {
         (Arch::Arm64, Os::MacOs) => Platform::MacosArm64,
         (Arch::Arm64, Os::Linux) => Platform::LinuxArm64,
+        (Arch::X86_64, Os::Linux) => Platform::LinuxX86_64,
         _ => return Err(IngestError::UnsupportedMachine(machine)),
     };
 
@@ -491,6 +492,8 @@ fn map_code_reloc_kind(kind: ObjRelocKind, at: u32) -> Result<RelocKind, IngestE
         ObjRelocKind::PageOff12 { scale_log2 } => Ok(RelocKind::PageOff12 { scale: scale_log2 }),
         ObjRelocKind::GotPage21 => Ok(RelocKind::GotPage21),
         ObjRelocKind::GotPageOff12 => Ok(RelocKind::GotPageOff12),
+        ObjRelocKind::Plt32 | ObjRelocKind::Rel32 => Ok(RelocKind::Pc32),
+        ObjRelocKind::GotPcRel32 => Ok(RelocKind::GotPc32),
         other => Err(IngestError::UnsupportedReloc { kind: other, at }),
     }
 }
