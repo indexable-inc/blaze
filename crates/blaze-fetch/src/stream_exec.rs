@@ -384,6 +384,8 @@ pub enum StreamAction {
     BanPeer { peer: PeerId, reason: BanReason },
     /// Advertise a newly BLAKE3+Merkle-verified chunk for immediate LAN/swarm P2P seeding (Rule 100).
     AdvertiseLocalChunk { digest: [u8; 32], chunk_id: u32 },
+    /// Proactively cancel an in-flight losing or stalled chunk transfer on `source`.
+    CancelTransfer { source: ChunkSource, chunk_id: u32 },
 }
 
 impl Show for StreamAction {
@@ -430,6 +432,9 @@ impl Show for StreamAction {
             }
             StreamAction::AdvertiseLocalChunk { chunk_id, .. } => {
                 out.str("AdvertiseLocalChunk(chunk=").int(chunk_id).str(")");
+            }
+            StreamAction::CancelTransfer { source, chunk_id } => {
+                out.str("CancelTransfer(src=").show(&source).str(", chunk=").int(chunk_id).str(")");
             }
         }
     }
@@ -2702,6 +2707,445 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StreamExecMac
     }
 }
 
+/// Wire magic identifying a `BZBT01` single-flight framed boot stream (`.bzst01.boot`).
+pub const BOOT_STREAM_MAGIC: [u8; 6] = *b"BZBT01";
+
+/// Sentinel `chunk_id` terminating a `BZBT01` framed boot stream.
+pub const BOOT_STREAM_EOF_CHUNK_ID: u32 = u32::MAX;
+
+/// Maximum `bzst01.hdr` byte length allowed inside a `BZBT01` boot stream (16 MiB, Rule 18).
+pub const MAX_BOOT_HEADER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum GitHub OIDC SLSA attestation JSON byte length inside a `BZBT01` boot stream (512 KiB).
+pub const MAX_BOOT_ATTESTATION_BYTES: usize = 512 * 1024;
+
+/// Maximum serialized [`MerkleProof`] byte length (`9 + 32 * MAX_MERKLE_DEPTH`).
+pub const MAX_BOOT_PROOF_BYTES: usize = 9 + 32 * MAX_MERKLE_DEPTH;
+
+/// Maximum single chunk payload length inside a `BZBT01` boot stream (16 MiB, Rule 18).
+pub const MAX_BOOT_CHUNK_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Compaction threshold for [`BootStreamDecoder`]'s sliding buffer so streaming stays O(1 chunk).
+const BOOT_DECODER_COMPACT_THRESHOLD: usize = 64 * 1024;
+
+/// Encodes a [`MerkleProof`] into canonical little-endian bytes:
+/// `leaf_index(u32_le) | leaf_count(u32_le) | depth(u8) | siblings[0..depth]`.
+pub fn encode_merkle_proof<'id, A: Allocator>(
+    proof: &MerkleProof,
+    out: &mut UnmanagedVec<'id, u8>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<u32, StreamExecError> {
+    let depth = proof.depth();
+    if depth > MAX_MERKLE_DEPTH {
+        return Err(StreamExecError::InvalidHeader);
+    }
+    let byte_len = 9usize.saturating_add(depth.saturating_mul(32));
+    let len_u32 = u32::try_from(byte_len).map_err(|_| StreamExecError::InvalidHeader)?;
+    out.try_extend_from_slice(alloc, &proof.leaf_index.to_le_bytes())
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &proof.leaf_count.to_le_bytes())
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    out.try_push(alloc, proof.depth)
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    for sib in proof.siblings() {
+        out.try_extend_from_slice(alloc, sib)
+            .map_err(|_| StreamExecError::AllocFailure)?;
+    }
+    Ok(len_u32)
+}
+
+/// Decodes canonical [`MerkleProof`] bytes produced by [`encode_merkle_proof`].
+pub fn decode_merkle_proof(bytes: &[u8]) -> Result<MerkleProof, StreamExecError> {
+    if bytes.len() < 9 || bytes.len() > MAX_BOOT_PROOF_BYTES {
+        return Err(StreamExecError::InvalidHeader);
+    }
+    let leaf_index = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let leaf_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let depth_u8 = bytes[8];
+    let depth = usize::from(depth_u8);
+    if depth > MAX_MERKLE_DEPTH {
+        return Err(StreamExecError::InvalidHeader);
+    }
+    let expected_len = 9usize.saturating_add(depth.saturating_mul(32));
+    if bytes.len() != expected_len {
+        return Err(StreamExecError::InvalidHeader);
+    }
+    let mut siblings = [[0u8; 32]; MAX_MERKLE_DEPTH];
+    let mut i = 0usize;
+    while i < depth {
+        let start = 9usize.saturating_add(i.saturating_mul(32));
+        let end = start.saturating_add(32);
+        let Some(slice) = bytes.get(start..end) else {
+            return Err(StreamExecError::InvalidHeader);
+        };
+        siblings[i].copy_from_slice(slice);
+        i += 1;
+    }
+    Ok(MerkleProof { leaf_index, leaf_count, depth: depth_u8, siblings })
+}
+
+/// Encodes a packed [`StreamBundle`] + optional GitHub OIDC SLSA attestation JSON into a single
+/// canonical `BZBT01` framed boot stream (`StartupSpine -> HotCore -> ColdTail -> u32::MAX`)
+/// suitable for 0-RTT HTTP/3 streaming (`GET /v1/stream/{owner}/{repo}/{bin}-{target}.bzst01.boot`).
+pub fn encode_boot_stream<'id, A: Allocator>(
+    bundle: &StreamBundle<'_>,
+    attestation_json: &[u8],
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedVec<'id, u8>, StreamExecError> {
+    let hdr = bundle.header_bytes();
+    if hdr.len() > MAX_BOOT_HEADER_BYTES || attestation_json.len() > MAX_BOOT_ATTESTATION_BYTES {
+        return Err(StreamExecError::InvalidHeader);
+    }
+    let hdr_len = u32::try_from(hdr.len()).map_err(|_| StreamExecError::InvalidHeader)?;
+    let att_len =
+        u32::try_from(attestation_json.len()).map_err(|_| StreamExecError::InvalidHeader)?;
+
+    let mut out = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(
+            alloc,
+            14usize
+                .saturating_add(hdr.len())
+                .saturating_add(attestation_json.len())
+                .saturating_add(bundle.payload_bytes().len()),
+        )
+        .map_err(|_| StreamExecError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+
+    out.try_extend_from_slice(alloc, &BOOT_STREAM_MAGIC)
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &hdr_len.to_le_bytes())
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, hdr)
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &att_len.to_le_bytes())
+        .map_err(|_| StreamExecError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, attestation_json)
+        .map_err(|_| StreamExecError::AllocFailure)?;
+
+    let mut proof_scratch = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, MAX_BOOT_PROOF_BYTES)
+            .map_err(|_| StreamExecError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+
+    // `bundle.chunks()` is already canonically ordered StartupSpine -> HotCore -> ColdTail.
+    for desc in bundle.chunks() {
+        if desc.chunk_id == BOOT_STREAM_EOF_CHUNK_ID {
+            return Err(StreamExecError::InvalidHeader);
+        }
+        let Some(proof) = bundle.proof(desc.chunk_id) else {
+            return Err(StreamExecError::InvalidHeader);
+        };
+        let Some(payload) = bundle.chunk_bytes(desc.chunk_id) else {
+            return Err(StreamExecError::InvalidHeader);
+        };
+        if payload.len() > MAX_BOOT_CHUNK_PAYLOAD_BYTES {
+            return Err(StreamExecError::InvalidHeader);
+        }
+        let payload_len =
+            u32::try_from(payload.len()).map_err(|_| StreamExecError::InvalidHeader)?;
+
+        proof_scratch.clear();
+        let proof_len = encode_merkle_proof(proof, &mut proof_scratch, alloc)?;
+
+        out.try_extend_from_slice(alloc, &desc.chunk_id.to_le_bytes())
+            .map_err(|_| StreamExecError::AllocFailure)?;
+        out.try_extend_from_slice(alloc, &proof_len.to_le_bytes())
+            .map_err(|_| StreamExecError::AllocFailure)?;
+        out.try_extend_from_slice(alloc, proof_scratch.as_slice())
+            .map_err(|_| StreamExecError::AllocFailure)?;
+        out.try_extend_from_slice(alloc, &payload_len.to_le_bytes())
+            .map_err(|_| StreamExecError::AllocFailure)?;
+        out.try_extend_from_slice(alloc, payload)
+            .map_err(|_| StreamExecError::AllocFailure)?;
+    }
+
+    out.try_extend_from_slice(alloc, &BOOT_STREAM_EOF_CHUNK_ID.to_le_bytes())
+        .map_err(|_| StreamExecError::AllocFailure)?;
+
+    Ok(LinearGuard::dismiss(out))
+}
+
+/// Zero-copy incremental event yielded by [`BootStreamDecoder::next_event`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BootStreamEvent<'a> {
+    /// Preamble completed: raw `BZST01` header + GitHub OIDC SLSA attestation JSON ready for
+    /// Rule-74 verification BEFORE any chunk is accepted.
+    HeaderAndAttestation {
+        header_bytes: &'a [u8],
+        attestation_json: &'a [u8],
+    },
+    /// One framed chunk + its [`MerkleProof`] arrived from the stream (ready for immediate
+    /// BLAKE3 + Merkle verification and `LaunchMainNow` pipelining!).
+    Chunk {
+        chunk_id: u32,
+        proof: MerkleProof,
+        payload: &'a [u8],
+    },
+    /// Stream reached the canonical `u32::MAX` terminator cleanly.
+    EndOfStream,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootDecodeStage {
+    NeedPreamble,
+    NeedHeaderAndAttLen { hdr_len: usize },
+    NeedAttestation { hdr_len: usize, att_len: usize },
+    NeedFrameChunkId,
+    NeedProofLen { chunk_id: u32 },
+    NeedProofAndPayloadLen { chunk_id: u32, proof_len: usize },
+    NeedPayload { chunk_id: u32, proof: MerkleProof, payload_len: usize },
+    Finished,
+    Failed,
+}
+
+/// Incremental sans-IO `BZBT01` framed boot stream decoder (Rule 100: zero full-buffer barrier!).
+///
+/// Feed arbitrary network read slices (from 1 byte up to full TCP/QUIC segments) via
+/// [`BootStreamDecoder::push_bytes`] and drain ready [`BootStreamEvent`] frames immediately via
+/// [`BootStreamDecoder::next_event`].
+#[blaze::linear]
+pub struct BootStreamDecoder<'id> {
+    buf: UnmanagedVec<'id, u8>,
+    cursor: usize,
+    stage: BootDecodeStage,
+}
+
+impl<'id> Default for BootStreamDecoder<'id> {
+    #[inline]
+    fn default() -> BootStreamDecoder<'id> {
+        BootStreamDecoder::new()
+    }
+}
+
+impl<'id> BootStreamDecoder<'id> {
+    /// Creates a fresh incremental `BZBT01` decoder.
+    pub fn new() -> BootStreamDecoder<'id> {
+        BootStreamDecoder {
+            buf: UnmanagedVec::new(),
+            cursor: 0,
+            stage: BootDecodeStage::NeedPreamble,
+        }
+    }
+
+    #[inline]
+    pub const fn is_finished(&self) -> bool {
+        matches!(self.stage, BootDecodeStage::Finished)
+    }
+
+    #[inline]
+    pub const fn has_failed(&self) -> bool {
+        matches!(self.stage, BootDecodeStage::Failed)
+    }
+
+    /// Appends arbitrary network bytes into the decoder without waiting for stream EOF.
+    pub fn push_bytes<A: Allocator>(
+        &mut self,
+        incoming: &[u8],
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), StreamExecError> {
+        if matches!(self.stage, BootDecodeStage::Failed) {
+            return Err(StreamExecError::InvalidHeader);
+        }
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        self.compact_if_needed();
+        self.buf
+            .try_extend_from_slice(alloc, incoming)
+            .map_err(|_| StreamExecError::AllocFailure)
+    }
+
+    /// Advances the decoder by at most one complete frame, returning `Ok(None)` when more network
+    /// bytes are needed (zero-copy slice directly over the decoder's sliding buffer).
+    pub fn next_event(&mut self) -> Result<Option<BootStreamEvent<'_>>, StreamExecError> {
+        self.compact_if_needed();
+        loop {
+            let avail = self.buf.len().saturating_sub(self.cursor);
+            match self.stage {
+                BootDecodeStage::Finished => return Ok(None),
+                BootDecodeStage::Failed => return Err(StreamExecError::InvalidHeader),
+                BootDecodeStage::NeedPreamble => {
+                    if avail < 10 {
+                        return Ok(None);
+                    }
+                    let slice = self.buf.as_slice();
+                    let start = self.cursor;
+                    if slice.get(start..start + 6) != Some(&BOOT_STREAM_MAGIC[..]) {
+                        self.stage = BootDecodeStage::Failed;
+                        return Err(StreamExecError::InvalidHeader);
+                    }
+                    let hdr_len_u32 = u32::from_le_bytes([
+                        slice[start + 6],
+                        slice[start + 7],
+                        slice[start + 8],
+                        slice[start + 9],
+                    ]);
+                    let hdr_len = usize::try_from(hdr_len_u32).unwrap_or(usize::MAX);
+                    if hdr_len == 0 || hdr_len > MAX_BOOT_HEADER_BYTES {
+                        self.stage = BootDecodeStage::Failed;
+                        return Err(StreamExecError::InvalidHeader);
+                    }
+                    self.cursor = start + 10;
+                    self.stage = BootDecodeStage::NeedHeaderAndAttLen { hdr_len };
+                }
+                BootDecodeStage::NeedHeaderAndAttLen { hdr_len } => {
+                    let needed = hdr_len.saturating_add(4);
+                    if avail < needed {
+                        return Ok(None);
+                    }
+                    let slice = self.buf.as_slice();
+                    let att_pos = self.cursor.saturating_add(hdr_len);
+                    let att_len_u32 = u32::from_le_bytes([
+                        slice[att_pos],
+                        slice[att_pos + 1],
+                        slice[att_pos + 2],
+                        slice[att_pos + 3],
+                    ]);
+                    let att_len = usize::try_from(att_len_u32).unwrap_or(usize::MAX);
+                    if att_len > MAX_BOOT_ATTESTATION_BYTES {
+                        self.stage = BootDecodeStage::Failed;
+                        return Err(StreamExecError::InvalidHeader);
+                    }
+                    self.stage = BootDecodeStage::NeedAttestation { hdr_len, att_len };
+                }
+                BootDecodeStage::NeedAttestation { hdr_len, att_len } => {
+                    let needed = hdr_len.saturating_add(4).saturating_add(att_len);
+                    if avail < needed {
+                        return Ok(None);
+                    }
+                    let hdr_start = self.cursor;
+                    let hdr_end = hdr_start.saturating_add(hdr_len);
+                    let att_start = hdr_end.saturating_add(4);
+                    let att_end = att_start.saturating_add(att_len);
+                    self.cursor = att_end;
+                    self.stage = BootDecodeStage::NeedFrameChunkId;
+                    let slice = self.buf.as_slice();
+                    return Ok(Some(BootStreamEvent::HeaderAndAttestation {
+                        header_bytes: &slice[hdr_start..hdr_end],
+                        attestation_json: &slice[att_start..att_end],
+                    }));
+                }
+                BootDecodeStage::NeedFrameChunkId => {
+                    if avail < 4 {
+                        return Ok(None);
+                    }
+                    let slice = self.buf.as_slice();
+                    let start = self.cursor;
+                    let chunk_id = u32::from_le_bytes([
+                        slice[start],
+                        slice[start + 1],
+                        slice[start + 2],
+                        slice[start + 3],
+                    ]);
+                    self.cursor = start + 4;
+                    if chunk_id == BOOT_STREAM_EOF_CHUNK_ID {
+                        self.stage = BootDecodeStage::Finished;
+                        return Ok(Some(BootStreamEvent::EndOfStream));
+                    }
+                    self.stage = BootDecodeStage::NeedProofLen { chunk_id };
+                }
+                BootDecodeStage::NeedProofLen { chunk_id } => {
+                    if avail < 4 {
+                        return Ok(None);
+                    }
+                    let slice = self.buf.as_slice();
+                    let start = self.cursor;
+                    let proof_len_u32 = u32::from_le_bytes([
+                        slice[start],
+                        slice[start + 1],
+                        slice[start + 2],
+                        slice[start + 3],
+                    ]);
+                    let proof_len = usize::try_from(proof_len_u32).unwrap_or(usize::MAX);
+                    if proof_len < 9 || proof_len > MAX_BOOT_PROOF_BYTES {
+                        self.stage = BootDecodeStage::Failed;
+                        return Err(StreamExecError::InvalidHeader);
+                    }
+                    self.cursor = start + 4;
+                    self.stage = BootDecodeStage::NeedProofAndPayloadLen { chunk_id, proof_len };
+                }
+                BootDecodeStage::NeedProofAndPayloadLen { chunk_id, proof_len } => {
+                    let needed = proof_len.saturating_add(4);
+                    if avail < needed {
+                        return Ok(None);
+                    }
+                    let start = self.cursor;
+                    let proof_end = start.saturating_add(proof_len);
+                    let slice = self.buf.as_slice();
+                    let proof = match decode_merkle_proof(&slice[start..proof_end]) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.stage = BootDecodeStage::Failed;
+                            return Err(e);
+                        }
+                    };
+                    let payload_len_u32 = u32::from_le_bytes([
+                        slice[proof_end],
+                        slice[proof_end + 1],
+                        slice[proof_end + 2],
+                        slice[proof_end + 3],
+                    ]);
+                    let payload_len = usize::try_from(payload_len_u32).unwrap_or(usize::MAX);
+                    if payload_len > MAX_BOOT_CHUNK_PAYLOAD_BYTES {
+                        self.stage = BootDecodeStage::Failed;
+                        return Err(StreamExecError::InvalidHeader);
+                    }
+                    self.cursor = proof_end + 4;
+                    self.stage = BootDecodeStage::NeedPayload { chunk_id, proof, payload_len };
+                }
+                BootDecodeStage::NeedPayload { chunk_id, proof, payload_len } => {
+                    if avail < payload_len {
+                        return Ok(None);
+                    }
+                    let start = self.cursor;
+                    let end = start.saturating_add(payload_len);
+                    self.cursor = end;
+                    self.stage = BootDecodeStage::NeedFrameChunkId;
+                    let slice = self.buf.as_slice();
+                    return Ok(Some(BootStreamEvent::Chunk {
+                        chunk_id,
+                        proof,
+                        payload: &slice[start..end],
+                    }));
+                }
+            }
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let len = self.buf.len();
+        if self.cursor >= len {
+            self.buf.clear();
+            self.cursor = 0;
+            return;
+        }
+        if self.cursor >= BOOT_DECODER_COMPACT_THRESHOLD {
+            let rem = len - self.cursor;
+            self.buf.as_mut_slice().copy_within(self.cursor..len, 0);
+            self.buf.truncate(rem);
+            self.cursor = 0;
+        }
+    }
+
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.buf.free(alloc);
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BootStreamDecoder<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
@@ -4252,5 +4696,124 @@ mod tests {
             "unattested BZST01 header was accepted",
             run_stream_exec_dst_tagged,
         );
+    }
+
+    #[test]
+    fn bzbt01_single_flight_incremental_decode_launches_before_eof_and_refuses_bad_magic() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let s0 = make_slot_bytes(71, 0, 64);
+            let s1 = make_slot_bytes(71, 1, 64);
+            let s2 = make_slot_bytes(71, 2, 64);
+            let s3 = make_slot_bytes(71, 3, 64);
+            let payloads = [
+                SlotPayload { slot_id: 0, bytes: s0.as_slice(), shared_dep: false },
+                SlotPayload { slot_id: 1, bytes: s1.as_slice(), shared_dep: false },
+                SlotPayload { slot_id: 2, bytes: s2.as_slice(), shared_dep: false },
+                SlotPayload { slot_id: 3, bytes: s3.as_slice(), shared_dep: false },
+            ];
+            let bundle = LinearGuard::new(
+                must_ok(
+                    pack_stream_bundle_with_chunk_size(
+                        "boot-pkg",
+                        "boot-bin",
+                        TEST_TARGET,
+                        &payloads,
+                        &[0],
+                        &[PgoSlotWeight { slot_id: 1, weight: 800 }],
+                        cap_digest(71),
+                        att_digest(71),
+                        64,
+                        &alloc,
+                    ),
+                    "pack",
+                ),
+                |b| b.free(&alloc),
+            );
+            let att_json = br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#;
+            let wire = LinearGuard::new(
+                must_ok(encode_boot_stream(&bundle, att_json, &alloc), "encode bzbt01"),
+                |v| v.free(&alloc),
+            );
+            assert!(wire.as_slice().starts_with(&BOOT_STREAM_MAGIC));
+
+            // Feed 17 bytes at a time (arbitrary TCP/QUIC packet boundaries) with zero full-buffer barrier!
+            let mut dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(&alloc));
+            let mut machine_guard = LinearGuard::new(None::<StreamExecMachine<'_>>, |opt| {
+                if let Some(m) = opt {
+                    m.free(&alloc);
+                }
+            });
+            let mut actions = LinearGuard::new(
+                UnmanagedVec::new(),
+                |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+            );
+            let mut launched_at_byte: Option<usize> = None;
+            let mut chunks_seen = 0usize;
+            let mut saw_eof = false;
+
+            let mut off = 0usize;
+            while off < wire.len() {
+                let end = (off + 17).min(wire.len());
+                must_ok(dec.push_bytes(&wire.as_slice()[off..end], &alloc), "push slice");
+                off = end;
+                while let Some(ev) = must_ok(dec.next_event(), "next_event") {
+                    match ev {
+                        BootStreamEvent::HeaderAndAttestation { header_bytes, attestation_json } => {
+                            assert!(attestation_json == att_json);
+                            let verified = must_ok(
+                                verify_stream_header(header_bytes, true, &alloc),
+                                "verify bzst01 header",
+                            );
+                            let started = must_ok(
+                                StreamExecMachine::start(verified, |_| false, &alloc),
+                                "start machine",
+                            );
+                            let StartOutcome { machine, actions: start_acts, .. } = started;
+                            start_acts.free(&alloc);
+                            if let Some(old) =
+                                blaze_own::replace_linear(&mut *machine_guard, Some(machine))
+                            {
+                                old.free(&alloc);
+                            }
+                        }
+                        BootStreamEvent::Chunk { chunk_id, proof, payload } => {
+                            chunks_seen += 1;
+                            let Some(m) = machine_guard.as_mut() else {
+                                panic!("chunk arrived before header");
+                            };
+                            actions.clear();
+                            must_ok(
+                                m.on_chunk_received(chunk_id, payload, &proof, &mut actions, &alloc),
+                                "verify chunk",
+                            );
+                            if launched_at_byte.is_none() && m.is_launched() {
+                                launched_at_byte = Some(off);
+                            }
+                        }
+                        BootStreamEvent::EndOfStream => {
+                            saw_eof = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_eof);
+            assert!(dec.is_finished());
+            assert!(chunks_seen == 4);
+            // Launched IMMEDIATELY after StartupSpine chunk 0, well before full stream arrived!
+            let Some(launch_byte) = launched_at_byte else {
+                panic!("expected LaunchMainNow");
+            };
+            assert!(launch_byte < wire.len());
+            assert!(machine_guard.as_ref().is_some_and(StreamExecMachine::is_complete));
+
+            // Bad magic MUST fail immediately.
+            let mut bad_dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(&alloc));
+            must_ok(bad_dec.push_bytes(b"BADMAG\x01\x00\x00\x00", &alloc), "push bad");
+            let _ = must_err(bad_dec.next_event(), "bad magic must fail");
+            assert!(bad_dec.has_failed());
+        });
+        counting.assert_empty();
     }
 }

@@ -30,7 +30,7 @@ use blaze_fetch::remote_cas::{
     PushEnqueueOutcome, RecordNamespace, RemoteCasAction, RemoteCasError, RemoteCasStats,
     RemoteCasSync, RemoteCasSyncConfig, VerifiedRemoteRecord, decode_pull_batch_resp,
     decode_push_batch_resp, encode_pull_batch_req, encode_push_batch_req,
-    format_oidc_authorization_header,
+    format_oidc_authorization_header, verify_fetched_record,
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
@@ -49,8 +49,15 @@ pub(crate) const ACTIONS_ID_TOKEN_REQUEST_URL_VAR: &str = "ACTIONS_ID_TOKEN_REQU
 /// GitHub Actions keyless OIDC bearer token environment variable.
 pub(crate) const ACTIONS_ID_TOKEN_REQUEST_TOKEN_VAR: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
 
+/// Path prefix for checkout-overlapped branch working-set seed packs (`BLZBAT01`).
+pub(crate) const BRANCH_SEED_PATH_PREFIX: &str = "/v1/cas/seed/";
+
 /// Upper bound on fetched `BLZBLM01` Bloom Have-Index wire bytes (2 MiB body + header/trailer).
 const MAX_BLOOM_WIRE_BYTES: u64 = 2 * 1024 * 1024 + 64;
+
+/// Upper bound on a branch working-set `BLZBAT01` seed pack response (matches `MAX_BATCH_PAYLOAD_BYTES`).
+#[cfg(feature = "fetch")]
+const MAX_SEED_PACK_WIRE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Upper bound on GitHub Actions OIDC JSON response body size (16 KiB, Rule 18).
 const MAX_OIDC_RESPONSE_BYTES: u64 = 16 * 1024;
@@ -203,6 +210,55 @@ impl RemoteCasEndpoint {
         let origin = base.get(..origin_end).unwrap_or(base);
         let mut out = FixedString::<MAX_URL_BYTES>::new();
         let _ = out.str(origin).str(path);
+        if out.is_refused() {
+            return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
+        }
+        Ok(out)
+    }
+
+    /// Formats the checkout-overlapped branch working-set seed URL:
+    /// `<origin>/v1/cas/seed/<owner>/<repo>/<branch>` (validating every path segment strictly).
+    pub(crate) fn branch_seed_url(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
+        let valid_seg = |s: &str, allow_slash: bool| -> bool {
+            if s.is_empty() || s.contains("..") || s.starts_with('/') || s.ends_with('/') {
+                return false;
+            }
+            for &b in s.as_bytes() {
+                if b <= 0x20 || b >= 0x7f || b == b'\\' || (!allow_slash && b == b'/') {
+                    return false;
+                }
+            }
+            true
+        };
+        if !valid_seg(owner, false) || !valid_seg(repo, false) || !valid_seg(branch, true) {
+            return Err(RemoteCasClientError::InvalidCacheUrl);
+        }
+        let base = self.base_url.as_str();
+        let origin_end = base
+            .find("://")
+            .and_then(|scheme_end| {
+                let rest = base.get(scheme_end + 3..)?;
+                match rest.find('/') {
+                    Some(slash) => Some(scheme_end + 3 + slash),
+                    None => Some(base.len()),
+                }
+            })
+            .unwrap_or(base.len());
+        let origin = base.get(..origin_end).unwrap_or(base);
+        let mut out = FixedString::<MAX_URL_BYTES>::new();
+        let _ = out
+            .str(origin)
+            .str(BRANCH_SEED_PATH_PREFIX)
+            .str(owner)
+            .str("/")
+            .str(repo)
+            .str("/")
+            .str(branch);
         if out.is_refused() {
             return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
         }
@@ -841,6 +897,191 @@ impl BootBloomPrefetch {
         {
             let _ = (out_buf, alloc);
             Ok(false)
+        }
+    }
+}
+
+/// Summary returned after verifying and ingesting a branch working-set `BLZBAT01` seed pack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeedIngestSummary {
+    pub(crate) ingested_records: u32,
+    pub(crate) skipped_existing: u32,
+    pub(crate) missing_records: u32,
+    pub(crate) ingested_bytes: u64,
+}
+
+/// Rule-74 verify-once ingester for a `BLZBAT01` branch working-set seed pack returned by
+/// `GET /v1/cas/seed/{owner}/{repo}/{branch}`: verifies BLAKE3 digest and `PublicOss` signature
+/// on EVERY record BEFORE writing a single byte into `sink`.
+pub(crate) fn ingest_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
+    seed_wire: &[u8],
+    namespace: RecordNamespace,
+    sink: &mut S,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<SeedIngestSummary, RemoteCasClientError> {
+    let decoded = LinearGuard::new(
+        decode_pull_batch_resp(seed_wire, MAX_BATCH_PAYLOAD_BYTES, alloc)
+            .map_err(RemoteCasClientError::Cas)?,
+        move |d| d.free(alloc),
+    );
+    let mut summary = SeedIngestSummary {
+        ingested_records: 0,
+        skipped_existing: 0,
+        missing_records: 0,
+        ingested_bytes: 0,
+    };
+    for item in decoded.items() {
+        match item.status {
+            BatchItemStatus::Missing => {
+                summary.missing_records = summary.missing_records.saturating_add(1);
+            }
+            BatchItemStatus::Found => {
+                if sink.contains(&item.key)? {
+                    summary.skipped_existing = summary.skipped_existing.saturating_add(1);
+                    continue;
+                }
+                // Rule 74: verify BLAKE3 + size cap + PublicOss signature BEFORE touching local store!
+                let verified = verify_fetched_record(
+                    &item.key,
+                    namespace,
+                    DEFAULT_MAX_RECORD_BYTES,
+                    item.payload,
+                    item.signature_verified,
+                )
+                .map_err(RemoteCasClientError::Cas)?;
+                sink.put_verified_record(&verified)?;
+                summary.ingested_records = summary.ingested_records.saturating_add(1);
+                summary.ingested_bytes = summary
+                    .ingested_bytes
+                    .saturating_add(u64::try_from(verified.payload().len()).unwrap_or(u64::MAX));
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Non-blocking checkout-overlapped handle prefetching `GET /v1/cas/seed/{owner}/{repo}/{branch}`
+/// concurrently with `git checkout` / bootstrap / workspace scan (Rule 100: zero blocking RTTs!).
+pub(crate) struct BootSeedPrefetch {
+    pub(crate) endpoint: RemoteCasEndpoint,
+    #[cfg(feature = "fetch")]
+    rx: Option<blaze_core::chan::Receiver<(u64, blaze_http::driver::Fetched<'static>)>>,
+    #[cfg(feature = "fetch")]
+    _handle: Option<blaze_http::driver::Handle>,
+}
+
+impl BootSeedPrefetch {
+    /// Launches `GET /v1/cas/seed/{owner}/{repo}/{branch}` immediately in the background.
+    #[expect(clippy::too_many_arguments, reason = "explicit endpoint, repo coordinates, auth, and heap capability")]
+    pub(crate) fn start(
+        endpoint: RemoteCasEndpoint,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        auth_header: Option<&str>,
+        offline: bool,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<BootSeedPrefetch, RemoteCasClientError> {
+        let seed_url = endpoint.branch_seed_url(owner, repo, branch)?;
+        if offline {
+            return Ok(BootSeedPrefetch {
+                endpoint,
+                #[cfg(feature = "fetch")]
+                rx: None,
+                #[cfg(feature = "fetch")]
+                _handle: None,
+            });
+        }
+        #[cfg(feature = "fetch")]
+        {
+            use blaze_http::driver::Fetched;
+            use blaze_http::{Method, Request};
+
+            let shared = heap.shared();
+            let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
+            let Ok(tls) = blaze_http::roots::system(places, heap.alloc()) else {
+                return Ok(BootSeedPrefetch { endpoint, rx: None, _handle: None });
+            };
+            let config = blaze_http::Config::new(blaze_http::ConfigOpts {
+                tls,
+                user_agent: REMOTE_CAS_USER_AGENT,
+                timeout: REMOTE_CAS_TIMEOUT,
+                alloc: shared,
+            });
+            let Ok(handle) = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 2)
+            else {
+                return Ok(BootSeedPrefetch { endpoint, rx: None, _handle: None });
+            };
+            let mut req_headers = blaze_own::Vec::new_in(shared);
+            if let Some(auth) = auth_header {
+                let val = bearer_value_of(auth);
+                req_headers.push((
+                    blaze_own::String::from_str_in("Authorization", shared),
+                    blaze_own::String::from_str_in(val, shared),
+                ));
+            }
+            let https_only = seed_url.as_str().starts_with("https://");
+            let request = Request {
+                method: Method::Get,
+                url: blaze_own::String::from_str_in(seed_url.as_str(), shared),
+                range: None,
+                headers: req_headers,
+                body: blaze_own::Vec::new_in(shared),
+                gzip: false,
+                most: MAX_SEED_PACK_WIRE_BYTES,
+                https_only,
+            };
+            let (tx, rx) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
+            handle.fetch(request, REMOTE_CAS_TIMEOUT, 1, &tx);
+            drop(tx);
+            Ok(BootSeedPrefetch { endpoint, rx: Some(rx), _handle: Some(handle) })
+        }
+        #[cfg(not(feature = "fetch"))]
+        {
+            let _ = (seed_url, auth_header, heap);
+            Ok(BootSeedPrefetch { endpoint })
+        }
+    }
+
+    /// Joins the in-flight branch seed prefetch, verifies every `BLZBAT01` record via Rule 74,
+    /// and writes verified records into `sink` (`Ok(None)` on 404 or offline).
+    pub(crate) fn collect_and_ingest<'id, S: LocalCasRecordSink, A: Allocator>(
+        self,
+        sink: &mut S,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Option<SeedIngestSummary>, RemoteCasClientError> {
+        #[cfg(feature = "fetch")]
+        {
+            let Some(rx) = self.rx else {
+                return Ok(None);
+            };
+            let wait = REMOTE_CAS_TIMEOUT.saturating_add(REMOTE_CAS_WAIT_SLACK);
+            match blaze_http::mailbox::answer("remote CAS branch seed prefetch", &rx, wait) {
+                Ok(Some((_, blaze_http::driver::Fetched::Answered { status: 200, body, .. }))) => {
+                    let summary = ingest_seed_pack(
+                        body.as_slice(),
+                        self.endpoint.mode.namespace(),
+                        sink,
+                        alloc,
+                    )?;
+                    Ok(Some(summary))
+                }
+                Ok(Some((_, blaze_http::driver::Fetched::Answered { status: 404, .. }))) => Ok(None),
+                Ok(Some((_, blaze_http::driver::Fetched::Answered { status, .. }))) => {
+                    Err(RemoteCasClientError::HttpStatus { status })
+                }
+                Ok(Some((_, blaze_http::driver::Fetched::TimedOut))) | Err(_) => {
+                    Err(RemoteCasClientError::TransportTimedOut)
+                }
+                Ok(Some((_, blaze_http::driver::Fetched::Failed(_)))) | Ok(None) => {
+                    Err(RemoteCasClientError::TransportFailed)
+                }
+            }
+        }
+        #[cfg(not(feature = "fetch"))]
+        {
+            let _ = (sink, alloc);
+            Ok(None)
         }
     }
 }
@@ -1842,5 +2083,89 @@ mod tests {
         let jwt = must_ok(extract_oidc_jwt_from_json(json), "extract jwt");
         assert_eq!(jwt.as_str(), SAMPLE_JWT);
         assert!(extract_oidc_jwt_from_json(br#"{"count":1,"value":"not-a-jwt"}"#).is_err());
+    }
+
+    #[test]
+    fn remote_cas_boot_seed_prefetch_verifies_and_ingests_branch_pack_and_refuses_tamper() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let endpoint = must_ok(
+                RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
+                "org endpoint",
+            );
+            let seed_url = must_ok(endpoint.branch_seed_url("acme", "mono", "main"), "seed url");
+            assert_eq!(seed_url.as_str(), "https://pkg.ix.dev/v1/cas/seed/acme/mono/main");
+            // Path traversal segments MUST be refused.
+            assert!(endpoint.branch_seed_url("../evil", "mono", "main").is_err());
+            assert!(endpoint.branch_seed_url("acme", "mono", "../etc").is_err());
+
+            let r0 = StoredBytes::new(31, 48);
+            let r1 = StoredBytes::new(32, 64);
+            let items = [
+                BatchRespItem {
+                    key: r0.key,
+                    status: BatchItemStatus::Found,
+                    signature_verified: true,
+                    payload: r0.as_slice(),
+                },
+                BatchRespItem {
+                    key: r1.key,
+                    status: BatchItemStatus::Found,
+                    signature_verified: true,
+                    payload: r1.as_slice(),
+                },
+            ];
+            let seed_wire = LinearGuard::new(
+                must_ok(encode_pull_batch_resp(&items, MAX_BATCH_PAYLOAD_BYTES, &alloc), "encode seed"),
+                |v| v.free(&alloc),
+            );
+
+            // 1. Honest branch seed pack verifies and populates local store cleanly (skipping duplicates).
+            let mut sink = InMemoryCasSink::new();
+            sink.seed(r0);
+            let summary = must_ok(
+                ingest_seed_pack(seed_wire.as_slice(), endpoint.mode.namespace(), &mut sink, &alloc),
+                "ingest seed pack",
+            );
+            assert_eq!(summary.skipped_existing, 1);
+            assert_eq!(summary.ingested_records, 1);
+            assert_eq!(summary.ingested_bytes, 64);
+            assert!(must_ok(sink.contains(&r1.key), "contains r1"));
+
+            // 2. Tampered seed pack (1 flipped bit in r1 payload) MUST fail Rule 74 before touching store!
+            let mut bad_payload = [0u8; 64];
+            bad_payload.copy_from_slice(r1.as_slice());
+            bad_payload[0] ^= 0x01;
+            let bad_items = [BatchRespItem {
+                key: r1.key,
+                status: BatchItemStatus::Found,
+                signature_verified: true,
+                payload: &bad_payload,
+            }];
+            let bad_wire = LinearGuard::new(
+                must_ok(
+                    encode_pull_batch_resp(&bad_items, MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    "encode bad seed",
+                ),
+                |v| v.free(&alloc),
+            );
+            let mut clean_sink = InMemoryCasSink::new();
+            let err = must_err(
+                ingest_seed_pack(
+                    bad_wire.as_slice(),
+                    endpoint.mode.namespace(),
+                    &mut clean_sink,
+                    &alloc,
+                ),
+                "tampered seed pack MUST fail BLAKE3 verification",
+            );
+            assert!(matches!(
+                err,
+                RemoteCasClientError::Cas(RemoteCasError::RecordDigestMismatch { .. })
+            ));
+            assert_eq!(clean_sink.len(), 0);
+        });
+        counting.assert_empty();
     }
 }

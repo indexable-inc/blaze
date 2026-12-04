@@ -36,10 +36,10 @@ use blaze_fetch::p2p_swarm::{
 };
 use blaze_fetch::peer::is_lan_ip;
 use blaze_fetch::stream_exec::{
-    ByteRange, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_IDENT_BYTES,
-    MAX_MONOREPO_BINARIES, MAX_URL_BYTES, MonorepoIndex, PgoSlotWeight, STREAM_CHUNK_SIZE,
-    SlotPayload, StreamAction, StreamBinaryRef, StreamExecError, build_merkle_proof,
-    pack_stream_bundle, verify_stream_header,
+    BootStreamDecoder, BootStreamEvent, ByteRange, ChunkPriority, ChunkState, FaultResolution,
+    LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES, MonorepoIndex,
+    PgoSlotWeight, STREAM_CHUNK_SIZE, SlotPayload, StreamAction, StreamBinaryRef, StreamExecError,
+    build_merkle_proof, encode_boot_stream, pack_stream_bundle, verify_stream_header,
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
@@ -682,6 +682,37 @@ pub(crate) fn format_peer_chunk_url(
     Ok(out)
 }
 
+/// Formats the speed-of-light single-flight `BZBT01` framed boot stream URL:
+/// `<base_url>/v1/stream/<owner>/<repo>/<bin>-<target>.bzst01.boot`.
+pub(crate) fn format_boot_stream_url(
+    base_url: &str,
+    repo: &str,
+    bin: &str,
+    target: &str,
+) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverError> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() || repo.is_empty() || bin.is_empty() || target.is_empty() {
+        return Err(StreamDriverError::InvalidPeerUrl);
+    }
+    if repo.contains("..") || bin.contains("..") || target.contains("..") {
+        return Err(StreamDriverError::InvalidPeerUrl);
+    }
+    let mut out = FixedString::<MAX_URL_BYTES>::new();
+    let _ = out
+        .str(base)
+        .str("/v1/stream/")
+        .str(repo.trim_matches('/'))
+        .str("/")
+        .str(bin)
+        .str("-")
+        .str(target)
+        .str(".bzst01.boot");
+    if out.is_refused() {
+        return Err(StreamDriverError::InvalidPeerUrl);
+    }
+    Ok(out)
+}
+
 /// Sans-IO network transport boundary for `BZST01` headers, `Range`-GET payloads, and P2P chunks
 /// (Rule 14).
 pub(crate) trait StreamTransport {
@@ -706,6 +737,9 @@ pub(crate) trait StreamTransport {
         out_buf: &mut UnmanagedVec<'id, u8>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<u64, StreamDriverError>;
+
+    /// Proactively cancels an in-flight losing or stalled chunk transfer on `source`.
+    fn cancel_transfer(&mut self, _source: ChunkSource, _chunk_id: u32) {}
 }
 
 /// Real HTTP Range-GET + P2P chunk transport adapter backed by `blaze-http` and `bstd::clock::Clock`.
@@ -1198,8 +1232,23 @@ impl<'id> StreamExecDriver<'id> {
                 return Err(StreamDriverError::PumpStalled);
             }
 
-            let (source, chunk_id, range) = pending.as_slice()[0];
-            let _ = pending.remove_swap(0);
+            // Pick lowest-latency candidate first (LanPeer before WanPeer before OriginCdn) so
+            // Happy-Eyeballs race wins on LAN and proactively cancels the slower OriginCdn hedge!
+            let mut pick_idx = 0usize;
+            let mut best_tier = 3u8;
+            for (pi, &(psrc, _, _)) in pending.as_slice().iter().enumerate() {
+                let tier = match psrc {
+                    ChunkSource::LanPeer(_) => 0u8,
+                    ChunkSource::WanPeer(_) => 1u8,
+                    ChunkSource::OriginCdn => 2u8,
+                };
+                if tier < best_tier {
+                    best_tier = tier;
+                    pick_idx = pi;
+                }
+            }
+            let (source, chunk_id, range) = pending.as_slice()[pick_idx];
+            let _ = pending.remove_swap(pick_idx);
             self.execute_one_fetch(
                 source,
                 chunk_id,
@@ -1495,14 +1544,72 @@ impl<'id> StreamExecDriver<'id> {
             UnmanagedVec::new(),
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
-        let elapsed_us = transport.fetch_chunk_timed(
+        let fetch_res = transport.fetch_chunk_timed(
             source,
             target_url.as_str(),
             range,
             &desc.digest,
             &mut chunk_buf,
             alloc,
-        )?;
+        );
+        let elapsed_us = match fetch_res {
+            Ok(us) => us,
+            Err(err) => {
+                // On peer transport failure / timeout / reset, mark peer Suspect/DeadTransient and
+                // let the scheduler immediately steal/re-dispatch onto OriginCdn or a healthy peer.
+                let is_peer = !matches!(source, ChunkSource::OriginCdn);
+                if is_peer
+                    && matches!(
+                        err,
+                        StreamDriverError::TransportFailed
+                            | StreamDriverError::TransportTimedOut
+                            | StreamDriverError::HttpStatus { .. }
+                    )
+                {
+                    let is_reset = matches!(err, StreamDriverError::TransportFailed);
+                    let mut fail_actions = LinearGuard::new(
+                        UnmanagedVec::new(),
+                        move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
+                    );
+                    self.scheduler
+                        .on_transfer_failed(
+                            source,
+                            chunk_id,
+                            *now_us,
+                            is_reset,
+                            &mut fail_actions,
+                            alloc,
+                        )
+                        .map_err(StreamDriverError::Stream)?;
+                    for act in fail_actions.as_slice() {
+                        if let StreamAction::FetchChunkFrom {
+                            source: next_src,
+                            chunk_id: next_cid,
+                            byte_offset,
+                            byte_len,
+                            ..
+                        } = *act
+                        {
+                            requeue
+                                .try_push(
+                                    alloc,
+                                    (
+                                        next_src,
+                                        next_cid,
+                                        ByteRange {
+                                            offset: byte_offset,
+                                            len: u64::from(byte_len),
+                                        },
+                                    ),
+                                )
+                                .map_err(|_| StreamDriverError::AllocFailure)?;
+                        }
+                    }
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+        };
         *now_us = now_us.saturating_add(elapsed_us);
 
         let proof = build_merkle_proof(self.scheduler.machine().header().chunks(), chunk_id, alloc)
@@ -1538,6 +1645,18 @@ impl<'id> StreamExecDriver<'id> {
                 StreamAction::WakeParkedSlots { parked_count, .. } => {
                     woken_slots = woken_slots.saturating_add(parked_count);
                 }
+                StreamAction::CancelTransfer { source: cancel_src, chunk_id: cancel_cid } => {
+                    transport.cancel_transfer(cancel_src, cancel_cid);
+                    let mut ri = 0usize;
+                    while ri < requeue.len() {
+                        let (rs, rc, _) = requeue.as_slice()[ri];
+                        if rs == cancel_src && rc == cancel_cid {
+                            let _ = requeue.remove_swap(ri);
+                        } else {
+                            ri += 1;
+                        }
+                    }
+                }
                 StreamAction::FetchChunkFrom {
                     source: next_src,
                     chunk_id: next_cid,
@@ -1545,7 +1664,7 @@ impl<'id> StreamExecDriver<'id> {
                     byte_len,
                     ..
                 } => {
-                    // Peer was banned for tamper and scheduler immediately re-dispatched!
+                    // Peer was banned for tamper or stolen by faster peer -> immediately re-dispatch!
                     requeue
                         .try_push(
                             alloc,
@@ -1563,6 +1682,31 @@ impl<'id> StreamExecDriver<'id> {
         Ok(woken_slots)
     }
 
+    /// Drives the scheduler's periodic dead-peer / straggler work-stealing timer at `now_us`,
+    /// forwarding `CancelTransfer` into `transport` and returning the count of stolen/cancelled
+    /// actions emitted.
+    pub(crate) fn on_tick<T: StreamTransport, A: Allocator>(
+        &mut self,
+        transport: &mut T,
+        now_us: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<usize, StreamDriverError> {
+        let mut actions = LinearGuard::new(
+            UnmanagedVec::new(),
+            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
+        );
+        let count = self
+            .scheduler
+            .on_tick(now_us, &mut actions, alloc)
+            .map_err(StreamDriverError::Stream)?;
+        for act in actions.as_slice() {
+            if let StreamAction::CancelTransfer { source, chunk_id } = *act {
+                transport.cancel_transfer(source, chunk_id);
+            }
+        }
+        Ok(count)
+    }
+
     #[blaze::consumes]
     pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         self.scheduler.free(alloc);
@@ -1570,6 +1714,188 @@ impl<'id> StreamExecDriver<'id> {
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StreamExecDriver<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
+/// Incremental single-flight `BZBT01` boot-stream session (Rule 100: zero full-buffer barrier!).
+///
+/// Feeds arbitrary HTTP/3 / TCP read slices from `GET /v1/stream/{owner}/{repo}/{bin}-{target}.bzst01.boot`
+/// into [`BootStreamDecoder`], runs Rule-74 header + attestation verification once on arrival,
+/// pipes verified chunks into [`StreamExecDriver`] + [`StreamChunkStore`], and signals
+/// [`StreamLaunchReady`] the exact instant `StartupSpine` finishes while `HotCore` and `ColdTail`
+/// continue streaming in the background.
+#[blaze::linear]
+pub(crate) struct BootStreamSession<'id> {
+    decoder: BootStreamDecoder<'id>,
+    driver: Option<StreamExecDriver<'id>>,
+    payload_url: FixedString<MAX_URL_BYTES>,
+    launched_reported: bool,
+    chunks_verified: u32,
+}
+
+impl<'id> BootStreamSession<'id> {
+    pub(crate) fn new(payload_url: &str) -> Result<BootStreamSession<'id>, StreamDriverError> {
+        let mut stored = FixedString::<MAX_URL_BYTES>::new();
+        if stored.try_push_str(payload_url).is_err() {
+            return Err(StreamDriverError::InvalidPeerUrl);
+        }
+        Ok(BootStreamSession {
+            decoder: BootStreamDecoder::new(),
+            driver: None,
+            payload_url: stored,
+            launched_reported: false,
+            chunks_verified: 0,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.decoder.is_finished()
+    }
+
+    #[inline]
+    pub(crate) fn is_complete(&self) -> bool {
+        self.driver
+            .as_ref()
+            .is_some_and(|d| d.scheduler().machine().is_complete())
+    }
+
+    #[inline]
+    pub(crate) const fn chunks_verified(&self) -> u32 {
+        self.chunks_verified
+    }
+
+    #[inline]
+    pub(crate) fn driver(&self) -> Option<&StreamExecDriver<'id>> {
+        self.driver.as_ref()
+    }
+
+    /// Feeds one arbitrary network read slice into the `BZBT01` stream without waiting for EOF.
+    /// Returns `Ok(Some(StreamLaunchReady))` on the EXACT slice where `StartupSpine` finishes!
+    #[expect(clippy::too_many_arguments, reason = "explicit sans-IO session inputs and branded allocator")]
+    pub(crate) fn feed_network_slice<S: StreamChunkStore, A: Allocator>(
+        &mut self,
+        incoming: &[u8],
+        expected_attestation_ok: bool,
+        origin_stats: PeerStats,
+        peers: &[ConfiguredSwarmPeer],
+        chunk_store: &mut S,
+        elapsed_us: u64,
+        now_us: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Option<StreamLaunchReady>, StreamDriverError> {
+        self.decoder
+            .push_bytes(incoming, alloc)
+            .map_err(StreamDriverError::Stream)?;
+
+        let mut launch_ready: Option<StreamLaunchReady> = None;
+        let mut actions = LinearGuard::new(
+            UnmanagedVec::new(),
+            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
+        );
+
+        while let Some(ev) = self.decoder.next_event().map_err(StreamDriverError::Stream)? {
+            match ev {
+                BootStreamEvent::HeaderAndAttestation { header_bytes, .. } => {
+                    let drv = StreamExecDriver::start_from_header(
+                        header_bytes,
+                        self.payload_url.as_str(),
+                        expected_attestation_ok,
+                        origin_stats,
+                        peers,
+                        chunk_store,
+                        alloc,
+                    )?;
+                    if !self.launched_reported && drv.scheduler().machine().is_launched() {
+                        self.launched_reported = true;
+                        launch_ready = Some(StreamLaunchReady {
+                            launch_mode: drv.initial_launch_mode(),
+                            startup_bytes_downloaded: drv.scheduler().machine().bytes_downloaded(),
+                            local_store_bytes_reused: drv
+                                .scheduler()
+                                .machine()
+                                .bytes_from_local_store(),
+                            remaining_background_chunks: drv.scheduler().machine().total_remaining(),
+                        });
+                    }
+                    if let Some(old) = blaze_own::replace_linear(&mut self.driver, Some(drv)) {
+                        old.free(alloc);
+                    }
+                }
+                BootStreamEvent::Chunk { chunk_id, proof, payload } => {
+                    let Some(drv) = self.driver.as_mut() else {
+                        return Err(StreamDriverError::Stream(StreamExecError::InvalidHeader));
+                    };
+                    let Some(desc) = drv.scheduler().machine().header().chunk(chunk_id).copied()
+                    else {
+                        let chunk_count = drv.scheduler().machine().header().chunk_count();
+                        return Err(StreamDriverError::Stream(StreamExecError::UnknownChunkId {
+                            chunk_id,
+                            chunk_count,
+                        }));
+                    };
+                    actions.clear();
+                    drv.scheduler_mut()
+                        .on_chunk_received_from(
+                            ChunkSource::OriginCdn,
+                            chunk_id,
+                            payload,
+                            &proof,
+                            elapsed_us.max(1),
+                            now_us,
+                            &mut actions,
+                            alloc,
+                        )
+                        .map_err(StreamDriverError::Stream)?;
+                    for act in actions.as_slice() {
+                        match *act {
+                            StreamAction::MapChunkAndPatchSlots {
+                                from_local_store: false, ..
+                            } => {
+                                chunk_store.put_chunk(&desc.digest, payload)?;
+                            }
+                            StreamAction::AdvertiseLocalChunk { digest, chunk_id: adv_id } => {
+                                chunk_store.advertise_local_chunk(&digest, adv_id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.chunks_verified = self.chunks_verified.saturating_add(1);
+                    if !self.launched_reported && drv.scheduler().machine().is_launched() {
+                        self.launched_reported = true;
+                        launch_ready = Some(StreamLaunchReady {
+                            launch_mode: LaunchMode::StreamingStartup,
+                            startup_bytes_downloaded: drv.scheduler().machine().bytes_downloaded(),
+                            local_store_bytes_reused: drv
+                                .scheduler()
+                                .machine()
+                                .bytes_from_local_store(),
+                            remaining_background_chunks: drv.scheduler().machine().total_remaining(),
+                        });
+                    }
+                }
+                BootStreamEvent::EndOfStream => {}
+            }
+        }
+
+        Ok(launch_ready)
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let BootStreamSession { decoder, driver, .. } = self;
+        let _g = LinearGuard::new(decoder, move |d| d.free(alloc));
+        if let Some(drv) = driver {
+            drv.free(alloc);
+        }
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BootStreamSession<'id> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
@@ -1749,7 +2075,9 @@ pub(crate) fn emit_stream_bundle_to_dir(
         let _ = hdr_name.str(bin).str("-").str(target).str(".bzst01.hdr");
         let mut bin_name = FixedString::<224>::new();
         let _ = bin_name.str(bin).str("-").str(target).str(".bzst01.bin");
-        if hdr_name.is_refused() || bin_name.is_refused() {
+        let mut boot_name = FixedString::<224>::new();
+        let _ = boot_name.str(bin).str("-").str(target).str(".bzst01.boot");
+        if hdr_name.is_refused() || bin_name.is_refused() || boot_name.is_refused() {
             return Err(StreamDriverError::BundleIoFailed);
         }
 
@@ -1757,11 +2085,22 @@ pub(crate) fn emit_stream_bundle_to_dir(
             Path::new(hdr_name.as_str()).map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
         let bin_path =
             Path::new(bin_name.as_str()).map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
+        let boot_path =
+            Path::new(boot_name.as_str()).map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
         out_dir
             .publish(cx, &hdr_path, Content::bytes(bundle.header_bytes()), Durable::No)
             .map_err(|_: FsError| StreamDriverError::BundleIoFailed)?;
         out_dir
             .publish(cx, &bin_path, Content::bytes(bundle.payload_bytes()), Durable::No)
+            .map_err(|_: FsError| StreamDriverError::BundleIoFailed)?;
+
+        // Also emit single-flight `BZBT01` framed boot stream (`<bin>-<target>.bzst01.boot`) for 0-RTT HTTP/3!
+        let boot_wire = LinearGuard::new(
+            encode_boot_stream(&bundle, &[], &ba).map_err(StreamDriverError::Stream)?,
+            |v| v.free(&ba),
+        );
+        out_dir
+            .publish(cx, &boot_path, Content::bytes(boot_wire.as_slice()), Durable::No)
             .map_err(|_: FsError| StreamDriverError::BundleIoFailed)?;
 
         // Write individual content-addressed 64 KiB chunk files (`chunks/<64-hex>.blzchk`).
@@ -2128,11 +2467,13 @@ mod tests {
         lan_rtt_us: u64,
         tamper_origin_offset: Option<u64>,
         tamper_peer: Option<PeerId>,
+        dead_peer: Option<PeerId>,
         header_fetches: usize,
         fetched_header_urls: blaze_own::FixedVec<FixedString<MAX_URL_BYTES>, 16>,
         chunk_fetches: usize,
         origin_chunk_fetches: usize,
         lan_peer_chunk_fetches: usize,
+        cancelled_transfers: usize,
         network_bytes: u64,
     }
 
@@ -2145,11 +2486,13 @@ mod tests {
                 lan_rtt_us: 200,
                 tamper_origin_offset: None,
                 tamper_peer: None,
+                dead_peer: None,
                 header_fetches: 0,
                 fetched_header_urls: blaze_own::FixedVec::new(),
                 chunk_fetches: 0,
                 origin_chunk_fetches: 0,
                 lan_peer_chunk_fetches: 0,
+                cancelled_transfers: 0,
                 network_bytes: 0,
             }
         }
@@ -2163,6 +2506,7 @@ mod tests {
             self.chunk_fetches = 0;
             self.origin_chunk_fetches = 0;
             self.lan_peer_chunk_fetches = 0;
+            self.cancelled_transfers = 0;
             self.network_bytes = 0;
         }
     }
@@ -2202,6 +2546,11 @@ mod tests {
             out_buf: &mut UnmanagedVec<'id, u8>,
             alloc: &BrandedAlloc<'id, A>,
         ) -> Result<u64, StreamDriverError> {
+            if let ChunkSource::LanPeer(id) | ChunkSource::WanPeer(id) = source
+                && self.dead_peer == Some(id)
+            {
+                return Err(StreamDriverError::TransportFailed);
+            }
             self.chunk_fetches += 1;
             match source {
                 ChunkSource::OriginCdn => self.origin_chunk_fetches += 1,
@@ -2232,6 +2581,10 @@ mod tests {
                 _ => self.origin_rtt_us,
             };
             Ok(rtt)
+        }
+
+        fn cancel_transfer(&mut self, _source: ChunkSource, _chunk_id: u32) {
+            self.cancelled_transfers += 1;
         }
     }
 
@@ -2890,6 +3243,227 @@ mod tests {
             assert_eq!(transport.origin_chunk_fetches, 0);
             assert_eq!(store.len(), 2);
             assert_eq!(store.advertised_count, 2);
+            assert!(transport.cancelled_transfers >= 2);
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn stream_exec_driver_bzbt01_single_flight_incremental_launch_and_tamper_refusal() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let url = must_ok(
+                format_boot_stream_url("https://pkg.ix.dev", "acme/tool", "tool", SAMPLE_TARGET),
+                "boot url",
+            );
+            assert_eq!(
+                url.as_str(),
+                "https://pkg.ix.dev/v1/stream/acme/tool/tool-aarch64-apple-darwin.bzst01.boot"
+            );
+
+            let mut bufs = [TestSlotBytes::EMPTY; 6];
+            for i in 0usize..6usize {
+                bufs[i] = TestSlotBytes::make(21, u32::try_from(i).unwrap_or(0), 64);
+            }
+            let mut payloads = blaze_own::FixedVec::<SlotPayload<'_>, 6>::new();
+            for i in 0usize..6usize {
+                let _ = payloads.try_push(SlotPayload {
+                    slot_id: u32::try_from(i).unwrap_or(0),
+                    bytes: bufs[i].as_slice(),
+                    shared_dep: false,
+                });
+            }
+            let bundle = LinearGuard::new(
+                must_ok(
+                    blaze_fetch::stream_exec::pack_stream_bundle_with_chunk_size(
+                        "boot-pkg",
+                        "tool",
+                        SAMPLE_TARGET,
+                        payloads.as_slice(),
+                        &[0, 1],
+                        &[PgoSlotWeight { slot_id: 2, weight: 700 }],
+                        blaze_ids::b3::hash(b"cap-boot"),
+                        blaze_ids::b3::hash(b"att-boot"),
+                        64,
+                        &alloc,
+                    ),
+                    "pack",
+                ),
+                |b| b.free(&alloc),
+            );
+            let boot_wire = LinearGuard::new(
+                must_ok(
+                    encode_boot_stream(
+                        &bundle,
+                        br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#,
+                        &alloc,
+                    ),
+                    "encode bzbt01",
+                ),
+                |v| v.free(&alloc),
+            );
+
+            // 1. Feed 37 bytes at a time -> launches main() well BEFORE full stream EOF!
+            let mut store = InMemoryChunkStore::new();
+            let mut session = LinearGuard::new(
+                must_ok(BootStreamSession::new(url.as_str()), "new session"),
+                |s| s.free(&alloc),
+            );
+            let mut launch_ready: Option<StreamLaunchReady> = None;
+            let mut launch_offset = 0usize;
+            let mut off = 0usize;
+            let mut now_us = 0u64;
+            while off < boot_wire.len() {
+                let end = (off + 37).min(boot_wire.len());
+                now_us += 150;
+                let res = must_ok(
+                    session.feed_network_slice(
+                        &boot_wire.as_slice()[off..end],
+                        true,
+                        PeerStats::default_origin_cdn(),
+                        &[],
+                        &mut store,
+                        150,
+                        now_us,
+                        &alloc,
+                    ),
+                    "feed bzbt01 slice",
+                );
+                off = end;
+                if launch_ready.is_none() && res.is_some() {
+                    launch_ready = res;
+                    launch_offset = off;
+                }
+            }
+            let ready = must_some(launch_ready, "expected LaunchMainNow");
+            assert!(ready.launch_mode == LaunchMode::StreamingStartup);
+            assert_eq!(ready.startup_bytes_downloaded, 128);
+            assert_eq!(ready.remaining_background_chunks, 4);
+            assert!(launch_offset < boot_wire.len());
+            assert!(session.is_finished());
+            assert!(session.is_complete());
+            assert_eq!(session.chunks_verified(), 6);
+            assert_eq!(store.len(), 6);
+
+            // 2. Flip 1 bit in the last payload byte -> MUST abort with SecurityRefusal!
+            let mut bad_wire = LinearGuard::new(
+                must_ok(UnmanagedVec::try_from_slice_in(&alloc, boot_wire.as_slice()), "copy"),
+                |v| v.free(&alloc),
+            );
+            // 4 bytes before EOF terminator (u32::MAX) sits the final payload byte.
+            let flip_at = bad_wire.len() - 5;
+            bad_wire.as_mut_slice()[flip_at] ^= 0x01;
+            let mut bad_store = InMemoryChunkStore::new();
+            let mut bad_session = LinearGuard::new(
+                must_ok(BootStreamSession::new(url.as_str()), "bad session"),
+                |s| s.free(&alloc),
+            );
+            let err = must_err(
+                bad_session.feed_network_slice(
+                    bad_wire.as_slice(),
+                    true,
+                    PeerStats::default_origin_cdn(),
+                    &[],
+                    &mut bad_store,
+                    150,
+                    150,
+                    &alloc,
+                ),
+                "tampered BZBT01 payload MUST fail SecurityRefusal",
+            );
+            assert!(matches!(
+                err,
+                StreamDriverError::Stream(StreamExecError::SecurityRefusal(
+                    SecurityFailure::ChunkDigestMismatch { .. }
+                ))
+            ));
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn stream_exec_driver_happy_eyeballs_cancels_loser_and_recovers_from_dead_lan_peer() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let mut bufs = [TestSlotBytes::EMPTY; 4];
+            for i in 0usize..4usize {
+                bufs[i] = TestSlotBytes::make(22, u32::try_from(i).unwrap_or(0), 64);
+            }
+            let payloads = [
+                SlotPayload { slot_id: 0, bytes: bufs[0].as_slice(), shared_dep: false },
+                SlotPayload { slot_id: 1, bytes: bufs[1].as_slice(), shared_dep: false },
+                SlotPayload { slot_id: 2, bytes: bufs[2].as_slice(), shared_dep: false },
+                SlotPayload { slot_id: 3, bytes: bufs[3].as_slice(), shared_dep: false },
+            ];
+            let bundle = LinearGuard::new(
+                must_ok(
+                    blaze_fetch::stream_exec::pack_stream_bundle_with_chunk_size(
+                        "dead-lan-pkg",
+                        "dead-lan-bin",
+                        SAMPLE_TARGET,
+                        &payloads,
+                        &[0],
+                        &[],
+                        blaze_ids::b3::hash(b"cap-dead"),
+                        blaze_ids::b3::hash(b"att-dead"),
+                        64,
+                        &alloc,
+                    ),
+                    "pack",
+                ),
+                |b| b.free(&alloc),
+            );
+
+            // Configure 1 LAN peer that dies with connection reset right after launch!
+            let peers = LinearGuard::new(
+                must_ok(collect_configured_peers(&["http://10.0.0.44:41729"], None, &alloc), "peers"),
+                |v| v.free(&alloc),
+            );
+            let mut transport = InMemoryStreamTransport::new(bundle.payload_bytes());
+            let mut store = InMemoryChunkStore::new();
+            let mut drv = LinearGuard::new(
+                must_ok(
+                    StreamExecDriver::start_from_header(
+                        bundle.header_bytes(),
+                        "https://pkg.ix.dev/dead-lan-bin.bin",
+                        true,
+                        PeerStats::default_origin_cdn(),
+                        peers.as_slice(),
+                        &mut store,
+                        &alloc,
+                    ),
+                    "start",
+                ),
+                |d| d.free(&alloc),
+            );
+
+            // StartupSpine chunk 0: LAN peer wins Happy-Eyeballs race -> proactively cancels OriginCdn!
+            let mut now_us = 0u64;
+            let ready = must_ok(
+                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                "launch",
+            );
+            assert!(ready.launch_mode == LaunchMode::StreamingStartup);
+            assert_eq!(transport.lan_peer_chunk_fetches, 1);
+            assert_eq!(transport.origin_chunk_fetches, 0);
+            assert!(transport.cancelled_transfers >= 1);
+
+            // Now LAN peer dies (laptop closed -> TCP reset)! Background streaming seamlessly
+            // transitions Peer 1 to DeadTransient and steals chunks 1..=3 onto OriginCdn!
+            transport.dead_peer = Some(PeerId(1));
+            while must_ok(
+                drv.step_background_chunk(&mut transport, &mut store, &mut now_us, &alloc),
+                "bg recover from dead lan",
+            ) {}
+            assert!(drv.scheduler().machine().is_complete());
+            assert!(matches!(
+                must_some(drv.scheduler().peer_stats(PeerId(1)), "p1").state,
+                PeerState::DeadTransient { .. }
+            ));
+            assert_eq!(transport.origin_chunk_fetches, 3);
+            assert_eq!(store.len(), 4);
         });
         counting.assert_empty();
     }

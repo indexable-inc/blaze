@@ -80,6 +80,9 @@ outputs:
   stream-payload-path:
     description: Absolute path to the emitted BZST01 chunked payload file (when stream-bundle == 'true')
     value: ${{ steps.pack.outputs.stream-payload-path }}
+  stream-boot-path:
+    description: Absolute path to the emitted BZBT01 single-flight framed boot stream file (when stream-bundle == 'true')
+    value: ${{ steps.pack.outputs.stream-boot-path }}
   monorepo-index-path:
     description: Absolute path to the emitted BZMI01 monorepo-index.bzmi file (when stream-bundle == 'true')
     value: ${{ steps.pack.outputs.monorepo-index-path }}
@@ -586,6 +589,7 @@ runs:
         pgo_staged = os.environ.get("PGO_STAGED", "")
         stream_hdr_out = ""
         stream_bin_out = ""
+        stream_boot_out = ""
         monorepo_idx_out = ""
         pgo_out_path = ""
         attest_subjects = [archive_path]
@@ -595,6 +599,7 @@ runs:
             import shutil
             expected_hdr = f"{bin_name}-{target}.bzst01.hdr"
             expected_bin = f"{bin_name}-{target}.bzst01.bin"
+            expected_boot = f"{bin_name}-{target}.bzst01.boot"
             chunk_re = re.compile(r"^chunks/[0-9a-f]{64}\.blzchk$")
             found_stream = set()
             stream_total = 0
@@ -611,15 +616,15 @@ runs:
                     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                         sys.exit(f"::error::stream-bundle guard refused non-regular file: {fp}")
                     rel = os.path.relpath(fp, stream_dir).replace(os.sep, "/")
-                    if rel in (expected_hdr, expected_bin, "monorepo-index.bzmi") or chunk_re.match(rel):
+                    if rel in (expected_hdr, expected_bin, expected_boot, "monorepo-index.bzmi") or chunk_re.match(rel):
                         stream_total += st.st_size
-                        if stream_total > max_bytes * 2:
+                        if stream_total > max_bytes * 3:
                             sys.exit(f"::error::stream-bundle guard refused oversized stream bundle ({stream_total})")
                         found_stream.add(rel)
                     else:
                         sys.exit(f"::error::stream-bundle guard refused stray/unwhitelisted file: {rel}")
 
-            for req_name in (expected_hdr, expected_bin, "monorepo-index.bzmi"):
+            for req_name in (expected_hdr, expected_bin, expected_boot, "monorepo-index.bzmi"):
                 if req_name not in found_stream:
                     sys.exit(f"::error::stream-bundle missing required file '{req_name}' in {stream_dir}")
 
@@ -627,6 +632,10 @@ runs:
                 hdr_bytes = fh.read()
             if not hdr_bytes.startswith(b"BZST01"):
                 sys.exit("::error::stream-bundle header does not start with BZST01 magic")
+            with open(os.path.join(stream_dir, expected_boot), "rb") as fh:
+                boot_bytes = fh.read()
+            if not boot_bytes.startswith(b"BZBT01"):
+                sys.exit("::error::stream-bundle boot stream does not start with BZBT01 magic")
             with open(os.path.join(stream_dir, "monorepo-index.bzmi"), "rb") as fh:
                 idx_bytes = fh.read()
             if not idx_bytes.startswith(b"BZMI01"):
@@ -636,9 +645,11 @@ runs:
 
             stream_hdr_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.bzst01.hdr")
             stream_bin_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.bzst01.bin")
+            stream_boot_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.bzst01.boot")
             monorepo_idx_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.monorepo-index.bzmi")
             shutil.copy2(os.path.join(stream_dir, expected_hdr), stream_hdr_out)
             shutil.copy2(os.path.join(stream_dir, expected_bin), stream_bin_out)
+            shutil.copy2(os.path.join(stream_dir, expected_boot), stream_boot_out)
             shutil.copy2(os.path.join(stream_dir, "monorepo-index.bzmi"), monorepo_idx_out)
 
             manifest_obj["stream_bundle"] = {
@@ -648,14 +659,18 @@ runs:
                 "payload_file": os.path.basename(stream_bin_out),
                 "payload_sha256": hashlib.sha256(bin_bytes).hexdigest(),
                 "payload_blake3": blake3_bytes(bin_bytes).hex(),
+                "boot_stream_file": os.path.basename(stream_boot_out),
+                "boot_stream_sha256": hashlib.sha256(boot_bytes).hexdigest(),
+                "boot_stream_blake3": blake3_bytes(boot_bytes).hex(),
                 "monorepo_index_file": os.path.basename(monorepo_idx_out),
                 "monorepo_index_sha256": hashlib.sha256(idx_bytes).hexdigest(),
                 "monorepo_index_blake3": blake3_bytes(idx_bytes).hex(),
             }
             extra_sum_lines.append(f"{hashlib.sha256(hdr_bytes).hexdigest()}  {os.path.basename(stream_hdr_out)}\n")
             extra_sum_lines.append(f"{hashlib.sha256(bin_bytes).hexdigest()}  {os.path.basename(stream_bin_out)}\n")
+            extra_sum_lines.append(f"{hashlib.sha256(boot_bytes).hexdigest()}  {os.path.basename(stream_boot_out)}\n")
             extra_sum_lines.append(f"{hashlib.sha256(idx_bytes).hexdigest()}  {os.path.basename(monorepo_idx_out)}\n")
-            attest_subjects.extend([stream_hdr_out, stream_bin_out, monorepo_idx_out])
+            attest_subjects.extend([stream_hdr_out, stream_bin_out, stream_boot_out, monorepo_idx_out])
 
         if pgo_staged:
             import shutil
@@ -702,6 +717,7 @@ runs:
             out.write(f"sums-path={out_sums}\n")
             out.write(f"stream-header-path={stream_hdr_out}\n")
             out.write(f"stream-payload-path={stream_bin_out}\n")
+            out.write(f"stream-boot-path={stream_boot_out}\n")
             out.write(f"monorepo-index-path={monorepo_idx_out}\n")
             out.write(f"pgo-out-path={pgo_out_path}\n")
             out.write("attest-subjects<<EOF_ATTEST_SUBJECTS\n")
@@ -728,6 +744,7 @@ runs:
         SUMS_PATH: ${{ steps.pack.outputs.sums-path }}
         STREAM_HEADER_PATH: ${{ steps.pack.outputs.stream-header-path }}
         STREAM_PAYLOAD_PATH: ${{ steps.pack.outputs.stream-payload-path }}
+        STREAM_BOOT_PATH: ${{ steps.pack.outputs.stream-boot-path }}
         MONOREPO_INDEX_PATH: ${{ steps.pack.outputs.monorepo-index-path }}
         PGO_OUT_PATH: ${{ steps.pack.outputs.pgo-out-path }}
       run: |
@@ -760,7 +777,7 @@ runs:
 
         upload_files=("$BUNDLE_PATH" "$MANIFEST_PATH" "$SUMS_PATH")
         if [ -n "${STREAM_HEADER_PATH:-}" ]; then
-          upload_files+=("$STREAM_HEADER_PATH" "$STREAM_PAYLOAD_PATH" "$MONOREPO_INDEX_PATH")
+          upload_files+=("$STREAM_HEADER_PATH" "$STREAM_PAYLOAD_PATH" "$STREAM_BOOT_PATH" "$MONOREPO_INDEX_PATH")
         fi
         if [ -n "${PGO_OUT_PATH:-}" ]; then
           upload_files+=("$PGO_OUT_PATH")
@@ -782,6 +799,7 @@ runs:
         MANIFEST_PATH: ${{ steps.pack.outputs.manifest-path }}
         STREAM_HEADER_PATH: ${{ steps.pack.outputs.stream-header-path }}
         STREAM_PAYLOAD_PATH: ${{ steps.pack.outputs.stream-payload-path }}
+        STREAM_BOOT_PATH: ${{ steps.pack.outputs.stream-boot-path }}
         MONOREPO_INDEX_PATH: ${{ steps.pack.outputs.monorepo-index-path }}
         PGO_OUT_PATH: ${{ steps.pack.outputs.pgo-out-path }}
         BUNDLE_SHA256: ${{ steps.pack.outputs.bundle-sha256 }}
@@ -837,6 +855,14 @@ runs:
             -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
             --data-binary "@${STREAM_PAYLOAD_PATH}" \
             "${upload_base}/stream.bzst01.bin"
+
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 300 \
+            -X PUT \
+            -H "Authorization: Bearer ${oidc_jwt}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+            --data-binary "@${STREAM_BOOT_PATH}" \
+            "${upload_base}/stream.bzst01.boot"
 
           curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
             -X PUT \
