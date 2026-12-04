@@ -369,7 +369,7 @@ fn c_name<'a>(platform: Platform, name: &'a [u8]) -> Result<&'a [u8], SplitError
             Some((b'_', rest)) => Ok(rest),
             _ => Err(SplitError::NoCName { symbol: Shown(name) }),
         },
-        Platform::LinuxArm64 => Ok(name),
+        Platform::LinuxArm64 | Platform::LinuxX64 => Ok(name),
     }
 }
 
@@ -517,7 +517,7 @@ pub fn split<'a>(bytes: &'a [u8], opts: SplitOpts<'a>, plant: impl Planted<Split
         let first = starts.partition_point(|s| s.0 < number);
         let last = starts.partition_point(|s| s.0 <= number);
         let here = &starts[first..last];
-        if platform == Platform::LinuxArm64 {
+        if matches!(platform, Platform::LinuxArm64 | Platform::LinuxX64) {
             // One atom a section: every symbol at its first byte (bytes before a symbol would be
             // a second atom the assembler may have reached with no relocation).
             if let Some(other) = here.iter().find(|s| s.1 != 0) {

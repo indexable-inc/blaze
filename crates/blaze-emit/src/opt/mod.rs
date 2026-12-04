@@ -59,6 +59,8 @@ pub use module::{
 mod fallback_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod x64_run_tests;
 
 use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, TrapRow, TrapSource, Word};
 use blaze_lir::{

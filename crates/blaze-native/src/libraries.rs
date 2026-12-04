@@ -190,8 +190,8 @@ pub fn source(platform: Platform, library: Library<'_>) -> Result<Source<'_>, Li
             }
             Ok(Source::Stub(StubPath { library }))
         }
-        (Platform::LinuxArm64, LibraryKind::Framework) => Err(LibraryError::FrameworkOffMac { name: library.name }),
-        (Platform::LinuxArm64, LibraryKind::Dylib) => {
+        (Platform::LinuxArm64 | Platform::LinuxX64, LibraryKind::Framework) => Err(LibraryError::FrameworkOffMac { name: library.name }),
+        (Platform::LinuxArm64 | Platform::LinuxX64, LibraryKind::Dylib) => {
             if library.name == "stdc++" {
                 return Err(LibraryError::Undecided { name: library.name, question: STDCXX_QUESTION });
             }

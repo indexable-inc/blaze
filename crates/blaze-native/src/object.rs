@@ -189,7 +189,7 @@ pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result
             }
             crate::macho::read(bytes, alloc)
         }
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX64 => {
             if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }

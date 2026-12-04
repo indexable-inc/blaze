@@ -1017,6 +1017,7 @@ pub fn program_delta_inputs_digest(program: &ProgramIn<'_>, alloc: Alloc<'_>) ->
             match img.platform {
                 NativePlatform::MacosArm64 => { h.update(&[0]); }
                 NativePlatform::LinuxArm64 => { h.update(&[1]); }
+                NativePlatform::LinuxX64 => { h.update(&[2]); }
             }
             h.update(&img.file_start.to_le_bytes());
             h.update(&img.end.to_le_bytes());

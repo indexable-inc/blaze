@@ -50,13 +50,16 @@ pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS: 0x4000, 0
 impl Layout {
     pub const MACOS_ARM64: Layout = Layout { page: 0x4000, header_reserve: 0x4000 };
     pub const LINUX_ARM64: Layout = Layout { page: 0x1_0000, header_reserve: 0x1_0000 };
+    pub const LINUX_X64: Layout = Layout { page: 0x1000, header_reserve: 0x1000 };
 
-    /// The platform a layout is for: the two pairs NATIVE.md W3 fixes, nothing else.
+    /// The platform a layout is for: the pairs NATIVE.md W3 fixes, nothing else.
     pub fn platform(self) -> Option<Platform> {
         if self == Layout::MACOS_ARM64 {
             Some(Platform::MacosArm64)
         } else if self == Layout::LINUX_ARM64 {
             Some(Platform::LinuxArm64)
+        } else if self == Layout::LINUX_X64 {
+            Some(Platform::LinuxX64)
         } else {
             None
         }
@@ -1334,7 +1337,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let len = unwind::unwind_info_len(&list).map_err(|e| self.unwind_error(&rows, e))?;
                 Ok(len as u64)
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX64 => {
                 if self.eh.is_empty() {
                     return Ok(0);
                 }
@@ -1883,7 +1886,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 unwind::unwind_info(&list, &mut out).map_err(|e| me.unwind_error(&rows, e))?;
                 unwind_rows = list;
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX64 => {
                 let i = (eh_at - layout.header_reserve) as usize;
                 let eh = &me.bytes[i..i + me.eh.len()];
                 unwind::eh_frame_hdr(eh, eh_at, unwind_at, &mut out).map_err(|e| me.unwind_error(&[], e))?;

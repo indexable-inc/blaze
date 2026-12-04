@@ -125,6 +125,30 @@ const DF_1_NOW: u64 = 0x1;
 const R_AARCH64_TLS_TPREL64: u64 = 1030;
 const R_AARCH64_TLSDESC: u64 = 1031;
 
+/// The machine-dependent numbers of a Linux shared object.
+struct Machine {
+    em: u16,
+    layout: Layout,
+    relative: u64,
+    glob_dat: u64,
+    abs64: u64,
+    tprel64: u64,
+    tlsdesc: u64,
+}
+
+const AARCH64: Machine = Machine {
+    em: EM_AARCH64,
+    layout: Layout::LINUX_ARM64,
+    relative: R_AARCH64_RELATIVE,
+    glob_dat: R_AARCH64_GLOB_DAT,
+    abs64: R_AARCH64_ABS64,
+    tprel64: R_AARCH64_TLS_TPREL64,
+    tlsdesc: R_AARCH64_TLSDESC,
+};
+
+/// x86-64 psABI: `EM_X86_64`, `R_X86_64_{RELATIVE, GLOB_DAT, 64, TPOFF64, TLSDESC}`.
+const X86_64: Machine = Machine { em: 62, layout: Layout::LINUX_X64, relative: 8, glob_dat: 6, abs64: 1, tprel64: 18, tlsdesc: 36 };
+
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
@@ -247,15 +271,17 @@ fn shdr(out: &mut AVec<'_, u8>, s: &Shdr) {
 /// record's hex id), into `out` (its contents replaced). The libraries are `image.libraries`,
 /// after `libc.so.6`.
 pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, alloc: Alloc<'b>) -> Result<(), SoError<'a>> {
-    if image.platform != Platform::LinuxArm64 {
-        return Err(SoError::NotLinux);
-    }
+    let m = match image.platform {
+        Platform::LinuxArm64 => AARCH64,
+        Platform::LinuxX64 => X86_64,
+        Platform::MacosArm64 => return Err(SoError::NotLinux),
+    };
     if soname.is_empty() || soname.bytes().any(|b| b == 0) {
         return Err(SoError::Soname { len: soname.len() });
     }
-    let page = Layout::LINUX_ARM64.page;
-    if image.file_start != Layout::LINUX_ARM64.header_reserve {
-        return Err(shape("the image's header room is not Linux's 0x10000 (Layout::LINUX_ARM64)", image.file_start));
+    let page = m.layout.page;
+    if image.file_start != m.layout.header_reserve {
+        return Err(shape("the image's header room is not its platform's Layout::header_reserve", image.file_start));
     }
     let region = |r: Region| image.region(r).ok_or(SoError::Shape { what: "a region the image does not list", at: 0 });
     let text = region(Region::Text)?;
@@ -315,14 +341,14 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
                 // RELATIVE's addend is the whole pointer, its tag included.
                 let target = address.tagged(high8);
                 let addend = i64::try_from(target).map_err(|_| SoError::TooLarge { what: "a rebase target in a 64-bit signed addend", len: target })?;
-                relative.push(Rela { at: f.at, info: R_AARCH64_RELATIVE, addend });
+                relative.push(Rela { at: f.at, info: m.relative, addend });
             }
-            FixTo::DsoHandle => relative.push(Rela { at: f.at, info: R_AARCH64_RELATIVE, addend: 0 }),
+            FixTo::DsoHandle => relative.push(Rela { at: f.at, info: m.relative, addend: 0 }),
             FixTo::Import { index, addend } => {
                 if index as usize >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));
                 }
-                let kind = if addend == 0 && f.at < got_end { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+                let kind = if addend == 0 && f.at < got_end { m.glob_dat } else { m.abs64 };
                 other.push(Rela { at: f.at, info: ((u64::from(index) + 1) << 32) | kind, addend });
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic relocation.
@@ -332,10 +358,10 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     let mut static_tls = false;
     for t in image.tls.iter() {
         let (at, offset, kind, len) = match *t {
-            TlsReloc::Desc { got_at, offset } => (got_at, offset, R_AARCH64_TLSDESC, 16),
+            TlsReloc::Desc { got_at, offset } => (got_at, offset, m.tlsdesc, 16),
             TlsReloc::TpRel { got_at, offset } => {
                 static_tls = true;
-                (got_at, offset, R_AARCH64_TLS_TPREL64, 8)
+                (got_at, offset, m.tprel64, 8)
             }
         };
         if !at.is_multiple_of(8) || at < got.at || at + len > got_end {
@@ -364,7 +390,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         needed.push(name);
     }
     for library in image.libraries.iter() {
-        if library.platform() != Platform::LinuxArm64 {
+        if library.platform() != image.platform {
             return Err(SoError::Library { name: library.library().name });
         }
         let soname = library.install();
@@ -574,7 +600,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     out.try_reserve(total as usize).map_err(|_| SoError::Alloc)?;
     out.extend_from_slice(&[0x7F, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     bytes::u16(out, ET_DYN);
-    bytes::u16(out, EM_AARCH64);
+    bytes::u16(out, m.em);
     bytes::u32(out, EV_CURRENT);
     bytes::u64(out, 0); // e_entry: none, a library
     bytes::u64(out, EHDR); // e_phoff
@@ -593,7 +619,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     // cells stay 0 until it writes them.
     for r in relative.iter().chain(other.iter()) {
         bytes::set64(out, r.at as usize, 0);
-        if r.info == R_AARCH64_TLSDESC {
+        if r.info == m.tlsdesc {
             bytes::set64(out, r.at as usize + 8, 0);
         }
     }

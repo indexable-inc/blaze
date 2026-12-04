@@ -46,7 +46,7 @@ pub enum Synthetic<'n> {
 /// leading `VERBATIM` `0x01`), or `None` for an ordinary name.
 pub fn of(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
     match platform {
-        Platform::LinuxArm64 => elf(name),
+        Platform::LinuxArm64 | Platform::LinuxX64 => elf(name),
         Platform::MacosArm64 => macho(name),
     }
 }
@@ -56,7 +56,7 @@ pub fn of(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
 /// ordinary external name.
 pub fn of_unmangled(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
     match platform {
-        Platform::LinuxArm64 => elf(name),
+        Platform::LinuxArm64 | Platform::LinuxX64 => elf(name),
         Platform::MacosArm64 => {
             if let Some(rest) = name.strip_prefix(&[crate::resolve::VERBATIM]) {
                 return macho(rest);
@@ -103,6 +103,7 @@ impl NonsharedStub {
 
     /// Matches a symbol name to its Linux glibc `libc_nonshared.a` stub, if any.
     pub fn of(platform: Platform, name: &[u8]) -> Option<NonsharedStub> {
+        // The stubs are arm64 code (layout.rs): on x86-64 the names resolve as any import.
         if platform != Platform::LinuxArm64 {
             return None;
         }

@@ -1020,6 +1020,23 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         }
     }
 
+    fn extend_x64(buf: &mut Vec<u8, Alloc<'a>>, rd: XReg, rs: XReg, bits: u32, signed: bool) {
+        match (bits, signed) {
+            (8, true) => x64::movsx_b(buf, rd, rs),
+            (8, false) => x64::movzx_b(buf, rd, rs),
+            (16, true) => x64::movsx_w(buf, rd, rs),
+            (16, false) => x64::movzx_w(buf, rd, rs),
+            _ => {
+                if rd != rs {
+                    x64::mov_rr(buf, true, rd, rs);
+                }
+                let sh = u8_of(u64::from(64 - bits));
+                x64::shift_ri(buf, true, 4, rd, sh);
+                x64::shift_ri(buf, true, if signed { 7 } else { 5 }, rd, sh);
+            }
+        }
+    }
+
     fn emit_cmp_x64(&self, buf: &mut Vec<u8, Alloc<'a>>, cond: IntCond, a: u32, bv: u32, op_ty: Ty) -> Result<(), TierError> {
         let bits = op_ty.bits(64);
         let ra = self.load_gpr(buf, a, R10)?;
@@ -1030,22 +1047,10 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             && let Some(imm) = at_opt(self.const_u64, to_idx(bv)).and_then(|v| i32::try_from(v.cast_signed()).ok())
         {
             x64::alu_ri(buf, bits == 64, 7, ra, imm); // cmp ra, imm32
-        } else if signed && bits < 32 {
+        } else if bits < 32 {
             let rb = self.load_gpr(buf, bv, R11)?;
-            match bits {
-                8 => {
-                    x64::movsx_b(buf, R10, ra);
-                    x64::movsx_b(buf, R11, rb);
-                }
-                16 => {
-                    x64::movsx_w(buf, R10, ra);
-                    x64::movsx_w(buf, R11, rb);
-                }
-                _ => {
-                    x64::mov_rr(buf, true, R10, ra);
-                    x64::mov_rr(buf, true, R11, rb);
-                }
-            }
+            Self::extend_x64(buf, R10, ra, bits, signed);
+            Self::extend_x64(buf, R11, rb, bits, signed);
             x64::alu_rr(buf, true, 0x39, R10, R11);
         } else {
             let rb = self.load_gpr(buf, bv, R11)?;
@@ -1974,11 +1979,18 @@ fn emit_x64_body<'a>(
         emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
         emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
         for p in entry_params {
-            if let X64Loc::Gpr(r) = at_loc(loc_of, p) {
-                let ty = ty_at(view.tys, p);
-                if is_fp_ty(ty).is_none() && ty.bits(64) < 64 {
-                    X64EmitCtx::narrow_x64(&mut code, r, ty.bits(64));
+            let ty = ty_at(view.tys, p);
+            if is_fp_ty(ty).is_some() || ty.bits(64) >= 64 {
+                continue;
+            }
+            match at_loc(loc_of, p) {
+                X64Loc::Gpr(r) => X64EmitCtx::narrow_x64(&mut code, r, ty.bits(64)),
+                X64Loc::GprSpill(s) => {
+                    x64::load_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
+                    X64EmitCtx::narrow_x64(&mut code, R10, ty.bits(64));
+                    x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
                 }
+                _ => {}
             }
         }
     }
@@ -3537,7 +3549,30 @@ fn emit_x64_alu_mem_inst<'a>(
                         _ => 7,
                     };
                     let rl = load_gpr(&mut code, lhs, R10)?;
-                    if let Some(k) = at_opt(const_u64, to_idx(rhs)) {
+                    if bits < 32 {
+                        // LIR: the amount is taken modulo the width. The value is widened to 64
+                        // bits (sign-extended for `ashr`, replicated every `bits` for a rotate)
+                        // so a 64-bit shift by `amount < bits` gives the narrow result.
+                        X64EmitCtx::extend_x64(&mut code, R10, rl, bits, op == Op::Ashr);
+                        if matches!(op, Op::Rotl | Op::Rotr) {
+                            x64::mov_imm64(&mut code, R11, u64::MAX / (u64::MAX >> (64 - bits)));
+                            x64::imul_rr(&mut code, true, R10, R11);
+                        }
+                        if let Some(k) = at_opt(const_u64, to_idx(rhs)) {
+                            let sh = u8_of(k % u64::from(bits));
+                            if sh > 0 {
+                                x64::shift_ri(&mut code, true, ext, R10, sh);
+                            }
+                        } else {
+                            let rr = load_gpr(&mut code, rhs, R11)?;
+                            x64::push_r64(&mut code, RCX);
+                            x64::mov_rr(&mut code, true, RCX, rr);
+                            x64::alu_ri(&mut code, false, 4, RCX, bits.cast_signed() - 1);
+                            x64::shift_cl(&mut code, true, ext, R10);
+                            x64::pop_r64(&mut code, RCX);
+                        }
+                        x64::mov_rr(&mut code, true, rd, R10);
+                    } else if let Some(k) = at_opt(const_u64, to_idx(rhs)) {
                         let sh = u8_of(k & u64::from(bits - 1));
                         if rd != rl {
                             x64::mov_rr(&mut code, w64, rd, rl);
@@ -4063,12 +4098,14 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     }
                 }
                 Op::Zext | Op::Trunc => {
+                    let src_v = at_u32(view.data, inst);
+                    let src_bits = ty_at(view.tys, to_idx(src_v)).bits(64);
                     let (rd, sp) = dst_gpr(inst)?;
-                    let rs = load_gpr(&mut code, at_u32(view.data, inst), R10)?;
+                    let rs = load_gpr(&mut code, src_v, R10)?;
                     if rd != rs {
                         x64::mov_rr(&mut code, true, rd, rs);
                     }
-                    narrow_x64(&mut code, rd, bits);
+                    narrow_x64(&mut code, rd, bits.min(src_bits));
                     if let Some(s) = sp {
                         x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }
@@ -4082,11 +4119,12 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         8 => x64::movsx_b(&mut code, rd, rs),
                         16 => x64::movsx_w(&mut code, rd, rs),
                         32 => x64::movsxd(&mut code, rd, rs),
-                        _ => {
+                        64 => {
                             if rd != rs {
                                 x64::mov_rr(&mut code, true, rd, rs);
                             }
                         }
+                        _ => X64EmitCtx::extend_x64(&mut code, rd, rs, src_bits, true),
                     }
                     if bits < 64 {
                         narrow_x64(&mut code, rd, bits);

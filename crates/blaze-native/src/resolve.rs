@@ -146,7 +146,7 @@ pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<AV
         Some((&VERBATIM, rest)) => (b"", rest),
         _ => match platform {
             Platform::MacosArm64 => (b"_", name.as_bytes()),
-            Platform::LinuxArm64 => (b"", name.as_bytes()),
+            Platform::LinuxArm64 | Platform::LinuxX64 => (b"", name.as_bytes()),
         },
     };
     let mut out = AVec::try_with_capacity_in(prefix.len() + rest.len(), alloc).map_err(|_| ResolveError::Alloc)?;
@@ -453,7 +453,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
     fn pull_nonshared_backings(&mut self, alloc: Alloc<'a>) -> Result<(), ResolveError<'a>> {
         use crate::synthetic::NonsharedStub;
 
-        if self.platform != Platform::LinuxArm64 {
+        if self.platform == Platform::MacosArm64 {
             return Ok(());
         }
         let mut backings: AVec<'a, &'a [u8]> = AVec::new_in(alloc);

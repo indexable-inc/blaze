@@ -40,9 +40,10 @@ pub mod tbd;
 pub mod unwind;
 
 /// The platform a native object is built for: it fixes the one object format accepted
-/// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 on both).
+/// (Mach-O on macOS, ELF on Linux) and the architecture.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     MacosArm64,
     LinuxArm64,
+    LinuxX64,
 }

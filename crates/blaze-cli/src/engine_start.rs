@@ -1369,6 +1369,7 @@ fn native_image_memo_key(
     let platform_byte: u8 = match platform {
         blaze_ladder::native_links::Platform::MacosArm64 => 0,
         blaze_ladder::native_links::Platform::LinuxArm64 => 1,
+        blaze_ladder::native_links::Platform::LinuxX64 => 2,
     };
     h.update(&[platform_byte]).id(producer.id());
     match sdk {
@@ -1797,7 +1798,7 @@ pub(crate) fn native_image_for_cached<'r>(
                 let Ok(sdk) = standing.resolve_sdk(cx) else { return Ok(None) };
                 Some(sdk.identity())
             }
-            blaze_ladder::native_links::Platform::LinuxArm64 => None,
+            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX64 => None,
         };
         let Some(first) = closure.first() else { return Ok(None) };
         let Some(root) = (0..list.len()).find(|&r| list.key(r) == first.key) else { return Ok(None) };
@@ -1860,7 +1861,7 @@ pub(crate) fn native_image_for_cached<'r>(
         }
         let sdk = match platform {
             blaze_ladder::native_links::Platform::MacosArm64 => MemoSdk::Macos(macos_sdk.expect("resolved macOS SDK above")),
-            blaze_ladder::native_links::Platform::LinuxArm64 => {
+            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX64 => {
                 if any_deferred_c {
                     let Ok(resolved) = (standing.linux_sysroot_resolver())() else { return Ok(None) };
                     match resolved {

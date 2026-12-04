@@ -258,7 +258,7 @@ pub(crate) fn native_library<'a>(
     let identifier = blaze_hex::encode_array_str(&key.0, &mut hex);
     match inputs.platform {
         Platform::MacosArm64 => native_dylib::write(&image, identifier, out, alloc).map_err(NativeError::Write)?,
-        Platform::LinuxArm64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
+        Platform::LinuxArm64 | Platform::LinuxX64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
     }
     Ok(NativeSummary {
         inputs: narrow("inputs", inputs_len)?,
@@ -315,6 +315,7 @@ fn layout_of(platform: Platform) -> Layout {
     match platform {
         Platform::MacosArm64 => Layout::MACOS_ARM64,
         Platform::LinuxArm64 => Layout::LINUX_ARM64,
+        Platform::LinuxX64 => Layout::LINUX_X64,
     }
 }
 
@@ -322,6 +323,7 @@ fn platform_code(platform: Platform) -> u8 {
     match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
+        Platform::LinuxX64 => 2,
     }
 }
 

@@ -184,6 +184,7 @@ fn platform_byte(platform: Platform) -> u8 {
     match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
+        Platform::LinuxX64 => 2,
     }
 }
 
