@@ -261,6 +261,7 @@ crates/blaze-spawn/src/answer.rs	LAYOUT	none
 crates/blaze-spawn/src/request.rs	LAYOUT	none
 crates/blaze-sqlite/src/lib.rs	LIST_SCHEMA	none
 crates/blaze-sqlite/src/lib.rs	MAIN_SCHEMA	none
+crates/blaze-sqlite/src/lib.rs	MAIN_SCHEMA_C	none
 crates/blaze-sqlite/src/lib.rs	XINFO_SCHEMA	none
 crates/blaze-ssh/src/proto.rs	MAGIC	not persisted: SSH session framing wire magic
 crates/blaze-ssh/src/proto.rs	PROTOCOL_VERSION	not persisted: SSH session framing wire protocol version
