@@ -1,0 +1,6826 @@
+//! `blaze prove [path...] [--fuel N] [--seed S] [--validate-lir] [--validate-worlds]
+//! [--synthesize] [--verify-language] [--verify-pcc <file>] [--export-certs <dir>]
+//! [--emit-pcc <dir>] [--no-round-trip] [--view person|agent|json]
+//! [--color auto|always|never] [--stats]`:
+//!
+//! End-to-end 2040 in-process formal verification driver over Blaze's `#![no_std]`
+//! `#![forbid(unsafe_code)]` Native Bitvector CDCL+LRAT kernel (`blaze_cert::bv_lrat`),
+//! Coinductive Transition-System Verifier (1-step, k-induction, liveness rank) & Proof-Carrying
+//! CEGIS Synthesizer (`blaze_cert::coind_cegis`), Language Safety Metatheorems
+//! (`blaze_cert::lang_safety`), Canonical `BLAZE-PCC-V1` Load-Time Gate (`blaze_cert::pcc`),
+//! Lean 4 CIC kernel (`blaze-cert`), and proof-carrying symbolic LIR translation validator
+//! (`blaze-lir::simplify::cert_validate`), with zero external `lean` binary and zero `.lean`
+//! glue files.
+//!
+//! All filesystem and output effects go strictly through `bstd::fs` and `bstd::out` (zero
+//! `std::fs` or `std::println!`).
+
+use core::fmt::Write as _;
+
+use blaze_cert::backend_and_runtime_proofs::{
+    BackendRuntimeKind, verify_backend_and_runtime_suite,
+};
+use blaze_cert::bv_lrat::{
+    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert, PredId,
+    prove_bv,
+};
+use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicParam, CicTy, CicUnOp};
+use blaze_cert::cic_solver::{ProveOpts, ProveVerdict, prove_fn};
+use blaze_cert::cic_world::{WorldMachineSpec, prove_world_machine};
+use blaze_cert::coind_cegis::{
+    BoundedRetryMachine, CegisOpts, CoindVerdict, CountdownProgressMachine, KIndVerdict,
+    LivenessVerdict, PipelineStageMachine, RingBufferMachine, SynthVerdict,
+    prove_coinductive_invariant, prove_coinductive_k_induction, prove_liveness_rank,
+    run_builtin_cegis_demos, synthesize_cic_spec,
+};
+use blaze_cert::flow_soundness_proofs::{FlowSoundnessKind, verify_flow_soundness_suite};
+use blaze_cert::lang_safety::{LangPropertyKind, verify_language_safety_suite};
+use blaze_cert::memory_and_array_proofs::{MemoryArrayKind, verify_memory_and_array_suite};
+use blaze_cert::pcc::{
+    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, seal_cic_export, serialize_envelope,
+    verify_pcc_envelope, verify_pcc_wire,
+};
+use blaze_lir::builder::{Builder, Full, Param, Variadic};
+use blaze_lir::func::{BlockKind, Conv, Func};
+use blaze_lir::simplify::cert_validate::{
+    BvTranslationVerdict, CertValidateOpts, LirCertOutcome, certify_lir_equivalence,
+    validate_pass_bv_lrat,
+};
+use blaze_lir::simplify::certified_opt::verify_optimizer_rewrite_suite;
+use blaze_lir::{Flags as LirFlags, IntCond, Op, Ty as LirTy};
+use blaze_own::{AString, AVec, Alloc, Erased, String as OwnString, Vec as OwnVec};
+use blaze_report::frame::Choice;
+use blaze_report::frame::plain::View;
+use bstd::args::Args;
+use bstd::cx::Cx;
+use bstd::entry::Status;
+use bstd::fs::{Content, Dir, EntryKind, Fs, FsKind, ReadWrite, Unsynced, WalkLimits};
+use bstd::mem::{Bytes, Frame};
+use bstd::out::Out;
+use bstd::path::Path;
+use parser::{Edition, LexedStr, StrStep, SyntaxKind, TopEntryPoint};
+
+use crate::CliError;
+
+/// Default LCF proof search step budget for `blaze prove`.
+const DEFAULT_FUEL: u32 = 8_000;
+
+/// Default deterministic SplitMix64 seed for falsify-first sampling.
+const DEFAULT_SEED: u64 = 0;
+
+/// Maximum directories visited during a single `blaze prove` walk (Rule 18).
+const WALK_LIMITS: WalkLimits = WalkLimits {
+    folders: 4_096,
+    entries: 65_536,
+    depth: 32,
+};
+
+/// Maximum size of a single `.rs` source file read for formal verification (4 MiB, Rule 18).
+const MAX_SOURCE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum combined bytes across all `.rs` source files in one `blaze prove` run (64 MiB, Rule 18).
+const MAX_TOTAL_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum AST recursion depth when lowering expressions into `CicExpr` (Rule 18).
+const MAX_EXPR_DEPTH: u32 = 128;
+
+/// Sentinel index for empty child/sibling links in the flat CST arena.
+const NO_NODE: u32 = u32::MAX;
+
+/// Parsed CLI options for `blaze prove`.
+struct ProveCliArgs<'a, 'f> {
+    paths: OwnVec<&'a str, &'f Frame>,
+    fuel: u32,
+    seed: u64,
+    validate_lir: bool,
+    validate_worlds: bool,
+    synthesize: bool,
+    verify_language: bool,
+    verify_all: bool,
+    verify_pcc: Option<&'a str>,
+    export_certs: Option<&'a str>,
+    emit_pcc: Option<&'a str>,
+    round_trip: bool,
+    view: View,
+    color: Choice,
+    stats: bool,
+}
+
+/// Kind of verification obligation reported by `blaze prove`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObligationKind {
+    Theorem,
+    Contract,
+    LirPass,
+    LirControl,
+    WorldMachine,
+    Synthesized,
+    UnsafeProof,
+    OverflowSafety,
+    ConstantTime,
+    LanguageSafety,
+    LanguageControl,
+    FlowSoundness,
+    FlowControl,
+    BackendRuntime,
+    BackendControl,
+    MemoryArray,
+    MemoryControl,
+    CertifiedOpt,
+    CertifiedOptControl,
+    PccAudit,
+}
+
+impl ObligationKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            ObligationKind::Theorem => "theorem",
+            ObligationKind::Contract => "contract",
+            ObligationKind::LirPass => "lir-pass",
+            ObligationKind::LirControl => "lir-control",
+            ObligationKind::WorldMachine => "world-machine",
+            ObligationKind::Synthesized => "synthesized",
+            ObligationKind::UnsafeProof => "unsafe_proof",
+            ObligationKind::OverflowSafety => "overflow_safety",
+            ObligationKind::ConstantTime => "constant_time",
+            ObligationKind::LanguageSafety => "language_safety",
+            ObligationKind::LanguageControl => "language_control",
+            ObligationKind::FlowSoundness => "flow_soundness",
+            ObligationKind::FlowControl => "flow_control",
+            ObligationKind::BackendRuntime => "backend_runtime",
+            ObligationKind::BackendControl => "backend_control",
+            ObligationKind::MemoryArray => "memory_array",
+            ObligationKind::MemoryControl => "memory_control",
+            ObligationKind::CertifiedOpt => "certified_opt",
+            ObligationKind::CertifiedOptControl => "certified_opt_control",
+            ObligationKind::PccAudit => "pcc_audit",
+        }
+    }
+}
+
+/// Outcome status of one verification obligation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProveStatus {
+    Proved,
+    Refuted,
+    Vacuous,
+    Open,
+    Refused,
+}
+
+impl ProveStatus {
+    const fn label_upper(self) -> &'static str {
+        match self {
+            ProveStatus::Proved => "PROVED",
+            ProveStatus::Refuted => "REFUTED",
+            ProveStatus::Vacuous => "VACUOUS",
+            ProveStatus::Open => "OPEN",
+            ProveStatus::Refused => "REFUSED",
+        }
+    }
+
+    const fn label_lower(self) -> &'static str {
+        match self {
+            ProveStatus::Proved => "proved",
+            ProveStatus::Refuted => "refuted",
+            ProveStatus::Vacuous => "vacuous",
+            ProveStatus::Open => "open",
+            ProveStatus::Refused => "refused",
+        }
+    }
+}
+
+/// Structured result for a single obligation (theorem, contract, LIR pass, world machine,
+/// CEGIS-synthesized implementation, proof-carrying unsafe, overflow safety, constant-time
+/// 2-safety, language metatheorem, or PCC audit).
+pub struct ObligationReport<'a> {
+    pub item: AString<'a>,
+    pub kind: ObligationKind,
+    pub status: ProveStatus,
+    pub axioms: AVec<'a, AString<'a>>,
+    pub round_trip_verified: bool,
+    pub fuel_used: u32,
+    pub proof_steps: u32,
+    pub cert_blake3: Option<AString<'a>>,
+    pub export_text: Option<AString<'a>>,
+    pub pcc_wire: Option<AString<'a>>,
+    pub synthesized_expr: Option<AString<'a>>,
+    pub counterexample: Option<AString<'a>>,
+    pub reason: Option<AString<'a>>,
+}
+
+/// Aggregate counts across all obligations in one run.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct SummaryCounts {
+    pub total: usize,
+    pub proved: usize,
+    pub refuted: usize,
+    pub vacuous: usize,
+    pub open: usize,
+    pub refused: usize,
+    pub total_steps: u64,
+    pub total_fuel: u64,
+}
+
+impl SummaryCounts {
+    fn record(&mut self, report: &ObligationReport<'_>) {
+        self.total += 1;
+        self.total_steps = self.total_steps.saturating_add(u64::from(report.proof_steps));
+        self.total_fuel = self.total_fuel.saturating_add(u64::from(report.fuel_used));
+        match report.status {
+            ProveStatus::Proved => self.proved += 1,
+            ProveStatus::Refuted => self.refuted += 1,
+            ProveStatus::Vacuous => self.vacuous += 1,
+            ProveStatus::Open => self.open += 1,
+            ProveStatus::Refused => self.refused += 1,
+        }
+    }
+
+    fn all_proved(&self) -> bool {
+        self.refuted == 0 && self.vacuous == 0 && self.open == 0 && self.refused == 0
+    }
+}
+
+/// Parses `blaze prove` arguments through the one canonical CLI parser (`BLAZE_APP`, Rule 30).
+fn parse_prove_args<'a, 'f>(
+    args: &'a Args,
+    frame: &'f Frame,
+) -> Result<ProveCliArgs<'a, 'f>, CliError> {
+    let mut argv: OwnVec<&'a str, &'f Frame> = OwnVec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let erased = Erased::new(frame);
+    let parsed = match bstd::cli::parse_in(
+        &blaze_cli_spec::blaze_app::BLAZE_APP,
+        argv.as_slice().get(1..).unwrap_or(&[]),
+        erased.handle(),
+    ) {
+        Ok(bstd::cli::ParseOutcome::Matched(cmd)) => cmd,
+        Ok(
+            bstd::cli::ParseOutcome::Help { .. }
+            | bstd::cli::ParseOutcome::Version { .. },
+        ) => {
+            return Err(CliError::Usage(
+                "internal dispatch error: help/version handled before prove_command",
+            ));
+        }
+        Err(error) => return Err(crate::parse_error_to_cli(error)),
+    };
+
+    let fuel = match parsed.opt("fuel") {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| CliError::Usage("`blaze prove --fuel` takes a non-negative integer"))?,
+        None => DEFAULT_FUEL,
+    };
+    let seed = match parsed.opt("seed") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| CliError::Usage("`blaze prove --seed` takes an unsigned 64-bit integer"))?,
+        None => DEFAULT_SEED,
+    };
+    let view = match parsed.opt("view") {
+        Some(word) => {
+            View::parse(word).ok_or(CliError::Usage("--view is person, agent or json"))?
+        }
+        None => View::Person,
+    };
+    let color = match parsed.opt("color") {
+        Some(word) => crate::choice(word)?,
+        None => Choice::Auto,
+    };
+
+    let positionals = parsed.pre_passthrough_positionals();
+    let mut paths: OwnVec<&'a str, &'f Frame> =
+        OwnVec::with_capacity_in(positionals.len(), frame);
+    for &p in positionals {
+        paths.push(p);
+    }
+
+    Ok(ProveCliArgs {
+        paths,
+        fuel,
+        seed,
+        validate_lir: parsed.flag("validate-lir"),
+        validate_worlds: parsed.flag("validate-worlds"),
+        synthesize: parsed.flag("synthesize"),
+        verify_language: parsed.flag("verify-language"),
+        verify_all: parsed.flag("verify-all"),
+        verify_pcc: parsed.opt("verify-pcc"),
+        export_certs: parsed.opt("export-certs"),
+        emit_pcc: parsed.opt("emit-pcc"),
+        round_trip: !parsed.flag("no-round-trip"),
+        view,
+        color,
+        stats: parsed.flag("stats"),
+    })
+}
+
+/// Formats a 32-byte BLAKE3 digest as lowercase 64-character hex in `alloc`.
+fn blake3_hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> AString<'a> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = blaze_blake3::hash(bytes);
+    let mut out = AString::with_capacity_in(64, alloc);
+    for b in digest {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Converts a `ProveVerdict` (in any scratch allocator lifetime `'v`) into a structured
+/// `ObligationReport` owned in `alloc` (`'a`), sealing proved CIC `.export` certificates
+/// into canonical `BLAZE-PCC-V1` envelopes audited through [`verify_pcc_envelope`].
+fn report_from_verdict<'v, 'a>(
+    item: &str,
+    kind: ObligationKind,
+    verdict: ProveVerdict<'v>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    match verdict {
+        ProveVerdict::Proved(cert) => {
+            let mut axioms = AVec::with_capacity_in(cert.axioms.len(), alloc);
+            for ax in cert.axioms.as_slice() {
+                axioms.push(AString::from_str_in(ax.as_str(), alloc));
+            }
+
+            let mut spec_desc = AString::from_str_in("cic-spec:", alloc);
+            spec_desc.push_str(item);
+            let mut impl_desc = AString::from_str_in("cic-thm:", alloc);
+            impl_desc.push_str(cert.theorem_name.as_str());
+            let policy = EffectManifest::pure_total();
+            let env = seal_cic_export(
+                item,
+                policy,
+                spec_desc.as_bytes(),
+                impl_desc.as_bytes(),
+                cert.theorem_name.as_str(),
+                cert.export_text.as_str(),
+                alloc,
+            );
+            let verified = match verify_pcc_envelope(&env, &policy, alloc) {
+                Ok(v) => v,
+                Err(err) => {
+                    return report_refused(item, kind, err, alloc);
+                }
+            };
+            let pcc_wire = serialize_envelope(&env, alloc);
+            let digest = verified.envelope_hex(alloc);
+            let export_text = AString::from_str_in(cert.export_text.as_str(), alloc);
+
+            ObligationReport {
+                item: AString::from_str_in(item, alloc),
+                kind,
+                status: ProveStatus::Proved,
+                axioms,
+                round_trip_verified: true,
+                fuel_used: cert.fuel_used,
+                proof_steps: cert.proof_steps,
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: None,
+            }
+        }
+        ProveVerdict::Refuted(ce) => {
+            let mut ce_text = AString::new_in(alloc);
+            ce_text.push_str("inputs=[");
+            for (i, val) in ce.inputs.as_slice().iter().enumerate() {
+                if i > 0 {
+                    ce_text.push_str(", ");
+                }
+                let _ = write!(ce_text, "{val:?}");
+            }
+            let _ = write!(ce_text, "] -> {:?}", ce.output);
+            ObligationReport {
+                item: AString::from_str_in(item, alloc),
+                kind,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(ce.reason.as_str(), alloc)),
+            }
+        }
+        ProveVerdict::Vacuous { reason } => ObligationReport {
+            item: AString::from_str_in(item, alloc),
+            kind,
+            status: ProveStatus::Vacuous,
+            axioms: AVec::new_in(alloc),
+            round_trip_verified: false,
+            fuel_used: 0,
+            proof_steps: 0,
+            cert_blake3: None,
+            export_text: None,
+            pcc_wire: None,
+            synthesized_expr: None,
+            counterexample: None,
+            reason: Some(AString::from_str_in(reason.as_str(), alloc)),
+        },
+        ProveVerdict::Open { remaining_goals, fuel_used } => ObligationReport {
+            item: AString::from_str_in(item, alloc),
+            kind,
+            status: ProveStatus::Open,
+            axioms: AVec::new_in(alloc),
+            round_trip_verified: false,
+            fuel_used,
+            proof_steps: 0,
+            cert_blake3: None,
+            export_text: None,
+            pcc_wire: None,
+            synthesized_expr: None,
+            counterexample: None,
+            reason: Some(AString::from_str_in(remaining_goals.as_str(), alloc)),
+        },
+        ProveVerdict::Refused { reason } => ObligationReport {
+            item: AString::from_str_in(item, alloc),
+            kind,
+            status: ProveStatus::Refused,
+            axioms: AVec::new_in(alloc),
+            round_trip_verified: false,
+            fuel_used: 0,
+            proof_steps: 0,
+            cert_blake3: None,
+            export_text: None,
+            pcc_wire: None,
+            synthesized_expr: None,
+            counterexample: None,
+            reason: Some(AString::from_str_in(reason.as_str(), alloc)),
+        },
+    }
+}
+
+/// Converts a refused lowering error into an `ObligationReport`.
+fn report_refused<'a>(
+    item: &str,
+    kind: ObligationKind,
+    reason: AString<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    ObligationReport {
+        item: AString::from_str_in(item, alloc),
+        kind,
+        status: ProveStatus::Refused,
+        axioms: AVec::new_in(alloc),
+        round_trip_verified: false,
+        fuel_used: 0,
+        proof_steps: 0,
+        cert_blake3: None,
+        export_text: None,
+        pcc_wire: None,
+        synthesized_expr: None,
+        counterexample: None,
+        reason: Some(reason),
+    }
+}
+
+// ============================================================================
+// Part A0: 2040 Exact Fixed-Width Bitvector CDCL+LRAT Lowering & PCC Sealing
+// ============================================================================
+
+#[inline]
+const fn bv_mask_u64(width: u8) -> u64 {
+    if width == 0 {
+        0
+    } else if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+const fn min_signed_i128(width: u8) -> i128 {
+    if width == 0 {
+        0
+    } else if width >= 128 {
+        i128::MIN
+    } else {
+        -(1i128 << (width - 1))
+    }
+}
+
+#[inline]
+const fn max_signed_i128(width: u8) -> i128 {
+    if width == 0 {
+        0
+    } else if width >= 128 {
+        i128::MAX
+    } else {
+        (1i128 << (width - 1)) - 1
+    }
+}
+
+#[inline]
+const fn low_u64_of_i128(val: i128) -> u64 {
+    let b = val.to_le_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline]
+const fn sign_extend_u64(val: u64, width: u8) -> i64 {
+    if width == 0 {
+        return 0;
+    }
+    let mask = bv_mask_u64(width);
+    let masked = val & mask;
+    if width >= 64 {
+        return masked.cast_signed();
+    }
+    let sign_bit = 1u64 << (width - 1);
+    if (masked & sign_bit) != 0 {
+        (masked | !mask).cast_signed()
+    } else {
+        masked.cast_signed()
+    }
+}
+
+/// Formats an exact bit-level `BvCounterexample` into a concise human/JSON counterexample string.
+fn format_bv_counterexample<'a>(
+    ce: &BvCounterexample<'_>,
+    params: Option<&[CicParam<'_>]>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let mut out = AString::from_str_in("inputs=[", alloc);
+    let mut first = true;
+    for (name, width, raw_val) in ce.bv_values.as_slice() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let raw_name = name.as_str();
+        let base_name = raw_name
+            .strip_suffix("_1")
+            .or_else(|| raw_name.strip_suffix("_2"))
+            .unwrap_or(raw_name);
+        let is_signed = params.is_some_and(|ps| {
+            ps.iter().any(|p| {
+                (p.name == raw_name || p.name == base_name) && matches!(p.ty, CicTy::Int(_))
+            })
+        });
+        if is_signed {
+            let sv = sign_extend_u64(*raw_val, *width);
+            let _ = write!(out, "{}={sv}", name.as_str());
+        } else {
+            let masked = *raw_val & bv_mask_u64(*width);
+            let _ = write!(out, "{}={masked}", name.as_str());
+        }
+    }
+    for (name, bval) in ce.bool_values.as_slice() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let _ = write!(out, "{}={bval}", name.as_str());
+    }
+    out.push(']');
+    out
+}
+
+#[derive(Clone, Copy)]
+enum LoweredBv {
+    Bool(PredId),
+    Bv { id: BvId, width: u8, signed: bool },
+}
+
+impl LoweredBv {
+    #[inline]
+    const fn cic_ty(self) -> CicTy {
+        match self {
+            LoweredBv::Bool(_) => CicTy::Bool,
+            LoweredBv::Bv { width, signed: true, .. } => CicTy::Int(width),
+            LoweredBv::Bv { width, signed: false, .. } => CicTy::Uint(width),
+        }
+    }
+}
+
+struct CicToBvLowerer<'r, 's, 'a> {
+    func: &'r CicFn<'s>,
+    b: BvBuilder<'a>,
+    param_vals: AVec<'a, LoweredBv>,
+    result_val: Option<LoweredBv>,
+    safety_goals: AVec<'a, PredId>,
+    check_overflow: bool,
+    branch_conds: AVec<'a, (Option<PredId>, PredId)>,
+}
+
+impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
+    fn is_int_literal(&self, id: CicExprId) -> bool {
+        matches!(
+            self.func.expr(id),
+            Some(CicExpr::IntLit(_) | CicExpr::UintLit(_))
+        )
+    }
+
+    fn is_nonzero_literal(&self, id: CicExprId) -> Option<bool> {
+        match self.func.expr(id)? {
+            CicExpr::UintLit(n) => Some(n != 0),
+            CicExpr::IntLit(n) => Some(n != 0),
+            _ => None,
+        }
+    }
+
+    fn record_safety_goal(&mut self, path_cond: Option<PredId>, cond: PredId) {
+        let obl = match path_cond {
+            Some(pc) => self.b.pred_implies(pc, cond),
+            None => cond,
+        };
+        self.safety_goals.push(obl);
+    }
+
+    fn record_bin_no_overflow(
+        &mut self,
+        op: CicBinOp,
+        lhs: BvId,
+        rhs: BvId,
+        res: BvId,
+        width: u8,
+        signed: bool,
+        path_cond: Option<PredId>,
+    ) {
+        if !self.check_overflow || width == 0 || width > 64 {
+            return;
+        }
+        let no_ovf = match (op, signed) {
+            (CicBinOp::Add, false) => self.b.cmp(BvCmp::Uge, res, lhs),
+            (CicBinOp::Sub, false) => self.b.cmp(BvCmp::Uge, lhs, rhs),
+            (CicBinOp::Add, true) => {
+                if width < 2 {
+                    return;
+                }
+                let zero = self.b.bv_const(0, width);
+                let l_neg = self.b.cmp(BvCmp::Slt, lhs, zero);
+                let r_neg = self.b.cmp(BvCmp::Slt, rhs, zero);
+                let s_neg = self.b.cmp(BvCmp::Slt, res, zero);
+                let same_sign = self.b.pred_iff(l_neg, r_neg);
+                let sign_flip = self.b.pred_xor(s_neg, l_neg);
+                let ovf = self.b.pred_and(same_sign, sign_flip);
+                self.b.pred_not(ovf)
+            }
+            (CicBinOp::Sub, true) => {
+                if width < 2 {
+                    return;
+                }
+                let zero = self.b.bv_const(0, width);
+                let l_neg = self.b.cmp(BvCmp::Slt, lhs, zero);
+                let r_neg = self.b.cmp(BvCmp::Slt, rhs, zero);
+                let d_neg = self.b.cmp(BvCmp::Slt, res, zero);
+                let diff_sign = self.b.pred_xor(l_neg, r_neg);
+                let sign_flip = self.b.pred_xor(d_neg, l_neg);
+                let ovf = self.b.pred_and(diff_sign, sign_flip);
+                self.b.pred_not(ovf)
+            }
+            (CicBinOp::Mul, false) => {
+                if width <= 32 {
+                    let wide_w = width * 2;
+                    let lw = self.b.bv_zext(lhs, wide_w);
+                    let rw = self.b.bv_zext(rhs, wide_w);
+                    let prod = self.b.bv_bin(BvBinOp::Mul, lw, rw);
+                    let max_v = self.b.bv_const(bv_mask_u64(width), wide_w);
+                    self.b.cmp(BvCmp::Ule, prod, max_v)
+                } else {
+                    let zero = self.b.bv_const(0, width);
+                    let r_zero = self.b.cmp(BvCmp::Eq, rhs, zero);
+                    let max_v = self.b.bv_const(bv_mask_u64(width), width);
+                    let limit = self.b.bv_bin(BvBinOp::UDiv, max_v, rhs);
+                    let fits = self.b.cmp(BvCmp::Ule, lhs, limit);
+                    self.b.pred_or(r_zero, fits)
+                }
+            }
+            (CicBinOp::Mul, true) => {
+                if width <= 32 {
+                    let wide_w = width * 2;
+                    let lw = self.b.bv_sext(lhs, wide_w);
+                    let rw = self.b.bv_sext(rhs, wide_w);
+                    let prod = self.b.bv_bin(BvBinOp::Mul, lw, rw);
+                    let trunc = self.b.bv_trunc(prod, width);
+                    let re_ext = self.b.bv_sext(trunc, wide_w);
+                    self.b.cmp(BvCmp::Eq, re_ext, prod)
+                } else {
+                    let zero = self.b.bv_const(0, width);
+                    let l_zero = self.b.cmp(BvCmp::Eq, lhs, zero);
+                    let r_zero = self.b.cmp(BvCmp::Eq, rhs, zero);
+                    let any_zero = self.b.pred_or(l_zero, r_zero);
+                    let l_neg = self.b.cmp(BvCmp::Slt, lhs, zero);
+                    let r_neg = self.b.cmp(BvCmp::Slt, rhs, zero);
+                    let neg_l = self.b.bv_un(BvUnOp::Neg, lhs);
+                    let neg_r = self.b.bv_un(BvUnOp::Neg, rhs);
+                    let abs_l = self.b.bv_ite(l_neg, neg_l, lhs);
+                    let abs_r = self.b.bv_ite(r_neg, neg_r, rhs);
+                    let sign_diff = self.b.pred_xor(l_neg, r_neg);
+                    let max_pos = self.b.bv_const((1u64 << (width - 1)) - 1, width);
+                    let max_neg_mag = self.b.bv_const(1u64 << (width - 1), width);
+                    let mag_bound = self.b.bv_ite(sign_diff, max_neg_mag, max_pos);
+                    let limit = self.b.bv_bin(BvBinOp::UDiv, mag_bound, abs_r);
+                    let fits = self.b.cmp(BvCmp::Ule, abs_l, limit);
+                    self.b.pred_or(any_zero, fits)
+                }
+            }
+            _ => return,
+        };
+        self.record_safety_goal(path_cond, no_ovf);
+    }
+
+    fn lower_pred(
+        &mut self,
+        id: CicExprId,
+        in_requires: bool,
+        path_cond: Option<PredId>,
+        depth: u32,
+    ) -> Option<PredId> {
+        match self.lower_expr(id, Some(CicTy::Bool), in_requires, path_cond, depth)? {
+            LoweredBv::Bool(p) => Some(p),
+            LoweredBv::Bv { .. } => None,
+        }
+    }
+
+    fn lower_expr(
+        &mut self,
+        id: CicExprId,
+        expected_ty: Option<CicTy>,
+        in_requires: bool,
+        path_cond: Option<PredId>,
+        depth: u32,
+    ) -> Option<LoweredBv> {
+        if depth >= MAX_EXPR_DEPTH {
+            return None;
+        }
+        let expr = self.func.expr(id)?;
+        match expr {
+            CicExpr::Param(idx_u32) => {
+                let pos = usize::try_from(idx_u32).ok()?;
+                self.param_vals.as_slice().get(pos).copied()
+            }
+            CicExpr::Result => self.result_val,
+            CicExpr::BoolLit(v) => {
+                let p = self.b.pred_const(v);
+                Some(LoweredBv::Bool(p))
+            }
+            CicExpr::UintLit(n) => match expected_ty {
+                Some(CicTy::Uint(w)) if (1..=64).contains(&w) => {
+                    if w < 64 && n > bv_mask_u64(w) {
+                        return None;
+                    }
+                    let cid = self.b.bv_const(n, w);
+                    Some(LoweredBv::Bv { id: cid, width: w, signed: false })
+                }
+                Some(CicTy::Int(w)) if (1..=64).contains(&w) => {
+                    if i128::from(n) > max_signed_i128(w) {
+                        return None;
+                    }
+                    let cid = self.b.bv_const(n, w);
+                    Some(LoweredBv::Bv { id: cid, width: w, signed: true })
+                }
+                None => {
+                    let cid = self.b.bv_const(n, 64);
+                    Some(LoweredBv::Bv { id: cid, width: 64, signed: false })
+                }
+                _ => None,
+            },
+            CicExpr::IntLit(n) => match expected_ty {
+                Some(CicTy::Int(w)) if (1..=64).contains(&w) => {
+                    if n < min_signed_i128(w) || n > max_signed_i128(w) {
+                        return None;
+                    }
+                    let bits = low_u64_of_i128(n) & bv_mask_u64(w);
+                    let cid = self.b.bv_const(bits, w);
+                    Some(LoweredBv::Bv { id: cid, width: w, signed: true })
+                }
+                Some(CicTy::Uint(w)) if (1..=64).contains(&w) => {
+                    let u = u64::try_from(n).ok()?;
+                    if w < 64 && u > bv_mask_u64(w) {
+                        return None;
+                    }
+                    let cid = self.b.bv_const(u, w);
+                    Some(LoweredBv::Bv { id: cid, width: w, signed: false })
+                }
+                None => {
+                    if n < i128::from(i64::MIN) || n > i128::from(i64::MAX) {
+                        return None;
+                    }
+                    let bits = low_u64_of_i128(n);
+                    let cid = self.b.bv_const(bits, 64);
+                    Some(LoweredBv::Bv { id: cid, width: 64, signed: true })
+                }
+                _ => None,
+            },
+            CicExpr::UnOp { op, arg } => match op {
+                CicUnOp::Not => {
+                    let inner = self.lower_pred(arg, in_requires, path_cond, depth + 1)?;
+                    let p = self.b.pred_not(inner);
+                    Some(LoweredBv::Bool(p))
+                }
+                CicUnOp::BitNot => {
+                    let inner =
+                        self.lower_expr(arg, expected_ty, in_requires, path_cond, depth + 1)?;
+                    match inner {
+                        LoweredBv::Bool(p) => {
+                            let np = self.b.pred_not(p);
+                            Some(LoweredBv::Bool(np))
+                        }
+                        LoweredBv::Bv { id: bv, width, signed } => {
+                            let nbv = self.b.bv_un(BvUnOp::Not, bv);
+                            Some(LoweredBv::Bv { id: nbv, width, signed })
+                        }
+                    }
+                }
+                CicUnOp::Neg => {
+                    let inner =
+                        self.lower_expr(arg, expected_ty, in_requires, path_cond, depth + 1)?;
+                    match inner {
+                        LoweredBv::Bv { id: bv, width, signed } => {
+                            if self.check_overflow && !in_requires && signed && width >= 2 && width <= 64 {
+                                let min_bits = 1u64 << (width - 1);
+                                let min_c = self.b.bv_const(min_bits, width);
+                                let not_min = self.b.cmp(BvCmp::Ne, bv, min_c);
+                                self.record_safety_goal(path_cond, not_min);
+                            }
+                            let nbv = self.b.bv_un(BvUnOp::Neg, bv);
+                            Some(LoweredBv::Bv { id: nbv, width, signed })
+                        }
+                        LoweredBv::Bool(_) => None,
+                    }
+                }
+            },
+            CicExpr::BinOp { op, lhs, rhs } => {
+                self.lower_bin_op(op, lhs, rhs, expected_ty, in_requires, path_cond, depth)
+            }
+            CicExpr::Select { cond, then_val, else_val } => {
+                let cp = self.lower_pred(cond, in_requires, path_cond, depth + 1)?;
+                if !in_requires {
+                    self.branch_conds.push((path_cond, cp));
+                }
+                let then_pc = match path_cond {
+                    Some(pc) => Some(self.b.pred_and(pc, cp)),
+                    None => Some(cp),
+                };
+                let not_cp = self.b.pred_not(cp);
+                let else_pc = match path_cond {
+                    Some(pc) => Some(self.b.pred_and(pc, not_cp)),
+                    None => Some(not_cp),
+                };
+
+                let then_is_lit = self.is_int_literal(then_val);
+                let else_is_lit = self.is_int_literal(else_val);
+                let (tv, ev) = if then_is_lit && !else_is_lit {
+                    let ev =
+                        self.lower_expr(else_val, expected_ty, in_requires, else_pc, depth + 1)?;
+                    let tv = self.lower_expr(
+                        then_val,
+                        Some(ev.cic_ty()),
+                        in_requires,
+                        then_pc,
+                        depth + 1,
+                    )?;
+                    (tv, ev)
+                } else {
+                    let tv =
+                        self.lower_expr(then_val, expected_ty, in_requires, then_pc, depth + 1)?;
+                    let rhs_expected = if else_is_lit { Some(tv.cic_ty()) } else { expected_ty };
+                    let ev =
+                        self.lower_expr(else_val, rhs_expected, in_requires, else_pc, depth + 1)?;
+                    (tv, ev)
+                };
+
+                match (tv, ev) {
+                    (LoweredBv::Bool(tp), LoweredBv::Bool(ep)) => {
+                        let t_arm = self.b.pred_and(cp, tp);
+                        let e_arm = self.b.pred_and(not_cp, ep);
+                        let out = self.b.pred_or(t_arm, e_arm);
+                        Some(LoweredBv::Bool(out))
+                    }
+                    (
+                        LoweredBv::Bv { id: ti, width: tw, signed: ts },
+                        LoweredBv::Bv { id: ei, width: ew, signed: es },
+                    ) => {
+                        if tw != ew || ts != es {
+                            return None;
+                        }
+                        let ite = self.b.bv_ite(cp, ti, ei);
+                        Some(LoweredBv::Bv { id: ite, width: tw, signed: ts })
+                    }
+                    _ => None,
+                }
+            }
+            CicExpr::Trap | CicExpr::Ub => None,
+        }
+    }
+
+    fn lower_bin_op(
+        &mut self,
+        op: CicBinOp,
+        lhs: CicExprId,
+        rhs: CicExprId,
+        expected_ty: Option<CicTy>,
+        in_requires: bool,
+        path_cond: Option<PredId>,
+        depth: u32,
+    ) -> Option<LoweredBv> {
+        match op {
+            CicBinOp::And => {
+                let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
+                let rhs_pc = match path_cond {
+                    Some(pc) => Some(self.b.pred_and(pc, lp)),
+                    None => Some(lp),
+                };
+                let rp = self.lower_pred(rhs, in_requires, rhs_pc, depth + 1)?;
+                let out = self.b.pred_and(lp, rp);
+                return Some(LoweredBv::Bool(out));
+            }
+            CicBinOp::Or => {
+                let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
+                let not_lp = self.b.pred_not(lp);
+                let rhs_pc = match path_cond {
+                    Some(pc) => Some(self.b.pred_and(pc, not_lp)),
+                    None => Some(not_lp),
+                };
+                let rp = self.lower_pred(rhs, in_requires, rhs_pc, depth + 1)?;
+                let out = self.b.pred_or(lp, rp);
+                return Some(LoweredBv::Bool(out));
+            }
+            CicBinOp::Implies => {
+                let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
+                let rhs_pc = match path_cond {
+                    Some(pc) => Some(self.b.pred_and(pc, lp)),
+                    None => Some(lp),
+                };
+                let rp = self.lower_pred(rhs, in_requires, rhs_pc, depth + 1)?;
+                let out = self.b.pred_implies(lp, rp);
+                return Some(LoweredBv::Bool(out));
+            }
+            _ => {}
+        }
+
+        let operand_hint = if op.is_comparison() { None } else { expected_ty };
+        let lhs_is_lit = self.is_int_literal(lhs);
+        let rhs_is_lit = self.is_int_literal(rhs);
+
+        let (lv, rv) = if lhs_is_lit && !rhs_is_lit {
+            let rv = self.lower_expr(rhs, operand_hint, in_requires, path_cond, depth + 1)?;
+            let lv = self.lower_expr(lhs, Some(rv.cic_ty()), in_requires, path_cond, depth + 1)?;
+            (lv, rv)
+        } else {
+            let lv = self.lower_expr(lhs, operand_hint, in_requires, path_cond, depth + 1)?;
+            let rhs_hint = if rhs_is_lit || operand_hint.is_none() {
+                Some(lv.cic_ty())
+            } else {
+                operand_hint
+            };
+            let rv = self.lower_expr(rhs, rhs_hint, in_requires, path_cond, depth + 1)?;
+            (lv, rv)
+        };
+
+        match (lv, rv) {
+            (LoweredBv::Bool(lp), LoweredBv::Bool(rp)) => {
+                let pred = match op {
+                    CicBinOp::Eq => self.b.pred_iff(lp, rp),
+                    CicBinOp::Ne => self.b.pred_xor(lp, rp),
+                    CicBinOp::Lt => {
+                        let nl = self.b.pred_not(lp);
+                        self.b.pred_and(nl, rp)
+                    }
+                    CicBinOp::Le => self.b.pred_implies(lp, rp),
+                    CicBinOp::Gt => {
+                        let nr = self.b.pred_not(rp);
+                        self.b.pred_and(lp, nr)
+                    }
+                    CicBinOp::Ge => self.b.pred_implies(rp, lp),
+                    CicBinOp::BitAnd => self.b.pred_and(lp, rp),
+                    CicBinOp::BitOr => self.b.pred_or(lp, rp),
+                    CicBinOp::BitXor => self.b.pred_xor(lp, rp),
+                    _ => return None,
+                };
+                Some(LoweredBv::Bool(pred))
+            }
+            (
+                LoweredBv::Bv { id: li, width: lw, signed: ls },
+                LoweredBv::Bv { id: ri, width: rw, signed: rs },
+            ) => {
+                if lw != rw {
+                    return None;
+                }
+                if op.is_comparison() {
+                    if ls != rs {
+                        return None;
+                    }
+                    let cmp = match op {
+                        CicBinOp::Eq => BvCmp::Eq,
+                        CicBinOp::Ne => BvCmp::Ne,
+                        CicBinOp::Lt => {
+                            if ls {
+                                BvCmp::Slt
+                            } else {
+                                BvCmp::Ult
+                            }
+                        }
+                        CicBinOp::Le => {
+                            if ls {
+                                BvCmp::Sle
+                            } else {
+                                BvCmp::Ule
+                            }
+                        }
+                        CicBinOp::Gt => {
+                            if ls {
+                                BvCmp::Sgt
+                            } else {
+                                BvCmp::Ugt
+                            }
+                        }
+                        CicBinOp::Ge => {
+                            if ls {
+                                BvCmp::Sge
+                            } else {
+                                BvCmp::Uge
+                            }
+                        }
+                        _ => return None,
+                    };
+                    let pred = self.b.cmp(cmp, li, ri);
+                    return Some(LoweredBv::Bool(pred));
+                }
+
+                if !matches!(op, CicBinOp::Shl | CicBinOp::Shr) && ls != rs {
+                    return None;
+                }
+
+                let bv_op = match op {
+                    CicBinOp::Add => BvBinOp::Add,
+                    CicBinOp::Sub => BvBinOp::Sub,
+                    CicBinOp::Mul => BvBinOp::Mul,
+                    CicBinOp::BitAnd => BvBinOp::BitAnd,
+                    CicBinOp::BitOr => BvBinOp::BitOr,
+                    CicBinOp::BitXor => BvBinOp::BitXor,
+                    CicBinOp::Shl => BvBinOp::Shl,
+                    CicBinOp::Shr => {
+                        if ls {
+                            BvBinOp::AShr
+                        } else {
+                            BvBinOp::LShr
+                        }
+                    }
+                    CicBinOp::Div | CicBinOp::Rem => {
+                        if ls {
+                            // `bv_lrat` supports unsigned `UDiv`/`URem`; signed division falls
+                            // through to the CIC kernel.
+                            return None;
+                        }
+                        match self.is_nonzero_literal(rhs) {
+                            Some(true) => {}
+                            Some(false) => return None,
+                            None => {
+                                if in_requires {
+                                    return None;
+                                }
+                                let zero = self.b.bv_const(0, rw);
+                                let nonzero = self.b.cmp(BvCmp::Ne, ri, zero);
+                                self.record_safety_goal(path_cond, nonzero);
+                            }
+                        }
+                        if op == CicBinOp::Div {
+                            BvBinOp::UDiv
+                        } else {
+                            BvBinOp::URem
+                        }
+                    }
+                    _ => return None,
+                };
+                let res = self.b.bv_bin(bv_op, li, ri);
+                if self.check_overflow && !in_requires {
+                    self.record_bin_no_overflow(op, li, ri, res, lw, ls, path_cond);
+                }
+                Some(LoweredBv::Bv { id: res, width: lw, signed: ls })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Seals a proved `LratCert` into a canonical `BLAZE-PCC-V1` envelope, audits it through the
+/// zero-trust load-time verifier (`verify_pcc_envelope`), and returns an `ObligationReport`.
+fn seal_bv_lrat_report<'a>(
+    qual: &str,
+    kind: ObligationKind,
+    spec_prefix: &str,
+    impl_name: &str,
+    lrat: LratCert<'_>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    let mut spec_desc = AString::from_str_in(spec_prefix, alloc);
+    spec_desc.push_str(qual);
+    let mut impl_desc = AString::from_str_in("bv-fn:", alloc);
+    impl_desc.push_str(impl_name);
+    let policy = EffectManifest::pure_total();
+    let env = seal_bitvec_lrat(
+        qual,
+        policy,
+        spec_desc.as_bytes(),
+        impl_desc.as_bytes(),
+        lrat.cnf_text.as_str(),
+        lrat.lrat_text.as_str(),
+        alloc,
+    );
+    match verify_pcc_envelope(&env, &policy, alloc) {
+        Ok(verified) => {
+            let pcc_wire = serialize_envelope(&env, alloc);
+            let export_text = AString::from_str_in(pcc_wire.as_str(), alloc);
+            let digest = verified.envelope_hex(alloc);
+            ObligationReport {
+                item: AString::from_str_in(qual, alloc),
+                kind,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used: lrat.conflicts,
+                proof_steps: lrat.num_proof_steps.max(1),
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: None,
+            }
+        }
+        Err(err) => report_refused(qual, kind, err, alloc),
+    }
+}
+
+/// Internal driver for lowering a `CicFn` into a fixed-width `BvBuilder`:
+/// - `vacuity_check == false`: lowers the full proof obligation `requires => goal`.
+/// - `vacuity_check == true`: lowers `requires => false` to detect unsatisfiable preconditions.
+fn lower_cic_fn_to_bv_mode<'a>(
+    func: &CicFn<'_>,
+    vacuity_check: bool,
+    alloc: Alloc<'a>,
+) -> Option<BvBuilder<'a>> {
+    match func.ret_ty {
+        CicTy::Bool => {}
+        CicTy::Uint(w) | CicTy::Int(w) if (1..=64).contains(&w) => {}
+        CicTy::Nat | CicTy::Unit | CicTy::Uint(_) | CicTy::Int(_) => return None,
+    }
+    if func.is_theorem && func.ret_ty != CicTy::Bool {
+        return None;
+    }
+    if !func.is_theorem && func.ensures.is_empty() {
+        return None;
+    }
+
+    let mut b = BvBuilder::new_in(alloc);
+    let mut param_vals = AVec::with_capacity_in(func.params.len(), alloc);
+    for param in func.params.as_slice() {
+        match param.ty {
+            CicTy::Bool => {
+                let p = b.add_bool_var(param.name);
+                param_vals.push(LoweredBv::Bool(p));
+            }
+            CicTy::Uint(w) if (1..=64).contains(&w) => {
+                let id = b.add_bv_var(param.name, w);
+                param_vals.push(LoweredBv::Bv { id, width: w, signed: false });
+            }
+            CicTy::Int(w) if (1..=64).contains(&w) => {
+                let id = b.add_bv_var(param.name, w);
+                param_vals.push(LoweredBv::Bv { id, width: w, signed: true });
+            }
+            CicTy::Nat | CicTy::Unit | CicTy::Uint(_) | CicTy::Int(_) => return None,
+        }
+    }
+
+    let mut lowerer = CicToBvLowerer {
+        func,
+        b,
+        param_vals,
+        result_val: None,
+        safety_goals: AVec::new_in(alloc),
+        check_overflow: false,
+        branch_conds: AVec::new_in(alloc),
+    };
+
+    for &req in func.requires.as_slice() {
+        let req_pred = lowerer.lower_pred(req, true, None, 0)?;
+        lowerer.b.add_assume(req_pred);
+    }
+
+    if vacuity_check {
+        let f_pred = lowerer.b.pred_const(false);
+        lowerer.b.set_goal(f_pred);
+        return Some(lowerer.b);
+    }
+
+    let mut goal_opt: Option<PredId> = None;
+    if func.is_theorem {
+        let body_pred = lowerer.lower_pred(func.body, false, None, 0)?;
+        lowerer.result_val = Some(LoweredBv::Bool(body_pred));
+        goal_opt = Some(body_pred);
+        for &ens in func.ensures.as_slice() {
+            let ens_pred = lowerer.lower_pred(ens, false, None, 0)?;
+            goal_opt = Some(match goal_opt {
+                Some(prev) => lowerer.b.pred_and(prev, ens_pred),
+                None => ens_pred,
+            });
+        }
+    } else {
+        let body_val = lowerer.lower_expr(func.body, Some(func.ret_ty), false, None, 0)?;
+        if body_val.cic_ty() != func.ret_ty {
+            return None;
+        }
+        lowerer.result_val = Some(body_val);
+        for &ens in func.ensures.as_slice() {
+            let ens_pred = lowerer.lower_pred(ens, false, None, 0)?;
+            goal_opt = Some(match goal_opt {
+                Some(prev) => lowerer.b.pred_and(prev, ens_pred),
+                None => ens_pred,
+            });
+        }
+    }
+
+    let mut goal = goal_opt?;
+    for i in 0..lowerer.safety_goals.len() {
+        let sg = lowerer.safety_goals[i];
+        goal = lowerer.b.pred_and(goal, sg);
+    }
+    lowerer.b.set_goal(goal);
+    Some(lowerer.b)
+}
+
+/// Lowers a fixed-width `CicFn` (`Uint(w)` / `Int(w)` / `Bool`) into a `BvBuilder` for
+/// exact 2's-complement bitvector CDCL+LRAT proving, returning `None` when the function uses
+/// unbounded `Nat` or an operator outside `bv_lrat` so callers fall through to CIC.
+pub(crate) fn lower_cic_fn_to_bv<'a>(func: &CicFn<'_>, alloc: Alloc<'a>) -> Option<BvBuilder<'a>> {
+    lower_cic_fn_to_bv_mode(func, false, alloc)
+}
+
+/// Verifies a lowered `CicFn` via the 2040 Bitvector CDCL+LRAT kernel first when possible,
+/// sealing proved LRAT certificates into canonical `BLAZE-PCC-V1` envelopes, and falling
+/// through cleanly to the CIC kernel (`prove_fn`) when unbounded or over budget.
+fn prove_cic_fn_bv_or_cic<'a, 's>(
+    qual: &str,
+    kind: ObligationKind,
+    cic_fn: &CicFn<'s>,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+    cic_alloc: Alloc<'s>,
+) -> ObligationReport<'a> {
+    if let Some(bv_builder) = lower_cic_fn_to_bv(cic_fn, alloc) {
+        let bv_opts = BvOpts {
+            max_conflicts: BvOpts::default_fast().max_conflicts,
+            max_vars: BvOpts::default_fast().max_vars,
+            verify_fresh: opts.round_trip_export,
+        };
+
+        // Exact SAT vacuity check for contracts/theorems with preconditions.
+        let mut vacuity_ok = true;
+        if opts.check_vacuity && !cic_fn.requires.is_empty() {
+            if let Some(vac_builder) = lower_cic_fn_to_bv_mode(cic_fn, true, alloc) {
+                match prove_bv(&vac_builder, bv_opts, alloc) {
+                    BvVerdict::Proved(_) => {
+                        let mut reason =
+                            AString::from_str_in("preconditions of `", alloc);
+                        reason.push_str(cic_fn.name.as_str());
+                        reason.push_str("` are provably unsatisfiable (exact BV SAT)");
+                        return ObligationReport {
+                            item: AString::from_str_in(qual, alloc),
+                            kind,
+                            status: ProveStatus::Vacuous,
+                            axioms: AVec::new_in(alloc),
+                            round_trip_verified: false,
+                            fuel_used: 0,
+                            proof_steps: 0,
+                            cert_blake3: None,
+                            export_text: None,
+                            pcc_wire: None,
+                            synthesized_expr: None,
+                            counterexample: None,
+                            reason: Some(reason),
+                        };
+                    }
+                    BvVerdict::Refuted(_) => {}
+                    BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => {
+                        vacuity_ok = false;
+                    }
+                }
+            } else {
+                vacuity_ok = false;
+            }
+        }
+
+        if vacuity_ok {
+            match prove_bv(&bv_builder, bv_opts, alloc) {
+                BvVerdict::Refuted(ce) => {
+                    let ce_text =
+                        format_bv_counterexample(&ce, Some(cic_fn.params.as_slice()), alloc);
+                    return ObligationReport {
+                        item: AString::from_str_in(qual, alloc),
+                        kind,
+                        status: ProveStatus::Refuted,
+                        axioms: AVec::new_in(alloc),
+                        round_trip_verified: false,
+                        fuel_used: 0,
+                        proof_steps: 0,
+                        cert_blake3: None,
+                        export_text: None,
+                        pcc_wire: None,
+                        synthesized_expr: None,
+                        counterexample: Some(ce_text),
+                        reason: Some(AString::from_str_in(
+                            "exact bitvector CDCL counterexample",
+                            alloc,
+                        )),
+                    };
+                }
+                BvVerdict::Proved(lrat) => {
+                    return seal_bv_lrat_report(
+                        qual,
+                        kind,
+                        "bv-spec:",
+                        cic_fn.name.as_str(),
+                        lrat,
+                        alloc,
+                    );
+                }
+                BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => {
+                    // Fall through cleanly to the CIC kernel.
+                }
+            }
+        }
+    }
+
+    let verdict = prove_fn(cic_fn, opts, cic_alloc);
+    report_from_verdict(qual, kind, verdict, alloc)
+}
+
+/// Verifies exact 2's-complement non-overflow of every `+`, `-`, `*`, and signed unary `-` in
+/// `cic_fn.body` under `cic_fn.requires` (`#![deny(blaze::implicit_overflow)]`).
+fn prove_cic_fn_overflow<'a>(
+    qual: &str,
+    cic_fn: &CicFn<'_>,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    let kind = ObligationKind::OverflowSafety;
+    let mut b = BvBuilder::new_in(alloc);
+    let mut param_vals = AVec::with_capacity_in(cic_fn.params.len(), alloc);
+    for param in cic_fn.params.as_slice() {
+        match param.ty {
+            CicTy::Bool => {
+                let p = b.add_bool_var(param.name);
+                param_vals.push(LoweredBv::Bool(p));
+            }
+            CicTy::Uint(w) if (1..=64).contains(&w) => {
+                let id = b.add_bv_var(param.name, w);
+                param_vals.push(LoweredBv::Bv { id, width: w, signed: false });
+            }
+            CicTy::Int(w) if (1..=64).contains(&w) => {
+                let id = b.add_bv_var(param.name, w);
+                param_vals.push(LoweredBv::Bv { id, width: w, signed: true });
+            }
+            other => {
+                let mut msg = AString::new_in(alloc);
+                let _ = write!(
+                    msg,
+                    "implicit_overflow check does not support parameter type `{other:?}`"
+                );
+                return report_refused(qual, kind, msg, alloc);
+            }
+        }
+    }
+
+    let mut lowerer = CicToBvLowerer {
+        func: cic_fn,
+        b,
+        param_vals,
+        result_val: None,
+        safety_goals: AVec::new_in(alloc),
+        check_overflow: true,
+        branch_conds: AVec::new_in(alloc),
+    };
+
+    for &req in cic_fn.requires.as_slice() {
+        let Some(req_pred) = lowerer.lower_pred(req, true, None, 0) else {
+            return report_refused(
+                qual,
+                kind,
+                AString::from_str_in(
+                    "implicit_overflow check could not lower precondition into BV",
+                    alloc,
+                ),
+                alloc,
+            );
+        };
+        lowerer.b.add_assume(req_pred);
+    }
+
+    let body_hint = match cic_fn.ret_ty {
+        CicTy::Bool | CicTy::Uint(_) | CicTy::Int(_) => Some(cic_fn.ret_ty),
+        _ => None,
+    };
+    if lowerer.lower_expr(cic_fn.body, body_hint, false, None, 0).is_none() {
+        return report_refused(
+            qual,
+            kind,
+            AString::from_str_in(
+                "implicit_overflow check could not lower function body into BV",
+                alloc,
+            ),
+            alloc,
+        );
+    }
+
+    let goal = if lowerer.safety_goals.is_empty() {
+        lowerer.b.pred_const(true)
+    } else {
+        let mut acc = lowerer.safety_goals[0];
+        for i in 1..lowerer.safety_goals.len() {
+            let next = lowerer.safety_goals[i];
+            acc = lowerer.b.pred_and(acc, next);
+        }
+        acc
+    };
+    lowerer.b.set_goal(goal);
+
+    let bv_opts = BvOpts {
+        max_conflicts: BvOpts::default_fast().max_conflicts,
+        max_vars: BvOpts::default_fast().max_vars,
+        verify_fresh: opts.round_trip_export,
+    };
+    match prove_bv(&lowerer.b, bv_opts, alloc) {
+        BvVerdict::Proved(lrat) => seal_bv_lrat_report(
+            qual,
+            kind,
+            "bv-no-overflow:",
+            cic_fn.name.as_str(),
+            lrat,
+            alloc,
+        ),
+        BvVerdict::Refuted(ce) => {
+            let ce_text =
+                format_bv_counterexample(&ce, Some(cic_fn.params.as_slice()), alloc);
+            ObligationReport {
+                item: AString::from_str_in(qual, alloc),
+                kind,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(
+                    "implicit integer overflow counterexample",
+                    alloc,
+                )),
+            }
+        }
+        BvVerdict::BudgetExceeded { conflicts } => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(
+                msg,
+                "implicit_overflow check exceeded CDCL conflict budget ({conflicts})"
+            );
+            ObligationReport {
+                item: AString::from_str_in(qual, alloc),
+                kind,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: conflicts,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(msg),
+            }
+        }
+        BvVerdict::Refused { reason } => report_refused(qual, kind, reason, alloc),
+    }
+}
+
+/// Verifies 2-safety constant-time branch non-interference for functions annotated with
+/// `#[blaze::secret]` parameters or `#[blaze::constant_time]` via self-composition in `bv_lrat`.
+fn prove_cic_fn_constant_time<'a>(
+    qual: &str,
+    cic_fn: &CicFn<'_>,
+    secret_mask: &[bool],
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    let kind = ObligationKind::ConstantTime;
+    let mut b = BvBuilder::new_in(alloc);
+    let mut params_1 = AVec::with_capacity_in(cic_fn.params.len(), alloc);
+    let mut params_2 = AVec::with_capacity_in(cic_fn.params.len(), alloc);
+
+    for (i, param) in cic_fn.params.as_slice().iter().enumerate() {
+        let is_secret = secret_mask.get(i).copied().unwrap_or(false);
+        match param.ty {
+            CicTy::Bool => {
+                if is_secret {
+                    let mut n1 = AString::from_str_in(param.name, alloc);
+                    n1.push_str("_1");
+                    let mut n2 = AString::from_str_in(param.name, alloc);
+                    n2.push_str("_2");
+                    let p1 = b.add_bool_var(n1.as_str());
+                    let p2 = b.add_bool_var(n2.as_str());
+                    params_1.push(LoweredBv::Bool(p1));
+                    params_2.push(LoweredBv::Bool(p2));
+                } else {
+                    let p = b.add_bool_var(param.name);
+                    params_1.push(LoweredBv::Bool(p));
+                    params_2.push(LoweredBv::Bool(p));
+                }
+            }
+            CicTy::Uint(w) if (1..=64).contains(&w) => {
+                if is_secret {
+                    let mut n1 = AString::from_str_in(param.name, alloc);
+                    n1.push_str("_1");
+                    let mut n2 = AString::from_str_in(param.name, alloc);
+                    n2.push_str("_2");
+                    let id1 = b.add_bv_var(n1.as_str(), w);
+                    let id2 = b.add_bv_var(n2.as_str(), w);
+                    params_1.push(LoweredBv::Bv { id: id1, width: w, signed: false });
+                    params_2.push(LoweredBv::Bv { id: id2, width: w, signed: false });
+                } else {
+                    let id = b.add_bv_var(param.name, w);
+                    params_1.push(LoweredBv::Bv { id, width: w, signed: false });
+                    params_2.push(LoweredBv::Bv { id, width: w, signed: false });
+                }
+            }
+            CicTy::Int(w) if (1..=64).contains(&w) => {
+                if is_secret {
+                    let mut n1 = AString::from_str_in(param.name, alloc);
+                    n1.push_str("_1");
+                    let mut n2 = AString::from_str_in(param.name, alloc);
+                    n2.push_str("_2");
+                    let id1 = b.add_bv_var(n1.as_str(), w);
+                    let id2 = b.add_bv_var(n2.as_str(), w);
+                    params_1.push(LoweredBv::Bv { id: id1, width: w, signed: true });
+                    params_2.push(LoweredBv::Bv { id: id2, width: w, signed: true });
+                } else {
+                    let id = b.add_bv_var(param.name, w);
+                    params_1.push(LoweredBv::Bv { id, width: w, signed: true });
+                    params_2.push(LoweredBv::Bv { id, width: w, signed: true });
+                }
+            }
+            other => {
+                let mut msg = AString::new_in(alloc);
+                let _ = write!(
+                    msg,
+                    "constant-time check does not support parameter type `{other:?}`"
+                );
+                return report_refused(qual, kind, msg, alloc);
+            }
+        }
+    }
+
+    let body_hint = match cic_fn.ret_ty {
+        CicTy::Bool | CicTy::Uint(_) | CicTy::Int(_) => Some(cic_fn.ret_ty),
+        _ => None,
+    };
+
+    // Run 1: lower requires + body over `(pub, secret_1)`.
+    let mut lowerer1 = CicToBvLowerer {
+        func: cic_fn,
+        b,
+        param_vals: params_1,
+        result_val: None,
+        safety_goals: AVec::new_in(alloc),
+        check_overflow: false,
+        branch_conds: AVec::new_in(alloc),
+    };
+    for &req in cic_fn.requires.as_slice() {
+        let Some(rp) = lowerer1.lower_pred(req, true, None, 0) else {
+            return report_refused(
+                qual,
+                kind,
+                AString::from_str_in("constant-time check could not lower precondition (run 1)", alloc),
+                alloc,
+            );
+        };
+        lowerer1.b.add_assume(rp);
+    }
+    if lowerer1.lower_expr(cic_fn.body, body_hint, false, None, 0).is_none() {
+        return report_refused(
+            qual,
+            kind,
+            AString::from_str_in("constant-time check could not lower body (run 1)", alloc),
+            alloc,
+        );
+    }
+    let conds_1 = lowerer1.branch_conds;
+    let b_after_1 = lowerer1.b;
+
+    // Run 2: lower requires + body over `(pub, secret_2)` into the SAME `BvBuilder`.
+    let mut lowerer2 = CicToBvLowerer {
+        func: cic_fn,
+        b: b_after_1,
+        param_vals: params_2,
+        result_val: None,
+        safety_goals: AVec::new_in(alloc),
+        check_overflow: false,
+        branch_conds: AVec::new_in(alloc),
+    };
+    for &req in cic_fn.requires.as_slice() {
+        let Some(rp) = lowerer2.lower_pred(req, true, None, 0) else {
+            return report_refused(
+                qual,
+                kind,
+                AString::from_str_in("constant-time check could not lower precondition (run 2)", alloc),
+                alloc,
+            );
+        };
+        lowerer2.b.add_assume(rp);
+    }
+    if lowerer2.lower_expr(cic_fn.body, body_hint, false, None, 0).is_none() {
+        return report_refused(
+            qual,
+            kind,
+            AString::from_str_in("constant-time check could not lower body (run 2)", alloc),
+            alloc,
+        );
+    }
+    let conds_2 = lowerer2.branch_conds;
+    let mut b_final = lowerer2.b;
+
+    if conds_1.len() != conds_2.len() {
+        return report_refused(
+            qual,
+            kind,
+            AString::from_str_in(
+                "internal error: self-composition branch count mismatch",
+                alloc,
+            ),
+            alloc,
+        );
+    }
+
+    let goal = if conds_1.is_empty() {
+        b_final.pred_const(true)
+    } else {
+        let mut acc: Option<PredId> = None;
+        for i in 0..conds_1.len() {
+            let (pc1, c1) = conds_1[i];
+            let (pc2, c2) = conds_2[i];
+            let same_branch = b_final.pred_iff(c1, c2);
+            let obl = match (pc1, pc2) {
+                (Some(p1), Some(p2)) => {
+                    let both = b_final.pred_and(p1, p2);
+                    b_final.pred_implies(both, same_branch)
+                }
+                _ => same_branch,
+            };
+            acc = Some(match acc {
+                Some(prev) => b_final.pred_and(prev, obl),
+                None => obl,
+            });
+        }
+        acc.unwrap_or_else(|| b_final.pred_const(true))
+    };
+    b_final.set_goal(goal);
+
+    let bv_opts = BvOpts {
+        max_conflicts: BvOpts::default_fast().max_conflicts,
+        max_vars: BvOpts::default_fast().max_vars,
+        verify_fresh: opts.round_trip_export,
+    };
+    match prove_bv(&b_final, bv_opts, alloc) {
+        BvVerdict::Proved(lrat) => seal_bv_lrat_report(
+            qual,
+            kind,
+            "bv-2safety-ct:",
+            cic_fn.name.as_str(),
+            lrat,
+            alloc,
+        ),
+        BvVerdict::Refuted(ce) => {
+            let ce_text =
+                format_bv_counterexample(&ce, Some(cic_fn.params.as_slice()), alloc);
+            ObligationReport {
+                item: AString::from_str_in(qual, alloc),
+                kind,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(
+                    "secret-dependent branch timing side-channel (2-safety violation)",
+                    alloc,
+                )),
+            }
+        }
+        BvVerdict::BudgetExceeded { conflicts } => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(
+                msg,
+                "constant-time check exceeded CDCL conflict budget ({conflicts})"
+            );
+            ObligationReport {
+                item: AString::from_str_in(qual, alloc),
+                kind,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: conflicts,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(msg),
+            }
+        }
+        BvVerdict::Refused { reason } => report_refused(qual, kind, reason, alloc),
+    }
+}
+
+// ============================================================================
+// Part A: Flat Arena CST Construction & Rust/Blaze -> CicFn AST Lowering
+// ============================================================================
+
+/// One node in the flat arena concrete syntax tree built from `parser::Output`.
+struct CstNode<'s> {
+    kind: SyntaxKind,
+    text: &'s str,
+    start: u32,
+    end: u32,
+    first_child: u32,
+    last_child: u32,
+    next_sibling: u32,
+}
+
+/// Arena-allocated concrete syntax tree with O(1) child/sibling traversal.
+struct CstTree<'s, 'a> {
+    source: &'s str,
+    nodes: AVec<'a, CstNode<'s>>,
+    parse_errors: usize,
+}
+
+impl<'s, 'a> CstTree<'s, 'a> {
+    /// Parses `source` with Blaze's `parser` crate into a flat arena CST (skipping trivia).
+    fn parse(source: &'s str, alloc: Alloc<'a>) -> Self {
+        Self::parse_with_entry(source, TopEntryPoint::SourceFile, alloc)
+    }
+
+    /// Parses `source` with an arbitrary `TopEntryPoint` into a flat arena CST (skipping trivia).
+    fn parse_with_entry(source: &'s str, entry: TopEntryPoint, alloc: Alloc<'a>) -> Self {
+        let lexed = LexedStr::new(Edition::CURRENT, source);
+        let input = lexed.to_input(Edition::CURRENT);
+        let output = entry.parse(&input);
+
+        let mut nodes: AVec<'a, CstNode<'s>> = AVec::new_in(alloc);
+        let mut stack: AVec<'a, u32> = AVec::new_in(alloc);
+        let mut parse_errors = 0usize;
+        let mut offset = 0usize;
+
+        lexed.intersperse_trivia(&output, &mut |step| match step {
+            StrStep::Enter { kind } => {
+                let Ok(id) = u32::try_from(nodes.len()) else {
+                    return;
+                };
+                let start_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+                nodes.push(CstNode {
+                    kind,
+                    text: "",
+                    start: start_u32,
+                    end: start_u32,
+                    first_child: NO_NODE,
+                    last_child: NO_NODE,
+                    next_sibling: NO_NODE,
+                });
+                if let Some(&parent) = stack.as_slice().last() {
+                    attach_child(nodes.as_mut_slice(), parent, id);
+                }
+                stack.push(id);
+            }
+            StrStep::Token { kind, text } => {
+                let start = offset;
+                let end = start.saturating_add(text.len());
+                offset = end;
+                if kind.is_trivia()
+                    || matches!(
+                        kind,
+                        SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::INNER_DOC_COMMENT
+                    )
+                {
+                    return;
+                }
+                let Ok(id) = u32::try_from(nodes.len()) else {
+                    return;
+                };
+                let slice: &'s str = source.get(start..end).unwrap_or("");
+                nodes.push(CstNode {
+                    kind,
+                    text: slice,
+                    start: u32::try_from(start).unwrap_or(u32::MAX),
+                    end: u32::try_from(end).unwrap_or(u32::MAX),
+                    first_child: NO_NODE,
+                    last_child: NO_NODE,
+                    next_sibling: NO_NODE,
+                });
+                if let Some(&parent) = stack.as_slice().last() {
+                    attach_child(nodes.as_mut_slice(), parent, id);
+                }
+            }
+            StrStep::Exit => {
+                if let Some(popped) = stack.pop()
+                    && let Ok(p_idx) = usize::try_from(popped)
+                    && let Some(n) = nodes.get_mut(p_idx)
+                {
+                    n.end = u32::try_from(offset).unwrap_or(u32::MAX);
+                }
+            }
+            StrStep::Error { .. } => {
+                parse_errors += 1;
+            }
+        });
+
+        CstTree { source, nodes, parse_errors }
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<&CstNode<'s>> {
+        self.nodes.get(usize::try_from(id).ok()?)
+    }
+
+    /// Iterates direct non-doc-comment child node IDs of `parent`.
+    fn children(&self, parent: u32) -> ChildIter<'_, 's, 'a> {
+        let next = self.get(parent).map_or(NO_NODE, |n| n.first_child);
+        ChildIter { tree: self, next }
+    }
+
+    /// Returns the first direct child of `parent` matching `kind`.
+    fn first_child_of_kind(&self, parent: u32, kind: SyntaxKind) -> Option<u32> {
+        self.children(parent)
+            .find(|&c| self.get(c).is_some_and(|n| n.kind == kind))
+    }
+
+    /// Collects all non-empty leaf token texts beneath `node` (bounded depth).
+    fn collect_text(&self, node: u32, out: &mut AString<'_>, depth: u32) {
+        if depth >= MAX_EXPR_DEPTH {
+            return;
+        }
+        let Some(n) = self.get(node) else { return };
+        if !n.text.is_empty() {
+            out.push_str(n.text);
+        }
+        for c in self.children(node) {
+            self.collect_text(c, out, depth + 1);
+        }
+    }
+
+    /// Finds the first leaf token of `kind` beneath `node` (bounded depth).
+    fn find_token(&self, node: u32, kind: SyntaxKind, depth: u32) -> Option<&'s str> {
+        if depth >= MAX_EXPR_DEPTH {
+            return None;
+        }
+        let n = self.get(node)?;
+        if n.kind == kind && !n.text.is_empty() {
+            return Some(n.text);
+        }
+        for c in self.children(node) {
+            if let Some(found) = self.find_token(c, kind, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+struct ChildIter<'t, 's, 'a> {
+    tree: &'t CstTree<'s, 'a>,
+    next: u32,
+}
+
+impl Iterator for ChildIter<'_, '_, '_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        while self.next != NO_NODE {
+            let cur = self.next;
+            let node = self.tree.get(cur)?;
+            self.next = node.next_sibling;
+            if node.kind == SyntaxKind::DOC_COMMENT {
+                continue;
+            }
+            return Some(cur);
+        }
+        None
+    }
+}
+
+fn attach_child(nodes: &mut [CstNode<'_>], parent: u32, child: u32) {
+    let Ok(p_idx) = usize::try_from(parent) else {
+        return;
+    };
+    let Some(last) = nodes.get(p_idx).map(|n| n.last_child) else {
+        return;
+    };
+    if last == NO_NODE {
+        if let Some(p) = nodes.get_mut(p_idx) {
+            p.first_child = child;
+            p.last_child = child;
+        }
+    } else {
+        if let Ok(l_idx) = usize::try_from(last)
+            && let Some(prev) = nodes.get_mut(l_idx)
+        {
+            prev.next_sibling = child;
+        }
+        if let Some(p) = nodes.get_mut(p_idx) {
+            p.last_child = child;
+        }
+    }
+}
+
+/// Checks whether an `ATTR` node's non-trivia text equals `expected`.
+fn is_exact_attr(tree: &CstTree<'_, '_>, attr: u32, expected: &str, alloc: Alloc<'_>) -> bool {
+    let mut text = AString::new_in(alloc);
+    tree.collect_text(attr, &mut text, 0);
+    text.as_str() == expected
+}
+
+/// Checks whether an `ATTR` node is `#[blaze::theorem]`.
+fn is_blaze_theorem_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    is_exact_attr(tree, attr, "#[blaze::theorem]", alloc)
+}
+
+/// Checks whether an `ATTR` node is `#[blaze::synthesize]`.
+fn is_blaze_synthesize_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    is_exact_attr(tree, attr, "#[blaze::synthesize]", alloc)
+}
+
+/// Checks whether an `ATTR` node is `#[blaze::secret]`.
+fn is_blaze_secret_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    is_exact_attr(tree, attr, "#[blaze::secret]", alloc)
+}
+
+/// Checks whether an `ATTR` node is `#[blaze::constant_time]`.
+fn is_blaze_constant_time_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    is_exact_attr(tree, attr, "#[blaze::constant_time]", alloc)
+}
+
+/// Checks whether an `ATTR` node is `#[blaze::trust]` or `#[blaze::trust(...)]`.
+fn is_blaze_trust_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    let mut text = AString::new_in(alloc);
+    tree.collect_text(attr, &mut text, 0);
+    let s = text.as_str();
+    s == "#[blaze::trust]" || s.starts_with("#[blaze::trust(")
+}
+
+/// Checks whether an `ATTR` node enables `#![deny(blaze::implicit_overflow)]` / `forbid`.
+fn is_deny_implicit_overflow_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    let mut text = AString::new_in(alloc);
+    tree.collect_text(attr, &mut text, 0);
+    let s = text.as_str();
+    let is_deny = s.starts_with("#![deny(")
+        || s.starts_with("#![forbid(")
+        || s.starts_with("#[deny(")
+        || s.starts_with("#[forbid(");
+    is_deny && s.contains("blaze::implicit_overflow")
+}
+
+/// If `attr` is `#[blaze::proof(<pred>)]`, returns the exact source slice `<pred>`.
+fn extract_blaze_proof_pred<'s>(
+    tree: &CstTree<'s, '_>,
+    attr: u32,
+    alloc: Alloc<'_>,
+) -> Option<&'s str> {
+    let meta = tree.first_child_of_kind(attr, SyntaxKind::TOKEN_TREE_META)?;
+    let path = tree.first_child_of_kind(meta, SyntaxKind::PATH)?;
+    let mut path_text = AString::new_in(alloc);
+    tree.collect_text(path, &mut path_text, 0);
+    if path_text.as_str() != "blaze::proof" {
+        return None;
+    }
+    let tt = tree.first_child_of_kind(meta, SyntaxKind::TOKEN_TREE)?;
+    let mut first_end: Option<usize> = None;
+    let mut last_start: Option<usize> = None;
+    for ch in tree.children(tt) {
+        let Some(nd) = tree.get(ch) else { continue };
+        if first_end.is_none() {
+            first_end = usize::try_from(nd.end).ok();
+        }
+        last_start = usize::try_from(nd.start).ok();
+    }
+    let (Some(start), Some(end)) = (first_end, last_start) else {
+        return None;
+    };
+    if start >= end {
+        return None;
+    }
+    tree.source.get(start..end).map(str::trim)
+}
+
+/// Parses a Rust primitive (or pattern/refinement-wrapped primitive) type node into `CicTy`.
+fn lower_type<'a>(
+    tree: &CstTree<'_, '_>,
+    ty_node: u32,
+    alloc: Alloc<'a>,
+) -> Result<CicTy, AString<'a>> {
+    let Some(node) = tree.get(ty_node) else {
+        return Err(AString::from_str_in("missing type node", alloc));
+    };
+    match node.kind {
+        SyntaxKind::PATTERN_TYPE => {
+            let base = tree
+                .children(ty_node)
+                .find(|&c| tree.get(c).is_some_and(|n| is_type_kind(n.kind)))
+                .ok_or_else(|| AString::from_str_in("pattern type missing base type", alloc))?;
+            lower_type(tree, base, alloc)
+        }
+        SyntaxKind::TUPLE_TYPE => {
+            let has_inner_ty = tree.children(ty_node).any(|c| {
+                tree.get(c).is_some_and(|n| {
+                    !matches!(
+                        n.kind,
+                        SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::COMMA
+                    )
+                })
+            });
+            if !has_inner_ty {
+                Ok(CicTy::Unit)
+            } else {
+                let mut msg = AString::from_str_in("unsupported tuple type `", alloc);
+                tree.collect_text(ty_node, &mut msg, 0);
+                msg.push('`');
+                Err(msg)
+            }
+        }
+        SyntaxKind::PATH_TYPE => {
+            let mut text = AString::new_in(alloc);
+            tree.collect_text(ty_node, &mut text, 0);
+            match text.as_str() {
+                "bool" => Ok(CicTy::Bool),
+                "u8" => Ok(CicTy::Uint(8)),
+                "u16" => Ok(CicTy::Uint(16)),
+                "u32" => Ok(CicTy::Uint(32)),
+                "u64" | "usize" => Ok(CicTy::Uint(64)),
+                "i8" => Ok(CicTy::Int(8)),
+                "i16" => Ok(CicTy::Int(16)),
+                "i32" => Ok(CicTy::Int(32)),
+                "i64" | "isize" => Ok(CicTy::Int(64)),
+                other => {
+                    let mut msg = AString::from_str_in("unsupported type `", alloc);
+                    msg.push_str(other);
+                    msg.push('`');
+                    Err(msg)
+                }
+            }
+        }
+        other => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(msg, "unsupported type syntax `{other:?}`");
+            Err(msg)
+        }
+    }
+}
+
+/// Returns `true` if `kind` is a type AST node.
+fn is_type_kind(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::PATH_TYPE
+            | SyntaxKind::TUPLE_TYPE
+            | SyntaxKind::ARRAY_TYPE
+            | SyntaxKind::SLICE_TYPE
+            | SyntaxKind::REF_TYPE
+            | SyntaxKind::PTR_TYPE
+            | SyntaxKind::FN_PTR_TYPE
+            | SyntaxKind::NEVER_TYPE
+            | SyntaxKind::INFER_TYPE
+            | SyntaxKind::PAREN_TYPE
+            | SyntaxKind::IMPL_TRAIT_TYPE
+            | SyntaxKind::DYN_TRAIT_TYPE
+            | SyntaxKind::PATTERN_TYPE
+            | SyntaxKind::UNION_TYPE
+            | SyntaxKind::RECORD_TYPE
+    )
+}
+
+/// Returns `true` if `kind` is an expression AST node.
+fn is_expr_kind(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::LITERAL
+            | SyntaxKind::PATH_EXPR
+            | SyntaxKind::BIN_EXPR
+            | SyntaxKind::PREFIX_EXPR
+            | SyntaxKind::PAREN_EXPR
+            | SyntaxKind::IF_EXPR
+            | SyntaxKind::BLOCK_EXPR
+            | SyntaxKind::RETURN_EXPR
+            | SyntaxKind::CALL_EXPR
+            | SyntaxKind::METHOD_CALL_EXPR
+            | SyntaxKind::FIELD_EXPR
+            | SyntaxKind::INDEX_EXPR
+            | SyntaxKind::CAST_EXPR
+            | SyntaxKind::REF_EXPR
+            | SyntaxKind::TUPLE_EXPR
+            | SyntaxKind::ARRAY_EXPR
+            | SyntaxKind::RECORD_EXPR
+            | SyntaxKind::RANGE_EXPR
+            | SyntaxKind::CLOSURE_EXPR
+            | SyntaxKind::MATCH_EXPR
+            | SyntaxKind::LOOP_EXPR
+            | SyntaxKind::WHILE_EXPR
+            | SyntaxKind::FOR_EXPR
+            | SyntaxKind::BREAK_EXPR
+            | SyntaxKind::CONTINUE_EXPR
+            | SyntaxKind::TRY_EXPR
+            | SyntaxKind::AWAIT_EXPR
+            | SyntaxKind::MACRO_EXPR
+            | SyntaxKind::UNDERSCORE_EXPR
+            | SyntaxKind::LET_EXPR
+    )
+}
+
+/// Binding of `self` inside an inline refinement or `PATTERN_TYPE` predicate.
+#[derive(Clone, Copy)]
+enum SelfBinding {
+    Param(u32, CicTy),
+    Result(CicTy),
+}
+
+/// Stateful expression lowerer from `CstTree` into `CicFn`.
+struct ExprLowerer<'t, 's, 'a> {
+    tree: &'t CstTree<'s, 'a>,
+    cic_fn: CicFn<'s>,
+    params: AVec<'a, (&'s str, u32, CicTy)>,
+    locals: AVec<'a, (&'s str, CicExprId, CicTy)>,
+    ret_name: Option<&'s str>,
+    ret_ty: CicTy,
+    self_binding: Option<SelfBinding>,
+    default_signed: bool,
+    alloc: Alloc<'a>,
+}
+
+impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
+    fn lower_expr(
+        &mut self,
+        node_id: u32,
+        allow_result: bool,
+        prefer_signed: bool,
+        depth: u32,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        if depth >= MAX_EXPR_DEPTH {
+            return Err(AString::from_str_in(
+                "expression nesting exceeds maximum depth (128)",
+                self.alloc,
+            ));
+        }
+        let Some(node) = self.tree.get(node_id) else {
+            return Err(AString::from_str_in("missing expression node", self.alloc));
+        };
+        match node.kind {
+            SyntaxKind::PAREN_EXPR => {
+                let inner = self
+                    .tree
+                    .children(node_id)
+                    .find(|&c| self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)))
+                    .ok_or_else(|| {
+                        AString::from_str_in("empty parenthesized expression", self.alloc)
+                    })?;
+                self.lower_expr(inner, allow_result, prefer_signed, depth + 1)
+            }
+            SyntaxKind::LITERAL => self.lower_literal(node_id, prefer_signed),
+            SyntaxKind::PATH_EXPR => self.lower_path_expr(node_id, allow_result),
+            SyntaxKind::PREFIX_EXPR => {
+                self.lower_prefix_expr(node_id, allow_result, prefer_signed, depth + 1)
+            }
+            SyntaxKind::BIN_EXPR => {
+                self.lower_bin_expr(node_id, allow_result, prefer_signed, depth + 1)
+            }
+            SyntaxKind::IF_EXPR => {
+                self.lower_if_expr(node_id, allow_result, prefer_signed, depth + 1)
+            }
+            SyntaxKind::BLOCK_EXPR => {
+                self.lower_block_expr(node_id, allow_result, prefer_signed, depth + 1)
+            }
+            SyntaxKind::RETURN_EXPR => {
+                let inner = self
+                    .tree
+                    .children(node_id)
+                    .find(|&c| self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)))
+                    .ok_or_else(|| {
+                        AString::from_str_in(
+                            "bare `return` without value is unsupported in theorem/contract",
+                            self.alloc,
+                        )
+                    })?;
+                self.lower_expr(inner, allow_result, prefer_signed, depth + 1)
+            }
+            other => {
+                let mut msg = AString::new_in(self.alloc);
+                let _ = write!(msg, "unsupported expression `{other:?}` in theorem/contract");
+                Err(msg)
+            }
+        }
+    }
+
+    fn lower_literal(
+        &mut self,
+        node_id: u32,
+        prefer_signed: bool,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        let tok_id = self
+            .tree
+            .children(node_id)
+            .next()
+            .ok_or_else(|| AString::from_str_in("empty literal node", self.alloc))?;
+        let tok = self
+            .tree
+            .get(tok_id)
+            .ok_or_else(|| AString::from_str_in("missing literal token", self.alloc))?;
+        match tok.kind {
+            SyntaxKind::TRUE_KW => {
+                let id = self.cic_fn.push_expr(CicExpr::BoolLit(true));
+                Ok((id, CicTy::Bool))
+            }
+            SyntaxKind::FALSE_KW => {
+                let id = self.cic_fn.push_expr(CicExpr::BoolLit(false));
+                Ok((id, CicTy::Bool))
+            }
+            SyntaxKind::INT_NUMBER => {
+                let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
+                match suffix_ty {
+                    Some(CicTy::Int(bits)) => {
+                        let id = self.cic_fn.push_expr(CicExpr::IntLit(i128::from(val)));
+                        Ok((id, CicTy::Int(bits)))
+                    }
+                    Some(CicTy::Uint(bits)) => {
+                        let id = self.cic_fn.push_expr(CicExpr::UintLit(val));
+                        Ok((id, CicTy::Uint(bits)))
+                    }
+                    _ if prefer_signed => {
+                        let id = self.cic_fn.push_expr(CicExpr::IntLit(i128::from(val)));
+                        Ok((id, CicTy::Int(64)))
+                    }
+                    _ => {
+                        let id = self.cic_fn.push_expr(CicExpr::UintLit(val));
+                        Ok((id, CicTy::Uint(64)))
+                    }
+                }
+            }
+            other => {
+                let mut msg = AString::new_in(self.alloc);
+                let _ = write!(msg, "unsupported literal `{other:?}` (`{}`)", tok.text);
+                Err(msg)
+            }
+        }
+    }
+
+    fn lower_path_expr(
+        &mut self,
+        node_id: u32,
+        allow_result: bool,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        let mut full = AString::new_in(self.alloc);
+        self.tree.collect_text(node_id, &mut full, 0);
+        if full.as_str().contains("::") {
+            let mut msg = AString::from_str_in("unsupported path expression `", self.alloc);
+            msg.push_str(full.as_str());
+            msg.push('`');
+            return Err(msg);
+        }
+        let name = full.as_str();
+        if name == "self"
+            && let Some(binding) = self.self_binding
+        {
+            return match binding {
+                SelfBinding::Param(idx, ty) => {
+                    let id = self.cic_fn.push_expr(CicExpr::Param(idx));
+                    Ok((id, ty))
+                }
+                SelfBinding::Result(ty) => {
+                    let id = self.cic_fn.push_expr(CicExpr::Result);
+                    Ok((id, ty))
+                }
+            };
+        }
+        // Check innermost local binding first (returns existing DAG CicExprId directly).
+        for &(loc_name, id, ty) in self.locals.as_slice().iter().rev() {
+            if loc_name == name {
+                return Ok((id, ty));
+            }
+        }
+        if allow_result && self.ret_name == Some(name) {
+            let id = self.cic_fn.push_expr(CicExpr::Result);
+            return Ok((id, self.ret_ty));
+        }
+        for &(param_name, idx, ty) in self.params.as_slice() {
+            if param_name == name {
+                let id = self.cic_fn.push_expr(CicExpr::Param(idx));
+                return Ok((id, ty));
+            }
+        }
+        let mut msg = AString::from_str_in("unresolved identifier `", self.alloc);
+        msg.push_str(name);
+        msg.push_str("` in theorem/contract");
+        Err(msg)
+    }
+
+    fn lower_prefix_expr(
+        &mut self,
+        node_id: u32,
+        allow_result: bool,
+        prefer_signed: bool,
+        depth: u32,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        let mut op_kind = None;
+        let mut arg_node = None;
+        for c in self.tree.children(node_id) {
+            let Some(n) = self.tree.get(c) else { continue };
+            if op_kind.is_none()
+                && matches!(
+                    n.kind,
+                    SyntaxKind::BANG | SyntaxKind::MINUS | SyntaxKind::STAR | SyntaxKind::AMP
+                )
+            {
+                op_kind = Some(n.kind);
+            } else if is_expr_kind(n.kind) {
+                arg_node = Some(c);
+            }
+        }
+        let op_kind = op_kind.ok_or_else(|| {
+            AString::from_str_in("unsupported prefix operator in theorem/contract", self.alloc)
+        })?;
+        let arg_node = arg_node.ok_or_else(|| {
+            AString::from_str_in("missing operand in prefix expression", self.alloc)
+        })?;
+
+        // Special-case negative integer literal `-42` directly into `CicExpr::IntLit(-42)`.
+        if op_kind == SyntaxKind::MINUS
+            && self
+                .tree
+                .get(arg_node)
+                .is_some_and(|n| n.kind == SyntaxKind::LITERAL)
+            && let Some(tok_id) = self.tree.children(arg_node).next()
+            && let Some(tok) = self.tree.get(tok_id)
+            && tok.kind == SyntaxKind::INT_NUMBER
+        {
+            let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
+            let ty = match suffix_ty {
+                Some(CicTy::Int(bits)) => CicTy::Int(bits),
+                _ => CicTy::Int(64),
+            };
+            let id = self.cic_fn.push_expr(CicExpr::IntLit(-i128::from(val)));
+            return Ok((id, ty));
+        }
+
+        let (arg_id, arg_ty) = self.lower_expr(
+            arg_node,
+            allow_result,
+            if op_kind == SyntaxKind::MINUS {
+                true
+            } else {
+                prefer_signed
+            },
+            depth + 1,
+        )?;
+        match op_kind {
+            SyntaxKind::BANG => {
+                let op = if arg_ty == CicTy::Bool {
+                    CicUnOp::Not
+                } else {
+                    CicUnOp::BitNot
+                };
+                let id = self.cic_fn.push_expr(CicExpr::UnOp { op, arg: arg_id });
+                Ok((id, arg_ty))
+            }
+            SyntaxKind::MINUS => {
+                let id = self.cic_fn.push_expr(CicExpr::UnOp {
+                    op: CicUnOp::Neg,
+                    arg: arg_id,
+                });
+                Ok((id, arg_ty))
+            }
+            other => {
+                let mut msg = AString::new_in(self.alloc);
+                let _ = write!(msg, "unsupported unary operator `{other:?}`");
+                Err(msg)
+            }
+        }
+    }
+
+    fn lower_bin_expr(
+        &mut self,
+        node_id: u32,
+        allow_result: bool,
+        prefer_signed: bool,
+        depth: u32,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        let mut lhs_node = None;
+        let mut rhs_node = None;
+        let mut op_tok = None;
+        for c in self.tree.children(node_id) {
+            let Some(n) = self.tree.get(c) else { continue };
+            if is_expr_kind(n.kind) {
+                if lhs_node.is_none() {
+                    lhs_node = Some(c);
+                } else {
+                    rhs_node = Some(c);
+                }
+            } else if op_tok.is_none() && !n.text.is_empty() {
+                op_tok = Some((n.kind, n.text));
+            }
+        }
+        let (Some(lhs_node), Some((op_kind, op_text)), Some(rhs_node)) =
+            (lhs_node, op_tok, rhs_node)
+        else {
+            return Err(AString::from_str_in(
+                "malformed binary expression in theorem/contract",
+                self.alloc,
+            ));
+        };
+
+        let op = match op_kind {
+            SyntaxKind::PLUS => CicBinOp::Add,
+            SyntaxKind::MINUS => CicBinOp::Sub,
+            SyntaxKind::STAR => CicBinOp::Mul,
+            SyntaxKind::SLASH => CicBinOp::Div,
+            SyntaxKind::PERCENT => CicBinOp::Rem,
+            SyntaxKind::AMP => CicBinOp::BitAnd,
+            SyntaxKind::PIPE => CicBinOp::BitOr,
+            SyntaxKind::CARET => CicBinOp::BitXor,
+            SyntaxKind::SHL => CicBinOp::Shl,
+            SyntaxKind::SHR => CicBinOp::Shr,
+            SyntaxKind::EQ2 => CicBinOp::Eq,
+            SyntaxKind::NEQ => CicBinOp::Ne,
+            SyntaxKind::L_ANGLE => CicBinOp::Lt,
+            SyntaxKind::LTEQ => CicBinOp::Le,
+            SyntaxKind::R_ANGLE => CicBinOp::Gt,
+            SyntaxKind::GTEQ => CicBinOp::Ge,
+            SyntaxKind::AMP2 => CicBinOp::And,
+            SyntaxKind::PIPE2 => CicBinOp::Or,
+            _ => {
+                let mut msg = AString::from_str_in("unsupported binary operator `", self.alloc);
+                msg.push_str(op_text);
+                msg.push('`');
+                return Err(msg);
+            }
+        };
+
+        // Propagate signedness from non-literal operand to unsuffixed literal sibling.
+        let lhs_is_lit = self
+            .tree
+            .get(lhs_node)
+            .is_some_and(|n| n.kind == SyntaxKind::LITERAL);
+        let rhs_is_lit = self
+            .tree
+            .get(rhs_node)
+            .is_some_and(|n| n.kind == SyntaxKind::LITERAL);
+
+        let (lhs_id, lhs_ty, rhs_id, rhs_ty) = if lhs_is_lit && !rhs_is_lit {
+            let (r_id, r_ty) = self.lower_expr(rhs_node, allow_result, prefer_signed, depth + 1)?;
+            let signed_hint = matches!(r_ty, CicTy::Int(_));
+            let (l_id, l_ty) = self.lower_expr(lhs_node, allow_result, signed_hint, depth + 1)?;
+            (l_id, l_ty, r_id, r_ty)
+        } else {
+            let (l_id, l_ty) = self.lower_expr(lhs_node, allow_result, prefer_signed, depth + 1)?;
+            let signed_hint = match l_ty {
+                CicTy::Int(_) => true,
+                CicTy::Uint(_) => false,
+                _ => prefer_signed,
+            };
+            let (r_id, r_ty) = self.lower_expr(rhs_node, allow_result, signed_hint, depth + 1)?;
+            (l_id, l_ty, r_id, r_ty)
+        };
+
+        let result_ty = match op {
+            CicBinOp::Eq
+            | CicBinOp::Ne
+            | CicBinOp::Lt
+            | CicBinOp::Le
+            | CicBinOp::Gt
+            | CicBinOp::Ge
+            | CicBinOp::And
+            | CicBinOp::Or
+            | CicBinOp::Implies => CicTy::Bool,
+            _ => {
+                if matches!(lhs_ty, CicTy::Int(_) | CicTy::Uint(_)) {
+                    lhs_ty
+                } else {
+                    rhs_ty
+                }
+            }
+        };
+
+        let id = self.cic_fn.push_expr(CicExpr::BinOp {
+            op,
+            lhs: lhs_id,
+            rhs: rhs_id,
+        });
+        Ok((id, result_ty))
+    }
+
+    fn lower_if_expr(
+        &mut self,
+        node_id: u32,
+        allow_result: bool,
+        prefer_signed: bool,
+        depth: u32,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        let mut exprs = [NO_NODE; 3];
+        let mut count = 0usize;
+        for c in self.tree.children(node_id) {
+            if self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)) {
+                if count < 3 {
+                    exprs[count] = c;
+                }
+                count += 1;
+            }
+        }
+        if count != 3 {
+            return Err(AString::from_str_in(
+                "`if` expression without `else` branch is unsupported in theorem/contract",
+                self.alloc,
+            ));
+        }
+        let (cond, _) = self.lower_expr(exprs[0], allow_result, self.default_signed, depth + 1)?;
+        let (then_val, then_ty) =
+            self.lower_expr(exprs[1], allow_result, prefer_signed, depth + 1)?;
+        let (else_val, _) = self.lower_expr(exprs[2], allow_result, prefer_signed, depth + 1)?;
+        let id = self.cic_fn.push_expr(CicExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        });
+        Ok((id, then_ty))
+    }
+
+    fn lower_block_expr(
+        &mut self,
+        node_id: u32,
+        allow_result: bool,
+        prefer_signed: bool,
+        depth: u32,
+    ) -> Result<(CicExprId, CicTy), AString<'a>> {
+        for c in self.tree.children(node_id) {
+            if let Some(n) = self.tree.get(c)
+                && matches!(
+                    n.kind,
+                    SyntaxKind::UNSAFE_KW
+                        | SyntaxKind::ASYNC_KW
+                        | SyntaxKind::CONST_KW
+                        | SyntaxKind::GEN_KW
+                )
+            {
+                let mut msg = AString::new_in(self.alloc);
+                let _ = write!(msg, "unsupported `{}` block in theorem/contract", n.text);
+                return Err(msg);
+            }
+        }
+        let stmt_list = self
+            .tree
+            .first_child_of_kind(node_id, SyntaxKind::STMT_LIST)
+            .ok_or_else(|| AString::from_str_in("block missing statement list", self.alloc))?;
+
+        let saved_locals = self.locals.len();
+        let mut tail: Option<(CicExprId, CicTy)> = None;
+
+        for c in self.tree.children(stmt_list) {
+            let Some(n) = self.tree.get(c) else { continue };
+            match n.kind {
+                SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON => {}
+                SyntaxKind::LET_STMT => {
+                    if let Err(err) = self.lower_let_stmt(c, allow_result, depth + 1) {
+                        self.locals.truncate(saved_locals);
+                        return Err(err);
+                    }
+                }
+                SyntaxKind::EXPR_STMT => {
+                    // Accept a terminal `return expr;` statement; refuse general side-effect stmts.
+                    let ret_child = self.tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR);
+                    if let Some(ret_node) = ret_child {
+                        match self.lower_expr(ret_node, allow_result, prefer_signed, depth + 1) {
+                            Ok(val) => tail = Some(val),
+                            Err(err) => {
+                                self.locals.truncate(saved_locals);
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        self.locals.truncate(saved_locals);
+                        return Err(AString::from_str_in(
+                            "unsupported statement expression in theorem/contract block",
+                            self.alloc,
+                        ));
+                    }
+                }
+                kind if is_expr_kind(kind) => {
+                    match self.lower_expr(c, allow_result, prefer_signed, depth + 1) {
+                        Ok(val) => tail = Some(val),
+                        Err(err) => {
+                            self.locals.truncate(saved_locals);
+                            return Err(err);
+                        }
+                    }
+                }
+                other => {
+                    self.locals.truncate(saved_locals);
+                    let mut msg = AString::new_in(self.alloc);
+                    let _ = write!(msg, "unsupported item/statement `{other:?}` in block");
+                    return Err(msg);
+                }
+            }
+        }
+
+        self.locals.truncate(saved_locals);
+        tail.ok_or_else(|| {
+            AString::from_str_in(
+                "function/block body has no return expression",
+                self.alloc,
+            )
+        })
+    }
+
+    fn lower_let_stmt(
+        &mut self,
+        let_node: u32,
+        allow_result: bool,
+        depth: u32,
+    ) -> Result<(), AString<'a>> {
+        if self
+            .tree
+            .first_child_of_kind(let_node, SyntaxKind::LET_ELSE)
+            .is_some()
+        {
+            return Err(AString::from_str_in(
+                "unsupported `let ... else` statement in theorem/contract",
+                self.alloc,
+            ));
+        }
+
+        let mut binding_name: Option<&'s str> = None;
+        let mut annotated_ty: Option<CicTy> = None;
+        let mut saw_eq = false;
+        let mut init_node: Option<u32> = None;
+
+        for c in self.tree.children(let_node) {
+            let Some(n) = self.tree.get(c) else { continue };
+            match n.kind {
+                SyntaxKind::IDENT_PAT if !saw_eq => {
+                    binding_name = self.tree.find_token(c, SyntaxKind::IDENT, 0);
+                }
+                SyntaxKind::WILDCARD_PAT if !saw_eq => {
+                    binding_name = Some("_");
+                }
+                SyntaxKind::EQ => {
+                    saw_eq = true;
+                }
+                kind if !saw_eq && is_type_kind(kind) => {
+                    annotated_ty = Some(lower_type(self.tree, c, self.alloc)?);
+                }
+                kind if saw_eq && is_expr_kind(kind) => {
+                    init_node = Some(c);
+                }
+                _ => {}
+            }
+        }
+
+        let name = binding_name.ok_or_else(|| {
+            AString::from_str_in(
+                "unsupported `let` pattern in theorem/contract (expected identifier)",
+                self.alloc,
+            )
+        })?;
+        let init = init_node.ok_or_else(|| {
+            AString::from_str_in(
+                "uninitialized `let` binding is unsupported in theorem/contract",
+                self.alloc,
+            )
+        })?;
+        let prefer_signed = match annotated_ty {
+            Some(CicTy::Int(_)) => true,
+            Some(CicTy::Uint(_)) => false,
+            _ => self.default_signed,
+        };
+        let (init_id, inferred_ty) =
+            self.lower_expr(init, allow_result, prefer_signed, depth + 1)?;
+        let ty = annotated_ty.unwrap_or(inferred_ty);
+        if name != "_" {
+            self.locals.push((name, init_id, ty));
+        }
+        Ok(())
+    }
+
+    /// Lowers a `PATTERN_TYPE` (`T is where <expr>` or `T is lo..` / `T is lo..=hi` / `T is k`)
+    /// into a boolean `CicExprId` over `binding` (`self` or named parameter/result).
+    fn lower_pattern_type_refinement(
+        &mut self,
+        pat_ty_node: u32,
+        binding: SelfBinding,
+        allow_result: bool,
+    ) -> Result<Option<CicExprId>, AString<'a>> {
+        let Some(node) = self.tree.get(pat_ty_node) else {
+            return Ok(None);
+        };
+        if node.kind != SyntaxKind::PATTERN_TYPE {
+            return Ok(None);
+        }
+        let target_ty = match binding {
+            SelfBinding::Param(_, ty) | SelfBinding::Result(ty) => ty,
+        };
+        let prefer_signed = matches!(target_ty, CicTy::Int(_));
+        let prev_self = self.self_binding;
+        self.self_binding = Some(binding);
+
+        let mut saw_is = false;
+        let mut saw_where = false;
+
+        for c in self.tree.children(pat_ty_node) {
+            let Some(n) = self.tree.get(c) else { continue };
+            if !saw_is {
+                if n.kind == SyntaxKind::IS_KW {
+                    saw_is = true;
+                }
+                continue;
+            }
+            if n.kind == SyntaxKind::WHERE_KW {
+                saw_where = true;
+                continue;
+            }
+            if saw_where {
+                if is_expr_kind(n.kind) {
+                    let res = self.lower_expr(c, allow_result, prefer_signed, 0);
+                    self.self_binding = prev_self;
+                    return res.map(|(id, _)| Some(id));
+                }
+                continue;
+            }
+            match n.kind {
+                SyntaxKind::RANGE_PAT
+                | SyntaxKind::LITERAL_PAT
+                | SyntaxKind::OR_PAT
+                | SyntaxKind::PAREN_PAT => {
+                    let target_expr = match binding {
+                        SelfBinding::Param(idx, _) => self.cic_fn.push_expr(CicExpr::Param(idx)),
+                        SelfBinding::Result(_) => self.cic_fn.push_expr(CicExpr::Result),
+                    };
+                    let res = self.lower_pat_pred(c, target_expr, prefer_signed, 0);
+                    self.self_binding = prev_self;
+                    return res.map(Some);
+                }
+                _ => {}
+            }
+        }
+
+        self.self_binding = prev_self;
+        Ok(None)
+    }
+
+    fn lower_lit_pat_expr(
+        &mut self,
+        pat_node: u32,
+        prefer_signed: bool,
+    ) -> Result<CicExprId, AString<'a>> {
+        let mut negated = false;
+        let mut lit_node: Option<u32> = None;
+        for c in self.tree.children(pat_node) {
+            let Some(n) = self.tree.get(c) else { continue };
+            if n.kind == SyntaxKind::MINUS {
+                negated = true;
+            } else if n.kind == SyntaxKind::LITERAL {
+                lit_node = Some(c);
+            }
+        }
+        let lit_node = lit_node.ok_or_else(|| {
+            AString::from_str_in("unsupported pattern bound in refinement type", self.alloc)
+        })?;
+        let tok_id = self
+            .tree
+            .children(lit_node)
+            .next()
+            .ok_or_else(|| AString::from_str_in("empty literal in pattern type", self.alloc))?;
+        let tok = self
+            .tree
+            .get(tok_id)
+            .ok_or_else(|| AString::from_str_in("missing literal token in pattern type", self.alloc))?;
+        if tok.kind != SyntaxKind::INT_NUMBER {
+            return Err(AString::from_str_in(
+                "non-integer literal in pattern type refinement",
+                self.alloc,
+            ));
+        }
+        let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
+        if negated {
+            Ok(self.cic_fn.push_expr(CicExpr::IntLit(-i128::from(val))))
+        } else if prefer_signed || matches!(suffix_ty, Some(CicTy::Int(_))) {
+            Ok(self.cic_fn.push_expr(CicExpr::IntLit(i128::from(val))))
+        } else {
+            Ok(self.cic_fn.push_expr(CicExpr::UintLit(val)))
+        }
+    }
+
+    fn lower_pat_pred(
+        &mut self,
+        pat_node: u32,
+        target: CicExprId,
+        prefer_signed: bool,
+        depth: u32,
+    ) -> Result<CicExprId, AString<'a>> {
+        if depth >= MAX_EXPR_DEPTH {
+            return Err(AString::from_str_in(
+                "pattern type nesting exceeds maximum depth",
+                self.alloc,
+            ));
+        }
+        let Some(node) = self.tree.get(pat_node) else {
+            return Err(AString::from_str_in("missing pattern node", self.alloc));
+        };
+        match node.kind {
+            SyntaxKind::PAREN_PAT => {
+                for c in self.tree.children(pat_node) {
+                    if let Some(n) = self.tree.get(c)
+                        && matches!(
+                            n.kind,
+                            SyntaxKind::RANGE_PAT
+                                | SyntaxKind::LITERAL_PAT
+                                | SyntaxKind::OR_PAT
+                                | SyntaxKind::PAREN_PAT
+                        )
+                    {
+                        return self.lower_pat_pred(c, target, prefer_signed, depth + 1);
+                    }
+                }
+                Err(AString::from_str_in("empty parenthesized pattern type", self.alloc))
+            }
+            SyntaxKind::OR_PAT => {
+                let mut acc: Option<CicExprId> = None;
+                for c in self.tree.children(pat_node) {
+                    if let Some(n) = self.tree.get(c)
+                        && matches!(
+                            n.kind,
+                            SyntaxKind::RANGE_PAT
+                                | SyntaxKind::LITERAL_PAT
+                                | SyntaxKind::OR_PAT
+                                | SyntaxKind::PAREN_PAT
+                        )
+                    {
+                        let p = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
+                        acc = Some(match acc {
+                            Some(prev) => self.cic_fn.push_expr(CicExpr::BinOp {
+                                op: CicBinOp::Or,
+                                lhs: prev,
+                                rhs: p,
+                            }),
+                            None => p,
+                        });
+                    }
+                }
+                acc.ok_or_else(|| AString::from_str_in("empty or-pattern in pattern type", self.alloc))
+            }
+            SyntaxKind::LITERAL_PAT => {
+                let lit = self.lower_lit_pat_expr(pat_node, prefer_signed)?;
+                Ok(self.cic_fn.push_expr(CicExpr::BinOp {
+                    op: CicBinOp::Eq,
+                    lhs: target,
+                    rhs: lit,
+                }))
+            }
+            SyntaxKind::RANGE_PAT => {
+                let mut lo_node: Option<u32> = None;
+                let mut hi_node: Option<u32> = None;
+                let mut op_kind: Option<SyntaxKind> = None;
+                for c in self.tree.children(pat_node) {
+                    let Some(n) = self.tree.get(c) else { continue };
+                    match n.kind {
+                        SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3 => {
+                            op_kind = Some(n.kind);
+                        }
+                        SyntaxKind::LITERAL_PAT => {
+                            if op_kind.is_none() {
+                                lo_node = Some(c);
+                            } else {
+                                hi_node = Some(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut acc: Option<CicExprId> = None;
+                if let Some(lo_n) = lo_node {
+                    let lo_e = self.lower_lit_pat_expr(lo_n, prefer_signed)?;
+                    let ge = self.cic_fn.push_expr(CicExpr::BinOp {
+                        op: CicBinOp::Ge,
+                        lhs: target,
+                        rhs: lo_e,
+                    });
+                    acc = Some(ge);
+                }
+                if let Some(hi_n) = hi_node {
+                    let hi_e = self.lower_lit_pat_expr(hi_n, prefer_signed)?;
+                    let cmp_op = if op_kind == Some(SyntaxKind::DOT2) {
+                        CicBinOp::Lt
+                    } else {
+                        CicBinOp::Le
+                    };
+                    let bound = self.cic_fn.push_expr(CicExpr::BinOp {
+                        op: cmp_op,
+                        lhs: target,
+                        rhs: hi_e,
+                    });
+                    acc = Some(match acc {
+                        Some(prev) => self.cic_fn.push_expr(CicExpr::BinOp {
+                            op: CicBinOp::And,
+                            lhs: prev,
+                            rhs: bound,
+                        }),
+                        None => bound,
+                    });
+                }
+                acc.ok_or_else(|| {
+                    AString::from_str_in("empty range pattern in pattern type", self.alloc)
+                })
+            }
+            other => {
+                let mut msg = AString::new_in(self.alloc);
+                let _ = write!(msg, "unsupported pattern `{other:?}` in pattern type");
+                Err(msg)
+            }
+        }
+    }
+}
+
+/// Parses a Rust integer literal (`42`, `1_000u32`, `0xff`, `0b1010`, `0o77`) into `(u64, Option<CicTy>)`.
+fn parse_int_literal<'a>(raw: &str, alloc: Alloc<'a>) -> Result<(u64, Option<CicTy>), AString<'a>> {
+    const SUFFIXES: &[(&str, CicTy)] = &[
+        ("u8", CicTy::Uint(8)),
+        ("u16", CicTy::Uint(16)),
+        ("u32", CicTy::Uint(32)),
+        ("u64", CicTy::Uint(64)),
+        ("usize", CicTy::Uint(64)),
+        ("i8", CicTy::Int(8)),
+        ("i16", CicTy::Int(16)),
+        ("i32", CicTy::Int(32)),
+        ("i64", CicTy::Int(64)),
+        ("isize", CicTy::Int(64)),
+    ];
+    let mut digits = raw;
+    let mut suffix_ty = None;
+    for &(suf, ty) in SUFFIXES {
+        if let Some(prefix) = raw.strip_suffix(suf)
+            && !prefix.is_empty()
+        {
+            digits = prefix;
+            suffix_ty = Some(ty);
+            break;
+        }
+    }
+    let (radix, body) = if let Some(rest) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16u32, rest)
+    } else if let Some(rest) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (2u32, rest)
+    } else if let Some(rest) = digits
+        .strip_prefix("0o")
+        .or_else(|| digits.strip_prefix("0O"))
+    {
+        (8u32, rest)
+    } else {
+        (10u32, digits)
+    };
+
+    let mut acc = 0u64;
+    let mut saw_digit = false;
+    for ch in body.chars() {
+        if ch == '_' {
+            continue;
+        }
+        let Some(d) = ch.to_digit(radix) else {
+            let mut msg = AString::from_str_in("invalid integer literal `", alloc);
+            msg.push_str(raw);
+            msg.push('`');
+            return Err(msg);
+        };
+        saw_digit = true;
+        acc = acc
+            .checked_mul(u64::from(radix))
+            .and_then(|v| v.checked_add(u64::from(d)))
+            .ok_or_else(|| {
+                let mut msg = AString::from_str_in("integer literal overflow `", alloc);
+                msg.push_str(raw);
+                msg.push('`');
+                msg
+            })?;
+    }
+    if !saw_digit {
+        let mut msg = AString::from_str_in("empty integer literal `", alloc);
+        msg.push_str(raw);
+        msg.push('`');
+        return Err(msg);
+    }
+    Ok((acc, suffix_ty))
+}
+
+/// Extracted parameter metadata from a `FN`'s `PARAM_LIST`.
+struct ParamInfo {
+    idx: u32,
+    ty: CicTy,
+    param_node: u32,
+    ty_node: u32,
+}
+
+/// Lowers one discovered `FN` CST node into a `CicFn` (including inline `where` and
+/// `PATTERN_TYPE` refinements on parameters and return types).
+///
+/// When `skip_body` is `true`, inserts a dummy literal body (`0`) so `#[blaze::synthesize]`
+/// specs with `todo!()` bodies lower cleanly.
+fn lower_fn_node_with_options<'s, 'a>(
+    tree: &CstTree<'s, 'a>,
+    fn_node: u32,
+    fn_name: &str,
+    is_theorem: bool,
+    skip_body: bool,
+    alloc: Alloc<'a>,
+    cic_alloc: Alloc<'s>,
+) -> (ObligationKind, Result<CicFn<'s>, AString<'a>>) {
+    let kind = if is_theorem {
+        ObligationKind::Theorem
+    } else {
+        ObligationKind::Contract
+    };
+
+    // 1. Return type, optional named return `-> (r: T)` / `-> (r: T where <expr>)`, and `PATTERN_TYPE`.
+    let mut ret_ty = CicTy::Unit;
+    let mut ret_name: Option<&'s str> = None;
+    let mut ret_node_opt: Option<u32> = None;
+    let mut ret_ty_node_opt: Option<u32> = None;
+    if let Some(ret_node) = tree.first_child_of_kind(fn_node, SyntaxKind::RET_TYPE) {
+        ret_node_opt = Some(ret_node);
+        if let Some(pat) = tree.first_child_of_kind(ret_node, SyntaxKind::IDENT_PAT) {
+            ret_name = tree.find_token(pat, SyntaxKind::IDENT, 0);
+        }
+        if let Some(ty_node) = tree
+            .children(ret_node)
+            .find(|&c| tree.get(c).is_some_and(|n| is_type_kind(n.kind)))
+        {
+            ret_ty_node_opt = Some(ty_node);
+            match lower_type(tree, ty_node, alloc) {
+                Ok(ty) => ret_ty = ty,
+                Err(reason) => return (kind, Err(reason)),
+            }
+        }
+    }
+
+    if is_theorem && ret_ty != CicTy::Bool {
+        return (
+            kind,
+            Err(AString::from_str_in(
+                "#[blaze::theorem] function must return `bool`",
+                alloc,
+            )),
+        );
+    }
+
+    // 2. Parameters.
+    let mut cic_fn = CicFn::new_in(fn_name, ret_ty, cic_alloc);
+    cic_fn.set_theorem(is_theorem);
+    let mut params: AVec<'a, (&'s str, u32, CicTy)> = AVec::new_in(alloc);
+    let mut param_infos: AVec<'a, ParamInfo> = AVec::new_in(alloc);
+    let mut any_signed = matches!(ret_ty, CicTy::Int(_));
+    let mut any_unsigned = matches!(ret_ty, CicTy::Uint(_));
+
+    if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
+        for c in tree.children(param_list) {
+            let Some(n) = tree.get(c) else { continue };
+            match n.kind {
+                SyntaxKind::SELF_PARAM => {
+                    return (
+                        kind,
+                        Err(AString::from_str_in(
+                            "unsupported `self` receiver in theorem/contract",
+                            alloc,
+                        )),
+                    );
+                }
+                SyntaxKind::PARAM => {
+                    let pname = if let Some(pat) =
+                        tree.first_child_of_kind(c, SyntaxKind::IDENT_PAT)
+                    {
+                        tree.find_token(pat, SyntaxKind::IDENT, 0)
+                    } else if tree
+                        .first_child_of_kind(c, SyntaxKind::WILDCARD_PAT)
+                        .is_some()
+                    {
+                        Some("_")
+                    } else {
+                        None
+                    };
+                    let Some(pname) = pname else {
+                        return (
+                            kind,
+                            Err(AString::from_str_in(
+                                "unsupported parameter pattern in theorem/contract",
+                                alloc,
+                            )),
+                        );
+                    };
+                    let Some(ty_node) = tree
+                        .children(c)
+                        .find(|&ch| tree.get(ch).is_some_and(|nd| is_type_kind(nd.kind)))
+                    else {
+                        return (
+                            kind,
+                            Err(AString::from_str_in(
+                                "parameter missing type annotation in theorem/contract",
+                                alloc,
+                            )),
+                        );
+                    };
+                    let pty = match lower_type(tree, ty_node, alloc) {
+                        Ok(ty) => ty,
+                        Err(reason) => return (kind, Err(reason)),
+                    };
+                    if matches!(pty, CicTy::Int(_)) {
+                        any_signed = true;
+                    }
+                    if matches!(pty, CicTy::Uint(_)) {
+                        any_unsigned = true;
+                    }
+                    let idx = cic_fn.add_param(pname, pty);
+                    params.push((pname, idx, pty));
+                    param_infos.push(ParamInfo {
+                        idx,
+                        ty: pty,
+                        param_node: c,
+                        ty_node,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Refuse generics on theorems/contracts explicitly (Rule 3).
+    if tree
+        .first_child_of_kind(fn_node, SyntaxKind::GENERIC_PARAM_LIST)
+        .is_some()
+    {
+        return (
+            kind,
+            Err(AString::from_str_in(
+                "generic type/const parameters on theorem/contract functions are not yet supported",
+                alloc,
+            )),
+        );
+    }
+
+    let default_signed = any_signed && !any_unsigned;
+
+    let mut lowerer = ExprLowerer {
+        tree,
+        cic_fn,
+        params,
+        locals: AVec::new_in(alloc),
+        ret_name,
+        ret_ty,
+        self_binding: None,
+        default_signed,
+        alloc,
+    };
+
+    // 3a. Lower inline parameter refinements (`x: T where <expr>` and `x: T is ...`).
+    for info in param_infos.as_slice() {
+        let binding = SelfBinding::Param(info.idx, info.ty);
+        let p_signed = matches!(info.ty, CicTy::Int(_));
+        match lowerer.lower_pattern_type_refinement(info.ty_node, binding, false) {
+            Ok(Some(pred_id)) => lowerer.cic_fn.add_requires(pred_id),
+            Ok(None) => {}
+            Err(reason) => return (kind, Err(reason)),
+        }
+        lowerer.self_binding = Some(binding);
+        for pc in tree.children(info.param_node) {
+            let Some(pn) = tree.get(pc) else { continue };
+            if pn.kind != SyntaxKind::SPEC_CLAUSE {
+                continue;
+            }
+            for expr_node in tree.children(pc) {
+                if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                    match lowerer.lower_expr(expr_node, false, p_signed, 0) {
+                        Ok((id, _)) => lowerer.cic_fn.add_requires(id),
+                        Err(reason) => return (kind, Err(reason)),
+                    }
+                }
+            }
+        }
+        lowerer.self_binding = None;
+    }
+
+    // 3b. Lower inline return refinements (`-> (r: T where <expr>)` and `-> T is ...`).
+    if let Some(ret_ty_node) = ret_ty_node_opt {
+        let binding = SelfBinding::Result(ret_ty);
+        match lowerer.lower_pattern_type_refinement(ret_ty_node, binding, true) {
+            Ok(Some(pred_id)) => lowerer.cic_fn.add_ensures(pred_id),
+            Ok(None) => {}
+            Err(reason) => return (kind, Err(reason)),
+        }
+    }
+    if let Some(ret_node) = ret_node_opt {
+        let r_signed = matches!(ret_ty, CicTy::Int(_));
+        lowerer.self_binding = Some(SelfBinding::Result(ret_ty));
+        for rc in tree.children(ret_node) {
+            let Some(rn) = tree.get(rc) else { continue };
+            if rn.kind != SyntaxKind::SPEC_CLAUSE {
+                continue;
+            }
+            for expr_node in tree.children(rc) {
+                if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                    match lowerer.lower_expr(expr_node, true, r_signed, 0) {
+                        Ok((id, _)) => lowerer.cic_fn.add_ensures(id),
+                        Err(reason) => return (kind, Err(reason)),
+                    }
+                }
+            }
+        }
+        lowerer.self_binding = None;
+    }
+
+    // 3c. Lower function-level `SPEC_CLAUSE` (`requires`, `ensures`) clauses.
+    for c in tree.children(fn_node) {
+        let Some(n) = tree.get(c) else { continue };
+        if n.kind != SyntaxKind::SPEC_CLAUSE {
+            continue;
+        }
+        let Some(kw_id) = tree.children(c).next() else {
+            continue;
+        };
+        let Some(kw_kind) = tree.get(kw_id).map(|k| k.kind) else {
+            continue;
+        };
+        match kw_kind {
+            SyntaxKind::REQUIRES_KW => {
+                for expr_node in tree.children(c) {
+                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                        match lowerer.lower_expr(expr_node, false, default_signed, 0) {
+                            Ok((id, _)) => lowerer.cic_fn.add_requires(id),
+                            Err(reason) => return (kind, Err(reason)),
+                        }
+                    }
+                }
+            }
+            SyntaxKind::ENSURES_KW => {
+                for expr_node in tree.children(c) {
+                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                        match lowerer.lower_expr(expr_node, true, default_signed, 0) {
+                            Ok((id, _)) => lowerer.cic_fn.add_ensures(id),
+                            Err(reason) => return (kind, Err(reason)),
+                        }
+                    }
+                }
+            }
+            SyntaxKind::RECOMMENDS_KW => {
+                return (
+                    kind,
+                    Err(AString::from_str_in(
+                        "unsupported spec clause `recommends` in CIC prover",
+                        alloc,
+                    )),
+                );
+            }
+            SyntaxKind::DECREASES_KW => {
+                return (
+                    kind,
+                    Err(AString::from_str_in(
+                        "unsupported spec clause `decreases` in CIC prover",
+                        alloc,
+                    )),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Lower function body (`BLOCK_EXPR`) or synthesize dummy body.
+    if skip_body {
+        let dummy = match ret_ty {
+            CicTy::Bool => lowerer.cic_fn.push_expr(CicExpr::BoolLit(false)),
+            CicTy::Int(_) => lowerer.cic_fn.push_expr(CicExpr::IntLit(0)),
+            _ => lowerer.cic_fn.push_expr(CicExpr::UintLit(0)),
+        };
+        lowerer.cic_fn.set_body(dummy);
+        return (kind, Ok(lowerer.cic_fn));
+    }
+
+    let Some(body_node) = tree.first_child_of_kind(fn_node, SyntaxKind::BLOCK_EXPR) else {
+        return (
+            kind,
+            Err(AString::from_str_in(
+                "theorem/contract function has no body",
+                alloc,
+            )),
+        );
+    };
+    let body_signed = match ret_ty {
+        CicTy::Int(_) => true,
+        CicTy::Uint(_) => false,
+        _ => default_signed,
+    };
+    let (body_id, _) = match lowerer.lower_expr(body_node, false, body_signed, 0) {
+        Ok(res) => res,
+        Err(reason) => return (kind, Err(reason)),
+    };
+    lowerer.cic_fn.set_body(body_id);
+
+    (kind, Ok(lowerer.cic_fn))
+}
+
+/// Returns `true` if `node` (inside a function body, excluding nested `FN` items) contains any
+/// `+`, `-`, or `*` binary arithmetic expression (or unary `-`).
+fn body_has_arith_ops(tree: &CstTree<'_, '_>, node: u32, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH {
+        return false;
+    }
+    let Some(n) = tree.get(node) else {
+        return false;
+    };
+    if n.kind == SyntaxKind::FN {
+        return false;
+    }
+    if n.kind == SyntaxKind::BIN_EXPR {
+        for c in tree.children(node) {
+            if let Some(ch) = tree.get(c)
+                && matches!(ch.kind, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR)
+            {
+                return true;
+            }
+        }
+    }
+    for c in tree.children(node) {
+        if body_has_arith_ops(tree, c, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discovered `unsafe { ... }` block inside a function body together with any attached
+/// `#[blaze::proof(<pred>)]` predicate or `#[blaze::trust(...)]` marker.
+struct DiscoveredUnsafe<'s> {
+    proof_pred: Option<&'s str>,
+    has_trust: bool,
+}
+
+fn collect_unsafe_blocks_rec<'s, 'a>(
+    tree: &CstTree<'s, 'a>,
+    node: u32,
+    parent: Option<u32>,
+    depth: u32,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, DiscoveredUnsafe<'s>>,
+) {
+    if depth >= MAX_EXPR_DEPTH {
+        return;
+    }
+    let Some(n) = tree.get(node) else {
+        return;
+    };
+    if n.kind == SyntaxKind::FN {
+        return;
+    }
+    if n.kind == SyntaxKind::BLOCK_EXPR
+        && tree.first_child_of_kind(node, SyntaxKind::UNSAFE_KW).is_some()
+    {
+        let mut proof_pred: Option<&'s str> = None;
+        let mut has_trust = false;
+        for c in tree.children(node) {
+            if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
+                if proof_pred.is_none() {
+                    proof_pred = extract_blaze_proof_pred(tree, c, alloc);
+                }
+                if is_blaze_trust_attr(tree, c, alloc) {
+                    has_trust = true;
+                }
+            }
+        }
+        if let Some(p) = parent
+            && tree
+                .get(p)
+                .is_some_and(|pn| matches!(pn.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT))
+        {
+            for c in tree.children(p) {
+                if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
+                    if proof_pred.is_none() {
+                        proof_pred = extract_blaze_proof_pred(tree, c, alloc);
+                    }
+                    if is_blaze_trust_attr(tree, c, alloc) {
+                        has_trust = true;
+                    }
+                }
+            }
+        }
+        out.push(DiscoveredUnsafe { proof_pred, has_trust });
+    }
+    for c in tree.children(node) {
+        collect_unsafe_blocks_rec(tree, c, Some(node), depth + 1, alloc, out);
+    }
+}
+
+/// Lowers `requires ∧ param_wheres → <pred>` for a `#[blaze::proof(<pred>)] unsafe { ... }`
+/// obligation into a theorem `CicFn`.
+fn lower_unsafe_proof_obligation<'s, 'a>(
+    tree: &CstTree<'s, 'a>,
+    fn_node: u32,
+    fn_name: &str,
+    pred_src: &'s str,
+    alloc: Alloc<'a>,
+    cic_alloc: Alloc<'s>,
+) -> Result<CicFn<'s>, AString<'a>> {
+    let (_, base_res) =
+        lower_fn_node_with_options(tree, fn_node, fn_name, false, true, alloc, cic_alloc);
+    let base_fn = base_res?;
+
+    let mut thm = CicFn::new_in(fn_name, CicTy::Bool, cic_alloc);
+    thm.set_theorem(true);
+    let mut params: AVec<'a, (&'s str, u32, CicTy)> = AVec::new_in(alloc);
+    let mut any_signed = false;
+    let mut any_unsigned = false;
+    for param in base_fn.params.as_slice() {
+        if matches!(param.ty, CicTy::Int(_)) {
+            any_signed = true;
+        }
+        if matches!(param.ty, CicTy::Uint(_)) {
+            any_unsigned = true;
+        }
+        let pidx = thm.add_param(param.name, param.ty);
+        params.push((param.name, pidx, param.ty));
+    }
+    // Copy existing expression pool & requires from `base_fn` into `thm`.
+    for &expr in base_fn.exprs.as_slice() {
+        let _ = thm.push_expr(expr);
+    }
+    for &req in base_fn.requires.as_slice() {
+        thm.add_requires(req);
+    }
+
+    let pred_tree = CstTree::parse_with_entry(pred_src, TopEntryPoint::Expr, alloc);
+    let pred_root = pred_tree
+        .nodes
+        .as_slice()
+        .iter()
+        .enumerate()
+        .find_map(|(i, nd)| {
+            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
+                u32::try_from(i).ok()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            let mut msg = AString::from_str_in("could not parse #[blaze::proof(...)] predicate `", alloc);
+            msg.push_str(pred_src);
+            msg.push('`');
+            msg
+        })?;
+
+    let default_signed = any_signed && !any_unsigned;
+    let mut pred_lowerer = ExprLowerer {
+        tree: &pred_tree,
+        cic_fn: thm,
+        params,
+        locals: AVec::new_in(alloc),
+        ret_name: None,
+        ret_ty: CicTy::Bool,
+        self_binding: None,
+        default_signed,
+        alloc,
+    };
+    let (pred_id, _) = pred_lowerer.lower_expr(pred_root, false, default_signed, 0)?;
+    pred_lowerer.cic_fn.set_body(pred_id);
+    Ok(pred_lowerer.cic_fn)
+}
+
+/// Audits every `unsafe { ... }` block inside `fn_node`:
+/// - `#[blaze::proof(P)]`: proves `requires ∧ param_wheres → P` via `bv_lrat` + `BLAZE-PCC-V1`.
+/// - Unproven `unsafe` with no `#[blaze::proof]`, no fn contract, and no `#[blaze::trust]`:
+///   emits an explicit `ObligationKind::UnsafeProof` `Refused` diagnostic.
+fn prove_unsafe_blocks_in_fn<'a, 's>(
+    tree: &CstTree<'s, 'a>,
+    fn_node: u32,
+    fn_name: &'s str,
+    qual: &str,
+    body_node: u32,
+    fn_has_contract: bool,
+    fn_has_trust: bool,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+    cic_alloc: Alloc<'s>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let mut blocks: AVec<'a, DiscoveredUnsafe<'s>> = AVec::new_in(alloc);
+    collect_unsafe_blocks_rec(tree, body_node, None, 0, alloc, &mut blocks);
+    if blocks.is_empty() {
+        return;
+    }
+
+    let multiple = blocks.len() > 1;
+    for (idx, blk) in blocks.as_slice().iter().enumerate() {
+        let mut item_name = AString::from_str_in(qual, alloc);
+        item_name.push_str("::unsafe_proof");
+        if multiple {
+            let _ = write!(item_name, "#{idx}");
+        }
+
+        if let Some(pred_src) = blk.proof_pred {
+            match lower_unsafe_proof_obligation(tree, fn_node, fn_name, pred_src, alloc, cic_alloc) {
+                Ok(thm_fn) => {
+                    reports.push(prove_cic_fn_bv_or_cic(
+                        item_name.as_str(),
+                        ObligationKind::UnsafeProof,
+                        &thm_fn,
+                        opts,
+                        alloc,
+                        cic_alloc,
+                    ));
+                }
+                Err(reason) => {
+                    reports.push(report_refused(
+                        item_name.as_str(),
+                        ObligationKind::UnsafeProof,
+                        reason,
+                        alloc,
+                    ));
+                }
+            }
+        } else if !fn_has_contract && !blk.has_trust && !fn_has_trust {
+            reports.push(report_refused(
+                item_name.as_str(),
+                ObligationKind::UnsafeProof,
+                AString::from_str_in(
+                    "unproven unsafe block: attach #[blaze::proof(<invariant>)] for LRAT verification or #[blaze::trust(unsafe, reason = \"..\")] for an irreducible hardware/FFI boundary",
+                    alloc,
+                ),
+                alloc,
+            ));
+        }
+    }
+}
+
+/// Discovers, lowers, and proves every `#[blaze::theorem]`, `requires`/`ensures` / inline
+/// refinement contract, `#[blaze::synthesize]` spec, `#[blaze::proof]` / unproven `unsafe`,
+/// `#![deny(blaze::implicit_overflow)]` arithmetic obligation, and `#[blaze::secret]` /
+/// `#[blaze::constant_time]` 2-safety non-interference obligation inside `source`.
+pub(crate) fn prove_source_text<'a, 's>(
+    display_path: &str,
+    source: &'s str,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) where
+    'a: 's,
+{
+    let cic_alloc: Alloc<'s> = alloc;
+    let tree = CstTree::parse(source, alloc);
+    let _ = tree.parse_errors;
+
+    // Detect crate-level `#![deny(blaze::implicit_overflow)]`.
+    let mut crate_deny_overflow = false;
+    if !tree.nodes.is_empty() {
+        for c in tree.children(0) {
+            if tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::ATTR)
+                && is_deny_implicit_overflow_attr(&tree, c, alloc)
+            {
+                crate_deny_overflow = true;
+                break;
+            }
+        }
+    }
+
+    for (idx, node) in tree.nodes.as_slice().iter().enumerate() {
+        if node.kind != SyntaxKind::FN {
+            continue;
+        }
+        let Ok(fn_id) = u32::try_from(idx) else {
+            continue;
+        };
+
+        let mut is_theorem = false;
+        let mut is_synthesize = false;
+        let mut has_ct_attr = false;
+        let mut fn_has_trust = false;
+        let mut fn_deny_overflow = crate_deny_overflow;
+        let mut has_fn_requires = false;
+        let mut has_fn_ensures_or_refused = false;
+
+        for c in tree.children(fn_id) {
+            let Some(ch) = tree.get(c) else { continue };
+            if ch.kind == SyntaxKind::ATTR {
+                if is_blaze_theorem_attr(&tree, c, alloc) {
+                    is_theorem = true;
+                }
+                if is_blaze_synthesize_attr(&tree, c, alloc) {
+                    is_synthesize = true;
+                }
+                if is_blaze_constant_time_attr(&tree, c, alloc) {
+                    has_ct_attr = true;
+                }
+                if is_blaze_trust_attr(&tree, c, alloc) {
+                    fn_has_trust = true;
+                }
+                if is_deny_implicit_overflow_attr(&tree, c, alloc) {
+                    fn_deny_overflow = true;
+                }
+            } else if ch.kind == SyntaxKind::SPEC_CLAUSE {
+                if let Some(kw_id) = tree.children(c).next()
+                    && let Some(kw) = tree.get(kw_id).map(|k| k.kind)
+                {
+                    match kw {
+                        SyntaxKind::REQUIRES_KW => has_fn_requires = true,
+                        SyntaxKind::ENSURES_KW
+                        | SyntaxKind::RECOMMENDS_KW
+                        | SyntaxKind::DECREASES_KW => has_fn_ensures_or_refused = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Inspect parameters for inline refinements (`where` / `PATTERN_TYPE`) and `#[blaze::secret]`.
+        let mut has_param_refinement = false;
+        let mut secret_mask: AVec<'a, bool> = AVec::new_in(alloc);
+        let mut has_secret_param = false;
+        if let Some(param_list) = tree.first_child_of_kind(fn_id, SyntaxKind::PARAM_LIST) {
+            for c in tree.children(param_list) {
+                if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
+                    continue;
+                }
+                let mut param_is_secret = false;
+                for pc in tree.children(c) {
+                    let Some(pn) = tree.get(pc) else { continue };
+                    if pn.kind == SyntaxKind::ATTR && is_blaze_secret_attr(&tree, pc, alloc) {
+                        param_is_secret = true;
+                        has_secret_param = true;
+                    } else if pn.kind == SyntaxKind::SPEC_CLAUSE
+                        || pn.kind == SyntaxKind::PATTERN_TYPE
+                    {
+                        has_param_refinement = true;
+                    }
+                }
+                secret_mask.push(param_is_secret);
+            }
+        }
+
+        // Inspect return type for inline refinements (`-> (r: T where <expr>)` or `-> T is ...`).
+        let mut has_ret_refinement = false;
+        if let Some(ret_node) = tree.first_child_of_kind(fn_id, SyntaxKind::RET_TYPE) {
+            for rc in tree.children(ret_node) {
+                if tree
+                    .get(rc)
+                    .is_some_and(|rn| matches!(rn.kind, SyntaxKind::SPEC_CLAUSE | SyntaxKind::PATTERN_TYPE))
+                {
+                    has_ret_refinement = true;
+                }
+            }
+        }
+
+        let fn_name = tree
+            .first_child_of_kind(fn_id, SyntaxKind::NAME)
+            .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
+            .unwrap_or("<anonymous>");
+
+        let mut qual = AString::with_capacity_in(display_path.len() + 2 + fn_name.len(), alloc);
+        qual.push_str(display_path);
+        qual.push_str("::");
+        qual.push_str(fn_name);
+
+        // 1. Inline `#[blaze::synthesize]` CEGIS spec-to-code synthesis.
+        if is_synthesize {
+            let (_, lowered) = lower_fn_node_with_options(
+                &tree,
+                fn_id,
+                qual.as_str(),
+                false,
+                true,
+                alloc,
+                cic_alloc,
+            );
+            match lowered {
+                Ok(cic_fn) => {
+                    let verdict = synthesize_cic_spec(&cic_fn, CegisOpts::default_fast(), alloc);
+                    reports.push(report_from_synth_verdict(qual.as_str(), verdict, alloc));
+                }
+                Err(reason) => {
+                    reports.push(report_refused(
+                        qual.as_str(),
+                        ObligationKind::Synthesized,
+                        reason,
+                        alloc,
+                    ));
+                }
+            }
+            continue;
+        }
+
+        // 2. Theorems, `requires`/`ensures` contracts, and inline refinement contracts.
+        if is_theorem || has_fn_ensures_or_refused || has_ret_refinement {
+            let (kind, lowered) = lower_fn_node_with_options(
+                &tree,
+                fn_id,
+                fn_name,
+                is_theorem,
+                false,
+                alloc,
+                cic_alloc,
+            );
+            match lowered {
+                Ok(cic_fn) => {
+                    reports.push(prove_cic_fn_bv_or_cic(
+                        qual.as_str(),
+                        kind,
+                        &cic_fn,
+                        opts,
+                        alloc,
+                        cic_alloc,
+                    ));
+                }
+                Err(reason) => {
+                    reports.push(report_refused(qual.as_str(), kind, reason, alloc));
+                }
+            }
+        }
+
+        let Some(body_node) = tree.first_child_of_kind(fn_id, SyntaxKind::BLOCK_EXPR) else {
+            continue;
+        };
+
+        // 3. Proof-carrying `unsafe` (`#[blaze::proof(P)] unsafe { ... }`) & unproven `unsafe`.
+        let fn_has_contract =
+            has_fn_requires || has_fn_ensures_or_refused || has_param_refinement || has_ret_refinement;
+        prove_unsafe_blocks_in_fn(
+            &tree,
+            fn_id,
+            fn_name,
+            qual.as_str(),
+            body_node,
+            fn_has_contract,
+            fn_has_trust,
+            opts,
+            alloc,
+            cic_alloc,
+            reports,
+        );
+
+        // 4. Static no-overflow checking under `#![deny(blaze::implicit_overflow)]`.
+        if fn_deny_overflow && body_has_arith_ops(&tree, body_node, 0) {
+            let mut ovf_item = AString::from_str_in(qual.as_str(), alloc);
+            ovf_item.push_str("::no_overflow");
+            let (_, lowered) = lower_fn_node_with_options(
+                &tree,
+                fn_id,
+                fn_name,
+                false,
+                false,
+                alloc,
+                cic_alloc,
+            );
+            match lowered {
+                Ok(cic_fn) => {
+                    reports.push(prove_cic_fn_overflow(ovf_item.as_str(), &cic_fn, opts, alloc));
+                }
+                Err(reason) => {
+                    reports.push(report_refused(
+                        ovf_item.as_str(),
+                        ObligationKind::OverflowSafety,
+                        reason,
+                        alloc,
+                    ));
+                }
+            }
+        }
+
+        // 5. Inline `#[blaze::secret]` / `#[blaze::constant_time]` 2-safety non-interference.
+        if has_secret_param || has_ct_attr {
+            if has_ct_attr && !has_secret_param {
+                for slot in secret_mask.as_mut_slice() {
+                    *slot = true;
+                }
+            }
+            let mut ct_item = AString::from_str_in(qual.as_str(), alloc);
+            ct_item.push_str("::constant_time");
+            let (_, lowered) = lower_fn_node_with_options(
+                &tree,
+                fn_id,
+                fn_name,
+                false,
+                false,
+                alloc,
+                cic_alloc,
+            );
+            match lowered {
+                Ok(cic_fn) => {
+                    reports.push(prove_cic_fn_constant_time(
+                        ct_item.as_str(),
+                        &cic_fn,
+                        secret_mask.as_slice(),
+                        opts,
+                        alloc,
+                    ));
+                }
+                Err(reason) => {
+                    reports.push(report_refused(
+                        ct_item.as_str(),
+                        ObligationKind::ConstantTime,
+                        reason,
+                        alloc,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Part B: Built-in Live LIR Optimization Certification (`--validate-lir`)
+// ============================================================================
+
+fn build_lir_i64_unary<'a>(
+    alloc: Alloc<'a>,
+    f: impl FnOnce(&mut Builder<Alloc<'a>, Full>, blaze_lir::Value) -> blaze_lir::Value,
+) -> Result<Func<Alloc<'a>>, AString<'a>> {
+    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(LirTy::I64)],
+        &[Param::of(LirTy::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(LirTy::I64);
+    let out = f(&mut b, x);
+    b.ret(&[out]);
+    b.finish_checked().map_err(|e| {
+        let mut msg = AString::new_in(alloc);
+        let _ = write!(msg, "failed to construct LIR fixture: {e}");
+        msg
+    })
+}
+
+fn build_lir_i64_binary<'a>(
+    alloc: Alloc<'a>,
+    f: impl FnOnce(
+        &mut Builder<Alloc<'a>, Full>,
+        blaze_lir::Value,
+        blaze_lir::Value,
+    ) -> blaze_lir::Value,
+) -> Result<Func<Alloc<'a>>, AString<'a>> {
+    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(LirTy::I64), Param::of(LirTy::I64)],
+        &[Param::of(LirTy::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(LirTy::I64);
+    let y = b.param(LirTy::I64);
+    let out = f(&mut b, x, y);
+    b.ret(&[out]);
+    b.finish_checked().map_err(|e| {
+        let mut msg = AString::new_in(alloc);
+        let _ = write!(msg, "failed to construct LIR fixture: {e}");
+        msg
+    })
+}
+
+fn build_lir_select<'a>(
+    alloc: Alloc<'a>,
+    f: impl FnOnce(
+        &mut Builder<Alloc<'a>, Full>,
+        blaze_lir::Value,
+        blaze_lir::Value,
+    ) -> blaze_lir::Value,
+) -> Result<Func<Alloc<'a>>, AString<'a>> {
+    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(LirTy::I1), Param::of(LirTy::I64)],
+        &[Param::of(LirTy::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let c = b.param(LirTy::I1);
+    let a = b.param(LirTy::I64);
+    let out = f(&mut b, c, a);
+    b.ret(&[out]);
+    b.finish_checked().map_err(|e| {
+        let mut msg = AString::new_in(alloc);
+        let _ = write!(msg, "failed to construct LIR fixture: {e}");
+        msg
+    })
+}
+
+fn record_lir_pair<'a>(
+    pass_name: &str,
+    before: Result<Func<Alloc<'a>>, AString<'a>>,
+    after: Result<Func<Alloc<'a>>, AString<'a>>,
+    expect_refuted_control: bool,
+    opts: CertValidateOpts,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let kind = if expect_refuted_control {
+        ObligationKind::LirControl
+    } else {
+        ObligationKind::LirPass
+    };
+    let (before, after) = match (before, after) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => {
+            reports.push(report_refused(pass_name, kind, e, alloc));
+            return;
+        }
+    };
+
+    let outcome = certify_lir_equivalence(pass_name, before.view(), after.view(), opts, alloc);
+
+    if expect_refuted_control {
+        match outcome {
+            LirCertOutcome::Refuted { reason } => {
+                let digest = blake3_hex(reason.as_bytes(), alloc);
+                let mut note = AString::from_str_in("planted bug caught as Refuted: ", alloc);
+                note.push_str(reason.as_str());
+                reports.push(ObligationReport {
+                    item: AString::from_str_in(pass_name, alloc),
+                    kind,
+                    status: ProveStatus::Proved,
+                    axioms: AVec::new_in(alloc),
+                    round_trip_verified: true,
+                    fuel_used: 0,
+                    proof_steps: 1,
+                    cert_blake3: Some(digest),
+                    export_text: None,
+                    pcc_wire: None,
+                    synthesized_expr: None,
+                    counterexample: None,
+                    reason: Some(note),
+                });
+            }
+            LirCertOutcome::Certified(_) => {
+                reports.push(report_refused(
+                    pass_name,
+                    kind,
+                    AString::from_str_in(
+                        "SOUNDNESS BUG: planted miscompilation was falsely certified!",
+                        alloc,
+                    ),
+                    alloc,
+                ));
+            }
+            LirCertOutcome::Open { remaining_goals, fuel_used } => {
+                reports.push(ObligationReport {
+                    item: AString::from_str_in(pass_name, alloc),
+                    kind,
+                    status: ProveStatus::Open,
+                    axioms: AVec::new_in(alloc),
+                    round_trip_verified: false,
+                    fuel_used,
+                    proof_steps: 0,
+                    cert_blake3: None,
+                    export_text: None,
+                    pcc_wire: None,
+                    synthesized_expr: None,
+                    counterexample: None,
+                    reason: Some(remaining_goals),
+                });
+            }
+            LirCertOutcome::Unsupported { reason } => {
+                reports.push(report_refused(pass_name, kind, reason, alloc));
+            }
+        }
+        return;
+    }
+
+    match outcome {
+        LirCertOutcome::Certified(cert) => {
+            let digest = blake3_hex(cert.export_text.as_bytes(), alloc);
+            reports.push(ObligationReport {
+                item: AString::from_str_in(pass_name, alloc),
+                kind,
+                status: ProveStatus::Proved,
+                axioms: cert.axioms,
+                round_trip_verified: cert.round_trip_verified,
+                fuel_used: cert.fuel_used,
+                proof_steps: cert.proof_steps,
+                cert_blake3: Some(digest),
+                export_text: Some(cert.export_text),
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: None,
+            });
+        }
+        LirCertOutcome::Refuted { reason } => {
+            reports.push(ObligationReport {
+                item: AString::from_str_in(pass_name, alloc),
+                kind,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(reason),
+            });
+        }
+        LirCertOutcome::Open { remaining_goals, fuel_used } => {
+            reports.push(ObligationReport {
+                item: AString::from_str_in(pass_name, alloc),
+                kind,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(remaining_goals),
+            });
+        }
+        LirCertOutcome::Unsupported { reason } => {
+            reports.push(report_refused(pass_name, kind, reason, alloc));
+        }
+    }
+}
+
+fn build_lir_i32_unary<'a>(
+    alloc: Alloc<'a>,
+    f: impl FnOnce(&mut Builder<Alloc<'a>, Full>, blaze_lir::Value) -> blaze_lir::Value,
+) -> Result<Func<Alloc<'a>>, AString<'a>> {
+    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(LirTy::I32)],
+        &[Param::of(LirTy::I32)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(LirTy::I32);
+    let out = f(&mut b, x);
+    b.ret(&[out]);
+    b.finish_checked().map_err(|e| {
+        let mut msg = AString::new_in(alloc);
+        let _ = write!(msg, "failed to construct LIR fixture: {e}");
+        msg
+    })
+}
+
+fn record_bv_lir_pair<'a>(
+    pass_name: &str,
+    before: Result<Func<Alloc<'a>>, AString<'a>>,
+    after: Result<Func<Alloc<'a>>, AString<'a>>,
+    expect_miscompiled_control: bool,
+    bv_opts: BvOpts,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let kind = if expect_miscompiled_control {
+        ObligationKind::LirControl
+    } else {
+        ObligationKind::LirPass
+    };
+    let (before, after) = match (before, after) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => {
+            reports.push(report_refused(pass_name, kind, e, alloc));
+            return;
+        }
+    };
+
+    let verdict = validate_pass_bv_lrat(pass_name, before.view(), after.view(), bv_opts, alloc);
+
+    if expect_miscompiled_control {
+        match verdict {
+            BvTranslationVerdict::Miscompiled(ce) => {
+                let ce_text = format_bv_counterexample(&ce, None, alloc);
+                let digest = blake3_hex(ce_text.as_bytes(), alloc);
+                let mut note = AString::from_str_in(
+                    "planted BV overflow miscompile caught by exact CDCL+LRAT: ",
+                    alloc,
+                );
+                note.push_str(ce_text.as_str());
+                reports.push(ObligationReport {
+                    item: AString::from_str_in(pass_name, alloc),
+                    kind,
+                    status: ProveStatus::Proved,
+                    axioms: AVec::new_in(alloc),
+                    round_trip_verified: true,
+                    fuel_used: 0,
+                    proof_steps: 1,
+                    cert_blake3: Some(digest),
+                    export_text: None,
+                    pcc_wire: None,
+                    synthesized_expr: None,
+                    counterexample: Some(ce_text),
+                    reason: Some(note),
+                });
+            }
+            BvTranslationVerdict::Certified(_) => {
+                reports.push(report_refused(
+                    pass_name,
+                    kind,
+                    AString::from_str_in(
+                        "SOUNDNESS BUG: planted BV overflow miscompilation was falsely certified!",
+                        alloc,
+                    ),
+                    alloc,
+                ));
+            }
+            BvTranslationVerdict::BudgetExceeded { conflicts } => {
+                let mut msg = AString::new_in(alloc);
+                let _ = write!(msg, "BV LIR control exceeded conflict budget ({conflicts})");
+                reports.push(ObligationReport {
+                    item: AString::from_str_in(pass_name, alloc),
+                    kind,
+                    status: ProveStatus::Open,
+                    axioms: AVec::new_in(alloc),
+                    round_trip_verified: false,
+                    fuel_used: conflicts,
+                    proof_steps: 0,
+                    cert_blake3: None,
+                    export_text: None,
+                    pcc_wire: None,
+                    synthesized_expr: None,
+                    counterexample: None,
+                    reason: Some(msg),
+                });
+            }
+            BvTranslationVerdict::Refused { reason } => {
+                reports.push(report_refused(pass_name, kind, reason, alloc));
+            }
+        }
+        return;
+    }
+
+    match verdict {
+        BvTranslationVerdict::Certified(cert) => {
+            let pcc_wire = serialize_envelope(&cert.envelope, alloc);
+            let export_text = AString::from_str_in(pcc_wire.as_str(), alloc);
+            let digest = cert.verified.envelope_hex(alloc);
+            reports.push(ObligationReport {
+                item: cert.pass_name,
+                kind,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used: cert.lrat_cert.conflicts,
+                proof_steps: cert.lrat_cert.num_proof_steps.max(1),
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: None,
+            });
+        }
+        BvTranslationVerdict::Miscompiled(ce) => {
+            let ce_text = format_bv_counterexample(&ce, None, alloc);
+            reports.push(ObligationReport {
+                item: AString::from_str_in(pass_name, alloc),
+                kind,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(
+                    "BV translation validation caught miscompilation",
+                    alloc,
+                )),
+            });
+        }
+        BvTranslationVerdict::BudgetExceeded { conflicts } => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(msg, "BV LIR validation exceeded conflict budget ({conflicts})");
+            reports.push(ObligationReport {
+                item: AString::from_str_in(pass_name, alloc),
+                kind,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: conflicts,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(msg),
+            });
+        }
+        BvTranslationVerdict::Refused { reason } => {
+            reports.push(report_refused(pass_name, kind, reason, alloc));
+        }
+    }
+}
+
+/// Runs Blaze's built-in live symbolic LIR translation validation suite (`--validate-lir`).
+pub(crate) fn run_lir_validation_suite<'a>(
+    opts: CertValidateOpts,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    // 1. Algebraic identity: `x + 0 -> x`
+    let before = build_lir_i64_unary(alloc, |b, x| {
+        let zero = b.iconst(LirTy::I64, 0);
+        b.binary(Op::Add, LirFlags::NONE, x, zero)
+    });
+    let after = build_lir_i64_unary(alloc, |_b, x| x);
+    record_lir_pair("lir::add_zero_identity", before, after, false, opts, alloc, reports);
+
+    // 2. Bitwise self-xor cancellation: `x ^ x -> 0`
+    let before = build_lir_i64_unary(alloc, |b, x| b.binary(Op::Xor, LirFlags::NONE, x, x));
+    let after = build_lir_i64_unary(alloc, |b, _x| b.iconst(LirTy::I64, 0));
+    record_lir_pair("lir::xor_self_zero", before, after, false, opts, alloc, reports);
+
+    // 3. Commutativity: `x + y -> y + x`
+    let before =
+        build_lir_i64_binary(alloc, |b, x, y| b.binary(Op::Add, LirFlags::NONE, x, y));
+    let after =
+        build_lir_i64_binary(alloc, |b, x, y| b.binary(Op::Add, LirFlags::NONE, y, x));
+    record_lir_pair("lir::add_commutativity", before, after, false, opts, alloc, reports);
+
+    // 4. Redundant select elision: `select(c, a, a) -> a`
+    let before = build_lir_select(alloc, |b, c, a| b.select(LirFlags::NONE, c, a, a));
+    let after = build_lir_select(alloc, |_b, _c, a| a);
+    record_lir_pair("lir::select_same_arms", before, after, false, opts, alloc, reports);
+
+    // 5. Constant folding: `17 + 25 -> 42`
+    let before = build_lir_i64_unary(alloc, |b, _x| {
+        let a = b.iconst(LirTy::I64, 17);
+        let c = b.iconst(LirTy::I64, 25);
+        b.binary(Op::Add, LirFlags::NONE, a, c)
+    });
+    let after = build_lir_i64_unary(alloc, |b, _x| b.iconst(LirTy::I64, 42));
+    record_lir_pair("lir::const_fold_add", before, after, false, opts, alloc, reports);
+
+    // 6. Semantic guard elision (`semproof` reflexive/NonZero guard fold):
+    //    `select(icmp_eq(x, x), x, 0) -> x`
+    let before = build_lir_i64_unary(alloc, |b, x| {
+        let eq = b.icmp(IntCond::Eq, x, x);
+        let zero = b.iconst(LirTy::I64, 0);
+        b.select(LirFlags::NONE, eq, x, zero)
+    });
+    let after = build_lir_i64_unary(alloc, |_b, x| x);
+    record_lir_pair(
+        "lir::semproof_guard_elision",
+        before,
+        after,
+        false,
+        opts,
+        alloc,
+        reports,
+    );
+
+    // 7. Planted-bug control (Rule 23): `x + 1 -> x + 2` MUST be caught as `Refuted`!
+    let before = build_lir_i64_unary(alloc, |b, x| {
+        let one = b.iconst(LirTy::I64, 1);
+        b.binary(Op::Add, LirFlags::NONE, x, one)
+    });
+    let after = build_lir_i64_unary(alloc, |b, x| {
+        let two = b.iconst(LirTy::I64, 2);
+        b.binary(Op::Add, LirFlags::NONE, x, two)
+    });
+    record_lir_pair("lir::planted_bug_control", before, after, true, opts, alloc, reports);
+
+    let bv_opts = BvOpts {
+        max_conflicts: BvOpts::default_fast().max_conflicts,
+        max_vars: BvOpts::default_fast().max_vars,
+        verify_fresh: opts.round_trip_export,
+    };
+
+    // 8. Exact 2's-complement 64-bit BV+LRAT certification: `(x + y) - y -> x`
+    let before = build_lir_i64_binary(alloc, |b, x, y| {
+        let sum = b.binary(Op::Add, LirFlags::NONE, x, y);
+        b.binary(Op::Sub, LirFlags::NONE, sum, y)
+    });
+    let after = build_lir_i64_binary(alloc, |_b, x, _y| x);
+    record_bv_lir_pair(
+        "lir::bv_add_sub_cancel_i64",
+        before,
+        after,
+        false,
+        bv_opts,
+        alloc,
+        reports,
+    );
+
+    // 9. Exact 2's-complement BV+LRAT planted `u32::MAX` overflow miscompile control:
+    //    `select(icmp_ugt(x + 1, x), 1, 0) -> 1` MUST be caught at `x = u32::MAX`!
+    let before = build_lir_i32_unary(alloc, |b, x| {
+        let one = b.iconst(LirTy::I32, 1);
+        let zero = b.iconst(LirTy::I32, 0);
+        let inc = b.binary(Op::Add, LirFlags::NONE, x, one);
+        let gt = b.icmp(IntCond::Ugt, inc, x);
+        b.select(LirFlags::NONE, gt, one, zero)
+    });
+    let after = build_lir_i32_unary(alloc, |b, _x| b.iconst(LirTy::I32, 1));
+    record_bv_lir_pair(
+        "lir::bv_planted_u32_overflow_control",
+        before,
+        after,
+        true,
+        bv_opts,
+        alloc,
+        reports,
+    );
+}
+
+// ============================================================================
+// Part C: Built-in Live World/State-Machine Induction (`--validate-worlds`)
+// ============================================================================
+
+/// Builds a bounded-retry sans-IO state machine specification:
+/// - `init_holds_wf`: `retries == 0 => retries <= limit`
+/// - `step_preserves_wf`: `retries < limit => retries + 1 <= limit`
+/// - `wf_implies_prop`: `retries <= limit => retries <= limit`
+fn build_bounded_retry_world<'a>(alloc: Alloc<'a>) -> WorldMachineSpec<'a> {
+    let mut init_holds_wf = CicFn::new_in("bounded_retry::init_holds_wf", CicTy::Bool, alloc);
+    init_holds_wf.set_theorem(true);
+    let r0 = init_holds_wf.add_param("retries", CicTy::Uint(32));
+    let l0 = init_holds_wf.add_param("limit", CicTy::Uint(32));
+    let p_r0 = init_holds_wf.push_expr(CicExpr::Param(r0));
+    let p_l0 = init_holds_wf.push_expr(CicExpr::Param(l0));
+    let zero = init_holds_wf.push_expr(CicExpr::UintLit(0));
+    let req_init = init_holds_wf.push_expr(CicExpr::BinOp {
+        op: CicBinOp::Eq,
+        lhs: p_r0,
+        rhs: zero,
+    });
+    init_holds_wf.add_requires(req_init);
+    let wf_init = init_holds_wf.push_expr(CicExpr::BinOp {
+        op: CicBinOp::Le,
+        lhs: p_r0,
+        rhs: p_l0,
+    });
+    init_holds_wf.set_body(wf_init);
+
+    let mut step_preserves_wf =
+        CicFn::new_in("bounded_retry::step_preserves_wf", CicTy::Bool, alloc);
+    step_preserves_wf.set_theorem(true);
+    let r1 = step_preserves_wf.add_param("retries", CicTy::Uint(32));
+    let l1 = step_preserves_wf.add_param("limit", CicTy::Uint(32));
+    let p_r1 = step_preserves_wf.push_expr(CicExpr::Param(r1));
+    let p_l1 = step_preserves_wf.push_expr(CicExpr::Param(l1));
+    let one = step_preserves_wf.push_expr(CicExpr::UintLit(1));
+    let req_step = step_preserves_wf.push_expr(CicExpr::BinOp {
+        op: CicBinOp::Lt,
+        lhs: p_r1,
+        rhs: p_l1,
+    });
+    step_preserves_wf.add_requires(req_step);
+    let next_r = step_preserves_wf.push_expr(CicExpr::BinOp {
+        op: CicBinOp::Add,
+        lhs: p_r1,
+        rhs: one,
+    });
+    let wf_next = step_preserves_wf.push_expr(CicExpr::BinOp {
+        op: CicBinOp::Le,
+        lhs: next_r,
+        rhs: p_l1,
+    });
+    step_preserves_wf.set_body(wf_next);
+
+    let mut wf_implies_prop =
+        CicFn::new_in("bounded_retry::wf_implies_prop", CicTy::Bool, alloc);
+    wf_implies_prop.set_theorem(true);
+    let r2 = wf_implies_prop.add_param("retries", CicTy::Uint(32));
+    let l2 = wf_implies_prop.add_param("limit", CicTy::Uint(32));
+    let p_r2 = wf_implies_prop.push_expr(CicExpr::Param(r2));
+    let p_l2 = wf_implies_prop.push_expr(CicExpr::Param(l2));
+    let wf = wf_implies_prop.push_expr(CicExpr::BinOp {
+        op: CicBinOp::Le,
+        lhs: p_r2,
+        rhs: p_l2,
+    });
+    wf_implies_prop.add_requires(wf);
+    wf_implies_prop.set_body(wf);
+
+    WorldMachineSpec {
+        name: AString::from_str_in("world::bounded_retry", alloc),
+        init_holds_wf,
+        step_preserves_wf,
+        wf_implies_prop,
+    }
+}
+
+/// Converts a `CoindVerdict` into a structured `ObligationReport` carrying its `BLAZE-PCC-V1`
+/// envelope wire text and 64-hex `envelope_blake3` digest.
+fn report_from_coind_verdict<'a>(
+    fallback_name: &str,
+    verdict: CoindVerdict<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    match verdict {
+        CoindVerdict::Proved { name, init_cert, step_cert, envelope, verified } => {
+            let pcc_wire = serialize_envelope(&envelope, alloc);
+            let export_text = AString::from_str_in(pcc_wire.as_str(), alloc);
+            let digest = verified.envelope_hex(alloc);
+            let proof_steps = init_cert
+                .num_proof_steps
+                .saturating_add(step_cert.num_proof_steps)
+                .max(1);
+            let fuel_used = init_cert.conflicts.saturating_add(step_cert.conflicts);
+            ObligationReport {
+                item: name,
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used,
+                proof_steps,
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: None,
+            }
+        }
+        CoindVerdict::InitViolated(ce) => {
+            let ce_text = format_bv_counterexample(&ce, None, alloc);
+            ObligationReport {
+                item: AString::from_str_in(fallback_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(
+                    "coinductive initiation invariant violated",
+                    alloc,
+                )),
+            }
+        }
+        CoindVerdict::StepViolated(ce) => {
+            let ce_text = format_bv_counterexample(&ce, None, alloc);
+            ObligationReport {
+                item: AString::from_str_in(fallback_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(
+                    "coinductive consecution step violated invariant",
+                    alloc,
+                )),
+            }
+        }
+        CoindVerdict::BudgetExceeded { phase, conflicts } => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(
+                msg,
+                "coinductive phase `{phase}` exceeded CDCL conflict budget ({conflicts})"
+            );
+            ObligationReport {
+                item: AString::from_str_in(fallback_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: conflicts,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(msg),
+            }
+        }
+        CoindVerdict::Refused { reason } => {
+            report_refused(fallback_name, ObligationKind::WorldMachine, reason, alloc)
+        }
+    }
+}
+
+/// Converts a `KIndVerdict` into a structured `ObligationReport`.
+fn report_from_kind_verdict<'a>(
+    item_name: &str,
+    verdict: KIndVerdict<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    match verdict {
+        KIndVerdict::Proved { name: _, k, base_certs, step_cert, envelope, verified } => {
+            let pcc_wire = serialize_envelope(&envelope, alloc);
+            let export_text = AString::from_str_in(pcc_wire.as_str(), alloc);
+            let digest = verified.envelope_hex(alloc);
+            let mut proof_steps = step_cert.num_proof_steps;
+            let mut fuel_used = step_cert.conflicts;
+            for bc in base_certs.as_slice() {
+                proof_steps = proof_steps.saturating_add(bc.num_proof_steps);
+                fuel_used = fuel_used.saturating_add(bc.conflicts);
+            }
+            let mut note = AString::new_in(alloc);
+            let _ = write!(
+                note,
+                "k-induction proved at k={k} ({} base cert(s))",
+                base_certs.len()
+            );
+            ObligationReport {
+                item: AString::from_str_in(item_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used,
+                proof_steps: proof_steps.max(1),
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(note),
+            }
+        }
+        KIndVerdict::ReachableViolation { violation_step, counterexample } => {
+            let ce_text = format_bv_counterexample(&counterexample, None, alloc);
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(
+                msg,
+                "k-induction reachable safety violation at step {violation_step}"
+            );
+            ObligationReport {
+                item: AString::from_str_in(item_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(msg),
+            }
+        }
+        KIndVerdict::BudgetExceeded { k_tried, conflicts } => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(
+                msg,
+                "k-induction exceeded budget at k={k_tried} ({conflicts} conflicts)"
+            );
+            ObligationReport {
+                item: AString::from_str_in(item_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: conflicts,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(msg),
+            }
+        }
+        KIndVerdict::Refused { reason } => {
+            report_refused(item_name, ObligationKind::WorldMachine, reason, alloc)
+        }
+    }
+}
+
+/// Converts a `LivenessVerdict` into a structured `ObligationReport`.
+fn report_from_liveness_verdict<'a>(
+    item_name: &str,
+    verdict: LivenessVerdict<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    match verdict {
+        LivenessVerdict::Proved { name: _, rank_cert, envelope, verified } => {
+            let pcc_wire = serialize_envelope(&envelope, alloc);
+            let export_text = AString::from_str_in(pcc_wire.as_str(), alloc);
+            let digest = verified.envelope_hex(alloc);
+            ObligationReport {
+                item: AString::from_str_in(item_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used: rank_cert.conflicts,
+                proof_steps: rank_cert.num_proof_steps.max(1),
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(AString::from_str_in(
+                    "well-founded unsigned ranking function strictly decreases on every non-done step",
+                    alloc,
+                )),
+            }
+        }
+        LivenessVerdict::Livelock(ce) => {
+            let ce_text = format_bv_counterexample(&ce, None, alloc);
+            ObligationReport {
+                item: AString::from_str_in(item_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Refuted,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: Some(ce_text),
+                reason: Some(AString::from_str_in(
+                    "livelock counterexample: rank failed to decrease on non-done transition",
+                    alloc,
+                )),
+            }
+        }
+        LivenessVerdict::BudgetExceeded { conflicts } => {
+            let mut msg = AString::new_in(alloc);
+            let _ = write!(msg, "liveness rank proof exceeded budget ({conflicts} conflicts)");
+            ObligationReport {
+                item: AString::from_str_in(item_name, alloc),
+                kind: ObligationKind::WorldMachine,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: conflicts,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(msg),
+            }
+        }
+        LivenessVerdict::Refused { reason } => {
+            report_refused(item_name, ObligationKind::WorldMachine, reason, alloc)
+        }
+    }
+}
+
+/// Runs Blaze's built-in sans-IO world/state-machine induction, coinductive 1-step & k-induction,
+/// and well-founded liveness ranking proof suite (`--validate-worlds`).
+pub(crate) fn run_world_validation_suite<'a>(
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let retry = build_bounded_retry_world(alloc);
+    let verdict = prove_world_machine(&retry, opts, alloc);
+    reports.push(report_from_verdict(
+        retry.name.as_str(),
+        ObligationKind::WorldMachine,
+        verdict,
+        alloc,
+    ));
+
+    let bv_opts = BvOpts {
+        max_conflicts: BvOpts::default_fast().max_conflicts,
+        max_vars: BvOpts::default_fast().max_vars,
+        verify_fresh: opts.round_trip_export,
+    };
+
+    let ring_verdict = prove_coinductive_invariant(&RingBufferMachine, bv_opts, alloc);
+    reports.push(report_from_coind_verdict(
+        "coind::ring_buffer",
+        ring_verdict,
+        alloc,
+    ));
+
+    let retry_coind_verdict = prove_coinductive_invariant(&BoundedRetryMachine, bv_opts, alloc);
+    reports.push(report_from_coind_verdict(
+        "coind::bounded_retry",
+        retry_coind_verdict,
+        alloc,
+    ));
+
+    let pipeline_k_verdict = prove_coinductive_k_induction(&PipelineStageMachine, 4, bv_opts, alloc);
+    reports.push(report_from_kind_verdict(
+        "coind::pipeline_k2",
+        pipeline_k_verdict,
+        alloc,
+    ));
+
+    let countdown_live_verdict = prove_liveness_rank(&CountdownProgressMachine, bv_opts, alloc);
+    reports.push(report_from_liveness_verdict(
+        "liveness::countdown",
+        countdown_live_verdict,
+        alloc,
+    ));
+}
+
+// ============================================================================
+// Part C2: Built-in & Inline Proof-Carrying CEGIS Synthesis Suite (`--synthesize`)
+// ============================================================================
+
+/// Converts a `SynthVerdict` into a structured `ObligationReport`.
+fn report_from_synth_verdict<'a>(
+    fallback_name: &str,
+    verdict: SynthVerdict<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    match verdict {
+        SynthVerdict::Synthesized {
+            name,
+            program: _,
+            rust_source,
+            cert,
+            envelope,
+            verified,
+            cegis_rounds,
+            candidates_pruned,
+        } => {
+            let pcc_wire = serialize_envelope(&envelope, alloc);
+            let export_text = AString::from_str_in(pcc_wire.as_str(), alloc);
+            let digest = verified.envelope_hex(alloc);
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                reason,
+                "cegis rounds={cegis_rounds} pruned={candidates_pruned}"
+            );
+            ObligationReport {
+                item: name,
+                kind: ObligationKind::Synthesized,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: cert.fresh_verified,
+                fuel_used: cert.conflicts,
+                proof_steps: cert.num_proof_steps.max(1),
+                cert_blake3: Some(digest),
+                export_text: Some(export_text),
+                pcc_wire: Some(pcc_wire),
+                synthesized_expr: Some(rust_source),
+                counterexample: None,
+                reason: Some(reason),
+            }
+        }
+        SynthVerdict::NotFound { candidates_checked, cegis_rounds } => {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                reason,
+                "CEGIS did not find a verified implementation (checked={candidates_checked}, rounds={cegis_rounds})"
+            );
+            ObligationReport {
+                item: AString::from_str_in(fallback_name, alloc),
+                kind: ObligationKind::Synthesized,
+                status: ProveStatus::Open,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: candidates_checked,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(reason),
+            }
+        }
+    }
+}
+
+/// Runs Blaze's built-in Proof-Carrying CEGIS synthesis demos (`max_u8`, `double_u16`,
+/// `branchless_xor_swap_cancel_u16`), appending verified `ObligationKind::Synthesized` reports
+/// carrying synthesized Rust expressions and `BLAZE-PCC-V1` envelopes.
+pub(crate) fn run_synthesis_suite<'a>(
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let verdicts = run_builtin_cegis_demos(alloc);
+    for verdict in verdicts {
+        reports.push(report_from_synth_verdict("cegis::<unsynthesized>", verdict, alloc));
+    }
+}
+
+// ============================================================================
+// Part C3: Language Safety Metatheorems (`--verify-language`) & PCC Audit (`--verify-pcc`)
+// ============================================================================
+
+/// Runs Blaze's 6 machine-checked language safety metatheorems and 3 causal planted-soundness-hole
+/// controls (`--verify-language`), appending all 9 structured reports into `reports`.
+pub fn run_language_safety_suite<'a>(
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let suite = verify_language_safety_suite(alloc);
+    for rep in suite {
+        let is_control = rep.kind == LangPropertyKind::PlantedSoundnessControl;
+        let kind = if is_control {
+            ObligationKind::LanguageControl
+        } else {
+            ObligationKind::LanguageSafety
+        };
+        if rep.passed {
+            let (cert_blake3, proof_steps) = match rep.verified.as_ref() {
+                Some(v) => (Some(v.envelope_hex(alloc)), v.checked_steps().max(1)),
+                None => (Some(blake3_hex(rep.summary.as_bytes(), alloc)), 1),
+            };
+            let export_text = rep
+                .pcc_wire
+                .as_ref()
+                .map(|w| AString::from_str_in(w.as_str(), alloc));
+            reports.push(ObligationReport {
+                item: rep.name,
+                kind,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used: 0,
+                proof_steps,
+                cert_blake3,
+                export_text,
+                pcc_wire: rep.pcc_wire,
+                synthesized_expr: None,
+                counterexample: rep.counterexample,
+                reason: Some(rep.summary),
+            });
+        } else {
+            let status = if rep.counterexample.is_some() {
+                ProveStatus::Refuted
+            } else {
+                ProveStatus::Refused
+            };
+            reports.push(ObligationReport {
+                item: rep.name,
+                kind,
+                status,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: false,
+                fuel_used: 0,
+                proof_steps: 0,
+                cert_blake3: None,
+                export_text: None,
+                pcc_wire: None,
+                synthesized_expr: None,
+                counterexample: rep.counterexample,
+                reason: Some(rep.summary),
+            });
+        }
+    }
+}
+
+fn push_suite_report<'a>(
+    item: AString<'a>,
+    kind: ObligationKind,
+    passed: bool,
+    summary: AString<'a>,
+    verified: Option<VerifiedArtifact<'a>>,
+    pcc_wire: Option<AString<'a>>,
+    counterexample: Option<AString<'a>>,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    if passed {
+        let (cert_blake3, proof_steps) = match verified.as_ref() {
+            Some(v) => (Some(v.envelope_hex(alloc)), v.checked_steps().max(1)),
+            None => (Some(blake3_hex(summary.as_bytes(), alloc)), 1),
+        };
+        let export_text = pcc_wire
+            .as_ref()
+            .map(|w| AString::from_str_in(w.as_str(), alloc));
+        reports.push(ObligationReport {
+            item,
+            kind,
+            status: ProveStatus::Proved,
+            axioms: AVec::new_in(alloc),
+            round_trip_verified: true,
+            fuel_used: 0,
+            proof_steps,
+            cert_blake3,
+            export_text,
+            pcc_wire,
+            synthesized_expr: None,
+            counterexample,
+            reason: Some(summary),
+        });
+    } else {
+        let status = if counterexample.is_some() {
+            ProveStatus::Refuted
+        } else {
+            ProveStatus::Refused
+        };
+        reports.push(ObligationReport {
+            item,
+            kind,
+            status,
+            axioms: AVec::new_in(alloc),
+            round_trip_verified: false,
+            fuel_used: 0,
+            proof_steps: 0,
+            cert_blake3: None,
+            export_text: None,
+            pcc_wire: None,
+            synthesized_expr: None,
+            counterexample,
+            reason: Some(summary),
+        });
+    }
+}
+
+/// Runs Blaze's complete end-to-end formal verification stack (`--verify-all`):
+/// language safety (9), `blaze-flow` soundness (7), ARM64/store/scheduler (8),
+/// QF_ABV memory & array theory (5), self-certifying LIR optimizer rewrites (28),
+/// symbolic LIR pass translation validation (9), coinductive/liveness worlds (5),
+/// and Proof-Carrying CEGIS synthesis (3) — 74 obligations in total.
+pub fn run_all_verification_suites<'a>(
+    prove_opts: ProveOpts,
+    cert_opts: CertValidateOpts,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    run_language_safety_suite(alloc, reports);
+
+    for rep in verify_flow_soundness_suite(alloc) {
+        let kind = if rep.kind == FlowSoundnessKind::PlantedSoundnessRegressionControl {
+            ObligationKind::FlowControl
+        } else {
+            ObligationKind::FlowSoundness
+        };
+        push_suite_report(
+            rep.name,
+            kind,
+            rep.passed,
+            rep.summary,
+            rep.verified,
+            rep.pcc_wire,
+            rep.counterexample,
+            alloc,
+            reports,
+        );
+    }
+
+    for rep in verify_backend_and_runtime_suite(alloc) {
+        let kind = if rep.kind == BackendRuntimeKind::PlantedBugControl {
+            ObligationKind::BackendControl
+        } else {
+            ObligationKind::BackendRuntime
+        };
+        push_suite_report(
+            rep.name,
+            kind,
+            rep.passed,
+            rep.summary,
+            rep.verified,
+            rep.pcc_wire,
+            rep.counterexample,
+            alloc,
+            reports,
+        );
+    }
+
+    for rep in verify_memory_and_array_suite(alloc) {
+        let kind = if rep.kind == MemoryArrayKind::PlantedOobControl {
+            ObligationKind::MemoryControl
+        } else {
+            ObligationKind::MemoryArray
+        };
+        push_suite_report(
+            rep.name,
+            kind,
+            rep.passed,
+            rep.summary,
+            rep.verified,
+            rep.pcc_wire,
+            rep.counterexample,
+            alloc,
+            reports,
+        );
+    }
+
+    for rep in verify_optimizer_rewrite_suite(alloc) {
+        let kind = if rep.is_planted_control {
+            ObligationKind::CertifiedOptControl
+        } else {
+            ObligationKind::CertifiedOpt
+        };
+        push_suite_report(
+            rep.name,
+            kind,
+            rep.passed,
+            rep.summary,
+            rep.verified,
+            rep.pcc_wire,
+            None,
+            alloc,
+            reports,
+        );
+    }
+
+    run_lir_validation_suite(cert_opts, alloc, reports);
+    run_world_validation_suite(prove_opts, alloc, reports);
+    run_synthesis_suite(alloc, reports);
+}
+
+/// Audits a canonical `BLAZE-PCC-V1` proof-carrying code wire text through Blaze's zero-trust
+/// load-time verifier (`verify_pcc_wire`) against [`EffectManifest::pure_total`].
+pub fn verify_pcc_file_text<'a>(
+    label: &str,
+    wire: &str,
+    alloc: Alloc<'a>,
+    reports: &mut AVec<'a, ObligationReport<'a>>,
+) {
+    let policy = EffectManifest::pure_total();
+    match verify_pcc_wire(wire, &policy, alloc) {
+        Ok(verified) => {
+            let digest = verified.envelope_hex(alloc);
+            let mut note = AString::new_in(alloc);
+            let _ = write!(
+                note,
+                "verified BLAZE-PCC-V1 item `{}` ({:?}, {} checked steps)",
+                verified.item(),
+                verified.kind(),
+                verified.checked_steps()
+            );
+            reports.push(ObligationReport {
+                item: AString::from_str_in(label, alloc),
+                kind: ObligationKind::PccAudit,
+                status: ProveStatus::Proved,
+                axioms: AVec::new_in(alloc),
+                round_trip_verified: true,
+                fuel_used: 0,
+                proof_steps: verified.checked_steps().max(1),
+                cert_blake3: Some(digest),
+                export_text: None,
+                pcc_wire: Some(AString::from_str_in(wire, alloc)),
+                synthesized_expr: None,
+                counterexample: None,
+                reason: Some(note),
+            });
+        }
+        Err(err) => {
+            reports.push(report_refused(label, ObligationKind::PccAudit, err, alloc));
+        }
+    }
+}
+
+// ============================================================================
+// Part D: Pure `bstd::fs` Source Discovery & `.export` Certificate Export
+// ============================================================================
+
+/// Returns `true` if a directory entry name should be skipped during recursive `.rs` discovery.
+fn should_skip_dir(name: &str) -> bool {
+    matches!(name, "target" | ".blaze" | "vendor" | ".git" | "node_modules")
+}
+
+/// One discovered `.rs` source file loaded into memory.
+struct LoadedSource<'a> {
+    display_path: AString<'a>,
+    text: AString<'a>,
+}
+
+/// Normalizes a relative path by stripping empty / `.` components.
+fn clean_rel<'f>(raw: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+    let mut out = OwnString::with_capacity_in(raw.len(), frame);
+    for seg in raw.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out
+}
+
+/// Reads a single `.rs` file from `dir` at `path`, bounded by `MAX_SOURCE_FILE_BYTES`.
+fn read_source_file<'a>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+    display: &str,
+    total_bytes: &mut usize,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, LoadedSource<'a>>,
+) -> Result<(), CliError> {
+    let mut raw = Bytes::new_in(frame, "blaze prove source");
+    dir.read_all(cx, path, &mut raw)?;
+    let len = raw.as_slice().len();
+    if len > MAX_SOURCE_FILE_BYTES
+        || total_bytes.saturating_add(len) > MAX_TOTAL_SOURCE_BYTES
+    {
+        return Err(CliError::Text {
+            what: "source file exceeds `blaze prove` size limit",
+        });
+    }
+    let text = core::str::from_utf8(raw.as_slice()).map_err(|_| CliError::Text {
+        what: "source file is not valid UTF-8",
+    })?;
+    *total_bytes = total_bytes.saturating_add(len);
+    out.push(LoadedSource {
+        display_path: AString::from_str_in(display, alloc),
+        text: AString::from_str_in(text, alloc),
+    });
+    Ok(())
+}
+
+/// Recursively walks `dir` (starting at `start_rel`, or `dir` root when `None`) collecting every
+/// `.rs` file while skipping `target/`, `.blaze/`, `vendor/`, `.git/`.
+fn walk_rs_files<'a>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    start_rel: Option<&Path>,
+    prefix: &str,
+    total_bytes: &mut usize,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, LoadedSource<'a>>,
+) -> Result<(), CliError> {
+    let mut rs_paths: OwnVec<Path, &Frame> = OwnVec::new_in(frame);
+    dir.walk(cx, start_rel, WALK_LIMITS, frame, |entries, enter| {
+        for (i, (name, kind)) in entries.iter().enumerate() {
+            match kind {
+                EntryKind::Dir => {
+                    if !should_skip_dir(name) {
+                        enter.enter(i);
+                    }
+                }
+                EntryKind::File if name.ends_with(".rs") => {
+                    let path = entries.path(i)?;
+                    rs_paths.push(path);
+                }
+                _ => {}
+            }
+        }
+        Ok::<(), bstd::path::PathError>(())
+    })
+    .map_err(|e| match e {
+        bstd::fs::WalkError::Fs(fs_err) => CliError::Fs(fs_err),
+        bstd::fs::WalkError::Name(p_err) | bstd::fs::WalkError::Visit(p_err) => {
+            CliError::Path(p_err)
+        }
+        _ => CliError::Text {
+            what: "directory walk exceeded `blaze prove` bounds",
+        },
+    })?;
+
+    for path in rs_paths.iter() {
+        let display = if prefix.is_empty() {
+            OwnString::from_str_in(path.as_str(), frame)
+        } else {
+            let mut s =
+                OwnString::with_capacity_in(prefix.len() + 1 + path.as_str().len(), frame);
+            s.push_str(prefix);
+            s.push('/');
+            s.push_str(path.as_str());
+            s
+        };
+        read_source_file(
+            cx,
+            dir,
+            path,
+            display.as_str(),
+            total_bytes,
+            frame,
+            alloc,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// Discovers and loads `.rs` source files from a relative or absolute file/directory path.
+fn load_target_path<'a>(
+    cx: &Cx,
+    fs: &Fs,
+    raw: &str,
+    total_bytes: &mut usize,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, LoadedSource<'a>>,
+) -> Result<(), CliError> {
+    if raw.starts_with('/') {
+        let trimmed = raw.trim_end_matches('/');
+        let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
+            return Err(CliError::Text {
+                what: "prove target path has no parent directory",
+            });
+        };
+        if leaf.ends_with(".rs") {
+            let Some((parent, name)) = folder.rsplit_once('/') else {
+                return Err(CliError::Text {
+                    what: "prove target file is not beneath a directory",
+                });
+            };
+            let parent = if parent.is_empty() { "/" } else { parent };
+            let dir = fs
+                .home(cx, parent, &Path::new(name)?)
+                .map_err(|_| CliError::Text {
+                    what: "prove target directory could not be opened",
+                })?;
+            return read_source_file(
+                cx,
+                &dir,
+                &Path::new(leaf)?,
+                trimmed,
+                total_bytes,
+                frame,
+                alloc,
+                out,
+            );
+        }
+        let parent = if folder.is_empty() { "/" } else { folder };
+        let dir = fs
+            .home(cx, parent, &Path::new(leaf)?)
+            .map_err(|_| CliError::Text {
+                what: "prove target directory could not be opened",
+            })?;
+        return walk_rs_files(cx, &dir, None, trimmed, total_bytes, frame, alloc, out);
+    }
+
+    let cleaned = clean_rel(raw, frame);
+    let root = fs.root();
+    if cleaned.is_empty() {
+        // Default directory `.`: prefer `src/` if present, otherwise walk `.`.
+        let src_path = Path::new("src")?;
+        if let Ok(Some(meta)) = root.stat(cx, &src_path)
+            && meta.dir
+        {
+            return walk_rs_files(cx, &root, Some(&src_path), "", total_bytes, frame, alloc, out);
+        }
+        return walk_rs_files(cx, &root, None, "", total_bytes, frame, alloc, out);
+    }
+
+    let rel_path = Path::new(cleaned.as_str())?;
+    match root.stat(cx, &rel_path)? {
+        Some(meta) if meta.dir => {
+            walk_rs_files(cx, &root, Some(&rel_path), "", total_bytes, frame, alloc, out)
+        }
+        Some(_) => read_source_file(
+            cx,
+            &root,
+            &rel_path,
+            cleaned.as_str(),
+            total_bytes,
+            frame,
+            alloc,
+            out,
+        ),
+        None => Err(CliError::Text {
+            what: "prove target path not found",
+        }),
+    }
+}
+
+/// Ensures directory `raw_dir` exists via pure `bstd::fs` and returns its `Dir<ReadWrite>`.
+fn open_or_create_export_dir(
+    cx: &Cx,
+    fs: &Fs,
+    raw_dir: &str,
+    frame: &Frame,
+) -> Result<Dir<ReadWrite>, CliError> {
+    if raw_dir.starts_with('/') {
+        let trimmed = raw_dir.trim_end_matches('/');
+        let Some((parent, leaf)) = trimmed.rsplit_once('/') else {
+            return Err(CliError::Text {
+                what: "--export-certs absolute path has no parent directory",
+            });
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let leaf_path = Path::new(leaf)?;
+        let dir = fs
+            .home(cx, parent, &leaf_path)
+            .map_err(|_| CliError::Text {
+                what: "--export-certs directory could not be opened",
+            })?;
+        return Ok(dir);
+    }
+
+    let cleaned = clean_rel(raw_dir, frame);
+    let root = fs.root();
+    if cleaned.is_empty() {
+        return Ok(root);
+    }
+    // Create each prefix segment via `make_dir_unsynced`, ignoring `Exists`.
+    let mut prefix = OwnString::with_capacity_in(cleaned.len(), frame);
+    for seg in cleaned.as_str().split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let seg_path = Path::new(prefix.as_str())?;
+        match root.make_dir_unsynced(cx, &seg_path, Unsynced::No) {
+            Ok(_) => {}
+            Err(e) if e.kind == FsKind::Exists => {}
+            Err(e) => return Err(CliError::Fs(e)),
+        }
+    }
+    Ok(root.subdir(&Path::new(cleaned.as_str())?))
+}
+
+/// Produces a deterministic sanitized filename `<sanitized><ext>` for a proved obligation.
+fn sanitized_filename_with_ext<'f>(
+    item: &str,
+    ext: &str,
+    frame: &'f Frame,
+) -> OwnString<&'f Frame> {
+    let mut name = OwnString::with_capacity_in(item.len() + ext.len(), frame);
+    let mut prev_underscore = true;
+    for ch in item.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            name.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            name.push('_');
+            prev_underscore = true;
+        }
+    }
+    while name.as_str().ends_with('_') {
+        let _ = name.pop();
+    }
+    if name.is_empty() {
+        name.push_str("cert");
+    }
+    name.push_str(ext);
+    name
+}
+
+/// Produces a deterministic filename `<sanitized>.export` for a proved obligation.
+fn sanitized_export_filename<'f>(item: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+    sanitized_filename_with_ext(item, ".export", frame)
+}
+
+/// Produces a deterministic filename `<sanitized>.pcc` for a proved obligation.
+fn sanitized_pcc_filename<'f>(item: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+    sanitized_filename_with_ext(item, ".pcc", frame)
+}
+
+/// Writes `.export` proof certificates for every proved obligation into `raw_dir`.
+fn write_exported_certs(
+    cx: &Cx,
+    fs: &Fs,
+    raw_dir: &str,
+    reports: &[ObligationReport<'_>],
+    frame: &Frame,
+) -> Result<usize, CliError> {
+    let dir = open_or_create_export_dir(cx, fs, raw_dir, frame)?;
+    let mut written = 0usize;
+    for rep in reports {
+        if rep.status != ProveStatus::Proved {
+            continue;
+        }
+        let Some(export_text) = rep.export_text.as_ref() else {
+            continue;
+        };
+        if export_text.is_empty() {
+            continue;
+        }
+        let fname = sanitized_export_filename(rep.item.as_str(), frame);
+        let path = Path::new(fname.as_str())?;
+        dir.publish_unsynced(cx, &path, Content::bytes(export_text.as_bytes()), Unsynced::No)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Writes canonical `BLAZE-PCC-V1` proof-carrying code envelopes (`<sanitized>.pcc`) into
+/// `raw_dir` via `bstd::fs`, immediately auditing every serialized wire envelope through
+/// [`verify_pcc_wire`] (Rule 74) before writing.
+fn write_pcc_envelopes(
+    cx: &Cx,
+    fs: &Fs,
+    raw_dir: &str,
+    reports: &[ObligationReport<'_>],
+    frame: &Frame,
+    alloc: Alloc<'_>,
+) -> Result<usize, CliError> {
+    let dir = open_or_create_export_dir(cx, fs, raw_dir, frame)?;
+    let policy = EffectManifest::pure_total();
+    let mut written = 0usize;
+    for rep in reports {
+        if rep.status != ProveStatus::Proved {
+            continue;
+        }
+        let Some(pcc_wire) = rep.pcc_wire.as_ref() else {
+            continue;
+        };
+        if pcc_wire.is_empty() {
+            continue;
+        }
+        if verify_pcc_wire(pcc_wire.as_str(), &policy, alloc).is_err() {
+            return Err(CliError::Text {
+                what: "emitted BLAZE-PCC-V1 envelope failed load-time verification audit",
+            });
+        }
+        let fname = sanitized_pcc_filename(rep.item.as_str(), frame);
+        let path = Path::new(fname.as_str())?;
+        dir.publish_unsynced(cx, &path, Content::bytes(pcc_wire.as_bytes()), Unsynced::No)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+// ============================================================================
+// Part E: Deterministic Rendering (`person`, `agent`, `json`)
+// ============================================================================
+
+fn write_json_escaped(out: &mut OwnString<&Frame>, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Renders obligations in deterministic JSON format.
+pub(crate) fn render_json<'f>(
+    reports: &[ObligationReport<'_>],
+    counts: &SummaryCounts,
+    frame: &'f Frame,
+) -> OwnString<&'f Frame> {
+    let mut out = OwnString::with_capacity_in(reports.len().saturating_mul(256) + 128, frame);
+    out.push_str("{\"obligations\":[");
+    for (idx, rep) in reports.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"item\":");
+        write_json_escaped(&mut out, rep.item.as_str());
+        out.push_str(",\"kind\":");
+        write_json_escaped(&mut out, rep.kind.as_str());
+        out.push_str(",\"status\":");
+        write_json_escaped(&mut out, rep.status.label_lower());
+        out.push_str(",\"axioms\":[");
+        for (ai, ax) in rep.axioms.as_slice().iter().enumerate() {
+            if ai > 0 {
+                out.push(',');
+            }
+            write_json_escaped(&mut out, ax.as_str());
+        }
+        let _ = write!(
+            out,
+            "],\"round_trip_verified\":{},\"fuel_used\":{},\"proof_steps\":{},\"cert_blake3\":",
+            rep.round_trip_verified, rep.fuel_used, rep.proof_steps
+        );
+        match rep.cert_blake3.as_ref() {
+            Some(hex) => write_json_escaped(&mut out, hex.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"counterexample\":");
+        match rep.counterexample.as_ref() {
+            Some(ce) => write_json_escaped(&mut out, ce.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"reason\":");
+        match rep.reason.as_ref() {
+            Some(reason) => write_json_escaped(&mut out, reason.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"synthesized_expr\":");
+        match rep.synthesized_expr.as_ref() {
+            Some(expr) => write_json_escaped(&mut out, expr.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    let _ = write!(
+        out,
+        "],\"summary\":{{\"total\":{},\"proved\":{},\"refuted\":{},\"vacuous\":{},\"open\":{},\"refused\":{}}}}}\n",
+        counts.total, counts.proved, counts.refuted, counts.vacuous, counts.open, counts.refused
+    );
+    out
+}
+
+/// Renders obligations in compact tab-separated agent format.
+pub(crate) fn render_agent<'f>(
+    reports: &[ObligationReport<'_>],
+    counts: &SummaryCounts,
+    frame: &'f Frame,
+) -> OwnString<&'f Frame> {
+    let mut out = OwnString::with_capacity_in(reports.len().saturating_mul(160) + 96, frame);
+    for rep in reports {
+        let _ = write!(
+            out,
+            "{}\t{}\t{}\taxioms={}\tround_trip={}\tsteps={}\tfuel={}",
+            rep.status.label_upper(),
+            rep.item.as_str(),
+            rep.kind.as_str(),
+            rep.axioms.len(),
+            if rep.round_trip_verified { "ok" } else { "no" },
+            rep.proof_steps,
+            rep.fuel_used,
+        );
+        if let Some(hex) = rep.cert_blake3.as_ref() {
+            let short = hex.as_str().get(..16).unwrap_or(hex.as_str());
+            let _ = write!(out, "\tblake3={short}");
+        }
+        if let Some(expr) = rep.synthesized_expr.as_ref() {
+            let _ = write!(out, "\tsynth={}", expr.as_str());
+        }
+        if let Some(ce) = rep.counterexample.as_ref() {
+            let _ = write!(out, "\tcounterexample={}", ce.as_str());
+        }
+        if let Some(reason) = rep.reason.as_ref() {
+            let _ = write!(out, "\treason={}", reason.as_str());
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "SUMMARY\ttotal={}\tproved={}\trefuted={}\tvacuous={}\topen={}\trefused={}",
+        counts.total, counts.proved, counts.refuted, counts.vacuous, counts.open, counts.refused
+    );
+    out
+}
+
+/// Renders obligations in aligned human-readable `person` format (optional ANSI color).
+pub(crate) fn render_person<'f>(
+    reports: &[ObligationReport<'_>],
+    counts: &SummaryCounts,
+    use_color: bool,
+    frame: &'f Frame,
+) -> OwnString<&'f Frame> {
+    let mut out = OwnString::with_capacity_in(reports.len().saturating_mul(160) + 128, frame);
+    let max_item = reports
+        .iter()
+        .map(|r| r.item.len())
+        .max()
+        .unwrap_or(0)
+        .min(60);
+
+    for rep in reports {
+        let (ansi_start, ansi_end) = if use_color {
+            match rep.status {
+                ProveStatus::Proved => ("\x1b[32;1m", "\x1b[0m"),
+                ProveStatus::Refuted => ("\x1b[31;1m", "\x1b[0m"),
+                ProveStatus::Vacuous | ProveStatus::Open | ProveStatus::Refused => {
+                    ("\x1b[33;1m", "\x1b[0m")
+                }
+            }
+        } else {
+            ("", "")
+        };
+        let label = rep.status.label_upper();
+        let _ = write!(out, "{ansi_start}{label:<7}{ansi_end}  ");
+        out.push_str(rep.item.as_str());
+        let pad = max_item.saturating_sub(rep.item.len()) + 2;
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        let _ = write!(out, "[{}]", rep.kind.as_str());
+
+        match rep.status {
+            ProveStatus::Proved => {
+                let ax_count = rep.axioms.len();
+                let ax_word = if ax_count == 1 { "axiom" } else { "axioms" };
+                let rt = if rep.round_trip_verified { "ok" } else { "skipped" };
+                let _ = write!(
+                    out,
+                    "  {ax_count} {ax_word}  round-trip: {rt}  steps: {}  fuel: {}",
+                    rep.proof_steps, rep.fuel_used
+                );
+                if let Some(hex) = rep.cert_blake3.as_ref() {
+                    let short = hex.as_str().get(..16).unwrap_or(hex.as_str());
+                    let _ = write!(out, "  blake3:{short}");
+                }
+                if let Some(expr) = rep.synthesized_expr.as_ref() {
+                    let _ = write!(out, "  synth: {}", expr.as_str());
+                }
+                if let Some(reason) = rep.reason.as_ref() {
+                    let _ = write!(out, "  ({})", reason.as_str());
+                }
+                out.push('\n');
+            }
+            ProveStatus::Refuted => {
+                if let Some(ce) = rep.counterexample.as_ref() {
+                    let _ = write!(out, "  counterexample: {}", ce.as_str());
+                }
+                if let Some(reason) = rep.reason.as_ref() {
+                    let _ = write!(out, "  ({})", reason.as_str());
+                }
+                out.push('\n');
+            }
+            ProveStatus::Vacuous | ProveStatus::Open | ProveStatus::Refused => {
+                if rep.fuel_used > 0 {
+                    let _ = write!(out, "  fuel: {}", rep.fuel_used);
+                }
+                if let Some(reason) = rep.reason.as_ref() {
+                    let _ = write!(out, "  {}", reason.as_str());
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "prove: {} proved, {} refuted, {} vacuous, {} open, {} refused ({} {})",
+        counts.proved,
+        counts.refuted,
+        counts.vacuous,
+        counts.open,
+        counts.refused,
+        counts.total,
+        if counts.total == 1 {
+            "obligation"
+        } else {
+            "obligations"
+        }
+    );
+    out
+}
+
+fn should_color(choice: Choice, out: &Out) -> bool {
+    match choice {
+        Choice::Always => true,
+        Choice::Never => false,
+        Choice::Auto => out.is_terminal(),
+    }
+}
+
+fn emit_reports(
+    cx: &Cx,
+    reports: &[ObligationReport<'_>],
+    counts: &SummaryCounts,
+    view: View,
+    color: Choice,
+    stats: bool,
+    exported_count: Option<usize>,
+    pcc_count: Option<usize>,
+    out: &Out,
+    err: &Out,
+    frame: &Frame,
+) -> Result<(), CliError> {
+    let rendered = match view {
+        View::Json => render_json(reports, counts, frame),
+        View::Agent => render_agent(reports, counts, frame),
+        View::Person => render_person(reports, counts, should_color(color, out), frame),
+    };
+    out.write_all(cx, rendered.as_bytes())?;
+    if stats && view != View::Json {
+        match (exported_count, pcc_count) {
+            (Some(exp), Some(pcc)) => err.line(
+                cx,
+                format_args!(
+                    "prove stats: {} obligations, {} total proof steps, {} total fuel, {} .export certs written, {} .pcc envelopes audited & written",
+                    counts.total, counts.total_steps, counts.total_fuel, exp, pcc
+                ),
+            )?,
+            (Some(exp), None) => err.line(
+                cx,
+                format_args!(
+                    "prove stats: {} obligations, {} total proof steps, {} total fuel, {} .export certs written",
+                    counts.total, counts.total_steps, counts.total_fuel, exp
+                ),
+            )?,
+            (None, Some(pcc)) => err.line(
+                cx,
+                format_args!(
+                    "prove stats: {} obligations, {} total proof steps, {} total fuel, {} .pcc envelopes audited & written",
+                    counts.total, counts.total_steps, counts.total_fuel, pcc
+                ),
+            )?,
+            (None, None) => err.line(
+                cx,
+                format_args!(
+                    "prove stats: {} obligations, {} total proof steps, {} total fuel",
+                    counts.total, counts.total_steps, counts.total_fuel
+                ),
+            )?,
+        }
+    }
+    Ok(())
+}
+
+/// Reads a single `.pcc` file via pure `bstd::fs` (relative or absolute path).
+fn read_pcc_file<'a>(
+    cx: &Cx,
+    fs: &Fs,
+    raw: &str,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+) -> Result<AString<'a>, CliError> {
+    let mut raw_bytes = Bytes::new_in(frame, "blaze prove verify-pcc");
+    if raw.starts_with('/') {
+        let trimmed = raw.trim_end_matches('/');
+        let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
+            return Err(CliError::Text {
+                what: "--verify-pcc path has no parent directory",
+            });
+        };
+        let Some((parent, name)) = folder.rsplit_once('/') else {
+            return Err(CliError::Text {
+                what: "--verify-pcc file is not beneath a directory",
+            });
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let dir = fs
+            .home(cx, parent, &Path::new(name)?)
+            .map_err(|_| CliError::Text {
+                what: "--verify-pcc parent directory could not be opened",
+            })?;
+        dir.read_all(cx, &Path::new(leaf)?, &mut raw_bytes)?;
+    } else {
+        let cleaned = clean_rel(raw, frame);
+        let root = fs.root();
+        root.read_all(cx, &Path::new(cleaned.as_str())?, &mut raw_bytes)?;
+    }
+    if raw_bytes.as_slice().len() > MAX_SOURCE_FILE_BYTES {
+        return Err(CliError::Text {
+            what: "--verify-pcc file exceeds size limit",
+        });
+    }
+    let text = core::str::from_utf8(raw_bytes.as_slice()).map_err(|_| CliError::Text {
+        what: "--verify-pcc file is not valid UTF-8",
+    })?;
+    Ok(AString::from_str_in(text, alloc))
+}
+
+// ============================================================================
+// Part F: Top-Level Entry Points (`blaze prove` & `blaze check --verify`)
+// ============================================================================
+
+/// Runs `blaze prove`.
+pub(crate) fn run(
+    cx: &Cx,
+    args: &Args,
+    fs: &Fs,
+    out: &Out,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<Status, CliError> {
+    let frame = cx.frame();
+    let cli = parse_prove_args(args, frame)?;
+    let alloc = heap.alloc();
+
+    let prove_opts = ProveOpts {
+        fuel: cli.fuel,
+        seed: cli.seed,
+        check_vacuity: true,
+        round_trip_export: cli.round_trip,
+        falsify_samples: ProveOpts::default_fast().falsify_samples,
+    };
+
+    let cert_opts = CertValidateOpts {
+        fuel: cli.fuel,
+        seed: cli.seed,
+        round_trip_export: cli.round_trip,
+        falsify_samples: CertValidateOpts::default_fast().falsify_samples,
+    };
+
+    let mut reports: AVec<'static, ObligationReport<'static>> = AVec::new_in(alloc);
+
+    // 1. Source files: run if paths were explicitly passed, OR if no built-in suite flag was set.
+    let scan_sources = !cli.paths.is_empty()
+        || (!cli.validate_lir
+            && !cli.validate_worlds
+            && !cli.synthesize
+            && !cli.verify_language
+            && !cli.verify_all
+            && cli.verify_pcc.is_none());
+    if scan_sources {
+        let mut sources: AVec<'static, LoadedSource<'static>> = AVec::new_in(alloc);
+        let mut total_bytes = 0usize;
+        if cli.paths.is_empty() {
+            load_target_path(cx, fs, ".", &mut total_bytes, frame, alloc, &mut sources)?;
+        } else {
+            for &raw in cli.paths.as_slice() {
+                load_target_path(cx, fs, raw, &mut total_bytes, frame, alloc, &mut sources)?;
+            }
+        }
+        for src in sources.as_slice() {
+            prove_source_text(
+                src.display_path.as_str(),
+                src.text.as_str(),
+                prove_opts,
+                alloc,
+                &mut reports,
+            );
+        }
+    }
+
+    if cli.verify_all {
+        run_all_verification_suites(prove_opts, cert_opts, alloc, &mut reports);
+    } else {
+        // 2. Live LIR optimizer certification (`--validate-lir`).
+        if cli.validate_lir {
+            run_lir_validation_suite(cert_opts, alloc, &mut reports);
+        }
+
+        // 3. Live sans-IO world/state-machine induction, k-induction & liveness (`--validate-worlds`).
+        if cli.validate_worlds {
+            run_world_validation_suite(prove_opts, alloc, &mut reports);
+        }
+
+        // 4. Proof-Carrying CEGIS synthesis (`--synthesize`).
+        if cli.synthesize {
+            run_synthesis_suite(alloc, &mut reports);
+        }
+
+        // 5. Language safety metatheorems & planted-soundness-hole controls (`--verify-language`).
+        if cli.verify_language {
+            run_language_safety_suite(alloc, &mut reports);
+        }
+    }
+
+    // 6. Zero-trust load-time PCC audit (`--verify-pcc <file>`).
+    if let Some(pcc_path) = cli.verify_pcc {
+        let wire = read_pcc_file(cx, fs, pcc_path, frame, alloc)?;
+        verify_pcc_file_text(pcc_path, wire.as_str(), alloc, &mut reports);
+    }
+
+    // 7. Optional `.export` certificate writing (`--export-certs <dir>`).
+    let exported_count = match cli.export_certs {
+        Some(dir) => Some(write_exported_certs(
+            cx,
+            fs,
+            dir,
+            reports.as_slice(),
+            frame,
+        )?),
+        None => None,
+    };
+
+    // 8. Optional `BLAZE-PCC-V1` envelope writing & Rule-74 load-time audit (`--emit-pcc <dir>`).
+    let pcc_count = match cli.emit_pcc {
+        Some(dir) => Some(write_pcc_envelopes(
+            cx,
+            fs,
+            dir,
+            reports.as_slice(),
+            frame,
+            alloc,
+        )?),
+        None => None,
+    };
+
+    let mut counts = SummaryCounts::default();
+    for rep in reports.as_slice() {
+        counts.record(rep);
+    }
+
+    emit_reports(
+        cx,
+        reports.as_slice(),
+        &counts,
+        cli.view,
+        cli.color,
+        cli.stats,
+        exported_count,
+        pcc_count,
+        out,
+        err,
+        frame,
+    )?;
+
+    if counts.all_proved() {
+        Ok(Status::OK)
+    } else {
+        Ok(Status(1))
+    }
+}
+
+/// Invoked by `blaze check` after `engine_check::run` succeeds (`Status::OK`).
+///
+/// Fast path: when a checkout contains zero verification obligations (`reports.is_empty()`),
+/// returns `Ok(Status::OK)` silently with zero output.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI verify hook takes the exact checked directory and rendering capabilities"
+)]
+pub(crate) fn run_verify_after_check(
+    cx: &Cx,
+    fs: &Fs,
+    dir: Option<&str>,
+    view: Option<View>,
+    color: Choice,
+    stats: bool,
+    out: &Out,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<Status, CliError> {
+    let frame = cx.frame();
+    let alloc = heap.alloc();
+    let prove_opts = ProveOpts {
+        fuel: DEFAULT_FUEL,
+        seed: DEFAULT_SEED,
+        check_vacuity: true,
+        round_trip_export: true,
+        falsify_samples: ProveOpts::default_fast().falsify_samples,
+    };
+
+    let mut sources: AVec<'static, LoadedSource<'static>> = AVec::new_in(alloc);
+    let mut total_bytes = 0usize;
+    load_target_path(
+        cx,
+        fs,
+        dir.unwrap_or("."),
+        &mut total_bytes,
+        frame,
+        alloc,
+        &mut sources,
+    )?;
+
+    let mut reports: AVec<'static, ObligationReport<'static>> = AVec::new_in(alloc);
+    for src in sources.as_slice() {
+        prove_source_text(
+            src.display_path.as_str(),
+            src.text.as_str(),
+            prove_opts,
+            alloc,
+            &mut reports,
+        );
+    }
+
+    if reports.is_empty() {
+        return Ok(Status::OK);
+    }
+
+    let mut counts = SummaryCounts::default();
+    for rep in reports.as_slice() {
+        counts.record(rep);
+    }
+
+    emit_reports(
+        cx,
+        reports.as_slice(),
+        &counts,
+        view.unwrap_or(View::Person),
+        color,
+        stats,
+        None,
+        None,
+        out,
+        err,
+        frame,
+    )?;
+
+    if counts.all_proved() {
+        Ok(Status::OK)
+    } else {
+        Ok(Status(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_opts() -> ProveOpts {
+        ProveOpts {
+            fuel: DEFAULT_FUEL,
+            seed: DEFAULT_SEED,
+            check_vacuity: true,
+            round_trip_export: true,
+            falsify_samples: ProveOpts::default_fast().falsify_samples,
+        }
+    }
+
+    #[test]
+    fn e2e_c_theorem_refuted() {
+        // Matches `crates/blaze-real/extensions/c_theorem.rs`
+        let src = r#"
+#[blaze::theorem]
+fn grows(x: i32) -> bool {
+    x > x
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    42
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("c_theorem.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 1, "expected only `grows` theorem obligation");
+        let rep = &reports[0];
+        assert_eq!(rep.item.as_str(), "c_theorem.rs::grows");
+        assert_eq!(rep.kind, ObligationKind::Theorem);
+        assert_eq!(rep.status, ProveStatus::Refuted);
+        assert!(
+            rep.counterexample.is_some(),
+            "refuted theorem must carry a counterexample"
+        );
+    }
+
+    #[test]
+    fn e2e_c_verify_clauses_proved_round_trip() {
+        // Matches `crates/blaze-real/extensions/c_verify_clauses.rs`
+        let src = r#"
+#![feature(blaze_verify)]
+
+fn next(x: u32) -> (r: u32)
+    requires x < 10
+    ensures r > x
+{
+    x + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    next(41) as i32
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("c_verify_clauses.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 1, "expected only `next` contract obligation");
+        let rep = &reports[0];
+        assert_eq!(rep.item.as_str(), "c_verify_clauses.rs::next");
+        assert_eq!(rep.kind, ObligationKind::Contract);
+        assert_eq!(rep.status, ProveStatus::Proved);
+        assert!(rep.axioms.is_empty(), "expected 0 axioms");
+        assert!(rep.round_trip_verified, "expected fresh-kernel round-trip ok");
+        assert!(
+            rep.cert_blake3.as_ref().is_some_and(|h| h.len() == 64),
+            "expected canonical 64-hex BLAKE3 digest"
+        );
+        assert!(
+            rep.export_text.as_ref().is_some_and(|t| !t.is_empty()),
+            "expected non-empty .export certificate"
+        );
+    }
+
+    #[test]
+    fn e2e_c_contract_test_proved_round_trip() {
+        // Matches `crates/blaze-real/extensions/c_contract_test.rs`
+        let src = r#"
+#![feature(blaze_verify)]
+
+#[blaze::contract_test]
+fn half(x: u32) -> (r: u32)
+    requires x % 2 == 0
+    ensures r * 2 == x
+{
+    x / 2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    half(84) as i32
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("c_contract_test.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 1, "expected only `half` contract obligation");
+        let rep = &reports[0];
+        assert_eq!(rep.item.as_str(), "c_contract_test.rs::half");
+        assert_eq!(rep.kind, ObligationKind::Contract);
+        assert_eq!(rep.status, ProveStatus::Proved);
+        assert!(rep.axioms.is_empty(), "expected 0 axioms");
+        assert!(rep.round_trip_verified, "expected fresh-kernel round-trip ok");
+        assert!(rep.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+    }
+
+    #[test]
+    fn ast_lowering_let_if_and_refused_unsupported() {
+        let src = r#"
+#[blaze::theorem]
+fn let_and_select(x: u32, b: bool) -> bool {
+    let y = if b { x } else { x };
+    y == x
+}
+
+#[blaze::theorem]
+fn bad_call(x: u32) -> bool {
+    unknown_helper(x)
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("inline.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].item.as_str(), "inline.rs::let_and_select");
+        assert_eq!(reports[0].status, ProveStatus::Proved);
+
+        assert_eq!(reports[1].item.as_str(), "inline.rs::bad_call");
+        assert_eq!(reports[1].status, ProveStatus::Refused);
+        assert!(
+            reports[1]
+                .reason
+                .as_ref()
+                .is_some_and(|r| r.as_str().contains("CALL_EXPR")),
+            "refusal should name the unsupported construct"
+        );
+    }
+
+    #[test]
+    fn lir_validation_suite_certifies_passes_and_catches_planted_bug() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        let opts = CertValidateOpts {
+            fuel: DEFAULT_FUEL,
+            seed: DEFAULT_SEED,
+            round_trip_export: true,
+            falsify_samples: CertValidateOpts::default_fast().falsify_samples,
+        };
+        run_lir_validation_suite(opts, alloc, &mut reports);
+
+        assert_eq!(reports.len(), 9);
+        for rep in reports.as_slice() {
+            assert_eq!(
+                rep.status,
+                ProveStatus::Proved,
+                "expected LIR obligation `{}` to pass, got {:?} ({:?})",
+                rep.item.as_str(),
+                rep.status,
+                rep.reason
+            );
+            assert!(rep.round_trip_verified);
+            assert!(rep.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        }
+        let bv_pass = reports
+            .as_slice()
+            .iter()
+            .find(|r| r.item.as_str() == "lir::bv_add_sub_cancel_i64")
+            .expect("expected BV+LRAT certified pass `lir::bv_add_sub_cancel_i64`");
+        let wire = bv_pass
+            .pcc_wire
+            .as_ref()
+            .expect("BV+LRAT pass must carry BLAZE-PCC-V1 wire");
+        verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("BV+LRAT LIR pass PCC wire must pass load-time verifier");
+
+        let bv_ctrl = reports
+            .as_slice()
+            .iter()
+            .find(|r| r.item.as_str() == "lir::bv_planted_u32_overflow_control")
+            .expect("expected BV+LRAT planted overflow control");
+        assert_eq!(bv_ctrl.kind, ObligationKind::LirControl);
+        assert!(
+            bv_ctrl
+                .counterexample
+                .as_ref()
+                .is_some_and(|ce| ce.as_str().contains("4294967295")),
+            "expected u32::MAX counterexample in BV overflow control, got {:?}",
+            bv_ctrl.counterexample
+        );
+    }
+
+    #[test]
+    fn world_machine_validation_suite_proves_bounded_retry() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        run_world_validation_suite(test_opts(), alloc, &mut reports);
+
+        assert!(
+            reports.len() >= 5,
+            "expected world::bounded_retry + coind::ring_buffer + coind::bounded_retry + coind::pipeline_k2 + liveness::countdown, got {}",
+            reports.len()
+        );
+        let expected_items = [
+            "world::bounded_retry",
+            "coind::ring_buffer",
+            "coind::bounded_retry",
+            "coind::pipeline_k2",
+            "liveness::countdown",
+        ];
+        for expected in expected_items {
+            let rep = reports
+                .as_slice()
+                .iter()
+                .find(|r| r.item.as_str() == expected)
+                .unwrap_or_else(|| panic!("missing world validation item `{expected}`"));
+            assert_eq!(rep.kind, ObligationKind::WorldMachine);
+            assert_eq!(
+                rep.status,
+                ProveStatus::Proved,
+                "expected `{expected}` proved, got {:?} ({:?})",
+                rep.status,
+                rep.reason
+            );
+            assert!(rep.round_trip_verified);
+            assert!(
+                rep.cert_blake3.as_ref().is_some_and(|h| h.len() == 64),
+                "expected 64-hex cert_blake3 for `{expected}`"
+            );
+            let wire = rep
+                .pcc_wire
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected BLAZE-PCC-V1 wire for `{expected}`"));
+            verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+                .unwrap_or_else(|e| panic!("PCC wire audit failed for `{expected}`: {}", e.as_str()));
+        }
+    }
+
+    #[test]
+    fn json_and_person_rendering_are_deterministic() {
+        let src = r#"
+#[blaze::theorem]
+fn refl(x: u32) -> bool {
+    x == x
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("refl.rs", src, test_opts(), alloc, &mut reports);
+
+        let mut counts = SummaryCounts::default();
+        for r in reports.as_slice() {
+            counts.record(r);
+        }
+
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let j1 = render_json(reports.as_slice(), &counts, &frame);
+        let j2 = render_json(reports.as_slice(), &counts, &frame);
+        assert_eq!(j1.as_str(), j2.as_str());
+        assert!(j1.as_str().contains("\"item\":\"refl.rs::refl\""));
+        assert!(j1.as_str().contains("\"round_trip_verified\":true"));
+        assert!(j1.as_str().contains("\"cert_blake3\":\""));
+        assert!(j1.as_str().contains("\"counterexample\":null"));
+        assert!(j1.as_str().contains("\"reason\":null"));
+
+        let person = render_person(reports.as_slice(), &counts, false, &frame);
+        assert!(person.as_str().contains("PROVED"));
+        assert!(person.as_str().contains("0 axioms"));
+        assert!(person.as_str().contains("round-trip: ok"));
+        assert!(person.as_str().contains("blake3:"));
+    }
+
+    #[test]
+    fn e2e_2040_bv_lrat_catches_u32_overflow_and_proves_guarded() {
+        let src = r#"
+#![feature(blaze_verify)]
+
+fn bad_next(x: u32) -> (r: u32)
+    ensures r > x
+{
+    x + 1
+}
+
+fn good_next(x: u32) -> (r: u32)
+    requires x < 10
+    ensures r > x
+{
+    x + 1
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("overflow.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 2, "expected bad_next and good_next");
+
+        let bad = &reports[0];
+        assert_eq!(bad.item.as_str(), "overflow.rs::bad_next");
+        assert_eq!(bad.kind, ObligationKind::Contract);
+        assert_eq!(bad.status, ProveStatus::Refuted);
+        let ce = bad
+            .counterexample
+            .as_ref()
+            .expect("bad_next must report exact u32::MAX counterexample");
+        assert!(
+            ce.as_str().contains("4294967295"),
+            "expected u32::MAX (4294967295) in counterexample, got `{}`",
+            ce.as_str()
+        );
+
+        let good = &reports[1];
+        assert_eq!(good.item.as_str(), "overflow.rs::good_next");
+        assert_eq!(good.kind, ObligationKind::Contract);
+        assert_eq!(good.status, ProveStatus::Proved);
+        assert!(good.axioms.is_empty(), "expected 0 axioms for LRAT proof");
+        assert!(good.round_trip_verified);
+        assert!(good.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        let wire = good
+            .pcc_wire
+            .as_ref()
+            .expect("good_next must carry canonical BLAZE-PCC-V1 wire");
+        assert!(wire.as_str().starts_with("BLAZE-PCC-V1\n"));
+        let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("good_next BLAZE-PCC-V1 wire must pass load-time verifier");
+        assert_eq!(verified.item(), "overflow.rs::good_next");
+    }
+
+    #[test]
+    fn e2e_2040_cegis_synthesis_produces_pcc_verified_rust() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        run_synthesis_suite(alloc, &mut reports);
+
+        assert!(
+            reports.len() >= 3,
+            "expected at least 3 built-in CEGIS demos, got {}",
+            reports.len()
+        );
+        let mut counts = SummaryCounts::default();
+        for rep in reports.as_slice() {
+            counts.record(rep);
+            assert_eq!(rep.kind, ObligationKind::Synthesized);
+            assert_eq!(
+                rep.status,
+                ProveStatus::Proved,
+                "expected `{}` synthesized & proved, got {:?} ({:?})",
+                rep.item.as_str(),
+                rep.status,
+                rep.reason
+            );
+            assert!(rep.axioms.is_empty());
+            assert!(rep.round_trip_verified);
+            assert!(rep.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+            let expr = rep
+                .synthesized_expr
+                .as_ref()
+                .expect("synthesized report must carry Rust expression");
+            assert!(
+                !expr.is_empty(),
+                "synthesized Rust expression for `{}` must be non-empty",
+                rep.item.as_str()
+            );
+            let wire = rep
+                .pcc_wire
+                .as_ref()
+                .expect("synthesized report must carry BLAZE-PCC-V1 wire");
+            verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "CEGIS PCC wire failed load-time check for `{}`: {}",
+                        rep.item.as_str(),
+                        e.as_str()
+                    )
+                },
+            );
+        }
+
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let person = render_person(reports.as_slice(), &counts, false, &frame);
+        let json = render_json(reports.as_slice(), &counts, &frame);
+        assert!(person.as_str().contains("synth:"));
+        assert!(json.as_str().contains("\"synthesized_expr\":\""));
+    }
+
+    #[test]
+    fn e2e_2040_pcc_wire_tamper_rejected() {
+        let src = r#"
+#![feature(blaze_verify)]
+
+fn guarded_inc(x: u32) -> (r: u32)
+    requires x < 10
+    ensures r > x
+{
+    x + 1
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("tamper.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, ProveStatus::Proved);
+        let wire = reports[0]
+            .pcc_wire
+            .as_ref()
+            .expect("proved report must emit BLAZE-PCC-V1 wire");
+        verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("untampered PCC wire must verify");
+
+        // Flip 1 hex character in `envelope_blake3: ` header while preserving byte length.
+        let needle = "envelope_blake3: ";
+        let pos = wire
+            .as_str()
+            .find(needle)
+            .expect("BLAZE-PCC-V1 wire must contain envelope_blake3 header")
+            + needle.len();
+        let orig_byte = wire.as_bytes()[pos];
+        let flipped = if orig_byte == b'0' { '1' } else { '0' };
+        let mut tampered = AString::with_capacity_in(wire.len(), alloc);
+        tampered.push_str(&wire.as_str()[..pos]);
+        tampered.push(flipped);
+        tampered.push_str(&wire.as_str()[pos + 1..]);
+
+        assert!(
+            verify_pcc_wire(tampered.as_str(), &EffectManifest::pure_total(), alloc).is_err(),
+            "tampered BLAZE-PCC-V1 wire must be rejected by load-time verifier"
+        );
+    }
+
+    #[test]
+    fn e2e_2040_inline_refinement_types_and_synthesize_from_rs() {
+        let src = r#"
+#![feature(blaze_verify)]
+
+fn half(x: u32 where x % 2 == 0) -> (r: u32 where r * 2 == x) {
+    x / 2
+}
+
+fn non_zero_where(x: u32 is where self != 0) -> (r: u32 where r >= 1) {
+    x
+}
+
+fn positive_range(x: u32 is 1..) -> (r: u32 where r != 0) {
+    x
+}
+
+#[blaze::synthesize]
+fn max_u8(x: u8, y: u8) -> (r: u8 where r >= x && r >= y && (r == x || r == y)) {
+    todo!()
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("refine_synth.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 4, "expected 3 refined fns + 1 synthesized fn");
+
+        let half = &reports[0];
+        assert_eq!(half.item.as_str(), "refine_synth.rs::half");
+        assert_eq!(half.kind, ObligationKind::Contract);
+        assert_eq!(half.status, ProveStatus::Proved, "half failed: {:?}", half.reason);
+        assert!(half.axioms.is_empty());
+        assert!(half.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        let half_wire = half.pcc_wire.as_ref().expect("half must carry BLAZE-PCC-V1 wire");
+        verify_pcc_wire(half_wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("half PCC wire must verify");
+
+        let nz = &reports[1];
+        assert_eq!(nz.item.as_str(), "refine_synth.rs::non_zero_where");
+        assert_eq!(nz.kind, ObligationKind::Contract);
+        assert_eq!(nz.status, ProveStatus::Proved, "non_zero_where failed: {:?}", nz.reason);
+        let nz_wire = nz.pcc_wire.as_ref().expect("non_zero_where must carry PCC wire");
+        verify_pcc_wire(nz_wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("non_zero_where PCC wire must verify");
+
+        let pos = &reports[2];
+        assert_eq!(pos.item.as_str(), "refine_synth.rs::positive_range");
+        assert_eq!(pos.kind, ObligationKind::Contract);
+        assert_eq!(pos.status, ProveStatus::Proved, "positive_range failed: {:?}", pos.reason);
+        let pos_wire = pos.pcc_wire.as_ref().expect("positive_range must carry PCC wire");
+        verify_pcc_wire(pos_wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("positive_range PCC wire must verify");
+
+        let synth = &reports[3];
+        assert_eq!(synth.item.as_str(), "refine_synth.rs::max_u8");
+        assert_eq!(synth.kind, ObligationKind::Synthesized);
+        assert_eq!(synth.status, ProveStatus::Proved, "max_u8 synthesis failed: {:?}", synth.reason);
+        assert!(synth.axioms.is_empty());
+        assert!(synth.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        let expr = synth
+            .synthesized_expr
+            .as_ref()
+            .expect("synthesized max_u8 must report Rust expression");
+        assert!(!expr.is_empty());
+        let synth_wire = synth.pcc_wire.as_ref().expect("synthesized max_u8 must carry BLAZE-PCC-V1 wire");
+        let verified = verify_pcc_wire(synth_wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("synthesized max_u8 PCC wire must verify");
+        assert_eq!(verified.item(), "refine_synth.rs::max_u8");
+    }
+
+    #[test]
+    fn e2e_2040_proof_carrying_unsafe_proved_refuted_and_unproven() {
+        let src = r#"
+#![feature(blaze_verify)]
+
+fn checked_ok(i: u32 where i < 16) -> u32 {
+    #[blaze::proof(i < 16)]
+    unsafe { i }
+}
+
+fn checked_bad(i: u32 where i < 16) -> u32 {
+    #[blaze::proof(i < 10)]
+    unsafe { i }
+}
+
+fn bare_unsafe() -> u32 {
+    unsafe { 42 }
+}
+
+fn trusted_ffi() -> u32 {
+    #[blaze::trust(unsafe, reason = "mmio register read")]
+    unsafe { 42 }
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("unsafe_pcc.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(
+            reports.len(),
+            3,
+            "expected proved, refuted, and unproven unsafe reports (trusted_ffi suppressed)"
+        );
+
+        let ok_rep = &reports[0];
+        assert_eq!(ok_rep.kind, ObligationKind::UnsafeProof);
+        assert_eq!(ok_rep.kind.as_str(), "unsafe_proof");
+        assert_eq!(ok_rep.status, ProveStatus::Proved, "checked_ok failed: {:?}", ok_rep.reason);
+        assert!(ok_rep.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        let ok_wire = ok_rep.pcc_wire.as_ref().expect("proved unsafe must carry BLAZE-PCC-V1 wire");
+        verify_pcc_wire(ok_wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("proved unsafe PCC wire must verify");
+
+        let bad_rep = &reports[1];
+        assert_eq!(bad_rep.kind, ObligationKind::UnsafeProof);
+        assert_eq!(bad_rep.status, ProveStatus::Refuted);
+        let ce = bad_rep
+            .counterexample
+            .as_ref()
+            .expect("refuted unsafe proof must report exact counterexample");
+        let i_val_str = ce
+            .as_str()
+            .split("i=")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .expect("counterexample must contain `i=<num>`");
+        let i_val: u32 = i_val_str.parse().expect("numeric i value");
+        assert!(
+            (10..16).contains(&i_val),
+            "expected counterexample 10 <= i < 16 breaking `i < 10`, got i={i_val} ({})",
+            ce.as_str()
+        );
+
+        let bare_rep = &reports[2];
+        assert_eq!(bare_rep.kind, ObligationKind::UnsafeProof);
+        assert_eq!(bare_rep.status, ProveStatus::Refused);
+        let reason = bare_rep
+            .reason
+            .as_ref()
+            .expect("unproven unsafe must explain required annotation");
+        assert!(
+            reason.as_str().contains("unproven unsafe"),
+            "expected `unproven unsafe` diagnostic, got `{}`",
+            reason.as_str()
+        );
+    }
+
+    #[test]
+    fn e2e_2040_implicit_overflow_catches_i32_and_proves_refined_add() {
+        let src = r#"
+#![deny(blaze::implicit_overflow)]
+
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn safe_add(a: u32 where a < 100, b: u32 where b < 100) -> u32 {
+    a + b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    add(40, 2)
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("a_implicit_overflow.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 2, "expected add and safe_add overflow obligations");
+
+        let bad = &reports[0];
+        assert_eq!(bad.kind, ObligationKind::OverflowSafety);
+        assert_eq!(bad.status, ProveStatus::Refuted);
+        let ce = bad
+            .counterexample
+            .as_ref()
+            .expect("signed overflow must produce exact counterexample");
+        let parse_signed = |key: &str| -> i32 {
+            let after = ce.as_str().split(key).nth(1).expect("missing var in counterexample");
+            let end = after
+                .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .unwrap_or(after.len());
+            after[..end].parse::<i32>().expect("valid i32 in counterexample")
+        };
+        let a_val = parse_signed("a=");
+        let b_val = parse_signed("b=");
+        assert!(
+            a_val.checked_add(b_val).is_none(),
+            "counterexample (a={a_val}, b={b_val}) must genuinely overflow i32"
+        );
+
+        let good = &reports[1];
+        assert_eq!(good.kind, ObligationKind::OverflowSafety);
+        assert_eq!(good.status, ProveStatus::Proved, "safe_add failed: {:?}", good.reason);
+        assert!(good.axioms.is_empty());
+        assert!(good.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        let wire = good.pcc_wire.as_ref().expect("safe_add must carry BLAZE-PCC-V1 wire");
+        verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("safe_add PCC wire must verify");
+    }
+
+    #[test]
+    fn e2e_2040_secret_constant_time_proves_clean_and_catches_timing_leak() {
+        let src = r#"
+fn leaky(#[blaze::secret] s: u32) -> u32 {
+    if s < 10 { 1 } else { 0 }
+}
+
+fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
+    if (pub_x & 1) == 0 { s } else { s ^ 1 }
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = AVec::new_in(alloc);
+        prove_source_text("ct_2040.rs", src, test_opts(), alloc, &mut reports);
+
+        assert_eq!(reports.len(), 2, "expected leaky and clean constant-time obligations");
+
+        let leaky = &reports[0];
+        assert_eq!(leaky.kind, ObligationKind::ConstantTime);
+        assert_eq!(leaky.status, ProveStatus::Refuted);
+        let ce = leaky
+            .counterexample
+            .as_ref()
+            .expect("secret branch leak must report exact (s_1, s_2) counterexample");
+        assert!(
+            ce.as_str().contains("s_1=") && ce.as_str().contains("s_2="),
+            "expected diverging (s_1, s_2) pair, got `{}`",
+            ce.as_str()
+        );
+
+        let clean = &reports[1];
+        assert_eq!(clean.kind, ObligationKind::ConstantTime);
+        assert_eq!(clean.status, ProveStatus::Proved, "clean ct failed: {:?}", clean.reason);
+        assert!(clean.axioms.is_empty());
+        assert!(clean.cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+        let wire = clean.pcc_wire.as_ref().expect("clean ct must carry BLAZE-PCC-V1 wire");
+        verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("clean ct PCC wire must verify");
+    }
+
+    #[test]
+    fn e2e_2040_verify_language_and_verify_pcc_gate() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut lang_reports = AVec::new_in(alloc);
+        run_language_safety_suite(alloc, &mut lang_reports);
+
+        assert_eq!(
+            lang_reports.len(),
+            9,
+            "expected 6 language safety metatheorems + 3 planted soundness controls"
+        );
+        let mut positive_wires = 0usize;
+        let mut control_count = 0usize;
+        let mut saw_core_type_soundness = false;
+        let mut sample_wire: Option<AString<'_>> = None;
+
+        for rep in lang_reports.as_slice() {
+            assert_eq!(
+                rep.status,
+                ProveStatus::Proved,
+                "language safety item `{}` failed: {:?}",
+                rep.item.as_str(),
+                rep.reason
+            );
+            assert!(rep.axioms.is_empty(), "expected 0 axioms for `{}`", rep.item.as_str());
+            if rep.item.as_str().contains("core_blaze_type_soundness")
+                || rep.item.as_str().contains("type_soundness")
+            {
+                saw_core_type_soundness = true;
+            }
+            if rep.kind == ObligationKind::LanguageControl {
+                control_count += 1;
+                assert!(rep.counterexample.is_some());
+            } else {
+                positive_wires += 1;
+                let wire = rep
+                    .pcc_wire
+                    .as_ref()
+                    .expect("positive language metatheorem must carry BLAZE-PCC-V1 wire");
+                if sample_wire.is_none() {
+                    sample_wire = Some(AString::from_str_in(wire.as_str(), alloc));
+                }
+            }
+        }
+        assert_eq!(positive_wires, 6);
+        assert_eq!(control_count, 3);
+        assert!(
+            saw_core_type_soundness,
+            "expected Core-Blaze zero-axiom CIC type soundness metatheorem in suite"
+        );
+
+        let valid_wire = sample_wire.expect("at least one valid BLAZE-PCC-V1 wire");
+        let mut pcc_reports = AVec::new_in(alloc);
+        verify_pcc_file_text("valid.pcc", valid_wire.as_str(), alloc, &mut pcc_reports);
+        assert_eq!(pcc_reports.len(), 1);
+        assert_eq!(pcc_reports[0].kind, ObligationKind::PccAudit);
+        assert_eq!(pcc_reports[0].status, ProveStatus::Proved);
+        assert!(pcc_reports[0].cert_blake3.as_ref().is_some_and(|h| h.len() == 64));
+
+        // Tamper 1 hex byte in `envelope_blake3: ` and confirm rejection.
+        let needle = "envelope_blake3: ";
+        let pos = valid_wire
+            .as_str()
+            .find(needle)
+            .expect("wire must contain envelope_blake3 header")
+            + needle.len();
+        let orig = valid_wire.as_bytes()[pos];
+        let flipped = if orig == b'0' { '1' } else { '0' };
+        let mut tampered = AString::with_capacity_in(valid_wire.len(), alloc);
+        tampered.push_str(&valid_wire.as_str()[..pos]);
+        tampered.push(flipped);
+        tampered.push_str(&valid_wire.as_str()[pos + 1..]);
+
+        verify_pcc_file_text("tampered.pcc", tampered.as_str(), alloc, &mut pcc_reports);
+        assert_eq!(pcc_reports.len(), 2);
+        assert_eq!(pcc_reports[1].kind, ObligationKind::PccAudit);
+        assert_eq!(pcc_reports[1].status, ProveStatus::Refused);
+    }
+
+    #[test]
+    fn e2e_2040_verify_all_end_to_end_stack() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let prove_opts = ProveOpts {
+            fuel: DEFAULT_FUEL,
+            seed: DEFAULT_SEED,
+            check_vacuity: true,
+            round_trip_export: true,
+            falsify_samples: ProveOpts::default_fast().falsify_samples,
+        };
+        let cert_opts = CertValidateOpts {
+            fuel: DEFAULT_FUEL,
+            seed: DEFAULT_SEED,
+            round_trip_export: true,
+            falsify_samples: CertValidateOpts::default_fast().falsify_samples,
+        };
+        let mut reports = AVec::new_in(alloc);
+        run_all_verification_suites(prove_opts, cert_opts, alloc, &mut reports);
+
+        // 9 (lang) + 7 (flow) + 8 (backend/runtime) + 5 (memory/array)
+        // + 28 (certified opt) + 9 (LIR passes) + 5 (worlds) + 3 (CEGIS) = 74.
+        assert_eq!(reports.len(), 74, "expected all 74 full-stack verification obligations");
+        let mut flow_ok = 0usize;
+        let mut backend_ok = 0usize;
+        let mut memory_ok = 0usize;
+        let mut opt_ok = 0usize;
+        for rep in reports.as_slice() {
+            assert_eq!(
+                rep.status,
+                ProveStatus::Proved,
+                "full-stack obligation `{}` ({:?}) failed: {:?}",
+                rep.item.as_str(),
+                rep.kind,
+                rep.reason
+            );
+            match rep.kind {
+                ObligationKind::FlowSoundness | ObligationKind::FlowControl => flow_ok += 1,
+                ObligationKind::BackendRuntime | ObligationKind::BackendControl => backend_ok += 1,
+                ObligationKind::MemoryArray | ObligationKind::MemoryControl => memory_ok += 1,
+                ObligationKind::CertifiedOpt | ObligationKind::CertifiedOptControl => opt_ok += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(flow_ok, 7);
+        assert_eq!(backend_ok, 8);
+        assert_eq!(memory_ok, 5);
+        assert_eq!(opt_ok, 28);
+    }
+}

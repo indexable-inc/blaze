@@ -475,9 +475,10 @@ pub enum Rule {
     /// 1 distinct `.field`) where `bstd::soa` / `bstd::rows` columnar storage improves cache density
     /// and GPU coalescing: `blaze::aos_hot_traversal`, rules/aos_hot_traversal.rs.
     AosHotTraversal = 85,
-    /// `unsafe { ... }` block, `unsafe fn` body, or `unsafe impl` body without an explicit
-    /// proof certificate (`#[blaze::proved(..)]`) or trust boundary (`#[blaze::trusted_axiom(..)]`):
-    /// `blaze::unproven_unsafe`, rules/unproven_unsafe.rs.
+    /// An `unsafe { ... }` block relying only on an unverified prose `// SAFETY:` comment rather
+    /// than a machine-checkable `#[blaze::proof(..)]` obligation, an enclosing refinement contract
+    /// (`requires`/`ensures`/`where`), or a local `#[blaze::trust(unsafe, reason = "..")]`
+    /// hardware/FFI boundary. The lint `blaze::unproven_unsafe`.
     UnprovenUnsafe = 86,
 }
 
@@ -523,7 +524,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 56] = [
+    const BUILT_IN: [Rule; 57] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -580,6 +581,7 @@ impl Rule {
         Rule::PodInvariant,
         Rule::ZeroableInvariant,
         Rule::ConstantTime,
+        Rule::UnprovenUnsafe,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -663,6 +665,7 @@ impl Rule {
             Rule::PodInvariant => "pod-invariant",
             Rule::ZeroableInvariant => "zeroable-invariant",
             Rule::ConstantTime => "constant-time",
+            Rule::UnprovenUnsafe => "unproven-unsafe",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -720,6 +723,7 @@ impl Rule {
             Rule::PodInvariant => Some("pod_invariant"),
             Rule::ZeroableInvariant => Some("zeroable_invariant"),
             Rule::ConstantTime => Some("constant_time"),
+            Rule::UnprovenUnsafe => Some("unproven_unsafe"),
             _ => None,
         }
     }
@@ -1005,6 +1009,9 @@ pub enum Template {
     UnsafeDisallowed = 440,
     /// Variable-latency `/` or `%` operator inside a `constant_time` scope (KyberSlash hazard).
     ConstantTimeDiv = 450,
+    /// An `unsafe { ... }` block with no machine-checked proof obligation (`#[blaze::proof(..)]`,
+    /// enclosing refinement contract, or local `#[blaze::trust(unsafe, reason = "..")]`).
+    UnprovenUnsafe = 460,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -1036,7 +1043,6 @@ pub enum Template {
     BranchDivergentInnerLoop = 1083,
     DynDispatchInHotLoop = 1084,
     AosHotTraversal = 1085,
-    UnprovenUnsafe = 1086,
 }
 
 impl Template {
@@ -1089,6 +1095,7 @@ impl Template {
             430..=431 => Rule::LinearInLoop,
             440 => Rule::UnsafeDisallowed,
             450 => Rule::ConstantTime,
+            460 => Rule::UnprovenUnsafe,
             _ => match rules::by_template(self) {
                 Some(module) => module.rule,
                 None => Rule::VariantCount,
@@ -1194,6 +1201,7 @@ impl Template {
             Template::LinearScanInLoop => "linear-scan-in-loop",
             Template::UnsafeDisallowed => "unsafe-disallowed",
             Template::ConstantTimeDiv => "constant-time-div",
+            Template::UnprovenUnsafe => "unproven-unsafe",
             // A module rule's template: its rule's name (its kinds are its findings' first
             // argument, `kind_of`).
             module => match rules::by_template(module) {
@@ -1472,6 +1480,10 @@ pub struct Scope {
     /// ([`RootMarks::constant_time`]), or an ancestor item carries `#[blaze::constant_time]`.
     /// What `constant-time` reads.
     pub constant_time: bool,
+    /// An ancestor item carries a local `#[blaze::proof(..)]` or
+    /// `#[blaze::trust(unsafe, reason = "..")]` boundary (never crate-wide `#![blaze::trust(..)]`):
+    /// what `unproven-unsafe` reads.
+    pub unsafe_proven: bool,
     /// Battery crate names shadowed in enclosing scope by a local `mod <name>` or `use`/`extern
     /// crate` declaration ([`module_battery_bound`], [`top_level_battery_bound`]): one bit per
     /// index in `blaze_lint_defs::batteries::BATTERY_REPLACEMENTS`. What `prefer-bstd-battery`
@@ -1542,6 +1554,7 @@ impl Scope {
             in_fmt_impl: false,
             marks: FileMarks::NONE,
             constant_time: false,
+            unsafe_proven: false,
             battery_bound: 0,
             context: Context {
                 clone_above: Walk::NONE,
@@ -1674,7 +1687,8 @@ impl Scope {
         let base = (low as u128)
             | (self.marks.0 as u128) << 64
             | (self.query as u128) << 80
-            | (self.in_fmt_impl as u128) << 81;
+            | (self.in_fmt_impl as u128) << 81
+            | (self.unsafe_proven as u128) << 82;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -1879,11 +1893,11 @@ pub enum Step {
 }
 
 impl Step {
-    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, `unproven-unsafe`, and
-    /// the high-performance lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`,
-    /// `clone-in-loop`, `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`,
-    /// `collect-then-iter`) are defect classes in any Rust.
-    pub const SUGGEST: [Rule; 15] = [
+    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
+    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
+    /// `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`, `collect-then-iter`) are defect
+    /// classes in any Rust.
+    pub const SUGGEST: [Rule; 14] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1898,7 +1912,6 @@ impl Step {
         Rule::CompileInLoop,
         Rule::CollectThenIter,
         Rule::PreferBstdBattery,
-        Rule::UnprovenUnsafe,
     ];
     /// The rules of [`Step::Edition`].
     pub const EDITION: [Rule; 24] = [
@@ -1916,7 +1929,6 @@ impl Step {
         Rule::CompileInLoop,
         Rule::CollectThenIter,
         Rule::PreferBstdBattery,
-        Rule::UnprovenUnsafe,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1926,6 +1938,7 @@ impl Step {
         Rule::ManualSliceIdioms,
         Rule::TestAmbientLeak,
         Rule::MutForUniqBorrow,
+        Rule::UnprovenUnsafe,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -1965,8 +1978,7 @@ impl Step {
                 .with(Rule::ZipTruncating)
                 .with(Rule::CompileInLoop)
                 .with(Rule::CollectThenIter)
-                .with(Rule::PreferBstdBattery)
-                .with(Rule::UnprovenUnsafe),
+                .with(Rule::PreferBstdBattery),
         }
     }
 

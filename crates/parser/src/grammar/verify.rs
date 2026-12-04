@@ -88,7 +88,19 @@ pub(super) fn loop_clauses<S: Sink>(p: &mut Parser<'_, S>) {
     }
 }
 
-/// `-> (name: Type)`: a function's return type with a name for its `ensures`.
+/// Optional inline refinement predicate (`where <expr>`) on a delimited parameter
+/// (`x: T where <expr>`) or named return type (`-> (r: T where <expr>)`).
+pub(super) fn opt_refinement_clause<S: Sink>(p: &mut Parser<'_, S>) {
+    if p.at(T![where]) {
+        let c = p.start();
+        p.bump(T![where]);
+        p.in_full(expressions::expr_no_struct);
+        c.complete(p, SPEC_CLAUSE);
+    }
+}
+
+/// `-> (name: Type)` or `-> (name: Type where <expr>)`: a function's return type with a name for
+/// its `ensures` and optional inline refinement predicate.
 fn at_named_ret_type<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at(T!['(']) && p.nth_at(1, IDENT) && p.nth_at(2, T![:]) && !p.nth_at(2, T![::])
 }
@@ -106,6 +118,7 @@ pub(super) fn fn_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         patterns::pattern(p);
         p.expect(T![:]);
         types::type_no_bounds(p);
+        opt_refinement_clause(p);
         p.expect(T![')']);
     } else {
         types::type_no_bounds(p);

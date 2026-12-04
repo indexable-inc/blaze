@@ -697,7 +697,7 @@ impl WrittenGprs {
 
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        &self.regs[..self.len]
+        self.regs.get(..self.len).unwrap_or(&[])
     }
 }
 

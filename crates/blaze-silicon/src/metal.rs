@@ -146,6 +146,19 @@ enum ComputeBinding<'a> {
 impl MetalDevice {
     /// Opens the system default Metal GPU device and creates its command queue.
     #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn raw_device(&self) -> Id {
+        self.device
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn raw_queue(&self) -> Id {
+        self.queue
+    }
+
+    /// Opens the system default Metal GPU device and creates its command queue.
+    #[cfg(target_os = "macos")]
     pub fn system_default() -> Result<Self, SiliconError> {
         let _pool = AutoreleasePool::new();
         // SAFETY: `MTLCreateSystemDefaultDevice` takes no arguments and returns an owned (+1)
@@ -937,6 +950,13 @@ impl MetalBuffer {
         self.len_bytes
     }
 
+    /// Returns the raw Objective-C `id<MTLBuffer>` handle for internal Metal drivers (`rt`, `window`).
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn raw_buffer(&self) -> Id {
+        self.raw
+    }
+
     /// Views the shared buffer contents as an immutable slice of `T`.
     ///
     /// # Panics
@@ -1001,6 +1021,13 @@ impl Drop for MetalBuffer {
 }
 
 impl MetalKernel {
+    /// Returns the raw Objective-C `id<MTLComputePipelineState>` handle for internal Metal drivers.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn raw_pipeline(&self) -> Id {
+        self.pipeline
+    }
+
     /// Maximum total threads per threadgroup allowed by this compiled compute pipeline.
     #[inline]
     pub fn max_total_threads_per_threadgroup(&self) -> usize {

@@ -1848,3 +1848,68 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
         Err(crate::AttentionError::BufferTooSmall { name: "out", required: 128, actual: 4 })
     );
 }
+
+#[crate::kernel(threads = (8, 8), ir)]
+fn rt_tex_ir_cs(t: Thread, scene: &Tlas, out_tex: &Texture2dWrite) {
+    let gid: UVec3 = t.global();
+    let hit: RtHit = scene.trace_closest(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 50.0, 0xFFu32);
+    if hit.hit != 0u32 {
+        let shadowed: bool = scene.trace_occluded(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.001, 10.0, 0xFFu32);
+        if shadowed {
+            out_tex.store(uvec2(gid.x, gid.y), vec4(0.2, 0.2, 0.2, 1.0));
+        } else {
+            out_tex.store(uvec2(gid.x, gid.y), vec4(1.0, 0.8, 0.4, 1.0));
+        }
+    } else {
+        out_tex.store(uvec2(gid.x, gid.y), vec4(0.0, 0.0, 0.0, 1.0));
+    }
+}
+
+#[test]
+fn pure_rust_hardware_rt_and_texture_write_kernel_cpu_and_msl() {
+    use crate::emit::{IrEntry, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+
+    // 1. Verify exact compile-time Metal slots for `&Tlas` (buffer 0) and `&Texture2dWrite` (texture 0).
+    assert_eq!(rt_tex_ir_cs::scene, Slot { table: Table::Buffer, index: 0 });
+    assert_eq!(rt_tex_ir_cs::out_tex, Slot { table: Table::Texture, index: 0 });
+    assert!(!rt_tex_ir_cs::IR_BODY.is_empty());
+
+    // 2. Execute the exact same `#[gpu::kernel]` function directly on CPU over `HostTlas` + `HostTexture2dWrite`.
+    let tris = [Triangle::new(vec3(-2.0, -2.0, 0.0), vec3(2.0, -2.0, 0.0), vec3(0.0, 2.0, 0.0))];
+    let tlas = Tlas::from_triangles(&tris);
+    let mut pixels = [Vec4::splat(0.0); 4];
+    let tex = Texture2dWrite::from_rgba32f_mut(2, 2, &mut pixels);
+    let t = Thread::new_for_tests(uvec3(1, 0, 0), uvec3(1, 0, 0), uvec3(0, 0, 0));
+    rt_tex_ir_cs(t, &tlas, &tex);
+    drop(tex);
+    assert_eq!(pixels[1], vec4(1.0, 0.8, 0.4, 1.0));
+
+    // 3. Emit Metal 3.2 MSL directly from the Rust kernel IR — zero handwritten MSL!
+    let module = ShaderModule {
+        structs: &[],
+        helpers: &[],
+        entries: &[IrEntry {
+            desc: &rt_tex_ir_cs::ENTRY,
+            param_types: &[IrTy::Void, IrTy::Void, IrTy::Void],
+            body: rt_tex_ir_cs::IR_BODY,
+        }],
+    };
+    let mut msl = StackWriter::<4096>::new();
+    emit_msl(&module, &mut msl).expect("MSL fits");
+    let src = msl.as_str();
+    assert!(src.contains("#include <metal_raytracing>"), "missing metal_raytracing include: {src}");
+    assert!(src.contains("struct RtHit"), "missing RtHit struct: {src}");
+    assert!(src.contains("_gpu_trace_closest(scene,"), "missing hardware trace_closest call: {src}");
+    assert!(src.contains("_gpu_trace_occluded(scene,"), "missing hardware trace_occluded call: {src}");
+    assert!(
+        src.contains("texture2d<float, access::write> out_tex [[texture(0)]]"),
+        "missing write-access swapchain texture binding: {src}"
+    );
+    assert!(src.contains("out_tex.write("), "missing texture write call: {src}");
+
+    // 4. Emit WGSL as well without panicking.
+    let mut wgsl = StackWriter::<4096>::new();
+    emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
+    assert!(wgsl.as_str().contains("texture_storage_2d<rgba8unorm, write>"));
+    assert!(wgsl.as_str().contains("textureStore(out_tex,"));
+}

@@ -18,6 +18,10 @@ path = "examples/poc_2040_renderer.rs"
 name = "silicon_bench"
 path = "examples/silicon_bench.rs"
 
+[[bin]]
+name = "rt_120hz_live"
+path = "examples/rt_120hz_live.rs"
+
 [dependencies]
 blaze-cir.workspace = true
 blaze-hw-probe.workspace = true

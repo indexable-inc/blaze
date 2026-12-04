@@ -31,6 +31,8 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 mod objc;
 pub mod probe_live;
+pub mod rt;
+pub mod window;
 
 #[cfg(test)]
 mod tests;
@@ -48,3 +50,5 @@ pub use metal::{
 #[cfg(target_os = "macos")]
 pub use objc::{AutoreleasePool, monotonic_ns};
 pub use probe_live::{LiveMetalProbeReport, probe_metal_gpu, probe_metal4_neural_accel};
+pub use rt::{MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MtlInstanceDescriptor};
+pub use window::{FramePresentTiming, LiveMetalWindow, WindowInputState};

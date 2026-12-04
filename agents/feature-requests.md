@@ -462,3 +462,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 
 - **1 GiB `diagnostics` arena OOM on large `apps/` check (`memory/engine_bodies`)**: Running `blaze test --manifest-path apps/Cargo.toml -p blaze-sqlite --lib` panicked with `blaze_own: the allocator refused 640 bytes ... diagnostics (made at src/engine_bodies.rs:10214:27) is full: 1073741596 of its 1073741824 bytes used` during `lower_effect_ir`/`view_infer`. Request: bound or reset per-body scratch frames inside `engine_bodies` so `diagnostics` only holds emitted diagnostics rather than transient lowering tokens/slots.
 - **Interrupted `SIGTERM` mid-stage leaves orphaned `Signature` row in stored answer (`store/durability`)**: When a cold `blaze test crates/blaze-cas` was terminated by `timeout` (`SIGTERM`) mid-Bodies, a subsequent run failed with `the answer has a row for Signature(2c76065407e3) whose record the store does not hold (run_ids.rs, engine_start.rs body_ids)`. Request: ensure partial/aborted runs never commit an answer pointing to uncommitted `Signature` records (or verify root completeness before flipping the stored answer pointer).
+
+### 2026-12-03 — ARM64 JIT `extern "C"` fn pointer calls with HFA (`CGRect`/`CGSize`) SIMD registers
+
+- **Area**: `crates/blaze-lir` / `crates/blaze-jit` (AAPCS64 indirect `extern "C"` call ABI)
+- **Kind**: `language` / `tooling`
+- **Friction / Bug**: Calling an `extern "C"` function pointer (`objc_msgSend`) with a `#[repr(C)]` homogeneous floating-point aggregate (`CGRect` / `CGSize`) fails JIT lowering with `a call through an extern "C" fn pointer: a homogeneous float aggregate (the SIMD registers are not built)`, requiring callers to manually flatten HFA arguments to scalar `f64` parameters (`d0..d3`).
+- **Request**: Implement AAPCS64 HFA (`f32`/`f64` aggregates up to 4 elements) argument and return marshaling in `d0..d3` / `s0..s3` for indirect `extern "C"` calls in the ARM64 JIT.

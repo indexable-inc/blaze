@@ -664,6 +664,7 @@ fn new_rules_are_off_until_named() {
         Rule::HeapLeak,
         Rule::ParallelVecs,
         Rule::ConstantTime,
+        Rule::UnprovenUnsafe,
     ] {
         assert!(!Step::Strict.rules().runs(rule), "{} runs in strict", rule.name());
         assert!(Step::Strict.rules().with(rule).runs(rule));
@@ -3262,4 +3263,145 @@ fn tok_size_and_word_table_invariants() {
             assert_ne!(a, b, "duplicate word in WORDS at {i} and {j}: {a}");
         }
     }
+}
+
+#[test]
+fn unproven_unsafe_warns_even_with_safety_comment() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+    assert_eq!(rule.name(), "unproven-unsafe");
+    assert_eq!(Rule::from_name("unproven-unsafe"), Some(rule));
+    assert_eq!(rule.lint(), Some("unproven_unsafe"));
+    assert_eq!(Rule::from_lint("unproven_unsafe"), Some(rule));
+    assert_eq!(Template::UnprovenUnsafe.rule(), rule);
+    assert_eq!(Template::UnprovenUnsafe.kind(), "unproven-unsafe");
+
+    // Default severity is warning (`Level::Advice`), never a hard error; `#![deny(blaze::unproven_unsafe)]`
+    // escalates it to `Level::Error`, and `Step::Edition` enables it at warning level.
+    assert!(Step::Edition.rules().runs(rule), "Step::Edition runs unproven-unsafe");
+    assert!(!Step::Rust.rules().runs(rule));
+    for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+        assert_eq!(step.levels().of(rule), Level::Advice, "{} must default unproven-unsafe to warning", step.name());
+    }
+    let denied = RootMarks::read("#![deny(blaze::unproven_unsafe)]\n");
+    assert!(denied.denies(rule));
+    assert!(denied.rules(Step::Rust.rules()).runs(rule));
+    assert_eq!(denied.levels(Step::Rust.levels()).of(rule), Level::Error);
+
+    // Prose `// SAFETY:` comment satisfies `UnsafeComment` but still triggers `UnprovenUnsafe`.
+    let src = "fn f() {\n    // SAFETY: trust me\n    unsafe { g() }\n}";
+    assert_eq!(found(&only, src, FILE), [("unproven-unsafe", "unsafe")]);
+    assert_eq!(found(&RuleSet::only(&[Rule::UnsafeComment]), src, FILE), StdVec::<(&str, &str)>::new());
+
+    // Crate-wide `#![blaze::trust(unsafe, reason = "..")]` silences `WorkspaceUnsafe`, NOT `UnprovenUnsafe`.
+    let crate_trust = "#![blaze::trust(unsafe, reason = \"low-level crate\")]\nfn f() {\n    // SAFETY: trust me\n    unsafe { g() }\n}";
+    let crate_marks = RootMarks::read(crate_trust);
+    assert!(crate_marks.trust_unsafe);
+    let crate_scope = crate_marks.scope(FILE);
+    assert!(found(&RuleSet::only(&[Rule::WorkspaceUnsafe]), crate_trust, crate_scope).is_empty());
+    assert_eq!(found(&only, crate_trust, crate_scope), [("unproven-unsafe", "unsafe")]);
+
+    // Plain Rust `where T: Copy` trait bounds are NOT refinement contracts and still warn.
+    assert_eq!(
+        found(&only, "fn f<T>(x: T) where T: Copy + Send {\n    // SAFETY: prose\n    unsafe { g(x) }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f<T>() where Vec<T>: Clone, for<'a> &'a T: Send { unsafe { g() } }", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+
+    // Does NOT fire on `unsafe extern`, `#[unsafe(no_mangle)]`, `unsafe fn` signatures, or `unsafe impl`.
+    none(rule, &[
+        "unsafe fn f() {}",
+        "unsafe impl Send for S {}",
+        "unsafe trait T {}",
+        "unsafe extern \"C\" { fn c_call(); }",
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn exported() {}",
+        "fn f() { let s = \"unsafe { g() }\"; }",
+        "#[test]\nfn t() { unsafe { g() } }",
+    ]);
+
+    // Exact actionable diagnostic message.
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let _ = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).expect("lint src");
+    assert_eq!(out.list.len(), 1);
+    let mut msg = OwnString::new_in(alloc);
+    show_message(&only, src, &out, &out.list[0], &mut msg);
+    assert_eq!(
+        msg.as_str(),
+        "`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary"
+    );
+}
+
+#[test]
+fn proven_unsafe_with_blaze_proof_silences_warning() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+
+    // 1. Direct `#[blaze::proof(..)]` on the `unsafe` block, enclosing statement, or enclosing item.
+    none(rule, &[
+        "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    unsafe { g() }\n}",
+        "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    let x = unsafe { g() };\n}",
+        "#[blaze::proof(x != 0)]\nfn f(x: u32) {\n    unsafe { g() }\n}",
+        "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    #[allow(unused_unsafe)]\n    unsafe { g() }\n}",
+        // 2. Enclosing function carrying `requires` / `ensures` / `where` refinement contracts.
+        "fn f(x: u32) requires x != 0 {\n    unsafe { g() }\n}",
+        "fn f(s: &[u8], i: usize) -> u8 requires i < s.len() {\n    unsafe { *s.get_unchecked(i) }\n}",
+        "fn f(x: u32) -> (r: u32) ensures r >= x {\n    unsafe { g() }\n}",
+        "fn f<const N: usize>() where const { N > 0 } {\n    unsafe { g() }\n}",
+        "fn f<T>(x: u32) where T: Copy, x != 0 {\n    unsafe { g() }\n}",
+    ]);
+
+    // Empty `#[blaze::proof()]` is rejected; sibling `unsafe` after a proved block still warns.
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::proof()]\n    unsafe { g() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    unsafe { g() }\n    unsafe { h() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+
+    // Child scopes inherit `unsafe_proven` from an enclosing `#[blaze::proof(..)]` item and update `Scope::key()`.
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "#[blaze::proof(x != 0)]\nmod m {\n    fn g() {}\n}";
+    let start = text.find("fn g").map_or(0, |at| at as u32);
+    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let mut out = Findings::new_in(alloc);
+    let linted = lint(&only, &Unit { text, holes: &holes, scope: FILE }, alloc, &mut out).expect("lint proof parent");
+    assert_eq!(linted.children.len(), 1);
+    assert!(linted.children[0].unsafe_proven, "child scope must inherit unsafe_proven");
+    assert_ne!(linted.children[0].key(), FILE.key());
+    let proven_scope = Scope { unsafe_proven: true, ..FILE };
+    assert_eq!(proven_scope.key().base_bits() ^ FILE.key().base_bits(), 1u128 << 82);
+}
+
+#[test]
+fn local_blaze_trust_boundary_silences_unproven_unsafe() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+
+    // Local `#[blaze::trust(unsafe, reason = "..")]` on block, statement, or item silences `UnprovenUnsafe`.
+    none(rule, &[
+        "fn f() {\n    #[blaze::trust(unsafe, reason = \"raw syscall\")]\n    unsafe { g() }\n}",
+        "fn f() {\n    #[blaze::trust(unsafe, reason = \"MMIO register write\")]\n    let r = unsafe { g() };\n}",
+        "#[blaze::trust(unsafe, reason = \"FFI boundary\")]\nfn f() {\n    unsafe { g() }\n}",
+        "fn f() {\n    #[blaze::trust(reason = \"raw syscall\", unsafe)]\n    unsafe { g() }\n}",
+    ]);
+
+    // Missing or empty `reason`, or sibling `unsafe` outside the local trust boundary, still warns.
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::trust(unsafe, reason = \"\")]\n    unsafe { g() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::trust(unsafe)]\n    unsafe { g() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::trust(unsafe, reason = \"raw syscall\")]\n    unsafe { g() }\n    unsafe { h() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
 }

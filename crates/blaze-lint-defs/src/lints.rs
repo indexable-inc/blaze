@@ -671,6 +671,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::aos_hot_traversal", Warn, "detects `for item in slice.iter()` / `for item in &slice` loops accessing only 1 distinct named `.field` on `item` with no whole-struct pass where `bstd::soa` / `bstd::rows` columnar storage improves cache density and GPU coalesced loads")
         .externally_loaded(),
-    l("blaze::unproven_unsafe", Warn, "detects `unsafe` (`unsafe { ... }`, `unsafe fn`, `unsafe impl`) without a verified proof certificate (`#[blaze::proved(cert = \"...\")]`) or irreducible trust boundary marker (`#[blaze::trusted_axiom(reason = \"...\")]`)")
+    l("blaze::unproven_unsafe", Warn, "detects `unsafe { ... }` blocks lacking a machine-checkable `#[blaze::proof(..)]` obligation, enclosing refinement contract, or local `#[blaze::trust(unsafe, reason = \"..\")]` boundary")
         .externally_loaded(),
 ];

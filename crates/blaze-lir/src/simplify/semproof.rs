@@ -25,11 +25,23 @@
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit allocator only.
 
 use core::alloc::Allocator;
+use core::fmt::Write as _;
 
-use blaze_own::Vec;
+use blaze_cert::bv_lrat::{
+    BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, prove_bv,
+};
+use blaze_cert::cic_ir::CicFn;
+use blaze_cert::cic_solver::{
+    ParamFactKind, ProofCertificate, ProveOpts, ProveVerdict, prove_param_refinement,
+};
+use blaze_cert::pcc::{
+    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
+};
+use blaze_own::{AString, AVec, Alloc, Vec, format_in};
 
 use super::{
     SimplifyError,
+    cert_validate::{self, CertValidateOpts, LirCertOutcome},
     dce::{Item, NONE, dead, each, filled},
 };
 use crate::{
@@ -69,6 +81,392 @@ pub struct SemProofStats {
 pub struct SemProofOutput<A: Allocator> {
     pub func: Func<A>,
     pub stats: SemProofStats,
+}
+
+/// Kernel-minted parameter proof (Rule 74: `verify-once`).
+///
+/// The inner [`ParamProof`] is private and can **only** be minted when either:
+/// - `blaze_cert::cic_solver::prove_param_refinement` produces a `KernelEnv`-verified
+///   [`ProofCertificate`] with zero rogue axioms, or
+/// - `blaze_cert::bv_lrat::prove_bv` + `blaze_cert::pcc::verify_pcc_envelope` produces a
+///   `BLAZE-PCC-V1` [`VerifiedArtifact`].
+#[derive(Debug)]
+pub struct CertifiedParamProof<'a> {
+    proof: ParamProof,
+    cert: ProofCertificate<'a>,
+    pcc_envelope_blake3: Option<[u8; 32]>,
+}
+
+#[inline]
+const fn bv_width_mask(width: u8) -> u64 {
+    if width == 0 {
+        0
+    } else if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+const fn bv_signed_bounds(width: u8) -> (i64, i64) {
+    if width == 0 {
+        (0, 0)
+    } else if width >= 64 {
+        (i64::MIN, i64::MAX)
+    } else {
+        let half = 1i64 << (width - 1);
+        (-half, half - 1)
+    }
+}
+
+fn format_bv_counterexample<'a>(
+    item_name: &str,
+    fact_desc: &str,
+    cex: &BvCounterexample<'_>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let mut msg =
+        format_in!(alloc, "bv-lrat refuted {fact_desc} for `{item_name}`: counterexample [");
+    let mut first = true;
+    for (name, width, val) in cex.bv_values.as_slice() {
+        if !first {
+            msg.push_str(", ");
+        }
+        first = false;
+        let _ = write!(&mut msg, "{}:bv{}={}", name.as_str(), width, val);
+    }
+    for (name, val) in cex.bool_values.as_slice() {
+        if !first {
+            msg.push_str(", ");
+        }
+        first = false;
+        let _ = write!(&mut msg, "{}:bool={}", name.as_str(), val);
+    }
+    msg.push(']');
+    msg
+}
+
+fn seal_and_mint_bv_proof<'a>(
+    item_name: &str,
+    fact_desc: &str,
+    spec_desc: &str,
+    proof: ParamProof,
+    builder: &BvBuilder<'a>,
+    opts: BvOpts,
+    alloc: Alloc<'a>,
+) -> Result<(CertifiedParamProof<'a>, VerifiedArtifact<'a>), AString<'a>> {
+    match prove_bv(builder, opts, alloc) {
+        BvVerdict::Proved(lrat) => {
+            let effects = EffectManifest::pure_total();
+            let envelope = seal_bitvec_lrat(
+                item_name,
+                effects,
+                spec_desc.as_bytes(),
+                lrat.cnf_text.as_bytes(),
+                lrat.cnf_text.as_str(),
+                lrat.lrat_text.as_str(),
+                alloc,
+            );
+            let verified = verify_pcc_envelope(&envelope, &effects, alloc)?;
+            let wire_text = serialize_envelope(&envelope, alloc);
+            let env_hash = verified.envelope_blake3();
+            let fingerprint = u64::from_le_bytes([
+                env_hash[0],
+                env_hash[1],
+                env_hash[2],
+                env_hash[3],
+                env_hash[4],
+                env_hash[5],
+                env_hash[6],
+                env_hash[7],
+            ]);
+            let cert = ProofCertificate {
+                theorem_name: AString::from_str_in(item_name, alloc),
+                export_text: wire_text,
+                axioms: AVec::new_in(alloc),
+                proof_steps: verified.checked_steps(),
+                fuel_used: lrat.conflicts,
+                round_trip_verified: true,
+                fingerprint,
+            };
+            let certified = CertifiedParamProof {
+                proof,
+                cert,
+                pcc_envelope_blake3: Some(env_hash),
+            };
+            Ok((certified, verified))
+        }
+        BvVerdict::Refuted(cex) => Err(format_bv_counterexample(item_name, fact_desc, &cex, alloc)),
+        BvVerdict::BudgetExceeded { conflicts } => Err(format_in!(
+            alloc,
+            "bv-lrat budget exceeded while proving {fact_desc} for `{item_name}` after {conflicts} conflicts"
+        )),
+        BvVerdict::Refused { reason } => Err(format_in!(
+            alloc,
+            "bv-lrat refused {fact_desc} for `{item_name}`: {}",
+            reason.as_str()
+        )),
+    }
+}
+
+impl<'a> CertifiedParamProof<'a> {
+    /// Certifies that entry parameter `param_idx` of `func` is always non-zero under `func`'s
+    /// preconditions inside `KernelEnv`.
+    pub fn certify_non_zero(
+        func: &CicFn<'a>,
+        param_idx: usize,
+        opts: ProveOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, ProveVerdict<'a>> {
+        let Ok(idx_u32) = u32::try_from(param_idx) else {
+            return Err(ProveVerdict::Refused {
+                reason: AString::from_str_in("param_idx overflows u32", alloc),
+            });
+        };
+        match prove_param_refinement(func, idx_u32, ParamFactKind::NonZero, opts, alloc) {
+            ProveVerdict::Proved(cert) => Ok(Self {
+                proof: ParamProof { param_idx, non_zero: true, range: None, no_alias: false },
+                cert,
+                pcc_envelope_blake3: None,
+            }),
+            other => Err(other),
+        }
+    }
+
+    /// Certifies that entry parameter `param_idx` of `func` always lies in inclusive unsigned
+    /// range `[lo, hi]` under `func`'s preconditions inside `KernelEnv`.
+    pub fn certify_range(
+        func: &CicFn<'a>,
+        param_idx: usize,
+        lo: u64,
+        hi: u64,
+        opts: ProveOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, ProveVerdict<'a>> {
+        if lo > hi {
+            return Err(ProveVerdict::Refused {
+                reason: AString::from_str_in("invalid empty range lo > hi", alloc),
+            });
+        }
+        let Ok(idx_u32) = u32::try_from(param_idx) else {
+            return Err(ProveVerdict::Refused {
+                reason: AString::from_str_in("param_idx overflows u32", alloc),
+            });
+        };
+        match prove_param_refinement(func, idx_u32, ParamFactKind::InRange { lo, hi }, opts, alloc)
+        {
+            ProveVerdict::Proved(cert) => Ok(Self {
+                proof: ParamProof {
+                    param_idx,
+                    non_zero: false,
+                    range: Some((lo, hi)),
+                    no_alias: false,
+                },
+                cert,
+                pcc_envelope_blake3: None,
+            }),
+            other => Err(other),
+        }
+    }
+
+    /// Certifies that `param_bv` is always non-zero under `builder`'s bitvector assumptions
+    /// via exact 2's-complement Bitvector CDCL+LRAT and `BLAZE-PCC-V1` envelope auditing
+    /// (Rule 74: minted ONLY after `prove_bv` and `verify_pcc_envelope` return `Ok`).
+    pub fn certify_non_zero_from_bv(
+        item_name: &str,
+        param_idx: u32,
+        param_bv: BvId,
+        builder: &mut BvBuilder<'a>,
+        opts: BvOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<(Self, VerifiedArtifact<'a>), AString<'a>> {
+        let Ok(param_idx_usize) = usize::try_from(param_idx) else {
+            return Err(format_in!(
+                alloc,
+                "param_idx {param_idx} overflows usize for `{item_name}`"
+            ));
+        };
+        let width = builder.term_width(param_bv);
+        if width == 0 || width > 64 {
+            return Err(format_in!(
+                alloc,
+                "invalid bitvector width {width} for param {param_idx} of `{item_name}` (must be 1..=64)"
+            ));
+        }
+        let zero = builder.bv_const(0, width);
+        let goal = builder.cmp(BvCmp::Ne, param_bv, zero);
+        builder.set_goal(goal);
+
+        let fact_desc = format_in!(alloc, "param[{param_idx}]:bv{width} != 0");
+        let spec_desc = format_in!(
+            alloc,
+            "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=NonZero"
+        );
+        let proof = ParamProof {
+            param_idx: param_idx_usize,
+            non_zero: true,
+            range: None,
+            no_alias: false,
+        };
+        seal_and_mint_bv_proof(
+            item_name,
+            fact_desc.as_str(),
+            spec_desc.as_str(),
+            proof,
+            builder,
+            opts,
+            alloc,
+        )
+    }
+
+    /// Certifies that `param_bv` always lies in inclusive range `[lo, hi]` (`Sge`/`Sle` when
+    /// `signed`, `Uge`/`Ule` when `!signed` with `lo >= 0 && hi >= lo`) under `builder`'s
+    /// bitvector assumptions via exact 2's-complement Bitvector CDCL+LRAT and `BLAZE-PCC-V1`
+    /// envelope auditing (Rule 74: minted ONLY after `prove_bv` and `verify_pcc_envelope`
+    /// return `Ok`).
+    pub fn certify_range_from_bv(
+        item_name: &str,
+        param_idx: u32,
+        param_bv: BvId,
+        lo: i64,
+        hi: i64,
+        signed: bool,
+        builder: &mut BvBuilder<'a>,
+        opts: BvOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<(Self, VerifiedArtifact<'a>), AString<'a>> {
+        let Ok(param_idx_usize) = usize::try_from(param_idx) else {
+            return Err(format_in!(
+                alloc,
+                "param_idx {param_idx} overflows usize for `{item_name}`"
+            ));
+        };
+        if lo > hi {
+            return Err(format_in!(
+                alloc,
+                "invalid empty range {lo}..={hi} for param {param_idx} of `{item_name}`"
+            ));
+        }
+        let width = builder.term_width(param_bv);
+        if width == 0 || width > 64 {
+            return Err(format_in!(
+                alloc,
+                "invalid bitvector width {width} for param {param_idx} of `{item_name}` (must be 1..=64)"
+            ));
+        }
+
+        let mask = bv_width_mask(width);
+        let (lo_bits, hi_bits, cmp_ge, cmp_le, param_range) = if signed {
+            let (min_s, max_s) = bv_signed_bounds(width);
+            if lo < min_s || hi > max_s {
+                return Err(format_in!(
+                    alloc,
+                    "signed range {lo}..={hi} out of bv{width} bounds {min_s}..={max_s} for `{item_name}`"
+                ));
+            }
+            let lo_u = lo.cast_unsigned() & mask;
+            let hi_u = hi.cast_unsigned() & mask;
+            let unsigned_range = if lo >= 0 || hi < 0 { Some((lo_u, hi_u)) } else { None };
+            (lo_u, hi_u, BvCmp::Sge, BvCmp::Sle, unsigned_range)
+        } else {
+            let (Ok(lo_u), Ok(hi_u)) = (u64::try_from(lo), u64::try_from(hi)) else {
+                return Err(format_in!(
+                    alloc,
+                    "unsigned range {lo}..={hi} requires lo >= 0 and hi >= lo for `{item_name}`"
+                ));
+            };
+            if hi_u > mask {
+                return Err(format_in!(
+                    alloc,
+                    "unsigned range {lo_u}..={hi_u} exceeds bv{width} max {mask} for `{item_name}`"
+                ));
+            }
+            (lo_u, hi_u, BvCmp::Uge, BvCmp::Ule, Some((lo_u, hi_u)))
+        };
+
+        let lo_bv = builder.bv_const(lo_bits, width);
+        let hi_bv = builder.bv_const(hi_bits, width);
+        let ge = builder.cmp(cmp_ge, param_bv, lo_bv);
+        let le = builder.cmp(cmp_le, param_bv, hi_bv);
+        let goal = builder.pred_and(ge, le);
+        builder.set_goal(goal);
+
+        let sign_tag = if signed { "signed" } else { "unsigned" };
+        let fact_desc = format_in!(alloc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}");
+        let spec_desc = format_in!(
+            alloc,
+            "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=Range({sign_tag},{lo}..={hi})"
+        );
+        let proof = ParamProof {
+            param_idx: param_idx_usize,
+            non_zero: false,
+            range: param_range,
+            no_alias: false,
+        };
+        seal_and_mint_bv_proof(
+            item_name,
+            fact_desc.as_str(),
+            spec_desc.as_str(),
+            proof,
+            builder,
+            opts,
+            alloc,
+        )
+    }
+
+    /// Extracts the kernel-certified [`ParamProof`].
+    #[inline]
+    pub fn param_proof(&self) -> ParamProof {
+        self.proof
+    }
+
+    /// Returns the underlying `KernelEnv`-verified or `BLAZE-PCC-V1`-verified [`ProofCertificate`].
+    #[inline]
+    pub fn certificate(&self) -> &ProofCertificate<'a> {
+        &self.cert
+    }
+
+    /// Returns the `BLAZE-PCC-V1` cryptographic envelope BLAKE3 digest when this proof was minted
+    /// through the Bitvector LRAT + [`VerifiedArtifact`] gate.
+    #[inline]
+    pub fn pcc_envelope_blake3(&self) -> Option<[u8; 32]> {
+        self.pcc_envelope_blake3
+    }
+}
+
+/// Output of [`apply_certified_semantic_proofs`], pairing the optimized LIR with its symbolic
+/// translation validation certificate.
+#[derive(Debug)]
+pub struct CertifiedSemProofOutput<'a, A: Allocator> {
+    pub func: Func<A>,
+    pub stats: SemProofStats,
+    pub cert: LirCertOutcome<'a>,
+}
+
+/// Applies kernel-certified parameter proofs via [`apply_semantic_proofs`] and symbolically
+/// certifies the optimized LIR against `view` via [`cert_validate`].
+pub fn apply_certified_semantic_proofs<'a, A: Allocator + Copy>(
+    view: View<'_>,
+    proofs: &[CertifiedParamProof<'a>],
+    opts: CertValidateOpts,
+    lir_alloc: A,
+    cert_alloc: Alloc<'a>,
+) -> Result<CertifiedSemProofOutput<'a, A>, SimplifyError> {
+    let mut raw_proofs: Vec<ParamProof, A> = Vec::with_capacity_in(proofs.len(), lir_alloc);
+    for certified in proofs {
+        raw_proofs.push(certified.param_proof());
+    }
+    let out = apply_semantic_proofs(view, &raw_proofs, |_| false, lir_alloc)?;
+    let cert = cert_validate::certify_lir_equivalence_with_proofs(
+        "semproof",
+        view,
+        out.func.view(),
+        &raw_proofs,
+        opts,
+        cert_alloc,
+    );
+    Ok(CertifiedSemProofOutput { func: out.func, stats: out.stats, cert })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1459,5 +1857,458 @@ mod tests {
             let want_calls = if nv == 0 { 0 } else { 1 };
             assert_eq!(opt_bodies.calls.get(), want_calls, "hoisted loop must execute f(x) {want_calls} time(s)");
         }
+    }
+
+    #[test]
+    fn certified_non_zero_elides_zero_guard_only_after_kernel_proof() {
+        use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicFn, CicTy};
+        use blaze_cert::lean_kernel::DEFAULT_ALLOWED_AXIOMS;
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // 1. Negative control: without `requires x >= 1`, `KernelEnv` MUST refuse to mint `NonZero`.
+        let mut unconstrained = CicFn::new_in("unconstrained", CicTy::Uint(64), cert_alloc);
+        let up0 = unconstrained.add_param("x", CicTy::Uint(64));
+        let ux = unconstrained.push_expr(CicExpr::Param(up0));
+        unconstrained.set_body(ux);
+        let bad = CertifiedParamProof::certify_non_zero(
+            &unconstrained,
+            0,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(
+            matches!(bad, Err(ProveVerdict::Refuted(_))),
+            "unconstrained x must be refuted for NonZero, got {bad:?}"
+        );
+
+        // 2. Positive proof: `requires x >= 1 => NonZero(x)` verified by `KernelEnv`.
+        let mut constrained = CicFn::new_in("requires_ge_one", CicTy::Uint(64), cert_alloc);
+        let p0 = constrained.add_param("x", CicTy::Uint(64));
+        let x = constrained.push_expr(CicExpr::Param(p0));
+        let one = constrained.push_expr(CicExpr::UintLit(1));
+        let ge_one = constrained.push_expr(CicExpr::BinOp { op: CicBinOp::Ge, lhs: x, rhs: one });
+        constrained.add_requires(ge_one);
+        constrained.set_body(x);
+
+        let certified = CertifiedParamProof::certify_non_zero(
+            &constrained,
+            0,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("KernelEnv must prove requires x >= 1 => NonZero(x)");
+        assert!(certified.param_proof().non_zero);
+        assert!(certified.certificate().round_trip_verified);
+        for ax in certified.certificate().axioms.iter() {
+            assert!(
+                DEFAULT_ALLOWED_AXIOMS.contains(&ax.as_str()),
+                "rogue axiom `{ax}` in NonZero certificate"
+            );
+        }
+
+        // 3. Build LIR: `if nz == 0 { trap(1); } return 100 / nz;` and run certified `semproof`.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, trap_zero, body] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let nz = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let is_zero = b.icmp(IntCond::Eq, nz, z);
+        b.br(Flags::NONE, is_zero, (trap_zero, &[]), (body, &[]));
+        b.begin(trap_zero);
+        b.trap(1);
+        b.begin(body);
+        let k100 = b.iconst(Ty::I64, 100);
+        let q = b.binary(Op::Udiv, Flags::NONE, k100, nz);
+        b.ret(&[q]);
+        let func = b.finish_checked().unwrap();
+
+        let out = apply_certified_semantic_proofs(
+            func.view(),
+            &[certified],
+            CertValidateOpts::default_fast(),
+            TestHeap,
+            cert_alloc,
+        )
+        .unwrap();
+
+        assert_eq!(out.stats.nonzero_guards_elided, 1, "certified NonZero guard must be elided");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),
+            "explicit zero-guard Op::Trap must be eliminated"
+        );
+        match &out.cert {
+            LirCertOutcome::Certified(cert) => {
+                assert!(cert.round_trip_verified, "fresh-kernel .export round-trip must pass");
+                assert!(!cert.export_text.is_empty());
+            }
+            other => panic!("expected certified semproof equivalence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn certified_range_elides_bounds_check_and_rejects_tighter_range() {
+        use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicFn, CicTy};
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // Function with `requires tag <= 3`.
+        let mut cic = CicFn::new_in("tag_le_3", CicTy::Uint(64), cert_alloc);
+        let p0 = cic.add_param("tag", CicTy::Uint(64));
+        let tag = cic.push_expr(CicExpr::Param(p0));
+        let three = cic.push_expr(CicExpr::UintLit(3));
+        let le_three = cic.push_expr(CicExpr::BinOp { op: CicBinOp::Le, lhs: tag, rhs: three });
+        cic.add_requires(le_three);
+        cic.set_body(tag);
+
+        // Negative control: `InRange { lo: 0, hi: 2 }` fails on `tag = 3`.
+        let bad = CertifiedParamProof::certify_range(
+            &cic,
+            0,
+            0,
+            2,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(
+            matches!(bad, Err(ProveVerdict::Refuted(_))),
+            "tag <= 3 must refute InRange(0..=2), got {bad:?}"
+        );
+
+        // Positive proof: `InRange { lo: 0, hi: 3 }`.
+        let certified = CertifiedParamProof::certify_range(
+            &cic,
+            0,
+            0,
+            3,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("KernelEnv must prove requires tag <= 3 => InRange(0..=3)");
+        assert_eq!(certified.param_proof().range, Some((0, 3)));
+
+        // Build LIR: `if tag > 3 { unreachable; } return tag + 1;`
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, oob_blk, ok_blk] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let t = b.param(Ty::I64);
+        let k3 = b.iconst(Ty::I64, 3);
+        let oob = b.icmp(IntCond::Ugt, t, k3);
+        b.br(Flags::NONE, oob, (oob_blk, &[]), (ok_blk, &[]));
+        b.begin(oob_blk);
+        b.unreachable();
+        b.begin(ok_blk);
+        let k1 = b.iconst(Ty::I64, 1);
+        let res = b.binary(Op::Add, Flags::NONE, t, k1);
+        b.ret(&[res]);
+        let func = b.finish_checked().unwrap();
+
+        let out = apply_certified_semantic_proofs(
+            func.view(),
+            &[certified],
+            CertValidateOpts::default_fast(),
+            TestHeap,
+            cert_alloc,
+        )
+        .unwrap();
+
+        assert_eq!(out.stats.range_checks_elided, 1, "certified range check must be elided");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Unreachable),
+            "dead OOB unreachable block must be eliminated"
+        );
+        assert!(
+            out.cert.is_certified(),
+            "certified range optimization must be symbolically verified, got {:?}",
+            out.cert
+        );
+    }
+
+    #[test]
+    fn bv_lrat_certifies_bitmask_non_zero_and_feeds_semproof() {
+        use blaze_cert::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvOpts};
+        use blaze_cert::pcc::{CertKind, EffectManifest};
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // Precondition: `(x & 1) == 1` on `u32` (odd number => guaranteed non-zero).
+        let mut bv = BvBuilder::new_in(cert_alloc);
+        let x = bv.add_bv_var("x", 32);
+        let one = bv.bv_const(1, 32);
+        let lsb = bv.bv_bin(BvBinOp::BitAnd, x, one);
+        let is_odd = bv.cmp(BvCmp::Eq, lsb, one);
+        bv.add_assume(is_odd);
+
+        let (certified, verified) = CertifiedParamProof::certify_non_zero_from_bv(
+            "odd_u32_nonzero",
+            0,
+            x,
+            &mut bv,
+            BvOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("BV-LRAT + BLAZE-PCC-V1 must certify `(x & 1) == 1 => x != 0`");
+
+        assert_eq!(verified.item(), "odd_u32_nonzero");
+        assert_eq!(verified.kind(), CertKind::BitVecLrat);
+        assert_eq!(verified.effects(), EffectManifest::pure_total());
+        assert!(verified.checked_steps() > 0, "LRAT TCB checker must check proof steps");
+        assert!(certified.param_proof().non_zero);
+        assert_eq!(certified.param_proof().param_idx, 0);
+        assert!(certified.certificate().round_trip_verified);
+        assert!(certified.certificate().axioms.is_empty());
+        assert_eq!(certified.pcc_envelope_blake3(), Some(verified.envelope_blake3()));
+
+        // Build LIR: `if x == 0 { trap(1); } return 100 / x;` on `i32` and feed LRAT proof token.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let [entry, trap_zero, body] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let px = b.param(Ty::I32);
+        let z = b.iconst(Ty::I32, 0);
+        let is_zero = b.icmp(IntCond::Eq, px, z);
+        b.br(Flags::NONE, is_zero, (trap_zero, &[]), (body, &[]));
+        b.begin(trap_zero);
+        b.trap(1);
+        b.begin(body);
+        let k100 = b.iconst(Ty::I32, 100);
+        let q = b.binary(Op::Udiv, Flags::NONE, k100, px);
+        b.ret(&[q]);
+        let func = b.finish_checked().unwrap();
+
+        let out = apply_certified_semantic_proofs(
+            func.view(),
+            &[certified],
+            CertValidateOpts::default_fast(),
+            TestHeap,
+            cert_alloc,
+        )
+        .unwrap();
+
+        assert_eq!(out.stats.nonzero_guards_elided, 1, "BV-LRAT NonZero guard must be elided");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),
+            "div-by-zero Op::Trap must be deleted using BV-LRAT proof"
+        );
+        assert!(
+            out.cert.is_certified(),
+            "semproof rewrite consuming BV-LRAT NonZero proof must certify, got {:?}",
+            out.cert
+        );
+
+        for &odd_v in &[1u128, 3, 5, 7, 99, 101] {
+            let Outcome::Returned(orig) =
+                eval::run_in(func.view(), &[Val::Int(odd_v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("orig did not return for x={odd_v}");
+            };
+            let Outcome::Returned(opt) =
+                eval::run_in(ov, &[Val::Int(odd_v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("opt did not return for x={odd_v}");
+            };
+            assert_eq!(orig, opt, "mismatch for odd x={odd_v}");
+        }
+    }
+
+    #[test]
+    fn bv_lrat_rejects_false_non_zero_and_certifies_exact_range() {
+        use blaze_cert::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvOpts};
+        use blaze_cert::pcc::{CertKind, EffectManifest};
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // 1. Negative control: `(x & 1) == 0` (even) allows `x == 0`, so NonZero MUST be rejected.
+        let mut bv_even = BvBuilder::new_in(cert_alloc);
+        let xe = bv_even.add_bv_var("x", 32);
+        let one_e = bv_even.bv_const(1, 32);
+        let zero_e = bv_even.bv_const(0, 32);
+        let lsb_e = bv_even.bv_bin(BvBinOp::BitAnd, xe, one_e);
+        let is_even = bv_even.cmp(BvCmp::Eq, lsb_e, zero_e);
+        bv_even.add_assume(is_even);
+
+        let false_nz = CertifiedParamProof::certify_non_zero_from_bv(
+            "even_u32_not_nonzero",
+            0,
+            xe,
+            &mut bv_even,
+            BvOpts::default_fast(),
+            cert_alloc,
+        );
+        let err = false_nz.expect_err("even precondition `(x & 1) == 0` must reject NonZero");
+        assert!(
+            err.as_str().contains("refuted") && err.as_str().contains("x:bv32=0"),
+            "expected counterexample x:bv32=0 in error, got `{}`",
+            err.as_str()
+        );
+
+        // 2. Range negative controls: tighter range `10..=199` and invalid negative unsigned bound.
+        let mut bv_tight = BvBuilder::new_in(cert_alloc);
+        let xt = bv_tight.add_bv_var("x", 32);
+        let t10 = bv_tight.bv_const(10, 32);
+        let t200 = bv_tight.bv_const(200, 32);
+        let t_ge = bv_tight.cmp(BvCmp::Uge, xt, t10);
+        let t_le = bv_tight.cmp(BvCmp::Ule, xt, t200);
+        let t_in = bv_tight.pred_and(t_ge, t_le);
+        bv_tight.add_assume(t_in);
+        let bad_tight = CertifiedParamProof::certify_range_from_bv(
+            "u32_range_too_tight",
+            0,
+            xt,
+            10,
+            199,
+            false,
+            &mut bv_tight,
+            BvOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(bad_tight.is_err(), "10..=200 must reject tighter range 10..=199");
+
+        let bad_neg = CertifiedParamProof::certify_range_from_bv(
+            "u32_range_neg_lo",
+            0,
+            xt,
+            -1,
+            200,
+            false,
+            &mut bv_tight,
+            BvOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(bad_neg.is_err(), "unsigned range must reject lo < 0");
+
+        // 3. Exact unsigned range proof: `x >= 10 && x <= 200` on `u32`.
+        let mut bv_range = BvBuilder::new_in(cert_alloc);
+        let xr = bv_range.add_bv_var("x", 32);
+        let k10 = bv_range.bv_const(10, 32);
+        let k200 = bv_range.bv_const(200, 32);
+        let ge10 = bv_range.cmp(BvCmp::Uge, xr, k10);
+        let le200 = bv_range.cmp(BvCmp::Ule, xr, k200);
+        let in_bounds = bv_range.pred_and(ge10, le200);
+        bv_range.add_assume(in_bounds);
+
+        let (certified, verified) = CertifiedParamProof::certify_range_from_bv(
+            "u32_range_10_200",
+            0,
+            xr,
+            10,
+            200,
+            false,
+            &mut bv_range,
+            BvOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("BV-LRAT + BLAZE-PCC-V1 must certify `10 <= x <= 200`");
+
+        assert_eq!(verified.item(), "u32_range_10_200");
+        assert_eq!(verified.kind(), CertKind::BitVecLrat);
+        assert_eq!(verified.effects(), EffectManifest::pure_total());
+        assert!(verified.checked_steps() > 0, "LRAT TCB checker must check proof steps");
+        assert_eq!(certified.param_proof().range, Some((10, 200)));
+        assert_eq!(certified.pcc_envelope_blake3(), Some(verified.envelope_blake3()));
+
+        // Feed the LRAT-minted range token into `apply_certified_semantic_proofs` on `i32` LIR:
+        //   if x < 10 { unreachable; }
+        //   if x > 200 { unreachable; }
+        //   return x + 1;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let [entry, lo_oob, check_hi, hi_oob, ok_blk] =
+            [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let px = b.param(Ty::I32);
+        let c10 = b.iconst(Ty::I32, 10);
+        let below = b.icmp(IntCond::Ult, px, c10);
+        b.br(Flags::NONE, below, (lo_oob, &[]), (check_hi, &[]));
+        b.begin(lo_oob);
+        b.unreachable();
+        b.begin(check_hi);
+        let c200 = b.iconst(Ty::I32, 200);
+        let above = b.icmp(IntCond::Ugt, px, c200);
+        b.br(Flags::NONE, above, (hi_oob, &[]), (ok_blk, &[]));
+        b.begin(hi_oob);
+        b.unreachable();
+        b.begin(ok_blk);
+        let c1 = b.iconst(Ty::I32, 1);
+        let res = b.binary(Op::Add, Flags::NONE, px, c1);
+        b.ret(&[res]);
+        let func = b.finish_checked().unwrap();
+
+        let out = apply_certified_semantic_proofs(
+            func.view(),
+            &[certified],
+            CertValidateOpts::default_fast(),
+            TestHeap,
+            cert_alloc,
+        )
+        .unwrap();
+
+        assert_eq!(out.stats.range_checks_elided, 2, "both lower and upper bounds checks must elide");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Unreachable),
+            "dead OOB unreachable blocks must be eliminated"
+        );
+        assert!(
+            out.cert.is_certified(),
+            "semproof rewrite consuming BV-LRAT range proof must certify, got {:?}",
+            out.cert
+        );
+
+        for &v in &[10u128, 42, 100, 200] {
+            let Outcome::Returned(orig) =
+                eval::run_in(func.view(), &[Val::Int(v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("orig did not return for x={v}");
+            };
+            let Outcome::Returned(opt) =
+                eval::run_in(ov, &[Val::Int(v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("opt did not return for x={v}");
+            };
+            assert_eq!(orig, opt, "mismatch for in-range x={v}");
+        }
+
+        // 4. Signed range proof: `x >= 1 && x <= 100` using signed 2's-complement predicates.
+        let mut bv_signed = BvBuilder::new_in(cert_alloc);
+        let xs = bv_signed.add_bv_var("x", 32);
+        let s1 = bv_signed.bv_const(1, 32);
+        let s100 = bv_signed.bv_const(100, 32);
+        let sge = bv_signed.cmp(BvCmp::Sge, xs, s1);
+        let sle = bv_signed.cmp(BvCmp::Sle, xs, s100);
+        let s_in = bv_signed.pred_and(sge, sle);
+        bv_signed.add_assume(s_in);
+
+        let (cert_s, ver_s) = CertifiedParamProof::certify_range_from_bv(
+            "i32_signed_range_1_100",
+            0,
+            xs,
+            1,
+            100,
+            true,
+            &mut bv_signed,
+            BvOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("BV-LRAT + BLAZE-PCC-V1 must certify signed `1 <= x <= 100`");
+        assert!(ver_s.checked_steps() > 0);
+        assert_eq!(cert_s.param_proof().range, Some((1, 100)));
     }
 }

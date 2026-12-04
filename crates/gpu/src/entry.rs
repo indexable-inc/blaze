@@ -102,6 +102,8 @@ pub enum Kind {
     Storage { stride: u32 },
     /// A sampled 2D texture of four floats (`Texture2D<float4>`).
     Texture2d,
+    /// A write-only 2D storage texture of four floats (`texture2d<float, access::write>` / `texture_storage_2d`).
+    Texture2dWrite,
     /// A sampler (`SamplerState`).
     Sampler,
     /// The thread's identity, into a kernel (`SV_DispatchThreadID`, `SV_GroupThreadID`,
@@ -265,6 +267,9 @@ pub const fn check(e: &EntryDesc) {
             (Stage::Vertex | Stage::Fragment, Kind::RawOut { .. }) => {
                 panic!("only a kernel (#[gpu::kernel]) writes a RawOut: a graphics stage's writes are its outputs")
             }
+            (Stage::Vertex | Stage::Fragment, Kind::Texture2dWrite) => {
+                panic!("only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs")
+            }
             _ => {}
         }
         i += 1;
@@ -331,7 +336,7 @@ pub const fn layout<const N: usize>(names: [&'static str; N], kinds: [Kind; N]) 
                 assert!(buffers <= MAX_BUFFERS, "an entry point binds more buffers than Metal's 31");
                 Slot { table: Table::Buffer, index: buffers - 1 }
             }
-            Kind::Texture2d => {
+            Kind::Texture2d | Kind::Texture2dWrite => {
                 textures += 1;
                 assert!(textures <= MAX_TEXTURES, "an entry point binds more textures than Metal's 31");
                 Slot { table: Table::Texture, index: textures - 1 }
@@ -918,6 +923,77 @@ pub const fn mip_chain_texels(width: u32, height: u32, mip_levels: u32) -> usize
 
 impl Param for &Texture2d {
     const KIND: Kind = Kind::Texture2d;
+}
+
+/// A writable 2D RGBA32F storage texture (`texture2d<float, access::write>` in Metal,
+/// `texture_storage_2d<rgba8unorm, write>` in WGSL).
+///
+/// Compute kernels write directly into swapchain drawables or offscreen textures via
+/// [`Texture2dWrite::store`] with zero intermediate blit pass.
+pub struct Texture2dWrite {
+    width: u32,
+    height: u32,
+    ptr: *mut Vec4,
+    len: usize,
+}
+
+/// Lifetime-bound host handle owning a mutable slice-backed [`Texture2dWrite`].
+pub struct HostTexture2dWrite<'a> {
+    inner: Texture2dWrite,
+    _borrow: PhantomData<&'a mut [Vec4]>,
+}
+
+// SAFETY: `HostTexture2dWrite` uniquely borrows `&'a mut [Vec4]` for host CPU execution.
+unsafe impl Send for HostTexture2dWrite<'_> {}
+// SAFETY: Compute threads write disjoint pixel coordinates; `Texture2dWrite::store` bounds-checks.
+unsafe impl Sync for HostTexture2dWrite<'_> {}
+
+impl Deref for HostTexture2dWrite<'_> {
+    type Target = Texture2dWrite;
+    #[inline]
+    fn deref(&self) -> &Texture2dWrite {
+        &self.inner
+    }
+}
+
+impl Texture2dWrite {
+    /// Constructs a host writable 2D texture over a caller-owned row-major `pixels` slice.
+    pub fn from_rgba32f_mut(width: u32, height: u32, pixels: &mut [Vec4]) -> HostTexture2dWrite<'_> {
+        let needed = (width as usize).saturating_mul(height as usize);
+        assert!(width > 0 && height > 0, "Texture2dWrite dimensions must be non-zero");
+        assert!(
+            pixels.len() >= needed,
+            "Texture2dWrite pixel slice too small: need {needed} texels, got {}",
+            pixels.len()
+        );
+        HostTexture2dWrite {
+            inner: Texture2dWrite {
+                width,
+                height,
+                ptr: pixels.as_mut_ptr(),
+                len: needed,
+            },
+            _borrow: PhantomData,
+        }
+    }
+
+    /// Writes `color` to pixel coordinate `coord` (bounds-checked no-op if out of bounds).
+    /// Lowers to `tex.write(color, coord)` in MSL and `textureStore(tex, coord, color)` in WGSL.
+    #[inline]
+    pub fn store(&self, coord: UVec2, color: Vec4) {
+        if coord.x < self.width && coord.y < self.height {
+            let idx = (coord.y as usize) * (self.width as usize) + (coord.x as usize);
+            if idx < self.len {
+                // SAFETY: `idx < self.len` and `self.ptr` points to a live mutable slice of `self.len` `Vec4`s;
+                // compute invocations write disjoint pixel coordinates.
+                unsafe { self.ptr.add(idx).write(color) };
+            }
+        }
+    }
+}
+
+impl Param for &Texture2dWrite {
+    const KIND: Kind = Kind::Texture2dWrite;
 }
 
 impl Param for &Sampler {

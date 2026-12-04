@@ -61,3 +61,68 @@ fn out_ref_types_and_exprs_parse_without_breaking_out_ident() {
         assert!(!tree.iter().any(|it| it.starts_with("OUT_KW")), "{plain}: {tree:#?}");
     }
 }
+
+/// Inline `where <expr>` refinements on parameters and named return types parse into
+/// `SPEC_CLAUSE` nodes with zero parse errors.
+#[test]
+fn inline_param_and_return_refinement_predicates() {
+    let text = "fn half(x: u32 where x % 2 == 0) -> (r: u32 where r * 2 == x) { x / 2 }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+    assert_eq!(
+        tree.iter().filter(|it| it.as_str() == "SPEC_CLAUSE").count(),
+        2,
+        "expected one SPEC_CLAUSE on the param and one on the named return: {tree:#?}"
+    );
+    assert!(
+        has_run(&tree, &["SPEC_CLAUSE", "WHERE_KW \"where\"", "WHITESPACE \" \"", "BIN_EXPR"]),
+        "{tree:#?}"
+    );
+}
+
+/// `T is where <expr>` parses inside `PATTERN_TYPE` in type aliases and parameter types.
+#[test]
+fn bare_pattern_type_where_predicate() {
+    for text in [
+        "type NonZero = u32 is where self != 0;",
+        "type Even = u32 is where self % 2 == 0;",
+        "fn f(x: u32 is where x != 0) {}",
+    ] {
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+        assert!(tree.iter().any(|it| it == "PATTERN_TYPE"), "{text}: {tree:#?}");
+        assert!(
+            has_run(
+                &tree,
+                &["IS_KW \"is\"", "WHITESPACE \" \"", "WHERE_KW \"where\"", "WHITESPACE \" \""]
+            ),
+            "{text}: {tree:#?}"
+        );
+    }
+}
+
+/// Multiple comma-separated refined parameters and a refined named return type parse cleanly.
+#[test]
+fn multiple_refined_params_and_named_return() {
+    let text =
+        "fn safe_add(a: u32 where a < 100, b: u32 where b < 100) -> (r: u32 where r == a + b) { a + b }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+    assert_eq!(
+        tree.iter().filter(|it| it.as_str() == "SPEC_CLAUSE").count(),
+        3,
+        "expected 3 SPEC_CLAUSE nodes (two params + return): {tree:#?}"
+    );
+}
+
+/// Standard Rust generic `where` clauses after a return type are unaffected by inline
+/// refinement predicates (no `SPEC_CLAUSE`, no `PATTERN_TYPE`, normal `WHERE_CLAUSE`).
+#[test]
+fn generic_fn_where_clause_remains_unambiguous() {
+    let text = "fn generic<T>(x: T) -> T where T: Copy { x }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+    assert!(tree.iter().any(|it| it == "WHERE_CLAUSE"), "{tree:#?}");
+    assert!(!tree.iter().any(|it| it == "SPEC_CLAUSE"), "{tree:#?}");
+    assert!(!tree.iter().any(|it| it == "PATTERN_TYPE"), "{tree:#?}");
+}
