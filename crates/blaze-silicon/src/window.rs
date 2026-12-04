@@ -90,7 +90,7 @@ const NS_BACKING_STORE_BUFFERED: usize = 2;
 #[cfg(target_os = "macos")]
 const NS_EVENT_MASK_ANY: u64 = u64::MAX;
 
-/// Relevant `NSEventType` values from `<AppKit/NSEvent.h>`.
+/// Relevant `NSEventType` and `NSEventModifierFlags` values from `<AppKit/NSEvent.h>`.
 #[cfg(target_os = "macos")]
 const NS_EVENT_LEFT_MOUSE_DOWN: usize = 1;
 #[cfg(target_os = "macos")]
@@ -100,7 +100,107 @@ const NS_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
 #[cfg(target_os = "macos")]
 const NS_EVENT_KEY_DOWN: usize = 10;
 #[cfg(target_os = "macos")]
+const NS_EVENT_KEY_UP: usize = 11;
+#[cfg(target_os = "macos")]
+const NS_EVENT_FLAGS_CHANGED: usize = 12;
+#[cfg(target_os = "macos")]
 const NS_EVENT_SCROLL_WHEEL: usize = 22;
+#[cfg(target_os = "macos")]
+const NS_EVENT_MODIFIER_FLAG_SHIFT: usize = 1usize << 17;
+
+/// macOS virtual key codes from `<HIToolbox/Events.h>`.
+#[cfg(target_os = "macos")]
+const VK_A: u16 = 0;
+#[cfg(target_os = "macos")]
+const VK_S: u16 = 1;
+#[cfg(target_os = "macos")]
+const VK_D: u16 = 2;
+#[cfg(target_os = "macos")]
+const VK_H: u16 = 4;
+#[cfg(target_os = "macos")]
+const VK_G: u16 = 5;
+#[cfg(target_os = "macos")]
+const VK_X: u16 = 7;
+#[cfg(target_os = "macos")]
+const VK_C: u16 = 8;
+#[cfg(target_os = "macos")]
+const VK_V: u16 = 9;
+#[cfg(target_os = "macos")]
+const VK_Q: u16 = 12;
+#[cfg(target_os = "macos")]
+const VK_W: u16 = 13;
+#[cfg(target_os = "macos")]
+const VK_E: u16 = 14;
+#[cfg(target_os = "macos")]
+const VK_R: u16 = 15;
+#[cfg(target_os = "macos")]
+const VK_T: u16 = 17;
+#[cfg(target_os = "macos")]
+const VK_1: u16 = 18;
+#[cfg(target_os = "macos")]
+const VK_2: u16 = 19;
+#[cfg(target_os = "macos")]
+const VK_4: u16 = 21;
+#[cfg(target_os = "macos")]
+const VK_O: u16 = 31;
+#[cfg(target_os = "macos")]
+const VK_L: u16 = 37;
+#[cfg(target_os = "macos")]
+const VK_SPACE: u16 = 49;
+#[cfg(target_os = "macos")]
+const VK_ESCAPE: u16 = 53;
+#[cfg(target_os = "macos")]
+const VK_LEFT: u16 = 123;
+#[cfg(target_os = "macos")]
+const VK_RIGHT: u16 = 124;
+#[cfg(target_os = "macos")]
+const VK_DOWN: u16 = 125;
+#[cfg(target_os = "macos")]
+const VK_UP: u16 = 126;
+
+/// Physical held-key bitmask flags tracked across frames in [`LiveMetalWindow`].
+#[cfg(target_os = "macos")]
+const HELD_KEY_W: u32 = 1 << 0;
+#[cfg(target_os = "macos")]
+const HELD_KEY_S: u32 = 1 << 1;
+#[cfg(target_os = "macos")]
+const HELD_KEY_A: u32 = 1 << 2;
+#[cfg(target_os = "macos")]
+const HELD_KEY_D: u32 = 1 << 3;
+#[cfg(target_os = "macos")]
+const HELD_KEY_E: u32 = 1 << 4;
+#[cfg(target_os = "macos")]
+const HELD_KEY_C: u32 = 1 << 5;
+#[cfg(target_os = "macos")]
+const HELD_KEY_SPACE: u32 = 1 << 6;
+#[cfg(target_os = "macos")]
+const HELD_KEY_UP: u32 = 1 << 7;
+#[cfg(target_os = "macos")]
+const HELD_KEY_DOWN: u32 = 1 << 8;
+#[cfg(target_os = "macos")]
+const HELD_KEY_LEFT: u32 = 1 << 9;
+#[cfg(target_os = "macos")]
+const HELD_KEY_RIGHT: u32 = 1 << 10;
+
+/// Maps a macOS virtual key code to its `LiveMetalWindow::held_keys` bit (or `0` if untracked).
+#[cfg(target_os = "macos")]
+#[inline]
+const fn held_key_bit(kc: u16) -> u32 {
+    match kc {
+        VK_W => HELD_KEY_W,
+        VK_S => HELD_KEY_S,
+        VK_A => HELD_KEY_A,
+        VK_D => HELD_KEY_D,
+        VK_E => HELD_KEY_E,
+        VK_C => HELD_KEY_C,
+        VK_SPACE => HELD_KEY_SPACE,
+        VK_UP => HELD_KEY_UP,
+        VK_DOWN => HELD_KEY_DOWN,
+        VK_LEFT => HELD_KEY_LEFT,
+        VK_RIGHT => HELD_KEY_RIGHT,
+        _ => 0,
+    }
+}
 
 /// AAPCS64 scalar-flattened `objc_msgSend` for `initWithContentRect:styleMask:backing:defer:`.
 ///
@@ -166,6 +266,30 @@ pub struct WindowInputState {
     pub drawable_width: u32,
     /// Current drawable pixel height (updated automatically on live window resize).
     pub drawable_height: u32,
+    /// True while `W` or `Up` arrow is held (smooth 120 Hz forward movement).
+    pub move_fwd: bool,
+    /// True while `S` or `Down` arrow is held (smooth 120 Hz backward movement).
+    pub move_back: bool,
+    /// True while `A` or `Left` arrow is held (smooth 120 Hz strafe left).
+    pub move_left: bool,
+    /// True while `D` or `Right` arrow is held (smooth 120 Hz strafe right).
+    pub move_right: bool,
+    /// True while `Space` or `E` is held (smooth 120 Hz vertical ascend).
+    pub move_up: bool,
+    /// True while `C` is held (smooth 120 Hz vertical descend).
+    pub move_down: bool,
+    /// True while `Shift` modifier is held (movement speed boost).
+    pub boost_held: bool,
+    /// True on initial non-repeat `Space` key-down (edge-triggered jump).
+    pub jump_pressed: bool,
+    /// True on initial non-repeat `G` (`keyCode == 5`) key-down (toggle ground/fly mode).
+    pub toggle_ground_mode: bool,
+    /// True on initial non-repeat `L` (`keyCode == 37`) key-down (toggle lens/FOV).
+    pub toggle_lens: bool,
+    /// True on initial non-repeat `T` (`keyCode == 17`) key-down (cycle time of day).
+    pub cycle_time_of_day: bool,
+    /// True on initial non-repeat `X` (`keyCode == 7`) key-down (toggle X-ray view).
+    pub toggle_xray: bool,
 }
 
 /// GPU timing reported for the previously completed swapchain frame (pipelined, zero CPU stall).
@@ -190,6 +314,10 @@ pub struct LiveMetalWindow {
     ring_cursor: usize,
     #[cfg(target_os = "macos")]
     left_down: bool,
+    #[cfg(target_os = "macos")]
+    held_keys: u32,
+    #[cfg(target_os = "macos")]
+    shift_held: bool,
     color_mode: WindowColorMode,
     width_px: u32,
     height_px: u32,
@@ -419,6 +547,8 @@ impl LiveMetalWindow {
             in_flight: [core::ptr::null_mut(); FRAME_RING_LEN],
             ring_cursor: 0,
             left_down: false,
+            held_keys: 0,
+            shift_held: false,
             color_mode: mode,
             width_px,
             height_px,
@@ -569,28 +699,64 @@ impl LiveMetalWindow {
                 NS_EVENT_KEY_DOWN => {
                     // SAFETY: `-keyCode` returns macOS virtual key code (`u16`).
                     let kc: u16 = unsafe { msg0(event, sel(c"keyCode")) };
-                    match kc {
-                        53 | 12 => input.should_close = true, // Esc (53) or Q (12)
-                        49 => input.toggle_pause = true,      // Space
-                        15 => input.reset_camera = true,      // R
-                        2 => input.toggle_diff_mode = true,   // D (`kVK_ANSI_D = 0x02`)
-                        9 => input.toggle_denoise = true,     // V (`kVK_ANSI_V = 0x09`)
-                        4 => input.toggle_hdr_boost = true,   // H (`kVK_ANSI_H = 0x04`)
-                        31 => input.toggle_optimize = true,   // O (`kVK_ANSI_O = 0x1F`)
-                        18 => input.requested_spp = 1,        // 1
-                        19 => input.requested_spp = 2,        // 2
-                        21 => input.requested_spp = 4,        // 4
-                        _ => {}
+                    // SAFETY: `-isARepeat` returns `BOOL` (`u8`: `0` on initial press, non-zero on auto-repeat).
+                    let is_repeat: u8 = unsafe { msg0(event, sel(c"isARepeat")) };
+                    // SAFETY: `-modifierFlags` returns `NSEventModifierFlags` (`NSUInteger` / `usize`).
+                    let flags: usize = unsafe { msg0(event, sel(c"modifierFlags")) };
+                    self.shift_held = (flags & NS_EVENT_MODIFIER_FLAG_SHIFT) != 0;
+                    self.held_keys |= held_key_bit(kc);
+                    if is_repeat == 0 {
+                        match kc {
+                            VK_ESCAPE | VK_Q => input.should_close = true,
+                            VK_SPACE => {
+                                input.toggle_pause = true;
+                                input.jump_pressed = true;
+                            }
+                            VK_R => input.reset_camera = true,
+                            VK_D => input.toggle_diff_mode = true,
+                            VK_V => input.toggle_denoise = true,
+                            VK_H => input.toggle_hdr_boost = true,
+                            VK_O => input.toggle_optimize = true,
+                            VK_G => input.toggle_ground_mode = true,
+                            VK_L => input.toggle_lens = true,
+                            VK_T => input.cycle_time_of_day = true,
+                            VK_X => input.toggle_xray = true,
+                            VK_1 => input.requested_spp = 1,
+                            VK_2 => input.requested_spp = 2,
+                            VK_4 => input.requested_spp = 4,
+                            _ => {}
+                        }
                     }
+                }
+                NS_EVENT_KEY_UP => {
+                    // SAFETY: `-keyCode` returns macOS virtual key code (`u16`).
+                    let kc: u16 = unsafe { msg0(event, sel(c"keyCode")) };
+                    // SAFETY: `-modifierFlags` returns `NSEventModifierFlags` (`NSUInteger` / `usize`).
+                    let flags: usize = unsafe { msg0(event, sel(c"modifierFlags")) };
+                    self.shift_held = (flags & NS_EVENT_MODIFIER_FLAG_SHIFT) != 0;
+                    self.held_keys &= !held_key_bit(kc);
+                }
+                NS_EVENT_FLAGS_CHANGED => {
+                    // SAFETY: `-modifierFlags` returns `NSEventModifierFlags` (`NSUInteger` / `usize`).
+                    let flags: usize = unsafe { msg0(event, sel(c"modifierFlags")) };
+                    self.shift_held = (flags & NS_EVENT_MODIFIER_FLAG_SHIFT) != 0;
                 }
                 _ => {}
             }
-            // Forward non-key events so macOS window dragging, resizing, and close button work.
-            if etype != NS_EVENT_KEY_DOWN {
+            // Forward non-key events so macOS window dragging, resizing, and close button work,
+            // while swallowing key-down/key-up so macOS never plays the system alert beep on WASD.
+            if etype != NS_EVENT_KEY_DOWN && etype != NS_EVENT_KEY_UP {
                 // SAFETY: Forwarding event to `NSApplication::sendEvent:`.
                 unsafe { msg1::<Id, ()>(self.app, sel(c"sendEvent:"), event) };
             }
         }
+        input.move_fwd = (self.held_keys & (HELD_KEY_W | HELD_KEY_UP)) != 0;
+        input.move_back = (self.held_keys & (HELD_KEY_S | HELD_KEY_DOWN)) != 0;
+        input.move_left = (self.held_keys & (HELD_KEY_A | HELD_KEY_LEFT)) != 0;
+        input.move_right = (self.held_keys & (HELD_KEY_D | HELD_KEY_RIGHT)) != 0;
+        input.move_up = (self.held_keys & (HELD_KEY_SPACE | HELD_KEY_E)) != 0;
+        input.move_down = (self.held_keys & HELD_KEY_C) != 0;
+        input.boost_held = self.shift_held;
         input
     }
 

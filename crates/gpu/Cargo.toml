@@ -22,6 +22,10 @@ path = "examples/silicon_bench.rs"
 name = "rt_120hz_live"
 path = "examples/rt_120hz_live.rs"
 
+[[bin]]
+name = "genesis_120hz"
+path = "examples/genesis_120hz.rs"
+
 [dependencies]
 blaze-cir.workspace = true
 blaze-hw-probe.workspace = true

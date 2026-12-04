@@ -373,6 +373,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cert"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-int",
+ "blaze-own",
+ "blaze-solve",
+]
+
+[[package]]
 name = "blaze-check"
 version = "0.0.0"
 dependencies = [
@@ -720,6 +730,8 @@ dependencies = [
 name = "blaze-lir"
 version = "0.0.0"
 dependencies = [
+ "blaze-blake3",
+ "blaze-cert",
  "blaze-format",
  "blaze-hash",
  "blaze-hex",
@@ -1035,6 +1047,14 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-solve"
+version = "0.0.0"
+dependencies = [
+ "blaze-hash",
+ "blaze-own",
 ]
 
 [[package]]
