@@ -72,10 +72,11 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `blaze::mut_for_uniq_borrow`, `blaze::parallel_vecs`, `blaze::cost_contract`,
     // `blaze::capability_in_sans_io`, `blaze::local_borrow_across_do`,
     // `blaze::suspend_in_sans_io`, `blaze::linear_in_loop`,
-    // `blaze::coarse_key_in_item_query`, and `blaze::unsafe_disallowed`.) Then blaze-lint's 30
-    // module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`), less the
-    // unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced.
-    assert_eq!(blaze_lints().len(), 302);
+    // `blaze::coarse_key_in_item_query`, `blaze::unsafe_disallowed`, and `blaze::unused_dependency`.)
+    // Then blaze-lint's 30 module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`),
+    // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced.
+    assert_eq!(blaze_lints().len(), 303);
+    assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
     let built: Vec<&str> =
@@ -144,6 +145,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::suspend_in_sans_io",
         "blaze::coarse_key_in_item_query",
         "blaze::unsafe_disallowed",
+        "blaze::unused_dependency",
         "blaze::pod_invariant",
         "blaze::zeroable_invariant",
         // A dependency doing what the workspace did not grant it.

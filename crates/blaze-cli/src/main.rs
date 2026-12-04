@@ -539,7 +539,7 @@ fn every_rule(rule: u16) -> bool {
     // A names warning (D111's include outside its package; a test marked twice) is never an
     // error.
     !names::warning(rule)
-        && rule != unused_deps::UNUSED_DEPENDENCY
+        && rule != unused_deps::UNUSED_DEPENDENCY_WARN
         && rule != body_types::TYPES_NOT_CHECKED
         && rule != body_types::BORROWS_NOT_CHECKED
         // A task that failed only because one it needs failed: its root is the failure.

@@ -1,25 +1,37 @@
-//! Unused-dependency detection for `blaze check` (and strict enforcement in `blaze ci`).
+//! Exact semantic unused-dependency detection for `blaze check`, `blaze build`, `blaze run`,
+//! `blaze test`, and `blaze ci`.
 //!
-//! For each workspace member whose targets in the unit graph were checked completely (no refused
-//! targets, no skipped `required-features` targets, no failed `CrateScope`/`Script`/`MacroModule`
-//! or `FileItems` tasks, and no syntax errors in its outlined files), verifies that every
-//! non-optional, non-feature-referenced, non-target-specific, non-`links` dependency declared in
-//! that member's `Cargo.toml` (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`) is
-//! referenced in the member's source files.
+//! Driven by Blaze's exact semantic resolution graph (`CrateList` + `CrateScope` + `Heads` +
+//! `Bodies` + `ItemsRecord::langs` + `native_links`) rather than syntactic/regex text heuristics:
 //!
-//! Soundness (zero false positives):
-//! - Skips any member with incomplete resolution, failed scripts/macros, refused targets, skipped
-//!   targets, unreadable files, or syntax errors.
-//! - Skips optional dependencies, dependencies named by `[features]` (`dep:foo`, `foo/bar`,
-//!   `foo?/bar`, `foo`), target-specific `[target.'cfg(..)'.dependencies]`, `links` / `*-sys`
-//!   native link crates, and `bstd`/`blaze-std` in blaze editions (already reported by
-//!   `TOOLCHAIN_NAMED`).
-//! - Uses `blaze_lex::tokenize` so comments and string literals never mask unused deps, while
-//!   recognizing `extern crate <ident>`, `<ident>::`, `::<ident>`, `use <ident>`, `use {<ident>}`,
-//!   macro calls `<ident>::mac!()`, attributes `#[<ident>::attr]`, and derives
-//!   `#[derive(<ident>::Trait)]` (including `r#<ident>` raw identifiers).
+//! - **Deny by default:** an unused dependency is reported as `error[unused-dependency]`
+//!   ([`UNUSED_DEPENDENCY`], `Kind::Error`) and fails the build unless explicitly downgraded or
+//!   allowed via `[lints]` / `[workspace.lints]` in `Cargo.toml` or crate-root
+//!   `#![allow|expect|warn(unused_dependencies | unused_crate_dependencies | blaze::unused_dependency)]`.
+//! - **Zero false positives:**
+//!   - Resolves exact extern crate names and target `CrateItemKey`s directly from `CrateList::deps_named`
+//!     so `[lib] name` aliases (e.g. `blaze-std` -> `bstd`), `package = "..."` renames, proc-macro
+//!     crates, dev-deps, and build-deps are matched with 100% accuracy.
+//!   - Aggregates semantic crate-prefix references (`BSD1` per-task CAS records) across:
+//!     1. `CrateScope` (resolved `extern crate` incl. `as _`, `#[macro_use]`, `use` incl. `as _` and
+//!        globs, declarative & proc-macro invocations, and macro-expanded `extern crate` items),
+//!     2. `Heads` (`Kind::Signature` — qualified paths, trait bounds, impl headers, const evals),
+//!     3. `Bodies` (`Kind::BodyCheck` — qualified paths, body macros, trait/blanket/inherent method
+//!        impl resolutions; speculative `TableRead::Impls` probes excluded).
+//!   - Automatically exempts optional deps, feature-referenced deps (`dep:foo`, `foo/bar`, `foo?/bar`,
+//!     `foo`), target-specific `[target.'cfg(..)'.dependencies]`, artifact deps, toolchain lines
+//!     (`TOOLCHAIN_NAMED`), `links = "..."` / `*-sys` crates, and runtime/link-only providers
+//!     (`#[panic_handler]`, `#[global_allocator]`, `#[alloc_error_handler]`, `#[lang = ...]`,
+//!     `#[link(...)]`, `.init_array` constructors, and `#[no_mangle]`/`#[export_name]` exports).
+//!   - Skips any member with incomplete resolution, failed scripts/macros, refused/skipped targets,
+//!     syntax errors, or missing `BSD1` semantic records.
+//! - **Zero false negatives:**
+//!   - Comments, doc comments, string literals, `#[cfg(false)]` dead code, and local modules/types
+//!     shadowing a dependency name produce zero semantic references to the dependency crate's
+//!     `CrateItemKey` prefix and are caught and denied by default.
 
 use blaze_drive::{Key, Kind, Name};
+use blaze_engine::LastAnswer;
 use blaze_ids::ContentId;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_manifest::layout;
@@ -34,28 +46,338 @@ use crate::engine_lines::Lines;
 use crate::engine_names::NamesStage;
 use crate::engine_tasks::Outlined;
 
-/// Finding rule number in `blaze_report::frame::words::WORDINGS` (`Area::Cli`, `Kind::Warning`).
+/// Finding rule number in `blaze_report::frame::words::WORDINGS` (`Area::Cli`, `Kind::Error`).
 pub(crate) const UNUSED_DEPENDENCY: u16 = 48;
 
-/// Scratch frame reserve for reading one member source file at a time (reset per file).
-const SCAN_FRAME: usize = 64 << 20;
+/// Finding rule number when explicitly downgraded to a warning via `#![warn(...)]` or `[lints]`
+/// (`Area::Cli`, `Kind::Warning`).
+pub(crate) const UNUSED_DEPENDENCY_WARN: u16 = 51;
 
-/// BLAKE3 domain for per-file cached candidate crate-identifier sets (`BUD1`).
-/// Keyed strictly by `(FILE_REFS_MAGIC, file_content_digest)` so unchanged `.rs` files skip
-/// disk `stat`/`read` and `blaze_lex::tokenize` on `Driver::Phases` commands (rules 21, 25, 65).
-const FILE_REFS_DOMAIN: &str = "blaze-cli unused deps file refs";
-const FILE_REFS_MAGIC: &[u8; 4] = b"BUD1";
-/// Cap on distinct candidate crate identifiers cached per file (rule 18).
-const FILE_REFS_MAX_IDENTS: usize = 4096;
-/// Cap on encoded bytes cached per file.
-const FILE_REFS_MAX_BYTES: usize = 64 << 10;
+/// Whether `rule` is either the deny-by-default or warn-downgraded unused-dependency finding.
+pub(crate) const fn is_unused_dep_rule(rule: u16) -> bool {
+    rule == UNUSED_DEPENDENCY || rule == UNUSED_DEPENDENCY_WARN
+}
+
+/// Scratch frame reserve for reading crate root files when checking `#![allow(...)]` attributes.
+const ROOT_ATTR_FRAME: usize = 8 << 20;
+
+/// BLAKE3 domain for per-task semantic dependency prefix records (`BSD1`).
+const SEMANTIC_DEPS_DOMAIN: &str = "blaze-cli semantic dep prefixes 1";
+const SEMANTIC_DEPS_MAGIC: &[u8; 4] = b"BSD1";
+
+/// BLAKE3 domain for workspace `MemberDeps` summary records (`BMD1`), persisted alongside
+/// `Name::units()` so incremental `Ready`/standing-layout edits re-evaluate `unused-dependency`
+/// with zero manifest I/O.
+const MEMBER_DEPS_DOMAIN: &str = "blaze-cli member deps 1";
+const MEMBER_DEPS_MAGIC: &[u8; 4] = b"BMD1";
+
+/// Effective lint level for `unused-dependency` on a workspace member.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UnusedDepLevel {
+    Allow,
+    Warn,
+    Deny,
+    Forbid,
+}
+
+impl UnusedDepLevel {
+    /// Applies `next` over `self`, preserving `Forbid` (Rust E0453: `forbid` cannot be lowered).
+    pub(crate) const fn override_with(self, next: UnusedDepLevel) -> UnusedDepLevel {
+        match self {
+            UnusedDepLevel::Forbid => UnusedDepLevel::Forbid,
+            _ => next,
+        }
+    }
+
+    fn from_toml_level(s: &str) -> Option<UnusedDepLevel> {
+        match s {
+            "allow" | "expect" => Some(UnusedDepLevel::Allow),
+            "warn" => Some(UnusedDepLevel::Warn),
+            "deny" => Some(UnusedDepLevel::Deny),
+            "forbid" => Some(UnusedDepLevel::Forbid),
+            _ => None,
+        }
+    }
+}
+
+/// Computes the CAS record key for a task's semantic dependency-prefix set (`BSD1`).
+pub(crate) fn semantic_deps_key(task_name: Name, task_out: ContentId) -> Key {
+    let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_DOMAIN);
+    h.update(SEMANTIC_DEPS_MAGIC);
+    h.update(&[task_name.kind as u8]);
+    h.update(&task_name.subject.0);
+    h.update(&task_out.0);
+    Key(h.finish())
+}
+
+/// Encodes a sorted, deduplicated list of 8-byte foreign crate prefixes into a `BSD1` CAS record:
+/// `"BSD1" | count u32 LE | count x [u8; 8]`.
+pub(crate) fn encode_semantic_deps<A: core::alloc::Allocator>(prefixes: &[[u8; 8]], alloc: A) -> Vec<u8, A> {
+    let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
+    let usable = usize::try_from(count).unwrap_or(0);
+    let mut out = Vec::with_capacity_in(8 + usable.saturating_mul(8), alloc);
+    out.extend_from_slice(SEMANTIC_DEPS_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    for prefix in prefixes.iter().take(usable) {
+        out.extend_from_slice(prefix);
+    }
+    out
+}
+
+/// Decodes a `BSD1` CAS record in place (zero allocations) and marks matching `targets` in `used`.
+/// Returns `true` iff `bytes` is a valid whole `BSD1` record.
+pub(crate) fn match_semantic_deps(bytes: &[u8], targets: &[[u8; 8]], used: &mut [bool]) -> bool {
+    if bytes.get(..4) != Some(SEMANTIC_DEPS_MAGIC.as_slice()) {
+        return false;
+    }
+    let Some(count_bytes) = bytes.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+        return false;
+    };
+    let Ok(count) = usize::try_from(u32::from_le_bytes(count_bytes)) else {
+        return false;
+    };
+    let Some(expected_len) = count.checked_mul(8).and_then(|n| n.checked_add(8)) else {
+        return false;
+    };
+    if bytes.len() != expected_len {
+        return false;
+    }
+    if all_used(used) {
+        return true;
+    }
+    for i in 0..count {
+        let start = 8 + i * 8;
+        let Some(slice) = bytes.get(start..start + 8) else {
+            return false;
+        };
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(slice);
+        mark_prefix_if_target(prefix, targets, used);
+        if all_used(used) {
+            break;
+        }
+    }
+    true
+}
+
+/// Marks `prefix` in `used` if it matches any slot in `targets`.
+fn mark_prefix_if_target(prefix: [u8; 8], targets: &[[u8; 8]], used: &mut [bool]) {
+    for (&target, slot) in targets.iter().zip(used.iter_mut()) {
+        if !*slot && prefix == target {
+            *slot = true;
+        }
+    }
+}
+
+/// Whether all entries in `used` are already `true`.
+fn all_used(used: &[bool]) -> bool {
+    used.iter().all(|&u| u)
+}
+
+/// Computes the CAS record key for the workspace `MemberDeps` snapshot (`BMD1`), keyed by
+/// `Name::units()`'s output digest.
+pub(crate) fn member_deps_key(units_out: ContentId) -> Key {
+    let mut h = blaze_ids::Hasher::new(MEMBER_DEPS_DOMAIN);
+    h.update(MEMBER_DEPS_MAGIC);
+    h.update(&units_out.0);
+    Key(h.finish())
+}
+
+fn push_u32<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_str<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, s: &str) {
+    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+    push_u32(out, len);
+    out.extend_from_slice(&s.as_bytes()[..usize::try_from(len).unwrap_or(0)]);
+}
+
+fn push_opt_str<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            out.push(1);
+            push_str(out, v);
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_u8<'a>(bytes: &mut &'a [u8]) -> Option<u8> {
+    let (&b, rest) = bytes.split_first()?;
+    *bytes = rest;
+    Some(b)
+}
+
+fn read_u32<'a>(bytes: &mut &'a [u8]) -> Option<u32> {
+    let (head, rest) = bytes.split_at_checked(4)?;
+    *bytes = rest;
+    Some(u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
+}
+
+fn read_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<&'f str> {
+    let len = usize::try_from(read_u32(bytes)?).ok()?;
+    let (head, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    let s = core::str::from_utf8(head).ok()?;
+    Some(frame.alloc_str(s))
+}
+
+fn read_opt_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<Option<&'f str>> {
+    match read_u8(bytes)? {
+        0 => Some(None),
+        1 => Some(Some(read_str(bytes, frame)?)),
+        _ => None,
+    }
+}
+
+/// Encodes `members` into a deterministic `BMD1` CAS record.
+pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(members: &[MemberDeps<'_>], alloc: A) -> Vec<u8, A> {
+    let mut out = Vec::new_in(alloc);
+    out.extend_from_slice(MEMBER_DEPS_MAGIC);
+    push_u32(&mut out, u32::try_from(members.len()).unwrap_or(u32::MAX));
+    for m in members.iter() {
+        push_str(&mut out, m.manifest_path);
+        out.extend_from_slice(&m.manifest_name.subject.0);
+        push_str(&mut out, m.dir);
+        push_str(&mut out, m.package);
+        push_opt_str(&mut out, m.lib_root);
+        push_u32(&mut out, u32::try_from(m.bin_roots.len()).unwrap_or(u32::MAX));
+        for &bin in m.bin_roots.iter() {
+            push_str(&mut out, bin);
+        }
+        out.push(u8::from(m.has_build_script));
+        push_opt_str(&mut out, m.build_script_path);
+        out.push(u8::from(m.has_refused_targets));
+        push_u32(&mut out, u32::try_from(m.dev_roots.len()).unwrap_or(u32::MAX));
+        for &dr in m.dev_roots.iter() {
+            push_str(&mut out, dr);
+        }
+        out.push(match m.manifest_lint_level {
+            None => 0,
+            Some(UnusedDepLevel::Allow) => 1,
+            Some(UnusedDepLevel::Warn) => 2,
+            Some(UnusedDepLevel::Deny) => 3,
+            Some(UnusedDepLevel::Forbid) => 4,
+        });
+        push_u32(&mut out, u32::try_from(m.deps.len()).unwrap_or(u32::MAX));
+        for d in m.deps.iter() {
+            push_str(&mut out, d.key);
+            push_str(&mut out, d.package);
+            out.push(u8::from(d.renamed));
+            push_str(&mut out, d.key_ident);
+            out.push(match d.kind {
+                layout::DepKind::Normal => 0,
+                layout::DepKind::Dev => 1,
+                layout::DepKind::Build => 2,
+            });
+            push_u32(&mut out, d.span.0);
+            push_u32(&mut out, d.span.1);
+        }
+    }
+    out
+}
+
+/// Decodes a `BMD1` CAS record into `frame`, rejecting malformed or trailing bytes.
+pub(crate) fn decode_member_deps<'f>(mut bytes: &[u8], frame: &'f Frame) -> Option<Vec<MemberDeps<'f>, &'f Frame>> {
+    let (magic, rest) = bytes.split_at_checked(4)?;
+    if magic != MEMBER_DEPS_MAGIC {
+        return None;
+    }
+    bytes = rest;
+    let count = usize::try_from(read_u32(&mut bytes)?).ok()?;
+    let mut out = Vec::with_capacity_in(count, frame);
+    for _ in 0..count {
+        let manifest_path = read_str(&mut bytes, frame)?;
+        let (subj_bytes, rest) = bytes.split_at_checked(32)?;
+        bytes = rest;
+        let mut subj = [0u8; 32];
+        subj.copy_from_slice(subj_bytes);
+        let manifest_name = Name::new(Kind::Units, ContentId(subj));
+        let dir = read_str(&mut bytes, frame)?;
+        let package = read_str(&mut bytes, frame)?;
+        let lib_root = read_opt_str(&mut bytes, frame)?;
+        let bin_len = usize::try_from(read_u32(&mut bytes)?).ok()?;
+        let mut bin_roots = Vec::with_capacity_in(bin_len, frame);
+        for _ in 0..bin_len {
+            bin_roots.push(read_str(&mut bytes, frame)?);
+        }
+        let has_build_script = match read_u8(&mut bytes)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let build_script_path = read_opt_str(&mut bytes, frame)?;
+        let has_refused_targets = match read_u8(&mut bytes)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let dev_len = usize::try_from(read_u32(&mut bytes)?).ok()?;
+        let mut dev_roots = Vec::with_capacity_in(dev_len, frame);
+        for _ in 0..dev_len {
+            dev_roots.push(read_str(&mut bytes, frame)?);
+        }
+        let manifest_lint_level = match read_u8(&mut bytes)? {
+            0 => None,
+            1 => Some(UnusedDepLevel::Allow),
+            2 => Some(UnusedDepLevel::Warn),
+            3 => Some(UnusedDepLevel::Deny),
+            4 => Some(UnusedDepLevel::Forbid),
+            _ => return None,
+        };
+        let dep_len = usize::try_from(read_u32(&mut bytes)?).ok()?;
+        let mut deps = Vec::with_capacity_in(dep_len, frame);
+        for _ in 0..dep_len {
+            let key = read_str(&mut bytes, frame)?;
+            let package = read_str(&mut bytes, frame)?;
+            let renamed = match read_u8(&mut bytes)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let key_ident = read_str(&mut bytes, frame)?;
+            let kind = match read_u8(&mut bytes)? {
+                0 => layout::DepKind::Normal,
+                1 => layout::DepKind::Dev,
+                2 => layout::DepKind::Build,
+                _ => return None,
+            };
+            let start = read_u32(&mut bytes)?;
+            let end = read_u32(&mut bytes)?;
+            deps.push(DeclaredDep { key, package, renamed, key_ident, kind, span: (start, end) });
+        }
+        out.push(MemberDeps {
+            manifest_path,
+            manifest_name,
+            dir,
+            package,
+            lib_root,
+            bin_roots,
+            has_build_script,
+            build_script_path,
+            has_refused_targets,
+            dev_roots,
+            manifest_lint_level,
+            deps,
+        });
+    }
+    if !bytes.is_empty() {
+        return None;
+    }
+    Some(out)
+}
 
 /// One candidate dependency declared in a workspace member's `Cargo.toml`.
 pub(crate) struct DeclaredDep<'f> {
-    /// The TOML key as written (e.g. `"my-dep"`).
+    /// The TOML key as written (e.g. `"blaze-std"` or `"my_alias"`).
     pub(crate) key: &'f str,
-    /// Normalized Rust crate identifier (`'-'` replaced with `'_'`, e.g. `"my_dep"`).
-    pub(crate) crate_ident: &'f str,
+    /// The target package's own name (`package = "..."`, else `key`).
+    pub(crate) package: &'f str,
+    /// Whether this dependency was renamed via `package = "..."` (`key != package`).
+    pub(crate) renamed: bool,
+    /// Normalized Rust crate identifier of `key` (`-` -> `_`), used to match renamed deps.
+    pub(crate) key_ident: &'f str,
     /// Dependency table kind (`Normal`, `Dev`, `Build`).
     pub(crate) kind: layout::DepKind,
     /// Exact byte span of the dependency entry in `Cargo.toml`.
@@ -79,10 +401,14 @@ pub(crate) struct MemberDeps<'f> {
     pub(crate) manifest_name: Name,
     pub(crate) dir: &'f str,
     pub(crate) package: &'f str,
+    pub(crate) lib_root: Option<&'f str>,
+    pub(crate) bin_roots: Vec<&'f str, &'f Frame>,
     pub(crate) has_build_script: bool,
     pub(crate) build_script_path: Option<&'f str>,
     pub(crate) has_refused_targets: bool,
     pub(crate) dev_roots: Vec<&'f str, &'f Frame>,
+    /// Lint level configured via `[lints]` (and `[workspace.lints]` when `lints.workspace = true`).
+    pub(crate) manifest_lint_level: Option<UnusedDepLevel>,
     pub(crate) deps: Vec<DeclaredDep<'f>, &'f Frame>,
 }
 
@@ -96,6 +422,228 @@ pub(crate) fn crate_ident_in<'f>(key: &str, frame: &'f Frame) -> &'f str {
         out.push(if ch == '-' { '_' } else { ch });
     }
     frame.alloc_str(out.as_str())
+}
+
+/// Whether `name` (in `[lints.rust]`, `[lints.blaze]`, or `#![allow(...)]`) names Blaze's
+/// unused-dependency lint.
+fn is_unused_dep_lint_name(tool: Option<&str>, name: &str) -> bool {
+    match tool {
+        None => matches!(
+            name,
+            "unused_crate_dependencies"
+                | "unused_dependencies"
+                | "unused-dependencies"
+                | "unused_dependency"
+                | "unused-dependency"
+        ),
+        Some("blaze") => matches!(
+            name,
+            "unused_dependency"
+                | "unused-dependency"
+                | "unused_dependencies"
+                | "unused-dependencies"
+                | "unused_crate_dependencies"
+        ),
+        Some(_) => false,
+    }
+}
+
+/// Reads an unused-dependency lint override from a TOML `[lints]` or `[workspace.lints]` table.
+fn read_lints_table(lints: blaze_toml::Item<'_, '_, '_>) -> Option<UnusedDepLevel> {
+    let mut level: Option<UnusedDepLevel> = None;
+    let mut apply = |next: UnusedDepLevel| {
+        level = Some(match level {
+            Some(prev) => prev.override_with(next),
+            None => next,
+        });
+    };
+    let read_entry = |entry: blaze_toml::Item<'_, '_, '_>| -> Option<UnusedDepLevel> {
+        if let Some(s) = entry.as_str() {
+            return UnusedDepLevel::from_toml_level(s);
+        }
+        entry
+            .get("level")
+            .and_then(|v| v.as_str())
+            .and_then(UnusedDepLevel::from_toml_level)
+    };
+    for (tool, table_name) in [(None, "rust"), (Some("blaze"), "blaze")] {
+        let Some(table) = lints.get(table_name) else {
+            continue;
+        };
+        for key_name in [
+            "unused_crate_dependencies",
+            "unused_dependencies",
+            "unused-dependencies",
+            "unused_dependency",
+            "unused-dependency",
+        ] {
+            if !is_unused_dep_lint_name(tool, key_name) {
+                continue;
+            }
+            if let Some(entry) = table.get(key_name)
+                && let Some(parsed) = read_entry(entry)
+            {
+                apply(parsed);
+            }
+        }
+    }
+    level
+}
+
+/// Parses `[lints]` from a member's `Cargo.toml` (inheriting `[workspace.lints]` when
+/// `lints.workspace = true`).
+pub(crate) fn parse_manifest_lint_level(manifest_text: &str, root_manifest_text: &str) -> Option<UnusedDepLevel> {
+    let mut inherit_workspace = false;
+    let member_level = blaze_toml::Document::with_parsed(
+        manifest_text,
+        blaze_toml::Limits::CARGO,
+        std::alloc::Global,
+        |doc| {
+            let lints = doc.root().get("lints")?;
+            if lints.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+                inherit_workspace = true;
+            }
+            read_lints_table(lints)
+        },
+    )
+    .ok()
+    .flatten();
+
+    let workspace_level = if inherit_workspace && !root_manifest_text.is_empty() {
+        blaze_toml::Document::with_parsed(
+            root_manifest_text,
+            blaze_toml::Limits::CARGO,
+            std::alloc::Global,
+            |doc| {
+                let ws_lints = doc.root().get("workspace")?.get("lints")?;
+                read_lints_table(ws_lints)
+            },
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    match (workspace_level, member_level) {
+        (Some(ws), Some(m)) => Some(ws.override_with(m)),
+        (Some(ws), None) => Some(ws),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+}
+
+/// Parses leading crate-root inner lint attributes (`#![allow(...)]`, `#![expect(...)]`,
+/// `#![warn(...)]`, `#![deny(...)]`, `#![forbid(...)]`) for unused-dependency lints.
+pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> {
+    struct Sig<'t> {
+        text: &'t str,
+        pos: usize,
+        tokens: blaze_lex::Tokens<'t>,
+    }
+    impl<'t> Iterator for Sig<'t> {
+        type Item = (TokenKind, &'t str);
+        fn next(&mut self) -> Option<Self::Item> {
+            loop {
+                let token = self.tokens.next()?;
+                let start = self.pos;
+                self.pos = start.saturating_add(token.len as usize);
+                match token.kind {
+                    TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
+                    TokenKind::Eof => return None,
+                    kind => return Some((kind, self.text.get(start..self.pos).unwrap_or(""))),
+                }
+            }
+        }
+    }
+
+    let depth_of = |kind: TokenKind, depth: usize| -> usize {
+        match kind {
+            TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace => depth.saturating_add(1),
+            TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace => depth.saturating_sub(1),
+            _ => depth,
+        }
+    };
+
+    let mut sig = Sig {
+        text,
+        pos: 0,
+        tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE),
+    }
+    .peekable();
+    let mut level: Option<UnusedDepLevel> = None;
+
+    loop {
+        if !matches!(sig.next(), Some((TokenKind::Pound, _)))
+            || !matches!(sig.next(), Some((TokenKind::Bang, _)))
+            || !matches!(sig.next(), Some((TokenKind::OpenBracket, _)))
+        {
+            return level;
+        }
+        let mut depth = 1usize;
+        let head = match sig.next() {
+            Some((TokenKind::Ident, word)) => word,
+            Some((kind, _)) => {
+                depth = depth_of(kind, depth);
+                while depth > 0 {
+                    let Some((k, _)) = sig.next() else { break };
+                    depth = depth_of(k, depth);
+                }
+                continue;
+            }
+            None => return level,
+        };
+        let attr_level = match head {
+            "allow" | "expect" => Some(UnusedDepLevel::Allow),
+            "warn" => Some(UnusedDepLevel::Warn),
+            "deny" => Some(UnusedDepLevel::Deny),
+            "forbid" => Some(UnusedDepLevel::Forbid),
+            _ => None,
+        };
+        if let Some(next_level) = attr_level
+            && matches!(sig.peek(), Some(&(TokenKind::OpenParen, _)))
+        {
+            sig.next();
+            depth = depth.saturating_add(1);
+            let mut paren_depth = 1usize;
+            while paren_depth > 0 {
+                let Some((kind, word)) = sig.next() else {
+                    return level;
+                };
+                depth = depth_of(kind, depth);
+                paren_depth = depth_of(kind, paren_depth);
+                if paren_depth == 0 {
+                    break;
+                }
+                if paren_depth == 1 && kind == TokenKind::Ident {
+                    let mut matched = false;
+                    if matches!(sig.peek(), Some(&(TokenKind::Colon, _))) {
+                        sig.next();
+                        if matches!(sig.peek(), Some(&(TokenKind::Colon, _))) {
+                            sig.next();
+                            if let Some((TokenKind::Ident, second)) = sig.next() {
+                                matched = is_unused_dep_lint_name(Some(word), second);
+                            }
+                        }
+                    } else if !matches!(sig.peek(), Some(&(TokenKind::Eq, _))) {
+                        matched = is_unused_dep_lint_name(None, word);
+                    }
+                    if matched {
+                        level = Some(match level {
+                            Some(prev) => prev.override_with(next_level),
+                            None => next_level,
+                        });
+                    }
+                }
+            }
+        }
+        while depth > 0 {
+            let Some((kind, _)) = sig.next() else {
+                return level;
+            };
+            depth = depth_of(kind, depth);
+        }
+    }
 }
 
 /// Whether `key` is referenced by any entry of `[features]` in `member`.
@@ -121,8 +669,10 @@ fn is_feature_referenced(member: &layout::Member<'_>, key: &str) -> bool {
     false
 }
 
-/// Whether `dep` looks like a link-only native sys crate (`links = ...` or `*-sys` / `*_sys`).
-fn is_link_only(dep: &layout::Dependency<'_>, members: &[layout::Member<'_>]) -> bool {
+/// Whether `dep` looks like a link-only native sys crate from manifest metadata (`links = ...` or
+/// `*-sys` / `*_sys`). Semantic lang/link checks in [`dep_is_link_or_runtime_provider`] cover
+/// `#[panic_handler]`, `#[global_allocator]`, `#[link]`, `.init_array`, and C exports too.
+fn is_link_only_manifest(dep: &layout::Dependency<'_>, members: &[layout::Member<'_>]) -> bool {
     if let layout::Source::Member(idx) = dep.source
         && members.get(idx).is_some_and(|m| m.links.is_some())
     {
@@ -136,6 +686,8 @@ fn is_link_only(dep: &layout::Dependency<'_>, members: &[layout::Member<'_>]) ->
 pub(crate) fn extract_from_layout<'f>(
     units: &layout::Units<'_>,
     paths: &blaze_own::Texts<&Frame>,
+    texts: &blaze_own::Texts<&Frame>,
+    root_manifest_text: &str,
     frame: &'f Frame,
 ) -> Vec<MemberDeps<'f>, &'f Frame> {
     let mut out = Vec::with_capacity_in(units.members.len(), frame);
@@ -145,14 +697,21 @@ pub(crate) fn extract_from_layout<'f>(
             continue;
         }
         let manifest_path = frame.alloc_str(paths.text(id));
+        let manifest_text = if id < texts.len() { texts.text(id) } else { "" };
         let manifest_name = Name::manifest(manifest_path.as_bytes());
         let dir = frame.alloc_str(member.dir.as_str());
         let package = frame.alloc_str(member.name.as_str());
+        let lib_root: Option<&'f str> = member.lib.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
+        let mut bin_roots: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(member.bins.len(), frame);
+        for bin in member.bins.iter() {
+            bin_roots.push(&*frame.alloc_str(bin.root.as_str()));
+        }
         let build_script_path: Option<&'f str> = member.build.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
         let mut dev_roots: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(member.extras.len(), frame);
         for extra in member.extras.iter() {
             dev_roots.push(&*frame.alloc_str(extra.root.as_str()));
         }
+        let manifest_lint_level = parse_manifest_lint_level(manifest_text, root_manifest_text);
         let mut deps = Vec::new_in(frame);
         let blaze_ed = member.edition.blaze.is_some();
         for dep in member.dependencies.iter() {
@@ -162,15 +721,25 @@ pub(crate) fn extract_from_layout<'f>(
             {
                 continue;
             }
-            // Soundness: skip optional deps, target-specific deps, feature-referenced deps, and link-only deps.
-            if dep.optional || dep.target.is_some() || is_feature_referenced(member, dep.name.as_str()) || is_link_only(dep, &units.members) {
+            // Soundness: skip optional deps, target-specific deps, artifact deps, feature-referenced
+            // deps, and manifest-level link-only deps.
+            if dep.optional
+                || dep.target.is_some()
+                || dep.artifact.is_some()
+                || is_feature_referenced(member, dep.name.as_str())
+                || is_link_only_manifest(dep, &units.members)
+            {
                 continue;
             }
             let key = frame.alloc_str(dep.name.as_str());
-            let crate_ident = crate_ident_in(key, frame);
+            let package_name = frame.alloc_str(dep.package.as_str());
+            let renamed = dep.name.as_str() != dep.package.as_str();
+            let key_ident = crate_ident_in(key, frame);
             deps.push(DeclaredDep {
                 key,
-                crate_ident,
+                package: package_name,
+                renamed,
+                key_ident,
                 kind: dep.kind,
                 span: (dep.span.start, dep.span.end),
             });
@@ -180,10 +749,13 @@ pub(crate) fn extract_from_layout<'f>(
             manifest_name,
             dir,
             package,
+            lib_root,
+            bin_roots,
             has_build_script: member.build.is_some(),
             build_script_path,
             has_refused_targets: !member.refused_targets.is_empty(),
             dev_roots,
+            manifest_lint_level,
             deps,
         });
     }
@@ -219,496 +791,101 @@ fn owner_member(path: &str, members: &[MemberDeps<'_>]) -> Option<usize> {
     best.map(|(idx, _)| idx)
 }
 
-/// Strip raw identifier prefix `r#` if present.
-fn strip_raw(word: &str) -> &str {
-    word.strip_prefix("r#").unwrap_or(word)
-}
-
-/// Check if `ident` matches any candidate in `targets` and mark its `used` slot.
-fn mark_if_target(ident: &str, targets: &[&str], used: &mut [bool]) {
-    for (&target, slot) in targets.iter().zip(used.iter_mut()) {
-        if !*slot && ident == target {
-            *slot = true;
-        }
-    }
-}
-
-/// Whether all entries in `used` are already `true`.
-fn all_used(used: &[bool]) -> bool {
-    used.iter().all(|&u| u)
-}
-
-/// Visits every candidate extern crate identifier referenced in `text` via `blaze_lex`.
-/// Returning `false` from `visit` stops scanning immediately.
-///
-/// Recognizes:
-/// - `extern crate <ident>` (including `extern crate <ident> as _;` and `#[macro_use] extern crate <ident>;`)
-/// - `<ident>::` (covers `use`, `pub use`, paths, calls, macros `<ident>::m!()`, derives, attributes)
-/// - `::<ident>` (covers absolute paths `::<ident>`, `use ::<ident>;`, etc.)
-/// - `use <ident>` / `use { <ident>, ... }` (bare crate imports without `::`)
-fn visit_referenced_crates<'t>(text: &'t str, mut visit: impl FnMut(&'t str) -> bool) {
-    // Track the two previous non-trivia tokens.
-    #[derive(Clone, Copy)]
-    struct Prev<'t> {
-        kind: TokenKind,
-        word: &'t str,
-        end: usize,
-    }
-
-    let mut prev2: Option<Prev<'t>> = None;
-    let mut prev1: Option<Prev<'t>> = None;
-    let mut in_use = false;
-    let mut use_brace_depth: u32 = 0;
-    let mut use_expect_root = false;
-    let mut use_root_group = false;
-
-    let mut offset: usize = 0;
-    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = offset;
-        let len = usize::try_from(token.len).unwrap_or(0);
-        offset = offset.saturating_add(len);
-        let kind = token.kind;
-        if matches!(
-            kind,
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
-        ) {
-            continue;
-        }
-        let Some(word) = text.get(start..offset) else {
-            break;
-        };
-
-        let is_ident = matches!(kind, TokenKind::Ident | TokenKind::RawIdent);
-        let ident = if is_ident { strip_raw(word) } else { "" };
-
-        // 1. `<ident>::` (two adjacent `Colon` tokens immediately after an identifier).
-        if kind == TokenKind::Colon
-            && let (Some(p2), Some(p1)) = (prev2, prev1)
-            && p1.kind == TokenKind::Colon
-            && p1.end == start
-            && matches!(p2.kind, TokenKind::Ident | TokenKind::RawIdent)
-            && !visit(strip_raw(p2.word))
-        {
-            return;
-        }
-
-        // 2. `extern crate <ident>`
-        if is_ident
-            && let (Some(p2), Some(p1)) = (prev2, prev1)
-            && p2.kind == TokenKind::Ident
-            && p2.word == "extern"
-            && p1.kind == TokenKind::Ident
-            && p1.word == "crate"
-            && !visit(ident)
-        {
-            return;
-        }
-
-        // 3. `::<ident>` (absolute crate path: two adjacent colons followed by ident).
-        if is_ident
-            && let (Some(p2), Some(p1)) = (prev2, prev1)
-            && p2.kind == TokenKind::Colon
-            && p1.kind == TokenKind::Colon
-            && p2.end == p1.end.saturating_sub(1)
-            && !visit(ident)
-        {
-            return;
-        }
-
-        // 4. Bare `use <ident>;`, `use <ident> as ...;`, `use { <ident>, ... };`
-        if in_use {
-            match kind {
-                TokenKind::Semi if use_brace_depth == 0 => {
-                    in_use = false;
-                    use_expect_root = false;
-                    use_root_group = false;
-                }
-                TokenKind::OpenBrace => {
-                    use_brace_depth = use_brace_depth.saturating_add(1);
-                    if use_brace_depth == 1
-                        && prev1.is_some_and(|p| p.kind == TokenKind::Ident && p.word == "use")
-                    {
-                        use_root_group = true;
-                        use_expect_root = true;
-                    } else {
-                        use_expect_root = false;
-                    }
-                }
-                TokenKind::CloseBrace => {
-                    use_brace_depth = use_brace_depth.saturating_sub(1);
-                    if use_brace_depth == 0 {
-                        use_root_group = false;
-                    }
-                    use_expect_root = false;
-                }
-                TokenKind::Comma if use_root_group && use_brace_depth == 1 => {
-                    use_expect_root = true;
-                }
-                _ if is_ident && use_expect_root => {
-                    use_expect_root = false;
-                    if !visit(ident) {
-                        return;
-                    }
-                }
-                _ => {
-                    use_expect_root = false;
-                }
-            }
-        } else if kind == TokenKind::Ident && word == "use" {
-            in_use = true;
-            use_brace_depth = 0;
-            use_expect_root = true;
-            use_root_group = false;
-        }
-
-        prev2 = prev1;
-        prev1 = Some(Prev { kind, word, end: offset });
-    }
-}
-
-/// Scan one Rust source file `text` with `blaze_lex` and mark every extern crate identifier from
-/// `targets` that is referenced in `text`.
-pub(crate) fn scan_used_crates(text: &str, targets: &[&str], used: &mut [bool]) {
-    if targets.is_empty() || all_used(used) {
-        return;
-    }
-    visit_referenced_crates(text, |ident| {
-        mark_if_target(ident, targets, used);
-        !all_used(used)
-    });
-}
-
-/// Computes the CAS record key for a file's cached candidate crate-identifier set.
-fn file_refs_key(file_id: ContentId) -> Key {
-    let mut h = blaze_ids::Hasher::new(FILE_REFS_DOMAIN);
-    h.update(FILE_REFS_MAGIC);
-    h.update(&file_id.0);
-    Key(h.finish())
-}
-
-/// Extracts the sorted, deduplicated list of candidate extern crate identifiers from `text`.
-/// Returns `None` if a giant file exceeds [`FILE_REFS_MAX_IDENTS`] distinct identifiers.
-fn extract_file_refs<'t, 'f>(text: &'t str, frame: &'f Frame) -> Option<Vec<&'t str, &'f Frame>> {
-    let mut idents: Vec<&'t str, &'f Frame> = Vec::new_in(frame);
-    let mut overflow = false;
-    visit_referenced_crates(text, |ident| {
-        if matches!(ident, "self" | "super" | "crate" | "Self") {
-            return true;
-        }
-        idents.push(ident);
-        if idents.len() >= 256 && idents.len() % 256 == 0 {
-            idents.sort_unstable();
-            idents.dedup();
-            if idents.len() > FILE_REFS_MAX_IDENTS {
-                overflow = true;
-                return false;
-            }
-        }
-        true
-    });
-    if overflow {
-        return None;
-    }
-    idents.sort_unstable();
-    idents.dedup();
-    (idents.len() <= FILE_REFS_MAX_IDENTS).then_some(idents)
-}
-
-/// Encodes sorted, deduplicated candidate crate identifiers into the compact `BUD1` CAS form:
-/// `"BUD1" | count u32 LE | count x (len u16 LE | utf8 bytes)`.
-fn encode_file_refs<'f>(idents: &[&str], frame: &'f Frame) -> Option<Vec<u8, &'f Frame>> {
-    let count = u32::try_from(idents.len()).ok()?;
-    let mut total = 8usize;
-    for ident in idents {
-        let _ = u16::try_from(ident.len()).ok()?;
-        total = total.checked_add(2)?.checked_add(ident.len())?;
-        if total > FILE_REFS_MAX_BYTES {
-            return None;
-        }
-    }
-    let mut out = Vec::with_capacity_in(total, frame);
-    out.extend_from_slice(FILE_REFS_MAGIC);
-    out.extend_from_slice(&count.to_le_bytes());
-    for ident in idents {
-        let len = u16::try_from(ident.len()).ok()?;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(ident.as_bytes());
-    }
-    Some(out)
-}
-
-/// Decodes a `BUD1` CAS record in place (zero allocations) and marks matching `targets` in `used`.
-/// Returns `true` if `bytes` is a valid whole `BUD1` record, `false` otherwise.
-fn match_file_refs(bytes: &[u8], targets: &[&str], used: &mut [bool]) -> bool {
-    if bytes.get(..4) != Some(FILE_REFS_MAGIC.as_slice()) {
-        return false;
-    }
-    let Some(count_bytes) = bytes.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
-        return false;
-    };
-    let Ok(count) = usize::try_from(u32::from_le_bytes(count_bytes)) else {
-        return false;
-    };
-    let mut at = 8usize;
-    for _ in 0..count {
-        let Some(len_end) = at.checked_add(2) else {
-            return false;
-        };
-        let Some(len_bytes) = bytes.get(at..len_end).and_then(|s| <[u8; 2]>::try_from(s).ok()) else {
-            return false;
-        };
-        let len = usize::from(u16::from_le_bytes(len_bytes));
-        at = len_end;
-        let Some(end) = at.checked_add(len) else {
-            return false;
-        };
-        let Some(ident_bytes) = bytes.get(at..end) else {
-            return false;
-        };
-        let Ok(ident) = core::str::from_utf8(ident_bytes) else {
-            return false;
-        };
-        at = end;
-        if !all_used(used) {
-            mark_if_target(ident, targets, used);
-        }
-    }
-    at == bytes.len()
-}
-
-/// Builds a one-time path -> verified `LeafKind::Slot` file content digest index over `rows`
-/// (direct non-`mod.rs` slots only, keeping the first matching row per path) so file-id lookups
-/// during unused-dependency scanning are O(1) instead of linear-scanning `rows.rows`.
-fn build_row_file_index<'r, 'f>(
-    rows: &'r crate::sweep::Rows<'_>,
-    frame: &'f Frame,
-) -> blaze_hash::Map<&'r str, ContentId, blaze_hash::FixedState, &'f Frame> {
-    let zero = ContentId([0; 32]);
-    let remapped = crate::sweep::AT_MOD_RS | crate::sweep::BOTH;
-    let mut index = blaze_hash::Map::new(blaze_hash::MapOpts {
-        hasher: blaze_hash::FixedState,
-        alloc: frame,
-        capacity: Some(rows.rows.len()),
-    });
-    for leaf in rows.rows.iter() {
-        if leaf.kind == crate::sweep::LeafKind::Slot
-            && !leaf.absent()
-            && (leaf.flags & remapped) == 0
-            && leaf.id != zero
-        {
-            index.entry(rows.path(leaf)).or_insert(leaf.id);
-        }
-    }
-    index
-}
-
-/// Scans one `.rs` file for `targets`, hitting the per-file `BUD1` CAS cache when `known_file_id`
-/// is present (zero disk `stat`/`read`/lexing on cache hit). Returns `Ok(true)` if scanned cleanly,
-/// or `Ok(false)` if the file could not be read or was not valid UTF-8.
-#[expect(clippy::too_many_arguments, reason = "cached file scan helper: each argument one input handle")]
-fn scan_file_cached(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    store: &mut dyn crate::store::Store<'_>,
-    path: &str,
-    known_file_id: Option<ContentId>,
-    targets: &[&str],
-    used: &mut [bool],
-    kept_keys: &mut blaze_engine::SVec<'_, Key>,
-    scratch: &mut Option<Frame>,
-) -> Result<bool, CliError> {
-    if let Some(file_id) = known_file_id {
-        let key = file_refs_key(file_id);
-        if let Some(held) = store.get(cx, key)?
-            && match_file_refs(held.bytes, targets, used)
-        {
-            kept_keys.push(key);
-            return Ok(true);
-        }
-    }
-    let frame: &Frame = match scratch {
-        Some(frame) => {
-            frame.reset();
-            frame
-        }
-        None => {
-            let made = Frame::with_reserve(SCAN_FRAME, bstd::mem::Tag::Other)
-                .map_err(|_| CliError::Text { what: "unused_deps: could not reserve scan frame" })?;
-            scratch.insert(made)
-        }
-    };
-    let mut bytes = Bytes::new_in(frame, "unused_deps scan");
-    let Ok(path_obj) = Path::new(path) else {
-        return Ok(false);
-    };
-    if root.read_all(cx, &path_obj, &mut bytes).is_err() {
-        return Ok(false);
-    }
-    let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
-        return Ok(false);
-    };
-    if let Some(file_id) = known_file_id
-        && let Some(idents) = extract_file_refs(text, frame)
-    {
-        for &ident in idents.iter() {
-            if all_used(used) {
-                break;
-            }
-            mark_if_target(ident, targets, used);
-        }
-        if let Some(encoded) = encode_file_refs(&idents, frame) {
-            let key = file_refs_key(file_id);
-            store.put(cx, key, &encoded)?;
-            kept_keys.push(key);
-        }
-        return Ok(true);
-    }
-    scan_used_crates(text, targets, used);
-    Ok(true)
-}
-
-/// Opens one `ExpansionRecord` from `bytes` (raw or zstd-compressed), marks any matching crate
-/// identifiers from `targets` in `used`, and returns `Some(encoded_bud1)` on success (or `None` if
-/// `bytes` is not a valid expansion record).
-fn scan_expansion_bytes<'f>(
-    bytes: &[u8],
-    targets: &[&str],
-    used: &mut [bool],
-    frame: &'f Frame,
-) -> Option<Option<Vec<u8, &'f Frame>>> {
-    let erased = blaze_own::Erased::new(frame);
-    let record = blaze_scope::expansion_records::ExpansionRecord::open_in(bytes, erased.bump()).ok()?;
-    if let Some(idents) = extract_file_refs(record.text, frame) {
-        for &ident in idents.iter() {
-            if all_used(used) {
-                break;
-            }
-            mark_if_target(ident, targets, used);
-        }
-        Some(encode_file_refs(&idents, frame))
-    } else {
-        scan_used_crates(record.text, targets, used);
-        Some(None)
-    }
-}
-
-/// Scans one macro expansion record (`Key(rec_id)`) for `targets`, hitting the per-content-digest
-/// `BUD1` CAS cache when present so unchanged expansions skip opening/decompression/lexing.
-/// Returns `Ok(true)` if scanned cleanly, or `Ok(false)` if the record was missing or unreadable.
-fn scan_expansion_record_cached(
-    cx: &Cx,
-    store: &mut dyn crate::store::Store<'_>,
-    rec_id: ContentId,
-    targets: &[&str],
-    used: &mut [bool],
-    kept_keys: &mut blaze_engine::SVec<'_, Key>,
-    scratch: &mut Option<Frame>,
-) -> Result<bool, CliError> {
-    let cache_key = file_refs_key(rec_id);
-    if let Some(held) = store.get(cx, cache_key)?
-        && match_file_refs(held.bytes, targets, used)
-    {
-        kept_keys.push(cache_key);
-        return Ok(true);
-    }
-    let frame: &Frame = match scratch {
-        Some(frame) => {
-            frame.reset();
-            frame
-        }
-        None => {
-            let made = Frame::with_reserve(SCAN_FRAME, bstd::mem::Tag::Other)
-                .map_err(|_| CliError::Text { what: "unused_deps: could not reserve scan frame" })?;
-            scratch.insert(made)
-        }
-    };
-    let encoded: Option<Vec<u8, &Frame>> = {
-        let Some(held_exp) = store.get(cx, Key(rec_id))? else {
-            return Ok(false);
-        };
-        let Some(encoded) = scan_expansion_bytes(held_exp.bytes, targets, used, frame) else {
-            return Ok(false);
-        };
-        encoded
-    };
-    if let Some(encoded) = encoded {
-        store.put(cx, cache_key, &encoded)?;
-        kept_keys.push(cache_key);
-    }
-    Ok(true)
-}
-
-/// Scans macro expansion texts recorded in every `CrateScope` of `package` for `targets` (catching
-/// crate references introduced by proc macros such as `serde_derive` expanding
-/// `extern crate serde as _serde;`, declarative macros, or `include!()` generated sources).
-/// Only called when raw `.rs` scanning left at least one candidate dependency unmarked.
-#[expect(clippy::too_many_arguments, reason = "macro-expansion dep scan helper: each argument one input handle")]
-fn scan_member_expansions(
+/// Inspects a dependency crate's stored `CrateScope` record to determine whether it is a link-only
+/// or runtime-provider crate (`#[panic_handler]`, `#[global_allocator]`, `#[alloc_error_handler]`,
+/// `#[lang = ...]`, `#[link(...)]`, `.init_array` constructors, or `#[no_mangle]`/`#[export_name]`
+/// C symbol exports).
+fn dep_is_link_or_runtime_provider(
     cx: &Cx,
     store: &mut dyn crate::store::Store<'_>,
     names: &NamesStage<'_>,
-    package: &str,
-    targets: &[&str],
-    used: &mut [bool],
-    kept_keys: &mut blaze_engine::SVec<'_, Key>,
-    scratch: &mut Option<Frame>,
+    finished: &blaze_engine::Finished<'_>,
+    dep_row: usize,
     frame: &Frame,
 ) -> Result<bool, CliError> {
     let Some(world) = names.names.as_ref() else {
         return Ok(false);
     };
     let list = world.list();
-    let count = blaze_world::crate_list::CrateGraph::len(list);
-    let inputs = crate::engine_names::NamesInputs::ran(names);
-    let mut record_ids: Vec<ContentId, &Frame> = Vec::new_in(frame);
-    let mut complete = true;
-    for r in 0..count {
-        if !list.member(r) || list.package(r) != package {
-            continue;
-        }
-        let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
-        let Some(input) = inputs.input_of(scope_name) else {
-            complete = false;
-            continue;
-        };
-        let Some(held_scope) = store.get(cx, input.at)? else {
-            complete = false;
-            continue;
-        };
-        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes) else {
-            complete = false;
-            continue;
-        };
-        let Ok(parts) = crate::names::sections::sections(view.payload) else {
-            complete = false;
-            continue;
-        };
-        if parts.expansions.is_empty() {
-            continue;
-        }
-        let Ok(dir) = blaze_scope::expansion_records::Directory::open(parts.expansions) else {
-            complete = false;
-            continue;
-        };
-        for i in 0..dir.len() {
-            let Ok(entry) = dir.entry_at(i) else {
-                complete = false;
-                break;
-            };
-            record_ids.push(entry.record);
-        }
-    }
-    record_ids.sort_unstable();
-    record_ids.dedup();
-    for rec_id in record_ids.iter().copied() {
-        if all_used(used) {
-            break;
-        }
-        if !scan_expansion_record_cached(cx, store, rec_id, targets, used, kept_keys, scratch)? {
-            complete = false;
+    let scope_name = blaze_drive::key::crate_scope_name(&list.key(dep_row));
+    let record_key = crate::engine_names::NamesInputs::ran(names)
+        .input_of(scope_name)
+        .map(|i| i.at)
+        .or_else(|| {
+            finished
+                .answer
+                .stored()
+                .and_then(|pages| blaze_engine::StoredPages::header(pages, scope_name).ok().flatten())
+                .and_then(|h| h.record)
+        });
+    let Some(record_key) = record_key else {
+        return Ok(false);
+    };
+    let Some(held_scope) = store.get(cx, record_key)? else {
+        return Ok(false);
+    };
+    let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes) else {
+        return Ok(false);
+    };
+    let Ok(parts) = crate::names::sections::sections(view.payload) else {
+        return Ok(false);
+    };
+    let erased = blaze_own::Erased::new(frame);
+    // 1. Check `ItemsRecord::langs()` for runtime hooks (`panic_handler`, `global_allocator`, etc.).
+    if !parts.items.is_empty()
+        && let Ok(items) = blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle())
+    {
+        for i in 0..items.langs() {
+            if let Ok(Some((lang, _))) = items.lang_at(i)
+                && matches!(
+                    lang,
+                    "panic_handler"
+                        | "panic_impl"
+                        | "global_allocator"
+                        | "alloc_error_handler"
+                        | "oom"
+                        | "eh_personality"
+                        | "start"
+                )
+            {
+                return Ok(true);
+            }
         }
     }
-    Ok(complete)
+    // 2. Check `native_links` table for `#[link(...)]`, `.init_array` constructors, or exported C symbols.
+    if !parts.links.is_empty() {
+        if let Ok(blaze_ladder::native_links::Table::Links(links)) =
+            blaze_ladder::native_links::open_table(parts.links, erased.handle())
+            && (!links.decls.is_empty() || !links.inits.is_empty() || !links.exports.is_empty())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks a single task's `BSD1` semantic dependency-prefix CAS record and marks matching `targets`
+/// in `used`. Returns `Ok(true)` if the `BSD1` record was present and valid, `Ok(false)` if absent
+/// or malformed.
+fn check_task_semantic_deps(
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'_>,
+    task_name: Name,
+    task_out: ContentId,
+    targets: &[[u8; 8]],
+    used: &mut [bool],
+    kept_keys: &mut blaze_engine::SVec<'_, Key>,
+) -> Result<bool, CliError> {
+    let key = semantic_deps_key(task_name, task_out);
+    let Some(held) = store.get(cx, key)? else {
+        return Ok(false);
+    };
+    if match_semantic_deps(held.bytes, targets, used) {
+        kept_keys.push(key);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Check whether a member's targets in the engine answer completed cleanly enough to report
@@ -750,7 +927,7 @@ fn member_checked_completely(
             }
         }
     }
-    // Check that every CrateScope (and any Script / MacroModule) for this member's crates succeeded.
+    // Check that every CrateScope (and any Script) for this member's crates succeeded.
     let Some(world) = names.names.as_ref() else {
         return false;
     };
@@ -798,7 +975,49 @@ fn any_macro_module_failed(finished: &blaze_engine::Finished<'_>) -> bool {
     false
 }
 
-/// Format the 3-argument finding message for `UNUSED_DEPENDENCY`:
+/// Reads the effective lint level for `member` (combining `[workspace.lints]`, member `[lints]`,
+/// and crate-root inner attributes on `root_paths`), defaulting to [`UnusedDepLevel::Deny`].
+fn resolve_member_lint_level(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    base_level: Option<UnusedDepLevel>,
+    root_paths: &[&str],
+    scratch: &mut Option<Frame>,
+) -> Result<UnusedDepLevel, CliError> {
+    let mut level = base_level;
+    for &path_str in root_paths {
+        let frame: &Frame = match scratch {
+            Some(f) => {
+                f.reset();
+                f
+            }
+            None => {
+                let made = Frame::with_reserve(ROOT_ATTR_FRAME, bstd::mem::Tag::Other)
+                    .map_err(|_| CliError::Text { what: "unused_deps: could not reserve root attr frame" })?;
+                scratch.insert(made)
+            }
+        };
+        let Ok(path_obj) = Path::new(path_str) else {
+            continue;
+        };
+        let mut bytes = Bytes::new_in(frame, "unused_deps root attr");
+        if root.read_all(cx, &path_obj, &mut bytes).is_err() {
+            continue;
+        }
+        let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+            continue;
+        };
+        if let Some(root_level) = parse_crate_root_lint_level(text) {
+            level = Some(match level {
+                Some(prev) => prev.override_with(root_level),
+                None => root_level,
+            });
+        }
+    }
+    Ok(level.unwrap_or(UnusedDepLevel::Deny))
+}
+
+/// Format the 3-argument finding message for `UNUSED_DEPENDENCY` / `UNUSED_DEPENDENCY_WARN`:
 /// `<key>\x1F<section>\x1F<package>`.
 fn format_finding_words<'f>(key: &str, section: &str, package: &str, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
     let cap = key.len() + section.len() + package.len() + 2;
@@ -811,46 +1030,83 @@ fn format_finding_words<'f>(key: &str, section: &str, package: &str, frame: &'f 
     words
 }
 
-/// Collect unused-dependency warnings for all completely-checked workspace members on the Phases
-/// path and append them into `lines` under each member's manifest `Kind::Units` block.
+/// Kind of crate unit belonging to a workspace member in `CrateList`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberUnitKind {
+    Normal,
+    Dev,
+    Build,
+}
+
+/// Collect unused-dependency diagnostics for all completely-checked workspace members using
+/// Blaze's exact semantic resolution graph (`CrateList` + `CrateScope` + `Heads` + `Bodies`),
+/// appending them into `lines` under each member's manifest `Kind::Units` block.
 ///
-/// Caches each scanned `.rs` file's sorted candidate crate-identifier set in `store` under its
-/// content digest (`BUD1`) and appends used/written cache keys into `kept_keys` for answer GC
-/// pinning, avoiding repeated disk `stat`/`read`/lexing on unchanged files.
-#[expect(clippy::too_many_arguments, reason = "check-end analysis: each argument one engine stage input")]
+/// When `laid` is `Some`, persists the workspace's `MemberDeps` snapshot as a `BMD1` CAS record
+/// keyed by `Name::units()`'s output digest. When `laid` is `None` (incremental `Ready` /
+/// standing-layout edits), loads `BMD1` from `store` with zero manifest I/O.
+/// Returns `Ok(true)` if semantic evaluation ran, or `Ok(false)` if `MemberDeps` was unavailable.
+#[expect(clippy::too_many_arguments, reason = "check-end semantic analysis: each argument one engine stage input")]
 pub(crate) fn collect(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     store: &mut dyn crate::store::Store<'_>,
-    laid: &crate::units::Laid<'_>,
+    laid: Option<&crate::units::Laid<'_>>,
     names: Option<&NamesStage<'_>>,
     finished: &blaze_engine::Finished<'_>,
     outlined: &[Outlined<'_>],
-    rows: &crate::sweep::Rows<'_>,
     skipped_roots: &[&str],
     lines: &mut Lines<'_>,
     kept_keys: &mut blaze_engine::SVec<'_, Key>,
     frame: &Frame,
-) -> Result<(), CliError> {
-    let Some(names) = names else {
-        return Ok(());
+) -> Result<bool, CliError> {
+    let units_out = finished.answer.row_facts(Name::units()).ok().flatten().map(|r| r.out);
+    let decoded: Option<Vec<MemberDeps<'_>, &Frame>> = match laid {
+        Some(laid) => {
+            if let Some(uout) = units_out {
+                let key = member_deps_key(uout);
+                let bytes = encode_member_deps(laid.member_deps.as_slice(), frame);
+                store.put(cx, key, &bytes)?;
+                kept_keys.push(key);
+            }
+            None
+        }
+        None => {
+            let Some(uout) = units_out else {
+                return Ok(false);
+            };
+            let key = member_deps_key(uout);
+            let Some(held) = store.get(cx, key)? else {
+                return Ok(false);
+            };
+            let Some(members) = decode_member_deps(held.bytes, frame) else {
+                return Ok(false);
+            };
+            kept_keys.push(key);
+            Some(members)
+        }
     };
-    let members = laid.member_deps.as_slice();
-    if members.is_empty() {
-        return Ok(());
-    }
-    let has_any_candidates = members.iter().any(|m| !m.deps.is_empty());
-    if !has_any_candidates {
-        return Ok(());
+    let members: &[MemberDeps<'_>] = match (&laid, &decoded) {
+        (Some(laid), _) => laid.member_deps.as_slice(),
+        (None, Some(members)) => members.as_slice(),
+        (None, None) => return Ok(false),
+    };
+    let Some(names) = names else {
+        return Ok(true);
+    };
+    let Some(world) = names.names.as_ref() else {
+        return Ok(true);
+    };
+    if members.is_empty() || !members.iter().any(|m| !m.deps.is_empty()) {
+        return Ok(true);
     }
     if any_macro_module_failed(finished) {
-        return Ok(());
+        return Ok(true);
     }
 
-    let row_index = build_row_file_index(rows, frame);
-
-    // Lazily reserved on the first cache miss so all-cached runs allocate zero scan frames.
-    let mut scratch: Option<Frame> = None;
+    let list = world.list();
+    let crate_count = blaze_world::crate_list::CrateGraph::len(list);
+    let mut attr_scratch: Option<Frame> = None;
 
     for (member_idx, member) in members.iter().enumerate() {
         if member.deps.is_empty() {
@@ -860,36 +1116,166 @@ pub(crate) fn collect(
             continue;
         }
 
-        // Partition candidate deps into non-build (normal + dev) and build.
-        let mut code_idents: Vec<&str, &Frame> = Vec::new_in(frame);
-        let mut build_idents: Vec<&str, &Frame> = Vec::new_in(frame);
-        for dep in member.deps.iter() {
-            match dep.kind {
-                layout::DepKind::Normal | layout::DepKind::Dev => {
-                    if !code_idents.iter().any(|&id| id == dep.crate_ident) {
-                        code_idents.push(dep.crate_ident);
+        // Partition this member's checked crates in `CrateList` into Normal, Dev, and Build units.
+        let mut member_units: Vec<(usize, MemberUnitKind), &Frame> = Vec::new_in(frame);
+        let mut has_dev_unit = false;
+        let mut has_build_unit = false;
+        for r in 0..crate_count {
+            if !list.member(r) || list.package(r) != member.package {
+                continue;
+            }
+            let rel_root = list.root(r).strip_prefix("/0/");
+            let unit_kind = if member.build_script_path.is_some() && rel_root == member.build_script_path {
+                has_build_unit = true;
+                MemberUnitKind::Build
+            } else if list.test(r) || rel_root.is_some_and(|p| member.dev_roots.iter().any(|&dr| dr == p)) {
+                has_dev_unit = true;
+                MemberUnitKind::Dev
+            } else {
+                MemberUnitKind::Normal
+            };
+            member_units.push((r, unit_kind));
+        }
+        if member_units.is_empty() {
+            continue;
+        }
+
+        // Map each declared dependency to its exact target crate prefix(es) in `CrateList` via
+        // `list.deps_named(r)` (resolving `[lib] name` aliases like `blaze-std` -> `bstd` and
+        // `package = "..."` renames with 100% accuracy).
+        let mut dep_prefixes: Vec<Vec<[u8; 8], &Frame>, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_exempt: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_unmapped: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+
+        for (dep_idx, dep) in member.deps.iter().enumerate() {
+            let mut prefixes: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
+            let mut exempt = false;
+
+            // Collect renamed keys for the same package so an unrenamed dep doesn't accidentally
+            // claim an edge that exclusively belongs to a sibling renamed dep.
+            for &(r, unit_kind) in member_units.iter() {
+                let kind_matches = match dep.kind {
+                    layout::DepKind::Normal => matches!(unit_kind, MemberUnitKind::Normal | MemberUnitKind::Dev),
+                    layout::DepKind::Dev => unit_kind == MemberUnitKind::Dev,
+                    layout::DepKind::Build => unit_kind == MemberUnitKind::Build,
+                };
+                if !kind_matches {
+                    continue;
+                }
+                for (extern_name, dep_row) in list.deps_named(r) {
+                    if list.package(dep_row) != dep.package {
+                        continue;
+                    }
+                    let edge_matches = if dep.renamed {
+                        extern_name == dep.key_ident
+                    } else {
+                        !member.deps.iter().enumerate().any(|(other_idx, other)| {
+                            other_idx != dep_idx
+                                && other.renamed
+                                && other.package == dep.package
+                                && other.kind == dep.kind
+                                && other.key_ident == extern_name
+                        })
+                    };
+                    if !edge_matches {
+                        continue;
+                    }
+                    if !exempt && dep_is_link_or_runtime_provider(cx, store, names, finished, dep_row, frame)? {
+                        exempt = true;
+                    }
+                    let prefix = list.key(dep_row).prefix();
+                    if !prefixes.contains(&prefix) {
+                        prefixes.push(prefix);
                     }
                 }
-                layout::DepKind::Build => {
-                    if !build_idents.iter().any(|&id| id == dep.crate_ident) {
-                        build_idents.push(dep.crate_ident);
+            }
+
+            let unmapped = if dep.kind == layout::DepKind::Build && !member.has_build_script {
+                // Declared `[build-dependencies]` with no `build.rs` at all -> genuinely unused.
+                false
+            } else if dep.kind == layout::DepKind::Dev && !has_dev_unit {
+                // No test/extra unit checked for this member -> do not guess.
+                true
+            } else if dep.kind == layout::DepKind::Build && !has_build_unit {
+                true
+            } else {
+                // A dependency not linked into any checked unit (e.g. bin-only package with no [lib]).
+                prefixes.is_empty()
+            };
+
+            dep_prefixes.push(prefixes);
+            dep_exempt.push(exempt);
+            dep_unmapped.push(unmapped);
+        }
+
+        // Build deduplicated target prefix lists for code (Normal + Dev) and build (Build) crates.
+        let mut code_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
+        let mut build_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
+        for (i, dep) in member.deps.iter().enumerate() {
+            if dep_exempt[i] || dep_unmapped[i] {
+                continue;
+            }
+            for &prefix in dep_prefixes[i].iter() {
+                match dep.kind {
+                    layout::DepKind::Normal | layout::DepKind::Dev => {
+                        if !code_targets.contains(&prefix) {
+                            code_targets.push(prefix);
+                        }
+                    }
+                    layout::DepKind::Build => {
+                        if !build_targets.contains(&prefix) {
+                            build_targets.push(prefix);
+                        }
                     }
                 }
             }
         }
 
-        let mut code_used: Vec<bool, &Frame> = Vec::with_capacity_in(code_idents.len(), frame);
-        code_used.extend(code_idents.iter().map(|_| false));
-        let mut build_used: Vec<bool, &Frame> = Vec::with_capacity_in(build_idents.len(), frame);
-        build_used.extend(build_idents.iter().map(|_| false));
+        let mut code_used: Vec<bool, &Frame> = Vec::with_capacity_in(code_targets.len(), frame);
+        code_used.extend(code_targets.iter().map(|_| false));
+        let mut build_used: Vec<bool, &Frame> = Vec::with_capacity_in(build_targets.len(), frame);
+        build_used.extend(build_targets.iter().map(|_| false));
 
-        // 1. Scan all non-build `.rs` source files owned by this member (outlined files + dev roots).
-        let mut code_scan_complete = true;
-        let mut dev_scan_complete = true;
-        if !code_idents.is_empty() {
-            let mut scanned: Vec<&str, &Frame> = Vec::new_in(frame);
+        // 1. Check `CrateScope` `BSD1` semantic records for every crate unit of this member.
+        let mut code_complete = true;
+        let mut build_complete = true;
+        for &(r, unit_kind) in member_units.iter() {
+            let (targets, used, complete) = match unit_kind {
+                MemberUnitKind::Normal | MemberUnitKind::Dev => {
+                    if code_targets.is_empty() || all_used(&code_used) {
+                        continue;
+                    }
+                    (code_targets.as_slice(), code_used.as_mut_slice(), &mut code_complete)
+                }
+                MemberUnitKind::Build => {
+                    if build_targets.is_empty() || all_used(&build_used) {
+                        continue;
+                    }
+                    (build_targets.as_slice(), build_used.as_mut_slice(), &mut build_complete)
+                }
+            };
+            let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
+            let scope_out = match finished.answer.row_facts(scope_name) {
+                Ok(Some(row)) if !row.failed => row.out,
+                _ => {
+                    *complete = false;
+                    continue;
+                }
+            };
+            if !check_task_semantic_deps(cx, store, scope_name, scope_out, targets, used, kept_keys)? {
+                *complete = false;
+            }
+        }
+
+        // 2. If any candidate dep is STILL unmarked after `CrateScope`, check `Kind::Signature`
+        //    (Heads) and `Kind::BodyCheck` (Bodies) `BSD1` records for every file owned by this
+        //    member. Stops early as soon as all candidate deps are marked used.
+        let need_code_tasks = !code_targets.is_empty() && !all_used(&code_used);
+        let need_build_tasks = !build_targets.is_empty() && !all_used(&build_used);
+        if need_code_tasks || need_build_tasks {
+            let erased = blaze_own::Erased::new(frame);
             for one in outlined.iter() {
-                if all_used(&code_used) {
+                if all_used(&code_used) && all_used(&build_used) {
                     break;
                 }
                 let Ok(path) = core::str::from_utf8(&one.path) else {
@@ -898,107 +1284,129 @@ pub(crate) fn collect(
                 if !path.ends_with(".rs") || owner_member(path, members) != Some(member_idx) {
                     continue;
                 }
-                if member.build_script_path == Some(path) {
-                    continue;
-                }
-                scanned.push(path);
-                let digest = match one.made.as_ref().ok() {
-                    Some(record) => crate::engine_tasks::data_digest_of(record)?,
-                    None => None,
+                let is_build_file = member.build_script_path == Some(path);
+                let (targets, used, complete) = if is_build_file {
+                    if build_targets.is_empty() || all_used(&build_used) {
+                        continue;
+                    }
+                    (build_targets.as_slice(), build_used.as_mut_slice(), &mut build_complete)
+                } else {
+                    if code_targets.is_empty() || all_used(&code_used) {
+                        continue;
+                    }
+                    (code_targets.as_slice(), code_used.as_mut_slice(), &mut code_complete)
                 };
-                let file_id = digest.or_else(|| row_index.get(path).copied());
-                if !scan_file_cached(cx, root, store, path, file_id, &code_idents, &mut code_used, kept_keys, &mut scratch)? {
-                    code_scan_complete = false;
-                    dev_scan_complete = false;
-                }
-            }
-            // Also scan any dev roots (tests/examples/benches) that weren't in `outlined`.
-            for &dev_path in member.dev_roots.iter() {
-                if all_used(&code_used) {
-                    break;
-                }
-                if scanned.iter().any(|&p| p == dev_path) {
+                let Ok(tasks) = finished.answer.file_tasks(one.name, erased.handle()) else {
+                    *complete = false;
                     continue;
+                };
+                for &task_name in tasks.iter() {
+                    if all_used(used) {
+                        break;
+                    }
+                    if !matches!(task_name.kind, Kind::Signature | Kind::BodyCheck) {
+                        continue;
+                    }
+                    let row_out = match finished.answer.row_facts(task_name) {
+                        Ok(Some(row)) => row.out,
+                        _ => {
+                            *complete = false;
+                            continue;
+                        }
+                    };
+                    if !check_task_semantic_deps(cx, store, task_name, row_out, targets, used, kept_keys)? {
+                        *complete = false;
+                    }
                 }
-                let file_id = row_index.get(dev_path).copied();
-                if !scan_file_cached(cx, root, store, dev_path, file_id, &code_idents, &mut code_used, kept_keys, &mut scratch)? {
-                    dev_scan_complete = false;
-                }
-            }
-            // If any dependency still looks unused in raw source text, scan macro expansion texts
-            // recorded in this member's `CrateScope` records (e.g. `#[derive(serde_derive::Deserialize)]`
-            // expanding `extern crate serde as _serde;`, declarative macros, or `include!()`).
-            if !all_used(&code_used)
-                && !scan_member_expansions(cx, store, names, member.package, &code_idents, &mut code_used, kept_keys, &mut scratch, frame)?
-            {
-                code_scan_complete = false;
-                dev_scan_complete = false;
             }
         }
 
-        // 2. Scan `build.rs` (if present) for `[build-dependencies]`.
-        let mut build_scan_complete = true;
-        if !build_idents.is_empty() && member.has_build_script {
-            if let Some(build_path) = member.build_script_path {
-                let made = outlined.iter().find(|one| core::str::from_utf8(&one.path).ok() == Some(build_path)).and_then(|one| one.made.as_ref().ok());
-                let digest = match made {
-                    Some(record) => crate::engine_tasks::data_digest_of(record)?,
-                    None => None,
-                };
-                let file_id = digest.or_else(|| row_index.get(build_path).copied());
-                if !scan_file_cached(cx, root, store, build_path, file_id, &build_idents, &mut build_used, kept_keys, &mut scratch)? {
-                    build_scan_complete = false;
-                }
-            } else {
-                build_scan_complete = false;
-            }
-        }
+        // 3. Emit findings for unused dependencies in deterministic manifest order, respecting
+        //    `[workspace.lints]`, member `[lints]`, and crate-root `#![allow|warn|deny|forbid(...)]`.
+        let mut code_level_cache: Option<UnusedDepLevel> = None;
+        let mut build_level_cache: Option<UnusedDepLevel> = None;
 
-        // 3. Emit `UNUSED_DEPENDENCY` findings in deterministic manifest order.
-        for dep in member.deps.iter() {
-            let is_used = match dep.kind {
-                layout::DepKind::Normal => {
-                    if !code_scan_complete {
-                        continue;
-                    }
-                    code_idents
-                        .iter()
-                        .position(|&id| id == dep.crate_ident)
-                        .is_some_and(|i| code_used.get(i).copied().unwrap_or(false))
-                }
-                layout::DepKind::Dev => {
-                    if !code_scan_complete || !dev_scan_complete {
-                        continue;
-                    }
-                    code_idents
-                        .iter()
-                        .position(|&id| id == dep.crate_ident)
-                        .is_some_and(|i| code_used.get(i).copied().unwrap_or(false))
+        for (i, dep) in member.deps.iter().enumerate() {
+            if dep_exempt[i] || dep_unmapped[i] {
+                continue;
+            }
+            let (is_used, complete) = match dep.kind {
+                layout::DepKind::Normal | layout::DepKind::Dev => {
+                    let any_used = dep_prefixes[i].iter().any(|p| {
+                        code_targets
+                            .iter()
+                            .position(|t| t == p)
+                            .is_some_and(|slot| code_used.get(slot).copied().unwrap_or(false))
+                    });
+                    (any_used, code_complete)
                 }
                 layout::DepKind::Build => {
-                    if !build_scan_complete {
-                        continue;
+                    if !member.has_build_script {
+                        (false, true)
+                    } else {
+                        let any_used = dep_prefixes[i].iter().any(|p| {
+                            build_targets
+                                .iter()
+                                .position(|t| t == p)
+                                .is_some_and(|slot| build_used.get(slot).copied().unwrap_or(false))
+                        });
+                        (any_used, build_complete)
                     }
-                    build_idents
-                        .iter()
-                        .position(|&id| id == dep.crate_ident)
-                        .is_some_and(|i| build_used.get(i).copied().unwrap_or(false))
                 }
             };
-            if !is_used {
-                let words = format_finding_words(dep.key, dep.section(), member.package, frame);
-                lines.finding(
-                    member.manifest_name,
-                    UNUSED_DEPENDENCY,
-                    dep.span.0,
-                    dep.span.1,
-                    Some(member.manifest_path.as_bytes()),
-                    words.as_bytes(),
-                );
+            if is_used || !complete {
+                continue;
             }
+
+            let level = match dep.kind {
+                layout::DepKind::Normal | layout::DepKind::Dev => {
+                    if let Some(cached) = code_level_cache {
+                        cached
+                    } else {
+                        let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                        if let Some(lib) = member.lib_root {
+                            roots.push(lib);
+                        }
+                        for &bin in member.bin_roots.iter() {
+                            roots.push(bin);
+                        }
+                        let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                        code_level_cache = Some(resolved);
+                        resolved
+                    }
+                }
+                layout::DepKind::Build => {
+                    if let Some(cached) = build_level_cache {
+                        cached
+                    } else {
+                        let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                        if let Some(bp) = member.build_script_path {
+                            roots.push(bp);
+                        }
+                        let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                        build_level_cache = Some(resolved);
+                        resolved
+                    }
+                }
+            };
+
+            let rule = match level {
+                UnusedDepLevel::Allow => continue,
+                UnusedDepLevel::Warn => UNUSED_DEPENDENCY_WARN,
+                UnusedDepLevel::Deny | UnusedDepLevel::Forbid => UNUSED_DEPENDENCY,
+            };
+            let words = format_finding_words(dep.key, dep.section(), member.package, frame);
+            lines.finding(
+                member.manifest_name,
+                rule,
+                dep.span.0,
+                dep.span.1,
+                Some(member.manifest_path.as_bytes()),
+                words.as_bytes(),
+            );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Compute a safe single-line deletion edit for an `UNUSED_DEPENDENCY` finding in `Cargo.toml`.
@@ -1035,50 +1443,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scanner_recognizes_all_rust_crate_reference_forms() {
-        let targets = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "unused_dep"];
-        let mut used = [false; 7];
-        let src = r#"
-            // unused_dep::should_not_count();
-            /* extern crate unused_dep; */
-            const S: &str = "unused_dep::in_string()";
+    fn bsd1_semantic_deps_round_trip_and_rejects_corrupt_bytes() {
+        let p1 = [1u8; 8];
+        let p2 = [2u8; 8];
+        let p3 = [3u8; 8];
+        let encoded = encode_semantic_deps(&[p1, p3], std::alloc::Global);
+        assert_eq!(encoded.len(), 8 + 16);
 
-            use alpha::Thing;
-            extern crate beta as _;
-            use gamma;
+        let targets = [p1, p2, p3];
+        let mut used = [false; 3];
+        assert!(match_semantic_deps(&encoded, &targets, &mut used));
+        assert_eq!(used, [true, false, true]);
 
-            #[derive(delta::MyDerive)]
-            #[eps::my_attr]
-            pub struct Foo;
+        // Empty record is valid and marks nothing used.
+        let empty = encode_semantic_deps(&[], std::alloc::Global);
+        assert_eq!(empty.as_slice(), b"BSD1\0\0\0\0");
+        let mut used_empty = [false; 2];
+        assert!(match_semantic_deps(&empty, &[p1, p2], &mut used_empty));
+        assert_eq!(used_empty, [false, false]);
 
-            pub fn run() {
-                let _ = ::zeta::call();
-            }
-        "#;
-        scan_used_crates(src, &targets, &mut used);
-        assert!(used[0], "use alpha::Thing");
-        assert!(used[1], "extern crate beta as _");
-        assert!(used[2], "bare use gamma");
-        assert!(used[3], "derive(delta::MyDerive)");
-        assert!(used[4], "attribute #[eps::my_attr]");
-        assert!(used[5], "absolute ::zeta::call()");
-        assert!(!used[6], "unused_dep in comments and strings must not count");
+        // Wrong magic or truncated record returns false.
+        let mut bad = [false; 3];
+        assert!(!match_semantic_deps(b"BAD1\0\0\0\0", &targets, &mut bad));
+        assert!(!match_semantic_deps(&encoded[..encoded.len() - 1], &targets, &mut bad));
     }
 
     #[test]
-    fn scanner_recognizes_macro_and_raw_ident() {
-        let targets = ["my_mac", "r_dep", "nope"];
-        let mut used = [false; 3];
-        let src = r#"
-            pub fn f() {
-                my_mac::hello!();
-                let _ = r#r_dep::val();
-            }
-        "#;
-        scan_used_crates(src, &targets, &mut used);
-        assert!(used[0], "macro call my_mac::hello!()");
-        assert!(used[1], "raw ident r#r_dep::val()");
-        assert!(!used[2], "nope is unused");
+    fn crate_root_lint_attribute_parsing_covers_allow_warn_deny_forbid_and_aliases() {
+        assert_eq!(parse_crate_root_lint_level("pub fn main() {}"), None);
+        assert_eq!(
+            parse_crate_root_lint_level("#![allow(unused_dependencies)]\npub fn f() {}"),
+            Some(UnusedDepLevel::Allow)
+        );
+        assert_eq!(
+            parse_crate_root_lint_level("#![allow(unused_crate_dependencies)]\npub fn f() {}"),
+            Some(UnusedDepLevel::Allow)
+        );
+        assert_eq!(
+            parse_crate_root_lint_level("#![allow(blaze::unused_dependency, reason = \"compat\")]\n"),
+            Some(UnusedDepLevel::Allow)
+        );
+        assert_eq!(
+            parse_crate_root_lint_level("#![expect(blaze::unused_dependencies)]\n"),
+            Some(UnusedDepLevel::Allow)
+        );
+        assert_eq!(
+            parse_crate_root_lint_level("// leading comment\n#![warn(unused_dependencies)]\n"),
+            Some(UnusedDepLevel::Warn)
+        );
+        // Forbid cannot be lowered by a later allow.
+        assert_eq!(
+            parse_crate_root_lint_level("#![forbid(unused_dependencies)]\n#![allow(unused_dependencies)]\n"),
+            Some(UnusedDepLevel::Forbid)
+        );
+        // Comments / strings after items do not count as inner attributes.
+        assert_eq!(
+            parse_crate_root_lint_level("pub fn f() {}\n#![allow(unused_dependencies)]\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn manifest_lint_level_parsing_supports_member_and_workspace_inheritance() {
+        let ws = "[workspace.lints.rust]\nunused_crate_dependencies = \"allow\"\n";
+        let member_inherit = "[package]\nname = \"a\"\n\n[lints]\nworkspace = true\n";
+        assert_eq!(parse_manifest_lint_level(member_inherit, ws), Some(UnusedDepLevel::Allow));
+
+        let member_blaze = "[package]\nname = \"a\"\n\n[lints.blaze]\nunused_dependency = { level = \"warn\", priority = 1 }\n";
+        assert_eq!(parse_manifest_lint_level(member_blaze, ""), Some(UnusedDepLevel::Warn));
+
+        let ws_forbid = "[workspace.lints.blaze]\nunused_dependency = \"forbid\"\n";
+        let member_try_allow = "[package]\nname = \"a\"\n\n[lints]\nworkspace = true\n[lints.blaze]\nunused_dependency = \"allow\"\n";
+        assert_eq!(parse_manifest_lint_level(member_try_allow, ws_forbid), Some(UnusedDepLevel::Forbid));
     }
 
     #[test]
@@ -1103,110 +1539,73 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_refs_round_trip_matches_direct_scan() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let src = r#"
-            use alpha::Thing;
-            extern crate beta as _;
-            use {gamma, r#r_dep};
-            #[derive(delta::Derive)]
-            pub fn run() {
-                self::local();
-                super::up();
-                crate::root();
-                let _ = ::zeta::call();
-                my_mac::go!();
-            }
-        "#;
-        let targets = ["alpha", "beta", "gamma", "delta", "zeta", "my_mac", "r_dep", "unused"];
-        let mut direct = [false; 8];
-        scan_used_crates(src, &targets, &mut direct);
+    fn member_deps_bmd1_round_trips_and_rejects_corrupt_bytes() {
+        let frame = bstd::test::expect_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other));
+        let mut bin_roots = Vec::new_in(&frame);
+        bin_roots.push("app/src/main.rs");
+        let mut dev_roots = Vec::new_in(&frame);
+        dev_roots.push("app/tests/it.rs");
+        let mut deps = Vec::new_in(&frame);
+        deps.push(DeclaredDep {
+            key: "blaze-std",
+            package: "blaze-std",
+            renamed: false,
+            key_ident: "blaze_std",
+            kind: layout::DepKind::Normal,
+            span: (42, 64),
+        });
+        deps.push(DeclaredDep {
+            key: "aliased",
+            package: "real-pkg",
+            renamed: true,
+            key_ident: "aliased",
+            kind: layout::DepKind::Dev,
+            span: (70, 110),
+        });
+        let mut members = Vec::new_in(&frame);
+        members.push(MemberDeps {
+            manifest_path: "app/Cargo.toml",
+            manifest_name: Name::new(Kind::Units, ContentId([7u8; 32])),
+            dir: "app",
+            package: "app",
+            lib_root: Some("app/src/lib.rs"),
+            bin_roots,
+            has_build_script: true,
+            build_script_path: Some("app/build.rs"),
+            has_refused_targets: false,
+            dev_roots,
+            manifest_lint_level: Some(UnusedDepLevel::Warn),
+            deps,
+        });
+        let bytes = encode_member_deps(members.as_slice(), &frame);
+        let decoded = decode_member_deps(bytes.as_slice(), &frame).expect("valid BMD1 must decode");
+        assert_eq!(decoded.len(), 1);
+        let m = &decoded[0];
+        assert_eq!(m.manifest_path, "app/Cargo.toml");
+        assert_eq!(m.manifest_name, Name::new(Kind::Units, ContentId([7u8; 32])));
+        assert_eq!(m.dir, "app");
+        assert_eq!(m.package, "app");
+        assert_eq!(m.lib_root, Some("app/src/lib.rs"));
+        assert_eq!(m.bin_roots.as_slice(), &["app/src/main.rs"]);
+        assert!(m.has_build_script);
+        assert_eq!(m.build_script_path, Some("app/build.rs"));
+        assert!(!m.has_refused_targets);
+        assert_eq!(m.dev_roots.as_slice(), &["app/tests/it.rs"]);
+        assert_eq!(m.manifest_lint_level, Some(UnusedDepLevel::Warn));
+        assert_eq!(m.deps.len(), 2);
+        assert_eq!(m.deps[0].key, "blaze-std");
+        assert!(!m.deps[0].renamed);
+        assert_eq!(m.deps[1].key, "aliased");
+        assert_eq!(m.deps[1].package, "real-pkg");
+        assert!(m.deps[1].renamed);
+        assert_eq!(m.deps[1].kind, layout::DepKind::Dev);
+        assert_eq!(m.deps[1].span, (70, 110));
 
-        let idents = extract_file_refs(src, &frame).expect("extracted");
-        assert!(!idents.iter().any(|&id| matches!(id, "self" | "super" | "crate" | "Self")));
-        let encoded = encode_file_refs(&idents, &frame).expect("encoded");
-
-        let mut cached = [false; 8];
-        assert!(match_file_refs(&encoded, &targets, &mut cached));
-        assert_eq!(cached, direct, "cached BUD1 scan must match direct scan bit-for-bit");
-
-        // Truncated or wrong-magic records must return false so callers fall back to disk scan.
-        let mut bad = [false; 8];
-        assert!(!match_file_refs(b"BAD1\0\0\0\0", &targets, &mut bad));
-        let truncated = encoded.get(..encoded.len().saturating_sub(1)).expect("truncated");
-        assert!(!match_file_refs(truncated, &targets, &mut bad));
-    }
-
-    #[test]
-    fn row_file_index_maps_direct_slots_and_skips_absent_or_remapped() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let mut rows = crate::sweep::Rows::new_in(&frame);
-        let id_a = ContentId([1; 32]);
-        let id_a_dup = ContentId([2; 32]);
-        let id_b = ContentId([3; 32]);
-        let id_c = ContentId([4; 32]);
-        let p_a = u32::try_from(rows.names.push("src/lib.rs")).expect("path idx");
-        let p_b = u32::try_from(rows.names.push("src/mod_remapped.rs")).expect("path idx");
-        let p_c = u32::try_from(rows.names.push("src/absent.rs")).expect("path idx");
-        let p_d = u32::try_from(rows.names.push("Cargo.toml")).expect("path idx");
-        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Slot, flags: 0, path: p_a, stamp: None, id: id_a });
-        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Slot, flags: 0, path: p_a, stamp: None, id: id_a_dup });
-        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Slot, flags: crate::sweep::AT_MOD_RS, path: p_b, stamp: None, id: id_b });
-        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Slot, flags: crate::sweep::ABSENT, path: p_c, stamp: None, id: id_c });
-        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Manifest, flags: 0, path: p_d, stamp: None, id: id_c });
-
-        let index = build_row_file_index(&rows, &frame);
-        assert_eq!(index.get("src/lib.rs").copied(), Some(id_a), "first matching direct slot wins");
-        assert_eq!(index.get("src/mod_remapped.rs").copied(), None, "AT_MOD_RS slots excluded");
-        assert_eq!(index.get("src/absent.rs").copied(), None, "absent slots excluded");
-        assert_eq!(index.get("Cargo.toml").copied(), None, "non-Slot leaves excluded");
-    }
-
-    #[test]
-    fn expansion_record_scan_detects_macro_expanded_serde_and_keeps_unused_unmarked() {
-        let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
-        let erased = blaze_own::Erased::new(&frame);
-        // Simulate `#[derive(serde_derive::Deserialize)]` expansion output (large enough to also
-        // exercise zstd-compressed `ExpansionRecord::write` alongside raw `write_raw`).
-        let expanded = r#"
-            #[doc(hidden)]
-            #[allow(non_upper_case_globals, unused_attributes, unused_qualifications)]
-            const _: () = {
-                #[allow(unused_extern_crates, clippy::useless_attribute)]
-                extern crate serde as _serde;
-                #[automatically_derived]
-                impl<'de> _serde::Deserialize<'de> for Message {
-                    fn deserialize<__D>(__deserializer: __D) -> _serde::__private::Result<Self, __D::Error>
-                    where
-                        __D: _serde::Deserializer<'de>,
-                    {
-                        ::core::result::Result::Ok(Message::Empty)
-                    }
-                }
-            };
-        "#;
-
-        let mut raw_rec = blaze_own::AVec::new_in(erased.handle());
-        blaze_scope::expansion_records::ExpansionRecord::write_raw(expanded, &[], &mut raw_rec).expect("raw record");
-        let mut comp_rec = blaze_own::AVec::new_in(erased.handle());
-        blaze_scope::expansion_records::ExpansionRecord::write(expanded, &[], &mut comp_rec).expect("compressed record");
-
-        let targets = ["serde", "ghost"];
-        for (label, bytes) in [("raw", raw_rec.as_slice()), ("compressed", comp_rec.as_slice())] {
-            let mut used = [false; 2];
-            let bud1 = scan_expansion_bytes(bytes, &targets, &mut used, &frame)
-                .unwrap_or_else(|| panic!("{label} expansion record should decode"))
-                .expect("encoded BUD1");
-            assert!(used[0], "{label}: macro-expanded `extern crate serde as _serde` must mark `serde` used");
-            assert!(!used[1], "{label}: genuinely unused `ghost` must stay unmarked");
-
-            let mut cached = [false; 2];
-            assert!(match_file_refs(&bud1, &targets, &mut cached));
-            assert_eq!(cached, [true, false], "{label}: cached BUD1 replay must match");
-        }
-
-        // Corrupt bytes return None so callers mark scan incomplete instead of emitting false positives.
-        let mut bad_used = [false; 2];
-        assert!(scan_expansion_bytes(b"corrupt", &targets, &mut bad_used, &frame).is_none());
+        // Truncated or trailing bytes must fail decode.
+        assert!(decode_member_deps(&bytes[..bytes.len() - 1], &frame).is_none());
+        let mut extra = Vec::new_in(&frame);
+        extra.extend_from_slice(bytes.as_slice());
+        extra.push(0);
+        assert!(decode_member_deps(extra.as_slice(), &frame).is_none());
     }
 }

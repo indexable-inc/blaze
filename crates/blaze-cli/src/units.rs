@@ -302,8 +302,8 @@ pub fn lay_with_manifest<'f, 'l>(
     let mut laid_units: Option<layout::Units<'l>> = None;
     match laid {
         Ok(units) => {
-            member_deps = crate::unused_deps::extract_from_layout(&units, &paths, frame);
             let root_text = usize::try_from(units.root.0).ok().filter(|&id| id < texts.len()).map_or("", |id| texts.text(id));
+            member_deps = crate::unused_deps::extract_from_layout(&units, &paths, &texts, root_text, frame);
             let std_policy = parse_root_std_policy(root_text, &mut root_made, frame);
             // With no dependency outside the workspace and the toolchain there is no graph:
             // the lock is not read (nothing in it can change the answer), so a stale one costs

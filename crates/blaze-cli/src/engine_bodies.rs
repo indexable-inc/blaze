@@ -695,6 +695,9 @@ struct BodyResult<'a, 'b, 's> {
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` for
     /// `InterfaceCell::ModNames` and `InterfaceCell::ModExports` cells, sorted and unioned.
     mod_blooms: Vec<(CellId, blaze_engine::ModBloom), &'s Frame>,
+    /// Sorted, deduplicated 8-byte `CrateItemKey` prefixes of foreign crates semantically read
+    /// during this body's check (written as a `BSD1` CAS record for `unused_deps`).
+    semantic_deps: Vec<[u8; 8], &'s Frame>,
     /// Bodies whose verdict was clean (types and borrows) with no typed record: each one a body
     /// `blaze run` cannot build without a second check (floor 0).
     untyped_clean: u32,
@@ -766,6 +769,13 @@ struct BodyIrPut<'a> {
     bytes: SVec<'a, u8>,
 }
 
+/// One checked body task's `BSD1` semantic dependency-prefix record, keyed by
+/// `unused_deps::semantic_deps_key(name, out)` and persisted in [`BodiesStage::join_runs`].
+struct SemanticDepsPut<'a> {
+    key: Key,
+    bytes: SVec<'a, u8>,
+}
+
 /// What a run hands on beside its `Done`s, filled as each body's task ends: each finding as
 /// (the body's index in the run's `Ran`s, rule, place, its message's end in `messages`), in
 /// the body's sorted order. The phase's arena, never the process heap; copied once into the
@@ -800,6 +810,10 @@ pub(crate) struct RunOut<'a> {
     /// Pillar #4 `ModBloom` filters recorded from `Recorder::mod_blooms()` per body read of
     /// `InterfaceCell::ModNames`/`ModExports`.
     mod_blooms: SVec<'a, (CellId, Name, blaze_engine::ModBloom)>,
+    /// Checked bodies' `BSD1` semantic dependency-prefix records (whole entries and joined slices).
+    semantic_deps: SVec<'a, SemanticDepsPut<'a>>,
+    /// Per-slice foreign crate prefixes merged into one `BSD1` record in [`join_slices`].
+    slice_semantic_deps: SVec<'a, [u8; 8]>,
     /// Clean bodies with no typed record ([`BodyResult::untyped_clean`]).
     untyped_clean: u32,
     /// Bodies matched against D189 `BZHB` v1 `HeldBodiesRecord` during this run.
@@ -835,6 +849,8 @@ impl<'a> RunOut<'a> {
             typed: SVec::new_in(alloc),
             body_ir: SVec::new_in(alloc),
             mod_blooms: SVec::new_in(alloc),
+            semantic_deps: SVec::new_in(alloc),
+            slice_semantic_deps: SVec::new_in(alloc),
             untyped_clean: 0,
             d189_held_bodies: 0,
             setup: StretchSetup::default(),
@@ -7242,6 +7258,10 @@ impl<'f> BodiesStage<'f> {
                     body_ir_keys.push((one.check, cas_key));
                 }
             }
+            for one in run_out.semantic_deps.iter() {
+                store.put(cx, one.key, &one.bytes)?;
+                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(one.key);
+            }
             if !preencoded {
                 typed_keys.sort_unstable_by_key(|one| one.0);
                 body_ir_keys.sort_unstable_by_key(|one| one.0);
@@ -10652,13 +10672,21 @@ fn join_slices<'a, 'b, 'f>(
         joined.item_tasks = 1;
         // Rule 25: one entry's findings in one order, whatever its slices' were.
         let mut found: Vec<(FoundAt, u16, &[u8]), &Frame> = Vec::with_capacity_in(total_found, scratch);
+        let mut merged_semantic_deps: Vec<[u8; 8], &Frame> = Vec::new_in(scratch);
         for (_, _, run_out) in slices.iter() {
+            merged_semantic_deps.extend_from_slice(&run_out.slice_semantic_deps);
             let mut from = 0;
             for &(_, rule, at, end) in run_out.found.iter() {
                 found.push((at, rule, &run_out.messages[from..end]));
                 from = end;
             }
         }
+        merged_semantic_deps.sort_unstable();
+        merged_semantic_deps.dedup();
+        joined.semantic_deps.push(SemanticDepsPut {
+            key: crate::unused_deps::semantic_deps_key(name, out),
+            bytes: crate::unused_deps::encode_semantic_deps(&merged_semantic_deps, at_phase),
+        });
         found.sort_unstable();
         joined.messages.reserve_exact(total_messages);
         joined.found.reserve_exact(found.len());
@@ -11859,7 +11887,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 if let Some(active) = recording.as_ref() {
                     active.clear_mod_blooms();
                 }
-                return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
+                return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
             }
             // Rule 25: the lines record's bytes a function of the findings alone.
             found.sort_unstable_by(|a, b| (a.at, a.rule, a.message).cmp(&(b.at, b.rule, b.message)));
@@ -11931,8 +11959,10 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             // Pillar #4 `ModBloom`: extract per-module 128-bit Bloom masks accumulated during
             // this body's check into `(InterfaceCell::{ModNames, ModExports}, ModBloom)` entries
             // and reset the recorder's bloom accumulator before the next body in the stretch.
+            let mut semantic_deps: Vec<[u8; 8], &Frame> = Vec::new_in(sc);
             let mod_blooms = match recording.as_ref() {
                 Some(active) => {
+                    active.collect_semantic_deps(own_prefix, &mut semantic_deps);
                     let collected = {
                         let raw = active.mod_blooms();
                         collect_mod_blooms(opened.records, own_prefix, &raw, Some(&frozen_scope), sc)
@@ -11942,7 +11972,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 }
                 None => Vec::new_in(sc),
             };
-            Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, body_ir, mod_blooms, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
+            Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, body_ir, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
         };
         #[cfg(test)]
         let outcome = if shared.plants.check_only_guard {
@@ -12028,7 +12058,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 };
                 #[cfg(test)]
                 let stands = if shared.plants.checked_on_panic && matches!(said, Said::Panicked) { Stands::ByKey } else { stands };
-                BodyResult { done, note: Some((said, None)), found: Vec::new_in(sc), locals: Vec::new_in(sc), typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies: 0, checked: false, stands }
+                BodyResult { done, note: Some((said, None)), found: Vec::new_in(sc), locals: Vec::new_in(sc), typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies: 0, checked: false, stands }
             }
         };
         opened.sources.0.data.borrow_mut().truncate(data_at);
@@ -12092,6 +12122,14 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 for &(cell, bloom) in result.mod_blooms.iter() {
                     run_out.mod_blooms.push((cell, name, bloom));
                 }
+            }
+            if one.part.is_none() {
+                run_out.semantic_deps.push(SemanticDepsPut {
+                    key: crate::unused_deps::semantic_deps_key(name, result.done.out),
+                    bytes: crate::unused_deps::encode_semantic_deps(&result.semantic_deps, at_phase),
+                });
+            } else {
+                run_out.slice_semantic_deps.extend_from_slice(&result.semantic_deps);
             }
         }
         let mut encoded_facts = false;

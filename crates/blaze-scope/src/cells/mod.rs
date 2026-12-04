@@ -960,6 +960,10 @@ pub(crate) struct Cells<'a, N> {
     macro_use: AVec<'a, MacroUseSlot<'a, N>>,
     /// Every dependency by name, sorted (the root record's): what an `extern crate` names.
     dep_roots: AVec<'a, (N, ItemKey)>,
+    /// Dependency crate prefixes (`[u8; 8]`) explicitly referenced via `extern crate` declarations
+    /// (including `extern crate dep as _;`, `#[macro_use] extern crate dep;`, and macro-expanded
+    /// `extern crate` items).
+    pub(crate) used_externs: AVec<'a, [u8; 8]>,
     /// The `extern crate` items naming no dependency: the module and the name written.
     pub(crate) bad_extern: AVec<'a, (ItemKey, N)>,
     /// Visibilities naming no ancestor wherever names resolve: each its item's error (vis.rs).
@@ -1458,6 +1462,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             edition: Edition::E2021,
             macro_use: AVec::new_in(alloc),
             dep_roots: AVec::new_in(alloc),
+            used_externs: AVec::new_in(alloc),
             bad_extern: AVec::new_in(alloc),
             bad_vis: AVec::new_in(alloc),
             vis_paths: ABTreeMap::new_in(alloc),
@@ -1490,6 +1495,45 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             })
             .map_err(|error| CellError::Facts { module: root, error })?;
         Ok(cells)
+    }
+
+    /// Collects the sorted, deduplicated list of foreign crate prefixes (`[u8; 8]`) semantically
+    /// referenced by this crate's resolved `extern crate` declarations (including `as _`),
+    /// `#[macro_use]` imports, `use` imports (including `as _` and globs), and resolved macro,
+    /// attribute, and derive calls.
+    pub(crate) fn used_dep_prefixes<'o>(&self, alloc: Alloc<'o>) -> AVec<'o, [u8; 8]> {
+        let own = self.krate.prefix();
+        let mut out: AVec<'o, [u8; 8]> = AVec::new_in(alloc);
+        let mut push = |prefix: [u8; 8]| {
+            if prefix != own && prefix != [0u8; 8] {
+                out.push(prefix);
+            }
+        };
+        for &prefix in self.used_externs.iter() {
+            push(prefix);
+        }
+        for slot in self.macro_use.iter() {
+            push(slot.root.crate_prefix());
+        }
+        for it in self.items.iter() {
+            match it.outcome {
+                Some(Outcome::Named(b)) => {
+                    for slot in b.iter().flatten() {
+                        push(slot.0.key.crate_prefix());
+                    }
+                }
+                Some(Outcome::Glob(key)) => {
+                    push(key.crate_prefix());
+                }
+                Some(Outcome::Called(def)) => {
+                    push(def.key.crate_prefix());
+                }
+                _ => {}
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Makes the modules of the subtrees under `tops` that are not made yet (the `mod` lines of
@@ -2221,6 +2265,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             return Ok(());
         };
+        if written.is_some() {
+            let prefix = root.crate_prefix();
+            if prefix != self.krate.prefix() && !self.used_externs.contains(&prefix) {
+                self.used_externs.push(prefix);
+            }
+        }
         // A macro-written root `#[macro_use] extern crate dep;` (including `as alias`, `as _`, and
         // selective `#[macro_use(a, b)]`) adds `dep`'s root to the `#[macro_use]` prelude in
         // canonical expanded source order (Reference `names.preludes.macro_use`). Root-text items

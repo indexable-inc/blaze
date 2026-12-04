@@ -79,6 +79,10 @@ pub(crate) struct Solved<'a> {
     /// owner and the place in it), the length of its module's textual sequence there
     /// ([`Cells::textual_len_at`]), sorted by place; a place not read here is left out.
     pub cuts: AVec<'a, ((ItemKey, u32), u32)>,
+    /// Sorted, deduplicated foreign crate prefixes (`[u8; 8]`) semantically resolved during this
+    /// crate's name resolution and macro expansion (`extern crate` incl. `as _`, `use` incl.
+    /// `as _`, globs, `#[macro_use]`, and macro/derive/attribute calls).
+    pub used_dep_prefixes: AVec<'a, [u8; 8]>,
 }
 
 /// Solves the crate under `root` with the cell core and writes each of its modules' scopes.
@@ -277,10 +281,11 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         // A one-group solve writes its members' groups alone.
         part(NamesPart::Groups);
         let groups = if groups { c.groups(&|k| read(k) && done.contains_key(&k), &own, out_alloc).map_err(Unwritten::Groups)? } else { AVec::new_in(out_alloc) };
+        let used_dep_prefixes = c.used_dep_prefixes(out_alloc);
         if let Some(r) = c.member_refusal {
             return Err(Unwritten::Member(r));
         }
-        Ok(Solved { done, added_externs, final_macro_use, decide, groups, cuts })
+        Ok(Solved { done, added_externs, final_macro_use, decide, groups, cuts, used_dep_prefixes })
     };
     let mut result = None;
     let mode = solve_scratch(&mut |solver_alloc| {

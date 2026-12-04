@@ -222,8 +222,8 @@ impl ItemKind {
 
     pub(crate) const fn github_level(self) -> &'static str {
         match self {
-            ItemKind::Error | ItemKind::TestFailure | ItemKind::Incomplete => "error",
-            ItemKind::UnusedDependency | ItemKind::Warning | ItemKind::Format => "warning",
+            ItemKind::Error | ItemKind::UnusedDependency | ItemKind::TestFailure | ItemKind::Incomplete => "error",
+            ItemKind::Warning | ItemKind::Format => "warning",
         }
     }
 }

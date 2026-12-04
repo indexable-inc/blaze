@@ -269,6 +269,7 @@ struct StoredEntry {
     out: ContentId,
     reads: SliceRef,
     blooms: SliceRef,
+    semantic_deps: SliceRef,
     heads: SliceRef,
     consts: SliceRef,
     record: Option<(Key, Key)>,
@@ -536,6 +537,9 @@ pub(crate) struct Entry<'a> {
     /// Per-module 128-bit `ModBloom` masks accumulated on `ModNames`/`ModExports` reads while
     /// freezing this cell, sorted by `CellId`.
     pub(crate) blooms: &'a [(CellId, blaze_engine::ModBloom)],
+    /// Sorted, deduplicated crate prefixes (`[u8; 8]`) semantically referenced while freezing this
+    /// head cell (before any `FrozenCrate` widening), for exact unused-dependency detection.
+    pub(crate) semantic_deps: &'a [[u8; 8]],
     /// The heads its freeze read (head.rs `CellReads::heads`), sorted by their bytes.
     pub(crate) heads: &'a [Want],
     /// The constants' values its store held (head.rs `CellReads::consts`), sorted by key.
@@ -681,6 +685,7 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     bytes_slab: SliceSlab<u8>,
     reads_slab: SliceSlab<CellId>,
     blooms_slab: SliceSlab<(CellId, blaze_engine::ModBloom)>,
+    semantic_deps_slab: SliceSlab<[u8; 8]>,
     heads_slab: SliceSlab<Want>,
     consts_slab: SliceSlab<(LibKey, u128)>,
     plant: OncePlant,
@@ -904,6 +909,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             bytes_slab: SliceSlab::new(shared),
             reads_slab: SliceSlab::new(shared),
             blooms_slab: SliceSlab::new(shared),
+            semantic_deps_slab: SliceSlab::new(shared),
             heads_slab: SliceSlab::new(shared),
             consts_slab: SliceSlab::new(shared),
             plant,
@@ -950,6 +956,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             out: stored.out,
             reads: self.reads_slab.get(stored.reads),
             blooms: self.blooms_slab.get(stored.blooms),
+            semantic_deps: self.semantic_deps_slab.get(stored.semantic_deps),
             heads: self.heads_slab.get(stored.heads),
             consts: self.consts_slab.get(stored.consts),
             record: stored.record,
@@ -983,6 +990,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             out: entry.out,
             reads: self.reads_slab.push(shard, entry.reads).ok_or_else(full)?,
             blooms: self.blooms_slab.push(shard, entry.blooms).ok_or_else(full)?,
+            semantic_deps: self.semantic_deps_slab.push(shard, entry.semantic_deps).ok_or_else(full)?,
             heads: self.heads_slab.push(shard, entry.heads).ok_or_else(full)?,
             consts: self.consts_slab.push(shard, entry.consts).ok_or_else(full)?,
             record: entry.record,
@@ -1586,7 +1594,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
     /// key `key` over names key `names_at`: put into the table with no reads (a reader reads its
     /// crate's `WHOLE`), counted as a freeze of a dependency head, for the phase's put.
     pub(crate) fn put_closed(&self, cell: Want, bytes: &[u8], out: ContentId, key: Key, names_at: Key) -> Result<Put, OnceError> {
-        let entry = Entry { want: cell, member: false, bytes, out, reads: &[], blooms: &[], heads: &[], consts: &[], record: Some((key, names_at)) };
+        let entry = Entry { want: cell, member: false, bytes, out, reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[], record: Some((key, names_at)) };
         self.frozen.fetch_add(1, Ordering::Relaxed);
         self.deps_frozen.fetch_add(1, Ordering::Relaxed);
         self.put(entry)
@@ -1845,6 +1853,7 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
             out,
             reads: &[],
             blooms: &[],
+            semantic_deps: &[],
             heads: &[],
             consts: &[],
             record: Some((key, names_at)),
@@ -2282,6 +2291,7 @@ impl<'n, 's: 'n> KnownHeads for JobKnown<'_, '_, '_, 'n, '_, '_, 's> {
             return false;
         };
         let blooms = cell_blooms(self.job, want);
+        let semantic_deps = cell_semantic_deps(self.job, want, heads, consts);
         let entry = Entry {
             want,
             member: is_member(self.job.subjects, want),
@@ -2289,6 +2299,7 @@ impl<'n, 's: 'n> KnownHeads for JobKnown<'_, '_, '_, 'n, '_, '_, 's> {
             out,
             reads: &reads,
             blooms: &blooms,
+            semantic_deps: &semantic_deps,
             heads,
             consts,
             record: None,
@@ -2457,6 +2468,7 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
             reads.dedup();
         }
         let blooms = cell_blooms(job, w);
+        let semantic_deps = cell_semantic_deps(job, w, read.heads, read.consts);
         let entry = Entry {
             want: w,
             member: is_member(job.subjects, w),
@@ -2464,6 +2476,7 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
             out: frozen.meaning(),
             reads: &reads,
             blooms: &blooms,
+            semantic_deps: &semantic_deps,
             heads: read.heads,
             consts: read.consts,
             record: None,
@@ -2658,6 +2671,75 @@ pub(crate) fn task_blooms(
     }
     for (cell, bloom) in cell_blooms(job, want).into_iter() {
         push(cell, bloom);
+    }
+}
+
+fn want_crate_prefix(want: Want) -> [u8; 8] {
+    match want {
+        Want::Adt(k) | Want::Head(k) | Want::Members(k) | Want::Impl(k) | Want::Fn(k) | Want::MemberFn(k, _) => k.crate_prefix(),
+    }
+}
+
+/// Collects sorted, deduplicated crate prefixes (`[u8; 8]`) semantically referenced while freezing
+/// head cell `want` (names/evals `TableRead::semantic_dep_prefix`, referenced `heads`, and `consts`).
+fn cell_semantic_deps(
+    job: &JobCx<'_, '_, '_, '_, '_>,
+    want: Want,
+    heads: &[Want],
+    consts: &[(LibKey, u128)],
+) -> Vec<[u8; 8], Alloc<'static>> {
+    let mut out: Vec<[u8; 8], Alloc<'static>> = Vec::new_in(job.g);
+    let mut push = |prefix: [u8; 8]| {
+        if prefix != [0u8; 8] {
+            out.push(prefix);
+        }
+    };
+    let _ = job.names.reads_of(want, &mut |r| {
+        if let Some(p) = r.semantic_dep_prefix() {
+            push(p);
+        }
+    });
+    let _ = job.evals.reads_of(want, &mut |r| {
+        if let Some(p) = r.semantic_dep_prefix() {
+            push(p);
+        }
+    });
+    for &h in heads.iter() {
+        push(want_crate_prefix(h));
+    }
+    for &(c, _) in consts.iter() {
+        push(c.crate_prefix());
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Emits every foreign crate prefix (`[u8; 8]`) semantically referenced while freezing `want`
+/// (from both its stored `HeadsOnce` entry and this worker's own recorders).
+pub(crate) fn task_semantic_deps(
+    job: &JobCx<'_, '_, '_, '_, '_>,
+    want: Want,
+    own_prefix: [u8; 8],
+    push: &mut dyn FnMut([u8; 8]),
+) {
+    if let Some(entry) = job.once.look(want) {
+        for &p in entry.semantic_deps.iter() {
+            if p != own_prefix && p != [0u8; 8] {
+                push(p);
+            }
+        }
+        for &h in entry.heads.iter() {
+            let p = want_crate_prefix(h);
+            if p != own_prefix && p != [0u8; 8] {
+                push(p);
+            }
+        }
+    }
+    for p in cell_semantic_deps(job, want, &[], &[]).into_iter() {
+        if p != own_prefix && p != [0u8; 8] {
+            push(p);
+        }
     }
 }
 
@@ -3011,8 +3093,8 @@ mod slab_tests {
         let want_a = Want::Fn(key_a);
         let want_b = Want::Fn(key_b);
         let out = ContentId::of("test heads_once_o1", b"a");
-        let entry_a = Entry { want: want_a, member: true, bytes: b"hello", out, reads: &[], blooms: &[], heads: &[], consts: &[], record: None };
-        let entry_b = Entry { want: want_b, member: false, bytes: b"world", out, reads: &[], blooms: &[], heads: &[], consts: &[], record: None };
+        let entry_a = Entry { want: want_a, member: true, bytes: b"hello", out, reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[], record: None };
+        let entry_b = Entry { want: want_b, member: false, bytes: b"world", out, reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[], record: None };
         assert_eq!(table.put(entry_a), Ok(Put::Kept));
         assert_eq!(table.put(entry_a), Ok(Put::Twice));
         assert_eq!(table.put(entry_b), Ok(Put::Kept));

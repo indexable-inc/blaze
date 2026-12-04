@@ -714,7 +714,6 @@ dependencies = [
  "blaze-blake3",
  "blaze-comptime",
  "blaze-own",
- "blaze-roots",
  "blaze-sim",
 ]
 

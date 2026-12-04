@@ -886,6 +886,9 @@ pub struct CrateNames<'a> {
     /// Ordered `#[proc_macro*]` exports of a proc-macro crate (direct + macro-expanded),
     /// matching the exact entry order of the synthesized `_DECLS` static.
     pub proc_exports: AVec<'a, crate::task::ProcHarnessEntry<'a>>,
+    /// Sorted, deduplicated foreign crate prefixes (`[u8; 8]`) semantically resolved during this
+    /// crate's name resolution and macro expansion.
+    pub used_dep_prefixes: AVec<'a, [u8; 8]>,
 }
 
 /// A body whose blocks a crate solve left to the body's own solve (D189 step 4).
@@ -1746,6 +1749,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let final_macro_use: Option<AVec<'a, blaze_surface::MacroUseCrate<'a, &'a str>>>;
     let shapes: AVec<'a, crate::GroupShape<'a>>;
     let cuts: AVec<'a, ((ItemKey, u32), u32)>;
+    let used_dep_prefixes: AVec<'a, [u8; 8]>;
     {
         let base = Base {
             index,
@@ -1833,6 +1837,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         final_macro_use = solved.final_macro_use;
         shapes = solved.groups;
         cuts = solved.cuts;
+        used_dep_prefixes = solved.used_dep_prefixes;
     }
     // The extern prelude of the record is the whole one: the root's macro-written `extern crate`
     // items' names too (libc's `cfg_if! { extern crate rustc_std_workspace_core as core; }`
@@ -2003,6 +2008,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         bodies,
         values: AVec::new_in(alloc),
         proc_exports,
+        used_dep_prefixes,
     };
     // The `link_name`/`export_name` values written as macro calls, each expanded at its item's
     // place over the finished names (crate::attr_values), by the host a call there has: its
