@@ -190,6 +190,10 @@ pub mod boot;
 pub mod bridge;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
 pub mod budget;
+/// Pure `#![no_std]` sans-IO CAD stack: implicit SDF/CSG modeling, verified meshing, DFM & 3D
+/// printing (`cad-print`), garment cloth physics (`cad-cloth`), PBR rendering, and GLB/STL/SVG export.
+#[cfg(feature = "cad")]
+pub mod cad;
 #[expect(
     unsafe_code,
     reason = "a token cell's two views of its value and its `Sync`, each with its SAFETY"

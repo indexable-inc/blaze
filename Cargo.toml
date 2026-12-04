@@ -15,6 +15,7 @@ exclude = [
     "crates/blaze-cad-mesh",
     "crates/blaze-cad-out",
     "crates/blaze-cad-picture",
+    "crates/blaze-cad-print",
     "crates/blaze-ctx",
     "crates/blaze-diag-parse",
     "crates/blaze-dust",
@@ -377,6 +378,13 @@ blaze-bytes = { path = "crates/blaze-bytes" }
 blaze-bzip2 = { path = "crates/blaze-bzip2" }
 blaze-c = { path = "crates/blaze-c" }
 blaze-c-front = { path = "crates/blaze-c-front" }
+blaze-cad = { path = "crates/blaze-cad" }
+blaze-cad-cloth = { path = "crates/blaze-cad-cloth" }
+blaze-cad-field = { path = "crates/blaze-cad-field" }
+blaze-cad-mesh = { path = "crates/blaze-cad-mesh" }
+blaze-cad-out = { path = "crates/blaze-cad-out" }
+blaze-cad-picture = { path = "crates/blaze-cad-picture" }
+blaze-cad-print = { path = "crates/blaze-cad-print" }
 blaze-cap = { path = "crates/blaze-cap" }
 blaze-cas = { path = "crates/blaze-cas" }
 blaze-causal = { path = "crates/blaze-causal" }
@@ -459,6 +467,7 @@ blaze-new = { path = "crates/blaze-new" }
 blaze-own = { path = "crates/blaze-own" }
 blaze-parquet = { path = "crates/blaze-parquet" }
 blaze-paths = { path = "crates/blaze-paths" }
+blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-pqc = { path = "crates/blaze-pqc" }

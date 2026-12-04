@@ -365,6 +365,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cad-print"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad",
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
 name = "blaze-cbor"
 version = "0.0.0"
 dependencies = [

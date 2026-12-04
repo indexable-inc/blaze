@@ -1,0 +1,33 @@
+[package]
+name = "blaze-cad-print"
+workspace = "../../apps"
+description = "Deterministic 3D printing DFM audit, printer/material/heat-set-insert tables, multi-objective auto-orient optimizer, and per-face severity heatmap PNG renderer; no_std, sans-IO, zero unsafe, zero third-party deps"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-cad.workspace = true
+blaze-cad-field.workspace = true
+blaze-cad-mesh.workspace = true
+blaze-cad-out.workspace = true
+blaze-deflate.workspace = true
+blaze-int.workspace = true
+blaze-math.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
+blaze-units.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
