@@ -715,6 +715,7 @@ pub struct ProcBsdInfo {
     pub ppid: u32,
     pub uid: u32,
     pub start_time_secs: u64,
+    pub start_time_usecs: u64,
     pub comm: [u8; 16],
     pub name: [u8; 32],
 }
@@ -753,6 +754,7 @@ pub fn proc_bsd_info(pid: i32) -> Result<ProcBsdInfo, Errno> {
         ppid: raw.pbi_ppid,
         uid: raw.pbi_uid,
         start_time_secs: raw.pbi_start_tvsec,
+        start_time_usecs: raw.pbi_start_tvusec,
         comm: raw.pbi_comm,
         name: raw.pbi_name,
     })

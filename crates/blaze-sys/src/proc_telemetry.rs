@@ -22,6 +22,8 @@ pub struct ProcTelemetry {
     /// Physical memory footprint in bytes (Rule 50: `ri_phys_footprint` on macOS,
     /// `RssAnon + VmSwap` or `VmRSS` on Linux).
     pub phys_footprint_bytes: u64,
+    /// Resident set size (RSS) in bytes (`pti_resident_size` on macOS, `VmRSS` on Linux).
+    pub rss_bytes: u64,
     /// Cumulative disk bytes read by the process.
     pub disk_read_bytes: u64,
     /// Cumulative disk bytes written by the process.
@@ -35,6 +37,7 @@ impl ProcTelemetry {
     pub const ZERO: Self = Self {
         cpu_time_ns: 0,
         phys_footprint_bytes: 0,
+        rss_bytes: 0,
         disk_read_bytes: 0,
         disk_write_bytes: 0,
         threads: 0,
@@ -94,6 +97,24 @@ pub const fn compute_proc_rates(prev: ProcTelemetry, curr: ProcTelemetry, elapse
     ProcRates { proc_cpu_pct, io_read_bps, io_write_bps }
 }
 
+/// Computes rounded aggregate process CPU utilization in tenths of a percent (`1425` = `142.5%`)
+/// between `prev` and `curr` over `elapsed_ms` milliseconds.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn compute_proc_cpu_x10(prev: ProcTelemetry, curr: ProcTelemetry, elapsed_ms: u64) -> u32 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    let dt_ns = (elapsed_ms as u128).saturating_mul(1_000_000);
+    let d_cpu_ns = curr.cpu_time_ns.saturating_sub(prev.cpu_time_ns) as u128;
+    let num = d_cpu_ns.saturating_mul(1_000).saturating_add(dt_ns >> 1);
+    let raw = match num.checked_div(dt_ns) {
+        Some(v) => v,
+        None => 0,
+    };
+    if raw > u32::MAX as u128 { u32::MAX } else { raw as u32 }
+}
+
 /// Samples point-in-time cumulative CPU, physical footprint, disk I/O, and thread count for `pid`.
 ///
 /// Refuses `pid <= 0` with [`Errno::Inval`]. Zero-alloc and panic-free.
@@ -114,6 +135,7 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
         Ok(ProcTelemetry {
             cpu_time_ns,
             phys_footprint_bytes: ru.phys_footprint,
+            rss_bytes: task.resident_size,
             disk_read_bytes: ru.disk_read_bytes,
             disk_write_bytes: ru.disk_write_bytes,
             threads: task.threads,
@@ -136,8 +158,8 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
 
         let status_path = format_proc_path(pid as u32, b"status", &mut path_buf)?;
         let status_len = read_proc_file(status_path, &mut data_buf)?;
-        let (phys_footprint_bytes, status_threads) =
-            parse_linux_proc_pid_status(data_buf.get(..status_len).unwrap_or(&[]));
+        let (phys_footprint_bytes, rss_bytes, status_threads) =
+            parse_linux_proc_pid_status_with_rss(data_buf.get(..status_len).unwrap_or(&[]));
 
         let io_path = format_proc_path(pid as u32, b"io", &mut path_buf)?;
         let io_len = read_proc_file(io_path, &mut data_buf)?;
@@ -148,6 +170,7 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
         Ok(ProcTelemetry {
             cpu_time_ns,
             phys_footprint_bytes,
+            rss_bytes,
             disk_read_bytes,
             disk_write_bytes,
             threads,
@@ -334,6 +357,14 @@ pub fn parse_linux_proc_pid_stat(data: &[u8], clk_tck: u64) -> (u64, u32) {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn parse_linux_proc_pid_status(data: &[u8]) -> (u64, u32) {
+    let (fp, _rss, threads) = parse_linux_proc_pid_status_with_rss(data);
+    (fp, threads)
+}
+
+/// Parses Linux `/proc/<pid>/status` bytes into `(phys_footprint_bytes, rss_bytes, threads)`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn parse_linux_proc_pid_status_with_rss(data: &[u8]) -> (u64, u64, u32) {
     let mut rss_anon_kb = 0u64;
     let mut has_rss_anon = false;
     let mut vm_swap_kb = 0u64;
@@ -369,7 +400,7 @@ pub fn parse_linux_proc_pid_status(data: &[u8]) -> (u64, u32) {
     }
 
     let kb = if has_rss_anon { rss_anon_kb.saturating_add(vm_swap_kb) } else { vm_rss_kb };
-    (kb.saturating_mul(1024), threads)
+    (kb.saturating_mul(1024), vm_rss_kb.saturating_mul(1024), threads)
 }
 
 /// Parses Linux `/proc/<pid>/io` bytes into `(read_bytes, write_bytes)`.
@@ -459,23 +490,27 @@ mod tests {
         let a = ProcTelemetry {
             cpu_time_ns: 1_000_000_000,
             phys_footprint_bytes: 64 * 1024 * 1024,
+            rss_bytes: 80 * 1024 * 1024,
             disk_read_bytes: 10_000_000,
             disk_write_bytes: 5_000_000,
             threads: 8,
         };
         // Zero elapsed -> zero rates, never panics.
         assert_eq!(compute_proc_rates(a, a, 0), ProcRates::default());
+        assert_eq!(compute_proc_cpu_x10(a, a, 0), 0);
 
         // Over 100 ms: +920 ms CPU time (9.2 cores -> 920%), +47.9 MB read (479 MB/s), +2 MB write (20 MB/s).
         let b = ProcTelemetry {
             cpu_time_ns: 1_920_000_000,
             phys_footprint_bytes: 68 * 1024 * 1024,
+            rss_bytes: 84 * 1024 * 1024,
             disk_read_bytes: 57_900_000,
             disk_write_bytes: 7_000_000,
             threads: 14,
         };
         let rates = compute_proc_rates(a, b, 100);
         assert_eq!(rates.proc_cpu_pct, 920);
+        assert_eq!(compute_proc_cpu_x10(a, b, 100), 9200);
         assert_eq!(rates.io_read_bps, 479_000_000);
         assert_eq!(rates.io_write_bps, 20_000_000);
 
@@ -499,9 +534,11 @@ mod tests {
         assert_eq!(threads, 14);
 
         let status = b"Name:\tworker\nThreads:\t14\nVmRSS:\t80000 kB\nRssAnon:\t65536 kB\nVmSwap:\t4096 kB\n";
-        let (fp, st_threads) = parse_linux_proc_pid_status(status);
+        let (fp, rss, st_threads) = parse_linux_proc_pid_status_with_rss(status);
         assert_eq!(fp, (65536 + 4096) * 1024);
+        assert_eq!(rss, 80000 * 1024);
         assert_eq!(st_threads, 14);
+        assert_eq!(parse_linux_proc_pid_status(status), (fp, st_threads));
 
         let io = b"rchar: 999999\nwchar: 111111\nread_bytes: 479000000\nwrite_bytes: 12000000\n";
         assert_eq!(parse_linux_proc_pid_io(io), (479_000_000, 12_000_000));
