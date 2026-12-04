@@ -177,6 +177,30 @@ pub enum IrExpr<'a> {
         coord: &'a IrExpr<'a>,
         level: &'a IrExpr<'a>,
     },
+    /// Write a pixel into a writable 2D storage texture (`Texture2dWrite::store`).
+    Store2d {
+        tex: &'a str,
+        coord: &'a IrExpr<'a>,
+        value: &'a IrExpr<'a>,
+    },
+    /// Hardware closest-hit triangle ray query (`Tlas::trace_closest`).
+    TraceClosest {
+        tlas: &'a str,
+        origin: &'a IrExpr<'a>,
+        dir: &'a IrExpr<'a>,
+        t_min: &'a IrExpr<'a>,
+        t_max: &'a IrExpr<'a>,
+        mask: &'a IrExpr<'a>,
+    },
+    /// Hardware any-hit shadow ray query (`Tlas::trace_occluded`).
+    TraceOccluded {
+        tlas: &'a str,
+        origin: &'a IrExpr<'a>,
+        dir: &'a IrExpr<'a>,
+        t_min: &'a IrExpr<'a>,
+        t_max: &'a IrExpr<'a>,
+        mask: &'a IrExpr<'a>,
+    },
     /// Element length of a storage buffer parameter (`&[T]` or `&RawOut<T>`).
     BufferLen(&'a str),
     /// Built-in compute thread coordinates (`<param>_global`, `<param>_local`, `<param>_group`).
@@ -214,6 +238,8 @@ pub enum IrStmt<'a> {
         body: &'a [IrStmt<'a>],
     },
     WorkgroupBarrier,
+    Break,
+    Continue,
     Discard,
     Return(Option<IrExpr<'a>>),
     Expr(IrExpr<'a>),
@@ -269,6 +295,42 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
         writeln!(out, "#include <metal_raytracing>")?;
     }
     writeln!(out, "using namespace metal;\n")?;
+    if uses_raytracing {
+        writeln!(
+            out,
+            "struct RtHit {{\n\
+             \x20   uint hit;\n\
+             \x20   float t;\n\
+             \x20   uint instance_id;\n\
+             \x20   uint primitive_id;\n\
+             \x20   float2 bary;\n\
+             }};\n\n\
+             inline RtHit _gpu_trace_closest(\n\
+             \x20   metal::raytracing::instance_acceleration_structure tlas,\n\
+             \x20   float3 origin, float3 dir, float t_min, float t_max, uint mask) {{\n\
+             \x20   metal::raytracing::ray r(origin, dir, t_min, t_max);\n\
+             \x20   metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n\
+             \x20   isect.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n\
+             \x20   isect.force_opacity(metal::raytracing::forced_opacity::opaque);\n\
+             \x20   auto res = isect.intersect(r, tlas, mask);\n\
+             \x20   if (res.type == metal::raytracing::intersection_type::triangle) {{\n\
+             \x20       return RtHit{{ 1u, res.distance, res.instance_id, res.primitive_id, res.triangle_barycentric_coord }};\n\
+             \x20   }}\n\
+             \x20   return RtHit{{ 0u, t_max, 0u, 0u, float2(0.0f) }};\n\
+             }}\n\n\
+             inline bool _gpu_trace_occluded(\n\
+             \x20   metal::raytracing::instance_acceleration_structure tlas,\n\
+             \x20   float3 origin, float3 dir, float t_min, float t_max, uint mask) {{\n\
+             \x20   metal::raytracing::ray r(origin, dir, t_min, t_max);\n\
+             \x20   metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n\
+             \x20   isect.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n\
+             \x20   isect.force_opacity(metal::raytracing::forced_opacity::opaque);\n\
+             \x20   isect.accept_any_intersection(true);\n\
+             \x20   auto res = isect.intersect(r, tlas, mask);\n\
+             \x20   return res.type != metal::raytracing::intersection_type::none;\n\
+             }}\n"
+        )?;
+    }
 
     for s in module.structs {
         writeln!(out, "struct {} {{", s.name)?;
@@ -385,6 +447,10 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
                 Kind::Texture2d => {
                     sep(out, &mut first)?;
                     write!(out, "texture2d<float> {} [[texture({})]]", p.name, p.slot.index)?;
+                }
+                Kind::Texture2dWrite => {
+                    sep(out, &mut first)?;
+                    write!(out, "texture2d<float, access::write> {} [[texture({})]]", p.name, p.slot.index)?;
                 }
                 Kind::Sampler => {
                     sep(out, &mut first)?;
@@ -575,6 +641,8 @@ fn write_stmt(
             ShaderLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup);"),
             ShaderLang::Wgsl => writeln!(out, "workgroupBarrier();"),
         },
+        IrStmt::Break => writeln!(out, "break;"),
+        IrStmt::Continue => writeln!(out, "continue;"),
         IrStmt::Discard => match lang {
             ShaderLang::Msl => writeln!(out, "discard_fragment();"),
             ShaderLang::Wgsl => writeln!(out, "discard;"),
@@ -728,6 +796,39 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
             write_msl_expr(out, desc, level)?;
             write!(out, ")")
         }
+        IrExpr::Store2d { tex, coord, value } => {
+            write!(out, "{tex}.write(")?;
+            write_msl_expr(out, desc, value)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, coord)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceClosest { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_closest({tlas}, ")?;
+            write_msl_expr(out, desc, origin)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, dir)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_min)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_max)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, mask)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceOccluded { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_occluded({tlas}, ")?;
+            write_msl_expr(out, desc, origin)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, dir)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_min)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_max)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, mask)?;
+            write!(out, ")")
+        }
         IrExpr::BufferLen(name) => {
             if let Some((idx, stride)) = storage_index_and_stride(desc, name) {
                 write!(out, "(_gpu_sizes[{idx}] / {stride}u)")
@@ -824,7 +925,11 @@ fn stmts_reference_var(stmts: &[IrStmt<'_>], var_name: &str) -> bool {
                         return true;
                     }
                 }
-                IrStmt::WorkgroupBarrier | IrStmt::Discard | IrStmt::Return(None) => {}
+                IrStmt::WorkgroupBarrier
+                | IrStmt::Break
+                | IrStmt::Continue
+                | IrStmt::Discard
+                | IrStmt::Return(None) => {}
             }
         }
     }
@@ -889,6 +994,25 @@ fn expr_references_var(root: &IrExpr<'_>, var_name: &str) -> bool {
                     top += 1;
                 }
             }
+            IrExpr::Store2d { coord, value, .. } => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = Some(coord);
+                    top += 1;
+                }
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = Some(value);
+                    top += 1;
+                }
+            }
+            IrExpr::TraceClosest { origin, dir, t_min, t_max, mask, .. }
+            | IrExpr::TraceOccluded { origin, dir, t_min, t_max, mask, .. } => {
+                for a in [origin, dir, t_min, t_max, mask] {
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = Some(a);
+                        top += 1;
+                    }
+                }
+            }
             IrExpr::LitF32(_)
             | IrExpr::LitU32(_)
             | IrExpr::LitI32(_)
@@ -930,6 +1054,7 @@ fn write_wgsl_binding_decl(
         }
         Kind::Tlas => writeln!(out, "var {name}: acceleration_structure;"),
         Kind::Texture2d => writeln!(out, "var {name}: texture_2d<f32>;"),
+        Kind::Texture2dWrite => writeln!(out, "var {name}: texture_storage_2d<rgba8unorm, write>;"),
         Kind::Sampler => writeln!(out, "var {name}: sampler;"),
         _ => Ok(()),
     }
@@ -1257,6 +1382,39 @@ fn write_wgsl_expr(out: &mut dyn Write, expr: &IrExpr<'_>) -> fmt::Result {
             write_wgsl_expr(out, coord)?;
             write!(out, ", ")?;
             write_wgsl_expr(out, level)?;
+            write!(out, ")")
+        }
+        IrExpr::Store2d { tex, coord, value } => {
+            write!(out, "textureStore({tex}, ")?;
+            write_wgsl_expr(out, coord)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, value)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceClosest { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_closest({tlas}, ")?;
+            write_wgsl_expr(out, origin)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, dir)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_min)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_max)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, mask)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceOccluded { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_occluded({tlas}, ")?;
+            write_wgsl_expr(out, origin)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, dir)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_min)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_max)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, mask)?;
             write!(out, ")")
         }
         IrExpr::BufferLen(name) => write!(out, "arrayLength(&{name})"),

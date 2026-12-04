@@ -1,0 +1,554 @@
+//! Live 120 Hz ProMotion macOS window + `CAMetalLayer` hardware-raytracing presenter.
+//!
+//! Strictly `#![no_std]` with zero external windowing crates: dynamically loads `AppKit` and
+//! `QuartzCore` via `dlopen`, creates a Retina `NSWindow` backed by a triple-buffered
+//! `CAMetalLayer` (`framebufferOnly = NO` so compute shaders write directly to the swapchain
+//! drawable with zero blit pass), pumps non-blocking mouse/scroll/keyboard events, and
+//! dispatches hardware TLAS rebuild + hardware RT compute kernels in one pipelined command buffer.
+
+#[cfg(target_os = "macos")]
+use core::ffi::CStr;
+
+use crate::error::{ErrorMsg, SiliconError};
+use crate::metal::{MetalBuffer, MetalDevice, MetalKernel};
+use crate::rt::MetalAccelStruct;
+#[cfg(target_os = "macos")]
+use crate::objc::{
+    self, AutoreleasePool, Id, MtlSize, RTLD_NOW_GLOBAL, Sel, cls, msg0, msg1, msg2, msg3, msg4,
+    ns_string_from_str, release, retain, sel,
+};
+
+#[cfg(target_os = "macos")]
+const APPKIT_PATH: &CStr = c"/System/Library/Frameworks/AppKit.framework/AppKit";
+
+#[cfg(target_os = "macos")]
+const QUARTZCORE_PATH: &CStr = c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore";
+
+/// `MTLPixelFormatBGRA8Unorm` (`80`).
+#[cfg(target_os = "macos")]
+const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+
+/// `MTLResourceUsageRead` (`1`).
+#[cfg(target_os = "macos")]
+const MTL_RESOURCE_USAGE_READ: usize = 1;
+
+/// `NSWindowStyleMaskTitled | Closable | Miniaturizable | Resizable` (`1 | 2 | 4 | 8 = 15`).
+#[cfg(target_os = "macos")]
+const NS_WINDOW_STYLE_MASK_DEFAULT: usize = 1 | 2 | 4 | 8;
+
+/// `NSBackingStoreBuffered` (`2`).
+#[cfg(target_os = "macos")]
+const NS_BACKING_STORE_BUFFERED: usize = 2;
+
+/// `NSEventMaskAny` (`u64::MAX`).
+#[cfg(target_os = "macos")]
+const NS_EVENT_MASK_ANY: u64 = u64::MAX;
+
+/// Relevant `NSEventType` values from `<AppKit/NSEvent.h>`.
+#[cfg(target_os = "macos")]
+const NS_EVENT_LEFT_MOUSE_DOWN: usize = 1;
+#[cfg(target_os = "macos")]
+const NS_EVENT_LEFT_MOUSE_UP: usize = 2;
+#[cfg(target_os = "macos")]
+const NS_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
+#[cfg(target_os = "macos")]
+const NS_EVENT_KEY_DOWN: usize = 10;
+#[cfg(target_os = "macos")]
+const NS_EVENT_SCROLL_WHEEL: usize = 22;
+
+/// AAPCS64 scalar-flattened `objc_msgSend` for `initWithContentRect:styleMask:backing:defer:`.
+///
+/// On Apple Silicon arm64, passing a 4-`f64` `CGRect` HFA uses `d0..d3` and the remaining integer
+/// arguments use `x2..x4` — identical at the register level to passing `(f64, f64, f64, f64, usize, usize, u8)`.
+#[cfg(target_os = "macos")]
+#[inline]
+unsafe fn msg_init_window_rect(
+    obj: Id,
+    s: Sel,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    style: usize,
+    backing: usize,
+    defer: u8,
+) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64, usize, usize, u8) -> Id =
+        // SAFETY: `objc_msgSend` is the Objective-C runtime message dispatcher; arm64 AAPCS64
+        // maps `CGRect` HFA into `d0..d3` identically to 4 scalar `f64` parameters.
+        unsafe { core::mem::transmute(objc::objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj` and `s` are valid for `initWithContentRect:styleMask:backing:defer:`.
+    unsafe { f(obj, s, x, y, w, h, style, backing, defer) }
+}
+
+/// AAPCS64 scalar-flattened `objc_msgSend` for `setDrawableSize:` (`CGSize` = 2 `f64`s in `d0..d1`).
+#[cfg(target_os = "macos")]
+#[inline]
+unsafe fn msg_set_cgsize(obj: Id, s: Sel, w: f64, h: f64) {
+    let f: unsafe extern "C" fn(Id, Sel, f64, f64) =
+        // SAFETY: arm64 AAPCS64 maps `CGSize` HFA into `d0..d1` identically to 2 scalar `f64` parameters.
+        unsafe { core::mem::transmute(objc::objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj` and `s` are valid for a `CGSize` setter.
+    unsafe { f(obj, s, w, h) }
+}
+
+/// Non-blocking input snapshot returned by [`LiveMetalWindow::poll_events`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowInputState {
+    /// True when the user closed the window or pressed Escape/Q.
+    pub should_close: bool,
+    /// Mouse drag delta in points while left mouse button is held.
+    pub drag_dx: f32,
+    pub drag_dy: f32,
+    /// Vertical scroll delta in points (positive = zoom in).
+    pub scroll_dy: f32,
+    /// True if Space was pressed this frame (toggle pause).
+    pub toggle_pause: bool,
+    /// True if R was pressed this frame (reset camera).
+    pub reset_camera: bool,
+    /// Non-zero if `1`, `2`, or `4` was pressed to change samples-per-pixel live.
+    pub requested_spp: u32,
+    /// Current drawable pixel width (updated automatically on live window resize).
+    pub drawable_width: u32,
+    /// Current drawable pixel height (updated automatically on live window resize).
+    pub drawable_height: u32,
+}
+
+/// GPU timing reported for the previously completed swapchain frame (pipelined, zero CPU stall).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FramePresentTiming {
+    /// Hardware `GPUEndTime - GPUStartTime` in nanoseconds from the last completed frame (`0` on frame 0).
+    pub last_gpu_elapsed_ns: u64,
+    /// True if a drawable was acquired and submitted; false if minimized/occluded.
+    pub presented: bool,
+}
+
+/// Owning handle to a live macOS `NSWindow` + triple-buffered 120 Hz `CAMetalLayer`.
+pub struct LiveMetalWindow {
+    #[cfg(target_os = "macos")]
+    app: Id,
+    #[cfg(target_os = "macos")]
+    window: Id,
+    #[cfg(target_os = "macos")]
+    layer: Id,
+    #[cfg(target_os = "macos")]
+    prev_cmd_buf: Id,
+    #[cfg(target_os = "macos")]
+    left_down: bool,
+    width_px: u32,
+    height_px: u32,
+}
+
+impl LiveMetalWindow {
+    /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered
+    /// `CAMetalLayer` bound to `metal` and brings it to the front immediately.
+    #[cfg(target_os = "macos")]
+    pub fn open(
+        metal: &MetalDevice,
+        title: &str,
+        width_pts: u32,
+        height_pts: u32,
+    ) -> Result<Self, SiliconError> {
+        // SAFETY: `dlopen` on system AppKit & QuartzCore frameworks is idempotent.
+        let appkit = unsafe { objc::dlopen(APPKIT_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+        let quartz = unsafe { objc::dlopen(QUARTZCORE_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+        if appkit.is_null() || quartz.is_null() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "failed to dlopen AppKit.framework or QuartzCore.framework",
+            )));
+        }
+
+        let _pool = AutoreleasePool::new();
+        let app_cls = cls(c"NSApplication");
+        let win_cls = cls(c"NSWindow");
+        let layer_cls = cls(c"CAMetalLayer");
+        if app_cls.is_null() || win_cls.is_null() || layer_cls.is_null() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "NSApplication / NSWindow / CAMetalLayer classes unavailable",
+            )));
+        }
+
+        // SAFETY: `+sharedApplication` initializes/returns the singleton `NSApplication*`.
+        let app: Id = unsafe { msg0(app_cls, sel(c"sharedApplication")) };
+        if app.is_null() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "NSApplication::sharedApplication returned nil",
+            )));
+        }
+        // `NSApplicationActivationPolicyRegular = 0` so the window shows in front & receives input.
+        // SAFETY: Calling standard AppKit lifecycle selectors on `NSApplication`.
+        unsafe {
+            let _: u8 = msg1(app, sel(c"setActivationPolicy:"), 0isize);
+            msg0::<()>(app, sel(c"finishLaunching"));
+        }
+
+        // SAFETY: `alloc` + `initWithContentRect:styleMask:backing:defer:` returns an owned (+1) `NSWindow*`.
+        let win_alloc: Id = unsafe { msg0(win_cls, sel(c"alloc")) };
+        let window: Id = unsafe {
+            msg_init_window_rect(
+                win_alloc,
+                sel(c"initWithContentRect:styleMask:backing:defer:"),
+                120.0,
+                120.0,
+                f64::from(width_pts),
+                f64::from(height_pts),
+                NS_WINDOW_STYLE_MASK_DEFAULT,
+                NS_BACKING_STORE_BUFFERED,
+                0u8,
+            )
+        };
+        if window.is_null() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "NSWindow initWithContentRect returned nil",
+            )));
+        }
+
+        // SAFETY: Configure window title, release behavior, centering, and Retina backing view.
+        let scale: f64 = unsafe {
+            msg1::<u8, ()>(window, sel(c"setReleasedWhenClosed:"), 0);
+            msg1::<Id, ()>(window, sel(c"setTitle:"), ns_string_from_str(title));
+            msg0::<()>(window, sel(c"center"));
+            msg0::<f64>(window, sel(c"backingScaleFactor"))
+        };
+        let scale = if scale.is_finite() && scale >= 1.0 { scale } else { 2.0 };
+        // Cap internal render scale cleanly for 120 Hz even on 6K Pro Display XDR while staying ultra-crisp.
+        let effective_scale = scale.min(2.0);
+        let width_px = ((f64::from(width_pts) * effective_scale) as u32).max(64);
+        let height_px = ((f64::from(height_pts) * effective_scale) as u32).max(64);
+
+        // SAFETY: `+layer` returns an autoreleased `CAMetalLayer*`; we retain it for ownership.
+        let layer_ar: Id = unsafe { msg0(layer_cls, sel(c"layer")) };
+        if layer_ar.is_null() {
+            // SAFETY: Balance owned `window` on error.
+            unsafe { release(window) };
+            return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
+                "CAMetalLayer::layer returned nil",
+            )));
+        }
+        // SAFETY: Retaining live `CAMetalLayer*` beyond the autorelease pool.
+        let layer = unsafe { retain(layer_ar) };
+
+        // SAFETY: Configuring `CAMetalLayer` for 120 Hz triple-buffered compute-direct presentation.
+        unsafe {
+            msg1::<Id, ()>(layer, sel(c"setDevice:"), metal.raw_device());
+            msg1::<usize, ()>(layer, sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_BGRA8_UNORM);
+            // `framebufferOnly = NO` lets our hardware RT compute shader write directly to `drawable.texture`.
+            msg1::<u8, ()>(layer, sel(c"setFramebufferOnly:"), 0);
+            msg1::<usize, ()>(layer, sel(c"setMaximumDrawableCount:"), 3);
+            msg1::<u8, ()>(layer, sel(c"setDisplaySyncEnabled:"), 1);
+
+            let content_view: Id = msg0(window, sel(c"contentView"));
+            msg1::<u8, ()>(content_view, sel(c"setWantsLayer:"), 1);
+            msg1::<Id, ()>(content_view, sel(c"setLayer:"), layer);
+            // Set `contentsScale` and `drawableSize` after attaching `layer` so AppKit does not reset them.
+            msg1::<f64, ()>(layer, sel(c"setContentsScale:"), effective_scale);
+            msg_set_cgsize(
+                layer,
+                sel(c"setDrawableSize:"),
+                f64::from(width_px),
+                f64::from(height_px),
+            );
+
+            msg1::<Id, ()>(window, sel(c"makeKeyAndOrderFront:"), core::ptr::null_mut());
+            msg1::<u8, ()>(app, sel(c"activateIgnoringOtherApps:"), 1);
+        }
+
+        Ok(Self {
+            app,
+            window,
+            layer,
+            prev_cmd_buf: core::ptr::null_mut(),
+            left_down: false,
+            width_px,
+            height_px,
+        })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn open(
+        _metal: &MetalDevice,
+        _title: &str,
+        _width_pts: u32,
+        _height_pts: u32,
+    ) -> Result<Self, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "LiveMetalWindow requires macOS",
+        )))
+    }
+
+    /// Current drawable pixel width.
+    #[inline]
+    pub fn width_px(&self) -> u32 {
+        self.width_px
+    }
+
+    /// Current drawable pixel height.
+    #[inline]
+    pub fn height_px(&self) -> u32 {
+        self.height_px
+    }
+
+    /// Updates the live macOS window title bar (e.g. live FPS / GPU ms / Grays/s HUD).
+    #[cfg(target_os = "macos")]
+    pub fn set_title(&self, title: &str) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `self.window` is a live `NSWindow*`.
+        unsafe { msg1::<Id, ()>(self.window, sel(c"setTitle:"), ns_string_from_str(title)) };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn set_title(&self, _title: &str) {}
+
+    /// Drains all pending Cocoa events without blocking, updates drawable size on live window
+    /// resize, and returns the accumulated input deltas for this frame.
+    #[cfg(target_os = "macos")]
+    pub fn poll_events(&mut self) -> WindowInputState {
+        let _pool = AutoreleasePool::new();
+        let mut input = WindowInputState {
+            drawable_width: self.width_px,
+            drawable_height: self.height_px,
+            ..WindowInputState::default()
+        };
+
+        // Check if the user closed the window via the red close button or Cmd+W.
+        // SAFETY: `self.window` is a live `NSWindow*`; `-isVisible` returns `BOOL`.
+        let visible: u8 = unsafe { msg0(self.window, sel(c"isVisible")) };
+        if visible == 0 {
+            input.should_close = true;
+            return input;
+        }
+
+        input.drawable_width = self.width_px;
+        input.drawable_height = self.height_px;
+
+        let default_mode = ns_string_from_str("kCFRunLoopDefaultMode");
+        loop {
+            // SAFETY: Non-blocking `nextEventMatchingMask:untilDate:nil:inMode:dequeue:YES`.
+            let event: Id = unsafe {
+                msg4(
+                    self.app,
+                    sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                    NS_EVENT_MASK_ANY,
+                    core::ptr::null_mut::<core::ffi::c_void>(),
+                    default_mode,
+                    1u8,
+                )
+            };
+            if event.is_null() {
+                break;
+            }
+            // SAFETY: Reading standard `NSEvent` properties.
+            let etype: usize = unsafe { msg0(event, sel(c"type")) };
+            match etype {
+                NS_EVENT_LEFT_MOUSE_DOWN => {
+                    self.left_down = true;
+                }
+                NS_EVENT_LEFT_MOUSE_UP => {
+                    self.left_down = false;
+                }
+                NS_EVENT_LEFT_MOUSE_DRAGGED => {
+                    if self.left_down {
+                        // SAFETY: `-deltaX` / `-deltaY` return `CGFloat` (`f64`).
+                        let dx: f64 = unsafe { msg0(event, sel(c"deltaX")) };
+                        let dy: f64 = unsafe { msg0(event, sel(c"deltaY")) };
+                        input.drag_dx += dx as f32;
+                        input.drag_dy += dy as f32;
+                    }
+                }
+                NS_EVENT_SCROLL_WHEEL => {
+                    // SAFETY: `-scrollingDeltaY` returns `CGFloat` (`f64`).
+                    let sy: f64 = unsafe { msg0(event, sel(c"scrollingDeltaY")) };
+                    input.scroll_dy += sy as f32;
+                }
+                NS_EVENT_KEY_DOWN => {
+                    // SAFETY: `-keyCode` returns macOS virtual key code (`u16`).
+                    let kc: u16 = unsafe { msg0(event, sel(c"keyCode")) };
+                    match kc {
+                        53 | 12 => input.should_close = true, // Esc (53) or Q (12)
+                        49 => input.toggle_pause = true,      // Space
+                        15 => input.reset_camera = true,      // R
+                        18 => input.requested_spp = 1,        // 1
+                        19 => input.requested_spp = 2,        // 2
+                        21 => input.requested_spp = 4,        // 4
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            // Forward non-key events so macOS window dragging, resizing, and close button work.
+            if etype != NS_EVENT_KEY_DOWN {
+                // SAFETY: Forwarding event to `NSApplication::sendEvent:`.
+                unsafe { msg1::<Id, ()>(self.app, sel(c"sendEvent:"), event) };
+            }
+        }
+        input
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn poll_events(&mut self) -> WindowInputState {
+        WindowInputState { should_close: true, ..WindowInputState::default() }
+    }
+
+    /// Acquires the next 120 Hz `CAMetalDrawable`, optionally rebuilds the hardware TLAS in the
+    /// same command buffer, binds each `(buffer_slot, &MetalBuffer)` + hardware TLAS at `tlas_slot`
+    /// + `drawable.texture` at `out_tex_slot`, dispatches the hardware RT compute shader, presents
+    /// the drawable, and commits with zero CPU sync stall (reading hardware GPU timing from the
+    /// previous completed frame).
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_rt_frame(
+        &mut self,
+        metal: &MetalDevice,
+        kernel: &MetalKernel,
+        buffers: &[(usize, &MetalBuffer)],
+        tlas_slot: usize,
+        tlas: &MetalAccelStruct,
+        blases: &[&MetalAccelStruct],
+        out_tex_slot: usize,
+        tlas_rebuild: Option<(&MetalBuffer, usize, &MetalBuffer)>,
+        threadgroups: [usize; 3],
+        threads_per_tg: [usize; 3],
+    ) -> Result<FramePresentTiming, SiliconError> {
+        let _pool = AutoreleasePool::new();
+
+        // Collect hardware GPU timing from the previous pipelined command buffer once completed.
+        let mut last_gpu_elapsed_ns = 0u64;
+        if !self.prev_cmd_buf.is_null() {
+            // SAFETY: Wait only on the N-1 frame so CPU and GPU stay pipelined cleanly across 3 drawables.
+            unsafe {
+                msg0::<()>(self.prev_cmd_buf, sel(c"waitUntilCompleted"));
+                let start_s: f64 = msg0(self.prev_cmd_buf, sel(c"GPUStartTime"));
+                let end_s: f64 = msg0(self.prev_cmd_buf, sel(c"GPUEndTime"));
+                if end_s > start_s && start_s > 0.0 {
+                    last_gpu_elapsed_ns = ((end_s - start_s) * 1e9) as u64;
+                }
+                release(self.prev_cmd_buf);
+            }
+            self.prev_cmd_buf = core::ptr::null_mut();
+        }
+
+        // SAFETY: `-nextDrawable` acquires the next swapchain `id<CAMetalDrawable>` (paces to 120 Hz).
+        let drawable: Id = unsafe { msg0(self.layer, sel(c"nextDrawable")) };
+        if drawable.is_null() {
+            return Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: false });
+        }
+        // SAFETY: `-texture` returns the backing `id<MTLTexture>` of the drawable; sync live dimensions.
+        let texture: Id = unsafe { msg0(drawable, sel(c"texture")) };
+        if texture.is_null() {
+            return Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: false });
+        }
+        // SAFETY: `-width` and `-height` return `NSUInteger` (`usize`) on live `id<MTLTexture>`.
+        let tex_w: usize = unsafe { msg0(texture, sel(c"width")) };
+        let tex_h: usize = unsafe { msg0(texture, sel(c"height")) };
+        if tex_w > 0 && tex_h > 0 {
+            self.width_px = tex_w as u32;
+            self.height_px = tex_h as u32;
+        }
+
+        // SAFETY: Creating a command buffer on `metal.raw_queue()`.
+        let cmd_buf: Id = unsafe { msg0(metal.raw_queue(), sel(c"commandBuffer")) };
+        if cmd_buf.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "commandBuffer returned nil during present_rt_frame",
+            )));
+        }
+
+        // 1. Rebuild hardware TLAS on GPU in the same command buffer (zero host round-trip!).
+        if let Some((instance_buf, instance_count, scratch_buf)) = tlas_rebuild {
+            metal.encode_tlas_rebuild_on_cmd_buf(
+                cmd_buf,
+                tlas,
+                blases,
+                instance_buf,
+                instance_count,
+                scratch_buf,
+            )?;
+        }
+
+        // 2. Encode hardware RT compute pass directly into `drawable.texture`.
+        // SAFETY: Creating compute command encoder on live `cmd_buf`.
+        let enc: Id = unsafe { msg0(cmd_buf, sel(c"computeCommandEncoder")) };
+        if enc.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "computeCommandEncoder returned nil during present_rt_frame",
+            )));
+        }
+        let tg_size = MtlSize {
+            width: threadgroups[0].max(1),
+            height: threadgroups[1].max(1),
+            depth: threadgroups[2].max(1),
+        };
+        let tpg_size = MtlSize {
+            width: threads_per_tg[0].max(1),
+            height: threads_per_tg[1].max(1),
+            depth: threads_per_tg[2].max(1),
+        };
+        // SAFETY: Binding compiled pipeline, compile-time-verified buffer slots, TLAS at `tlas_slot`,
+        // swapchain drawable texture at `out_tex_slot`, and declaring BLAS/TLAS residency.
+        unsafe {
+            msg1::<Id, ()>(enc, sel(c"setComputePipelineState:"), kernel.raw_pipeline());
+            for &(slot, buf) in buffers {
+                msg3::<Id, usize, usize, ()>(
+                    enc,
+                    sel(c"setBuffer:offset:atIndex:"),
+                    buf.raw_buffer(),
+                    0,
+                    slot,
+                );
+            }
+            msg2::<Id, usize, ()>(
+                enc,
+                sel(c"setAccelerationStructure:atBufferIndex:"),
+                tlas.raw_accel(),
+                tlas_slot,
+            );
+            msg2::<Id, usize, ()>(enc, sel(c"setTexture:atIndex:"), texture, out_tex_slot);
+
+            for blas in blases {
+                msg2::<Id, usize, ()>(
+                    enc,
+                    sel(c"useResource:usage:"),
+                    blas.raw_accel(),
+                    MTL_RESOURCE_USAGE_READ,
+                );
+            }
+            msg2::<Id, usize, ()>(
+                enc,
+                sel(c"useResource:usage:"),
+                tlas.raw_accel(),
+                MTL_RESOURCE_USAGE_READ,
+            );
+            msg2::<MtlSize, MtlSize, ()>(
+                enc,
+                sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+                tg_size,
+                tpg_size,
+            );
+            msg0::<()>(enc, sel(c"endEncoding"));
+            msg1::<Id, ()>(cmd_buf, sel(c"presentDrawable:"), drawable);
+            msg0::<()>(cmd_buf, sel(c"commit"));
+            // Retain command buffer so we can read its hardware GPU timestamps on the next frame.
+            self.prev_cmd_buf = retain(cmd_buf);
+        }
+
+        Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: true })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for LiveMetalWindow {
+    fn drop(&mut self) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Drain any in-flight command buffer and release owned AppKit/QuartzCore handles.
+        unsafe {
+            if !self.prev_cmd_buf.is_null() {
+                msg0::<()>(self.prev_cmd_buf, sel(c"waitUntilCompleted"));
+                release(self.prev_cmd_buf);
+            }
+            msg0::<()>(self.window, sel(c"close"));
+            release(self.layer);
+            release(self.window);
+        }
+    }
+}

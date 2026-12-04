@@ -73,10 +73,11 @@ pub use emit_abi::{
     RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
 };
 pub use entry::{
-    AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d, InstanceIndex,
-    Interp, Kind, Linear, MAX_BUFFERS, MAX_SAMPLERS, MAX_TEXTURES, MAX_THREADS, Out, Output, Param, ParamDesc, Pod,
-    Position, RawOut, Sampler, Slot, Stage, Table, Texture2d, Thread, Value, ValueTy, Varying, Varyings, VertexIndex,
-    check, layout, layout_fields, mip_chain_texels, sizes_slot,
+    AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d,
+    HostTexture2dWrite, InstanceIndex, Interp, Kind, Linear, MAX_BUFFERS, MAX_SAMPLERS,
+    MAX_TEXTURES, MAX_THREADS, Out, Output, Param, ParamDesc, Pod, Position, RawOut, Sampler, Slot,
+    Stage, Table, Texture2d, Texture2dWrite, Thread, Value, ValueTy, Varying, Varyings,
+    VertexIndex, check, layout, layout_fields, mip_chain_texels, sizes_slot,
 };
 pub use gpu_macros::{Pod, ShaderStruct, Varyings, fragment, helper, kernel, vertex};
 pub use layout::{
@@ -84,7 +85,7 @@ pub use layout::{
     SpaceKind, Swizzle, TensorMem, TileView, check_bank_conflicts, start_async_copy,
 };
 pub use mat::{Mat2, Mat3, Mat4};
-pub use ray::{Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, Tlas, Triangle};
+pub use ray::{Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
 pub use schedule::{OptGoal, Schedule, ScheduleError, TargetModel, Vendor, VerifiedSchedule, verify_schedule};
 pub use worklist::{
     AddF32, AddU32, AttentionError, MaxF32, MinF32, Monoid, Worklist, WorklistFull, WorklistStats,
@@ -95,7 +96,8 @@ pub use worklist::{
 pub mod prelude {
     pub use crate::compute::{Chunks, Grid, SharedMem, SharedRead, SharedWrite, Tiles};
     pub use crate::entry::{
-        AddressMode, Filter, Flat, InstanceIndex, Linear, Position, RawOut, Sampler, Texture2d, Thread, VertexIndex,
+        AddressMode, Filter, Flat, InstanceIndex, Linear, Position, RawOut, Sampler, Texture2d,
+        Texture2dWrite, Thread, VertexIndex,
     };
     pub use crate::intrinsic::{discard, dpdx, dpdy, fwidth};
     pub use crate::layout::{
@@ -108,7 +110,7 @@ pub mod prelude {
         faceforward, floor, fma, frac, fract, length, lerp, ln, log2, mix, normalize, pow, reflect, refract, round,
         rsqrt, saturate, sign, sin, smoothstep, sqrt, step, tan, to_f32, to_u32, trunc,
     };
-    pub use crate::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, Tlas, Triangle};
+    pub use crate::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
     pub use crate::schedule::{OptGoal, Schedule, TargetModel, Vendor, VerifiedSchedule};
     pub use crate::vec::{
         IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4, ivec2, ivec3, ivec4, uvec2, uvec3, uvec4, vec2,

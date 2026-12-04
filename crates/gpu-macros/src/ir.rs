@@ -717,7 +717,7 @@ enum BlockParent {
 }
 
 struct BlockFrame {
-    toks: TokBuf<1024>,
+    toks: TokBuf<2048>,
     pos: usize,
     out: TokenStream,
     is_fn_root: bool,
@@ -980,6 +980,18 @@ fn lower_block(
                     is_fn_root: false,
                     parent: BlockParent::Inline,
                 });
+            } else if is_id(f.toks.get(p), "break") {
+                let sp = f.toks.get(p).map_or(root_span, TokenTree::span);
+                p_path(&mut f.out, &["gpu", "emit", "IrStmt", "Break"], sp);
+                p_punct(&mut f.out, ',', Spacing::Alone, sp);
+                f.pos = if is_p(f.toks.get(p + 1), ';') { p + 2 } else { p + 1 };
+                continue;
+            } else if is_id(f.toks.get(p), "continue") {
+                let sp = f.toks.get(p).map_or(root_span, TokenTree::span);
+                p_path(&mut f.out, &["gpu", "emit", "IrStmt", "Continue"], sp);
+                p_punct(&mut f.out, ',', Spacing::Alone, sp);
+                f.pos = if is_p(f.toks.get(p + 1), ';') { p + 2 } else { p + 1 };
+                continue;
             } else if is_id(f.toks.get(p), "return") {
                 let sp = f.toks.get(p).map_or(root_span, TokenTree::span);
                 let mut cur = p + 1;
@@ -1010,6 +1022,8 @@ fn lower_block(
                             assign_pos = Some((cur, Some("BitOr")));
                         } else if is_jp(f.toks.get(cur), '&') && is_p(f.toks.get(cur + 1), '=') {
                             assign_pos = Some((cur, Some("BitAnd")));
+                        } else if is_jp(f.toks.get(cur), '^') && is_p(f.toks.get(cur + 1), '=') {
+                            assign_pos = Some((cur, Some("BitXor")));
                         }
                     }
                     cur += 1;
@@ -1777,19 +1791,22 @@ fn finalize_call(
     if callee.ends_with("::splat") {
         let a0 = take(args, 0);
         if callee.starts_with("Vec2") {
-            let mut s = TokenStream::new();
-            let mut b = TokenStream::new();
-            reemit_stream(&mut b, &a0);
-            s.extend(a0);
-            p_punct(&mut s, ',', Spacing::Alone, span);
-            s.extend(b);
-            return mk_construct("Vec2", s, span);
+            return mk_construct("Vec2", repeat_arg(a0, 2, span), span);
+        }
+        if callee.starts_with("Vec3") {
+            return mk_construct("Vec3", repeat_arg(a0, 3, span), span);
         }
         if callee.starts_with("Vec4") {
-            return mk_construct("Vec4", repeat_arg4(a0, span), span);
+            return mk_construct("Vec4", repeat_arg(a0, 4, span), span);
+        }
+        if callee.starts_with("UVec2") {
+            return mk_construct("UVec2", repeat_arg(a0, 2, span), span);
+        }
+        if callee.starts_with("UVec3") {
+            return mk_construct("UVec3", repeat_arg(a0, 3, span), span);
         }
         if callee.starts_with("UVec4") {
-            return mk_construct("UVec4", repeat_arg4(a0, span), span);
+            return mk_construct("UVec4", repeat_arg(a0, 4, span), span);
         }
     }
     let short = callee.rsplit("::").next().unwrap_or(callee);
@@ -1890,6 +1907,36 @@ fn finalize_method(
             p_group(&mut out, Delimiter::Brace, b, span);
             out
         }
+        "store" if argc == 2 => {
+            // `tex.store(coord, value)` -> `IrExpr::Store2d { tex, coord: &coord, value: &value }`
+            let tex_name = extract_var_str(&obj);
+            let coord_e = take(args, 0);
+            let val_e = take(args, 1);
+            let mut out = TokenStream::new();
+            p_path(&mut out, &["gpu", "emit", "IrExpr", "Store2d"], span);
+            let mut b = TokenStream::new();
+            p_ident(&mut b, "tex", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_str(&mut b, tex_name.as_str(), span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "coord", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ref(&mut b, coord_e, span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "value", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ref(&mut b, val_e, span);
+            p_group(&mut out, Delimiter::Brace, b, span);
+            out
+        }
+        "trace_closest" if argc == 5 => {
+            mk_trace_expr("TraceClosest", &obj, args, span)
+        }
+        "trace_occluded" if argc == 5 => {
+            mk_trace_expr("TraceOccluded", &obj, args, span)
+        }
+        "wrapping_mul" if argc == 1 => mk_binary("Mul", obj, take(args, 0), span),
+        "wrapping_add" if argc == 1 => mk_binary("Add", obj, take(args, 0), span),
         "abs" | "floor" | "ceil" | "round" | "sqrt" | "length" => mk_call(method, obj, span),
         "min" | "max" | "pow" | "dot" => {
             let mut list = obj;
@@ -1942,19 +1989,56 @@ fn extract_var_str(expr_ts: &TokenStream) -> SmallStr<64> {
     out
 }
 
-fn reemit_stream(out: &mut TokenStream, src: &TokenStream) {
-    let mut s = SmallStr::<512>::new();
-    let _ = write!(s, "{src}");
-    if let Ok(parsed) = s.as_str().parse::<TokenStream>() {
-        out.extend(parsed);
-    }
+fn mk_trace_expr(
+    variant: &str,
+    obj: &TokenStream,
+    args: &mut [Option<TokenStream>; 8],
+    span: Span,
+) -> TokenStream {
+    let take = |arr: &mut [Option<TokenStream>; 8], i: usize| {
+        arr.get_mut(i).and_then(Option::take).unwrap_or_else(|| mk_lit_f32(0.0, span))
+    };
+    let tlas_name = extract_var_str(obj);
+    let origin_e = take(args, 0);
+    let dir_e = take(args, 1);
+    let tmin_e = take(args, 2);
+    let tmax_e = take(args, 3);
+    let mask_e = take(args, 4);
+    let mut out = TokenStream::new();
+    p_path(&mut out, &["gpu", "emit", "IrExpr", variant], span);
+    let mut b = TokenStream::new();
+    p_ident(&mut b, "tlas", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_str(&mut b, tlas_name.as_str(), span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "origin", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, origin_e, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "dir", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, dir_e, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "t_min", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, tmin_e, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "t_max", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, tmax_e, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "mask", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, mask_e, span);
+    p_group(&mut out, Delimiter::Brace, b, span);
+    out
 }
 
-fn repeat_arg4(a0: TokenStream, span: Span) -> TokenStream {
+fn repeat_arg(a0: TokenStream, count: usize, span: Span) -> TokenStream {
     let mut s = SmallStr::<256>::new();
     let _ = write!(s, "{a0}");
     let mut out = a0;
-    for _ in 0..3 {
+    for _ in 1..count {
         p_punct(&mut out, ',', Spacing::Alone, span);
         if let Ok(p) = s.as_str().parse::<TokenStream>() {
             out.extend(p);

@@ -253,6 +253,26 @@ struct Committed {
     front_face: bool,
 }
 
+/// Flat POD hardware ray-intersection result returned by [`Tlas::trace_closest`].
+///
+/// Mirrors the built-in `struct RtHit` emitted automatically by `gpu::emit::emit_msl` when an
+/// entry point binds a `&Tlas`, so the exact same Rust shader code runs on CPU and Apple Silicon
+/// hardware ray-tracing cores.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct RtHit {
+    /// Non-zero (`1`) if a triangle was hit, `0` on miss.
+    pub hit: u32,
+    /// Distance `t` along the ray (`t_max` on miss).
+    pub t: f32,
+    /// Hardware TLAS instance index (`res.instance_id`).
+    pub instance_id: u32,
+    /// Triangle index within the BLAS (`res.primitive_id`).
+    pub primitive_id: u32,
+    /// Triangle barycentric coordinates `(u, v)` (`w = 1 - u - v`).
+    pub bary: Vec2,
+}
+
 impl Tlas {
     /// Builds a slice-backed host TLAS from triangles (zero heap allocations).
     #[inline]
@@ -313,6 +333,53 @@ impl Tlas {
     pub fn occluded(&self, ray: Ray, mask: u32) -> bool {
         let flags = (RayFlags::FORCE_OPAQUE | RayFlags::TERMINATE_ON_FIRST_HIT).bits();
         self.query(ray, flags, mask).kind != 0
+    }
+
+    /// Shader-native closest-hit opaque triangle query (`origin`, `dir`, `[t_min, t_max]`, `mask`).
+    ///
+    /// Executes on CPU via [`Tlas::trace`] and lowers directly to Apple Silicon hardware
+    /// `metal::raytracing::intersector<triangle_data, instancing>` on GPU.
+    #[inline]
+    pub fn trace_closest(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        t_max: f32,
+        mask: u32,
+    ) -> RtHit {
+        match self.trace(Ray { origin, tmin: t_min, dir, tmax: t_max }, mask) {
+            Some(h) => RtHit {
+                hit: 1,
+                t: h.t,
+                instance_id: h.instance_index,
+                primitive_id: h.primitive_index,
+                bary: h.barycentrics,
+            },
+            None => RtHit {
+                hit: 0,
+                t: t_max,
+                instance_id: 0,
+                primitive_id: 0,
+                bary: vec2(0.0, 0.0),
+            },
+        }
+    }
+
+    /// Shader-native any-hit opaque shadow query (`origin`, `dir`, `[t_min, t_max]`, `mask`).
+    ///
+    /// Executes on CPU via [`Tlas::occluded`] and lowers directly to hardware
+    /// `accept_any_intersection(true)` on GPU.
+    #[inline]
+    pub fn trace_occluded(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        t_max: f32,
+        mask: u32,
+    ) -> bool {
+        self.occluded(Ray { origin, tmin: t_min, dir, tmax: t_max }, mask)
     }
 
     /// The one query the device backend lowers: initialized with `flags` and `mask`, proceeded to

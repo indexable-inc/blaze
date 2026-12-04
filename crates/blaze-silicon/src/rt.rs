@@ -1,0 +1,439 @@
+//! Hardware ray-tracing acceleration structures (BLAS + TLAS) on Apple Silicon Metal RT cores.
+//!
+//! Builds true GPU BVHs via `MTLPrimitiveAccelerationStructureDescriptor`,
+//! `MTLInstanceAccelerationStructureDescriptor`, and `MTLAccelerationStructureCommandEncoder`
+//! with zero silent CPU fallback.
+
+use crate::error::{ErrorMsg, SiliconError};
+use crate::metal::{MetalBuffer, MetalDevice};
+#[cfg(target_os = "macos")]
+use crate::objc::{
+    AutoreleasePool, Id, array_add_object, cls, error_description, msg0, msg1, msg2, msg4,
+    ns_array_of_one, ns_mutable_array, release, sel,
+};
+
+/// `MTLAttributeFormatFloat3` (`30`) from `<Metal/MTLStageInputOutputDescriptor.h>`.
+#[cfg(target_os = "macos")]
+const MTL_ATTRIBUTE_FORMAT_FLOAT3: usize = 30;
+
+/// `MTLIndexTypeUInt32` (`1`) from `<Metal/MTLStageInputOutputDescriptor.h>`.
+#[cfg(target_os = "macos")]
+const MTL_INDEX_TYPE_UINT32: usize = 1;
+
+/// `MTLAccelerationStructureUsagePreferFastBuild` (`1 << 1`) for per-frame TLAS updates.
+#[cfg(target_os = "macos")]
+const MTL_ACCEL_USAGE_PREFER_FAST_BUILD: usize = 1 << 1;
+
+/// `MTLAccelerationStructureInstanceOptionOpaque` (`1 << 2`).
+pub const MTL_INSTANCE_OPTION_OPAQUE: u32 = 1 << 2;
+
+/// `MTLAccelerationStructureSizes` returned by `-[MTLDevice accelerationStructureSizesWithDescriptor:]`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct MtlAccelSizes {
+    acceleration_structure_size: usize,
+    build_scratch_buffer_size: usize,
+    refit_scratch_buffer_size: usize,
+}
+
+/// Exact 64-byte ABI match for `MTLAccelerationStructureInstanceDescriptor` on macOS arm64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MtlInstanceDescriptor {
+    /// Column-major 4×3 affine transform (`MTLPackedFloat4x3`: col0, col1, col2, translation).
+    pub transformation_matrix: [[f32; 3]; 4],
+    /// `MTLAccelerationStructureInstanceOptions` (e.g. [`MTL_INSTANCE_OPTION_OPAQUE`]).
+    pub options: u32,
+    /// 8-bit ray visibility mask (`0xFF` = visible to all rays).
+    pub mask: u32,
+    /// Offset into the intersection function table (`0` for opaque triangle geometry).
+    pub intersection_function_table_offset: u32,
+    /// Index into the TLAS's `instancedAccelerationStructures` BLAS array.
+    pub acceleration_structure_index: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<MtlInstanceDescriptor>() == 64);
+};
+
+impl MtlInstanceDescriptor {
+    /// Constructs an opaque instance descriptor with an identity 4×3 transform.
+    #[inline]
+    pub const fn identity(blas_index: u32) -> Self {
+        Self {
+            transformation_matrix: [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0],
+            ],
+            options: MTL_INSTANCE_OPTION_OPAQUE,
+            mask: 0xFF,
+            intersection_function_table_offset: 0,
+            acceleration_structure_index: blas_index,
+        }
+    }
+}
+
+/// Owning handle to a GPU-built hardware `id<MTLAccelerationStructure>` (BLAS or TLAS).
+pub struct MetalAccelStruct {
+    #[cfg(target_os = "macos")]
+    raw: Id,
+    size_bytes: usize,
+    scratch_bytes: usize,
+}
+
+impl MetalAccelStruct {
+    /// Size in bytes of the hardware BVH acceleration structure in GPU memory.
+    #[inline]
+    pub fn size_bytes(&self) -> usize {
+        self.size_bytes
+    }
+
+    /// Required scratch buffer size in bytes for rebuilding this acceleration structure.
+    #[inline]
+    pub fn scratch_bytes(&self) -> usize {
+        self.scratch_bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn raw_accel(&self) -> Id {
+        self.raw
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalAccelStruct {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is owned (+1) from `-newAccelerationStructureWithSize:`.
+        unsafe { release(self.raw) };
+    }
+}
+
+impl MetalDevice {
+    /// Queries `-[MTLDevice supportsRaytracing]` (true on Apple Silicon M1–M5+ hardware RT GPUs).
+    #[cfg(target_os = "macos")]
+    pub fn supports_raytracing(&self) -> bool {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `self.raw_device()` is a live `id<MTLDevice>`; `-supportsRaytracing` returns `BOOL`.
+        let supported: u8 = unsafe { msg0(self.raw_device(), sel(c"supportsRaytracing")) };
+        supported != 0
+    }
+
+    /// Refuses on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn supports_raytracing(&self) -> bool {
+        false
+    }
+
+    /// Builds a hardware bottom-level acceleration structure (BLAS) from an indexed triangle mesh
+    /// (`float3` positions at `vertex_stride` bytes, `u32` triangle indices).
+    #[cfg(target_os = "macos")]
+    pub fn build_triangle_blas(
+        &self,
+        vertex_buf: &MetalBuffer,
+        vertex_stride: usize,
+        index_buf: &MetalBuffer,
+        triangle_count: usize,
+    ) -> Result<MetalAccelStruct, SiliconError> {
+        if !self.supports_raytracing() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "Metal GPU reports supportsRaytracing == false",
+            )));
+        }
+        if triangle_count == 0 || vertex_stride < 12 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "build_triangle_blas requires triangle_count > 0 and vertex_stride >= 12",
+            )));
+        }
+
+        let _pool = AutoreleasePool::new();
+        let geom_cls = cls(c"MTLAccelerationStructureTriangleGeometryDescriptor");
+        let prim_cls = cls(c"MTLPrimitiveAccelerationStructureDescriptor");
+        if geom_cls.is_null() || prim_cls.is_null() {
+            return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
+                "Metal ray-tracing descriptor classes unavailable",
+            )));
+        }
+
+        // SAFETY: `+descriptor` returns an autoreleased `MTLAccelerationStructureTriangleGeometryDescriptor*`.
+        let geom: Id = unsafe { msg0(geom_cls, sel(c"descriptor")) };
+        if geom.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "MTLAccelerationStructureTriangleGeometryDescriptor::descriptor returned nil",
+            )));
+        }
+
+        // SAFETY: Configuring valid properties on the triangle geometry descriptor.
+        unsafe {
+            msg1::<Id, ()>(geom, sel(c"setVertexBuffer:"), vertex_buf.raw_buffer());
+            msg1::<usize, ()>(geom, sel(c"setVertexBufferOffset:"), 0);
+            msg1::<usize, ()>(geom, sel(c"setVertexStride:"), vertex_stride);
+            msg1::<usize, ()>(geom, sel(c"setVertexFormat:"), MTL_ATTRIBUTE_FORMAT_FLOAT3);
+            msg1::<Id, ()>(geom, sel(c"setIndexBuffer:"), index_buf.raw_buffer());
+            msg1::<usize, ()>(geom, sel(c"setIndexBufferOffset:"), 0);
+            msg1::<usize, ()>(geom, sel(c"setIndexType:"), MTL_INDEX_TYPE_UINT32);
+            msg1::<usize, ()>(geom, sel(c"setTriangleCount:"), triangle_count);
+            msg1::<u8, ()>(geom, sel(c"setOpaque:"), 1);
+        }
+
+        // SAFETY: `+descriptor` returns an autoreleased `MTLPrimitiveAccelerationStructureDescriptor*`.
+        let desc: Id = unsafe { msg0(prim_cls, sel(c"descriptor")) };
+        if desc.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "MTLPrimitiveAccelerationStructureDescriptor::descriptor returned nil",
+            )));
+        }
+        // SAFETY: `geom` is a valid autoreleased `MTLAccelerationStructureTriangleGeometryDescriptor*`.
+        let geom_arr = unsafe { ns_array_of_one(geom) };
+        // SAFETY: `geom_arr` is a valid `NSArray` of one geometry descriptor.
+        unsafe { msg1::<Id, ()>(desc, sel(c"setGeometryDescriptors:"), geom_arr) };
+
+        self.build_accel_from_descriptor(desc)
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn build_triangle_blas(
+        &self,
+        _vertex_buf: &MetalBuffer,
+        _vertex_stride: usize,
+        _index_buf: &MetalBuffer,
+        _triangle_count: usize,
+    ) -> Result<MetalAccelStruct, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal hardware ray tracing requires macOS",
+        )))
+    }
+
+    /// Allocates and builds a hardware top-level acceleration structure (TLAS) over `blases` and
+    /// `instance_buf` (`instance_count` tightly packed [`MtlInstanceDescriptor`] records), plus
+    /// returns the reusable GPU scratch buffer for zero-allocation per-frame TLAS rebuilds.
+    #[cfg(target_os = "macos")]
+    pub fn build_instance_tlas(
+        &self,
+        blases: &[&MetalAccelStruct],
+        instance_buf: &MetalBuffer,
+        instance_count: usize,
+    ) -> Result<(MetalAccelStruct, MetalBuffer), SiliconError> {
+        if !self.supports_raytracing() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "Metal GPU reports supportsRaytracing == false",
+            )));
+        }
+        if blases.is_empty() || instance_count == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "build_instance_tlas requires non-empty blases and instance_count > 0",
+            )));
+        }
+
+        let _pool = AutoreleasePool::new();
+        let desc = self.make_tlas_descriptor(blases, instance_buf, instance_count)?;
+
+        // SAFETY: `-accelerationStructureSizesWithDescriptor:` returns `MTLAccelerationStructureSizes`.
+        let sizes: MtlAccelSizes = unsafe {
+            msg1(self.raw_device(), sel(c"accelerationStructureSizesWithDescriptor:"), desc)
+        };
+        if sizes.acceleration_structure_size == 0 {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "TLAS accelerationStructureSizesWithDescriptor returned size 0",
+            )));
+        }
+
+        // SAFETY: `-newAccelerationStructureWithSize:` returns an owned (+1) `id<MTLAccelerationStructure>`.
+        let raw: Id = unsafe {
+            msg1(
+                self.raw_device(),
+                sel(c"newAccelerationStructureWithSize:"),
+                sizes.acceleration_structure_size,
+            )
+        };
+        if raw.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "newAccelerationStructureWithSize(TLAS) returned nil",
+            )));
+        }
+
+        let scratch_len = sizes.build_scratch_buffer_size.max(64);
+        let scratch = self.new_buffer_shared(scratch_len)?;
+        let tlas = MetalAccelStruct {
+            raw,
+            size_bytes: sizes.acceleration_structure_size,
+            scratch_bytes: scratch_len,
+        };
+        self.encode_and_wait_accel_build(tlas.raw, desc, &scratch)?;
+        Ok((tlas, scratch))
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn build_instance_tlas(
+        &self,
+        _blases: &[&MetalAccelStruct],
+        _instance_buf: &MetalBuffer,
+        _instance_count: usize,
+    ) -> Result<(MetalAccelStruct, MetalBuffer), SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal hardware ray tracing requires macOS",
+        )))
+    }
+
+    /// Rebuilds an existing TLAS in-place into `cmd_buf` (non-blocking, used right before the
+    /// hardware RT compute pass on the same command buffer for 120 Hz zero-bubble animation).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn encode_tlas_rebuild_on_cmd_buf(
+        &self,
+        cmd_buf: Id,
+        tlas: &MetalAccelStruct,
+        blases: &[&MetalAccelStruct],
+        instance_buf: &MetalBuffer,
+        instance_count: usize,
+        scratch: &MetalBuffer,
+    ) -> Result<(), SiliconError> {
+        let desc = self.make_tlas_descriptor(blases, instance_buf, instance_count)?;
+        // SAFETY: `cmd_buf` is a live `id<MTLCommandBuffer>`.
+        let enc: Id = unsafe { msg0(cmd_buf, sel(c"accelerationStructureCommandEncoder")) };
+        if enc.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "accelerationStructureCommandEncoder returned nil",
+            )));
+        }
+        // SAFETY: `tlas.raw`, `desc`, and `scratch` are valid live Metal objects sized for this TLAS.
+        unsafe {
+            msg4::<Id, Id, Id, usize, ()>(
+                enc,
+                sel(c"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                tlas.raw,
+                desc,
+                scratch.raw_buffer(),
+                0,
+            );
+            msg0::<()>(enc, sel(c"endEncoding"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_tlas_descriptor(
+        &self,
+        blases: &[&MetalAccelStruct],
+        instance_buf: &MetalBuffer,
+        instance_count: usize,
+    ) -> Result<Id, SiliconError> {
+        let inst_cls = cls(c"MTLInstanceAccelerationStructureDescriptor");
+        if inst_cls.is_null() {
+            return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
+                "MTLInstanceAccelerationStructureDescriptor class unavailable",
+            )));
+        }
+        // SAFETY: `+descriptor` returns an autoreleased `MTLInstanceAccelerationStructureDescriptor*`.
+        let desc: Id = unsafe { msg0(inst_cls, sel(c"descriptor")) };
+        if desc.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "MTLInstanceAccelerationStructureDescriptor::descriptor returned nil",
+            )));
+        }
+        let arr = ns_mutable_array();
+        if arr.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "failed to allocate NSMutableArray for TLAS BLAS list",
+            )));
+        }
+        for blas in blases {
+            // SAFETY: `arr` is a valid `NSMutableArray` and `blas.raw` is a live `MTLAccelerationStructure`.
+            unsafe { array_add_object(arr, blas.raw) };
+        }
+        // SAFETY: Setting valid properties on the instance acceleration structure descriptor.
+        unsafe {
+            msg1::<Id, ()>(desc, sel(c"setInstancedAccelerationStructures:"), arr);
+            msg1::<Id, ()>(desc, sel(c"setInstanceDescriptorBuffer:"), instance_buf.raw_buffer());
+            msg1::<usize, ()>(desc, sel(c"setInstanceDescriptorBufferOffset:"), 0);
+            msg1::<usize, ()>(desc, sel(c"setInstanceCount:"), instance_count);
+            msg1::<usize, ()>(desc, sel(c"setUsage:"), MTL_ACCEL_USAGE_PREFER_FAST_BUILD);
+        }
+        Ok(desc)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn build_accel_from_descriptor(&self, desc: Id) -> Result<MetalAccelStruct, SiliconError> {
+        // SAFETY: `-accelerationStructureSizesWithDescriptor:` returns `MTLAccelerationStructureSizes`.
+        let sizes: MtlAccelSizes = unsafe {
+            msg1(self.raw_device(), sel(c"accelerationStructureSizesWithDescriptor:"), desc)
+        };
+        if sizes.acceleration_structure_size == 0 {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "BLAS accelerationStructureSizesWithDescriptor returned size 0",
+            )));
+        }
+        // SAFETY: `-newAccelerationStructureWithSize:` returns an owned (+1) `id<MTLAccelerationStructure>`.
+        let raw: Id = unsafe {
+            msg1(
+                self.raw_device(),
+                sel(c"newAccelerationStructureWithSize:"),
+                sizes.acceleration_structure_size,
+            )
+        };
+        if raw.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "newAccelerationStructureWithSize(BLAS) returned nil",
+            )));
+        }
+        let scratch_len = sizes.build_scratch_buffer_size.max(64);
+        let scratch = self.new_buffer_shared(scratch_len)?;
+        let accel = MetalAccelStruct {
+            raw,
+            size_bytes: sizes.acceleration_structure_size,
+            scratch_bytes: scratch_len,
+        };
+        self.encode_and_wait_accel_build(accel.raw, desc, &scratch)?;
+        Ok(accel)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_and_wait_accel_build(
+        &self,
+        accel: Id,
+        desc: Id,
+        scratch: &MetalBuffer,
+    ) -> Result<(), SiliconError> {
+        // SAFETY: `self.raw_queue()` is a live `id<MTLCommandQueue>`.
+        let cmd_buf: Id = unsafe { msg0(self.raw_queue(), sel(c"commandBuffer")) };
+        if cmd_buf.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "commandBuffer returned nil during acceleration structure build",
+            )));
+        }
+        // SAFETY: `cmd_buf` is a live `id<MTLCommandBuffer>`.
+        let enc: Id = unsafe { msg0(cmd_buf, sel(c"accelerationStructureCommandEncoder")) };
+        if enc.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "accelerationStructureCommandEncoder returned nil",
+            )));
+        }
+        // SAFETY: Encoding hardware BVH build on valid acceleration structure and scratch buffer.
+        unsafe {
+            msg4::<Id, Id, Id, usize, ()>(
+                enc,
+                sel(c"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                accel,
+                desc,
+                scratch.raw_buffer(),
+                0,
+            );
+            msg0::<()>(enc, sel(c"endEncoding"));
+            msg0::<()>(cmd_buf, sel(c"commit"));
+            msg0::<()>(cmd_buf, sel(c"waitUntilCompleted"));
+        }
+        // SAFETY: `-status` returns `MTLCommandBufferStatus` (`4` == Completed).
+        let status: usize = unsafe { msg0(cmd_buf, sel(c"status")) };
+        if status != 4 {
+            // SAFETY: `-error` returns an autoreleased `NSError*` or nil.
+            let err_obj: Id = unsafe { msg0(cmd_buf, sel(c"error")) };
+            let msg = unsafe { error_description(err_obj, "Metal accel build failed") };
+            return Err(SiliconError::MetalExecutionFailed(msg));
+        }
+        Ok(())
+    }
+}
