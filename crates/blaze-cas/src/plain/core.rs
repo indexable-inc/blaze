@@ -6085,7 +6085,8 @@ impl<A: Allocator + Clone> Plain<A> {
             };
             let cap = len.narrow_or_stop::<usize>();
             let mut whole = effect_bytes!(cap);
-            whole.extend_from_slice(mapped.bytes());
+            // Re-borrow: `fresh_temp_segment` above needs `&mut self`, and it leaves `maps` intact.
+            whole.extend_from_slice(self.maps[map].bytes());
             effects.push(Effect::WriteUnsynced { file: write_file.share(), bytes: whole, tag: self.tag(SEG_PIECE, 0) });
             let empty = self.alloc_vec();
             self.phase = Phase::Writing(
