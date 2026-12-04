@@ -72,7 +72,7 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let alloc = blaze_own::testing::heap().alloc();
     let root = std::env::temp_dir().join(format!("blaze-n7-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
-    for dir in ["package", "out", "shelf", "sdk", "work", "files"] {
+    for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
         std::fs::create_dir_all(root.join(dir)).expect("a test folder");
     }
     let root = root.canonicalize().expect("the folder's real path");
@@ -102,7 +102,14 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let env = Env { vars };
     let c = CInputs {
         shelf: Shelf { dir: &shelf, clang_major: "23" },
+        sysroot_kind: if cfg!(target_os = "macos") {
+            blaze_build_script::toolchain::Sysroot::MacosSdk
+        } else {
+            blaze_build_script::toolchain::Sysroot::LinuxHost
+        },
         sysroot: &sdk,
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
         out_dir: &out,
         package: &package,
         seen: blaze_expand::seen::SeenRoot::Package,

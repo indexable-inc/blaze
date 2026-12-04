@@ -932,6 +932,32 @@ pub(crate) struct LazySdk<'f> {
     heap: &'static blaze_own::Heap,
     resolved: core::cell::OnceCell<Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>>,
     linux_sysroot: core::cell::OnceCell<Result<Option<crate::sdk::LinuxHostSysroot<'f>>, crate::sdk::LinuxSysrootError<'f>>>,
+    linux_sysroot_id: core::cell::OnceCell<Result<Option<crate::sdk::ResolvedLinuxHost<'f>>, &'f str>>,
+}
+
+/// Whether this command should eagerly hash the Linux host sysroot identity for `Script` keys:
+/// ONLY on Linux hosts AND ONLY when at least one scoped build script is placed on
+/// [`crate::scripts::RanAs::Native`]. Pure-Rust workspaces and proc-macro-only commands never pay
+/// recursive `/usr/include` + GCC runtime hashing.
+pub(crate) fn should_resolve_linux_sysroot(host: &str, has_native_script: bool) -> bool {
+    has_native_script
+        && blaze_proc_macro::native_setting::host_sysroot(host)
+            == Ok(blaze_build_script::toolchain::Sysroot::LinuxHost)
+}
+
+#[cfg(test)]
+mod linux_sysroot_defer_tests {
+    use super::should_resolve_linux_sysroot;
+
+    #[test]
+    fn linux_sysroot_hashing_is_deferred_unless_a_native_script_is_selected() {
+        assert!(!should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", false));
+        assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", false));
+        assert!(should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", true));
+        // `pins/clang.json` pins `null` for x86_64-unknown-linux-gnu (no Linux x86_64 sysroot yet).
+        assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
+        assert!(!should_resolve_linux_sysroot("aarch64-apple-darwin", true));
+    }
 }
 
 impl<'f> LazySdk<'f> {
@@ -988,6 +1014,14 @@ impl<'f> LazySdk<'f> {
     fn resolve_linux_sysroot(&self) -> Result<Option<crate::sdk::LinuxHostSysroot<'f>>, crate::sdk::LinuxSysrootError<'f>> {
         *self.linux_sysroot.get_or_init(|| {
             crate::sdk::resolve_linux_host_sysroot(&self.linux_sysroot_env, self.frame)
+        })
+    }
+
+    /// Resolves the Linux host sysroot and its 32-byte content identity once per command for
+    /// `Script` task keys and native build-script execution (Rule 21, Rule 75).
+    fn resolve_linux_sysroot_with_id(&self, alloc: blaze_own::Alloc<'_>) -> Result<Option<crate::sdk::ResolvedLinuxHost<'f>>, &'f str> {
+        *self.linux_sysroot_id.get_or_init(|| {
+            crate::sdk::linux_host_with_id(self.resolve_linux_sysroot(), alloc, self.frame)
         })
     }
 
@@ -1248,6 +1282,7 @@ fn edge_at<'l, R>(
         heap,
         resolved: core::cell::OnceCell::new(),
         linux_sysroot: core::cell::OnceCell::new(),
+        linux_sysroot_id: core::cell::OnceCell::new(),
     };
     let sdk = Err(blaze_apple_sdk::SdkRefused::Neither { xcrun: blaze_apple_sdk::XcrunFailed::NotMacos });
     // The checkout's absolute root: the one resolution of the start folder a command makes
@@ -1274,7 +1309,7 @@ fn edge_at<'l, R>(
         cargo_home: cargo_home.as_ref().map(|cargo| cargo.as_str()),
         start: served.root_text(),
         sdk,
-        linux_sysroot_env,
+        linux_sysroot: Ok(None),
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode: if flags.offline || cx.is_simulated() {
@@ -3183,6 +3218,7 @@ pub(crate) fn open_pinned_standing<R>(
         heap,
         resolved: core::cell::OnceCell::new(),
         linux_sysroot: core::cell::OnceCell::new(),
+        linux_sysroot_id: core::cell::OnceCell::new(),
     };
     let sdk = Err(blaze_apple_sdk::SdkRefused::Neither { xcrun: blaze_apple_sdk::XcrunFailed::NotMacos });
     let served = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_abs, frame)
@@ -3199,7 +3235,7 @@ pub(crate) fn open_pinned_standing<R>(
         cargo_home: cargo_home_buf.as_ref().map(|c| c.as_str()),
         start: served.root_text().or(Some(checkout_abs)),
         sdk,
-        linux_sysroot_env,
+        linux_sysroot: Ok(None),
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode: if cx.is_simulated() {
@@ -4732,7 +4768,7 @@ pub(crate) struct Place<'f> {
     /// `PWD`, where the toolchain's shelf is.
     pub(crate) start: Option<&'f str>,
     pub(crate) sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
-    pub(crate) linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
+    pub(crate) linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'f>>, &'f str>,
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
@@ -4755,7 +4791,7 @@ impl<'f> Place<'f> {
             toolchain,
             fs,
             sdk: self.sdk,
-            linux_sysroot_env: self.linux_sysroot_env,
+            linux_sysroot: self.linux_sysroot,
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
             shelf_mode: self.shelf_mode,
@@ -6430,16 +6466,24 @@ fn checking<'f, 's: 'f>(
             discovered.plan.files_total = setup.slots;
             let ReadySetup { rows, names, graph, outlined, deferred, slots, files: file_counts, skipped, places: file_places, rows_read: _, lint_texts, resplit_sidecars } = setup;
             let scoped = ScopedUnits::of(check_scope, names.list(), heap.alloc());
-            if ({
-                use blaze_world::crate_list::CrateGraph as _;
-                let list = names.list();
-                (0..list.len()).any(|at| {
-                    scoped.as_ref().is_none_or(|s| s.allows(at))
-                        && (list.proc_macro(at) || names.script_of(at).is_some())
-                })
-            }) && let Some(lazy) = lazy_sdk
-            {
-                env.sdk = lazy.resolve_in_home(cx, Some(opened.home.dir()), phases);
+            if let Some(lazy) = lazy_sdk {
+                let has_scoped_macro_or_script = {
+                    use blaze_world::crate_list::CrateGraph as _;
+                    let list = names.list();
+                    (0..list.len()).any(|at| {
+                        scoped.as_ref().is_none_or(|s| s.allows(at))
+                            && (list.proc_macro(at) || names.script_of(at).is_some())
+                    })
+                };
+                if has_scoped_macro_or_script {
+                    env.sdk = lazy.resolve_in_home(cx, Some(opened.home.dir()), phases);
+                }
+                if should_resolve_linux_sysroot(
+                    crate::graph::TRIPLE,
+                    names.has_native_script(|at| scoped.as_ref().is_none_or(|s| s.allows(at))),
+                ) {
+                    env.linux_sysroot = lazy.resolve_linux_sysroot_with_id(env.heap.alloc());
+                }
             }
             let ready_dep_probes = crate::engine_scripts::plan_dep_probe_tags_at(
                 cx,
@@ -6829,16 +6873,24 @@ fn checking<'f, 's: 'f>(
                 planned.push(Planned { name: one.name, phase: Phase::new(Stage::Units, one.wave), source: one.source, file: one.name });
             }
             if let Some(stage) = &names {
-                if stage.names.as_ref().is_some_and(|world| {
-                    use blaze_world::crate_list::CrateGraph as _;
-                    let list = world.list();
-                    (0..list.len()).any(|at| {
-                        scoped.as_ref().is_none_or(|s| s.allows(at))
-                            && (list.proc_macro(at) || world.script_of(at).is_some())
-                    })
-                }) && let Some(lazy) = lazy_sdk
-                {
-                    env.sdk = lazy.resolve_in_home(cx, home_dir, phases);
+                if let (Some(world), Some(lazy)) = (stage.names.as_ref(), lazy_sdk) {
+                    let has_scoped_macro_or_script = {
+                        use blaze_world::crate_list::CrateGraph as _;
+                        let list = world.list();
+                        (0..list.len()).any(|at| {
+                            scoped.as_ref().is_none_or(|s| s.allows(at))
+                                && (list.proc_macro(at) || world.script_of(at).is_some())
+                        })
+                    };
+                    if has_scoped_macro_or_script {
+                        env.sdk = lazy.resolve_in_home(cx, home_dir, phases);
+                    }
+                    if should_resolve_linux_sysroot(
+                        crate::graph::TRIPLE,
+                        world.has_native_script(|at| scoped.as_ref().is_none_or(|s| s.allows(at))),
+                    ) {
+                        env.linux_sysroot = lazy.resolve_linux_sysroot_with_id(env.heap.alloc());
+                    }
                 }
                 let planned_dep_probes = match (stage.names.as_ref(), discovered.get_mut(Name::unit_graph())) {
                     (Some(world), Some(graph_pub)) => crate::engine_scripts::plan_dep_probe_tags(
@@ -16211,7 +16263,7 @@ mod r4_tests {
                 cargo_home: None,
                 start: Some("/"),
                 sdk: crate::sdk::NONE_IN_TESTS,
-                linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
+                linux_sysroot: Ok(None),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

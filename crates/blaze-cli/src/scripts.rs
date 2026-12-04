@@ -74,7 +74,7 @@ use crate::work::Record;
 #[cfg(test)]
 #[path = "scripts_tests.rs"]
 mod tests;
-const SOURCE_DOMAIN: &str = "blaze-cli script unit source 1";
+const SOURCE_DOMAIN: &str = "blaze-cli script unit source 2";
 /// The out: the outputs record's bytes ("1": `bzbsout4`, blaze-build-script's form).
 const OUT_DOMAIN: &str = "blaze-cli script outputs out 1";
 /// The rule a refusal of this task names.
@@ -189,32 +189,76 @@ pub(crate) fn name_of(graph: &UnitGraph<'_>, script: UnitId, side: Side, alloc: 
     subject(graph, script, side, alloc).map(|subject| Name::new(Kind::Script, subject))
 }
 
-/// The identity of the command's macOS SDK (blaze-apple-sdk `Sdk::identity`: its version and
-/// build, never its folder), which a native run's key holds; `None` when the command has none,
-/// and then a native run fails naming why ([`run`]).
-pub(crate) fn sdk_identity(env: &FetchEnv<'_>) -> Option<blaze_apple_sdk::SdkId> {
-    env.sdk.ok().map(|sdk| sdk.identity())
+/// Platform-neutral target C library sysroot identity hashed into a native `Script` task's
+/// source key (Rule 21): never a host folder path (Rule 25).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeSysrootId {
+    /// macOS SDK version + build identity (`blaze-apple-sdk`).
+    Macos(blaze_apple_sdk::SdkId),
+    /// Linux host sysroot content SHA-256 (all granted headers, libraries, GCC runtime,
+    /// external symlinks, and NixOS link inputs).
+    LinuxHost([u8; 32]),
 }
 
-/// What a run's key holds of the macOS SDK (rule 21): a native run's compiles and links are
-/// made against it, so its identity ([`sdk_identity`]; a marker for none).
-fn sdk_bytes(ran_as: RanAs, sdk: Option<blaze_apple_sdk::SdkId>) -> ([u8; 1 + blaze_apple_sdk::SdkId::KEY_LEN], usize) {
-    let mut out = [0; 1 + blaze_apple_sdk::SdkId::KEY_LEN];
+/// The identity of the command's target C library sysroot (macOS `SdkId` or Linux host sysroot
+/// content SHA-256, never its folder), selected strictly by `host_sysroot(crate::graph::TRIPLE)`
+/// so keying matches `open_shared` even if `SDKROOT` is set on a Linux host (Rule 21); `None`
+/// when the command has none, and then a native run fails naming why ([`run`]).
+pub(crate) fn sdk_identity(env: &FetchEnv<'_>) -> Option<NativeSysrootId> {
+    sdk_identity_for_host(env, crate::graph::TRIPLE)
+}
+
+fn sdk_identity_for_host(env: &FetchEnv<'_>, host: &str) -> Option<NativeSysrootId> {
+    match blaze_proc_macro::native_setting::host_sysroot(host) {
+        Ok(blaze_build_script::toolchain::Sysroot::MacosSdk) => {
+            env.sdk.ok().map(|sdk| NativeSysrootId::Macos(sdk.identity()))
+        }
+        Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => {
+            env.linux_sysroot.ok().flatten().map(|linux| NativeSysrootId::LinuxHost(linux.id))
+        }
+        Ok(blaze_build_script::toolchain::Sysroot::Pinned { .. }) | Err(_) => None,
+    }
+}
+
+const MAX_SDK_KEY_LEN: usize = if blaze_apple_sdk::SdkId::KEY_LEN > 32 {
+    blaze_apple_sdk::SdkId::KEY_LEN
+} else {
+    32
+};
+
+/// What a run's key holds of the target C library sysroot (rule 21): a native run's compiles and
+/// links are made against it, so its identity ([`sdk_identity`]; a marker for none).
+fn sdk_bytes(ran_as: RanAs, sdk: Option<NativeSysrootId>) -> ([u8; 1 + MAX_SDK_KEY_LEN], usize) {
+    let mut out = [0; 1 + MAX_SDK_KEY_LEN];
     match (ran_as, sdk) {
         (RanAs::Native, None) => (out, 1),
-        (RanAs::Native, Some(id)) => {
-            out[0] = 1;
-            out[1..].copy_from_slice(&id.key());
-            (out, out.len())
+        (RanAs::Native, Some(NativeSysrootId::Macos(id))) => {
+            if let Some(tag) = out.first_mut() {
+                *tag = 1;
+            }
+            let key = id.key();
+            if let Some(dst) = out.get_mut(1..1 + key.len()) {
+                dst.copy_from_slice(&key);
+            }
+            (out, 1 + key.len())
+        }
+        (RanAs::Native, Some(NativeSysrootId::LinuxHost(digest))) => {
+            if let Some(tag) = out.first_mut() {
+                *tag = 2;
+            }
+            if let Some(dst) = out.get_mut(1..33) {
+                dst.copy_from_slice(&digest);
+            }
+            (out, 33)
         }
     }
 }
 
 /// The `Script` parts of a world whose crates read the runs `keys` (`Names::script_keys`: each
 /// run's subject and its reading crate's world key, named with the crates' `CrateScope` parts),
-/// for a command whose macOS SDK is `sdk` ([`sdk_identity`]): one a subject, sorted and without
-/// repeats (two crates of one subject read one run, and have one crate key: ruling D115 (3)).
-pub(crate) fn parts(keys: impl Iterator<Item = (ContentId, ContentId, RanAs)>, sdk: Option<blaze_apple_sdk::SdkId>) -> std::vec::Vec<(Name, ContentId), Global> {
+/// for a command whose target sysroot is `sdk` ([`sdk_identity`]): one a subject, sorted and
+/// without repeats (two crates of one subject read one run, and have one crate key: ruling D115 (3)).
+pub(crate) fn parts(keys: impl Iterator<Item = (ContentId, ContentId, RanAs)>, sdk: Option<NativeSysrootId>) -> std::vec::Vec<(Name, ContentId), Global> {
     let mut parts = std::vec::Vec::new_in(Global);
     // Piece 2c (ruling D115 (5), (c)): no module listing in a run's source. Its module is a
     // read (script_modules.rs); its crate's world key holds the package's identity and its
@@ -279,6 +323,9 @@ pub(crate) struct Shared<'f> {
     /// until an SDK resolves, which moves the key. Never a hole, which left tempo's answer
     /// uncertified and every dependent walked again each command (check-g043851: 37 s a no-op).
     no_sdk: bool,
+    /// Resolved Linux host sysroot inputs and digest retained for pre-commit revalidation after
+    /// native build-script execution and before coordinator publication (Rule 21, Rule 25).
+    linux_sysroot: Option<crate::sdk::ResolvedLinuxHost<'f>>,
     /// The graph record's bytes, decoded again on each worker (its `Alloc` is a task's).
     graph_record: &'f [u8],
 }
@@ -595,49 +642,65 @@ impl<'f> Scripts<'f> {
         // the jobserver made) is opened by the one setup both this command and the census's
         // exporter call (blaze-world `script_setting::ScriptSetup`, rule 30).
         let shim = env.exe_dir.map(|dir| std::format!("{dir}/{}", blaze_build_script::fact_shim::SHIM_NAME));
-        let native_sdk = resolve_native_sdk(
-            host,
-            env.sdk,
-            || crate::sdk::resolve_linux_host_sysroot(&env.linux_sysroot_env, frame),
-        );
-        let native_opts = match native_sdk {
-            Err(refused) => {
-                let text = blaze_text::text_in(frame, |out| blaze_text::Writes::show(out, &refused));
-                Err(crate::work::held_str(text.as_str(), frame))
-            }
-            Ok(resolved) => {
-                let shelf_ready = blaze_proc_macro::clang_shelf::ensure_clang_shelf(
-                    blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
-                        home,
-                        host,
-                        mode: env.shelf_mode,
-                        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
-                            cert_file: env.cert_file,
-                            cert_dir: env.cert_dir,
-                        },
-                        heap: env.heap,
+        let ensure_shelf = || {
+            blaze_proc_macro::clang_shelf::ensure_clang_shelf(
+                blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
+                    home,
+                    host,
+                    mode: env.shelf_mode,
+                    tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                        cert_file: env.cert_file,
+                        cert_dir: env.cert_dir,
                     },
-                    None,
-                );
-                match shelf_ready {
-                    Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
-                    Ok(_) => match blaze_proc_macro::native_setting::command_native_setting_with_link(
-                        home,
-                        resolved.sdk_folder,
-                        resolved.link,
-                        NATIVE_WORK,
-                        host,
-                        alloc.clone(),
-                    ) {
-                        Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
-                        Ok(owned) => match (&shim, core::num::NonZeroU32::new(workers)) {
-                            (Err(why), _) => Err(said(frame, format_args!("the native runner's fact shim (D112, N7): {why}"))),
-                            (_, None) => Err(said(frame, format_args!("the command's worker count is 0: the native runner's jobserver needs at least one (scripts.rs)"))),
-                            (Ok(shim), Some(workers)) => Ok(blaze_proc_macro::native_setting::NativeRunOpts { setting: owned, shim: shim.as_str(), workers }),
-                        },
-                    },
-                }
-            }
+                    heap: env.heap,
+                },
+                None,
+            )
+        };
+        macro_rules! said_prefixed {
+            ($prefix:expr, $err:expr) => {{
+                let text = blaze_text::text_in(frame, |out| {
+                    use blaze_text::{PutDisplay as _, Writes as _};
+                    out.str($prefix).put_display($err)
+                });
+                crate::work::held_str(text.as_str(), frame)
+            }};
+        }
+        let owned_setting = match blaze_proc_macro::native_setting::host_sysroot(host) {
+            Ok(blaze_build_script::toolchain::Sysroot::MacosSdk) => match env.sdk {
+                Err(refused) => Err(said_prefixed!("", &refused)),
+                Ok(sdk) => match ensure_shelf() {
+                    Err(error) => Err(said_prefixed!("the native runner's setting (D112): ", &error)),
+                    Ok(_) => blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, alloc.clone())
+                        .map_err(|error| said_prefixed!("the native runner's setting (D112): ", &error)),
+                },
+            },
+            Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => match env.linux_sysroot {
+                Ok(Some(_)) => match ensure_shelf() {
+                    Err(error) => Err(said_prefixed!("the native runner's setting (D112): ", &error)),
+                    Ok(_) => linux_native_setting_for_env(home, env.linux_sysroot, host, alloc.clone(), frame),
+                },
+                other => linux_native_setting_for_env(home, other, host, alloc.clone(), frame),
+            },
+            Ok(blaze_build_script::toolchain::Sysroot::Pinned { .. }) => Err(crate::work::held_str(
+                blaze_text::text_in(frame, |out| {
+                    use blaze_text::Writes as _;
+                    out.str("the native runner's setting (D112): ")
+                        .str(host)
+                        .str("'s pinned sysroot is not built yet")
+                })
+                .as_str(),
+                frame,
+            )),
+            Err(error) => Err(said_prefixed!("the native runner's setting (D112): ", &error)),
+        };
+        let native_opts = match owned_setting {
+            Err(why) => Err(why),
+            Ok(owned) => match (&shim, core::num::NonZeroU32::new(workers)) {
+                (Err(why), _) => Err(said_prefixed!("the native runner's fact shim (D112, N7): ", why)),
+                (_, None) => Err("the command's worker count is 0: the native runner's jobserver needs at least one (scripts.rs)"),
+                (Ok(shim), Some(workers)) => Ok(blaze_proc_macro::native_setting::NativeRunOpts { setting: owned, shim: shim.as_str(), workers }),
+            },
         };
         let spawn_snapshot = match probes.spawn_setting_snapshot(cx) {
             Ok(spawn) => spawn,
@@ -671,11 +734,8 @@ impl<'f> Scripts<'f> {
         // The edge's resolved root, copied into the frame the shared state lives in: never
         // resolved again here.
         let checkout = env.served.within(frame);
-        let is_macos_sysroot = matches!(
-            blaze_proc_macro::clang_shelf::resolve_shelf_paths("", host),
-            Ok(paths) if matches!(paths.sysroot, blaze_build_script::toolchain::Sysroot::MacosSdk)
-        );
-        let no_sdk = env.sdk.is_err() && is_macos_sysroot;
+        let linux_sysroot = env.linux_sysroot.ok().flatten().map(|linux| linux.within(frame));
+        let no_sdk = sdk_identity(env).is_none();
         let c_probes = match probes.c_probes(cx) {
             Ok(Some(c_probes)) => c_probes,
             Ok(None) => return Err(SetupError::NoHome),
@@ -685,8 +745,23 @@ impl<'f> Scripts<'f> {
             Ok(p) => p,
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
         };
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, native, no_sdk, graph_record }, frame));
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, native, no_sdk, linux_sysroot, graph_record }, frame));
         Ok(shared)
+    }
+
+    /// Revalidates the live Linux host sysroot against the command's pinned digest right before
+    /// coordinator-side publication of a native `Script` record (Codex #4730283376, Rule 21/25).
+    pub(crate) fn verify_linux_sysroot_unchanged<'a>(
+        &self,
+        host: &str,
+        alloc: Alloc<'a>,
+    ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+        if let Some(Ok(shared)) = self.shared
+            && let Some(linux) = shared.linux_sysroot
+        {
+            linux.verify_unchanged(host, alloc)?;
+        }
+        Ok(())
     }
 
     fn unit_of(&self, name: Name) -> Option<(UnitId, Side)> {
@@ -694,80 +769,36 @@ impl<'f> Scripts<'f> {
     }
 }
 
-/// Host SDK/sysroot folder and optional Linux link inputs resolved for native build scripts.
-struct ResolvedNativeSdk<'s> {
-    sdk_folder: &'s str,
-    link: blaze_proc_macro::native_setting::LinuxLinkInputs<'s>,
-}
-
-/// Why no host SDK/sysroot could be resolved for native build scripts (rule 19).
-enum NativeSdkError<'e, 'f> {
-    MacosSdk(blaze_apple_sdk::SdkRefused<'e>),
-    LinuxSysroot(crate::sdk::LinuxSysrootError<'f>),
-    PinnedSysroot { host: &'e str },
-    Pin(blaze_proc_macro::clang_shelf::ClangShelfError),
-}
-
-impl blaze_text::Show for NativeSdkError<'_, '_> {
-    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
-        use blaze_text::PutDisplay as _;
-        match self {
-            NativeSdkError::MacosSdk(refused) => {
-                out.put_display(refused);
-            }
-            NativeSdkError::LinuxSysroot(error) => {
-                out.put_display(error);
-            }
-            NativeSdkError::PinnedSysroot { host } => {
-                out.put_str("pins/clang.json: ");
-                out.put_str(host);
-                out.put_str("'s sysroot is a pinned archive, which native scripts do not take yet (D112)");
-            }
-            NativeSdkError::Pin(error) => {
-                out.put_display(error);
-                out.put_str(": no native setting, so the tool-spawning build scripts cannot run (D112)");
-            }
-        }
-    }
-}
-
-/// Resolves the host SDK/sysroot inputs for `command_native_setting_with_link` based on the
-/// host target's sysroot model in `pins/clang.json`:
-/// - `Sysroot::MacosSdk`: requires `macos_sdk` loudly (`Err(NativeSdkError::MacosSdk)` on missing macOS SDK).
-/// - `Sysroot::LinuxHost`: never requires the macOS SDK; resolves the Linux host sysroot via
-///   `resolve_linux_sysroot` (falling back to `LINUX_HOST_SYSROOT_DIR` on clean `Ok(None)` so
-///   `command_native_setting_with_link` validates `/usr/include/features.h` cleanly).
-/// - `Sysroot::Pinned` or unpinned host: refuses loudly naming `pins/clang.json`.
-fn resolve_native_sdk<'e, 'f: 'e>(
-    host: &'e str,
-    macos_sdk: Result<blaze_apple_sdk::Sdk<'e>, blaze_apple_sdk::SdkRefused<'e>>,
-    resolve_linux_sysroot: impl FnOnce() -> Result<Option<crate::sdk::LinuxHostSysroot<'f>>, crate::sdk::LinuxSysrootError<'f>>,
-) -> Result<ResolvedNativeSdk<'e>, NativeSdkError<'e, 'f>> {
-    use blaze_build_script::toolchain::{self, Sysroot};
-    use blaze_proc_macro::native_setting::LinuxLinkInputs;
-
-    match blaze_proc_macro::clang_shelf::resolve_shelf_paths("", host).map(|paths| paths.sysroot) {
-        Ok(Sysroot::MacosSdk) => match macos_sdk {
-            Ok(sdk) => Ok(ResolvedNativeSdk { sdk_folder: sdk.folder(), link: LinuxLinkInputs::default() }),
-            Err(refused) => Err(NativeSdkError::MacosSdk(refused)),
-        },
-        Ok(Sysroot::LinuxHost) => match resolve_linux_sysroot() {
-            Ok(Some(sysroot)) => Ok(ResolvedNativeSdk {
-                sdk_folder: sysroot.dir,
-                link: LinuxLinkInputs {
-                    lib_dir: sysroot.lib_dir,
-                    dynamic_linker: sysroot.dynamic_linker,
-                    rpaths: sysroot.rpaths,
-                },
-            }),
-            Ok(None) => Ok(ResolvedNativeSdk {
-                sdk_folder: toolchain::LINUX_HOST_SYSROOT_DIR,
-                link: LinuxLinkInputs::default(),
-            }),
-            Err(error) => Err(NativeSdkError::LinuxSysroot(error)),
-        },
-        Ok(Sysroot::Pinned { .. }) => Err(NativeSdkError::PinnedSysroot { host }),
-        Err(error) => Err(NativeSdkError::Pin(error)),
+/// Builds the Linux native build-script setting strictly from the command's already-resolved
+/// [`FetchEnv::linux_sysroot`]. When `linux_sysroot` is `Ok(None)` (deferred because the command
+/// planned zero `RanAs::Native` build scripts), refuses without touching `/usr/include` or the GCC
+/// runtime directory (preventing redundant recursive sysroot hashing).
+fn linux_native_setting_for_env<'f>(
+    home: &str,
+    linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'_>>, &str>,
+    host: &'f str,
+    alloc: Alloc<'f>,
+    frame: &'f Frame,
+) -> Result<blaze_proc_macro::native_setting::OwnedNativeSetting<'f>, &'f str> {
+    match linux_sysroot {
+        Err(why) => Err(crate::work::held_str(why, frame)),
+        Ok(Some(resolved)) => blaze_proc_macro::native_setting::command_native_setting_from_resolved_linux(
+            home,
+            resolved.as_setting(),
+            NATIVE_WORK,
+            host,
+            alloc,
+        )
+        .map_err(|error| {
+            let text = blaze_text::text_in(frame, |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("the native runner's setting (D112): ").put_display(&error)
+            });
+            crate::work::held_str(text.as_str(), frame)
+        }),
+        Ok(None) => Err(
+            "the native runner's setting (D112): Linux host sysroot was not resolved for this command (no native build script planned)",
+        ),
     }
 }
 
@@ -1872,8 +1903,12 @@ pub(crate) fn pooled(cx: &Cx, job: &ScriptJob<'_>, clock: &bstd::clock::Clock) -
 /// A run's failure with its words; `hole` when its cause is outside its key and its reads (it is
 /// asked again next command). Also a test's runner's (engine_scripts.rs `ScriptRunner`).
 pub(crate) fn failed(what: &'static str, words: core::fmt::Arguments<'_>, hole: bool) -> Ran {
-    let mut held = blaze_own::Vec::new_in(Global);
     let text = std::fmt::format(words);
+    failed_text(what, &text, hole)
+}
+
+fn failed_text(what: &'static str, text: &str, hole: bool) -> Ran {
+    let mut held = blaze_own::Vec::new_in(Global);
     held.extend_from_slice(text.as_bytes());
     Ran::Failed { what, words: held, hole }
 }
@@ -1972,6 +2007,22 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Ok(ran) => ran,
         Err(error) => return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), failed_hole),
     };
+    if let Some(linux) = shared.linux_sysroot
+        && let Err(why) = linux.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        let text = blaze_text::text_in(scratch, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("the build script of ")
+                .str(&package)
+                .str(" cannot commit outputs: ")
+                .put_display(&why)
+        });
+        return failed_text(
+            "the Linux host sysroot changed during build-script execution",
+            text.as_str(),
+            true,
+        );
+    }
     if let Some(error) = ran.outputs.errors.first() {
         let probed = ran.reads.iter().any(|read| blaze_build_script::facts::parse_cc_probe_subject(read.subject.as_str()).is_some());
         return failed("a build script printed `cargo::error`", format_args!("the build script of {package} failed: cargo::error={}", error.as_str()), failed_hole || probed);
@@ -2231,7 +2282,7 @@ mod shared_command_probes_dst {
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("sim fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
-            linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
+            linux_sysroot: Ok(None),
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
@@ -3701,78 +3752,5 @@ mod shared_command_probes_dst {
         cert_cell.set(None);
         crate::engine_check::apply_cert_dep_probe_snapshot(&holder, cert_cell.get());
         assert_eq!(holder.checked_dep_probe_hex.load(), None);
-    }
-
-    #[test]
-    fn resolve_native_sdk_ignores_missing_macos_sdk_on_linux_and_enforces_it_on_macos() {
-        let not_macos = Err(blaze_apple_sdk::SdkRefused::Neither {
-            xcrun: blaze_apple_sdk::XcrunFailed::NotMacos,
-        });
-
-        // macOS host: missing macOS SDK is refused loudly naming the SDK refusal.
-        let alloc = blaze_own::testing::heap().alloc();
-        let mac_err = super::resolve_native_sdk(
-            "aarch64-apple-darwin",
-            not_macos,
-            || panic!("macOS host must not probe Linux sysroot"),
-        )
-        .err()
-        .expect("macOS host must refuse missing macOS SDK");
-        let mac_msg = blaze_text::text_in(alloc, |out| blaze_text::Writes::show(out, &mac_err));
-        assert!(
-            mac_msg.as_str().contains("SDKROOT"),
-            "macOS refusal must explain SDKROOT: {}",
-            mac_msg.as_str()
-        );
-
-        // Linux ARM64 host: missing macOS SDK is NOT fatal; resolves LinuxHost sysroot cleanly.
-        let nix_rpaths = ["/nix/store/rpath-a/lib"];
-        let linux_resolved = super::resolve_native_sdk(
-            "aarch64-unknown-linux-gnu",
-            not_macos,
-            || {
-                Ok(Some(crate::sdk::LinuxHostSysroot {
-                    dir: "/nix/store/glibc-dev",
-                    lib_dir: Some("/nix/store/glibc/lib"),
-                    dynamic_linker: Some("/nix/store/glibc/lib/ld-linux-aarch64.so.1"),
-                    rpaths: &nix_rpaths,
-                }))
-            },
-        )
-        .ok()
-        .expect("Linux ARM64 must resolve LinuxHost sysroot without macOS SDK");
-        bstd::test::assert_eq!(linux_resolved.sdk_folder, "/nix/store/glibc-dev");
-        bstd::test::assert_eq!(linux_resolved.link.lib_dir, Some("/nix/store/glibc/lib"));
-        bstd::test::assert_eq!(
-            linux_resolved.link.dynamic_linker,
-            Some("/nix/store/glibc/lib/ld-linux-aarch64.so.1")
-        );
-        bstd::test::assert_eq!(linux_resolved.link.rpaths, &nix_rpaths);
-
-        // Linux ARM64 host with clean Ok(None) uses standard FHS `/usr`.
-        let linux_fhs = super::resolve_native_sdk(
-            "aarch64-unknown-linux-gnu",
-            not_macos,
-            || Ok(None),
-        )
-        .ok()
-        .expect("Linux ARM64 Ok(None) must fall back to FHS /usr");
-        bstd::test::assert_eq!(linux_fhs.sdk_folder, blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR);
-        assert!(linux_fhs.link.lib_dir.is_none());
-
-        // Linux ARM64 host propagates real sysroot discovery errors loudly.
-        let linux_err = super::resolve_native_sdk(
-            "aarch64-unknown-linux-gnu",
-            not_macos,
-            || Err(crate::sdk::LinuxSysrootError::Stat { path: "/usr/include/features.h", errno: 13 }),
-        )
-        .err()
-        .expect("Linux ARM64 must propagate real sysroot errors");
-        let linux_msg = blaze_text::text_in(alloc, |out| blaze_text::Writes::show(out, &linux_err));
-        assert!(
-            linux_msg.as_str().contains("/usr/include/features.h"),
-            "Linux sysroot error must name the failing path: {}",
-            linux_msg.as_str()
-        );
     }
 }

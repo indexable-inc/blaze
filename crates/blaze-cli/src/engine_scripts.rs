@@ -1797,7 +1797,36 @@ impl<'f> ScriptsStage<'f> {
         } else {
             let task = &task;
             let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
-            let Completed { drive, made, owed, worker } = done;
+            let Completed { drive, mut made, mut owed, mut worker } = done;
+            // Codex #4730283376: revalidate the pinned Linux host sysroot on the coordinator
+            // right before filing and publishing a `Kind::Script` record so a sysroot mutation
+            // between worker completion and coordinator publication can never publish stale outputs
+            // under the earlier SDK key (Rule 21, Rule 25).
+            if name.kind == Kind::Script
+                && made.is_ok()
+                && let Some(Ok(scripts)) = &self.scripts
+                && let Err(why) = scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc())
+            {
+                let text = blaze_text::text_in(frame, |out| {
+                    use blaze_text::PutDisplay as _;
+                    out.put_display(&why)
+                });
+                let words = work::held_str(text.as_str(), frame);
+                made = Err(Failure {
+                    failure: TaskFailure {
+                        name,
+                        why: Why::Refused {
+                            what: "the Linux host sysroot changed before publishing build-script outputs",
+                            rule: crate::scripts::RULE,
+                        },
+                    },
+                    words: Some(words),
+                });
+                owed = true;
+                self.holes.0 += 1;
+                self.holes.1.get_or_insert_with(|| words.into());
+                worker = None;
+            }
             let used_unkept = worker.as_ref().is_some_and(|run| run.unkept.is_some());
             if let Some(run) = worker {
                 if run.produced {

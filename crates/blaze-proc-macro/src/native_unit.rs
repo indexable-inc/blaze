@@ -7,7 +7,9 @@
 //! nothing kept here: the `Script` task's record is the cache, D115). A native failure is a
 //! typed error: it is never tried again as wasm (rule 3), and a wasm failure never native.
 
-use std::{path::Path, time::Duration};
+use std::{env::var_os, fs::{DirBuilder, symlink_metadata}, io::ErrorKind, path::Path, time::Duration};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink as unix_symlink};
 
 use blaze_build_script::{
     env::{DepMetadata, Given, PackageFacts},
@@ -58,6 +60,27 @@ pub fn placed(graph: &UnitGraph<'_>, script: UnitId, mode: Mode, alloc: Alloc<'_
     toolchain::placement(native::closure(graph, script, alloc), mode, graph.units[script.index()].name.as_str())
 }
 
+/// Returns the name of a host tool that `script` requires to run natively on `host` but that
+/// `pins/clang.json`'s `host_tools` row for `host` does not grant:
+/// - a script whose closure contains `cmake` requires a granted `cmake` tool;
+/// - any package for which another target row in `pins/clang.json`'s `host_tools` declares a
+///   `needed_by` tool (e.g. `sha3-asm` -> `perl`, `tikv-jemalloc-sys` -> `hostname`/`make`/`nm`/
+///   `sh`/`uname`, or any future `needed_by` entry) requires every such tool to be granted on
+///   `host` (Rule 30: table-driven single source of truth).
+pub fn missing_native_host_tool(graph: &UnitGraph<'_>, script: UnitId, host: &str, alloc: Alloc<'_>) -> Option<&'static str> {
+    let unit = graph.units.get(script.index())?;
+    let pkg = unit.name.as_str();
+    let table = host_tools::host_tools(CLANG_JSON, host, alloc).ok()?;
+    let tools = host_tools::granted(&table, pkg, alloc);
+    if native::closure_has_crate(graph, script, "cmake", alloc) && !tools.iter().any(|tool| tool.name == "cmake") {
+        return Some("cmake");
+    }
+    if let Ok(Some(missing)) = host_tools::missing_for_target(CLANG_JSON, host, pkg, alloc) {
+        return Some(missing);
+    }
+    None
+}
+
 /// Places every build script on [`Runner::Native`] (preserving [`placed`]'s `because` unit),
 /// since all build scripts run natively under `bstd::procs::hermetic`.
 pub fn placed_in_store(
@@ -71,15 +94,49 @@ pub fn placed_in_store(
     placed(graph, script, mode, alloc)
 }
 
-/// What a command gives its native scripts. Every path absolute and canonical (Seatbelt matches
-/// resolved paths).
-#[derive(Clone, Copy, Debug)]
+/// Zero-allocation, `Copy + Send + Sync` view over NUL-separated Linux runtime library search
+/// directories (`-rpath`) or extra Landlock read paths.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rpaths<'s>(pub(crate) &'s str);
+
+impl<'s> Rpaths<'s> {
+    /// Iterates each non-empty canonical path in order.
+    pub fn iter(self) -> impl Iterator<Item = &'s str> {
+        self.0.split('\0').filter(|s| !s.is_empty())
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// What a command gives its native scripts. Every path absolute and canonical (Seatbelt and
+/// Landlock match resolved paths).
+#[derive(Clone, Copy)]
 pub struct NativeSetting<'s> {
     /// The unpacked pin, `<home>/.blaze/toolchain/clang/<sha256 hex>`: its name is the
     /// compiler's digest in the key.
     pub shelf: &'s str,
-    /// The macOS SDK folder, resolved once by the command.
+    /// The macOS SDK or Linux host sysroot folder, resolved once by the command.
     pub sdk: &'s str,
+    /// Optional extra read-only root for split Linux kernel headers (NixOS `linux-headers`).
+    pub sdk_extra: Option<&'s str>,
+    /// Optional split Linux libc runtime library directory (NixOS `<glibc>/lib` or FHS multiarch).
+    pub sdk_lib: Option<&'s str>,
+    /// Optional host-architecture GCC runtime directory on FHS Linux (`<sdk>/lib/gcc/<triple>/<ver>`).
+    pub sdk_gcc_lib: Option<&'s str>,
+    /// Optional resolved ELF dynamic linker path (NixOS/FHS `ld-linux-*.so.*`).
+    pub sdk_dynamic_linker: Option<&'s str>,
+    /// Optional extra runtime library search directories (`-rpath`) preserved from Nix wrappers.
+    pub sdk_rpaths: Rpaths<'s>,
+    /// Canonical list of every Linux Landlock read path hashed beyond `<sdk>/include`
+    /// (`<sdk_extra>/include`, NixOS `sdk_lib`/`sdk_rpaths`, keyed FHS libc/CRT files, external
+    /// symlink targets, and external `sdk_dynamic_linker`), matching `sdk_version` 1:1.
+    pub sdk_extra_reads: Rpaths<'s>,
+    /// The SDK's `Version` (macOS) or complete Linux host sysroot SHA-256 hex (Rule 21).
+    pub sdk_version: &'s str,
+    /// Which sysroot model `pins/clang.json` selected for the host.
+    pub sysroot: Sysroot,
     /// A folder of the command's own where packages held in records are written out and each
     /// run's `OUT_DIR` is made (`pkg/<key>`, `out/<key>`).
     pub work: &'s str,
@@ -123,6 +180,9 @@ pub enum NativeUnitError {
     PinTable { package: String, why: String },
     /// A host tool's path in the pin table is not its resolved real path (D71).
     ToolNotReal { package: String, tool: String, path: String, real: String },
+    /// The script requires a host tool (e.g. `cmake` or `perl`) that `pins/clang.json`'s
+    /// `host_tools` table does not grant for this host (D71).
+    MissingHostTool { package: String, tool: &'static str },
     /// The shelf's folder is not named by a SHA-256.
     Shelf { shelf: String },
     /// The package's or the run's folder could not be made or read.
@@ -159,6 +219,14 @@ impl core::fmt::Display for NativeUnitError {
                 "{}: host tool `{tool}` of {package}'s build script is at {path}, whose real path is {real}: the grant takes only a resolved path (D71)",
                 CLANG_PATH
             ),
+            NativeUnitError::MissingHostTool { package, tool } => {
+                f.write_str(CLANG_PATH)?;
+                f.write_str(": the native build script of ")?;
+                f.write_str(package)?;
+                f.write_str(" requires host tool `")?;
+                f.write_str(tool)?;
+                f.write_str("`, which is not granted in `host_tools` for this host (D71)")
+            }
             NativeUnitError::Shelf { shelf } => write!(f, "{shelf}: the C toolchain's shelf folder is not named by its SHA-256 (D69)"),
             NativeUnitError::Files { package, folder, why } => write!(f, "{folder} (the native build script of {package}): {why}"),
             NativeUnitError::Run(error) => write!(f, "{error}"),
@@ -407,13 +475,14 @@ pub(crate) struct RunWorkGuard<'w, 'a> {
     work: &'w str,
     world: Option<(bstd::io::Io, bstd::fs::Dir<bstd::fs::ReadWrite>)>,
     dirs: AVec<'a, AString<'a>>,
+    external_dirs: AVec<'a, (AString<'a>, AString<'a>)>,
     files: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 }
 
 impl<'w, 'a> RunWorkGuard<'w, 'a> {
     pub(crate) fn new(work: &'w str, alloc: Alloc<'a>) -> Self {
-        Self { work, world: None, dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
+        Self { work, world: None, dirs: Vec::new_in(alloc), external_dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
     }
 
     pub(crate) fn with_world(
@@ -422,7 +491,7 @@ impl<'w, 'a> RunWorkGuard<'w, 'a> {
         root: bstd::fs::Dir<bstd::fs::ReadWrite>,
         alloc: Alloc<'a>,
     ) -> Self {
-        Self { work, world: Some((io, root)), dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
+        Self { work, world: Some((io, root)), dirs: Vec::new_in(alloc), external_dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
     }
 
     fn world(&self) -> Option<(&bstd::io::Io, &bstd::fs::Dir<bstd::fs::ReadWrite>)> {
@@ -433,6 +502,10 @@ impl<'w, 'a> RunWorkGuard<'w, 'a> {
         self.dirs.push(rel);
     }
 
+    pub(crate) fn push_external_dir(&mut self, base: AString<'a>, rel: AString<'a>) {
+        self.external_dirs.push((base, rel));
+    }
+
     pub(crate) fn push_file(&mut self, rel: AString<'a>) {
         self.files.push(rel);
     }
@@ -440,6 +513,9 @@ impl<'w, 'a> RunWorkGuard<'w, 'a> {
 
 impl Drop for RunWorkGuard<'_, '_> {
     fn drop(&mut self) {
+        for (base, rel) in self.external_dirs.iter() {
+            remove_tree_under(base.as_str(), rel.as_str(), self.alloc);
+        }
         if self.dirs.is_empty() && self.files.is_empty() {
             return;
         }
@@ -465,6 +541,220 @@ impl Drop for RunWorkGuard<'_, '_> {
             }
         }
     }
+}
+
+static NEXT_PRIVATE_CFG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = OwnString::new_in(alloc);
+    for part in parts {
+        out.push_str(part);
+    }
+    out
+}
+
+fn push_u64_decimal(mut n: u64, out: &mut AString<'_>) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        let digit = u8::try_from(n % 10).unwrap_or(0);
+        if let Some(slot) = digits.get_mut(at) {
+            *slot = b'0' + digit;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Some(tail) = digits.get(at..) {
+        for &d in tail {
+            out.push(char::from(d));
+        }
+    }
+}
+
+/// Ensures `path` exists as a private mode-`0700` leaf directory (creating missing ancestor
+/// directories first, never calling `remove_dir_all` on an existing path).
+fn ensure_private_parent_dir(path: &str) -> Result<(), ()> {
+    if let Some(parent) = Path::new(path).parent() {
+        let mut parents = DirBuilder::new();
+        parents.recursive(true);
+        parents.create(parent).map_err(|_| ())?;
+    }
+    let mut leaf = DirBuilder::new();
+    leaf.recursive(false);
+    #[cfg(unix)]
+    leaf.mode(0o700);
+    match leaf.create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(()),
+    }
+}
+
+/// Atomically creates a private mode-`0700` staging directory `<base>/<rel>` under the first
+/// trusted user-owned whitespace-free candidate in `candidates` (`(base, create_leaf_if_missing)`),
+/// requiring exact mode `0o700` AND ownership by `expected_uid` (`st_uid == geteuid()`).
+/// Never touches shared `/tmp`, never probes `exists()` or removes an existing directory before
+/// creation, and returns a typed error when no private whitespace-free parent is available.
+fn create_private_cfg_dir_in<'a>(
+    candidates: &[(&str, bool)],
+    tag: &str,
+    expected_uid: u32,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, AString<'a>), AString<'a>> {
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    for &(base, create_leaf) in candidates {
+        if base.is_empty() || !base.starts_with('/') || base.bytes().any(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if create_leaf && ensure_private_parent_dir(base).is_err() {
+            continue;
+        }
+        let Ok(meta) = symlink_metadata(base) else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if (meta.mode() & 0o777) != 0o700 || meta.uid() != expected_uid {
+            continue;
+        }
+        for attempt in 0u64..64 {
+            let seq = NEXT_PRIVATE_CFG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let mut rel = OwnString::from_str_in(tag, alloc);
+            rel.push('-');
+            push_u64_decimal(seq, &mut rel);
+            rel.push('-');
+            push_u64_decimal(attempt, &mut rel);
+            let full = join_parts(&[base, "/", rel.as_str()], alloc);
+            let mut builder = DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(full.as_str()) {
+                Ok(()) => return Ok((OwnString::from_str_in(base, alloc), rel)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    Err(OwnString::from_str_in(
+        "no whitespace-free private user-owned directory ($XDG_RUNTIME_DIR or $HOME/.blaze/cfg-tmp) is available for Linux clang.cfg staging",
+        alloc,
+    ))
+}
+
+/// Atomically creates a private mode-`0700` whitespace-free directory under `$XDG_RUNTIME_DIR` or
+/// `$HOME/.blaze/cfg-tmp` (never shared `/tmp`) for staging Linux `clang.cfg` when the command
+/// work directory contains ASCII whitespace.
+pub(crate) fn create_private_cfg_dir<'a>(tag: &str, alloc: Alloc<'a>) -> Result<(AString<'a>, AString<'a>), AString<'a>> {
+    let xdg = var_os("XDG_RUNTIME_DIR")
+        .and_then(|v| v.to_str().map(|s| OwnString::from_str_in(s.trim_end_matches('/'), alloc)));
+    let home_cfg = var_os("HOME")
+        .and_then(|v| v.to_str().map(|s| OwnString::from_str_in(s.trim_end_matches('/'), alloc)))
+        .filter(|h| !h.is_empty() && h.as_str().starts_with('/') && !h.as_str().bytes().any(|b| b.is_ascii_whitespace()))
+        .map(|h| join_parts(&[h.as_str(), "/", blaze_paths::home::ROOT, "/cfg-tmp"], alloc));
+    let mut candidates: AVec<'a, (&str, bool)> = Vec::new_in(alloc);
+    if let Some(dir) = xdg.as_deref() {
+        candidates.push((dir, false));
+    }
+    if let Some(dir) = home_cfg.as_deref() {
+        candidates.push((dir, true));
+    }
+    #[cfg(unix)]
+    let expected_uid = blaze_sys::posix::thread::geteuid();
+    #[cfg(not(unix))]
+    let expected_uid = 0u32;
+    create_private_cfg_dir_in(candidates.as_slice(), tag, expected_uid, alloc)
+}
+
+/// Stages a Linux `clang.cfg` (and optional `ld.lld` symlink when the shelf only has `bin/lld`)
+/// at a whitespace-free path for `CCC_OVERRIDE_OPTIONS` (`--config=<path>` splits on ASCII
+/// whitespace in LLVM's `applyOverrideOptions`). When `<work>/cfg/<run_key>` has no whitespace,
+/// stages directly under `work`; when `work` contains whitespace (e.g. `/home/Build User/.blaze`),
+/// atomically creates a private mode-`0700` directory under `$XDG_RUNTIME_DIR` or
+/// `$HOME/.blaze/cfg-tmp` (never shared `/tmp`) cleaned up on drop via `work_guard`.
+#[allow(clippy::too_many_arguments)]
+fn stage_linux_clang_cfg<'a>(
+    native: &NativeSetting<'_>,
+    run_key: &str,
+    pkg_label: &str,
+    shown_maps: &[(&str, &str)],
+    shelf: Shelf<'_>,
+    embed_runtime_paths: bool,
+    work_guard: &mut RunWorkGuard<'_, 'a>,
+    alloc: Alloc<'a>,
+) -> Result<AString<'a>, NativeUnitError> {
+    let default_rel = join_parts(&["cfg/", run_key], alloc);
+    let default_dir = join_parts(&[native.work, "/", default_rel.as_str()], alloc);
+    let (stage_base, stage_rel, cfg_dir): (AString<'a>, AString<'a>, AString<'a>) = if default_dir.as_str().bytes().any(|b| b.is_ascii_whitespace()) {
+        let fifo_leaf = native
+            .jobs
+            .fifo()
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'))
+            .unwrap_or("run");
+        let short_key = run_key.get(..16).unwrap_or(run_key);
+        let tag = join_parts(&["blaze-clang-cfg-", fifo_leaf, "-", short_key], alloc);
+        let (base, rel) = create_private_cfg_dir(tag.as_str(), alloc).map_err(|why| NativeUnitError::Files {
+            package: pkg_label.to_owned(),
+            folder: default_dir.as_str().to_owned(),
+            why: why.as_str().to_owned(),
+        })?;
+        work_guard.push_external_dir(OwnString::from_str_in(base.as_str(), alloc), OwnString::from_str_in(rel.as_str(), alloc));
+        let full = join_parts(&[base.as_str(), "/", rel.as_str()], alloc);
+        (base, rel, full)
+    } else {
+        work_guard.push_dir(OwnString::from_str_in(default_rel.as_str(), alloc));
+        let created = fresh_folder(native.work, default_rel.as_str(), &[], pkg_label, alloc)?;
+        (OwnString::from_str_in(native.work, alloc), default_rel, OwnString::from_str_in(&created, alloc))
+    };
+    let failed = |why: AString<'a>| NativeUnitError::Files {
+        package: pkg_label.to_owned(),
+        folder: cfg_dir.as_str().to_owned(),
+        why: why.as_str().to_owned(),
+    };
+    let ld_lld_path: Option<AString<'a>> = {
+        let shelf_ld = join_parts(&[native.shelf, "/bin/ld.lld"], alloc);
+        if Path::new(shelf_ld.as_str()).exists() {
+            Some(shelf_ld)
+        } else {
+            let shelf_lld = join_parts(&[native.shelf, "/bin/lld"], alloc);
+            let staged_ld = join_parts(&[cfg_dir.as_str(), "/ld.lld"], alloc);
+            #[cfg(unix)]
+            unix_symlink(shelf_lld.as_str(), staged_ld.as_str())
+                .map_err(|e| failed(join_parts(&["could not link ld.lld: ", &e.to_string()], alloc)))?;
+            Some(staged_ld)
+        }
+    };
+    let mut rpath_strs: AVec<'a, &str> = Vec::new_in(alloc);
+    for rpath in native.sdk_rpaths.iter() {
+        rpath_strs.push(rpath);
+    }
+    let link = toolchain::LinuxClangLink {
+        lib_dir: native.sdk_lib,
+        gcc_lib_dir: native.sdk_gcc_lib,
+        dynamic_linker: native.sdk_dynamic_linker,
+        rpaths: rpath_strs.as_slice(),
+        ld_lld: ld_lld_path.as_deref(),
+        embed_runtime_paths,
+    };
+    let cfg_text = toolchain::format_linux_clang_cfg(native.sdk, link, shown_maps, shelf, alloc);
+    let cfg_path = join_parts(&[cfg_dir.as_str(), "/clang.cfg"], alloc);
+    let cfg_rel_file = join_parts(&[stage_rel.as_str(), "/clang.cfg"], alloc);
+    let (io, stage_root) = native_world(Path::new(stage_base.as_str())).map_err(|e| failed(OwnString::from_str_in(&e.to_string(), alloc)))?;
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed(OwnString::from_str_in("its world stopped", alloc)))?;
+    let path = bstd::path::Path::new(cfg_rel_file.as_str()).map_err(|_| failed(OwnString::from_str_in("clang.cfg: not a relative path", alloc)))?;
+    let file = stage_root.create(&cx, &path).map_err(|e| failed(join_parts(&["clang.cfg: ", &e.to_string()], alloc)))?;
+    if let Err(e) = file.write_at(&cx, 0, cfg_text.as_bytes(), Durable::No) {
+        let _ = file.close(&cx, Durable::No);
+        return Err(failed(join_parts(&["clang.cfg: ", &e.to_string()], alloc)));
+    }
+    file.close(&cx, Durable::No).map_err(|e| failed(join_parts(&["clang.cfg: ", &e.to_string()], alloc)))?;
+    Ok(cfg_path)
 }
 
 /// `work/<rel>/` made to hold exactly `files` (none when `files` is empty: an empty folder)
@@ -592,6 +882,9 @@ pub fn native_outputs<'a>(
         let because = &graph.units[because.index()];
         return Err(NativeUnitError::NoNativeSetting { package: pkg(), because: format!("{} {}", because.name.as_str(), because.version.as_str()) });
     };
+    if let Some(missing) = missing_native_host_tool(graph, script, setting.host, alloc) {
+        return Err(NativeUnitError::MissingHostTool { package: pkg(), tool: missing });
+    }
 
     // The host binary the interim builder made with exactly the unit's features.
     let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
@@ -653,8 +946,8 @@ pub fn native_outputs<'a>(
     }
 
     // The key: the compiler by its shelf digest, the SDK by its version (D69), the tools.
-    let sysroot_key = match toolchain::sysroot(CLANG_JSON, setting.host) {
-        Ok(Sysroot::MacosSdk) => {
+    let sysroot_key = match native.sysroot {
+        Sysroot::MacosSdk => {
             let (sdk_io, sdk_root) = native_world(Path::new(native.sdk))
                 .map_err(|e| NativeUnitError::Read { path: native.sdk.to_owned(), why: e.to_string() })?;
             let text = |file: &str| -> Result<String, NativeUnitError> {
@@ -662,25 +955,27 @@ pub fn native_outputs<'a>(
             };
             let (settings, built) = (text(blaze_apple_sdk::SETTINGS)?, text(blaze_apple_sdk::SYSTEM_VERSION)?);
             let (_, id) = blaze_apple_sdk::identity_of(&settings, &built).map_err(|why| NativeUnitError::Read { path: native.sdk.to_owned(), why: format!("{why}, which a native script's key holds (D69)") })?;
-            blaze_own::format_in!(alloc, "macos-sdk {id}")
+            join_parts(&["macos-sdk ", &id.to_string()], alloc)
         }
-        Ok(Sysroot::LinuxHost) => {
-            let bytes = read_file(native.sdk, toolchain::LINUX_HOST_SYSROOT_MARKER)?;
-            let digest = hex(&blaze_sha256::digest(&bytes));
-            blaze_own::format_in!(alloc, "linux-host {digest}")
+        Sysroot::LinuxHost => {
+            // `OwnedNativeSetting::sdk_version` covers the complete FHS `/usr` or NixOS split
+            // header/lib/gcc/rpath/dynamic-linker content tree (Rule 21).
+            join_parts(&["linux-host ", native.sdk_version], alloc)
         }
-        Ok(Sysroot::Pinned { .. }) => return Err(pin(format!("{}: {}'s pinned sysroot is not fetched yet (D69)", CLANG_PATH, setting.host))),
-        Err(error) => return Err(pin(error.to_string())),
+        Sysroot::Pinned { .. } => {
+            return Err(pin(join_parts(&[CLANG_PATH, ": ", setting.host, "'s pinned sysroot is not fetched yet (D69)"], alloc).as_str().to_owned()));
+        }
     };
     let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;
     let parts = NativeKeyParts { compiler, target: setting.host, sysroot: sysroot_key.as_str(), host_tools: &tool_keys };
+    let probe_table = Table { rows: setting.table.as_slice() };
     let answers = match &setting.probes {
         Some(probes) => {
             let mut h = blaze_ids::Hasher::new("blaze build-script answers with probes 1");
-            h.id(&Table { rows: &setting.table }.id()).id(&probes.id().0);
+            h.id(&probe_table.id()).id(&probes.id().0);
             h.finish()
         }
-        None => Table { rows: &setting.table }.id(),
+        None => probe_table.id(),
     };
     let inputs = KeyInputs {
         module: module_digest,
@@ -816,7 +1111,6 @@ pub fn native_outputs<'a>(
     };
     work_guard.push_dir(out_rel);
     let clang_major = toolchain::clang_major(CLANG_JSON).map_err(|e| pin(e.to_string()))?;
-    let c = CInputs { shelf: Shelf { dir: native.shelf, clang_major }, sysroot: native.sdk, out_dir: &out_dir, package: &package_dir, seen: root.seen(), macos_min: MACOS_MIN };
     // N7: the fact shim the command placed in its work folder, and this run's facts folder.
     // A native run's probes are answered from the pins through the fact shim; the questions
     // asked become reads in the wasm path's fact form (native_facts::reads).
@@ -830,7 +1124,16 @@ pub fn native_outputs<'a>(
             fallback_shim.as_str()
         }
     };
-    let facts = native_facts::prepare(shim, native.work, run_key.as_str(), pins, alloc).map_err(facts_error)?;
+    let facts = native_facts::prepare_with_probes(
+        shim,
+        native.work,
+        run_key.as_str(),
+        pins,
+        setting.host,
+        &probe_table,
+        alloc,
+    )
+    .map_err(facts_error)?;
     work_guard.push_dir(blaze_own::format_in!(alloc, "facts/{}", run_key.as_str()));
     work_guard.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", run_key.as_str()));
     // The home's file area: each file the script leaves goes there by digest, renamed, never
@@ -868,6 +1171,61 @@ pub fn native_outputs<'a>(
     for (real, shown) in laid.shown.iter() {
         dep_shown.push((real.as_str(), shown.as_str()));
     }
+    // Linux Landlock extra sysroot roots — exact 1:1 parity with `resolve_linux_sysroot`'s
+    // `sdk_version` (`<sdk_extra>/include`, NixOS `sdk_lib`/`sdk_rpaths`, keyed FHS libc/CRT
+    // files, external symlink targets, and external `sdk_dynamic_linker`) (Rule 21, Rule 30).
+    let mut sysroot_extra_reads: AVec<'a, &str> = Vec::new_in(alloc);
+    if native.sysroot == Sysroot::LinuxHost {
+        for path in native.sdk_extra_reads.iter() {
+            sysroot_extra_reads.push(path);
+        }
+    }
+    let shelf = Shelf { dir: native.shelf, clang_major };
+    let linux_clang_cfg: Option<AString<'a>> = if native.sysroot == Sysroot::LinuxHost {
+        let mut shown_maps: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
+        shown_maps.push(("/out", out_dir.as_str()));
+        shown_maps.push((root.seen().mount(), package_dir.as_str()));
+        for (real, shown) in dep_shown.iter() {
+            shown_maps.push((*shown, *real));
+        }
+        shown_maps.push(("/sdk", native.sdk));
+        if let Some(extra) = native.sdk_extra {
+            shown_maps.push(("/sdk-headers", extra));
+        }
+        if let Some(lib) = native.sdk_lib {
+            shown_maps.push(("/sdk-lib", lib));
+        }
+        if let Some(gcc_lib) = native.sdk_gcc_lib {
+            shown_maps.push(("/sdk-gcc", gcc_lib));
+        }
+        for rpath in native.sdk_rpaths.iter() {
+            shown_maps.push(("/sdk-rpath", rpath));
+        }
+        shown_maps.push(("/toolchain/clang", native.shelf));
+        Some(stage_linux_clang_cfg(
+            &native,
+            run_key.as_str(),
+            &pkg(),
+            shown_maps.as_slice(),
+            shelf,
+            host_tools::runs_out_dir(&tools),
+            &mut work_guard,
+            alloc,
+        )?)
+    } else {
+        None
+    };
+    let c = CInputs {
+        shelf,
+        sysroot_kind: native.sysroot,
+        sysroot: native.sdk,
+        sysroot_extra_reads: sysroot_extra_reads.as_slice(),
+        linux_clang_cfg: linux_clang_cfg.as_deref(),
+        out_dir: &out_dir,
+        package: &package_dir,
+        seen: root.seen(),
+        macos_min: MACOS_MIN,
+    };
     let run = NativeScript {
         key: base,
         files: &area,
@@ -908,6 +1266,8 @@ pub fn native_outputs<'a>(
                 laid_folders: &laid_folders,
                 shim: Some(shim),
                 pins,
+                host: setting.host,
+                table: &probe_table,
                 ran: &ran,
                 asked: &asked,
             },
@@ -1065,6 +1425,8 @@ pub struct CertifyInput<'a, 's> {
     pub laid_folders: &'s [&'s str],
     pub shim: Option<&'s str>,
     pub pins: Option<&'s crate::spawn_route::FactPins>,
+    pub host: &'s str,
+    pub table: &'s Table<'s>,
     pub ran: &'s NativeScriptRun<'a>,
     pub asked: &'s native_facts::Asked,
 }
@@ -1094,7 +1456,16 @@ pub fn certify_member_reads<'a>(
     cert_guard.push_dir(cert_out_rel);
     let cert_facts = match input.shim {
         Some(shim) => {
-            let f = native_facts::prepare(shim, input.work, cert_key.as_str(), input.pins, alloc).ok()?;
+            let f = native_facts::prepare_with_probes(
+                shim,
+                input.work,
+                cert_key.as_str(),
+                input.pins,
+                input.host,
+                input.table,
+                alloc,
+            )
+            .ok()?;
             cert_guard.push_dir(blaze_own::format_in!(alloc, "facts/{}", cert_key.as_str()));
             cert_guard.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", cert_key.as_str()));
             Some(f)
@@ -1427,5 +1798,217 @@ mod tests {
         assert_eq!(resolved("../../../outside.txt"), super::RerunTarget::Escape);
         assert_eq!(resolved("/etc/passwd"), super::RerunTarget::Escape);
         assert_eq!(resolved(""), super::RerunTarget::Escape);
+    }
+
+    #[test]
+    fn linux_reports_missing_host_tools_without_falling_back() {
+        const LINUX: &str = "aarch64-unknown-linux-gnu";
+        const MACOS: &str = "aarch64-apple-darwin";
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut units = AVec::new_in(alloc);
+        units.push(unit("libz-ng-sys", UnitKind::BuildScript, &[1], None)); // 0: cmake
+        units.push(unit("cmake", UnitKind::Lib, &[], None)); // 1
+        units.push(unit("sha3-asm", UnitKind::BuildScript, &[3], None)); // 2: NATIVE_EVERY_MODE (perl)
+        units.push(unit("cc", UnitKind::Lib, &[], None)); // 3
+        units.push(unit("zstd-sys", UnitKind::BuildScript, &[3], None)); // 4: cc only
+        units.push(unit("bindgen-cmake", UnitKind::BuildScript, &[1, 6], None)); // 5: no_wasm + cmake
+        units.push(unit("bindgen", UnitKind::Lib, &[], None)); // 6
+        units.push(unit("tikv-jemalloc-sys", UnitKind::BuildScript, &[3], None)); // 7: cc + needed_by sh/make/nm/hostname/uname
+        let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
+
+        let store = std::env::temp_dir().join(format!("blaze-nu-missing-{}", std::process::id()));
+        let work = store.join("work");
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(&work).expect("work");
+        let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
+            work: work.to_str().expect("utf8"),
+            workers: core::num::NonZeroU32::new(1).expect("nz"),
+            id: std::process::id(),
+        })
+        .expect("jobserver");
+        let make_setting = |host: &'static str, sysroot| crate::script_unit::Setting {
+            store: store.as_path(),
+            target: host,
+            host,
+            table: std::sync::Arc::new(std::vec::Vec::new()),
+            probes: None,
+            c_probes: None,
+            c_mode: blaze_build_script::key::CMode::Built,
+            mode: Mode::Build,
+            native: Some(super::NativeSetting {
+                shelf: "/shelf",
+                sdk: "/usr",
+                sdk_extra: None,
+                sdk_lib: None,
+                sdk_gcc_lib: None,
+                sdk_dynamic_linker: None,
+                sdk_rpaths: super::Rpaths(""),
+                sdk_extra_reads: super::Rpaths(""),
+                sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
+                sysroot,
+                work: work.to_str().expect("utf8"),
+                deadline: core::time::Duration::from_secs(60),
+                jobs: &jobs,
+                shim: None,
+            }),
+            spawn_setting: std::sync::Arc::new(crate::spawn_route::SpawnSetting::off()),
+            files_digest: None,
+            deps_digest: None,
+        };
+
+        assert_eq!(placed(&graph, UnitId(0), Mode::Build, alloc), Runner::Native { because: UnitId(1) });
+        assert_eq!(placed(&graph, UnitId(2), Mode::Check, alloc), Runner::Native { because: UnitId(3) });
+        assert_eq!(placed(&graph, UnitId(7), Mode::Build, alloc), Runner::Native { because: UnitId(3) });
+        assert_eq!(super::placed_in_store(store.as_path(), &graph, UnitId(7), Mode::Build, LINUX, alloc), Runner::Native { because: UnitId(3) });
+
+        let linux_setting = make_setting(LINUX, blaze_build_script::toolchain::Sysroot::LinuxHost);
+        let run_native = |setting: &crate::script_unit::Setting<'_>, script: UnitId, because: UnitId| {
+            let tree = crate::script_sandbox::Tree::Mem {
+                files: std::sync::Arc::new(std::vec::Vec::new()),
+                submodules: std::sync::Arc::from([]),
+                git: None,
+            };
+            super::native_outputs(setting, &graph, script, script, because, tree, crate::script_sandbox::ScriptRoot::package(), &[], &[], alloc)
+        };
+        assert!(matches!(run_native(&linux_setting, UnitId(0), UnitId(1)), Err(super::NativeUnitError::MissingHostTool { tool: "cmake", .. })));
+        assert!(matches!(run_native(&linux_setting, UnitId(2), UnitId(3)), Err(super::NativeUnitError::MissingHostTool { tool: "perl", .. })));
+        assert!(matches!(run_native(&linux_setting, UnitId(7), UnitId(3)), Err(super::NativeUnitError::MissingHostTool { tool: "hostname", .. })));
+        assert!(matches!(run_native(&linux_setting, UnitId(5), UnitId(1)), Err(super::NativeUnitError::MissingHostTool { tool: "cmake", .. })));
+
+        // Control: `cc`-only `zstd-sys` on Linux and `sha3-asm` / `tikv-jemalloc-sys` on macOS
+        // proceed past the host-tool check (failing at `NoModule` on the empty test store).
+        assert!(matches!(run_native(&linux_setting, UnitId(4), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
+        let mac_setting = make_setting(MACOS, blaze_build_script::toolchain::Sysroot::MacosSdk);
+        assert!(matches!(run_native(&mac_setting, UnitId(2), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
+        assert!(matches!(run_native(&mac_setting, UnitId(7), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
+
+        jobs.end().expect("end jobs");
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn stage_linux_clang_cfg_supports_whitespace_in_work_and_cleans_up_on_drop() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let base = std::env::temp_dir().join(format!("blaze home with spaces {}", std::process::id()));
+        let work = base.join(".blaze/native-work/check");
+        let shelf = base.join(".blaze/toolchain/clang/deadbeef");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&work).expect("work with spaces");
+        std::fs::create_dir_all(shelf.join("bin")).expect("shelf bin");
+        std::fs::write(shelf.join("bin/lld"), b"").expect("shelf lld");
+        let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
+            work: work.to_str().expect("utf8"),
+            workers: core::num::NonZeroU32::new(1).expect("nz"),
+            id: std::process::id(),
+        })
+        .expect("jobserver");
+        let native = super::NativeSetting {
+            shelf: shelf.to_str().expect("utf8"),
+            sdk: "/usr",
+            sdk_extra: None,
+            sdk_lib: Some("/usr/lib/aarch64-linux-gnu"),
+            sdk_gcc_lib: Some("/usr/lib/gcc/aarch64-linux-gnu/13"),
+            sdk_dynamic_linker: None,
+            sdk_rpaths: super::Rpaths(""),
+            sdk_extra_reads: super::Rpaths(""),
+            sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
+            sysroot: blaze_build_script::toolchain::Sysroot::LinuxHost,
+            work: work.to_str().expect("utf8"),
+            deadline: core::time::Duration::from_secs(60),
+            jobs: &jobs,
+            shim: None,
+        };
+        let staged_dir_path;
+        {
+            let mut guard = super::RunWorkGuard::new(native.work, alloc);
+            let cfg_path = super::stage_linux_clang_cfg(
+                &native,
+                "0123456789abcdef0123456789abcdef",
+                "zstd-sys 2.0.0",
+                &[("/toolchain/clang", native.shelf)],
+                blaze_build_script::toolchain::Shelf { dir: native.shelf, clang_major: "23" },
+                false,
+                &mut guard,
+                alloc,
+            )
+            .unwrap_or_else(|e| panic!("whitespace home must stage clang.cfg cleanly: {e}"));
+            assert!(
+                !cfg_path.as_str().bytes().any(|b| b.is_ascii_whitespace()),
+                "staged clang.cfg path for CCC_OVERRIDE_OPTIONS must be whitespace-free: {}",
+                cfg_path.as_str()
+            );
+            let cfg_text = std::fs::read_to_string(cfg_path.as_str()).expect("read staged clang.cfg");
+            assert!(cfg_text.contains(native.shelf), "quoted shelf path with spaces must be preserved in clang.cfg: {cfg_text}");
+            assert!(cfg_text.contains("\"--gcc-install-dir=/usr/lib/gcc/aarch64-linux-gnu/13\"\n"), "gcc_lib_dir must be written: {cfg_text}");
+            staged_dir_path = std::path::Path::new(cfg_path.as_str()).parent().expect("parent").to_path_buf();
+            assert_ne!(
+                staged_dir_path.parent(),
+                Some(std::path::Path::new("/tmp")),
+                "fallback clang.cfg staging dir must NEVER be created directly under shared /tmp: {}",
+                staged_dir_path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let mode = std::fs::symlink_metadata(&staged_dir_path).expect("staged dir meta").mode() & 0o777;
+                assert_eq!(mode, 0o700, "fallback clang.cfg staging dir must be mode 0700, got {mode:#o}");
+            }
+            assert!(staged_dir_path.join("ld.lld").exists(), "ld.lld symlink staged beside clang.cfg");
+        }
+        assert!(!staged_dir_path.exists(), "RunWorkGuard drop must remove external clang.cfg staging dir");
+        jobs.end().expect("end jobs");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_private_cfg_dir_in_enforces_0700_atomic_creation_and_refuses_shared_or_missing_parents() {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        let alloc = blaze_own::testing::heap().alloc();
+        let root = std::env::temp_dir().join(format!("blaze-private-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared_dir = root.join("world-writable");
+        let private_dir = root.join("private-0700");
+        std::fs::create_dir_all(&shared_dir).expect("shared dir");
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).expect("0755");
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(false).mode(0o700);
+        b.create(&private_dir).expect("private 0700 dir");
+
+        let shared_s = shared_dir.to_str().expect("utf8");
+        let private_s = private_dir.to_str().expect("utf8");
+        let my_uid = std::fs::symlink_metadata(&private_dir).expect("private meta").uid();
+
+        // 1. Non-private (0o755) parent and whitespace parent are skipped; private 0o700 owned by
+        //    `my_uid` succeeds.
+        let (base, rel) = super::create_private_cfg_dir_in(
+            &[("/tmp", false), (shared_s, false), ("/path with spaces", false), (private_s, false)],
+            "blaze-test-cfg",
+            my_uid,
+            alloc,
+        )
+        .expect("private 0700 parent must succeed");
+        assert_eq!(base.as_str(), private_s);
+        let created = private_dir.join(rel.as_str());
+        assert_eq!(std::fs::symlink_metadata(&created).expect("meta").mode() & 0o777, 0o700);
+
+        // 2. Subsequent call creates a distinct atomic dir without touching the earlier one.
+        std::fs::write(created.join("sentinel"), b"keep").expect("sentinel");
+        let (base2, rel2) = super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", my_uid, alloc).expect("second dir");
+        assert_eq!(base2.as_str(), private_s);
+        assert_ne!(rel.as_str(), rel2.as_str());
+        assert_eq!(std::fs::read(created.join("sentinel")).expect("sentinel intact"), b"keep");
+
+        // 3. A mode-0700 parent owned by a different uid is refused loudly.
+        let wrong_uid = my_uid.wrapping_add(1);
+        let uid_err = super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", wrong_uid, alloc)
+            .expect_err("mode-0700 directory owned by another uid must be refused");
+        assert!(uid_err.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", uid_err.as_str());
+
+        // 4. When only shared/world-writable or whitespace paths are offered, refuses loudly.
+        let err = super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", my_uid, alloc)
+            .expect_err("must refuse when no private whitespace-free parent exists");
+        assert!(err.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.as_str());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
