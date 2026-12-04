@@ -1,6 +1,6 @@
 ---
 name: testing
-description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
+description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; one failing end-to-end acceptance test written FIRST before fanning out cross-layer work (`failing-e2e-first`) so disconnected middle seams or bypassed legacy paths can never pass as done; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before starting any cross-layer feature, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
 ---
 
 # Testing blaze
@@ -111,6 +111,26 @@ See [docs/plan/design/formal-verification.md](../../../docs/plan/design/formal-v
 
 Merged into rule 43, `dst-not-review` (`testing` skill).
 
+## failing-e2e-first (rule 102)
+
+**Prevent disconnected-layer / unit-only false completion (red-to-green vertical E2E gate):** Across
+every multi-layer domain — (1) language/compiler features (`parser -> body-build/typeck -> lower ->
+IR -> backend`), (2) caching/incremental/remote-CAS/protocol changes wired into real commands
+(`check`/`build`/`run`/`test`), and (3) `bstd`/runtime/UI/GPU primitives wired into real apps/tools
+— building isolated endpoints whose crate-local unit tests pass while the middle seam stays unwired
+(or routing a demo through a legacy macro/path to get green output) is a **false completion**.
+Before writing implementation code or fanning out parallel lanes on any user-facing or cross-layer
+feature/fix: (1) **Trace the live caller chain first** — grep/inspect from the real entry point down
+to the backend to verify every middle seam that must be wired (never assume a backend crate is
+already called). (2) **Write one minimal failing E2E acceptance test FIRST** — exercise the exact
+requested capability through the real entry point with zero legacy/macro shortcuts, run it, and
+observe it failing on the missing seam before implementing. (3) **Crate-local unit tests are
+inner-loop diagnostics, not completion** — parallel worker lanes still run fast crate-local unit
+tests while building their slices (`agents-are-a-cost`), but the task is NEVER done (and you NEVER
+stop after a partial "Wave 1" PR) while the E2E acceptance test is still red, skipped, or bypassed
+via an old path. Done means the E2E test passes end-to-end through the real new path and any
+replaced legacy path is deleted (`whole-ports`).
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 This skill is the one home for how blaze tests and formally verifies its own code. Other skills and
@@ -143,8 +163,7 @@ Write few tests, each where it pays:
   test that runs in seconds, named for the property it breaks. That one is always allowed.
 - **Parsers of hostile bytes**: fuzzing (`crates/blaze-fuzz`).
 
-No big suites, no tests of code whose shape is still changing, no red/green ritual on the
-Mac: push and let CI and the harnesses catch breakage.
+Keep suites small and focused on stable contracts (no bloat or brittle tests of internal shape), while starting every cross-layer feature or fix with one failing end-to-end acceptance test (`failing-e2e-first`) that proves the real path is wired end-to-end.
 
 ## Property tests and simulations: `blaze-sim`
 

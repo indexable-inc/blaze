@@ -46,9 +46,9 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 
 ## Core Rules
 
-The 34 rules below apply to every task. All 88 rules, in full, are in the skill each heading names
+The 35 rules below apply to every task. All 89 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
-versioning. Rule numbers are stable ids: they run to 101, and each of the 13 merged numbers points
+versioning. Rule numbers are stable ids: they run to 102, and each of the 13 merged numbers points
 at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -72,6 +72,7 @@ at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` 
 ### Testing and proof (skill `testing`)
 - **23. test-the-cause**: Test causal & cache claims directly (assert fast-path hits > 0, never just output equality).
 - **43. dst-not-review**: Concurrent, durable, recovering, billing and deleting code is proven by a DST, never by review.
+- **102. failing-e2e-first**: Before cross-layer work, trace live callers & write a failing E2E test; not done until it passes.
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
