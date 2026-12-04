@@ -77,7 +77,7 @@ blaze-sim	30
 blaze-solve	24
 blaze-sort	3
 blaze-sql	3
-blaze-state	80
+blaze-state	76
 blaze-std	431
 blaze-store-check	1
 blaze-surface	1

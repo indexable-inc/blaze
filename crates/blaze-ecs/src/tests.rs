@@ -567,17 +567,22 @@ fn phased_pipeline_scheduling_batches_and_conflict_detection() {
 
     pipe.add_system(SystemDesc::new_in("load", Phase::OnLoad, sys_load, a)).expect("add load");
 
-    let schedule = pipe.batches().expect("schedule");
-    assert_eq!(schedule.phases.len(), 3);
-    assert_eq!(schedule.phases.get(0).expect("p0").phase, Phase::OnLoad);
-    let update_sched = schedule.phases.get(1).expect("p1");
-    assert_eq!(update_sched.phase, Phase::OnUpdate);
-    // Batch 0: `integrate` + `regen` (pairwise disjoint -> parallel batch of 2!)
-    // Batch 1: `post_pos_reader` (conflicts with `integrate`'s write of Pos)
-    assert_eq!(update_sched.batches.len(), 2);
-    assert_eq!(update_sched.batches.get(0).expect("b0").systems.len(), 2);
-    assert_eq!(update_sched.batches.get(1).expect("b1").systems.len(), 1);
-    assert_eq!(schedule.phases.get(2).expect("p2").phase, Phase::OnStore);
+    let erased = blaze_own::Erased::new(&a);
+    with alloc = blaze_own::Provide::provide(&erased) {
+        let schedule = pipe.batches().expect("schedule");
+        assert_eq!(schedule.phases.len(), 3);
+        assert_eq!(schedule.phases.get(0).expect("p0").phase, Phase::OnLoad);
+        let update_sched = schedule.phases.get(1).expect("p1");
+        assert_eq!(update_sched.phase, Phase::OnUpdate);
+        // Batch 0: `integrate` + `regen` (pairwise disjoint -> parallel batch of 2!)
+        // Batch 1: `post_pos_reader` (conflicts with `integrate`'s write of Pos)
+        let update_batches = schedule.phase_batches(update_sched);
+        assert_eq!(update_batches.len(), 2);
+        assert_eq!(schedule.batch_systems(&update_batches[0]).len(), 2);
+        assert_eq!(schedule.batch_systems(&update_batches[1]).len(), 1);
+        assert_eq!(schedule.phases.get(2).expect("p2").phase, Phase::OnStore);
+        schedule.free();
+    }
 
     pipe.run_tick(&mut w).expect("tick");
     assert_eq!(w.get::<Pos>(e).expect("pos"), Some(&Pos { x: 13, y: 18 }));
@@ -1427,14 +1432,19 @@ fn typed_pipeline_add_query_automatic_disjoint_batching() {
     pipe.add_query::<(&Pos, &Health)>(&mut w, Phase::OnUpdate, "audit", sys_typed_audit)
         .expect("add audit");
 
-    let schedule = pipe.batches().expect("batches");
-    assert_eq!(schedule.phases.len(), 1);
-    let update = schedule.phases.get(0).expect("OnUpdate");
-    // Batch 0: `move` (writes Pos, reads Vel) + `heal` (writes Health) -> disjoint parallel batch!
-    // Batch 1: `audit` (reads Pos, Health) -> conflicts with both writes in batch 0!
-    assert_eq!(update.batches.len(), 2);
-    assert_eq!(update.batches.get(0).expect("b0").systems.len(), 2);
-    assert_eq!(update.batches.get(1).expect("b1").systems.len(), 1);
+    let erased = blaze_own::Erased::new(&a);
+    with alloc = blaze_own::Provide::provide(&erased) {
+        let schedule = pipe.batches().expect("batches");
+        assert_eq!(schedule.phases.len(), 1);
+        let update = schedule.phases.get(0).expect("OnUpdate");
+        // Batch 0: `move` (writes Pos, reads Vel) + `heal` (writes Health) -> disjoint parallel batch!
+        // Batch 1: `audit` (reads Pos, Health) -> conflicts with both writes in batch 0!
+        let update_batches = schedule.phase_batches(update);
+        assert_eq!(update_batches.len(), 2);
+        assert_eq!(schedule.batch_systems(&update_batches[0]).len(), 2);
+        assert_eq!(schedule.batch_systems(&update_batches[1]).len(), 1);
+        schedule.free();
+    }
 
     pipe.run_tick(&mut w).expect("run_tick");
     assert_eq!(w.get::<Pos>(e).expect("pos"), Some(&Pos { x: 5, y: 8 }));
