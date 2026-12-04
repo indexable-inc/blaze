@@ -16,7 +16,6 @@ blaze-emit	2470
 blaze-ladder	3603
 blaze-launcher	10
 blaze-lint	589
-blaze-llvm	51
 blaze-proc-macro	877
 blaze-producers	17
 blaze-project-ruby	8

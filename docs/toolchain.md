@@ -52,19 +52,15 @@ the standard library is part of a compiler.
   of them. No rustc is run to find any of it ([no-rustc.md](no-rustc.md), step B).
 - **Bumps:** by hand, to a newer nightly ([Moving the pin](#moving-the-pin)).
 
-## The LLVM blaze is built with
+## The C toolchain and pinned LLVM metadata
 
-Building blaze itself takes one more pinned piece, LLVM: `pins/llvm.json` names
-its commit and version (23.1.4, our fork's `ix/23.x`) and the sha256 of each target's release
-archive. llvm-sys's build script takes it from `LLVM_SYS_231_PREFIX`, which
-`.github/scripts/llvm.py` with `{"command": "fetch", ...}` fills by that sha256. For a target with no archive, the `llvm` workflow (`.github/workflows/llvm.yaml`) builds one. llvm-sys's build script refuses any other prefix with one error before anything links it
-([contributing.md](contributing.md#llvm)). The LLVM inside a blaze binary
-is not a toolchain for projects: it builds them with the toolchain above. Its MC assembler is
-what assembles `asm!`, `naked_asm!` and `global_asm!` in process, never the machine's clang or
-`cc`. What else
-blaze still takes from the machine's C toolchain (the C driver the linker asks for crt files,
-the macOS SDK, MSVC's libraries, build scripts' `CC`) and the plan to replace it with one C
-toolchain built from this LLVM: [c.md](plan/design/c.md).
+Blaze compiles native code with its own back end (`crates/blaze-emit`) and no longer links LLVM
+(the legacy LLVM tier was deleted; [contributing.md](contributing.md#llvm)).
+`pins/llvm.json` and `pins/clang.json` pin the reference LLVM/Clang version (23.1.4) used for
+CPU-alias tables and C-import / native-linking tooling. What else blaze still takes from the
+machine's C toolchain (the C driver the linker asks for crt files, the macOS SDK, MSVC's
+libraries, build scripts' `CC`) and the plan to replace it with one hermetic C toolchain:
+[c.md](plan/design/c.md).
 
 ## Moving the pin
 

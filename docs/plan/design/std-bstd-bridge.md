@@ -3,8 +3,8 @@ status: plan
 summary: "One core, dual front door (the Bun arc for Rust): one #![no_std] zero-third-party-dep battery core shared by ordinary Rust editions (std) and edition blaze-2026.11 (bstd), thin bstd::bridge adapters (StdHeap), a single declarative battery registry driving blaze::prefer_bstd_battery and LLM-first diagnostics, and a 4-stage progressive migration ladder."
 date: 2026-12-03
 phase: partial
-built: [crates/blaze-std, crates/blaze-unit-graph/src/implicit.rs, crates/edition/src/lib.rs, crates/blaze-lint, crates/blaze-lint-defs/src/ready.rs, tools/std-map.json, scripts/src/bin/tobstd.rs]
-unbuilt: [crates/blaze-std/src/bridge, crates/blaze-lint-defs/src/batteries.rs, crates/blaze-lint/src/rules/prefer_bstd_battery.rs]
+built: [crates/blaze-std, crates/blaze-unit-graph/src/implicit.rs, crates/edition/src/lib.rs, crates/blaze-lint, crates/blaze-lint-defs/src/ready.rs, crates/blaze-lint-defs/src/batteries.rs, crates/blaze-lint/src/rules/prefer_bstd_battery.rs, tools/std-map.json, scripts/src/bin/tobstd.rs]
+unbuilt: [crates/blaze-std/src/bridge]
 ---
 # std and bstd: one core, dual front door
 

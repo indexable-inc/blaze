@@ -114,7 +114,6 @@ blaze-lex	2	0	16	9	6
 blaze-lint	1	0	67	17	3
 blaze-lint-defs	4	1	16	14	17
 blaze-lir	23	0	385	184	114
-blaze-llvm	0	0	34	0	0
 blaze-lower	8	1	139	108	47
 blaze-machine	7	0	56	96	45
 blaze-macro-run	9	0	33	47	39

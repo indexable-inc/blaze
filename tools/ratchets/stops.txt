@@ -97,7 +97,6 @@ blaze-lex	74
 blaze-lint	320
 blaze-lint-defs	115
 blaze-lir	1467
-blaze-llvm	55
 blaze-lower	367
 blaze-machine	31
 blaze-macro-run	11

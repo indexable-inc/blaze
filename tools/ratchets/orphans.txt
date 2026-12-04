@@ -16,8 +16,7 @@ crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); n
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-gpu-emit	library product (PR-G2): Blaze-native GPU backends (Beyond-Relooper structurizer + direct MSL 4.1, SPIR-V 1.6, WGSL emitters), pending CLI/GPU driver wiring
-crates/blaze-lint-defs	library product: every lint rustc knows, its groups, names, and CLI lint options (`rustc_lint_defs` data crate pending `blaze-lint` wiring)
-crates/blaze-llvm	library product: one-way LLVM 23.1.4 optimizing tier M1 library, pending CLI `--opt-llvm` wiring
+crates/blaze-layout-table	library product (unified-compute-pl): `#![no_std]` sans-IO layout-polymorphic table storage (AoS/SoA/AoSoA/Swizzled2D/AneNchw64), pending kernel driver wiring
 crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-mcp	library product: thin `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector (`blaze_eval` + `blaze_rpc`), pending `blaze mcp` CLI wiring
 crates/blaze-native-macro	library product (Arch-2): `#![no_std]` sans-IO 2-tier native macro and build-script ABI (`BZNM01`), verified by in-crate tests pending driver wiring

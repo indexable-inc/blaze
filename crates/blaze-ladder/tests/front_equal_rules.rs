@@ -1434,3 +1434,494 @@ pub unsafe extern "C" fn rt_other() -> i32 { 30 }
         assert!(records.errors().is_empty(), "record reads: {:?}", records.errors());
     });
 }
+
+/// Regression & Rule 54 / Rule 23 proof for Linux AArch64 `symbol lookup error: undefined symbol: __rust_enable_lse`:
+///
+/// 1. `std::sys::configure_builtins::RUST_LSE_INIT` (`.init_array.90` static -> local `init_lse`
+///    -> in-body `unsafe extern "C" { fn __rust_enable_lse(); }`) and sibling `compiler_builtins`
+///    runtime builtins (`__rust_divhc3`, `__powitf2`, `__aarch64_cas4_acq_rel`, `sqrtf128`,
+///    `fmaximum`) bind cleanly in BOTH `Front2Program` and `LazyProgram` to `compiler_builtins`'s
+///    `#[unsafe(no_mangle)] #[linkage = "weak"]` wrappers (`FnKind::Free`, empty foreign symbol).
+/// 2. Controls stay unbound (`FnKind::Foreign`):
+///    - standard C99 `libm` fallbacks in `compiler_builtins` (`fma`, `roundeven`) yield to
+///      `libm.so.6` / `seam_rules::libm_float_intrinsic`;
+///    - weak `#[linkage = "weak"]` definitions in non-`compiler_builtins` crates stay unbound;
+///    - a strong Rust export overrides `compiler_builtins`'s weak definition.
+/// 3. Compiling the program (`main` + `.init_array.90` `RUST_LSE_INIT`) via `Maker` into Linux
+///    AArch64 code records and exporting via `blaze_export::export(..., Platform::LinuxArm64, ...)`
+///    produces a valid ELF with `DT_INIT_ARRAY`, ZERO undefined `__rust_enable_lse` (or sibling
+///    compiler_builtins runtime) symbols in `.dynsym`, while keeping `fma` in `.dynsym`.
+#[test]
+fn compiler_builtins_weak_runtime_exports_bind_and_export_clean_linux_elf() {
+    on_checker_stack(|| {
+        let app_src: &'static str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+trait Sized: MetaSized {}
+#[lang = "copy"]
+trait Copy {}
+impl Copy for i32 {}
+impl Copy for u32 {}
+impl Copy for f64 {}
+impl Copy for u8 {}
+
+unsafe extern "Rust" {
+    fn __rust_divhc3(a: u32, b: u32) -> u32;
+}
+unsafe extern "C" {
+    fn __powitf2(a: u32, b: i32) -> u32;
+    fn __aarch64_cas4_acq_rel(expected: u32, desired: u32) -> u32;
+    fn sqrtf128(x: u32) -> u32;
+    fn fmaximum(a: f64, b: f64) -> f64;
+    fn fma(x: f64, y: f64, z: f64) -> f64;
+    fn roundeven(x: f64) -> f64;
+    fn __non_cb_weak_rt() -> i32;
+}
+
+#[unsafe(link_section = ".init_array.90")]
+static RUST_LSE_INIT: extern "C" fn() = {
+    extern "C" fn init_lse() {
+        unsafe extern "C" {
+            fn __rust_enable_lse();
+        }
+        unsafe {
+            __rust_enable_lse();
+        }
+    }
+    init_lse
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    unsafe {
+        let a = __rust_divhc3(1, 2);
+        let b = __powitf2(a, 3);
+        let c = __aarch64_cas4_acq_rel(b, 4);
+        let d = sqrtf128(c);
+        let _m = fmaximum(1.0, 2.0);
+        let _f = fma(1.0, 2.0, 3.0);
+        let _r = roundeven(1.5);
+        let _u = __non_cb_weak_rt();
+        if d == 0 { 1 } else { 0 }
+    }
+}
+"#;
+        // Mirrors `library/compiler-builtins/compiler-builtins/src/macros.rs` (`intrinsics!`):
+        // outer mangled `pub extern fn` + inner `mod $name { #[unsafe(no_mangle)] #[linkage = "weak"] }`.
+        let cb_src: &'static str = r#"#![feature(no_core, linkage)]
+#![no_core]
+
+static mut HAVE_LSE_ATOMICS: u8 = 0;
+
+pub extern "C" fn __rust_enable_lse() {
+    unsafe { HAVE_LSE_ATOMICS = 1; }
+}
+mod __rust_enable_lse {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn __rust_enable_lse() {
+        super::__rust_enable_lse()
+    }
+}
+
+pub extern "Rust" fn __rust_divhc3(a: u32, b: u32) -> u32 { a + b }
+mod __rust_divhc3 {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "Rust" fn __rust_divhc3(a: u32, b: u32) -> u32 {
+        super::__rust_divhc3(a, b)
+    }
+}
+
+pub extern "C" fn __powitf2(a: u32, _b: i32) -> u32 { a }
+mod __powitf2 {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn __powitf2(a: u32, b: i32) -> u32 {
+        super::__powitf2(a, b)
+    }
+}
+
+pub extern "C" fn __aarch64_cas4_acq_rel(expected: u32, _desired: u32) -> u32 { expected }
+mod __aarch64_cas4_acq_rel {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn __aarch64_cas4_acq_rel(expected: u32, desired: u32) -> u32 {
+        super::__aarch64_cas4_acq_rel(expected, desired)
+    }
+}
+
+pub extern "C" fn sqrtf128(x: u32) -> u32 { x }
+mod sqrtf128 {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn sqrtf128(x: u32) -> u32 {
+        super::sqrtf128(x)
+    }
+}
+
+pub extern "C" fn fmaximum(a: f64, _b: f64) -> f64 { a }
+mod fmaximum {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn fmaximum(a: f64, b: f64) -> f64 {
+        super::fmaximum(a, b)
+    }
+}
+
+// Standard C99 libm fallbacks in compiler_builtins: MUST stay unbound and yield to libm / intrinsics.
+pub extern "C" fn fma(x: f64, _y: f64, _z: f64) -> f64 { x }
+mod fma {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn fma(x: f64, y: f64, z: f64) -> f64 {
+        super::fma(x, y, z)
+    }
+}
+
+pub extern "C" fn roundeven(x: f64) -> f64 { x }
+mod roundeven {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn roundeven(x: f64) -> f64 {
+        super::roundeven(x)
+    }
+}
+"#;
+        // Non-compiler_builtins crate with a weak `__*` definition: MUST stay unbound.
+        let other_src: &'static str = r#"#![feature(no_core, linkage)]
+#![no_core]
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+pub extern "C" fn __non_cb_weak_rt() -> i32 { 0 }
+"#;
+        // Strong override crate: strong `__rust_enable_lse` must beat compiler_builtins' weak one.
+        let strong_override_src: &'static str = r#"#![feature(no_core)]
+#![no_core]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __rust_enable_lse() {}
+"#;
+
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let a = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: ROOT, text: app_src }];
+        let tc = Toolchain::none(a);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = ProgramTexts::new(&files, ROOT, new, &tc, Panic::Unwind).expect("fixture texts");
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let app = inputs.crates()[0];
+        let crates = [
+            CrateInput { deps: &[("compiler_builtins", 1), ("other_rt", 2)], ..app },
+            CrateInput {
+                name: "compiler_builtins",
+                key: CrateItemKey(ContentId::of("cb weak export fixture", b"compiler_builtins")),
+                implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
+                root: "/compiler_builtins/src/lib.rs",
+                shown_from: "/compiler_builtins",
+                deps: &[],
+                ..app
+            },
+            CrateInput {
+                name: "other_rt",
+                key: CrateItemKey(ContentId::of("cb weak export fixture", b"other_rt")),
+                implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
+                root: "/other_rt/src/lib.rs",
+                shown_from: "/other_rt",
+                deps: &[],
+                ..app
+            },
+            CrateInput {
+                name: "strong_lse",
+                key: CrateItemKey(ContentId::of("cb weak export fixture", b"strong_lse")),
+                implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
+                root: "/strong_lse/src/lib.rs",
+                shown_from: "/strong_lse",
+                deps: &[],
+                ..app
+            },
+        ];
+        let roots = [
+            (app.root, app_src),
+            (crates[1].root, cb_src),
+            (crates[2].root, other_src),
+            (crates[3].root, strong_override_src),
+        ];
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let lib = |krate, name| {
+            names
+                .items(krate)
+                .map(|(k, _, _)| k)
+                .find(|&k| names.name_of(k) == Some(name) && names.kind_of_item(k) == Some(blaze_surface::ItemKind::Function))
+                .unwrap_or_else(|| panic!("named fn `{name}` in crate {krate}"))
+        };
+        let lib_static = |krate, name| {
+            names
+                .items(krate)
+                .map(|(k, _, _)| k)
+                .find(|&k| names.name_of(k) == Some(name) && names.kind_of_item(k) == Some(blaze_surface::ItemKind::Static))
+                .unwrap_or_else(|| panic!("named static `{name}` in crate {krate}"))
+        };
+        // Inside compiler_builtins, pick the inner `#[unsafe(no_mangle)]` wrapper fn.
+        let cb_wrapper = |name| {
+            names
+                .items(1)
+                .map(|(k, _, _)| k)
+                .find(|&k| {
+                    names.kind_of_item(k) == Some(blaze_surface::ItemKind::Function)
+                        && names.name_of(k) == Some(name)
+                        && names.text_of(k).is_some_and(|t| t.text.contains("no_mangle"))
+                })
+                .unwrap_or_else(|| panic!("no_mangle wrapper `{name}` in compiler_builtins"))
+        };
+
+        let main_key = checker_of(lib(0, "main"));
+        let rust_lse_init_key = checker_of(lib_static(0, "RUST_LSE_INIT"));
+
+        // 1. Verify Front2Program & LazyProgram agree on every compiler_builtins weak runtime symbol
+        //    AND every negative control (fma, roundeven, non-compiler_builtins weak).
+        let whole = Front2Program::new(&names, &frame, &files, a).expect("whole program");
+        let log = frame.alloc(Log::new(&["ladder", "compiler_builtins", "other_rt", "strong_lse"], a));
+        let kept = keep(&names, &frame, a);
+        let crate_keys = frame.alloc_slice_copy(&[crates[0].key, crates[1].key, crates[2].key, crates[3].key]);
+        let records = frame.alloc(Records::new(crate_keys, kept, log, &frame, a));
+        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(main_key), a).expect("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let (li, _) = lazy.check_one(main_key).expect("lazy check main").expect("main has body");
+        let wi = whole.entry().expect("whole main");
+        let mut ground = PortableTys::new_in(a);
+
+        for sym in ["__rust_divhc3", "__powitf2", "__aarch64_cas4_acq_rel", "sqrtf128", "fmaximum"] {
+            let decl = checker_of(lib(0, sym));
+            let def = checker_of(cb_wrapper(sym));
+            assert_eq!(whole.resolve(wi, decl, List::EMPTY, &mut ground).expect(sym), (def, List::EMPTY), "whole must bind `{sym}` to compiler_builtins");
+            assert_eq!(lazy.resolve(li, decl, List::EMPTY, &mut ground).expect(sym), (def, List::EMPTY), "lazy must bind `{sym}` to compiler_builtins");
+            let wf = whole.function(whole.fn_index(decl).expect(sym));
+            let lf = lazy.function(lazy.fn_index(decl).expect(sym));
+            assert_eq!((wf.kind, wf.symbol), (FnKind::Free, ""), "whole `{sym}` must be FnKind::Free");
+            assert_eq!((lf.kind, lf.symbol), (FnKind::Free, ""), "lazy `{sym}` must be FnKind::Free");
+        }
+        // Negative controls: standard C99 libm fallbacks (`fma`, `roundeven`) and non-cb weak stay Foreign!
+        for sym in ["fma", "roundeven", "__non_cb_weak_rt"] {
+            let decl = checker_of(lib(0, sym));
+            let wf = whole.function(whole.fn_index(decl).expect(sym));
+            let lf = lazy.function(lazy.fn_index(decl).expect(sym));
+            assert_eq!((wf.kind, wf.symbol), (FnKind::Foreign, sym), "whole control `{sym}` must stay FnKind::Foreign");
+            assert_eq!((lf.kind, lf.symbol), (FnKind::Foreign, sym), "lazy control `{sym}` must stay FnKind::Foreign");
+        }
+        // Strong override control: when `strong_lse` (crate 3) is linked alongside `compiler_builtins`,
+        // strong `__rust_enable_lse` wins over `compiler_builtins`'s weak definition.
+        let strong_def = lib(3, "__rust_enable_lse");
+        let cb_lse_def = cb_wrapper("__rust_enable_lse");
+        assert_eq!(
+            blaze_ladder::front2::export_shim::definition(&names, &[0], "__rust_enable_lse", Some((0, false)), a),
+            Ok(Some(cb_lse_def)),
+            "without strong override, __rust_enable_lse binds to compiler_builtins weak wrapper"
+        );
+        assert_eq!(
+            blaze_ladder::front2::export_shim::definition(&names, &[0, 3], "__rust_enable_lse", Some((0, false)), a),
+            Ok(Some(strong_def)),
+            "strong Rust export must beat compiler_builtins weak wrapper"
+        );
+
+        // 2. End-to-end Linux AArch64 codegen + ELF export of `main` + `.init_array.90` `RUST_LSE_INIT`:
+        //    proves `RUST_LSE_INIT` -> `init_lse()` -> in-body `extern "C" { fn __rust_enable_lse(); }`
+        //    AND every sibling compiler_builtins runtime symbol compiles through `Maker` (including
+        //    `#[linkage = "weak"]` in `symbols_of`) and exports a Linux AArch64 ELF with ZERO undefined
+        //    `__rust_enable_lse` (or sibling compiler_builtins) dynamic symbols!
+        struct EveryItem;
+        const READS: [blaze_ladder::body_ids::Read; 1] = [blaze_ladder::body_ids::Read { fact: [1; 32], digest: [2; 32] }];
+        impl blaze_ladder::body_ids::BodyIds for EveryItem {
+            fn body_check(&self, item: ItemKey) -> Option<blaze_ladder::body_ids::BodyId<'_>> {
+                Some(blaze_ladder::body_ids::BodyId {
+                    key: blaze_ids::Hasher::new("cb weak elf test item").part(&item.0.to_le_bytes()[..]).finish(),
+                    reads: &READS,
+                })
+            }
+
+            fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+                (*fact == READS[0].fact).then_some(READS[0].digest)
+            }
+
+            fn crate_fact(&self, _item: ItemKey) -> Option<blaze_ladder::body_ids::Read> {
+                Some(blaze_ladder::body_ids::Read { fact: [8; 32], digest: [9; 32] })
+            }
+        }
+        let producer = blaze_ids::producer::Producers::for_tests(b"cb weak elf").get::<blaze_ids::producer::CodeBuilder>();
+        let builder = blaze_ladder::code_records::Builder {
+            isa: blaze_emit::Isa { lse: false, os: blaze_emit::Os::Linux },
+            tier: blaze_ladder::code_records::TierName::Reference,
+            settings: blaze_ladder::code_records::Settings::baseline(OverflowChecks::Off, Panic::Abort),
+            toolchain: blaze_toolchain::ToolchainId([9; 32]),
+            producer,
+            edition: edition::PackageEdition::of_manifest("2024").expect("edition 2024"),
+        };
+        let lang_crates: &'static [usize] = &[0];
+        let names_rec = blaze_ladder::run::make_one::NamesRecords {
+            records,
+            lang_crates,
+            frame: &frame,
+            body_sources: None,
+            impl_shelf: None,
+        };
+        let mut store = blaze_ladder::code_records::MemoryStore::new_in(a);
+        let mut maker = blaze_ladder::run::make_one::Maker::new(names_rec, Some(main_key), &builder, a);
+        let mut walk = blaze_ladder::body_ids::Walk::new_in(a);
+        let mut main_name = blaze_own::Vec::new_in(a);
+        blaze_ladder::symbols::encode_instance(main_key, List::EMPTY, ground.view(), a, &mut main_name).expect("encode main");
+        let main_row = walk.root::<RunError>((main_key, &main_name), 256).expect("root main");
+        let init_row = walk.root_static::<RunError>(rust_lse_init_key, 256).expect("root RUST_LSE_INIT");
+        walk.run((main_key, &main_name), &EveryItem, &mut store, &builder, &producer, &mut maker, &blaze_ladder::body_ids::EntryForm, 256)
+            .unwrap_or_else(|e| panic!("walk run failed: {e}"));
+        assert!(records.errors().is_empty(), "record reads after walk: {:?}", records.errors());
+
+        let main_sym = walk.symbol(main_row);
+        let init_sym = walk.symbol(init_row);
+        let mut exported_fns: blaze_own::AVec<'_, blaze_export::Function<'_>> = blaze_own::Vec::new_in(a);
+        let mut exported_data: blaze_own::AVec<'_, blaze_export::Data<'_>> = blaze_own::Vec::new_in(a);
+        for r in 0..walk.len() {
+            let key = walk.key(r).unwrap_or_else(|| panic!("row {r} missing code key"));
+            let entry_bytes = blaze_ladder::code_records::entry_of(&store, key).expect("read store").expect("entry bytes");
+            let sym = walk.symbol(r);
+            match walk.kind(r) {
+                blaze_ladder::body_ids::RowKind::Instance => {
+                    let view = blaze_ladder::code_records::EntryView::read(entry_bytes).expect("entry view");
+                    exported_fns.push(blaze_export::Function { symbol: sym, record: view.record, tier: blaze_export::Tier::Fast });
+                }
+                blaze_ladder::body_ids::RowKind::Static => {
+                    let se = blaze_ladder::code_records::statics::StaticEntryView::read(entry_bytes).expect("static entry");
+                    let dv = se.datum;
+                    let mut words: blaze_own::AVec<'_, blaze_export::DataWord> = blaze_own::Vec::new_in(a);
+                    for wi in 0..dv.words() {
+                        let w = dv.word(wi);
+                        let target = if w.target == u32::MAX {
+                            None
+                        } else {
+                            let idx = usize::try_from(w.target).expect("target idx");
+                            Some(dv.target(idx))
+                        };
+                        words.push(blaze_export::DataWord { at: w.at, target, addend: w.addend });
+                    }
+                    let place = match dv.place() {
+                        blaze_code::datum::Place::ReadOnly => blaze_export::DataPlace::ReadOnly,
+                        blaze_code::datum::Place::Writable => blaze_export::DataPlace::Writable,
+                        blaze_code::datum::Place::Zeroed { len } => blaze_export::DataPlace::Zeroed { len },
+                    };
+                    let align = u32::try_from(dv.align()).expect("datum align");
+                    let words_slice = frame.alloc_slice_copy(words.as_slice());
+                    exported_data.push(blaze_export::Data {
+                        target: blaze_code::record::Target { space: blaze_code::record::Space::Static, symbol: sym },
+                        bytes: dv.bytes(),
+                        align,
+                        words: words_slice,
+                        outside: &[],
+                        place,
+                    });
+                }
+                blaze_ladder::body_ids::RowKind::ThreadLocal => panic!("unexpected thread local"),
+            }
+        }
+        let inits = [blaze_export::InitStatic { symbol: init_sym, priority: Some(90) }];
+        let program_in = blaze_export::ProgramIn {
+            name: "linux-lse-test",
+            functions: exported_fns.as_slice(),
+            data: exported_data.as_slice(),
+            entry: blaze_export::Entry::CMain { main: main_sym },
+            panic: blaze_export::Panic::Abort,
+            personality: None,
+            tls: None,
+            profile: None,
+            natives: None,
+            exports: &[],
+            inits: &inits,
+            bootstrap_init: None,
+            symbol_names: &[],
+            producer: None,
+        };
+        let mut elf_bytes = blaze_own::Vec::new_in(a);
+        blaze_export::export(&program_in, blaze_export::Platform::LinuxArm64, &mut elf_bytes, a).expect("Linux AArch64 ELF export");
+        let elf_facts = blaze_export::check::elf(&elf_bytes).expect("exported Linux AArch64 ELF must validate");
+        assert!(elf_facts.init_array.is_some_and(|(_, sz)| sz == 8), "DT_INIT_ARRAY must contain RUST_LSE_INIT (8 bytes): {:?}", elf_facts.init_array);
+
+        // Parse ELF `.dynsym` + `.dynstr` and assert ZERO undefined compiler_builtins runtime symbols!
+        let u16_at = |at: usize| u16::from_le_bytes(elf_bytes[at..at + 2].try_into().expect("u16"));
+        let u32_at = |at: usize| u32::from_le_bytes(elf_bytes[at..at + 4].try_into().expect("u32"));
+        let u64_at = |at: usize| u64::from_le_bytes(elf_bytes[at..at + 8].try_into().expect("u64"));
+        let phoff = usize::try_from(u64_at(32)).expect("e_phoff");
+        let phnum = usize::from(u16_at(56));
+        let mut loads = std::vec::Vec::new();
+        let mut dyn_ph = None;
+        for k in 0..phnum {
+            let p = phoff + 56 * k;
+            let kind = u32_at(p);
+            let off = u64_at(p + 8);
+            let va = u64_at(p + 16);
+            let filesz = u64_at(p + 32);
+            if kind == 1 {
+                loads.push((off, va, filesz));
+            } else if kind == 2 {
+                dyn_ph = Some((off, filesz));
+            }
+        }
+        let vaddr_to_off = |va: u64| -> usize {
+            let l = loads.iter().find(|l| va >= l.1 && va < l.1 + l.2).expect("vaddr in PT_LOAD");
+            usize::try_from(l.0 + (va - l.1)).expect("file offset")
+        };
+        let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+        let (mut strtab, mut strsz, mut symtab, mut hash_va) = (0u64, 0u64, 0u64, 0u64);
+        let mut off = usize::try_from(dyn_off).expect("dyn_off");
+        let dyn_end = off + usize::try_from(dyn_len).expect("dyn_len");
+        while off < dyn_end {
+            let (tag, val) = (u64_at(off), u64_at(off + 8));
+            if tag == 0 {
+                break;
+            }
+            match tag {
+                4 => hash_va = val,
+                5 => strtab = val,
+                6 => symtab = val,
+                10 => strsz = val,
+                _ => {}
+            }
+            off += 16;
+        }
+        let str_off = vaddr_to_off(strtab);
+        let str_len = usize::try_from(strsz).expect("strsz");
+        let dynstr = &elf_bytes[str_off..str_off + str_len];
+        let hash_off = vaddr_to_off(hash_va);
+        let nsyms = usize::try_from(u32_at(hash_off + 4)).expect("nchain");
+        let sym_off = vaddr_to_off(symtab);
+        let mut undef_dynsyms = std::vec::Vec::new();
+        for s in 1..nsyms {
+            let at = sym_off + 24 * s;
+            let st_name = usize::try_from(u32_at(at)).expect("st_name");
+            let st_shndx = u16_at(at + 6);
+            if st_shndx == 0 {
+                let end = dynstr[st_name..].iter().position(|&b| b == 0).expect("nul");
+                let name = core::str::from_utf8(&dynstr[st_name..st_name + end]).expect("utf8");
+                undef_dynsyms.push(name);
+            }
+        }
+        for must_be_resolved in ["__rust_enable_lse", "__rust_divhc3", "__powitf2", "__aarch64_cas4_acq_rel", "sqrtf128", "fmaximum"] {
+            assert!(
+                !undef_dynsyms.contains(&must_be_resolved),
+                "Linux AArch64 ELF must NOT leave `{must_be_resolved}` as an undefined dynamic symbol; got {undef_dynsyms:?}"
+            );
+        }
+        assert!(
+            undef_dynsyms.contains(&"fma"),
+            "control: standard libm `fma` must stay an undefined dynamic import; got {undef_dynsyms:?}"
+        );
+        assert!(
+            undef_dynsyms.contains(&"__non_cb_weak_rt"),
+            "control: non-compiler_builtins weak symbol must stay an undefined dynamic import; got {undef_dynsyms:?}"
+        );
+    });
+}

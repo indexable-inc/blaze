@@ -261,6 +261,7 @@ crates/blaze-spawn/src/answer.rs	LAYOUT	none
 crates/blaze-spawn/src/request.rs	LAYOUT	none
 crates/blaze-sqlite/src/lib.rs	LIST_SCHEMA	none
 crates/blaze-sqlite/src/lib.rs	MAIN_SCHEMA	none
+crates/blaze-sqlite/src/lib.rs	MAIN_SCHEMA_C	none
 crates/blaze-sqlite/src/lib.rs	XINFO_SCHEMA	none
 crates/blaze-ssh/src/proto.rs	MAGIC	not persisted: SSH session framing wire magic
 crates/blaze-ssh/src/proto.rs	PROTOCOL_VERSION	not persisted: SSH session framing wire protocol version
@@ -434,9 +435,6 @@ crates/blaze-lint/src/rules/discarded_error.rs	CONVERSION	not persisted: lint ru
 crates/blaze-lint/src/rules/discarded_error.rs	CONVERSIONS	not persisted: lint rule table of error conversion methods
 crates/blaze-lint/src/rules/fmt_idiom.rs	UNIT_FORMAT	not persisted: lint rule pattern constant for unit format strings
 crates/blaze-lint/src/sequences.rs	SAW_FMT_MAGIC	not persisted: in-memory lint DFA token-seen bitmask flag
-crates/blaze-llvm/src/lib.rs	PINNED_LLVM_VERSION	not persisted: pinned LLVM version string
-crates/blaze-llvm/src/wire.rs	MAGIC	not persisted: LLVM helper IPC wire magic
-crates/blaze-llvm/src/wire.rs	VERSION	not persisted: LLVM helper IPC wire version
 crates/blaze-mcp/src/lib.rs	DEFAULT_SERVER_VERSION	not persisted: MCP initialize server version string
 crates/blaze-mcp/src/lib.rs	PROTOCOL_VERSION	not persisted: MCP JSON-RPC protocol version string
 crates/blaze-mem/src/chunk_bump.rs	SUB_MAGIC	none
@@ -461,3 +459,16 @@ crates/blaze-ladder/src/hot_meta.rs	HOT_META_MAGIC	none
 crates/blaze-launch/src/wire/hot_patch.rs	HOT_PATCH_SCHEMA	not persisted: live hot-patch wire protocol schema version
 crates/blaze-std/src/storage.rs	PAGE_MAGIC	none
 crates/blaze-std/src/storage.rs	PAGE_TRAILER_MAGIC	none
+crates/blaze-audit/src/batteries.rs	BATTERY_REPORT_VERSION	none
+crates/blaze-cli-spec/src/blaze_app.rs	TOP_FORMAT_VALUES	not persisted: CLI flag value choices
+crates/blaze-layout-table/src/ane.rs	MIXED_SCHEMA	not persisted: in-memory test TableSchema fixture
+crates/blaze-layout-table/src/ane.rs	PARTICLE_SCHEMA	not persisted: in-memory test TableSchema fixture
+crates/blaze-lint/src/sequences.rs	W_FORMAT	not persisted: interned identifier word for lint matching
+crates/blaze-pqc/src/channel.rs	CHANNEL_MAGIC	not persisted: ephemeral wire handshake magic
+crates/blaze-pqc/src/channel.rs	CHANNEL_VERSION	not persisted: ephemeral wire handshake version
+crates/blaze-pqc/src/channel.rs	OFF_CI_MAGIC	not persisted: byte offset in ephemeral wire handshake
+crates/blaze-pqc/src/channel.rs	OFF_SR_MAGIC	not persisted: byte offset in ephemeral wire handshake
+crates/blaze-screen/src/live_slot.rs	LIVE_SLOT_MAGIC	none
+crates/blaze-screen/src/live_slot.rs	LIVE_SLOT_VERSION	none
+crates/blaze-search/src/signals.rs	BSG1_MAGIC	none
+crates/blaze-search/src/signals.rs	BSG1_VERSION	none

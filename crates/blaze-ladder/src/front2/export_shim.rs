@@ -16,9 +16,16 @@
 //!   to be resolved via the native image / `dlsym` as before.
 //! - When TWO OR MORE strong Rust exports in the link closure export the same symbol, binding
 //!   refuses cleanly with [`ExportRefused::DefinedTwice`] naming the two smallest keys.
-//! - Weak definitions (`#[linkage = "weak"]`, such as `compiler_builtins`'s fallback wrappers)
-//!   are skipped so they yield to libc/libm and [`super::program::lazy::seam_rules::libm_float_intrinsic`],
-//!   while `compiler_builtins`'s soft-float routines stay bound via [`super::builtins_shim`].
+//! - Weak definitions (`#[linkage = "weak"]`) in non-`compiler_builtins` crates and standard C99
+//!   `libc`/`libm` fallbacks in `compiler_builtins` (`memcpy`, `fma`, `sqrt`, `roundeven`, ..)
+//!   are skipped so they yield to libc/libm and [`super::program::lazy::seam_rules::libm_float_intrinsic`].
+//! - Runtime/builtin symbols owned by `compiler_builtins` that OS libraries do not reliably
+//!   provide (`__*` such as `__rust_enable_lse`, `__rust_mulhc3`/`__rust_multc3`/`__rust_divhc3`/
+//!   `__rust_divtc3`, `__mulsc3`/`__muldc3`/`__divsc3`/`__divdc3`, `__powisf2`/`__powidf2`/
+//!   `__powitf2`, `__aarch64_*` outline-atomic helpers, and non-C99 `*f16`/`*f128`/`fmaximum*`/
+//!   `fminimum*` libm builtins) bind to `compiler_builtins`'s `#[linkage = "weak"]` wrapper when
+//!   no strong Rust export defines them, while `compiler_builtins`'s legalized soft-float routines
+//!   stay bound via [`super::builtins_shim`].
 
 use core::fmt;
 
@@ -228,16 +235,33 @@ pub fn declares<'n, 'a, S: NamesSource<'n>>(
     }
 }
 
-/// Checks whether candidate function `key` in `krate` strongly exports `symbol` (i.e. has a body,
-/// is not cfg'd out, is not `#[linkage = "weak"]`, matches `sig_shape` when given, and its
-/// effective exported symbol — with `#[export_name]` taking precedence over `#[no_mangle]` per
-/// Reference `[abi.export_name]` — equals `symbol`).
+/// Whether `symbol` is a `compiler_builtins`-owned runtime/builtin symbol without a reliable
+/// OS-library (`libc`/`libm`/`libSystem`) definition, so `export_shim` should fall back to
+/// `compiler_builtins`'s `#[linkage = "weak"]` export when no strong Rust export defines it.
+///
+/// Standard C99 `libc`/`libm` fallbacks (`memcpy`, `fma`, `sqrt`, `roundeven`, etc.) stay
+/// unbound so they yield to system libraries and `seam_rules::libm_float_intrinsic`.
+pub(crate) fn is_compiler_builtins_runtime_symbol(symbol: &str) -> bool {
+    if symbol.starts_with("__") {
+        return true;
+    }
+    symbol.ends_with("f16")
+        || symbol.ends_with("f128")
+        || symbol.starts_with("fmaximum")
+        || symbol.starts_with("fminimum")
+}
+
+/// Checks whether candidate function `key` in `krate` exports `symbol` (i.e. has a body,
+/// is not cfg'd out, is not `#[linkage = "weak"]` unless `allow_weak` is true, matches
+/// `sig_shape` when given, and its effective exported symbol — with `#[export_name]` taking
+/// precedence over `#[no_mangle]` per Reference `[abi.export_name]` — equals `symbol`).
 fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
     names: S,
     krate: usize,
     key: LibKey,
     symbol: &str,
     sig_shape: Option<(usize, bool)>,
+    allow_weak: bool,
     alloc: Alloc<'a>,
 ) -> Result<bool, ExportRefused<'a>> {
     let unread = || ExportRefused::Unread { symbol: own_str(symbol, alloc), krate };
@@ -299,7 +323,7 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
             _ => {}
         }
     }
-    if weak {
+    if weak && !allow_weak {
         return Ok(false);
     }
     // Reference [abi.export_name]: when both `no_mangle` and `export_name` are applied,
@@ -343,14 +367,19 @@ pub fn linked_crates<'n, 'a, S: NamesSource<'n>>(
     Ok(out)
 }
 
-/// Searches `crates` (skipping any crate in `skip`) for a strong Rust `#[no_mangle]` /
-/// `#[export_name]` function exporting `symbol`.
+/// Searches `crates` (skipping any crate in `skip`) for a Rust `#[no_mangle]` / `#[export_name]`
+/// function exporting `symbol`.
+///
+/// When `compiler_builtins_weak` is `false`, only strong definitions are considered across all
+/// searched crates. When `compiler_builtins_weak` is `true`, only `compiler_builtins` crates are
+/// searched and `#[linkage = "weak"]` definitions are accepted.
 fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
     names: S,
     crates: &[usize],
     skip: &[usize],
     symbol: &str,
     sig_shape: Option<(usize, bool)>,
+    compiler_builtins_weak: bool,
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
     let mut found: Option<LibKey> = None;
@@ -361,6 +390,9 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
         }
         let unread = || ExportRefused::Unread { symbol: own_str(symbol, alloc), krate };
         if names.proc_macro(krate).ok_or_else(unread)? {
+            continue;
+        }
+        if compiler_builtins_weak && !super::builtins_shim::is_compiler_builtins_crate(names, krate) {
             continue;
         }
         let mut candidates: AVec<'_, LibKey> = AVec::new_in(alloc);
@@ -382,7 +414,7 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
             return Err(unread());
         }
         for &key in candidates.iter() {
-            if !exports_symbol(names, krate, key, symbol, sig_shape, alloc)? {
+            if !exports_symbol(names, krate, key, symbol, sig_shape, compiler_builtins_weak, alloc)? {
                 continue;
             }
             // Keep the two smallest keys: the refusal names the same pair in any walk order.
@@ -412,7 +444,9 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
 }
 
 /// Searches `crates` (already filtered to non-proc-macro crates in the program's link closure)
-/// for a strong Rust `#[no_mangle]` / `#[export_name]` function exporting `symbol`.
+/// for a strong Rust `#[no_mangle]` / `#[export_name]` function exporting `symbol`, falling back
+/// to `compiler_builtins`'s `#[linkage = "weak"]` wrapper for compiler-runtime symbols
+/// ([`is_compiler_builtins_runtime_symbol`]) when no strong definition exists.
 ///
 /// When `override_crates` is non-empty (explicitly injected host runtime shim crates for
 /// self-compiled proc-macros), strong definitions in
@@ -433,11 +467,17 @@ pub fn definition_in<'n, 'a, S: NamesSource<'n>>(
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
     if !override_crates.is_empty()
-        && let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, alloc)?
+        && let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, false, alloc)?
     {
         return Ok(Some(found));
     }
-    definition_in_tier(names, crates, override_crates, symbol, sig_shape, alloc)
+    if let Some(found) = definition_in_tier(names, crates, override_crates, symbol, sig_shape, false, alloc)? {
+        return Ok(Some(found));
+    }
+    if is_compiler_builtins_runtime_symbol(symbol) {
+        return definition_in_tier(names, crates, &[], symbol, sig_shape, true, alloc);
+    }
+    Ok(None)
 }
 
 /// The strong Rust definition exporting `symbol` in the link closure of `roots`, if any.

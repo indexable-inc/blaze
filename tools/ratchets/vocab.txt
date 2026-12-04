@@ -23,7 +23,6 @@ blaze-launch-rt	1
 blaze-launcher	12
 blaze-lex	1
 blaze-lint-defs	5
-blaze-llvm	5
 blaze-lower	1
 blaze-manifest	10
 blaze-mcp	1
