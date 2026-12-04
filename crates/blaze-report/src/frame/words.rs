@@ -550,7 +550,7 @@ pub const WORDINGS: &[Wording] = &[
         kind: Kind::Told,
     },
     // A dependency declared in a member's `Cargo.toml` that none of that member's checked targets
-    // reference (blaze-cli unused_deps.rs `UNUSED_DEPENDENCY`).
+    // semantically reference (blaze-cli unused_deps.rs `UNUSED_DEPENDENCY`). Denied by default.
     Wording {
         area: Area::Cli,
         number: 48,
@@ -558,7 +558,7 @@ pub const WORDINGS: &[Wording] = &[
         headline: "dependency {code:0} is declared in {code:1} of {code:2} but never referenced",
         label: "unused dependency; remove this line",
         args: 3,
-        kind: Kind::Warning,
+        kind: Kind::Error,
     },
     // An internal workspace member whose `std` is Rust's `std` while
     // `[workspace.metadata.blaze] std = "bstd"` requires bstd (blaze-cli units.rs `STD_NOT_BSTD`).
@@ -581,6 +581,17 @@ pub const WORDINGS: &[Wording] = &[
         label: "add `#![feature(cfg_version)]` to the crate attributes to enable",
         args: 0,
         kind: Kind::Error,
+    },
+    // An unused dependency downgraded to a warning via `#![warn(unused_dependencies)]` or
+    // `[lints]` in `Cargo.toml` (blaze-cli unused_deps.rs `UNUSED_DEPENDENCY_WARN`).
+    Wording {
+        area: Area::Cli,
+        number: 51,
+        name: "unused-dependency",
+        headline: "dependency {code:0} is declared in {code:1} of {code:2} but never referenced",
+        label: "unused dependency; remove this line",
+        args: 3,
+        kind: Kind::Warning,
     },
     Wording {
         area: Area::Drive,

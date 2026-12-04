@@ -926,6 +926,9 @@ pub(crate) struct Resolved {
     /// The crate's expansion records, which its payload's directory names: put after its
     /// record ([`crate::work::Record::extras`]).
     expansions: crate::work::Extras,
+    /// For workspace member crates whose solve succeeded, sorted deduplicated foreign crate
+    /// prefixes (`[u8; 8]`) semantically resolved during `CrateScope` (persisted as `BSD1`).
+    used_dep_prefixes: Option<blaze_own::Vec<[u8; 8], Global>>,
 }
 
 impl Resolved {
@@ -942,6 +945,11 @@ impl Resolved {
     /// The crate's expansion records named by Section 5 (`expansions` directory).
     pub(crate) fn expansions(&self) -> &crate::work::Extras {
         &self.expansions
+    }
+
+    /// Semantically referenced foreign crate prefixes from `CrateScope` (`Some` for workspace members).
+    pub(crate) fn used_dep_prefixes(&self) -> Option<&[[u8; 8]]> {
+        self.used_dep_prefixes.as_deref()
     }
 }
 
@@ -966,6 +974,7 @@ pub(crate) fn resolved_from_host_sysroot(
         module_missing: blaze_own::Vec::new_in(kept),
         test_marks: blaze_own::Vec::new_in(Global),
         expansions,
+        used_dep_prefixes: None,
     }
 }
 

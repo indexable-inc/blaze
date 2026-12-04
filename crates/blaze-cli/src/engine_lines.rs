@@ -482,15 +482,15 @@ impl<'a> Lines<'a> {
     }
 
     /// Of a standing row's block as the last record holds it, keep only entries whose finding
-    /// rule equals `rule` (`matching == true`) or every other entry (`matching == false`), in
-    /// order. Used to keep manifest task findings separate from tail-computed `UNUSED_DEPENDENCY`
-    /// warnings across incremental runs.
-    pub(crate) fn keep_split_rule(&mut self, name: Name, entries: &'a [u8], rule: u16, matching: bool) -> Result<usize, LinesError> {
+    /// rule matches `predicate` (`matching == true`) or every other entry (`matching == false`),
+    /// in order. Used to keep manifest task findings separate from tail-computed
+    /// `UNUSED_DEPENDENCY` / `UNUSED_DEPENDENCY_WARN` diagnostics across incremental runs.
+    pub(crate) fn keep_split_rule(&mut self, name: Name, entries: &'a [u8], predicate: impl Fn(u16) -> bool, matching: bool) -> Result<usize, LinesError> {
         let mut reader = Reader { bytes: entries, at: 0 };
         let mut kept = 0usize;
         let mut total = 0usize;
         while reader.at < entries.len() {
-            let is_rule = matches!(entry(&mut reader)?, Entry::Finding { rule: r, .. } if r == rule);
+            let is_rule = matches!(entry(&mut reader)?, Entry::Finding { rule: r, .. } if predicate(r));
             total += 1;
             if is_rule == matching {
                 kept += 1;
@@ -506,7 +506,7 @@ impl<'a> Lines<'a> {
         let mut reader = Reader { bytes: entries, at: 0 };
         while reader.at < entries.len() {
             let from = reader.at;
-            let is_rule = matches!(entry(&mut reader)?, Entry::Finding { rule: r, .. } if r == rule);
+            let is_rule = matches!(entry(&mut reader)?, Entry::Finding { rule: r, .. } if predicate(r));
             if is_rule == matching
                 && let Some(slice) = entries.get(from..reader.at)
             {

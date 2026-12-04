@@ -1158,6 +1158,9 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
 
 impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
     fn read(&self, read: TableRead) {
+        if let Some(prefix) = read.semantic_dep_prefix() {
+            self.recorder.note_semantic_dep(prefix);
+        }
         match read {
             TableRead::Names(NameCell::Item { key }) => self.record_item(key),
             TableRead::Impls { krate, bucket } => self.record_impls(krate, bucket),
@@ -1185,6 +1188,7 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
     }
 
     fn binding(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
+        self.recorder.note_semantic_dep(module.crate_prefix());
         if !self.recorder.has_plant_drop() {
             let filters = self.recorder.filters();
             if filters.binding_contains(module, ns, name) {

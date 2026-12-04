@@ -1,0 +1,202 @@
+//! Parser tests for Blaze 2040 Wave 1 syntax extensions:
+//! - F1: `pure fn` and unified effect rows `! {Alloc, Fs, Net, Panic}` / `! E`
+//! - F2: Inline refinement types `T where <expr>`
+//! - F3: Prefix partial-struct view borrows `&mut {pos} self, &{vel} other: &Body`
+//! - F6: First-class `comptime fn` and `comptime` parameter qualifiers
+//! - F7: Verified `machine Name { state ... }` items
+//! - Rule 4 (`superset-of-rust`) backwards-compatibility for all contextual keywords.
+
+use super::{has_run, parse_lines};
+use crate::{Edition, LexedStr, OutlineStrStep, StrStep, TopEntryPoint};
+
+macro_rules! clean {
+    ($text:expr) => {{
+        let text = $text;
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:#?}\n{tree:#?}");
+        tree
+    }};
+}
+
+#[test]
+fn f1_pure_fn_and_effect_rows() {
+    let pure_fn = clean!("pub pure fn add(a: u32, b: u32) -> u32 { a + b }");
+    assert!(has_run(&pure_fn, &["PURE_KW \"pure\"", "WHITESPACE \" \"", "FN_KW \"fn\""]), "{pure_fn:#?}");
+
+    let ordered = clean!("pub const pure fn a() -> u32 { 1 } pub pure const fn b() -> u32 { 2 }");
+    assert_eq!(ordered.iter().filter(|it| *it == "PURE_KW \"pure\"").count(), 2, "{ordered:#?}");
+
+    let eff_fn = clean!("fn read_file(p: &str) -> Vec<u8> ! {Alloc, Fs, Net, Panic} { Vec::new() }");
+    assert_eq!(eff_fn.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{eff_fn:#?}");
+    assert!(has_run(&eff_fn, &["EFFECT_ROW", "BANG \"!\""]), "{eff_fn:#?}");
+
+    let no_ret = clean!("fn log(msg: &str) ! {Fs} {}");
+    assert_eq!(no_ret.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{no_ret:#?}");
+    assert!(!no_ret.iter().any(|it| it == "RET_TYPE"), "{no_ret:#?}");
+
+    let empty_eff = clean!("fn pure_by_row() -> u32 ! {} { 0 }");
+    assert_eq!(empty_eff.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{empty_eff:#?}");
+
+    let poly = clean!("fn map<E>(f: fn(u32) -> u32 ! E) -> u32 ! E { f(1) }");
+    assert_eq!(poly.iter().filter(|it| *it == "EFFECT_ROW").count(), 2, "{poly:#?}");
+
+    let open = clean!("fn open<E>() -> u32 ! {Alloc | E} { 0 }");
+    assert_eq!(open.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{open:#?}");
+
+    let fn_ptrs = clean!(
+        "type A = pure fn(u32) -> u32; \
+         type B = fn(u32) -> u32 ! {Alloc, Panic}; \
+         type C<E> = for<'a> pure fn(&'a u8) -> u8 ! E; \
+         type D = fn() ! {Fs};"
+    );
+    assert_eq!(fn_ptrs.iter().filter(|it| *it == "FN_PTR_TYPE").count(), 4, "{fn_ptrs:#?}");
+    assert_eq!(fn_ptrs.iter().filter(|it| *it == "PURE_KW \"pure\"").count(), 2, "{fn_ptrs:#?}");
+    assert_eq!(fn_ptrs.iter().filter(|it| *it == "EFFECT_ROW").count(), 3, "{fn_ptrs:#?}");
+
+    // Outline lexing must never mistake `! {Alloc}` for a lazy fn body, while keeping `-> ! { loop {} }`.
+    for src in [
+        "pub pure fn a() -> u32 { 1 }",
+        "pub comptime fn b() -> usize { 8 }",
+        "fn c() -> u32 ! {Alloc, Fs} { let x = 1; x }",
+        "fn d() ! {Panic} { panic!() }",
+        "fn e() -> ! { loop {} }",
+    ] {
+        let outline = LexedStr::new_outline(Edition::CURRENT, src);
+        let input = outline.to_input(Edition::CURRENT);
+        let out = TopEntryPoint::SourceFile.parse_outline(input.tokens());
+        let mut errs: Vec<String> = Vec::new();
+        outline.intersperse_trivia_outline(&out, &mut |step| {
+            if let OutlineStrStep::Step(StrStep::Error { msg, .. }) = step {
+                errs.push(msg.to_owned());
+            }
+        });
+        assert!(errs.is_empty(), "outline parse failed for `{src}`: {errs:?}");
+    }
+}
+
+#[test]
+fn f2_inline_refinement_types() {
+    let param_ref = clean!("fn get(i: usize where i < len, len: usize) -> u8 { 0 }");
+    assert_eq!(param_ref.iter().filter(|it| *it == "SPEC_CLAUSE").count(), 1, "{param_ref:#?}");
+
+    let paren_and_fields = clean!(
+        "fn ret_refined(n: usize) -> (usize where self < n) { 0 } \
+         struct Bounded { idx: usize where idx < 100, val: u8 } \
+         struct Pos(u32 where self > 0); \
+         type Pair = (u32 where self > 0, u32 where self < 10);"
+    );
+    assert_eq!(
+        paren_and_fields.iter().filter(|it| *it == "REFINED_TYPE").count(),
+        5,
+        "{paren_and_fields:#?}"
+    );
+
+    // Generic `where` trait-bound clauses remain 100% unaffected.
+    let vanilla = clean!(
+        "fn f<T>(x: T) where T: Clone {} \
+         fn g<T>(x: T) -> T where T: Copy { x } \
+         type Alias<T> = T where T: Copy; \
+         struct Tup<T>(T) where T: Clone;"
+    );
+    assert_eq!(vanilla.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 4, "{vanilla:#?}");
+    assert!(!vanilla.iter().any(|it| it == "REFINED_TYPE"), "{vanilla:#?}");
+    assert!(!vanilla.iter().any(|it| it == "SPEC_CLAUSE"), "{vanilla:#?}");
+}
+
+#[test]
+fn f3_prefix_partial_struct_view_borrows() {
+    let tree = clean!(
+        "impl Body { \
+            fn step(&mut {pos} self, &{vel} other: &Body) {} \
+            fn read<'a>(&'a {pos, vel} self, x: &'a mut {pos} Body) {} \
+            fn mixed(&{pos, mut vel} self, y: &{.. - cached} Body) {} \
+            fn postfix(&self.{pos, mut vel}, z: &Body.{vel}) {} \
+         }"
+    );
+    assert_eq!(tree.iter().filter(|it| *it == "SELF_PARAM").count(), 4, "{tree:#?}");
+    assert!(has_run(&tree, &["SELF_PARAM", "AMP \"&\"", "MUT_KW \"mut\"", "WHITESPACE \" \"", "L_CURLY \"{\""]), "{tree:#?}");
+}
+
+#[test]
+fn f6_comptime_fns_and_params() {
+    let tree = clean!(
+        "comptime fn layout_of(comptime T: Type) -> usize { 0 } \
+         pub pure comptime fn align_of(comptime T: Type) -> usize { 8 } \
+         fn serialize(comptime T: Type, val: &T) {} \
+         type CtCb = fn(comptime T: Type, x: u32) -> usize;"
+    );
+    assert_eq!(tree.iter().filter(|it| *it == "COMPTIME_KW \"comptime\"").count(), 6, "{tree:#?}");
+    assert!(has_run(&tree, &["COMPTIME_KW \"comptime\"", "WHITESPACE \" \"", "FN_KW \"fn\""]), "{tree:#?}");
+}
+
+#[test]
+fn f7_verified_machine_items() {
+    let tree = clean!(
+        "pub machine Conn { \
+            #[entry] \
+            state Idle { \
+                on Connect => Open, \
+                on Abort => Closed, \
+            } \
+            state Open(fd: u32) { \
+                #[cancel] \
+                on Close if ready => Closed { cleanup(); } \
+                on Send -> Open, \
+            } \
+            state Closed; \
+            fn helper(&self) {} \
+         }"
+    );
+    assert_eq!(tree.iter().filter(|it| *it == "MACHINE_DEF").count(), 1, "{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "MACHINE_STATE").count(), 3, "{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "MACHINE_TRANSITION").count(), 4, "{tree:#?}");
+    assert!(has_run(&tree, &["MACHINE_KW \"machine\""]), "{tree:#?}");
+    assert!(has_run(&tree, &["STATE_KW \"state\""]), "{tree:#?}");
+    assert!(has_run(&tree, &["ON_KW \"on\""]), "{tree:#?}");
+}
+
+#[test]
+fn rule4_contextual_keywords_remain_ordinary_idents() {
+    let tree = clean!(
+        "struct pure; \
+         struct comptime; \
+         struct machine; \
+         struct state; \
+         struct on; \
+         const pure: u32 = 1; \
+         const comptime: u32 = 2; \
+         fn pure(comptime: u32, machine: u32, state: u32, on: u32) -> pure { \
+             let pure = 1; \
+             let comptime = 2; \
+             let machine = 3; \
+             let state = 4; \
+             let on = 5; \
+             let _ = pure + comptime + machine + state + on; \
+             pure!(); \
+             comptime!(); \
+             machine!(); \
+             pure::x!(); \
+             comptime::x!(); \
+             machine::x!(); \
+             pure \
+         } \
+         fn comptime() {} \
+         fn machine() {} \
+         fn f<T>(x: T) where T: Copy {} \
+         type F = fn(pure, comptime, machine);"
+    );
+    for forbidden in [
+        "PURE_KW \"pure\"",
+        "COMPTIME_KW \"comptime\"",
+        "MACHINE_KW \"machine\"",
+        "STATE_KW \"state\"",
+        "ON_KW \"on\"",
+        "EFFECT_ROW",
+        "REFINED_TYPE",
+        "MACHINE_DEF",
+        "MACHINE_STATE",
+        "MACHINE_TRANSITION",
+    ] {
+        assert!(!tree.iter().any(|it| it == forbidden), "unexpected {forbidden} in plain Rust:\n{tree:#?}");
+    }
+}

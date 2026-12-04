@@ -182,6 +182,9 @@ pub(super) fn opt_item<S: Sink>(
         has_mods = true;
     }
 
+    // Blaze 2040 contextual `fn` modifiers (`pure fn`, `comptime fn`, `pure comptime fn`).
+    eat_fn_contextual_mods(p, &mut has_mods);
+
     // modifiers
     if p.at(T![const]) && p.nth(1) != T!['{'] && !at_comptime_block(p) {
         p.eat(T![const]);
@@ -271,9 +274,20 @@ pub(super) fn opt_item<S: Sink>(
 
                 has_mods = true;
             }
+            IDENT
+                if (p.nth_at_contextual_kw(1, T![pure])
+                    || p.nth_at_contextual_kw(1, T![comptime]))
+                    && p.is_fn_after_modifiers(2) =>
+            {
+                p.bump_remap(T![default]);
+                has_mods = true;
+            }
             _ => (),
         }
     }
+
+    // Allow `const pure fn`, `unsafe pure fn`, `default pure fn`, `default comptime fn`, etc.
+    eat_fn_contextual_mods(p, &mut has_mods);
 
     // items
     match p.current() {
@@ -340,6 +354,13 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         T![struct] => adt::strukt(p, m),
         T![enum] => adt::enum_(p, m),
         IDENT if p.at_contextual_kw(T![union]) && p.nth(1) == IDENT => adt::union(p, m),
+        IDENT
+            if p.at_contextual_kw(T![machine])
+                && p.nth(1) == IDENT
+                && matches!(p.nth(2), T!['{'] | T![<]) =>
+        {
+            machine_def(p, m)
+        }
 
         T![macro] => macro_def(p, m),
         // check if current token is "macro_rules" followed by "!" followed by an identifier
@@ -347,7 +368,13 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
             macro_rules(p, m)
         }
 
-        T![const] if (la == IDENT || la == T![_] || la == T![mut]) => consts::konst(p, m),
+        T![const]
+            if (la == IDENT || la == T![_] || la == T![mut])
+                && !((p.nth_at_contextual_kw(1, T![pure]) || p.nth_at_contextual_kw(1, T![comptime]))
+                    && p.is_fn_after_modifiers(2)) =>
+        {
+            consts::konst(p, m)
+        }
         T![static] if (la == IDENT || la == T![_] || la == T![mut]) => consts::static_(p, m),
 
         IDENT
@@ -528,12 +555,18 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         p.err_and_bump("expected a curly brace");
     }
 
+    // Optional Blaze 2040 effect row: `! {Alloc, Fs, Net, Panic}` or `! E`.
+    let had_effects = types::opt_effect_row(p);
+
     // `using alloc: Alloc, ...` or `using {}` capability clause (before or after `where`).
     let had_using = opt_using_clause(p);
 
     // test function_where_clause
     // fn foo<T>() where T: Copy {}
     generic_params::opt_where_clause(p);
+    if !had_effects {
+        types::opt_effect_row(p);
+    }
     if !had_using {
         opt_using_clause(p);
     }
@@ -551,6 +584,115 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         }
     }
     m.complete(p, FN);
+}
+
+/// Consumes contextual `pure` and/or `comptime` modifiers when followed by a `fn` item.
+fn eat_fn_contextual_mods<S: Sink>(p: &mut Parser<'_, S>, has_mods: &mut bool) {
+    for _ in 0..2 {
+        if p.at_contextual_kw(T![pure]) && p.is_fn_after_modifiers(1) {
+            p.bump_remap(T![pure]);
+            *has_mods = true;
+        } else if p.at_contextual_kw(T![comptime]) && p.is_fn_after_modifiers(1) {
+            p.bump_remap(T![comptime]);
+            *has_mods = true;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Verified state-machine item (`machine Name { state Idle { on Ev => Next, } state Done; }`).
+fn machine_def<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    assert!(p.at_contextual_kw(T![machine]));
+    p.bump_remap(T![machine]);
+    name_r(p, ITEM_RECOVERY_SET);
+    generic_params::opt_generic_param_list(p);
+    generic_params::opt_where_clause(p);
+    if p.at(T!['{']) {
+        machine_body(p);
+    } else {
+        p.error("expected `{`");
+    }
+    m.complete(p, MACHINE_DEF);
+}
+
+fn machine_body<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at(T!['{']));
+    p.bump(T!['{']);
+    attributes::inner_attrs(p);
+    while !p.at(EOF) && !p.at(T!['}']) {
+        let im = p.start();
+        attributes::outer_attrs(p);
+        if p.at_contextual_kw(T![state]) {
+            machine_state(p, im);
+            continue;
+        }
+        match opt_item(p, im, false, false) {
+            Ok(()) => {}
+            Err(im) => {
+                im.abandon(p);
+                p.err_and_bump("expected `state` or item inside `machine`");
+            }
+        }
+    }
+    p.expect(T!['}']);
+}
+
+fn machine_state<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    assert!(p.at_contextual_kw(T![state]));
+    p.bump_remap(T![state]);
+    name(p);
+    if p.at(T!['(']) {
+        token_tree(p);
+    }
+    if p.eat(T![;]) {
+        // Terminal / unit state declaration (`state Closed;`).
+    } else if p.at(T!['{']) {
+        p.bump(T!['{']);
+        while !p.at(EOF) && !p.at(T!['}']) {
+            machine_transition(p);
+        }
+        p.expect(T!['}']);
+    } else {
+        p.error("expected `;` or `{`");
+    }
+    m.complete(p, MACHINE_STATE);
+}
+
+fn machine_transition<S: Sink>(p: &mut Parser<'_, S>) {
+    let m = p.start();
+    attributes::outer_attrs(p);
+    let ate_on = p.eat_contextual_kw(T![on]);
+    if !p.at(IDENT) {
+        if ate_on {
+            p.error("expected transition event name");
+            m.complete(p, MACHINE_TRANSITION);
+        } else {
+            m.abandon(p);
+            p.err_and_bump("expected state transition");
+        }
+        return;
+    }
+    name(p);
+    if p.at(T!['(']) {
+        token_tree(p);
+    }
+    if p.eat(T![if]) {
+        p.in_full(expressions::expr_no_struct);
+    }
+    if !p.eat(T![=>]) && !p.eat(T![->]) {
+        p.error("expected `=>` or `->` in state transition");
+    }
+    if p.at(IDENT) {
+        name_ref(p);
+    } else {
+        p.error("expected target state name");
+    }
+    if p.at(T!['{']) {
+        p.in_full(expressions::block_expr);
+    }
+    let _ = p.eat(T![,]) || p.eat(T![;]);
+    m.complete(p, MACHINE_TRANSITION);
 }
 
 fn at_using_clause<S: Sink>(p: &Parser<'_, S>) -> bool {

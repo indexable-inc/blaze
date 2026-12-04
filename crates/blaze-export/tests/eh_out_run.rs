@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
 use blaze_code::unwind::{self, Action, Frame, Row};
 use blaze_export::{
-    Data, DataPlace, Entry, Function, Function02, Panic, Platform, ProgramIn, ProgramIn02, Tier, TlsRuntime, export, export_optimized, v1_to_v2,
+    Data, DataPlace, Entry, Function, Panic, Platform, ProgramIn, RecordFunction, RecordsProgramIn,
+    Tier, TlsRuntime, export, export_records, v1_to_v2,
 };
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, read};
@@ -553,18 +554,18 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
     let code_v1 = run_exported(&file_v1[..], "rust-tls-v1");
     assert_eq!(code_v1, Some(42), "v1 exported TLS program ended with {code_v1:?}");
 
-    // Also run the exact same program exported via `export_optimized` (`bzcode02`)!
+    // Also run the exact same program exported directly via `export_records` (`bzcode10`)!
     let mut converted: AVec<'_, AVec<'static, u8>> = Vec::with_capacity_in(6, alloc);
     for (_, bytes) in v1_pairs {
         let mut out = Vec::new_in(alloc);
         v1_to_v2(CodeView::read(bytes).unwrap(), &TlsTestDeclares, &mut out, alloc).unwrap();
         converted.push(out);
     }
-    let mut funcs_v2: AVec<'_, Function02<'_>> = Vec::with_capacity_in(6, alloc);
+    let mut funcs_v2: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(6, alloc);
     for (k, (symbol, _)) in v1_pairs.iter().enumerate() {
-        funcs_v2.push(Function02 { symbol: *symbol, record: read(&converted[k]).unwrap(), tier: Tier::Fast });
+        funcs_v2.push(RecordFunction { symbol: *symbol, record: read(&converted[k]).unwrap(), tier: Tier::Fast });
     }
-    let prog_v2 = ProgramIn02 {
+    let prog_v2 = RecordsProgramIn {
         name: "rust-tls-run",
         functions: &funcs_v2,
         data: &data,
@@ -573,9 +574,16 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
         personality: None,
         tls,
         profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
     };
     let mut file_v2 = Vec::new_in(alloc);
-    export_optimized(&prog_v2, Platform::MacosArm64, &mut file_v2, alloc).unwrap();
+    export_records(&prog_v2, Platform::MacosArm64, &mut file_v2, alloc).unwrap();
+    assert_eq!(file_v1.as_slice(), file_v2.as_slice(), "export and export_records must match byte-for-byte");
     let code_v2 = run_exported(&file_v2[..], "rust-tls-v2");
     assert_eq!(code_v2, Some(42), "v2 exported TLS program ended with {code_v2:?}");
 }

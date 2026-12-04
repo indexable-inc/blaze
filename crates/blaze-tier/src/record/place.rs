@@ -42,10 +42,9 @@ pub fn place(
 /// `relro` (the write view's bytes at `at.code` and `at.relro`), fills each source-position
 /// slot with its answer in `values` (one little-endian `u32` per slot, in the view's slot order:
 /// the parent's, blaze-cli run_parent.rs `position_values`), completes every relocation by its
-/// kind against the run's words, and fills every relro word. Each part's address must honour
-/// the record's alignment (`code_align`, `relro_align`). Deterministic: the same record, `at`,
-/// `values` and answers of `words` give the same bytes. x86-64's kinds (`Pc32`, `GotPc32`) are
-/// refused by name: this is the arm64 placer.
+/// kind against the run's words (both ARM64 and x86-64 `Pc32`/`GotPc32`), and fills every relro
+/// word. Each part's address must honour the record's alignment (`code_align`, `relro_align`).
+/// Deterministic: the same record, `at`, `values` and answers of `words` give the same bytes.
 pub fn place_resolved(
     view: &RecordView<'_>,
     symbol: Symbol,
@@ -130,12 +129,46 @@ pub fn place_resolved(
                 let start = r.at as usize;
                 relro[start..start + 8].copy_from_slice(&value.to_le_bytes());
             }
-            RelocKind::Pc32 | RelocKind::GotPc32 => {
-                return Err(PlaceError::Site(ImageError::NotInstruction {
-                    symbol,
-                    at: off,
-                    want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; the arm64 placer refuses them)",
-                }));
+            RelocKind::Pc32 => {
+                let base = match r.target {
+                    OWN_CODE => at.code,
+                    OWN_RELRO => at.relro,
+                    index => words.value(view.target(usize::try_from(index).unwrap_or(usize::MAX)))?,
+                };
+                let disp = x64_disp32(pc, base, r.addend, off, symbol, "x86-64 pc32 (±2 GiB)")?;
+                write32(code, off, disp);
+            }
+            RelocKind::GotPc32 => {
+                let at_idx = usize::try_from(r.at).unwrap_or(usize::MAX);
+                let is_call = if at_idx >= 2 && matches!(code.get(at_idx - 2..at_idx), Some([0xFF, 0x15] | [0xFF, 0x25])) {
+                    true
+                } else if at_idx >= 3
+                    && code.get(at_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
+                    && code.get(at_idx - 2) == Some(&0x8B)
+                    && code.get(at_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
+                {
+                    false
+                } else {
+                    return Err(PlaceError::Site(ImageError::NotInstruction {
+                        symbol,
+                        at: off,
+                        want: "x86-64 GOT call/jmp (FF 15 / FF 25) or mov r64, [rip+disp32] (48/4C 8B)",
+                    }));
+                };
+                let target = view.target(usize::try_from(r.target).unwrap_or(usize::MAX));
+                if target.space == Space::Tls && is_call {
+                    return Err(PlaceError::Site(ImageError::NotInstruction {
+                        symbol,
+                        at: off,
+                        want: "mov r64, [rip+disp32] (a thread-local cannot be called)",
+                    }));
+                }
+                let word = words.word(target, is_call)?;
+                if word % 8 != 0 {
+                    return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
+                }
+                let disp = x64_disp32(pc, word, r.addend, off, symbol, "x86-64 gotpc32 (±2 GiB)")?;
+                write32(code, off, disp);
             }
         }
     }
@@ -157,6 +190,22 @@ pub fn place_resolved(
         relro[start..start + 8].copy_from_slice(&filled.to_le_bytes());
     }
     Ok(())
+}
+
+/// Computes an x86-64 32-bit RIP-relative displacement `to + addend - pc` (ELF `S + A - P`
+/// convention, where `addend == -4` gives `to - (pc + 4)`), refusing displacements past ±2 GiB.
+fn x64_disp32(
+    pc: u64,
+    to: u64,
+    addend: i64,
+    off: u64,
+    symbol: Symbol,
+    what: &'static str,
+) -> Result<u32, PlaceError> {
+    let delta = i128::from(to) + i128::from(addend) - i128::from(pc);
+    i32::try_from(delta)
+        .map(i32::cast_unsigned)
+        .map_err(|_| PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what }))
 }
 
 /// The address an address relocation names, its addend added: the record's own code or relro

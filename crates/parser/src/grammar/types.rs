@@ -42,6 +42,69 @@ pub(super) fn type_no_bounds<S: Sink>(p: &mut Parser<'_, S>) {
     type_or_union(p, false);
 }
 
+/// Parses a type optionally followed by an inline refinement predicate (`T where <expr>`)
+/// in unambiguous delimited positions (struct/tuple fields, parenthesized/tuple types).
+pub(super) fn type_maybe_refined<S: Sink>(p: &mut Parser<'_, S>) {
+    let m = p.start();
+    type_(p);
+    if p.at(T![where]) {
+        p.bump(T![where]);
+        p.in_full(expressions::expr_no_struct);
+        m.complete(p, REFINED_TYPE);
+    } else {
+        m.abandon(p);
+    }
+}
+
+/// Whether a contextual `pure` token starts a `pure fn(...)` pointer type.
+fn is_fn_ptr_after_pure<S: Sink>(p: &Parser<'_, S>) -> bool {
+    match p.nth(1) {
+        T![fn] => true,
+        T![unsafe] => matches!(p.nth(2), T![fn] | T![extern]),
+        T![extern] => p.nth(2) == T![fn] || (p.nth(2) == STRING && p.nth(3) == T![fn]),
+        _ => false,
+    }
+}
+
+/// Optional Blaze 2040 effect row (`! {Alloc, Fs, Net, Panic}`, `! {Alloc | E}`, `! {}`, or `! E`)
+/// on a `fn` item or `fn(...)` pointer type.
+pub(super) fn opt_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    if !p.at(T![!]) || p.at(T![!=]) || !(p.nth_at(1, T!['{']) || p.nth_at(1, IDENT)) {
+        return false;
+    }
+    let m = p.start();
+    p.bump(T![!]);
+    p.in_full(|p| {
+        if p.eat(T!['{']) {
+            while !p.at(EOF) && !p.at(T!['}']) {
+                if p.eat(T![|]) || p.eat(T![..]) {
+                    if p.at(IDENT) {
+                        name_ref(p);
+                    } else {
+                        p.error("expected effect row variable");
+                    }
+                    let _ = p.eat(T![,]);
+                    continue;
+                }
+                if p.at(IDENT) {
+                    name_ref(p);
+                } else {
+                    p.err_and_bump("expected effect name");
+                    continue;
+                }
+                if !p.at(T!['}']) && !p.at(T![|]) && !p.expect(T![,]) {
+                    break;
+                }
+            }
+            p.expect(T!['}']);
+        } else if p.at(IDENT) {
+            name_ref(p);
+        }
+    });
+    m.complete(p, EFFECT_ROW);
+    true
+}
+
 /// A type, or under `#![blaze::error_unions]` an error union `A | B | C`.
 /// Without the extension, or where Rust lets a `|` follow a type (a closure's parameters, after
 /// `as`: [`Parser::with_unions`]), this is the type alone and the parse is Rust's.
@@ -121,6 +184,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
         T![_] => infer_type(p),
         T![unsafe] if p.nth_at(1, T![<]) => unsafe_binder_type(p),
         T![fn] | T![unsafe] | T![extern] => fn_ptr_type(p),
+        IDENT if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) => fn_ptr_type(p),
         T![for] => for_type(p, allow_bounds),
         T![impl] => impl_trait_type(p),
         T![dyn] => dyn_trait_type(p),
@@ -247,7 +311,7 @@ fn paren_or_tuple_type<S: Sink>(p: &mut Parser<'_, S>) {
     p.with_unions(true, |p| {
         while !p.at(EOF) && !p.at(T![')']) {
             n_types += 1;
-            type_(p);
+            type_maybe_refined(p);
             if p.eat(T![,]) {
                 trailing_comma = true;
             } else {
@@ -366,6 +430,9 @@ fn ref_type<S: Sink>(p: &mut Parser<'_, S>) {
             p.bump_remap(T![out]);
         }
     }
+    if params::at_prefix_view_type(p) {
+        params::field_view_braces(p);
+    }
     type_no_bounds(p);
     if p.at(T![.]) && p.nth_at(1, T!['{']) {
         params::field_view(p);
@@ -389,7 +456,13 @@ fn infer_type<S: Sink>(p: &mut Parser<'_, S>) {
 // type D = extern "C" fn ( u8 , ... ) -> u8;
 fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
+    if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) {
+        p.bump_remap(T![pure]);
+    }
     p.eat(T![unsafe]);
+    if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) {
+        p.bump_remap(T![pure]);
+    }
     if p.at(T![extern]) {
         abi(p);
     }
@@ -408,6 +481,7 @@ fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
     // test fn_pointer_type_with_ret
     // type F = fn() -> ();
     opt_ret_type(p);
+    opt_effect_row(p);
     m.complete(p, FN_PTR_TYPE);
 }
 
@@ -458,6 +532,7 @@ pub(super) fn for_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
             p.error("expected a function pointer or path");
         }
         T![fn] | T![unsafe] | T![extern] => {}
+        IDENT if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) => {}
         // OK: legacy trait object format
         _ if paths::is_use_path_start(p) => {}
         _ => {
@@ -547,7 +622,7 @@ fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
 
     paths::type_path(p);
 
-    let kind = if p.at(T![!]) && !p.at(T![!=]) {
+    let kind = if p.at(T![!]) && !p.at(T![!=]) && !p.at_ret_effect_bang() {
         items::macro_call_after_excl(p);
         m.complete(p, MACRO_CALL);
         MACRO_TYPE

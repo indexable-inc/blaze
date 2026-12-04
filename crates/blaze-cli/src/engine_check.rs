@@ -8117,10 +8117,14 @@ fn lines_of<'a, 'f>(
     stack_probe::at("lines_of");
     let mut entered_now: SSet<'_, Name> = SSet::new_in(alloc);
     let mut units_or_scope_entered = false;
+    let mut semantic_entered = false;
     for one in finished.causes.iter() {
         entered_now.insert(one.name);
         if matches!(one.name.kind, Kind::Units | Kind::UnitGraph | Kind::CrateScope) {
             units_or_scope_entered = true;
+            semantic_entered = true;
+        } else if matches!(one.name.kind, Kind::Signature | Kind::BodyCheck) {
+            semantic_entered = true;
         }
     }
     // Standing `Kind::BodyCheck` rows only need a `VIEW` header refresh when target/module reach
@@ -8156,7 +8160,7 @@ fn lines_of<'a, 'f>(
                             lines.keep_split(*name, block, false).map_err(EngineCheckError::Lines)?;
                         }
                         blaze_drive::Kind::Units => {
-                            lines.keep_split_rule(*name, block, crate::unused_deps::UNUSED_DEPENDENCY, false).map_err(EngineCheckError::Lines)?;
+                            lines.keep_split_rule(*name, block, crate::unused_deps::is_unused_dep_rule, false).map_err(EngineCheckError::Lines)?;
                         }
                         blaze_drive::Kind::BodyCheck if refresh_standing_view => {
                             let file = finished.answer.row_facts(*name).map_err(EngineError::from)?.map(|row| row.file);
@@ -8292,26 +8296,37 @@ fn lines_of<'a, 'f>(
     // Unused-dependency warnings (unused_deps.rs): computed fresh on the Phases path where `laid`
     // holds every member's manifest metadata (hitting the per-file `BUD1` CAS cache for unchanged
     // files), and carried forward from the last lines record on the Ready path (zero extra
-    // manifest I/O on body-only edits).
+    // Unused-dependency semantic analysis: runs when layout ran (`laid.is_some()`) OR whenever
+    // any semantic task (`Units`/`UnitGraph`/`CrateScope`/`Signature`/`BodyCheck`) entered
+    // (reading `BMD1` from the store on Ready/standing-layout edits with zero manifest I/O).
+    // On pure no-op cache hits (`laid.is_none() && !semantic_entered`), carry standing findings
+    // from `last_lines` in O(1).
     let mut unused_dep_keys: SVec<'a, blaze_drive::Key> = SVec::new_in(alloc);
-    match laid {
-        Some(laid) => {
-            let mut skipped_roots: Vec<&str, &Frame> = Vec::with_capacity_in(skipped.targets.len(), frame);
-            for target in skipped.targets.iter() {
-                if let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&target.root))
-                    && let Some(one) = outlined.get(at)
-                    && let Ok(path) = core::str::from_utf8(&one.path)
-                {
-                    skipped_roots.push(path);
-                }
+    let mut carry_standing_unused = false;
+    if laid.is_some() || semantic_entered || last_lines.is_none() {
+        let mut skipped_roots: Vec<&str, &Frame> = Vec::with_capacity_in(skipped.targets.len(), frame);
+        for target in skipped.targets.iter() {
+            if let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&target.root))
+                && let Some(one) = outlined.get(at)
+                && let Ok(path) = core::str::from_utf8(&one.path)
+            {
+                skipped_roots.push(path);
             }
-            crate::unused_deps::collect(cx, root, store, laid, names, finished, outlined, rows, &skipped_roots, &mut lines, &mut unused_dep_keys, frame)?;
         }
-        None => {
-            if let Some(last) = last_lines {
-                for &(name, block) in last.blocks_of(blaze_drive::Kind::Units) {
-                    lines.keep_split_rule(name, block, crate::unused_deps::UNUSED_DEPENDENCY, true).map_err(EngineCheckError::Lines)?;
-                }
+        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, outlined, &skipped_roots, &mut lines, &mut unused_dep_keys, frame)?;
+        if !ran {
+            carry_standing_unused = true;
+        }
+    } else {
+        carry_standing_unused = true;
+    }
+    if carry_standing_unused {
+        if let Ok(Some(units_row)) = finished.answer.row_facts(Name::units()) {
+            unused_dep_keys.push(crate::unused_deps::member_deps_key(units_row.out));
+        }
+        if let Some(last) = last_lines {
+            for &(name, block) in last.blocks_of(blaze_drive::Kind::Units) {
+                lines.keep_split_rule(name, block, crate::unused_deps::is_unused_dep_rule, true).map_err(EngineCheckError::Lines)?;
             }
         }
     }
@@ -12715,6 +12730,7 @@ fn put_phase<'m>(
     // The head listings this phase made (engine_heads.rs `Listings`), put with its records.
     put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, phase.stage)?;
     if phase.stage == Stage::Names && let Some(stage) = rq.names.as_mut() {
+        put_now += stage.put_semantic_deps(cx, &mut *store)?;
         stage.put_finished();
     }
     // The closed dependency heads frozen this phase, put under their keys (lane H9).

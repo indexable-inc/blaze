@@ -485,9 +485,10 @@ fn check_detects_unused_dependency_with_zero_false_positives_and_fixes_it() {
     build_udeps_workspace(&ws, true);
 
     let check = blaze_env(&ws, &home, &["check"], &[], "check");
+    assert_eq!(check.status, Some(1), "unused dependency must be denied by default (exit 1):\n{}", check.all());
     assert!(
-        check.out.contains("warning[unused-dependency]") && check.out.contains("app/Cargo.toml:") && check.out.contains("`ghost`"),
-        "expected unused-dependency warning for `ghost` at app/Cargo.toml:\n{}",
+        check.out.contains("error[unused-dependency]") && check.out.contains("app/Cargo.toml:") && check.out.contains("`ghost`"),
+        "expected unused-dependency error for `ghost` at app/Cargo.toml:\n{}",
         check.all()
     );
     for allowed in ["used_use", "used_path", "used_mac", "used_ext", "opt_dep", "native-sys"] {
@@ -499,9 +500,10 @@ fn check_detects_unused_dependency_with_zero_false_positives_and_fixes_it() {
     }
 
     let fixed = blaze_env(&ws, &home, &["check", "--fix", "all"], &[], "fix");
+    assert_eq!(fixed.status, Some(0), "after `--fix all`, check must pass (exit 0):\n{}", fixed.all());
     assert!(
         !fixed.out.contains("unused-dependency"),
-        "after `--fix all`, no unused-dependency warning should remain:\n{}",
+        "after `--fix all`, no unused-dependency diagnostic should remain:\n{}",
         fixed.all()
     );
     let manifest_after = read_text(&ws.join("app/Cargo.toml"));
@@ -593,8 +595,8 @@ fn blaze_ci_passes_on_clean_fails_on_errors_and_unused_deps_and_emits_github_and
     assert!(gh.out.contains("::endgroup::"), "missing ::endgroup:::\n{}", gh.all());
     assert!(gh.out.contains("::error file=app/src/lib.rs,line=6,col="), "missing ::error annotation:\n{}", gh.all());
     assert!(
-        gh.out.contains("::warning file=app/Cargo.toml,line=") && gh.out.contains("title=unused-dependency::"),
-        "missing ::warning annotation for unused-dependency:\n{}",
+        gh.out.contains("::error file=app/Cargo.toml,line=") && gh.out.contains("title=unused-dependency::"),
+        "missing ::error annotation for unused-dependency:\n{}",
         gh.all()
     );
     let gh_btab = read_text(&gh_ws.join(".blaze/ci/todo.btab"));
@@ -639,6 +641,171 @@ fn blaze_ci_passes_on_clean_fails_on_errors_and_unused_deps_and_emits_github_and
             ran.all()
         );
     }
+
+    cleanup(&base);
+}
+
+#[test]
+fn check_unused_deps_zero_false_positives_aliases_traits_macros_runtime() {
+    let base = fresh_home("unused_deps_semantic_fp", true);
+    let home = base.join("home");
+    let ws = base.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"my-bstd\", \"orig-pkg\", \"trait_dep\", \"used_mac\", \"used_ext\", \"native-sys\", \"rt_provider\", \"dev_only\", \"dead_build\", \"ghost\"]\nresolver = \"2\"\n",
+    );
+    write(&ws.join("my-bstd/Cargo.toml"), "[package]\nname = \"my-bstd\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"bstd\"\n");
+    write(&ws.join("my-bstd/src/lib.rs"), "#![no_std]\npub fn magic() -> u32 { 10 }\n");
+    write(&ws.join("orig-pkg/Cargo.toml"), "[package]\nname = \"orig-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("orig-pkg/src/lib.rs"), "#![no_std]\npub fn ping() -> u32 { 20 }\n");
+    write(&ws.join("trait_dep/Cargo.toml"), "[package]\nname = \"trait_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("trait_dep/src/lib.rs"), "#![no_std]\npub trait Ext { fn ext_inc(self) -> u32; }\nimpl Ext for u32 { fn ext_inc(self) -> u32 { self + 1 } }\n");
+    write(&ws.join("used_mac/Cargo.toml"), "[package]\nname = \"used_mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("used_mac/src/lib.rs"), "#![no_std]\n#[macro_export]\nmacro_rules! emit { () => { 3u32 }; }\n");
+    write(&ws.join("used_ext/Cargo.toml"), "[package]\nname = \"used_ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("used_ext/src/lib.rs"), "#![no_std]\npub fn init() {}\n");
+    write(&ws.join("native-sys/Cargo.toml"), "[package]\nname = \"native-sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"native\"\n");
+    write(&ws.join("native-sys/src/lib.rs"), "#![no_std]\npub fn link_only() {}\n");
+    write(&ws.join("rt_provider/Cargo.toml"), "[package]\nname = \"rt_provider\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("rt_provider/src/lib.rs"), "#![no_std]\n#[unsafe(no_mangle)]\npub extern \"C\" fn rt_hook() -> u32 { 1 }\n");
+    write(&ws.join("dev_only/Cargo.toml"), "[package]\nname = \"dev_only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("dev_only/src/lib.rs"), "#![no_std]\npub fn dev() -> u32 { 7 }\n");
+    write(&ws.join("dead_build/Cargo.toml"), "[package]\nname = \"dead_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("dead_build/src/lib.rs"), "#![no_std]\npub fn b() -> u32 { 0 }\n");
+    write(&ws.join("ghost/Cargo.toml"), "[package]\nname = \"ghost\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("ghost/src/lib.rs"), "#![no_std]\npub fn unused() -> u32 { 99 }\n");
+
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmy-bstd = { path = \"../my-bstd\" }\naliased_pkg = { package = \"orig-pkg\", path = \"../orig-pkg\" }\ntrait_dep = { path = \"../trait_dep\" }\nused_mac = { path = \"../used_mac\" }\nused_ext = { path = \"../used_ext\" }\nnative-sys = { path = \"../native-sys\" }\nrt_provider = { path = \"../rt_provider\" }\nghost = { path = \"../ghost\" }\n\n[dev-dependencies]\ndev_only = { path = \"../dev_only\" }\n\n[build-dependencies]\ndead_build = { path = \"../dead_build\" }\n",
+    );
+    write(
+        &ws.join("app/src/lib.rs"),
+        "#![no_std]\nuse bstd::magic;\nuse trait_dep::Ext as _;\nextern crate used_ext as _;\n\npub fn compute() -> u32 {\n    magic() + aliased_pkg::ping() + 41u32.ext_inc() + used_mac::emit!()\n}\n",
+    );
+
+    let check = blaze_env(&ws, &home, &["check"], &[], "semantic_fp");
+    assert_eq!(check.status, Some(1), "expected deny failure for ghost + dead_build:\n{}", check.all());
+    assert!(
+        check.out.contains("error[unused-dependency]") && check.out.contains("`ghost`"),
+        "expected unused-dependency error for `ghost`:\n{}",
+        check.all()
+    );
+    assert!(
+        check.out.contains("error[unused-dependency]") && check.out.contains("`dead_build`"),
+        "expected unused-dependency error for `dead_build` (no build.rs):\n{}",
+        check.all()
+    );
+    for allowed in ["my-bstd", "aliased_pkg", "orig-pkg", "trait_dep", "used_mac", "used_ext", "native-sys", "rt_provider", "dev_only"] {
+        assert!(
+            !check.out.lines().any(|l| l.contains("unused-dependency") && l.contains(allowed)),
+            "false positive unused-dependency for `{allowed}`:\n{}",
+            check.all()
+        );
+    }
+
+    cleanup(&base);
+}
+
+#[test]
+fn check_unused_deps_zero_false_negatives_shadowing_and_incremental_edits() {
+    let base = fresh_home("unused_deps_semantic_fn", true);
+    let home = base.join("home");
+    let ws = base.join("ws");
+
+    write(&ws.join("Cargo.toml"), "[workspace]\nmembers = [\"app\", \"ghost\", \"toggle_dep\"]\nresolver = \"2\"\n");
+    write(&ws.join("ghost/Cargo.toml"), "[package]\nname = \"ghost\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("ghost/src/lib.rs"), "#![no_std]\npub fn unused() -> u32 { 99 }\n");
+    write(&ws.join("toggle_dep/Cargo.toml"), "[package]\nname = \"toggle_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("toggle_dep/src/lib.rs"), "#![no_std]\npub fn v() -> u32 { 7 }\n");
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nghost = { path = \"../ghost\" }\ntoggle_dep = { path = \"../toggle_dep\" }\n",
+    );
+    write(
+        &ws.join("app/src/lib.rs"),
+        "#![no_std]\n// ghost::comment_only()\n/* ghost::block_comment_only() */\npub const S: &str = \"ghost::string_only\";\n#[cfg(false)]\nuse ghost::unused;\nmod ghost { pub fn local_shadow() -> u32 { 5 } }\npub fn compute() -> u32 { ghost::local_shadow() + toggle_dep::v() }\n",
+    );
+
+    let r1 = blaze_env(&ws, &home, &["check"], &[], "fn_shadow");
+    assert_eq!(r1.status, Some(1), "shadowed/comment/string/cfg(false) ghost must still be denied:\n{}", r1.all());
+    assert!(r1.out.contains("error[unused-dependency]") && r1.out.contains("`ghost`"), "missing error for ghost:\n{}", r1.all());
+    assert!(!r1.out.lines().any(|l| l.contains("unused-dependency") && l.contains("toggle_dep")), "toggle_dep is used:\n{}", r1.all());
+
+    // Body-only incremental edit (Cargo.toml untouched): remove `toggle_dep::v()` -> toggle_dep must now be denied!
+    write(
+        &ws.join("app/src/lib.rs"),
+        "#![no_std]\nmod ghost { pub fn local_shadow() -> u32 { 5 } }\npub fn compute() -> u32 { ghost::local_shadow() }\n",
+    );
+    let r2 = blaze_env(&ws, &home, &["check"], &[], "fn_body_remove");
+    assert_eq!(r2.status, Some(1), "removing last body ref must deny toggle_dep:\n{}", r2.all());
+    assert!(
+        r2.out.lines().any(|l| l.contains("error[unused-dependency]") && l.contains("`toggle_dep`")),
+        "expected error[unused-dependency] for toggle_dep after body-only edit:\n{}",
+        r2.all()
+    );
+
+    // Body-only incremental edit: restore `toggle_dep::v()` -> toggle_dep error must clear immediately!
+    write(
+        &ws.join("app/src/lib.rs"),
+        "#![no_std]\nmod ghost { pub fn local_shadow() -> u32 { 5 } }\npub fn compute() -> u32 { ghost::local_shadow() + toggle_dep::v() }\n",
+    );
+    let r3 = blaze_env(&ws, &home, &["check"], &[], "fn_body_restore");
+    assert!(
+        !r3.out.lines().any(|l| l.contains("unused-dependency") && l.contains("toggle_dep")),
+        "restoring toggle_dep::v() must clear unused-dependency for toggle_dep:\n{}",
+        r3.all()
+    );
+
+    cleanup(&base);
+}
+
+#[test]
+fn check_unused_deps_respects_allow_and_warn_overrides() {
+    let base = fresh_home("unused_deps_overrides", true);
+    let home = base.join("home");
+    let ws = base.join("ws");
+
+    write(&ws.join("Cargo.toml"), "[workspace]\nmembers = [\"app\", \"ghost\"]\nresolver = \"2\"\n");
+    write(&ws.join("ghost/Cargo.toml"), "[package]\nname = \"ghost\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write(&ws.join("ghost/src/lib.rs"), "#![no_std]\npub fn unused() -> u32 { 99 }\n");
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nghost = { path = \"../ghost\" }\n",
+    );
+
+    // 1. `#![allow(unused_dependencies)]` -> exit 0, zero unused-dependency diagnostics.
+    write(&ws.join("app/src/lib.rs"), "#![no_std]\n#![allow(unused_dependencies)]\npub fn f() -> u32 { 1 }\n");
+    let a1 = blaze_env(&ws, &home, &["check"], &[], "allow_unused_deps");
+    assert_eq!(a1.status, Some(0), "#![allow(unused_dependencies)] must exit 0:\n{}", a1.all());
+    assert!(!a1.out.contains("unused-dependency"), "must emit no unused-dependency:\n{}", a1.all());
+
+    // 2. `#![allow(blaze::unused_dependency)]` -> exit 0, zero diagnostics.
+    write(&ws.join("app/src/lib.rs"), "#![no_std]\n#![allow(blaze::unused_dependency)]\npub fn f() -> u32 { 1 }\n");
+    let a2 = blaze_env(&ws, &home, &["check"], &[], "allow_blaze_lint");
+    assert_eq!(a2.status, Some(0), "#![allow(blaze::unused_dependency)] must exit 0:\n{}", a2.all());
+    assert!(!a2.out.contains("unused-dependency"), "must emit no unused-dependency:\n{}", a2.all());
+
+    // 3. `#![warn(unused_dependencies)]` -> exit 0, emits `warning[unused-dependency]`.
+    write(&ws.join("app/src/lib.rs"), "#![no_std]\n#![warn(unused_dependencies)]\npub fn f() -> u32 { 1 }\n");
+    let w1 = blaze_env(&ws, &home, &["check"], &[], "warn_unused_deps");
+    assert_eq!(w1.status, Some(0), "#![warn(unused_dependencies)] must exit 0:\n{}", w1.all());
+    assert!(
+        w1.out.contains("warning[unused-dependency]") && w1.out.contains("`ghost`"),
+        "expected warning[unused-dependency] for ghost:\n{}",
+        w1.all()
+    );
+
+    // 4. `[lints.rust] unused_crate_dependencies = "allow"` -> exit 0, zero diagnostics.
+    write(&ws.join("app/src/lib.rs"), "#![no_std]\npub fn f() -> u32 { 1 }\n");
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nghost = { path = \"../ghost\" }\n\n[lints.rust]\nunused_crate_dependencies = \"allow\"\n",
+    );
+    let m1 = blaze_env(&ws, &home, &["check"], &[], "manifest_allow");
+    assert_eq!(m1.status, Some(0), "[lints.rust] allow must exit 0:\n{}", m1.all());
+    assert!(!m1.out.contains("unused-dependency"), "must emit no unused-dependency:\n{}", m1.all());
 
     cleanup(&base);
 }

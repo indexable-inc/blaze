@@ -169,7 +169,7 @@ pub(crate) fn record_field_list<S: Sink>(p: &mut Parser<'_, S>) {
         if p.at(IDENT) {
             name(p);
             p.expect(T![:]);
-            types::type_(p);
+            types::type_maybe_refined(p);
             // test record_field_default_values
             // struct S { f: f32 = 0.0 }
             if p.eat(T![=]) {
@@ -235,7 +235,7 @@ fn tuple_field_list<S: Sink>(p: &mut Parser<'_, S>) {
                 }
                 return false;
             }
-            types::type_(p);
+            types::type_maybe_refined(p);
             m.complete(p, TUPLE_FIELD);
             true
         },

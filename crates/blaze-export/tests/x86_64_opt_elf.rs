@@ -3,12 +3,15 @@
 //! -> `blaze_emit::opt::Optimizer::for_export()` (`Machine { arch: Arch::X86_64, os: Os::Linux }`)
 //! -> `blaze_emit::opt::Optimizer::standalone()` (proving `GotPc32` `GOTPCRELX` relaxation)
 //! -> `blaze_tier::record::{declare, seal, encode, read}` (`RelocKind::Pc32` / `GotPc32`, `addend = -4`)
-//! -> `blaze_export::export_optimized(..., Platform::LinuxX86_64, ...)`
+//! -> `blaze_export::export_records_par(..., Platform::LinuxX86_64, ...)`
 //! -> `blaze_export::check::elf_x86_64` structural verification + determinism.
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_emit::opt::Optimizer;
-use blaze_export::{Entry, Function02, Panic, Platform, ProgramIn02, Tier as ExportTier, check, elf, export_optimized};
+use blaze_export::{
+    Entry, Panic, Platform, RecordFunction, RecordsProgramIn, SequentialExportRunner,
+    Tier as ExportTier, check, elf, export_records_par,
+};
 use blaze_lir::builder::{Builder, Full, Param, Variadic};
 use blaze_lir::flags::Flags;
 use blaze_lir::func::{BlockKind, Conv, RefKind};
@@ -124,11 +127,11 @@ fn x86_64_lir_optimizer_to_elf64_export_end_to_end() {
         encode(&seal(emitted_main).expect("seal main"), &mut main_bytes);
 
         let funcs = [
-            Function02 { symbol: main_sym, record: read(&main_bytes).expect("read main"), tier: ExportTier::Optimized },
-            Function02 { symbol: add_sym, record: read(&add_bytes).expect("read add_one"), tier: ExportTier::Optimized },
+            RecordFunction { symbol: main_sym, record: read(&main_bytes).expect("read main"), tier: ExportTier::Optimized },
+            RecordFunction { symbol: add_sym, record: read(&add_bytes).expect("read add_one"), tier: ExportTier::Optimized },
         ];
         let funcs_rev = [funcs[1], funcs[0]];
-        let prog = ProgramIn02 {
+        let prog = RecordsProgramIn {
             name: "hello_x64",
             functions: &funcs,
             data: &[],
@@ -137,15 +140,21 @@ fn x86_64_lir_optimizer_to_elf64_export_end_to_end() {
             personality: None,
             tls: None,
             profile: None,
+            natives: None,
+            exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &[],
+            producer: None,
         };
-        let prog_rev = ProgramIn02 { functions: &funcs_rev, ..prog };
+        let prog_rev = RecordsProgramIn { functions: &funcs_rev, ..prog };
 
         let mut elf_a = Vec::new_in(alloc);
         let mut elf_b = Vec::new_in(alloc);
         let mut elf_c = Vec::new_in(alloc);
-        let summary = export_optimized(&prog, Platform::LinuxX86_64, &mut elf_a, alloc).expect("export x86-64 ELF64");
-        export_optimized(&prog, Platform::LinuxX86_64, &mut elf_b, alloc).expect("repeat export x86-64 ELF64");
-        export_optimized(&prog_rev, Platform::LinuxX86_64, &mut elf_c, alloc).expect("reversed export x86-64 ELF64");
+        let (summary, _) = export_records_par(&prog, Platform::LinuxX86_64, &mut elf_a, alloc, &SequentialExportRunner).expect("export x86-64 ELF64");
+        export_records_par(&prog, Platform::LinuxX86_64, &mut elf_b, alloc, &SequentialExportRunner).expect("repeat export x86-64 ELF64");
+        export_records_par(&prog_rev, Platform::LinuxX86_64, &mut elf_c, alloc, &SequentialExportRunner).expect("reversed export x86-64 ELF64");
 
         assert_eq!(elf_a.as_slice(), elf_b.as_slice(), "{mode}: x86-64 ELF64 export must be deterministic");
         assert_eq!(elf_a.as_slice(), elf_c.as_slice(), "{mode}: x86-64 ELF64 export must be order-independent");

@@ -703,6 +703,7 @@ fn failed_scope(words: String, kept: blaze_own::SharedAlloc<'static>) -> Resolut
             module_missing: blaze_own::Vec::new_in(kept),
             test_marks: blaze_own::Vec::new_in(Global),
             expansions: crate::work::Extras::none(),
+            used_dep_prefixes: None,
         },
         ok: false,
         unresolved: 0,
@@ -1087,6 +1088,15 @@ fn resolve_single_pass(
         Some(blaze_scope::waits_on::FailedDep { called: Some(*called), name, key })
     }));
     let has_surface = !texts.read.borrow().is_empty() || !texts.unread.borrow().is_empty();
+    let used_dep_prefixes = match (job.member, &done) {
+        (true, Ok(done)) => {
+            let prefixes = done.used_dep_prefixes(alloc);
+            let mut owned = blaze_own::Vec::with_capacity_in(prefixes.len(), Global);
+            owned.extend_from_slice(&prefixes);
+            Some(owned)
+        }
+        _ => None,
+    };
     let (out, payload, findings, failed, ok, unresolved, test_marks, expansions) = match done {
         Ok(done) => match scope_record(&cx, job.workers, &done, crate_name, job.member, has_surface, &blaze_scope::waits_on::WaitsOn::of(done.names, &failed_deps, alloc), metered, job.kept) {
             Ok(record) => {
@@ -1172,7 +1182,7 @@ fn resolve_single_pass(
         None => crate::work::failed_out(),
     };
     SinglePass::Done(Resolution::Made {
-        resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, failed_calls, module_missing, test_marks, expansions },
+        resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, failed_calls, module_missing, test_marks, expansions, used_dep_prefixes: if ok { used_dep_prefixes } else { None } },
         ok,
         unresolved,
         oracle,
@@ -1416,6 +1426,7 @@ mod tests {
             module_missing: blaze_own::Vec::new_in(blaze_own::testing::heap().shared()),
             test_marks: blaze_own::Vec::new_in(Global),
             expansions: crate::work::Extras::none(),
+            used_dep_prefixes: None,
         };
         let frame = Frame::with_reserve(FRAME, Tag::Other).expect("a test frame");
         assert!(LEN > frame.reserved(), "the payload ({LEN} bytes) is larger than the frame ({} bytes)", frame.reserved());

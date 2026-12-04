@@ -1872,3 +1872,297 @@ fn view_types_lower_on_self_and_ref_types() {
     let vcy = v2.view_clause(vy.expect("y view")).expect("clause");
     assert!(vcy.exclude);
 }
+
+#[test]
+fn lang_2040_f1_pure_and_effect_rows_lower_and_roundtrip() {
+    use crate::columns::head;
+    use crate::machine::sig;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let s1 = signature("pub pure fn add(a: u32, b: u32) -> u32 { a + b }");
+    let v1 = s1.view();
+    assert!(v1.diags.is_empty() && v1.unhandled.is_empty(), "{}", dump_of(&s1));
+    assert_ne!(v1.head[head::FLAGS] & sig::PURE, 0);
+    assert!(v1.fn_effect_row().expect("eff").is_none());
+
+    let src2 = "fn read_file(p: &str) -> Vec<u8> ! {Alloc, Fs, Net, Panic} { Vec::new() }";
+    let s2 = signature(src2);
+    let buf2 = s2.to_record(alloc);
+    let v2 = crate::open(&buf2, src2).expect("open");
+    assert!(v2.diags.is_empty() && v2.unhandled.is_empty(), "{}", dump_of(&s2));
+    assert_eq!(v2.head[head::FLAGS] & sig::PURE, 0);
+    let er2 = v2.fn_effect_row().expect("eff").expect("has effect row");
+    assert!(!er2.is_var);
+    let entries2 = v2.rows(er2.entries).expect("entries");
+    assert_eq!(entries2.len(), 4);
+    let names2: std::vec::Vec<(&str, EffectEntryKind)> = entries2
+        .iter()
+        .map(|&n| {
+            let e = v2.effect_entry(n).expect("entry");
+            (v2.name_text(e.name).expect("name"), e.kind)
+        })
+        .collect();
+    assert_eq!(
+        names2,
+        std::vec![
+            ("Alloc", EffectEntryKind::Concrete),
+            ("Fs", EffectEntryKind::Concrete),
+            ("Net", EffectEntryKind::Concrete),
+            ("Panic", EffectEntryKind::Concrete),
+        ]
+    );
+
+    let src3 = "fn map<E>(f: pure fn(u32) -> u32 ! E) -> u32 ! {Alloc | E} { f(1) }";
+    let s3 = signature(src3);
+    let buf3 = s3.to_record(alloc);
+    let v3 = crate::open(&buf3, src3).expect("open");
+    assert!(v3.diags.is_empty() && v3.unhandled.is_empty(), "{}", dump_of(&s3));
+    let er3 = v3.fn_effect_row().expect("eff").expect("open row");
+    assert!(!er3.is_var);
+    let rows3 = v3.rows(er3.entries).expect("entries");
+    assert_eq!(rows3.len(), 2);
+    let e30 = v3.effect_entry(rows3[0]).expect("e0");
+    let e31 = v3.effect_entry(rows3[1]).expect("e1");
+    assert_eq!((v3.name_text(e30.name).expect("a"), e30.kind), ("Alloc", EffectEntryKind::Concrete));
+    assert_eq!((v3.name_text(e31.name).expect("e"), e31.kind), ("E", EffectEntryKind::RowVar));
+
+    let p0 = Param::decode(v3.rows(v3.list(head::PARAMS)).expect("params")[0]).expect("p0");
+    let TypeRef::FnPtr { pure, effects, .. } = v3.ty(p0.ty.expect("ty")).expect("fn ptr") else {
+        panic!("expected TypeRef::FnPtr");
+    };
+    assert!(pure);
+    let fp_eff = v3.effect_row(effects.expect("fn ptr eff")).expect("row");
+    assert!(fp_eff.is_var);
+    let fp_entries = v3.rows(fp_eff.entries).expect("entries");
+    assert_eq!(fp_entries.len(), 1);
+    let fe0 = v3.effect_entry(fp_entries[0]).expect("fe0");
+    assert_eq!((v3.name_text(fe0.name).expect("E"), fe0.kind), ("E", EffectEntryKind::RowVar));
+}
+
+#[test]
+fn lang_2040_f2_inline_refinement_types_lower_and_roundtrip() {
+    use crate::columns::head;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let src = "fn get(i: usize where i < len, len: usize) -> (r: u8 where r > 0) { 0 }";
+    let s = signature(src);
+    let buf = s.to_record(alloc);
+    let v = crate::open(&buf, src).expect("open");
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+
+    let params = v.rows(v.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 2);
+    let p0 = Param::decode(params[0]).expect("p0");
+    let TypeRef::Refined { base: p0_base, pred: p0_pred } = v.ty(p0.ty.expect("ty")).expect("p0 ty") else {
+        panic!("expected TypeRef::Refined for param 0, got {:?}", v.ty(p0.ty.unwrap()));
+    };
+    assert!(matches!(v.ty(p0_base), Ok(TypeRef::Path(_))));
+    let rp0 = v.refinement_pred(p0_pred).expect("rp0");
+    assert_eq!(v.text_at(rp0.pred).expect("pred text"), "i < len");
+
+    let ret_ty = TypeId(v.head_opt(head::TY).expect("ret"));
+    let TypeRef::Refined { base: r_base, pred: r_pred } = v.ty(ret_ty).expect("ret ty") else {
+        panic!("expected TypeRef::Refined for return type");
+    };
+    assert!(matches!(v.ty(r_base), Ok(TypeRef::Path(_))));
+    let rpr = v.refinement_pred(r_pred).expect("rpr");
+    assert_eq!(v.text_at(rpr.pred).expect("ret pred"), "r > 0");
+
+    // Struct field refinement + paren refinement + `T is where expr`.
+    let st_src = "struct Bounded { idx: usize where idx < 100, val: u8 }";
+    let st = signature(st_src);
+    let sv = st.view();
+    assert!(sv.diags.is_empty() && sv.unhandled.is_empty(), "{}", dump_of(&st));
+    let f0 = Field::decode(sv.rows(sv.list(head::FIELDS)).expect("fields")[0]).expect("f0");
+    let TypeRef::Refined { pred: f0_pred, .. } = sv.ty(f0.ty).expect("f0 ty") else {
+        panic!("expected TypeRef::Refined on struct field");
+    };
+    assert_eq!(sv.text_at(sv.refinement_pred(f0_pred).expect("fp").pred).expect("t"), "idx < 100");
+
+    let ta1 = signature("type Pos = (u32 where self > 0);");
+    let tv1 = ta1.view();
+    assert!(tv1.diags.is_empty() && tv1.unhandled.is_empty(), "{}", dump_of(&ta1));
+    let TypeRef::Refined { pred: tp1, .. } = tv1.ty(TypeId(tv1.head_opt(head::TY).expect("ty"))).expect("ty") else {
+        panic!("expected TypeRef::Refined on paren type alias");
+    };
+    assert_eq!(tv1.text_at(tv1.refinement_pred(tp1).expect("p").pred).expect("t"), "self > 0");
+
+    let ta2 = signature("type NonZero = u32 is where self != 0;");
+    let tv2 = ta2.view();
+    assert!(tv2.diags.is_empty() && tv2.unhandled.is_empty(), "{}", dump_of(&ta2));
+    let TypeRef::Refined { pred: tp2, .. } = tv2.ty(TypeId(tv2.head_opt(head::TY).expect("ty"))).expect("ty") else {
+        panic!("expected TypeRef::Refined on `is where` type alias");
+    };
+    assert_eq!(tv2.text_at(tv2.refinement_pred(tp2).expect("p").pred).expect("t"), "self != 0");
+
+    // Generic `where` clause remains completely unaffected.
+    let generic_sig = signature("fn f<T>(x: T) -> T where T: Copy { x }");
+    let gv = generic_sig.view();
+    assert!(gv.diags.is_empty() && gv.unhandled.is_empty(), "{}", dump_of(&generic_sig));
+    assert_eq!(gv.rows(gv.list(head::WHERE)).expect("where").len(), 1);
+    let gp0 = Param::decode(gv.rows(gv.list(head::PARAMS)).expect("params")[0]).expect("gp0");
+    assert!(matches!(gv.ty(gp0.ty.expect("ty")), Ok(TypeRef::Path(_))));
+}
+
+#[test]
+fn lang_2040_f3_prefix_views_lower_identically_to_postfix() {
+    use crate::columns::head;
+
+    let s = signature("fn step<'a>(&mut {pos} self, &{vel} other: &Body, z: &'a mut {pos, vel} Body) {}");
+    let v = s.view();
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+
+    let params = v.rows(v.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 3);
+
+    // 1. `&mut {pos} self`
+    let p0 = Param::decode(params[0]).expect("p0");
+    assert_eq!(p0.self_kind, SelfKind::Ref(Mutbl::Mut));
+    let vc0 = v.view_clause(p0.view.expect("self view")).expect("vc0");
+    assert!(!vc0.exclude);
+    let f0 = v.rows(vc0.fields).expect("f0");
+    assert_eq!(f0.len(), 1);
+    let vf0 = v.view_field(f0[0]).expect("vf0");
+    assert_eq!((v.name_text(vf0.name).expect("pos"), vf0.kind), ("pos", ViewFieldKind::Default));
+
+    // 2. `&{vel} other: &Body` -> `TypeRef::Ref { mutbl: Not, view: Some(..) }`
+    let p1 = Param::decode(params[1]).expect("p1");
+    let TypeRef::Ref { mutbl: m1, view: v1, .. } = v.ty(p1.ty.expect("p1 ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for other");
+    };
+    assert_eq!(m1, Mutbl::Not);
+    let vc1 = v.view_clause(v1.expect("other view")).expect("vc1");
+    let f1 = v.rows(vc1.fields).expect("f1");
+    assert_eq!(f1.len(), 1);
+    assert_eq!(v.name_text(v.view_field(f1[0]).expect("vf1").name).expect("vel"), "vel");
+
+    // 3. `z: &'a mut {pos, vel} Body` -> `TypeRef::Ref { mutbl: Mut, lifetime: Some('a), view: Some(..) }`
+    let p2 = Param::decode(params[2]).expect("p2");
+    let TypeRef::Ref { mutbl: m2, lifetime: l2, view: v2, .. } = v.ty(p2.ty.expect("p2 ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for z");
+    };
+    assert_eq!(m2, Mutbl::Mut);
+    assert_eq!(v.name_text(l2.expect("lifetime")).expect("'a"), "'a");
+    let vc2 = v.view_clause(v2.expect("z view")).expect("vc2");
+    let f2 = v.rows(vc2.fields).expect("f2");
+    assert_eq!(f2.len(), 2);
+    assert_eq!(v.name_text(v.view_field(f2[0]).expect("pos").name).expect("n"), "pos");
+    assert_eq!(v.name_text(v.view_field(f2[1]).expect("vel").name).expect("n"), "vel");
+
+    // 4. Mixed `&{pos, mut vel} self` keeps outer ref immutable.
+    let sm = signature("fn mixed(&{pos, mut vel} self) {}");
+    let vm = sm.view();
+    assert!(vm.diags.is_empty(), "{}", dump_of(&sm));
+    let pm = Param::decode(vm.rows(vm.list(head::PARAMS)).expect("params")[0]).expect("pm");
+    assert_eq!(pm.self_kind, SelfKind::Ref(Mutbl::Not));
+    let vcm = vm.view_clause(pm.view.expect("view")).expect("vcm");
+    let fm = vm.rows(vcm.fields).expect("fm");
+    assert_eq!(vm.view_field(fm[0]).expect("pos").kind, ViewFieldKind::Default);
+    assert_eq!(vm.view_field(fm[1]).expect("vel").kind, ViewFieldKind::Mut);
+}
+
+#[test]
+fn lang_2040_f6_comptime_fns_and_params_lower_and_roundtrip() {
+    use crate::columns::head;
+    use crate::machine::sig;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let src = "pub pure comptime fn layout_of(comptime T: Type, align: usize) -> usize { align }";
+    let s = signature(src);
+    let buf = s.to_record(alloc);
+    let v = crate::open(&buf, src).expect("open");
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+    assert_ne!(v.head[head::FLAGS] & sig::PURE, 0);
+    assert_ne!(v.head[head::FLAGS] & sig::COMPTIME, 0);
+
+    let params = v.rows(v.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 2);
+    let p0 = Param::decode(params[0]).expect("p0");
+    let p1 = Param::decode(params[1]).expect("p1");
+    assert!(p0.flags.is_comptime());
+    assert!(!p1.flags.is_comptime());
+
+    let b = body(src);
+    let bv = b.view();
+    assert!(bv.diags.is_empty() && bv.unhandled.is_empty(), "{}", dump_of(&b));
+    assert_ne!(bv.head[head::FLAGS] & sig::COMPTIME, 0);
+    assert_ne!(bv.head[head::FLAGS] & sig::PURE, 0);
+}
+
+#[test]
+fn lang_2040_f7_machine_item_lowers_and_roundtrips() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = "pub machine Conn { \
+        #[entry] \
+        state Idle { \
+            on Connect => Open, \
+            on Abort => Closed, \
+        } \
+        state Open(fd: u32) { \
+            #[cancel] \
+            on Close if ready => Closed { cleanup(); } \
+            on Send -> Open, \
+        } \
+        state Closed; \
+        fn helper(&self) {} \
+    }";
+    let s = signature(src);
+    let buf = s.to_record(alloc);
+    let v = crate::open(&buf, src).expect("open");
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+
+    let mi = v.machine_item().expect("decode").expect("machine item");
+    assert_eq!(v.name_text(mi.name.expect("name")).expect("t"), "Conn");
+    let states = v.rows(mi.states).expect("states");
+    assert_eq!(states.len(), 3);
+
+    let st0 = v.machine_state(states[0]).expect("st0");
+    assert_eq!(v.name_text(st0.name).expect("Idle"), "Idle");
+    assert!(!st0.is_terminal);
+    assert_eq!(v.rows(st0.attrs).expect("attrs").len(), 1);
+    let tr0 = v.rows(st0.transitions).expect("tr0");
+    assert_eq!(tr0.len(), 2);
+    let t00 = v.machine_transition(tr0[0]).expect("t00");
+    assert_eq!(v.name_text(t00.event).expect("ev"), "Connect");
+    assert_eq!(v.name_text(t00.target).expect("tgt"), "Open");
+    assert!(!t00.has_guard && !t00.has_body);
+
+    let st1 = v.machine_state(states[1]).expect("st1");
+    assert_eq!(v.name_text(st1.name).expect("Open"), "Open");
+    let tr1 = v.rows(st1.transitions).expect("tr1");
+    assert_eq!(tr1.len(), 2);
+    let t10 = v.machine_transition(tr1[0]).expect("t10");
+    assert_eq!(v.name_text(t10.event).expect("ev"), "Close");
+    assert_eq!(v.name_text(t10.target).expect("tgt"), "Closed");
+    assert!(t10.has_guard && t10.has_body);
+    assert_eq!(v.rows(t10.attrs).expect("attrs").len(), 1);
+
+    let st2 = v.machine_state(states[2]).expect("st2");
+    assert_eq!(v.name_text(st2.name).expect("Closed"), "Closed");
+    assert!(st2.is_terminal);
+    assert!(v.rows(st2.transitions).expect("tr2").is_empty());
+
+    let helpers = v.rows(mi.items).expect("helpers");
+    assert_eq!(helpers.len(), 1);
+    let h0 = v.local_item(helpers[0]).expect("h0");
+    assert_eq!(v.name_text(h0.name.expect("helper")).expect("t"), "helper");
+}
+
+#[test]
+fn lang_2040_rule4_contextual_keywords_backwards_compat() {
+    use crate::columns::head;
+    use crate::machine::sig;
+
+    let src = "fn pure(comptime: u32, machine: u32) -> u32 { let pure = comptime + machine; pure }";
+    let s = signature(src);
+    let v = s.view();
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+    assert_eq!(v.head[head::FLAGS] & (sig::PURE | sig::COMPTIME), 0);
+    for &row in v.rows(v.list(head::PARAMS)).expect("params") {
+        let p = Param::decode(row).expect("param");
+        assert!(!p.flags.is_comptime());
+    }
+    let b = body(src);
+    let bv = b.view();
+    assert!(bv.diags.is_empty() && bv.unhandled.is_empty(), "{}", dump_of(&b));
+}

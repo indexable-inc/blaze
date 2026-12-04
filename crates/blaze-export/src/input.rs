@@ -5,6 +5,7 @@
 
 use blaze_code::record::{CodeView, Symbol, Target};
 use blaze_native::image::Image;
+use blaze_tier::record::RecordView;
 
 /// The tier a function's record was made at. The frame (bottom.md, section 11) says an export is
 /// "at the optimized tier"; until that tier makes records on the new layer the export takes the
@@ -17,8 +18,19 @@ pub enum Tier {
     Optimized,
 }
 
+/// One reached function instance (`bzcode10` [`RecordView`]): its symbol, its sealed record read
+/// in place (checked once by `blaze_tier::record::read`), and the tier that made the record.
+#[derive(Clone, Copy)]
+pub struct RecordFunction<'r> {
+    pub symbol: Symbol,
+    pub record: RecordView<'r>,
+    pub tier: Tier,
+}
+
 /// One reached function instance: its symbol (blaze-program's, by item and type arguments), its
 /// sealed record read in place, and the tier that record was made at.
+///
+/// Temporary `CodeView` boundary type kept until PR 2 cuts `blaze-cli` over to [`RecordFunction`].
 #[derive(Clone, Copy)]
 pub struct Function<'r> {
     pub symbol: Symbol,
@@ -242,5 +254,27 @@ pub struct ProgramIn<'r> {
     /// Optional compiler provenance stamp (e.g. `"blaze 0.0.0 (nightly-2026-10-27) tier=optimized"`),
     /// embedded in `__TEXT,__blaze_ver` (Mach-O) and `.comment` (ELF). Must contain no host paths,
     /// timestamps, or NUL bytes; `None` embeds [`DEFAULT_PRODUCER`].
+    pub producer: Option<&'r str>,
+}
+
+/// One export's whole input over unified `bzcode10` ([`RecordView`]) records: supports both
+/// ARM64 (macOS Mach-O / Linux ELF) and x86-64 (Linux ELF), direct `Branch26` / `Pc32` calls,
+/// GOT call-triple and `GOTPCRELX` relaxation, loop poll NOP-ing, native C archive merging,
+/// custom sections, `.init_array`, symbol tables, and parallel linking.
+#[derive(Clone, Copy)]
+pub struct RecordsProgramIn<'r> {
+    pub name: &'r str,
+    pub functions: &'r [RecordFunction<'r>],
+    pub data: &'r [Data<'r>],
+    pub entry: Entry,
+    pub panic: Panic,
+    pub personality: Option<Symbol>,
+    pub tls: Option<TlsRuntime>,
+    pub profile: Option<Profile<'r>>,
+    pub natives: Option<&'r Image<'r>>,
+    pub exports: &'r [CExport<'r>],
+    pub inits: &'r [InitStatic],
+    pub bootstrap_init: Option<Symbol>,
+    pub symbol_names: &'r [(Symbol, &'r str)],
     pub producer: Option<&'r str>,
 }

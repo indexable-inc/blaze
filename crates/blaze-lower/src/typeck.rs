@@ -1009,7 +1009,8 @@ impl Conv<'_, '_, '_, '_, '_> {
                 TypeRef::Ptr { inner, .. }
                 | TypeRef::Array { elem: inner, .. }
                 | TypeRef::Slice(inner)
-                | TypeRef::Pat { base: inner, .. } => {
+                | TypeRef::Pat { base: inner, .. }
+                | TypeRef::Refined { base: inner, .. } => {
                     if let Some(next) = tc::ClosureParamRegion::push_step(path, 0)
                         && let Some(slot) = stack.get_mut(sp)
                     {
@@ -2136,7 +2137,8 @@ pub fn collect_type_regions(v: &View<'_>, root: TypeId, out: &mut [Name]) -> Res
             | TypeRef::Slice(inner)
             | TypeRef::Array { elem: inner, .. }
             | TypeRef::For { inner, .. }
-            | TypeRef::Pat { base: inner, .. } => {
+            | TypeRef::Pat { base: inner, .. }
+            | TypeRef::Refined { base: inner, .. } => {
                 if sp < stack.len() {
                     stack[sp] = inner;
                     sp += 1;

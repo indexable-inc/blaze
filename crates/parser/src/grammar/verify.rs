@@ -121,7 +121,7 @@ pub(super) fn fn_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         opt_refinement_clause(p);
         p.expect(T![')']);
     } else {
-        types::type_no_bounds(p);
+        p.with_ret_type(types::type_no_bounds);
     }
     m.complete(p, RET_TYPE);
     true

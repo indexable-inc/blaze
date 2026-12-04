@@ -551,30 +551,53 @@ pub(crate) fn load_sib<A: Allocator>(
     idx: XReg,
     scale_log2: u8,
 ) {
+    load_sib_disp(buf, bytes, dst, base, idx, scale_log2, 0);
+}
+
+/// Load `[base + idx*(1<<scale_log2) + disp]` into `dst` (SIB scaled + displacement addressing).
+pub(crate) fn load_sib_disp<A: Allocator>(
+    buf: &mut Vec<u8, A>,
+    bytes: u8,
+    dst: XReg,
+    base: XReg,
+    idx: XReg,
+    scale_log2: u8,
+    disp: i32,
+) {
     match bytes {
         1 => {
             emit_rex(buf, false, dst, idx, base);
             buf.push(0x0f);
             buf.push(0xb6);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, 0);
+            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
         }
         2 => {
             emit_rex(buf, false, dst, idx, base);
             buf.push(0x0f);
             buf.push(0xb7);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, 0);
+            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
         }
         4 => {
             emit_rex(buf, false, dst, idx, base);
             buf.push(0x8b);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, 0);
+            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
         }
         _ => {
             buf.push(rex(true, dst, idx, base));
             buf.push(0x8b);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, 0);
+            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
         }
     }
+}
+
+/// `mov dst, qword ptr fs:[0]` (reads System V AMD64 ELF thread pointer `TP`).
+pub(crate) fn mov_fs_zero<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg) {
+    buf.push(0x64);
+    buf.push(rex(true, dst, 0, 0));
+    buf.push(0x8b);
+    buf.push(modrm(0, dst, 4));
+    buf.push(0x25);
+    buf.extend_from_slice(&0i32.to_le_bytes());
 }
 
 /// Store `src` into `[base + idx*(1<<scale_log2)]`.
@@ -1217,17 +1240,58 @@ pub(crate) fn vzeroupper<A: Allocator>(buf: &mut Vec<u8, A>) {
 // -----------------------------------------------------------------------------
 
 /// `adc dst, src` (64-bit add with carry flag: `REX.W 11 /r`, `rm = dst, reg = src`).
-#[allow(dead_code)]
 pub(crate) fn adc_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
     buf.push(rex(true, src, 0, dst));
     buf.extend_from_slice(&[0x11, modrm(3, src, dst)]);
 }
 
+/// `adc dst, [base + disp]` (64-bit add with carry from memory: `REX.W 13 /r`).
+pub(crate) fn adc_rm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, base: XReg, disp: i32) {
+    buf.push(rex(true, dst, 0, base));
+    buf.push(0x13);
+    emit_mem_base_disp(buf, dst, base, disp);
+}
+
+/// `adc dst, imm` (64-bit add with carry immediate: `REX.W 83 /2 ib` or `81 /2 id`).
+pub(crate) fn adc_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, imm: i32) {
+    alu_ri(buf, true, 2, dst, imm);
+}
+
 /// `sbb dst, src` (64-bit subtract with borrow flag: `REX.W 19 /r`, `rm = dst, reg = src`).
-#[allow(dead_code)]
 pub(crate) fn sbb_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
     buf.push(rex(true, src, 0, dst));
     buf.extend_from_slice(&[0x19, modrm(3, src, dst)]);
+}
+
+/// `sbb dst, [base + disp]` (64-bit subtract with borrow from memory: `REX.W 1B /r`).
+pub(crate) fn sbb_rm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, base: XReg, disp: i32) {
+    buf.push(rex(true, dst, 0, base));
+    buf.push(0x1b);
+    emit_mem_base_disp(buf, dst, base, disp);
+}
+
+/// `shld dst, src, cl` (64-bit double-precision left shift: `REX.W 0F A5 /r`).
+pub(crate) fn shld_cl<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, 0xa5, modrm(3, src, dst)]);
+}
+
+/// `shld dst, src, imm8` (64-bit double-precision left shift by imm: `REX.W 0F A4 /r ib`).
+pub(crate) fn shld_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg, imm: u8) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, 0xa4, modrm(3, src, dst), imm]);
+}
+
+/// `shrd dst, src, cl` (64-bit double-precision right shift: `REX.W 0F AD /r`).
+pub(crate) fn shrd_cl<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, 0xad, modrm(3, src, dst)]);
+}
+
+/// `shrd dst, src, imm8` (64-bit double-precision right shift by imm: `REX.W 0F AC /r ib`).
+pub(crate) fn shrd_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg, imm: u8) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, 0xac, modrm(3, src, dst), imm]);
 }
 
 /// `adcx dst, src` (64-bit ADX dual carry-chain add using CF only: `66 REX.W 0F 38 F6 /r`).
@@ -1462,8 +1526,9 @@ mod tests {
     use blaze_own::{Alloc, Vec};
 
     use super::{
-        Cc, R8, R10, R11, RAX, RBP, RCX, RDI, RSI, RSP, alu_rr_sized, bsf, bsr, cvts2si, cvtsd2ss, cvtsi2s, cvtss2sd,
-        cvtts2si, fp_bitwise, jcc_rel8, lock_cmpxchg, lock_xadd, movsxd_sib, prefetcht0, rounds, sqrts,
+        Cc, R8, R10, R11, RAX, RBP, RCX, RDI, RDX, RSI, RSP, adc_ri, adc_rm, adc_rr, alu_rr_sized, bsf, bsr, cvts2si,
+        cvtsd2ss, cvtsi2s, cvtss2sd, cvtts2si, fp_bitwise, jcc_rel8, load_sib_disp, lock_cmpxchg, lock_xadd,
+        mov_fs_zero, movsxd_sib, prefetcht0, rounds, sbb_rm, sbb_rr, shld_cl, shld_ri, shrd_cl, shrd_ri, sqrts,
         vfmadd231pd_xmm, vfmadd231pd_ymm, vfmadd231ps_xmm, vfmadd231ps_ymm, vpabsb_xmm, vphaddd_xmm, vpmaddubsw_xmm,
         vpmaddwd_xmm, vpmaddwd_ymm, vpmaxsd, vpmaxud, vpminsd, vpminud, vpmovsxbw_ymm, vpmovzxbw_ymm, vpshufb_xmm,
         vpshufb_ymm, vpsignb_xmm, xchg_mem,
@@ -1749,5 +1814,60 @@ mod tests {
         buf.clear();
         xchg_mem(&mut buf, 8, RDI, RCX);
         assert_eq!(buf.as_slice(), &[0x48, 0x87, 0x0f]);
+    }
+
+    #[test]
+    fn encodes_i128_carry_shift_and_fs_tls_ops() {
+        let alloc = test_alloc();
+        let mut buf: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
+
+        // adc r11, rsi => 49 11 F3; sbb r11, rsi => 49 19 F3; adc r11, 0 => 49 83 D3 00
+        adc_rr(&mut buf, R11, RSI);
+        assert_eq!(buf.as_slice(), &[0x49, 0x11, 0xf3]);
+        buf.clear();
+        sbb_rr(&mut buf, R11, RSI);
+        assert_eq!(buf.as_slice(), &[0x49, 0x19, 0xf3]);
+        buf.clear();
+        adc_ri(&mut buf, R11, 0);
+        assert_eq!(buf.as_slice(), &[0x49, 0x83, 0xd3, 0x00]);
+
+        // adc r11, [rsp + 16] => 4C 13 5C 24 10; sbb r11, [rsp + 16] => 4C 1B 5C 24 10
+        buf.clear();
+        adc_rm(&mut buf, R11, RSP, 16);
+        assert_eq!(buf.as_slice(), &[0x4c, 0x13, 0x5c, 0x24, 0x10]);
+        buf.clear();
+        sbb_rm(&mut buf, R11, RSP, 16);
+        assert_eq!(buf.as_slice(), &[0x4c, 0x1b, 0x5c, 0x24, 0x10]);
+
+        // shld r11, r10, cl => 4D 0F A5 D3; shld r11, r10, 5 => 4D 0F A4 D3 05
+        buf.clear();
+        shld_cl(&mut buf, R11, R10);
+        assert_eq!(buf.as_slice(), &[0x4d, 0x0f, 0xa5, 0xd3]);
+        buf.clear();
+        shld_ri(&mut buf, R11, R10, 5);
+        assert_eq!(buf.as_slice(), &[0x4d, 0x0f, 0xa4, 0xd3, 0x05]);
+
+        // shrd r10, r11, cl => 4D 0F AD DA; shrd r10, r11, 7 => 4D 0F AC DA 07
+        buf.clear();
+        shrd_cl(&mut buf, R10, R11);
+        assert_eq!(buf.as_slice(), &[0x4d, 0x0f, 0xad, 0xda]);
+        buf.clear();
+        shrd_ri(&mut buf, R10, R11, 7);
+        assert_eq!(buf.as_slice(), &[0x4d, 0x0f, 0xac, 0xda, 0x07]);
+
+        // mov rdx, qword ptr fs:[0] => 64 48 8B 14 25 00 00 00 00
+        buf.clear();
+        mov_fs_zero(&mut buf, RDX);
+        assert_eq!(buf.as_slice(), &[0x64, 0x48, 0x8b, 0x14, 0x25, 0x00, 0x00, 0x00, 0x00]);
+
+        // mov r8, qword ptr fs:[0] => 64 4C 8B 04 25 00 00 00 00
+        buf.clear();
+        mov_fs_zero(&mut buf, R8);
+        assert_eq!(buf.as_slice(), &[0x64, 0x4c, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+
+        // mov rax, [r11 + rsi*8 + 32] => 49 8B 44 F3 20
+        buf.clear();
+        load_sib_disp(&mut buf, 8, RAX, R11, RSI, 3, 32);
+        assert_eq!(buf.as_slice(), &[0x49, 0x8b, 0x44, 0xf3, 0x20]);
     }
 }

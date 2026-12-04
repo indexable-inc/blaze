@@ -129,6 +129,11 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("using", USING_KW, None),
     ("with", WITH_KW, None),
     ("region", REGION_KW, None),
+    // Blaze 2040 Wave 1 contextual keywords: `comptime` fn/param qualifier, verified `machine` item.
+    ("comptime", COMPTIME_KW, None),
+    ("machine", MACHINE_KW, None),
+    ("state", STATE_KW, None),
+    ("on", ON_KW, None),
 ];
 
 const fn names<const N: usize, T: Copy, U: Copy>(
@@ -640,6 +645,10 @@ mod tests {
             "using" => USING_KW,
             "with" => WITH_KW,
             "region" => REGION_KW,
+            "comptime" => COMPTIME_KW,
+            "machine" => MACHINE_KW,
+            "state" => STATE_KW,
+            "on" => ON_KW,
             "yeet" => YEET_KW,
             _ => return None,
         };

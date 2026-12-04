@@ -134,6 +134,10 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         // test fn_def_param
         // fn foo(..., (x, y): (i32, i32)) {}
         Flavor::FnDef | Flavor::TraitFn2015 => {
+            if at_comptime_param(p) {
+                p.bump_remap(T![comptime]);
+            }
+            opt_prefix_view_param(p);
             patterns::pattern(p);
             if !variadic_param(p) {
                 if p.at(T![:]) {
@@ -159,8 +163,12 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         // test_err fn_pointer_param_ref_mut_pat
         // type A = fn(&mut a: u8);
         Flavor::FnPointer => {
+            let has_comptime = at_comptime_param(p) && is_name_before_colon(p, 1);
+            if has_comptime {
+                p.bump_remap(T![comptime]);
+            }
             let ref_mut = !is_named_param(p) && is_ref_mut_named_param(p);
-            if ref_mut || is_named_param(p) {
+            if has_comptime || ref_mut || is_named_param(p) {
                 patterns::pattern_single(p);
                 if ref_mut {
                     // rustc's `recover_arg_parse` (E0642), which reads the pattern only after
@@ -184,6 +192,9 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         //    let foo = |bar, baz: Baz, qux: Qux::Quux| ();
         // }
         Flavor::Closure => {
+            if at_comptime_param(p) {
+                p.bump_remap(T![comptime]);
+            }
             patterns::pattern_single(p);
             if p.at(T![:]) && !p.at(T![::]) {
                 types::ascription(p);
@@ -280,7 +291,13 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         if p.nth_at(self_pos, T![mut]) || uniq {
             self_pos += 1;
         }
-        if !is_isolated_self(p, self_pos) {
+        // Prefix partial-struct view borrow on `self`: `&{vel} self`, `&'a mut {pos, vel} self`.
+        let mut has_prefix_view = false;
+        if let Some(after_view) = p.prefix_view_end(self_pos) {
+            self_pos = after_view;
+            has_prefix_view = true;
+        }
+        if !p.is_isolated_self_at(self_pos) {
             return Err(m);
         }
 
@@ -290,6 +307,9 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         }
         if !p.eat(T![mut]) && uniq {
             p.bump_remap(T![mut]);
+        }
+        if has_prefix_view {
+            field_view_braces(p);
         }
         self_as_name(p);
         if p.at(T![.]) && p.nth_at(1, T!['{']) {
@@ -303,6 +323,49 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
     Ok(())
 }
 
+/// Whether the parser is at a `comptime` parameter qualifier (`comptime T: Type`,
+/// `comptime mut n: usize`), never consuming a plain parameter named `comptime: u32`.
+fn at_comptime_param<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at_contextual_kw(T![comptime])
+        && !matches!(p.nth(1), T![:] | T![::] | T![,] | T![')'] | T![|] | T![<] | T![!] | EOF)
+}
+
+/// Whether the parser is at a prefix view list `{fields}` immediately followed by a type
+/// inside a reference type (`&{vel} Body`, `&'a mut {pos} Body`).
+pub(super) fn at_prefix_view_type<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.prefix_view_end(0).is_some_and(|after| types::TYPE_FIRST.contains(p.peek_kind(after)))
+}
+
+/// Parses an optional prefix partial-struct view qualifier on a named parameter
+/// (`&{vel} other: &Body`, `&'a mut {pos, vel} other: &mut Body`).
+fn opt_prefix_view_param<S: Sink>(p: &mut Parser<'_, S>) {
+    if !p.at(T![&]) {
+        return;
+    }
+    let mut pos = 1;
+    if p.nth_at(pos, LIFETIME_IDENT) {
+        pos += 1;
+    }
+    let uniq = uniq::nth_at_receiver(p, pos);
+    if p.nth_at(pos, T![mut]) || uniq {
+        pos += 1;
+    }
+    let Some(after) = p.prefix_view_end(pos) else {
+        return;
+    };
+    if !p.is_name_before_colon_at(after) {
+        return;
+    }
+    p.bump(T![&]);
+    if p.at(LIFETIME_IDENT) {
+        lifetime(p);
+    }
+    if !p.eat(T![mut]) && uniq {
+        p.bump_remap(T![mut]);
+    }
+    field_view_braces(p);
+}
+
 /// `#![blaze::views]`'s field view clause on a receiver (`&self.{a, mut b}`, `&self.{.. - b}`)
 /// or arbitrary reference type (`&T.{a, mut b}`, `&mut T.{a, b}`, `&T.{.. - b}`, `&T.{}`):
 /// the `.`, braces, optional `..`, `-`, `mut`/`uniq`, and `NAME_REF` per field are direct
@@ -310,6 +373,12 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
 /// has `.{` after a `self` parameter or reference type, so every Rust program parses unchanged.
 pub(super) fn field_view<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump(T![.]);
+    field_view_braces(p);
+}
+
+/// Parses the `{a, mut b}` / `{.. - b}` / `{}` field-view list shared by postfix (`.{...}`)
+/// and prefix (`&{pos} self`, `&mut {pos} Body`) view syntax.
+pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump(T!['{']);
     while !p.at(EOF) && !p.at(T!['}']) {
         if p.at(T![..]) {

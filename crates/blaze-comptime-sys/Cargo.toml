@@ -26,8 +26,6 @@ export-c-abi = ["child"]
 blaze-own.workspace = true
 # The protocol: `Call`, `Answer`, `Guest`, `SysError`.
 blaze-comptime.workspace = true
-# Lexical normalization of a spelled path (an inode number is the digest of its one spelling).
-blaze-roots.workspace = true
 # The inode numbers' digest.
 blaze-blake3.workspace = true
 

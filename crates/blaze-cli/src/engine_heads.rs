@@ -744,6 +744,11 @@ pub(crate) struct HeadsStage {
     /// compressed and uncompressed macro expansions decode at most once across `Heads` and
     /// `Bodies` (zero cross-command state, rule 51).
     expansion_cache: Option<blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>>,
+    /// Pending `BSD1` semantic dependency-prefix CAS puts for entered `Signature` tasks, flushed
+    /// in [`HeadsStage::put_listings`] and pinned via [`HeadsStage::listing_keys`].
+    semantic_deps_pending: std::vec::Vec<(Key, blaze_own::Vec<u8, Global>), Global>,
+    /// Keys of `BSD1` records already flushed by [`HeadsStage::put_listings`] this request.
+    semantic_deps_keys: std::vec::Vec<Key, Global>,
 }
 
 impl HeadsStage {
@@ -764,6 +769,8 @@ impl HeadsStage {
             reader_blooms: blaze_own::Vec::new_in(Global),
             prev_impl_deltas: std::vec::Vec::new_in(Global),
             expansion_cache: None,
+            semantic_deps_pending: std::vec::Vec::new_in(Global),
+            semantic_deps_keys: std::vec::Vec::new_in(Global),
         }
     }
 
@@ -844,20 +851,35 @@ impl HeadsStage {
     /// phase's merge (engine_check.rs, after `put_all`, at every phase: a Bodies stretch makes
     /// listings too), counted in `ledger` under `stage`; how many.
     pub(crate) fn put_listings(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger, stage: Stage) -> Result<u32, CliError> {
-        match &self.listings {
-            Some(listings) => listings.put_made(cx, store, ledger, stage),
-            None => Ok(0),
+        let mut count = match &self.listings {
+            Some(listings) => listings.put_made(cx, store, ledger, stage)?,
+            None => 0,
+        };
+        if !self.semantic_deps_pending.is_empty() {
+            let pending = core::mem::replace(&mut self.semantic_deps_pending, std::vec::Vec::new_in(Global));
+            for (key, bytes) in pending {
+                store.put(cx, key, &bytes)?;
+                self.semantic_deps_keys.push(key);
+                count = count.saturating_add(1);
+            }
         }
+        Ok(count)
     }
 
     /// The keys of the listing records this request read or put, sorted: what the answer's root
     /// names beside the member listing rows (engine_answer.rs `save_edit`'s `row_keys`), or the
     /// next command makes each again.
     pub(crate) fn listing_keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
-        match &self.listings {
+        let mut keys = match &self.listings {
             Some(listings) => listings.keys(g),
             None => Vec::new_in(g),
+        };
+        if !self.semantic_deps_keys.is_empty() {
+            keys.extend(self.semantic_deps_keys.iter().copied());
+            keys.sort_unstable();
+            keys.dedup();
         }
+        keys
     }
 
     /// The head tasks' counts with the listings' as they stand now (the Bodies stretches ask the
@@ -4285,6 +4307,8 @@ struct WorkedHead<'p> {
     reads: SVec<'p, CellId>,
     /// Per-module `ModBloom` masks for `ModNames`/`ModExports` cells read by this head task.
     blooms: SVec<'p, (CellId, blaze_engine::ModBloom)>,
+    /// Foreign crate prefixes (`[u8; 8]`) semantically referenced by this head task.
+    semantic_deps: SVec<'p, [u8; 8]>,
     /// Each cell's want (front2 head.rs `want_bytes`), its cell ([`head_cell`], 16 bytes), its
     /// frozen bytes' length (u32 LE) and the frozen bytes, in cell order. The row's record adds
     /// the run facts after them ([`ctor_facts`]; engine_seeds.rs `runs_from`).
@@ -4378,6 +4402,8 @@ struct UnitsMade<'a> {
     reads: SVec<'a, CellId>,
     /// Union of per-module `ModBloom` masks across holding units for this head task.
     blooms: SVec<'a, (CellId, blaze_engine::ModBloom)>,
+    /// Union of semantically referenced foreign crate prefixes across holding units.
+    semantic_deps: SVec<'a, [u8; 8]>,
     /// The first unit's freeze, the later units' defines, items, runs and failed heads
     /// appended in unit order ([`WorkedHead::payload`]: one run a (unit, cell)).
     first: Option<WorkedHead<'a>>,
@@ -4393,6 +4419,7 @@ impl<'a> UnitsMade<'a> {
             out: blaze_ids::Hasher::new(HEAD_UNITS_OUT_DOMAIN),
             reads: SVec::new_in(alloc),
             blooms: SVec::new_in(alloc),
+            semantic_deps: SVec::new_in(alloc),
             first: None,
         }
     }
@@ -4408,6 +4435,13 @@ impl<'a> UnitsMade<'a> {
         self.blooms.extend(one.blooms.iter().copied());
         one.blooms.clear();
         one.blooms.shrink_to_fit();
+        for &p in one.semantic_deps.iter() {
+            if !self.semantic_deps.contains(&p) {
+                self.semantic_deps.push(p);
+            }
+        }
+        one.semantic_deps.clear();
+        one.semantic_deps.shrink_to_fit();
         match &mut self.first {
             None => self.first = Some(one),
             Some(all) => {
@@ -4970,6 +5004,8 @@ impl HeadsStage {
                     reads.sort_unstable_by_key(|(id, _)| *id);
                     reads.dedup_by_key(|(id, _)| *id);
                     let out = no_units_out(task.planned.name);
+                    let bsd1_key = crate::unused_deps::semantic_deps_key(task.planned.name, out);
+                    self.semantic_deps_pending.push((bsd1_key, crate::unused_deps::encode_semantic_deps(&[], Global)));
                     buffer.done.push(Done { name: task.planned.name, key: task.key, out, defines: SVec::new_in(alloc), reads, findings: 0, failed: false });
                 }
                 (None, _) => {
@@ -5651,6 +5687,10 @@ impl HeadsStage {
                     self.reader_blooms.push((cell, name, bloom));
                 }
             }
+            made.semantic_deps.sort_unstable();
+            made.semantic_deps.dedup();
+            let bsd1_key = crate::unused_deps::semantic_deps_key(name, out);
+            self.semantic_deps_pending.push((bsd1_key, crate::unused_deps::encode_semantic_deps(&made.semantic_deps, Global)));
             buffer.done.push(Done { name, key: task.key, out, defines, reads, findings, failed: false });
             self.made.push(Made { name, out, reads: record_reads, payload });
         }
@@ -6343,6 +6383,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                                 items: SVec::new_in(env.at_phase),
                                 reads: SVec::new_in(env.at_phase),
                                 blooms: SVec::new_in(env.at_phase),
+                                semantic_deps: SVec::new_in(env.at_phase),
                                 payload: std::vec::Vec::new_in(Global),
                                 failed: SVec::new_in(env.at_phase),
                                 ctors: SVec::new_in(env.at_phase),
@@ -6438,6 +6479,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                             crate::engine_heads_once::task_blooms(&job_cx, *want, &mut |cell, bloom| {
                                 if cell.of != task.planned.name {
                                     cur.worked.blooms.push((cell, bloom));
+                                }
+                            });
+                            crate::engine_heads_once::task_semantic_deps(&job_cx, *want, job.prefix, &mut |prefix| {
+                                if !cur.worked.semantic_deps.contains(&prefix) {
+                                    cur.worked.semantic_deps.push(prefix);
                                 }
                             });
                             cur.incomplete_reads |= cur.failed.is_some();
