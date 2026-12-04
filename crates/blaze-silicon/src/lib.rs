@@ -44,11 +44,14 @@ pub use ane::{
 pub use error::{ERROR_MSG_CAP, ErrorMsg, FixedMsg, SiliconError};
 pub use fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
 pub use metal::{
-    MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel,
-    MetalLanguageVersion, MetalPipelineCacheStats,
+    MetalBuf, MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel,
+    MetalLanguageVersion, MetalPipelineCacheStats, MetalTexFormat, MetalTexture2d,
 };
 #[cfg(target_os = "macos")]
 pub use objc::{AutoreleasePool, monotonic_ns};
 pub use probe_live::{LiveMetalProbeReport, probe_metal_gpu, probe_metal4_neural_accel};
 pub use rt::{MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MtlInstanceDescriptor};
-pub use window::{FramePresentTiming, LiveMetalWindow, WindowInputState};
+pub use window::{
+    FRAME_RING_LEN, FramePresentTiming, LiveMetalWindow, RtComputePass, WindowColorMode,
+    WindowInputState,
+};

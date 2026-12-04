@@ -31,17 +31,68 @@ pub struct WgslOpts<'a> {
     pub entry_name: &'a str,
     /// Workgroup size for `@compute` entry points (`@workgroup_size(x, y, z)`).
     pub workgroup_size: [u32; 3],
+    /// Enables ray-tracing acceleration-structure binding emission (`false` by default).
+    /// Note: standard WebGPU WGSL has no ray-query instruction; `Op::RayQuery` still fails loudly.
+    pub has_raytracing: bool,
+    /// Bitmask of entry parameter indices whose `Ty::TEX2D` handles emit as writable storage
+    /// textures (`texture_storage_2d<rgba16float, write>`) rather than sampled `texture_2d<f32>`.
+    pub writable_texture_mask: u64,
 }
 
 impl<'a> WgslOpts<'a> {
     pub const fn new(entry_name: &'a str) -> Self {
-        Self { entry_name, workgroup_size: [64, 1, 1] }
+        Self {
+            entry_name,
+            workgroup_size: [64, 1, 1],
+            has_raytracing: false,
+            writable_texture_mask: 0,
+        }
     }
 
     pub const fn with_workgroup_size(mut self, x: u32, y: u32, z: u32) -> Self {
         self.workgroup_size = [x, y, z];
         self
     }
+
+    /// Enables ray-tracing emission options (`false` by default).
+    pub const fn with_raytracing(mut self, has_raytracing: bool) -> Self {
+        self.has_raytracing = has_raytracing;
+        self
+    }
+
+    /// Marks entry parameter index `param_index` (`Ty::TEX2D`) as a writable storage texture
+    /// (`texture_storage_2d<rgba16float, write>`).
+    pub const fn with_writable_texture(mut self, param_index: u32) -> Self {
+        if param_index < 64 {
+            self.writable_texture_mask |= 1u64 << param_index;
+        }
+        self
+    }
+
+    /// Returns whether entry parameter index `param_index` is configured as a writable texture.
+    #[inline]
+    pub const fn is_writable_texture(self, param_index: u32) -> bool {
+        param_index < 64 && ((self.writable_texture_mask >> param_index) & 1) != 0
+    }
+}
+
+/// Appends a WGSL writable 2D storage texture binding declaration
+/// (`@group(<group>) @binding(<binding>) var <name>: texture_storage_2d<rgba16float, write>;\n`)
+/// into `out`.
+pub fn emit_wgsl_texture2d_write_binding<'id, A: Allocator>(
+    out: &mut UnmanagedString<'id>,
+    group: u32,
+    binding: u32,
+    name: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) {
+    out.push_str(alloc, "@group(");
+    push_u32(out, alloc, group);
+    out.push_str(alloc, ") @binding(");
+    push_u32(out, alloc, binding);
+    out.push_str(alloc, ") var ");
+    out.push_str(alloc, name);
+    out.push_str(alloc, ": texture_storage_2d<rgba16float, write>;\n");
 }
 
 /// Emits a **verified safe** WGSL module from a Rule-74 [`VerifiedSafeGpuKernel`] proof token
@@ -166,7 +217,7 @@ fn emit_wgsl_inner<'id, 'c, A: Allocator>(
         let entry_params = view.params(Block(0));
         let mut binding = 0u32;
         if conv != Conv::GpuDevice {
-            for p_inst in entry_params.clone() {
+            for (p_idx, p_inst) in entry_params.clone().enumerate() {
                 let p_ty = Ty(view.tys[p_inst]);
                 if p_ty.is_ptr() {
                     match p_ty.addr_space() {
@@ -197,7 +248,11 @@ fn emit_wgsl_inner<'id, 'c, A: Allocator>(
                     push_u32(ctx.out, alloc, binding);
                     ctx.out.push_str(alloc, ") var v");
                     push_u32(ctx.out, alloc, p_inst as u32);
-                    ctx.out.push_str(alloc, ": texture_2d<f32>;\n");
+                    if opts.is_writable_texture(p_idx as u32) {
+                        ctx.out.push_str(alloc, ": texture_storage_2d<rgba16float, write>;\n");
+                    } else {
+                        ctx.out.push_str(alloc, ": texture_2d<f32>;\n");
+                    }
                     binding += 1;
                 } else if p_ty == Ty::SAMPLER {
                     ctx.out.push_str(alloc, "@group(0) @binding(");
@@ -205,6 +260,13 @@ fn emit_wgsl_inner<'id, 'c, A: Allocator>(
                     ctx.out.push_str(alloc, ") var v");
                     push_u32(ctx.out, alloc, p_inst as u32);
                     ctx.out.push_str(alloc, ": sampler;\n");
+                    binding += 1;
+                } else if p_ty == Ty::TLAS && opts.has_raytracing {
+                    ctx.out.push_str(alloc, "@group(0) @binding(");
+                    push_u32(ctx.out, alloc, binding);
+                    ctx.out.push_str(alloc, ") var v");
+                    push_u32(ctx.out, alloc, p_inst as u32);
+                    ctx.out.push_str(alloc, ": acceleration_structure;\n");
                     binding += 1;
                 }
             }

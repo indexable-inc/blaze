@@ -714,6 +714,14 @@ enum BlockParent {
         end: TokenStream,
         span: Span,
     },
+    Match {
+        scrut_var: SmallStr<64>,
+        cur_cond: Option<TokenStream>,
+        arms: [Option<(Option<TokenStream>, TokenStream)>; 16],
+        arm_count: usize,
+        remaining: TokenStream,
+        span: Span,
+    },
 }
 
 struct BlockFrame {
@@ -739,6 +747,7 @@ fn lower_block(
         parent: BlockParent::Root,
     });
     let mut top: usize = 0;
+    let mut match_counter: u32 = 0;
 
     loop {
         let finished = match stack.get(top).and_then(Option::as_ref) {
@@ -792,6 +801,56 @@ fn lower_block(
                     top = top.saturating_sub(1);
                     if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
                         emit_for_stmt(&mut parent_f.out, var.as_str(), start, end, frame.out, span);
+                    }
+                }
+                BlockParent::Match { scrut_var, cur_cond, mut arms, mut arm_count, remaining, span } => {
+                    if let Some(slot) = arms.get_mut(arm_count) {
+                        *slot = Some((cur_cond, frame.out));
+                        arm_count += 1;
+                    }
+                    if arm_count < 16 {
+                        if let Some((next_cond, next_body, next_rest)) =
+                            next_match_arm(remaining, scrut_var.as_str(), span)
+                        {
+                            if let Some(slot) = stack.get_mut(top) {
+                                *slot = Some(BlockFrame {
+                                    toks: TokBuf::from_stream(next_body),
+                                    pos: 0,
+                                    out: TokenStream::new(),
+                                    is_fn_root: false,
+                                    parent: BlockParent::Match {
+                                        scrut_var,
+                                        cur_cond: next_cond,
+                                        arms,
+                                        arm_count,
+                                        remaining: next_rest,
+                                        span,
+                                    },
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    let mut acc = TokenStream::new();
+                    let mut k = arm_count;
+                    while k > 0 {
+                        k -= 1;
+                        if let Some((cond_opt, body_ts)) = arms.get_mut(k).and_then(Option::take) {
+                            match cond_opt {
+                                None => {
+                                    acc = body_ts;
+                                }
+                                Some(cond_ts) => {
+                                    let mut wrapped = TokenStream::new();
+                                    emit_if_stmt(&mut wrapped, cond_ts, body_ts, acc, span);
+                                    acc = wrapped;
+                                }
+                            }
+                        }
+                    }
+                    top = top.saturating_sub(1);
+                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
+                        parent_f.out.extend(acc);
                     }
                 }
             }
@@ -965,6 +1024,52 @@ fn lower_block(
                     is_fn_root: false,
                     parent: BlockParent::ForRange { var: vname, start: start_e, end: end_e, span: sp },
                 });
+            } else if is_id(f.toks.get(p), "match") {
+                let sp = f.toks.get(p).map_or(root_span, TokenTree::span);
+                let mut cur = p + 1;
+                while cur < f.toks.len {
+                    if matches!(f.toks.get(cur), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace) {
+                        break;
+                    }
+                    cur += 1;
+                }
+                let arms_stream = match f.toks.get(cur) {
+                    Some(TokenTree::Group(g)) => g.stream(),
+                    _ => TokenStream::new(),
+                };
+                let next_pos = if is_p(f.toks.get(cur + 1), ';') { cur + 2 } else { cur + 1 };
+                let mut scrut_var = SmallStr::<64>::new();
+                if cur == p + 2
+                    && let Some(TokenTree::Ident(id)) = f.toks.get(p + 1)
+                {
+                    let _ = write!(scrut_var, "{id}");
+                } else {
+                    let _ = write!(scrut_var, "_m{match_counter}");
+                    match_counter = match_counter.wrapping_add(1);
+                    let scrut_expr = lower_expr_range(&f.toks, p + 1, cur, sp);
+                    emit_let_stmt(&mut f.out, scrut_var.as_str(), None, false, scrut_expr, sp);
+                }
+                f.pos = next_pos;
+                if let Some((first_cond, first_body, rest)) =
+                    next_match_arm(arms_stream, scrut_var.as_str(), sp)
+                {
+                    push_frame = Some(BlockFrame {
+                        toks: TokBuf::from_stream(first_body),
+                        pos: 0,
+                        out: TokenStream::new(),
+                        is_fn_root: false,
+                        parent: BlockParent::Match {
+                            scrut_var,
+                            cur_cond: first_cond,
+                            arms: [const { None }; 16],
+                            arm_count: 0,
+                            remaining: rest,
+                            span: sp,
+                        },
+                    });
+                } else {
+                    continue;
+                }
             } else if is_id(f.toks.get(p), "unsafe")
                 && matches!(f.toks.get(p + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
             {
@@ -1080,6 +1185,89 @@ fn lower_block(
             }
         }
     }
+}
+
+/// Parses one arm (`pat [| pat ...] => { ... } | expr,`) from a `match` body stream, returning
+/// `(cond_opt, arm_body_stream, remaining_stream)` where `cond_opt == None` for the `_` wildcard.
+fn next_match_arm(
+    stream: TokenStream,
+    scrut_var: &str,
+    span: Span,
+) -> Option<(Option<TokenStream>, TokenStream, TokenStream)> {
+    let toks = TokBuf::<2048>::from_stream(stream);
+    let mut pos = 0usize;
+    while pos < toks.len && is_p(toks.get(pos), ',') {
+        pos += 1;
+    }
+    if pos >= toks.len {
+        return None;
+    }
+    let mut arrow = pos;
+    let mut found_arrow = false;
+    while arrow + 1 < toks.len {
+        if is_jp(toks.get(arrow), '=') && is_p(toks.get(arrow + 1), '>') {
+            found_arrow = true;
+            break;
+        }
+        arrow += 1;
+    }
+    if !found_arrow {
+        return None;
+    }
+
+    let cond_opt = if arrow == pos + 1 && is_id(toks.get(pos), "_") {
+        None
+    } else {
+        let mut combined: Option<TokenStream> = None;
+        let mut alt_start = pos;
+        let mut k = pos;
+        while k <= arrow {
+            let at_sep = k == arrow || (is_p(toks.get(k), '|') && !is_jp(toks.get(k), '|'));
+            if at_sep {
+                if k > alt_start {
+                    let alt_expr = lower_expr_range(&toks, alt_start, k, span);
+                    let eq_expr = mk_binary("Eq", mk_var(scrut_var, span), alt_expr, span);
+                    combined = Some(match combined {
+                        None => eq_expr,
+                        Some(prev) => mk_binary("Or", prev, eq_expr, span),
+                    });
+                }
+                alt_start = k + 1;
+            }
+            k += 1;
+        }
+        combined
+    };
+
+    let b_start = arrow + 2;
+    let mut arm_body = TokenStream::new();
+    let next;
+    if let Some(TokenTree::Group(bg)) = toks.get(b_start)
+        && bg.delimiter() == Delimiter::Brace
+    {
+        arm_body = bg.stream();
+        next = if is_p(toks.get(b_start + 1), ',') { b_start + 2 } else { b_start + 1 };
+    } else {
+        let mut k = b_start;
+        while k < toks.len && !is_p(toks.get(k), ',') {
+            if let Some(tt) = toks.get(k) {
+                reemit_tt(&mut arm_body, tt);
+            }
+            k += 1;
+        }
+        next = if k < toks.len { k + 1 } else { k };
+    }
+
+    let mut rest = TokenStream::new();
+    let mut r = next;
+    while r < toks.len {
+        if let Some(tt) = toks.get(r) {
+            reemit_tt(&mut rest, tt);
+        }
+        r += 1;
+    }
+
+    Some((cond_opt, arm_body, rest))
 }
 
 fn try_emit_raw_out_write<const N: usize>(
@@ -1346,6 +1534,10 @@ enum ExprKind {
     Index { base: TokenStream, span: Span },
     Call { callee: SmallStr<64>, args: [Option<TokenStream>; 8], argc: usize, span: Span },
     Method { obj: TokenStream, method: SmallStr<64>, args: [Option<TokenStream>; 8], argc: usize, span: Span },
+    SelectCond { then_stream: TokenStream, else_stream: TokenStream, span: Span },
+    SelectThen { cond: TokenStream, else_stream: TokenStream, span: Span },
+    SelectElse { cond: TokenStream, then_val: TokenStream, span: Span },
+    StructLit { ty_name: SmallStr<64>, fields: [Option<TokenStream>; 16], field_count: usize, span: Span },
 }
 
 struct ExprFrame {
@@ -1469,42 +1661,92 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
             };
             let has_val = f.vlen > 0 || f.olen > 0;
             let last_val = if has_val { Some(f.finish_subexpr()) } else { None };
-            let result = match f.kind {
-                ExprKind::Root | ExprKind::Paren => {
-                    last_val.unwrap_or_else(|| mk_lit_f32(0.0, f.span))
-                }
-                ExprKind::Index { base, span } => {
-                    let idx_e = last_val.unwrap_or_else(|| mk_lit_f32(0.0, span));
-                    mk_index(base, idx_e, span)
-                }
-                ExprKind::Call { callee, mut args, mut argc, span } => {
-                    if let Some(lv) = last_val {
-                        if let Some(slot) = args.get_mut(argc) {
-                            *slot = Some(lv);
-                            argc += 1;
-                        }
+            match f.kind {
+                ExprKind::SelectCond { then_stream, else_stream, span } => {
+                    let cond = last_val.unwrap_or_else(|| mk_lit_bool(false, span));
+                    let buf = TokBuf::<256>::from_stream(then_stream);
+                    let blen = buf.len;
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = Some(ExprFrame::new(
+                            buf,
+                            0,
+                            blen,
+                            ExprKind::SelectThen { cond, else_stream, span },
+                            span,
+                        ));
                     }
-                    finalize_call(callee.as_str(), &mut args, argc, span)
+                    continue;
                 }
-                ExprKind::Method { obj, method, mut args, mut argc, span } => {
-                    if let Some(lv) = last_val {
-                        if let Some(slot) = args.get_mut(argc) {
-                            *slot = Some(lv);
-                            argc += 1;
-                        }
+                ExprKind::SelectThen { cond, else_stream, span } => {
+                    let then_val = last_val.unwrap_or_else(|| mk_lit_f32(0.0, span));
+                    let buf = TokBuf::<256>::from_stream(else_stream);
+                    let blen = buf.len;
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = Some(ExprFrame::new(
+                            buf,
+                            0,
+                            blen,
+                            ExprKind::SelectElse { cond, then_val, span },
+                            span,
+                        ));
                     }
-                    finalize_method(obj, method.as_str(), &mut args, argc, span)
+                    continue;
                 }
-            };
-            if top == 0 {
-                return result;
+                other_kind => {
+                    let result = match other_kind {
+                        ExprKind::Root | ExprKind::Paren => {
+                            last_val.unwrap_or_else(|| mk_lit_f32(0.0, f.span))
+                        }
+                        ExprKind::Index { base, span } => {
+                            let idx_e = last_val.unwrap_or_else(|| mk_lit_f32(0.0, span));
+                            mk_index(base, idx_e, span)
+                        }
+                        ExprKind::Call { callee, mut args, mut argc, span } => {
+                            if let Some(lv) = last_val {
+                                if let Some(slot) = args.get_mut(argc) {
+                                    *slot = Some(lv);
+                                    argc += 1;
+                                }
+                            }
+                            finalize_call(callee.as_str(), &mut args, argc, span)
+                        }
+                        ExprKind::Method { obj, method, mut args, mut argc, span } => {
+                            if let Some(lv) = last_val {
+                                if let Some(slot) = args.get_mut(argc) {
+                                    *slot = Some(lv);
+                                    argc += 1;
+                                }
+                            }
+                            finalize_method(obj, method.as_str(), &mut args, argc, span)
+                        }
+                        ExprKind::SelectElse { cond, then_val, span } => {
+                            let else_val = last_val.unwrap_or_else(|| mk_lit_f32(0.0, span));
+                            mk_select(cond, then_val, else_val, span)
+                        }
+                        ExprKind::StructLit { ty_name, mut fields, mut field_count, span } => {
+                            if let Some(lv) = last_val {
+                                if let Some(slot) = fields.get_mut(field_count) {
+                                    *slot = Some(lv);
+                                    field_count += 1;
+                                }
+                            }
+                            mk_struct_construct(ty_name.as_str(), &mut fields, field_count, span)
+                        }
+                        ExprKind::SelectCond { .. } | ExprKind::SelectThen { .. } => {
+                            mk_lit_f32(0.0, f.span)
+                        }
+                    };
+                    if top == 0 {
+                        return result;
+                    }
+                    top -= 1;
+                    if let Some(parent) = stack.get_mut(top).and_then(Option::as_mut) {
+                        parent.push_val(result);
+                        parent.expect_operand = false;
+                    }
+                    continue;
+                }
             }
-            top -= 1;
-            if let Some(parent) = stack.get_mut(top).and_then(Option::as_mut) {
-                parent.push_val(result);
-                parent.expect_operand = false;
-            }
-            continue;
         }
 
         let mut next_frame: Option<ExprFrame> = None;
@@ -1512,7 +1754,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
             let p = f.pos;
             let sp = f.toks.get(p).map_or(f.span, TokenTree::span);
 
-            // Comma separator inside Call / Method argument lists
+            // Comma separator inside Call / Method / StructLit argument lists
             if is_p(f.toks.get(p), ',') {
                 let arg = f.finish_subexpr();
                 match &mut f.kind {
@@ -1520,6 +1762,12 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         if let Some(slot) = args.get_mut(*argc) {
                             *slot = Some(arg);
                             *argc += 1;
+                        }
+                    }
+                    ExprKind::StructLit { fields, field_count, .. } => {
+                        if let Some(slot) = fields.get_mut(*field_count) {
+                            *slot = Some(arg);
+                            *field_count += 1;
                         }
                     }
                     _ => {}
@@ -1541,8 +1789,60 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     f.pos = p + 1;
                     continue;
                 }
-                // Parenthesized sub-expression
-                if let Some(TokenTree::Group(g)) = f.toks.get(p) {
+                // Ternary `if cond { a } else { b }` (or chained `else if`) -> `IrExpr::Select`
+                if is_id(f.toks.get(p), "if") {
+                    let mut cur = p + 1;
+                    let mut cond_stream = TokenStream::new();
+                    while cur < f.end {
+                        if matches!(f.toks.get(cur), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace) {
+                            break;
+                        }
+                        if let Some(tt) = f.toks.get(cur) {
+                            reemit_tt(&mut cond_stream, tt);
+                        }
+                        cur += 1;
+                    }
+                    let then_stream = match f.toks.get(cur) {
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => g.stream(),
+                        _ => TokenStream::new(),
+                    };
+                    if cur < f.end {
+                        cur += 1;
+                    }
+                    let mut else_stream = TokenStream::new();
+                    if cur < f.end && is_id(f.toks.get(cur), "else") {
+                        cur += 1;
+                        if let Some(TokenTree::Group(eg)) = f.toks.get(cur)
+                            && eg.delimiter() == Delimiter::Brace
+                        {
+                            else_stream = eg.stream();
+                            cur += 1;
+                        } else if cur < f.end && is_id(f.toks.get(cur), "if") {
+                            while cur < f.end {
+                                if let Some(tt) = f.toks.get(cur) {
+                                    reemit_tt(&mut else_stream, tt);
+                                    if matches!(tt, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+                                        && !(cur + 1 < f.end && is_id(f.toks.get(cur + 1), "else"))
+                                    {
+                                        cur += 1;
+                                        break;
+                                    }
+                                }
+                                cur += 1;
+                            }
+                        }
+                    }
+                    let cond_buf = TokBuf::<256>::from_stream(cond_stream);
+                    let clen = cond_buf.len;
+                    f.pos = cur;
+                    next_frame = Some(ExprFrame::new(
+                        cond_buf,
+                        0,
+                        clen,
+                        ExprKind::SelectCond { then_stream, else_stream, span: sp },
+                        sp,
+                    ));
+                } else if let Some(TokenTree::Group(g)) = f.toks.get(p) {
                     if g.delimiter() == Delimiter::Parenthesis {
                         let buf = TokBuf::<256>::from_stream(g.stream());
                         let blen = buf.len;
@@ -1592,6 +1892,31 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                                 0,
                                 blen,
                                 ExprKind::Call { callee: name, args: [const { None }; 8], argc: 0, span: sp },
+                                sp,
+                            ));
+                        } else if cg.delimiter() == Delimiter::Brace && name.as_str() == "unsafe" {
+                            let buf = TokBuf::<256>::from_stream(cg.stream());
+                            let blen = buf.len;
+                            f.pos = cur + 1;
+                            next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Paren, sp));
+                        } else if cg.delimiter() == Delimiter::Brace && !is_non_struct_keyword(name.as_str()) {
+                            let short = name.as_str().rsplit("::").next().unwrap_or(name.as_str());
+                            let mut ty_name = SmallStr::<64>::new();
+                            ty_name.push_str(short);
+                            let args_stream = extract_struct_lit_args(cg.stream(), sp);
+                            let buf = TokBuf::<256>::from_stream(args_stream);
+                            let blen = buf.len;
+                            f.pos = cur + 1;
+                            next_frame = Some(ExprFrame::new(
+                                buf,
+                                0,
+                                blen,
+                                ExprKind::StructLit {
+                                    ty_name,
+                                    fields: [const { None }; 16],
+                                    field_count: 0,
+                                    span: sp,
+                                },
                                 sp,
                             ));
                         } else {
@@ -1876,6 +2201,33 @@ fn finalize_method(
         }
         "read" if argc == 1 => mk_index(obj, take(args, 0), span),
         "xy" | "zw" | "xyz" | "xz" | "yw" | "xx" | "yy" | "zz" | "ww" => mk_field(obj, method, span),
+        "sample" if argc == 2 => {
+            // `tex.sample(smp, uv)` -> `IrExpr::Sample2d { tex, smp, uv, level: None }`
+            let tex_name = extract_var_str(&obj);
+            let smp_e = take(args, 0);
+            let smp_name = extract_var_str(&smp_e);
+            let uv_e = take(args, 1);
+            let mut out = TokenStream::new();
+            p_path(&mut out, &["gpu", "emit", "IrExpr", "Sample2d"], span);
+            let mut b = TokenStream::new();
+            p_ident(&mut b, "tex", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_str(&mut b, tex_name.as_str(), span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "smp", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_str(&mut b, smp_name.as_str(), span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "uv", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ref(&mut b, uv_e, span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "level", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ident(&mut b, "None", span);
+            p_group(&mut out, Delimiter::Brace, b, span);
+            out
+        }
         "sample_level" => {
             // `tex.sample_level(smp, uv, level)` -> `IrExpr::Sample2d { tex, smp, uv, level: Some(&lvl) }`
             let tex_name = extract_var_str(&obj);
@@ -1904,6 +2256,45 @@ fn finalize_method(
             let mut r = TokenStream::new();
             p_ref(&mut r, lvl_e, span);
             p_group(&mut b, Delimiter::Parenthesis, r, span);
+            p_group(&mut out, Delimiter::Brace, b, span);
+            out
+        }
+        "load" if argc == 2 => {
+            // `tex.load(coord, level)` -> `IrExpr::Load2d { tex, coord: &coord, level: &level }`
+            let tex_name = extract_var_str(&obj);
+            let coord_e = take(args, 0);
+            let lvl_e = take(args, 1);
+            let mut out = TokenStream::new();
+            p_path(&mut out, &["gpu", "emit", "IrExpr", "Load2d"], span);
+            let mut b = TokenStream::new();
+            p_ident(&mut b, "tex", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_str(&mut b, tex_name.as_str(), span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "coord", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ref(&mut b, coord_e, span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "level", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ref(&mut b, lvl_e, span);
+            p_group(&mut out, Delimiter::Brace, b, span);
+            out
+        }
+        "load_texel" if argc == 1 => {
+            // `tex.load_texel(coord)` -> `IrExpr::LoadTexel2d { tex, coord: &coord }`
+            let tex_name = extract_var_str(&obj);
+            let coord_e = take(args, 0);
+            let mut out = TokenStream::new();
+            p_path(&mut out, &["gpu", "emit", "IrExpr", "LoadTexel2d"], span);
+            let mut b = TokenStream::new();
+            p_ident(&mut b, "tex", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_str(&mut b, tex_name.as_str(), span);
+            p_punct(&mut b, ',', Spacing::Alone, span);
+            p_ident(&mut b, "coord", span);
+            p_punct(&mut b, ':', Spacing::Alone, span);
+            p_ref(&mut b, coord_e, span);
             p_group(&mut out, Delimiter::Brace, b, span);
             out
         }
@@ -1937,6 +2328,7 @@ fn finalize_method(
         }
         "wrapping_mul" if argc == 1 => mk_binary("Mul", obj, take(args, 0), span),
         "wrapping_add" if argc == 1 => mk_binary("Add", obj, take(args, 0), span),
+        "wrapping_sub" if argc == 1 => mk_binary("Sub", obj, take(args, 0), span),
         "abs" | "floor" | "ceil" | "round" | "sqrt" | "length" => mk_call(method, obj, span),
         "min" | "max" | "pow" | "dot" => {
             let mut list = obj;
@@ -2076,7 +2468,13 @@ fn lower_literal(raw: &str, span: Span) -> TokenStream {
         }
         return out;
     }
-    if raw.contains('.') || raw.contains('e') || raw.contains('E') || raw.ends_with("f32") {
+    let is_radix_int = raw.starts_with("0x")
+        || raw.starts_with("0X")
+        || raw.starts_with("0b")
+        || raw.starts_with("0B")
+        || raw.starts_with("0o")
+        || raw.starts_with("0O");
+    if !is_radix_int && (raw.contains('.') || raw.contains('e') || raw.contains('E') || raw.ends_with("f32")) {
         p_path(&mut out, &["gpu", "emit", "IrExpr", "LitF32"], span);
         if let Ok(lit) = raw.parse::<TokenStream>() {
             p_group(&mut out, Delimiter::Parenthesis, lit, span);
@@ -2088,6 +2486,119 @@ fn lower_literal(raw: &str, span: Span) -> TokenStream {
     if let Ok(lit) = raw.parse::<TokenStream>() {
         p_group(&mut out, Delimiter::Parenthesis, lit, span);
     }
+    out
+}
+
+fn is_non_struct_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "match"
+            | "while"
+            | "for"
+            | "loop"
+            | "unsafe"
+            | "return"
+            | "break"
+            | "continue"
+            | "let"
+            | "mut"
+            | "in"
+            | "as"
+    )
+}
+
+/// Extracts comma-separated field value expressions from a struct literal body
+/// (`{ f1: e1, f2: e2, f3 }`), stripping leading `field:` labels and preserving shorthand `f3`.
+fn extract_struct_lit_args(stream: TokenStream, span: Span) -> TokenStream {
+    let toks = TokBuf::<512>::from_stream(stream);
+    let mut out = TokenStream::new();
+    let mut emitted_any = false;
+    let mut i = 0usize;
+    while i < toks.len {
+        while i < toks.len && is_p(toks.get(i), ',') {
+            i += 1;
+        }
+        if i >= toks.len {
+            break;
+        }
+        let start = i;
+        while i < toks.len && !is_p(toks.get(i), ',') {
+            i += 1;
+        }
+        let end = i;
+        if end <= start {
+            continue;
+        }
+        let val_start = if start + 1 < end
+            && matches!(toks.get(start), Some(TokenTree::Ident(_)))
+            && is_p(toks.get(start + 1), ':')
+            && !is_jp(toks.get(start + 1), ':')
+        {
+            start + 2
+        } else {
+            start
+        };
+        if emitted_any {
+            p_punct(&mut out, ',', Spacing::Alone, span);
+        }
+        emitted_any = true;
+        let mut k = val_start;
+        while k < end {
+            if let Some(tt) = toks.get(k) {
+                reemit_tt(&mut out, tt);
+            }
+            k += 1;
+        }
+    }
+    out
+}
+
+fn mk_select(cond: TokenStream, then_val: TokenStream, else_val: TokenStream, span: Span) -> TokenStream {
+    let mut out = TokenStream::new();
+    p_path(&mut out, &["gpu", "emit", "IrExpr", "Select"], span);
+    let mut b = TokenStream::new();
+    p_ident(&mut b, "cond", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, cond, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "then_val", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, then_val, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "else_val", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_ref(&mut b, else_val, span);
+    p_group(&mut out, Delimiter::Brace, b, span);
+    out
+}
+
+fn mk_struct_construct(
+    ty_name: &str,
+    fields: &mut [Option<TokenStream>; 16],
+    field_count: usize,
+    span: Span,
+) -> TokenStream {
+    let mut args = TokenStream::new();
+    for i in 0..field_count {
+        if i > 0 {
+            p_punct(&mut args, ',', Spacing::Alone, span);
+        }
+        if let Some(a) = fields.get_mut(i).and_then(Option::take) {
+            args.extend(a);
+        }
+    }
+    let mut out = TokenStream::new();
+    p_path(&mut out, &["gpu", "emit", "IrExpr", "Construct"], span);
+    let mut inner = TokenStream::new();
+    p_path(&mut inner, &["gpu", "emit", "IrTy", "Struct"], span);
+    let mut sname = TokenStream::new();
+    p_str(&mut sname, ty_name, span);
+    p_group(&mut inner, Delimiter::Parenthesis, sname, span);
+    p_punct(&mut inner, ',', Spacing::Alone, span);
+    p_punct(&mut inner, '&', Spacing::Alone, span);
+    p_group(&mut inner, Delimiter::Bracket, args, span);
+    p_group(&mut out, Delimiter::Parenthesis, inner, span);
     out
 }
 
