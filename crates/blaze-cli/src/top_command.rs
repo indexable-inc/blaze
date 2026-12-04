@@ -1,0 +1,763 @@
+//! `blaze top`: stateless, themeable, `btop`-grade live fleet monitor for ALL running Blaze
+//! builds, checks, tests, and `blaze run` programs — plus an LLM-first `< 5 ms` `--once`
+//! structured snapshot mode (`--format tab` / `--format json`).
+//!
+//! Architecture:
+//! - **Zero daemon, stateless records:** scans `<blaze_home>/v2/live/*.slot` (auto-reaping dead or
+//!   PID-reused entries via `blaze-sys`), then enriches every live slot with live OS footprint,
+//!   RSS, CPU%, thread count, and disk I/O throughput via `blaze_sys::sample_proc_telemetry`.
+//! - **Interactive TUI (`--format tui`, default on TTY):** thin host driver over
+//!   `blaze_screen::TopView` + `blaze_screen::Theme::load` + `blaze_sys::tty::TermiosGuard` +
+//!   `blaze_sys::posix::io::poll`.
+//! - **LLM-first structured output (`--once` or off-TTY, default `--format tab`, optional
+//!   `--format json`):** zero ANSI escapes, deterministic `bstd::tab` / `bstd::json` over one
+//!   canonical `bstd::data::Value`.
+
+use blaze_cli_spec::blaze_app::BLAZE_APP;
+use blaze_own::{Alloc, Erased, String, Vec};
+use blaze_report::terminal::{self, Color, Config, Terminal};
+use blaze_screen::{
+    DEFAULT_TOP_INTERVAL_MS, ENTER_TOP_ALT, HostSnapshot, LEAVE_TOP_ALT, MAX_TOP_INTERVAL_MS,
+    MAX_TOP_PROCS, MIN_TOP_INTERVAL_MS, Theme, ThemePreset, TopAction, TopProcRow, TopSnapshot,
+    TopSort, TopView, TopViewOpts, parse_key_bytes,
+};
+use blaze_sys::{CoreTicks, Fd, MAX_CORES, ProcTelemetry, Timespec, WindowSize};
+use bstd::Cx;
+use bstd::args::Args;
+use bstd::cli::{ParseOutcome, parse_in};
+use bstd::data::{Int, Map, Value};
+use bstd::entry::Status;
+use bstd::env::{Env, VarName};
+use bstd::fs::{Dir, Fs, ReadWrite};
+use bstd::mem::Frame;
+use bstd::out::Out;
+
+use crate::CliError;
+use crate::live_slot::{open_live_dir, scan_and_reap_live_slots};
+use crate::split_pane_driver::load_user_theme;
+
+/// Output presentation mode for `blaze top`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TopFormat {
+    Tui,
+    Tab,
+    Json,
+}
+
+impl TopFormat {
+    fn parse(raw: &str) -> Option<TopFormat> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("tui") {
+            Some(TopFormat::Tui)
+        } else if s.eq_ignore_ascii_case("tab") {
+            Some(TopFormat::Tab)
+        } else if s.eq_ignore_ascii_case("json") {
+            Some(TopFormat::Json)
+        } else {
+            None
+        }
+    }
+}
+
+/// Parsed CLI options for `blaze top`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TopCliOpts<'a> {
+    once: bool,
+    format: TopFormat,
+    theme_override: Option<&'a str>,
+    interval_ms: u64,
+    sort: TopSort,
+}
+
+/// Previous per-PID telemetry baseline for instantaneous CPU% and disk I/O rate deltas.
+#[derive(Clone, Copy, Debug)]
+struct PrevPidSample {
+    pid: u32,
+    start_time_ns: u64,
+    telemetry: ProcTelemetry,
+}
+
+/// Stateful host & fleet sampler computing per-core CPU% and per-PID CPU%/IO deltas across ticks.
+struct FleetSampler {
+    prev_cores: [CoreTicks; MAX_CORES],
+    prev_core_count: usize,
+    has_prev_cores: bool,
+    prev_pids: [Option<PrevPidSample>; MAX_TOP_PROCS],
+    prev_pid_count: usize,
+    last_sample_ms: Option<u64>,
+}
+
+impl FleetSampler {
+    fn new() -> FleetSampler {
+        FleetSampler {
+            prev_cores: [CoreTicks::ZERO; MAX_CORES],
+            prev_core_count: 0,
+            has_prev_cores: false,
+            prev_pids: [None; MAX_TOP_PROCS],
+            prev_pid_count: 0,
+            last_sample_ms: None,
+        }
+    }
+
+    fn find_prev_pid(&self, pid: u32, start_time_ns: u64) -> Option<ProcTelemetry> {
+        self.prev_pids
+            .iter()
+            .take(self.prev_pid_count)
+            .flatten()
+            .find(|p| p.pid == pid && p.start_time_ns == start_time_ns)
+            .map(|p| p.telemetry)
+    }
+
+    fn sample(
+        &mut self,
+        cx: &Cx,
+        live_dir: Option<&Dir<ReadWrite>>,
+        frame: &Frame,
+    ) -> TopSnapshot {
+        let now_ms = blaze_sys::wall_clock_ms();
+        let elapsed_ms = self.last_sample_ms.map_or(0, |prev| now_ms.saturating_sub(prev));
+        self.last_sample_ms = Some(now_ms);
+
+        let mut snap = TopSnapshot::empty(now_ms);
+        snap.host = self.sample_host(now_ms);
+
+        let mut next_pids = [None; MAX_TOP_PROCS];
+        let mut next_pid_count = 0usize;
+
+        if let Some(dir) = live_dir {
+            let (slots, _reaped) = scan_and_reap_live_slots(cx, dir, frame);
+            for mut slot in slots.into_iter().take(MAX_TOP_PROCS) {
+                let mut io_read_bps = 0u64;
+                let mut io_write_bps = 0u64;
+
+                if let Ok(raw_pid) = i32::try_from(slot.pid)
+                    && let Ok(curr) = blaze_sys::sample_proc_telemetry(raw_pid)
+                {
+                    slot.footprint_bytes = curr.phys_footprint_bytes;
+                    slot.rss_bytes = curr.rss_bytes;
+                    slot.read_bytes = curr.disk_read_bytes;
+                    slot.write_bytes = curr.disk_write_bytes;
+                    slot.threads = curr.threads;
+
+                    if elapsed_ms > 0
+                        && let Some(prev) = self.find_prev_pid(slot.pid, slot.start_time_ns)
+                    {
+                        slot.cpu_pct_x10 = blaze_sys::compute_proc_cpu_x10(prev, curr, elapsed_ms);
+                        let rates = blaze_sys::compute_proc_rates(prev, curr, elapsed_ms);
+                        io_read_bps = rates.io_read_bps;
+                        io_write_bps = rates.io_write_bps;
+                    }
+
+                    if let Some(dst) = next_pids.get_mut(next_pid_count) {
+                        *dst = Some(PrevPidSample {
+                            pid: slot.pid,
+                            start_time_ns: slot.start_time_ns,
+                            telemetry: curr,
+                        });
+                        next_pid_count += 1;
+                    }
+                }
+
+                let uptime_ms = now_ms.saturating_sub(slot.started_ms);
+                snap.push_proc(TopProcRow { slot, io_read_bps, io_write_bps, uptime_ms });
+            }
+        }
+
+        self.prev_pids = next_pids;
+        self.prev_pid_count = next_pid_count;
+        snap
+    }
+
+    fn sample_host(&mut self, now_ms: u64) -> HostSnapshot {
+        let mut host = HostSnapshot::EMPTY;
+        host.clock_hms = blaze_sys::display_clock_hms(now_ms);
+
+        let mut curr_cores = [CoreTicks::ZERO; MAX_CORES];
+        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores)
+            && n > 0
+        {
+            if self.has_prev_cores && self.prev_core_count == n {
+                let mut pcts = [0u8; MAX_CORES];
+                let got = blaze_sys::compute_per_core_pct(
+                    &self.prev_cores[..n],
+                    &curr_cores[..n],
+                    &mut pcts,
+                );
+                if got > 0 {
+                    host.set_core_busy_pct(&pcts[..got]);
+                }
+            } else {
+                // First sample: record core count without emitting bogus 0% delta over empty history.
+                let zeros = [0u8; MAX_CORES];
+                host.set_core_busy_pct(&zeros[..n.min(MAX_CORES)]);
+            }
+            self.prev_cores[..n].copy_from_slice(&curr_cores[..n]);
+            self.prev_core_count = n;
+            self.has_prev_cores = true;
+        }
+
+        if let Ok(mem) = blaze_sys::sample_host_mem() {
+            host.mem_total_bytes = mem.total_bytes;
+            host.mem_used_bytes = mem.used_bytes;
+            host.swap_used_bytes = mem.swap_used_bytes;
+            host.swap_total_bytes = mem.swap_total_bytes;
+        }
+
+        if let Some(load) = blaze_sys::sample_load_avg_x100() {
+            host.load_avg_x100 = load;
+        }
+
+        host
+    }
+}
+
+/// Top-level CLI entry point for `blaze top`.
+pub(crate) fn command(
+    cx: &Cx,
+    args: &Args,
+    fs: &Fs,
+    env: Option<&Env>,
+    out: &Out,
+) -> Result<Status, CliError> {
+    let frame = cx.frame();
+    let opts = parse_top_opts(args, out.is_terminal(), frame)?;
+
+    let var = |name: &str| -> Option<&str> {
+        let env = env?;
+        let key = VarName::new(name).ok()?;
+        env.get(&key).ok().flatten()
+    };
+    let (theme, preset) = load_user_theme(&var, opts.theme_override)
+        .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+
+    let live_dir = open_live_dir(cx, fs, env);
+    let mut sampler = FleetSampler::new();
+
+    if opts.once || opts.format != TopFormat::Tui {
+        let snap = sampler.sample(cx, live_dir.as_ref(), frame);
+        let text = match opts.format {
+            TopFormat::Tab => render_snapshot_tab(&snap, opts.sort, frame)?,
+            TopFormat::Json => render_snapshot_json(&snap, opts.sort, frame)?,
+            TopFormat::Tui => {
+                // `--once --format tui`: render a single static TUI frame and exit cleanly.
+                let mut view = TopView::new(TopViewOpts {
+                    theme,
+                    preset,
+                    sort: opts.sort,
+                    sort_desc: !matches!(opts.sort, TopSort::Pid),
+                    interval_ms: opts.interval_ms,
+                    unicode: blaze_screen::unicode(&var),
+                });
+                view.update(snap);
+                let (cols, rows) = query_terminal_size(out);
+                let terminal = detect_terminal(&var, out.is_terminal(), cols);
+                let mut rendered = String::new_in(frame);
+                let _ = view.render(cols, rows, &terminal, &theme, &mut rendered);
+                rendered.push('\n');
+                rendered
+            }
+        };
+        out.write_all(cx, text.as_bytes())?;
+        out.flush(cx)?;
+        return Ok(Status::OK);
+    }
+
+    run_interactive_tui(cx, env, out, live_dir.as_ref(), &mut sampler, theme, preset, opts)
+}
+
+fn parse_top_opts<'a>(
+    args: &'a Args,
+    stdout_tty: bool,
+    frame: &Frame,
+) -> Result<TopCliOpts<'a>, CliError> {
+    let mut argv: Vec<&'a str, &Frame> = Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let erased = Erased::new(frame);
+    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), erased.handle()) {
+        Ok(ParseOutcome::Matched(m)) => m,
+        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => {
+            return Ok(TopCliOpts {
+                once: true,
+                format: TopFormat::Tab,
+                theme_override: None,
+                interval_ms: DEFAULT_TOP_INTERVAL_MS,
+                sort: TopSort::Cpu,
+            });
+        }
+        Err(err) => return Err(crate::parse_error_to_cli(err)),
+    };
+
+    let once_flag = parsed.flag("once");
+    let once = once_flag || !stdout_tty;
+
+    let format = match parsed.opt("format") {
+        Some(raw) => TopFormat::parse(raw)
+            .ok_or_else(|| CliError::Usage("`blaze top --format` must be `tui`, `tab`, or `json`"))?,
+        None => {
+            if once {
+                TopFormat::Tab
+            } else {
+                TopFormat::Tui
+            }
+        }
+    };
+
+    let theme_override = parsed.opt("theme");
+    let interval_ms = match parsed.opt("interval-ms") {
+        Some(raw) => {
+            let ms = raw
+                .parse::<u64>()
+                .map_err(|_| CliError::Usage("`blaze top --interval-ms` expects a positive integer"))?;
+            ms.clamp(MIN_TOP_INTERVAL_MS, MAX_TOP_INTERVAL_MS)
+        }
+        None => DEFAULT_TOP_INTERVAL_MS,
+    };
+
+    let sort = match parsed.opt("sort") {
+        Some(raw) => TopSort::parse(raw).ok_or_else(|| {
+            CliError::Usage("`blaze top --sort` must be `cpu`, `footprint`, `io`, `pid`, or `uptime`")
+        })?,
+        None => TopSort::Cpu,
+    };
+
+    Ok(TopCliOpts { once, format, theme_override, interval_ms, sort })
+}
+
+fn query_terminal_size(out: &Out) -> (u16, u16) {
+    #[cfg(unix)]
+    if let Ok(ws) = blaze_sys::tty::get_winsize(Fd::new(1))
+        && ws.cols > 0
+        && ws.rows > 0
+    {
+        return (ws.cols, ws.rows);
+    }
+    if let Some(sz) = out.size() {
+        return (sz.cols.max(20), sz.rows.max(6));
+    }
+    let _ = WindowSize { cols: 120, rows: 36 };
+    (120, 36)
+}
+
+fn detect_terminal<'a>(var: impl Fn(&str) -> Option<&'a str>, tty: bool, cols: u16) -> Terminal {
+    if !tty {
+        return Terminal::PIPE;
+    }
+    let cfg = Config { color: Color::Auto, ..Config::DEFAULT };
+    terminal::detect(&cfg, |k| var(k).map(std::string::String::from), true, Some(cols))
+}
+
+/// RAII guard restoring alternate screen & cursor visibility on exit or unwind.
+#[cfg(unix)]
+struct AltScreenGuard {
+    fd: Fd,
+}
+
+#[cfg(unix)]
+impl AltScreenGuard {
+    fn enter(fd: Fd) -> AltScreenGuard {
+        crate::split_pane_driver::write_all_fd(fd, ENTER_TOP_ALT);
+        AltScreenGuard { fd }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        crate::split_pane_driver::write_all_fd(self.fd, LEAVE_TOP_ALT);
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "interactive TUI loop taking explicit capabilities")]
+fn run_interactive_tui(
+    cx: &Cx,
+    env: Option<&Env>,
+    out: &Out,
+    live_dir: Option<&Dir<ReadWrite>>,
+    sampler: &mut FleetSampler,
+    theme: Theme,
+    preset: ThemePreset,
+    opts: TopCliOpts<'_>,
+) -> Result<Status, CliError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (cx, env, out, live_dir, sampler, theme, preset, opts);
+        return Err(CliError::Usage("interactive `blaze top` TUI requires a Unix TTY; pass `--once --format tab`"));
+    }
+
+    #[cfg(unix)]
+    {
+        use blaze_sys::posix::io::{PollEvents, PollFd, poll, read};
+        use blaze_sys::tty::{RawMode, TermiosGuard};
+
+        let var = |name: &str| -> Option<&str> {
+            let env = env?;
+            let key = VarName::new(name).ok()?;
+            env.get(&key).ok().flatten()
+        };
+
+        let stdin_fd = Fd::new(0);
+        let stdout_fd = Fd::new(1);
+        let _raw_guard = TermiosGuard::enter_raw(stdin_fd, RawMode::PassThrough)
+            .map_err(|_| CliError::Usage("`blaze top` interactive mode requires a TTY on stdin; pass `--once`"))?;
+        let _alt_guard = AltScreenGuard::enter(stdout_fd);
+
+        let mut view = TopView::new(TopViewOpts {
+            theme,
+            preset,
+            sort: opts.sort,
+            sort_desc: !matches!(opts.sort, TopSort::Pid),
+            interval_ms: opts.interval_ms,
+            unicode: blaze_screen::unicode(&var),
+        });
+
+        let mut frame_buf = std::string::String::with_capacity(16 * 1024);
+        let mut scratch = Frame::with_reserve(256 * 1024, bstd::mem::Tag::Other)
+            .map_err(|_| CliError::Text { what: "blaze top: cannot allocate scratch frame" })?;
+
+        // Initial sample + immediate draw
+        let first = sampler.sample(cx, live_dir, &scratch);
+        view.update(first);
+        scratch.reset();
+
+        loop {
+            crate::check_cancelled()?;
+
+            let (cols, rows) = query_terminal_size(out);
+            let terminal = detect_terminal(&var, true, cols);
+            let active_theme = view.theme();
+            frame_buf.clear();
+            let _ = view.render(cols, rows, &terminal, &active_theme, &mut frame_buf);
+            crate::split_pane_driver::write_all_fd(stdout_fd, frame_buf.as_bytes());
+
+            let timeout_ms = view.interval_ms();
+            let ts = Timespec {
+                sec: (timeout_ms / 1_000) as i64,
+                nsec: ((timeout_ms % 1_000) * 1_000_000) as i64,
+            };
+            let mut fds = [PollFd::new(stdin_fd, PollEvents::IN)];
+            match poll(&mut fds, Some(ts)) {
+                Ok(n) if n > 0 => {
+                    let mut input = [0u8; 32];
+                    if let Ok(read_n) = read(stdin_fd, &mut input)
+                        && read_n > 0
+                    {
+                        let mut slice = input.get(..read_n).unwrap_or(&[]);
+                        while !slice.is_empty() {
+                            if let Some((key, consumed)) = parse_key_bytes(slice) {
+                                if matches!(view.handle_key(key), TopAction::Quit) {
+                                    return Ok(Status::OK);
+                                }
+                                slice = slice.get(consumed..).unwrap_or(&[]);
+                            } else {
+                                slice = slice.get(1..).unwrap_or(&[]);
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let snap = sampler.sample(cx, live_dir, &scratch);
+                    view.update(snap);
+                    scratch.reset();
+                }
+                Err(blaze_sys::Errno::Intr) => {
+                    // Signal (e.g. SIGWINCH or SIGINT) — loop top checks cancellation & redraws!
+                }
+                Err(_) => break,
+            }
+        }
+
+        Ok(Status::OK)
+    }
+}
+
+/// Builds the canonical `bstd::data::Value` shared by BOTH `--format tab` and `--format json`.
+pub(crate) fn build_snapshot_value<'a>(
+    snap: &TopSnapshot,
+    sort: TopSort,
+    alloc: Alloc<'a>,
+) -> Value<Alloc<'a>> {
+    let sort_desc = !matches!(sort, TopSort::Pid);
+    let mut view = TopView::new(TopViewOpts { sort, sort_desc, ..TopViewOpts::DEFAULT });
+    view.update(*snap);
+    let mut order = [0usize; MAX_TOP_PROCS];
+    let count = view.sorted_indices(&mut order);
+
+    let mut host = Map::new_in(alloc);
+    host.insert(String::from_str_in("cpu_pct", alloc), Value::Int(Int::from_u64(u64::from(snap.host.cpu_total_pct))));
+    host.insert(String::from_str_in("cores", alloc), Value::Int(Int::from_u64(u64::from(snap.host.core_count))));
+    host.insert(String::from_str_in("mem_used_bytes", alloc), Value::Int(Int::from_u64(snap.host.mem_used_bytes)));
+    host.insert(String::from_str_in("mem_total_bytes", alloc), Value::Int(Int::from_u64(snap.host.mem_total_bytes)));
+    host.insert(String::from_str_in("mem_used_pct", alloc), Value::Int(Int::from_u64(u64::from(snap.host.mem_used_pct()))));
+    host.insert(String::from_str_in("swap_used_bytes", alloc), Value::Int(Int::from_u64(snap.host.swap_used_bytes)));
+    host.insert(String::from_str_in("swap_total_bytes", alloc), Value::Int(Int::from_u64(snap.host.swap_total_bytes)));
+    let [l1, l5, l15] = snap.host.load_avg_x100;
+    host.insert(String::from_str_in("load_1m", alloc), Value::Float(f64::from(l1) / 100.0));
+    host.insert(String::from_str_in("load_5m", alloc), Value::Float(f64::from(l5) / 100.0));
+    host.insert(String::from_str_in("load_15m", alloc), Value::Float(f64::from(l15) / 100.0));
+
+    let total_read_bps = snap.iter_procs().fold(0u64, |acc, p| acc.saturating_add(p.io_read_bps));
+    let total_write_bps = snap.iter_procs().fold(0u64, |acc, p| acc.saturating_add(p.io_write_bps));
+
+    let mut summary = Map::new_in(alloc);
+    summary.insert(String::from_str_in("procs", alloc), Value::Int(Int::from_u64(snap.proc_count() as u64)));
+    summary.insert(
+        String::from_str_in("total_cpu_pct", alloc),
+        Value::Float(f64::from(snap.total_cpu_pct_x10()) / 10.0),
+    );
+    summary.insert(
+        String::from_str_in("total_footprint_bytes", alloc),
+        Value::Int(Int::from_u64(snap.total_footprint_bytes())),
+    );
+    summary.insert(
+        String::from_str_in("total_rss_bytes", alloc),
+        Value::Int(Int::from_u64(snap.total_rss_bytes())),
+    );
+    summary.insert(String::from_str_in("total_io_read_bps", alloc), Value::Int(Int::from_u64(total_read_bps)));
+    summary.insert(String::from_str_in("total_io_write_bps", alloc), Value::Int(Int::from_u64(total_write_bps)));
+
+    let mut procs = Vec::with_capacity_in(count, alloc);
+    for &idx in order.iter().take(count) {
+        let Some(row) = snap.proc_at(idx) else {
+            continue;
+        };
+        let mut p = Map::new_in(alloc);
+        p.insert(String::from_str_in("pid", alloc), Value::Int(Int::from_u64(u64::from(row.slot.pid))));
+        p.insert(String::from_str_in("ppid", alloc), Value::Int(Int::from_u64(u64::from(row.slot.ppid))));
+        p.insert(String::from_str_in("kind", alloc), Value::Text(String::from_str_in(row.slot.kind.label(), alloc)));
+        p.insert(String::from_str_in("target", alloc), Value::Text(String::from_str_in(row.slot.target_str(), alloc)));
+        p.insert(String::from_str_in("phase", alloc), Value::Text(String::from_str_in(row.slot.phase_str(), alloc)));
+        p.insert(String::from_str_in("cpu_pct", alloc), Value::Float(f64::from(row.slot.cpu_pct_x10) / 10.0));
+        p.insert(String::from_str_in("footprint_bytes", alloc), Value::Int(Int::from_u64(row.slot.footprint_bytes)));
+        p.insert(String::from_str_in("rss_bytes", alloc), Value::Int(Int::from_u64(row.slot.rss_bytes)));
+        p.insert(String::from_str_in("io_read_bps", alloc), Value::Int(Int::from_u64(row.io_read_bps)));
+        p.insert(String::from_str_in("io_write_bps", alloc), Value::Int(Int::from_u64(row.io_write_bps)));
+        p.insert(String::from_str_in("read_bytes", alloc), Value::Int(Int::from_u64(row.slot.read_bytes)));
+        p.insert(String::from_str_in("write_bytes", alloc), Value::Int(Int::from_u64(row.slot.write_bytes)));
+        p.insert(String::from_str_in("threads", alloc), Value::Int(Int::from_u64(u64::from(row.slot.threads))));
+        p.insert(String::from_str_in("tasks_done", alloc), Value::Int(Int::from_u64(u64::from(row.slot.tasks_done))));
+        p.insert(String::from_str_in("tasks_total", alloc), Value::Int(Int::from_u64(u64::from(row.slot.tasks_total))));
+        p.insert(String::from_str_in("uptime_ms", alloc), Value::Int(Int::from_u64(row.uptime_ms)));
+        p.insert(
+            String::from_str_in("workspace", alloc),
+            Value::Text(String::from_str_in(row.slot.workspace_str(), alloc)),
+        );
+        procs.push(Value::Map(p));
+    }
+
+    let mut root = Map::new_in(alloc);
+    root.insert(String::from_str_in("schema", alloc), Value::Int(Int::from_u64(1)));
+    root.insert(String::from_str_in("timestamp_ms", alloc), Value::Int(Int::from_u64(snap.now_ms)));
+    root.insert(String::from_str_in("host", alloc), Value::Map(host));
+    root.insert(String::from_str_in("summary", alloc), Value::Map(summary));
+    root.insert(String::from_str_in("processes", alloc), Value::List(procs));
+    Value::Map(root)
+}
+
+/// Serializes `snap` into compact LLM-first `blaze-tab` format (zero ANSI escapes).
+pub(crate) fn render_snapshot_tab<'f>(
+    snap: &TopSnapshot,
+    sort: TopSort,
+    frame: &'f Frame,
+) -> Result<String<&'f Frame>, CliError> {
+    let erased = Erased::new(frame);
+    let alloc = erased.handle();
+    let value = build_snapshot_value(snap, sort, alloc);
+    let written = bstd::tab::write_pretty(&value, alloc)
+        .map_err(|_| CliError::Text { what: "blaze top: failed to encode blaze-tab snapshot" })?;
+    let mut out = String::with_capacity_in(written.len().saturating_add(1), frame);
+    out.push_str(written.as_str());
+    out.push('\n');
+    Ok(out)
+}
+
+/// Serializes `snap` into deterministic RFC-8259 JSON (zero ANSI escapes).
+pub(crate) fn render_snapshot_json<'f>(
+    snap: &TopSnapshot,
+    sort: TopSort,
+    frame: &'f Frame,
+) -> Result<String<&'f Frame>, CliError> {
+    let erased = Erased::new(frame);
+    let alloc = erased.handle();
+    let value = build_snapshot_value(snap, sort, alloc);
+    let written = bstd::json::to_string_in(&value, bstd::json::WriteOptions::COMPACT, alloc)
+        .map_err(|_| CliError::Text { what: "blaze top: failed to encode JSON snapshot" })?;
+    let mut out = String::with_capacity_in(written.len().saturating_add(1), frame);
+    out.push_str(written.as_str());
+    out.push('\n');
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_screen::{LIVE_FLAG_JIT, LiveKind, LiveSlot};
+
+    fn fixture_snapshot() -> TopSnapshot {
+        let mut snap = TopSnapshot::empty(1_764_800_123_456);
+        snap.host.set_core_busy_pct(&[20, 40, 60, 80]);
+        snap.host.mem_total_bytes = 32 * 1024 * 1024 * 1024;
+        snap.host.mem_used_bytes = 16 * 1024 * 1024 * 1024;
+        snap.host.load_avg_x100 = [150, 125, 110];
+
+        let mut a = LiveSlot {
+            pid: 2001,
+            ppid: 100,
+            kind: LiveKind::Build,
+            flags: LIVE_FLAG_JIT,
+            cpu_pct_x10: 645,
+            threads: 12,
+            footprint_bytes: 256 * 1024 * 1024,
+            rss_bytes: 300 * 1024 * 1024,
+            read_bytes: 10_000_000,
+            write_bytes: 2_000_000,
+            tasks_done: 50,
+            tasks_total: 80,
+            ..LiveSlot::EMPTY
+        };
+        a.set_target("blaze-cli");
+        a.set_phase("bodies");
+        a.set_workspace("/Volumes/Projects/blaze");
+
+        let mut b = LiveSlot {
+            pid: 2002,
+            ppid: 100,
+            kind: LiveKind::Test,
+            flags: LIVE_FLAG_JIT,
+            cpu_pct_x10: 120,
+            threads: 6,
+            footprint_bytes: 64 * 1024 * 1024,
+            rss_bytes: 72 * 1024 * 1024,
+            read_bytes: 1_000_000,
+            write_bytes: 500_000,
+            tasks_done: 10,
+            tasks_total: 10,
+            ..LiveSlot::EMPTY
+        };
+        b.set_target("blaze-screen");
+        b.set_phase("running");
+        b.set_workspace("/Volumes/Projects/blaze");
+
+        snap.push_proc(TopProcRow { slot: a, io_read_bps: 4_000_000, io_write_bps: 1_000_000, uptime_ms: 8_500 });
+        snap.push_proc(TopProcRow { slot: b, io_read_bps: 500_000, io_write_bps: 0, uptime_ms: 2_100 });
+        snap
+    }
+
+    #[test]
+    fn snapshot_tab_and_json_emit_zero_ansi_and_round_trip() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let snap = fixture_snapshot();
+
+        let tab_text = match render_snapshot_tab(&snap, TopSort::Cpu, &frame) {
+            Ok(text) => text,
+            Err(err) => panic!("tab: {err}"),
+        };
+        assert!(!tab_text.as_str().contains('\x1b'), "tab output must contain zero ANSI escapes");
+        assert!(tab_text.as_str().contains("blaze-cli"));
+        assert!(tab_text.as_str().contains("blaze-screen"));
+        let parsed_tab = bstd::tab::read(tab_text.as_bytes(), bstd::tab::Limits::SHIPPED, alloc)
+            .expect("tab output must parse cleanly via bstd::tab::read");
+        if let Value::Map(ref root) = parsed_tab {
+            assert!(root.get("host").is_some());
+            assert!(root.get("summary").is_some());
+            assert!(root.get("processes").is_some());
+        } else {
+            panic!("expected root map in blaze-tab output");
+        }
+
+        let json_text = match render_snapshot_json(&snap, TopSort::Cpu, &frame) {
+            Ok(text) => text,
+            Err(err) => panic!("json: {err}"),
+        };
+        assert!(!json_text.as_str().contains('\x1b'), "json output must contain zero ANSI escapes");
+        let parsed_json = bstd::json::read_in(json_text.as_bytes(), bstd::json::Limits::SHIPPED, alloc)
+            .expect("json output must parse cleanly via bstd::json::read_in");
+        if let Value::Map(ref root) = parsed_json {
+            let Some(Value::List(procs)) = root.get("processes") else {
+                panic!("expected processes array in JSON");
+            };
+            assert_eq!(procs.len(), 2);
+        } else {
+            panic!("expected root map in JSON output");
+        }
+    }
+
+    #[test]
+    fn command_once_emits_valid_tab_and_json_over_live_slot() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let make_args = |seed: u64, words: &[&str]| {
+            let mut world = SimWorld::new(seed, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            let io = Io::simulated(world);
+            let args = io.need_args().expect("args");
+            (io, args)
+        };
+
+        let vars = bstd::env::Vars::from_pairs_in(
+            &[("BLAZE_HOME", "/blaze-home"), ("PWD", "/Volumes/Projects/blaze")],
+            blaze_own::testing::heap().shared(),
+        );
+        let env = Env::from_vars(vars);
+
+        // 1. Default off-TTY `--once` emits compact `blaze-tab` with our live slot present.
+        let (io, args_tab) = make_args(83, &["blaze", "top", "--once"]);
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let _guard = crate::live_slot::LiveSlotGuard::enter(
+            &cx,
+            &fs,
+            Some(&env),
+            blaze_screen::LiveKind::Build,
+            blaze_screen::LIVE_FLAG_JIT,
+            "blaze-top-e2e",
+            "/Volumes/Projects/blaze",
+            "emit",
+        );
+
+        let frame = cx.frame();
+        let erased = Erased::new(frame);
+        let alloc = erased.handle();
+
+        let out_tab = io.need_out().expect("stdout");
+        let st = match command(&cx, &args_tab, &fs, Some(&env), &out_tab) {
+            Ok(s) => s,
+            Err(err) => panic!("blaze top --once failed: {err}"),
+        };
+        assert_eq!(st, Status::OK);
+        let tab_bytes = io.script(|host| host.out.clone()).expect("sim stdout");
+        let tab_str = core::str::from_utf8(&tab_bytes).expect("utf8 tab");
+        assert!(!tab_str.contains('\x1b'));
+        assert!(tab_str.contains("blaze-top-e2e"), "expected live slot in tab output:\n{tab_str}");
+        bstd::tab::read(tab_str.as_bytes(), bstd::tab::Limits::SHIPPED, alloc)
+            .expect("e2e tab output parses");
+
+        // 2. Explicit `--once --format json` emits deterministic JSON with our live slot present.
+        let (io_json, args_json) = make_args(84, &["blaze", "top", "--once", "--format", "json"]);
+        let cx_j = io_json.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx_j");
+        let fs_j = io_json.need_fs().expect("fs_j");
+        let _guard_j = crate::live_slot::LiveSlotGuard::enter(
+            &cx_j,
+            &fs_j,
+            Some(&env),
+            blaze_screen::LiveKind::Run,
+            blaze_screen::LIVE_FLAG_JIT,
+            "demo-bin",
+            "/Volumes/Projects/blaze",
+            "running",
+        );
+        let out_json = io_json.need_out().expect("stdout json");
+        let st_j = match command(&cx_j, &args_json, &fs_j, Some(&env), &out_json) {
+            Ok(s) => s,
+            Err(err) => panic!("blaze top --once --format json failed: {err}"),
+        };
+        assert_eq!(st_j, Status::OK);
+        let json_bytes = io_json.script(|host| host.out.clone()).expect("sim json stdout");
+        let json_str = core::str::from_utf8(&json_bytes).expect("utf8 json");
+        assert!(!json_str.contains('\x1b'));
+        assert!(json_str.contains("demo-bin"), "expected live slot in json output:\n{json_str}");
+        bstd::json::read_in(json_str.as_bytes(), bstd::json::Limits::SHIPPED, alloc)
+            .expect("e2e json output parses");
+    }
+}

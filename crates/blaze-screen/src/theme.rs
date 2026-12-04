@@ -229,6 +229,18 @@ impl ThemePreset {
             ThemePreset::Mono => Theme::MONO,
         }
     }
+
+    /// Advances to the next built-in preset in canonical cyclic order (for live `t` cycling in
+    /// `blaze top`).
+    pub const fn next(self) -> ThemePreset {
+        match self {
+            ThemePreset::Gruvbox => ThemePreset::Tokyo,
+            ThemePreset::Tokyo => ThemePreset::Catppuccin,
+            ThemePreset::Catppuccin => ThemePreset::Nord,
+            ThemePreset::Nord => ThemePreset::Mono,
+            ThemePreset::Mono => ThemePreset::Gruvbox,
+        }
+    }
 }
 
 /// Complete live HUD & monitor color theme shared by [`crate::split_pane`] and `blaze top`.
@@ -389,6 +401,52 @@ impl Theme {
             .ok_or(ThemeParseError { line: 1, kind: ThemeParseErrorKind::UnknownPreset })
     }
 
+    /// Resolves a [`Theme`] and its active [`ThemePreset`] in canonical precedence order:
+    /// 1. Starts from [`Theme::GRUVBOX`] (`ThemePreset::Gruvbox`).
+    /// 2. Applies optional `toml_config` (contents of `~/.config/blaze/theme.toml`).
+    /// 3. Applies optional `env_theme` (`BLAZE_THEME`) when non-empty.
+    /// 4. Applies optional `cli_override` (`--theme <name>`) when non-empty.
+    ///
+    /// Pure sans-IO (`#![no_std]`, zero alloc): callers read the optional config file and env var
+    /// at the edge and pass them in.
+    pub fn load(
+        toml_config: Option<&str>,
+        env_theme: Option<&str>,
+        cli_override: Option<&str>,
+    ) -> Result<(Theme, ThemePreset), ThemeParseError> {
+        let mut theme = Theme::GRUVBOX;
+        let mut preset = ThemePreset::Gruvbox;
+
+        if let Some(src) = toml_config {
+            if let Some(parsed_preset) = extract_toml_preset(src)? {
+                preset = parsed_preset;
+            }
+            theme.apply_toml(src)?;
+        }
+
+        if let Some(raw_env) = env_theme {
+            let trimmed = raw_env.trim();
+            if !trimmed.is_empty() {
+                let parsed = ThemePreset::parse(trimmed)
+                    .ok_or(ThemeParseError { line: 1, kind: ThemeParseErrorKind::UnknownPreset })?;
+                preset = parsed;
+                theme = parsed.theme();
+            }
+        }
+
+        if let Some(raw_cli) = cli_override {
+            let trimmed = raw_cli.trim();
+            if !trimmed.is_empty() {
+                let parsed = ThemePreset::parse(trimmed)
+                    .ok_or(ThemeParseError { line: 1, kind: ThemeParseErrorKind::UnknownPreset })?;
+                preset = parsed;
+                theme = parsed.theme();
+            }
+        }
+
+        Ok((theme, preset))
+    }
+
     /// Applies simple TOML theme overrides (`preset = "gruvbox"` and `key = "#rrggbb"`).
     ///
     /// Resolves any `preset` entry before applying individual color overrides so field order does
@@ -472,7 +530,8 @@ impl Theme {
         fallback: Token,
         bold: bool,
     ) -> Result<bool, fmt::Error> {
-        if terminal.colors == Depth::None {
+        let depth = terminal.depth();
+        if depth == Depth::None {
             return Ok(false);
         }
         if self.mono {
@@ -488,7 +547,7 @@ impl Theme {
                 _ => Ok(false),
             };
         }
-        if terminal.ground == Ground::Light || terminal.colors == Depth::Ansi16 {
+        if terminal.ground == Ground::Light || depth == Depth::Ansi16 {
             let sgr = terminal.sgr(fallback);
             if sgr.is_empty() {
                 return Ok(false);
@@ -500,7 +559,7 @@ impl Theme {
             }
             return Ok(true);
         }
-        match terminal.colors {
+        match depth {
             Depth::True => {
                 if bold {
                     write!(out, "\x1b[1;38;2;{};{};{}m", rgb.r, rgb.g, rgb.b)?;
@@ -543,6 +602,63 @@ impl Theme {
         }
         Ok(())
     }
+
+    /// Emits a selected-row highlight prefix (subtle `track` background + bold foreground on
+    /// 256/truecolor dark terminals, reverse video `\x1b[7m` on mono/16-color/light terminals,
+    /// and nothing on `Depth::None`). Returns `true` if SGR was emitted.
+    pub fn write_selected_start(
+        self,
+        out: &mut dyn fmt::Write,
+        terminal: &Terminal,
+    ) -> Result<bool, fmt::Error> {
+        let depth = terminal.depth();
+        if depth == Depth::None {
+            return Ok(false);
+        }
+        if self.mono || terminal.ground == Ground::Light || depth == Depth::Ansi16 {
+            out.write_str("\x1b[7m")?;
+            return Ok(true);
+        }
+        match depth {
+            Depth::True => {
+                write!(
+                    out,
+                    "\x1b[1;48;2;{};{};{};38;2;{};{};{}m",
+                    self.track.r, self.track.g, self.track.b, self.text.r, self.text.g, self.text.b
+                )?;
+                Ok(true)
+            }
+            Depth::Ansi256 => {
+                let bg = self.track.to_ansi256();
+                let fg = self.text.to_ansi256();
+                write!(out, "\x1b[1;48;5;{bg};38;5;{fg}m")?;
+                Ok(true)
+            }
+            Depth::Ansi16 | Depth::None => Ok(false),
+        }
+    }
+}
+
+fn extract_toml_preset(src: &str) -> Result<Option<ThemePreset>, ThemeParseError> {
+    let mut found = None;
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() || (stripped.starts_with('[') && stripped.ends_with(']')) {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = stripped.split_once('=') else {
+            return Err(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::ExpectedEquals });
+        };
+        if raw_key.trim() == "preset" {
+            let val = unquote_toml_str(raw_val.trim())
+                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidValue })?;
+            let preset = ThemePreset::parse(val)
+                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::UnknownPreset })?;
+            found = Some(preset);
+        }
+    }
+    Ok(found)
 }
 
 impl Default for Theme {
@@ -711,5 +827,41 @@ mod tests {
             .write_styled(&mut buf_mono, &term(Depth::True, Ground::Dark), Theme::MONO.accent, Token::Running, true, "blaze")
             .unwrap();
         assert_eq!(buf_mono.as_str(), "\x1b[1mblaze\x1b[0m");
+    }
+
+    #[test]
+    fn theme_load_precedence_and_preset_cycling() {
+        let (default_theme, default_preset) = Theme::load(None, None, None).expect("default");
+        assert_eq!(default_theme, Theme::GRUVBOX);
+        assert_eq!(default_preset, ThemePreset::Gruvbox);
+
+        let toml = "preset = \"nord\"\naccent = \"#112233\"\n";
+        let (from_toml, preset_toml) = Theme::load(Some(toml), None, None).expect("toml");
+        assert_eq!(preset_toml, ThemePreset::Nord);
+        assert_eq!(from_toml.border, Theme::NORD.border);
+        assert_eq!(from_toml.accent, Rgb::new(0x11, 0x22, 0x33));
+
+        let (from_env, preset_env) = Theme::load(Some(toml), Some("tokyo"), None).expect("env");
+        assert_eq!(preset_env, ThemePreset::Tokyo);
+        assert_eq!(from_env, Theme::TOKYO);
+
+        let (from_cli, preset_cli) =
+            Theme::load(Some(toml), Some("tokyo"), Some("catppuccin")).expect("cli");
+        assert_eq!(preset_cli, ThemePreset::Catppuccin);
+        assert_eq!(from_cli, Theme::CATPPUCCIN);
+
+        assert!(Theme::load(None, None, Some("bogus")).is_err());
+
+        let mut p = ThemePreset::Gruvbox;
+        for expected in [
+            ThemePreset::Tokyo,
+            ThemePreset::Catppuccin,
+            ThemePreset::Nord,
+            ThemePreset::Mono,
+            ThemePreset::Gruvbox,
+        ] {
+            p = p.next();
+            assert_eq!(p, expected);
+        }
     }
 }

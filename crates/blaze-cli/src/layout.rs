@@ -133,7 +133,7 @@ const OWN_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("
 
 /// THE TABLE. A row's path is its writer's constant where the writer names it whole, else the
 /// writer's parts joined (the test below holds each equal to its writer's).
-pub const LAYOUT: [Row; 23] = [
+pub const LAYOUT: [Row; 24] = [
     CHECKOUT,
     STORE,
     home(blaze_paths::home::BINS, "immutable CAS blaze binary snapshots with atomic current/previous symlinks (bin_shelf.rs)", true, Scope::Kept(Why::Bootstrap)),
@@ -156,6 +156,12 @@ pub const LAYOUT: [Row; 23] = [
     home(
         blaze_paths::home::JOURNAL,
         "the journal helpers' sockets, `<16 hex>.sock`, in a folder made the user's alone (mode 0700; journal_wire/helper.rs `SOCKET_FOLDER`)",
+        true,
+        Scope::Kept(Why::LiveHelper),
+    ),
+    home(
+        blaze_paths::home::V2_LIVE,
+        "stateless live-slot records `<pid>.slot` for running Blaze commands monitored by `blaze top` (live_slot.rs)",
         true,
         Scope::Kept(Why::LiveHelper),
     ),

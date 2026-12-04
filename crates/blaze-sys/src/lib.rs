@@ -96,6 +96,7 @@ mod flags;
 pub mod cpu;
 pub mod effects;
 pub mod fs_watch;
+pub mod live_proc;
 pub mod per_core;
 pub mod proc_telemetry;
 pub mod tty;
@@ -103,8 +104,15 @@ mod types;
 
 pub use cpu::{CpuError, CpuFeatures};
 pub use errno::Errno;
+pub use live_proc::{
+    HostMemTelemetry, current_pid_ppid, display_clock_hms, parse_linux_proc_meminfo,
+    parse_linux_proc_pid_start_ns, process_identity_matches, process_is_alive,
+    process_start_time_ns, sample_host_mem, sample_load_avg_x100, wall_clock_ms,
+};
 pub use per_core::{CoreTicks, MAX_CORES, compute_per_core_pct, parse_linux_proc_stat, sample_per_core_ticks};
-pub use proc_telemetry::{ProcRates, ProcTelemetry, compute_proc_rates, sample_proc_telemetry};
+pub use proc_telemetry::{
+    ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, sample_proc_telemetry,
+};
 pub use types::{Fd, Path, Timespec, WindowSize};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
