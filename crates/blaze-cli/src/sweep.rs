@@ -629,11 +629,146 @@ pub(crate) fn look(
     }
 }
 
+/// Splits a canonical checkout-relative path climbing above the checkout root
+/// (`"../../far/code.rs"`) into `(up, tail)` = `(2, "far/code.rs")`.
+/// Returns `None` for normal checkout paths, non-canonical paths (`"a/../b"`, `"./a"`),
+/// absolute paths, paths with no tail (`"../.."`), or `up > u8::MAX`.
+pub(crate) fn split_above(path: &str) -> Option<(u8, &str)> {
+    if !path.starts_with("../") {
+        return None;
+    }
+    let mut rest = path;
+    let mut up: u8 = 0;
+    while let Some(after) = rest.strip_prefix("../") {
+        up = up.checked_add(1)?;
+        rest = after;
+    }
+    if rest.is_empty() || rest == ".." || rest.starts_with('/') {
+        return None;
+    }
+    if rest.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        return None;
+    }
+    Some((up, rest))
+}
+
+fn ancestor_err_to_fs(op: bstd::fs::FsOp, root: &Dir<ReadWrite>, err: bstd::fs::AncestorError) -> bstd::fs::FsError {
+    use bstd::fs::AncestorKind;
+    let kind = match err.kind {
+        AncestorKind::NotFound | AncestorKind::Refused(blaze_core::AboveRefused::PastTop { .. }) => FsKind::NotFound,
+        AncestorKind::IsADirectory => FsKind::IsADirectory,
+        AncestorKind::NotADirectory => FsKind::NotADirectory,
+        AncestorKind::Stopped(stopped) => FsKind::Stopped(stopped),
+        AncestorKind::Driver(said) => FsKind::Driver(said),
+        other => FsKind::Driver(std::format!("{other:?}")),
+    };
+    bstd::fs::FsError { op, path: root.name().clone(), kind }
+}
+
+enum AboveTarget {
+    Dir { dir: Dir<ReadWrite>, path: Path },
+    Ancestor { anc: bstd::fs::Ancestor, path: Path },
+    Absent { is_dir: bool },
+}
+
+fn resolve_above(cx: &Cx, root: &Dir<ReadWrite>, op: bstd::fs::FsOp, up: u8, tail: &str) -> Result<AboveTarget, Unread> {
+    let base = root.name().name().map_or("", |n| n.as_str());
+    let depth = base.split('/').filter(|s| !s.is_empty()).count();
+    let fs = root.world().need_fs().map_err(|_| {
+        Unread::Fs(bstd::fs::FsError {
+            op,
+            path: root.name().clone(),
+            kind: FsKind::Driver(std::string::String::from("the file system capability is not granted for this checkout root")),
+        })
+    })?;
+    if usize::from(up) <= depth {
+        let keep = depth - usize::from(up);
+        let mut joined = blaze_own::String::new_in(cx.frame());
+        for seg in base.split('/').filter(|s| !s.is_empty()).take(keep) {
+            if !joined.is_empty() {
+                joined.push('/');
+            }
+            joined.push_str(seg);
+        }
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(tail);
+        return Ok(AboveTarget::Dir { dir: fs.root(), path: Path::new(joined.as_str())? });
+    }
+    let mut cur_up = up - u8::try_from(depth).expect("depth < up <= u8::MAX");
+    let mut cur_tail = tail;
+    loop {
+        if cur_up == 0 {
+            if cur_tail.is_empty() {
+                return Ok(AboveTarget::Absent { is_dir: true });
+            }
+            return Ok(AboveTarget::Dir { dir: fs.root(), path: Path::new(cur_tail)? });
+        }
+        let anc = match fs.ancestor(cx, cur_up) {
+            Ok(anc) => anc,
+            Err(err) if matches!(err.kind, bstd::fs::AncestorKind::Refused(blaze_core::AboveRefused::PastTop { .. }) | bstd::fs::AncestorKind::NotFound) => {
+                return Ok(AboveTarget::Absent { is_dir: false });
+            }
+            Err(err) => return Err(Unread::Fs(ancestor_err_to_fs(op, root, err))),
+        };
+        let toward = anc.toward();
+        if cur_tail == toward {
+            return Ok(AboveTarget::Absent { is_dir: true });
+        }
+        if let Some(rest) = cur_tail.strip_prefix(toward).and_then(|r| r.strip_prefix('/')) {
+            cur_up -= 1;
+            cur_tail = rest;
+            continue;
+        }
+        return Ok(AboveTarget::Ancestor { anc, path: Path::new(cur_tail)? });
+    }
+}
+
+/// Stats a checkout-relative path or canonical above-checkout path (`"../../far/code.rs"`).
+/// Returns `Ok(None)` when absent or past the filesystem top.
+pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) -> Result<Option<Meta>, Unread> {
+    let Some((up, tail)) = split_above(path) else {
+        return Ok(root.stat(cx, &Path::new(path)?)?);
+    };
+    match resolve_above(cx, root, bstd::fs::FsOp::Stat, up, tail)? {
+        AboveTarget::Dir { dir, path } => Ok(dir.stat(cx, &path)?),
+        AboveTarget::Ancestor { anc, path } => match anc.stat(cx, &path) {
+            Ok(meta) => Ok(meta),
+            Err(err) if matches!(err.kind, bstd::fs::AncestorKind::NotFound | bstd::fs::AncestorKind::NotADirectory) => Ok(None),
+            Err(err) => Err(Unread::Fs(ancestor_err_to_fs(bstd::fs::FsOp::Stat, root, err))),
+        },
+        AboveTarget::Absent { is_dir: true } => Ok(Some(Meta {
+            dir: true,
+            len: 0,
+            stamp: bstd::fs::Stamp { len: 0, modified_ns: 0, changed_ns: 0, ino: 0, dev: 0 },
+        })),
+        AboveTarget::Absent { is_dir: false } => Ok(None),
+    }
+}
+
+/// Reads all bytes of a checkout-relative path or canonical above-checkout path
+/// (`"../../far/code.rs"`) into `into`.
+pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, into: &mut Bytes<'_>) -> Result<usize, Unread> {
+    let Some((up, tail)) = split_above(path) else {
+        return Ok(root.read_all(cx, &Path::new(path)?, into)?);
+    };
+    match resolve_above(cx, root, bstd::fs::FsOp::Read, up, tail)? {
+        AboveTarget::Dir { dir, path } => Ok(dir.read_all(cx, &path, into)?),
+        AboveTarget::Ancestor { anc, path } => anc.read_all(cx, &path, into).map_err(|err| Unread::Fs(ancestor_err_to_fs(bstd::fs::FsOp::Read, root, err))),
+        AboveTarget::Absent { is_dir } => Err(Unread::Fs(bstd::fs::FsError {
+            op: bstd::fs::FsOp::Read,
+            path: root.name().clone(),
+            kind: if is_dir { FsKind::IsADirectory } else { FsKind::NotFound },
+        })),
+    }
+}
+
 /// The stat of the file at `path`; `None` when no file is there (a directory is none). Its
 /// errors, and [`look_at`]'s and [`slot_now`]'s, are [`Unread`]: `Send`, so a pool worker
 /// opens a slot.
 fn file_meta(cx: &Cx, root: &Dir<ReadWrite>, path: &str) -> Result<Option<Meta>, Unread> {
-    Ok(root.stat(cx, &Path::new(path)?)?.filter(|meta| !meta.dir))
+    Ok(stat_checkout_entry(cx, root, path)?.filter(|meta| !meta.dir))
 }
 
 /// [`look`], its stat `meta` taken.
@@ -647,7 +782,9 @@ fn look_at(
     old: Option<(Stamp, ContentId)>,
     bytes: &mut Bytes<'_>,
 ) -> Result<Option<(Option<Stamp>, ContentId)>, Unread> {
-    let at = Path::new(path)?;
+    if split_above(path).is_none() {
+        let _ = Path::new(path)?;
+    }
     let seen = stamps.stamp(path, meta);
     let stamp = match plant {
         Plant::RacyTrusted => seen,
@@ -659,11 +796,11 @@ fn look_at(
         return Ok(Some((stamp, id)));
     }
     bytes.truncate(0);
-    match root.read_all(cx, &at, bytes) {
+    match read_checkout_file(cx, root, path, bytes) {
         Ok(_) => Ok(Some((stamp, ContentId::of(FILE_DOMAIN, bytes.as_slice())))),
         // A symbolic link to a directory: no file.
-        Err(error) if error.kind == FsKind::IsADirectory || error.kind == FsKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(Unread::Fs(error)) if error.kind == FsKind::IsADirectory || error.kind == FsKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -1171,7 +1308,7 @@ impl<'f> Looked<'f> {
             let path = last.path(i);
             let row = u32::try_from(i).map_err(|_| CliError::Text { what: "sweep.rs looks: a leaf table past 2^32 rows" })?;
             match old.kind {
-                LeafKind::Slot => {
+                LeafKind::Slot if split_above(path).is_none() => {
                     wanted.push((path, row, 0));
                     if old.flags & MODULE != 0 {
                         let mod_rs = mod_rs_of(path, frame).into_bump_slice();
@@ -1651,6 +1788,9 @@ impl<S: Stamps> Follow<S> {
                     (old.flags, None, id)
                 }
                 LeafKind::ScriptFile if fact_file => (0, None, fact_files.read(path, erased.handle())?),
+                LeafKind::ScriptFile if split_above(path).is_some() => {
+                    crate::engine_script_reads::now(&cx, root, &self.stamps, self.plant, crate::engine_script_reads::ReadKind::File, path, Some((old.stamp, old.id)), frame)?
+                }
                 LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => {
                     let kind = crate::engine_script_reads::ReadKind::of_leaf(old.kind).ok_or_else(|| CliError::Text { what: "a script read's leaf row has no read kind (sweep.rs `follow_served`)" })?;
                     match served.as_deref_mut() {
@@ -2491,6 +2631,65 @@ mod tests {
             dig_b,
             "probe B still untouched"
         );
+    }
+
+    #[test]
+    fn split_above_and_above_checkout_io_cover_subdir_ancestor_into_start_and_past_top() {
+        use bstd::fs::{Content, Durable};
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        assert_eq!(split_above("src/main.rs"), None);
+        assert_eq!(split_above("../far/code.rs"), Some((1, "far/code.rs")));
+        assert_eq!(split_above("../../far/code.rs"), Some((2, "far/code.rs")));
+        assert_eq!(split_above("../.."), None);
+        assert_eq!(split_above("../../"), None);
+        assert_eq!(split_above("../a/../b.rs"), None);
+        assert_eq!(split_above("/etc/passwd"), None);
+
+        let mut world = SimWorld::new(1638, Limits::USUAL);
+        world.above = std::vec![
+            blaze_core::sim::SimAbove {
+                toward: std::sync::Arc::from("ws"),
+                files: std::vec![(blaze_core::FileName::new("sibling/a.rs").unwrap(), b"pub fn a() -> u32 { 1 }".to_vec())],
+            },
+            blaze_core::sim::SimAbove {
+                toward: std::sync::Arc::from("parent"),
+                files: std::vec![(blaze_core::FileName::new("far/code.rs").unwrap(), b"pub fn far() -> u32 { 42 }".to_vec())],
+            },
+        ];
+        let io = Io::simulated(world);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let root = fs.root();
+        root.publish(&cx, &Path::new("sub/ws/src/main.rs").unwrap(), Content::bytes(b"fn main() {}"), Durable::No).unwrap();
+        root.publish(&cx, &Path::new("far_under/code.rs").unwrap(), Content::bytes(b"pub fn under() -> u32 { 7 }"), Durable::No).unwrap();
+
+        // 1. Subdir checkout (`sub/ws`): `../../far_under/code.rs` stays under `fs.root()`.
+        let sub_ws = fs.open_dir(&cx, &Path::new("sub/ws").unwrap()).unwrap();
+        assert!(stat_checkout_entry(&cx, &sub_ws, "../../far_under/code.rs").ok().flatten().is_some());
+        let mut buf = Bytes::new_in(cx.frame(), "test");
+        assert!(read_checkout_file(&cx, &sub_ws, "../../far_under/code.rs", &mut buf).is_ok());
+        assert_eq!(buf.as_slice(), b"pub fn under() -> u32 { 7 }");
+
+        // 2. Root checkout (`fs.root()`): `../../far/code.rs` reads via `fs.ancestor(cx, 2)`.
+        assert!(stat_checkout_entry(&cx, &root, "../../far/code.rs").ok().flatten().is_some());
+        buf.truncate(0);
+        assert!(read_checkout_file(&cx, &root, "../../far/code.rs", &mut buf).is_ok());
+        assert_eq!(buf.as_slice(), b"pub fn far() -> u32 { 42 }");
+
+        // 3. `IntoStart` normalization: `../../parent/sibling/a.rs` steps up 2 then down into
+        //    `toward` (`"parent"`), resolving cleanly to ancestor 1 `sibling/a.rs`.
+        assert!(stat_checkout_entry(&cx, &root, "../../parent/sibling/a.rs").ok().flatten().is_some());
+        buf.truncate(0);
+        assert!(read_checkout_file(&cx, &root, "../../parent/sibling/a.rs", &mut buf).is_ok());
+        assert_eq!(buf.as_slice(), b"pub fn a() -> u32 { 1 }");
+
+        // 4. `PastTop`: climbing above granted top returns absent cleanly (no crash/driver error).
+        assert!(stat_checkout_entry(&cx, &root, "../../../../nope.rs").ok().is_some_and(|m| m.is_none()));
+        let missing = read_checkout_file(&cx, &root, "../../../../nope.rs", &mut buf);
+        assert!(matches!(missing, Err(Unread::Fs(ref e)) if e.kind == FsKind::NotFound));
     }
 }
 

@@ -5574,7 +5574,11 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
             return Ok(Included::Outside);
         };
         let path = place.path;
-        if place.outside_package {
+        let found = match how {
+            IncludeAs::Tokens if !self.in_body => self.sources.read(self.krate, &path).map(str::as_bytes),
+            IncludeAs::Tokens | IncludeAs::Str | IncludeAs::Bytes => self.sources.read_data(self.krate, self.path, &path),
+        };
+        if place.outside_package && found.is_some() {
             let call = match how {
                 IncludeAs::Tokens => "include",
                 IncludeAs::Str => "include_str",
@@ -5582,10 +5586,6 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
             };
             self.sources.left_package(self.krate, crate::include_place::LeftPackage { from: self.path, at: self.call_at, call, shape: CallShape::FnLike, path: &path });
         }
-        let found = match how {
-            IncludeAs::Tokens if !self.in_body => self.sources.read(self.krate, &path).map(str::as_bytes),
-            IncludeAs::Tokens | IncludeAs::Str | IncludeAs::Bytes => self.sources.read_data(self.krate, self.path, &path),
-        };
         Ok(found.map_or(Included::Missing, Included::Bytes))
     }
 

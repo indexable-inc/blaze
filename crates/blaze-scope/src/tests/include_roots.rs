@@ -53,7 +53,14 @@ fn a_member_reads_a_sibling_directory_by_its_workspace_path() {
     // The workspace's root package (`dir` empty): its package is the workspace root.
     let root = Some(SeenRoot::member("").unwrap_or_else(|e| panic!("{e}")));
     assert_eq!(at("/0", root, "/0/src/lib.rs", "../data/a.json"), Some(("/0/data/a.json".into(), false)));
-    assert_eq!(at("/0", root, "/0/src/lib.rs", "../../README.md"), None, "the root package's `../..` leaves the workspace");
+    // Issue #1638: relative paths climbing above the workspace root resolve canonically under
+    // `/0/..` (no machine path) and are flagged as outside the package.
+    assert_eq!(at("/0", root, "/0/src/lib.rs", "../../README.md"), Some(("/0/../README.md".into(), true)));
+    assert_eq!(at("/0", root, "/0/src/main.rs", "../../../far/code.rs"), Some(("/0/../../far/code.rs".into(), true)));
+    // Nested include inside an external included file resolves relative to that file.
+    assert_eq!(at("/0", root, "/0/../../far/code.rs", "helper.rs"), Some(("/0/../../far/helper.rs".into(), true)));
+    assert_eq!(at("/0", root, "/0/../../far/code.rs", "../other/helper.rs"), Some(("/0/../../other/helper.rs".into(), true)));
+    assert_eq!(at(MEMBER, member(), "/0/../../far/code.rs", "helper.rs"), Some(("/0/../../far/helper.rs".into(), true)));
 }
 
 /// (b) A dependency's include stays inside its own package: the same climb out of its package
@@ -70,14 +77,15 @@ fn a_dependency_reads_only_inside_its_package() {
     assert_eq!(at(dep, None, calling, SIBLING), None);
 }
 
-/// (c) A member's path leaving the workspace root, or absolute and not under its own seen root
-/// (the machine's `/etc/..`, another member's `/workspace/..` path), is `None`: refused by
-/// name, never read.
+/// (c) A member's relative path climbing above the workspace root resolves canonically under
+/// `/0/..` (issue #1638), while absolute machine paths (`/etc/..`, another member's
+/// `/workspace/..` path) and bare `..` chains with no filename stay `None` (refused by name).
 ///
 /// Prints nothing; passes as `tests::include_roots::a_member_path_leaving_the_workspace_or_absolute_is_refused ... ok`.
 #[test]
 fn a_member_path_leaving_the_workspace_or_absolute_is_refused() {
-    assert_eq!(at(MEMBER, member(), CALLING, "../../../../../outside.txt"), None, "leaves the workspace root");
+    assert_eq!(at(MEMBER, member(), CALLING, "../../../../../outside.txt"), Some(("/0/../outside.txt".into(), true)), "relative climb above workspace root");
+    assert_eq!(at(MEMBER, member(), CALLING, "../../../.."), None, "bare parent chain names no file");
     assert_eq!(at(MEMBER, member(), CALLING, "/etc/passwd"), None, "absolute: the machine's");
     assert_eq!(at(MEMBER, member(), CALLING, "/workspace/crates/nitro-attestation/testdata/a.b64"), None, "absolute: another member's");
 }

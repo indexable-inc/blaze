@@ -617,7 +617,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
         let (file, one, held, placing) = (&scratch.file, &mut scratch.one, &mut scratch.held, &mut scratch.placing);
         let placed = crate::work::unwinding(|| -> Result<(), CliError> {
             let mut bytes = Bytes::new_in(file, FILE_ARENA);
-            root.read_all(cx, &Path::new(path)?, &mut bytes)?;
+            crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
             placing.placed = placing.placed.saturating_add(1);
             observe(path, bytes.as_slice())?;
             // A file that is not text has no item to place a finding at (its own finding, a
@@ -754,7 +754,7 @@ pub fn file_findings<'f>(cx: &Cx, root: &Dir<ReadWrite>, path: Option<&str>, whi
     let (file, one, held, placing) = (&scratch.file, &mut scratch.one, &mut scratch.held, &mut scratch.placing);
     let drawn = crate::work::unwinding(|| -> Result<bool, CliError> {
         let mut bytes = Bytes::new_in(file, FILE_ARENA);
-        root.read_all(cx, &Path::new(path)?, &mut bytes)?;
+        crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
         placing.drawn = placing.drawn.saturating_add(1);
         let read = crate::fix::text_id(bytes.as_slice());
         for at in which {
