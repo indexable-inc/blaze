@@ -531,6 +531,66 @@ pub fn rename_at(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>) -> Resu
 }
 
 #[cfg(target_os = "macos")]
+flag_set! {
+    /// Flags for [`rename_at_ex`] (`sys/stdio.h`, macOS `RENAME_*`).
+    RenameFlags: u32 {
+        /// `RENAME_SECLUDE`: keep the destination secluded during replacement.
+        SECLUDE = 0x0001;
+        /// `RENAME_SWAP`: atomically swap the two names. replaces libc::RENAME_SWAP.
+        SWAP = 0x0002;
+        /// `RENAME_EXCL`: fail with [`Errno::Exist`] if the destination name already exists.
+        /// replaces libc::RENAME_EXCL.
+        EXCL = 0x0004;
+    }
+}
+
+#[cfg(target_os = "linux")]
+flag_set! {
+    /// Flags for [`rename_at_ex`] (`linux/fs.h`, Linux `RENAME_*`).
+    RenameFlags: u32 {
+        /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] if the destination name already exists.
+        /// replaces libc::RENAME_NOREPLACE.
+        EXCL = crate::linux::RenameFlags::NO_REPLACE.bits();
+        /// `RENAME_EXCHANGE`: atomically swap the two names. replaces libc::RENAME_EXCHANGE.
+        SWAP = crate::linux::RenameFlags::EXCHANGE.bits();
+    }
+}
+
+/// Atomic rename with flags: `renameatx_np` on macOS (through the cold table), `renameat2` on
+/// Linux (by raw system call). Supports [`RenameFlags::EXCL`] and [`RenameFlags::SWAP`] on both
+/// systems, plus [`RenameFlags::SECLUDE`] on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn rename_at_ex(
+    from_dir: Fd,
+    from: Path<'_>,
+    to_dir: Fd,
+    to: Path<'_>,
+    flags: RenameFlags,
+) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::renameat2(
+        from_dir,
+        from,
+        to_dir,
+        to,
+        crate::linux::RenameFlags::from_bits(flags.bits()),
+    );
+    // SAFETY: `from` and `to` are live NUL-terminated strings the call reads and does not keep.
+    #[cfg(target_os = "macos")]
+    return said(unsafe {
+        crate::macos::cold::renameatx_np(
+            from_dir.raw(),
+            from.as_ptr().cast(),
+            to_dir.raw(),
+            to.as_ptr().cast(),
+            flags.bits() as c_uint,
+        )
+    })
+    .map(drop);
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     /// `int renameat(int from_dir, const char *from, int to_dir, const char *to)` (stdio.h).
     /// The typed call on both systems is [`rename_at`].
@@ -772,6 +832,32 @@ pub use crate::macos::cold::getattrlistbulk;
 pub use crate::macos::cold::fclonefileat;
 
 #[cfg(target_os = "macos")]
+flag_set! {
+    /// Flags for [`fclonefile_at`] (`sys/clonefile.h`, `CLONE_*`).
+    CloneFlags: u32 {
+        /// `CLONE_NOFOLLOW`: do not follow symbolic links.
+        NO_FOLLOW = 0x0001;
+        /// `CLONE_NOOWNERCOPY`: do not copy ownership information from the source.
+        NO_OWNER_COPY = 0x0002;
+        /// `CLONE_ACL`: copy access control lists from the source.
+        ACL = 0x0004;
+        /// `CLONE_NOFOLLOW_ANY`: do not follow any symbolic links in the path.
+        NO_FOLLOW_ANY = 0x0008;
+    }
+}
+
+/// `fclonefileat(from, to_dir, to, flags)`: create a copy-on-write clone of the open file
+/// `from` at `to` beneath `to_dir` (APFS); [`Errno::NotSup`] on a volume that cannot clone,
+/// [`Errno::XDev`] across volumes, [`Errno::Exist`] if `to` already exists.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fclonefile_at(from: Fd, to_dir: Fd, to: Path<'_>, flags: CloneFlags) -> Result<(), Errno> {
+    // SAFETY: `to` is a live NUL-terminated string the call reads and does not keep.
+    said(unsafe { fclonefileat(from.raw(), to_dir.raw(), to.as_ptr().cast(), flags.bits()) }).map(drop)
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     /// `int clonefile(const char *from, const char *to, uint32_t flags)` (sys/clonefile.h): `to`
     /// made a copy of `from` that shares its blocks (APFS); [`Errno::NotSup`] on a volume that
@@ -791,58 +877,19 @@ pub fn clone_file(from: Path<'_>, to: Path<'_>) -> Result<(), Errno> {
     said(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) }).map(drop)
 }
 
-/// `struct radvisory` (sys/fcntl.h, macOS): `F_RDADVISE`'s read-ahead advice. The header
-/// packs it to 4 (`#pragma pack(4)`), so it is 12 bytes, `ra_count` right after the offset.
+/// `struct radvisory` (sys/fcntl.h, macOS): re-export of the one canonical 12-byte packed
+/// [`crate::posix::io::Radvisory`].
 /// replaces libc::radvisory
 #[cfg(target_os = "macos")]
 #[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C, packed(4))]
-pub struct radvisory {
-    /// `ra_offset`: where the read will start.
-    pub ra_offset: off_t,
-    /// `ra_count`: how many bytes it will read.
-    pub ra_count: c_int,
-}
+pub use crate::posix::io::Radvisory as radvisory;
 
-// sys/fcntl.h (`#pragma pack(4)`): 12 bytes, aligned to 4.
-#[cfg(target_os = "macos")]
-const _: () = {
-    assert!(size_of::<radvisory>() == 12);
-    assert!(align_of::<radvisory>() == 4);
-    assert!(core::mem::offset_of!(radvisory, ra_offset) == 0);
-    assert!(core::mem::offset_of!(radvisory, ra_count) == 8);
-};
-
-/// `fstore_t` (sys/fcntl.h, macOS): `F_PREALLOCATE`'s request.
+/// `fstore_t` (sys/fcntl.h, macOS): re-export of the one canonical 32-byte
+/// [`crate::posix::io::Fstore`].
 /// replaces libc::fstore_t
 #[cfg(target_os = "macos")]
 #[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[repr(C)]
-pub struct fstore_t {
-    /// `fst_flags`: `F_ALLOCATECONTIG`, `F_ALLOCATEALL`.
-    pub fst_flags: c_uint,
-    /// `fst_posmode`: `F_PEOFPOSMODE` or `F_VOLPOSMODE`.
-    pub fst_posmode: c_int,
-    /// `fst_offset`: where the room starts.
-    pub fst_offset: off_t,
-    /// `fst_length`: how much room.
-    pub fst_length: off_t,
-    /// `fst_bytesalloc`: how much the call got (out).
-    pub fst_bytesalloc: off_t,
-}
-
-// sys/fcntl.h: 32 bytes; these fields.
-#[cfg(target_os = "macos")]
-const _: () = {
-    assert!(size_of::<fstore_t>() == 32);
-    assert!(align_of::<fstore_t>() == 8);
-    assert!(core::mem::offset_of!(fstore_t, fst_posmode) == 4);
-    assert!(core::mem::offset_of!(fstore_t, fst_offset) == 8);
-    assert!(core::mem::offset_of!(fstore_t, fst_length) == 16);
-    assert!(core::mem::offset_of!(fstore_t, fst_bytesalloc) == 24);
-};
+pub use crate::posix::io::Fstore as fstore_t;
 
 // ---- Linux: advice, room, mounts --------------------------------------------------------
 

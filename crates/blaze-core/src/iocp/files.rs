@@ -145,7 +145,7 @@ fn moved(from: &Path, to: &Path) -> io::Result<()> {
 /// `bytes` as the whole of `path`: a temporary file next to it, written and flushed, moved
 /// over it with the move written through, so a crash leaves the old contents or the new.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::fs::make_parent(path)?;
+    crate::fs::make_parent_synced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
     let written = (|| {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
@@ -176,7 +176,7 @@ fn moved_unsynced(from: &Path, to: &Path) -> io::Result<()> {
 /// reader sees the old file or the new; a crash may leave either, or the new name over any
 /// part of the bytes.
 pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::fs::make_parent(path)?;
+    crate::fs::make_parent_unsynced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
     let written = (|| {
         std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?.write_all(bytes)
@@ -190,13 +190,13 @@ pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// [`crate::Effect::RenameUnsynced`]: `from` renamed over `to`, with no write-through.
 pub(crate) fn rename_unsynced(from: &Path, to: &Path) -> io::Result<()> {
-    crate::fs::make_parent(to)?;
+    crate::fs::make_parent_unsynced(to)?;
     moved_unsynced(from, to)
 }
 
 /// `from` renamed over `to`, the new name on the disk when it returns.
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    crate::fs::make_parent(to)?;
+    crate::fs::make_parent_synced(to)?;
     moved(from, to)
 }
 
@@ -530,7 +530,7 @@ fn control<T, U>(
 /// `to` made sharing `from`'s blocks (ReFS's block cloning), or an error naming the file
 /// system that cannot: nothing copies instead.
 pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
-    crate::fs::make_parent(to)?;
+    crate::fs::make_parent_unsynced(to)?;
     let source = clone_source(from)?;
     let (system, shares) = file_system(&source)?;
     if !shares {

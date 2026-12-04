@@ -757,7 +757,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             | Effect::Stamp { .. }
             | Effect::Entries { .. }
             | Effect::Map { .. }
-            | Effect::MapWrite { .. }) => self.to_lane(effect),
+            | Effect::MapWrite { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. }
+            | Effect::Swap { .. }
+            | Effect::WriteMany { .. }) => self.to_lane(effect),
             // A lock never waits, so it is taken here rather than on the threads.
             Effect::Lock { file, mode, tag } => {
                 let done = self.locks.lock(&self.root, &file, mode, tag)?;

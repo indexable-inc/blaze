@@ -38,7 +38,7 @@ use crate::{
 
 const PATHS: [&str; 3] = ["a", "b", "deep/c"];
 
-const DURABLE: [Durable; 3] = [Durable::No, Durable::Started, Durable::Yes];
+const DURABLE: [Durable; 4] = [Durable::No, Durable::Started, Durable::Barrier, Durable::Yes];
 
 #[derive(Clone, Copy, Debug)]
 enum Act {
@@ -128,7 +128,7 @@ impl Slot {
                 self.since.clear();
             }
             // clone: the model's copy of what a crash may keep a part of.
-            Durable::No | Durable::Started => self.since.push(content.clone()),
+            Durable::No | Durable::Started | Durable::Barrier => self.since.push(content.clone()),
         }
         self.now = content;
         self.flushed = flushed;
@@ -167,7 +167,7 @@ fn counts(io: &Io) -> Result<DiskCounts, String> {
 fn typed(act: Act, placed: Placed, durable: Durable) -> Result<Option<Flushed>, String> {
     match (placed, durable) {
         (Placed::Flushed(flushed), Durable::Yes) => Ok(Some(flushed)),
-        (Placed::Written(_), Durable::No | Durable::Started) => Ok(None),
+        (Placed::Written(_), Durable::No | Durable::Started | Durable::Barrier) => Ok(None),
         (placed, _) => Err(format!("{act:?} gave {placed:?}: not what its durability says")),
     }
 }
@@ -342,4 +342,52 @@ fn the_oracle_catches_a_durable_yes_that_skipped_the_directory_sync() {
 #[test]
 fn the_oracle_catches_a_flushed_handed_out_before_the_flush_completed() {
     control(Plant::FlushedBeforeFlush, plan, run);
+}
+
+/// `Durable::Barrier` orders the staged file's bytes before its unsynced rename without
+/// paying a full drive-cache flush: after a crash the target holds either the previous durable
+/// contents or the complete new contents, never a torn prefix or zeroed sector.
+#[test]
+fn barrier_publish_never_tears_through_crashes() {
+    let initial = b"initial-durable-content-0123456789".to_vec();
+    let replacement = vec![0xA5u8; 4096];
+    let mut kept_old = 0usize;
+    let mut kept_new = 0usize;
+    for seed in 0..128u64 {
+        let mut world = SimWorld::new(seed, Limits::USUAL);
+        world.faults = Faults { max_latency: Duration::from_micros(seed * 7), ..Faults::default() };
+        let io = Io::simulated(world);
+        let cx = root(&io);
+        let dir = io.need_fs().expect("fs").open_dir(&cx, &path("data")).expect("dir");
+        dir.publish_synced(&cx, &path("state"), Content::bytes(&initial)).expect("initial synced publish");
+        let before = counts(&io).expect("sim disk");
+        let published = dir
+            .publish(&cx, &path("state"), Content::bytes(&replacement), Durable::Barrier)
+            .expect("barrier publish");
+        assert!(matches!(published.file, Placed::Written(_)), "Barrier does not claim Flushed");
+        assert_eq!(published.how, How::Written);
+        let after = counts(&io).expect("sim disk");
+        assert_eq!(
+            (after.flushes, after.device_waits, after.writebacks - before.writebacks),
+            (before.flushes, before.device_waits, 1),
+            "seed {seed}: Durable::Barrier orders via Effect::Barrier with zero full flushes/device waits"
+        );
+        assert!(io.crash(), "sim crash");
+        let mut buf = cx.bytes();
+        dir.read_all(&cx, &path("state"), &mut buf).expect("file exists after crash");
+        let seen = buf.as_slice();
+        if seen == initial.as_slice() {
+            kept_old += 1;
+        } else if seen == replacement.as_slice() {
+            kept_new += 1;
+        } else {
+            panic!(
+                "seed {seed}: Durable::Barrier publish tore through a crash: got {} bytes (neither old {} nor new {})",
+                seen.len(),
+                initial.len(),
+                replacement.len()
+            );
+        }
+    }
+    assert!(kept_old > 0 && kept_new > 0, "expected both old ({kept_old}) and complete new ({kept_new}) across 128 seeds");
 }

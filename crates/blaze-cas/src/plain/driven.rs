@@ -311,6 +311,13 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         Driven::with_core_par(driver, root, Plain::new(cfg, alloc), par)
     }
 
+    /// Marks `dir` excluded from Time Machine (`com.apple.metadata:com_apple_backup_excludeItem`)
+    /// and Spotlight (`.metadata_never_index`) on macOS. Read-only and zero-write once already
+    /// set; a no-op on other targets.
+    pub fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
+        exclude_from_backup(dir)
+    }
+
     /// [`Driven::with`], its store opened with `plant`.
     #[cfg(test)]
     pub(crate) fn planted(driver: D, root: &Path, cfg: PlainConfig<A>, alloc: A, plant: super::core::Plant) -> Result<Driven<D, A>, StoreError> {
@@ -1343,23 +1350,61 @@ pub fn lower_this_thread() -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Marks `dir` excluded from Time Machine on macOS: the sticky attribute `tmutil addexclusion`
-/// sets (`com.apple.metadata:com_apple_backup_excludeItem`, a binary plist of the string
-/// `com.apple.backupd`), which follows the directory if it moves. `CACHEDIR.TAG` (written by
-/// the first commit) covers the tools that honour it elsewhere.
+/// Marks `dir` excluded from Time Machine and Spotlight on macOS:
+/// 1. The sticky attribute `tmutil addexclusion` sets
+///    (`com.apple.metadata:com_apple_backup_excludeItem`, a binary plist of the string
+///    `com.apple.backupd`), which follows the directory if it moves. Checked first with
+///    `fgetxattr` on a read-only directory descriptor so repeated opens on an already-excluded
+///    directory perform zero APFS metadata write transactions; `setxattr` runs only on `ENOATTR`.
+/// 2. An empty 0-byte `.metadata_never_index` marker file in `dir` so Spotlight (`mds`) skips
+///    indexing the store subtree. Checked first with `symlink_metadata` so repeated opens do
+///    zero writes; created with `create_new(true)` (ignoring `AlreadyExists` races) when absent.
+///
+/// `CACHEDIR.TAG` (written by the first commit) covers the tools that honour it elsewhere.
 fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        const NAME: &core::ffi::CStr =c"com.apple.metadata:com_apple_backup_excludeItem";
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        const NAME: &core::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
         const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
-        // A path the system gave holds no NUL; one that does is refused as the kernel would.
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os { call: "setxattr", what: "the plain store's directory (a path with a NUL)", errno: i32::from(blaze_sys::Errno::Inval.raw()) })?;
-        // SAFETY: both strings are NUL-terminated and live across the call; `VALUE` is
-        // `VALUE.len()` bytes; position 0, no options.
-        let rc = unsafe { blaze_sys::posix::proc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) };
-        if rc != 0 {
-            return Err(os("setxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &std::io::Error::last_os_error()));
+        // `<sys/errno.h>` on macOS: `ENOATTR` is 93 (distinct from `ENODATA` = 96).
+        const ENOATTR: i32 = 93;
+        let file = std::fs::File::open(dir).map_err(|e| os("open", "the plain store's directory", &e))?;
+        // SAFETY: `file` is a valid open directory descriptor, `NAME` is NUL-terminated, and
+        // passing a null buffer with size 0 queries the attribute's presence/length without writing.
+        let existing = unsafe {
+            blaze_sys::posix::proc::fgetxattr(file.as_raw_fd(), NAME.as_ptr(), core::ptr::null_mut(), 0, 0, 0)
+        };
+        if existing < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENOATTR) {
+                return Err(os("fgetxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &err));
+            }
+            // A path the system gave holds no NUL; one that does is refused as the kernel would.
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os {
+                call: "setxattr",
+                what: "the plain store's directory (a path with a NUL)",
+                errno: i32::from(blaze_sys::Errno::Inval.raw()),
+            })?;
+            // SAFETY: both strings are NUL-terminated and live across the call; `VALUE` is
+            // `VALUE.len()` bytes; position 0, no options.
+            let rc = unsafe { blaze_sys::posix::proc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) };
+            if rc != 0 {
+                return Err(os("setxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &std::io::Error::last_os_error()));
+            }
+        }
+        let marker = dir.join(".metadata_never_index");
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(os("create(.metadata_never_index)", "the plain store's directory", &err)),
+                }
+            }
+            Err(err) => return Err(os("lstat(.metadata_never_index)", "the plain store's directory", &err)),
         }
     }
     let _ = dir;
@@ -2121,5 +2166,85 @@ mod par_commit_and_open_dst_tests {
             };
             assert_eq!(par_err_b, serial_err_b, "seed {shuffle_seed}: Case B TwoValues must match Serial");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_backup_exclusion_tests {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::*;
+    use super::super::test_root;
+
+    #[test]
+    fn exclude_from_backup_sets_xattr_and_spotlight_marker_idempotently_and_store_scans_cleanly() {
+        const NAME: &core::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+        const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+
+        let base = std::env::temp_dir().join(format!(
+            "blaze-cas-exclude-backup-{}-{}",
+            std::process::id(),
+            blaze_core::system_wall_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir test dir");
+
+        // First call sets the Time Machine xattr and creates the 0-byte Spotlight marker.
+        Driven::<Native, Global>::exclude_from_backup(&base).expect("first exclude_from_backup");
+
+        let fd = std::fs::File::open(&base).expect("open dir");
+        let mut buf = [0u8; 128];
+        // SAFETY: `fd` is open, `NAME` is NUL-terminated, `buf` is writable for `buf.len()` bytes.
+        let got = unsafe {
+            blaze_sys::posix::proc::fgetxattr(fd.as_raw_fd(), NAME.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+        };
+        assert_eq!(got, isize::try_from(VALUE.len()).expect("value len"), "Time Machine xattr length must match");
+        assert_eq!(&buf[..VALUE.len()], VALUE, "Time Machine xattr value must match tmutil binary plist");
+
+        let marker = base.join(".metadata_never_index");
+        let meta1 = std::fs::symlink_metadata(&marker).expect("Spotlight marker must exist");
+        assert!(meta1.is_file() && meta1.len() == 0, "Spotlight marker must be an empty regular file");
+        let dir_meta1 = std::fs::symlink_metadata(&base).expect("dir stat 1");
+        let dir_ctime1 = (dir_meta1.ctime(), dir_meta1.ctime_nsec());
+        let marker_ino1 = meta1.ino();
+
+        // Second call is idempotent: succeeds without rewriting the xattr or recreating the marker.
+        Driven::<Native, Global>::exclude_from_backup(&base).expect("second exclude_from_backup");
+        let meta2 = std::fs::symlink_metadata(&marker).expect("Spotlight marker still exists");
+        assert_eq!(meta2.ino(), marker_ino1, "idempotent call must not recreate .metadata_never_index");
+        let dir_meta2 = std::fs::symlink_metadata(&base).expect("dir stat 2");
+        let dir_ctime2 = (dir_meta2.ctime(), dir_meta2.ctime_nsec());
+        assert_eq!(dir_ctime2, dir_ctime1, "idempotent call must skip setxattr metadata write");
+
+        // Opening and committing a real plain store in a directory with `.metadata_never_index`
+        // scans and operates cleanly without tripping unknown-file handling.
+        let root = test_root();
+        let settings = Settings { durable: false, ..Settings::default() };
+        let mut store = Driven::open(&base, &settings, &root).expect("Driven::open with backup exclusion");
+        let plain_marker = base.join("plain/.metadata_never_index");
+        assert!(std::fs::symlink_metadata(&plain_marker).expect("plain marker").is_file());
+        let k = Key(ContentId::of("macos backup exclusion store test", b"k1"));
+        match store.put(k, Namespace::LOCAL, Tag(1), b"hello-excluded-store") {
+            Ok(_) => {}
+            Err(why) => panic!("put failed: {why}"),
+        }
+        match store.commit(&[]) {
+            Ok(_) => {}
+            Err(why) => panic!("commit failed: {why}"),
+        }
+        match store.compact(1) {
+            Ok(_) => {}
+            Err(why) => panic!("compact failed: {why}"),
+        }
+        let found = match store.get(&k) {
+            Ok(Some(found)) => found,
+            Ok(None) => panic!("record missing after commit"),
+            Err(why) => panic!("get failed: {why}"),
+        };
+        assert_eq!(store.got(found).bytes, b"hello-excluded-store");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

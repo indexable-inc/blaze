@@ -117,6 +117,9 @@ pub(in crate::posix::io) mod on_macos {
             FIXED = 0x0010;
             /// `MAP_NORESERVE`. replaces libc::MAP_NORESERVE.
             NO_RESERVE = 0x0040;
+            /// `MAP_NOCACHE`: pages of this mapping are not cached once unmapped.
+            /// replaces libc::MAP_NOCACHE.
+            NO_CACHE = 0x0400;
             /// `MAP_JIT`: pages that may be made executable under the hardened runtime.
             JIT = 0x0800;
             /// `MAP_ANON` (`MAP_ANONYMOUS`): zero pages, of no file. replaces libc::MAP_ANON,
@@ -147,6 +150,8 @@ pub(in crate::posix::io) mod on_macos {
         /// `MADV_FREE_REUSE`: pages given back by [`Advice::FreeReusable`] are used again and
         /// count in the footprint. replaces libc::MADV_FREE_REUSE.
         FreeReuse,
+        /// `MADV_PAGEOUT`: page out the range immediately (macOS).
+        PageOut,
     }
 
     impl Advice {
@@ -163,6 +168,7 @@ pub(in crate::posix::io) mod on_macos {
                 Advice::Free => 5,
                 Advice::FreeReusable => 7,
                 Advice::FreeReuse => 8,
+                Advice::PageOut => 10,
             }
         }
     }

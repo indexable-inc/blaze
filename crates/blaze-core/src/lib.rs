@@ -182,6 +182,7 @@ pub use crate::journal::{
     Cursor, Journaled, Lost, Names, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, STAMP_MOST, Stamp,
 };
 pub use crate::descriptors::Opens;
+pub use crate::fs::Advice as MapAdvice;
 pub use crate::spans::{DIRECT_ALIGN, Memory, Registered, Span, SpanRegion, Spans};
 pub use crate::tags::Tags;
 pub use crate::lock::{SharedByHash, SharedMap, SharedMapBy, SharedSet, SharedSetBy};
@@ -1237,6 +1238,53 @@ pub enum Effect {
         name: Above,
         tag: Tag,
     },
+    /// Preallocate disk space for `file` to at least `len` bytes without zero-filling through
+    /// user memory (`F_PREALLOCATE` + `ftruncate` on macOS, `fallocate(0)` on Linux). Creates
+    /// `file` and missing parent directories (unsynced) if missing; never shrinks an existing
+    /// file. Completes with [`Done::Allocated`].
+    Allocate {
+        file: FileName,
+        len: u64,
+        tag: Tag,
+    },
+    /// Punch a hole of `len` bytes starting at `offset` in `file` (`F_PUNCHHOLE` on macOS,
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux): frees the backing
+    /// blocks so the range reads back as zeros without changing the file's length. Fails if
+    /// `file` does not exist or the range is unaligned / unsupported by the file system.
+    /// Completes with [`Done::Discarded`].
+    Discard {
+        file: FileName,
+        offset: u64,
+        len: u64,
+        tag: Tag,
+    },
+    /// Advise the kernel to read ahead `len` bytes of `file` starting at `offset`
+    /// (`F_RDADVISE` on macOS, `fadvise64(POSIX_FADV_WILLNEED)` on Linux): non-blocking async
+    /// kernel read-ahead. Fails if `file` does not exist. Completes with [`Done::Advised`].
+    ReadAdvise {
+        file: FileName,
+        offset: u64,
+        len: u64,
+        tag: Tag,
+    },
+    /// Atomically exchange the two names `a` and `b` (`renameatx_np(RENAME_SWAP)` on macOS,
+    /// `renameat2(RENAME_EXCHANGE)` on Linux). Both must exist; fails if either is missing.
+    /// Unsynced until a later [`Effect::SyncDir`]. Completes with [`Done::Swapped`].
+    Swap {
+        a: FileName,
+        b: FileName,
+        tag: Tag,
+    },
+    /// Gather-write `chunks` sequentially to `file` starting at `at` through the page cache
+    /// (`pwritev` on Unix, using kept writable descriptors on macOS). `file` must exist;
+    /// writing past its end extends it, as [`Effect::WriteAt`] does. Unsynced until a later
+    /// [`Effect::Sync`]. Completes with [`Done::WrittenMany`].
+    WriteMany {
+        file: FileName,
+        at: u64,
+        chunks: Vec<Vec<u8>>,
+        tag: Tag,
+    },
 }
 
 /// What an [`Effect::Above`] reads.
@@ -1471,7 +1519,12 @@ impl Effect {
             | Effect::MakeDir { tag, .. }
             | Effect::RemoveDir { tag, .. }
             | Effect::Ancestors { tag, .. }
-            | Effect::Above { tag, .. } => *tag,
+            | Effect::Above { tag, .. }
+            | Effect::Allocate { tag, .. }
+            | Effect::Discard { tag, .. }
+            | Effect::ReadAdvise { tag, .. }
+            | Effect::Swap { tag, .. }
+            | Effect::WriteMany { tag, .. } => *tag,
         }
     }
 
@@ -1541,7 +1594,12 @@ impl Effect {
             | Effect::MakeDir { tag, .. }
             | Effect::RemoveDir { tag, .. }
             | Effect::Ancestors { tag, .. }
-            | Effect::Above { tag, .. } => tag,
+            | Effect::Above { tag, .. }
+            | Effect::Allocate { tag, .. }
+            | Effect::Discard { tag, .. }
+            | Effect::ReadAdvise { tag, .. }
+            | Effect::Swap { tag, .. }
+            | Effect::WriteMany { tag, .. } => tag,
         }
     }
 }
@@ -1793,6 +1851,15 @@ impl Mapping {
     /// Whether `other` is a clone of this mapping, not just the same bytes.
     pub fn same(&self, other: &Mapping) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Advise the kernel about how this mapping will be accessed (`madvise` on Unix).
+    /// On in-memory / simulated mappings, returns `Ok(())`.
+    pub fn advise(&self, advice: MapAdvice) -> std::io::Result<()> {
+        match &*self.0 {
+            Held::File(mapped) => mapped.advise(advice),
+            Held::Copied(_) => Ok(()),
+        }
     }
 }
 
@@ -2113,6 +2180,18 @@ pub enum Done {
     RemovedDir,
     /// Of an [`Effect::Ancestors`]: the folders above the root it may read.
     Ancestors(Ancestors),
+    /// Of an [`Effect::Allocate`]: space preallocated to at least the requested length.
+    Allocated,
+    /// Of an [`Effect::Discard`]: the requested hole was punched.
+    Discarded,
+    /// Of an [`Effect::ReadAdvise`]: the kernel read-ahead was initiated.
+    Advised,
+    /// Of an [`Effect::Swap`]: the two names were atomically exchanged.
+    Swapped,
+    /// Of an [`Effect::WriteMany`]: total bytes written across all chunks.
+    WrittenMany {
+        bytes: u64,
+    },
     /// It did not happen. For an append, none of its bytes are durable unless a later sync
     /// says so; for a sync, nothing appended since the last successful one is known durable;
     /// for a write, the file is as it was.
@@ -2157,7 +2236,8 @@ done_kinds!(
     Contended, Unlocked, Changed, Journaled, Stamped, Entries, Unwatched, Pressed, Flushed, Fired,
     Mapped, MappedWrite, Exited, Accepted, Connected, Unlistened, Sent, HungUp, Broken, Bound,
     Datagrams, SentDatagrams, DatagramsFailed, Unbound, Resolved, Unresolved, Wall, Random, Roots,
-    Untrusted, MadeDir, RemovedDir, Ancestors, Failed,
+    Untrusted, MadeDir, RemovedDir, Ancestors, Allocated, Discarded, Advised, Swapped, WrittenMany,
+    Failed,
 );
 
 impl fmt::Display for DoneKind {
@@ -2234,7 +2314,8 @@ effect_kinds!(
     Private, Times, Clone, CopyData, Prewarm, Link, Stat, Lstat, Remove, Lock, Unlock, Watch,
     Journal, Unwatch, Stamp, Entries, Flush, Timer, Map, MapWrite, Spawn, Kill, Listen, Unlisten,
     Connect, Recv, Send, Hangup, Pressure, Bind, SendTo, RecvFrom, Unbind, Resolve, ReadStdin,
-    WriteOut, Now, Random, Roots, MakeDir, RemoveDir, Ancestors, Above,
+    WriteOut, Now, Random, Roots, MakeDir, RemoveDir, Ancestors, Above, Allocate, Discard,
+    ReadAdvise, Swap, WriteMany,
 );
 
 impl fmt::Display for EffectKind {

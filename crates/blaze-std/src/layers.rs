@@ -47,6 +47,7 @@ pub fn changes(effect: &Effect) -> bool {
         | Effect::List { .. }
         | Effect::Private { .. }
         | Effect::Prewarm { .. }
+        | Effect::ReadAdvise { .. }
         | Effect::Stat { .. }
         | Effect::Lstat { .. }
         | Effect::Watch { .. }
@@ -102,7 +103,11 @@ pub fn changes(effect: &Effect) -> bool {
         | Effect::SendTo { .. }
         | Effect::Unbind { .. }
         | Effect::MakeDir { .. }
-        | Effect::RemoveDir { .. } => true,
+        | Effect::RemoveDir { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::Swap { .. }
+        | Effect::WriteMany { .. } => true,
     }
 }
 
@@ -175,6 +180,10 @@ pub fn performed(effect: &Effect) -> Done {
         Effect::Rename { .. } | Effect::RenameUnsynced { .. } => Done::Renamed,
         Effect::MakeDir { .. } => Done::MadeDir,
         Effect::RemoveDir { .. } => Done::RemovedDir,
+        Effect::Allocate { .. } => Done::Allocated,
+        Effect::Discard { .. } => Done::Discarded,
+        Effect::Swap { .. } => Done::Swapped,
+        Effect::WriteMany { chunks, .. } => Done::WrittenMany { bytes: chunks.iter().map(|c| c.len() as u64).sum() },
         other => Done::Failed(IoError(alloc::format!(
             "bstd: `{}` was withheld (not performed), and what it would answer cannot be made up",
             kind(other)
@@ -287,8 +296,15 @@ impl core::fmt::Display for Report {
 /// The names `effect` would change, at most two: borrowed, none allocated.
 fn changed_names(effect: &Effect) -> [Option<&FileName>; 2] {
     match effect {
-        Effect::Write { file, .. } | Effect::Append { file, .. } | Effect::Remove { file, .. } => [Some(file), None],
-        Effect::Rename { from, to, .. } => [Some(from), Some(to)],
+        Effect::Write { file, .. }
+        | Effect::WriteUnsynced { file, .. }
+        | Effect::Append { file, .. }
+        | Effect::Remove { file, .. }
+        | Effect::Allocate { file, .. }
+        | Effect::Discard { file, .. }
+        | Effect::WriteMany { file, .. } => [Some(file), None],
+        Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => [Some(from), Some(to)],
+        Effect::Swap { a, b, .. } => [Some(a), Some(b)],
         Effect::MakeDir { dir, .. } => [Some(dir), None],
         _ => [None, None],
     }

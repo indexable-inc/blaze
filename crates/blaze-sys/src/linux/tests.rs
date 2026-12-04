@@ -155,6 +155,7 @@ fn the_number_table_is_libcs() {
         ("DUP", libc::SYS_dup),
         ("DUP3", libc::SYS_dup3),
         ("PREADV", libc::SYS_preadv),
+        ("PWRITEV", libc::SYS_pwritev),
         ("FALLOCATE", libc::SYS_fallocate),
         ("MEMFD_CREATE", libc::SYS_memfd_create),
         ("MINCORE", libc::SYS_mincore),

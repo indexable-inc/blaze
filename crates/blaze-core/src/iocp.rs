@@ -792,7 +792,7 @@ impl Iocp {
     fn open(&mut self, file: &FileName, access: files::Access) -> io::Result<OwnedHandle> {
         if access == files::Access::Append {
             // alloc: a file's first append opens it, made with its directories if missing.
-            crate::fs::make_parent(&self.root.join(file.as_str()))?;
+            crate::fs::make_parent_unsynced(&self.root.join(file.as_str()))?;
         }
         let wide = self.paths.of(file)?;
         files::open(wide, access).map_err(|error| {
@@ -894,6 +894,7 @@ impl Iocp {
             | Effect::WriteUnsynced { .. }
             | Effect::Rename { .. }
             | Effect::RenameUnsynced { .. }
+            | Effect::Swap { .. }
             | Effect::Clone { .. }
             | Effect::CopyData { .. }
             | Effect::Link { .. }
@@ -905,6 +906,10 @@ impl Iocp {
                     Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => {
                         self.forget(from);
                         self.forget(to);
+                    }
+                    Effect::Swap { a, b, .. } => {
+                        self.forget(a);
+                        self.forget(b);
                     }
                     Effect::Clone { to, .. }
                     | Effect::CopyData { to, .. }
@@ -921,13 +926,17 @@ impl Iocp {
             | Effect::ReadInto { .. }
             | Effect::ReadMany { .. }
             | Effect::WriteFrom { .. }
+            | Effect::WriteMany { .. }
             | Effect::ReadLink { .. }
             | Effect::Sync { .. }
             | Effect::Barrier { .. }
             | Effect::WriteBack { .. }
             | Effect::Prewarm { .. }
+            | Effect::ReadAdvise { .. }
             | Effect::SyncDir { .. }
             | Effect::Truncate { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
             | Effect::Stat { .. }
             | Effect::Lstat { .. }
             | Effect::List { .. }

@@ -309,12 +309,18 @@ impl<#[blaze::linear] P: Rights> Kv<P> {
 }
 
 impl Kv<ReadWrite> {
-    /// `key` made to hold `value`, as durably as `durable` says: [`Kv::put_unsynced`] or
-    /// [`Kv::put_synced`], chosen at run time.
+    /// `key` made to hold `value`, as durably as `durable` says: [`Kv::put_unsynced`],
+    /// ordering barrier ([`Durable::Barrier`]), or [`Kv::put_synced`], chosen at run time.
     pub fn put(&self, cx: &Cx, key: &Key, value: &[u8], durable: Durable) -> Result<(), KvError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.put_unsynced(cx, key, value, unsynced),
-            None => self.put_synced(cx, key, value),
+        match durable {
+            Durable::No => self.put_unsynced(cx, key, value, Unsynced::No),
+            Durable::Started => self.put_unsynced(cx, key, value, Unsynced::Started),
+            Durable::Barrier => self
+                .dir
+                .publish_barrier(cx, key.path(), Content::bytes(value))
+                .map(|_| ())
+                .map_err(|error| Self::refuse(KvOp::Put, Some(key), error)),
+            Durable::Yes => self.put_synced(cx, key, value),
         }
     }
 
@@ -342,9 +348,10 @@ impl Kv<ReadWrite> {
     /// `key` gone from the store, as durably as `durable` says; gone already is done.
     /// [`Kv::delete_unsynced`] or [`Kv::delete_synced`], chosen at run time.
     pub fn delete(&self, cx: &Cx, key: &Key, durable: Durable) -> Result<(), KvError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.delete_unsynced(cx, key, unsynced),
-            None => self.delete_synced(cx, key),
+        match durable {
+            Durable::No | Durable::Barrier => self.delete_unsynced(cx, key, Unsynced::No),
+            Durable::Started => self.delete_unsynced(cx, key, Unsynced::Started),
+            Durable::Yes => self.delete_synced(cx, key),
         }
     }
 

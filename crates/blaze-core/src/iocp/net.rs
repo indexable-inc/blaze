@@ -213,7 +213,7 @@ pub(super) fn listen(root: &Path, at: &Address) -> io::Result<Listener> {
     let path = match at {
         Address::Unix(name) => {
             let path = root.join(name.as_str());
-            crate::fs::make_parent(&path)?;
+            crate::fs::make_parent_unsynced(&path)?;
             if std::fs::symlink_metadata(&path).is_ok() {
                 if connect_blocking(root, at).is_ok() {
                     return Err(io::Error::new(

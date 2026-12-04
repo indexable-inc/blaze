@@ -81,7 +81,7 @@ struct Plan {
     ops: Vec<Op>,
 }
 
-const DURABLE: [Durable; 3] = [Durable::No, Durable::Started, Durable::Yes];
+const DURABLE: [Durable; 4] = [Durable::No, Durable::Started, Durable::Barrier, Durable::Yes];
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("seed");
@@ -268,8 +268,16 @@ fn step_non_crash<#[blaze::linear] R: Rig>(
             history.seen_but(&image, false, unread).map_err(|seen| Broken::Oracle(Conform::Seen(seen)))?;
         }
         Op::Discard { first, count } => {
-            let first = first % units;
-            let count = 1 + count % (units - first).min(4);
+            // Align discard ranges to physical block granularity so APFS `F_PUNCHHOLE` (4 KiB
+            // filesystem block alignment) and Linux `fallocate(PUNCH_HOLE)` succeed cleanly.
+            let phys_units = (rig.block().facts().physical.bytes() / unit).max(1);
+            let total_phys = units / phys_units;
+            if total_phys == 0 {
+                return Ok(());
+            }
+            let first = (first % total_phys) * phys_units;
+            let max_phys = ((units - first) / phys_units).min(4).max(1);
+            let count = (1 + count % max_phys) * phys_units;
             let discarded = rig.block().discard(cx, Lba(first * unit_blocks), Blocks(count * unit_blocks));
             match (discarded, rig.discards()) {
                 (Ok(()), true) => {
@@ -385,7 +393,7 @@ impl Rig for FileRig {
     }
 
     fn discards(&self) -> bool {
-        false
+        true
     }
 
     fn bad(&self) -> Option<u64> {

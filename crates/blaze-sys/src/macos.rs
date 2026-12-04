@@ -199,9 +199,6 @@ pub(crate) mod ffi {
         pub(crate) fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
         #[blaze::noalloc(trusted = "libSystem C syscall")]
         #[blaze::nopanic(trusted = "libSystem C syscall")]
-        pub(crate) fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
         #[blaze::noalloc(trusted = "libSystem C syscall")]
         #[blaze::nopanic(trusted = "libSystem C syscall")]
@@ -562,6 +559,10 @@ pub mod cold {
         fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> c_int;
         /// sys/uio.h; `iov` is `struct iovec`.
         fn preadv(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize;
+        /// sys/uio.h; `iov` is `struct iovec`.
+        fn pwritev(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize;
+        /// sys/stdio.h.
+        fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int;
         /// unistd.h.
         fn read(fd: c_int, into: *mut c_void, len: usize) -> isize;
         /// sys/socket.h.
@@ -941,6 +942,8 @@ mod tests {
             let found = cold::lookup(name);
             assert!(!found.is_null(), "libSystem has no `{}` on this macOS", name.to_string_lossy());
         }
+        assert!(cold::SYMBOLS.contains(&c"pwritev"));
+        assert!(cold::SYMBOLS.contains(&c"renameatx_np"));
         assert!(cold::SYMBOLS.len() >= 70);
     }
 

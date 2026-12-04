@@ -131,19 +131,49 @@ impl Disk {
         }
     }
 
+    /// `a` and `b` atomically exchanged: each file's unflushed bytes move with its inode.
+    fn swapped(&mut self, a: &FileName, b: &FileName) {
+        if a == b {
+            return;
+        }
+        let dirty_a = self.take_dirty(a);
+        let dirty_b = self.take_dirty(b);
+        if dirty_a > 0 {
+            // clone: the ledger's name of the file, a refcount.
+            self.dirty.push((b.clone(), dirty_a));
+        }
+        if dirty_b > 0 {
+            // clone: the ledger's name of the file, a refcount.
+            self.dirty.push((a.clone(), dirty_b));
+        }
+    }
+
     /// `effect` is handed to the driver now.
     pub(crate) fn submitted(&mut self, effect: &Effect) {
         match effect {
             Effect::Append { file, bytes, .. } | Effect::WriteAt { file, bytes, .. } => {
                 self.wrote(file, bytes.len() as u64);
             }
-            // Cut, or for a mapped write cut and written through the mapping: dirty pages the
-            // kernel counts, not a write asked here.
-            Effect::Truncate { file, .. } | Effect::MapWrite { file, .. } => self.wrote(file, 0),
+            Effect::WriteMany { file, chunks, .. } => {
+                let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+                self.wrote(file, total);
+            }
+            // Cut, preallocated, hole-punched, or mapped write: metadata/block change with no
+            // user payload bytes counted here.
+            Effect::Truncate { file, .. }
+            | Effect::Allocate { file, .. }
+            | Effect::Discard { file, .. }
+            | Effect::MapWrite { file, .. } => self.wrote(file, 0),
             // blaze-core's whole-file write is durable when it completes.
             Effect::Write { file, bytes, .. } => {
                 self.counts.written += bytes.len() as u64;
                 self.take_dirty(file);
+            }
+            // Atomic whole-file replacement without sync: old unflushed bytes of `file` are gone
+            // with the replaced file, and the new bytes stay dirty until flushed.
+            Effect::WriteUnsynced { file, bytes, .. } => {
+                self.take_dirty(file);
+                self.wrote(file, bytes.len() as u64);
             }
             Effect::Sync { file, tag } => {
                 self.counts.flushes += 1;
@@ -172,6 +202,9 @@ impl Disk {
             Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => {
                 self.moved(from, to);
             }
+            Effect::Swap { a, b, .. } => {
+                self.swapped(a, b);
+            }
             Effect::Remove { file, .. } => {
                 self.take_dirty(file);
             }
@@ -184,10 +217,10 @@ impl Disk {
             // A copy of the data reads the source's pages where they are, written back or
             // not: it forces nothing out, as a clone does.
             Effect::Link { .. } | Effect::CopyData { .. } => {}
-            // A prewarm asks the page cache to read ahead and is not waited for: no byte is
+            // Read-ahead hints ask the page cache to read ahead and are not waited for: no byte is
             // written, read for a caller or flushed, and no name changes.
-            Effect::Prewarm { .. } => {}
-            Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. } | Effect::SyncDir { .. } | Effect::WriteUnsynced { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
+            Effect::Prewarm { .. } | Effect::ReadAdvise { .. } => {}
+            Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
         }
     }
 

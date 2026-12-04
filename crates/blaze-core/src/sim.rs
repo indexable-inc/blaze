@@ -2065,7 +2065,10 @@ impl Sim {
             Effect::Append { file, .. }
             | Effect::WriteAt { file, .. }
             | Effect::WriteFrom { file, .. }
-            | Effect::Truncate { file, .. } => file,
+            | Effect::WriteMany { file, .. }
+            | Effect::Truncate { file, .. }
+            | Effect::Allocate { file, .. }
+            | Effect::Discard { file, .. } => file,
             _ => return None,
         };
         let sim = self.files.get(file)?;
@@ -2090,6 +2093,9 @@ impl Sim {
             // One of a file not there fails as it would have, taking no room.
             Effect::WriteAt { file, bytes, .. } if self.files.contains_key(file) => {
                 (file, bytes.len() as u64)
+            }
+            Effect::WriteMany { file, chunks, .. } if self.files.contains_key(file) => {
+                (file, chunks.iter().map(|c| c.len() as u64).sum())
             }
             Effect::WriteFrom { file, from, .. } if self.files.contains_key(file) => {
                 (file, u64::from(from.len))
@@ -2417,15 +2423,19 @@ impl Sim {
             | Effect::ReadInto { .. }
             | Effect::ReadMany { .. }
             | Effect::Prewarm { .. }
+            | Effect::ReadAdvise { .. }
             | Effect::Map { .. } => self.complete_fs_read(effect),
 
             Effect::WriteFrom { .. }
             | Effect::Append { .. }
             | Effect::Truncate { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
             | Effect::MapWrite { .. }
             | Effect::Write { .. }
             | Effect::WriteUnsynced { .. }
-            | Effect::WriteAt { .. } => self.complete_fs_write(effect),
+            | Effect::WriteAt { .. }
+            | Effect::WriteMany { .. } => self.complete_fs_write(effect),
 
             Effect::Sync { .. }
             | Effect::Barrier { .. }
@@ -2434,6 +2444,7 @@ impl Sim {
 
             Effect::RenameUnsynced { .. }
             | Effect::Rename { .. }
+            | Effect::Swap { .. }
             | Effect::Seal { .. }
             | Effect::Mode { .. }
             | Effect::Times { .. }
@@ -2585,6 +2596,17 @@ impl Sim {
                     false => Done::Failed(IoError(format!("{file}: no such file"))),
                 }
             }
+            Effect::ReadAdvise { file, .. } => match self.followed(&file) {
+                Err(why) => Done::Failed(why),
+                Ok(followed) => {
+                    let target = followed.as_ref().unwrap_or(&file);
+                    match self.files.contains_key(target) {
+                        true => Done::Advised,
+                        // alloc: an error's message.
+                        false => Done::Failed(IoError(format!("{file}: no such file"))),
+                    }
+                }
+            },
             Effect::Map { file, extent, .. } => {
                 let bytes = self.contents(&file);
                 let range = match extent {
@@ -2648,6 +2670,38 @@ impl Sim {
                 self.changed(&file);
                 Done::Truncated
             }
+            Effect::Allocate { file, len, .. } => {
+                self.made(&file);
+                let sim = file_mut(&mut self.files, &file);
+                let cur = sim.len();
+                if len > cur {
+                    sim.push_op(Op::Cut(len));
+                    sim.allocate(cur, len - cur);
+                }
+                self.changed(&file);
+                Done::Allocated
+            }
+            Effect::Discard { file, offset, len, .. } => match self.files.get_mut(&file) {
+                Some(sim) => {
+                    let cur = sim.len();
+                    if offset < cur && len > 0 {
+                        let end = offset.saturating_add(len).min(cur);
+                        let span = (end - offset) as usize;
+                        // alloc: zeroed range representing punched hole bytes.
+                        sim.push_op(Op::At(offset, vec![0u8; span]));
+                        let sector = SECTOR as u64;
+                        let first = offset.div_ceil(sector);
+                        let last = end / sector;
+                        if first < last {
+                            sim.blocks.retain(|b| *b < first || *b >= last);
+                        }
+                    }
+                    self.changed(&file);
+                    Done::Discarded
+                }
+                // alloc: an error's message.
+                None => Done::Failed(IoError(format!("{file}: no such file"))),
+            },
             // Cut to nothing and grown to `len` zeros (a hole), unsynced; the bytes are
             // drawn into a buffer the task writes and folded in once it lets go.
             Effect::MapWrite { file, len, .. } => {
@@ -2715,6 +2769,25 @@ impl Sim {
                     sim.push_op(Op::At(at, bytes));
                     self.changed(&file);
                     Done::Written
+                }
+                // alloc: an error's message.
+                None => Done::Failed(IoError(format!("{file}: no such file"))),
+            },
+            Effect::WriteMany { file, at, chunks, .. } => match self.files.get_mut(&file) {
+                Some(sim) => {
+                    let mut pos = at;
+                    let mut total = 0u64;
+                    for chunk in chunks {
+                        let n = chunk.len() as u64;
+                        if n > 0 {
+                            self.bytes_written += n;
+                            sim.push_op(Op::At(pos, chunk));
+                            pos = pos.saturating_add(n);
+                            total += n;
+                        }
+                    }
+                    self.changed(&file);
+                    Done::WrittenMany { bytes: total }
                 }
                 // alloc: an error's message.
                 None => Done::Failed(IoError(format!("{file}: no such file"))),
@@ -2832,6 +2905,33 @@ impl Sim {
                 // alloc: an error's message.
                 None => Done::Failed(IoError(format!("{from}: no such file"))),
             },
+            Effect::Swap { a, b, .. } => {
+                if !self.files.contains_key(&a) {
+                    // alloc: an error's message.
+                    return Done::Failed(IoError(format!("{a}: no such file")));
+                }
+                if !self.files.contains_key(&b) {
+                    // alloc: an error's message.
+                    return Done::Failed(IoError(format!("{b}: no such file")));
+                }
+                if a != b {
+                    let sim_a = self.files.remove(&a).expect("checked above");
+                    let sim_b = self.files.remove(&b).expect("checked above");
+                    self.files.insert(a.share(), sim_b);
+                    self.files.insert(b.share(), sim_a);
+                    let locks_a = self.locks.remove(&a);
+                    let locks_b = self.locks.remove(&b);
+                    if let Some(la) = locks_a {
+                        self.locks.insert(b.share(), la);
+                    }
+                    if let Some(lb) = locks_b {
+                        self.locks.insert(a.share(), lb);
+                    }
+                    self.changed(&a);
+                    self.changed(&b);
+                }
+                Done::Swapped
+            }
             Effect::Seal { file, .. } if self.files.get(&file).is_some_and(|it| it.link) => {
                 // alloc: an error's message.
                 Done::Failed(IoError(format!("{file} {}", crate::SEAL_THROUGH_A_LINK)))
