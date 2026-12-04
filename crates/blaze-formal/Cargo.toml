@@ -1,0 +1,26 @@
+[package]
+name = "blaze-formal"
+description = "Blaze's `#![no_std]`, zero-unsafe, sans-IO formal verification and abstract interpretation engine: Octagon domain, Size-Change Termination, Translation Validation, CEGAR, Rely-Guarantee, and Stuttering Simulation"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

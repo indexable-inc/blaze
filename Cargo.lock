@@ -900,6 +900,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-formal"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-text",
+]
+
+[[package]]
 name = "blaze-format"
 version = "0.0.0"
 dependencies = [
