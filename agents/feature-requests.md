@@ -451,3 +451,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind**: `tooling` + `strictness/lint`
 - **Friction / Bug**: When a caller spawns `blaze run --quiet` with piped `stdout`/`stderr` (e.g. `blaze-mcp`), `blaze` daemonizes a long-lived `blaze journal-helper` child that inherits the pipe write descriptors, causing the parent's pipe reader threads to block indefinitely after `blaze` itself has exited (until `journal-helper` times out).
 - **Request**: Explicitly redirect `stdin`/`stdout`/`stderr` to `/dev/null` (and set `CLOEXEC` on non-IPC FDs) when spawning `blaze journal-helper`, and add a regression test asserting piped `blaze run` closes stdout/stderr immediately on command exit.
+
+### 2026-12-03 — JIT `core::ptr::drop_glue` erases generic reference allocator `&Frame` to `&()`
+
+- **Area**: `crates/blaze-body-build` / `crates/blaze-ladder` (`core::ptr::drop_glue` monomorphization)
+- **Kind**: `language` / `tooling`
+- **Friction / Bug**: Dropping a generic struct field `Option<Struct<A>>` containing `Vec<T, A>` where `A = &'f Frame` (such as `ReachCache<&Frame>` and `Snapshot` test vectors in `crates/blaze-cas`) fails JIT compilation with `core::ptr::drop_glue [blaze_own::vec::Vec<..., &()>]: selecting an impl: no impl of trait ... holds at these arguments` because `&Frame` is erased to `&()` when constructing the drop glue substs.
+- **Request**: Preserve the concrete pointee type (instead of erasing to `&()`) when monomorphizing `core::ptr::drop_glue` for reference-typed generic parameters that carry trait bounds (`A: Allocator`).
