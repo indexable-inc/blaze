@@ -27,13 +27,12 @@ hardware-floor execution.
   Never pause: note tradeoffs, parallel subagents do ALL SOTA fixes, verify & admin-merge (stop only
   on irreversible/security/billing). Bad/WET code: 5-Whys -> highest rung (**lang/`inline
   for`/`bstd` -> proof type -> lint -> rule**) & sweep class. Show `Effort`/`Impact` bars.
-- **Responses:** Lead with the answer; concise prose + true-to-scale HTML bars via `generative_ui`
-  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS + `var(--*)`, no
-  CDN/`path`/`height`).
-- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message`; queue in `agents/tasks.json`
-  (`tools/tasks.py`). **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps
-  (`agents/feature-requests.md`) & [philosophy](docs/philosophy.md); ask if blocked. Docs:
-  [README](docs/README.md), `.agents/skills/`.
+- **Responses:** Lead with the answer; concise prose + scaled HTML bars via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts --bin tasks`
+  (or live coordinator). **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps
+  (`agents/feature-requests.md`) & [philosophy](docs/philosophy.md). Docs: [README](docs/README.md),
+  `.agents/skills/`.
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds;
   `blaze` builds all else (0 `rustc`/`cargo`). Tier 0: `#[blaze::reflect]` + `inline for` +
   `#[blaze::soa]`. Tier 1: pure-Rust macros/`build.rs` in Lean-4 AArch64 SFI (`blaze-sfi-verify`, 0
@@ -50,9 +49,9 @@ hardware-floor execution.
 
 ## Core Rules
 
-The 33 rules below apply to every task. All 87 rules, in full, are in the skill each heading names
+The 34 rules below apply to every task. All 88 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
-versioning. Rule numbers are stable ids: they run to 100, and each of the 13 merged numbers points
+versioning. Rule numbers are stable ids: they run to 101, and each of the 13 merged numbers points
 at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -107,6 +106,7 @@ at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` 
 ### Docs and scripts (skill `docs-and-scripts`)
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.
 - **94. fraction-for-progress**: Write progress/phase/step numbers as plain fractions (`2/5`, never bare codes like `W6`/`P2-A`).
+- **101. no-python-dogfood-blaze**: Write EVERYTHING in Blaze (Rust/bstd), NEVER Python; if Blaze feels slow/lacking, log & fix Blaze.
 
 ## Code Review Rules
 

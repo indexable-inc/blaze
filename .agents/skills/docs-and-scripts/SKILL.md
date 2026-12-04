@@ -1,6 +1,6 @@
 ---
 name: docs-and-scripts
-description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), and **everything is LLM-first (never CLI-only; Bash is limited)** — LLMs run ~95% of work and express far richer ops than humans, so expose tools/capabilities as typed callable APIs in `blaze-repl` (`blaze repl`) and `blaze-shell`/`blaze-sh` for rich, stateful, typed workflows without Bash text-munging, with maximal high-bandwidth structured interfaces (strict `bstd::data::decode_strict` ADT JSON/TAB input, multi-hypothesis/relational/AST queries, faceted histograms, batch ops, raw structured `blaze-tab`/Parquet outputs, `blaze rpc` over `blaze-api`, thin zero-dep stdio MCP connector `blaze mcp` exposing `blaze_eval` + `blaze_rpc`; zero flag soup/aliases and zero multi-language TS/Py SDKs or MCP tool sprawl), even when alien or out-of-distribution to normal human tools; ship **dual front ends over one typed core** — a **non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (keeping familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) so human-run/viewed surfaces feel great while never weakening LLM power. Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, shell, query language, IR, compiler command, REPL, MCP, or interface agents call."
+description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), **write EVERYTHING in Blaze (`#![no_std]` Rust/`bstd`), NEVER Python** (`tools/python-allowed.txt` is frozen legacy — zero new `.py` files; if Blaze feels slow or lacking, log in `agents/feature-requests.md` and fix Blaze), and **everything is LLM-first (never CLI-only; Bash is limited)** — LLMs run ~95% of work and express far richer ops than humans, so expose tools/capabilities as typed callable APIs in `blaze-repl` (`blaze repl`) and `blaze-shell`/`blaze-sh` for rich, stateful, typed workflows without Bash text-munging, with maximal high-bandwidth structured interfaces (strict `bstd::data::decode_strict` ADT JSON/TAB input, multi-hypothesis/relational/AST queries, faceted histograms, batch ops, raw structured `blaze-tab`/Parquet outputs, `blaze rpc` over `blaze-api`, thin zero-dep stdio MCP connector `blaze mcp` exposing `blaze_eval` + `blaze_rpc`; zero flag soup/aliases and zero multi-language TS/Py SDKs or MCP tool sprawl), even when alien or out-of-distribution to normal human tools; ship **dual front ends over one typed core** — a **non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (keeping familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) so human-run/viewed surfaces feel great while never weakening LLM power. Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, shell, query language, IR, compiler command, REPL, MCP, or interface agents call."
 ---
 
 # Docs, scripts and agent interfaces
@@ -86,6 +86,26 @@ write it as a fraction out of the total (`phase 2/3`, `pillar 4/6`, `step 3/5`) 
 plain-English name — never opaque internal labels or bare numbers like `P2-A`, `W8b`, or `Wave 6`
 without their denominator. The reader should immediately see where you are out of the whole without
 decoding internal lane IDs.
+
+## no-python-dogfood-blaze (rule 101)
+
+**Write EVERYTHING in Blaze (`#![no_std]` Rust + `bstd`), NEVER Python (`tools/python-allowed.txt`
+is frozen legacy — zero new `.py` files):** Every repo script (`scripts/src/bin/*.rs`), task queue,
+test/bench harness, code/asset generator, and CI helper MUST be written in pure Blaze (`#![no_std]`,
+`bstd::cli`, strict typed JSON/TAB input per `scripts-take-typed-input`), NEVER Python or any ad-hoc
+external scripting language. `tools/python-allowed.txt` is a strictly shrinking legacy list enforced
+by `blaze run -q -p scripts --bin docs -- check`: NEVER add a path to `tools/python-allowed.txt` and
+NEVER create a new `.py` file; delete legacy `.py` files as they are replaced in Blaze. **Dogfooding
+reflex (treat temptation as a P0 Blaze bug):** if you ever feel tempted to reach for Python because
+`blaze run` startup/cold-build feels slow, or because `bstd`/CLI/tooling lacks a library or
+ergonomic feature, **STOP immediately** — DO NOT bypass Blaze with Python. Instead: (1) write the
+tool in pure Blaze (`scripts/src/bin/*.rs` or `bstd`), (2) log the exact friction, latency, or
+missing library primitive in `agents/feature-requests.md`, and (3) fix the root cause in Blaze or
+graduate the missing primitive into `bstd` (`own-the-language`, `guard-the-cause`,
+`sharpen-your-tools`). Every tool we dogfood in Blaze exposes real latency and ergonomics bugs that
+make Blaze better for every user.
+
+See [docs/plan/design/scripts.md](../../../docs/plan/design/scripts.md).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
