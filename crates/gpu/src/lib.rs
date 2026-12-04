@@ -34,6 +34,8 @@
 //!   fragment quad evaluator (`dpdx`, `dpdy`, `fwidth`, `discard`), and software triangle rasterizer.
 //! - [`emit`]: zero-dep `#![no_std]` structured Shader IR → MSL 2.4 & WGSL emitter driven by
 //!   [`EntryDesc`].
+//! - [`emit_abi`]: zero-alloc `#![no_std]` MSL 2.4 & WGSL emitter targeting the clean-slate
+//!   single-root-pointer ABI ([`abi`]).
 
 #![cfg_attr(not(test), no_std)]
 #![feature(core_float_math)]
@@ -45,6 +47,7 @@ pub mod abi;
 pub mod compute;
 pub mod cpu;
 pub mod emit;
+pub mod emit_abi;
 pub mod entry;
 pub mod intrinsic;
 pub mod layout;
@@ -65,6 +68,9 @@ pub use abi::{
 pub use compute::{
     Chunks, Grid, LaunchError, LaunchProof, SharedMem, SharedRead, SharedWrite, Tiles, check_launch,
     check_launch_covered, check_launch_entry_covered, check_launch_grid, workgroup_barrier,
+};
+pub use emit_abi::{
+    RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
 };
 pub use entry::{
     AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d, InstanceIndex,

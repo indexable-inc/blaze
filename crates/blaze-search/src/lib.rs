@@ -1,0 +1,57 @@
+//! Generic, multi-signal, cross-script search engine (`blaze-search`, re-exported as
+//! `bstd::search::engine`).
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, explicit-allocator,
+//! zero third-party dependencies.
+//!
+//! # Architecture
+//!
+//! - [`normalize`]: lossless cross-script Unicode folding (NFD diacritic stripping via
+//!   `blaze-unicode`, Latin/European ligatures, Greek/Cyrillic lowercasing, Japanese
+//!   Katakana -> Hiragana folding, Traditional -> Simplified Hanzi folding, CamelCase /
+//!   snake_case / kebab-case / path splitting, CJK character bigrams, and [`ScriptKind`]).
+//! - [`model`]: generic entity, field, graph edge, and behavioral event types (`DocId`,
+//!   `DocKind`, `FieldKind`, `DocInput`, `Edge`, `SignalEvent`) decoupled from filesystems.
+//! - [`graph`]: sparse directed [`EntityGraph`] with bounded co-change group ingestion,
+//!   deterministic PageRank, and seed-biased Personalized PageRank.
+//! - [`signals`]: [`SignalLedger`] computing exponential-decay frecency, log-bounded dwell
+//!   time, order-independent Navboost query-doc voting, and BLAKE3-checksummed `BSG1` binary
+//!   persistence.
+//! - [`engine`]: multi-signal [`SearchEngine`] fusing BM25F, multi-branch cross-language
+//!   Reciprocal Rank Fusion (RRF), graph authority, frecency, Navboost votes, recency, and
+//!   optional external/dense scores, with transparent [`ScoreBreakdown`], facets, and
+//!   LLM-first [`blaze_data::Value`], [`blaze_tab`], JSON, and `--explain` renderers.
+
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![forbid(unsafe_code)]
+
+pub mod engine;
+pub mod graph;
+pub mod model;
+pub mod normalize;
+pub mod signals;
+
+#[cfg(test)]
+mod tests;
+
+pub use engine::{
+    FacetCount, QueryBranch, ScoreBreakdown, SearchEngine, SearchFacets, SearchHit, SearchQuery,
+    SearchResponse, SignalWeights,
+};
+pub use graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
+pub use model::{
+    ActorKind, DocId, DocInput, DocKind, Edge, EdgeKind, EventKind, FieldKind, FieldSlice,
+    SignalEvent,
+};
+pub use normalize::{ScriptKind, dominant_script, fold_text_in, for_each_token};
+pub use signals::{
+    BSG1_MAGIC, BSG1_VERSION, DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS,
+    LedgerError, SignalLedger, decay_factor, query_signature,
+};
