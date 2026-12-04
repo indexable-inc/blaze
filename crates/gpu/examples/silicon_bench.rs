@@ -1135,12 +1135,44 @@ fn run_flash_attention_benchmark(
     })
 }
 
+/// Decodes an OCP/Metal FP8 E4M3 byte (`metal_fp8_e4m3_format`) to exact `f32`.
+#[inline]
+fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    let sign = if (bits & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
+    let exp = ((bits >> 3) & 0x0F) as i32;
+    let mant = (bits & 0x07) as f32;
+    if exp == 0 {
+        sign * (mant * 0.125_f32) * 2.0_f32.powi(-6)
+    } else {
+        sign * (1.0_f32 + mant * 0.125_f32) * 2.0_f32.powi(exp - 7)
+    }
+}
+
+/// Deterministic SplitMix64 FP8 E4M3 (`metal_fp8_e4m3_format`) bytes in `[-0.1171875, +0.1171875]`.
+fn deterministic_matrix_fp8_e4m3(len: usize, mut seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let sign = (((z >> 63) as u8) & 1) << 7;
+        // exp in {1, 2, 3} => 2^-6 .. 2^-4 (~0.0156 .. 0.1172), overflow-free over K=4096.
+        let exp = (1u8 + ((z >> 40) % 3) as u8) << 3;
+        let mant = ((z >> 48) & 7) as u8;
+        out.push(sign | exp | mant);
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum MatMulBenchKind {
     Fp32Strict,
     Fp32Relaxed,
     Fp16,
     Bf16ToFp32,
+    Fp8E4M3,
     Int8ToInt32,
 }
 
@@ -1197,6 +1229,15 @@ fn run_msl41_matmul_benchmark(
             ScalarTy::Bf16,
             NumericPolicy::FLASH_F32,
             2u8,
+            false,
+            probe.peak_na_fp16_tflops,
+            "NA_FP16",
+        ),
+        MatMulBenchKind::Fp8E4M3 => (
+            Msl41ElemMode::Fp8E4M3,
+            ScalarTy::Fp8,
+            NumericPolicy::FLASH_F32,
+            1u8,
             false,
             probe.peak_na_fp16_tflops,
             "NA_FP16",
@@ -1355,6 +1396,33 @@ fn run_msl41_matmul_benchmark(
 
             (a_buf, b_buf, c_buf, Some(expected), None)
         }
+        MatMulBenchKind::Fp8E4M3 => {
+            let a_bits = deterministic_matrix_fp8_e4m3(mu * ku, 0x5505 + u64::from(m));
+            let b_bits = deterministic_matrix_fp8_e4m3(ku * nu, 0x6606 + u64::from(n));
+            let a_q: Vec<f32> = a_bits.iter().map(|&b| fp8_e4m3_to_f32(b)).collect();
+            let b_q: Vec<f32> = b_bits.iter().map(|&b| fp8_e4m3_to_f32(b)).collect();
+            let expected: Vec<(usize, Vec<f32>)> = sample_rows
+                .iter()
+                .map(|&r| (r, cpu_matmul_row_f32(&a_q, &b_q, r, nu, ku)))
+                .collect();
+
+            let mut a_buf = metal
+                .new_buffer_shared(mu * ku)
+                .map_err(|e| format!("{workload}: Metal a_buf(fp8) alloc failed: {e}"))?;
+            a_buf.as_mut_slice::<u8>().copy_from_slice(&a_bits);
+
+            let mut b_buf = metal
+                .new_buffer_shared(ku * nu)
+                .map_err(|e| format!("{workload}: Metal b_buf(fp8) alloc failed: {e}"))?;
+            b_buf.as_mut_slice::<u8>().copy_from_slice(&b_bits);
+
+            let mut c_buf = metal
+                .new_buffer_shared(mu * nu * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal c_buf(f16) alloc failed: {e}"))?;
+            c_buf.as_mut_slice::<u16>().fill(0);
+
+            (a_buf, b_buf, c_buf, Some(expected), None)
+        }
         MatMulBenchKind::Int8ToInt32 => {
             let a_data = deterministic_matrix_i8(mu * ku, 0x7707 + u64::from(m));
             let b_data = deterministic_matrix_i8(ku * nu, 0x8808 + u64::from(n));
@@ -1443,7 +1511,7 @@ fn run_msl41_matmul_benchmark(
             }
             format!("{err:.2e}")
         }
-        MatMulBenchKind::Fp16 => {
+        MatMulBenchKind::Fp16 | MatMulBenchKind::Fp8E4M3 => {
             let err = max_abs_err_f16_sampled_rows(
                 c_buf.as_slice::<u16>(),
                 expected_f32.as_deref().unwrap_or(&[]),
@@ -1451,7 +1519,7 @@ fn run_msl41_matmul_benchmark(
             )?;
             if err >= 1e-1 {
                 return Err(format!(
-                    "{workload}: Metal 4.1 FP16 verification FAILED (max_abs_err={err:.6e} >= 1e-1)"
+                    "{workload}: Metal 4.1 FP16/FP8 verification FAILED (max_abs_err={err:.6e} >= 1e-1)"
                 ));
             }
             format!("{err:.2e}")
@@ -2389,6 +2457,14 @@ fn run_all() -> Result<(), String> {
             MatMulBenchKind::Bf16ToFp32,
             "MatMul BF16->FP32 4096³",
             "cir_msl41_matmul_bf16_fp32_4096",
+        )?,
+        run_msl41_matmul_benchmark(
+            &metal,
+            &probe,
+            (4096, 4096, 4096),
+            MatMulBenchKind::Fp8E4M3,
+            "MatMul FP8 E4M3 4096³",
+            "cir_msl41_matmul_fp8_e4m3_4096",
         )?,
         run_msl41_matmul_benchmark(
             &metal,
