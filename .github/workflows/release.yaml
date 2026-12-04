@@ -120,7 +120,7 @@ jobs:
           set -euo pipefail
           tc="$(tr -d '[:space:]' < pins/toolchain)"
           rustup toolchain install "$tc" --profile minimal --no-self-update
-          timeout -k 30 900 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release -p scripts --bin library_archive --bin toolchain_cut
+          timeout -k 30 900 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release -p scripts-release --bin library_archive --bin toolchain_cut
           mkdir -p "$RUNNER_TEMP/blaze-scripts"
           cp target/release/library_archive target/release/toolchain_cut "$RUNNER_TEMP/blaze-scripts/"
           chmod 755 "$RUNNER_TEMP/blaze-scripts/library_archive" "$RUNNER_TEMP/blaze-scripts/toolchain_cut"

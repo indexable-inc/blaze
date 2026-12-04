@@ -13,9 +13,7 @@ repository.workspace = true
 # Every file of src/bin is a script, a binary cargo finds by its name; `selftest` is its test.
 
 [dependencies]
-blaze-data.workspace = true
 blaze-cli-spec.workspace = true
-blaze-toml.workspace = true
 blaze-script.workspace = true
 # `discarded`: the per-crate count of blaze-lint's discarded-error findings.
 blaze-lint.workspace = true
@@ -25,22 +23,15 @@ blaze-sha256.workspace = true
 blaze-hash.workspace = true
 # Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
 blaze-hex.workspace = true
-# `toolchain_cut`: archive digests and fetch-store packs.
-blaze-fetch.workspace = true
-# A refused pack's reason as words (`Shown`).
+# `Shown` and text writers (`ambient`, `fmts`, `tobstd`, `toshow`).
 blaze-text.workspace = true
 # Allocator handles and collections (`blaze-own`).
 blaze-own = { workspace = true, features = ["std"] }
 # A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
 blaze-mem.workspace = true
 blaze-lex.workspace = true
-# toolchain_cut: the toolchain record it writes and the reader it checks against; the sysroot's
-# units (blaze-unit-graph), the layouts and lockfiles it resolves (blaze-manifest), and editions.
-blaze-toolchain.workspace = true
-blaze-unit-graph.workspace = true
-# toolchain_cut, reality: the paths of the pins in a checkout (pins/README.md).
+# `reality`: the paths of the pins in a checkout (pins/README.md).
 blaze-pins.workspace = true
-blaze-manifest = { workspace = true, default-features = false }
 edition.workspace = true
 # Canonical `.blaze/` checkout and home paths (`smoke`, `bench_wave`, `homes`).
 blaze-paths.workspace = true

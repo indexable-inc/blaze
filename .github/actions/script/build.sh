@@ -54,6 +54,7 @@ case "$(blaze --version 2>/dev/null || true)" in
     ;;
 esac
 
+pkg=$("$here/bins.sh" --package "$job")
 bins=$("$here/bins.sh" "$job")
 fresh="$dir.new"
 rm -rf "$fresh"
@@ -62,12 +63,12 @@ total_start=$(date +%s)
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   t0=$(date +%s)
-  if ! run_bounded 1800 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p scripts --bin "$name" -o "$fresh/$name"; then
-    die "blaze build $aot_flag -p scripts --bin $name failed"
+  if ! run_bounded 1800 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
+    die "blaze build $aot_flag -p $pkg --bin $name failed"
   fi
   [ -x "$fresh/$name" ] || die "blaze build $aot_flag produced no executable at $fresh/$name"
   t1=$(date +%s)
-  echo "build.sh: built scripts::$name in $((t1 - t0))s"
+  echo "build.sh: built $pkg::$name in $((t1 - t0))s"
 done <<< "$bins"
 total_end=$(date +%s)
 echo "$key" > "$fresh/KEY"

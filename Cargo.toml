@@ -3,6 +3,8 @@ members = [
     "crates/*",
     # The repository's scripts, built by the pinned released blaze (docs/plan/design/scripts.md).
     "scripts",
+    # Release-only scripts (`toolchain_cut`, `library_archive`), kept out of gate builds.
+    "scripts-release",
 ]
 exclude = [
     # Workspace 2 (`apps/Cargo.toml`): harness, shell, UI, CAD, SQL, site, astlog, and standalone apps.
@@ -145,6 +147,7 @@ std-allow-rust = [
     "parser",
     "paths",
     "scripts",
+    "scripts-release",
     "test-utils",
 ]
 # Members whose source is upstream's, copied verbatim, not blaze's debt (blaze-cli units.rs
@@ -185,6 +188,7 @@ blaze-blake3.opt-level = 3 # every key's digest: its tests hash every length to 
 # reads every tracked file, and unoptimized it took 26.5 s. The scripts and what they parse with
 # are optimized in dev builds too.
 scripts.opt-level = 3
+scripts-release.opt-level = 3
 blaze-script.opt-level = 3
 memchr.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
@@ -547,6 +551,7 @@ ring = "0.17"
 rustc_lexer = { path = "crates/rustc_lexer" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 scripts = { path = "scripts" }
+scripts-release = { path = "scripts-release" }
 tar = { version = "0.4.46", default-features = false }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }

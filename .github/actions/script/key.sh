@@ -25,17 +25,18 @@ die() { echo "::error::$*" >&2; echo "key.sh: $*" >&2; exit 1; }
 
 [ $# = 1 ] || die "takes JOB (scripts, lean, or release), not: $*"
 job=$1
+pkg=$("$here/bins.sh" --package "$job")
 
-for need in .github/blaze-cli-version pins/toolchain Cargo.toml Cargo.lock .cargo/config.toml scripts/Cargo.toml; do
+for need in .github/blaze-cli-version pins/toolchain Cargo.toml Cargo.lock .cargo/config.toml "$pkg/Cargo.toml"; do
   [ -f "$need" ] || die "no $need in $(pwd -P): run from the checkout's top, with this file checked out"
 done
 export LC_ALL=C
 
 bins=$("$here/bins.sh" "$job")
 
-# Walk Cargo.lock from `scripts` to extract both the full lock closure and every unchecksummed
-# (workspace member or `[patch]`) package name in that closure.
-walk=$(awk '
+# Walk Cargo.lock from `$pkg` (`scripts` or `scripts-release`) to extract both the full lock
+# closure and every unchecksummed (workspace member or `[patch]`) package name in that closure.
+walk=$(awk -v root_pkg="$pkg" '
   function flush() { if (n) text[n] = block }
   /^\[\[package\]\]/ { flush(); n++; block = $0 "\n"; next }
   n { block = block $0 "\n" }
@@ -47,7 +48,7 @@ walk=$(awk '
   indeps { d = $0; gsub(/[",]/, "", d); sub(/^ +/, "", d); deps[n] = deps[n] "|" d }
   END {
     flush()
-    q[1] = "scripts"; h = 1; t = 1
+    q[1] = root_pkg; h = 1; t = 1
     while (h <= t) {
       split(q[h++], w, " ")
       c = split(byname[w[1]], ids, " ")
@@ -68,20 +69,22 @@ walk=$(awk '
 
 err_line=$(printf '%s\n' "$walk" | grep '^__ERR__ ' || true)
 if [ -n "$err_line" ]; then
-  die "Cargo.lock has no package ${err_line#__ERR__ MISSING } in the scripts package's dependencies"
+  die "Cargo.lock has no package ${err_line#__ERR__ MISSING } in $pkg's dependencies"
 fi
 
 path_pkg_names=$(printf '%s\n' "$walk" | sed -n 's/^__PATH__ //p' | sort -u)
 closure=$(printf '%s\n' "$walk" | awk 'seen { print } /^__CLOSURE__$/ { seen = 1 }')
 
-# Map every package name in `scripts/`, `crates/**/` (flat or nested up to
+# Map every package name in `scripts/`, `scripts-release/`, `crates/**/` (flat or nested up to
 # `crates/<cat>/<group>/<name>`), `apps/**/`, and `vendor/*/` to its directory.
 pkg_manifests=()
 while IFS= read -r m; do
   [ -n "$m" ] && pkg_manifests+=("$m")
 done < <(
   {
-    printf '%s\n' scripts/Cargo.toml
+    for m in scripts/Cargo.toml scripts-release/Cargo.toml; do
+      [ -f "$m" ] && printf '%s\n' "$m"
+    done
     find crates -maxdepth 4 -name Cargo.toml \
       ! -path '*/target/*' ! -path '*/tests/*' ! -path '*/benches/*' ! -path '*/examples/*' ! -path '*/vendor/*' \
       -type f 2>/dev/null || true
@@ -109,10 +112,10 @@ pkg_map=$(awk '
 
 source_dirs=()
 manifest_files=()
-while IFS= read -r pkg; do
-  [ -n "$pkg" ] || continue
-  dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$pkg" '$1 == p { print $2; exit }')
-  [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$pkg' in scripts's Cargo.lock closure has no Cargo.toml under scripts/, crates/**/, apps/**/, or vendor/*/"
+while IFS= read -r path_pkg; do
+  [ -n "$path_pkg" ] || continue
+  dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$path_pkg" '$1 == p { print $2; exit }')
+  [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$path_pkg' in $pkg's Cargo.lock closure has no Cargo.toml under scripts/, scripts-release/, crates/**/, apps/**/, or vendor/*/"
   source_dirs+=("$dir")
   manifest_files+=("$dir/Cargo.toml")
 done <<< "$path_pkg_names"
@@ -142,6 +145,7 @@ blaze_ver="${BLAZE_CLI_VERSION_OVERRIDE:-$(tr -d '[:space:]' < .github/blaze-cli
 blaze_ver="${blaze_ver#v}"
 digest=$({
   printf 'job %s\n' "$job"
+  printf 'package %s\n' "$pkg"
   printf 'bins\n%s\n' "$bins"
   printf 'blaze-cli-version %s\n' "$blaze_ver"
   printf 'toolchain %s\n' "$(cat pins/toolchain)"
