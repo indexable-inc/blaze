@@ -279,9 +279,10 @@ fn parse_prove_args<'a, 'f>(
         None => DEFAULT_SEED,
     };
     let view = match parsed.opt("view") {
-        Some(word) => {
-            View::parse(word).ok_or(CliError::Usage("--view is person, agent or json"))?
-        }
+        Some(word) => match View::parse(word) {
+            Some(v) => v,
+            None => return Err(CliError::Usage("--view is person, agent or json")),
+        },
         None => View::Person,
     };
     let color = match parsed.opt("color") {
