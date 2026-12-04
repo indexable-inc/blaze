@@ -143,6 +143,84 @@ impl Frame {
 
 /// What the personality routine does when an unwind reaches a call (the Itanium C++ ABI's
 /// call-site record and action, as the pinned library's `find_eh_action` reads them).
+/// The form of the frame word: x86-64's `rbp` frame.
+pub const FORM_X64: u32 = 2;
+/// The registers an [`X64Frame`] may save, as DWARF numbers in push order: `rbx`, `r12`..`r15`.
+pub const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
+const X64_BITS: u32 = 0x1f;
+
+/// The DWARF register numbers of x86-64 (System V psABI, "DWARF Register Number Mapping").
+pub mod x64_reg {
+    pub const RBP: u16 = 6;
+    pub const RSP: u16 = 7;
+    /// The return address column.
+    pub const RA: u16 = 16;
+}
+
+/// An x86-64 function's frame, as blaze-emit's x86-64 prologue makes it: `push rbp` (1 byte),
+/// `mov rbp, rsp` (3), then one `push` of each register `saved` names ([`X64_SAVED`]: bit `k`,
+/// 1 byte for `rbx`, 2 for `r12`..`r15`), in that order. Then CFA is `rbp + 16`, the return
+/// address at `CFA - 8`, `rbp` at `CFA - 16`, and the `k`th push at `CFA - 24 - 8k`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct X64Frame {
+    pub saved: u8,
+}
+
+impl X64Frame {
+    /// The frame word, or the field past its bits named.
+    pub fn word(self) -> Result<u32, UnwindError> {
+        if u32::from(self.saved) & !X64_BITS != 0 {
+            return Err(UnwindError::FrameBits { word: u32::from(self.saved) });
+        }
+        Ok((FORM_X64 << FORM_SHIFT) | u32::from(self.saved))
+    }
+
+    /// The saved registers' DWARF numbers, in push order.
+    pub fn pushes(self) -> impl Iterator<Item = u16> {
+        (0..5).filter(move |k| self.saved & (1 << k) != 0).map(|k| X64_SAVED[k])
+    }
+
+    /// The prologue's bytes: no call is before this offset.
+    pub fn prologue(self) -> u32 {
+        4 + self.pushes().map(|r| if r == 3 { 1 } else { 2 }).sum::<u32>()
+    }
+}
+
+/// A frame word of either form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameForm {
+    Arm64(Frame),
+    X64(X64Frame),
+}
+
+impl FrameForm {
+    /// The frame a word names, of either form; `None` for the word `0`.
+    pub fn of_word(word: u32) -> Result<Option<FrameForm>, UnwindError> {
+        if word >> FORM_SHIFT == FORM_X64 {
+            if word & !((0xf << FORM_SHIFT) | X64_BITS) != 0 {
+                return Err(UnwindError::FrameBits { word });
+            }
+            return Ok(Some(FrameForm::X64(X64Frame { saved: (word & X64_BITS) as u8 })));
+        }
+        Ok(Frame::of_word(word)?.map(FrameForm::Arm64))
+    }
+
+    fn prologue(self) -> u32 {
+        match self {
+            FrameForm::Arm64(f) => f.prologue(),
+            FrameForm::X64(f) => f.prologue(),
+        }
+    }
+
+    /// The granularity of a pad's offsets: an arm64 instruction, or a byte on x86-64.
+    fn inst(self) -> u32 {
+        match self {
+            FrameForm::Arm64(_) => INST,
+            FrameForm::X64(_) => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     /// No landing: unwinding goes on to the caller (`cs_lpad == 0`: `EHAction::None`).
@@ -264,7 +342,7 @@ pub fn fill(record: &mut CodeRecord<'_>, frame: Frame, rows: &[Row]) -> Result<(
 /// memory ([`of_rows`]: blaze-tier's record), and checked whole either way.
 #[derive(Clone, Copy)]
 pub struct Unwind<'b> {
-    frame: Option<Frame>,
+    frame: Option<FrameForm>,
     rows: RowsIn<'b>,
 }
 
@@ -281,7 +359,7 @@ enum RowsIn<'b> {
 /// action, its shape, that it lies past the prologue and inside the code, that the pads are
 /// sorted and disjoint, and that each landing is where its action says.
 pub fn read(view: CodeView<'_>) -> Result<Unwind<'_>, UnwindError> {
-    let frame = Frame::of_word(view.frame())?;
+    let frame = FrameForm::of_word(view.frame())?;
     check(frame, view.pads(), view.code().len() as u64, |i| view.pad(i))?;
     Ok(Unwind { frame, rows: RowsIn::View(view) })
 }
@@ -291,12 +369,13 @@ pub fn read(view: CodeView<'_>) -> Result<Unwind<'_>, UnwindError> {
 /// rules: a record made by any tier is unwound through by the one entry writer
 /// ([`crate::eh::entry`]).
 pub fn of_rows(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
+    let frame = frame.map(FrameForm::Arm64);
     check(frame, rows.len(), u64::from(code_len), |i| rows[i].pad())?;
     Ok(Unwind { frame, rows: RowsIn::Rows { rows, code_len } })
 }
 
 /// [`read`]'s rules over `pads` pads of `code` bytes of code, pad `i` given by `pad(i)`.
-fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
+fn check(frame: Option<FrameForm>, pads: usize, code: u64, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
     let Some(frame) = frame else {
         return match pads {
             0 => Ok(()),
@@ -304,11 +383,12 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pa
         };
     };
     let prologue = frame.prologue();
+    let inst = frame.inst();
     let mut end = 0u64;
     for i in 0..pads {
         let pad = pad(i);
         let action = Action::of_code(pad.action).ok_or(UnwindError::PadAction { start: pad.start, action: pad.action })?;
-        if pad.len == 0 || pad.start % INST != 0 || pad.len % INST != 0 {
+        if pad.len == 0 || pad.start % inst != 0 || pad.len % inst != 0 {
             return Err(UnwindError::PadShape { start: pad.start, len: pad.len });
         }
         if pad.start < prologue {
@@ -325,7 +405,7 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pa
         let lands = action != Action::Continue;
         let landing_ok = match lands {
             false => pad.landing == 0,
-            true => pad.landing >= prologue && pad.landing % INST == 0 && u64::from(pad.landing) < code,
+            true => pad.landing >= prologue && pad.landing % inst == 0 && u64::from(pad.landing) < code,
         };
         if !landing_ok {
             return Err(UnwindError::PadLanding { start: pad.start, landing: pad.landing, action });
@@ -336,7 +416,17 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pa
 
 impl<'b> Unwind<'b> {
     /// The frame, `None` when the record has no description (and so no pads).
+    /// The arm64 frame, for the arm64 writers (export's compact unwind and `.eh_frame`, the
+    /// safepoint poll); `None` for none or an x86-64 one.
     pub fn frame(&self) -> Option<Frame> {
+        match self.frame {
+            Some(FrameForm::Arm64(f)) => Some(f),
+            Some(FrameForm::X64(_)) | None => None,
+        }
+    }
+
+    /// The frame of either form.
+    pub fn form(&self) -> Option<FrameForm> {
         self.frame
     }
 

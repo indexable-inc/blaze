@@ -1182,7 +1182,7 @@ fn emitted_to_code_record<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32), RecordFault> {
-    blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
+    blaze_code::unwind::FrameForm::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
 
     let mut rec = CodeRecord::new_in(alloc);
     let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;

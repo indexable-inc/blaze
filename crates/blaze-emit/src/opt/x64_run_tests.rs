@@ -30,9 +30,27 @@ impl Names for NoNames {
     }
 }
 
-/// Places a leaf record: own code, own relro and the poll page are the only targets bound.
+unsafe extern "C" {
+    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn memset(dst: *mut u8, byte: i32, n: usize) -> *mut u8;
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+}
+
+/// What an outside target's import word holds: the poll page, or one of the C routines.
+fn outside(symbol: Symbol, poll: u64) -> Option<u64> {
+    let routines: [(&str, u64); 4] =
+        [("memcpy", memcpy as usize as u64), ("memmove", memmove as usize as u64), ("memset", memset as usize as u64), ("memcmp", memcmp as usize as u64)];
+    if symbol == Symbol::of_name(POLL_PAGE) {
+        return Some(poll);
+    }
+    routines.iter().find(|(name, _)| Symbol::of_name(name) == symbol).map(|&(_, at)| at)
+}
+
+/// Places a leaf record: own code, own relro, the poll page and the C memory routines are the
+/// only targets bound.
 fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
-    let poll_only = e.targets.iter().all(|t| t.space == Space::Outside && t.symbol == Symbol::of_name(POLL_PAGE));
+    let poll_only = e.targets.iter().all(|t| t.space == Space::Outside && outside(t.symbol, 0).is_some());
     let kinds_ok = e.relocs.iter().all(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32 | RelocKind::Abs64));
     let words_ok = e.words.iter().all(|w| w.target == OWN_CODE || w.target == OWN_RELRO);
     if !(poll_only && kinds_ok && words_ok) {
@@ -56,8 +74,9 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
         let got_skip = (8 - rest.as_ptr() as usize % 8) % 8;
         let got = &mut rest[got_skip..got_skip + got_bytes];
         let got_at = got.as_ptr() as u64;
-        for slot in got.chunks_exact_mut(8) {
-            slot.copy_from_slice(&poll_at.to_le_bytes());
+        for (slot, t) in got.chunks_exact_mut(8).zip(e.targets.iter()) {
+            let word = outside(t.symbol, poll_at).expect("checked above");
+            slot.copy_from_slice(&word.to_le_bytes());
         }
         let addr = |target: u32| match target {
             OWN_CODE => code_at,
@@ -107,6 +126,218 @@ fn x64_add_runs_on_hardware() {
     let exec = place_x64(&emitted).expect("place");
     assert_eq!(call(&exec, [40, 2, 0, 0]), 42);
     assert_eq!(call(&exec, [u64::MAX, 2, 0, 0]), 1);
+}
+
+/// `memset`, `memcpy`, `memmove` and `memcmp` of a runtime length (C routine calls) against
+/// the evaluator: two words copied through a stack slot, their xor plus the compare.
+#[test]
+fn x64_bulk_memory_calls_match_evaluator() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let s1 = b.slot(16, 3, blaze_lir::func::SlotKind::Named);
+    let s2 = b.slot(16, 3, blaze_lir::func::SlotKind::Named);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let y = b.param(Ty::I64);
+    let n = b.param(Ty::I64);
+    let p1 = b.slot_addr(s1);
+    let p2 = b.slot_addr(s2);
+    let attrs = blaze_lir::builder::MemAttrs::aligned(3);
+    b.store(Flags::NONE, x, p1, 0, attrs);
+    b.store(Flags::NONE, y, p1, 8, attrs);
+    let fill = b.iconst(Ty::I8, 0x5a);
+    let whole = b.iconst(Ty::I64, 16);
+    b.bulk(Op::Memset, Flags::NONE, p2, fill, whole, blaze_lir::builder::MemAttrs::aligned(0));
+    b.bulk(Op::Memcpy, Flags::NONE, p2, p1, n, blaze_lir::builder::MemAttrs::aligned(0));
+    b.bulk(Op::Memmove, Flags::NONE, p2, p1, n, blaze_lir::builder::MemAttrs::aligned(0));
+    let c = b.memcmp(p1, p2, n, blaze_lir::builder::MemAttrs::aligned(0));
+    let w0 = b.load(Ty::I64, Flags::NONE, p2, 0, attrs);
+    let w1 = b.load(Ty::I64, Flags::NONE, p2, 8, attrs);
+    let xr = b.binary(Op::Xor, Flags::NONE, w0, w1);
+    let cz = b.convert(Op::Zext, Flags::NONE, Ty::I64, c);
+    let r = b.binary(Op::Add, Flags::NONE, xr, cz);
+    b.ret(&[r]);
+    let f = b.finish_checked().unwrap();
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).expect("emit");
+    let exec = place_x64(&emitted).expect("place");
+    for (xv, yv, nv) in [(0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64, 16u64), (7, 9, 8), (1, 2, 0)] {
+        let args = [Val::Int(u128::from(xv)), Val::Int(u128::from(yv)), Val::Int(u128::from(nv))];
+        let want = match eval::run_in(f.view(), &args, FUEL, Global) {
+            Ok(Outcome::Returned(vals)) => match vals.as_slice() {
+                [Val::Int(v)] => *v as u64,
+                other => panic!("eval returned {other:?}"),
+            },
+            other => panic!("eval: {other:?}"),
+        };
+        assert_eq!(call(&exec, [xv, yv, nv, 0]), want, "x={xv:#x} y={yv:#x} n={nv}");
+    }
+}
+
+/// Runs `f(x, y) -> i64` on x86-64 and in the evaluator for each pair, asserting they agree.
+fn agrees_on(f: &blaze_lir::Func<Global>, what: &str, pairs: &[(u64, u64)], width: u32) {
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap_or_else(|e| panic!("{what}: emit: {e:?}"));
+    let exec = place_x64(&emitted).unwrap_or_else(|| panic!("{what}: place"));
+    for &(x, y) in pairs {
+        let (x, y) = (x & mask(width), y & mask(width));
+        let args = [Val::Int(u128::from(x)), Val::Int(u128::from(y))];
+        let want = match eval::run_in(f.view(), &args, FUEL, Global) {
+            Ok(Outcome::Returned(vals)) => match vals.as_slice() {
+                [Val::Int(v)] => *v as u64,
+                other => panic!("{what}: eval returned {other:?}"),
+            },
+            other => panic!("{what}: eval: {other:?}"),
+        };
+        assert_eq!(call(&exec, [x, y, 0, 0]), want, "{what} width {width} x={x:#x} y={y:#x}");
+    }
+}
+
+/// Edge values of each width, as pairs.
+fn edge_pairs(width: u32) -> std::vec::Vec<(u64, u64)> {
+    let m = mask(width);
+    let min = 1u64 << (width - 1);
+    let vals = [0, 1, 2, 3, m, m - 1, min, min - 1, min + 1, 0x5a5a_5a5a_5a5a_5a5a & m, m >> 1];
+    let mut out = std::vec::Vec::new();
+    for &a in &vals {
+        for &b in &vals {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// Every overflow op at 8, 16, 32 and 64 bits: both members, as `zext(value) * 2 + flag`
+/// would lose the top bit, so the value xor (flag ? a constant : 0).
+#[test]
+fn x64_overflow_ops_match_evaluator() {
+    let ops = [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow];
+    for width in [8u32, 16, 32, 64] {
+        let ty = match width {
+            8 => Ty::I8,
+            16 => Ty::I16,
+            32 => Ty::I32,
+            _ => Ty::I64,
+        };
+        for op in ops {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(ty);
+            let y = b.param(ty);
+            let pair = b.overflow(op, x, y);
+            let v = b.project(pair, 0);
+            let o = b.project(pair, 1);
+            let vz = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, v) } else { v };
+            let k = b.iconst(Ty::I64, 0x8000_0000_0000_0001);
+            let zero = b.iconst(Ty::I64, 0);
+            let s = b.select(Flags::NONE, o, k, zero);
+            let r = b.binary(Op::Xor, Flags::NONE, vz, s);
+            b.ret(&[r]);
+            let f = b.finish_checked().unwrap();
+            agrees_on(&f, op.name(), &edge_pairs(width), width);
+        }
+    }
+}
+
+/// What an `atomic_rmw` of `kind` leaves in memory, of `width` bits, from `old` and `v`.
+fn rmw_model(kind: blaze_lir::AtomicRmw, old: u64, v: u64, width: u32) -> u64 {
+    use blaze_lir::AtomicRmw;
+    let m = mask(width);
+    let sx = |n: u64| ((n << (64 - width)) as i64) >> (64 - width);
+    let r = match kind {
+        AtomicRmw::Xchg => v,
+        AtomicRmw::Add => old.wrapping_add(v),
+        AtomicRmw::Sub => old.wrapping_sub(v),
+        AtomicRmw::And => old & v,
+        AtomicRmw::Nand => !(old & v),
+        AtomicRmw::Or => old | v,
+        AtomicRmw::Xor => old ^ v,
+        AtomicRmw::Max => if sx(old) >= sx(v) { old } else { v },
+        AtomicRmw::Min => if sx(old) <= sx(v) { old } else { v },
+        AtomicRmw::Umax => old.max(v),
+        AtomicRmw::Umin => old.min(v),
+    };
+    r & m
+}
+
+/// Every `atomic_rmw` kind and a matching and a failing `cmpxchg`, at each width, against a
+/// model (the evaluator runs no atomics): the value returned xor the value left in memory
+/// times a constant.
+#[test]
+fn x64_atomics_match_model() {
+    use blaze_lir::{AtomicRmw, Ordering};
+    let seq = Flags::NONE.with_ordering(Ordering::SeqCst);
+    for width in [8u32, 16, 32, 64] {
+        let ty = match width {
+            8 => Ty::I8,
+            16 => Ty::I16,
+            32 => Ty::I32,
+            _ => Ty::I64,
+        };
+        let attrs = blaze_lir::builder::MemAttrs::aligned(3);
+        let made = |b: &mut Builder<Global, Full>| -> (Value, Value, Value) {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let slot = b.slot(8, 3, blaze_lir::func::SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(ty);
+            let y = b.param(ty);
+            let p = b.slot_addr(slot);
+            b.store(Flags::NONE, x, p, 0, attrs);
+            (p, x, y)
+        };
+        let finish = |b: &mut Builder<Global, Full>, p: Value, got: Value| {
+            let left = b.load(ty, Flags::NONE, p, 0, attrs);
+            let g = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, got) } else { got };
+            let l = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, left) } else { left };
+            let k = b.iconst(Ty::I64, 0x9e37_79b9_7f4a_7c15);
+            let lk = b.binary(Op::Mul, Flags::NONE, l, k);
+            let r = b.binary(Op::Xor, Flags::NONE, g, lk);
+            b.ret(&[r]);
+        };
+        let k = 0x9e37_79b9_7f4a_7c15u64;
+        let run = |f: &blaze_lir::Func<Global>, what: &str, model: &dyn Fn(u64, u64) -> (u64, u64)| {
+            let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap_or_else(|e| panic!("{what}: emit: {e:?}"));
+            let exec = place_x64(&emitted).unwrap_or_else(|| panic!("{what}: place"));
+            for (x, y) in edge_pairs(width) {
+                let (got, left) = model(x, y);
+                let want = got ^ left.wrapping_mul(k);
+                assert_eq!(call(&exec, [x, y, 0, 0]), want, "{what} width {width} x={x:#x} y={y:#x}");
+            }
+        };
+        for kind in AtomicRmw::ALL {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let (p, _, y) = made(&mut b);
+            let got = b.atomic_rmw(kind, seq, p, y, attrs);
+            finish(&mut b, p, got);
+            let f = b.finish_checked().unwrap();
+            run(&f, &format!("atomic_rmw {kind:?}"), &|x, y| (x, rmw_model(kind, x, y, width)));
+        }
+        for matching in [true, false] {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let (p, x, y) = made(&mut b);
+            let expected = if matching { x } else { b.binary(Op::Xor, Flags::NONE, x, y) };
+            let pair = b.cmpxchg(seq.with_failure(Ordering::SeqCst), p, expected, y, attrs);
+            let old = b.project(pair, 0);
+            let ok = b.project(pair, 1);
+            let k = b.iconst(ty, 1);
+            let zero = b.iconst(ty, 0);
+            let okv = b.select(Flags::NONE, ok, k, zero);
+            let got = b.binary(Op::Add, Flags::NONE, old, okv);
+            finish(&mut b, p, got);
+            let f = b.finish_checked().unwrap();
+            let m = mask(width);
+            run(&f, &format!("cmpxchg matching={matching}"), &|x, y| {
+                let expected = if matching { x } else { x ^ y };
+                let ok = x == expected;
+                (x.wrapping_add(u64::from(ok)) & m, if ok { y } else { x })
+            });
+        }
+    }
 }
 
 #[test]

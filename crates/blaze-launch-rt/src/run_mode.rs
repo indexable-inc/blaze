@@ -1844,7 +1844,7 @@ impl<'a> RunMode<'a> {
         // The program's personality routine (its slot's entry thunk), once the parent named it;
         // `None` before, and a record whose rows land is then `EhError::NoPersonality`.
         let personality = self.personality_at(&*memory);
-        let entry = match unwind.frame() {
+        let entry = match unwind.form() {
             None => None,
             Some(_) => {
                 let eh = |why| RunModeError::Eh { record, why };
@@ -2091,7 +2091,7 @@ impl<'a> RunMode<'a> {
                 }
             }
             let mut entry_bytes: AVec<'_, u8> = Vec::new_in(self.alloc);
-            let entry = match unwind.frame() {
+            let entry = match unwind.form() {
                 None => None,
                 Some(_) => {
                     if eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut entry_bytes).is_err() {

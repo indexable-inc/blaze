@@ -40,7 +40,7 @@ use core::fmt;
 
 use blaze_own::AVec;
 
-use crate::unwind::{Action, Frame, INST, Unwind, reg};
+use crate::unwind::{Action, Frame, FrameForm, INST, Unwind, X64Frame, reg, x64_reg};
 
 /// `DW_EH_PE_absptr`, `DW_EH_PE_udata4`, `DW_EH_PE_omit`.
 pub const ABSPTR: u8 = 0x00;
@@ -149,11 +149,33 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
     }
 }
 
+/// The FDE's instructions for an x86-64 `frame` (unwind.rs [`X64Frame`]): after `push rbp`
+/// (1 byte) the frame address is `rsp + 16` with `rbp` at `CFA - 16`; after `mov rbp, rsp` (3)
+/// it is `rbp + 16`; after the `k`th push its register is at `CFA - 24 - 8k`.
+pub fn x64_frame_program(frame: X64Frame, out: &mut AVec<'_, u8>) {
+    out.push(CFA_ADVANCE_LOC | 1);
+    out.push(CFA_DEF_CFA_OFFSET);
+    blaze_leb128::write_u64_in(out, 16);
+    offset(out, x64_reg::RBP, 2);
+    out.push(CFA_ADVANCE_LOC | 3);
+    out.push(CFA_DEF_CFA_REGISTER);
+    blaze_leb128::write_u64_in(out, u64::from(x64_reg::RBP));
+    for (k, reg) in frame.pushes().enumerate() {
+        out.push(CFA_ADVANCE_LOC | if reg == 3 { 1 } else { 2 });
+        offset(out, reg, 3 + k as u64);
+    }
+}
+
 /// Clears `out` and writes the entry of `unwind`'s record placed as `at` says: a CIE (with a
 /// personality and an LSDA encoding when a row lands), the FDE, a zero length ending the run,
 /// then the LSDA. The same rows and addresses give the same bytes.
 pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<Entry, EhError> {
-    let frame = unwind.frame().ok_or(EhError::NoFrame)?;
+    let frame = unwind.form().ok_or(EhError::NoFrame)?;
+    // The code alignment factor, the return address column, and the frame address at entry.
+    let (code_align, ra, entry_cfa, entry_offset) = match frame {
+        FrameForm::Arm64(_) => (CODE_ALIGN, reg::LR, reg::SP, 0),
+        FrameForm::X64(_) => (1, x64_reg::RA, x64_reg::RSP, 8),
+    };
     let personality = match unwind.lands() {
         true => Some(at.personality.ok_or(EhError::NoPersonality)?),
         false => None,
@@ -164,9 +186,9 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    blaze_leb128::write_u64_in(out, CODE_ALIGN);
+    blaze_leb128::write_u64_in(out, code_align);
     blaze_leb128::write_i64_in(out, DATA_ALIGN);
-    blaze_leb128::write_u64_in(out, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(out, u64::from(ra));
     match personality {
         Some(routine) => {
             blaze_leb128::write_u64_in(out, 1 + 8 + 1 + 1);
@@ -181,8 +203,12 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
         }
     }
     out.push(CFA_DEF_CFA);
-    blaze_leb128::write_u64_in(out, u64::from(reg::SP));
-    blaze_leb128::write_u64_in(out, 0);
+    blaze_leb128::write_u64_in(out, u64::from(entry_cfa));
+    blaze_leb128::write_u64_in(out, entry_offset);
+    if let FrameForm::X64(_) = frame {
+        // The call pushed the return address: at `CFA - 8`.
+        offset(out, x64_reg::RA, 1);
+    }
     finish(out, 0)?;
     // The FDE: its length, then how far back its CIE begins, counted from this field.
     let fde = out.len();
@@ -203,7 +229,10 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
             None
         }
     };
-    frame_program(frame, out);
+    match frame {
+        FrameForm::Arm64(f) => frame_program(f, out),
+        FrameForm::X64(f) => x64_frame_program(f, out),
+    }
     finish(out, fde)?;
     out.extend_from_slice(&[0; 4]);
     let lsda = match lsda_word {

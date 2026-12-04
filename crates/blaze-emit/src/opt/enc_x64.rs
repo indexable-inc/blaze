@@ -571,20 +571,39 @@ pub(crate) fn mfence<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0xae, 0xf0]);
 }
 
-/// `lock xadd [ptr], val` (returns old value in `val`).
-pub(crate) fn lock_xadd64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(0xf0); // LOCK
-    buf.push(rex(true, val, 0, ptr));
-    buf.push(0x0f);
-    buf.push(0xc1);
+/// An instruction on `[ptr]` and register `val` of `bytes` (1, 2, 4 or 8): `lock` when asked,
+/// `66` for 2 bytes, the REX (`W` for 8; present for a byte register past `bl`), `op8` for
+/// 1 byte else `op`, then the memory operand.
+fn mem_rmw<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, lock: bool, op8: &[u8], op: &[u8], ptr: XReg, val: XReg) {
+    if lock {
+        buf.push(0xf0);
+    }
+    if bytes == 2 {
+        buf.push(0x66);
+    }
+    match bytes {
+        8 => buf.push(rex(true, val, 0, ptr)),
+        1 if val >= 4 || ptr >= 8 => buf.push(rex(false, val, 0, ptr)),
+        _ => emit_rex(buf, false, val, 0, ptr),
+    }
+    buf.extend_from_slice(if bytes == 1 { op8 } else { op });
     emit_mem_base_disp(buf, val, ptr, 0);
 }
 
-/// `xchg [ptr], val` (implicit LOCK on x86-64; returns old value in `val`).
-pub(crate) fn xchg64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(rex(true, val, 0, ptr));
-    buf.push(0x87);
-    emit_mem_base_disp(buf, val, ptr, 0);
+/// `lock xadd [ptr], val` of `bytes`: the old value in `val`'s low `bytes`.
+pub(crate) fn lock_xadd<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    mem_rmw(buf, bytes, true, &[0x0f, 0xc0], &[0x0f, 0xc1], ptr, val);
+}
+
+/// `xchg [ptr], val` of `bytes` (locked by the instruction): the old value in `val`'s low `bytes`.
+pub(crate) fn xchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    mem_rmw(buf, bytes, false, &[0x86], &[0x87], ptr, val);
+}
+
+/// `lock cmpxchg [ptr], val` of `bytes`: compares with `rax`'s low `bytes`, stores `val` when
+/// equal (ZF set), and leaves the old value in `rax`'s low `bytes`.
+pub(crate) fn lock_cmpxchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    mem_rmw(buf, bytes, true, &[0x0f, 0xb0], &[0x0f, 0xb1], ptr, val);
 }
 
 // --- Scalar SSE2 Floating-Point (`f32`/`f64`) ---
