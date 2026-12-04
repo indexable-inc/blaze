@@ -330,7 +330,7 @@ impl BatchWalkDriver {
                     &active_slots,
                     host.done_rows(),
                     host.total_rows(),
-                    scheduler.in_flight(),
+                    scheduler.in_flight().min(active_workers),
                     |r, out| host.format_row_label(r, out),
                 );
 

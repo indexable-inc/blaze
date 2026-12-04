@@ -41,7 +41,11 @@ pub use all_crates::{
     optimize_export_all_par_with_calls,
 };
 
-pub use blaze_lir::lto::LtoRunner as ExportLtoRunner;
+pub use blaze_lir::lto::{
+    DagOutputs as ExportLtoDagOutputs, DagReadyHeap as ExportLtoDagReadyHeap,
+    LtoNodeWatch as ExportLtoNodeWatch, LtoRunner as ExportLtoRunner,
+    run_dag_sequential as export_lto_run_dag_sequential,
+};
 pub use blaze_lir::simplify::SimplifyError as ExportLtoSimplifyError;
 pub use blaze_tier::Machine as ExportLtoMachine;
 

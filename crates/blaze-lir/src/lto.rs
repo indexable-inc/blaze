@@ -25,7 +25,10 @@ use crate::{
     Flags, Op, Ty, View,
     body::{Bodies, BodyId, Datum, DatumId, Target},
     func::{Func, RefId, RefKind, RefRec, SigId},
-    inline::{ImportedRef, InlineError, InlinePolicy, SiteWeights, inline_guided_with_base_cache, inline_guided_with_cache},
+    inline::{
+        ImportedRef, InlineError, InlinePolicy, SiteWeights, SummaryLookup,
+        inline_guided_with_base_cache, inline_guided_with_cache,
+    },
     pgo::{IndirectSiteEntry, PgoSiteTable},
     simplify::{
         RegBudget, SimplifyError, SuperoptOpts, auto_vectorize_loops, dead,
@@ -493,12 +496,15 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
     let mut total_inlined_bodies = 0usize;
 
     // Optimize SCC by SCC, bottom-up.
+    // For multi-node mutually-recursive SCCs (`comp.len() > 1`), every member reads finalized
+    // outputs from strictly lower SCCs and frozen Phase-1 snapshots from same-SCC peers, committing
+    // all members together after the SCC completes so intra-SCC work is order-independent and
+    // matches `lto_optimize_module_par` bit-for-bit (Rule 25).
     for scc_idx in 0..sccs.len() {
         let comp = sccs.component(scc_idx);
 
-        // Phase 2: PGO-guided priority inlining + post-inline simplify (SROA + const-fold + DCE).
-        for &node in comp {
-            let idx = node as usize;
+        if comp.len() == 1 {
+            let idx = to_idx(comp[0]);
             let body_id = module[idx].id;
             let inlined = {
                 let overlay = ModuleBodies {
@@ -551,6 +557,82 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
                     mb.func = post_tce;
                 }
             }
+            continue;
+        }
+
+        // Multi-node recursive SCC: compute every member against the frozen lower-SCC + Phase-1
+        // snapshot first, then commit all members together.
+        struct DeferredSccNode<A: Allocator> {
+            idx: usize,
+            func: Func<A>,
+            summary: FnSummary,
+            read: Vec<BodyId, A>,
+            imported_refs: Vec<ImportedRef, A>,
+        }
+        let mut deferred: OwnVec<DeferredSccNode<A>, A> = OwnVec::with_capacity_in(comp.len(), alloc);
+        for &node in comp {
+            let idx = to_idx(node);
+            let body_id = module[idx].id;
+            let mut local_sums: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
+                hasher: FixedState,
+                alloc,
+                capacity: None,
+            });
+            let inlined = {
+                let overlay = ModuleBodies {
+                    bodies: &module,
+                    imports: &imports,
+                    id_to_index: &id_to_index,
+                    external,
+                };
+                inline_guided_with_base_cache(
+                    module[idx].func.view(),
+                    body_id,
+                    &overlay,
+                    weights,
+                    policy,
+                    Some(&summaries),
+                    &mut local_sums,
+                    alloc,
+                )
+                .map_err(from_inline)?
+            };
+
+            let spliced_count = inlined.read.len();
+            total_inlined_bodies += spliced_count;
+            let mut cur_func = if spliced_count > 0 {
+                simplify_body(inlined.func.view(), alloc)?
+            } else {
+                inlined.func
+            };
+            let tce = {
+                let overlay = SelfImpModuleBodies {
+                    self_id: body_id,
+                    self_imports: inlined.imported_refs.as_slice(),
+                    bodies: &module,
+                    imports: &imports,
+                    id_to_index: &id_to_index,
+                    external,
+                };
+                eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &overlay, alloc)?
+            };
+            if let Some((tce_func, _)) = tce {
+                cur_func = simplify_body(tce_func.view(), alloc)?;
+            }
+            let final_summary = FnSummary::compute(cur_func.view(), &alloc);
+            deferred.push(DeferredSccNode {
+                idx,
+                func: cur_func,
+                summary: final_summary,
+                read: inlined.read,
+                imported_refs: inlined.imported_refs,
+            });
+        }
+        for item in deferred {
+            summaries.insert(module[item.idx].id, item.summary);
+            module[item.idx].func = item.func;
+            reads[item.idx] = item.read;
+            imports[item.idx] = item.imported_refs;
         }
     }
 
@@ -583,76 +665,34 @@ pub fn lto_optimize_module<A: Allocator + Copy>(
     })
 }
 
-/// Parallel execution strategy for [`lto_optimize_module_par`] (Rule 78: strategy-is-a-type-parameter).
-///
-/// Runs `f(idx, worker_scratch_alloc)` for every `idx` in `0..count` and returns results in exact
-/// ascending `idx` order (Rule 25). Each worker provides a reusable scratch [`Alloc`] that is
-/// reset between items while persistent outputs allocate in `out_alloc` (`SharedAlloc<'static>`).
-pub trait LtoRunner {
-    fn par_map<T: Send, F>(
-        &self,
-        count: usize,
-        out_alloc: SharedAlloc<'static>,
-        f: F,
-    ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
-    where
-        F: Fn(usize, Alloc<'_>) -> T + Sync;
+/// Overlay for `eliminate_self_tail_calls_if_any` on a node whose own `imported_refs` have not yet
+/// been committed to the module table (used for multi-node recursive SCCs in `lto_optimize_module`).
+struct SelfImpModuleBodies<'a, A: Allocator> {
+    self_id: BodyId,
+    self_imports: &'a [ImportedRef],
+    bodies: &'a [ModuleBody<A>],
+    imports: &'a [Vec<ImportedRef, A>],
+    id_to_index: &'a Map<BodyId, usize, FixedState, A>,
+    external: &'a dyn Bodies,
 }
 
-/// Sequential [`LtoRunner`] running every item inline on the caller's thread.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct SequentialLtoRunner;
-
-impl LtoRunner for SequentialLtoRunner {
-    fn par_map<T: Send, F>(
-        &self,
-        count: usize,
-        out_alloc: SharedAlloc<'static>,
-        f: F,
-    ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
-    where
-        F: Fn(usize, Alloc<'_>) -> T + Sync,
-    {
-        let mut out = OwnVec::with_capacity_in(count, out_alloc);
-        let scratch = out_alloc.local();
-        for idx in 0..count {
-            out.push(f(idx, scratch));
-        }
-        Ok(out)
-    }
-}
-
-/// Read-only overlay for a multi-node recursive SCC running inside one worker task: checks
-/// SCC-local updated bodies/imports first, falling back to the frozen module from lower levels.
-struct SccLocalBodies<'a, 'b, A: Allocator> {
-    local_indices: &'b [u32],
-    local_funcs: &'b [Option<Func<Alloc<'a>>>],
-    local_imports: &'b [Option<OwnVec<ImportedRef, Alloc<'a>>>],
-    base_bodies: &'b [ModuleBody<A>],
-    base_imports: &'b [OwnVec<ImportedRef, A>],
-    id_to_index: &'b Map<BodyId, usize, FixedState, A>,
-    external: &'b (dyn Bodies + Sync),
-}
-
-impl<A: Allocator> SccLocalBodies<'_, '_, A> {
-    fn local_pos(&self, idx: usize) -> Option<usize> {
-        let idx_u32 = u32::try_from(idx).ok()?;
-        self.local_indices.binary_search(&idx_u32).ok()
-    }
-
+impl<A: Allocator> SelfImpModuleBodies<'_, A> {
     fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
         for _ in 0..32 {
-            let Some(&idx) = self.id_to_index.get(&from) else {
-                break;
-            };
-            let found = if let Some(lpos) = self.local_pos(idx)
-                && let Some(Some(imps)) = self.local_imports.get(lpos)
-            {
-                imps.binary_search_by_key(&reference, |r| r.caller_ref).ok().map(|p| imps[p])
+            let found = if from == self.self_id {
+                self.self_imports
+                    .binary_search_by_key(&reference, |r| r.caller_ref)
+                    .ok()
+                    .and_then(|pos| self.self_imports.get(pos).copied())
             } else {
-                self.base_imports
-                    .get(idx)
-                    .and_then(|imps| imps.binary_search_by_key(&reference, |r| r.caller_ref).ok().map(|p| imps[p]))
+                self.id_to_index
+                    .get(&from)
+                    .and_then(|&idx| self.imports.get(idx))
+                    .and_then(|imps| {
+                        imps.binary_search_by_key(&reference, |r| r.caller_ref)
+                            .ok()
+                            .and_then(|pos| imps.get(pos).copied())
+                    })
             };
             let Some(imp) = found else {
                 break;
@@ -664,94 +704,7 @@ impl<A: Allocator> SccLocalBodies<'_, '_, A> {
     }
 }
 
-impl<A: Allocator> Bodies for SccLocalBodies<'_, '_, A> {
-    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-        let (orig_from, orig_ref) = self.resolve_origin(from, reference);
-        let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
-        if let Some(&idx) = self.id_to_index.get(&callee_id) {
-            if let Some(lpos) = self.local_pos(idx)
-                && let Some(Some(f)) = self.local_funcs.get(lpos)
-            {
-                return Some((callee_id, f.view()));
-            }
-            if let Some(mb) = self.base_bodies.get(idx) {
-                return Some((callee_id, mb.func.view()));
-            }
-        }
-        Some((callee_id, ext_view))
-    }
-
-    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
-        let (orig_from, orig_ref) = self.resolve_origin(from, reference);
-        self.external.target(orig_from, orig_ref)
-    }
-
-    fn datum(&self, id: DatumId) -> Option<Datum<'_>> {
-        self.external.datum(id)
-    }
-
-    fn body(&self, id: BodyId) -> Option<View<'_>> {
-        if let Some(&idx) = self.id_to_index.get(&id) {
-            if let Some(lpos) = self.local_pos(idx)
-                && let Some(Some(f)) = self.local_funcs.get(lpos)
-            {
-                return Some(f.view());
-            }
-            return self.base_bodies.get(idx).map(|b| b.func.view());
-        }
-        self.external.body(id)
-    }
-
-    fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
-        self.external.position(item, site)
-    }
-}
-
-/// Result of optimizing one node inside an SCC wavefront task.
-struct SccNodeResult {
-    idx: usize,
-    func: Func<SharedAlloc<'static>>,
-    summary: FnSummary,
-    read: OwnVec<BodyId, SharedAlloc<'static>>,
-    imported_refs: OwnVec<ImportedRef, SharedAlloc<'static>>,
-}
-
-/// Copies a slice of `Copy` items into an `OwnVec<T, A>`.
-fn copy_own_vec<T: Copy, A: Allocator>(src: &[T], alloc: A) -> OwnVec<T, A> {
-    let mut out = OwnVec::with_capacity_in(src.len(), alloc);
-    out.extend_from_slice(src);
-    out
-}
-
-/// Read-only overlay for parallel singleton SCC tasks backed by `OwnVec` import tables.
-struct ParModuleBodies<'a, A: Allocator> {
-    bodies: &'a [ModuleBody<A>],
-    imports: &'a [OwnVec<ImportedRef, A>],
-    id_to_index: &'a Map<BodyId, usize, FixedState, A>,
-    external: &'a (dyn Bodies + Sync),
-}
-
-impl<A: Allocator> ParModuleBodies<'_, A> {
-    fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
-        for _ in 0..32 {
-            let Some(&idx) = self.id_to_index.get(&from) else {
-                break;
-            };
-            let Some(body_imports) = self.imports.get(idx) else {
-                break;
-            };
-            let Ok(pos) = body_imports.binary_search_by_key(&reference, |r| r.caller_ref) else {
-                break;
-            };
-            let imp = body_imports[pos];
-            from = imp.source_body;
-            reference = imp.source_ref;
-        }
-        (from, reference)
-    }
-}
-
-impl<A: Allocator> Bodies for ParModuleBodies<'_, A> {
+impl<A: Allocator> Bodies for SelfImpModuleBodies<'_, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
@@ -784,22 +737,452 @@ impl<A: Allocator> Bodies for ParModuleBodies<'_, A> {
     }
 }
 
+/// Deterministic `#![no_std]` binary max-heap for Kahn DAG ready queues (`(priority, Reverse(id))`),
+/// shared across `blaze-lir`, `blaze-ladder`, and `blaze-cli` (Rule 30: one-concept-one-home).
+pub struct DagReadyHeap<A: Allocator> {
+    entries: OwnVec<(u64, u32), A>,
+}
+
+impl<A: Allocator> DagReadyHeap<A> {
+    pub fn with_capacity_in(cap: usize, alloc: A) -> Self {
+        Self { entries: OwnVec::with_capacity_in(cap, alloc) }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn peek_priority(&self) -> Option<u64> {
+        self.entries.first().map(|&(p, _)| p)
+    }
+
+    #[inline]
+    fn higher(a: (u64, u32), b: (u64, u32)) -> bool {
+        a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+    }
+
+    pub fn push(&mut self, priority: u64, id: u32) {
+        let mut idx = self.entries.len();
+        self.entries.push((priority, id));
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if let (Some(&cur), Some(&par)) = (self.entries.get(idx), self.entries.get(parent))
+                && Self::higher(cur, par)
+            {
+                self.entries.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<(u64, u32)> {
+        let len = self.entries.len();
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return self.entries.pop();
+        }
+        self.entries.swap(0, len - 1);
+        let top = self.entries.pop();
+        let new_len = self.entries.len();
+        let mut idx = 0usize;
+        loop {
+            let left = idx.saturating_mul(2).saturating_add(1);
+            if left >= new_len {
+                break;
+            }
+            let right = left.saturating_add(1);
+            let mut best = left;
+            if right < new_len
+                && let (Some(&l), Some(&r)) = (self.entries.get(left), self.entries.get(right))
+                && Self::higher(r, l)
+            {
+                best = right;
+            }
+            if let (Some(&cur), Some(&child)) = (self.entries.get(idx), self.entries.get(best))
+                && Self::higher(child, cur)
+            {
+                self.entries.swap(idx, best);
+                idx = best;
+            } else {
+                break;
+            }
+        }
+        top
+    }
+}
+
+/// Read-only view of completed DAG task outputs handed to dependent tasks inside
+/// [`LtoRunner::par_dag`]. Every dependency `dep` of the current task is guaranteed to be
+/// published with Release/Acquire happens-before visibility before the current task starts.
+pub trait DagOutputs<T>: Sync {
+    fn get(&self, task_idx: usize) -> Option<&T>;
+}
+
+struct SequentialDagOutputs<'a, T> {
+    slots: &'a [Option<T>],
+}
+
+impl<T: Sync> DagOutputs<T> for SequentialDagOutputs<'_, T> {
+    #[inline]
+    fn get(&self, task_idx: usize) -> Option<&T> {
+        self.slots.get(task_idx).and_then(Option::as_ref)
+    }
+}
+
+/// Deterministic sequential Kahn ready-queue DAG executor (`#![no_std]`, zero `unsafe`),
+/// used as the default [`LtoRunner::par_dag`] implementation for single-threaded runners.
+#[expect(clippy::too_many_arguments, reason = "Kahn DAG executor over task count, CSR reverse edges, LPT priorities, allocator, and task closure")]
+pub fn run_dag_sequential<T: Send + Sync, F>(
+    node_count: usize,
+    deps_count: &[u32],
+    dependents_offsets: &[u32],
+    dependents: &[u32],
+    priorities: &[u64],
+    out_alloc: SharedAlloc<'static>,
+    f: F,
+) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
+where
+    F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
+{
+    if node_count == 0 {
+        return Ok(OwnVec::new_in(out_alloc));
+    }
+    if deps_count.len() != node_count || priorities.len() != node_count || dependents_offsets.len() != node_count + 1 {
+        return Err(SimplifyError::Refused { inst: 0, what: "LTO DAG table length mismatch" });
+    }
+    let mut remaining: OwnVec<u32, SharedAlloc<'static>> = OwnVec::with_capacity_in(node_count, out_alloc);
+    remaining.extend_from_slice(deps_count);
+    let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+    for (u, &deg) in deps_count.iter().enumerate() {
+        if deg == 0 {
+            let prio = priorities.get(u).copied().unwrap_or(0);
+            ready.push(prio, u32_of(u));
+        }
+    }
+    let mut slots: OwnVec<Option<T>, SharedAlloc<'static>> = OwnVec::with_capacity_in(node_count, out_alloc);
+    for _ in 0..node_count {
+        slots.push(None);
+    }
+    let scratch = out_alloc.local();
+    let mut completed = 0usize;
+    while let Some((_, u_u32)) = ready.pop() {
+        let u = to_idx(u_u32);
+        let val = {
+            let view = SequentialDagOutputs { slots: slots.as_slice() };
+            f(u, &view, scratch)
+        };
+        if let Some(slot) = slots.get_mut(u) {
+            *slot = Some(val);
+        }
+        completed += 1;
+        let start = dependents_offsets.get(u).copied().map_or(0, to_idx);
+        let end = dependents_offsets.get(u + 1).copied().map_or(start, to_idx);
+        if let Some(deps) = dependents.get(start..end) {
+            for &v_u32 in deps {
+                let v = to_idx(v_u32);
+                if let Some(rem) = remaining.get_mut(v)
+                    && *rem > 0
+                {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        let prio = priorities.get(v).copied().unwrap_or(0);
+                        ready.push(prio, v_u32);
+                    }
+                }
+            }
+        }
+    }
+    if completed != node_count {
+        return Err(SimplifyError::Refused { inst: 0, what: "LTO DAG contains cycle or unreachable task" });
+    }
+    let mut out = OwnVec::with_capacity_in(node_count, out_alloc);
+    for slot in slots {
+        let Some(item) = slot else {
+            return Err(SimplifyError::Refused { inst: 0, what: "LTO DAG missed task output" });
+        };
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// Parallel execution strategy for [`lto_optimize_module_par`] (Rule 78: strategy-is-a-type-parameter).
+///
+/// Runs `f(idx, worker_scratch_alloc)` for every `idx` in `0..count` and returns results in exact
+/// ascending `idx` order (Rule 25). Each worker provides a reusable scratch [`Alloc`] that is
+/// reset between items while persistent outputs allocate in `out_alloc` (`SharedAlloc<'static>`).
+pub trait LtoRunner {
+    fn par_map<T: Send, F>(
+        &self,
+        count: usize,
+        out_alloc: SharedAlloc<'static>,
+        f: F,
+    ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
+    where
+        F: Fn(usize, Alloc<'_>) -> T + Sync;
+
+    /// Maximum worker concurrency available to this runner (at least 1).
+    fn max_workers(&self) -> usize {
+        1
+    }
+
+    /// Executes an acyclic task DAG (`0..node_count`) with dynamic Kahn ready-queue LPT dispatch
+    /// across all workers (zero level barriers), returning outputs in exact `0..node_count` order
+    /// (Rule 25).
+    #[expect(clippy::too_many_arguments, reason = "Kahn DAG dispatch over task count, CSR reverse edges, LPT priorities, allocator, and task closure")]
+    fn par_dag<T: Send + Sync, F>(
+        &self,
+        node_count: usize,
+        deps_count: &[u32],
+        dependents_offsets: &[u32],
+        dependents: &[u32],
+        priorities: &[u64],
+        out_alloc: SharedAlloc<'static>,
+        f: F,
+    ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
+    where
+        F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
+    {
+        run_dag_sequential(node_count, deps_count, dependents_offsets, dependents, priorities, out_alloc, f)
+    }
+}
+
+/// Optional live progress hook for [`lto_optimize_module_par_with_watch`] so CLI telemetry tracks
+/// active workers during parallel LTO inlining and simplification (not only during emission).
+pub trait LtoNodeWatch: Sync {
+    fn begin_node(&self, _idx: usize) -> Option<usize> {
+        None
+    }
+
+    fn end_node(&self, _slot: Option<usize>) {}
+}
+
+struct NoopLtoNodeWatch;
+impl LtoNodeWatch for NoopLtoNodeWatch {}
+
+struct LtoNodeWatchGuard<'w> {
+    watch: &'w dyn LtoNodeWatch,
+    slot: Option<usize>,
+}
+
+impl Drop for LtoNodeWatchGuard<'_> {
+    fn drop(&mut self) {
+        self.watch.end_node(self.slot);
+    }
+}
+
+/// Sequential [`LtoRunner`] running every item inline on the caller's thread.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SequentialLtoRunner;
+
+impl LtoRunner for SequentialLtoRunner {
+    fn par_map<T: Send, F>(
+        &self,
+        count: usize,
+        out_alloc: SharedAlloc<'static>,
+        f: F,
+    ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
+    where
+        F: Fn(usize, Alloc<'_>) -> T + Sync,
+    {
+        let mut out = OwnVec::with_capacity_in(count, out_alloc);
+        let scratch = out_alloc.local();
+        for idx in 0..count {
+            out.push(f(idx, scratch));
+        }
+        Ok(out)
+    }
+}
+
+/// Result of optimizing one function node inside a dynamic Kahn DAG worker task.
+struct SccNodeResult {
+    func: Func<SharedAlloc<'static>>,
+    summary: FnSummary,
+    read: OwnVec<BodyId, SharedAlloc<'static>>,
+    imported_refs: OwnVec<ImportedRef, SharedAlloc<'static>>,
+}
+
+type DagTaskResult = Result<Option<SccNodeResult>, SimplifyError>;
+
+/// Copies a slice of `Copy` items into an `OwnVec<T, A>`.
+fn copy_own_vec<T: Copy, A: Allocator>(src: &[T], alloc: A) -> OwnVec<T, A> {
+    let mut out = OwnVec::with_capacity_in(src.len(), alloc);
+    out.extend_from_slice(src);
+    out
+}
+
+/// Lock-free read-only overlay for a dynamic Kahn DAG worker task (`idx` in `my_scc`):
+/// - For strictly lower SCCs (`node_scc[c] != my_scc`), reads the finalized Phase-2 `func` and
+///   `imported_refs` published in `completed` (guaranteed visible by DAG happens-before).
+/// - For same-SCC cyclic peers (`node_scc[c] == my_scc`), reads the frozen Phase-1 pre-simplified
+///   `base_bodies[c]` with empty imports so all nodes of a giant recursive SCC run 100% in
+///   parallel with zero data races and zero order-dependent cascade (Rule 25).
+struct ParDagBodies<'a> {
+    my_scc: u32,
+    self_id: BodyId,
+    self_imports: Option<&'a [ImportedRef]>,
+    node_scc: &'a [u32],
+    base_bodies: &'a [ModuleBody<SharedAlloc<'static>>],
+    completed: &'a dyn DagOutputs<DagTaskResult>,
+    id_to_index: &'a Map<BodyId, usize, FixedState, SharedAlloc<'static>>,
+    external: &'a (dyn Bodies + Sync),
+}
+
+impl ParDagBodies<'_> {
+    #[inline]
+    fn completed_node(&self, idx: usize) -> Option<&SccNodeResult> {
+        if self.node_scc.get(idx).copied() == Some(self.my_scc) {
+            return None;
+        }
+        match self.completed.get(idx) {
+            Some(Ok(Some(res))) => Some(res),
+            _ => None,
+        }
+    }
+
+    fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
+        for _ in 0..32 {
+            let found = if from == self.self_id
+                && let Some(self_imps) = self.self_imports
+            {
+                self_imps
+                    .binary_search_by_key(&reference, |r| r.caller_ref)
+                    .ok()
+                    .and_then(|pos| self_imps.get(pos).copied())
+            } else {
+                self.id_to_index
+                    .get(&from)
+                    .and_then(|&idx| self.completed_node(idx))
+                    .and_then(|res| {
+                        res.imported_refs
+                            .binary_search_by_key(&reference, |r| r.caller_ref)
+                            .ok()
+                            .and_then(|pos| res.imported_refs.get(pos).copied())
+                    })
+            };
+            let Some(imp) = found else {
+                break;
+            };
+            from = imp.source_body;
+            reference = imp.source_ref;
+        }
+        (from, reference)
+    }
+}
+
+impl Bodies for ParDagBodies<'_> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        let (orig_from, orig_ref) = self.resolve_origin(from, reference);
+        let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
+        if let Some(&idx) = self.id_to_index.get(&callee_id) {
+            if let Some(done) = self.completed_node(idx) {
+                return Some((callee_id, done.func.view()));
+            }
+            if let Some(mb) = self.base_bodies.get(idx) {
+                return Some((callee_id, mb.func.view()));
+            }
+        }
+        Some((callee_id, ext_view))
+    }
+
+    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+        let (orig_from, orig_ref) = self.resolve_origin(from, reference);
+        self.external.target(orig_from, orig_ref)
+    }
+
+    fn datum(&self, id: DatumId) -> Option<Datum<'_>> {
+        self.external.datum(id)
+    }
+
+    fn body(&self, id: BodyId) -> Option<View<'_>> {
+        if let Some(&idx) = self.id_to_index.get(&id) {
+            if let Some(done) = self.completed_node(idx) {
+                return Some(done.func.view());
+            }
+            return self.base_bodies.get(idx).map(|b| b.func.view());
+        }
+        self.external.body(id)
+    }
+
+    fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
+        self.external.position(item, site)
+    }
+}
+
+/// Lock-free [`SummaryLookup`] reading finalized Phase-2 summaries from completed strictly lower
+/// SCCs and frozen Phase-1 summaries for same-SCC cyclic peers.
+struct ParDagSummaries<'a> {
+    my_scc: u32,
+    node_scc: &'a [u32],
+    phase1_summaries: &'a [FnSummary],
+    completed: &'a dyn DagOutputs<DagTaskResult>,
+    id_to_index: &'a Map<BodyId, usize, FixedState, SharedAlloc<'static>>,
+}
+
+impl SummaryLookup for ParDagSummaries<'_> {
+    #[inline]
+    fn get_summary(&self, id: BodyId) -> Option<FnSummary> {
+        let &idx = self.id_to_index.get(&id)?;
+        if self.node_scc.get(idx).copied() != Some(self.my_scc)
+            && let Some(Ok(Some(done))) = self.completed.get(idx)
+        {
+            return Some(done.summary);
+        }
+        self.phase1_summaries.get(idx).copied()
+    }
+}
+
 /// Parallel deterministic bottom-up SCC ThinLTO optimization over `module`.
 ///
 /// 1. Runs intra-procedural pre-inline `simplify_body` + `FnSummary` across all `n` bodies in
 ///    parallel using per-worker scratch frames.
-/// 2. Partitions the Tarjan SCC DAG into reverse-topological levels (wavefronts) and optimizes
-///    every independent SCC within each level in parallel, merging outputs in exact ascending
-///    node index order so output is bit-for-bit identical to [`lto_optimize_module`] (Rule 25).
+/// 2. Builds an `O(V + E)` 2-tier Kahn dependency DAG over all `n` function nodes (with virtual
+///    entry/exit gates for multi-node recursive SCCs so every member of a giant mutual-recursion
+///    SCC executes 100% in parallel against finalized lower SCCs + frozen Phase-1 peers) and
+///    dispatches tasks dynamically with critical-path LPT priority via [`LtoRunner::par_dag`],
+///    eliminating level barriers while staying bit-for-bit identical to [`lto_optimize_module`]
+///    (Rule 25).
 pub fn lto_optimize_module_par<R: LtoRunner>(
-    mut module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
     external: &(dyn Bodies + Sync),
     weights: &(dyn SiteWeights + Sync),
     policy: InlinePolicy,
     alloc: SharedAlloc<'static>,
     runner: &R,
 ) -> Result<ModuleLto<SharedAlloc<'static>>, SimplifyError> {
+    lto_optimize_module_par_with_watch(module, external, weights, policy, alloc, runner, &NoopLtoNodeWatch)
+}
+
+/// Same as [`lto_optimize_module_par`], notifying `watch` around each node's Phase-1 and Phase-2
+/// worker execution for live worker-utilization telemetry (Rule 16).
+#[expect(clippy::too_many_arguments, reason = "parallel Kahn-DAG ThinLTO over module, external bodies, PGO weights, policy, allocator, runner, and progress watch")]
+pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
+    mut module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    external: &(dyn Bodies + Sync),
+    weights: &(dyn SiteWeights + Sync),
+    policy: InlinePolicy,
+    alloc: SharedAlloc<'static>,
+    runner: &R,
+    watch: &dyn LtoNodeWatch,
+) -> Result<ModuleLto<SharedAlloc<'static>>, SimplifyError> {
     let n = module.len();
+    if n == 0 {
+        return Ok(ModuleLto {
+            bodies: OwnVec::new_in(alloc),
+            scc_count: 0,
+            total_inlined_bodies: 0,
+        });
+    }
     let mut id_to_index: Map<BodyId, usize, FixedState, SharedAlloc<'static>> = Map::new(MapOpts {
         hasher: FixedState,
         alloc,
@@ -820,6 +1203,7 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
     // `simplify_body` in worker scratch, and refresh summary across all `n` bodies in parallel.
     let module_ref = module.as_slice();
     let pre_results = runner.par_map(n, alloc, |idx, scratch| -> Result<(FnSummary, FnSummary, Func<SharedAlloc<'static>>), SimplifyError> {
+        let _guard = LtoNodeWatchGuard { watch, slot: watch.begin_node(idx) };
         let Some(mb) = module_ref.get(idx) else {
             return Err(SimplifyError::Refused { inst: 0, what: "module index out of range" });
         };
@@ -832,307 +1216,274 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
     })?;
 
     let mut prev_summaries: OwnVec<FnSummary, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
-    let mut summaries: Map<BodyId, FnSummary, FixedState, SharedAlloc<'static>> = Map::new(MapOpts {
-        hasher: FixedState,
-        alloc,
-        capacity: Some(n),
-    });
+    let mut phase1_summaries: OwnVec<FnSummary, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
     for (idx, res) in pre_results.into_iter().enumerate() {
         let (prev, post, simplified) = res?;
         prev_summaries.push(prev);
+        phase1_summaries.push(post);
         if let Some(mb) = module.get_mut(idx) {
-            summaries.insert(mb.id, post);
             mb.func = simplified;
         }
     }
 
-    // Group SCCs into topological wavefront levels (0 = leaves, max = roots).
+    // Map each node to its Tarjan SCC and assign `O(V + E)` 2-tier Kahn DAG task IDs:
+    // - `0..n`: function nodes (one task per body, so multi-node SCCs fan out across all cores).
+    // - `n..total_tasks`: zero-work `(enter, exit)` gate tasks for multi-node SCCs (`|comp| > 1`).
     let mut node_scc: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(0u32, n, alloc);
+    let mut scc_enter: OwnVec<u32, SharedAlloc<'static>> = OwnVec::with_capacity_in(scc_count, alloc);
+    let mut scc_exit: OwnVec<u32, SharedAlloc<'static>> = OwnVec::with_capacity_in(scc_count, alloc);
+    let mut next_gate = n;
     for scc_idx in 0..scc_count {
         let scc_u32 = u32_of(scc_idx);
-        for &node in sccs.component(scc_idx) {
+        let comp = sccs.component(scc_idx);
+        for &node in comp {
             if let Some(slot) = node_scc.get_mut(to_idx(node)) {
                 *slot = scc_u32;
             }
         }
+        if let [sole] = *comp {
+            scc_enter.push(sole);
+            scc_exit.push(sole);
+        } else {
+            let enter = u32_of(next_gate);
+            let exit = u32_of(next_gate + 1);
+            next_gate += 2;
+            scc_enter.push(enter);
+            scc_exit.push(exit);
+        }
     }
-    let mut scc_level: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(0u32, scc_count, alloc);
-    let mut max_level = 0u32;
+    let total_tasks = next_gate;
+
+    // Collect deduplicated `(dep_task -> dependent_task)` DAG edges in `O(V + E)`.
+    let mut dag_edges: OwnVec<(u32, u32), SharedAlloc<'static>> = OwnVec::with_capacity_in(adj.len().saturating_add(n.saturating_mul(2)), alloc);
+    let mut deps_count: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(0u32, total_tasks, alloc);
+    let mut out_deg: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(0u32, total_tasks, alloc);
+    let mut seen_callee_scc: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(u32::MAX, scc_count, alloc);
     for scc_idx in 0..scc_count {
-        let mut lvl = 0u32;
-        for &node in sccs.component(scc_idx) {
+        let scc_u32 = u32_of(scc_idx);
+        let comp = sccs.component(scc_idx);
+        let enter = scc_enter.get(scc_idx).copied().unwrap_or(0);
+        let exit = scc_exit.get(scc_idx).copied().unwrap_or(0);
+        for &node in comp {
             let ni = to_idx(node);
             let start = adj_offsets.get(ni).copied().map_or(0, to_idx);
             let end = adj_offsets.get(ni + 1).copied().map_or(start, to_idx);
             if let Some(callees) = adj.get(start..end) {
                 for &callee in callees {
                     let cs = node_scc.get(to_idx(callee)).copied().map_or(scc_idx, to_idx);
-                    if cs != scc_idx {
-                        let cl = scc_level.get(cs).copied().unwrap_or(0).saturating_add(1);
-                        if cl > lvl {
-                            lvl = cl;
+                    if cs != scc_idx
+                        && let Some(mark) = seen_callee_scc.get_mut(cs)
+                        && *mark != scc_u32
+                    {
+                        *mark = scc_u32;
+                        let dep = scc_exit.get(cs).copied().unwrap_or(0);
+                        dag_edges.push((dep, enter));
+                        if let Some(c) = deps_count.get_mut(to_idx(enter)) {
+                            *c = c.saturating_add(1);
+                        }
+                        if let Some(d) = out_deg.get_mut(to_idx(dep)) {
+                            *d = d.saturating_add(1);
                         }
                     }
                 }
             }
         }
-        if let Some(slot) = scc_level.get_mut(scc_idx) {
-            *slot = lvl;
-        }
-        if lvl > max_level {
-            max_level = lvl;
-        }
-    }
-    let num_levels = to_idx(max_level).saturating_add(1);
-    let mut level_counts: OwnVec<usize, SharedAlloc<'static>> = OwnVec::from_elem_in(0usize, num_levels, alloc);
-    for &lvl in scc_level.iter() {
-        if let Some(slot) = level_counts.get_mut(to_idx(lvl)) {
-            *slot += 1;
-        }
-    }
-    let mut level_offsets: OwnVec<usize, SharedAlloc<'static>> = OwnVec::with_capacity_in(num_levels + 1, alloc);
-    let mut sum_off = 0usize;
-    for &c in level_counts.iter() {
-        level_offsets.push(sum_off);
-        sum_off += c;
-    }
-    level_offsets.push(sum_off);
-    let mut level_fill: OwnVec<usize, SharedAlloc<'static>> = OwnVec::with_capacity_in(num_levels, alloc);
-    level_fill.extend_from_slice(level_offsets.get(..num_levels).unwrap_or(&[]));
-    let mut level_sccs: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(0u32, scc_count, alloc);
-    for scc_idx in 0..scc_count {
-        let lvl = scc_level.get(scc_idx).copied().map_or(0, to_idx);
-        if let Some(pos_slot) = level_fill.get_mut(lvl) {
-            let pos = *pos_slot;
-            *pos_slot += 1;
-            if let Some(slot) = level_sccs.get_mut(pos) {
-                *slot = u32_of(scc_idx);
-            }
-        }
-    }
-
-    let mut reads: OwnVec<OwnVec<BodyId, SharedAlloc<'static>>, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
-    let mut imports: OwnVec<OwnVec<ImportedRef, SharedAlloc<'static>>, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        reads.push(OwnVec::new_in(alloc));
-        imports.push(OwnVec::new_in(alloc));
-    }
-
-    let mut total_inlined_bodies = 0usize;
-
-    // Phase 2: bottom-up SCC wavefronts. Every SCC in the same level depends only on levels < lvl.
-    for lvl in 0..num_levels {
-        let l_start = level_offsets.get(lvl).copied().unwrap_or(0);
-        let l_end = level_offsets.get(lvl + 1).copied().unwrap_or(l_start);
-        let level_slice = level_sccs.get(l_start..l_end).unwrap_or(&[]);
-        if level_slice.is_empty() {
-            continue;
-        }
-        let sccs_ref = &sccs;
-        let module_ref = module.as_slice();
-        let imports_ref = imports.as_slice();
-        let id_to_index_ref = &id_to_index;
-        let summaries_ref = &summaries;
-
-        let level_results = runner.par_map(level_slice.len(), alloc, |pos, scratch| -> Result<OwnVec<SccNodeResult, SharedAlloc<'static>>, SimplifyError> {
-            let Some(&scc_u32) = level_slice.get(pos) else {
-                return Ok(OwnVec::new_in(alloc));
-            };
-            let comp = sccs_ref.component(to_idx(scc_u32));
-            let mut results = OwnVec::with_capacity_in(comp.len(), alloc);
-
-            if comp.len() == 1 {
-                let Some(&node_u32) = comp.first() else {
-                    return Ok(results);
-                };
-                let idx = to_idx(node_u32);
-                let Some(mb) = module_ref.get(idx) else {
-                    return Ok(results);
-                };
-                let body_id = mb.id;
-                let overlay = ParModuleBodies {
-                    bodies: module_ref,
-                    imports: imports_ref,
-                    id_to_index: id_to_index_ref,
-                    external,
-                };
-                let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
-                    hasher: FixedState,
-                    alloc: scratch,
-                    capacity: None,
-                });
-                let inlined = inline_guided_with_base_cache(
-                    mb.func.view(),
-                    body_id,
-                    &overlay,
-                    weights,
-                    policy,
-                    Some(summaries_ref),
-                    &mut local_sums,
-                    scratch,
-                )
-                .map_err(from_inline)?;
-                let spliced_count = inlined.read.len();
-                let mut cur_func = if spliced_count > 0 {
-                    simplify_body(inlined.func.view(), scratch)?
-                } else {
-                    inlined.func
-                };
-                let read_shared = copy_own_vec(inlined.read.as_slice(), alloc);
-                let imp_shared = copy_own_vec(inlined.imported_refs.as_slice(), alloc);
-                let imp_local = copy_own_vec(inlined.imported_refs.as_slice(), scratch);
-                let local_idx_arr = [node_u32];
-                let local_funcs_arr = [None::<Func<Alloc<'_>>>];
-                let local_imps_arr = [Some(imp_local)];
-                let tce_overlay = SccLocalBodies {
-                    local_indices: &local_idx_arr,
-                    local_funcs: &local_funcs_arr,
-                    local_imports: &local_imps_arr,
-                    base_bodies: module_ref,
-                    base_imports: imports_ref,
-                    id_to_index: id_to_index_ref,
-                    external,
-                };
-                if let Some((tce_func, _)) = eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &tce_overlay, scratch)? {
-                    cur_func = simplify_body(tce_func.view(), scratch)?;
+        if comp.len() > 1 {
+            for &node in comp {
+                dag_edges.push((enter, node));
+                if let Some(c) = deps_count.get_mut(to_idx(node)) {
+                    *c = c.saturating_add(1);
                 }
-                let final_summary = FnSummary::compute(cur_func.view(), &scratch);
-                results.push(SccNodeResult {
-                    idx,
-                    func: cur_func.view().to_func_in(alloc),
-                    summary: final_summary,
-                    read: read_shared,
-                    imported_refs: imp_shared,
-                });
-                return Ok(results);
+                if let Some(d) = out_deg.get_mut(to_idx(enter)) {
+                    *d = d.saturating_add(1);
+                }
+                dag_edges.push((node, exit));
+                if let Some(c) = deps_count.get_mut(to_idx(exit)) {
+                    *c = c.saturating_add(1);
+                }
+                if let Some(d) = out_deg.get_mut(to_idx(node)) {
+                    *d = d.saturating_add(1);
+                }
             }
+        }
+    }
 
-            // Multi-node recursive SCC: process nodes in deterministic ascending index order
-            // within this worker task using a local overlay over the frozen base module.
-            let mut local_funcs: OwnVec<Option<Func<Alloc<'_>>>, Alloc<'_>> = OwnVec::with_capacity_in(comp.len(), scratch);
-            let mut local_imps: OwnVec<Option<OwnVec<ImportedRef, Alloc<'_>>>, Alloc<'_>> = OwnVec::with_capacity_in(comp.len(), scratch);
-            for _ in 0..comp.len() {
-                local_funcs.push(None);
-                local_imps.push(None);
+    let mut dependents_offsets: OwnVec<u32, SharedAlloc<'static>> = OwnVec::with_capacity_in(total_tasks + 1, alloc);
+    let mut sum_off = 0usize;
+    for &deg in out_deg.iter() {
+        dependents_offsets.push(u32_of(sum_off));
+        sum_off = sum_off.saturating_add(to_idx(deg));
+    }
+    dependents_offsets.push(u32_of(sum_off));
+    let mut cursor: OwnVec<usize, SharedAlloc<'static>> = OwnVec::with_capacity_in(total_tasks, alloc);
+    for t in 0..total_tasks {
+        cursor.push(dependents_offsets.get(t).copied().map_or(0, to_idx));
+    }
+    let mut dependents: OwnVec<u32, SharedAlloc<'static>> = OwnVec::from_elem_in(0u32, sum_off, alloc);
+    for &(dep, dependent) in dag_edges.iter() {
+        let di = to_idx(dep);
+        if let Some(pos_slot) = cursor.get_mut(di) {
+            let pos = *pos_slot;
+            *pos_slot = pos.saturating_add(1);
+            if let Some(dst) = dependents.get_mut(pos) {
+                *dst = dependent;
             }
+        }
+    }
+    drop(dag_edges);
+    drop(out_deg);
+    drop(cursor);
+
+    // Compute critical-path LPT priority (`own_insts + max(dependent priority)`) in reverse
+    // topological order so critical chains and giant functions dispatch first with zero barriers.
+    let mut priorities: OwnVec<u64, SharedAlloc<'static>> = OwnVec::from_elem_in(0u64, total_tasks, alloc);
+    let compute_prio = |task: usize, own: u64, priorities: &mut [u64]| {
+        let start = dependents_offsets.get(task).copied().map_or(0, to_idx);
+        let end = dependents_offsets.get(task + 1).copied().map_or(start, to_idx);
+        let mut best_child = 0u64;
+        if let Some(deps) = dependents.get(start..end) {
+            for &v_u32 in deps {
+                let p = priorities.get(to_idx(v_u32)).copied().unwrap_or(0);
+                if p > best_child {
+                    best_child = p;
+                }
+            }
+        }
+        if let Some(slot) = priorities.get_mut(task) {
+            *slot = own.saturating_add(best_child);
+        }
+    };
+    for scc_idx in (0..scc_count).rev() {
+        let comp = sccs.component(scc_idx);
+        if let [sole] = *comp {
+            let idx = to_idx(sole);
+            let own = u64::try_from(module.get(idx).map_or(1, |m| m.func.view().len().max(1))).unwrap_or(1);
+            compute_prio(idx, own, priorities.as_mut_slice());
+        } else {
+            let exit = to_idx(scc_exit.get(scc_idx).copied().unwrap_or(0));
+            compute_prio(exit, 0, priorities.as_mut_slice());
+            for &node in comp {
+                let idx = to_idx(node);
+                let own = u64::try_from(module.get(idx).map_or(1, |m| m.func.view().len().max(1))).unwrap_or(1);
+                compute_prio(idx, own, priorities.as_mut_slice());
+            }
+            let enter = to_idx(scc_enter.get(scc_idx).copied().unwrap_or(0));
+            compute_prio(enter, 0, priorities.as_mut_slice());
+        }
+    }
+
+    // Phase 2: dynamic Kahn ready-queue DAG execution across all workers (zero level barriers,
+    // full intra-SCC parallelism for giant mutual-recursion SCCs).
+    let module_ref = module.as_slice();
+    let node_scc_ref = node_scc.as_slice();
+    let phase1_ref = phase1_summaries.as_slice();
+    let id_to_index_ref = &id_to_index;
+    let dag_results = runner.par_dag(
+        total_tasks,
+        deps_count.as_slice(),
+        dependents_offsets.as_slice(),
+        dependents.as_slice(),
+        priorities.as_slice(),
+        alloc,
+        |task_idx, completed, scratch| -> DagTaskResult {
+            if task_idx >= n {
+                return Ok(None);
+            }
+            let _guard = LtoNodeWatchGuard { watch, slot: watch.begin_node(task_idx) };
+            let Some(mb) = module_ref.get(task_idx) else {
+                return Err(SimplifyError::Refused { inst: 0, what: "module index out of range" });
+            };
+            let body_id = mb.id;
+            let my_scc = node_scc_ref.get(task_idx).copied().unwrap_or(0);
+            let overlay = ParDagBodies {
+                my_scc,
+                self_id: body_id,
+                self_imports: None,
+                node_scc: node_scc_ref,
+                base_bodies: module_ref,
+                completed,
+                id_to_index: id_to_index_ref,
+                external,
+            };
+            let base_sums = ParDagSummaries {
+                my_scc,
+                node_scc: node_scc_ref,
+                phase1_summaries: phase1_ref,
+                completed,
+                id_to_index: id_to_index_ref,
+            };
             let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
                 hasher: FixedState,
                 alloc: scratch,
-                capacity: Some(comp.len()),
+                capacity: None,
             });
-            for (lpos, &node_u32) in comp.iter().enumerate() {
-                let idx = to_idx(node_u32);
-                let Some(mb) = module_ref.get(idx) else {
-                    continue;
-                };
-                let body_id = mb.id;
-                let inlined = {
-                    let overlay = SccLocalBodies {
-                        local_indices: comp,
-                        local_funcs: local_funcs.as_slice(),
-                        local_imports: local_imps.as_slice(),
-                        base_bodies: module_ref,
-                        base_imports: imports_ref,
-                        id_to_index: id_to_index_ref,
-                        external,
-                    };
-                    inline_guided_with_base_cache(
-                        mb.func.view(),
-                        body_id,
-                        &overlay,
-                        weights,
-                        policy,
-                        Some(summaries_ref),
-                        &mut local_sums,
-                        scratch,
-                    )
-                    .map_err(from_inline)?
-                };
-                let spliced_count = inlined.read.len();
-                let mut cur_func = if spliced_count > 0 {
-                    simplify_body(inlined.func.view(), scratch)?
-                } else {
-                    inlined.func
-                };
-                let read_shared = copy_own_vec(inlined.read.as_slice(), alloc);
-                let imp_shared = copy_own_vec(inlined.imported_refs.as_slice(), alloc);
-                if let Some(slot) = local_imps.get_mut(lpos) {
-                    *slot = Some(copy_own_vec(inlined.imported_refs.as_slice(), scratch));
-                }
-                let tce = {
-                    let overlay = SccLocalBodies {
-                        local_indices: comp,
-                        local_funcs: local_funcs.as_slice(),
-                        local_imports: local_imps.as_slice(),
-                        base_bodies: module_ref,
-                        base_imports: imports_ref,
-                        id_to_index: id_to_index_ref,
-                        external,
-                    };
-                    eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &overlay, scratch)?
-                };
-                if let Some((tce_func, _)) = tce {
-                    cur_func = simplify_body(tce_func.view(), scratch)?;
-                }
-                let final_summary = FnSummary::compute(cur_func.view(), &scratch);
-                local_sums.insert(body_id, final_summary);
-                let shared_func = cur_func.view().to_func_in(alloc);
-                if let Some(slot) = local_funcs.get_mut(lpos) {
-                    *slot = Some(cur_func);
-                }
-                results.push(SccNodeResult {
-                    idx,
-                    func: shared_func,
-                    summary: final_summary,
-                    read: read_shared,
-                    imported_refs: imp_shared,
-                });
+            let inlined = inline_guided_with_base_cache(
+                mb.func.view(),
+                body_id,
+                &overlay,
+                weights,
+                policy,
+                Some(&base_sums),
+                &mut local_sums,
+                scratch,
+            )
+            .map_err(from_inline)?;
+            let spliced_count = inlined.read.len();
+            let mut cur_func = if spliced_count > 0 {
+                simplify_body(inlined.func.view(), scratch)?
+            } else {
+                inlined.func
+            };
+            let read_shared = copy_own_vec(inlined.read.as_slice(), alloc);
+            let imp_shared = copy_own_vec(inlined.imported_refs.as_slice(), alloc);
+            let tce_overlay = ParDagBodies {
+                my_scc,
+                self_id: body_id,
+                self_imports: Some(imp_shared.as_slice()),
+                node_scc: node_scc_ref,
+                base_bodies: module_ref,
+                completed,
+                id_to_index: id_to_index_ref,
+                external,
+            };
+            if let Some((tce_func, _)) = eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &tce_overlay, scratch)? {
+                cur_func = simplify_body(tce_func.view(), scratch)?;
             }
-            Ok(results)
-        })?;
+            let final_summary = FnSummary::compute(cur_func.view(), &scratch);
+            Ok(Some(SccNodeResult {
+                func: cur_func.view().to_func_in(alloc),
+                summary: final_summary,
+                read: read_shared,
+                imported_refs: imp_shared,
+            }))
+        },
+    )?;
 
-        for scc_res in level_results {
-            let nodes = scc_res?;
-            for item in nodes {
-                total_inlined_bodies += item.read.len();
-                if let Some(mb) = module.get_mut(item.idx) {
-                    summaries.insert(mb.id, item.summary);
-                    mb.func = item.func;
-                }
-                if let Some(slot) = reads.get_mut(item.idx) {
-                    *slot = item.read;
-                }
-                if let Some(slot) = imports.get_mut(item.idx) {
-                    *slot = item.imported_refs;
-                }
-            }
-        }
-    }
-
+    let mut total_inlined_bodies = 0usize;
     let mut out_bodies: OwnVec<OptimizedBody<SharedAlloc<'static>>, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
     let mut mod_iter = module.into_iter();
-    let mut read_iter = reads.into_iter();
-    let mut imp_iter = imports.into_iter();
+    let mut dag_iter = dag_results.into_iter();
     for idx in 0..n {
         let Some(mb) = mod_iter.next() else {
             return Err(SimplifyError::Refused { inst: 0, what: "module length mismatch" });
         };
-        let Some(read_own) = read_iter.next() else {
-            return Err(SimplifyError::Refused { inst: 0, what: "reads length mismatch" });
+        let Some(task_res) = dag_iter.next() else {
+            return Err(SimplifyError::Refused { inst: 0, what: "DAG output length mismatch" });
         };
-        let Some(imp_own) = imp_iter.next() else {
-            return Err(SimplifyError::Refused { inst: 0, what: "imports length mismatch" });
+        let Some(done) = task_res? else {
+            return Err(SimplifyError::Refused { inst: 0, what: "missing function node DAG output" });
         };
-        let prev_summary = prev_summaries.get(idx).copied().unwrap_or_else(|| FnSummary::compute(mb.func.view(), &alloc));
-        let summary = summaries.get(&mb.id).copied().unwrap_or(prev_summary);
+        total_inlined_bodies += done.read.len();
+        let prev_summary = prev_summaries.get(idx).copied().unwrap_or_else(|| FnSummary::compute(done.func.view(), &alloc));
+        let summary = done.summary;
         let summary_changed = summary.summary_hash != prev_summary.summary_hash;
-        let mut read = Vec::with_capacity_in(read_own.len(), alloc);
-        read.extend_from_slice(read_own.as_slice());
-        let mut imported_refs = Vec::with_capacity_in(imp_own.len(), alloc);
-        imported_refs.extend_from_slice(imp_own.as_slice());
+        let mut read = Vec::with_capacity_in(done.read.len(), alloc);
+        read.extend_from_slice(done.read.as_slice());
+        let mut imported_refs = Vec::with_capacity_in(done.imported_refs.len(), alloc);
+        imported_refs.extend_from_slice(done.imported_refs.as_slice());
         out_bodies.push(OptimizedBody {
             id: mb.id,
-            func: mb.func,
+            func: done.func,
             prev_summary,
             summary,
             read,
@@ -4684,6 +5035,292 @@ mod tests {
             let after = eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &adapted, alloc).unwrap();
             assert_eq!(before, after, "BPG1 PIC eval mismatch for which={which}, x={x}");
             assert_eq!(after, Outcome::Returned(vals![Val::Int(u128::from(expected))]));
+        }
+    }
+
+    #[test]
+    fn dag_ready_heap_and_run_dag_sequential_respect_priority_and_detect_cycles() {
+        let shared = blaze_own::testing::heap().shared();
+        let mut heap = DagReadyHeap::with_capacity_in(8, shared);
+        heap.push(10, 3);
+        heap.push(50, 1);
+        heap.push(50, 0);
+        heap.push(25, 2);
+        assert_eq!(heap.pop(), Some((50, 0)));
+        assert_eq!(heap.pop(), Some((50, 1)));
+        assert_eq!(heap.pop(), Some((25, 2)));
+        assert_eq!(heap.pop(), Some((10, 3)));
+        assert_eq!(heap.pop(), None);
+
+        // Diamond DAG: 0 -> {1, 2} -> 3; priority(2) > priority(1) so 2 runs before 1.
+        let deps_count = [0u32, 1, 1, 2];
+        let dependents_offsets = [0u32, 2, 3, 4, 4];
+        let dependents = [1u32, 2, 3, 3];
+        let priorities = [100u64, 20, 80, 10];
+        let order = [
+            core::sync::atomic::AtomicUsize::new(usize::MAX),
+            core::sync::atomic::AtomicUsize::new(usize::MAX),
+            core::sync::atomic::AtomicUsize::new(usize::MAX),
+            core::sync::atomic::AtomicUsize::new(usize::MAX),
+        ];
+        let pos = core::sync::atomic::AtomicUsize::new(0);
+        let out = run_dag_sequential(
+            4,
+            &deps_count,
+            &dependents_offsets,
+            &dependents,
+            &priorities,
+            shared,
+            |u, completed, _scratch| {
+                let p = pos.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                order[p].store(u, core::sync::atomic::Ordering::Relaxed);
+                if u == 1 || u == 2 {
+                    assert_eq!(completed.get(0), Some(&10usize));
+                }
+                if u == 3 {
+                    assert_eq!(completed.get(1), Some(&20usize));
+                    assert_eq!(completed.get(2), Some(&30usize));
+                }
+                (u + 1) * 10
+            },
+        )
+        .expect("acyclic DAG succeeds");
+        let got_order: [usize; 4] = order.map(|a| a.load(core::sync::atomic::Ordering::Relaxed));
+        assert_eq!(got_order, [0, 2, 1, 3]);
+        assert_eq!(out.as_slice(), &[10, 20, 30, 40]);
+
+        // Cycle control: 0 <-> 1 must fail with Refused, never hang.
+        let cyc_deps = [1u32, 1];
+        let cyc_off = [0u32, 1, 2];
+        let cyc_dep = [1u32, 0];
+        let cyc_prio = [1u64, 1];
+        let err = run_dag_sequential(
+            2,
+            &cyc_deps,
+            &cyc_off,
+            &cyc_dep,
+            &cyc_prio,
+            shared,
+            |u, _, _| u,
+        );
+        assert!(err.is_err(), "cyclic DAG must fail with SimplifyError::Refused");
+    }
+
+    #[test]
+    fn lto_optimize_module_par_matches_sequential_on_skewed_dag_and_multi_node_scc() {
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = Alloc::from(shared);
+
+        // Construct a module with:
+        // - leaf `L` (node 0): x + 3
+        // - 8-node mutually-recursive SCC `R0..R7` (nodes 1..=8): each `Ri` calls `L` and `R_{(i+1)%8}`
+        // - root `M` (node 9): calls `R0` and `R4`
+        // Verify:
+        // 1. `lto_optimize_module_par` produces bit-for-bit identical output to `lto_optimize_module`.
+        // 2. Inside `par_dag`, all 8 members of the multi-node SCC are unlocked simultaneously
+        //    (maximum ready frontier >= 8) rather than serialized inside 1 SCC task!
+        const RING_N: usize = 8;
+        const TOTAL_N: usize = 1 + RING_N + 1;
+        let mut ids = std::vec::Vec::with_capacity(TOTAL_N);
+        for i in 0..TOTAL_N {
+            let mut bytes = [0u8; 32];
+            bytes[0] = u8::try_from(i + 1).expect("id byte");
+            ids.push(BodyId(bytes));
+        }
+
+        let mut funcs: std::vec::Vec<Func<SharedAlloc<'static>>> = std::vec::Vec::with_capacity(TOTAL_N);
+        // Node 0: leaf(x) = x + 3
+        {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c3 = b.iconst(Ty::I64, 3);
+            let s = b.binary(Op::Add, Flags::NONE, x, c3);
+            b.ret(&[s]);
+            funcs.push(b.finish_checked().unwrap());
+        }
+        // Nodes 1..=8: mutually recursive ring, each calling leaf (ref 0) and next ring peer (ref 1)
+        for i in 0..RING_N {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let leaf_ref = b.reference(RefKind::Func, 0);
+            let next_ref = b.reference(RefKind::Func, 1);
+            let entry = b.create_block(BlockKind::Normal);
+            let recurse = b.create_block(BlockKind::Normal);
+            let done = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let is_pos = b.icmp(IntCond::Sgt, x, zero);
+            b.br(Flags::NONE, is_pos, (recurse, &[]), (done, &[]));
+            b.begin(recurse);
+            let c1 = b.iconst(Ty::I64, 1);
+            let xm1 = b.binary(Op::Sub, Flags::NONE, x, c1);
+            let from_leaf = b.call(Flags::NONE, leaf_ref, sig, &[xm1]);
+            let from_peer = b.call(Flags::NONE, next_ref, sig, &[xm1]);
+            let add_k = b.iconst(Ty::I64, u128::try_from(i + 1).expect("k"));
+            let sum = b.binary(Op::Add, Flags::NONE, from_leaf, from_peer);
+            let out = b.binary(Op::Add, Flags::NONE, sum, add_k);
+            b.ret(&[out]);
+            b.begin(done);
+            b.ret(&[x]);
+            funcs.push(b.finish_checked().unwrap());
+        }
+        // Node 9: root calling R0 (ref 0) and R4 (ref 1)
+        {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let r0_ref = b.reference(RefKind::Func, 0);
+            let r4_ref = b.reference(RefKind::Func, 1);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let a = b.call(Flags::NONE, r0_ref, sig, &[x]);
+            let c = b.call(Flags::NONE, r4_ref, sig, &[x]);
+            let sum = b.binary(Op::Add, Flags::NONE, a, c);
+            b.ret(&[sum]);
+            funcs.push(b.finish_checked().unwrap());
+        }
+
+        struct RingBank<'a> {
+            ids: &'a [BodyId],
+            funcs: &'a [Func<SharedAlloc<'static>>],
+        }
+        impl Bodies for RingBank<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                let idx = self.ids.iter().position(|&id| id == from)?;
+                let target_idx = if idx >= 1 && idx <= RING_N {
+                    if reference == RefId(0) {
+                        0
+                    } else if reference == RefId(1) {
+                        1 + (idx % RING_N)
+                    } else {
+                        return None;
+                    }
+                } else if idx == TOTAL_N - 1 {
+                    if reference == RefId(0) {
+                        1
+                    } else if reference == RefId(1) {
+                        5
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                };
+                Some((self.ids[target_idx], self.funcs[target_idx].view()))
+            }
+
+            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+                self.callee(from, reference).map(|(id, _)| Target::Func(id))
+            }
+        }
+
+        let bank = RingBank { ids: &ids, funcs: &funcs };
+
+        struct FrontierProbeRunner {
+            max_ready_frontier: core::sync::atomic::AtomicUsize,
+        }
+        impl LtoRunner for FrontierProbeRunner {
+            fn par_map<T: Send, F>(
+                &self,
+                count: usize,
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, Alloc<'_>) -> T + Sync,
+            {
+                SequentialLtoRunner.par_map(count, out_alloc, f)
+            }
+
+            fn par_dag<T: Send + Sync, F>(
+                &self,
+                node_count: usize,
+                deps_count: &[u32],
+                dependents_offsets: &[u32],
+                dependents: &[u32],
+                priorities: &[u64],
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
+            {
+                let mut remaining = OwnVec::with_capacity_in(node_count, out_alloc);
+                remaining.extend_from_slice(deps_count);
+                let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+                for (u, &deg) in deps_count.iter().enumerate() {
+                    if deg == 0 {
+                        ready.push(priorities[u], u32_of(u));
+                    }
+                }
+                let mut slots = OwnVec::with_capacity_in(node_count, out_alloc);
+                for _ in 0..node_count {
+                    slots.push(None);
+                }
+                let scratch = out_alloc.local();
+                while let Some((_, u_u32)) = ready.pop() {
+                    self.max_ready_frontier
+                        .fetch_max(ready.len() + 1, core::sync::atomic::Ordering::Relaxed);
+                    let u = to_idx(u_u32);
+                    let val = {
+                        let view = SequentialDagOutputs { slots: slots.as_slice() };
+                        f(u, &view, scratch)
+                    };
+                    slots[u] = Some(val);
+                    let s = to_idx(dependents_offsets[u]);
+                    let e = to_idx(dependents_offsets[u + 1]);
+                    for &v_u32 in &dependents[s..e] {
+                        let v = to_idx(v_u32);
+                        remaining[v] -= 1;
+                        if remaining[v] == 0 {
+                            ready.push(priorities[v], v_u32);
+                        }
+                    }
+                }
+                let mut out = OwnVec::with_capacity_in(node_count, out_alloc);
+                for slot in slots {
+                    out.push(slot.unwrap());
+                }
+                Ok(out)
+            }
+        }
+
+        let mut seq_mod = OwnVec::with_capacity_in(TOTAL_N, alloc);
+        let mut par_mod = OwnVec::with_capacity_in(TOTAL_N, shared);
+        for i in 0..TOTAL_N {
+            seq_mod.push(ModuleBody { id: ids[i], func: funcs[i].view().to_func_in(alloc) });
+            par_mod.push(ModuleBody { id: ids[i], func: funcs[i].view().to_func_in(shared) });
+        }
+
+        let policy = InlinePolicy::default();
+        let probe = FrontierProbeRunner { max_ready_frontier: core::sync::atomic::AtomicUsize::new(0) };
+        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).unwrap();
+        let par = lto_optimize_module_par(par_mod, &bank, &NoWeights, policy, shared, &probe).unwrap();
+
+        assert_eq!(par.scc_count, 3, "leaf + 8-node recursive ring + root = 3 SCCs");
+        assert_eq!(par.scc_count, seq.scc_count);
+        assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);
+        assert!(
+            probe.max_ready_frontier.load(core::sync::atomic::Ordering::Relaxed) >= RING_N,
+            "all {RING_N} members of multi-node recursive SCC must unlock simultaneously in par_dag (got max frontier {})",
+            probe.max_ready_frontier.load(core::sync::atomic::Ordering::Relaxed)
+        );
+        for (p, s) in par.bodies.iter().zip(seq.bodies.iter()) {
+            assert_eq!(p.id, s.id);
+            assert_eq!(p.summary.summary_hash, s.summary.summary_hash);
+            assert_eq!(p.read.as_slice(), s.read.as_slice());
+            assert_eq!(p.imported_refs.as_slice(), s.imported_refs.as_slice());
+            assert_eq!(p.func.view().ops, s.func.view().ops);
+            assert_eq!(p.func.view().data, s.func.view().data);
+            assert_eq!(p.func.view().extra, s.func.view().extra);
+            verify(p.func.view()).unwrap();
         }
     }
 }

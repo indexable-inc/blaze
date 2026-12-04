@@ -185,11 +185,13 @@ jobs:
         with:
           name: toolchain-shelf
           path: ${{ runner.temp }}/toolchain-shelf
-      - uses: ./.github/actions/blaze
+      - name: setup prebuilt blaze and restore caches
+        id: blaze-setup
+        uses: ./.github/actions/blaze
         with:
           warm-toolchain: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
           cache-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
-          save-store: "false"
+          save-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
       - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
         if: needs.prepare.outputs.bootstrap_stage0 == 'true'
         env:
@@ -247,9 +249,6 @@ jobs:
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
           run_bounded 12000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
-          # Reset incremental store between distinct binary roots to avoid cross-target read-list staleness.
-          rm -rf "$HOME/.blaze/store" "$HOME/.blaze/v2/store"
-          run_bounded 600 blaze warm-toolchain --offline
           run_bounded 3600 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
           run_bounded 3600 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
@@ -280,7 +279,7 @@ jobs:
               sudo apt-get update && sudo apt-get install -y xz-utils
             fi
           fi
-          tar cf - "$NAME" | xz -9e -T0 > "$NAME.tar.xz"
+          tar cf - "$NAME" | xz -6 -T0 > "$NAME.tar.xz"
           tar czf "$NAME.tar.gz" "$NAME"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
@@ -297,6 +296,21 @@ jobs:
             ${{ env.NAME }}.tar.xz*
             ${{ env.NAME }}.tar.gz*
           if-no-files-found: error
+      - name: save incremental blaze store
+        if: always() && needs.prepare.outputs.bootstrap_stage0 != 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.blaze/store
+            ~/.blaze/sources
+            ~/.blaze/proc-macro
+            ~/.blaze/build-script
+            ~/.blaze/native-code-v1
+            ~/.blaze/native-sysroot-v1
+            ~/.blaze/warm-toolchain
+            ~/.blaze/c-cache
+            ~/.blaze/sdk-answers
+          key: ${{ steps.blaze-setup.outputs.store-cache-key }}
 
   publish:
     name: publish release and channels
