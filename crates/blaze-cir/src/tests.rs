@@ -557,10 +557,13 @@ with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
     emit_cir_msl(&compiled.graph, Some(&gpu_sched), "flash_attn", &mut msl)
         .expect("MSL emission must succeed");
     assert!(msl.contains("const device FlashAttnRoot* root [[buffer(0)]]"), "missing single root pointer:\n{msl}");
+    assert!(msl.contains("uint3 tpg_size [[threads_per_threadgroup]]"), "missing threads_per_threadgroup:\n{msl}");
     assert!(msl.contains("threadgroup float smem_k["), "missing threadgroup K staging:\n{msl}");
     assert!(msl.contains("threadgroup float smem_v["), "missing threadgroup V staging:\n{msl}");
     assert!(msl.contains("swizzle_sram_idx"), "missing XOR swizzle helper:\n{msl}");
+    assert!(msl.contains("swizzled_col"), "missing bijective per-row XOR swizzle:\n{msl}");
     assert!(msl.contains("float m_new = fmax(m_i, score);"), "missing online softmax:\n{msl}");
+    assert!(msl.contains("float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;"), "missing guarded inv_l:\n{msl}");
 
     // Emit WGSL (`@compute` + `@group(0) @binding(0)` + `var<workgroup>`).
     let mut wgsl = AString::new_in(alloc);
@@ -687,11 +690,13 @@ let r = for [i: M] { sum[j: N](y[i, j]) }
 // Apple Neural Engine (ANE / NPU) CoreML MIL 1.3 Backend & 3-Way Placement
 // ============================================================================
 
-/// Test 8 (ANE MIL 1.3): `compile_end_to_end` + `emit_cir_mil` emits valid CoreML MIL 1.3 with
-/// `scaled_dot_product_attention`, 64-byte aligned `IOSurface` `[1, C, 1, S]` specs, `conv` 1x1
-/// for `MatMul`, `softmax(..., axis = -1)`, and fused `mul` + `reduce_*`.
+/// Test 8 (ANE MIL 1.3): `compile_end_to_end` + `emit_cir_mil` emits live-executable Apple CoreML
+/// MIL 1.3 starting directly with `program(1.3)` (no comments), `const()`-bound op attributes,
+/// row-major `[1, 1, rows, cols]` fp16 tensors, native `scaled_dot_product_attention` for
+/// non-causal default-scale FlashAttention, dynamic `matmul` for `MatMul`, `softmax`, and
+/// `FusedMapReduce`, while `check_npu_eligible` rejects `ScalarTy::F64`.
 #[test]
-fn ane_mil_emission_for_flash_attention_and_conv1x1_matmul() {
+fn ane_mil_emission_for_flash_attention_and_matmul() {
     let alloc = test_alloc();
     let cpu_profile = calibrated_cpu_profile();
     let gpu_profile = calibrated_apple_gpu_profile();
@@ -707,7 +712,7 @@ fn ane_mil_emission_for_flash_attention_and_conv1x1_matmul() {
     assert_eq!(spec.row_stride_bytes % ANE_IOSURFACE_ROW_ALIGN, 0);
     assert_eq!(spec.total_bytes % u64::from(ANE_IOSURFACE_ROW_ALIGN), 0);
 
-    // 2. End-to-end surface syntax -> FusedFlashAttention -> CoreML MIL 1.3.
+    // 2. End-to-end surface syntax -> non-causal default-scale FusedFlashAttention -> native SDPA.
     let src = "\
 with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
     input q: [16, 8] f32
@@ -726,28 +731,35 @@ with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
     emit_cir_mil(&compiled.graph, "flash_attn_ane", sram, &mut fa_mil)
         .expect("ANE MIL emission for FlashAttention must succeed");
 
-    assert!(fa_mil.contains("program(1.3)"), "missing MIL 1.3 header:\n{fa_mil}");
+    assert!(fa_mil.starts_with("program(1.3)\n"), "MIL must start directly with program(1.3):\n{fa_mil}");
+    assert!(!fa_mil.contains("//"), "live MIL 1.3 must not contain // comments:\n{fa_mil}");
     assert!(
-        fa_mil.contains("\"coremlc-component-MIL\", \"blaze-cir\""),
-        "missing coremlc-component-MIL buildInfo:\n{fa_mil}"
-    );
-    assert!(fa_mil.contains("func main<ios18>("), "missing ios18 func signature:\n{fa_mil}");
-    assert!(
-        fa_mil.contains("IOSurface input  slot=0 (in0): NCHW=[1, 8, 1, 16]"),
-        "missing 4D [1, C, 1, S] IOSurface input spec:\n{fa_mil}"
+        fa_mil.contains("[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.10.1\"}"),
+        "missing verified Apple coremlc buildInfo:\n{fa_mil}"
     );
     assert!(
-        fa_mil.contains("IOSurface output slot=0 (out0): NCHW=[1, 8, 1, 16]"),
-        "missing 4D [1, C, 1, S] IOSurface output spec:\n{fa_mil}"
+        fa_mil.contains("func main<ios18>(tensor<fp16, [1, 1, 16, 8]> in0, tensor<fp16, [1, 1, 16, 8]> in1, tensor<fp16, [1, 1, 16, 8]> in2)"),
+        "missing row-major fp16 [1, 1, rows, cols] ios18 signature:\n{fa_mil}"
     );
-    assert!(fa_mil.contains("align=64"), "missing 64-byte alignment annotation:\n{fa_mil}");
     assert!(
-        fa_mil.contains("scaled_dot_product_attention(query = "),
-        "missing MIL fused scaled_dot_product_attention:\n{fa_mil}"
+        fa_mil.contains("scaled_dot_product_attention(query=in0, key=in1, value=in2)[name=string("),
+        "missing native MIL scaled_dot_product_attention:\n{fa_mil}"
     );
-    assert!(fa_mil.contains("attn_mask = "), "missing attn_mask operand:\n{fa_mil}");
 
-    // 3. Dense MatMul -> ANE systolic-array 1x1 `conv` (`strides = [1, 1], pad_type = "valid"`).
+    // 2b. Causal FlashAttention -> verified matmul -> mul -> causal mask -> softmax -> matmul.
+    let mut causal_g = build_attention_graph(16, 8, 0.353_553_38, true, NumericPolicy::FLASH_F32, alloc);
+    assert_eq!(optimize_graph(&mut causal_g).flash_attention_fused, 1);
+    let mut causal_mil = AString::new_in(alloc);
+    emit_cir_mil(&causal_g, "causal_fa_ane", sram, &mut causal_mil)
+        .expect("ANE MIL emission for causal FlashAttention must succeed");
+    assert!(causal_mil.starts_with("program(1.3)\n"));
+    assert!(!causal_mil.contains("//"));
+    assert!(causal_mil.contains("const()[name=string("), "missing const() SSA attributes:\n{causal_mil}");
+    assert!(causal_mil.contains("matmul(transpose_x="), "missing QK^T / PV matmul:\n{causal_mil}");
+    assert!(causal_mil.contains("band_part(lower="), "missing causal band_part mask:\n{causal_mil}");
+    assert!(causal_mil.contains("softmax(axis="), "missing softmax:\n{causal_mil}");
+
+    // 3. Dense MatMul -> dynamic MIL 1.3 `matmul` with const() transpose_x/transpose_y attributes.
     let mut mm = ComputeGraph::new(alloc);
     let a = mm.input(0, Shape::d2(32, 64), ScalarTy::F16, NumericPolicy::FLASH_F32);
     let b = mm.input(1, Shape::d2(64, 48), ScalarTy::F16, NumericPolicy::FLASH_F32);
@@ -757,24 +769,31 @@ with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
     let mut mm_mil = AString::new_in(alloc);
     emit_cir_mil(&mm, "gemm_ane", sram, &mut mm_mil)
         .expect("ANE MIL emission for MatMul must succeed");
+    assert!(mm_mil.starts_with("program(1.3)\n"));
+    assert!(!mm_mil.contains("//"));
     assert!(
-        mm_mil.contains("conv(x = in0, weight = "),
-        "MatMul must lower to ANE 1x1 conv:\n{mm_mil}"
+        mm_mil.contains("func main<ios18>(tensor<fp16, [1, 1, 32, 64]> in0, tensor<fp16, [1, 1, 64, 48]> in1)"),
+        "missing row-major fp16 matmul signature:\n{mm_mil}"
     );
+    assert!(mm_mil.contains("const()[name=string("), "missing const() bindings:\n{mm_mil}");
+    assert!(mm_mil.contains("val=bool(false)"), "missing const transpose bool:\n{mm_mil}");
     assert!(
-        mm_mil.contains("strides = [1, 1], pad_type = \"valid\""),
-        "MatMul 1x1 conv must specify strides=[1,1] and pad_type=valid:\n{mm_mil}"
-    );
-    assert!(
-        mm_mil.contains("IOSurface input  slot=0 (in0): NCHW=[1, 64, 1, 32]"),
-        "missing lhs IOSurface spec:\n{mm_mil}"
-    );
-    assert!(
-        mm_mil.contains("IOSurface output slot=0 (out0): NCHW=[1, 48, 1, 32]"),
-        "missing output IOSurface spec:\n{mm_mil}"
+        mm_mil.contains("tensor<fp16, [1, 1, 32, 48]> v2 = matmul(transpose_x=v2_tx, transpose_y=v2_ty, x=in0, y=in1)"),
+        "MatMul must lower to dynamic MIL matmul:\n{mm_mil}"
     );
 
-    // 4. Softmax (`axis = -1`) and FusedMapReduce (`mul` + `reduce_sum`).
+    // 3b. Transposed RHS MatMul (`transpose_rhs = true`) sets `transpose_y = bool(true)`.
+    let mut mmt = ComputeGraph::new(alloc);
+    let at = mmt.input(0, Shape::d2(32, 64), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let bt = mmt.input(1, Shape::d2(48, 64), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let ct = mmt.matmul(at, bt, true, NumericPolicy::FLASH_F32);
+    mmt.set_output(ct);
+    let mut mmt_mil = AString::new_in(alloc);
+    emit_cir_mil(&mmt, "gemm_t_ane", sram, &mut mmt_mil)
+        .expect("ANE MIL emission for transposed MatMul must succeed");
+    assert!(mmt_mil.contains("val=bool(true)"), "transpose_rhs=true must emit val=bool(true):\n{mmt_mil}");
+
+    // 4. Softmax (`axis = -1` via const()) and FusedMapReduce (`mul` + `reduce_sum`).
     let mut sm_g = ComputeGraph::new(alloc);
     let x = sm_g.input(0, Shape::d2(16, 32), ScalarTy::F16, NumericPolicy::STRICT);
     let sm = sm_g.softmax(x, 1, NumericPolicy::STRICT);
@@ -787,10 +806,23 @@ with numeric(acc = f32, reassociate, contract_fma, fast_exp = ulp(2)) {
     let mut sm_mil = AString::new_in(alloc);
     emit_cir_mil(&sm_g, "softmax_mr_ane", sram, &mut sm_mil)
         .expect("ANE MIL emission for Softmax + FusedMapReduce must succeed");
-    assert!(sm_mil.contains("softmax(x = "), "missing MIL softmax:\n{sm_mil}");
-    assert!(sm_mil.contains("axis = -1"), "missing axis = -1 on MIL softmax:\n{sm_mil}");
-    assert!(sm_mil.contains("mul(x = "), "missing MIL mul for fused scale:\n{sm_mil}");
-    assert!(sm_mil.contains("reduce_sum(x = "), "missing MIL reduce_sum:\n{sm_mil}");
+    assert!(sm_mil.starts_with("program(1.3)\n"));
+    assert!(!sm_mil.contains("//"));
+    assert!(sm_mil.contains("val=int32(-1)"), "missing const axis=-1 for softmax:\n{sm_mil}");
+    assert!(sm_mil.contains("softmax(axis="), "missing MIL softmax:\n{sm_mil}");
+    assert!(sm_mil.contains("mul(x="), "missing MIL mul for fused scale:\n{sm_mil}");
+    assert!(sm_mil.contains("reduce_sum(axes="), "missing MIL reduce_sum:\n{sm_mil}");
+    assert!(sm_mil.contains("keep_dims="), "missing const keep_dims on reduce_sum:\n{sm_mil}");
+
+    // 5. `ScalarTy::F64` is rejected up front by `check_npu_eligible`.
+    let mut f64_g = ComputeGraph::new(alloc);
+    let xf64 = f64_g.input(0, Shape::d2(8, 8), ScalarTy::F64, NumericPolicy::STRICT);
+    let yf64 = f64_g.scale(xf64, 2.0, NumericPolicy::STRICT);
+    f64_g.set_output(yf64);
+    assert_eq!(
+        check_npu_eligible(&f64_g, sram),
+        Err(NpuIneligibleReason::UnsupportedScalarTy { node: xf64, ty: ScalarTy::F64 })
+    );
 }
 
 /// Test 9 (ANE Eligibility & 3-Way Placement): `check_npu_eligible` refuses dynamic `Worklist`
@@ -882,4 +914,91 @@ fn ane_refuses_dynamic_worklist_and_3way_placement_routes_cpu_gpu_npu() {
         check_npu_eligible(&fa, 1024),
         Err(NpuIneligibleReason::ExceedsSramBudget { required, available: 1024 }) if required > 1024
     ));
+}
+
+/// Test 10 (Real-Silicon MSL 2.4): verifies `threads_per_threadgroup` cooperative loading,
+/// 32 KiB SRAM capping on `head_dim = 128`, large `head_dim > 128` register-spill avoidance,
+/// transposed & non-transposed `MatMul`, and bijective per-row `swizzle_sram_idx`.
+#[test]
+fn msl_real_silicon_invariants_matmul_flash_attention_and_bijective_swizzle() {
+    let alloc = test_alloc();
+    let gpu_profile = calibrated_apple_gpu_profile();
+
+    // 1. MatMul (transpose_rhs = false & true): uses tpg_size.x/y, gid.x/y, and <= 8 KiB SRAM.
+    for transpose_rhs in [false, true] {
+        let mut mm = ComputeGraph::new(alloc);
+        let a = mm.input(0, Shape::d2(64, 48), ScalarTy::F32, NumericPolicy::FLASH_F32);
+        let b_shape = if transpose_rhs { Shape::d2(32, 48) } else { Shape::d2(48, 32) };
+        let b = mm.input(1, b_shape, ScalarTy::F32, NumericPolicy::FLASH_F32);
+        let c = mm.matmul(a, b, transpose_rhs, NumericPolicy::FLASH_F32);
+        mm.set_output(c);
+
+        let sched = synthesize_graph_schedule(&mm, &gpu_profile).expect("matmul GPU schedule");
+        let mut msl = AString::new_in(alloc);
+        emit_cir_msl(&mm, Some(&sched), "gemm_gpu", &mut msl).expect("MSL matmul emission");
+
+        assert!(msl.contains("const device GemmGpuRoot* root [[buffer(0)]]"));
+        assert!(msl.contains("uint3 tpg_size [[threads_per_threadgroup]]"));
+        assert!(msl.contains("uint tpg_x = max(tpg_size.x, 1u);"));
+        assert!(msl.contains("uint tpg_y = max(tpg_size.y, 1u);"));
+        assert!(msl.contains("swizzled_col"));
+        if transpose_rhs {
+            assert!(msl.contains("root->in1[col * 48u + kb + tk]"), "missing transpose_rhs=true indexing:\n{msl}");
+        } else {
+            assert!(msl.contains("root->in1[(kb + tk) * 32u + col]"), "missing transpose_rhs=false indexing:\n{msl}");
+        }
+    }
+
+    // 2. FlashAttention with head_dim = 128 caps KV_TILE <= 24 (2 * 24 * 128 * 4 == 24576 B <= 32 KiB).
+    let mut fa128 = build_attention_graph(128, 128, 0.088_388_35, false, NumericPolicy::FLASH_F32, alloc);
+    assert_eq!(optimize_graph(&mut fa128).flash_attention_fused, 1);
+    let sched128 = synthesize_graph_schedule(&fa128, &gpu_profile).expect("fa128 GPU schedule");
+    let mut msl128 = AString::new_in(alloc);
+    emit_cir_msl(&fa128, Some(&sched128), "fa_128", &mut msl128).expect("MSL fa128 emission");
+    assert!(msl128.contains("uint tg_threads = max(tpg_size.x, 1u);"));
+    assert!(msl128.contains("float acc[128];"));
+    // Verify emitted smem_k element count satisfies 2 * smem_elems * 4 <= 24576 (smem_elems <= 3072).
+    let msl128_s: &str = &msl128;
+    let smem_marker = "threadgroup float smem_k[";
+    let start = msl128_s.find(smem_marker).expect("smem_k declaration") + smem_marker.len();
+    let end = start + msl128_s[start..].find(']').expect("closing bracket");
+    let smem_elems: u32 = msl128_s[start..end].parse().expect("numeric smem_k size");
+    assert!(
+        u64::from(smem_elems) * 8 <= 24_576,
+        "2 * smem_elems * 4 ({}) must stay <= 24576 B",
+        u64::from(smem_elems) * 8
+    );
+
+    // 3. FlashAttention with head_dim = 256 (> 128) avoids `float acc[256];` register overflow.
+    let mut fa256 = build_attention_graph(32, 256, 0.0625, false, NumericPolicy::FLASH_F32, alloc);
+    assert_eq!(optimize_graph(&mut fa256).flash_attention_fused, 1);
+    let mut msl256 = AString::new_in(alloc);
+    emit_cir_msl(&fa256, None, "fa_256", &mut msl256).expect("MSL fa256 emission");
+    assert!(!msl256.contains("float acc[256];"), "head_dim > 128 must not allocate stack acc[256]:\n{msl256}");
+    assert!(msl256.contains("float prev = root->out0[row * HEAD_DIM + d];"));
+
+    // 4. Exhaustive bijection & in-bounds check for the per-row XOR swizzle formula.
+    for row_elems in [8u32, 16, 32, 64, 128] {
+        for swizzle_bits in 0u32..=5 {
+            let max_mask = (row_elems >> 2) - 1;
+            let req_mask = (1u32 << swizzle_bits) - 1;
+            let mask = req_mask.min(max_mask);
+            for row in 0u32..32 {
+                let mut seen = [false; 128];
+                for col in 0u32..row_elems {
+                    let swizzled_col = if swizzle_bits == 0 {
+                        col
+                    } else {
+                        (col ^ ((row & mask) << 2)) & (row_elems - 1)
+                    };
+                    assert!(swizzled_col < row_elems);
+                    assert!(
+                        !seen[swizzled_col as usize],
+                        "collision at row_elems={row_elems} bits={swizzle_bits} row={row} col={col}"
+                    );
+                    seen[swizzled_col as usize] = true;
+                }
+            }
+        }
+    }
 }

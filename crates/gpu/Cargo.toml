@@ -14,7 +14,15 @@ doctest = false
 name = "poc_2040_renderer"
 path = "examples/poc_2040_renderer.rs"
 
+[[bin]]
+name = "silicon_bench"
+path = "examples/silicon_bench.rs"
+
 [dependencies]
+blaze-cir.workspace = true
+blaze-hw-probe.workspace = true
+blaze-own.workspace = true
+blaze-silicon.workspace = true
 gpu-macros.workspace = true
 
 [dev-dependencies]

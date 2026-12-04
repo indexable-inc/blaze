@@ -381,6 +381,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cir"
+version = "0.0.0"
+dependencies = [
+ "blaze-hw-probe",
+ "blaze-ids",
+ "blaze-lir",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-cli-spec"
 version = "0.0.0"
 dependencies = [
@@ -642,6 +652,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-hw-probe"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-ids"
 version = "0.0.0"
 dependencies = [
@@ -697,6 +714,17 @@ dependencies = [
  "blaze-int",
  "blaze-memchr",
  "blaze-unicode",
+]
+
+[[package]]
+name = "blaze-lir"
+version = "0.0.0"
+dependencies = [
+ "blaze-format",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-own",
 ]
 
 [[package]]
@@ -881,6 +909,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-search"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-data",
+ "blaze-hash",
+ "blaze-json",
+ "blaze-math",
+ "blaze-own",
+ "blaze-tab",
+ "blaze-unicode",
+]
+
+[[package]]
 name = "blaze-semver"
 version = "0.0.0"
 dependencies = [
@@ -957,6 +999,13 @@ dependencies = [
  "blaze-data",
  "blaze-own",
  "blaze-toml",
+]
+
+[[package]]
+name = "blaze-silicon"
+version = "0.0.0"
+dependencies = [
+ "blaze-hw-probe",
 ]
 
 [[package]]
@@ -1076,6 +1125,7 @@ dependencies = [
  "blaze-report",
  "blaze-rng",
  "blaze-roots",
+ "blaze-search",
  "blaze-semver",
  "blaze-sha1",
  "blaze-sha256",
@@ -1944,6 +1994,10 @@ dependencies = [
 name = "gpu"
 version = "0.0.0"
 dependencies = [
+ "blaze-cir",
+ "blaze-hw-probe",
+ "blaze-own",
+ "blaze-silicon",
  "blaze-sim",
  "gpu-macros",
 ]

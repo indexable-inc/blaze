@@ -1,0 +1,180 @@
+//! Sandbox-safe `#![no_std]` unit tests for IEEE-754 FP16 conversion, fixed-capacity
+//! UTF-8 diagnostic messages, and `SiliconError` formatting.
+//!
+//! Live Metal GPU and Apple Neural Engine execution lives in host-level binaries
+//! (`silicon_bench`, `poc_2040_renderer --metal`), keeping unit tests hermetic under macOS
+//! test sandboxing.
+
+use core::fmt::Write as _;
+
+use blaze_hw_probe::ProbeError;
+
+use crate::error::{ERROR_MSG_CAP, ErrorMsg, SiliconError};
+use crate::fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
+
+#[test]
+fn fp16_exact_normals_and_zeros() {
+    let cases: &[(f32, u16)] = &[
+        (0.0, 0x0000),
+        (-0.0, 0x8000),
+        (1.0, 0x3C00),
+        (-1.0, 0xBC00),
+        (1.5, 0x3E00),
+        (2.5, 0x4100),
+        (4.0, 0x4400),
+        (-3.25, 0xC280),
+        (65_504.0, 0x7BFF),
+        (-65_504.0, 0xFBFF),
+    ];
+    for &(val, expected_bits) in cases {
+        let bits = f32_to_f16(val);
+        assert_eq!(bits, expected_bits, "f32_to_f16({val})");
+        let back = f16_to_f32(bits);
+        assert_eq!(back.to_bits(), val.to_bits(), "round-trip({val})");
+    }
+}
+
+#[test]
+fn fp16_subnormals_and_round_to_nearest_even() {
+    // Smallest positive subnormal: 2^-24.
+    let min_sub = f32::from_bits((127 - 24) << 23);
+    assert_eq!(f32_to_f16(min_sub), 0x0001);
+    assert_eq!(f16_to_f32(0x0001).to_bits(), min_sub.to_bits());
+    assert_eq!(f32_to_f16(-min_sub), 0x8001);
+    assert_eq!(f16_to_f32(0x8001).to_bits(), (-min_sub).to_bits());
+
+    // Largest subnormal: 1023 * 2^-24 (0x03FF), and smallest normal: 2^-14 (0x0400).
+    let max_sub = 1023.0 * min_sub;
+    assert_eq!(f32_to_f16(max_sub), 0x03FF);
+    assert_eq!(f16_to_f32(0x03FF).to_bits(), max_sub.to_bits());
+
+    let min_norm = f32::from_bits((127 - 14) << 23);
+    assert_eq!(f32_to_f16(min_norm), 0x0400);
+    assert_eq!(f16_to_f32(0x0400).to_bits(), min_norm.to_bits());
+
+    // Halfway between 0 and 2^-24 is 2^-25 -> ties to even (0x0000).
+    let half_min_sub = f32::from_bits((127 - 25) << 23);
+    assert_eq!(f32_to_f16(half_min_sub), 0x0000);
+    // Strictly greater than 2^-25 -> rounds up to 0x0001.
+    let above_half_min_sub = f32::from_bits(((127 - 25) << 23) | 1);
+    assert_eq!(f32_to_f16(above_half_min_sub), 0x0001);
+
+    // Normal ties-to-even around 1.0 (1 ULP in f16 at 1.0 is 2^-10, half ULP is 2^-11).
+    let half_ulp = f32::from_bits((127 - 11) << 23);
+    // 1.0 + 0.5 ULP -> even LSB (0x3C00) wins.
+    assert_eq!(f32_to_f16(1.0 + half_ulp), 0x3C00);
+    // 1.0 + 1.5 ULP -> odd LSB (0x3C01) rounds up to even (0x3C02).
+    assert_eq!(f32_to_f16(1.0 + 3.0 * half_ulp), 0x3C02);
+}
+
+#[test]
+fn fp16_overflow_inf_and_nan() {
+    assert_eq!(f32_to_f16(65_519.0), 0x7BFF);
+    assert_eq!(f32_to_f16(65_520.0), 0x7C00);
+    assert_eq!(f32_to_f16(-65_520.0), 0xFC00);
+    assert_eq!(f32_to_f16(1.0e20), 0x7C00);
+    assert_eq!(f32_to_f16(-1.0e20), 0xFC00);
+
+    assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
+    assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
+    assert_eq!(f16_to_f32(0x7C00), f32::INFINITY);
+    assert_eq!(f16_to_f32(0xFC00), f32::NEG_INFINITY);
+
+    let nan_bits = f32_to_f16(f32::NAN);
+    assert_eq!(nan_bits & 0x7C00, 0x7C00);
+    assert_ne!(nan_bits & 0x03FF, 0);
+    assert!(f16_to_f32(nan_bits).is_nan());
+}
+
+#[test]
+fn fp16_exhaustive_all_65536_bit_patterns() {
+    for bits in 0..=u16::MAX {
+        let exp = (bits >> 10) & 0x1F;
+        let mant = bits & 0x03FF;
+        let as_f32 = f16_to_f32(bits);
+        if exp == 31 && mant != 0 {
+            assert!(as_f32.is_nan(), "expected NaN for f16 bits 0x{bits:04X}");
+            let back = f32_to_f16(as_f32);
+            assert_eq!(back & 0x7C00, 0x7C00);
+            assert_ne!(back & 0x03FF, 0);
+        } else {
+            let back = f32_to_f16(as_f32);
+            assert_eq!(back, bits, "non-invertible f16 bits 0x{bits:04X} via {as_f32}");
+        }
+    }
+}
+
+#[test]
+fn fp16_slice_round_trip() {
+    let src = [0.0f32, -0.0, 1.0, 1.5, -3.25, 4.0, 65_504.0, f32::INFINITY];
+    let mut encoded = [0u16; 8];
+    let mut decoded = [0.0f32; 8];
+    f32_slice_to_f16(&src, &mut encoded);
+    f16_slice_to_f32(&encoded, &mut decoded);
+    for (orig, back) in src.iter().zip(decoded.iter()) {
+        assert_eq!(orig.to_bits(), back.to_bits());
+    }
+}
+
+#[test]
+fn error_msg_truncation_and_utf8_boundaries() {
+    let mut msg = ErrorMsg::new();
+    assert!(msg.is_empty());
+    assert_eq!(msg.len(), 0);
+
+    // Prefix 2 ASCII bytes, then push 200 4-byte UTF-8 emojis (800 bytes > 512).
+    // Capacity 512 -> 2 + 127 * 4 = 510 bytes (never splits the 128th emoji!).
+    msg.push_str("ok");
+    for _ in 0..200 {
+        msg.push_str("\u{1F525}");
+    }
+    assert_eq!(msg.len(), 510);
+    assert!(msg.len() <= ERROR_MSG_CAP);
+    assert!(msg.as_str().starts_with("ok\u{1F525}"));
+
+    // Formatting via `core::fmt::Write` and `ErrorMsg::from_fmt`.
+    let formatted = ErrorMsg::from_fmt(format_args!("code={} detail={}", 42, "msl fail"));
+    assert_eq!(formatted.as_str(), "code=42 detail=msl fail");
+
+    // Invalid UTF-8 bytes are replaced lossily without panicking.
+    let mut lossy = ErrorMsg::new();
+    lossy.push_bytes_lossy(&[b'A', 0xFF, b'B']);
+    assert_eq!(lossy.as_str(), "A?B");
+
+    lossy.clear();
+    assert!(lossy.is_empty());
+}
+
+#[test]
+fn silicon_error_display_covers_all_variants() {
+    let sample = ErrorMsg::from_str_trunc("detail-123");
+    let cases: &[(SiliconError, &str)] = &[
+        (SiliconError::UnsupportedPlatform(sample), "unsupported platform: detail-123"),
+        (SiliconError::MetalUnavailable(sample), "Metal unavailable: detail-123"),
+        (SiliconError::MetalBufferFailed(sample), "Metal buffer error: detail-123"),
+        (SiliconError::MetalCompileFailed(sample), "Metal compile error: detail-123"),
+        (SiliconError::MetalExecutionFailed(sample), "Metal execution failed: detail-123"),
+        (SiliconError::AneUnavailable(sample), "ANE unavailable: detail-123"),
+        (SiliconError::IoSurfaceFailed(sample), "IOSurface error: detail-123"),
+        (SiliconError::AneIoFailed(sample), "ANE staging I/O failed: detail-123"),
+        (SiliconError::AneCompileFailed(sample), "ANE compile failed: detail-123"),
+        (SiliconError::AneLoadFailed(sample), "ANE load failed: detail-123"),
+        (SiliconError::AneEvalFailed(sample), "ANE eval failed: detail-123"),
+        (
+            SiliconError::ProbeCalibrationFailed(sample),
+            "hardware probe calibration failed: detail-123",
+        ),
+        (SiliconError::InvalidArgument(sample), "invalid argument: detail-123"),
+    ];
+
+    for &(err, expected) in cases {
+        assert_eq!(err.message(), "detail-123");
+        let mut rendered = ErrorMsg::new();
+        write!(rendered, "{err}").expect("ErrorMsg write is infallible");
+        assert_eq!(rendered.as_str(), expected);
+    }
+
+    let from_probe: SiliconError = ProbeError::EmptyMeasurements.into();
+    assert!(matches!(from_probe, SiliconError::ProbeCalibrationFailed(_)));
+    assert!(from_probe.message().contains("no measurements"));
+}
