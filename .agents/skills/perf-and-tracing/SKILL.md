@@ -1,6 +1,6 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — write the most efficient code physically possible instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops — covering the speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon/hardware floor (kernel-bypass NIC rings `io_uring` `SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches, pre-registered zero-copy DMA/NVMe, HW SIMD/SME2/crypto, IPC, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs), plus proactively calling out when a workload benefits from custom/niche hardware (ConnectX RDMA NICs, SmartNICs/DPUs, NVMe-oF/ZNS, CXL, SME2/SVE2/GPU/FPGA offloads); a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
+description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — design zero-cost sans-IO cores so the exact same codebase hits the literal speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon floor (commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC, pre-registered zero-copy DMA/NVMe, HW SIMD/crypto, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs) instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops; explicitly call out which exact hot-path bottleneck (inline line-rate BLAKE3+FEC, `IXTP01` framing, hardware SFI/bounds, CAS lookup) wins on custom FPGA/SmartNIC or custom ASIC AND the concrete scale threshold where it pays off; a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
 ---
 
 # Performance and tracing
@@ -13,22 +13,45 @@ Anything slow is a P0 until a span names it, and anything large until the profil
 (bytes by allocator tag, each task's peak, the allocation samples); the trace comes before the fix.
 Whenever anything seems slower than it should be or you are unsure why work is taking long,
 immediately spin up a subagent to sample/trace it and fix the root cause from first principles
-rather than waiting blindly or accepting slowness. **Open your third eye — target the literal
-silicon & speed-of-light floor before tuning:** On any hardware you are given, always target the
-literal silicon & speed-of-light floor — write the most efficient code physically possible on that
-hardware, never defaulting to generic OS/cloud abstractions (TCP/HTTP/tarballs/kernel copies/scalar
-loops) when the hardware can do better. Once the trace shows where time or memory goes, STOP before
-micro-optimizing the existing hot path and compare the traced cost directly against the
-**speed-of-light floor** (minimum RTTs, custom 0-RTT UDP + FEC, overlapped prefetch, single-flight
-streaming, wire bytes) and the **silicon/hardware floor** (kernel-bypass NIC rings: `io_uring`
-`SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs / `BlueFlame` MMIO / 1-sided RDMA on lossy
-switches; pre-registered zero-copy DMA/NVMe; HW SIMD/SME2/SVE2/AVX-512 & HW crypto; IPC, L1/L2
-cache-line-dense SoA, zero stray syscalls/allocations). **Call out custom & niche hardware wins:**
-never silently design only for generic commodity boxes — whenever a workload could achieve a
-step-function win on custom or niche hardware (ConnectX `mlx5` Direct Verbs / RDMA NICs,
-SmartNICs/DPUs, NVMe-oF / ZNS, CXL memory, SME2/SVE2/GPU/FPGA offloads), explicitly call out that
-hardware path and its physical ceiling alongside the software design. Ask explicitly whether the
-underlying protocol, data model, or primitives are fundamentally wrong (`sota-first`): state
+rather than waiting blindly or accepting slowness. **Open your third eye — zero-cost abstractions at
+the literal silicon & speed-of-light floor across any hardware:** Never default to generic OS/cloud
+abstractions (TCP/HTTP/tarballs/kernel copies/scalar loops) or lowest-common-denominator wrappers
+when the hardware can do better. Design `#![blaze::sans_io]` cores with static zero-cost
+specialization (`using` capabilities, `<T>` strategy parameters, `comptime`, probed
+`MachineCaps`/`FsCaps` — zero vtables, zero heap, zero hidden copies) so the **exact same core
+code** runs at the literal silicon floor (`<= 10%` of hardware ceiling) on whatever hardware is
+present, scaling seamlessly down thin platform/driver seams across the full hardware ladder:
+commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs / `BlueFlame`
+MMIO / 1-sided RDMA on lossy switches -> ZNS / NVMe-oF / CXL memory / SME2/SVE2/AVX-512 / GPU /
+SmartNIC/DPU / FPGA / custom ASIC drivers (`hardware-floor-bstd`). Once the trace shows where time
+or memory goes, STOP before micro-optimizing the existing hot path and compare the traced cost
+directly against the **speed-of-light floor** (minimum RTTs, custom 0-RTT UDP + FEC, overlapped
+prefetch, single-flight streaming, wire bytes) and the **silicon/hardware floor** (kernel-bypass NIC
+rings, pre-registered zero-copy DMA/NVMe, HW SIMD/SME2/crypto, IPC, L1/L2 cache-line-dense SoA, zero
+stray syscalls/allocations). **Call out custom FPGA / SmartNIC / ASIC wins with exact bottleneck &
+concrete scale threshold:** never silently design only for generic commodity boxes, and never
+hand-wave "FPGA/ASIC" without naming BOTH the **exact hot-path bottleneck** AND the **concrete scale
+threshold** where custom silicon pays back its NRE + ops cost over software on commodity/ConnectX
+boxes: (1) **Niche off-the-shelf accelerators** (ConnectX `mlx5`/RDMA NICs, NVMe-oF/ZNS SSDs, CXL
+memory pools, Apple SME2/AMX/GPU) win immediately at **1–10+ nodes** whenever network RTT/PCIe
+copies, NVMe write amplification, or vector/matrix throughput bottleneck a single rack. (2)
+**SmartNIC / DPU / FPGA offload** (e.g. BlueField DPU or PCIe/bump-in-the-wire FPGA; ~$50K–$500K
+NRE, months to ship) pays off at **~100–1,000+ nodes** or **>= 100–400 Gbps/node sustained** when
+host CPUs still burn **>= 20–30% of cores or memory bandwidth** after software hits the silicon
+floor — specifically for **inline line-rate BLAKE3 + Reed-Solomon/RaptorQ FEC** (wire-speed hash
+verification & erasure coding before DMA), **`IXTP01` framing, pacing & zero-copy scatter-gather**,
+and **inline CAS index / Bloom / cuckoo lookup** serving cache hits directly from NIC HBM/NVMe-oF
+P2P DMA without waking host cores. (3) **Custom ASIC** (~$10M–$50M+ tape-out NRE, 18–36 month cycle)
+pays off ONLY at **hyperscale / multi-MW fleets (~10,000–100,000+ nodes, multi-Tbps aggregate
+CAS/fabric, or >= $50M–$100M+/yr recurring CPU/power/NIC burn on one frozen primitive)** —
+specifically for **hardware SFI / bounds & capability enforcement** (removing software SFI masking
+and shadow-stack checks for native multi-tenant execution at memory speed), **hardened
+multi-hundred-Gbps/Tbps BLAKE3 + FEC + `IXTP01` fabric/NIC silicon** (<10W/port, sub-microsecond
+cut-through), or a **content-addressed CAS storage/CXL controller** performing inline dedup, Merkle
+verification, and direct RDMA serving at full media bandwidth. Whenever calling out custom hardware,
+always quote the measured software floor (`GB/s/core`, `ns/op/core`, `% CPU`), the exact remaining
+hardware-bound bottleneck, the winning tier, and the payback scale threshold. Ask explicitly whether
+the underlying protocol, data model, or primitives are fundamentally wrong (`sota-first`): state
 specifically what clean-slate design hits a fundamentally lower floor — across lint/checker
 primitives, incremental caching/indexing vs brute-force scans, network/CAS protocols (custom 0-RTT
 UDP + FEC, kernel-bypass NIC rings, Bloom/batch deltas, speculative multi-source racing, zero-copy
