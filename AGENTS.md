@@ -21,6 +21,9 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   lints — delete old paths in 1 whole-port. Never pause: note tradeoffs, parallel subagents fix ALL
   SOTA gaps, verify & merge (stop only on irreversible/security/billing). 5-Whys -> highest rung
   (**lang/`inline for`/`bstd` -> proof type -> lint -> rule**); show `Effort`/`Impact` bars.
+- **Bootstrap hops only (never architecture):** For one-time bootstrap/release hops (slow stage-0,
+  publishing a built local release, faster-host cross-compile, seeding an empty cache), take the
+  fastest clean shortcut — NEVER in arch, protocols, types, soundness, or design (`62. sota-first`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
   cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
