@@ -55,6 +55,249 @@ impl TokenSpan {
     }
 }
 
+/// Returns true if `pos` (`0 < pos < bytes.len()`) is an intra-word CamelCase, PascalCase,
+/// digit-to-uppercase, or acronym boundary (`foo|Bar`, `v2|Api`, `HTTP|Server`).
+#[inline(always)]
+pub fn is_camel_boundary(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 || pos >= bytes.len() {
+        return false;
+    }
+    let prev = bytes[pos - 1];
+    let curr = bytes[pos];
+    if (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase() {
+        return true;
+    }
+    prev.is_ascii_uppercase()
+        && curr.is_ascii_uppercase()
+        && pos + 1 < bytes.len()
+        && bytes[pos + 1].is_ascii_lowercase()
+}
+
+/// Returns true if `pos` is an identifier token start boundary in `bytes`:
+/// start of slice, preceded by a non-alphanumeric separator (`_`, `-`, `/`, space, ...),
+/// or at a CamelCase / PascalCase / acronym transition (`This|Is|Cool`, `HTTP|Server`, `v2|Api`).
+#[inline(always)]
+pub fn is_token_start_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !is_word_byte(bytes[pos - 1]) || is_camel_boundary(bytes, pos)
+}
+
+/// Returns true if `end` is an identifier token end boundary in `bytes`:
+/// end of slice, followed by a non-alphanumeric separator (`_`, `-`, `/`, space, ...),
+/// or at a CamelCase / PascalCase / acronym transition (`This|Is|Cool`, `HTTP|Server`, `v2|Api`).
+#[inline(always)]
+pub fn is_token_end_boundary(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len() || !is_word_byte(bytes[end]) || is_camel_boundary(bytes, end)
+}
+
+/// Returns true if `raw` is an ASCII compound identifier spanning >= 2 identifier tokens
+/// using only alphanumeric characters, `_`, or `-` (e.g. `ThisIsCool`, `thisIsCool`,
+/// `this_is_cool`, `THIS_IS_COOL`, `this-is-cool`, `HTTPServer`, `v2Api`).
+/// Excludes dotted filenames (`story.mjs`), paths (`src/main`), and operators (`std::io`, `+++`).
+#[inline]
+pub fn is_compound_identifier(raw: &[u8]) -> bool {
+    if !raw.is_ascii() || raw.len() < 2 {
+        return false;
+    }
+    for &b in raw {
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return false;
+        }
+    }
+    let mut iter = TokenIter::new(raw);
+    iter.next().is_some() && iter.next().is_some()
+}
+
+/// Maximum identifier tokens matched in a single contiguous phrase / compound sequence.
+const MAX_SEQ_TOKENS: usize = 16;
+
+/// Maximum separator bytes permitted between adjacent tokens in a phrase / compound match
+/// (covers `""` in `ThisIsCool`, `"_"` in `this_is_cool`, `"-"` in `this-is-cool`, `" "` /
+/// `"  "` in prose, `"::"`, `", "`, `"/"`, `"."`, while blocking cross-statement / multi-line gaps).
+const MAX_PHRASE_SEP_BYTES: usize = 4;
+
+#[inline(always)]
+const fn is_phrase_sep_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'_' | b'-' | b'.' | b'/' | b':' | b',')
+}
+
+/// Returns the next identifier token starting at or after `cur` provided every intervening byte
+/// is an allowed phrase/identifier separator (`<= MAX_PHRASE_SEP_BYTES`).
+#[inline]
+fn next_adjacent_token(bytes: &[u8], cur: usize) -> Option<TokenSpan> {
+    let n = bytes.len();
+    let mut pos = cur;
+    let sep_limit = cur.saturating_add(MAX_PHRASE_SEP_BYTES).min(n);
+    while pos < n && !is_word_byte(bytes[pos]) {
+        if pos >= sep_limit || !is_phrase_sep_byte(bytes[pos]) {
+            return None;
+        }
+        pos += 1;
+    }
+    if pos >= n {
+        return None;
+    }
+    let start = pos;
+    pos += 1;
+    while pos < n && is_word_byte(bytes[pos]) {
+        if is_camel_boundary(bytes, pos) {
+            break;
+        }
+        pos += 1;
+    }
+    Some(TokenSpan { start, end: pos })
+}
+
+/// Returns the immediately preceding identifier token ending at or before `cur` provided every
+/// intervening byte is an allowed phrase/identifier separator (`<= MAX_PHRASE_SEP_BYTES`).
+#[inline]
+fn prev_adjacent_token(bytes: &[u8], cur: usize) -> Option<TokenSpan> {
+    let mut pos = cur;
+    let sep_min = cur.saturating_sub(MAX_PHRASE_SEP_BYTES);
+    while pos > 0 && !is_word_byte(bytes[pos - 1]) {
+        if pos <= sep_min || !is_phrase_sep_byte(bytes[pos - 1]) {
+            return None;
+        }
+        pos -= 1;
+    }
+    if pos == 0 {
+        return None;
+    }
+    let end = pos;
+    pos -= 1;
+    while pos > 0 && is_word_byte(bytes[pos - 1]) && !is_camel_boundary(bytes, pos) {
+        pos -= 1;
+    }
+    Some(TokenSpan { start: pos, end })
+}
+
+/// Finds the first contiguous identifier-token sequence in `haystack` (starting at byte offset
+/// `>= start_at`) matching every identifier token of `query_bytes` (case-insensitively).
+///
+/// Anchored via SIMD `blaze_memchr::memchr2` on the rarest byte of the longest/rarest query token
+/// so non-matching buffers reject at memory bandwidth with zero heap allocations.
+///
+/// Matches across all identifier conventions:
+/// `"this is cool"`, `ThisIsCool`, `thisIsCool`, `this_is_cool`, `THIS_IS_COOL`, `this-is-cool`.
+pub fn find_token_sequence_span_from(
+    haystack: &[u8],
+    start_at: usize,
+    query_bytes: &[u8],
+) -> Option<TokenSpan> {
+    if start_at >= haystack.len() || query_bytes.is_empty() {
+        return None;
+    }
+
+    let mut q_toks: [&[u8]; MAX_SEQ_TOKENS] = [&[]; MAX_SEQ_TOKENS];
+    let mut tok_count = 0usize;
+    for sp in TokenIter::new(query_bytes) {
+        if tok_count >= MAX_SEQ_TOKENS {
+            break;
+        }
+        q_toks[tok_count] = sp.slice(query_bytes);
+        tok_count += 1;
+    }
+    if tok_count < 2 {
+        return None;
+    }
+
+    // Pick the strongest SIMD anchor token (longest + rarest byte) so we skip 99.9%+ of bytes!
+    let mut anchor_ti = 0usize;
+    let mut best_score = 0u32;
+    for (ti, tok) in q_toks[..tok_count].iter().enumerate() {
+        let bi = pick_rarest_byte_index(tok);
+        let r = byte_rarity(tok[bi]) as u32;
+        let score = (tok.len().min(16) as u32) * 32 + r;
+        if score > best_score {
+            best_score = score;
+            anchor_ti = ti;
+        }
+    }
+
+    let anchor_tok = q_toks[anchor_ti];
+    let anchor_len = anchor_tok.len();
+    let anchor_byte_idx = pick_rarest_byte_index(anchor_tok);
+    let anchor_lo = fold_ascii(anchor_tok[anchor_byte_idx]);
+    let anchor_hi = if anchor_lo.is_ascii_lowercase() { anchor_lo - 32 } else { anchor_lo };
+    let same_case = anchor_lo == anchor_hi;
+
+    let mut min_prefix_len = 0usize;
+    for tok in q_toks[..anchor_ti].iter() {
+        min_prefix_len += tok.len();
+    }
+    let mut min_suffix_len = 0usize;
+    for tok in q_toks[anchor_ti + 1..tok_count].iter() {
+        min_suffix_len += tok.len();
+    }
+    if haystack.len() < start_at + min_prefix_len + anchor_len + min_suffix_len {
+        return None;
+    }
+
+    let mut search_from = start_at + min_prefix_len + anchor_byte_idx;
+    let max_anchor_pos = haystack.len() - min_suffix_len - (anchor_len - anchor_byte_idx);
+
+    while search_from <= max_anchor_pos {
+        let slice = &haystack[search_from..=max_anchor_pos];
+        let rel = if same_case {
+            blaze_memchr::memchr(anchor_lo, slice)
+        } else {
+            blaze_memchr::memchr2(anchor_lo, anchor_hi, slice)
+        };
+        let rel_pos = rel?;
+        let anchor_pos = search_from + rel_pos;
+        let cand_start = anchor_pos - anchor_byte_idx;
+        let cand_end = cand_start + anchor_len;
+
+        if haystack[cand_start..cand_end].eq_ignore_ascii_case(anchor_tok)
+            && is_token_start_boundary(haystack, cand_start)
+            && is_token_end_boundary(haystack, cand_end)
+        {
+            // Verify preceding tokens backwards from `cand_start`.
+            let mut seq_start = cand_start;
+            let mut matched = true;
+            for ti in (0..anchor_ti).rev() {
+                match prev_adjacent_token(haystack, seq_start) {
+                    Some(prev_sp) if prev_sp.slice(haystack).eq_ignore_ascii_case(q_toks[ti]) => {
+                        seq_start = prev_sp.start;
+                    }
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+
+            if matched && seq_start >= start_at {
+                // Verify following tokens forwards from `cand_end`.
+                let mut seq_end = cand_end;
+                for &q_tok in q_toks[anchor_ti + 1..tok_count].iter() {
+                    match next_adjacent_token(haystack, seq_end) {
+                        Some(next_sp) if next_sp.slice(haystack).eq_ignore_ascii_case(q_tok) => {
+                            seq_end = next_sp.end;
+                        }
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    return Some(TokenSpan { start: seq_start, end: seq_end });
+                }
+            }
+        }
+
+        search_from = anchor_pos + 1;
+    }
+
+    None
+}
+
+/// Convenience wrapper for [`find_token_sequence_span_from`] starting at byte offset 0.
+#[inline]
+pub fn find_token_sequence_span(haystack: &[u8], query_bytes: &[u8]) -> Option<TokenSpan> {
+    find_token_sequence_span_from(haystack, 0, query_bytes)
+}
+
 /// Iterator yielding identifier-aware tokens from `bytes`:
 /// splits on non-alphanumeric separators (`/`, `-`, `_`, `.`, space, punctuation)
 /// AND camelCase / PascalCase / acronym boundaries (`instaStory` -> `insta`, `Story`;
@@ -87,18 +330,7 @@ impl<'a> Iterator for TokenIter<'a> {
         let start = self.pos;
         self.pos += 1;
         while self.pos < n && is_word_byte(b[self.pos]) {
-            let prev = b[self.pos - 1];
-            let curr = b[self.pos];
-            // Split `fooBar` -> `foo` | `Bar`, `v2Bar` -> `v2` | `Bar`.
-            if (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase() {
-                break;
-            }
-            // Split `HTTPServer` -> `HTTP` | `Server` when uppercase is followed by lowercase.
-            if prev.is_ascii_uppercase()
-                && curr.is_ascii_uppercase()
-                && self.pos + 1 < n
-                && b[self.pos + 1].is_ascii_lowercase()
-            {
+            if is_camel_boundary(b, self.pos) {
                 break;
             }
             self.pos += 1;
@@ -279,14 +511,14 @@ pub fn match_name_term_cased(
         }
     }
 
-    // 3. Also check multi-token substring across separators (e.g., query `insta-story` or `instastory`).
+    // 3. Also check multi-token substring across separators (e.g., query `insta-story` or `instastory`)
+    //    AND cross-style compound identifiers (`ThisIsCool` <-> `this_is_cool` <-> `THIS_IS_COOL` <-> `this-is-cool`).
     if best.kind < MatchKind::ExactToken && term.len() >= 2 {
         if let Some(pos) = find_sub(name_bytes, term) {
             let cov = (term.len() as f32 / name_bytes.len().max(1) as f32).min(1.0);
-            // Check if bounded on both sides by start/end or non-word char.
-            let left_ok = pos == 0 || !is_word_byte(name_bytes[pos - 1]);
+            let left_ok = is_token_start_boundary(name_bytes, pos);
             let right_end = pos + term.len();
-            let right_ok = right_end == name_bytes.len() || !is_word_byte(name_bytes[right_end]);
+            let right_ok = is_token_end_boundary(name_bytes, right_end);
             let kind = if left_ok && right_ok {
                 MatchKind::ExactToken
             } else if left_ok {
@@ -296,6 +528,21 @@ pub fn match_name_term_cased(
             };
             if kind > best.kind || (kind == best.kind && cov > best.coverage) {
                 best = TokenMatch { kind, coverage: cov };
+            }
+        }
+        if !case_sensitive && is_compound_identifier(term) {
+            if let Some(span) = find_token_sequence_span(name_bytes, term) {
+                let covers_whole =
+                    (span.start == 0 && span.end == name_bytes.len()) || (span.start == 0 && span.end == stem.len());
+                let kind = if covers_whole {
+                    MatchKind::ExactName
+                } else {
+                    MatchKind::ExactToken
+                };
+                let cov = (span.len() as f32 / stem.len().max(1) as f32).min(1.0);
+                if kind > best.kind || (kind == best.kind && cov > best.coverage) {
+                    best = TokenMatch { kind, coverage: cov };
+                }
             }
         }
     }

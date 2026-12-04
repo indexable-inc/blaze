@@ -25,8 +25,9 @@ use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::normalize::for_each_token;
 
 use crate::ignore::FileClass;
-use crate::query::{MAX_TERMS, Query};
+use crate::query::{MAX_TERMS, Query, QueryTerm};
 use crate::simd_scan::is_likely_binary;
+use crate::tokenize::TokenIter;
 
 /// File magic for `bfind` persistent trigram + directory index.
 pub const INDEX_MAGIC: [u8; 4] = *b"BFX1";
@@ -556,21 +557,52 @@ pub fn extract_term_trigrams<'a>(
     alloc: SharedAlloc<'a>,
 ) -> OwnVec<u32, SharedAlloc<'a>> {
     let mut out = OwnVec::new_in(alloc);
-    if term_lower.len() < 3 {
+    push_slice_trigrams(term_lower, &mut out);
+    out
+}
+
+/// Extracts recall-safe packed `u32` trigrams for a [`QueryTerm`].
+///
+/// For case-insensitive compound identifiers (`ThisIsCool`, `this_is_cool`, `THIS_IS_COOL`,
+/// `this-is-cool`), extracts trigrams per identifier sub-token (`this` -> `thi`,`his`;
+/// `cool` -> `coo`,`ool`) instead of across CamelCase/separator boundaries so the intersection
+/// is a guaranteed 100% superset across ALL naming conventions!
+pub fn extract_query_term_trigrams<'a>(
+    term: &QueryTerm<'_>,
+    case_sensitive: bool,
+    alloc: SharedAlloc<'a>,
+) -> OwnVec<u32, SharedAlloc<'a>> {
+    let mut out = OwnVec::new_in(alloc);
+    if !case_sensitive && term.is_compound_ident {
+        let raw = term.bytes_raw();
+        for sp in TokenIter::new(raw) {
+            push_slice_trigrams(sp.slice(raw), &mut out);
+        }
         return out;
     }
-    for win in term_lower.windows(3) {
+    push_slice_trigrams(term.bytes_lower(), &mut out);
+    out
+}
+
+fn push_slice_trigrams(bytes: &[u8], out: &mut OwnVec<u32, SharedAlloc<'_>>) {
+    if bytes.len() < 3 {
+        return;
+    }
+    for win in bytes.windows(3) {
         let s0 = BYTE_TO_SYM[win[0] as usize];
         let s1 = BYTE_TO_SYM[win[1] as usize];
         let s2 = BYTE_TO_SYM[win[2] as usize];
         if s0 < SYM_NONE && s1 < SYM_NONE && s2 < SYM_NONE {
-            let packed = pack_trigram(SYM_TO_BYTE[s0 as usize], SYM_TO_BYTE[s1 as usize], SYM_TO_BYTE[s2 as usize]);
+            let packed = pack_trigram(
+                SYM_TO_BYTE[s0 as usize],
+                SYM_TO_BYTE[s1 as usize],
+                SYM_TO_BYTE[s2 as usize],
+            );
             if !out.iter().any(|&existing| existing == packed) {
                 let _ = out.try_push(packed);
             }
         }
     }
-    out
 }
 
 // ============================================================================
@@ -1214,7 +1246,7 @@ pub fn collect_query_posting_chunks<'a>(
     }
     let term_count = query.terms.len().min(MAX_TERMS);
     for term in query.terms.iter().take(term_count) {
-        let trigrams = extract_term_trigrams(term.bytes_lower(), alloc);
+        let trigrams = extract_query_term_trigrams(term, query.case_sensitive, alloc);
         for &tri in trigrams.iter() {
             if let Some((off, len)) = view.lookup_trigram_posting_span(tri) {
                 if len == 0 {
@@ -1332,7 +1364,7 @@ pub fn query_candidates_with_verified<'a>(
             clause_sig.as_mut_slice()[cid] = true;
         }
 
-        let trigrams = extract_term_trigrams(term.bytes_lower(), alloc);
+        let trigrams = extract_query_term_trigrams(term, query.case_sensitive, alloc);
         if trigrams.is_empty() {
             term_df_upper[ti] = view.header.total_files_indexed;
             // Short stopwords (`"an"`, `"of"`, `"to"`) must not force a 500k full scan when
@@ -1500,8 +1532,10 @@ pub fn query_candidates_with_verified<'a>(
         if let ClauseSet::List(list) = set {
             if !list.is_empty() {
                 let is_sig = clause_sig[cid] || !has_significant;
-                // Skip pure stopword-only clauses when budget-capped and significant clauses exist.
-                if !is_sig && has_significant && max_candidates < usize::MAX {
+                // Skip pure stopword-only clauses when budget-capped and significant clauses exist,
+                // EXCEPT when a quoted phrase is active (e.g. `"this is cool"`) so finite phrase
+                // stopword posting lists (`this`) still prioritize multi-term phrase candidates!
+                if !is_sig && has_significant && max_candidates < usize::MAX && query.phrases.is_empty() {
                     continue;
                 }
                 if is_sig {
