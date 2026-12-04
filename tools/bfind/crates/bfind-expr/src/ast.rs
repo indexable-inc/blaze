@@ -299,6 +299,63 @@ impl<'a> QueryExpr<'a> {
         Self::Field { field, inner: OwnBox::new_in(inner, alloc) }
     }
 
+    /// Deep-clones this AST into `alloc`.
+    pub fn clone_in(&self, alloc: SharedAlloc<'a>) -> Self {
+        match self {
+            Self::And(items) => {
+                let mut out = OwnVec::new_in(alloc);
+                let _ = out.try_reserve(items.len());
+                for item in items.iter() {
+                    let _ = out.try_push(item.clone_in(alloc));
+                }
+                Self::And(out)
+            }
+            Self::Or(items) => {
+                let mut out = OwnVec::new_in(alloc);
+                let _ = out.try_reserve(items.len());
+                for item in items.iter() {
+                    let _ = out.try_push(item.clone_in(alloc));
+                }
+                Self::Or(out)
+            }
+            Self::Not(inner) => Self::Not(OwnBox::new_in(inner.clone_in(alloc), alloc)),
+            Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost } => {
+                Self::Term {
+                    raw: string_from_str(raw.as_str(), alloc),
+                    lower: string_from_str(lower.as_str(), alloc),
+                    anchor_idx: *anchor_idx,
+                    anchor_lo: *anchor_lo,
+                    anchor_hi: *anchor_hi,
+                    fuzzy_max_dist: *fuzzy_max_dist,
+                    boost: *boost,
+                }
+            }
+            Self::Phrase { words, raw_lower, max_slop, boost } => {
+                let mut w_out = OwnVec::new_in(alloc);
+                let _ = w_out.try_reserve(words.len());
+                for w in words.iter() {
+                    let _ = w_out.try_push(string_from_str(w.as_str(), alloc));
+                }
+                Self::Phrase {
+                    words: w_out,
+                    raw_lower: string_from_str(raw_lower.as_str(), alloc),
+                    max_slop: *max_slop,
+                    boost: *boost,
+                }
+            }
+            Self::Regex { pattern, case_insensitive } => Self::Regex {
+                pattern: string_from_str(pattern.as_str(), alloc),
+                case_insensitive: *case_insensitive,
+            },
+            Self::Field { field, inner } => Self::Field {
+                field: *field,
+                inner: OwnBox::new_in(inner.clone_in(alloc), alloc),
+            },
+            Self::Range(rf) => Self::Range(*rf),
+            Self::SimilarTo { path } => Self::SimilarTo { path: string_from_str(path.as_str(), alloc) },
+        }
+    }
+
     /// Multiplies the ranking boost of every [`QueryExpr::Term`] and [`QueryExpr::Phrase`] inside `self`.
     pub fn scale_boost(&mut self, factor: f32) {
         match self {

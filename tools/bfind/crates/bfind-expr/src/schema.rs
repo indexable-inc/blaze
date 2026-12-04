@@ -309,6 +309,21 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
         Ok(())
     })?;
 
+    // Conjoin every top-level predicate (`must`, `should`, `must_not`, `ext`, `path`, `size`, ...)
+    // onto each RRF branch so mandatory exclusions and filters apply identically across all branches.
+    if !branches.is_empty() && !clauses.is_empty() {
+        for branch in branches.as_mut_slice().iter_mut() {
+            let mut combined = OwnVec::new_in(alloc);
+            let _ = combined.try_reserve(1 + clauses.len());
+            let orig = core::mem::replace(&mut branch.expr, QueryExpr::And(OwnVec::new_in(alloc)));
+            let _ = combined.try_push(orig);
+            for clause in clauses.iter() {
+                let _ = combined.try_push(clause.clone_in(alloc));
+            }
+            branch.expr = QueryExpr::and(combined, alloc);
+        }
+    }
+
     if !branch_or_exprs.is_empty() {
         let _ = clauses.try_push(QueryExpr::or(branch_or_exprs, alloc));
     }

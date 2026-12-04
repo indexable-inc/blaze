@@ -215,14 +215,47 @@ pub fn default_project_bucket(rel_path: &str) -> &str {
 ///
 /// `allow_fuzzy`: if true, permits ordered subsequence match when term >= 3 bytes.
 pub fn match_name_term(name: &str, term_lower: &[u8], allow_fuzzy: bool) -> TokenMatch {
-    if term_lower.is_empty() || name.is_empty() {
+    match_name_term_cased(name, term_lower, false, allow_fuzzy)
+}
+
+/// Matches `term` against a single path segment / basename with boundary awareness, honoring
+/// `case_sensitive` when requested.
+pub fn match_name_term_cased(
+    name: &str,
+    term: &[u8],
+    case_sensitive: bool,
+    allow_fuzzy: bool,
+) -> TokenMatch {
+    if term.is_empty() || name.is_empty() {
         return TokenMatch::NONE;
     }
     let name_bytes = name.as_bytes();
     let stem = basename_stem(name).as_bytes();
 
+    let eq = |a: &[u8], b: &[u8]| -> bool {
+        if case_sensitive { a == b } else { eq_ignore_ascii_case(a, b) }
+    };
+    let starts_with = |hay: &[u8], prefix: &[u8]| -> bool {
+        if case_sensitive {
+            hay.starts_with(prefix)
+        } else {
+            starts_with_ignore_ascii_case(hay, prefix)
+        }
+    };
+    let find_sub = |hay: &[u8], needle: &[u8]| -> Option<usize> {
+        if case_sensitive {
+            if needle.is_empty() {
+                Some(0)
+            } else {
+                hay.windows(needle.len()).position(|w| w == needle)
+            }
+        } else {
+            find_ignore_ascii_case(hay, needle)
+        }
+    };
+
     // 1. Exact whole name or stem match (e.g., `story` matching `story.mjs`, `insta-story` == `insta-story`).
-    if eq_ignore_ascii_case(name_bytes, term_lower) || eq_ignore_ascii_case(stem, term_lower) {
+    if eq(name_bytes, term) || eq(stem, term) {
         return TokenMatch { kind: MatchKind::ExactName, coverage: 1.0 };
     }
 
@@ -230,16 +263,16 @@ pub fn match_name_term(name: &str, term_lower: &[u8], allow_fuzzy: bool) -> Toke
     let mut best = TokenMatch::NONE;
     for tok in TokenIter::new(name_bytes) {
         let slice = tok.slice(name_bytes);
-        if eq_ignore_ascii_case(slice, term_lower) {
+        if eq(slice, term) {
             return TokenMatch { kind: MatchKind::ExactToken, coverage: 1.0 };
         }
-        if slice.len() > term_lower.len() && starts_with_ignore_ascii_case(slice, term_lower) {
-            let cov = term_lower.len() as f32 / slice.len() as f32;
+        if slice.len() > term.len() && starts_with(slice, term) {
+            let cov = term.len() as f32 / slice.len() as f32;
             if best.kind < MatchKind::PrefixToken || (best.kind == MatchKind::PrefixToken && cov > best.coverage) {
                 best = TokenMatch { kind: MatchKind::PrefixToken, coverage: cov };
             }
-        } else if slice.len() > term_lower.len() && contains_ignore_ascii_case(slice, term_lower) {
-            let cov = term_lower.len() as f32 / slice.len() as f32;
+        } else if slice.len() > term.len() && find_sub(slice, term).is_some() {
+            let cov = term.len() as f32 / slice.len() as f32;
             if best.kind < MatchKind::Substring || (best.kind == MatchKind::Substring && cov > best.coverage) {
                 best = TokenMatch { kind: MatchKind::Substring, coverage: cov };
             }
@@ -247,12 +280,12 @@ pub fn match_name_term(name: &str, term_lower: &[u8], allow_fuzzy: bool) -> Toke
     }
 
     // 3. Also check multi-token substring across separators (e.g., query `insta-story` or `instastory`).
-    if best.kind < MatchKind::ExactToken && term_lower.len() >= 2 && contains_ignore_ascii_case(name_bytes, term_lower) {
-        let cov = (term_lower.len() as f32 / name_bytes.len().max(1) as f32).min(1.0);
-        // Check if bounded on both sides by start/end or non-word char.
-        if let Some(pos) = find_ignore_ascii_case(name_bytes, term_lower) {
+    if best.kind < MatchKind::ExactToken && term.len() >= 2 {
+        if let Some(pos) = find_sub(name_bytes, term) {
+            let cov = (term.len() as f32 / name_bytes.len().max(1) as f32).min(1.0);
+            // Check if bounded on both sides by start/end or non-word char.
             let left_ok = pos == 0 || !is_word_byte(name_bytes[pos - 1]);
-            let right_end = pos + term_lower.len();
+            let right_end = pos + term.len();
             let right_ok = right_end == name_bytes.len() || !is_word_byte(name_bytes[right_end]);
             let kind = if left_ok && right_ok {
                 MatchKind::ExactToken
@@ -268,8 +301,8 @@ pub fn match_name_term(name: &str, term_lower: &[u8], allow_fuzzy: bool) -> Toke
     }
 
     // 4. Optional fuzzy ordered subsequence match (only if nothing stronger matched and term >= 3).
-    if !best.is_hit() && allow_fuzzy && term_lower.len() >= 3 {
-        if let Some(cov) = subsequence_coverage(name_bytes, term_lower) {
+    if !best.is_hit() && allow_fuzzy && term.len() >= 3 {
+        if let Some(cov) = subsequence_coverage_cased(name_bytes, term, case_sensitive) {
             best = TokenMatch { kind: MatchKind::Subsequence, coverage: cov };
         }
     }
@@ -293,23 +326,24 @@ pub fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool 
     find_ignore_ascii_case(haystack, needle_lower).is_some()
 }
 
-/// Checks if `needle_lower` is an ordered subsequence of `haystack` with compact span.
+/// Checks if `needle` is an ordered subsequence of `haystack` with compact span.
 /// Returns coverage in `(0.0, 1.0]` if matched and reasonably compact (span <= 3 * needle_len + 4).
-fn subsequence_coverage(haystack: &[u8], needle_lower: &[u8]) -> Option<f32> {
+fn subsequence_coverage_cased(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> Option<f32> {
     let mut ni = 0usize;
     let mut first_pos = 0usize;
     let mut last_pos = 0usize;
     for (hi, &hb) in haystack.iter().enumerate() {
-        if fold_ascii(hb) == needle_lower[ni] {
+        let matched = if case_sensitive { hb == needle[ni] } else { fold_ascii(hb) == needle[ni] };
+        if matched {
             if ni == 0 {
                 first_pos = hi;
             }
             last_pos = hi;
             ni += 1;
-            if ni == needle_lower.len() {
+            if ni == needle.len() {
                 let span = last_pos - first_pos + 1;
-                if span <= needle_lower.len() * 3 + 4 {
-                    return Some(needle_lower.len() as f32 / span as f32);
+                if span <= needle.len() * 3 + 4 {
+                    return Some((needle.len() as f32 / span as f32).min(1.0));
                 }
                 return None;
             }

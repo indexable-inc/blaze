@@ -1062,19 +1062,63 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
     assert!(eval_query_on_doc(&cq_pdf, &ctx_pdf));
 }
 
+fn make_test_png_rgb<'a>(width: u32, height: u32, r: u8, g: u8, b: u8, alloc: SharedAlloc<'a>) -> OwnVec<u8, SharedAlloc<'a>> {
+    let mut out = OwnVec::new_in(alloc);
+    let _ = out.try_extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let push_chunk = |dst: &mut OwnVec<u8, SharedAlloc<'a>>, ctype: &[u8; 4], data: &[u8]| {
+        let _ = dst.try_extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let _ = dst.try_extend_from_slice(ctype);
+        let _ = dst.try_extend_from_slice(data);
+        let _ = dst.try_extend_from_slice(&[0u8; 4]); // CRC placeholder (not checked by decoder)
+    };
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
+
+    let mut raw = OwnVec::new_in(alloc);
+    for y in 0..height {
+        let _ = raw.try_push(0); // Filter: None
+        for x in 0..width {
+            let _ = raw.try_push(r.wrapping_add((x * 17) as u8));
+            let _ = raw.try_push(g.wrapping_add((y * 29) as u8));
+            let _ = raw.try_push(b.wrapping_add(((x + y) * 11) as u8));
+        }
+    }
+    let mut zlib = OwnVec::new_in(alloc);
+    let _ = zlib.try_extend_from_slice(&[0x78, 0x01, 0x01]);
+    let len = raw.len() as u16;
+    let nlen = !len;
+    let _ = zlib.try_extend_from_slice(&len.to_le_bytes());
+    let _ = zlib.try_extend_from_slice(&nlen.to_le_bytes());
+    let _ = zlib.try_extend_from_slice(raw.as_slice());
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &byte in raw.iter() {
+        s1 = (s1 + (byte as u32)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    let _ = zlib.try_extend_from_slice(&adler.to_be_bytes());
+    push_chunk(&mut out, b"IDAT", zlib.as_slice());
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 #[test]
 fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
     let alloc = test_alloc();
 
-    // 1. Perceptual visual descriptor + GPU `cosine_similarity_64` dispatch!
-    let mut img_a = [0u8; 256];
-    let mut img_b = [0u8; 256];
-    for i in 0..256 {
-        img_a[i] = ((i * 7 + 13) & 0xff) as u8;
-        img_b[i] = ((i * 53 + 211) & 0xff) as u8;
-    }
-    let desc_a = extract_visual_descriptor(&img_a, alloc).expect("desc a");
-    let desc_b = extract_visual_descriptor(&img_b, alloc).expect("desc b");
+    // 1. Unsupported non-PNG bytes must return None (never fabricate synthetic pixel data!).
+    assert!(extract_visual_descriptor(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1], alloc).is_none());
+
+    // Real 8-bit RGB PNG perceptual visual descriptor + GPU `cosine_similarity_64` dispatch!
+    let img_a = make_test_png_rgb(8, 8, 220, 40, 20, alloc);
+    let img_b = make_test_png_rgb(8, 8, 10, 40, 230, alloc);
+    let desc_a = extract_visual_descriptor(img_a.as_slice(), alloc).expect("desc a");
+    let desc_b = extract_visual_descriptor(img_b.as_slice(), alloc).expect("desc b");
     let scores = rank_similar_via_gpu(&desc_a, &[desc_a, desc_b], alloc).expect("gpu cosine dispatch");
     assert_eq!(scores.len(), 2);
     assert!(scores[0] > 0.999, "self-similarity must be ~1.0, got {}", scores[0]);
@@ -1822,4 +1866,112 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
         }
         other => panic!("expected normal Run for `bfind vote /tmp`, got {other:?}"),
     }
+}
+
+#[test]
+fn codex_review_regressions_fuzzy_case_filter_author_termless() {
+    let alloc = test_alloc();
+
+    // 1. Case-sensitive path scoring: `--case-sensitive Foo` must NOT match `foo.txt`, MUST match `Foo.txt`.
+    let q_cs = Query::parse("Foo", true, alloc);
+    assert!(!score_path_against_query("dir/foo.txt", &q_cs, false).any_hit());
+    assert!(score_path_against_query("dir/Foo.txt", &q_cs, false).any_hit());
+
+    // 2. Filter-only queries (`ext:rs`, `path:src`) mark strict & termless match eligibility.
+    let cq_ext = CompiledQuery::from_cli_str("ext:rs", false, &[], alloc).expect("ext:rs");
+    assert!(cq_ext.allows_termless_match);
+    assert!(cq_ext.strict_boolean);
+    let cq_path = CompiledQuery::from_cli_str("path:src", false, &[], alloc).expect("path:src");
+    assert!(cq_path.allows_termless_match);
+    assert!(cq_path.strict_boolean);
+
+    // 3. Negative-only OR branch (`foo OR NOT bar`) marks `has_termless_branch = true`;
+    //    `foo AND NOT bar` keeps `has_termless_branch = false`.
+    let cq_or_not = CompiledQuery::from_cli_str("foo OR NOT bar", false, &[], alloc).expect("foo OR NOT bar");
+    assert!(cq_or_not.has_termless_branch);
+    let cq_and_not = CompiledQuery::from_cli_str("foo AND NOT bar", false, &[], alloc).expect("foo AND NOT bar");
+    assert!(!cq_and_not.has_termless_branch);
+
+    // 4. Quoted `author:"Jane Doe"` evaluates against PDF author metadata, NOT document body text!
+    let cq_auth = CompiledQuery::from_cli_str(r#"author:"Jane Doe""#, false, &[], alloc).expect("author phrase");
+    let mut author_jane = OwnString::new_in(alloc);
+    let _ = author_jane.try_push_str("Jane Doe");
+    let mut author_other = OwnString::new_in(alloc);
+    let _ = author_other.try_push_str("John Smith");
+    let mut empty_txt = OwnString::new_in(alloc);
+    let _ = empty_txt.try_push_str("unrelated body text");
+    let mut mention_txt = OwnString::new_in(alloc);
+    let _ = mention_txt.try_push_str("body mentions Jane Doe");
+    let pdf_match = bfind_extract::PdfDoc {
+        title: None,
+        author: Some(author_jane),
+        subject: None,
+        keywords: None,
+        page_count: 1,
+        text: empty_txt,
+        warnings: OwnVec::new_in(alloc),
+    };
+    let pdf_nonmatch = bfind_extract::PdfDoc {
+        title: None,
+        author: Some(author_other),
+        subject: None,
+        keywords: None,
+        page_count: 1,
+        text: mention_txt,
+        warnings: OwnVec::new_in(alloc),
+    };
+    let ctx_yes = DocEvalContext {
+        is_dir: false,
+        rel_path: "paper.pdf",
+        basename: "paper.pdf",
+        parent: "",
+        ext: Some("pdf"),
+        depth: 1,
+        file_size: 100,
+        mtime_secs: 1000,
+        now_secs: 2000,
+        file_class: FileClass::OtherText,
+        content_bytes: None,
+        code_symbols: None,
+        pdf: Some(&pdf_match),
+        video: None,
+        image: None,
+        subtitle_text: None,
+        case_sensitive: false,
+    };
+    let ctx_no = DocEvalContext {
+        pdf: Some(&pdf_nonmatch),
+        content_bytes: Some(b"body mentions Jane Doe"),
+        ..ctx_yes
+    };
+    assert!(eval_query_on_doc(&cq_auth, &ctx_yes));
+    assert!(!eval_query_on_doc(&cq_auth, &ctx_no));
+
+    // 5. Fuzzy indexed candidate selection (`message~1` must recall a file containing `mesage`!).
+    let mut builder = IndexBuilder::new([7u8; 32], default_test_index_cfg(), 1000, alloc);
+    let mut ext = TrigramExtractor::new();
+    let mut tris = OwnVec::new_in(alloc);
+    let _ = ext.extract_into(b"this file contains mesage typo", &mut tris);
+    builder.add_file_with_trigrams(
+        "notes.txt",
+        ".",
+        1,
+        30,
+        900,
+        FileClass::OtherText,
+        5,
+        false,
+        true,
+        tris.as_slice(),
+    );
+    let (idx_bytes, _) = builder.finish_to_bytes().expect("finish index");
+    let view = IndexView::open(idx_bytes.as_slice(), Some([7u8; 32])).expect("open index");
+    let cq_fuzzy = CompiledQuery::from_cli_str("message~1", false, &[], alloc).expect("message~1");
+    assert_eq!(cq_fuzzy.legacy.terms[0].fuzzy_max_dist, 1);
+    let plan = query_candidates(&view, &cq_fuzzy.legacy, 100, &[], alloc).expect("fuzzy candidates");
+    assert!(
+        plan.file_ids.as_slice().contains(&0),
+        "expected fuzzy query `message~1` to recall `notes.txt` containing `mesage`, got {:?}",
+        plan.file_ids.as_slice()
+    );
 }

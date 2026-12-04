@@ -86,6 +86,9 @@ pub struct CompiledQuery<'a> {
     /// True if the query has any predicate that can match a file purely by metadata/range/kind
     /// even when `legacy.terms` is empty (e.g. `kind:video duration:10s..2m`, `size:>1mb`, `similar:a.png`).
     pub allows_termless_match: bool,
+    /// True if at least one boolean branch of `expr` can be satisfied without matching any positive
+    /// literal term (e.g. `foo OR NOT bar`, or filter-only `ext:rs` / `path:src`).
+    pub has_termless_branch: bool,
 }
 
 impl<'a> CompiledQuery<'a> {
@@ -241,8 +244,16 @@ impl<'a> CompiledQuery<'a> {
             }
         }
 
-        let strict_boolean = force_strict || acc.requires_strict_eval;
-        let allows_termless_match = acc.has_metadata_or_range_filter || acc.similar_target.is_some();
+        let filter_only = acc.terms.is_empty()
+            && (!acc.ext_filters.is_empty()
+                || !acc.path_filters.is_empty()
+                || acc.type_filter != TypeFilter::Any);
+        let has_termless_branch = expr_satisfiable_without_positive_terms(&parsed.expr);
+        let strict_boolean = force_strict || acc.requires_strict_eval || filter_only;
+        let allows_termless_match = acc.has_metadata_or_range_filter
+            || acc.similar_target.is_some()
+            || filter_only
+            || has_termless_branch;
 
         let legacy = Query {
             raw: acc.raw,
@@ -279,6 +290,7 @@ impl<'a> CompiledQuery<'a> {
             depth_filter: acc.depth_filter,
             lang_filters: acc.lang_filters,
             allows_termless_match,
+            has_termless_branch,
         }
     }
 
@@ -601,11 +613,13 @@ impl<'a> BridgeAcc<'a> {
         }
     }
 
-    fn push_term(&mut self, raw: &str, clause_id: u16, boost: f32) -> bool {
+    fn push_term(&mut self, raw: &str, clause_id: u16, boost: f32, fuzzy_max_dist: u8) -> bool {
         if self.terms.len() >= MAX_TERMS {
             return false;
         }
-        if let Some(qt) = QueryTerm::new_with_boost(raw, clause_id, boost, self.alloc) {
+        if let Some(qt) =
+            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)
+        {
             let _ = self.terms.try_push(qt);
             return true;
         }
@@ -681,7 +695,7 @@ impl<'a> BridgeAcc<'a> {
                             if *fuzzy_max_dist > 0 {
                                 self.requires_strict_eval = true;
                             }
-                            if self.push_term(raw.as_str(), cid, *boost) {
+                            if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist) {
                                 added_any = true;
                             }
                         }
@@ -748,7 +762,12 @@ impl<'a> BridgeAcc<'a> {
                     FieldKind::Kind => {
                         self.has_metadata_or_range_filter = true;
                     }
-                    FieldKind::Ext | FieldKind::Path => {}
+                    FieldKind::Ext | FieldKind::Path => {
+                        self.has_metadata_or_range_filter = true;
+                        if !on_top_and || negated {
+                            self.requires_strict_eval = true;
+                        }
+                    }
                 }
                 self.scan_ast(inner, Some(*f), negated, on_top_and);
             }
@@ -810,7 +829,7 @@ impl<'a> BridgeAcc<'a> {
                         // Positive term (free text, code symbol name, name, title, transcript, etc.)
                         // goes into `legacy.terms` so trigram lookup & BM25F score & prune at hardware speed!
                         let cid = self.clause_count;
-                        if self.push_term(raw.as_str(), cid, *boost) {
+                        if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist) {
                             self.clause_count = self.clause_count.saturating_add(1);
                         }
                     }
@@ -831,7 +850,7 @@ impl<'a> BridgeAcc<'a> {
                     for span in TokenIter::new(w.as_bytes()) {
                         if let Ok(tok_str) = core::str::from_utf8(span.slice(w.as_bytes())) {
                             let cid = self.clause_count;
-                            if self.push_term(tok_str, cid, *boost) {
+                            if self.push_term(tok_str, cid, *boost, 0) {
                                 self.clause_count = self.clause_count.saturating_add(1);
                             }
                         }
@@ -1068,6 +1087,28 @@ pub fn matches_lang(lang: &str, ext: Option<&str>) -> bool {
     false
 }
 
+/// Returns true if `expr` contains at least one boolean branch that can be satisfied without
+/// matching any positive text literal term (e.g. `foo OR NOT bar`, `NOT bar`, `ext:rs`, `size:>1mb`).
+fn expr_satisfiable_without_positive_terms(expr: &QueryExpr<'_>) -> bool {
+    match expr {
+        QueryExpr::And(items) => {
+            !items.is_empty() && items.iter().all(expr_satisfiable_without_positive_terms)
+        }
+        QueryExpr::Or(items) => items.iter().any(expr_satisfiable_without_positive_terms),
+        QueryExpr::Not(_) | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => true,
+        QueryExpr::Field { field, inner } => match field {
+            FieldKind::Ext
+            | FieldKind::Path
+            | FieldKind::Dir
+            | FieldKind::Lang
+            | FieldKind::Kind
+            | FieldKind::Codec => true,
+            _ => expr_satisfiable_without_positive_terms(inner),
+        },
+        QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } => false,
+    }
+}
+
 // ============================================================================
 // Exact Sans-IO Boolean + Field + Range + Symbol + Media Evaluator
 // ============================================================================
@@ -1262,6 +1303,16 @@ fn eval_phrase_leaf(
         Some(FieldKind::Title) => {
             ctx.pdf.and_then(|p| p.title.as_ref()).is_some_and(|t| check_hay(t.as_bytes()))
                 || ctx.video.and_then(|v| v.title.as_ref()).is_some_and(|t| check_hay(t.as_bytes()))
+                || ctx.image.is_some_and(|img| {
+                    img.text_entries.iter().any(|e| {
+                        contains_ignore_ascii_case(e.keyword.as_bytes(), b"title")
+                            && check_hay(e.text.as_bytes())
+                    })
+                })
+        }
+        Some(FieldKind::Author) => {
+            ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
+                || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
         }
         _ => {
             if check_hay(ctx.rel_path.as_bytes()) {
@@ -1292,6 +1343,14 @@ fn eval_regex_leaf(
         Some(FieldKind::Name) => check(ctx.basename.as_bytes()),
         Some(FieldKind::Path) => check(ctx.rel_path.as_bytes()),
         Some(FieldKind::Transcript) => ctx.subtitle_text.is_some_and(|s| check(s.as_bytes())),
+        Some(FieldKind::Title) => {
+            ctx.pdf.and_then(|p| p.title.as_ref()).is_some_and(|t| check(t.as_bytes()))
+                || ctx.video.and_then(|v| v.title.as_ref()).is_some_and(|t| check(t.as_bytes()))
+        }
+        Some(FieldKind::Author) => {
+            ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check(a.as_bytes()))
+                || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check(a.as_bytes()))
+        }
         _ => {
             check(ctx.rel_path.as_bytes())
                 || ctx.content_bytes.is_some_and(check)

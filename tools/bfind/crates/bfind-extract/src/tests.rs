@@ -794,3 +794,41 @@ fn malformed_and_truncated_bytes_never_panic() {
     assert_eq!(extract_jpeg_metadata(b"", alloc).unwrap_err(), MediaError::InvalidSignature);
     assert!(parse_subtitles(b"", 16, alloc).is_empty());
 }
+
+#[test]
+fn pdf_nested_decode_parms_dict_preserves_flate_filter() {
+    let alloc = test_alloc();
+    // Minimal RFC 1950 zlib stream containing a single stored (uncompressed) DEFLATE block:
+    // payload = "BT (NestedFlateNeedle) Tj ET" (len = 28)
+    let raw = b"BT (NestedFlateNeedle) Tj ET";
+    let mut zlib = OwnVec::new_in(alloc);
+    let _ = zlib.try_extend_from_slice(&[0x78, 0x01, 0x01]); // zlib hdr + final stored block
+    let len = raw.len() as u16;
+    let nlen = !len;
+    let _ = zlib.try_extend_from_slice(&len.to_le_bytes());
+    let _ = zlib.try_extend_from_slice(&nlen.to_le_bytes());
+    let _ = zlib.try_extend_from_slice(raw);
+    // Adler-32 checksum over raw
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in raw {
+        s1 = (s1 + (b as u32)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    let _ = zlib.try_extend_from_slice(&adler.to_be_bytes());
+
+    let mut pdf = OwnVec::new_in(alloc);
+    let _ = pdf.try_extend_from_slice(
+        b"%PDF-1.7\n1 0 obj\n<< /Length 64 /Filter /FlateDecode /DecodeParms << /Predictor 1 /Colors 1 >> >>\nstream\n",
+    );
+    let _ = pdf.try_extend_from_slice(zlib.as_slice());
+    let _ = pdf.try_extend_from_slice(b"\nendstream\nendobj\n");
+
+    let doc = extract_pdf(pdf.as_slice(), PdfLimits::standard(), alloc);
+    assert!(
+        doc.text.as_str().contains("NestedFlateNeedle"),
+        "expected FlateDecode stream with nested DecodeParms dict to inflate, got: {:?}",
+        doc.text.as_str()
+    );
+}

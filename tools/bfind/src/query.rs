@@ -47,17 +47,29 @@ pub struct QueryTerm<'a> {
     pub is_non_ascii: bool,
     /// Coarse Unicode script of this term (from `blaze_search::normalize::dominant_script`).
     pub script: ScriptKind,
+    /// Maximum Levenshtein edit distance (`0` = exact, `1..=2` = fuzzy `term~N`).
+    pub fuzzy_max_dist: u8,
 }
 
 impl<'a> QueryTerm<'a> {
     pub fn new(raw_str: &str, clause_id: u16, alloc: SharedAlloc<'a>) -> Option<Self> {
-        Self::new_with_boost(raw_str, clause_id, 1.0, alloc)
+        Self::new_with_boost_and_fuzzy(raw_str, clause_id, 1.0, 0, alloc)
     }
 
     pub fn new_with_boost(
         raw_str: &str,
         clause_id: u16,
         boost: f32,
+        alloc: SharedAlloc<'a>,
+    ) -> Option<Self> {
+        Self::new_with_boost_and_fuzzy(raw_str, clause_id, boost, 0, alloc)
+    }
+
+    pub fn new_with_boost_and_fuzzy(
+        raw_str: &str,
+        clause_id: u16,
+        boost: f32,
+        fuzzy_max_dist: u8,
         alloc: SharedAlloc<'a>,
     ) -> Option<Self> {
         if raw_str.is_empty() {
@@ -97,6 +109,7 @@ impl<'a> QueryTerm<'a> {
             boost: if boost.is_finite() && boost > 0.0 { boost } else { 1.0 },
             is_non_ascii,
             script,
+            fuzzy_max_dist,
         })
     }
 

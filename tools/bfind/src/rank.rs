@@ -19,7 +19,7 @@ use crate::signals::doc_id_for_rel_path;
 use crate::simd_scan::{ContentScan, Snippet};
 use crate::tokenize::{
     MatchKind, TokenMatch, basename_stem, canonical_stem_into, default_project_bucket,
-    match_name_term, split_path,
+    match_name_term_cased, split_path,
 };
 
 /// Maximum candidate nodes included in `EntityGraph` PageRank (bounds authority compute to < 0.2 ms).
@@ -121,13 +121,17 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
     //   unless its lowercase bytes occur contiguously in `rel_path`! Checking `memchr2` +
     //   `eq_ignore_ascii_case` rejects 99.6%+ of paths (vs ~35% for single-byte anchor!) and
     //   tracks an exact `term_hit_mask` so we skip non-matching terms completely below!
+    let case_sensitive = query.case_sensitive;
     let mut candidate_term_mask = 0u64;
     for (ti, term) in query.terms.iter().take(term_count).enumerate() {
         if term.is_non_ascii {
             continue;
         }
         let hit = if !allow_fuzzy {
-            has_term_in_path_simd(rel_bytes, term)
+            has_term_in_path_simd(rel_bytes, term, case_sensitive)
+        } else if case_sensitive {
+            let raw_b = term.bytes_raw();
+            raw_b.get(term.anchor_idx).is_some_and(|&b| blaze_memchr::memchr(b, rel_bytes).is_some())
         } else if term.anchor_lo == term.anchor_hi {
             blaze_memchr::memchr(term.anchor_lo, rel_bytes).is_some()
         } else {
@@ -143,8 +147,9 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
 
     // Check `-excluded` terms against path.
     for ex in query.excludes.iter() {
-        if has_term_in_path_simd(rel_bytes, ex) {
-            let m = match_name_term(rel_path, ex.bytes_lower(), false);
+        if has_term_in_path_simd(rel_bytes, ex, case_sensitive) {
+            let ex_bytes = if case_sensitive { ex.bytes_raw() } else { ex.bytes_lower() };
+            let m = match_name_term_cased(rel_path, ex_bytes, case_sensitive, false);
             if m.kind >= MatchKind::ExactToken {
                 summary.excluded = true;
                 return summary;
@@ -159,7 +164,8 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
             continue;
         }
         let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
-        let bm = match_name_term(basename, term.bytes_lower(), allow_fuzzy);
+        let term_bytes = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
+        let bm = match_name_term_cased(basename, term_bytes, case_sensitive, allow_fuzzy);
 
         let mut best_parent = TokenMatch::NONE;
         if !parent.is_empty() {
@@ -167,7 +173,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
                 if seg.is_empty() {
                     continue;
                 }
-                let sm = match_name_term(seg, term.bytes_lower(), false);
+                let sm = match_name_term_cased(seg, term_bytes, case_sensitive, false);
                 if sm.kind > best_parent.kind
                     || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage)
                 {
@@ -341,21 +347,28 @@ fn match_segment_cross_script(seg: &str, stem: &str, needle: &str, is_cjk: bool)
     best
 }
 
-/// Fast SIMD rarest-byte-anchored case-insensitive substring check for paths.
+/// Fast SIMD rarest-byte-anchored substring check for paths (honoring `case_sensitive`).
 #[inline]
-fn has_term_in_path_simd(haystack: &[u8], term: &crate::query::QueryTerm<'_>) -> bool {
-    let needle = term.bytes_lower();
+fn has_term_in_path_simd(
+    haystack: &[u8],
+    term: &crate::query::QueryTerm<'_>,
+    case_sensitive: bool,
+) -> bool {
+    let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
     let nlen = needle.len();
     if nlen == 0 || haystack.len() < nlen {
         return false;
     }
-    let anchor_idx = term.anchor_idx;
-    let same_case = term.anchor_lo == term.anchor_hi;
+    let anchor_idx = term.anchor_idx.min(nlen - 1);
+    let anchor_exact = needle[anchor_idx];
+    let same_case = case_sensitive || term.anchor_lo == term.anchor_hi;
     let mut search_from = anchor_idx;
     let max_anchor_pos = haystack.len() - (nlen - anchor_idx);
     while search_from <= max_anchor_pos {
         let slice = &haystack[search_from..=max_anchor_pos];
-        let rel = if same_case {
+        let rel = if case_sensitive {
+            blaze_memchr::memchr(anchor_exact, slice)
+        } else if same_case {
             blaze_memchr::memchr(term.anchor_lo, slice)
         } else {
             blaze_memchr::memchr2(term.anchor_lo, term.anchor_hi, slice)
@@ -365,7 +378,12 @@ fn has_term_in_path_simd(haystack: &[u8], term: &crate::query::QueryTerm<'_>) ->
         };
         let anchor_pos = search_from + rel_pos;
         let start = anchor_pos - anchor_idx;
-        if haystack[start..start + nlen].eq_ignore_ascii_case(needle) {
+        let matched = if case_sensitive {
+            &haystack[start..start + nlen] == needle
+        } else {
+            haystack[start..start + nlen].eq_ignore_ascii_case(needle)
+        };
+        if matched {
             return true;
         }
         search_from = anchor_pos + 1;

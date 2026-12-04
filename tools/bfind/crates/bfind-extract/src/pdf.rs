@@ -234,8 +234,10 @@ enum StreamKind {
 }
 
 fn classify_stream_dict(dict_window: &[u8]) -> StreamKind {
-    // Narrow to the last `<<` dictionary before `stream`, if present.
-    let dict = match rfind_bytes(dict_window, b"<<") {
+    // Locate the enclosing `<< ... >>` dictionary immediately preceding `stream` using balanced
+    // delimiter depth so nested dictionaries (e.g. `/DecodeParms << /Predictor 1 >>`) do not
+    // truncate `/Filter /FlateDecode`.
+    let dict = match find_enclosing_dict_start(dict_window) {
         Some(pos) => dict_window.get(pos..).unwrap_or(dict_window),
         None => dict_window,
     };
@@ -272,6 +274,44 @@ fn contains_name(haystack: &[u8], name: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn find_enclosing_dict_start(haystack: &[u8]) -> Option<usize> {
+    if haystack.len() < 2 {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    let mut seen_close = false;
+    let mut i = haystack.len() - 1;
+    while i >= 1 {
+        let pair = [haystack[i - 1], haystack[i]];
+        if pair == *b">>" {
+            depth += 1;
+            seen_close = true;
+            if i >= 2 {
+                i -= 2;
+                continue;
+            }
+            break;
+        }
+        if pair == *b"<<" {
+            if seen_close {
+                depth -= 1;
+                if depth <= 0 {
+                    return Some(i - 1);
+                }
+            } else {
+                return Some(i - 1);
+            }
+            if i >= 2 {
+                i -= 2;
+                continue;
+            }
+            break;
+        }
+        i -= 1;
+    }
+    rfind_bytes(haystack, b"<<")
 }
 
 fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

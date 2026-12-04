@@ -29,36 +29,17 @@ const MAX_IDAT_COMPRESSED: usize = 2 * 1024 * 1024;
 
 /// Computes a 64-dim L2-normalized perceptual visual descriptor (`[f32; 64]`) for an image buffer.
 ///
-/// - For PNG images: decodes `IHDR` + `IDAT` via `blaze-deflate` (RFC 1950), reconstructs PNG
-///   scanline filters (`None`/`Sub`/`Up`/`Average`/`Paeth`), converts Gray/RGB/RGBA to RGBA,
-///   and computes the exact 64-dim color+spatial+Sobel descriptor via
-///   [`bfind_extract::visual_descriptor_rgba`].
-/// - For JPEG or other image formats (or huge PNGs beyond the 2 MPix fast cap): projects a
-///   deterministic 16×16 RGBA visual digest from the image payload into
-///   [`bfind_extract::visual_descriptor_rgba`] so similarity search works across all image formats!
+/// Decodes 8-bit non-interlaced PNG (`IHDR` + `IDAT` via `blaze-deflate` RFC 1950, scanline filters
+/// `None`/`Sub`/`Up`/`Average`/`Paeth`, Gray/RGB/Gray+Alpha/RGBA up to 2 MPix) and computes the
+/// exact 64-dim color+spatial+Sobel descriptor via [`bfind_extract::visual_descriptor_rgba`].
+///
+/// Returns `None` for unsupported formats (JPEG/WebP, interlaced/16-bit PNGs, or oversized PNGs)
+/// rather than substituting fabricated pixels from encoded container bytes.
 pub fn extract_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<[f32; COSINE_DIMS]> {
-    if bytes.len() < 16 {
+    if bytes.len() < PNG_SIG.len() || !bytes.starts_with(&PNG_SIG) {
         return None;
     }
-    if bytes.starts_with(&PNG_SIG) {
-        if let Some(desc) = decode_png_visual_descriptor(bytes, alloc) {
-            return Some(desc);
-        }
-    }
-    // Deterministic 16×16 RGBA visual digest for JPEG / WebP / non-standard PNG fallback.
-    let mut rgba = [0u8; 16 * 16 * 4];
-    let step = (bytes.len() / (16 * 16 * 3)).max(1);
-    for px in 0..(16 * 16) {
-        let base = (px * 3 * step) % bytes.len();
-        let r = bytes[base];
-        let g = bytes[(base + step) % bytes.len()];
-        let b = bytes[(base + 2 * step) % bytes.len()];
-        rgba[px * 4] = r;
-        rgba[px * 4 + 1] = g;
-        rgba[px * 4 + 2] = b;
-        rgba[px * 4 + 3] = 255;
-    }
-    visual_descriptor_rgba(16, 16, &rgba)
+    decode_png_visual_descriptor(bytes, alloc)
 }
 
 /// Decodes an 8-bit non-interlaced PNG (Grayscale, RGB, Gray+Alpha, or RGBA) and computes its

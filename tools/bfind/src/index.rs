@@ -1343,6 +1343,55 @@ pub fn query_candidates_with_verified<'a>(
             continue;
         }
 
+        // Recall-safe fuzzy prefilter (`term~d`): each edit can disrupt at most 3 trigrams of an
+        // ASCII query term. If `trigrams.len() <= 3 * d` (or non-ASCII), 0 query trigrams are
+        // guaranteed to survive so we scan all indexed files; otherwise at least one query trigram
+        // MUST appear in any match, so the UNION of all present query-trigram posting lists is
+        // 100% recall-safe without false negatives!
+        if term.fuzzy_max_dist > 0 {
+            let max_disrupted = (term.fuzzy_max_dist as usize).saturating_mul(3);
+            if term.is_non_ascii || trigrams.len() <= max_disrupted {
+                term_df_upper[ti] = view.header.total_files_indexed;
+                clause_sets.as_mut_slice()[cid] = ClauseSet::AllIndexed;
+                continue;
+            }
+            let mut acc: OwnVec<u32, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+            for &tri in trigrams.iter() {
+                let (found, newly) = view.lookup_trigram_verified(tri, verified_bitset)?;
+                chunks_verified_on_demand += newly;
+                if let Some((df, slice)) = found {
+                    if df > 0 {
+                        let mut post = OwnVec::new_in(alloc);
+                        let _ = post.try_reserve(df as usize);
+                        for id in IndexView::decode_postings(slice, df) {
+                            let _ = post.try_push(id);
+                        }
+                        if acc.is_empty() {
+                            acc = post;
+                        } else {
+                            union_sorted_into(acc.as_slice(), post.as_slice(), &mut scratch_union);
+                            core::mem::swap(&mut acc, &mut scratch_union);
+                        }
+                    }
+                }
+            }
+            term_df_upper[ti] = acc.len() as u64;
+            if !acc.is_empty() {
+                match &mut clause_sets.as_mut_slice()[cid] {
+                    ClauseSet::AllIndexed => {}
+                    ClauseSet::List(existing) => {
+                        if existing.is_empty() {
+                            *existing = acc;
+                        } else {
+                            union_sorted_into(existing.as_slice(), acc.as_slice(), &mut scratch_union);
+                            core::mem::swap(existing, &mut scratch_union);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         // Look up every trigram's posting list (verifying touched 1-MiB chunks on demand!).
         let mut postings: OwnVec<(u32, &[u8]), SharedAlloc<'a>> = OwnVec::new_in(alloc);
         let mut missing = false;

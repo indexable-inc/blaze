@@ -30,9 +30,10 @@ use bfind_extract::{
 };
 use blaze_own::{Heap, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_sys::posix::io::{
-    Advice, CWD, MapFlags, OpenFlags, OwnedFd, Prot, close, madvise, mmap, munmap, openat, pread,
-    pwrite,
+    Advice, CWD, FlockOp, MapFlags, OpenFlags, OwnedFd, Prot, close, flock, madvise, mmap, munmap,
+    openat, pread, pwrite,
 };
+use blaze_sys::posix::proc::stat_fd;
 use blaze_sys::posix::signal::kill;
 use blaze_sys::{Errno, Fd, Path as SysPath};
 
@@ -427,9 +428,7 @@ fn read_and_extract_snippets(
     if want == 0 {
         return None;
     }
-    let sys_path = SysPath::in_buffer(rel_path.as_bytes(), pbuf).ok()?;
-    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
-    let file_fd = openat(root_fd, sys_path, flags, 0).ok()?;
+    let file_fd = open_file_beneath_no_symlinks(root_fd, rel_path, pbuf)?;
 
     if read_buf.len() < want {
         read_buf.resize(want, 0);
@@ -1078,24 +1077,51 @@ impl Drop for IndexStorage {
 /// Maps an index file read-only directly from the kernel page cache with ZERO eager hashing or
 /// page-faulting of untouched posting chunks!
 pub fn map_index_storage(path: &Path) -> Result<IndexStorage, String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("{}: failed to stat index: {e}", path.display()))?;
-    let file_len = usize::try_from(meta.len())
-        .map_err(|_| format!("{}: index file size overflows usize", path.display()))?;
-
-    if file_len < CHECKSUM_CHUNK_SIZE * 2 || file_len < 64 {
-        let bytes = fs::read(path)
-            .map_err(|e| format!("{}: failed to read index: {e}", path.display()))?;
-        return Ok(IndexStorage::Owned(bytes));
-    }
-
     let cpath = path_to_cstring(path)?;
     let sys_path = SysPath::new(cpath.as_c_str());
+    // Open FIRST and stat that exact open descriptor so concurrent atomic replacement by a
+    // detached refresh cannot shrink the underlying file relative to the mapped length (no SIGBUS!).
     let owned_fd = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
         .map_err(|e| format!("{}: failed to open index: {e}", path.display()))?;
 
-    // SAFETY: `owned_fd` is a valid open read-only FD; `Prot::READ | MapFlags::PRIVATE` creates a
-    // read-only private mapping (never mutated; `.bidx` is replaced atomically via `rename`).
+    let st = match stat_fd(owned_fd.fd()) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = close(owned_fd);
+            return Err(format!("{}: failed to fstat index: {e}", path.display()));
+        }
+    };
+    let raw_size = st.st_size;
+    if raw_size < 0 {
+        let _ = close(owned_fd);
+        return Err(format!("{}: negative index file size ({raw_size})", path.display()));
+    }
+    let file_len = match usize::try_from(raw_size as u64) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = close(owned_fd);
+            return Err(format!("{}: index file size overflows usize", path.display()));
+        }
+    };
+
+    if file_len < CHECKSUM_CHUNK_SIZE * 2 || file_len < 64 {
+        let mut bytes = vec![0u8; file_len];
+        let filled = if file_len == 0 {
+            Some(0)
+        } else {
+            pread_exact_into(owned_fd.fd(), &mut bytes)
+        };
+        let _ = close(owned_fd);
+        let Some(n) = filled else {
+            return Err(format!("{}: failed to read index", path.display()));
+        };
+        bytes.truncate(n);
+        return Ok(IndexStorage::Owned(bytes));
+    }
+
+    // SAFETY: `owned_fd` is a valid open read-only FD and `file_len` was obtained via `fstat`
+    // on this exact descriptor; `Prot::READ | MapFlags::PRIVATE` creates a read-only private
+    // mapping (never mutated; `.bidx` is replaced atomically via `rename`).
     let mapped = unsafe { mmap(None, file_len, Prot::READ, MapFlags::PRIVATE, Some(owned_fd.fd()), 0) };
     let _ = close(owned_fd);
     let ptr = mapped.map_err(|e| format!("{}: mmap failed: {e}", path.display()))?;
@@ -1469,10 +1495,11 @@ pub fn parallel_walk_and_build_index(
         ignores: Arc::new(IgnoreStack::new(alloc)),
     });
 
+    let walk_started_secs = now_unix_secs();
     let shared = BuildShared {
         root_fd,
         compiled,
-        now_secs: now_unix_secs(),
+        now_secs: walk_started_secs,
         query_max_depth,
         cfg,
         deadline,
@@ -1541,7 +1568,7 @@ pub fn parallel_walk_and_build_index(
         max_depth: cfg.max_depth,
         max_file_size: cfg.max_file_size,
     };
-    let mut builder = IndexBuilder::new(root_hash, idx_cfg, now_unix_secs(), alloc);
+    let mut builder = IndexBuilder::new(root_hash, idx_cfg, walk_started_secs, alloc);
     builder.reserve_hint(total_dirs, total_files, total_tris);
 
     let mut merged_cands = OwnVec::new_in(alloc);
@@ -1589,7 +1616,9 @@ pub fn parallel_walk_and_build_index(
     let (index_bytes, header) = builder
         .finish_to_bytes()
         .map_err(|e| format!("failed to serialize index: {e}"))?;
-    write_index_atomic(index_path, index_bytes.as_slice())?;
+    if hit_limit.is_none() {
+        write_index_atomic(index_path, index_bytes.as_slice())?;
+    }
 
     let build_stats = IndexBuildStats {
         dirs_indexed: header.dir_count as u64,
@@ -2063,6 +2092,7 @@ pub fn incremental_refresh_index(
         .map_err(|e| format!("{}: cannot open directory: {e}", root.display()))?;
     let root_fd = root_owned.fd();
 
+    let walk_started_secs = now_unix_secs();
     let num_threads = resolve_threads(cfg.threads);
     let timeout_ms = if cfg.timeout_ms == 0 { 60_000 } else { cfg.timeout_ms };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -2167,9 +2197,16 @@ pub fn incremental_refresh_index(
     let deleted_removed = old_count.saturating_sub(unchanged_reused);
     let hit_limit = *shared.hit_limit_reason.lock().unwrap();
 
+    if let Some(reason) = hit_limit {
+        return Err(format!(
+            "incremental refresh walk incomplete (hit {reason}); preserving existing index at {}",
+            index_path.display()
+        ));
+    }
+
     let (new_bytes, header) = update_index_incremental(
         old_view,
-        now_unix_secs(),
+        walk_started_secs,
         all_dirs,
         all_kept,
         all_changed,
@@ -2374,8 +2411,14 @@ fn process_directory_for_refresh(
         let file_class = classify_file(name);
 
         // Fast O(log N) lock-free lookup in `old_view`: unchanged files need ZERO disk reads!
+        // Apply the racy-second guard (`ent.mtime_secs >= old_built_at`): any file modified during
+        // or after the second the previous index walk started is re-read so equal-length edits
+        // within the same integer second never retain stale postings.
         if let Some(old_rec) = shared.old_view.find_file_by_path(child_rel) {
-            if old_rec.size == ent.size
+            let old_built_at = shared.old_view.header().built_at_secs;
+            let racy_same_sec = old_built_at > 0 && ent.mtime_secs >= old_built_at;
+            if !racy_same_sec
+                && old_rec.size == ent.size
                 && old_rec.mtime_secs == ent.mtime_secs
                 && old_rec.file_class == file_class
             {
@@ -2506,6 +2549,7 @@ pub fn search_with_index(
     stats.total_files_scanned = view.file_count() as u64;
 
     let needs_extra_file_pool = compiled.allows_termless_match
+        || compiled.has_termless_branch
         || compiled.needs_pdf
         || compiled.needs_video_meta
         || compiled.needs_image_meta
@@ -2654,11 +2698,17 @@ pub fn search_with_index(
 
                 if needs_extra_file_pool {
                     let want_extra = query.terms.is_empty()
+                        || compiled.has_termless_branch
                         || (compiled.needs_pdf && is_pdf_ext(ext))
                         || (compiled.needs_video_meta && is_video_ext(ext))
                         || (compiled.needs_image_meta && is_image_ext(ext))
                         || (compiled.needs_subtitles && (is_video_ext(ext) || is_subtitle_ext(ext)));
-                    if want_extra && extra_scan_ids.len() < 2_500 {
+                    let extra_cap = if max_content_candidates == usize::MAX {
+                        usize::MAX
+                    } else {
+                        max_content_candidates.min(2_500)
+                    };
+                    if want_extra && extra_scan_ids.len() < extra_cap {
                         extra_scan_ids.push(fid);
                     }
                 }
@@ -2846,10 +2896,15 @@ pub fn search_with_index(
 
         // In strict/multimodal mode, also include path hits + extra multimodal/termless files!
         if need_rich_scan {
-            for &(fid, _) in path_hits.iter().take(max_content_candidates.min(2_500)) {
+            let rich_cap = if max_content_candidates == usize::MAX {
+                usize::MAX
+            } else {
+                max_content_candidates.min(2_500)
+            };
+            for &(fid, _) in path_hits.iter().take(rich_cap) {
                 to_scan.push(fid);
             }
-            for &fid in extra_scan_ids.iter().take(max_content_candidates.min(2_500)) {
+            for &fid in extra_scan_ids.iter().take(rich_cap) {
                 to_scan.push(fid);
             }
             to_scan.sort_unstable();
@@ -3172,6 +3227,79 @@ fn push_children(
     }
 }
 
+/// Opens a regular file beneath `dir_fd` WITHOUT traversing any intermediate or final symlinks
+/// (and rejecting `.` / `..` / empty / absolute path components).
+///
+/// For single-component leaf names (`!rel_or_leaf.contains('/')`), performs a single `openat`
+/// syscall with `NO_FOLLOW` (zero extra overhead on direct walks). For multi-component cached
+/// paths (`sub/dir/file.txt`), resolves every intermediate directory through `openat(..., DIRECTORY | NO_FOLLOW)`
+/// so replacing an indexed directory with a symlink cannot escape the search root.
+fn open_file_beneath_no_symlinks(
+    dir_fd: Fd,
+    rel_or_leaf: &str,
+    pbuf: &mut [u8; 4096],
+) -> Option<OwnedFd> {
+    if rel_or_leaf.is_empty() || rel_or_leaf.starts_with('/') {
+        return None;
+    }
+    let leaf_flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
+    if !rel_or_leaf.contains('/') {
+        if rel_or_leaf == "." || rel_or_leaf == ".." {
+            return None;
+        }
+        let sys_path = SysPath::in_buffer(rel_or_leaf.as_bytes(), pbuf).ok()?;
+        return openat(dir_fd, sys_path, leaf_flags, 0).ok();
+    }
+
+    let dir_flags =
+        OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
+    let mut cur_owned: Option<OwnedFd> = None;
+    let mut iter = rel_or_leaf.split('/').peekable();
+    while let Some(comp) = iter.next() {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            if let Some(fd) = cur_owned {
+                let _ = close(fd);
+            }
+            return None;
+        }
+        let parent_fd = cur_owned.as_ref().map(|f| f.fd()).unwrap_or(dir_fd);
+        let sys_comp = match SysPath::in_buffer(comp.as_bytes(), pbuf) {
+            Ok(p) => p,
+            Err(_) => {
+                if let Some(fd) = cur_owned {
+                    let _ = close(fd);
+                }
+                return None;
+            }
+        };
+        let is_last = iter.peek().is_none();
+        if is_last {
+            let res = openat(parent_fd, sys_comp, leaf_flags, 0).ok();
+            if let Some(fd) = cur_owned {
+                let _ = close(fd);
+            }
+            return res;
+        }
+        match openat(parent_fd, sys_comp, dir_flags, 0) {
+            Ok(next_dir) => {
+                if let Some(prev) = cur_owned.replace(next_dir) {
+                    let _ = close(prev);
+                }
+            }
+            Err(_) => {
+                if let Some(fd) = cur_owned {
+                    let _ = close(fd);
+                }
+                return None;
+            }
+        }
+    }
+    if let Some(fd) = cur_owned {
+        let _ = close(fd);
+    }
+    None
+}
+
 #[inline]
 fn read_file_at_fd_into(
     dir_fd: Fd,
@@ -3183,9 +3311,7 @@ fn read_file_at_fd_into(
     if want == 0 {
         return None;
     }
-    let sys_path = SysPath::in_buffer(rel_or_leaf.as_bytes(), pbuf).ok()?;
-    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
-    let file_fd = openat(dir_fd, sys_path, flags, 0).ok()?;
+    let file_fd = open_file_beneath_no_symlinks(dir_fd, rel_or_leaf, pbuf)?;
     if read_buf.len() < want {
         read_buf.resize(want, 0);
     }
@@ -3555,46 +3681,48 @@ fn evaluate_video_file(
     let head_want = (file_size.min(MAX_VIDEO_META_BYTES as u64)) as usize;
     let mut video_meta = None;
     if head_want > 0 {
-        if let Ok(sys_path) = SysPath::in_buffer(open_rel.as_bytes(), pbuf) {
-            let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
-            if let Ok(file_fd) = openat(dir_fd, sys_path, flags, 0) {
-                if read_buf.len() < head_want {
-                    read_buf.resize(head_want, 0);
+        if let Some(file_fd) = open_file_beneath_no_symlinks(dir_fd, open_rel, pbuf) {
+            if read_buf.len() < head_want {
+                read_buf.resize(head_want, 0);
+            }
+            if let Some(filled) = pread_exact_into(file_fd.fd(), &mut read_buf[..head_want]) {
+                if let Some(ref mut st) = stats_opt {
+                    st.total_files_read += 1;
+                    st.total_bytes_read += filled as u64;
                 }
-                if let Some(filled) = pread_exact_into(file_fd.fd(), &mut read_buf[..head_want]) {
-                    if let Some(ref mut st) = stats_opt {
-                        st.total_files_read += 1;
-                        st.total_bytes_read += filled as u64;
-                    }
-                    if let Ok(meta) = extract_video_metadata(&read_buf[..filled], alloc) {
-                        video_meta = Some(meta);
-                    }
-                    // If MP4/MOV `moov` box is at the tail of a large file, read ONLY bounded tail!
-                    let missing_dims = video_meta
-                        .as_ref()
-                        .is_none_or(|m| m.duration_secs.is_none() && m.width.is_none());
-                    if missing_dims && file_size > MAX_VIDEO_META_BYTES as u64 {
-                        let tail_len = MAX_VIDEO_META_BYTES;
-                        let tail_off = file_size.saturating_sub(tail_len as u64);
-                        if read_buf.len() < tail_len {
-                            read_buf.resize(tail_len, 0);
-                        }
-                        if let Ok(n) = pread(file_fd.fd(), &mut read_buf[..tail_len], tail_off) {
-                            if n > 0 {
-                                if let Some(ref mut st) = stats_opt {
-                                    st.total_bytes_read += n as u64;
-                                }
-                                if let Ok(tail_meta) = extract_video_metadata(&read_buf[..n], alloc) {
-                                    if tail_meta.duration_secs.is_some() || tail_meta.width.is_some() {
-                                        video_meta = Some(tail_meta);
+                if let Ok(meta) = extract_video_metadata(&read_buf[..filled], alloc) {
+                    video_meta = Some(meta);
+                }
+                // For non-faststart MP4/MOV files whose `moov` box follows a large `mdat`, walk
+                // actual top-level ISOBMFF box headers via bounded 16-byte `pread`s to locate the
+                // exact aligned `moov` box offset instead of slicing arbitrary mid-stream bytes!
+                let missing_dims = video_meta
+                    .as_ref()
+                    .is_none_or(|m| m.duration_secs.is_none() && m.width.is_none());
+                if missing_dims && file_size > MAX_VIDEO_META_BYTES as u64 {
+                    if let Some((moov_off, moov_len)) = locate_aligned_mp4_moov(file_fd.fd(), file_size) {
+                        let read_len = (moov_len.min(MAX_VIDEO_META_BYTES as u64)) as usize;
+                        if read_len >= 8 {
+                            if read_buf.len() < read_len {
+                                read_buf.resize(read_len, 0);
+                            }
+                            if let Ok(n) = pread(file_fd.fd(), &mut read_buf[..read_len], moov_off) {
+                                if n >= 8 {
+                                    if let Some(ref mut st) = stats_opt {
+                                        st.total_bytes_read += n as u64;
+                                    }
+                                    if let Ok(moov_meta) = extract_video_metadata(&read_buf[..n], alloc) {
+                                        if moov_meta.duration_secs.is_some() || moov_meta.width.is_some() {
+                                            video_meta = Some(moov_meta);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                let _ = close(file_fd);
             }
+            let _ = close(file_fd);
         }
     }
 
@@ -3712,6 +3840,61 @@ fn evaluate_video_file(
     })
 }
 
+/// Walks top-level ISOBMFF (MP4/MOV) boxes from offset 0 via bounded 16-byte `pread`s to locate
+/// the exact aligned byte offset and size of a trailing `moov` box.
+fn locate_aligned_mp4_moov(fd: Fd, file_size: u64) -> Option<(u64, u64)> {
+    let mut off = 0u64;
+    let mut hdr = [0u8; 16];
+    let mut saw_isobmff = false;
+    for _ in 0..64 {
+        if off.saturating_add(8) > file_size {
+            return None;
+        }
+        let want = (file_size - off).min(16) as usize;
+        let n = pread(fd, &mut hdr[..want], off).ok()?;
+        if n < 8 {
+            return None;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if !btype.iter().all(|&b| b.is_ascii_graphic() || b == b' ') {
+            return None;
+        }
+        if matches!(&btype, b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot") {
+            saw_isobmff = true;
+        } else if !saw_isobmff {
+            return None;
+        }
+        let box_size = if size32 == 1 {
+            if n < 16 {
+                return None;
+            }
+            let large = u64::from_be_bytes([
+                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            ]);
+            if large < 16 {
+                return None;
+            }
+            large
+        } else if size32 == 0 {
+            file_size - off
+        } else {
+            if size32 < 8 {
+                return None;
+            }
+            size32
+        };
+        if &btype == b"moov" {
+            return Some((off, box_size.min(file_size - off)));
+        }
+        off = off.checked_add(box_size)?;
+        if off >= file_size {
+            return None;
+        }
+    }
+    None
+}
+
 /// Runs `similar:<path>` perceptual image search end-to-end using `bfind-extract::visual_descriptor_rgba`
 /// and `bfind-gpu`'s `#[gpu::kernel]` [`bfind_gpu::dispatch_cosine_batch`]!
 pub fn search_similar_images(
@@ -3732,8 +3915,11 @@ pub fn search_similar_images(
     };
     let target_bytes = fs::read(&target_path)
         .map_err(|e| format!("similar:{target_spec}: cannot read reference image: {e}"))?;
-    let query_desc = extract_visual_descriptor(&target_bytes, alloc)
-        .ok_or_else(|| format!("similar:{target_spec}: unable to extract visual descriptor"))?;
+    let query_desc = extract_visual_descriptor(&target_bytes, alloc).ok_or_else(|| {
+        format!(
+            "similar:{target_spec}: unsupported image format or decoding failed (only 8-bit non-interlaced PNG up to 2 MPix is supported)"
+        )
+    })?;
 
     let mut stats = CorpusStats::default();
     let now_secs = now_unix_secs();
@@ -3953,14 +4139,88 @@ pub fn save_signal_ledger(
     write_index_atomic(path, bytes.as_slice())
 }
 
+/// Serializes a read-modify-write transaction on the `BSG1` signal ledger at `path` under an
+/// exclusive interprocess advisory lock (`flock` on `<path>.lock`) with a bounded 10-second
+/// acquisition deadline so concurrent `vote`/`touch`/`signal` processes never clobber updates.
+pub fn update_signal_ledger<F>(
+    path: &Path,
+    alloc: SharedAlloc<'static>,
+    mutate: F,
+) -> Result<usize, String>
+where
+    F: FnOnce(&mut SignalLedger<SharedAlloc<'static>>),
+{
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("{}: failed to create signal ledger directory: {e}", parent.display())
+            })?;
+        }
+    }
+    let lock_path = {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(".lock");
+        PathBuf::from(s)
+    };
+    let c_lock = path_to_cstring(&lock_path)?;
+    let sys_lock = SysPath::new(c_lock.as_c_str());
+    let lock_fd = openat(
+        CWD,
+        sys_lock,
+        OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC,
+        0o600,
+    )
+    .map_err(|e| format!("{}: failed to open signal ledger lock: {e}", lock_path.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match flock(lock_fd.fd(), FlockOp::ExclusiveNonBlock) {
+            Ok(()) => break,
+            Err(e) if e == Errno::Again || e == Errno::Intr => {
+                if Instant::now() >= deadline {
+                    let _ = close(lock_fd);
+                    return Err(format!(
+                        "{}: timed out waiting for signal ledger lock",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => {
+                let _ = close(lock_fd);
+                return Err(format!("{}: flock failed: {e}", lock_path.display()));
+            }
+        }
+    }
+
+    let result = (|| -> Result<usize, String> {
+        let mut ledger = match load_signal_ledger(path, alloc)? {
+            Some(l) => l,
+            None => SignalLedger::new_in(alloc),
+        };
+        mutate(&mut ledger);
+        let len = ledger.len();
+        save_signal_ledger(path, &ledger)?;
+        Ok(len)
+    })();
+
+    let _ = flock(lock_fd.fd(), FlockOp::Unlock);
+    let _ = close(lock_fd);
+    result
+}
+
 /// Ensures any document explicitly boosted by a positive Navboost vote for the current query is
-/// present in `candidates` (enabling zero-embedding OOV codename recall!).
+/// present in `candidates` (enabling zero-embedding OOV codename recall!), while strictly
+/// enforcing hard search constraints (`--max-depth`, `type:`, `ext:`, `path:`, `size:`, `mtime:`,
+/// `kind:`, `--content-only`).
 ///
 /// Costs ZERO work when `navboost_doc_ids` is empty or all voted docs are already in `candidates`.
+#[allow(clippy::too_many_arguments)]
 pub fn inject_navboost_candidates(
     canonical_root: &Path,
     root_prefix: &str,
     navboost_doc_ids: &[DocId],
+    compiled: &CompiledQuery<'static>,
     view: Option<&IndexView<'_>>,
     cfg: WalkConfig,
     candidates: &mut OwnVec<Candidate<'static>, SharedAlloc<'static>>,
@@ -3984,47 +4244,90 @@ pub fn inject_navboost_candidates(
         return;
     }
 
+    let now_secs = now_unix_secs();
+    let want_dirs = compiled.legacy.type_filter != TypeFilter::FilesOnly && !cfg.content_only;
+    let want_files = compiled.legacy.type_filter != TypeFilter::DirsOnly;
+
     if let Some(v) = view {
-        for rec in v.files() {
-            if missing.is_empty() {
-                break;
-            }
-            let did = doc_id_for_rel_path(root_prefix, rec.rel_path);
-            if let Some(pos) = missing.iter().position(|&m| m == did) {
-                missing.swap_remove(pos);
-                push_navboost_candidate(
-                    candidates,
-                    EntryKind::File,
-                    rec.rel_path,
-                    rec.project_bucket,
-                    rec.depth,
-                    false,
-                    rec.mtime_secs,
-                    rec.size,
-                    rec.file_class,
-                    alloc,
-                );
+        if want_files {
+            for rec in v.files() {
+                if missing.is_empty() {
+                    break;
+                }
+                let did = doc_id_for_rel_path(root_prefix, rec.rel_path);
+                if let Some(pos) = missing.iter().position(|&m| m == did) {
+                    missing.swap_remove(pos);
+                    if (rec.depth as u32) > cfg.max_depth {
+                        continue;
+                    }
+                    let (_, base) = split_path(rec.rel_path);
+                    let ext = file_extension(base);
+                    if !compiled.passes_fast_meta(
+                        false,
+                        rec.rel_path,
+                        base,
+                        ext,
+                        rec.depth as u32,
+                        rec.size,
+                        rec.mtime_secs,
+                        now_secs,
+                        rec.file_class,
+                    ) {
+                        continue;
+                    }
+                    push_navboost_candidate(
+                        candidates,
+                        EntryKind::File,
+                        rec.rel_path,
+                        rec.project_bucket,
+                        rec.depth,
+                        false,
+                        rec.mtime_secs,
+                        rec.size,
+                        rec.file_class,
+                        alloc,
+                    );
+                }
             }
         }
-        for d in v.dirs() {
-            if missing.is_empty() {
-                break;
-            }
-            let did = doc_id_for_rel_path(root_prefix, d.rel_path);
-            if let Some(pos) = missing.iter().position(|&m| m == did) {
-                missing.swap_remove(pos);
-                push_navboost_candidate(
-                    candidates,
-                    EntryKind::Dir,
-                    d.rel_path,
-                    d.project_bucket,
-                    d.depth,
-                    d.is_project_root,
-                    d.dir_mtime_secs,
-                    0,
-                    FileClass::OtherText,
-                    alloc,
-                );
+        if want_dirs {
+            for d in v.dirs() {
+                if missing.is_empty() {
+                    break;
+                }
+                let did = doc_id_for_rel_path(root_prefix, d.rel_path);
+                if let Some(pos) = missing.iter().position(|&m| m == did) {
+                    missing.swap_remove(pos);
+                    if (d.depth as u32) > cfg.max_depth {
+                        continue;
+                    }
+                    let (_, base) = split_path(d.rel_path);
+                    if !compiled.passes_fast_meta(
+                        true,
+                        d.rel_path,
+                        base,
+                        None,
+                        d.depth as u32,
+                        0,
+                        d.dir_mtime_secs,
+                        now_secs,
+                        FileClass::OtherText,
+                    ) {
+                        continue;
+                    }
+                    push_navboost_candidate(
+                        candidates,
+                        EntryKind::Dir,
+                        d.rel_path,
+                        d.project_bucket,
+                        d.depth,
+                        d.is_project_root,
+                        d.dir_mtime_secs,
+                        0,
+                        FileClass::OtherText,
+                        alloc,
+                    );
+                }
             }
         }
         return;
@@ -4066,6 +4369,7 @@ pub fn inject_navboost_candidates(
             } else {
                 format!("{rel_dir}/{name}")
             };
+            let child_depth = depth + 1;
             if ft.is_dir() {
                 if !cfg.no_ignore && is_default_noise_dir(name) {
                     continue;
@@ -4073,52 +4377,83 @@ pub fn inject_navboost_candidates(
                 let did = doc_id_for_rel_path(root_prefix, &child_rel);
                 if let Some(pos) = missing.iter().position(|&m| m == did) {
                     missing.swap_remove(pos);
-                    let mtime_secs = entry
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let proj = bfind::tokenize::default_project_bucket(&child_rel);
-                    push_navboost_candidate(
-                        candidates,
-                        EntryKind::Dir,
-                        &child_rel,
-                        proj,
-                        depth + 1,
-                        false,
-                        mtime_secs,
-                        0,
-                        FileClass::OtherText,
-                        alloc,
-                    );
+                    if want_dirs && (child_depth as u32) <= cfg.max_depth {
+                        let mtime_secs = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if compiled.passes_fast_meta(
+                            true,
+                            &child_rel,
+                            name,
+                            None,
+                            child_depth as u32,
+                            0,
+                            mtime_secs,
+                            now_secs,
+                            FileClass::OtherText,
+                        ) {
+                            let proj = bfind::tokenize::default_project_bucket(&child_rel);
+                            push_navboost_candidate(
+                                candidates,
+                                EntryKind::Dir,
+                                &child_rel,
+                                proj,
+                                child_depth,
+                                false,
+                                mtime_secs,
+                                0,
+                                FileClass::OtherText,
+                                alloc,
+                            );
+                        }
+                    }
                 }
-                queue.push_back((entry.path(), child_rel, depth + 1));
+                if (child_depth as u32) < cfg.max_depth {
+                    queue.push_back((entry.path(), child_rel, child_depth));
+                }
             } else if ft.is_file() {
                 let did = doc_id_for_rel_path(root_prefix, &child_rel);
                 if let Some(pos) = missing.iter().position(|&m| m == did) {
                     missing.swap_remove(pos);
-                    let meta = entry.metadata().ok();
-                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let mtime_secs = meta
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let proj = bfind::tokenize::default_project_bucket(&child_rel);
-                    push_navboost_candidate(
-                        candidates,
-                        EntryKind::File,
-                        &child_rel,
-                        proj,
-                        depth + 1,
-                        false,
-                        mtime_secs,
-                        size,
-                        classify_file(name),
-                        alloc,
-                    );
+                    if want_files && (child_depth as u32) <= cfg.max_depth {
+                        let meta = entry.metadata().ok();
+                        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let mtime_secs = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let fc = classify_file(name);
+                        if compiled.passes_fast_meta(
+                            false,
+                            &child_rel,
+                            name,
+                            file_extension(name),
+                            child_depth as u32,
+                            size,
+                            mtime_secs,
+                            now_secs,
+                            fc,
+                        ) {
+                            let proj = bfind::tokenize::default_project_bucket(&child_rel);
+                            push_navboost_candidate(
+                                candidates,
+                                EntryKind::File,
+                                &child_rel,
+                                proj,
+                                child_depth,
+                                false,
+                                mtime_secs,
+                                size,
+                                fc,
+                                alloc,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -4206,4 +4541,200 @@ pub fn extract_git_cochange_groups(canonical_root: &Path, root_prefix: &str) -> 
         groups.push(current);
     }
     groups
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use bfind::signals::ActorKind;
+    use std::os::unix::fs::symlink;
+
+    fn unique_tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bfind-driver-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn signal_ledger_concurrent_updates_preserve_every_event() {
+        let dir = unique_tmp("ledger-race");
+        let ledger_path = dir.join("signals.bsg1");
+        let alloc = process_alloc();
+
+        std::thread::scope(|scope| {
+            for t in 0..6u64 {
+                let lp = ledger_path.clone();
+                scope.spawn(move || {
+                    for i in 0..4u64 {
+                        let doc_id = DocId((100 + t * 10 + i) as u32);
+                        let q = format!("codename_{t}_{i}");
+                        update_signal_ledger(&lp, alloc, |ledger| {
+                            ledger.record_vote(1_700_000_000_000 + t * 10 + i, ActorKind::Human, &q, doc_id, true);
+                        })
+                        .expect("locked signal ledger update");
+                    }
+                });
+            }
+        });
+
+        let final_ledger = load_signal_ledger(&ledger_path, alloc)
+            .expect("load ledger")
+            .expect("ledger exists");
+        assert_eq!(final_ledger.len(), 24, "every concurrent vote must survive without lost updates");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_beneath_rejects_intermediate_symlinks() {
+        let root = unique_tmp("symlink-root");
+        let outside = unique_tmp("symlink-outside");
+        fs::write(outside.join("secret.txt"), b"outside secret").unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/ok.txt"), b"inside ok").unwrap();
+        symlink(&outside, root.join("escaped")).unwrap();
+
+        let root_cstr = path_to_cstring(&root).unwrap();
+        let root_owned = open_dir_fd(CWD, &root_cstr).unwrap();
+        let mut pbuf = [0u8; 4096];
+
+        // Regular nested file opens cleanly.
+        let ok_fd = open_file_beneath_no_symlinks(root_owned.fd(), "real/ok.txt", &mut pbuf);
+        assert!(ok_fd.is_some());
+        if let Some(fd) = ok_fd {
+            let _ = close(fd);
+        }
+
+        // Intermediate directory symlink MUST be refused!
+        let bad_fd = open_file_beneath_no_symlinks(root_owned.fd(), "escaped/secret.txt", &mut pbuf);
+        assert!(bad_fd.is_none(), "intermediate symlink must not be traversed");
+
+        // Parent traversal MUST be refused!
+        let dotdot = open_file_beneath_no_symlinks(root_owned.fd(), "../secret.txt", &mut pbuf);
+        assert!(dotdot.is_none());
+
+        let _ = close(root_owned);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn map_index_storage_uses_opened_fd_size_under_concurrent_shrink() {
+        let dir = unique_tmp("mmap-shrink");
+        let idx_path = dir.join("test.bidx");
+        let big = vec![0x42u8; CHECKSUM_CHUNK_SIZE * 2 + 4096];
+        let small = vec![0x24u8; 4096];
+        fs::write(&idx_path, &big).unwrap();
+
+        // Concurrently atomically swap between large (>= 2 MiB mmap path) and small (4 KiB) files
+        // while repeatedly mapping and reading the final byte — must never SIGBUS or mismatch size!
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let idx_ref = &idx_path;
+            let stop_ref = &stop;
+            let big_ref = &big;
+            let small_ref = &small;
+            let writer = scope.spawn(move || {
+                let mut flip = false;
+                for _ in 0..40 {
+                    if stop_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let payload = if flip { big_ref.as_slice() } else { small_ref.as_slice() };
+                    let _ = write_index_atomic(idx_ref, payload);
+                    flip = !flip;
+                }
+            });
+
+            for _ in 0..60 {
+                let st = map_index_storage(idx_ref).expect("map_index_storage must succeed");
+                let slice = st.as_slice();
+                assert!(slice.len() == big_ref.len() || slice.len() == small_ref.len());
+                // Touch first and last byte to prove the mapping matches the opened fd's true EOF.
+                let expected = if slice.len() == big_ref.len() { 0x42 } else { 0x24 };
+                assert_eq!(slice[0], expected);
+                assert_eq!(slice[slice.len() - 1], expected);
+            }
+            stop_ref.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_refresh_preserves_existing_index() {
+        let dir = unique_tmp("incomplete-refresh");
+        let corpus = dir.join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+        fs::write(corpus.join("a.txt"), b"alpha_unique_token").unwrap();
+        fs::write(corpus.join("b.txt"), b"beta_unique_token").unwrap();
+        fs::write(corpus.join("c.txt"), b"gamma_unique_token").unwrap();
+
+        let idx_path = dir.join("corpus.bidx");
+        let alloc = process_alloc();
+        let root_hash = blaze_blake3::hash(corpus.to_string_lossy().as_bytes());
+        let full_cfg = WalkConfig {
+            include_hidden: false,
+            no_ignore: false,
+            names_only: false,
+            content_only: false,
+            max_depth: 64,
+            max_file_size: 1 << 20,
+            max_files: 1000,
+            max_dirs: 1000,
+            timeout_ms: 10_000,
+            threads: 1,
+            gpu_filter: false,
+        };
+        let _ = parallel_walk_and_build_index(&corpus, root_hash, None, 64, full_cfg, &idx_path, alloc)
+            .expect("initial complete build");
+        let before_bytes = fs::read(&idx_path).unwrap();
+
+        // Now run incremental refresh with `max_files = 1` (incomplete walk!).
+        let storage = map_index_storage(&idx_path).unwrap();
+        let view = open_index_parallel(&storage, Some(root_hash), 1, true).unwrap();
+        let trunc_cfg = WalkConfig { max_files: 1, ..full_cfg };
+        let res = incremental_refresh_index(&corpus, &view, trunc_cfg, &idx_path, alloc);
+        assert!(res.is_err(), "incomplete refresh must refuse to replace existing index");
+
+        // Existing complete index on disk must remain byte-for-byte untouched!
+        let after_bytes = fs::read(&idx_path).unwrap();
+        assert_eq!(before_bytes, after_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locate_aligned_mp4_moov_skips_large_mdat() {
+        let dir = unique_tmp("mp4-moov");
+        let mp4_path = dir.join("tail_moov.mp4");
+        let mut data = Vec::new();
+        // 1. `ftyp` box (16 bytes)
+        data.extend_from_slice(&16u32.to_be_bytes());
+        data.extend_from_slice(b"ftypisom\x00\x00\x02\x00");
+        // 2. Huge `mdat` box (300 KiB > MAX_VIDEO_META_BYTES)
+        let mdat_len: u32 = 300 * 1024;
+        data.extend_from_slice(&mdat_len.to_be_bytes());
+        data.extend_from_slice(b"mdat");
+        data.resize(data.len() + (mdat_len as usize - 8), 0xAB);
+        // 3. Aligned trailing `moov` box (24 bytes)
+        let expected_moov_off = data.len() as u64;
+        data.extend_from_slice(&24u32.to_be_bytes());
+        data.extend_from_slice(b"moov");
+        data.extend_from_slice(&[0u8; 16]);
+        fs::write(&mp4_path, &data).unwrap();
+
+        let cpath = path_to_cstring(&mp4_path).unwrap();
+        let fd = openat(CWD, SysPath::new(cpath.as_c_str()), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
+            .unwrap();
+        let found = locate_aligned_mp4_moov(fd.fd(), data.len() as u64);
+        let _ = close(fd);
+        assert_eq!(found, Some((expected_moov_off, 24)));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

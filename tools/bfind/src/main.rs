@@ -38,7 +38,7 @@ use driver::{
     incremental_refresh_index, inject_navboost_candidates, load_signal_ledger, map_index_storage,
     now_unix_ms, now_unix_secs, open_index_parallel, parallel_walk, parallel_walk_and_build_index,
     populate_winner_snippets, process_alloc, refresh_lock_path, release_refresh_lock_if_owned,
-    save_signal_ledger, search_similar_images, search_with_index, spawn_detached_refresh,
+    search_similar_images, search_with_index, spawn_detached_refresh, update_signal_ledger,
 };
 
 /// Default candidate cap for warm indexed content scans on huge corpora (all multi-clause,
@@ -240,39 +240,37 @@ fn main() -> ExitCode {
     // Dedicated `similar:<path>` perceptual visual similarity path over `bfind-gpu`!
     let (mut candidates, stats) = if let Some(ref target_img) = compiled.similar_target {
         if !cli.no_index && index_path.exists() {
-            if let Ok(storage) = map_index_storage(&index_path) {
-                if let Ok(view) = open_index_parallel(&storage, Some(root_hash), cli.threads, cli.verify_full) {
-                    index_freshness = IndexFreshness::Fresh;
-                    match search_similar_images(
-                        &canonical_root,
-                        target_img.as_str(),
-                        &compiled,
-                        Some(&view),
-                        walk_cfg,
-                        alloc,
-                    ) {
-                        Ok(res) => res,
-                        Err(msg) => {
-                            let _ = writeln!(io::stderr(), "bfind: {msg}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                } else {
-                    match search_similar_images(&canonical_root, target_img.as_str(), &compiled, None, walk_cfg, alloc) {
-                        Ok(res) => res,
-                        Err(msg) => {
-                            let _ = writeln!(io::stderr(), "bfind: {msg}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+            let storage = match map_index_storage(&index_path) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                    return ExitCode::FAILURE;
                 }
-            } else {
-                match search_similar_images(&canonical_root, target_img.as_str(), &compiled, None, walk_cfg, alloc) {
-                    Ok(res) => res,
-                    Err(msg) => {
-                        let _ = writeln!(io::stderr(), "bfind: {msg}");
-                        return ExitCode::FAILURE;
-                    }
+            };
+            let view = match open_index_parallel(&storage, Some(root_hash), cli.threads, cli.verify_full) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "bfind: {}: index verification failed: {e} (re-run with --reindex)",
+                        index_path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            index_freshness = IndexFreshness::Fresh;
+            match search_similar_images(
+                &canonical_root,
+                target_img.as_str(),
+                &compiled,
+                Some(&view),
+                walk_cfg,
+                alloc,
+            ) {
+                Ok(res) => res,
+                Err(msg) => {
+                    let _ = writeln!(io::stderr(), "bfind: {msg}");
+                    return ExitCode::FAILURE;
                 }
             }
         } else {
@@ -525,44 +523,40 @@ fn main() -> ExitCode {
     // Inject any OOV Navboost-voted document not already returned by lexical search (0 cost if empty!).
     if !navboost_doc_ids.is_empty() {
         if !cli.no_index && index_path.exists() {
-            if let Ok(storage) = map_index_storage(&index_path) {
-                if let Ok(view) = open_index_parallel(&storage, Some(root_hash), cli.threads, false) {
-                    inject_navboost_candidates(
-                        &canonical_root,
-                        &root_prefix,
-                        navboost_doc_ids.as_slice(),
-                        Some(&view),
-                        walk_cfg,
-                        &mut candidates,
-                        alloc,
-                    );
-                } else {
-                    inject_navboost_candidates(
-                        &canonical_root,
-                        &root_prefix,
-                        navboost_doc_ids.as_slice(),
-                        None,
-                        walk_cfg,
-                        &mut candidates,
-                        alloc,
-                    );
+            let storage = match map_index_storage(&index_path) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                    return ExitCode::FAILURE;
                 }
-            } else {
-                inject_navboost_candidates(
-                    &canonical_root,
-                    &root_prefix,
-                    navboost_doc_ids.as_slice(),
-                    None,
-                    walk_cfg,
-                    &mut candidates,
-                    alloc,
-                );
-            }
+            };
+            let view = match open_index_parallel(&storage, Some(root_hash), cli.threads, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "bfind: {}: index verification failed: {e} (re-run with --reindex)",
+                        index_path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            inject_navboost_candidates(
+                &canonical_root,
+                &root_prefix,
+                navboost_doc_ids.as_slice(),
+                &compiled,
+                Some(&view),
+                walk_cfg,
+                &mut candidates,
+                alloc,
+            );
         } else {
             inject_navboost_candidates(
                 &canonical_root,
                 &root_prefix,
                 navboost_doc_ids.as_slice(),
+                &compiled,
                 None,
                 walk_cfg,
                 &mut candidates,
@@ -939,23 +933,19 @@ fn canonicalize_target_path(raw: &str) -> String {
 
 fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     let signals_path = resolve_signals_path(vote.signals_path.as_ref().map(|s| s.as_str()));
-    let mut ledger = match load_signal_ledger(&signals_path, alloc) {
-        Ok(Some(l)) => l,
-        Ok(None) => SignalLedger::new_in(alloc),
+    let canon_target = canonicalize_target_path(vote.path.as_str());
+    let doc_id = doc_id_for_path(&canon_target);
+    let ts_ms = now_unix_ms();
+    let q_sig = query_signature(vote.query.as_str());
+    let total_events = match update_signal_ledger(&signals_path, alloc, |ledger| {
+        ledger.record_vote(ts_ms, vote.actor, vote.query.as_str(), doc_id, vote.up);
+    }) {
+        Ok(n) => n,
         Err(msg) => {
             let _ = writeln!(io::stderr(), "bfind: {msg}");
             return ExitCode::FAILURE;
         }
     };
-    let canon_target = canonicalize_target_path(vote.path.as_str());
-    let doc_id = doc_id_for_path(&canon_target);
-    let ts_ms = now_unix_ms();
-    let q_sig = query_signature(vote.query.as_str());
-    ledger.record_vote(ts_ms, vote.actor, vote.query.as_str(), doc_id, vote.up);
-    if let Err(msg) = save_signal_ledger(&signals_path, &ledger) {
-        let _ = writeln!(io::stderr(), "bfind: {msg}");
-        return ExitCode::FAILURE;
-    }
     let ledger_display = signals_path.display().to_string();
     let ack = format_signal_ack(
         SignalAckMeta {
@@ -967,7 +957,7 @@ fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>)
             query: Some(vote.query.as_str()),
             query_sig: Some(q_sig),
             ledger_path: &ledger_display,
-            total_events: ledger.len(),
+            total_events,
         },
         vote.format,
         alloc,
@@ -978,14 +968,6 @@ fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>)
 
 fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     let signals_path = resolve_signals_path(sig.signals_path.as_ref().map(|s| s.as_str()));
-    let mut ledger = match load_signal_ledger(&signals_path, alloc) {
-        Ok(Some(l)) => l,
-        Ok(None) => SignalLedger::new_in(alloc),
-        Err(msg) => {
-            let _ = writeln!(io::stderr(), "bfind: {msg}");
-            return ExitCode::FAILURE;
-        }
-    };
     let canon_target = canonicalize_target_path(sig.path.as_str());
     let doc_id = doc_id_for_path(&canon_target);
     let ts_ms = now_unix_ms();
@@ -994,17 +976,21 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
         .as_ref()
         .map(|q| query_signature(q.as_str()))
         .filter(|&s| s != 0);
-    ledger.record_event(SignalEvent {
-        ts_ms,
-        actor: sig.actor,
-        kind: sig.kind,
-        doc_id,
-        query_sig: q_sig,
-    });
-    if let Err(msg) = save_signal_ledger(&signals_path, &ledger) {
-        let _ = writeln!(io::stderr(), "bfind: {msg}");
-        return ExitCode::FAILURE;
-    }
+    let total_events = match update_signal_ledger(&signals_path, alloc, |ledger| {
+        ledger.record_event(SignalEvent {
+            ts_ms,
+            actor: sig.actor,
+            kind: sig.kind,
+            doc_id,
+            query_sig: q_sig,
+        });
+    }) {
+        Ok(n) => n,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let ledger_display = signals_path.display().to_string();
     let ack = format_signal_ack(
         SignalAckMeta {
@@ -1016,7 +1002,7 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
             query: sig.query.as_ref().map(|q| q.as_str()),
             query_sig: q_sig,
             ledger_path: &ledger_display,
-            total_events: ledger.len(),
+            total_events,
         },
         sig.format,
         alloc,
@@ -1055,15 +1041,33 @@ fn run_multi_branch_search(
     let mut branch_outcomes: Vec<(f32, bfind::rank::SearchOutcome<'static>)> =
         Vec::with_capacity(compiled.branches.len());
 
-    // Try opening verified index ONCE across all branches when available and compatible!
+    // Open & verify the index ONCE across all branches when available; never swallow verification
+    // or mapping failures by silently falling back to an unindexed walk (`no-fallback`).
     let mapped_storage = if !cli.no_index && !cli.reindex && index_path.exists() {
-        map_index_storage(index_path).ok()
+        match map_index_storage(index_path) {
+            Ok(st) => Some(st),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
         None
     };
-    let index_view = mapped_storage
-        .as_ref()
-        .and_then(|st| open_index_parallel(st, Some(root_hash), cli.threads, cli.verify_full).ok());
+    let index_view = match mapped_storage.as_ref() {
+        Some(st) => match open_index_parallel(st, Some(root_hash), cli.threads, cli.verify_full) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "bfind: {}: index verification failed: {e} (re-run with --reindex)",
+                    index_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     let use_view = index_view.as_ref().filter(|view| {
         let hdr = view.header();
@@ -1107,6 +1111,7 @@ fn run_multi_branch_search(
                 canonical_root,
                 rank_signals.root_prefix,
                 navboost_doc_ids,
+                &branch.compiled,
                 use_view,
                 walk_cfg,
                 &mut cands,

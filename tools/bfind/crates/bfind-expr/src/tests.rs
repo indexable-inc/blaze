@@ -707,6 +707,17 @@ fn edge_cases_near_modifiers_unicode_and_field_nesting() {
     let parsed_json = parse_query_json(json_multi.as_bytes(), alloc).expect("multi-branch json");
     assert_eq!(parsed_json.branches.len(), 2);
     assert!((parsed_json.rrf_k - 30.0).abs() < 1e-4);
+
+    // Top-level predicates (`must_not`, filters) must be conjoined onto EVERY RRF branch!
+    let json_excl = r#"{"branches":[{"terms":"needle"}],"must_not":["secret"]}"#;
+    let parsed_excl = parse_query_json(json_excl.as_bytes(), alloc).expect("branch with must_not");
+    assert_eq!(parsed_excl.branches.len(), 1);
+    let b_ast = explain_ast(&parsed_excl.branches[0].expr, alloc);
+    assert!(
+        b_ast.as_str().contains("(NOT secret)"),
+        "expected top-level must_not conjoined onto branch AST, got: {}",
+        b_ast.as_str()
+    );
 }
 
 #[test]
