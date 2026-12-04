@@ -1397,7 +1397,7 @@ fn rule_set_identity() {
     let mut deep = FILE;
     deep.context.recursion_above = u8::MAX;
     assert_ne!(deep.in_core().key(), deep.key());
-    assert_eq!(deep.in_core().key() ^ deep.key(), 1 << 35);
+    assert_eq!(deep.in_core().key().base_bits() ^ deep.key().base_bits(), 1 << 35);
 }
 
 #[test]
@@ -3183,7 +3183,7 @@ fn constant_time_scope_and_div_lint() {
     let ct_scope = marks.scope(FILE);
     assert!(ct_scope.constant_time);
     assert_ne!(ct_scope.key(), FILE.key());
-    assert_eq!(ct_scope.key() ^ FILE.key(), 1 << 43);
+    assert_eq!(ct_scope.key().base_bits() ^ FILE.key().base_bits(), 1 << 43);
 
     // 2. Flags `/`, `/=`, `%`, `%=` inside a constant-time scope.
     assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { a / b }", ct_scope), [("constant-time-div", "/")]);

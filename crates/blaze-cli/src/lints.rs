@@ -47,12 +47,13 @@ use crate::work::Record;
 pub const LINT_BASE: u16 = 0x4C00;
 
 const UNIT_NAME_DOMAIN: &str = "blaze-cli lint unit name 1";
-/// 4: the marks' key is blaze-lint's `MarksKey` bytes (every lint level, `allow` and `warn`
-/// too, and a module declared in test code), where 3 hashed a `u128` of the denied rules and
-/// flags; 3: `variant-count`'s read is in a unit's source only when the rule runs ([`parts_in`]:
-/// the outline is handed the rule set); 2 held it whatever the rules; 2: a unit's source is its
-/// own text ([`Structural`]); 1 hashed its children's offsets.
-const UNIT_SOURCE_DOMAIN: &str = "blaze-cli lint unit source 4";
+/// 5: `Scope::key` is 32 bytes (`ScopeKey`), including `battery_bound` for item-grain
+/// `prefer-bstd-battery` scoping; 4: the marks' key is blaze-lint's `MarksKey` bytes (every lint
+/// level, `allow` and `warn` too, and a module declared in test code), where 3 hashed a `u128` of
+/// the denied rules and flags; 3: `variant-count`'s read is in a unit's source only when the rule
+/// runs ([`parts_in`]: the outline is handed the rule set); 2 held it whatever the rules; 2: a
+/// unit's source is its own text ([`Structural`]); 1 hashed its children's offsets.
+const UNIT_SOURCE_DOMAIN: &str = "blaze-cli lint unit source 5";
 /// The name of a file's ONE `Lint` task ([`file_lints_name`]).
 const FILE_LINTS_NAME_DOMAIN: &str = "blaze-cli lint file name 1";
 /// The source of a file's `Lint` part ([`file_part`]): its units' names and keys.
@@ -355,7 +356,7 @@ impl UnitKey for Structural {
     fn source(units: &Units<'_>, at: usize, _text: &str, own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> ContentId {
         let read = variants.and_then(|variants| variants.view().unit_key_own(geometry(units, at)));
         let mut h = Hasher::new(UNIT_SOURCE_DOMAIN);
-        h.update(&(own.text.len() as u32).to_le_bytes()).update(&scope.key().to_le_bytes()).update(&marks.key().0);
+        h.update(&(own.text.len() as u32).to_le_bytes()).update(&scope.key().0).update(&marks.key().0);
         match read {
             Some(read) => h.update(&[1]).update(&read),
             None => h.update(&[0]),
@@ -383,7 +384,7 @@ impl UnitKey for ByOffsets {
         let plan = units.list[at];
         let own = &text.as_bytes()[plan.base as usize..plan.end as usize];
         let mut h = Hasher::new("blaze-cli lint unit source 1");
-        h.update(&(own.len() as u32).to_le_bytes()).update(&scope.key().to_le_bytes()).update(&marks.key().0);
+        h.update(&(own.len() as u32).to_le_bytes()).update(&scope.key().0).update(&marks.key().0);
         if let Some(read) = variants.and_then(|variants| variants.unit_key(plan.base, plan.end - plan.base, units.holes_of(at))) {
             h.update(b"variant-count").update(&read);
         }
@@ -463,6 +464,36 @@ fn file_may_have_variant_count(text: &str) -> bool {
         || (bytes.contains(&b'=') && (text.contains("const") || text.contains("static")))
 }
 
+/// Enriches a module unit's scope (`unit == 0` for the file root, or an inline `mod` item) with
+/// `battery_bound` collected from its direct child `use`, `mod`, and `extern crate` items when
+/// `PreferBstdBattery` is enabled. Shared by [`parts_with_battery_bound`] and [`prepare_units`]
+/// so cache keys and item-grain passes always see identical scopes (rule 21, rule 30).
+#[inline]
+fn scope_with_module_bindings(
+    scope: Scope,
+    items: &[blaze_surface::Item],
+    unit: usize,
+    text: &str,
+    runs_battery: bool,
+) -> Scope {
+    if !runs_battery || scope.test != TestBits::NONE {
+        return scope;
+    }
+    let is_module = unit == 0
+        || items
+            .get(unit - 1)
+            .is_some_and(|item| item.kind() == blaze_surface::ItemKind::Module);
+    if !is_module {
+        return scope;
+    }
+    let extra = blaze_lint::module_battery_bound(items, unit, text);
+    if extra == 0 {
+        scope
+    } else {
+        scope.with_battery_bound(scope.battery_bound | extra)
+    }
+}
+
 /// Each unit of `text` as a `Lint` part keyed by `K`, pushed on `parts` in unit order: each
 /// unit's own text walked in pre-order by a pass of no rule for the scope it gives each child
 /// (what a scope is does not depend on the rules; leaf units have no children and skip the lex
@@ -481,13 +512,36 @@ pub(crate) fn parts_with<K: UnitKey, A: core::alloc::Allocator + Copy>(
     alloc: Alloc<'_>,
     parts: &mut Vec<Part, A>,
 ) -> Result<(), &'static str> {
+    parts_with_battery_bound::<K, A>(outline, text, path, file, marks, rules, 0, alloc, parts)
+}
+
+/// [`parts_with`] with an explicit initial `base_battery_bound` (used by incremental `resplit`
+/// outlines in `engine_check.rs`, which pass the full file's top-level `battery_bound` when
+/// re-keying a changed top-level item slice).
+#[expect(clippy::too_many_arguments, reason = "one file's facts, each named")]
+pub(crate) fn parts_with_battery_bound<K: UnitKey, A: core::alloc::Allocator + Copy>(
+    outline: &blaze_file_items::Outline<'_>,
+    text: &str,
+    path: &str,
+    file: ContentId,
+    marks: RootMarks,
+    rules: &RuleSet,
+    base_battery_bound: u128,
+    alloc: Alloc<'_>,
+    parts: &mut Vec<Part, A>,
+) -> Result<(), &'static str> {
     let units = Units::plan(outline.items(), text.len(), alloc).map_err(|_| UNPLANNED)?;
     let marked = marks.rules(*rules);
     let runs_unused_import = marked.runs(Rule::UnusedImport);
+    let runs_battery = marked.runs(Rule::PreferBstdBattery);
     let none = RuleSet::only(&[]);
     let count = units.list.len();
     let mut scopes: AVec<'_, Scope> = AVec::with_capacity_in(count, alloc);
-    scopes.resize(count, file_scope_in(marks, path, text));
+    let mut root_scope = file_scope_in(marks, path, text);
+    if runs_battery && base_battery_bound != 0 && root_scope.test == TestBits::NONE {
+        root_scope = root_scope.with_battery_bound(root_scope.battery_bound | base_battery_bound);
+    }
+    scopes.resize(count, root_scope);
     let variants = if marked.runs(Rule::VariantCount) && file_may_have_variant_count(text) {
         Some(Variants::gather(text, alloc).map_err(|_| UNGATHERED)?)
     } else {
@@ -497,7 +551,13 @@ pub(crate) fn parts_with<K: UnitKey, A: core::alloc::Allocator + Copy>(
     let mut scratch = blaze_lint::Scratch::new_in(alloc);
     for at in 0..count {
         let own = units.own(at, text, alloc).map_err(|_| UNLINTED)?;
-        let scope = scopes.get(at).copied().ok_or(UNLINTED)?;
+        let scope = scope_with_module_bindings(
+            scopes.get(at).copied().ok_or(UNLINTED)?,
+            outline.items(),
+            at,
+            text,
+            runs_battery,
+        );
         let children = units.children_of(at);
         // Only non-leaf units propagate `Scope` to child units; leaf units (95%+ of items and
         // bytes in large files) have zero children so skipping `lint_own_with` preserves 100%
@@ -915,6 +975,7 @@ fn prepare_units<'a>(
     if read_heads {
         counts.heads_read += 1;
     }
+    let runs_battery = rules.runs(Rule::PreferBstdBattery);
     let none = RuleSet::only(&[]);
     let sparse_plan = jobs.len().saturating_mul(8) < items.len().saturating_add(1);
     let (lone, holes) = if jobs.is_empty() {
@@ -955,7 +1016,13 @@ fn prepare_units<'a>(
         let mut parent_children: AVec<'_, usize> = AVec::new_in(alloc);
         for &parent in ancestors.iter() {
             let slot = needed.binary_search(&parent).map_err(|_| SparseLintError::Unscoped)?;
-            let scope = scopes.get(slot).copied().flatten().ok_or(SparseLintError::Unscoped)?;
+            let scope = scope_with_module_bindings(
+                scopes.get(slot).copied().flatten().ok_or(SparseLintError::Unscoped)?,
+                items,
+                parent,
+                text,
+                runs_battery,
+            );
             let (base, end) = unit_bounds(items, parent, text_len)?;
             parent_holes.clear();
             parent_children.clear();
@@ -1007,7 +1074,13 @@ fn prepare_units<'a>(
             let to = u32::try_from(holes.len()).map_err(|_| SparseLintError::Unplanned)?;
             let plan = UnitPlan { base, end, children: blaze_lint::Run { from, to } };
             let slot = needed.binary_search(&unit).map_err(|_| SparseLintError::Unscoped)?;
-            let scope = scopes.get(slot).copied().flatten().ok_or(SparseLintError::Unscoped)?;
+            let scope = scope_with_module_bindings(
+                scopes.get(slot).copied().flatten().ok_or(SparseLintError::Unscoped)?,
+                items,
+                unit,
+                text,
+                runs_battery,
+            );
             let is_top_level_use = is_top_level_use_unit(items, unit);
             lone.push((unit, Lone { name, plan, scope, is_top_level_use }));
         }
@@ -1037,7 +1110,13 @@ fn prepare_units<'a>(
                 up = Units::parent_of(items, parent);
             }
             while let Some(parent) = stack.pop() {
-                let scope = scopes.get(parent).copied().flatten().ok_or(SparseLintError::Unscoped)?;
+                let scope = scope_with_module_bindings(
+                    scopes.get(parent).copied().flatten().ok_or(SparseLintError::Unscoped)?,
+                    items,
+                    parent,
+                    text,
+                    runs_battery,
+                );
                 let own = units.own(parent, text, alloc).map_err(|_| SparseLintError::Unlinted)?;
                 findings.clear();
                 let linted = blaze_lint::lint_own_with(&none, &own, scope, geometry(&units, parent), None, &mut scratch, &mut findings).map_err(|_| SparseLintError::Unlinted)?;
@@ -1059,7 +1138,13 @@ fn prepare_units<'a>(
         for &(unit, task) in jobs.iter() {
             let name = asked.get(task).ok_or(SparseLintError::Unplanned)?.0;
             let plan = *units.list.get(unit).ok_or(SparseLintError::Unplanned)?;
-            let scope = scopes.get(unit).copied().flatten().ok_or(SparseLintError::Unscoped)?;
+            let scope = scope_with_module_bindings(
+                scopes.get(unit).copied().flatten().ok_or(SparseLintError::Unscoped)?,
+                items,
+                unit,
+                text,
+                runs_battery,
+            );
             let is_top_level_use = is_top_level_use_unit(items, unit);
             lone.push((unit, Lone { name, plan, scope, is_top_level_use }));
         }
@@ -1797,6 +1882,7 @@ mod tests {
             let units = Units::plan(outline.items(), text.len(), alloc).expect("plan");
             let marked = marks.rules(*rules);
             let runs_unused_import = marked.runs(Rule::UnusedImport);
+            let runs_battery = marked.runs(Rule::PreferBstdBattery);
             let none = RuleSet::only(&[]);
             let count = units.list.len();
             let mut scopes: AVec<'_, Scope> = AVec::with_capacity_in(count, alloc);
@@ -1807,7 +1893,7 @@ mod tests {
             let mut out = AVec::with_capacity_in(count + 1, alloc);
             for at in 0..count {
                 let own = units.own(at, text, alloc).expect("own");
-                let scope = scopes[at];
+                let scope = scope_with_module_bindings(scopes[at], outline.items(), at, text, runs_battery);
                 findings.clear();
                 let linted = blaze_lint::lint_own_with(&none, &own, scope, geometry(&units, at), None, &mut scratch, &mut findings).expect("lint");
                 for (child, given) in units.children_of(at).iter().zip(linted.children.iter()) {
@@ -1881,5 +1967,68 @@ mod tests {
             let want = full_reference(&outline, text, path, file, marks, &rules, alloc);
             assert_eq!(got.as_slice(), want.as_slice(), "parts_with mismatch for {path}");
         }
+    }
+
+    /// Regression for PR #3014 P2: production item-grain `lint_units_sparse` + `parts_in` must
+    /// preserve `use bstd::url;` across sibling items (0 findings), flag bare `url::Url::parse`
+    /// when `use bstd::url;` is absent (1 finding), and move `fn f`'s `Part` key when the import
+    /// changes (rule 21).
+    #[test]
+    fn item_grain_prefer_bstd_battery_respects_file_imports_and_keys() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let io = Io::simulated(SimWorld::new(107, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
+        let alloc = blaze_own::testing::heap().alloc();
+        let path = "app/src/fetch.rs";
+        let file = ContentId::of("lints battery bound test", path.as_bytes());
+        let rules = Step::Suggest.rules();
+
+        let with_use = "use bstd::url;\n\nfn f() {\n    let _ = url::Url::parse(\"https://example.com\");\n}\n";
+        let without_use = "fn f() {\n    let _ = url::Url::parse(\"https://example.com\");\n}\n";
+
+        let run = |src: &str| -> (Locate, usize) {
+            let outline = blaze_file_items::outline(src, blaze_surface::Edition::E2024, alloc);
+            let items = outline.items();
+            let chain_of = |at: usize| crate::work::item_chain(&outline, &items[at], src);
+            let marks = marks_of(src, src);
+            let mut parts = Vec::new_in(Global);
+            parts_in(&outline, src, path, file, marks, &rules, alloc, &mut parts).expect("parts_in");
+            let fn_start = u32::try_from(src.find("fn f()").expect("fn f")).expect("u32");
+            let fn_part = parts
+                .iter()
+                .find(|p| p.place == fn_start && p.name != file_lints_name(file))
+                .copied()
+                .expect("fn f part");
+            let mut counts = LintCounts::default();
+            let mut did = AVec::with_capacity_in(1, alloc);
+            lint_units_sparse::<Serial, Global>(
+                &cx,
+                items,
+                &chain_of,
+                src,
+                path,
+                file,
+                &[(fn_part.name, fn_part.place)],
+                &rules,
+                marks,
+                alloc,
+                Global,
+                &mut counts,
+                &mut did,
+            )
+            .expect("lint_units_sparse");
+            let unit = did.pop().expect("one answer").expect("unit ok");
+            let battery_hits = unit
+                .found
+                .map_or(0, |f| f.findings.iter().filter(|row| row.0 == number_of(Rule::PreferBstdBattery)).count());
+            (fn_part.locate, battery_hits)
+        };
+
+        let (key_with, hits_with) = run(with_use);
+        let (key_without, hits_without) = run(without_use);
+        assert_eq!(hits_with, 0, "file-level `use bstd::url;` must suppress bare `url::Url` in item-grain lint");
+        assert_eq!(hits_without, 1, "bare `url::Url` without `use bstd::url;` must emit 1 prefer-bstd-battery finding");
+        assert_ne!(key_with, key_without, "changing `battery_bound` must invalidate `fn f`'s unit cache key");
     }
 }
