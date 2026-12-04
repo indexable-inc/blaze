@@ -1,0 +1,645 @@
+# Builds a minimal, attested blaze artifact (standalone AOT binary or signed JIT `.blzrec` bundle),
+# enforces the minimal-bundle whitelist (explicitly rejecting `.rs` sources, `.env`/secrets, `.git`,
+# symlinks, path traversal, and any unrelated files), attaches a keyless GitHub OIDC SLSA v1 build
+# provenance attestation via `actions/attest-build-provenance@v2`, and publishes to GitHub Releases
+# and optionally `pkg.ix.dev` (R2 edge registry) via GitHub OIDC token exchange.
+#
+# Calling workflow permissions required:
+#   permissions:
+#     contents: write       # when publish-github-release == 'true'
+#     id-token: write       # GitHub OIDC SLSA provenance + pkg.ix.dev token exchange
+#     attestations: write   # actions/attest-build-provenance@v2
+#
+# Example usage (1-to-1 with `blaze run` unattested-artifact instructions):
+#   - uses: indexable-inc/blaze/.github/actions/publish-artifact@main
+#     with:
+#       package: my-pkg
+#       bin: my-bin
+#       target: aarch64-apple-darwin
+name: publish-artifact
+description: Build a minimal blaze artifact, attest with GitHub OIDC SLSA provenance, and publish to GitHub Releases and/or pkg.ix.dev
+inputs:
+  package:
+    description: Workspace package name passed to `blaze build -p <package>` (optional when single-package repo)
+    required: false
+    default: ""
+  bin:
+    description: Binary target name passed to `blaze build --bin <bin>`
+    required: true
+  target:
+    description: Target triple to build (e.g. aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)
+    required: true
+  mode:
+    description: Artifact build mode (`aot` for standalone `--aot-experimental` binary, `jit-records` for signed `.blzrec` bundle)
+    required: false
+    default: "aot"
+  publish-github-release:
+    description: Upload minimal attested bundle, manifest.json, and SHA256SUMS to GitHub Releases (true or false)
+    required: false
+    default: "true"
+  publish-ix-registry:
+    description: Mirror minimal attested bundle to pkg.ix.dev via GitHub OIDC token exchange (true or false)
+    required: false
+    default: "false"
+  ix-registry-url:
+    description: Base HTTPS URL of the ix artifact registry
+    required: false
+    default: "https://pkg.ix.dev"
+  release-tag:
+    description: GitHub Release tag to attach assets to (defaults to github.ref_name)
+    required: false
+    default: ""
+  max-bundle-bytes:
+    description: Maximum allowed uncompressed bundle size in bytes (default 128 MiB)
+    required: false
+    default: "134217728"
+outputs:
+  bundle-path:
+    description: Absolute path to the packed minimal `.tar.gz` artifact bundle
+    value: ${{ steps.pack.outputs.bundle-path }}
+  bundle-sha256:
+    description: Lowercase hex SHA-256 digest of the packed minimal `.tar.gz` bundle
+    value: ${{ steps.pack.outputs.bundle-sha256 }}
+  bundle-blake3:
+    description: Lowercase hex BLAKE3 digest of the packed minimal `.tar.gz` bundle
+    value: ${{ steps.pack.outputs.bundle-blake3 }}
+  manifest-path:
+    description: Absolute path to the generated AttestedBuildManifest JSON file
+    value: ${{ steps.pack.outputs.manifest-path }}
+  attestation-id:
+    description: GitHub Attestation ID returned by actions/attest-build-provenance@v2
+    value: ${{ steps.attest.outputs.attestation-id }}
+runs:
+  using: composite
+  steps:
+    - name: Validate action inputs and blaze toolchain
+      id: validate
+      shell: bash
+      env:
+        INPUT_PACKAGE: ${{ inputs.package }}
+        INPUT_BIN: ${{ inputs.bin }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PUBLISH_GH: ${{ inputs.publish-github-release }}
+        INPUT_PUBLISH_IX: ${{ inputs.publish-ix-registry }}
+        INPUT_IX_URL: ${{ inputs.ix-registry-url }}
+        INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+      run: |
+        set -euo pipefail
+
+        validate_ident() {
+          local label="$1"
+          local val="$2"
+          if [[ ! "$val" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]] || [[ "$val" == *".."* ]]; then
+            echo "::error::invalid ${label} '${val}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ with no '..'"
+            exit 1
+          fi
+        }
+
+        validate_ident "bin" "$INPUT_BIN"
+        validate_ident "target" "$INPUT_TARGET"
+        if [ -n "$INPUT_PACKAGE" ]; then
+          validate_ident "package" "$INPUT_PACKAGE"
+        fi
+
+        case "$INPUT_MODE" in
+          aot|jit-records) ;;
+          *)
+            echo "::error::invalid mode '${INPUT_MODE}': expected 'aot' or 'jit-records'"
+            exit 1
+            ;;
+        esac
+
+        case "$INPUT_PUBLISH_GH" in
+          true|false) ;;
+          *) echo "::error::publish-github-release must be 'true' or 'false'"; exit 1 ;;
+        esac
+
+        case "$INPUT_PUBLISH_IX" in
+          true|false) ;;
+          *) echo "::error::publish-ix-registry must be 'true' or 'false'"; exit 1 ;;
+        esac
+
+        if [ "$INPUT_PUBLISH_IX" = "true" ]; then
+          if [[ "$INPUT_IX_URL" != https://* ]]; then
+            echo "::error::ix-registry-url must use https:// (got '${INPUT_IX_URL}')"
+            exit 1
+          fi
+        fi
+
+        if [[ ! "$INPUT_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::max-bundle-bytes must be a positive integer (got '${INPUT_MAX_BYTES}')"
+          exit 1
+        fi
+
+        # Enforce GitHub Actions-only workflow_ref under `<repo>/.github/workflows/<file>.yml|yaml@refs/...`.
+        wf_ref="${GITHUB_WORKFLOW_REF:-}"
+        repo="${GITHUB_REPOSITORY:-}"
+        if [ -z "$repo" ] || [ -z "$wf_ref" ]; then
+          echo "::error::GITHUB_REPOSITORY and GITHUB_WORKFLOW_REF must be set by GitHub Actions"
+          exit 1
+        fi
+        wf_prefix="${repo}/.github/workflows/"
+        if [[ "$wf_ref" != "${wf_prefix}"* ]] || [[ "$wf_ref" == *".."* ]]; then
+          echo "::error::workflow_ref '${wf_ref}' must be a GitHub Actions workflow under '${wf_prefix}'"
+          exit 1
+        fi
+        wf_tail="${wf_ref#${wf_prefix}}"
+        if [[ ! "$wf_tail" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.(yml|yaml)@refs/[^[:space:]]+$ ]]; then
+          echo "::error::workflow_ref '${wf_ref}' must match '<repo>/.github/workflows/<file>.(yml|yaml)@refs/<ref>'"
+          exit 1
+        fi
+
+        if ! command -v blaze >/dev/null 2>&1; then
+          echo "::error::blaze binary not found on PATH; install blaze first (e.g. uses: ./.github/actions/blaze)"
+          exit 1
+        fi
+        blaze_version="$(blaze --version)"
+        echo "blaze_version=${blaze_version}" >> "$GITHUB_OUTPUT"
+        echo "Validated publish-artifact inputs (mode=${INPUT_MODE}, bin=${INPUT_BIN}, target=${INPUT_TARGET}, ${blaze_version})"
+
+    - name: Build declared target with blaze
+      id: build
+      shell: bash
+      env:
+        INPUT_PACKAGE: ${{ inputs.package }}
+        INPUT_BIN: ${{ inputs.bin }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+
+        run_with_timeout() {
+          local secs="$1"
+          shift
+          if command -v timeout >/dev/null 2>&1; then
+            timeout --kill-after=30s "${secs}s" "$@"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            gtimeout --kill-after=30s "${secs}s" "$@"
+          else
+            "$@"
+          fi
+        }
+
+        stage_root="${RUNNER_TEMP}/blaze-publish-stage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        stage_dir="${stage_root}/bundle"
+        work_dir="${stage_root}/work"
+        out_dir="${stage_root}/out"
+        rm -rf "$stage_root"
+        mkdir -p "$stage_dir" "$work_dir" "$out_dir"
+
+        pkg_args=()
+        if [ -n "$INPUT_PACKAGE" ]; then
+          pkg_args=(-p "$INPUT_PACKAGE")
+        fi
+
+        if [ "$INPUT_MODE" = "aot" ]; then
+          mkdir -p "${stage_dir}/bin"
+          run_with_timeout 900 blaze build \
+            --aot-experimental \
+            "${pkg_args[@]}" \
+            --bin "$INPUT_BIN" \
+            --target "$INPUT_TARGET" \
+            -o "${stage_dir}/bin/${INPUT_BIN}"
+          if [ ! -f "${stage_dir}/bin/${INPUT_BIN}" ] || [ -L "${stage_dir}/bin/${INPUT_BIN}" ]; then
+            echo "::error::expected regular executable at ${stage_dir}/bin/${INPUT_BIN}"
+            exit 1
+          fi
+          chmod 0755 "${stage_dir}/bin/${INPUT_BIN}"
+        else
+          mkdir -p "${stage_dir}/records"
+          run_with_timeout 900 blaze build \
+            --jit \
+            --compile-all \
+            "${pkg_args[@]}" \
+            --bin "$INPUT_BIN" \
+            --target "$INPUT_TARGET" \
+            -o "${work_dir}/${INPUT_BIN}"
+
+          # Collect ONLY `.blzrec` record files produced under the build record directory.
+          rec_count=0
+          for rec_src in "${work_dir}"/*.blzrec "${work_dir}"/records/*.blzrec; do
+            [ -e "$rec_src" ] || continue
+            if [ -L "$rec_src" ] || [ ! -f "$rec_src" ]; then
+              echo "::error::refusing non-regular record entry: ${rec_src}"
+              exit 1
+            fi
+            rec_base="$(basename "$rec_src")"
+            if [[ ! "$rec_base" =~ ^[0-9a-f]{16,64}\.blzrec$ ]]; then
+              echo "::error::refusing record filename outside hex.blzrec whitelist: ${rec_base}"
+              exit 1
+            fi
+            cp -p "$rec_src" "${stage_dir}/records/${rec_base}"
+            rec_count=$((rec_count + 1))
+          done
+          if [ "$rec_count" -eq 0 ]; then
+            echo "::error::jit-records mode produced zero .blzrec records; refusing empty artifact bundle"
+            exit 1
+          fi
+        fi
+
+        echo "stage_dir=${stage_dir}" >> "$GITHUB_OUTPUT"
+        echo "out_dir=${out_dir}" >> "$GITHUB_OUTPUT"
+
+    - name: Enforce minimal-bundle guard, write manifest.json & SHA256SUMS, and pack deterministic bundle
+      id: pack
+      shell: bash
+      env:
+        STAGE_DIR: ${{ steps.build.outputs.stage_dir }}
+        OUT_DIR: ${{ steps.build.outputs.out_dir }}
+        BLAZE_VERSION: ${{ steps.validate.outputs.blaze_version }}
+        INPUT_PACKAGE: ${{ inputs.package }}
+        INPUT_BIN: ${{ inputs.bin }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+      run: |
+        set -euo pipefail
+
+        python3 - <<'PY'
+        import hashlib
+        import json
+        import os
+        import re
+        import stat
+        import struct
+        import subprocess
+        import sys
+        import tarfile
+
+        # Pure-Python BLAKE3 (official specification, single-file zero-dep) so manifest/bundle
+        # BLAKE3 digests match crates/blaze-fetch/src/attested.rs bit-for-bit on every runner.
+        _IV = [
+            0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+            0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+        ]
+        _MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+        _CHUNK_START = 1 << 0
+        _CHUNK_END = 1 << 1
+        _PARENT = 1 << 2
+        _ROOT = 1 << 3
+        _MASK32 = 0xFFFFFFFF
+
+        def _rotr32(x, n):
+            return ((x >> n) | ((x << (32 - n)) & _MASK32)) & _MASK32
+
+        def _g(s, a, b, c, d, mx, my):
+            s[a] = (s[a] + s[b] + mx) & _MASK32
+            s[d] = _rotr32(s[d] ^ s[a], 16)
+            s[c] = (s[c] + s[d]) & _MASK32
+            s[b] = _rotr32(s[b] ^ s[c], 12)
+            s[a] = (s[a] + s[b] + my) & _MASK32
+            s[d] = _rotr32(s[d] ^ s[a], 8)
+            s[c] = (s[c] + s[d]) & _MASK32
+            s[b] = _rotr32(s[b] ^ s[c], 7)
+
+        def _round(s, m):
+            _g(s, 0, 4, 8, 12, m[0], m[1])
+            _g(s, 1, 5, 9, 13, m[2], m[3])
+            _g(s, 2, 6, 10, 14, m[4], m[5])
+            _g(s, 3, 7, 11, 15, m[6], m[7])
+            _g(s, 0, 5, 10, 15, m[8], m[9])
+            _g(s, 1, 6, 11, 12, m[10], m[11])
+            _g(s, 2, 7, 8, 13, m[12], m[13])
+            _g(s, 3, 4, 9, 14, m[14], m[15])
+
+        def _compress(cv, block_words, counter, block_len, flags):
+            s = [
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                _IV[0], _IV[1], _IV[2], _IV[3],
+                counter & _MASK32, (counter >> 32) & _MASK32, block_len, flags,
+            ]
+            m = list(block_words)
+            for r in range(7):
+                _round(s, m)
+                if r < 6:
+                    m = [m[i] for i in _MSG_PERM]
+            for i in range(8):
+                s[i] ^= s[i + 8]
+                s[i + 8] ^= cv[i]
+            return s
+
+        def blake3_bytes(data: bytes) -> bytes:
+            def chunk_output(chunk: bytes, counter: int):
+                cv = list(_IV)
+                pos = 0
+                n = len(chunk)
+                blocks = max(1, (n + 63) // 64)
+                for b in range(blocks):
+                    blk = chunk[pos:pos + 64]
+                    pos += 64
+                    padded = blk + b"\x00" * (64 - len(blk))
+                    words = struct.unpack("<16I", padded)
+                    fl = 0
+                    if b == 0:
+                        fl |= _CHUNK_START
+                    if b == blocks - 1:
+                        fl |= _CHUNK_END
+                        return (cv, words, counter, len(blk), fl)
+                    cv = _compress(cv, words, counter, len(blk), fl)[:8]
+                raise AssertionError("unreachable")
+
+            def parent_output(left_cv, right_cv):
+                words = list(left_cv) + list(right_cv)
+                return (list(_IV), words, 0, 64, _PARENT)
+
+            def output_cv(out):
+                return _compress(*out)[:8]
+
+            def output_root(out):
+                cv, words, counter, blen, fl = out
+                res = _compress(cv, words, counter, blen, fl | _ROOT)[:8]
+                return struct.pack("<8I", *res)
+
+            cv_stack = []
+            num_chunks = max(1, (len(data) + 1023) // 1024)
+            for idx in range(num_chunks):
+                chunk = data[idx * 1024:(idx + 1) * 1024]
+                out = chunk_output(chunk, idx)
+                if idx == num_chunks - 1:
+                    while cv_stack:
+                        out = parent_output(cv_stack.pop(), output_cv(out))
+                    return output_root(out)
+                cv = output_cv(out)
+                total = idx + 1
+                while (total & 1) == 0:
+                    cv = output_cv(parent_output(cv_stack.pop(), cv))
+                    total >>= 1
+                cv_stack.append(cv)
+            raise AssertionError("unreachable")
+
+        def compute_slsa_predicate_digest(repo, commit_sha, workflow_ref, target_triple, artifact_kind, bundle_blake3_bytes):
+            buf = bytearray(b"blaze-attested-slsa-v1\x00")
+            for field in (repo, commit_sha, workflow_ref, target_triple, artifact_kind):
+                enc = field.encode("utf-8")
+                buf.extend(struct.pack("<I", len(enc)))
+                buf.extend(enc)
+            buf.extend(bundle_blake3_bytes)
+            return blake3_bytes(bytes(buf))
+
+        stage_dir = os.environ["STAGE_DIR"]
+        out_dir = os.environ["OUT_DIR"]
+        repo = os.environ["GITHUB_REPOSITORY"]
+        commit_sha = os.environ["GITHUB_SHA"]
+        workflow_ref = os.environ["GITHUB_WORKFLOW_REF"]
+        target = os.environ["INPUT_TARGET"]
+        bin_name = os.environ["INPUT_BIN"]
+        package_name = os.environ["INPUT_PACKAGE"] or bin_name
+        mode = os.environ["INPUT_MODE"]
+        blaze_version = os.environ["BLAZE_VERSION"]
+        max_bytes = int(os.environ["INPUT_MAX_BYTES"])
+        artifact_kind = "StandaloneAot" if mode == "aot" else "SignedJitRecords"
+
+        rec_re = re.compile(r"^records/[0-9a-f]{16,64}\.blzrec$")
+        secret_seg_re = re.compile(r"^(\.env(\..+)?|\.git|\.ssh|\.aws|\.gnupg|\.npmrc|\.netrc|id_.*|credentials.*|secrets.*)$", re.IGNORECASE)
+        forbidden_ext = (".rs", ".c", ".h", ".cc", ".cpp", ".toml", ".lock", ".pem", ".key")
+
+        def assert_minimal_path(rel: str, allow_meta: bool):
+            if not rel or rel.startswith("/") or "\\" in rel or "//" in rel:
+                sys.exit(f"::error::minimal-bundle guard refused path traversal: {rel}")
+            segs = rel.split("/")
+            for seg in segs:
+                if seg in ("", ".", ".."):
+                    sys.exit(f"::error::minimal-bundle guard refused path traversal segment: {rel}")
+                if secret_seg_re.match(seg) or seg.startswith("."):
+                    sys.exit(f"::error::minimal-bundle guard refused secret/hidden path: {rel}")
+            if any(rel.lower().endswith(ext) for ext in forbidden_ext):
+                sys.exit(f"::error::minimal-bundle guard refused source/secret file: {rel}")
+            if allow_meta and rel in ("manifest.json", "SHA256SUMS"):
+                return
+            if mode == "aot" and rel == f"bin/{bin_name}":
+                return
+            if mode == "jit-records" and rec_re.match(rel):
+                return
+            sys.exit(f"::error::minimal-bundle guard refused unrelated file: {rel}")
+
+        # Walk staged payload before writing manifest.json / SHA256SUMS.
+        payload_entries = []
+        total_bytes = 0
+        for root, dirs, files in os.walk(stage_dir, followlinks=False):
+            dirs.sort()
+            files.sort()
+            for d in dirs:
+                dp = os.path.join(root, d)
+                if os.path.islink(dp):
+                    sys.exit(f"::error::minimal-bundle guard refused symlink directory: {dp}")
+            for f in files:
+                fp = os.path.join(root, f)
+                st = os.lstat(fp)
+                if stat.S_ISLNK(st.st_mode):
+                    sys.exit(f"::error::minimal-bundle guard refused symlink: {fp}")
+                if not stat.S_ISREG(st.st_mode):
+                    sys.exit(f"::error::minimal-bundle guard refused non-regular file: {fp}")
+                rel = os.path.relpath(fp, stage_dir).replace(os.sep, "/")
+                assert_minimal_path(rel, allow_meta=False)
+                with open(fp, "rb") as fh:
+                    raw = fh.read()
+                total_bytes += len(raw)
+                if total_bytes > max_bytes:
+                    sys.exit(f"::error::minimal-bundle guard refused oversized bundle ({total_bytes} > {max_bytes})")
+                payload_entries.append({
+                    "path": rel,
+                    "kind": "Executable" if (st.st_mode & 0o111) else "RegularFile",
+                    "size_bytes": len(raw),
+                    "blake3": blake3_bytes(raw).hex(),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                })
+
+        if not payload_entries:
+            sys.exit("::error::minimal-bundle guard refused empty artifact bundle")
+        payload_entries.sort(key=lambda e: e["path"])
+
+        # Write deterministic manifest.json (payload metadata first; final bundle digest recorded alongside).
+        manifest_path = os.path.join(stage_dir, "manifest.json")
+        manifest_obj = {
+            "schema_version": 1,
+            "repo": repo,
+            "commit_sha": commit_sha,
+            "workflow_ref": workflow_ref,
+            "target_triple": target,
+            "blaze_version": blaze_version,
+            "package": package_name,
+            "bin": bin_name,
+            "artifact_kind": artifact_kind,
+            "entries": payload_entries,
+        }
+        manifest_bytes = (json.dumps(manifest_obj, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        with open(manifest_path, "wb") as fh:
+            fh.write(manifest_bytes)
+
+        # Write deterministic SHA256SUMS covering every payload entry + manifest.json.
+        sum_rows = [(e["sha256"], e["path"]) for e in payload_entries]
+        sum_rows.append((hashlib.sha256(manifest_bytes).hexdigest(), "manifest.json"))
+        sum_rows.sort(key=lambda r: r[1])
+        sums_bytes = "".join(f"{digest}  {path}\n" for digest, path in sum_rows).encode("utf-8")
+        sums_path = os.path.join(stage_dir, "SHA256SUMS")
+        with open(sums_path, "wb") as fh:
+            fh.write(sums_bytes)
+
+        total_bytes += len(manifest_bytes) + len(sums_bytes)
+        if total_bytes > max_bytes:
+            sys.exit(f"::error::minimal-bundle guard refused oversized bundle ({total_bytes} > {max_bytes})")
+
+        # Pack deterministic tar.gz (fixed mtime, numeric uid/gid 0, sorted entries, zero gzip mtime).
+        short_sha = commit_sha[:12]
+        archive_name = f"{bin_name}-{target}-{short_sha}.tar.gz"
+        archive_path = os.path.join(out_dir, archive_name)
+        all_rels = sorted([e["path"] for e in payload_entries] + ["manifest.json", "SHA256SUMS"])
+        with open(archive_path, "wb") as raw_out:
+            import gzip
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                    for rel in all_rels:
+                        assert_minimal_path(rel, allow_meta=True)
+                        full = os.path.join(stage_dir, rel)
+                        st = os.lstat(full)
+                        ti = tarfile.TarInfo(name=rel)
+                        ti.size = st.st_size
+                        ti.mtime = 0
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = ""
+                        ti.gname = ""
+                        ti.mode = 0o755 if (rel.startswith("bin/")) else 0o644
+                        with open(full, "rb") as fh:
+                            tf.addfile(ti, fh)
+
+        # Final archive re-audit: verify every tar member against the strict minimal whitelist.
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members = tf.getmembers()
+            for m in members:
+                if m.issym() or m.islnk():
+                    sys.exit(f"::error::packed archive contained symlink/hardlink: {m.name}")
+                if not m.isfile():
+                    sys.exit(f"::error::packed archive contained non-file entry: {m.name}")
+                assert_minimal_path(m.name, allow_meta=True)
+
+        with open(archive_path, "rb") as fh:
+            archive_bytes = fh.read()
+        bundle_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        bundle_blake3_raw = blake3_bytes(archive_bytes)
+        bundle_blake3 = bundle_blake3_raw.hex()
+        slsa_predicate_digest = compute_slsa_predicate_digest(
+            repo, commit_sha, workflow_ref, target, artifact_kind, bundle_blake3_raw
+        ).hex()
+
+        # Also write final attested-manifest sidecar carrying exact bundle digests + SLSA predicate digest.
+        sidecar_manifest = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.manifest.json")
+        manifest_obj["bundle_sha256"] = bundle_sha256
+        manifest_obj["bundle_blake3"] = bundle_blake3
+        manifest_obj["slsa_predicate_digest"] = slsa_predicate_digest
+        with open(sidecar_manifest, "wb") as fh:
+            fh.write((json.dumps(manifest_obj, indent=2, sort_keys=False) + "\n").encode("utf-8"))
+
+        # Copy SHA256SUMS sidecar alongside archive for release upload.
+        out_sums = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.SHA256SUMS")
+        with open(out_sums, "wb") as fh:
+            fh.write(f"{bundle_sha256}  {archive_name}\n".encode("utf-8"))
+            fh.write(sums_bytes)
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"bundle-path={archive_path}\n")
+            out.write(f"bundle-name={archive_name}\n")
+            out.write(f"bundle-sha256={bundle_sha256}\n")
+            out.write(f"bundle-blake3={bundle_blake3}\n")
+            out.write(f"slsa-predicate-digest={slsa_predicate_digest}\n")
+            out.write(f"manifest-path={sidecar_manifest}\n")
+            out.write(f"sums-path={out_sums}\n")
+        print(f"Packed minimal bundle {archive_name} ({len(archive_bytes)} bytes, sha256={bundle_sha256}, blake3={bundle_blake3})")
+        PY
+
+    - name: Attest minimal build provenance via GitHub OIDC SLSA v1
+      id: attest
+      uses: actions/attest-build-provenance@v2
+      with:
+        subject-path: ${{ steps.pack.outputs.bundle-path }}
+
+    - name: Publish attested minimal bundle to GitHub Releases
+      if: inputs.publish-github-release == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ inputs.release-tag }}
+        BUNDLE_PATH: ${{ steps.pack.outputs.bundle-path }}
+        MANIFEST_PATH: ${{ steps.pack.outputs.manifest-path }}
+        SUMS_PATH: ${{ steps.pack.outputs.sums-path }}
+      run: |
+        set -euo pipefail
+        tag="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
+        if [ -z "$tag" ]; then
+          echo "::error::release tag could not be determined; pass inputs.release-tag explicitly"
+          exit 1
+        fi
+
+        run_with_timeout() {
+          local secs="$1"
+          shift
+          if command -v timeout >/dev/null 2>&1; then
+            timeout --kill-after=30s "${secs}s" "$@"
+          elif command -v gtimeout >/dev/null 2>&1; then
+            gtimeout --kill-after=30s "${secs}s" "$@"
+          else
+            "$@"
+          fi
+        }
+
+        if ! run_with_timeout 60 gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          run_with_timeout 120 gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes "Attested minimal blaze build artifacts for ${GITHUB_REPOSITORY}@${GITHUB_SHA}."
+        fi
+
+        run_with_timeout 300 gh release upload "$tag" \
+          "$BUNDLE_PATH" \
+          "$MANIFEST_PATH" \
+          "$SUMS_PATH" \
+          --repo "$GITHUB_REPOSITORY" \
+          --clobber
+
+    - name: Mirror attested minimal bundle to pkg.ix.dev via GitHub OIDC token exchange
+      if: inputs.publish-ix-registry == 'true'
+      shell: bash
+      env:
+        IX_URL: ${{ inputs.ix-registry-url }}
+        INPUT_BIN: ${{ inputs.bin }}
+        INPUT_TARGET: ${{ inputs.target }}
+        BUNDLE_PATH: ${{ steps.pack.outputs.bundle-path }}
+        MANIFEST_PATH: ${{ steps.pack.outputs.manifest-path }}
+        BUNDLE_SHA256: ${{ steps.pack.outputs.bundle-sha256 }}
+        BUNDLE_BLAKE3: ${{ steps.pack.outputs.bundle-blake3 }}
+        ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error::GitHub OIDC token endpoint unavailable; grant 'permissions: id-token: write' to publish to ${IX_URL}"
+          exit 1
+        fi
+
+        audience="${IX_URL%/}"
+        oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$audience")"
+        oidc_json="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 30 \
+          -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "$oidc_url")"
+        oidc_jwt="$(python3 -c 'import json,sys; d=json.load(sys.stdin); v=d.get("value"); assert v, "missing OIDC token value"; print(v)' <<<"$oidc_json")"
+
+        upload_base="${audience}/v1/artifacts/${GITHUB_REPOSITORY}/${GITHUB_SHA}/${INPUT_TARGET}/${INPUT_BIN}"
+        curl --proto '=https' --tlsv1.2 -fsS --max-time 300 \
+          -X PUT \
+          -H "Authorization: Bearer ${oidc_jwt}" \
+          -H "Content-Type: application/gzip" \
+          -H "X-Blaze-Bundle-Sha256: ${BUNDLE_SHA256}" \
+          -H "X-Blaze-Bundle-Blake3: ${BUNDLE_BLAKE3}" \
+          -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+          --data-binary "@${BUNDLE_PATH}" \
+          "${upload_base}/bundle.tar.gz"
+
+        curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
+          -X PUT \
+          -H "Authorization: Bearer ${oidc_jwt}" \
+          -H "Content-Type: application/json" \
+          -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+          --data-binary "@${MANIFEST_PATH}" \
+          "${upload_base}/manifest.json"

@@ -36,6 +36,7 @@
 
 
 extern crate alloc;
+pub mod attested;
 pub mod auth;
 mod casefold;
 pub mod correct;
