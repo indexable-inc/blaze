@@ -2200,7 +2200,7 @@ pub fn make_item() {}
                 cargo_home: None,
                 start: Some(ws_str),
                 sdk: crate::sdk::NONE_IN_TESTS,
-                linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
+                linux_sysroot: Ok(None),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

@@ -2159,6 +2159,16 @@ impl Names<'_> {
         direct.chain(extra)
     }
 
+    /// Whether any build script in `self` whose reading crate satisfies `allow(crate_at)` is placed
+    /// on [`crate::scripts::RanAs::Native`]. Used to defer recursive Linux host sysroot hashing
+    /// until a command actually selects a native build script.
+    pub(crate) fn has_native_script(&self, mut allow: impl FnMut(usize) -> bool) -> bool {
+        self.scripts
+            .iter()
+            .zip(self.script_placed.iter())
+            .any(|((at, _), ran_as)| *ran_as == crate::scripts::RanAs::Native && allow(*at))
+    }
+
     /// The module lookup needed by `script`, whether read directly by a crate row in `world.crates`
     /// or reached as a transitive `links_closure` producer on another side (Issue #2894).
     pub(crate) fn script_module_for_run(&self, script: Name) -> Option<ModuleAt> {

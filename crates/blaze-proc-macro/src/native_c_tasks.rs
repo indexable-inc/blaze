@@ -55,7 +55,7 @@ use blaze_build_script::c_tasks_tree::{self, FIXED_ENV, TREE_LINES, TreeError, T
 use blaze_build_script::host_tools::{self, HostTool};
 use blaze_build_script::key::HostToolKey;
 use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef, StoredFile};
-use blaze_build_script::toolchain::Sysroot;
+use blaze_build_script::toolchain::{LinuxClangLink, Shelf, Sysroot, format_linux_clang_cfg, linux_clang_override_options};
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, Heap, SharedAlloc, String, Vec};
@@ -83,12 +83,19 @@ pub struct CTasksSetting<'s> {
     /// Optional split Linux libc runtime library directory (NixOS `<glibc-runtime>/lib`) mounted
     /// read-only and passed via `LDFLAGS` for process-tree linking under Landlock.
     pub sdk_lib: Option<Laid<'s>>,
+    /// Optional host-architecture GCC runtime directory on FHS Linux (`<sdk>/lib/gcc/<triple>/<ver>`)
+    /// mounted read-only and passed via `--gcc-install-dir`/`-B`/`-L` so `clang++` links `libstdc++`.
+    pub sdk_gcc_lib: Option<Laid<'s>>,
     /// Optional resolved ELF dynamic linker path (e.g. `<glibc-runtime>/lib/ld-linux-aarch64.so.1`)
     /// passed as `-Wl,--dynamic-linker=<path>` when process-tree steps link executables on NixOS.
     pub sdk_dynamic_linker: Option<&'s str>,
     /// Optional extra runtime library search roots (`-rpath`) preserved from Nix wrapper
     /// `libc-ldflags` / `NIX_LDFLAGS`, mounted read-only in Landlock and passed via `-Wl,-rpath`.
     pub sdk_rpaths: &'s [Laid<'s>],
+    /// Exact hashed Linux sysroot extra read paths from `resolve_linux_sysroot` (NixOS `sdk_lib`
+    /// store directory, external symlink targets, or on FHS ONLY the individual hashed
+    /// `FHS_LIBC_FILES` and loader files — never the unhashed `/usr/lib/<arch>-linux-gnu` dir).
+    pub sdk_extra_reads: &'s [&'s str],
     /// Which sysroot model clang uses (`MacosSdk` vs `LinuxHost`).
     pub sysroot: Sysroot,
     /// A folder of the home's, canonical and existing: each worker's task folder is under it.
@@ -804,44 +811,105 @@ fn lay_tree<'a>(entries: &[(&str, Option<&[u8]>)], folder: &str, alloc: Alloc<'a
 }
 
 impl ShelfTree<'_> {
-    /// The folders a step reads, each a tree root by what names it: the laid roots, the SDK,
+    /// The folders/files a step reads, each a tree root by what names it: the laid roots, the SDK,
     /// the shelf, each granted tool's runtime folders (by the tool's digest). Every host spelling
     /// is deduplicated before returning so `blaze_roots::Mounts::new` never sees a duplicate mount.
-    fn read_roots<'a>(&self, alloc: Alloc<'a>) -> AVec<'a, (&str, [u8; 32])> {
-        fn push_unique<'s>(out: &mut AVec<'_, (&'s str, [u8; 32])>, host: &'s str, digest: [u8; 32]) {
-            if !out.iter().any(|(seen, _)| *seen == host) {
-                out.push((host, digest));
+    fn read_roots<'a>(&self, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, [u8; 32])> {
+        fn push_unique<'a>(out: &mut AVec<'a, (AString<'a>, [u8; 32])>, host: &str, digest: [u8; 32], alloc: Alloc<'a>) {
+            if !host.is_empty() && !out.iter().any(|(seen, _)| seen.as_str() == host) {
+                out.push((String::from_str_in(host, alloc), digest));
             }
         }
-        let mut out: AVec<'a, (&str, [u8; 32])> = Vec::new_in(alloc);
+        let mut out: AVec<'a, (AString<'a>, [u8; 32])> = Vec::new_in(alloc);
         for laid in self.sources.iter().filter(|laid| laid.guest != self.roots.out) {
-            push_unique(&mut out, laid.host, laid.digest);
+            push_unique(&mut out, laid.host, laid.digest, alloc);
         }
-        push_unique(&mut out, self.setting.sdk.host, self.setting.sdk.digest);
-        if let Some(extra) = self.setting.sdk_extra {
-            push_unique(&mut out, extra.host, extra.digest);
+        match self.setting.sysroot {
+            Sysroot::LinuxHost => {
+                // Match `resolve_linux_sysroot` 1:1 (Rule 21): grant `<sdk>/include`,
+                // `<sdk_extra>/include`, `sdk_gcc_lib`, `sdk_rpaths`, and the exact hashed
+                // `sdk_extra_reads` (NixOS whole `sdk_lib` dir, or on FHS ONLY individual
+                // `FHS_LIBC_FILES` + loader files — never the whole FHS multiarch directory or
+                // `sdk_dynamic_linker`'s parent directory).
+                let sdk_inc = joined(&[self.setting.sdk.host, "/include"], alloc);
+                push_unique(&mut out, sdk_inc.as_str(), self.setting.sdk.digest, alloc);
+                if let Some(extra) = self.setting.sdk_extra {
+                    let extra_inc = joined(&[extra.host, "/include"], alloc);
+                    push_unique(&mut out, extra_inc.as_str(), extra.digest, alloc);
+                }
+                if let Some(gcc_lib) = self.setting.sdk_gcc_lib {
+                    push_unique(&mut out, gcc_lib.host, gcc_lib.digest, alloc);
+                }
+                for rpath in self.setting.sdk_rpaths {
+                    push_unique(&mut out, rpath.host, rpath.digest, alloc);
+                }
+                for path in self.setting.sdk_extra_reads {
+                    push_unique(&mut out, path, self.setting.sdk.digest, alloc);
+                }
+                if let Some(dyn_linker) = self.setting.sdk_dynamic_linker {
+                    let covered = out.iter().any(|(seen, _)| {
+                        seen.as_str() == dyn_linker
+                            || dyn_linker.strip_prefix(seen.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                    });
+                    if !covered {
+                        push_unique(&mut out, dyn_linker, self.setting.sdk.digest, alloc);
+                    }
+                }
+            }
+            Sysroot::MacosSdk | Sysroot::Pinned { .. } => {
+                push_unique(&mut out, self.setting.sdk.host, self.setting.sdk.digest, alloc);
+                if let Some(extra) = self.setting.sdk_extra {
+                    push_unique(&mut out, extra.host, extra.digest, alloc);
+                }
+                if let Some(lib) = self.setting.sdk_lib {
+                    push_unique(&mut out, lib.host, lib.digest, alloc);
+                }
+                if let Some(gcc_lib) = self.setting.sdk_gcc_lib {
+                    push_unique(&mut out, gcc_lib.host, gcc_lib.digest, alloc);
+                }
+                for rpath in self.setting.sdk_rpaths {
+                    push_unique(&mut out, rpath.host, rpath.digest, alloc);
+                }
+            }
         }
-        if let Some(lib) = self.setting.sdk_lib {
-            push_unique(&mut out, lib.host, lib.digest);
-        }
-        for rpath in self.setting.sdk_rpaths {
-            push_unique(&mut out, rpath.host, rpath.digest);
-        }
-        if let Some(dyn_linker) = self.setting.sdk_dynamic_linker
-            && let Some((parent, _)) = dyn_linker.rsplit_once('/')
-            && !parent.is_empty()
-        {
-            push_unique(&mut out, parent, self.setting.sdk.digest);
-        }
-        push_unique(&mut out, self.setting.shelf.host, self.setting.shelf.digest);
+        push_unique(&mut out, self.setting.shelf.host, self.setting.shelf.digest, alloc);
         for tool in self.tools.tools {
             let digest = self.tools.keys.iter().find(|key| key.name == tool.name).map_or([0; 32], |key| key.digest);
             for folder in tool.read_folders() {
-                push_unique(&mut out, folder, digest);
+                push_unique(&mut out, folder, digest, alloc);
             }
         }
         out
     }
+}
+
+/// Builds the hermetic `Roots` and `Mounts` vectors for a process-tree step: every deduplicated
+/// read root, any external whitespace-free `clang.cfg` directory (Codex #4730283384), and the
+/// writable process-tree output directory.
+fn build_tree_mounts<'a, 'b>(
+    read_roots: &'b [(AString<'a>, [u8; 32])],
+    external_cfg_dir: Option<&'b str>,
+    output_folder: &'b str,
+    key: ContentId,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, Root<'static>>, AVec<'a, Mount<'b>>, RootId), Refused<'a>> {
+    let fail = |parts: &[&str]| refused_words(parts, alloc);
+    let mut root_list: AVec<'a, Root<'static>> = Vec::with_capacity_in(read_roots.len() + 2, alloc);
+    let mut mounts: AVec<'a, Mount<'b>> = Vec::with_capacity_in(read_roots.len() + 2, alloc);
+    for (at, (folder, digest)) in read_roots.iter().enumerate() {
+        let at = u8::try_from(at).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?;
+        root_list.push(Root { name: "a folder a process tree reads", kind: RootKind::Tree { tree: Digest(*digest) } });
+        mounts.push(Mount { spelling: folder.as_str().as_bytes(), root: RootId(at) });
+    }
+    if let Some(ext_dir) = external_cfg_dir {
+        let at = u8::try_from(root_list.len()).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?;
+        root_list.push(Root { name: "a process tree's staged clang config dir", kind: RootKind::Tree { tree: Digest(key.0) } });
+        mounts.push(Mount { spelling: ext_dir.as_bytes(), root: RootId(at) });
+    }
+    let output = RootId(u8::try_from(root_list.len()).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?);
+    root_list.push(Root { name: "a process tree's folder", kind: RootKind::Output });
+    mounts.push(Mount { spelling: output_folder.as_bytes(), root: output });
+    Ok((root_list, mounts, output))
 }
 
 impl TreeRunner for ShelfTree<'_> {
@@ -880,20 +948,27 @@ impl TreeRunner for ShelfTree<'_> {
         if let Some(lib) = setting.sdk_lib {
             pairs.push((lib.guest, lib.host));
         }
+        if let Some(gcc_lib) = setting.sdk_gcc_lib {
+            pairs.push((gcc_lib.guest, gcc_lib.host));
+        }
         for rpath in setting.sdk_rpaths {
             pairs.push((rpath.guest, rpath.host));
         }
         pairs.push((setting.shelf.guest, shelf));
         pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        // What a file is checked against and an error shows: every host folder, `tmp` too.
+        // What a file is checked against and an error shows: every host folder, `tmp` and any
+        // split dynamic linker path too.
         let mut shown = pairs.clone();
+        if let Some(dyn_linker) = setting.sdk_dynamic_linker {
+            shown.push(("/sdk-dynamic-linker", dyn_linker));
+        }
         shown.push(("/tmp", tmp.as_str()));
 
         // 3. The grant: the shelf's compilers and archiver, the linker when a tool runs what
         // the tree built (D112) or links against a split Linux libc root, each granted tool and
         // what it starts; read the roots; write the tree's folder alone.
         let runs_out_dir = host_tools::runs_out_dir(self.tools.tools);
-        let needs_linker = runs_out_dir || (setting.sysroot == Sysroot::LinuxHost && setting.sdk_lib.is_some());
+        let needs_linker = runs_out_dir || setting.sysroot == Sysroot::LinuxHost;
         let linker: &[&str] = if needs_linker { &["bin/ld64.lld", "bin/ld.lld", "bin/lld"] } else { &[] };
         let mut held: AVec<'a, AString<'a>> = Vec::new_in(alloc);
         for name in ["bin/clang-23", "bin/clang", "bin/clang++", "bin/llvm-ar"].iter().chain(linker) {
@@ -902,17 +977,37 @@ impl TreeRunner for ShelfTree<'_> {
                 held.push(path);
             }
         }
-        // `SHELF_MEMBERS_LINUX` guarantees `bin/lld` but does not require a `bin/ld.lld` alias.
-        // When linking against a split Linux libc root, resolve `<shelf>/bin/ld.lld` if present or
-        // stage `<folder>/bin/ld.lld -> <shelf>/bin/lld` so `-fuse-ld=<path>` always invokes lld
-        // in GNU ELF mode without depending on an optional shelf symlink.
-        let ld_lld_path: Option<AString<'a>> = if setting.sysroot == Sysroot::LinuxHost && setting.sdk_lib.is_some() {
+        // Stage a Linux Clang config file (`clang.cfg`, plus optional `ld.lld` symlink) at a
+        // whitespace-free directory — `<folder>` normally, or an atomically created private
+        // mode-`0700` directory under `$XDG_RUNTIME_DIR` / `$HOME/.blaze/cfg-tmp` (never
+        // shared `/tmp`) cleaned up on drop via `RunWorkGuard` when `<folder>` contains
+        // whitespace (`CCC_OVERRIDE_OPTIONS` splits on ASCII whitespace).
+        let mut external_cfg_guard = crate::native_unit::RunWorkGuard::new(setting.work, alloc);
+        let mut external_cfg_dir: Option<AString<'a>> = None;
+        let linux_cfg_stage_dir: AString<'a> = if setting.sysroot == Sysroot::LinuxHost
+            && folder.as_str().bytes().any(|b| b.is_ascii_whitespace())
+        {
+            let work_digest = blaze_sha256::digest(setting.work.as_bytes());
+            let work_hex = blaze_hex::encode_in(&work_digest, alloc);
+            let work_tag = work_hex.as_str().get(..12).unwrap_or(work_hex.as_str());
+            let short = named.as_str().get(..16).unwrap_or(named.as_str());
+            let tag = joined(&["blaze-tree-cfg-", work_tag, "-", short], alloc);
+            let (base, rel) = crate::native_unit::create_private_cfg_dir(tag.as_str(), alloc)
+                .map_err(|why| fail(&[tag.as_str(), ": ", why.as_str()]))?;
+            let dir = joined(&[base.as_str(), "/", rel.as_str()], alloc);
+            external_cfg_guard.push_external_dir(base, rel);
+            external_cfg_dir = Some(String::from_str_in(dir.as_str(), alloc));
+            dir
+        } else {
+            String::from_str_in(folder.as_str(), alloc)
+        };
+        let ld_lld_path: Option<AString<'a>> = if setting.sysroot == Sysroot::LinuxHost {
             let shelf_ld = joined(&[shelf, "/bin/ld.lld"], alloc);
             if Path::new(shelf_ld.as_str()).exists() {
                 Some(shelf_ld)
             } else {
                 let shelf_lld = joined(&[shelf, "/bin/lld"], alloc);
-                let staged_ld = joined(&[folder.as_str(), "/ld.lld"], alloc);
+                let staged_ld = joined(&[linux_cfg_stage_dir.as_str(), "/ld.lld"], alloc);
                 symlink(shelf_lld.as_str(), staged_ld.as_str())
                     .map_err(|_| fail(&[staged_ld.as_str(), ": could not link ld.lld to shelf lld"]))?;
                 held.push(String::from_str_in(staged_ld.as_str(), alloc));
@@ -921,30 +1016,22 @@ impl TreeRunner for ShelfTree<'_> {
         } else {
             None
         };
-        // Stage a Linux Clang config file inside `<folder>/` (outside `<folder>/out`) and apply
-        // it per compiler invocation via `CCC_OVERRIDE_OPTIONS` rather than injecting host paths
-        // into `CFLAGS`/`LDFLAGS`. That keeps `configure`-generated `Makefile`/`config.status`
-        // free of host `sdk`, `sdk_lib`, `sdk_rpaths`, `dynamic_linker`, `shelf`, and `folder`
-        // paths so step 6 never triggers `TreeRan::HostPath`, while every `clang`/`clang++`
-        // invocation receives `-resource-dir`, `--sysroot`, `-ffile-prefix-map`, and Nix link
-        // flags automatically and any individual invocation's `--sysroot`/`-isysroot` overrides
-        // the default sysroot without affecting sibling C/C++ invocations in the same step.
         let linux_clang_cfg: Option<AString<'a>> = if setting.sysroot == Sysroot::LinuxHost {
             let mut rpath_hosts: AVec<'a, &str> = Vec::with_capacity_in(setting.sdk_rpaths.len(), alloc);
             for rpath in setting.sdk_rpaths {
                 rpath_hosts.push(rpath.host);
             }
-            let link = LinuxTreeLink {
+            let link = LinuxClangLink {
                 lib_dir: setting.sdk_lib.map(|l| l.host),
+                gcc_lib_dir: setting.sdk_gcc_lib.map(|g| g.host),
                 dynamic_linker: setting.sdk_dynamic_linker,
                 rpaths: rpath_hosts.as_slice(),
                 ld_lld: ld_lld_path.as_deref(),
+                embed_runtime_paths: runs_out_dir,
             };
-            let cfg_path = joined(&[folder.as_str(), "/clang.cfg"], alloc);
-            if cfg_path.as_str().bytes().any(|b| b.is_ascii_whitespace()) {
-                return Err(fail(&[cfg_path.as_str(), ": process-tree clang config path contains whitespace"]));
-            }
-            let cfg_text = format_linux_clang_cfg(sdk, link, &shown, shelf, alloc);
+            let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
+            let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+            let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
             write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
                 fail(&[cfg_path.as_str(), ": could not write process-tree clang config"])
             })?;
@@ -952,6 +1039,9 @@ impl TreeRunner for ShelfTree<'_> {
         } else {
             None
         };
+        if let Some(ext_dir) = external_cfg_dir.as_deref() {
+            shown.push(("/cfg", ext_dir));
+        }
         for tool in self.tools.tools {
             for program in tool.programs_in(shelf, alloc) {
                 if Path::new(program.as_str()).exists() {
@@ -965,18 +1055,15 @@ impl TreeRunner for ShelfTree<'_> {
         let out_only = [out.as_str()];
         let exec_under: &[&str] = if runs_out_dir { &out_only } else { &[] };
 
-        // 4. The roots: each read folder a tree root by its digest, the tree's folder the
-        // output root (`out` and `tmp` under it).
-        let mut root_list: AVec<'a, Root<'_>> = Vec::with_capacity_in(read_roots.len() + 1, alloc);
-        let mut mounts: AVec<'a, Mount<'_>> = Vec::with_capacity_in(read_roots.len() + 1, alloc);
-        for (at, (folder, digest)) in read_roots.iter().enumerate() {
-            let at = u8::try_from(at).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?;
-            root_list.push(Root { name: "a folder a process tree reads", kind: RootKind::Tree { tree: Digest(*digest) } });
-            mounts.push(Mount { spelling: folder.as_bytes(), root: RootId(at) });
-        }
-        let output = RootId(u8::try_from(root_list.len()).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?);
-        root_list.push(Root { name: "a process tree's folder", kind: RootKind::Output });
-        mounts.push(Mount { spelling: folder.as_bytes(), root: output });
+        // 4. The roots: each read folder a tree root by its digest, any external whitespace-free
+        // `clang.cfg` directory read-only, and the tree's folder the output root (`out` and `tmp`).
+        let (root_list, mounts, output) = build_tree_mounts(
+            read_roots.as_slice(),
+            external_cfg_dir.as_deref(),
+            folder.as_str(),
+            key,
+            alloc,
+        )?;
         let files = OutDir { root: output, folder: folder.as_str(), package_root: None };
 
         // 5. The world, its clock and the hermetic capability: one deadline for every step.
@@ -1207,128 +1294,15 @@ fn inject_prefix_map_flags<'a>(
     }
 }
 
-/// Link inputs written into `<folder>/clang.cfg` by [`format_linux_clang_cfg`] for Linux process trees.
-#[derive(Clone, Copy, Default)]
-struct LinuxTreeLink<'s> {
-    lib_dir: Option<&'s str>,
-    dynamic_linker: Option<&'s str>,
-    rpaths: &'s [&'s str],
-    ld_lld: Option<&'s str>,
-}
-
-/// Appends `text` as a double-quoted Clang config-file token (escaping `\` and `"`), followed by
-/// a newline.
-fn push_cfg_quoted<'a>(out: &mut AString<'a>, text: &str) {
-    out.push('"');
-    for ch in text.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out.push('\n');
-}
-
-/// Formats a Clang config file (`--config=<path>`) for a `Sysroot::LinuxHost` process tree:
-/// - `-resource-dir <shelf>/lib/clang/<major>` (always required under Linux Landlock where
-///   `/proc/self/exe` is outside the roots, even when a specific invocation passes a custom
-///   `--sysroot` or `-isysroot`);
-/// - `--sysroot=<prefix>` (stripping trailing `/usr` for FHS roots so `/usr` -> `--sysroot=/`,
-///   or using flat NixOS `<sdk>` directly so Clang searches `<sdk>/include` without leaking
-///   `<sdk>/include` when an individual compiler invocation overrides it with `--sysroot=/custom`
-///   or `-isysroot /custom`);
-/// - `-ffile-prefix-map=<host>=<guest>` for every pair in `shown` so debug info stays free of
-///   host folders (rule 25, rule 54);
-/// - When `link.lib_dir` is `Some(lib_dir)` (NixOS split glibc runtime), link flags
-///   (`-B<lib_dir>`, `-L<lib_dir>`, `-Wl,-rpath,<lib_dir>`, preserved `-Wl,-rpath,<extra>`,
-///   `-Wl,--dynamic-linker=<dyn>`, `-fuse-ld=<ld_lld>`, `-rtlib=compiler-rt`, `--unwindlib=none`);
-/// - `-Wno-unused-command-line-argument` so link-only options in the config never warn on `-c`.
-fn format_linux_clang_cfg<'a>(
-    sdk: &str,
-    link: LinuxTreeLink<'_>,
-    shown: &[(&str, &str)],
-    shelf: &str,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    let major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
-    let mut cfg: AString<'a> = String::new_in(alloc);
-
-    cfg.push_str("-resource-dir\n");
-    let mut resource_dir = String::from_str_in(shelf, alloc);
-    resource_dir.push_str("/lib/clang/");
-    resource_dir.push_str(major);
-    push_cfg_quoted(&mut cfg, resource_dir.as_str());
-
-    let prefix = match sdk.strip_suffix("/usr") {
-        Some("") => "/",
-        Some(parent) => parent,
-        None => sdk,
-    };
-    let mut sysroot_arg = String::from_str_in("--sysroot=", alloc);
-    sysroot_arg.push_str(prefix);
-    push_cfg_quoted(&mut cfg, sysroot_arg.as_str());
-
-    for (guest, host) in shown.iter() {
-        let mut map = String::from_str_in("-ffile-prefix-map=", alloc);
-        map.push_str(host);
-        map.push('=');
-        map.push_str(guest);
-        push_cfg_quoted(&mut cfg, map.as_str());
-    }
-
-    if let Some(lib_dir) = link.lib_dir {
-        let mut b_flag = String::from_str_in("-B", alloc);
-        b_flag.push_str(lib_dir);
-        push_cfg_quoted(&mut cfg, b_flag.as_str());
-
-        let mut l_flag = String::from_str_in("-L", alloc);
-        l_flag.push_str(lib_dir);
-        push_cfg_quoted(&mut cfg, l_flag.as_str());
-
-        let mut rpath_flag = String::from_str_in("-Wl,-rpath,", alloc);
-        rpath_flag.push_str(lib_dir);
-        push_cfg_quoted(&mut cfg, rpath_flag.as_str());
-
-        for extra_rpath in link.rpaths {
-            if *extra_rpath != lib_dir {
-                let mut extra_flag = String::from_str_in("-Wl,-rpath,", alloc);
-                extra_flag.push_str(extra_rpath);
-                push_cfg_quoted(&mut cfg, extra_flag.as_str());
-            }
-        }
-        if let Some(dyn_linker) = link.dynamic_linker {
-            let mut dyn_flag = String::from_str_in("-Wl,--dynamic-linker=", alloc);
-            dyn_flag.push_str(dyn_linker);
-            push_cfg_quoted(&mut cfg, dyn_flag.as_str());
-        }
-        if let Some(ld_lld) = link.ld_lld {
-            let mut ld_flag = String::from_str_in("-fuse-ld=", alloc);
-            ld_flag.push_str(ld_lld);
-            push_cfg_quoted(&mut cfg, ld_flag.as_str());
-        }
-        cfg.push_str("-rtlib=compiler-rt\n");
-        cfg.push_str("--unwindlib=none\n");
-    }
-
-    cfg.push_str("-Wno-unused-command-line-argument\n");
-    cfg
-}
-
 /// Injects `CCC_OVERRIDE_OPTIONS` for a Linux process-tree step so every `clang`/`clang++`
 /// invocation loads `cfg_path` before its own command-line flags and rewrites any per-invocation
-/// `-isysroot` option to `--sysroot` (so both `--sysroot=/custom` and `-isysroot /custom`
-/// override `cfg_path`'s default `--sysroot` strictly for that invocation, without dropping the
-/// Nix sysroot for sibling C/C++ invocations in the same step and without touching `CFLAGS`,
-/// `CXXFLAGS`, `CPPFLAGS`, `ASFLAGS`, or `LDFLAGS`).
+/// `-isysroot` option to `--sysroot` (Rule 30: delegates to [`linux_clang_override_options`]).
 fn inject_linux_clang_override<'a>(
     vars: &mut AVec<'a, (AString<'a>, AString<'a>)>,
     cfg_path: &str,
     alloc: Alloc<'a>,
 ) {
-    let mut override_val = String::from_str_in("#^--config=", alloc);
-    override_val.push_str(cfg_path);
-    override_val.push_str(" s/^-isysroot$/--sysroot/ s/^-isysroot(.+)/--sysroot=\\1/");
+    let mut override_val = linux_clang_override_options(cfg_path, alloc);
     match vars.iter().rposition(|(name, _)| name.as_str() == "CCC_OVERRIDE_OPTIONS") {
         Some(at) => {
             if let Some((_, existing)) = vars.get_mut(at) {
@@ -1347,9 +1321,10 @@ fn inject_linux_clang_override<'a>(
 #[cfg(test)]
 mod tree_spelling_tests {
     use super::{
-        AString, AVec, CTasksSetting, Digest, Duration, GuestRoots, Laid, LinuxTreeLink, Mount, PREFIX_MAP_FLAG_VARS,
-        Root, RootId, RootKind, Roots, ShelfTree, String, Sysroot, TREE_RUNNER, TreeTools, Vec, format_linux_clang_cfg,
-        holds, inject_linux_clang_override, inject_prefix_map_flags, shelf_program, to_guest, to_host,
+        AString, AVec, CTasksSetting, ContentId, Digest, Duration, GuestRoots, Laid, LinuxClangLink, Mount,
+        PREFIX_MAP_FLAG_VARS, Root, RootId, RootKind, Roots, Shelf, ShelfTree, String, Sysroot, TREE_RUNNER, TreeTools,
+        Vec, build_tree_mounts, format_linux_clang_cfg, holds, inject_linux_clang_override, inject_prefix_map_flags,
+        shelf_program, to_guest, to_host,
     };
 
     /// A guest folder is made its host folder where a word or a flag's letters begin with it,
@@ -1424,15 +1399,17 @@ mod tree_spelling_tests {
             ("/tmp", "/h/work/trees/abc/tmp"),
         ];
         let extra_rpaths = ["/nix/store/extra-lib/lib"];
-        let nix_link = LinuxTreeLink {
+        let nix_link = LinuxClangLink {
             lib_dir: Some("/nix/store/def-glibc/lib"),
+            gcc_lib_dir: None,
             dynamic_linker: Some("/nix/store/def-glibc/lib/ld-linux-aarch64.so.1"),
             rpaths: &extra_rpaths,
             ld_lld: Some("/h/work/trees/abc/ld.lld"),
+            embed_runtime_paths: true,
         };
 
         // 1. NixOS clang.cfg includes resource-dir, --sysroot, prefix maps, and Nix link flags.
-        let cfg_text = format_linux_clang_cfg("/nix/store/abc-glibc-dev", nix_link, &shown, shelf, alloc);
+        let cfg_text = format_linux_clang_cfg("/nix/store/abc-glibc-dev", nix_link, &shown, Shelf { dir: shelf, clang_major: "23" }, alloc);
         assert_eq!(
             cfg_text.as_str(),
             concat!(
@@ -1450,15 +1427,15 @@ mod tree_spelling_tests {
                 "\"-Wl,-rpath,/nix/store/def-glibc/lib\"\n",
                 "\"-Wl,-rpath,/nix/store/extra-lib/lib\"\n",
                 "\"-Wl,--dynamic-linker=/nix/store/def-glibc/lib/ld-linux-aarch64.so.1\"\n",
-                "\"-fuse-ld=/h/work/trees/abc/ld.lld\"\n",
                 "-rtlib=compiler-rt\n",
                 "--unwindlib=none\n",
+                "\"-fuse-ld=/h/work/trees/abc/ld.lld\"\n",
                 "-Wno-unused-command-line-argument\n",
             )
         );
 
         // 2. Standard FHS `/usr` without split `sdk_lib` emits `--sysroot=/` and no Nix link flags.
-        let cfg_fhs = format_linux_clang_cfg("/usr", LinuxTreeLink::default(), &[("/out", "/h/out")], shelf, alloc);
+        let cfg_fhs = format_linux_clang_cfg("/usr", LinuxClangLink::default(), &[("/out", "/h/out")], Shelf { dir: shelf, clang_major: "23" }, alloc);
         assert!(cfg_fhs.as_str().contains("\"--sysroot=/\"\n"));
         assert!(!cfg_fhs.as_str().contains("-Wl,--dynamic-linker="));
         assert!(!cfg_fhs.as_str().contains("-fuse-ld="));
@@ -1523,6 +1500,7 @@ mod tree_spelling_tests {
         let sdk = Laid { name: "sdk", guest: "/sdk", host: "/nix/store/a-glibc-dev", digest: [1; 32] };
         let sdk_extra = Laid { name: "sdk-headers", guest: "/sdk-headers", host: "/nix/store/b-linux-headers", digest: [2; 32] };
         let sdk_lib = Laid { name: "sdk-lib", guest: "/sdk-lib", host: "/nix/store/c-glibc/lib", digest: [3; 32] };
+        let sdk_gcc_lib = Laid { name: "sdk-gcc", guest: "/sdk-gcc", host: "/usr/lib/gcc/aarch64-linux-gnu/13", digest: [10; 32] };
         let extra_unique = Laid { name: "sdk-rpath", guest: "/sdk-rpath", host: "/nix/store/d-extra/lib", digest: [4; 32] };
         let shelf = Laid { name: "shelf", guest: "/toolchain/clang", host: "/h/shelf", digest: [5; 32] };
         let pkg = Laid { name: "pkg", guest: "/package", host: "/h/pkg", digest: [6; 32] };
@@ -1534,14 +1512,21 @@ mod tree_spelling_tests {
             extra_unique,
             extra_unique,
         ];
+        let nix_extra_reads = [
+            "/nix/store/b-linux-headers/include",
+            "/nix/store/c-glibc/lib",
+            "/nix/store/d-extra/lib",
+        ];
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
             sdk,
             sdk_extra: Some(sdk_extra),
             sdk_lib: Some(sdk_lib),
+            sdk_gcc_lib: Some(sdk_gcc_lib),
             sdk_dynamic_linker: Some("/nix/store/c-glibc/lib/ld-linux-aarch64.so.1"),
             sdk_rpaths: &rpaths,
+            sdk_extra_reads: &nix_extra_reads,
             sysroot: Sysroot::LinuxHost,
             work: "/h/work",
             area: "/h/area",
@@ -1559,25 +1544,106 @@ mod tree_spelling_tests {
             demand: &[],
         };
         let read_roots = tree.read_roots(alloc);
-        let mut hosts: AVec<'_, &str> = Vec::with_capacity_in(read_roots.len(), alloc);
-        hosts.extend(read_roots.iter().map(|(h, _)| *h));
+        let hosts: std::vec::Vec<&str> = read_roots.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(
-            hosts.as_slice(),
-            &[pkg.host, sdk.host, sdk_extra.host, sdk_lib.host, extra_unique.host, shelf.host][..],
-            "duplicate SDK/rpath roots must be deduplicated cleanly"
+            hosts,
+            std::vec![
+                pkg.host,
+                "/nix/store/a-glibc-dev/include",
+                "/nix/store/b-linux-headers/include",
+                sdk_gcc_lib.host,
+                sdk.host,
+                sdk_extra.host,
+                sdk_lib.host,
+                extra_unique.host,
+                shelf.host,
+            ],
+            "duplicate SDK/rpath roots must be deduplicated cleanly while preserving sdk_gcc_lib and Nix sdk_lib via sdk_extra_reads"
         );
 
-        // Verify `blaze_roots::Mounts::new` accepts the exact roots/mounts built from `read_roots`.
-        let mut root_list: AVec<'_, Root<'_>> = Vec::with_capacity_in(read_roots.len() + 1, alloc);
-        let mut mounts: AVec<'_, Mount<'_>> = Vec::with_capacity_in(read_roots.len() + 1, alloc);
-        for (at, (folder, digest)) in read_roots.iter().enumerate() {
-            root_list.push(Root { name: "read", kind: RootKind::Tree { tree: Digest(*digest) } });
-            mounts.push(Mount { spelling: folder.as_bytes(), root: RootId(u8::try_from(at).expect("fit")) });
-        }
-        let output = RootId(u8::try_from(root_list.len()).expect("fit"));
-        root_list.push(Root { name: "out", kind: RootKind::Output });
-        mounts.push(Mount { spelling: b"/h/work/trees/k", root: output });
+        // Verify `blaze_roots::Mounts::new` accepts the exact roots/mounts built from `read_roots`,
+        // including an external whitespace-free `clang.cfg` directory (Codex #4730283384).
+        let (root_list, mounts, _output) = build_tree_mounts(
+            read_roots.as_slice(),
+            Some("/run/user/1000/blaze-tree-cfg-123"),
+            "/h/work with spaces/trees/k",
+            ContentId([0xaa; 32]),
+            alloc,
+        )
+        .expect("build_tree_mounts");
+        assert!(
+            mounts.iter().any(|m| m.spelling == b"/run/user/1000/blaze-tree-cfg-123"),
+            "external_cfg_dir must be mounted as a read-only root"
+        );
         let roots = Roots::new(&root_list).expect("valid roots");
-        assert!(blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/k"), &roots).is_ok(), "deduplicated read_roots must pass Mounts::new");
+        assert!(
+            blaze_roots::Mounts::new(&mounts, Some(b"/h/work with spaces/trees/k"), &roots).is_ok(),
+            "deduplicated read_roots + external_cfg_dir must pass Mounts::new"
+        );
+    }
+
+    #[test]
+    fn read_roots_on_fhs_linux_grants_only_hashed_library_files_not_whole_multiarch_dir() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sdk = Laid { name: "sdk", guest: "/sdk", host: "/usr", digest: [1; 32] };
+        let sdk_lib = Laid { name: "sdk-lib", guest: "/sdk-lib", host: "/usr/lib/aarch64-linux-gnu", digest: [2; 32] };
+        let sdk_gcc_lib = Laid { name: "sdk-gcc", guest: "/sdk-gcc", host: "/usr/lib/gcc/aarch64-linux-gnu/14", digest: [3; 32] };
+        let shelf = Laid { name: "shelf", guest: "/toolchain/clang", host: "/h/shelf", digest: [4; 32] };
+        let pkg = Laid { name: "pkg", guest: "/package", host: "/h/pkg", digest: [5; 32] };
+        let fhs_hashed_files = [
+            "/usr/lib/aarch64-linux-gnu/crt1.o",
+            "/usr/lib/aarch64-linux-gnu/libc.so.6",
+            "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "/usr/lib/gcc/aarch64-linux-gnu/14",
+        ];
+        let setting = CTasksSetting {
+            clang: "/h/shelf/bin/clang-23",
+            shelf,
+            sdk,
+            sdk_extra: None,
+            sdk_lib: Some(sdk_lib),
+            sdk_gcc_lib: Some(sdk_gcc_lib),
+            sdk_dynamic_linker: Some("/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"),
+            sdk_rpaths: &[],
+            sdk_extra_reads: &fhs_hashed_files,
+            sysroot: Sysroot::LinuxHost,
+            work: "/h/work",
+            area: "/h/area",
+            deadline: Duration::from_secs(60),
+            workers: 1,
+            heap: blaze_own::testing::heap(),
+        };
+        let sources = [pkg];
+        let tools = TreeTools { tools: &[], keys: &[], os_build: "linux" };
+        let tree = ShelfTree {
+            setting: &setting,
+            sources: &sources,
+            roots: GuestRoots { package: "/package", out: "/out", deps: "/deps", builds: "/builds", sysroot: "/sdk" },
+            tools: &tools,
+            demand: &[],
+        };
+        let read_roots = tree.read_roots(alloc);
+        let hosts: std::vec::Vec<&str> = read_roots.iter().map(|(h, _)| h.as_str()).collect();
+        assert!(hosts.contains(&"/usr/include"), "FHS must grant /usr/include: {hosts:?}");
+        assert!(hosts.contains(&"/usr/lib/aarch64-linux-gnu/crt1.o"), "FHS must grant hashed crt1.o: {hosts:?}");
+        assert!(hosts.contains(&"/usr/lib/aarch64-linux-gnu/libc.so.6"), "FHS must grant hashed libc.so.6: {hosts:?}");
+        assert!(hosts.contains(&"/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"), "FHS must grant hashed loader: {hosts:?}");
+        assert!(hosts.contains(&"/usr/lib/gcc/aarch64-linux-gnu/14"), "FHS must grant hashed GCC runtime dir: {hosts:?}");
+        assert!(!hosts.contains(&"/usr"), "FHS must NEVER grant whole /usr: {hosts:?}");
+        assert!(
+            !hosts.contains(&"/usr/lib/aarch64-linux-gnu"),
+            "FHS must NEVER grant whole /usr/lib/aarch64-linux-gnu directory: {hosts:?}"
+        );
+        // Unlisted sibling library `/usr/lib/aarch64-linux-gnu/libz.so` is NOT covered by any root.
+        let libz = "/usr/lib/aarch64-linux-gnu/libz.so";
+        assert!(
+            !hosts.iter().any(|h| *h == libz || libz.strip_prefix(h).is_some_and(|rest| rest.starts_with('/'))),
+            "unlisted sibling {libz} must NOT be granted by any read_root: {hosts:?}"
+        );
+
+        let (root_list, mounts, _output) = build_tree_mounts(read_roots.as_slice(), None, "/h/work/trees/k", ContentId([0; 32]), alloc)
+            .expect("build_tree_mounts");
+        let roots = Roots::new(&root_list).expect("valid roots");
+        assert!(blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/k"), &roots).is_ok(), "FHS file-level read_roots must pass Mounts::new");
     }
 }
