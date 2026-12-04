@@ -1290,7 +1290,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-lower's UNSAFE_META).
                     "no_mangle" => no_mangle = true,
                     "export_name" => {
-                        if w.meta != AttrMeta::KeyValue {
+                        if !matches!(w.meta, AttrMeta::KeyValue | AttrMeta::Unsafe) {
                             return Err(self.attr_err(at, "`export_name` is `#[export_name = \"..\"]` (Reference: MetaNameValueStr)"));
                         }
                         let value = self.symbol(*w, "export_name", text, outline, at, key)?;

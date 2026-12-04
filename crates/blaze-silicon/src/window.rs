@@ -96,6 +96,8 @@ const NS_EVENT_LEFT_MOUSE_DOWN: usize = 1;
 #[cfg(target_os = "macos")]
 const NS_EVENT_LEFT_MOUSE_UP: usize = 2;
 #[cfg(target_os = "macos")]
+const NS_EVENT_MOUSE_MOVED: usize = 5;
+#[cfg(target_os = "macos")]
 const NS_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
 #[cfg(target_os = "macos")]
 const NS_EVENT_KEY_DOWN: usize = 10;
@@ -145,6 +147,8 @@ const VK_4: u16 = 21;
 const VK_O: u16 = 31;
 #[cfg(target_os = "macos")]
 const VK_L: u16 = 37;
+#[cfg(target_os = "macos")]
+const VK_TAB: u16 = 48;
 #[cfg(target_os = "macos")]
 const VK_SPACE: u16 = 49;
 #[cfg(target_os = "macos")]
@@ -241,11 +245,17 @@ unsafe fn msg_set_cgsize(obj: Id, s: Sel, w: f64, h: f64) {
 /// Non-blocking input snapshot returned by [`LiveMetalWindow::poll_events`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowInputState {
-    /// True when the user closed the window or pressed Escape/Q.
+    /// True when the user closed the window or pressed Escape (while unlocked) / Q.
     pub should_close: bool,
     /// Mouse drag delta in points while left mouse button is held.
     pub drag_dx: f32,
     pub drag_dy: f32,
+    /// Mouse-look delta in points accumulated from both mouse movement (`NSEventTypeMouseMoved`)
+    /// when the window is key/locked and left-mouse drags (`NSEventTypeLeftMouseDragged`).
+    pub look_dx: f32,
+    pub look_dy: f32,
+    /// True while the mouse cursor is hidden and disassociated for infinite-360° FPS mouse-look.
+    pub cursor_locked: bool,
     /// Vertical scroll delta in points (positive = zoom in).
     pub scroll_dy: f32,
     /// True if Space was pressed this frame (toggle pause).
@@ -290,6 +300,10 @@ pub struct WindowInputState {
     pub cycle_time_of_day: bool,
     /// True on initial non-repeat `X` (`keyCode == 7`) key-down (toggle X-ray view).
     pub toggle_xray: bool,
+    /// True on left-mouse button press when cursor is locked (or when FPS capture is disabled).
+    pub left_click_pressed: bool,
+    /// True on initial non-repeat `E` (`keyCode == 14`) key-down (interact / board / overboard).
+    pub interact_pressed: bool,
 }
 
 /// GPU timing reported for the previously completed swapchain frame (pipelined, zero CPU stall).
@@ -318,6 +332,10 @@ pub struct LiveMetalWindow {
     held_keys: u32,
     #[cfg(target_os = "macos")]
     shift_held: bool,
+    #[cfg(target_os = "macos")]
+    cursor_locked: bool,
+    #[cfg(target_os = "macos")]
+    fps_capture_enabled: bool,
     color_mode: WindowColorMode,
     width_px: u32,
     height_px: u32,
@@ -477,9 +495,10 @@ impl LiveMetalWindow {
             )));
         }
 
-        // SAFETY: Configure window title, release behavior, centering, and Retina backing view.
+        // SAFETY: Configure window title, release behavior, mouse-moved delivery, centering, and Retina backing view.
         let scale: f64 = unsafe {
             msg1::<u8, ()>(window, sel(c"setReleasedWhenClosed:"), 0);
+            msg1::<u8, ()>(window, sel(c"setAcceptsMouseMovedEvents:"), 1);
             msg1::<Id, ()>(window, sel(c"setTitle:"), ns_string_from_str(title));
             msg0::<()>(window, sel(c"center"));
             msg0::<f64>(window, sel(c"backingScaleFactor"))
@@ -549,6 +568,8 @@ impl LiveMetalWindow {
             left_down: false,
             held_keys: 0,
             shift_held: false,
+            cursor_locked: false,
+            fps_capture_enabled: false,
             color_mode: mode,
             width_px,
             height_px,
@@ -635,6 +656,80 @@ impl LiveMetalWindow {
     #[cfg(not(target_os = "macos"))]
     pub fn set_title(&self, _title: &str) {}
 
+    /// Locks or unlocks the macOS mouse cursor for infinite-360° first-person look.
+    ///
+    /// Tracks `self.cursor_locked` so `+[NSCursor hide]` / `+[NSCursor unhide]` calls are
+    /// always strictly balanced 1:1 (never hiding twice or unhiding when not hidden).
+    #[cfg(target_os = "macos")]
+    pub fn set_cursor_locked(&mut self, locked: bool) {
+        if self.cursor_locked == locked {
+            return;
+        }
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `dlopen` on system `CoreGraphics.framework` is idempotent.
+        let cg = unsafe { objc::dlopen(COREGRAPHICS_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+        if !cg.is_null() {
+            // SAFETY: Resolving `CGAssociateMouseAndMouseCursorPosition` from `CoreGraphics.framework`.
+            let sym = unsafe { dlsym(cg, c"CGAssociateMouseAndMouseCursorPosition".as_ptr()) };
+            if !sym.is_null() {
+                // SAFETY: `sym` matches `CGError CGAssociateMouseAndMouseCursorPosition(boolean_t)`.
+                let associate: unsafe extern "C" fn(u32) -> i32 =
+                    unsafe { core::mem::transmute(sym) };
+                let connected: u32 = if locked { 0 } else { 1 };
+                // SAFETY: `0` disassociates mouse deltas from cursor position; `1` re-associates them.
+                let _ = unsafe { associate(connected) };
+            }
+        }
+        let cursor_cls = cls(c"NSCursor");
+        if !cursor_cls.is_null() {
+            if locked {
+                // SAFETY: `+[NSCursor hide]` decrements AppKit's cursor visibility counter;
+                // guarded by `self.cursor_locked` so hide/unhide stay strictly balanced 1:1.
+                unsafe { msg0::<()>(cursor_cls, sel(c"hide")) };
+            } else {
+                // SAFETY: `+[NSCursor unhide]` balances the earlier `+[NSCursor hide]` call 1:1.
+                unsafe { msg0::<()>(cursor_cls, sel(c"unhide")) };
+            }
+        }
+        self.cursor_locked = locked;
+    }
+
+    /// No-op on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn set_cursor_locked(&mut self, _locked: bool) {}
+
+    /// Returns `true` while the mouse cursor is hidden and locked for infinite-360° FPS mouse-look.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub fn is_cursor_locked(&self) -> bool {
+        self.cursor_locked
+    }
+
+    /// Always `false` on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    #[inline]
+    pub fn is_cursor_locked(&self) -> bool {
+        false
+    }
+
+    /// Enables opt-in FPS mouse-capture mode: locks the cursor immediately when the window is key,
+    /// toggles lock on `Tab`, re-locks on left-click inside the key window, and unlocks on `Esc`
+    /// before a second `Esc` closes (`Q` still closes immediately).
+    #[cfg(target_os = "macos")]
+    pub fn enable_fps_mouse_capture(&mut self) {
+        self.fps_capture_enabled = true;
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `self.window` is a live `NSWindow*`; `-isKeyWindow` returns `BOOL` (`u8`).
+        let is_key: u8 = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
+        if is_key != 0 {
+            self.set_cursor_locked(true);
+        }
+    }
+
+    /// No-op on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn enable_fps_mouse_capture(&mut self) {}
+
     /// Drains all pending Cocoa events without blocking, updates drawable size on live window
     /// resize, and returns the accumulated input deltas for this frame.
     #[cfg(target_os = "macos")]
@@ -650,8 +745,19 @@ impl LiveMetalWindow {
         // SAFETY: `self.window` is a live `NSWindow*`; `-isVisible` returns `BOOL`.
         let visible: u8 = unsafe { msg0(self.window, sel(c"isVisible")) };
         if visible == 0 {
+            if self.cursor_locked {
+                self.set_cursor_locked(false);
+            }
             input.should_close = true;
             return input;
+        }
+
+        // Auto-unlock cursor whenever the window loses focus (e.g. Cmd-Tab / Alt-Tab) so the
+        // user's pointer is never trapped outside the window.
+        // SAFETY: `self.window` is a live `NSWindow*`; `-isKeyWindow` returns `BOOL` (`u8`).
+        let mut is_key: u8 = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
+        if is_key == 0 && self.cursor_locked {
+            self.set_cursor_locked(false);
         }
 
         input.drawable_width = self.width_px;
@@ -678,9 +784,27 @@ impl LiveMetalWindow {
             match etype {
                 NS_EVENT_LEFT_MOUSE_DOWN => {
                     self.left_down = true;
+                    if self.fps_capture_enabled && !self.cursor_locked && is_key != 0 {
+                        // SAFETY: `-window` returns the nullable `NSWindow*` for this event.
+                        let ev_win: Id = unsafe { msg0(event, sel(c"window")) };
+                        if ev_win == self.window {
+                            self.set_cursor_locked(true);
+                        }
+                    } else if is_key != 0 {
+                        input.left_click_pressed = true;
+                    }
                 }
                 NS_EVENT_LEFT_MOUSE_UP => {
                     self.left_down = false;
+                }
+                NS_EVENT_MOUSE_MOVED => {
+                    if is_key != 0 || self.cursor_locked {
+                        // SAFETY: `-deltaX` / `-deltaY` return `CGFloat` (`f64`).
+                        let dx: f64 = unsafe { msg0(event, sel(c"deltaX")) };
+                        let dy: f64 = unsafe { msg0(event, sel(c"deltaY")) };
+                        input.look_dx += dx as f32;
+                        input.look_dy += dy as f32;
+                    }
                 }
                 NS_EVENT_LEFT_MOUSE_DRAGGED => {
                     if self.left_down {
@@ -689,6 +813,8 @@ impl LiveMetalWindow {
                         let dy: f64 = unsafe { msg0(event, sel(c"deltaY")) };
                         input.drag_dx += dx as f32;
                         input.drag_dy += dy as f32;
+                        input.look_dx += dx as f32;
+                        input.look_dy += dy as f32;
                     }
                 }
                 NS_EVENT_SCROLL_WHEEL => {
@@ -707,7 +833,22 @@ impl LiveMetalWindow {
                     self.held_keys |= held_key_bit(kc);
                     if is_repeat == 0 {
                         match kc {
-                            VK_ESCAPE | VK_Q => input.should_close = true,
+                            VK_Q => input.should_close = true,
+                            VK_ESCAPE => {
+                                if self.cursor_locked {
+                                    self.set_cursor_locked(false);
+                                } else {
+                                    input.should_close = true;
+                                }
+                            }
+                            VK_TAB => {
+                                if self.fps_capture_enabled || self.cursor_locked {
+                                    let next_locked = !self.cursor_locked;
+                                    if !next_locked || is_key != 0 {
+                                        self.set_cursor_locked(next_locked);
+                                    }
+                                }
+                            }
                             VK_SPACE => {
                                 input.toggle_pause = true;
                                 input.jump_pressed = true;
@@ -721,6 +862,7 @@ impl LiveMetalWindow {
                             VK_L => input.toggle_lens = true,
                             VK_T => input.cycle_time_of_day = true,
                             VK_X => input.toggle_xray = true,
+                            VK_E => input.interact_pressed = true,
                             VK_1 => input.requested_spp = 1,
                             VK_2 => input.requested_spp = 2,
                             VK_4 => input.requested_spp = 4,
@@ -748,8 +890,17 @@ impl LiveMetalWindow {
             if etype != NS_EVENT_KEY_DOWN && etype != NS_EVENT_KEY_UP {
                 // SAFETY: Forwarding event to `NSApplication::sendEvent:`.
                 unsafe { msg1::<Id, ()>(self.app, sel(c"sendEvent:"), event) };
+                // SAFETY: Refresh key-window status after AppKit processes focus/activation events.
+                is_key = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
+                if is_key == 0 && self.cursor_locked {
+                    self.set_cursor_locked(false);
+                }
             }
         }
+        if input.should_close && self.cursor_locked {
+            self.set_cursor_locked(false);
+        }
+        input.cursor_locked = self.cursor_locked;
         input.move_fwd = (self.held_keys & (HELD_KEY_W | HELD_KEY_UP)) != 0;
         input.move_back = (self.held_keys & (HELD_KEY_S | HELD_KEY_DOWN)) != 0;
         input.move_left = (self.held_keys & (HELD_KEY_A | HELD_KEY_LEFT)) != 0;
@@ -994,6 +1145,9 @@ impl LiveMetalWindow {
 impl Drop for LiveMetalWindow {
     fn drop(&mut self) {
         let _pool = AutoreleasePool::new();
+        if self.cursor_locked {
+            self.set_cursor_locked(false);
+        }
         // SAFETY: Drain all in-flight ring command buffers and release owned AppKit/QuartzCore handles.
         for cmd in &mut self.in_flight {
             if !cmd.is_null() {

@@ -347,6 +347,9 @@ fn window_input_state_defaults() {
     assert!(!input.should_close);
     assert_eq!(input.drag_dx, 0.0);
     assert_eq!(input.drag_dy, 0.0);
+    assert_eq!(input.look_dx, 0.0);
+    assert_eq!(input.look_dy, 0.0);
+    assert!(!input.cursor_locked);
     assert_eq!(input.scroll_dy, 0.0);
     assert!(!input.toggle_pause);
     assert!(!input.reset_camera);
@@ -369,6 +372,8 @@ fn window_input_state_defaults() {
     assert!(!input.toggle_lens);
     assert!(!input.cycle_time_of_day);
     assert!(!input.toggle_xray);
+    assert!(!input.left_click_pressed);
+    assert!(!input.interact_pressed);
 }
 
 #[test]
