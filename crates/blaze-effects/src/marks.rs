@@ -12,8 +12,11 @@
 //! once the lowered form keeps a parameter's attributes (effect-check.md, "Not built").
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_cap::{CapError, CapabilityPolicy, ResourceLimits};
+use blaze_own::BrandedAlloc;
 use blaze_ty::effect_ty::EffectSet;
 
 use crate::check::Declared;
@@ -23,10 +26,11 @@ use crate::check::Declared;
 pub enum MarkError {
     /// `#[blaze::expect]` or `#[blaze::expect = ..]`: the row is a parenthesized list.
     ExpectNeedsList,
-    /// A word in `expect(..)` that is none of `panic`, `alloc`, `block`, `diverge`, `state`,
-    /// `suspend`, `device`, `convergent` (`pure` is a bound, not a word: write `#[blaze::pure]`).
+    /// A word in `expect(..)` or `! {..}` that is none of `panic`, `alloc`, `block`, `diverge`,
+    /// `state`, `suspend`, `device`, `convergent`, `fs`, `net` (`pure` is a bound, not a word:
+    /// write `pure fn` or `#[blaze::pure]`).
     UnknownWord,
-    /// A word listed twice in one `expect(..)`.
+    /// A word listed twice in one `expect(..)` or `! {..}`.
     RepeatedWord,
     /// Two `expect(..)` on one item.
     ExpectTwice,
@@ -36,12 +40,15 @@ pub enum MarkError {
     /// `expect(..)` and a bound on one item: the exact row already says everything the bound
     /// does, or contradicts it.
     ExactWithBound,
-    /// `#[blaze::expect(device, ..)]` also lists a host-only effect (`alloc`, `block`, `suspend`).
+    /// `#[blaze::expect(device, ..)]` also lists a host-only effect (`alloc`, `block`, `suspend`,
+    /// `fs`, `net`).
     DeviceHostEffect,
+    /// `pure fn` combined with a non-empty effect row `! {..}` or polymorphic row `! E`.
+    PureWithEffects,
 }
 
 impl MarkError {
-    const ALL: [MarkError; 7] = [
+    const ALL: [MarkError; 8] = [
         MarkError::ExpectNeedsList,
         MarkError::UnknownWord,
         MarkError::RepeatedWord,
@@ -49,9 +56,10 @@ impl MarkError {
         MarkError::MarkWithArgs,
         MarkError::ExactWithBound,
         MarkError::DeviceHostEffect,
+        MarkError::PureWithEffects,
     ];
 
-    /// Its byte in the head record (`1..=7`).
+    /// Its byte in the head record (`1..=8`).
     pub const fn code(self) -> u8 {
         match self {
             MarkError::ExpectNeedsList => 1,
@@ -61,6 +69,7 @@ impl MarkError {
             MarkError::MarkWithArgs => 5,
             MarkError::ExactWithBound => 6,
             MarkError::DeviceHostEffect => 7,
+            MarkError::PureWithEffects => 8,
         }
     }
 
@@ -73,12 +82,13 @@ impl fmt::Display for MarkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             MarkError::ExpectNeedsList => "`#[blaze::expect]` takes a parenthesized list of effect words: `#[blaze::expect(alloc, panic)]`",
-            MarkError::UnknownWord => "`#[blaze::expect(..)]` names a word that is none of `panic`, `alloc`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`",
-            MarkError::RepeatedWord => "`#[blaze::expect(..)]` lists one word twice",
+            MarkError::UnknownWord => "`#[blaze::expect(..)]` / `! {..}` names a word that is none of `panic`, `alloc`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`, `fs`, `net`",
+            MarkError::RepeatedWord => "`#[blaze::expect(..)]` / `! {..}` lists one word twice",
             MarkError::ExpectTwice => "two `#[blaze::expect(..)]` on one item",
             MarkError::MarkWithArgs => "`#[blaze::pure]`, `noalloc`, `nopanic` and `nonblocking` take no arguments other than `(trusted = \"<reason>\")`",
             MarkError::ExactWithBound => "`#[blaze::expect(..)]` beside `pure`, `noalloc`, `nopanic` or `nonblocking`: the exact row says it all; keep one",
-            MarkError::DeviceHostEffect => "`#[blaze::expect(device, ..)]` forbids host-only effects (`alloc`, `block`, `suspend`)",
+            MarkError::DeviceHostEffect => "`#[blaze::expect(device, ..)]` forbids host-only effects (`alloc`, `block`, `suspend`, `fs`, `net`)",
+            MarkError::PureWithEffects => "`pure fn` forbids a non-empty or polymorphic effect row `! {..}`",
         })
     }
 }
@@ -98,33 +108,48 @@ pub enum ItemRow {
 }
 
 impl ItemRow {
-    /// The head record's three bytes `[tag, row, trusted]`:
-    /// - `tag == 0`: unmarked (`[0, 0, 0]`)
-    /// - `tag == 1`: exact row (`[1, row.bits(), 0]`)
-    /// - `tag == 2`: bound row (`[2, row.bits(), 0]`)
-    /// - `tag == 3`: malformed (`[3, err.code(), 0]`)
-    /// - `tag == 4`: trusted bound (`[4, bound.bits(), trusted.bits()]`)
+    /// The head record's five bytes `[tag, row_lo, row_hi, trusted_lo, trusted_hi]`:
+    /// - `tag == 0`: unmarked (`[0, 0, 0, 0, 0]`)
+    /// - `tag == 1`: exact row (`[1, row_lo, row_hi, 0, 0]`)
+    /// - `tag == 2`: bound row (`[2, row_lo, row_hi, 0, 0]`)
+    /// - `tag == 3`: malformed (`[3, err.code(), 0, 0, 0]`)
+    /// - `tag == 4`: trusted bound (`[4, bound_lo, bound_hi, trusted_lo, trusted_hi]`)
     ///
-    /// Three bytes avoid `u8` overflow across all 256 8-bit [`EffectSet`] patterns.
-    pub const fn to_bytes(self) -> [u8; 3] {
+    /// Five bytes hold every 10-bit [`EffectSet`] pattern cleanly without overflow.
+    pub const fn to_bytes(self) -> [u8; 5] {
         match self {
-            ItemRow::Unmarked => [0, 0, 0],
-            ItemRow::Declared(Declared::Exact(row)) => [1, row.bits(), 0],
-            ItemRow::Declared(Declared::Bound(row)) => [2, row.bits(), 0],
-            ItemRow::Malformed(e) => [3, e.code(), 0],
-            ItemRow::Trusted { bound, trusted } => [4, bound.bits(), trusted.bits()],
+            ItemRow::Unmarked => [0, 0, 0, 0, 0],
+            ItemRow::Declared(Declared::Exact(row)) => {
+                let [r0, r1] = row.bits().to_le_bytes();
+                [1, r0, r1, 0, 0]
+            }
+            ItemRow::Declared(Declared::Bound(row)) => {
+                let [r0, r1] = row.bits().to_le_bytes();
+                [2, r0, r1, 0, 0]
+            }
+            ItemRow::Malformed(e) => [3, e.code(), 0, 0, 0],
+            ItemRow::Trusted { bound, trusted } => {
+                let [b0, b1] = bound.bits().to_le_bytes();
+                let [t0, t1] = trusted.bits().to_le_bytes();
+                [4, b0, b1, t0, t1]
+            }
         }
     }
 
-    /// The inverse of [`ItemRow::to_bytes`]; `None` for three bytes it never writes.
-    pub fn from_bytes(bytes: [u8; 3]) -> Option<ItemRow> {
-        let [tag, row_bits, trusted_bits] = bytes;
-        let row = || (EffectSet::from_bits(row_bits).bits() == row_bits).then_some(EffectSet::from_bits(row_bits));
+    /// The inverse of [`ItemRow::to_bytes`]; `None` for five bytes it never writes.
+    pub fn from_bytes(bytes: [u8; 5]) -> Option<ItemRow> {
+        let [tag, r0, r1, t0, t1] = bytes;
+        let row_bits = u16::from_le_bytes([r0, r1]);
+        let trusted_bits = u16::from_le_bytes([t0, t1]);
+        let row = || {
+            (EffectSet::from_bits(row_bits).bits() == row_bits)
+                .then_some(EffectSet::from_bits(row_bits))
+        };
         match tag {
             0 if row_bits == 0 && trusted_bits == 0 => Some(ItemRow::Unmarked),
             1 if trusted_bits == 0 => row().map(|r| ItemRow::Declared(Declared::Exact(r))),
             2 if trusted_bits == 0 => row().map(|r| ItemRow::Declared(Declared::Bound(r))),
-            3 if trusted_bits == 0 => MarkError::of_code(row_bits).map(ItemRow::Malformed),
+            3 if r1 == 0 && trusted_bits == 0 => MarkError::of_code(r0).map(ItemRow::Malformed),
             4 => {
                 let trusted = EffectSet::from_bits(trusted_bits);
                 if trusted.bits() != trusted_bits || trusted.is_pure() {
@@ -152,13 +177,15 @@ pub enum Args<'t> {
     Other,
 }
 
-/// The effect attributes of one item, read in written order.
+/// The effect attributes and signature effect clauses of one item, read in written order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MarksReader {
     pure: bool,
     noalloc: bool,
     nopanic: bool,
     nonblocking: bool,
+    sig_pure: bool,
+    sig_row: Option<EffectSet>,
     trusted: EffectSet,
     exact: Option<EffectSet>,
     error: Option<MarkError>,
@@ -177,10 +204,48 @@ impl MarksReader {
             noalloc: false,
             nopanic: false,
             nonblocking: false,
+            sig_pure: false,
+            sig_row: None,
             trusted: EffectSet::PURE,
             exact: None,
             error: None,
         }
+    }
+
+    /// Records the 2040 `pure fn` signature qualifier (`sig::PURE`), asserting the empty effect
+    /// row `∅` (`EffectSet::PURE`: zero `Fs`, `Net`, `Alloc`, `Panic`, `Block`, `Diverge`,
+    /// `State`, `Suspend`).
+    pub fn read_sig_pure(&mut self) {
+        self.sig_pure = true;
+        if let Some(row) = self.sig_row
+            && !row.is_pure()
+        {
+            self.fail(MarkError::PureWithEffects);
+        }
+    }
+
+    /// Records a 2040 `! {Alloc, Fs, Net, Panic}` / `! {}` / `! E` signature effect row
+    /// (`head::EFFECT_ROW`).
+    pub fn read_sig_effect_row(&mut self, concrete: EffectSet, has_row_var: bool) {
+        if !concrete.device_violations().is_pure() {
+            self.fail(MarkError::DeviceHostEffect);
+            return;
+        }
+        if self.sig_pure && (has_row_var || !concrete.is_pure()) {
+            self.fail(MarkError::PureWithEffects);
+            return;
+        }
+        if !has_row_var {
+            self.sig_row = Some(match self.sig_row {
+                Some(prev) => prev.intersection(concrete),
+                None => concrete,
+            });
+        }
+    }
+
+    /// Records a named error discovered while decoding a signature effect row (`! {..}`).
+    pub fn read_sig_error(&mut self, err: MarkError) {
+        self.fail(err);
     }
 
     /// Reads one attribute whose path is `path` as written (`blaze::pure`, spaces around `::`
@@ -224,21 +289,200 @@ impl MarksReader {
         self.error.get_or_insert(e);
     }
 
-    /// What the attributes read declare.
+    /// What the attributes and signature effect clauses read declare.
     pub fn finish(self) -> ItemRow {
         if let Some(e) = self.error {
             return ItemRow::Malformed(e);
         }
-        let bound = Declared::from_marks(self.pure, self.noalloc, self.nopanic, self.nonblocking);
-        match (self.exact, bound) {
+        let attr_bound = Declared::from_marks(self.pure, self.noalloc, self.nopanic, self.nonblocking);
+        let sig_bound = if self.sig_pure {
+            Some(EffectSet::PURE)
+        } else {
+            self.sig_row
+        };
+        let combined_bound = match (attr_bound, sig_bound) {
+            (Some(Declared::Bound(a)), Some(s)) => Some(Declared::Bound(a.intersection(s))),
+            (Some(b), None) => Some(b),
+            (None, Some(s)) => Some(Declared::Bound(s)),
+            (Some(Declared::Exact(a)), Some(s)) => Some(Declared::Bound(a.intersection(s))),
+            (None, None) => None,
+        };
+        match (self.exact, combined_bound) {
             (Some(_), Some(_)) => ItemRow::Malformed(MarkError::ExactWithBound),
             (Some(row), None) => ItemRow::Declared(Declared::Exact(row)),
             (None, Some(Declared::Bound(b))) if !self.trusted.is_pure() => {
-                ItemRow::Trusted { bound: b, trusted: self.trusted }
+                ItemRow::Trusted { bound: b, trusted: self.trusted.difference(b) }
             }
             (None, Some(b)) => ItemRow::Declared(b),
             (None, None) => ItemRow::Unmarked,
         }
+    }
+}
+
+/// Zero-allocation summary of how an [`EffectSet`] maps onto computational and capability domains
+/// (`{Alloc, Fs, Net, Panic, Block, Diverge, State, Suspend}`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EffectCapSummary {
+    /// True iff the effect row is empty (`∅` / `pure fn`).
+    pub is_pure: bool,
+    pub needs_alloc: bool,
+    pub needs_fs: bool,
+    pub needs_net: bool,
+    pub may_panic: bool,
+    pub may_block: bool,
+    pub may_diverge: bool,
+    pub uses_state: bool,
+    pub may_suspend: bool,
+}
+
+impl EffectCapSummary {
+    /// Classifies an [`EffectSet`] into its exact computational and capability flags.
+    #[inline]
+    pub const fn of(effects: EffectSet) -> Self {
+        Self {
+            is_pure: effects.is_pure(),
+            needs_alloc: effects.contains(EffectSet::ALLOC),
+            needs_fs: effects.contains(EffectSet::FS),
+            needs_net: effects.contains(EffectSet::NET),
+            may_panic: effects.contains(EffectSet::PANIC),
+            may_block: effects.contains(EffectSet::BLOCK),
+            may_diverge: effects.contains(EffectSet::DIVERGE),
+            uses_state: effects.contains(EffectSet::STATE),
+            may_suspend: effects.contains(EffectSet::SUSPEND),
+        }
+    }
+}
+
+/// Bridge between unified compiler [`EffectSet`] rows (`{Alloc, Fs, Net, Panic, Block, Diverge,
+/// State, Suspend}`) and `blaze-cap`'s [`CapabilityPolicy`].
+///
+/// Enforces that an empty effect row (`∅` / `pure fn`) maps directly to
+/// [`CapabilityPolicy::pure_dependency()`] (zero filesystem, zero network, zero stdio/clock/RNG,
+/// `max_open_fds = 0`), while non-empty rows monotonically attenuate a parent policy to only the
+/// capability domains declared in the effect row.
+pub struct EffectCapBridge;
+
+impl EffectCapBridge {
+    /// Classifies `effects` into an [`EffectCapSummary`].
+    #[inline]
+    pub const fn summary(effects: EffectSet) -> EffectCapSummary {
+        EffectCapSummary::of(effects)
+    }
+
+    /// Computes the quantitative [`ResourceLimits`] associated with an [`EffectSet`] without
+    /// constructing a linear [`CapabilityPolicy`].
+    #[inline]
+    pub const fn limits_for_row(effects: EffectSet) -> ResourceLimits {
+        if effects.is_pure() {
+            return ResourceLimits::pure_dependency();
+        }
+        let s = EffectCapSummary::of(effects);
+        let pure_limits = ResourceLimits::pure_dependency();
+        let dev_limits = ResourceLimits::workspace_dev_default();
+        ResourceLimits {
+            max_memory_bytes: if s.needs_alloc {
+                dev_limits.max_memory_bytes
+            } else {
+                pure_limits.max_memory_bytes
+            },
+            max_fuel: if s.may_diverge {
+                dev_limits.max_fuel
+            } else {
+                pure_limits.max_fuel
+            },
+            max_open_fds: if s.needs_fs || s.needs_net {
+                dev_limits.max_open_fds
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Synthesizes a standalone [`CapabilityPolicy`] directly from an [`EffectSet`].
+    ///
+    /// - Empty row (`EffectSet::PURE` / `pure fn`) maps directly to
+    ///   [`CapabilityPolicy::pure_dependency()`].
+    /// - Capability effects (`FS`, `NET`) enable `max_open_fds` and `allow_stdio` while keeping
+    ///   `allow_all = false` and `enforce_builtin_denies = true` (explicit path/host rules must
+    ///   still be supplied or inherited via [`Self::attenuate_policy`]).
+    /// - `ALLOC` raises memory headroom from the pure 64 MiB budget to the dev ceiling;
+    ///   `DIVERGE` raises fuel headroom; `BLOCK | SUSPEND` enables monotonic clock reads.
+    pub const fn policy_for_row<'id>(effects: EffectSet) -> CapabilityPolicy<'id> {
+        let mut policy = CapabilityPolicy::pure_dependency();
+        if effects.is_pure() {
+            return policy;
+        }
+        let s = EffectCapSummary::of(effects);
+        policy.allow_stdio = s.needs_fs || s.needs_net;
+        policy.allow_monotonic_clock = s.may_block || s.may_suspend;
+        policy.limits = Self::limits_for_row(effects);
+        policy
+    }
+
+    /// Monotonically attenuates `parent` down to the exact capability domains permitted by
+    /// `effects`:
+    /// - `EffectSet::PURE` (`∅` / `pure fn`) returns [`CapabilityPolicy::pure_dependency()`]
+    ///   directly with zero allocations.
+    /// - `fs_allow` rules are inherited from `parent` iff `effects.contains(EffectSet::FS)`.
+    /// - `net_allow` rules are inherited from `parent` iff `effects.contains(EffectSet::NET)`.
+    /// - Explicit `fs_deny` / `net_deny` / `env_deny` / `proc_deny` rules from `parent` are
+    ///   always preserved (deny always beats allow).
+    /// - Resource limits are component-wise attenuated against `parent.limits`.
+    pub fn attenuate_policy<'id, A: Allocator>(
+        effects: EffectSet,
+        parent: &CapabilityPolicy<'id>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<CapabilityPolicy<'id>, CapError> {
+        if effects.is_pure() {
+            return Ok(CapabilityPolicy::pure_dependency());
+        }
+        let s = EffectCapSummary::of(effects);
+        let mut out = CapabilityPolicy::pure_dependency();
+        out.enforce_builtin_denies = true;
+        out.allow_stdio = parent.allow_stdio && (s.needs_fs || s.needs_net);
+        out.allow_monotonic_clock = parent.allow_monotonic_clock && (s.may_block || s.may_suspend);
+        out.allow_deterministic_rng = parent.allow_deterministic_rng && s.uses_state;
+        out.limits = Self::limits_for_row(effects).attenuate(parent.limits);
+
+        let copy_res = (|| -> Result<(), CapError> {
+            if s.needs_fs {
+                out.fs_allow.try_extend_from_slice(alloc, parent.fs_allow.as_slice())?;
+            }
+            out.fs_deny.try_extend_from_slice(alloc, parent.fs_deny.as_slice())?;
+            if s.needs_net {
+                out.net_allow.try_extend_from_slice(alloc, parent.net_allow.as_slice())?;
+            }
+            out.net_deny.try_extend_from_slice(alloc, parent.net_deny.as_slice())?;
+            out.env_deny.try_extend_from_slice(alloc, parent.env_deny.as_slice())?;
+            out.proc_deny.try_extend_from_slice(alloc, parent.proc_deny.as_slice())?;
+            Ok(())
+        })();
+        match copy_res {
+            Ok(()) => Ok(out),
+            Err(err) => {
+                out.free(alloc);
+                Err(err)
+            }
+        }
+    }
+
+    /// Checks whether `policy` permits every capability-effect domain required by `effects`,
+    /// returning `Err(denied)` naming the exact unsatisfied effect bits (`FS`, `NET`, `ALLOC`).
+    pub fn check_policy_permits(
+        effects: EffectSet,
+        policy: &CapabilityPolicy<'_>,
+    ) -> Result<(), EffectSet> {
+        let mut missing = EffectSet::PURE;
+        if effects.contains(EffectSet::FS) && !policy.allow_all && policy.fs_allow.is_empty() {
+            missing = missing.union(EffectSet::FS);
+        }
+        if effects.contains(EffectSet::NET) && !policy.allow_all && policy.net_allow.is_empty() {
+            missing = missing.union(EffectSet::NET);
+        }
+        if effects.contains(EffectSet::ALLOC) && policy.limits.max_memory_bytes == 0 {
+            missing = missing.union(EffectSet::ALLOC);
+        }
+        if missing.is_pure() { Ok(()) } else { Err(missing) }
     }
 }
 
@@ -350,35 +594,41 @@ mod tests {
             assert_eq!(ItemRow::from_bytes(row.to_bytes()), Some(row));
         }
         // Bytes no row writes are refused, never read as unmarked.
-        assert_eq!(ItemRow::from_bytes([0, 1, 0]), None);
-        assert_eq!(ItemRow::from_bytes([0, 0, 1]), None);
-        assert_eq!(ItemRow::from_bytes([1, 0, 1]), None);
-        assert_eq!(ItemRow::from_bytes([2, 0, 1]), None);
-        assert_eq!(ItemRow::from_bytes([3, 0, 0]), None);
-        assert_eq!(ItemRow::from_bytes([3, 1, 1]), None);
-        assert_eq!(ItemRow::from_bytes([4, 0, 0]), None);
-        assert_eq!(ItemRow::from_bytes([5, 0, 0]), None);
+        assert_eq!(ItemRow::from_bytes([0, 1, 0, 0, 0]), None);
+        assert_eq!(ItemRow::from_bytes([0, 0, 0, 1, 0]), None);
+        assert_eq!(ItemRow::from_bytes([1, 0, 0, 1, 0]), None);
+        assert_eq!(ItemRow::from_bytes([2, 0, 0, 1, 0]), None);
+        assert_eq!(ItemRow::from_bytes([3, 0, 0, 0, 0]), None);
+        assert_eq!(ItemRow::from_bytes([3, 1, 1, 0, 0]), None);
+        assert_eq!(ItemRow::from_bytes([3, 1, 0, 1, 0]), None);
+        assert_eq!(ItemRow::from_bytes([4, 0, 0, 0, 0]), None);
+        assert_eq!(ItemRow::from_bytes([5, 0, 0, 0, 0]), None);
+        // Out-of-range effect bits (>= bit 10) are rejected.
+        assert_eq!(ItemRow::from_bytes([1, 0, 0x04, 0, 0]), None);
+        assert_eq!(ItemRow::from_bytes([2, 0, 0x80, 0, 0]), None);
     }
 
-    /// Exhaustive 256-bitpattern round-trip across every `[u8; 3]` `ItemRow` form: `Exact`,
-    /// `Bound`, `Malformed`, and disjoint `Trusted` pairs (including `trusted.bits() >= 252`
-    /// where the old `[u8; 2]` encoding overflowed `u8`).
+    /// Exhaustive 1024-bitpattern round-trip across every `[u8; 5]` `ItemRow` form: `Exact`,
+    /// `Bound`, `Malformed`, and disjoint `Trusted` pairs across all 10 effect bits (including
+    /// `FS` and `NET`).
     #[test]
-    fn exhaustive_256_bitpattern_item_row_round_trip() {
+    fn exhaustive_1024_bitpattern_item_row_round_trip() {
+        let all_bits = EffectSet::ALL_HOST_AND_DEVICE.bits();
         assert_eq!(ItemRow::from_bytes(ItemRow::Unmarked.to_bytes()), Some(ItemRow::Unmarked));
-        for bits in 0u8..=255 {
+        for bits in 0u16..=all_bits {
             let set = EffectSet::from_bits(bits);
             let exact = ItemRow::Declared(Declared::Exact(set));
-            assert_eq!(ItemRow::from_bytes(exact.to_bytes()), Some(exact), "exact {bits:#010b}");
+            assert_eq!(ItemRow::from_bytes(exact.to_bytes()), Some(exact), "exact {bits:#012b}");
             let bound = ItemRow::Declared(Declared::Bound(set));
-            assert_eq!(ItemRow::from_bytes(bound.to_bytes()), Some(bound), "bound {bits:#010b}");
+            assert_eq!(ItemRow::from_bytes(bound.to_bytes()), Some(bound), "bound {bits:#012b}");
             if bits != 0 {
-                // Disjoint complement: bound = !bits, trusted = bits.
-                let comp = EffectSet::from_bits(!bits);
+                // Disjoint complement within the 10-bit domain: bound = !bits & all, trusted = bits.
+                let comp = EffectSet::from_bits((!bits) & all_bits);
                 let trusted = ItemRow::Trusted { bound: comp, trusted: set };
-                assert_eq!(ItemRow::from_bytes(trusted.to_bytes()), Some(trusted), "trusted {bits:#010b}");
+                assert_eq!(ItemRow::from_bytes(trusted.to_bytes()), Some(trusted), "trusted {bits:#012b}");
                 // Overlapping bound & trusted must be rejected.
-                assert_eq!(ItemRow::from_bytes([4, bits, bits]), None, "overlap {bits:#010b}");
+                let [b0, b1] = bits.to_le_bytes();
+                assert_eq!(ItemRow::from_bytes([4, b0, b1, b0, b1]), None, "overlap {bits:#012b}");
             }
         }
         for err in MarkError::ALL {
@@ -388,7 +638,7 @@ mod tests {
     }
 
     /// `device` and `convergent` parse in `#[blaze::expect(..)]`; combining `device` with host
-    /// `alloc`, `block`, or `suspend` is refused as `MarkError::DeviceHostEffect`.
+    /// `alloc`, `block`, `suspend`, `fs`, or `net` is refused as `MarkError::DeviceHostEffect`.
     #[test]
     fn device_and_convergent_marks_parse_and_forbid_host_effects() {
         assert_eq!(
@@ -403,7 +653,18 @@ mod tests {
             row_of(&[("blaze::expect", Args::Tokens("(convergent)"))]),
             ItemRow::Declared(Declared::Exact(EffectSet::CONVERGENT))
         );
-        for bad in ["(device, alloc)", "(device, block)", "(device, suspend)", "(device, panic, alloc)"] {
+        assert_eq!(
+            row_of(&[("blaze::expect", Args::Tokens("(fs, net)"))]),
+            ItemRow::Declared(Declared::Exact(EffectSet::FS.union(EffectSet::NET)))
+        );
+        for bad in [
+            "(device, alloc)",
+            "(device, block)",
+            "(device, suspend)",
+            "(device, fs)",
+            "(device, net)",
+            "(device, panic, alloc)",
+        ] {
             assert_eq!(
                 row_of(&[("blaze::expect", Args::Tokens(bad))]),
                 ItemRow::Malformed(MarkError::DeviceHostEffect),
@@ -431,7 +692,7 @@ mod tests {
         assert_eq!(twice, ItemRow::Malformed(MarkError::ExpectTwice));
     }
 
-    /// `(trusted = "<non-empty reason>")` on bound marks round-trips through two bytes; empty or
+    /// `(trusted = "<non-empty reason>")` on bound marks round-trips through five bytes; empty or
     /// malformed arguments are still refused.
     #[test]
     fn trusted_bound_marks_parse_and_round_trip() {
@@ -466,7 +727,133 @@ mod tests {
             );
         }
         // Invalid trusted encodings (trusted bit overlaps allowed bound, or unknown tag) are refused.
-        assert_eq!(ItemRow::from_bytes([4, EffectSet::HOST_ALL.bits(), EffectSet::PANIC.bits()]), None);
-        assert_eq!(ItemRow::from_bytes([5, 0, 0]), None);
+        let [h0, h1] = EffectSet::HOST_ALL.bits().to_le_bytes();
+        let [p0, p1] = EffectSet::PANIC.bits().to_le_bytes();
+        assert_eq!(ItemRow::from_bytes([4, h0, h1, p0, p1]), None);
+        assert_eq!(ItemRow::from_bytes([5, 0, 0, 0, 0]), None);
+    }
+
+    /// Wave 1 `pure fn` (`sig::PURE`) and `! {Alloc, Fs, Net, Panic}` (`head::EFFECT_ROW`) lower
+    /// through `MarksReader` into exact `ItemRow` declarations and reject contradictory `pure fn ! {Fs}`.
+    #[test]
+    fn sig_pure_and_effect_row_lower_cleanly() {
+        let mut pure_reader = MarksReader::new();
+        pure_reader.read_sig_pure();
+        assert_eq!(pure_reader.finish(), ItemRow::Declared(Declared::Bound(EffectSet::PURE)));
+
+        let mut pure_empty = MarksReader::new();
+        pure_empty.read_sig_pure();
+        pure_empty.read_sig_effect_row(EffectSet::PURE, false);
+        assert_eq!(pure_empty.finish(), ItemRow::Declared(Declared::Bound(EffectSet::PURE)));
+
+        let mut pure_conflict = MarksReader::new();
+        pure_conflict.read_sig_pure();
+        pure_conflict.read_sig_effect_row(EffectSet::FS, false);
+        assert_eq!(pure_conflict.finish(), ItemRow::Malformed(MarkError::PureWithEffects));
+
+        let mut pure_poly_conflict = MarksReader::new();
+        pure_poly_conflict.read_sig_pure();
+        pure_poly_conflict.read_sig_effect_row(EffectSet::PURE, true);
+        assert_eq!(pure_poly_conflict.finish(), ItemRow::Malformed(MarkError::PureWithEffects));
+
+        let mut fs_net = MarksReader::new();
+        fs_net.read_sig_effect_row(EffectSet::FS.union(EffectSet::NET), false);
+        assert_eq!(
+            fs_net.finish(),
+            ItemRow::Declared(Declared::Bound(EffectSet::FS.union(EffectSet::NET)))
+        );
+    }
+
+    /// `EffectCapBridge` maps `∅` / `pure fn` directly to `CapabilityPolicy::pure_dependency()`
+    /// and attenuates parent FS/Net/Alloc/Diverge/Block/Suspend policies monotonically.
+    #[test]
+    fn effect_cap_bridge_maps_pure_and_attenuates_fs_net_policies() {
+        use blaze_cap::{FixedHost, FsAccess, FsRule, HostPattern, NetKind, NetRule, PortRange};
+
+        let heap = blaze_own::testing::heap();
+        blaze_own::with_brand(|brand| {
+            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+
+            // 1. Empty effect row (`∅` / `pure fn`) -> exact `CapabilityPolicy::pure_dependency()`.
+            let pure_pol = EffectCapBridge::policy_for_row(EffectSet::PURE);
+            assert!(pure_pol.is_pure_dependency());
+            assert!(pure_pol.limits == ResourceLimits::pure_dependency());
+            assert_eq!(pure_pol.limits.max_open_fds, 0);
+            assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::PURE, &pure_pol), Ok(()));
+            assert_eq!(
+                EffectCapBridge::check_policy_permits(EffectSet::FS, &pure_pol),
+                Err(EffectSet::FS)
+            );
+            assert_eq!(
+                EffectCapBridge::check_policy_permits(EffectSet::FS.union(EffectSet::NET), &pure_pol),
+                Err(EffectSet::FS.union(EffectSet::NET))
+            );
+            pure_pol.free(&alloc);
+
+            // 2. Build a parent policy with both FS and Net allow rules + explicit deny rules.
+            let mut parent = CapabilityPolicy::remote_run_default();
+            let Ok(fs_allow_rule) = FsRule::new(FsAccess::Read, "/workspace/data") else {
+                panic!("valid fs allow rule");
+            };
+            assert!(parent.allow_fs(fs_allow_rule, &alloc).is_ok());
+            let Ok(fs_deny_rule) = FsRule::new(FsAccess::ReadWrite, "/workspace/data/secret") else {
+                panic!("valid fs deny rule");
+            };
+            assert!(parent.deny_fs(fs_deny_rule, &alloc).is_ok());
+            let Ok(host) = FixedHost::from_host("api.example.com") else {
+                panic!("valid host");
+            };
+            let net_rule = NetRule::new(NetKind::Connect, HostPattern::ExactHost(host), PortRange::single(443));
+            assert!(parent.allow_net(net_rule, &alloc).is_ok());
+
+            // Pure attenuation strips BOTH FS and Net rules and returns pure_dependency().
+            let Ok(att_pure) = EffectCapBridge::attenuate_policy(EffectSet::PURE, &parent, &alloc) else {
+                panic!("attenuate pure failed");
+            };
+            assert!(att_pure.is_pure_dependency());
+            assert!(att_pure.fs_allow.is_empty());
+            assert!(att_pure.net_allow.is_empty());
+            att_pure.free(&alloc);
+
+            // `! {Fs}` keeps FS allow + denies, strips Net allow.
+            let Ok(att_fs) = EffectCapBridge::attenuate_policy(EffectSet::FS, &parent, &alloc) else {
+                panic!("attenuate fs failed");
+            };
+            assert_eq!(att_fs.fs_allow.len(), 1);
+            assert_eq!(att_fs.fs_deny.len(), 1);
+            assert!(att_fs.net_allow.is_empty());
+            assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::FS, &att_fs), Ok(()));
+            assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::NET, &att_fs), Err(EffectSet::NET));
+            att_fs.free(&alloc);
+
+            // `! {Net}` keeps Net allow + denies, strips FS allow.
+            let Ok(att_net) = EffectCapBridge::attenuate_policy(EffectSet::NET, &parent, &alloc) else {
+                panic!("attenuate net failed");
+            };
+            assert!(att_net.fs_allow.is_empty());
+            assert_eq!(att_net.fs_deny.len(), 1);
+            assert_eq!(att_net.net_allow.len(), 1);
+            assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::NET, &att_net), Ok(()));
+            assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::FS, &att_net), Err(EffectSet::FS));
+            att_net.free(&alloc);
+
+            // `! {Alloc, Diverge, Block, Suspend, State}` grants zero FS/Net fds.
+            let compute = EffectSet::ALLOC
+                .union(EffectSet::DIVERGE)
+                .union(EffectSet::BLOCK)
+                .union(EffectSet::SUSPEND)
+                .union(EffectSet::STATE);
+            let Ok(att_compute) = EffectCapBridge::attenuate_policy(compute, &parent, &alloc) else {
+                panic!("attenuate compute failed");
+            };
+            assert!(att_compute.fs_allow.is_empty());
+            assert!(att_compute.net_allow.is_empty());
+            assert_eq!(att_compute.limits.max_open_fds, 0);
+            assert!(att_compute.allow_monotonic_clock);
+            assert!(att_compute.allow_deterministic_rng);
+            att_compute.free(&alloc);
+
+            parent.free(&alloc);
+        });
     }
 }

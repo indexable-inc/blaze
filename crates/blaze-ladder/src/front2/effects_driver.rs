@@ -1475,6 +1475,61 @@ where
     EffectCheckOutcome::Violations(findings)
 }
 
+/// Runs [`check_body_effects_with_solver`] on a `pure fn` (`sig::PURE`) or `! {}` body and, when
+/// effect-clean, bridges the settled summary into [`blaze_typeck::rules::pure_inline::check_blaze_pure`]
+/// to mint a deterministic [`blaze_typeck::rules::pure_inline::PureProof`] witness.
+///
+/// Returns `(outcome, Some(proof))` iff `outcome` is [`EffectCheckOutcome::Clean`],
+/// `owner_summary.declared` demands strict purity (`EffectSet::PURE`), and `check_blaze_pure`
+/// accepts the settled body effects.
+pub(crate) fn check_pure_fn_with_solver<'a, 'b, 'c, P, B>(
+    solver: &mut Solver<'a, EffectInst>,
+    body_view: BodyView<'b>,
+    checked: &'b Checked<'c>,
+    owner_summary: FnEffectSummary<'b>,
+    body_hash: u64,
+    provider: &'b P,
+    bodies: &mut B,
+    alloc: Alloc<'a>,
+) -> (EffectCheckOutcome<'a>, Option<blaze_typeck::rules::pure_inline::PureProof>)
+where
+    P: EffectProvider,
+    B: EffectBodies<'a>,
+{
+    let outcome = check_body_effects_with_solver(
+        solver,
+        body_view,
+        checked,
+        owner_summary,
+        provider,
+        bodies,
+        alloc,
+    );
+    if !matches!(outcome, EffectCheckOutcome::Clean) {
+        return (outcome, None);
+    }
+    let strict_pure = matches!(
+        owner_summary.declared,
+        ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row)) if row.is_pure()
+    );
+    if !strict_pure {
+        return (outcome, None);
+    }
+    let root = EffectInst::item(body_view.owner);
+    let settled = solver.summary(root).map_or(EffectSet::PURE, |s| judge(s).row);
+    let input = blaze_typeck::rules::pure_inline::PureCheckInput {
+        item: body_view.owner,
+        body_hash,
+        effects: settled,
+        mutable_statics: &[],
+        capability_params: &[],
+        inline_asm_exprs: &[],
+        callees: &[],
+    };
+    let proof = blaze_typeck::rules::pure_inline::check_blaze_pure(&input, alloc).ok();
+    (outcome, proof)
+}
+
 /// Peels `PNode::Ref` and `PNode::Pat` wrappers (bounded by [`MAX_TYPE_UNWRAP_DEPTH`]) to check
 /// whether `ty` names a generic type parameter `PNode::Param(ix)`.
 fn resolve_param_index(tys: PTys<'_>, mut ty: PTy) -> Option<u32> {
@@ -2613,5 +2668,143 @@ bb1:
         };
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].word, EffectSet::ALLOC);
+    }
+
+    #[test]
+    fn wave1_pure_fn_rejects_fs_net_alloc_panic_and_mints_pure_proof_for_pure_body() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        const K_ROOT: ItemKey = ItemKey(0x300);
+        const K_FS_OP: ItemKey = ItemKey(0x301);
+        const K_NET_OP: ItemKey = ItemKey(0x302);
+        const K_ALLOC_OP: ItemKey = ItemKey(0x303);
+        const K_PANIC_OP: ItemKey = ItemKey(0x304);
+        const K_PURE_OP: ItemKey = ItemKey(0x305);
+
+        struct CapEffectWorld;
+
+        impl EffectProvider for CapEffectWorld {
+            fn fn_summary(
+                &self,
+                _key: ItemKey,
+            ) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError> {
+                Ok(Answer::Have(None))
+            }
+
+            fn static_kind(&self, _key: ItemKey) -> Result<Answer<StaticKind, EffectNeed>, EffectDriverError> {
+                Ok(Answer::Have(StaticKind::Frozen))
+            }
+
+            fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
+                let Callee::FnItem { key, .. } = callee else {
+                    return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr)));
+                };
+                let row = match key {
+                    K_FS_OP => EffectSet::FS,
+                    K_NET_OP => EffectSet::NET,
+                    K_ALLOC_OP => EffectSet::ALLOC,
+                    K_PANIC_OP => EffectSet::PANIC,
+                    K_PURE_OP => EffectSet::PURE,
+                    _ => return Ok(Answer::Have(Target::Unseen(Unseen::NoBody))),
+                };
+                Ok(Answer::Have(Target::Row { row, from: RowFrom::Foreign }))
+            }
+
+            fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
+                let _ = write!(out, "{inst:?}");
+            }
+
+            fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
+                let _ = write!(out, "item#{:x}", key.0);
+            }
+        }
+
+        let world = CapEffectWorld;
+        let checked = make_checked(&[], alloc);
+
+        // Build `pure fn` ItemRow via `MarksReader::read_sig_pure` (matching Wave 1 `sig::PURE`).
+        let mut pure_mr = blaze_effects::MarksReader::new();
+        pure_mr.read_sig_pure();
+        let sig_pure_row = pure_mr.finish();
+        assert_eq!(sig_pure_row, ItemRow::Declared(Declared::Bound(EffectSet::PURE)));
+
+        // 1. Pure body calling a pure leaf passes `check_pure_fn_with_solver` and mints `PureProof`.
+        const CALL_PURE: &str = "local _0: t0 return\nbb0:\n  call fn k305<0,0>() -> _0 then bb1 unwind continue @0..9\nbb1:\n  return\n";
+        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_PURE)], alloc);
+        let mut solver = Solver::new(alloc);
+        let (outcome, proof) = check_pure_fn_with_solver(
+            &mut solver,
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: sig_pure_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            0x5151_1234,
+            &world,
+            &mut bodies,
+            alloc,
+        );
+        assert!(matches!(outcome, EffectCheckOutcome::Clean), "pure body must pass: {outcome:?}");
+        let proof = proof.expect("pure fn with pure body must mint PureProof");
+        assert_eq!(proof.item(), K_ROOT);
+        assert!(proof.can_hoist_across_stores());
+
+        // 2. `pure fn` calling Fs / Net / Alloc / Panic callees is rejected with the exact effect bit.
+        let cases: [(&str, EffectSet); 4] = [
+            ("local _0: t0 return\nbb0:\n  call fn k301<0,0>() -> _0 then bb1 unwind continue @0..7\nbb1:\n  return\n", EffectSet::FS),
+            ("local _0: t0 return\nbb0:\n  call fn k302<0,0>() -> _0 then bb1 unwind continue @0..8\nbb1:\n  return\n", EffectSet::NET),
+            ("local _0: t0 return\nbb0:\n  call fn k303<0,0>() -> _0 then bb1 unwind continue @0..10\nbb1:\n  return\n", EffectSet::ALLOC),
+            ("local _0: t0 return\nbb0:\n  call fn k304<0,0>() -> _0 then bb1 unwind continue @0..10\nbb1:\n  return\n", EffectSet::PANIC),
+        ];
+        for (body_src, expected_effect) in cases {
+            let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), body_src)], alloc);
+            let mut solver = Solver::new(alloc);
+            let (outcome, proof) = check_pure_fn_with_solver(
+                &mut solver,
+                make_body_view(K_ROOT),
+                &checked,
+                FnEffectSummary { declared: sig_pure_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+                0x5151_5678,
+                &world,
+                &mut bodies,
+                alloc,
+            );
+            assert_eq!(proof, None, "impure body must never mint PureProof");
+            let EffectCheckOutcome::Violations(findings) = outcome else {
+                panic!("pure fn calling {expected_effect} must fail, got {outcome:?}");
+            };
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].word, expected_effect);
+        }
+
+        // 3. Wave 1 `! {Fs}` row allows `Fs` calls and rejects `Net` calls.
+        let mut fs_mr = blaze_effects::MarksReader::new();
+        fs_mr.read_sig_effect_row(EffectSet::FS, false);
+        let fs_only_row = fs_mr.finish();
+
+        let mut bodies_fs = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), cases[0].0)], alloc);
+        let res_fs = check_body_effects(
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: fs_only_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            &world,
+            &mut bodies_fs,
+            alloc,
+        );
+        assert!(matches!(res_fs, EffectCheckOutcome::Clean), "! {{Fs}} calling Fs must pass: {res_fs:?}");
+
+        let mut bodies_net = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), cases[1].0)], alloc);
+        let res_net = check_body_effects(
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: fs_only_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            &world,
+            &mut bodies_net,
+            alloc,
+        );
+        let EffectCheckOutcome::Violations(net_findings) = res_net else {
+            panic!("! {{Fs}} calling Net must fail, got {res_net:?}");
+        };
+        assert_eq!(net_findings.len(), 1);
+        assert_eq!(net_findings[0].word, EffectSet::NET);
     }
 }

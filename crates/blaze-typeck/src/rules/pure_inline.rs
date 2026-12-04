@@ -227,7 +227,7 @@ pub fn check_blaze_pure<'a>(
     let mut hasher = StableHasher::new(PURE_PROOF_DOMAIN);
     hasher.u128(input.item.0);
     hasher.u64(input.body_hash);
-    hasher.tag(input.effects.bits());
+    hasher.u64(u64::from(input.effects.bits()));
     hasher.u64(u64::try_from(input.callees.len()).unwrap_or(u64::MAX));
 
     for &callee in input.callees {
@@ -255,6 +255,40 @@ pub fn check_blaze_pure<'a>(
         witness_digest: hasher.finish(),
         callee_count: u32::try_from(input.callees.len()).unwrap_or(u32::MAX),
     })
+}
+
+/// Checks a Wave-1 `pure fn` (`sig::PURE`) or empty effect-row (`! {}`) declaration together with
+/// its body facts via [`check_blaze_pure`].
+///
+/// - When `sig_is_pure` is `true` and a non-empty `declared_effect_row` was also written, the
+///   contradictory declared effects are merged into the checked effect set so they are reported as
+///   [`PureViolation::ImpureEffect`].
+/// - Returns `Ok(Some(PureProof))` when the function declares purity (`sig_is_pure` or
+///   `declared_effect_row == Some(EffectSet::PURE)`) and passes all checks.
+/// - Returns `Ok(None)` when the function does not declare strict purity (e.g. `! {Fs, Alloc}` or
+///   unmarked).
+/// - Returns `Err(violations)` whenever a `pure fn` or `! {}` body performs `Fs`, `Net`, `Alloc`,
+///   `Panic`, `Block`, `Diverge`, `State`, `Suspend`, reads mutable statics, takes capabilities,
+///   runs inline asm, or calls a non-pure callee.
+pub fn check_pure_fn_with_effect_row<'a>(
+    sig_is_pure: bool,
+    declared_effect_row: Option<EffectSet>,
+    input: &PureCheckInput<'_>,
+    alloc: Alloc<'a>,
+) -> Result<Option<PureProof>, Vec<PureViolation, Alloc<'a>>> {
+    let requires_pure = sig_is_pure || declared_effect_row == Some(EffectSet::PURE);
+    if !requires_pure {
+        return Ok(None);
+    }
+    let declared_impure = match declared_effect_row {
+        Some(row) if sig_is_pure && !row.is_pure() => row,
+        _ => EffectSet::PURE,
+    };
+    let effective = PureCheckInput {
+        effects: input.effects.union(declared_impure),
+        ..*input
+    };
+    check_blaze_pure(&effective, alloc).map(Some)
 }
 
 /// One non-local jump site (`return`, `break`, `continue`, or `?`) inside a closure body.
@@ -866,5 +900,78 @@ mod tests {
                 allowed: EffectSet::PURE,
             }))
         );
+    }
+
+    #[test]
+    fn pure_fn_rejects_fs_net_alloc_panic_and_mints_pure_proof_for_pure_body() {
+        let h = heap();
+        let alloc = h.alloc();
+
+        let pure_item = ItemKey(0x9999_0001);
+        let pure_input = PureCheckInput {
+            item: pure_item,
+            body_hash: 0xDEAD_BEEF_CAFE_0001,
+            effects: EffectSet::PURE,
+            mutable_statics: &[],
+            capability_params: &[],
+            inline_asm_exprs: &[],
+            callees: &[],
+        };
+
+        // 1. `pure fn` (`sig_is_pure = true`) with a pure body mints a deterministic `PureProof`.
+        let proof_a = super::check_pure_fn_with_effect_row(true, None, &pure_input, alloc)
+            .expect("pure fn with pure body must pass")
+            .expect("pure fn must mint PureProof");
+        let proof_b = super::check_pure_fn_with_effect_row(false, Some(EffectSet::PURE), &pure_input, alloc)
+            .expect("fn ! {} with pure body must pass")
+            .expect("fn ! {} must mint PureProof");
+        assert_eq!(proof_a, proof_b);
+        assert_eq!(proof_a.item(), pure_item);
+
+        // 2. Effectful `pure fn` bodies performing `Fs`, `Net`, `Alloc`, or `Panic` are rejected.
+        for bad_effect in [EffectSet::FS, EffectSet::NET, EffectSet::ALLOC, EffectSet::PANIC] {
+            let impure_input = PureCheckInput { effects: bad_effect, ..pure_input };
+            let errs = super::check_pure_fn_with_effect_row(true, None, &impure_input, alloc)
+                .expect_err("effectful pure fn must be rejected");
+            assert_eq!(errs.as_slice(), &[PureViolation::ImpureEffect { effects: bad_effect }]);
+        }
+
+        // 3. `pure fn` calling a non-pure effectful callee is rejected with both ImpureEffect & CallsNonPure.
+        let fs_callee = ItemKey(0x9999_0002);
+        let call_expr = ExprId(42);
+        let callees = [PureCallee { item: fs_callee, call_expr, proof: None }];
+        let calls_fs = PureCheckInput {
+            effects: EffectSet::FS,
+            callees: &callees,
+            ..pure_input
+        };
+        let errs = super::check_pure_fn_with_effect_row(true, None, &calls_fs, alloc)
+            .expect_err("pure fn calling Fs callee must fail");
+        assert_eq!(
+            errs.as_slice(),
+            &[
+                PureViolation::ImpureEffect { effects: EffectSet::FS },
+                PureViolation::CallsNonPure { callee: fs_callee, call_expr },
+            ]
+        );
+
+        // 4. Non-pure function declaring `! {Fs, Net}` does not require `PureProof`.
+        let fs_net_input = PureCheckInput {
+            effects: EffectSet::FS.union(EffectSet::NET),
+            ..pure_input
+        };
+        let skipped = super::check_pure_fn_with_effect_row(
+            false,
+            Some(EffectSet::FS.union(EffectSet::NET)),
+            &fs_net_input,
+            alloc,
+        )
+        .expect("non-pure fn ! {Fs, Net} is not a pure-fn check");
+        assert_eq!(skipped, None);
+
+        // 5. Contradictory `pure fn ... ! {Fs}` is rejected cleanly.
+        let conflict = super::check_pure_fn_with_effect_row(true, Some(EffectSet::FS), &pure_input, alloc)
+            .expect_err("pure fn ! {Fs} must be rejected");
+        assert_eq!(conflict.as_slice(), &[PureViolation::ImpureEffect { effects: EffectSet::FS }]);
     }
 }

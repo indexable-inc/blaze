@@ -200,11 +200,11 @@ impl AliasKind {
 /// | 8       | `unsafe`                                                           |
 /// | 9       | C variadic                                                         |
 /// | 10      | an effect row is declared (`expect(..)` / `pure` on the type)      |
-/// | 11..19  | the row: the eight [`crate::effect_ty::EffectSet`] words           |
-/// | 19..32  | late-bound variables (at most `0x1fff`)                            |
+/// | 11..21  | the row: the ten [`crate::effect_ty::EffectSet`] words             |
+/// | 21..32  | late-bound variables (at most `0x07ff`)                            |
 ///
-/// An unmarked Rust `fn` keeps bits 10..19 zero. Adding `device` and `convergent` moved the
-/// late-bound count from bit 17 to bit 19, so records holding a `FnHeader` need their schema
+/// An unmarked Rust `fn` keeps bits 10..21 zero. Adding `fs` and `net` moved the
+/// late-bound count from bit 19 to bit 21, so records holding a `FnHeader` need their schema
 /// version bumped.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FnHeader(pub u32);
@@ -221,9 +221,9 @@ const EFFECTS_FIELD: u32 = EFFECTS_DECLARED | (EFFECTS_MASK << EFFECTS_SHIFT);
 const ABI_FIELD: u32 = 0xff;
 const UNSAFE_FIELD: u32 = 1 << 8;
 const VARIADIC_FIELD: u32 = 1 << 9;
-const BOUND_VARS_SHIFT: u32 = 19;
+const BOUND_VARS_SHIFT: u32 = 21;
 /// The most late-bound variables a header holds.
-const BOUND_VARS_MAX: u16 = 0x1fff;
+const BOUND_VARS_MAX: u16 = 0x07ff;
 const BOUND_VARS_FIELD: u32 = Cast::<u16, u32>::widen(BOUND_VARS_MAX) << BOUND_VARS_SHIFT;
 
 // The fields are disjoint and cover the word: an extra effect word would run into the bound
@@ -232,16 +232,16 @@ const _: () = assert!(EFFECTS_FIELD & (ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD
 const _: () = assert!(ABI_FIELD & (UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
 const _: () = assert!((UNSAFE_FIELD | VARIADIC_FIELD) & BOUND_VARS_FIELD == 0);
 const _: () = assert!(ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | EFFECTS_FIELD | BOUND_VARS_FIELD == u32::MAX);
-const _: () = assert!(EFFECTS_MASK == Cast::<u8, u32>::widen(crate::effect_ty::EffectSet::ALL_HOST_AND_DEVICE.bits()));
+const _: () = assert!(EFFECTS_MASK == Cast::<u16, u32>::widen(crate::effect_ty::EffectSet::ALL_HOST_AND_DEVICE.bits()));
 
 impl FnHeader {
     /// The safe, non-variadic Rust ABI with no bound variables.
     pub const RUST: FnHeader = FnHeader(0);
 
     pub const fn new(abi: u8, is_unsafe: bool, c_variadic: bool, bound_vars: u16) -> FnHeader {
-        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x1fff late-bound
-        // variables does not fit the header's 13 bits (bits 11..19 hold the 8 effect words).
-        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x1fff late-bound variables");
+        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x07ff late-bound
+        // variables does not fit the header's 11 bits (bits 11..21 hold the 10 effect words).
+        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x07ff late-bound variables");
         let mut bits = Cast::<u8, u32>::widen(abi);
         if is_unsafe {
             bits |= UNSAFE_FIELD;
@@ -270,10 +270,10 @@ impl FnHeader {
     }
 
     /// The header with `effects` as its declared row (`expect(..)`, `pure`): bit 10 set, bits
-    /// 11..19 the eight words; a row declared before is replaced whole.
+    /// 11..21 the ten words; a row declared before is replaced whole.
     pub const fn with_effects(self, effects: crate::effect_ty::EffectSet) -> FnHeader {
         let cleared = self.0 & !EFFECTS_FIELD;
-        let row = (Cast::<u8, u32>::widen(effects.bits()) & EFFECTS_MASK) << EFFECTS_SHIFT;
+        let row = (Cast::<u16, u32>::widen(effects.bits()) & EFFECTS_MASK) << EFFECTS_SHIFT;
         FnHeader(cleared | EFFECTS_DECLARED | row)
     }
 
@@ -282,7 +282,7 @@ impl FnHeader {
         if self.0 & EFFECTS_DECLARED == 0 {
             None
         } else {
-            let bits = Cast::<u32, u8>::truncate((self.0 >> EFFECTS_SHIFT) & EFFECTS_MASK);
+            let bits = Cast::<u32, u16>::truncate((self.0 >> EFFECTS_SHIFT) & EFFECTS_MASK);
             Some(crate::effect_ty::EffectSet::from_bits(bits))
         }
     }
@@ -1309,19 +1309,19 @@ mod fn_header_tests {
     use super::FnHeader;
     use crate::effect_ty::EffectSet;
 
-    /// Every one of the 256 rows round-trips, a row replaces the one before it whole (bits
-    /// 11..19 including `device` and `convergent`), and no other field moves.
+    /// Every one of the 1024 rows round-trips, a row replaces the one before it whole (bits
+    /// 11..21 including `device`, `convergent`, `fs`, and `net`), and no other field moves.
     #[test]
     fn every_row_round_trips_and_replaces_the_last() {
-        let base = FnHeader::new(0xA5, true, true, 0x1EEF);
-        for bits in 0u8..=255 {
+        let base = FnHeader::new(0xA5, true, true, 0x06EF);
+        for bits in 0u16..=EffectSet::ALL_HOST_AND_DEVICE.bits() {
             let row = EffectSet::from_bits(bits);
             let h = base.with_effects(EffectSet::ALL_HOST_AND_DEVICE).with_effects(row);
-            assert_eq!(h.declared_effects(), Some(row), "row {bits:#010b}");
-            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x1EEF));
+            assert_eq!(h.declared_effects(), Some(row), "row {bits:#012b}");
+            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x06EF));
         }
         // An unmarked header is the word it always was.
-        assert_eq!(FnHeader::new(0xA5, true, true, 0x1EEF).declared_effects(), None);
+        assert_eq!(FnHeader::new(0xA5, true, true, 0x06EF).declared_effects(), None);
         assert_eq!(FnHeader::RUST.with_effects(EffectSet::PURE).0, 1 << 10);
     }
 }

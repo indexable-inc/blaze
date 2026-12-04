@@ -35,17 +35,21 @@ use blaze_int::Cast;
 
 use crate::tys::FnHeader;
 
-/// 8-bit exact effect set for Blaze functions, fn pointers, and `dyn Fn` trait objects.
+/// 10-bit exact effect set for Blaze functions, fn pointers, and `dyn Fn` trait objects.
+///
+/// Bits `0..=5` are host computational effects (`PANIC`, `ALLOC`, `BLOCK`, `DIVERGE`, `STATE`,
+/// `SUSPEND`), bits `6..=7` are GPU device markers (`DEVICE`, `CONVERGENT`), and bits `8..=9`
+/// are capability-effect domains (`FS`, `NET`) bridged directly to `blaze-cap::CapabilityPolicy`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
-pub struct EffectSet(u8);
+pub struct EffectSet(u16);
 
 /// How many effect words there are: the bits of an [`EffectSet`], in [`EffectSet::WORDS`] order.
-pub const EFFECT_BITS: usize = 8;
+pub const EFFECT_BITS: usize = 10;
 
 impl EffectSet {
-    /// No effects (`expect()`): non-panicking, non-allocating, non-blocking, terminating,
-    /// touching no state it was not handed exclusively, non-suspending, non-device, and
-    /// non-convergent.
+    /// No effects (`expect()` / `pure fn` / `! {}`): non-panicking, non-allocating, non-blocking,
+    /// terminating, touching no state it was not handed exclusively, non-suspending, non-device,
+    /// non-convergent, zero filesystem capability, and zero network capability.
     pub const PURE: EffectSet = EffectSet(0);
     /// May panic or abort (`panic`).
     pub const PANIC: EffectSet = EffectSet(1 << 0);
@@ -63,41 +67,42 @@ impl EffectSet {
     pub const STATE: EffectSet = EffectSet(1 << 4);
     /// May suspend to a lexical algebraic effect handler / sans-IO driver (`suspend`).
     pub const SUSPEND: EffectSet = EffectSet(1 << 5);
-    /// Executes on a GPU device (`device`): forbids host `alloc`, `block`, `suspend`, host
-    /// thread-locals/`static mut`, and unwinding.
+    /// Executes on a GPU device (`device`): forbids host `alloc`, `block`, `suspend`, `fs`, `net`,
+    /// host thread-locals/`static mut`, and unwinding.
     pub const DEVICE: EffectSet = EffectSet(1 << 6);
     /// Requires uniform control flow at every call site (`convergent`): workgroup barriers,
     /// subgroup ops, fragment derivatives, implicit-LOD texture sampling. Propagates up the call
     /// graph (`callee ⊆ caller`).
     pub const CONVERGENT: EffectSet = EffectSet(1 << 7);
+    /// Exercises filesystem capability (`fs`): opening, reading, writing, or mutating host files
+    /// and directories; bridged directly to `blaze-cap` filesystem rules.
+    pub const FS: EffectSet = EffectSet(1 << 8);
+    /// Exercises network capability (`net`): sockets, DNS, HTTP, and remote endpoints; bridged
+    /// directly to `blaze-cap` network rules.
+    pub const NET: EffectSet = EffectSet(1 << 9);
     /// Unmarked host Rust `fn()` default: every host effect (`panic | alloc | block | diverge |
-    /// state | suspend`), excluding `device` and `convergent` so unmarked host code cannot
-    /// accidentally claim GPU device execution or require convergent call sites.
-    pub const HOST_ALL: EffectSet = EffectSet(0b0011_1111);
-    /// Host-only effects forbidden inside `device` execution (`alloc | block | suspend`).
-    pub const DEVICE_FORBIDDEN: EffectSet = EffectSet(Self::ALLOC.0 | Self::BLOCK.0 | Self::SUSPEND.0);
+    /// state | suspend | fs | net`), excluding `device` and `convergent` so unmarked host code
+    /// cannot accidentally claim GPU device execution or require convergent call sites.
+    pub const HOST_ALL: EffectSet = EffectSet(0b11_0011_1111);
+    /// Host-only effects forbidden inside `device` execution (`alloc | block | suspend | fs | net`).
+    pub const DEVICE_FORBIDDEN: EffectSet =
+        EffectSet(Self::ALLOC.0 | Self::BLOCK.0 | Self::SUSPEND.0 | Self::FS.0 | Self::NET.0);
     /// Host-domain effects permitted on a GPU/compute device in strict no-panic mode (`expect()`).
     pub const DEVICE_STRICT: EffectSet = EffectSet::PURE;
     /// Host-domain effects permitted on a GPU/compute device in trap-on-panic mode
     /// (`expect(panic)`).
     pub const DEVICE_TRAPPING: EffectSet = EffectSet::PANIC;
-    /// All 8 effect bits (`0xff`), spanning both host effects ([`Self::HOST_ALL`]) and GPU device
-    /// effects (`DEVICE | CONVERGENT`).
+    /// All 10 effect bits (`0x03ff`), spanning both host effects ([`Self::HOST_ALL`]) and GPU
+    /// device effects (`DEVICE | CONVERGENT`).
     ///
     /// Strictly for bitmask-domain invariants and property tests covering every bit of the packed
-    /// `u8`. Host semantics must always use [`Self::HOST_ALL`] so `DEVICE | CONVERGENT` is never
-    /// silently injected into host code.
-    pub const ALL_HOST_AND_DEVICE: EffectSet = EffectSet(0xff);
-    /// What `pure` allows (on a fn item, in a `Fn*` bound, a fn pointer or a `dyn Fn` type):
-    /// `panic`, `alloc` and `diverge`, never `state` or `block` (the owner's word, 2026-11-27,
-    /// D227). A pure call's result is a function of its arguments, so a memo may keep it: it
-    /// reads and writes nothing another call can see (`state`) and waits on nothing outside it
-    /// (`block`). It may allocate (the result lives somewhere), panic (the memo keeps no
-    /// result for a panicked call) and diverge (no loop is proved to end yet: refusing
-    /// `diverge` would refuse every loop; effects.md's counted-`while` rule narrows it later).
-    /// `suspend` is outside it too: a suspending call hands control to a handler another
-    /// call can observe. `device` and `convergent` are outside host `pure`.
-    pub const PURE_BOUND: EffectSet = EffectSet(0b00_1011);
+    /// 10-bit set. Host semantics must always use [`Self::HOST_ALL`] so `DEVICE | CONVERGENT` is
+    /// never silently injected into host code.
+    pub const ALL_HOST_AND_DEVICE: EffectSet = EffectSet(0x03ff);
+    /// What legacy `#[blaze::pure]` allows (on a fn item, in a `Fn*` bound, a fn pointer or a
+    /// `dyn Fn` type): `panic`, `alloc` and `diverge`, never `state`, `block`, `suspend`, `fs`,
+    /// or `net` (D227). Strict `pure fn` (`sig::PURE` / `! {}`) requires [`EffectSet::PURE`] (`∅`).
+    pub const PURE_BOUND: EffectSet = EffectSet(0b00_0000_1011);
 
     /// Each word with its bit, in bit order: the one table words are read and written by.
     pub const WORDS: [(&'static str, EffectSet); EFFECT_BITS] = [
@@ -109,17 +114,19 @@ impl EffectSet {
         ("suspend", Self::SUSPEND),
         ("device", Self::DEVICE),
         ("convergent", Self::CONVERGENT),
+        ("fs", Self::FS),
+        ("net", Self::NET),
     ];
 
-    /// Constructs an [`EffectSet`] from its 8 bits.
+    /// Constructs an [`EffectSet`] from its 10 bits.
     #[inline]
-    pub const fn from_bits(bits: u8) -> EffectSet {
+    pub const fn from_bits(bits: u16) -> EffectSet {
         EffectSet(bits & Self::ALL_HOST_AND_DEVICE.0)
     }
 
-    /// Raw 8-bit mask (`0..=255`).
+    /// Raw 10-bit mask (`0..=1023`).
     #[inline]
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
@@ -136,9 +143,27 @@ impl EffectSet {
     }
 
     /// Parses one Blaze effect keyword (`"panic"`, `"alloc"`, `"block"`, `"diverge"`, `"state"`,
-    /// `"suspend"`, `"device"`, `"convergent"`).
+    /// `"suspend"`, `"device"`, `"convergent"`, `"fs"`, `"net"`).
     pub fn from_word(word: &str) -> Option<EffectSet> {
         Self::WORDS.iter().find(|(w, _)| *w == word).map(|(_, set)| *set)
+    }
+
+    /// Parses one effect-row entry in either PascalCase (`! {Alloc, Fs, Net, Panic}`) or
+    /// lowercase (`alloc`, `fs`, `net`, `panic`) spelling.
+    pub fn from_row_word(word: &str) -> Option<EffectSet> {
+        match word {
+            "panic" | "Panic" => Some(Self::PANIC),
+            "alloc" | "Alloc" => Some(Self::ALLOC),
+            "block" | "Block" => Some(Self::BLOCK),
+            "diverge" | "Diverge" => Some(Self::DIVERGE),
+            "state" | "State" => Some(Self::STATE),
+            "suspend" | "Suspend" => Some(Self::SUSPEND),
+            "device" | "Device" => Some(Self::DEVICE),
+            "convergent" | "Convergent" => Some(Self::CONVERGENT),
+            "fs" | "Fs" => Some(Self::FS),
+            "net" | "Net" => Some(Self::NET),
+            _ => None,
+        }
     }
 
     /// Returns `true` iff this set has no effects (`expect()`).
@@ -935,9 +960,9 @@ mod tests {
 
     #[test]
     fn labels_follow_the_word_table() {
-        // Every one of the 256 sets prints its words in `WORDS` order, and each word parses back
+        // Every one of the 1024 sets prints its words in `WORDS` order, and each word parses back
         // to its bit: `Display`/`write_canonical`, `emit_canonical`, and `WORDS` cannot drift apart.
-        for bits in 0u8..=255 {
+        for bits in 0u16..=EffectSet::ALL_HOST_AND_DEVICE.bits() {
             let set = EffectSet::from_bits(bits);
             let mut want: blaze_own::FixedString<128> = blaze_own::FixedString::new();
             want.try_push_str("expect(").expect("fits");
@@ -954,18 +979,39 @@ mod tests {
             want.try_push(')').expect("fits");
             let mut via_emit: blaze_own::FixedString<128> = blaze_own::FixedString::new();
             set.emit_canonical(|s| via_emit.try_push_str(s).expect("fits"));
-            assert_eq!(via_emit.as_str(), want.as_str(), "emit_canonical bits {bits:#010b}");
+            assert_eq!(via_emit.as_str(), want.as_str(), "emit_canonical bits {bits:#012b}");
             let mut via_fmt: blaze_own::FixedString<128> = blaze_own::FixedString::new();
             core::fmt::Write::write_fmt(&mut via_fmt, format_args!("{set}")).expect("fits");
-            assert_eq!(via_fmt.as_str(), want.as_str(), "Display bits {bits:#010b}");
+            assert_eq!(via_fmt.as_str(), want.as_str(), "Display bits {bits:#012b}");
         }
         for (word, one) in EffectSet::WORDS {
             assert_eq!(EffectSet::from_word(word), Some(one));
+            assert_eq!(EffectSet::from_row_word(word), Some(one));
+        }
+        for (pascal, one) in [
+            ("Panic", EffectSet::PANIC),
+            ("Alloc", EffectSet::ALLOC),
+            ("Block", EffectSet::BLOCK),
+            ("Diverge", EffectSet::DIVERGE),
+            ("State", EffectSet::STATE),
+            ("Suspend", EffectSet::SUSPEND),
+            ("Device", EffectSet::DEVICE),
+            ("Convergent", EffectSet::CONVERGENT),
+            ("Fs", EffectSet::FS),
+            ("Net", EffectSet::NET),
+        ] {
+            assert_eq!(EffectSet::from_row_word(pascal), Some(one));
         }
         assert_eq!(EffectSet::from_word("mutate"), None);
-        // `pure` is every host word but `state`, `block` (D227) and `suspend` (D234).
+        assert_eq!(EffectSet::from_row_word("Mutate"), None);
+        // `pure` is every host word but `state`, `block` (D227), `suspend` (D234), `fs`, and `net`.
         assert_eq!(
-            EffectSet::PURE_BOUND.union(EffectSet::STATE).union(EffectSet::BLOCK).union(EffectSet::SUSPEND),
+            EffectSet::PURE_BOUND
+                .union(EffectSet::STATE)
+                .union(EffectSet::BLOCK)
+                .union(EffectSet::SUSPEND)
+                .union(EffectSet::FS)
+                .union(EffectSet::NET),
             EffectSet::HOST_ALL
         );
         assert_eq!(
@@ -975,18 +1021,27 @@ mod tests {
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::SUSPEND));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::DEVICE));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::CONVERGENT));
+        assert!(!EffectSet::PURE_BOUND.contains(EffectSet::FS));
+        assert!(!EffectSet::PURE_BOUND.contains(EffectSet::NET));
         assert_eq!(EffectSet::SUSPEND.first(), Some(5));
         assert_eq!(EffectSet::DEVICE.first(), Some(6));
         assert_eq!(EffectSet::CONVERGENT.first(), Some(7));
+        assert_eq!(EffectSet::FS.first(), Some(8));
+        assert_eq!(EffectSet::NET.first(), Some(9));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::STATE));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::BLOCK));
         assert_eq!(EffectSet::STATE.first(), Some(4));
         assert_eq!(EffectSet::PURE.first(), None);
-        // Device violations helper catches host-only bits.
+        // Device violations helper catches host-only bits including `fs` and `net`.
         assert_eq!(EffectSet::DEVICE.device_violations(), EffectSet::PURE);
         assert_eq!(
-            EffectSet::DEVICE.union(EffectSet::ALLOC).union(EffectSet::SUSPEND).device_violations(),
-            EffectSet::ALLOC.union(EffectSet::SUSPEND)
+            EffectSet::DEVICE
+                .union(EffectSet::ALLOC)
+                .union(EffectSet::SUSPEND)
+                .union(EffectSet::FS)
+                .union(EffectSet::NET)
+                .device_violations(),
+            EffectSet::ALLOC.union(EffectSet::SUSPEND).union(EffectSet::FS).union(EffectSet::NET)
         );
         assert_eq!(EffectSet::ALLOC.device_violations(), EffectSet::PURE);
     }
@@ -1068,12 +1123,31 @@ mod tests {
         assert_eq!(EffectSet::from_word("suspend"), Some(EffectSet::SUSPEND));
         assert_eq!(EffectSet::from_word("device"), Some(EffectSet::DEVICE));
         assert_eq!(EffectSet::from_word("convergent"), Some(EffectSet::CONVERGENT));
-        let h = FnHeader::new(7, false, true, 0x1EEF).with_effects(EffectSet::SUSPEND);
+        assert_eq!(EffectSet::from_word("fs"), Some(EffectSet::FS));
+        assert_eq!(EffectSet::from_word("net"), Some(EffectSet::NET));
+        let h = FnHeader::new(7, false, true, 0x06EF).with_effects(EffectSet::SUSPEND);
         assert_eq!(h.abi(), 7);
         assert!(!h.is_unsafe());
         assert!(h.c_variadic());
-        assert_eq!(h.bound_vars(), 0x1EEF, "bits 11..19 must not clobber bound_vars in bits 19..32");
+        assert_eq!(h.bound_vars(), 0x06EF, "bits 11..21 must not clobber bound_vars in bits 21..32");
         assert_eq!(h.declared_effects(), Some(EffectSet::SUSPEND));
+
+        let fs_net = EffectSet::FS.union(EffectSet::NET);
+        let h_cap_base = FnHeader::new(3, false, false, 0x07FF);
+        let h_cap = h_cap_base.with_effects(fs_net);
+        assert_eq!(h_cap.bound_vars(), 0x07FF);
+        assert_eq!(h_cap.declared_effects(), Some(fs_net));
+        assert!(fn_ptr_coerces(h_cap_base.with_effects(EffectSet::PURE), h_cap).is_ok());
+        assert!(fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::FS), FnHeader::RUST.with_effects(fs_net)).is_ok());
+        assert!(fn_ptr_coerces(FnHeader::RUST.with_effects(fs_net), FnHeader::RUST).is_ok());
+        assert_eq!(
+            fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::FS), FnHeader::RUST.with_effects(EffectSet::PURE)).unwrap_err(),
+            EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::FS }
+        );
+        assert_eq!(
+            fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::NET), FnHeader::RUST.with_effects(EffectSet::FS)).unwrap_err(),
+            EffectError::FnPtrEffectMismatch { expected: EffectSet::FS, found: EffectSet::NET }
+        );
 
         let pure_fn = FnHeader::RUST.with_effects(EffectSet::PURE);
         let suspend_fn = FnHeader::RUST.with_effects(EffectSet::SUSPEND);

@@ -236,7 +236,9 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// (`#[rustc_allow_const_fn_unstable]`); `MemberFrame` carries `const_unstable`.
 /// 59: `AdtRow` carries `reflect` (`#[blaze::reflect]`) and `soa` (`#[blaze::soa]`) flags after
 /// `immovable`, and `PClause::RowLacks` is encoded with tag 6.
-pub const VERSION: u32 = 59;
+/// 60: `ItemRow` widens to 5 bytes for 10-bit `EffectSet` (`fs`, `net`), and `ReprAttrs` carries
+/// `soa` (`#[repr(soa)]`) and `wire_version: Option<u16>` (`#[repr(wire(vN))]`).
+pub const VERSION: u32 = 60;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -2274,7 +2276,11 @@ impl Out<'_, '_, '_, '_> {
         }
     }
     fn repr(&mut self, r: ReprAttrs) {
-        let bits = u8::from(r.c) | u8::from(r.transparent) << 1 | u8::from(r.simd) << 2 | u8::from(r.hide_niche) << 3;
+        let bits = u8::from(r.c)
+            | (u8::from(r.transparent) << 1)
+            | (u8::from(r.simd) << 2)
+            | (u8::from(r.hide_niche) << 3)
+            | (u8::from(r.soa) << 4);
         self.byte(bits);
         match r.int {
             None => self.byte(0),
@@ -2294,6 +2300,15 @@ impl Out<'_, '_, '_, '_> {
                     self.byte(1);
                     self.byte(n);
                 }
+            }
+        }
+        match r.wire_version {
+            None => self.byte(0),
+            Some(v) => {
+                let [lo, hi] = v.to_le_bytes();
+                self.byte(1);
+                self.byte(lo);
+                self.byte(hi);
             }
         }
     }
@@ -3886,7 +3901,7 @@ impl<'r> In<'r, '_, '_, '_> {
 
     fn repr(&mut self) -> Result<ReprAttrs, E> {
         let bits = self.u8("an ADT's repr flags")?;
-        if bits & !0x0f != 0 {
+        if bits & !0x1f != 0 {
             return Err(E::Byte { what: "an ADT's repr flags", byte: bits });
         }
         let int = match self.u8("an ADT's integer repr")? {
@@ -3897,6 +3912,11 @@ impl<'r> In<'r, '_, '_, '_> {
         };
         let packed = self.opt("an ADT's `packed`", |r| r.u8("an ADT's `packed`"))?;
         let align = self.opt("an ADT's `align`", |r| r.u8("an ADT's `align`"))?;
+        let wire_version = self.opt("an ADT's `wire` version", |r| {
+            let lo = r.u8("an ADT's `wire` version lo")?;
+            let hi = r.u8("an ADT's `wire` version hi")?;
+            Ok(u16::from_le_bytes([lo, hi]))
+        })?;
         Ok(ReprAttrs {
             c: bits & 1 != 0,
             int,
@@ -3905,6 +3925,8 @@ impl<'r> In<'r, '_, '_, '_> {
             align,
             simd: bits & 4 != 0,
             hide_niche: bits & 8 != 0,
+            soa: bits & 16 != 0,
+            wire_version,
         })
     }
 
@@ -5949,7 +5971,9 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
     let repr_bits = u8::from(adt.repr.c)
         | (u8::from(adt.repr.transparent) << 1)
         | (u8::from(adt.repr.simd) << 2)
-        | (u8::from(adt.repr.hide_niche) << 3);
+        | (u8::from(adt.repr.hide_niche) << 3)
+        | (u8::from(adt.repr.soa) << 4)
+        | (u8::from(adt.repr.wire_version.is_some()) << 5);
     out.push(repr_bits);
     match adt.repr.int {
         None => {
@@ -5975,7 +5999,8 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
     }
     out.extend_from_slice(&adt.generics.to_le_bytes());
     let vflags = u8::from(adt.valid.start.is_some()) | (u8::from(adt.valid.end.is_some()) << 1);
-    out.extend_from_slice(&[vflags, 0, 0, 0]);
+    let [wlo, whi] = adt.repr.wire_version.unwrap_or(0).to_le_bytes();
+    out.extend_from_slice(&[vflags, 0, wlo, whi]);
     out.extend_from_slice(&adt.valid.start.unwrap_or(0).to_le_bytes());
     out.extend_from_slice(&adt.valid.end.unwrap_or(0).to_le_bytes());
     let vc = u32::try_from(adt.variants.len()).map_err(|_| E::TooBig { what: "AdtHeadInput variants" })?;
@@ -6029,7 +6054,7 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
         byte => return Err(E::Byte { what: "AdtHeadView kind", byte }),
     };
     let repr_bits = hdr[1];
-    if repr_bits & !0x0f != 0 {
+    if repr_bits & !0x3f != 0 {
         return Err(E::Byte { what: "AdtHeadView repr_bits", byte: repr_bits });
     }
     let int = match hdr[2] {
@@ -6048,6 +6073,13 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
         1 => Some(hdr[7]),
         byte => return Err(E::Byte { what: "AdtHeadView repr align tag", byte }),
     };
+    let generics = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let vflags = hdr[12];
+    let has_wire = repr_bits & 32 != 0;
+    if vflags & !0x03 != 0 || hdr[13] != 0 || (!has_wire && (hdr[14] != 0 || hdr[15] != 0)) {
+        return Err(E::Byte { what: "AdtHeadView valid flags", byte: vflags });
+    }
+    let wire_version = has_wire.then_some(u16::from_le_bytes([hdr[14], hdr[15]]));
     let repr = ReprAttrs {
         c: repr_bits & 1 != 0,
         int,
@@ -6056,12 +6088,9 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
         align,
         simd: repr_bits & 4 != 0,
         hide_niche: repr_bits & 8 != 0,
+        soa: repr_bits & 16 != 0,
+        wire_version,
     };
-    let generics = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let vflags = hdr[12];
-    if vflags & !0x03 != 0 || hdr[13] != 0 || hdr[14] != 0 || hdr[15] != 0 {
-        return Err(E::Byte { what: "AdtHeadView valid flags", byte: vflags });
-    }
     let mut vs = [0u8; 16];
     vs.copy_from_slice(&hdr[16..32]);
     let mut ve = [0u8; 16];

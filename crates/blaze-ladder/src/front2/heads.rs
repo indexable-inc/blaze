@@ -1581,7 +1581,11 @@ impl FnQualifiers {
     const STATIC_ITEM: u16 = 1 << 13;
 
     fn of_flags(flags: u32) -> Self {
-        Self(u16::from(flags & sig::CONST != 0))
+        let mut bits = u16::from(flags & sig::CONST != 0);
+        if flags & sig::PURE != 0 {
+            bits |= Self::PURE;
+        }
+        Self(bits)
     }
 
     /// Whether the declaration writes a lifetime (including `'_`). This is the borrow
@@ -7223,6 +7227,7 @@ impl<'n> Store<'n> {
             hot_state |= is_hot_state_attr(path);
             linear.attribute(path);
         }
+        soa |= repr.soa;
         sans_io |= names.in_sans_io_scope(key, module);
         let discrs = discriminants(&b, &mut self.tys, &env, v, repr, &written)?;
         self.register_record_defaults(names, keys, key, ck, owner, &env, marks, v)?;
@@ -8692,6 +8697,43 @@ impl<'n> Store<'n> {
         // Its declared effect row (effect-check.md, "Rows and marks"): a wrong form is kept as
         // the error the effect check names, never as unmarked.
         let mut effect_marks = blaze_effects::MarksReader::new();
+        if flags & sig::PURE != 0 {
+            effect_marks.read_sig_pure();
+        }
+        if let Some(row_ref) = v.fn_effect_row()? {
+            let mut concrete = blaze_effects::EffectSet::PURE;
+            let mut has_row_var = row_ref.is_var;
+            let mut row_ok = true;
+            for &row_node in v.rows(row_ref.entries)? {
+                let entry = v.effect_entry(row_node)?;
+                match entry.kind {
+                    lf::EffectEntryKind::RowVar => {
+                        has_row_var = true;
+                    }
+                    lf::EffectEntryKind::Concrete => {
+                        let word = v.name_text(entry.name)?.trim();
+                        match blaze_effects::EffectSet::from_row_word(word) {
+                            Some(bit) => {
+                                if concrete.contains(bit) {
+                                    effect_marks.read_sig_error(blaze_effects::MarkError::RepeatedWord);
+                                    row_ok = false;
+                                    break;
+                                }
+                                concrete = concrete.union(bit);
+                            }
+                            None => {
+                                effect_marks.read_sig_error(blaze_effects::MarkError::UnknownWord);
+                                row_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if row_ok {
+                effect_marks.read_sig_effect_row(concrete, has_row_var);
+            }
+        }
         if container_const {
             qualifiers.0 |= FnQualifiers::CONST.0;
         }

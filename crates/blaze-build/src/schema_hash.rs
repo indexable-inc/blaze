@@ -677,7 +677,17 @@ fn hash_repr(h: &mut Hasher, repr: ReprAttrs) {
         u8::from(repr.transparent),
         u8::from(repr.simd),
         u8::from(repr.hide_niche),
+        u8::from(repr.soa),
     ]);
+    match repr.wire_version {
+        None => {
+            h.update(&[0]);
+        }
+        Some(v) => {
+            let [lo, hi] = v.to_le_bytes();
+            h.update(&[1, lo, hi]);
+        }
+    }
     match repr.packed {
         None => {
             h.update(&[0]);
