@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # affected-crates.sh: computes the exact transitive reverse-dependency closure of
-# changed files across Blaze's workspaces (`Cargo.toml` and `apps/Cargo.toml`).
+# changed files across any Cargo workspace or single-crate Rust repository
+# (and Blaze's own `Cargo.toml` + `apps/Cargo.toml` workspaces).
 #
-# Zero Python, zero compilation — pure POSIX bash + awk (~150 ms).
+# Zero Python, zero compilation — pure POSIX bash + awk (<100 ms).
 #
 # Usage:
 #   .github/scripts/affected-crates.sh [options]
 #
 # Options:
+#   --manifest-path <path>   Workspace or package Cargo.toml (default: Cargo.toml)
 #   --base <ref>             Diff against <ref> (uses `git merge-base <ref> HEAD` when
 #                            available, or `<ref>` directly with --direct)
 #   --direct                 Compare directly against --base without merge-base
@@ -24,6 +26,7 @@ die() {
   exit 1
 }
 
+manifest_path="Cargo.toml"
 base=""
 direct=false
 files_stdin=false
@@ -33,6 +36,11 @@ format="summary"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --manifest-path)
+      [ $# -ge 2 ] || die "--manifest-path requires a path to Cargo.toml"
+      manifest_path=$2
+      shift 2
+      ;;
     --base)
       [ $# -ge 2 ] || die "--base requires a git ref"
       base=$2
@@ -72,7 +80,11 @@ case "$format" in
   *) die "unknown --format '$format' (expected summary, github-output, or json)" ;;
 esac
 
-[ -f Cargo.toml ] || die "must run from repository root (Cargo.toml not found)"
+manifest_path="${manifest_path#./}"
+[ -f "$manifest_path" ] || die "manifest not found: $manifest_path (run from repository root)"
+
+ws_root_dir=$(dirname "$manifest_path")
+ws_root_dir="${ws_root_dir#./}"
 
 changed_files=""
 if [ -n "$force_full" ]; then
@@ -89,7 +101,39 @@ else
   changed_files=$(git diff --name-only "$diff_base" HEAD | sed 's|^\./||' | sed '/^[[:space:]]*$/d' | sort -u)
 fi
 
-# Analyze a single workspace manifest (`ws_manifest`, e.g. `Cargo.toml` or `apps/Cargo.toml`)
+# Returns 0 if a file inside a root-package directory (e.g. `.` or `ws_dir`) is a pure
+# documentation/repository-metadata file that cannot affect Rust compilation/tests
+# (checked against `include_str!`/`include_bytes!` for `.md` files).
+is_root_non_code_file() {
+  local rel=$1
+  local pkg_dir=$2
+  local base_name
+  base_name=$(basename "$rel")
+  case "$rel" in
+    docs/*|doc/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE*|.github/FUNDING.yml|.github/CODEOWNERS|.github/dependabot.yml|.github/SECURITY.md|.github/CONTRIBUTING.md|.vscode/*|.idea/*)
+      return 0
+      ;;
+    LICENSE|LICENSE-*|LICENSE.*|COPYING|COPYING.*|NOTICE|AUTHORS|CHANGELOG|CHANGELOG.*|CONTRIBUTING|CONTRIBUTING.*|CODE_OF_CONDUCT|CODE_OF_CONDUCT.*|SECURITY|SECURITY.*|.gitignore|.gitattributes|.editorconfig|.prettierrc*|.markdownlint*|.yamllint*|cliff.toml|typos.toml)
+      return 0
+      ;;
+    *.md|*.markdown|*.rst|*.adoc)
+      # Keep `.md` files if any Rust source in the root package embeds them via `include_str!` / `include_bytes!`.
+      local src_root
+      if [ "$pkg_dir" = "." ]; then
+        src_root="src"
+      else
+        src_root="$pkg_dir/src"
+      fi
+      if [ -d "$src_root" ] && grep -rqF "$base_name" "$src_root" 2>/dev/null; then
+        return 1
+      fi
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Analyze a single Cargo manifest (`ws_manifest`, workspace, hybrid root+workspace, or single-crate)
 # against the changed file list in `$2`. Prints tab-separated key/value rows:
 #   TOTAL\t<count>
 #   DIRECT\t<space-separated>
@@ -100,8 +144,9 @@ analyze_workspace() {
   local changed_file_path=$2
   local ws_dir
   ws_dir=$(dirname "$ws_manifest")
+  ws_dir="${ws_dir#./}"
 
-  # Extract members globs, excludes, and [workspace.dependencies] path map from ws_manifest.
+  # Extract [package] presence, [workspace] members/excludes, and [workspace.dependencies] path map.
   local ws_meta
   ws_meta=$(awk -v ws_dir="$ws_dir" '
     function normpath(p,   n, a, out, top, i, seg, res) {
@@ -151,6 +196,8 @@ analyze_workspace() {
         section = raw
         in_members = 0
         in_exclude = 0
+        if (section == "[package]") has_package = 1
+        if (section == "[workspace]") has_workspace = 1
         next
       }
       if (section == "[workspace]") {
@@ -190,35 +237,69 @@ analyze_workspace() {
         }
       }
     }
+    END {
+      printf "HAS_PACKAGE\t%d\n", has_package + 0
+      printf "HAS_WORKSPACE\t%d\n", has_workspace + 0
+    }
   ' "$ws_manifest")
 
-  # Collect excludes (normalized repo-relative paths).
-  local excl_file wsdep_file manifests_file
+  local has_package has_workspace
+  has_package=$(printf '%s\n' "$ws_meta" | awk -F'\t' '$1 == "HAS_PACKAGE" { print $2 }')
+  has_workspace=$(printf '%s\n' "$ws_meta" | awk -F'\t' '$1 == "HAS_WORKSPACE" { print $2 }')
+
+  # Collect excludes (normalized repo-relative paths, with glob expansion).
+  local excl_file wsdep_file manifests_file filtered_changed_file
   excl_file=$(mktemp)
   wsdep_file=$(mktemp)
   manifests_file=$(mktemp)
+  filtered_changed_file=$(mktemp)
 
-  printf '%s\n' "$ws_meta" | awk -F'\t' -v ws_dir="$ws_dir" '
-    function normpath(p,   n, a, out, top, i, seg, res) {
-      n = split(p, a, "/")
-      top = 0
-      for (i = 1; i <= n; i++) {
-        seg = a[i]
-        if (seg == "" || seg == ".") continue
-        if (seg == "..") {
-          if (top > 0 && out[top] != "..") top--
-          else out[++top] = ".."
-        } else out[++top] = seg
+  local excl_globs=()
+  while IFS= read -r g; do
+    [ -n "$g" ] && excl_globs+=("$g")
+  done < <(printf '%s\n' "$ws_meta" | awk -F'\t' '$1 == "EXCLUDE" { print $2 }')
+
+  local expanded_excludes=()
+  shopt -s nullglob
+  for pat in "${excl_globs[@]}"; do
+    local full_pat
+    if [ "$ws_dir" = "." ]; then
+      full_pat="$pat"
+    else
+      full_pat="$ws_dir/$pat"
+    fi
+    # shellcheck disable=SC2206
+    local matches=( $full_pat )
+    if [ "${#matches[@]}" -gt 0 ]; then
+      for d in "${matches[@]}"; do
+        expanded_excludes+=("$d")
+      done
+    else
+      expanded_excludes+=("$full_pat")
+    fi
+  done
+  shopt -u nullglob
+
+  if [ "${#expanded_excludes[@]}" -gt 0 ]; then
+    printf '%s\n' "${expanded_excludes[@]}" | awk '
+      function normpath(p,   n, a, out, top, i, seg, res) {
+        n = split(p, a, "/")
+        top = 0
+        for (i = 1; i <= n; i++) {
+          seg = a[i]
+          if (seg == "" || seg == ".") continue
+          if (seg == "..") {
+            if (top > 0 && out[top] != "..") top--
+            else out[++top] = ".."
+          } else out[++top] = seg
+        }
+        res = ""
+        for (i = 1; i <= top; i++) res = (i == 1 ? out[i] : res "/" out[i])
+        return (res == "" ? "." : res)
       }
-      res = ""
-      for (i = 1; i <= top; i++) res = (i == 1 ? out[i] : res "/" out[i])
-      return (res == "" ? "." : res)
-    }
-    $1 == "EXCLUDE" {
-      p = (ws_dir == "." ? $2 : ws_dir "/" $2)
-      print normpath(p)
-    }
-  ' | sort -u > "$excl_file"
+      { print normpath($0) }
+    ' | sort -u > "$excl_file"
+  fi
 
   printf '%s\n' "$ws_meta" | awk -F'\t' '$1 == "WSDEP" { print $2 "\t" $3 }' > "$wsdep_file"
 
@@ -229,6 +310,12 @@ analyze_workspace() {
   done < <(printf '%s\n' "$ws_meta" | awk -F'\t' '$1 == "MEMBER" { print $2 }')
 
   local expanded_dirs=()
+  # Cargo always includes the root manifest itself when it defines `[package]`
+  # (covers both single-crate repos and hybrid `[package]` + `[workspace]` repos).
+  if [ "$has_package" = "1" ]; then
+    expanded_dirs+=("$ws_dir")
+  fi
+
   shopt -s nullglob
   for pat in "${member_globs[@]}"; do
     local full_pat
@@ -247,7 +334,8 @@ analyze_workspace() {
   shopt -u nullglob
 
   if [ "${#expanded_dirs[@]}" -gt 0 ]; then
-    printf '%s\n' "${expanded_dirs[@]}" | awk '
+    local norm_dirs
+    norm_dirs=$(printf '%s\n' "${expanded_dirs[@]}" | awk '
       function normpath(p,   n, a, out, top, i, seg, res) {
         n = split(p, a, "/")
         top = 0
@@ -264,7 +352,15 @@ analyze_workspace() {
         return (res == "" ? "." : res)
       }
       { print normpath($0) }
-    ' | sort -u | grep -Fxv -f "$excl_file" | sed 's|$|/Cargo.toml|' > "$manifests_file" || true
+    ' | sort -u)
+    if [ -s "$excl_file" ]; then
+      norm_dirs=$(printf '%s\n' "$norm_dirs" | grep -Fxv -f "$excl_file" || true)
+    fi
+    printf '%s\n' "$norm_dirs" | awk '
+      $0 == "" { next }
+      $0 == "." { print "Cargo.toml"; next }
+      { print $0 "/Cargo.toml" }
+    ' > "$manifests_file"
   fi
 
   local manifest_list=()
@@ -273,14 +369,38 @@ analyze_workspace() {
   done < "$manifests_file"
 
   if [ "${#manifest_list[@]}" -eq 0 ]; then
-    rm -f "$excl_file" "$wsdep_file" "$manifests_file"
+    rm -f "$excl_file" "$wsdep_file" "$manifests_file" "$filtered_changed_file"
     printf 'TOTAL\t0\nDIRECT\t\nAFFECTED\t\nCOUNT\t0\n'
     return
   fi
 
+  # When the workspace root itself is a `[package]` (single-crate or hybrid repo), filter out
+  # pure root-level documentation/metadata files so docs-only PRs skip CI cleanly.
+  if [ "$has_package" = "1" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      local rel="$f"
+      if [ "$ws_dir" != "." ]; then
+        case "$f" in
+          "$ws_dir"/*) rel="${f#"$ws_dir"/}" ;;
+          *)
+            printf '%s\n' "$f"
+            continue
+            ;;
+        esac
+      fi
+      if ! is_root_non_code_file "$rel" "$ws_dir"; then
+        printf '%s\n' "$f"
+      fi
+    done < "$changed_file_path" > "$filtered_changed_file"
+  else
+    cp "$changed_file_path" "$filtered_changed_file"
+  fi
+
   # Single awk pass parses every member manifest, resolves path & workspace=true deps,
-  # maps changed files to owning members, and runs BFS over the reverse-dependency graph.
-  awk -v wsdep_path="$wsdep_file" -v changed_path="$changed_file_path" '
+  # maps changed files to deepest owning member (or path dependency) directory, and
+  # runs BFS over the reverse-dependency graph.
+  awk -v wsdep_path="$wsdep_file" -v changed_path="$filtered_changed_file" '
     function normpath(p,   n, a, out, top, i, seg, res) {
       n = split(p, a, "/")
       top = 0
@@ -312,6 +432,10 @@ analyze_workspace() {
       if (edge_seen[edge_key]++) return
       rev_count[dep_dir]++
       rev_adj[dep_dir, rev_count[dep_dir]] = from_dir
+      if (!(dep_dir in match_dir_seen)) {
+        match_dir_seen[dep_dir] = 1
+        match_dirs[++n_match_dirs] = dep_dir
+      }
     }
     BEGIN {
       FS = "\t"
@@ -328,7 +452,11 @@ analyze_workspace() {
     }
     FNR == 1 {
       cur_dir = FILENAME
-      sub(/\/Cargo\.toml$/, "", cur_dir)
+      if (cur_dir == "Cargo.toml") {
+        cur_dir = "."
+      } else {
+        sub(/\/Cargo\.toml$/, "", cur_dir)
+      }
       cur_dir = normpath(cur_dir)
       section = ""
       sub_dep_key = ""
@@ -361,6 +489,10 @@ analyze_workspace() {
           dir_to_pkg[cur_dir] = val
           pkg_to_dir[val] = cur_dir
           dirs[++n_dirs] = cur_dir
+          if (!(cur_dir in match_dir_seen)) {
+            match_dir_seen[cur_dir] = 1
+            match_dirs[++n_match_dirs] = cur_dir
+          }
         }
         next
       }
@@ -398,28 +530,38 @@ analyze_workspace() {
       }
     }
     END {
-      # Map each changed file to deepest owning member directory.
+      # Map each changed file to deepest owning member (or path-dependency) directory.
       for (f = 1; f <= n_changed_files; f++) {
         file = changed_files[f]
         best_dir = ""
         best_len = -1
-        for (i = 1; i <= n_dirs; i++) {
-          d = dirs[i]
-          if (file == d || index(file, d "/") == 1) {
-            if (length(d) > best_len) {
-              best_dir = d
-              best_len = length(d)
-            }
+        for (i = 1; i <= n_match_dirs; i++) {
+          d = match_dirs[i]
+          matched = 0
+          d_len = length(d)
+          if (d == ".") {
+            # Root package catches any repo file not claimed by a deeper member directory.
+            matched = 1
+            d_len = 0
+          } else if (file == d || index(file, d "/") == 1) {
+            matched = 1
+          }
+          if (matched && d_len > best_len) {
+            best_dir = d
+            best_len = d_len
           }
         }
-        if (best_dir != "" && !(best_dir in direct_dir)) {
-          direct_dir[best_dir] = 1
+        if (best_dir != "" && !(best_dir in direct_seen)) {
+          direct_seen[best_dir] = 1
+          if (best_dir in dir_to_pkg) {
+            direct_dir[best_dir] = 1
+          }
           queue[++q_tail] = best_dir
           visited[best_dir] = 1
         }
       }
 
-      # BFS reverse-dependency closure (restricted to members of this workspace).
+      # BFS reverse-dependency closure (output restricted to members of this workspace).
       q_head = 1
       while (q_head <= q_tail) {
         u = queue[q_head++]
@@ -433,7 +575,7 @@ analyze_workspace() {
         }
       }
 
-      # Collect sorted package names via insertion sort (n <= 300).
+      # Collect sorted package names via insertion sort.
       n_direct = 0
       for (d in direct_dir) {
         direct_pkgs[++n_direct] = dir_to_pkg[d]
@@ -448,7 +590,9 @@ analyze_workspace() {
 
       n_aff = 0
       for (d in visited) {
-        aff_pkgs[++n_aff] = dir_to_pkg[d]
+        if (d in dir_to_pkg) {
+          aff_pkgs[++n_aff] = dir_to_pkg[d]
+        }
       }
       for (i = 2; i <= n_aff; i++) {
         x = aff_pkgs[i]; j = i - 1
@@ -465,26 +609,37 @@ analyze_workspace() {
     }
   ' "${manifest_list[@]}"
 
-  rm -f "$excl_file" "$wsdep_file" "$manifests_file"
+  rm -f "$excl_file" "$wsdep_file" "$manifests_file" "$filtered_changed_file"
 }
 
 changed_tmp=$(mktemp)
 trap 'rm -f "$changed_tmp"' EXIT
 printf '%s\n' "$changed_files" > "$changed_tmp"
 
-# Check full-workspace triggers for Workspace 1 (`Cargo.toml`).
+# Check full-workspace triggers for the selected manifest.
 full_trigger=""
+ws_lock="Cargo.lock"
+ws_cargo_dir=".cargo"
+if [ "$ws_root_dir" != "." ]; then
+  ws_lock="$ws_root_dir/Cargo.lock"
+  ws_cargo_dir="$ws_root_dir/.cargo"
+fi
+
 if [ -n "$force_full" ]; then
   full_trigger="$force_full"
 else
   while IFS= read -r f; do
     [ -n "$f" ] || continue
+    if [ "$f" = "$manifest_path" ] || [ "$f" = "$ws_lock" ]; then
+      full_trigger="core/manifest file changed: $f"
+      break
+    fi
     case "$f" in
-      Cargo.toml|Cargo.lock|.rustfmt.toml|.github/blaze-cli-version|.github/workflows/blaze.yaml|.github/scripts/affected-crates.sh)
+      Cargo.lock|.rustfmt.toml|rust-toolchain|rust-toolchain.toml|.github/blaze-cli-version|.github/workflows/blaze.yaml|.github/scripts/affected-crates.sh)
         full_trigger="core/manifest file changed: $f"
         break
         ;;
-      pins/*|.cargo/*|library/*|vendor/*|.github/actions/blaze/*)
+      pins/*|.cargo/*|"$ws_cargo_dir"/*|library/*|vendor/*|.github/actions/blaze/*|.github/actions/ci/*)
         full_trigger="core/manifest path changed: $f"
         break
         ;;
@@ -492,7 +647,7 @@ else
   done <<< "$changed_files"
 fi
 
-w1_out=$(analyze_workspace "Cargo.toml" "$changed_tmp")
+w1_out=$(analyze_workspace "$manifest_path" "$changed_tmp")
 w1_total=$(printf '%s\n' "$w1_out" | awk -F'\t' '$1 == "TOTAL" { print $2 }')
 w1_direct=$(printf '%s\n' "$w1_out" | awk -F'\t' '$1 == "DIRECT" { print $2 }')
 w1_affected=$(printf '%s\n' "$w1_out" | awk -F'\t' '$1 == "AFFECTED" { print $2 }')
@@ -502,7 +657,7 @@ w2_total=0
 w2_direct=""
 w2_affected=""
 w2_count=0
-if [ -f apps/Cargo.toml ]; then
+if [ "$manifest_path" = "Cargo.toml" ] && [ -f apps/Cargo.toml ]; then
   w2_out=$(analyze_workspace "apps/Cargo.toml" "$changed_tmp")
   w2_total=$(printf '%s\n' "$w2_out" | awk -F'\t' '$1 == "TOTAL" { print $2 }')
   w2_direct=$(printf '%s\n' "$w2_out" | awk -F'\t' '$1 == "DIRECT" { print $2 }')
@@ -518,7 +673,10 @@ if [ -n "$full_trigger" ]; then
   mode="full"
   reason="$full_trigger"
 elif [ "$w1_count" -gt 0 ]; then
-  if [ "$w1_total" -gt 0 ] && [ $(( w1_count * 100 )) -gt $(( w1_total * threshold_pct )) ]; then
+  if [ "$w1_total" -le 1 ] || [ "$w1_count" -ge "$w1_total" ]; then
+    mode="full"
+    reason="${w1_count}/${w1_total} workspace crates affected (all members)"
+  elif [ $(( w1_count * 100 )) -gt $(( w1_total * threshold_pct )) ]; then
     mode="full"
     reason="${w1_count}/${w1_total} workspace crates affected (>${threshold_pct}% threshold)"
   else
@@ -533,7 +691,7 @@ else
   if [ "$w2_count" -gt 0 ]; then
     reason="0/${w1_total} root workspace crates affected (${w2_count}/${w2_total} apps workspace crates affected: ${w2_affected})"
   else
-    reason="0/${w1_total} root workspace crates affected"
+    reason="0/${w1_total} workspace crates affected"
   fi
 fi
 

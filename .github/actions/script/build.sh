@@ -38,14 +38,19 @@ bins=$("$here/bins.sh" "$job")
 fresh="$dir.new"
 rm -rf "$fresh"
 mkdir -p "$fresh"
+total_start=$(date +%s)
 while IFS= read -r name; do
   [ -n "$name" ] || continue
+  t0=$(date +%s)
   if ! run_bounded 600 blaze build "$aot_flag" -p scripts --bin "$name" -o "$fresh/$name"; then
     die "blaze build $aot_flag -p scripts --bin $name failed"
   fi
   [ -x "$fresh/$name" ] || die "blaze build $aot_flag produced no executable at $fresh/$name"
+  t1=$(date +%s)
+  echo "build.sh: built scripts::$name in $((t1 - t0))s"
 done <<< "$bins"
+total_end=$(date +%s)
 echo "$key" > "$fresh/KEY"
 rm -rf "$dir"
 mv "$fresh" "$dir"
-echo "build.sh: $(ls "$dir" | grep -vx KEY | wc -l | tr -d ' ') scripts for job '$job' in $dir under $key"
+echo "build.sh: $(ls "$dir" | grep -vx KEY | wc -l | tr -d ' ') scripts for job '$job' in $((total_end - total_start))s ($dir under $key)"

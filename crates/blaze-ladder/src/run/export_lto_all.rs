@@ -35,7 +35,10 @@ use blaze_lir::{
     inline::{
         ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided_with_cache,
     },
-    lto::{LtoRunner, ModuleBody, OptimizedBody, SccOrder, lto_optimize_module_par, tarjan_sccs},
+    lto::{
+        DagReadyHeap, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
+        lto_optimize_module_par_with_watch, tarjan_sccs,
+    },
     pgo::{BodyWeight, PgoSiteTable, SiteEntry},
     simplify::{
         SimplifyError,
@@ -786,6 +789,55 @@ fn encode_lto_scc_skipped(alloc: SharedAlloc<'static>) -> Vec<u8, SharedAlloc<'s
     push_u64(&mut out, 0); // own_score
     push_u64(&mut out, 0); // pgo_body_weight
     out
+}
+
+/// Byte offset of the 8-byte `CallClobbers` mask in an encoded `BLZOLT01` record
+/// (8-byte magic + 1-byte status).
+const LTO_SCC_CLOBBERS_OFFSET: usize = 9;
+
+#[inline]
+fn patch_lto_scc_clobbers(encoded: &mut [u8], clobbers: CallClobbers) {
+    if let Some(dst) = encoded.get_mut(LTO_SCC_CLOBBERS_OFFSET..LTO_SCC_CLOBBERS_OFFSET + 8) {
+        dst.copy_from_slice(&clobbers.clobbered.0.to_le_bytes());
+    }
+}
+
+/// RAII active-row tracker for [`super::LtoProgressSink`] used across both B4 (ThinLTO/ColdFast)
+/// and B5 (opt/Fast emission) so live worker counts stay honest throughout the entire LTO stage.
+struct LtoRowProgressGuard<'s> {
+    sink: Option<&'s dyn super::LtoProgressSink>,
+    slot: Option<usize>,
+    completed: bool,
+}
+
+impl Drop for LtoRowProgressGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink {
+            sink.end_row(self.slot, self.completed);
+        }
+    }
+}
+
+/// Bridges [`blaze_lir::lto::LtoNodeWatch`] onto [`super::LtoProgressSink`] for hot-batch nodes
+/// during `lto_optimize_module_par_with_watch` (marks slots active without incrementing final
+/// emitted-row count until B5 finishes).
+struct ProgressLtoNodeWatch<'s, 'r> {
+    sink: Option<&'s dyn super::LtoProgressSink>,
+    node_rows: &'r [usize],
+}
+
+impl LtoNodeWatch for ProgressLtoNodeWatch<'_, '_> {
+    fn begin_node(&self, idx: usize) -> Option<usize> {
+        let sink = self.sink?;
+        let &row = self.node_rows.get(idx)?;
+        sink.begin_row(row)
+    }
+
+    fn end_node(&self, slot: Option<usize>) {
+        if let Some(sink) = self.sink {
+            sink.end_row(slot, false);
+        }
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "encodes every field of a BLZOLT01 post-LTO record directly without intermediate copies")]
@@ -1723,7 +1775,7 @@ impl ColdFuncSource<'_> {
 /// Returns one entry per `cold_indices` slot: `Some(BatchLtoBody::ColdFast { .. })` when
 /// optimized, or `None` when untouched (`#[cold]`/`#[noreturn]`, keeping the caller's original
 /// `Func` with zero extra copy).
-#[expect(clippy::too_many_arguments, reason = "parallel ColdFast trivial-leaf inline + linear simplify over cold slice, origins, frontier, alloc, and runner")]
+#[expect(clippy::too_many_arguments, reason = "parallel ColdFast trivial-leaf inline + linear simplify over cold slice, origins, frontier, progress sink, alloc, and runner")]
 fn optimize_cold_fast_bodies_par<R: LtoRunner>(
     cold_indices: &[usize],
     source: ColdFuncSource<'_>,
@@ -1731,6 +1783,7 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner>(
     batch_by_sym: &SymIndexMap,
     frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     empty_func: &blaze_lir::Func<SharedAlloc<'static>>,
+    progress: Option<&dyn super::LtoProgressSink>,
     shared: SharedAlloc<'static>,
     runner: &R,
 ) -> Result<Vec<Option<BatchLtoBody>, SharedAlloc<'static>>, ExportLtoError> {
@@ -1757,6 +1810,11 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner>(
             if (view.head.attrs & (FnAttrs::COLD | FnAttrs::NORETURN)) != 0 {
                 return Ok(None);
             }
+            let _progress_guard = LtoRowProgressGuard {
+                sink: progress,
+                slot: progress.and_then(|s| s.begin_row(orig.row)),
+                completed: false,
+            };
             let has_direct_call = !frontier.is_empty()
                 && (0..view.len()).any(|i| matches!(view.op(i), Op::Call | Op::Invoke));
             let (simplified, imported_refs, inlined_bodies) = if has_direct_call {
@@ -1879,10 +1937,10 @@ fn cache_get_slice_or_copy<C: ExportLtoCache>(
 }
 
 /// Loads the transitive closure (bounded by `max_depth`) of lower-SCC `InlineBody`s reachable from
-/// `seed_syms`, decoding lazily from `BLZOLT01` in `cache` whenever an inlineable callee was a
-/// cache hit or evicted from RAM.
-#[expect(clippy::too_many_arguments, reason = "bounded lazy frontier loader threading cache, symbol index, node flags, frontier map, and byte cap")]
-fn ensure_frontier_inline_bodies<C: ExportLtoCache>(
+/// `seed_syms`, gathering raw `BLZOLT01` inline-body payloads per BFS wave and decoding all missing
+/// `InlineBody`s in parallel across `runner` (Rule 16).
+#[expect(clippy::too_many_arguments, reason = "bounded parallel lazy frontier loader threading cache, runner, symbol index, node flags, frontier map, and byte cap")]
+fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
     seed_syms: &[Symbol],
     max_depth: u32,
     node_by_sym: &SymIndexMap,
@@ -1891,59 +1949,106 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache>(
     frontier: &mut Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     frontier_bytes: &mut usize,
     cache: &C,
+    runner: &R,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'_>,
 ) -> Result<(), ExportLtoError> {
-    let mut queue: AVec<'_, (Symbol, u32)> = Vec::with_capacity_in(seed_syms.len(), alloc);
+    let mut wave: AVec<'_, Symbol> = Vec::with_capacity_in(seed_syms.len(), alloc);
+    let mut next_wave: AVec<'_, Symbol> = Vec::new_in(alloc);
     let mut seen: Set<[u8; 32], FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(seed_syms.len().saturating_mul(2)) });
     for &sym in seed_syms {
         if seen.insert(sym.0) {
-            queue.push((sym, 0));
+            wave.push(sym);
         }
     }
 
-    let mut head = 0usize;
-    while let Some(&(sym, depth)) = queue.get(head) {
-        head += 1;
-        let Some(node_idx) = find_body_idx(node_by_sym, sym.0) else {
-            continue;
-        };
-        let flags = node_flags.get(node_idx).copied().unwrap_or(NodeFlags::EMPTY);
-        if !flags.has(NodeFlags::HAS_INLINE_BODY) {
-            continue;
+    for depth in 0..=max_depth {
+        if wave.is_empty() {
+            break;
         }
-        if !frontier.contains_key(&sym.0) {
+        // Gather raw `inline_body_bytes` for all cache-backed misses in this BFS wave on the main
+        // thread (fast zero-copy header check + compact byte slice copy), then decode all of them
+        // in parallel across `runner`.
+        let mut to_decode: Vec<(Symbol, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
+            Vec::new_in(shared);
+        let mut present_syms: AVec<'_, Symbol> = Vec::with_capacity_in(wave.len(), alloc);
+
+        for &sym in wave.iter() {
+            let Some(node_idx) = find_body_idx(node_by_sym, sym.0) else {
+                continue;
+            };
+            let flags = node_flags.get(node_idx).copied().unwrap_or(NodeFlags::EMPTY);
+            if !flags.has(NodeFlags::HAS_INLINE_BODY) {
+                continue;
+            }
+            if frontier.contains_key(&sym.0) {
+                present_syms.push(sym);
+                continue;
+            }
             let Some(Some(lto_key)) = node_lto_keys.get(node_idx).copied() else {
                 continue;
             };
             let is_tc = flags.has(NodeFlags::TOOLCHAIN);
-            let mut decoded: Option<Result<InlineBody, ExportLtoError>> = None;
+            let mut raw_res: Option<Result<Vec<u8, SharedAlloc<'static>>, ExportLtoError>> = None;
             let hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                 let res = decode_lto_scc_header(bytes)
-                    .and_then(|hdr| hdr.inline_body_bytes.and_then(|ib| decode_inline_body(ib, shared)))
+                    .and_then(|hdr| hdr.inline_body_bytes)
+                    .map(|ib| {
+                        let mut copy = Vec::with_capacity_in(ib.len(), shared);
+                        copy.extend_from_slice(ib);
+                        copy
+                    })
                     .ok_or(ExportLtoError::CorruptCache { what: "BLZOLT01 InlineBody", key: lto_key });
-                decoded = Some(res);
+                raw_res = Some(res);
             });
             if hit {
                 cache.touch_with_class(is_tc, lto_key);
-                if let Some(res) = decoded {
-                    let ib = res?;
-                    *frontier_bytes = frontier_bytes.saturating_add(ib.approx_bytes);
-                    frontier.insert(sym.0, ib);
+                if let Some(res) = raw_res {
+                    to_decode.push((sym, lto_key, res?));
                 }
             }
         }
-        if depth < max_depth
-            && let Some(ib) = frontier.get(&sym.0)
-        {
-            for callee in ib.funcs.iter() {
-                if let BuiltCallee::Symbol(next_sym) = *callee
-                    && seen.insert(next_sym.0)
-                {
-                    queue.push((next_sym, depth.saturating_add(1)));
+
+        if !to_decode.is_empty() {
+            let raw_slice = to_decode.as_slice();
+            let decoded_vec = runner
+                .par_map(raw_slice.len(), shared, |i, _scratch| -> Result<(Symbol, InlineBody), [u8; 32]> {
+                    let Some((sym, key, raw)) = raw_slice.get(i) else {
+                        return Err([0u8; 32]);
+                    };
+                    let Some(ib) = decode_inline_body(raw.as_slice(), shared) else {
+                        return Err(*key);
+                    };
+                    Ok((*sym, ib))
+                })
+                .map_err(ExportLtoError::Optimize)?;
+            drop(to_decode);
+            for item in decoded_vec {
+                let (sym, ib) = item.map_err(|key| ExportLtoError::CorruptCache {
+                    what: "BLZOLT01 InlineBody",
+                    key,
+                })?;
+                *frontier_bytes = frontier_bytes.saturating_add(ib.approx_bytes);
+                frontier.insert(sym.0, ib);
+                present_syms.push(sym);
+            }
+        }
+
+        if depth < max_depth {
+            next_wave.clear();
+            for &sym in present_syms.iter() {
+                if let Some(ib) = frontier.get(&sym.0) {
+                    for callee in ib.funcs.iter() {
+                        if let BuiltCallee::Symbol(next_sym) = *callee
+                            && seen.insert(next_sym.0)
+                        {
+                            next_wave.push(next_sym);
+                        }
+                    }
                 }
             }
+            core::mem::swap(&mut wave, &mut next_wave);
         }
     }
     Ok(())
@@ -2150,7 +2255,19 @@ fn devirt_batch_cha_and_vtable<'a>(
         batch_sig_fps.push(fp);
     }
 
-    let mut scc_members: AVec<'a, usize> = Vec::new_in(alloc);
+    // Pre-index batch members by SCC in `O(bn)` so each indirect-call site looks up its SCC
+    // peers in `O(|SCC|)` instead of scanning all `bn` batch origins (`O(bn^2)`).
+    let mut scc_member_map: Map<u32, AVec<'a, usize>, FixedState, Alloc<'a>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(bn) });
+    for (m, o) in batch_origins.iter().take(bn).enumerate() {
+        if let Some(&scc_id) = node_scc.get(o.node_idx) {
+            scc_member_map
+                .entry(scc_id)
+                .or_insert_with(|| Vec::new_in(alloc))
+                .push(m);
+        }
+    }
+
     let mut exact_vt_slots: AVec<'a, (Symbol, i32, Symbol)> = Vec::new_in(alloc);
     let mut dyn_vt_slots: AVec<'a, (i32, Symbol)> = Vec::new_in(alloc);
     let mut addr_taken_by_sig: AVec<'a, (u64, Symbol)> = Vec::new_in(alloc);
@@ -2176,13 +2293,9 @@ fn devirt_batch_cha_and_vtable<'a>(
             continue;
         };
 
-        // Gather all members of `my_scc` in deterministic ascending `Symbol` order.
-        scc_members.clear();
-        for (m, o) in batch_origins.iter().enumerate() {
-            if node_scc.get(o.node_idx).copied() == Some(my_scc) {
-                scc_members.push(m);
-            }
-        }
+        let scc_members: &[usize] = scc_member_map
+            .get(&my_scc)
+            .map_or(&[], Vec::as_slice);
 
         exact_vt_slots.clear();
         dyn_vt_slots.clear();
@@ -2314,7 +2427,7 @@ fn devirt_batch_cha_and_vtable<'a>(
             Vec::new_in(alloc);
         for &(inst_u32, sig_id, callee_sym) in direct_syms.iter() {
             if let Some((tabled, name_bytes)) =
-                find_callee_decl(callee_sym, walk, batch_origins, scc_members.as_slice(), frontier)
+                find_callee_decl(callee_sym, walk, batch_origins, scc_members, frontier)
             {
                 let mut name_copy = Vec::with_capacity_in(name_bytes.len(), shared);
                 name_copy.extend_from_slice(name_bytes);
@@ -2435,7 +2548,7 @@ fn devirt_batch_cha_and_vtable<'a>(
         > = Vec::new_in(alloc);
         for &(inst_u32, sig_id, c1, c2_opt) in guarded_syms.iter() {
             let Some((t1, n1)) =
-                find_callee_decl(c1, walk, batch_origins, scc_members.as_slice(), frontier)
+                find_callee_decl(c1, walk, batch_origins, scc_members, frontier)
             else {
                 continue;
             };
@@ -2443,7 +2556,7 @@ fn devirt_batch_cha_and_vtable<'a>(
             copy1.extend_from_slice(n1);
             let second = c2_opt.and_then(|c2| {
                 let (t2, n2) =
-                    find_callee_decl(c2, walk, batch_origins, scc_members.as_slice(), frontier)?;
+                    find_callee_decl(c2, walk, batch_origins, scc_members, frontier)?;
                 let mut copy2 = Vec::with_capacity_in(n2.len(), shared);
                 copy2.extend_from_slice(n2);
                 Some((c2, t2, copy2))
@@ -3084,6 +3197,7 @@ fn scc_lpt_weight<A: core::alloc::Allocator>(
 
 /// Sorts cache-missed SCCs at one wavefront level in deterministic LPT order: descending by
 /// `(total_out_degree, comp_len)`, breaking ties by `scc_idx` ascending (Rule 25).
+#[cfg(test)]
 fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
     missed_sccs: &mut [usize],
     sccs: &SccOrder<A>,
@@ -3094,6 +3208,19 @@ fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
         let wb = scc_lpt_weight(b, sccs, adj_offsets);
         wb.cmp(&wa).then_with(|| a.cmp(&b))
     });
+}
+
+/// Deterministic critical-path-first LPT priority for one SCC in the Kahn ready queue:
+/// - top 32 bits: `top_height` (longest ancestor chain above this SCC, so deep critical chains
+///   advance in parallel with wide shallow subtrees instead of stranding in a 1-worker tail),
+/// - middle 16 bits: clamped total outgoing call degree,
+/// - low 16 bits: clamped SCC member count.
+#[inline]
+fn scc_kahn_priority(top_height: u32, out_deg: usize, comp_len: usize) -> u64 {
+    let h = u64::from(top_height);
+    let d = u64::try_from(out_deg.min(0xFFFF)).unwrap_or(0xFFFF);
+    let c = u64::try_from(comp_len.min(0xFFFF)).unwrap_or(0xFFFF);
+    (h << 32) | (d << 16) | c
 }
 
 /// Builds a deterministic LPT dispatch permutation of `0..lto_bodies.len()` for parallel opt
@@ -3310,14 +3437,21 @@ where
     }
     drop(row_to_node);
 
-    // Compute wavefront level per SCC and cross-SCC caller refcounts for frontier eviction.
-    let mut scc_level: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
-    scc_level.resize(num_sccs, 0);
-    let mut max_level = 0u32;
+    // Build the SCC dependency DAG (`scc_remaining_callees`, reverse CSR `scc_callers`,
+    // `scc_top_height`, and cross-SCC caller refcounts for frontier eviction) in `O(V + E)` so
+    // streaming execution uses a dynamic Kahn ready-queue with critical-path-first LPT priority
+    // instead of rigid per-level barriers.
+    let mut scc_remaining_callees: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
+    scc_remaining_callees.resize(num_sccs, 0);
+    let mut scc_caller_deg: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
+    scc_caller_deg.resize(num_sccs, 0);
+    let mut scc_rev_edges: AVec<'a, (u32, u32)> = Vec::new_in(alloc);
+    let mut seen_callee_scc: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
+    seen_callee_scc.resize(num_sccs, u32::MAX);
     {
         let (_, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
         for scc_idx in 0..num_sccs {
-            let mut lvl = 0u32;
+            let scc_u32 = u32::try_from(scc_idx).unwrap_or(u32::MAX);
             for &node_u32 in sccs.component(scc_idx) {
                 let Ok(u) = usize::try_from(node_u32) else { continue };
                 let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
@@ -3330,52 +3464,78 @@ where
                         if let Some(rc) = remaining_callers.get_mut(v) {
                             *rc = rc.saturating_add(1);
                         }
-                        let next = scc_level.get(cs).copied().unwrap_or(0).saturating_add(1);
-                        if next > lvl {
-                            lvl = next;
+                        if let Some(mark) = seen_callee_scc.get_mut(cs)
+                            && *mark != scc_u32
+                        {
+                            *mark = scc_u32;
+                            if let Some(c) = scc_remaining_callees.get_mut(scc_idx) {
+                                *c = c.saturating_add(1);
+                            }
+                            if let Some(d) = scc_caller_deg.get_mut(cs) {
+                                *d = d.saturating_add(1);
+                            }
+                            let cs_u32 = u32::try_from(cs).unwrap_or(u32::MAX);
+                            scc_rev_edges.push((cs_u32, scc_u32));
                         }
                     }
                 }
             }
-            if let Some(slot) = scc_level.get_mut(scc_idx) {
-                *slot = lvl;
-            }
-            if lvl > max_level {
-                max_level = lvl;
-            }
         }
     }
+    drop(seen_callee_scc);
 
-    let num_levels = usize::try_from(max_level).unwrap_or(0).saturating_add(1);
-    let mut level_counts: AVec<'a, usize> = Vec::with_capacity_in(num_levels, alloc);
-    level_counts.resize(num_levels, 0);
-    for &lvl in scc_level.iter() {
-        if let Some(c) = level_counts.get_mut(usize::try_from(lvl).unwrap_or(0)) {
-            *c = c.saturating_add(1);
-        }
-    }
-    let mut level_offsets: AVec<'a, usize> = Vec::with_capacity_in(num_levels.saturating_add(1), alloc);
+    let mut scc_callers_offsets: AVec<'a, usize> = Vec::with_capacity_in(num_sccs.saturating_add(1), alloc);
     let mut acc = 0usize;
-    for &c in level_counts.iter() {
-        level_offsets.push(acc);
-        acc = acc.saturating_add(c);
+    for &deg in scc_caller_deg.iter() {
+        scc_callers_offsets.push(acc);
+        acc = acc.saturating_add(usize::try_from(deg).unwrap_or(0));
     }
-    level_offsets.push(acc);
-    let mut level_cursor: AVec<'a, usize> = Vec::with_capacity_in(num_levels, alloc);
-    if let Some(prefix) = level_offsets.get(..num_levels) {
-        level_cursor.extend_from_slice(prefix);
+    scc_callers_offsets.push(acc);
+    let mut caller_cursor: AVec<'a, usize> = Vec::with_capacity_in(num_sccs, alloc);
+    if let Some(prefix) = scc_callers_offsets.get(..num_sccs) {
+        caller_cursor.extend_from_slice(prefix);
     }
-    let mut level_sccs: AVec<'a, usize> = Vec::with_capacity_in(num_sccs, alloc);
-    level_sccs.resize(num_sccs, 0);
-    for (scc_idx, &lvl) in scc_level.iter().enumerate() {
-        let l = usize::try_from(lvl).unwrap_or(0);
-        if let Some(cur) = level_cursor.get_mut(l) {
-            if let Some(dst) = level_sccs.get_mut(*cur) {
-                *dst = scc_idx;
+    let mut scc_callers: AVec<'a, u32> = Vec::with_capacity_in(acc, alloc);
+    scc_callers.resize(acc, 0);
+    for &(callee_scc, caller_scc) in scc_rev_edges.iter() {
+        let cs = usize::try_from(callee_scc).unwrap_or(0);
+        if let Some(cur) = caller_cursor.get_mut(cs) {
+            if let Some(dst) = scc_callers.get_mut(*cur) {
+                *dst = caller_scc;
             }
             *cur = cur.saturating_add(1);
         }
     }
+    drop(scc_rev_edges);
+    drop(scc_caller_deg);
+    drop(caller_cursor);
+
+    // Compute critical-path height (`scc_top_height[s]` = longest path from `s` up to any root)
+    // in reverse Tarjan order (`num_sccs - 1 ..= 0`) and precompute deterministic Kahn priorities.
+    let mut scc_top_height: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
+    scc_top_height.resize(num_sccs, 0);
+    for scc_idx in (0..num_sccs).rev() {
+        let start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
+        let end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(start);
+        let mut h = 0u32;
+        for &caller_u32 in scc_callers.get(start..end).unwrap_or(&[]) {
+            let caller = usize::try_from(caller_u32).unwrap_or(0);
+            let next = scc_top_height.get(caller).copied().unwrap_or(0).saturating_add(1);
+            if next > h {
+                h = next;
+            }
+        }
+        if let Some(slot) = scc_top_height.get_mut(scc_idx) {
+            *slot = h;
+        }
+    }
+    let mut scc_priorities: AVec<'a, u64> = Vec::with_capacity_in(num_sccs, alloc);
+    for scc_idx in 0..num_sccs {
+        let h = scc_top_height.get(scc_idx).copied().unwrap_or(0);
+        let (out_deg, comp_len) = scc_lpt_weight(scc_idx, &sccs, adj_offsets.as_slice());
+        scc_priorities.push(scc_kahn_priority(h, out_deg, comp_len));
+    }
+    drop(scc_top_height);
 
     // 2. Decode persisted PGO once, prepare soft-float routines once, and compute deterministic
     //    bottom-up Merkle `BLZOLT01` keys for every SCC (zero LIR decoding!).
@@ -3429,9 +3589,19 @@ where
     );
     let is_arm64 = opts.machine.arch == Arch::Arm64;
     let machine = opts.machine;
-    let mut missed_sccs: AVec<'a, usize> = Vec::new_in(alloc);
+    let mut ready_probe: AVec<'a, usize> = Vec::with_capacity_in(num_sccs, alloc);
+    // Seed initial ready leaves in reverse so `ready_probe.pop()` visits ascending `scc_idx` order.
+    for scc_idx in (0..num_sccs).rev() {
+        if scc_remaining_callees.get(scc_idx).copied().unwrap_or(0) == 0 {
+            ready_probe.push(scc_idx);
+        }
+    }
+    let mut ready_missed: DagReadyHeap<Alloc<'a>> = DagReadyHeap::with_capacity_in(num_sccs, alloc);
     let mut batch_nodes: AVec<'a, usize> = Vec::new_in(alloc);
     let mut batch_sccs: AVec<'a, usize> = Vec::new_in(alloc);
+    let mut batch_scc_spans: AVec<'a, (usize, usize, usize)> = Vec::new_in(alloc);
+    let mut scc_hit_keys: AVec<'a, [u8; 32]> = Vec::new_in(alloc);
+    let worker_count = runner.max_workers().max(1);
 
     struct CachedHitSink<'w, 'wa, 'a, 'm, 'id> {
         nodes: &'m mut NodeTable<'id>,
@@ -3503,16 +3673,10 @@ where
         }
     }
 
-    for lvl in 0..num_levels {
-        let l_start = level_offsets.get(lvl).copied().unwrap_or(0);
-        let l_end = level_offsets.get(lvl.saturating_add(1)).copied().unwrap_or(l_start);
-        let sccs_in_level = level_sccs.get(l_start..l_end).unwrap_or(&[]);
-        missed_sccs.clear();
-
-        // Phase A: zero-copy `BLZOLT01` SCC digest short-circuit in `O(|SCC|)` with ZERO LIR
-        // decoding, ZERO vtable decoding, ZERO PGO, ZERO CHA devirt, and ZERO Zero-ABI planning.
-        // Single-node SCCs (>99% of all SCCs) probe and absorb in ONE single store lookup!
-        let mut scc_hit_keys: AVec<'a, [u8; 32]> = Vec::new_in(alloc);
+    while !ready_probe.is_empty() || !ready_missed.is_empty() {
+        // Phase A: greedy zero-copy `BLZOLT01` SCC cache-hit cascade across ALL unlocked levels.
+        // Every cache hit immediately decrements `scc_remaining_callees` for its caller SCCs and
+        // unlocks them straight into `ready_probe` without waiting for a level barrier!
         {
             let mut hit_sink = CachedHitSink {
                 nodes: &mut *nodes,
@@ -3523,288 +3687,357 @@ where
                 out_rows: &mut out_rows,
             };
 
-            for &scc_idx in sccs_in_level {
+            while let Some(scc_idx) = ready_probe.pop() {
                 let comp = sccs.component(scc_idx);
-                if let [node_u32] = *comp {
-                    let Ok(u) = usize::try_from(node_u32) else {
-                        missed_sccs.push(scc_idx);
-                        rebuilt_sccs = rebuilt_sccs.saturating_add(1);
-                        continue;
-                    };
-                    let Some(Some(lto_key)) = node_lto_keys.get(u).copied() else {
-                        missed_sccs.push(scc_idx);
-                        rebuilt_sccs = rebuilt_sccs.saturating_add(1);
-                        continue;
-                    };
-                    let Some(&row) = eligible_rows.get(u) else {
-                        missed_sccs.push(scc_idx);
-                        rebuilt_sccs = rebuilt_sccs.saturating_add(1);
-                        continue;
-                    };
-                    let Some(&sym) = hit_sink.nodes.symbols().get(u) else {
-                        missed_sccs.push(scc_idx);
-                        rebuilt_sccs = rebuilt_sccs.saturating_add(1);
-                        continue;
-                    };
-                    let flags = hit_sink.nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
-                    let is_ws = flags.has(NodeFlags::WORKSPACE);
-                    let is_tc = flags.has(NodeFlags::TOOLCHAIN);
-                    let lir_only = flags.has(NodeFlags::LIR_ONLY);
+                let scc_prio = scc_priorities.get(scc_idx).copied().unwrap_or(0);
+                let scc_u32 = u32::try_from(scc_idx).unwrap_or(u32::MAX);
+                let mut scc_hit = false;
 
-                    let mut hit_key: Option<[u8; 32]> = None;
-                    let mut hit_err: Option<ExportLtoError> = None;
-                    let primary_hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
-                        let Some(hdr) = decode_lto_scc_header(bytes) else {
-                            hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
-                            return;
-                        };
-                        match hdr.status {
-                            CachedLtoStatus::Optimized => {
-                                hit_sink.absorb(u, row, sym, is_ws, lto_key, &hdr);
-                                hit_key = Some(lto_key);
-                            }
-                            CachedLtoStatus::Skipped if !lir_only => {
-                                hit_sink.absorb(u, row, sym, is_ws, lto_key, &hdr);
-                                hit_key = Some(lto_key);
-                            }
-                            CachedLtoStatus::Skipped => {}
-                        }
-                    });
-                    if let Some(err) = hit_err {
-                        return Err(err);
-                    }
-                    let _ = primary_hit;
-                    if hit_key.is_none() && lir_only {
-                        let fk = force_emit_lto_key(lto_key);
-                        let _ = cache_get_slice_or_copy(cache, fk, shared, |bytes| {
+                if let [node_u32] = *comp {
+                    if let Ok(u) = usize::try_from(node_u32)
+                        && let Some(Some(lto_key)) = node_lto_keys.get(u).copied()
+                        && let Some(&row) = eligible_rows.get(u)
+                        && let Some(&sym) = hit_sink.nodes.symbols().get(u)
+                    {
+                        let flags = hit_sink.nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
+                        let is_ws = flags.has(NodeFlags::WORKSPACE);
+                        let is_tc = flags.has(NodeFlags::TOOLCHAIN);
+                        let lir_only = flags.has(NodeFlags::LIR_ONLY);
+
+                        let mut hit_key: Option<[u8; 32]> = None;
+                        let mut hit_err: Option<ExportLtoError> = None;
+                        let primary_hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                             let Some(hdr) = decode_lto_scc_header(bytes) else {
-                                hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: fk });
+                                hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
                                 return;
                             };
-                            if hdr.status == CachedLtoStatus::Optimized {
-                                hit_sink.absorb(u, row, sym, is_ws, fk, &hdr);
-                                hit_key = Some(fk);
-                            } else {
-                                hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: fk });
+                            match hdr.status {
+                                CachedLtoStatus::Optimized => {
+                                    hit_sink.absorb(u, row, sym, is_ws, lto_key, &hdr);
+                                    hit_key = Some(lto_key);
+                                }
+                                CachedLtoStatus::Skipped if !lir_only => {
+                                    hit_sink.absorb(u, row, sym, is_ws, lto_key, &hdr);
+                                    hit_key = Some(lto_key);
+                                }
+                                CachedLtoStatus::Skipped => {}
                             }
                         });
                         if let Some(err) = hit_err {
                             return Err(err);
                         }
-                    }
-                    if let Some(chosen_key) = hit_key {
-                        cache.touch_with_class(is_tc, chosen_key);
-                        times.emit_hits = times.emit_hits.saturating_add(1);
-                        cached_sccs = cached_sccs.saturating_add(1);
-                        if let Some(sink) = progress {
-                            sink.add_completed(1);
-                        }
-                    } else {
-                        missed_sccs.push(scc_idx);
-                        rebuilt_sccs = rebuilt_sccs.saturating_add(1);
-                    }
-                    continue;
-                }
-
-                // Multi-node SCC: confirm every member hits `BLZOLT01` before absorbing any member.
-                let mut scc_all_hit = true;
-                scc_hit_keys.clear();
-                for &node_u32 in comp {
-                    let Ok(u) = usize::try_from(node_u32) else {
-                        scc_all_hit = false;
-                        break;
-                    };
-                    let Some(Some(lto_key)) = node_lto_keys.get(u).copied() else {
-                        scc_all_hit = false;
-                        break;
-                    };
-                    let lir_only = hit_sink
-                        .nodes
-                        .flags()
-                        .get(u)
-                        .is_some_and(|f| f.has(NodeFlags::LIR_ONLY));
-                    let mut status_opt: Option<Option<CachedLtoStatus>> = None;
-                    let hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
-                        status_opt = Some(decode_lto_scc_header(bytes).map(|hdr| hdr.status));
-                    });
-                    let mut resolved_key: Option<[u8; 32]> = None;
-                    if hit {
-                        match status_opt {
-                            Some(Some(CachedLtoStatus::Optimized)) => {
-                                resolved_key = Some(lto_key);
+                        let _ = primary_hit;
+                        if hit_key.is_none() && lir_only {
+                            let fk = force_emit_lto_key(lto_key);
+                            let _ = cache_get_slice_or_copy(cache, fk, shared, |bytes| {
+                                let Some(hdr) = decode_lto_scc_header(bytes) else {
+                                    hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: fk });
+                                    return;
+                                };
+                                if hdr.status == CachedLtoStatus::Optimized {
+                                    hit_sink.absorb(u, row, sym, is_ws, fk, &hdr);
+                                    hit_key = Some(fk);
+                                } else {
+                                    hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: fk });
+                                }
+                            });
+                            if let Some(err) = hit_err {
+                                return Err(err);
                             }
-                            Some(Some(CachedLtoStatus::Skipped)) => {
-                                if !lir_only {
+                        }
+                        if let Some(chosen_key) = hit_key {
+                            cache.touch_with_class(is_tc, chosen_key);
+                            times.emit_hits = times.emit_hits.saturating_add(1);
+                            cached_sccs = cached_sccs.saturating_add(1);
+                            if let Some(sink) = progress {
+                                sink.add_completed(1);
+                            }
+                            scc_hit = true;
+                        }
+                    }
+                } else {
+                    // Multi-node SCC: confirm every member hits `BLZOLT01` before absorbing any member.
+                    let mut scc_all_hit = true;
+                    scc_hit_keys.clear();
+                    for &node_u32 in comp {
+                        let Ok(u) = usize::try_from(node_u32) else {
+                            scc_all_hit = false;
+                            break;
+                        };
+                        let Some(Some(lto_key)) = node_lto_keys.get(u).copied() else {
+                            scc_all_hit = false;
+                            break;
+                        };
+                        let lir_only = hit_sink
+                            .nodes
+                            .flags()
+                            .get(u)
+                            .is_some_and(|f| f.has(NodeFlags::LIR_ONLY));
+                        let mut status_opt: Option<Option<CachedLtoStatus>> = None;
+                        let hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
+                            status_opt = Some(decode_lto_scc_header(bytes).map(|hdr| hdr.status));
+                        });
+                        let mut resolved_key: Option<[u8; 32]> = None;
+                        if hit {
+                            match status_opt {
+                                Some(Some(CachedLtoStatus::Optimized)) => {
                                     resolved_key = Some(lto_key);
                                 }
-                            }
-                            _ => {
-                                return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
-                            }
-                        }
-                    }
-                    if resolved_key.is_none() && lir_only {
-                        let fk = force_emit_lto_key(lto_key);
-                        let mut fstatus: Option<Option<CachedLtoStatus>> = None;
-                        let fhit = cache_get_slice_or_copy(cache, fk, shared, |bytes| {
-                            fstatus = Some(decode_lto_scc_header(bytes).map(|hdr| hdr.status));
-                        });
-                        if fhit {
-                            match fstatus {
-                                Some(Some(CachedLtoStatus::Optimized)) => {
-                                    resolved_key = Some(fk);
+                                Some(Some(CachedLtoStatus::Skipped)) => {
+                                    if !lir_only {
+                                        resolved_key = Some(lto_key);
+                                    }
                                 }
                                 _ => {
-                                    return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key: fk });
+                                    return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
+                                }
+                            }
+                        }
+                        if resolved_key.is_none() && lir_only {
+                            let fk = force_emit_lto_key(lto_key);
+                            let mut fstatus: Option<Option<CachedLtoStatus>> = None;
+                            let fhit = cache_get_slice_or_copy(cache, fk, shared, |bytes| {
+                                fstatus = Some(decode_lto_scc_header(bytes).map(|hdr| hdr.status));
+                            });
+                            if fhit {
+                                match fstatus {
+                                    Some(Some(CachedLtoStatus::Optimized)) => {
+                                        resolved_key = Some(fk);
+                                    }
+                                    _ => {
+                                        return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key: fk });
+                                    }
+                                }
+                            }
+                        }
+                        let Some(chosen_key) = resolved_key else {
+                            scc_all_hit = false;
+                            break;
+                        };
+                        scc_hit_keys.push(chosen_key);
+                    }
+                    if scc_all_hit {
+                        for (&node_u32, &chosen_key) in comp.iter().zip(scc_hit_keys.iter()) {
+                            let Ok(u) = usize::try_from(node_u32) else { continue };
+                            let Some(&row) = eligible_rows.get(u) else { continue };
+                            let Some(&sym) = hit_sink.nodes.symbols().get(u) else { continue };
+                            let flags = hit_sink.nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
+                            let is_ws = flags.has(NodeFlags::WORKSPACE);
+                            let is_tc = flags.has(NodeFlags::TOOLCHAIN);
+                            cache.touch_with_class(is_tc, chosen_key);
+                            times.emit_hits = times.emit_hits.saturating_add(1);
+
+                            let mut hit_err: Option<ExportLtoError> = None;
+                            let still_hit = cache_get_slice_or_copy(cache, chosen_key, shared, |bytes| {
+                                let Some(hdr) = decode_lto_scc_header(bytes) else {
+                                    hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: chosen_key });
+                                    return;
+                                };
+                                hit_sink.absorb(u, row, sym, is_ws, chosen_key, &hdr);
+                            });
+                            if let Some(err) = hit_err {
+                                return Err(err);
+                            }
+                            if !still_hit {
+                                return Err(ExportLtoError::CacheRecordGone { key: chosen_key });
+                            }
+                        }
+                        cached_sccs = cached_sccs.saturating_add(1);
+                        if let Some(sink) = progress {
+                            sink.add_completed(comp.len());
+                        }
+                        scc_hit = true;
+                    }
+                }
+
+                if scc_hit {
+                    // Release callee frontier refcounts and unlock caller SCCs immediately!
+                    let (node_symbols, _, _, node_sccs, remaining_callers, _) = hit_sink.nodes.columns_mut();
+                    for &node_u32 in comp {
+                        let Ok(u) = usize::try_from(node_u32) else { continue };
+                        let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
+                        let end = usize::try_from(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
+                            .unwrap_or(start);
+                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                            let Ok(v) = usize::try_from(callee_u32) else { continue };
+                            if node_sccs.get(v).and_then(|&s| usize::try_from(s).ok()) != Some(scc_idx)
+                                && let Some(rc) = remaining_callers.get_mut(v)
+                            {
+                                *rc = rc.saturating_sub(1);
+                                if *rc == 0
+                                    && !frontier.is_empty()
+                                    && let Some(sym) = node_symbols.get(v)
+                                    && let Some(evicted) = frontier.remove(&sym.0)
+                                {
+                                    frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
                                 }
                             }
                         }
                     }
-                    let Some(chosen_key) = resolved_key else {
-                        scc_all_hit = false;
-                        break;
-                    };
-                    scc_hit_keys.push(chosen_key);
-                }
-                if !scc_all_hit {
-                    missed_sccs.push(scc_idx);
-                    rebuilt_sccs = rebuilt_sccs.saturating_add(1);
-                    continue;
-                }
-                for (&node_u32, &chosen_key) in comp.iter().zip(scc_hit_keys.iter()) {
-                    let Ok(u) = usize::try_from(node_u32) else { continue };
-                    let Some(&row) = eligible_rows.get(u) else { continue };
-                    let Some(&sym) = hit_sink.nodes.symbols().get(u) else { continue };
-                    let flags = hit_sink.nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
-                    let is_ws = flags.has(NodeFlags::WORKSPACE);
-                    let is_tc = flags.has(NodeFlags::TOOLCHAIN);
-                    cache.touch_with_class(is_tc, chosen_key);
-                    times.emit_hits = times.emit_hits.saturating_add(1);
-
-                    let mut hit_err: Option<ExportLtoError> = None;
-                    let still_hit = cache_get_slice_or_copy(cache, chosen_key, shared, |bytes| {
-                        let Some(hdr) = decode_lto_scc_header(bytes) else {
-                            hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: chosen_key });
-                            return;
-                        };
-                        hit_sink.absorb(u, row, sym, is_ws, chosen_key, &hdr);
-                    });
-                    if let Some(err) = hit_err {
-                        return Err(err);
-                    }
-                    // Read as a hit in the pass above; gone now (evicted between the reads): an
-                    // error naming the key, never a row skipped as if it held nothing.
-                    if !still_hit {
-                        return Err(ExportLtoError::CacheRecordGone { key: chosen_key });
-                    }
-                }
-                cached_sccs = cached_sccs.saturating_add(1);
-                if let Some(sink) = progress {
-                    sink.add_completed(comp.len());
-                }
-            }
-        }
-
-        // Phase B: process cache-missed SCCs in LPT order across bounded streaming batches
-        // (`<= WAVEFRONT_BATCH_BODIES`) so giant functions enter Batch 0 alongside small work
-        // instead of tailing on 1-2 cores. Completely skipped when every SCC in this level hit!
-        if !missed_sccs.is_empty() {
-            lpt_sort_missed_sccs(missed_sccs.as_mut_slice(), &sccs, adj_offsets.as_slice());
-        }
-        let mut batch_scc_spans: AVec<'a, (usize, usize, usize)> = Vec::new_in(alloc);
-        let mut ms_cursor = 0usize;
-        while ms_cursor < missed_sccs.len() {
-            batch_nodes.clear();
-            batch_sccs.clear();
-            batch_scc_spans.clear();
-            while let Some(&scc_idx) = missed_sccs.get(ms_cursor) {
-                let comp = sccs.component(scc_idx);
-                if !batch_nodes.is_empty()
-                    && batch_nodes.len().saturating_add(comp.len()) > WAVEFRONT_BATCH_BODIES
-                {
-                    break;
-                }
-                let span_start = batch_nodes.len();
-                batch_sccs.push(scc_idx);
-                for &node_u32 in comp {
-                    if let Ok(u) = usize::try_from(node_u32) {
-                        batch_nodes.push(u);
-                    }
-                }
-                let span_len = batch_nodes.len().saturating_sub(span_start);
-                batch_scc_spans.push((scc_idx, span_start, span_len));
-                ms_cursor += 1;
-            }
-            if batch_nodes.is_empty() {
-                continue;
-            }
-
-            // B1. Fetch `BLZLIR02` hits and batch-build misses in parallel via `lir_builder`.
-            let t_lir = cache.now_ns();
-            let b_total = batch_nodes.len();
-            let mut fetched: Vec<
-                Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)>,
-                SharedAlloc<'static>,
-            > = Vec::with_capacity_in(b_total, shared);
-            let mut missing_pos: AVec<'a, usize> = Vec::new_in(alloc);
-            let mut missing_rows: AVec<'a, usize> = Vec::new_in(alloc);
-
-            for (pos, &u) in batch_nodes.iter().enumerate() {
-                let Some(&row) = eligible_rows.get(u) else {
-                    fetched.push(None);
-                    continue;
-                };
-                let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                let lir_key = nodes.lir_keys().get(u).copied().flatten();
-                let mut loaded = None;
-                if let Some(key) = lir_key {
-                    let mut dec_res = None;
-                    let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
-                        dec_res = Some(
-                            decode_built_lir(bytes, shared).map_err(|error| ExportLtoError::CorruptBuiltLir { key, error }),
-                        );
-                    });
-                    if hit {
-                        cache.touch_with_class(is_tc, key);
-                        times.lir_hits = times.lir_hits.saturating_add(1);
-                        if let Some(res) = dec_res {
-                            loaded = Some(res?);
+                    let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
+                    let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
+                    for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
+                        let caller = usize::try_from(caller_u32).unwrap_or(0);
+                        if let Some(rem) = scc_remaining_callees.get_mut(caller)
+                            && *rem > 0
+                        {
+                            *rem -= 1;
+                            if *rem == 0 {
+                                ready_probe.push(caller);
+                            }
                         }
                     }
-                } else if let Some(bytes) = cache.unkeyed_lir(row) {
-                    let sym_key = nodes.symbols().get(u).map_or([0u8; 32], |s| s.0);
-                    let decoded = decode_built_lir(bytes, shared)
-                        .map_err(|error| ExportLtoError::CorruptBuiltLir { key: sym_key, error })?;
-                    times.lir_hits = times.lir_hits.saturating_add(1);
-                    loaded = Some(decoded);
-                }
-                if loaded.is_some() {
-                    fetched.push(loaded);
                 } else {
-                    fetched.push(None);
-                    missing_pos.push(pos);
-                    missing_rows.push(row);
+                    ready_missed.push(scc_prio, scc_u32);
+                    rebuilt_sccs = rebuilt_sccs.saturating_add(1);
                 }
             }
+        }
 
-            if !missing_rows.is_empty() {
-                times.lir_misses = times.lir_misses.saturating_add(missing_rows.len());
-                let built_batch =
-                    lir_builder.build_lir_batch(missing_rows.as_slice(), machine, shared, alloc)?;
-                for (&pos, (built, declared)) in missing_pos.iter().zip(built_batch.into_iter()) {
-                    if let Some(&u) = batch_nodes.get(pos)
-                        && let Some(key) = nodes.lir_keys().get(u).copied().flatten()
-                        && let Some(encoded) = encode_built_lir(&built, declared.as_slice(), shared)
-                    {
-                        let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                        cache.put_with_class(is_tc, key, encoded.as_slice());
-                    }
-                    if let Some(slot) = fetched.get_mut(pos) {
-                        *slot = Some((built, declared));
-                    }
+        if ready_missed.is_empty() {
+            continue;
+        }
+
+        // Phase B: pop one adaptive critical-path-first batch of ready missed SCCs across ALL
+        // unlocked DAG levels! When SCCs with remaining ancestor chains (`top_height > 0`) are
+        // ready, bound the batch to `(worker_count * 64).clamp(256, WAVEFRONT_BATCH_BODIES)` so
+        // deep critical chains advance in parallel with shallow bulk instead of stranding at 1
+        // worker at the end of the build.
+        let has_ancestors = ready_missed.peek_priority().is_some_and(|p| (p >> 32) > 0);
+        let batch_cap = if has_ancestors {
+            worker_count.saturating_mul(64).clamp(256, WAVEFRONT_BATCH_BODIES)
+        } else {
+            WAVEFRONT_BATCH_BODIES
+        };
+        batch_nodes.clear();
+        batch_sccs.clear();
+        batch_scc_spans.clear();
+        while let Some((prio, scc_u32)) = ready_missed.pop() {
+            let scc_idx = usize::try_from(scc_u32).unwrap_or(0);
+            let comp = sccs.component(scc_idx);
+            if !batch_nodes.is_empty()
+                && batch_nodes.len().saturating_add(comp.len()) > batch_cap
+            {
+                ready_missed.push(prio, scc_u32);
+                break;
+            }
+            let span_start = batch_nodes.len();
+            batch_sccs.push(scc_idx);
+            for &node_u32 in comp {
+                if let Ok(u) = usize::try_from(node_u32) {
+                    batch_nodes.push(u);
                 }
             }
-            times.bfs_ns = times.bfs_ns.saturating_add(cache.now_ns().saturating_sub(t_lir));
+            let span_len = batch_nodes.len().saturating_sub(span_start);
+            batch_scc_spans.push((scc_idx, span_start, span_len));
+        }
+        if batch_nodes.is_empty() {
+            continue;
+        }
+
+        // B1. Fetch raw `BLZLIR02` hits and decode ALL of them in parallel across `runner`,
+        //     then batch-build any misses via `lir_builder`.
+        let t_lir = cache.now_ns();
+        let b_total = batch_nodes.len();
+        let mut fetched: Vec<
+            Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)>,
+            SharedAlloc<'static>,
+        > = Vec::with_capacity_in(b_total, shared);
+        for _ in 0..b_total {
+            fetched.push(None);
+        }
+        let mut raw_to_decode: Vec<(usize, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
+            Vec::with_capacity_in(b_total, shared);
+        let mut missing_pos: AVec<'a, usize> = Vec::new_in(alloc);
+        let mut missing_rows: AVec<'a, usize> = Vec::new_in(alloc);
+
+        for (pos, &u) in batch_nodes.iter().enumerate() {
+            let Some(&row) = eligible_rows.get(u) else {
+                continue;
+            };
+            let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
+            let lir_key = nodes.lir_keys().get(u).copied().flatten();
+            let mut copied_raw: Option<([u8; 32], Vec<u8, SharedAlloc<'static>>)> = None;
+            if let Some(key) = lir_key {
+                let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
+                    let mut buf = Vec::with_capacity_in(bytes.len(), shared);
+                    buf.extend_from_slice(bytes);
+                    copied_raw = Some((key, buf));
+                });
+                if hit {
+                    cache.touch_with_class(is_tc, key);
+                    times.lir_hits = times.lir_hits.saturating_add(1);
+                }
+            } else if let Some(bytes) = cache.unkeyed_lir(row) {
+                let sym_key = nodes.symbols().get(u).map_or([0u8; 32], |s| s.0);
+                let mut buf = Vec::with_capacity_in(bytes.len(), shared);
+                buf.extend_from_slice(bytes);
+                times.lir_hits = times.lir_hits.saturating_add(1);
+                copied_raw = Some((sym_key, buf));
+            }
+            if let Some((key, buf)) = copied_raw {
+                raw_to_decode.push((pos, key, buf));
+            } else {
+                missing_pos.push(pos);
+                missing_rows.push(row);
+            }
+        }
+
+        if !raw_to_decode.is_empty() {
+            enum ParDecodeErr {
+                BadIndex(u32),
+                Corrupt { key: [u8; 32], error: super::BuiltLirDecodeError },
+            }
+            let raw_slice = raw_to_decode.as_slice();
+            let decoded_vec = runner
+                .par_map(raw_slice.len(), shared, |i, _scratch| -> Result<(usize, BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), ParDecodeErr> {
+                    let Some((pos, key, buf)) = raw_slice.get(i) else {
+                        return Err(ParDecodeErr::BadIndex(u32::try_from(i).unwrap_or(u32::MAX)));
+                    };
+                    let (built, declared) = decode_built_lir(buf.as_slice(), shared)
+                        .map_err(|error| ParDecodeErr::Corrupt { key: *key, error })?;
+                    Ok((*pos, built, declared))
+                })
+                .map_err(ExportLtoError::Optimize)?;
+            drop(raw_to_decode);
+            for item in decoded_vec {
+                let (pos, built, declared) = match item {
+                    Ok(v) => v,
+                    Err(ParDecodeErr::BadIndex(ref_id)) => {
+                        return Err(ExportLtoError::BadRef {
+                            symbol: [0u8; 32],
+                            what: "LIR parallel decode index",
+                            ref_id,
+                        });
+                    }
+                    Err(ParDecodeErr::Corrupt { key, error }) => {
+                        return Err(ExportLtoError::CorruptBuiltLir { key, error });
+                    }
+                };
+                if let Some(slot) = fetched.get_mut(pos) {
+                    *slot = Some((built, declared));
+                }
+            }
+        }
+
+        if !missing_rows.is_empty() {
+            times.lir_misses = times.lir_misses.saturating_add(missing_rows.len());
+            let built_batch =
+                lir_builder.build_lir_batch(missing_rows.as_slice(), machine, shared, alloc)?;
+            for (&pos, (built, declared)) in missing_pos.iter().zip(built_batch.into_iter()) {
+                if let Some(&u) = batch_nodes.get(pos)
+                    && let Some(key) = nodes.lir_keys().get(u).copied().flatten()
+                    && let Some(encoded) = encode_built_lir(&built, declared.as_slice(), shared)
+                {
+                    let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
+                    cache.put_with_class(is_tc, key, encoded.as_slice());
+                }
+                if let Some(slot) = fetched.get_mut(pos) {
+                    *slot = Some((built, declared));
+                }
+            }
+        }
+        times.bfs_ns = times.bfs_ns.saturating_add(cache.now_ns().saturating_sub(t_lir));
 
             // B2. Reorder independent SCCs within this batch in LPT order by exact pre-LTO LIR
             //     instruction count (preserving intra-SCC node order for multi-node recursive SCCs)
@@ -3925,10 +4158,7 @@ where
             }
             drop(fetched);
 
-            if batch_origins.is_empty() {
-                continue;
-            }
-
+            if !batch_origins.is_empty() {
             // B3. Pre-batch hot classification (`AotTierPolicy`) + batch PGO table, then load
             //     lower-SCC `InlineBody`s into `frontier` ONLY when at least one SCC in this batch
             //     is hot (cold ~95% batches skip frontier reloads, devirt, ThinLTO, and Zero-ABI).
@@ -3980,6 +4210,7 @@ where
                         &mut frontier,
                         &mut frontier_bytes,
                         cache,
+                        runner,
                         shared,
                         alloc,
                     )?;
@@ -4010,6 +4241,7 @@ where
                         &mut frontier,
                         &mut frontier_bytes,
                         cache,
+                        runner,
                         shared,
                         alloc,
                     )?;
@@ -4034,6 +4266,7 @@ where
                     &batch_by_sym,
                     &frontier,
                     &empty_func,
+                    progress,
                     shared,
                     runner,
                 )?;
@@ -4072,11 +4305,20 @@ where
                         &mut frontier,
                         &mut frontier_bytes,
                         cache,
+                        runner,
                         shared,
                         alloc,
                     )?;
                 }
                 if hot_count == bn {
+                    let mut hot_rows: AVec<'a, usize> = Vec::with_capacity_in(bn, alloc);
+                    for orig in batch_origins.iter() {
+                        hot_rows.push(orig.row);
+                    }
+                    let lto_watch = ProgressLtoNodeWatch {
+                        sink: progress,
+                        node_rows: hot_rows.as_slice(),
+                    };
                     let bodies_overlay = LtoFrontierBodies {
                         batch_origins: batch_origins.as_slice(),
                         batch_by_sym: &batch_by_sym,
@@ -4085,13 +4327,14 @@ where
                         frontier: &frontier,
                         empty_func: &empty_func,
                     };
-                    let lto = lto_optimize_module_par(
+                    let lto = lto_optimize_module_par_with_watch(
                         mod_bodies,
                         &bodies_overlay,
                         &batch_pgo,
                         opts.policy,
                         shared,
                         runner,
+                        &lto_watch,
                     )
                     .map_err(ExportLtoError::Optimize)?;
                     let mut out = Vec::with_capacity_in(lto.bodies.len(), shared);
@@ -4102,6 +4345,7 @@ where
                 } else {
                     let mut hot_mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
                         Vec::with_capacity_in(hot_count, shared);
+                    let mut hot_rows: AVec<'a, usize> = Vec::with_capacity_in(hot_count, alloc);
                     let mut cold_batch_funcs: Vec<
                         Option<blaze_lir::Func<SharedAlloc<'static>>>,
                         SharedAlloc<'static>,
@@ -4111,6 +4355,9 @@ where
                     for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
                         if batch_hot.get(b_idx).copied().unwrap_or(false) {
                             hot_mod_bodies.push(mb);
+                            if let Some(orig) = batch_origins.get(b_idx) {
+                                hot_rows.push(orig.row);
+                            }
                             cold_batch_funcs.push(None);
                         } else {
                             cold_indices.push(b_idx);
@@ -4118,6 +4365,10 @@ where
                         }
                     }
                     let lto = {
+                        let lto_watch = ProgressLtoNodeWatch {
+                            sink: progress,
+                            node_rows: hot_rows.as_slice(),
+                        };
                         let bodies_overlay = LtoFrontierBodies {
                             batch_origins: batch_origins.as_slice(),
                             batch_by_sym: &batch_by_sym,
@@ -4126,13 +4377,14 @@ where
                             frontier: &frontier,
                             empty_func: &empty_func,
                         };
-                        lto_optimize_module_par(
+                        lto_optimize_module_par_with_watch(
                             hot_mod_bodies,
                             &bodies_overlay,
                             &batch_pgo,
                             opts.policy,
                             shared,
                             runner,
+                            &lto_watch,
                         )
                         .map_err(ExportLtoError::Optimize)?
                     };
@@ -4143,6 +4395,7 @@ where
                         &batch_by_sym,
                         &frontier,
                         &empty_func,
+                        progress,
                         shared,
                         runner,
                     )?;
@@ -4227,24 +4480,13 @@ where
                 target_tls: Vec<ItemKey, SharedAlloc<'static>>,
                 hot_callees: Vec<Symbol, SharedAlloc<'static>>,
                 inline_body: Option<InlineBody>,
+                pre_encoded: Option<Vec<u8, SharedAlloc<'static>>>,
             }
 
             // Dispatch post-LTO opt emission in Longest-Processing-Time-first (LPT) order
             // (descending by post-inline `(insts, blocks)`, tie-breaking by `(node_idx, b_idx)`
             // ascending) so giant functions start at `t = 0` across workers rather than tailing on
             // 1-2 cores, then scatter results back into exact `0..bn` order (Rule 25).
-            struct LtoRowProgressGuard<'s> {
-                sink: Option<&'s dyn super::LtoProgressSink>,
-                slot: Option<usize>,
-                completed: bool,
-            }
-            impl Drop for LtoRowProgressGuard<'_> {
-                fn drop(&mut self) {
-                    if let Some(sink) = self.sink {
-                        sink.end_row(self.slot, self.completed);
-                    }
-                }
-            }
             let emit_order = lpt_emit_order(lto_slice, origins_slice, alloc);
             let emit_order_slice = emit_order.as_slice();
             let emit_results = runner
@@ -4837,6 +5079,29 @@ where
                     } else {
                         clobbers
                     };
+                    // Encode `BLZOLT01` (including `encode_inline_body` / `blaze_lir::persist`)
+                    // directly in parallel on this worker thread rather than serially on the main
+                    // thread; multi-node SCCs patch the 8-byte clobbers field in O(1) after join!
+                    let inlined_bodies_count = opt.inlined_count();
+                    let pre_encoded = if orig.lto_key.is_some() {
+                        encode_lto_scc_optimized(
+                            clobbers,
+                            u32::try_from(inlined_bodies_count).unwrap_or(u32::MAX),
+                            heat,
+                            pgo_w,
+                            record.as_slice(),
+                            vtable_data.as_slice(),
+                            extra_declared.as_slice(),
+                            target_func_decls.as_slice(),
+                            target_statics.as_slice(),
+                            target_tls.as_slice(),
+                            hot_callees.as_slice(),
+                            inline_body.as_ref(),
+                            shared,
+                        )
+                    } else {
+                        None
+                    };
                     _progress_guard.completed = true;
                     Ok(BatchEmitItem {
                         b_idx,
@@ -4847,7 +5112,7 @@ where
                         is_toolchain: orig.is_toolchain,
                         force_emitted: orig.force_emitted,
                         lto_key: orig.lto_key,
-                        inlined_bodies: opt.inlined_count(),
+                        inlined_bodies: inlined_bodies_count,
                         clobbers,
                         heat,
                         pgo_body_weight: pgo_w,
@@ -4859,6 +5124,7 @@ where
                         target_tls,
                         hot_callees,
                         inline_body,
+                        pre_encoded,
                     })
                 })
                 .map_err(ExportLtoError::Optimize)?;
@@ -4913,6 +5179,9 @@ where
                     for item in items.iter_mut() {
                         if node_sccs.get(item.node_idx).and_then(|&s| usize::try_from(s).ok()) == Some(scc_idx) {
                             item.clobbers = scc_union;
+                            if let Some(ref mut encoded) = item.pre_encoded {
+                                patch_lto_scc_clobbers(encoded.as_mut_slice(), scc_union);
+                            }
                         }
                     }
                 }
@@ -5053,31 +5322,36 @@ where
 
                 let mut cached_ok = false;
                 let persist_key = item.lto_key.map(|k| if item.force_emitted { force_emit_lto_key(k) } else { k });
-                if let Some(key) = persist_key
-                    && let Some(encoded) = encode_lto_scc_optimized(
-                        item.clobbers,
-                        u32::try_from(item.inlined_bodies).unwrap_or(u32::MAX),
-                        item.heat,
-                        item.pgo_body_weight,
-                        item.record.as_slice(),
-                        item.vtable_data.as_slice(),
-                        item.extra_declared.as_slice(),
-                        item.target_func_decls.as_slice(),
-                        item.target_statics.as_slice(),
-                        item.target_tls.as_slice(),
-                        item.hot_callees.as_slice(),
-                        item.inline_body.as_ref(),
-                        shared,
-                    )
-                {
-                    cache.put_with_class(item.is_toolchain, key, encoded.as_slice());
-                    out_rows.push(LtoRowResult::Cached {
-                        row: item.row,
-                        symbol: item.symbol,
-                        cache_key: key,
-                        inlined_bodies: item.inlined_bodies,
-                    });
-                    cached_ok = true;
+                if let Some(key) = persist_key {
+                    let encoded_opt = if !backfilled_decls && item.pre_encoded.is_some() {
+                        item.pre_encoded
+                    } else {
+                        encode_lto_scc_optimized(
+                            item.clobbers,
+                            u32::try_from(item.inlined_bodies).unwrap_or(u32::MAX),
+                            item.heat,
+                            item.pgo_body_weight,
+                            item.record.as_slice(),
+                            item.vtable_data.as_slice(),
+                            item.extra_declared.as_slice(),
+                            item.target_func_decls.as_slice(),
+                            item.target_statics.as_slice(),
+                            item.target_tls.as_slice(),
+                            item.hot_callees.as_slice(),
+                            item.inline_body.as_ref(),
+                            shared,
+                        )
+                    };
+                    if let Some(encoded) = encoded_opt {
+                        cache.put_with_class(item.is_toolchain, key, encoded.as_slice());
+                        out_rows.push(LtoRowResult::Cached {
+                            row: item.row,
+                            symbol: item.symbol,
+                            cache_key: key,
+                            inlined_bodies: item.inlined_bodies,
+                        });
+                        cached_ok = true;
+                    }
                 }
                 if !cached_ok {
                     out_rows.push(LtoRowResult::Inline(LtoBodyOut {
@@ -5104,13 +5378,13 @@ where
                 }
             }
             times.emit_ns = times.emit_ns.saturating_add(cache.now_ns().saturating_sub(t_emit));
-        }
+            }
 
-        // Phase C: decrement caller refcounts for cross-SCC callees of this completed level and
-        // evict finished `InlineBody`s so peak frontier RAM stays bounded.
-        if lvl.saturating_add(1) < num_levels {
+        // Phase C: decrement callee frontier refcounts and IMMEDIATELY unlock caller SCCs in the
+        // Kahn ready queue so newly ready callers join the next batch across all DAG levels!
+        {
             let (node_symbols, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
-            for &scc_idx in sccs_in_level {
+            for &scc_idx in batch_sccs.iter() {
                 for &node_u32 in sccs.component(scc_idx) {
                     let Ok(u) = usize::try_from(node_u32) else { continue };
                     let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
@@ -5129,6 +5403,19 @@ where
                             {
                                 frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
                             }
+                        }
+                    }
+                }
+                let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
+                let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
+                for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
+                    let caller = usize::try_from(caller_u32).unwrap_or(0);
+                    if let Some(rem) = scc_remaining_callees.get_mut(caller)
+                        && *rem > 0
+                    {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            ready_probe.push(caller);
                         }
                     }
                 }
@@ -6840,5 +7127,52 @@ mod tests {
             Ok(_) => panic!("expected MissingBuiltLir error, got Ok"),
             Err(other) => panic!("expected MissingBuiltLir, got {other}"),
         }
+    }
+
+    #[test]
+    fn kahn_priority_ranks_critical_chain_first_and_clobber_patch_round_trips() {
+        let shared = blaze_own::testing::heap().shared();
+
+        // Critical-path height strictly dominates degree/size so deep chains advance alongside
+        // wide shallow leaf bulk instead of tailing on 1 worker.
+        let deep_leaf = scc_kahn_priority(40, 2, 1);
+        let wide_shallow = scc_kahn_priority(1, 500, 100);
+        let same_height_heavier = scc_kahn_priority(40, 12, 1);
+        assert!(deep_leaf > wide_shallow);
+        assert!(same_height_heavier > deep_leaf);
+
+        // Verify `patch_lto_scc_clobbers` patches bytes 9..17 identically to fresh encoding.
+        let heat = BodyHeat {
+            symbol: Symbol([9u8; 32]),
+            is_seed: true,
+            eligible: true,
+            can_receive_caller_bonus: false,
+            is_hot_leaf: true,
+            has_own_heat: true,
+            own_score: 42,
+        };
+        let orig_clob = CallClobbers { clobbered: RegSet(0x0000_0000_0000_00ff) };
+        let union_clob = CallClobbers { clobbered: RegSet(0x00ff_0000_000f_00ff) };
+        let mut encoded = encode_lto_scc_optimized(
+            orig_clob,
+            2,
+            heat,
+            100,
+            b"rec-bytes",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            shared,
+        )
+        .expect("encode BLZOLT01");
+        patch_lto_scc_clobbers(encoded.as_mut_slice(), union_clob);
+        let decoded = decode_lto_scc_header(encoded.as_slice()).expect("decode patched BLZOLT01");
+        assert_eq!(decoded.clobbers, union_clob);
+        assert_eq!(decoded.inlined_bodies, 2);
+        assert_eq!(decoded.record, b"rec-bytes");
     }
 }

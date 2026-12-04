@@ -55,6 +55,11 @@ impl ActiveWorkerSlots {
     }
 
     #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
     pub(crate) fn begin(&self, worker: usize, row: usize, now_ms: u64) {
         if !self.enabled {
             return;
@@ -318,7 +323,8 @@ impl<'a> ProgressReporter<'a> {
                     u32::try_from(done).unwrap_or(u32::MAX),
                     u32::try_from(total).unwrap_or(u32::MAX),
                 ));
-                let active_total = u32::try_from(active_slots.max(in_flight).max(1)).unwrap_or(u32::MAX);
+                let active_cap = slots.capacity().max(1);
+                let active_total = u32::try_from(active_slots.max(in_flight.min(active_cap)).max(1)).unwrap_or(u32::MAX);
                 if count == 0 {
                     let items = [ActiveItemRef { label: bin, elapsed_ms: now_ms }];
                     let groups = [ActiveGroupRef { kind: WorkKind::Blaze, items: &items, extra: 0 }];
@@ -561,5 +567,41 @@ mod tests {
         assert!(!silent_rep.is_active());
         silent_rep.maybe_report_at(200, &slots, 20, 100, 5, |_, _| {});
         assert!(silent.events.borrow().is_empty());
+    }
+
+    #[test]
+    fn walk_progress_screen_caps_in_flight_to_worker_slots_capacity() {
+        let shared = heap().shared();
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(2, bstd::io::Limits::USUAL));
+        let clock = io.need_clock().expect("clock");
+
+        // 4-vCPU Linux runner: 3 walk workers with PER_WORKER_IN_FLIGHT = 4 -> 12 in-flight jobs
+        // must report at most 3 active workers (never 12).
+        let watch_linux = CaptureWatch { want_paths: true, events: RefCell::new(std::vec::Vec::new()) };
+        let slots_linux = ActiveWorkerSlots::new_in(3, true, shared);
+        slots_linux.begin(0, 1, 0);
+        slots_linux.begin(1, 2, 0);
+        let mut rep_linux = ProgressReporter::new(
+            WalkProgress::Screen { watch: &watch_linux, verb: "compiling", hint: "lowering", bin: "blaze" },
+            &clock,
+        );
+        rep_linux.maybe_report_at(100, &slots_linux, 10, 100, 12, |row, out| {
+            let _ = write!(out, "fn_{row}");
+        });
+        assert_eq!(watch_linux.events.borrow()[0].2, 3, "must cap reported workers to slots capacity (3), not in_flight (12)");
+
+        // 3-vCPU macOS runner: 2 walk workers with PER_WORKER_IN_FLIGHT = 4 -> 8 in-flight jobs
+        // must report at most 2 active workers (never 8).
+        let watch_mac = CaptureWatch { want_paths: true, events: RefCell::new(std::vec::Vec::new()) };
+        let slots_mac = ActiveWorkerSlots::new_in(2, true, shared);
+        slots_mac.begin(0, 1, 0);
+        let mut rep_mac = ProgressReporter::new(
+            WalkProgress::Screen { watch: &watch_mac, verb: "compiling", hint: "lowering", bin: "blaze" },
+            &clock,
+        );
+        rep_mac.maybe_report_at(100, &slots_mac, 5, 100, 8, |row, out| {
+            let _ = write!(out, "fn_{row}");
+        });
+        assert_eq!(watch_mac.events.borrow()[0].2, 2, "must cap reported workers to slots capacity (2), not in_flight (8)");
     }
 }

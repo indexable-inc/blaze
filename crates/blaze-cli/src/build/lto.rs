@@ -9,9 +9,9 @@ use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
-    ExportLirBuilder, ExportLtoCache, ExportLtoMachine, ExportLtoTimes, LtoProgressSink,
-    LtoRowResult, built_lir_cache_key, decode_lto_scc_header, extract_direct_calls,
-    optimize_export_all_par_with_calls,
+    ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoDagReadyHeap, ExportLtoMachine,
+    ExportLtoTimes, LtoProgressSink, LtoRowResult, built_lir_cache_key, decode_lto_scc_header,
+    export_lto_run_dag_sequential, extract_direct_calls, optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, Vec};
@@ -162,7 +162,231 @@ pub(super) struct CliLtoRunner<'c> {
     pub(super) workers: core::num::NonZeroU32,
 }
 
+/// `PublishOnce`-backed lock-free [`ExportLtoDagOutputs`] view for [`CliLtoRunner::par_dag`].
+struct PublishDagOutputs<'a, T> {
+    slots: &'a [bstd::sync::PublishOnce<T>],
+}
+
+impl<T: Send + Sync> ExportLtoDagOutputs<T> for PublishDagOutputs<'_, T> {
+    #[inline]
+    fn get(&self, task_idx: usize) -> Option<&T> {
+        self.slots.get(task_idx).and_then(bstd::sync::PublishOnce::get)
+    }
+}
+
+/// Shared Kahn DAG ready queue guarded by a named `bstd::sync::Lock` for [`CliLtoRunner::par_dag`].
+struct ParDagQueue {
+    ready: ExportLtoDagReadyHeap<SharedAlloc<'static>>,
+    remaining_deps: Vec<u32, SharedAlloc<'static>>,
+    pending_tasks: usize,
+    in_flight: usize,
+    cycle_detected: bool,
+    aborted: bool,
+}
+
+#[expect(clippy::too_many_arguments, reason = "worker loop for CliLtoRunner::par_map over shared work-stealing cursor")]
+fn run_lto_par_map_worker<T: Send, F>(
+    worker_cx: &Cx,
+    next: &bstd::sync::CachePadded<core::sync::atomic::AtomicUsize>,
+    single_prefix: usize,
+    batch: usize,
+    count: usize,
+    est_per_worker: usize,
+    out_alloc: SharedAlloc<'static>,
+    f: &F,
+) -> Result<Vec<(usize, T), SharedAlloc<'static>>, &'static str>
+where
+    F: Fn(usize, Alloc<'_>) -> T + Sync,
+{
+    let mut scratch = match Frame::with_reserve(EXPORT_LTO_WORKER_FRAME, bstd::mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(_) => return Err("export LTO worker scratch frame reserve failed"),
+    };
+    let mut local: Vec<(usize, T), SharedAlloc<'static>> = Vec::with_capacity_in(est_per_worker, out_alloc);
+    while let Some((start, end)) = steal_next_lpt_batch(next, single_prefix, batch, count) {
+        if worker_cx.check().is_err() || bstd::procs::CancelToken::active().is_cancelled() {
+            return Err("export LTO worker stopped");
+        }
+        for idx in start..end {
+            if bstd::procs::CancelToken::active().is_cancelled() {
+                return Err("export LTO worker stopped");
+            }
+            scratch.reset();
+            if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
+                scratch.trim(EXPORT_LTO_WORKER_KEEP);
+            }
+            let erased = Erased::new(&scratch);
+            local.push((idx, f(idx, erased.handle())));
+        }
+    }
+    Ok(local)
+}
+
+#[expect(clippy::too_many_arguments, reason = "worker loop for CliLtoRunner::par_dag over shared Kahn ready heap and token channel")]
+fn run_lto_par_dag_worker<T: Send + Sync, F>(
+    worker_cx: &Cx,
+    queue: &bstd::sync::Lock<ParDagQueue>,
+    tokens: &bstd::sync::chan::Chan<u8, SharedAlloc<'static>>,
+    outputs: &[bstd::sync::PublishOnce<T>],
+    dependents_offsets: &[u32],
+    dependents: &[u32],
+    priorities: &[u64],
+    f: &F,
+) -> Result<(), &'static str>
+where
+    F: Fn(usize, &dyn ExportLtoDagOutputs<T>, Alloc<'_>) -> T + Sync,
+{
+    struct CloseOnDrop<'a> {
+        tokens: &'a bstd::sync::chan::Chan<u8, SharedAlloc<'static>>,
+        armed: bool,
+    }
+    impl Drop for CloseOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.tokens.close();
+            }
+        }
+    }
+
+    let mut close_guard = CloseOnDrop { tokens, armed: true };
+    let mut scratch = match Frame::with_reserve(EXPORT_LTO_WORKER_FRAME, bstd::mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(_) => {
+            if let Ok(mut q) = queue.lock(worker_cx) {
+                q.aborted = true;
+            }
+            tokens.close();
+            return Err("export LTO DAG worker scratch frame reserve failed");
+        }
+    };
+    let dag_view = PublishDagOutputs { slots: outputs };
+    loop {
+        if worker_cx.check().is_err() || bstd::procs::CancelToken::active().is_cancelled() {
+            if let Ok(mut q) = queue.lock(worker_cx) {
+                q.aborted = true;
+            }
+            tokens.close();
+            return Err("export LTO DAG worker stopped");
+        }
+        match tokens.recv(worker_cx) {
+            Ok(_) => {}
+            Err(bstd::sync::chan::RecvError::Closed { .. }) => break,
+            Err(bstd::sync::chan::RecvError::Stopped(_) | bstd::sync::chan::RecvError::Empty { .. }) => {
+                if let Ok(mut q) = queue.lock(worker_cx) {
+                    q.aborted = true;
+                }
+                tokens.close();
+                return Err("export LTO DAG worker stopped");
+            }
+        }
+        let task_u32 = {
+            let Ok(mut q) = queue.lock(worker_cx) else {
+                tokens.close();
+                return Err("export LTO DAG queue lock stopped");
+            };
+            if q.aborted {
+                break;
+            }
+            let Some((_, u_u32)) = q.ready.pop() else {
+                if q.pending_tasks == 0 || q.cycle_detected {
+                    break;
+                }
+                continue;
+            };
+            q.in_flight = q.in_flight.saturating_add(1);
+            u_u32
+        };
+        let Ok(u) = usize::try_from(task_u32) else {
+            if let Ok(mut q) = queue.lock(worker_cx) {
+                q.aborted = true;
+            }
+            tokens.close();
+            return Err("export LTO DAG task id out of range");
+        };
+        scratch.reset();
+        if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
+            scratch.trim(EXPORT_LTO_WORKER_KEEP);
+        }
+        let erased = Erased::new(&scratch);
+        let val = f(u, &dag_view, erased.handle());
+        let Some(slot) = outputs.get(u) else {
+            if let Ok(mut q) = queue.lock(worker_cx) {
+                q.aborted = true;
+            }
+            tokens.close();
+            return Err("export LTO DAG output slot out of range");
+        };
+        if slot.set(val).is_err() {
+            if let Ok(mut q) = queue.lock(worker_cx) {
+                q.aborted = true;
+            }
+            tokens.close();
+            return Err("export LTO DAG duplicate task completion");
+        }
+
+        // Publish completion and unlock ready dependents.
+        let (unlocked, should_close) = {
+            let Ok(mut q) = queue.lock(worker_cx) else {
+                tokens.close();
+                return Err("export LTO DAG queue lock stopped");
+            };
+            q.in_flight = q.in_flight.saturating_sub(1);
+            q.pending_tasks = q.pending_tasks.saturating_sub(1);
+            let mut newly_ready = 0usize;
+            let start = dependents_offsets.get(u).copied().and_then(|x| usize::try_from(x).ok()).unwrap_or(0);
+            let end = dependents_offsets
+                .get(u + 1)
+                .copied()
+                .and_then(|x| usize::try_from(x).ok())
+                .unwrap_or(start);
+            if let Some(deps) = dependents.get(start..end) {
+                for &v_u32 in deps {
+                    if let Ok(v) = usize::try_from(v_u32)
+                        && let Some(rem) = q.remaining_deps.get_mut(v)
+                        && *rem > 0
+                    {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            let prio = priorities.get(v).copied().unwrap_or(0);
+                            q.ready.push(prio, v_u32);
+                            newly_ready += 1;
+                        }
+                    }
+                }
+            }
+            let stalled_cycle = q.pending_tasks > 0 && q.in_flight == 0 && q.ready.is_empty();
+            if stalled_cycle {
+                q.cycle_detected = true;
+            }
+            let done = q.pending_tasks == 0 || stalled_cycle || q.aborted;
+            (newly_ready, done)
+        };
+        for _ in 0..unlocked {
+            match tokens.send(worker_cx, 1) {
+                Ok(()) => {}
+                Err(bstd::sync::chan::SendError::Closed(_)) => break,
+                Err(bstd::sync::chan::SendError::Stopped { .. } | bstd::sync::chan::SendError::Full { .. }) => {
+                    if let Ok(mut q) = queue.lock(worker_cx) {
+                        q.aborted = true;
+                    }
+                    tokens.close();
+                    return Err("export LTO DAG worker stopped");
+                }
+            }
+        }
+        if should_close {
+            tokens.close();
+        }
+    }
+    close_guard.armed = false;
+    Ok(())
+}
+
 impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'_> {
+    fn max_workers(&self) -> usize {
+        usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1).max(1)
+    }
+
     fn par_map<T: Send, F>(
         &self,
         count: usize,
@@ -202,43 +426,46 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
         let next_ref = &next;
         let f_ref = &f;
+        let est_per_worker = (count / worker_count).saturating_add(batch);
+
+        let run_worker_next = next_ref;
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        let mut handles = Vec::with_capacity_in(worker_count, out_alloc);
-        let est_per_worker = (count / worker_count).saturating_add(batch);
-        for _ in 0..worker_count {
+        let helpers = worker_count.saturating_sub(1);
+        let mut handles = Vec::with_capacity_in(helpers, out_alloc);
+        for _ in 0..helpers {
             handles.push(scope.may_overlap(
                 "export: LTO worker",
                 4 << 20,
                 move |worker_cx: &Cx| -> Result<_, core::convert::Infallible> {
-                    let mut scratch = match Frame::with_reserve(EXPORT_LTO_WORKER_FRAME, bstd::mem::Tag::Other) {
-                        Ok(frame) => frame,
-                        Err(_) => return Ok(Err("export LTO worker scratch frame reserve failed")),
-                    };
-                    let mut local: Vec<(usize, T), SharedAlloc<'static>> = Vec::with_capacity_in(est_per_worker, out_alloc);
-                    while let Some((start, end)) = steal_next_lpt_batch(next_ref, single_prefix, batch, count) {
-                        if worker_cx.check().is_err() || bstd::procs::CancelToken::active().is_cancelled() {
-                            return Ok(Err("export LTO worker stopped"));
-                        }
-                        for idx in start..end {
-                            if bstd::procs::CancelToken::active().is_cancelled() {
-                                return Ok(Err("export LTO worker stopped"));
-                            }
-                            scratch.reset();
-                            if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
-                                scratch.trim(EXPORT_LTO_WORKER_KEEP);
-                            }
-                            let erased = Erased::new(&scratch);
-                            local.push((idx, f_ref(idx, erased.handle())));
-                        }
-                    }
-                    Ok(Ok(local))
+                    Ok(run_lto_par_map_worker(
+                        worker_cx,
+                        run_worker_next,
+                        single_prefix,
+                        batch,
+                        count,
+                        est_per_worker,
+                        out_alloc,
+                        f_ref,
+                    ))
                 },
             ));
         }
 
+        // Run one worker inline on the calling thread so all `worker_count` cores saturate at
+        // `t = 0` without waiting on deque stealing.
         let mut parts: Vec<Result<Vec<(usize, T), SharedAlloc<'static>>, &'static str>, SharedAlloc<'static>> =
-            Vec::with_capacity_in(handles.len(), out_alloc);
+            Vec::with_capacity_in(worker_count, out_alloc);
+        parts.push(run_lto_par_map_worker(
+            self.cx,
+            next_ref,
+            single_prefix,
+            batch,
+            count,
+            est_per_worker,
+            out_alloc,
+            f_ref,
+        ));
         for handle in handles {
             match handle.join(self.cx) {
                 Ok(Ok(part)) => parts.push(Ok(part)),
@@ -248,6 +475,166 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         }
         let scope_failed = scope.join(self.cx).is_err();
         collect_lto_worker_parts(count, parts, scope_failed, out_alloc)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "Kahn DAG dispatch over task count, CSR reverse edges, LPT priorities, allocator, and task closure")]
+    fn par_dag<T: Send + Sync, F>(
+        &self,
+        node_count: usize,
+        deps_count: &[u32],
+        dependents_offsets: &[u32],
+        dependents: &[u32],
+        priorities: &[u64],
+        out_alloc: SharedAlloc<'static>,
+        f: F,
+    ) -> Result<Vec<T, SharedAlloc<'static>>, blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError>
+    where
+        F: Fn(usize, &dyn ExportLtoDagOutputs<T>, Alloc<'_>) -> T + Sync,
+    {
+        use blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError;
+
+        if node_count == 0 {
+            return Ok(Vec::new_in(out_alloc));
+        }
+        if deps_count.len() != node_count
+            || priorities.len() != node_count
+            || dependents_offsets.len() != node_count + 1
+        {
+            return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG table length mismatch" });
+        }
+        let active_workers = self.workers.get().min(self.cx.workers());
+        if node_count < EXPORT_LTO_PAR_MIN || active_workers <= 1 {
+            return export_lto_run_dag_sequential(
+                node_count,
+                deps_count,
+                dependents_offsets,
+                dependents,
+                priorities,
+                out_alloc,
+                f,
+            );
+        }
+
+        let mut remaining_deps: Vec<u32, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
+        remaining_deps.extend_from_slice(deps_count);
+        let mut ready = ExportLtoDagReadyHeap::with_capacity_in(node_count, out_alloc);
+        let mut initial_ready = 0usize;
+        for (u, &deg) in deps_count.iter().enumerate() {
+            if deg == 0 {
+                let prio = priorities.get(u).copied().unwrap_or(0);
+                let Ok(u_u32) = u32::try_from(u) else {
+                    return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG task id overflow" });
+                };
+                ready.push(prio, u_u32);
+                initial_ready += 1;
+            }
+        }
+        if initial_ready == 0 {
+            return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG has no ready roots (cycle)" });
+        }
+
+        let mut outputs: Vec<bstd::sync::PublishOnce<T>, SharedAlloc<'static>> =
+            Vec::with_capacity_in(node_count, out_alloc);
+        for _ in 0..node_count {
+            outputs.push(bstd::sync::PublishOnce::new());
+        }
+
+        let token_cap = core::num::NonZeroUsize::new(node_count).unwrap_or(core::num::NonZeroUsize::MIN);
+        let tokens = bstd::sync::chan::bounded::<u8, _>("export: LTO DAG ready", token_cap, out_alloc);
+        for _ in 0..initial_ready {
+            if tokens.send(self.cx, 1).is_err() {
+                return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG initial token send failed" });
+            }
+        }
+
+        let queue = bstd::sync::Lock::new(
+            "export: LTO DAG queue",
+            ParDagQueue {
+                ready,
+                remaining_deps,
+                pending_tasks: node_count,
+                in_flight: 0,
+                cycle_detected: false,
+                aborted: false,
+            },
+        );
+
+        let worker_count = usize::try_from(active_workers).unwrap_or(1).min(node_count);
+        let queue_ref = &queue;
+        let tokens_ref = &tokens;
+        let outputs_ref = outputs.as_slice();
+        let f_ref = &f;
+
+        let scope = self.cx.scope();
+        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
+        let helpers = worker_count.saturating_sub(1);
+        let mut handles = Vec::with_capacity_in(helpers, out_alloc);
+        for _ in 0..helpers {
+            handles.push(scope.may_overlap(
+                "export: LTO DAG worker",
+                4 << 20,
+                move |worker_cx: &Cx| -> Result<_, core::convert::Infallible> {
+                    Ok(run_lto_par_dag_worker(
+                        worker_cx,
+                        queue_ref,
+                        tokens_ref,
+                        outputs_ref,
+                        dependents_offsets,
+                        dependents,
+                        priorities,
+                        f_ref,
+                    ))
+                },
+            ));
+        }
+
+        let mut err_what: Option<&'static str> = None;
+        if let Err(what) = run_lto_par_dag_worker(
+            self.cx,
+            queue_ref,
+            tokens_ref,
+            outputs_ref,
+            dependents_offsets,
+            dependents,
+            priorities,
+            f_ref,
+        ) {
+            err_what.get_or_insert(what);
+            tokens.close();
+        }
+        for handle in handles {
+            match handle.join(self.cx) {
+                Ok(Ok(())) => {}
+                Ok(Err(what)) => {
+                    err_what.get_or_insert(what);
+                    tokens.close();
+                }
+                Err(_) => {
+                    err_what.get_or_insert("export LTO DAG worker task panicked or stopped");
+                    tokens.close();
+                }
+            }
+        }
+        if scope.join(self.cx).is_err() {
+            err_what.get_or_insert("export LTO DAG worker scope join failed");
+        }
+        if let Ok(q) = queue.lock(self.cx)
+            && q.cycle_detected
+        {
+            err_what.get_or_insert("export LTO DAG contains cycle or unreachable task");
+        }
+        if let Some(what) = err_what {
+            return Err(ExportLtoSimplifyError::Refused { inst: 0, what });
+        }
+
+        let mut out = Vec::with_capacity_in(node_count, out_alloc);
+        for slot in outputs {
+            let Some(val) = slot.into_inner() else {
+                return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG missed task output" });
+            };
+            out.push(val);
+        }
+        Ok(out)
     }
 }
 
@@ -793,13 +1180,14 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     // `Workspace`, `Locked` third-party dependencies, and `Toolchain` (`core`/`alloc`/`std`)
     // (cached in `Namespace::LOCAL` under Merkle SCC keys `BLZOLT01`, never polluting portable
     // `HomeCodeStore`).
+    let lto_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1).max(1);
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Lto));
     report_build_activity(
         watch,
         "lto",
         bin_label,
         Some((0, outcomes.len())),
-        export_workers.max(1),
+        lto_workers,
         "thin-lto",
         0,
     );
@@ -856,7 +1244,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         bin_label,
         &*walk,
         records,
-        export_workers.max(1),
+        lto_workers,
         heap.shared(),
     );
     let lto_cache = HomeLtoCache::new(

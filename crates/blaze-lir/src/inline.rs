@@ -291,20 +291,33 @@ pub fn inline_guided_with_cache<A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
-    inline_guided_with_base_cache(view, root, bodies, weights, policy, None::<&Map<BodyId, FnSummary, FixedState, A>>, summaries, alloc)
+    inline_guided_with_base_cache(view, root, bodies, weights, policy, None, summaries, alloc)
+}
+
+/// Read-only base summary table queried by [`inline_guided_with_base_cache`] before falling back
+/// to computing a summary into the worker-local cache.
+pub(crate) trait SummaryLookup {
+    fn get_summary(&self, id: BodyId) -> Option<FnSummary>;
+}
+
+impl<B: Allocator> SummaryLookup for Map<BodyId, FnSummary, FixedState, B> {
+    #[inline]
+    fn get_summary(&self, id: BodyId) -> Option<FnSummary> {
+        self.get(&id).copied()
+    }
 }
 
 /// Parallel-friendly entry point used by [`crate::lto::lto_optimize_module_par`]: looks up
 /// immutable precomputed module summaries in `base` first and stores any newly computed external
 /// summaries in the worker-local `local` map without mutating `base`.
 #[expect(clippy::too_many_arguments, reason = "internal LTO inliner entry over view, root, bodies, weights, policy, base cache, local cache, and scratch allocator")]
-pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy, B: Allocator>(
+pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
     view: View<'_>,
     root: BodyId,
     bodies: &dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     local: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
@@ -408,10 +421,10 @@ fn own_filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> 
 }
 
 /// Cached [`FnSummary`] lookup for `id`/`view`, consulting optional read-only `base` first.
-fn summary_of_with_base<A: Allocator + Copy, B: Allocator>(
+fn summary_of_with_base<A: Allocator + Copy>(
     id: BodyId,
     view: View<'_>,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<FnSummary, InlineError> {
@@ -419,7 +432,7 @@ fn summary_of_with_base<A: Allocator + Copy, B: Allocator>(
         return Ok(summary);
     }
     if let Some(base_map) = base
-        && let Some(&summary) = base_map.get(&id)
+        && let Some(summary) = base_map.get_summary(id)
     {
         return Ok(summary);
     }
@@ -436,7 +449,7 @@ fn summary_of<A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<FnSummary, InlineError> {
-    summary_of_with_base(id, view, None::<&Map<BodyId, FnSummary, FixedState, A>>, summaries, alloc)
+    summary_of_with_base(id, view, None, summaries, alloc)
 }
 
 /// Hands `f` every reference instruction `at` names.
@@ -1210,14 +1223,14 @@ impl Ord for SiteCandidate<'_> {
 
 /// Scans node `n`'s blocks and pushes all policy-eligible call/invoke sites onto `heap`.
 #[expect(clippy::too_many_arguments)]
-fn enqueue_sites<'v, A: Allocator + Copy, B: Allocator>(
+fn enqueue_sites<'v, A: Allocator + Copy>(
     nodes: &[Node<'v>],
     n: u32,
     root_site_for_node: usize,
     bodies: &'v dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     heap: &mut MaxHeap<SiteCandidate<'v>, A>,
     alloc: &A,
@@ -1410,13 +1423,13 @@ fn enqueue_sites<'v, A: Allocator + Copy, B: Allocator>(
 
 /// Priority-scored planning for [`inline_guided`], canonicalized into DFS preorder for [`emit`].
 #[expect(clippy::too_many_arguments)]
-fn plan_guided<'v, A: Allocator + Copy, B: Allocator>(
+fn plan_guided<'v, A: Allocator + Copy>(
     view: View<'v>,
     root: BodyId,
     bodies: &'v dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<(Vec<Node<'v>, A>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
