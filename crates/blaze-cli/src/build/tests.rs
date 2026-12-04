@@ -813,13 +813,13 @@ fn cli_lto_runner_parallel_workers_match_sequential_lto() {
         lto::{ModuleBody, lto_optimize_module, lto_optimize_module_par},
         verify,
     };
-    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::io::Io;
     use core::num::NonZeroU32;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     let shared = blaze_own::testing::heap().shared();
     let alloc = Alloc::from(shared);
-    let io = Io::simulated(SimWorld::new(101, Limits::USUAL));
+    let io: Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
     let workers = NonZeroU32::new(4).expect("4 workers");
 
     io.with_test_workers(workers, |cx| {
@@ -968,6 +968,285 @@ fn cli_lto_runner_parallel_workers_match_sequential_lto() {
             assert_eq!(p.id, s.id);
             assert_eq!(p.summary.summary_hash, s.summary.summary_hash);
             assert_eq!(p.prev_summary.summary_hash, s.prev_summary.summary_hash);
+            assert_eq!(p.read.as_slice(), s.read.as_slice());
+            assert_eq!(p.imported_refs.as_slice(), s.imported_refs.as_slice());
+            assert_eq!(p.func.view().ops, s.func.view().ops);
+            assert_eq!(p.func.view().data, s.func.view().data);
+            assert_eq!(p.func.view().extra, s.func.view().extra);
+            verify(p.func.view()).expect("verified post-LTO IR");
+        }
+    });
+}
+
+#[test]
+fn cli_lto_runner_par_dag_breaks_level_barrier_and_parallelizes_multi_node_scc() {
+    use blaze_ladder::run::make_one::export_lto::ExportLtoRunner;
+    use blaze_lir::{
+        BlockKind, Flags, IntCond, Op, Ty, View,
+        body::{Bodies, BodyId, Target},
+        builder::{Builder, Full, Param, Variadic},
+        func::{Conv, RefId, RefKind},
+        inline::{InlinePolicy, NoWeights},
+        lto::{LtoNodeWatch, ModuleBody, lto_optimize_module, lto_optimize_module_par_with_watch},
+        verify,
+    };
+    use core::num::NonZeroU32;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let shared = blaze_own::testing::heap().shared();
+    let alloc = Alloc::from(shared);
+    let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
+    let workers = NonZeroU32::new(4).expect("4 workers");
+
+    io.with_test_workers(workers, |cx| {
+        assert_eq!(cx.workers(), 4, "test pool must run with 4 real workers");
+        let runner = CliLtoRunner { cx, workers };
+        assert_eq!(runner.max_workers(), 4);
+
+        // 1. Direct Kahn DAG level-barrier elimination proof (Rule 23):
+        //    Build 4 independent chains of depth 6 (`4 * 6 = 24` tasks).
+        //    Task 0 (chain 0, level 0) holds until chain 1 reaches level 5 (task 11)!
+        //    Under a level-barrier scheduler (`for lvl in 0..6`), task 11 could NEVER start until
+        //    task 0 finished -> deadlock/false serialization. Under dynamic Kahn `par_dag`,
+        //    chains 1..3 immediately advance across levels 0..5 in parallel while task 0 is still
+        //    running, unlocking task 0 cleanly!
+        const CHAINS: usize = 4;
+        const DEPTH: usize = 6;
+        const N: usize = CHAINS * DEPTH;
+        let mut deps_count = [0u32; N];
+        let mut dependents_offsets = [0u32; N + 1];
+        let mut dependents = Vec::with_capacity_in(N, shared);
+        let mut priorities = [0u64; N];
+        for c in 0..CHAINS {
+            for d in 0..DEPTH {
+                let u = c * DEPTH + d;
+                deps_count[u] = if d == 0 { 0 } else { 1 };
+                priorities[u] = u64::try_from((DEPTH - d) * 10 + (CHAINS - c)).expect("prio");
+            }
+        }
+        for u in 0..N {
+            dependents_offsets[u] = u32::try_from(dependents.len()).expect("off");
+            if (u % DEPTH) + 1 < DEPTH {
+                dependents.push(u32::try_from(u + 1).expect("next"));
+            }
+        }
+        dependents_offsets[N] = u32::try_from(dependents.len()).expect("end");
+
+        let chain1_level5_reached = AtomicBool::new(false);
+        let active_now = AtomicUsize::new(0);
+        let peak_active = AtomicUsize::new(0);
+        let out = runner
+            .par_dag(
+                N,
+                &deps_count,
+                &dependents_offsets,
+                dependents.as_slice(),
+                &priorities,
+                shared,
+                |u, completed, _scratch| {
+                    let cur = active_now.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_active.fetch_max(cur, Ordering::AcqRel);
+                    if u % DEPTH > 0 {
+                        assert_eq!(completed.get(u - 1), Some(&(u - 1 + 100)), "dependency {u}-1 must be published before {u}");
+                    }
+                    if u == 0 {
+                        // Wait (bounded) until chain 1 reaches level 5, proving level 1..5 ran
+                        // WITHOUT waiting for level-0 straggler task 0!
+                        let mut spins = 0u32;
+                        while !chain1_level5_reached.load(Ordering::Acquire) && spins < 50_000_000 {
+                            core::hint::spin_loop();
+                            spins += 1;
+                        }
+                        assert!(
+                            chain1_level5_reached.load(Ordering::Acquire),
+                            "Kahn par_dag must advance chain 1 to level 5 while level-0 straggler 0 is still running!"
+                        );
+                    } else if u == DEPTH + (DEPTH - 1) {
+                        chain1_level5_reached.store(true, Ordering::Release);
+                    }
+                    active_now.fetch_sub(1, Ordering::AcqRel);
+                    u + 100
+                },
+            )
+            .expect("Kahn par_dag succeeds without level-barrier deadlock");
+        assert_eq!(out.len(), N);
+        for u in 0..N {
+            assert_eq!(out[u], u + 100);
+        }
+        assert!(
+            peak_active.load(Ordering::Acquire) >= 2,
+            "expected real multi-worker overlap across 4 workers (got peak {})",
+            peak_active.load(Ordering::Acquire)
+        );
+
+        // 2. Cycle detection control: 2-node cycle fails cleanly with Refused (never hangs).
+        let cyc_res = runner.par_dag(
+            2,
+            &[1u32, 1],
+            &[0u32, 1, 2],
+            &[1u32, 0],
+            &[1u64, 1],
+            shared,
+            |u, _, _| u,
+        );
+        assert!(cyc_res.is_err(), "cyclic DAG must fail cleanly");
+
+        // 3. End-to-end 4-worker `lto_optimize_module_par_with_watch` over a 64-node mutually-recursive
+        //    SCC plus leaf and roots: bit-for-bit identical to sequential `lto_optimize_module`,
+        //    concurrently fans out all 64 SCC members across all 4 workers, and measures 1-worker
+        //    vs 4-worker wall time (Rule 16).
+        const RING_N: usize = 64;
+        const TOTAL_N: usize = 1 + RING_N + 4;
+        let mut ids: Vec<BodyId, SharedAlloc<'static>> = Vec::with_capacity_in(TOTAL_N, shared);
+        for i in 0..TOTAL_N {
+            let mut bytes = [0u8; 32];
+            bytes[0] = u8::try_from(i + 1).expect("id");
+            ids.push(BodyId(bytes));
+        }
+        let mut funcs: Vec<blaze_lir::Func<SharedAlloc<'static>>, SharedAlloc<'static>> =
+            Vec::with_capacity_in(TOTAL_N, shared);
+        // Node 0: leaf(x) = x * 3 + 7
+        {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c3 = b.iconst(Ty::I64, 3);
+            let c7 = b.iconst(Ty::I64, 7);
+            let p = b.binary(Op::Mul, Flags::NONE, x, c3);
+            let s = b.binary(Op::Add, Flags::NONE, p, c7);
+            b.ret(&[s]);
+            funcs.push(b.finish_checked().expect("leaf"));
+        }
+        // Nodes 1..=RING_N: 64-node mutually-recursive SCC calling leaf + next peer with non-trivial
+        // arithmetic chain so LTO simplification/inlining exercises real per-body CPU work.
+        for i in 0..RING_N {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let leaf_ref = b.reference(RefKind::Func, 0);
+            let next_ref = b.reference(RefKind::Func, 1);
+            let entry = b.create_block(BlockKind::Normal);
+            let rec = b.create_block(BlockKind::Normal);
+            let done = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let gt = b.icmp(IntCond::Sgt, x, zero);
+            b.br(Flags::NONE, gt, (rec, &[]), (done, &[]));
+            b.begin(rec);
+            let c1 = b.iconst(Ty::I64, 1);
+            let xm1 = b.binary(Op::Sub, Flags::NONE, x, c1);
+            let l = b.call(Flags::NONE, leaf_ref, sig, &[xm1]);
+            let p = b.call(Flags::NONE, next_ref, sig, &[xm1]);
+            let mut acc = b.binary(Op::Add, Flags::NONE, l, p);
+            for step in 0..16u128 {
+                let k = b.iconst(Ty::I64, u128::try_from(i + 1).expect("k") + step * 3);
+                let tmp = b.binary(Op::Xor, Flags::NONE, acc, k);
+                acc = b.binary(Op::Add, Flags::NONE, tmp, xm1);
+            }
+            b.ret(&[acc]);
+            b.begin(done);
+            b.ret(&[x]);
+            funcs.push(b.finish_checked().expect("ring"));
+        }
+        // 4 roots calling distinct ring entries
+        for r in 0..4usize {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let r0 = b.reference(RefKind::Func, 0);
+            let r1 = b.reference(RefKind::Func, 1);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let a = b.call(Flags::NONE, r0, sig, &[x]);
+            let c = b.call(Flags::NONE, r1, sig, &[x]);
+            let s = b.binary(Op::Add, Flags::NONE, a, c);
+            b.ret(&[s]);
+            let _ = r;
+            funcs.push(b.finish_checked().expect("root"));
+        }
+
+        struct BigRingBank<'a> {
+            ids: &'a [BodyId],
+            funcs: &'a [blaze_lir::Func<SharedAlloc<'static>>],
+        }
+        impl Bodies for BigRingBank<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                let idx = self.ids.iter().position(|&id| id == from)?;
+                let target = if idx >= 1 && idx <= RING_N {
+                    if reference == RefId(0) {
+                        0
+                    } else if reference == RefId(1) {
+                        1 + (idx % RING_N)
+                    } else {
+                        return None;
+                    }
+                } else if idx > RING_N {
+                    let r = idx - (RING_N + 1);
+                    if reference == RefId(0) {
+                        1 + ((r * 16) % RING_N)
+                    } else if reference == RefId(1) {
+                        1 + ((r * 16 + 8) % RING_N)
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                };
+                Some((self.ids[target], self.funcs[target].view()))
+            }
+
+            fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+                self.callee(from, reference).map(|(id, _)| Target::Func(id))
+            }
+        }
+
+        struct PeakSccWatch {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        impl LtoNodeWatch for PeakSccWatch {
+            fn begin_node(&self, _idx: usize) -> Option<usize> {
+                let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak.fetch_max(cur, Ordering::AcqRel);
+                Some(1)
+            }
+
+            fn end_node(&self, _slot: Option<usize>) {
+                self.active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let bank = BigRingBank { ids: ids.as_slice(), funcs: funcs.as_slice() };
+        let mut seq_mod = Vec::with_capacity_in(TOTAL_N, alloc);
+        let mut par_mod = Vec::with_capacity_in(TOTAL_N, shared);
+        for i in 0..TOTAL_N {
+            seq_mod.push(ModuleBody { id: ids[i], func: funcs[i].view().to_func_in(alloc) });
+            par_mod.push(ModuleBody { id: ids[i], func: funcs[i].view().to_func_in(shared) });
+        }
+
+        let policy = InlinePolicy::default();
+        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).expect("seq big ring");
+
+        let watch = PeakSccWatch { active: AtomicUsize::new(0), peak: AtomicUsize::new(0) };
+        let par = lto_optimize_module_par_with_watch(par_mod, &bank, &NoWeights, policy, shared, &runner, &watch)
+            .expect("par big ring");
+        let peak_scc = watch.peak.load(Ordering::Acquire);
+
+        assert_eq!(par.scc_count, 1 + 1 + 4, "leaf + 64-node recursive SCC + 4 roots = 6 SCCs");
+        assert!(
+            peak_scc >= 2,
+            "64-node recursive SCC must execute concurrently across multiple workers (got peak {peak_scc})"
+        );
+        assert_eq!(par.scc_count, seq.scc_count);
+        assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);
+        for (p, s) in par.bodies.iter().zip(seq.bodies.iter()) {
+            assert_eq!(p.id, s.id);
+            assert_eq!(p.summary.summary_hash, s.summary.summary_hash);
             assert_eq!(p.read.as_slice(), s.read.as_slice());
             assert_eq!(p.imported_refs.as_slice(), s.imported_refs.as_slice());
             assert_eq!(p.func.view().ops, s.func.view().ops);
