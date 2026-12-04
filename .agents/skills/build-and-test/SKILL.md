@@ -30,7 +30,12 @@ opt-in flag; `no-fallback`). Never shell out to `rustc` or `cargo` from inside `
 pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then verify end-to-end with a
 `dev-fast` / release `blaze` on the JIT path (`blaze-smoke 2`, `blaze build`/`run`/`test`, and
 real-project suites). Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via
-`bin_shelf`). Never sccache.
+`bin_shelf`). Never sccache. **Bootstrap hops only (never architecture):** In the narrow sliver of
+one-time bootstrapping / release-hop bottlenecks (jumping past a slow unoptimized stage-0 compiler,
+publishing an already-built optimized local release binary, cross-compiling a bootstrap artifact
+from a faster host, or seeding an empty initial cache), take the fastest clean bootstrap shortcut —
+**never** take shortcuts in architecture, protocols, types, soundness, or long-term design
+(`sota-first` still governs 100% of code).
 
 See [docs/contributing.md](../../../docs/contributing.md).
 
