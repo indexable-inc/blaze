@@ -57,7 +57,7 @@ use blaze_code::eh::{
     CFA_OFFSET, CFA_OFFSET_EXTENDED, CODE_ALIGN, DATA_ALIGN, OMIT,
 };
 use blaze_code::record::Symbol;
-use blaze_code::unwind::{self, Action, Frame, Unwind, reg};
+use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, Unwind, reg};
 use blaze_own::{AVec, Alloc, Vec};
 
 use blaze_native::image::{Image, Region as NativeRegion};
@@ -283,6 +283,7 @@ fn cie(f: &mut AVec<'_, u8>, platform: Platform, personality: Option<u64>, patch
 /// Computes the exact byte end of [`tables`] without allocating or writing `eh_frame`,
 /// `except_tab`, `patches`, `unwind_info`, or `eh_frame_hdr` (eliminating double EH table
 /// construction on every export while preserving byte-exact [`eh_room`] bounds).
+#[cfg(test)]
 fn measure_tables(
     covered: &[Covered<'_>],
     personality_at: Option<u64>,
@@ -996,6 +997,7 @@ fn write_unwind_info_par<R: ExportRunner>(
 
 /// The tables for `covered` (sorted by address), the personality routine at `personality_at`,
 /// the first table at `at` ([`TABLES_ALIGN`]-aligned).
+#[cfg(test)]
 fn tables<'a>(
     covered: &[Covered<'_>],
     personality_at: Option<u64>,
@@ -1164,6 +1166,7 @@ fn encoding(c: &Covered<'_>, given: Given) -> Result<u32, ExportError> {
 /// two needs no entry of its own), then the native image's rows moved by its `shift`, their
 /// DWARF-mode offsets moved by where its FDEs sit in the one eh_frame (`native_at`), their
 /// personalities (GOT cells) and LSDAs by `shift`.
+#[cfg(test)]
 fn write_unwind_info(
     covered: &[Covered<'_>],
     given: &[Given],
@@ -1259,14 +1262,33 @@ fn write_eh_frame_hdr(
     Ok(())
 }
 
-/// The unwind rows of `symbol`'s record, found in `functions` through `by_symbol` (their
-/// indices sorted by symbol), every row checked by blaze-code's reader.
-fn read_rows<'r>(functions: &[Member<'r>], by_symbol: &[u32], symbol: Symbol) -> Result<Unwind<'r>, ExportError> {
-    let Ok(k) = by_symbol.binary_search_by(|&i| functions[i as usize].symbol.cmp(&symbol)) else {
-        return Err(ExportError::EhNoRecord { symbol });
-    };
-    let record = functions[by_symbol[k] as usize].record;
-    unwind::read(record).map_err(|error| ExportError::UnwindRows { symbol, error })
+/// Flattens every member's `bzcode10` unwind rows into one contiguous slice plus per-member
+/// start offsets (`offsets.len() == members.len() + 1`), enabling lock-free parallel
+/// [`unwind::of_rows`] construction with zero per-worker allocation.
+fn collect_unwind_rows<'a>(members: &[Member<'_>], alloc: Alloc<'a>) -> (AVec<'a, UnwindRow>, AVec<'a, usize>) {
+    let mut total = 0usize;
+    for m in members {
+        total = total.saturating_add(m.record.unwind_rows());
+    }
+    let mut rows: AVec<'a, UnwindRow> = Vec::with_capacity_in(total, alloc);
+    let mut offsets: AVec<'a, usize> = Vec::with_capacity_in(members.len().saturating_add(1), alloc);
+    offsets.push(0);
+    for m in members {
+        let r = m.record;
+        for k in 0..r.unwind_rows() {
+            rows.push(r.unwind_row(k));
+        }
+        offsets.push(rows.len());
+    }
+    (rows, offsets)
+}
+
+/// Validates and builds one member's [`Unwind`] from its `bzcode10` frame and materialized rows.
+fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow]) -> Result<Unwind<'r>, ExportError> {
+    let code_len = u32::try_from(m.record.code().len())
+        .map_err(|_| ExportError::TooLarge { what: "a function's code length", len: u64::MAX })?;
+    unwind::of_rows(m.record.unwind_frame(), rows, code_len)
+        .map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })
 }
 
 /// The bytes the tables of `functions` take at most, measured before layout: every function's
@@ -1294,7 +1316,7 @@ pub fn eh_room_with<'a>(functions: &[Member<'_>], personality: Option<Symbol>, p
     eh_room_with_par(functions, personality, platform, natives, alloc, &SequentialExportRunner)
 }
 
-/// Parallel [`eh_room_with`]: runs per-member `unwind::read`, zero-allocation LSDA/FDE length
+/// Parallel [`eh_room_with`]: runs per-member `unwind::of_rows`, zero-allocation LSDA/FDE length
 /// computation, and Mach-O `__unwind_info` row construction across `runner`, folded in exact
 /// member order for bit-for-bit identical room bounds regardless of worker count (Rule 25).
 pub fn eh_room_with_par<'a, R: ExportRunner>(
@@ -1306,36 +1328,39 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<u64, ExportError> {
     let n = functions.len();
+    let (rows_buf, row_offsets) = collect_unwind_rows(functions, alloc);
+    let rows_slice = rows_buf.as_slice();
+    let offsets_slice = row_offsets.as_slice();
     let mut raw_meta: AVec<'_, Option<Result<RoomMemberMeta, ExportError>>> = Vec::with_capacity_in(n, alloc);
     raw_meta.resize(n, None);
     runner.for_each_chunk_mut(raw_meta.as_mut_slice(), 256, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
-            let Some(f) = functions.get(start + i) else {
+            let idx = start + i;
+            let Some(f) = functions.get(idx) else {
                 continue;
             };
-            *slot = Some(
-                unwind::read(f.record)
-                    .map(|unwind| {
-                        let frame = unwind.frame();
-                        let lands = frame.is_some() && unwind.lands();
-                        let lsda_len = if lands {
-                            u32::try_from(lsda_table_len(&unwind)).unwrap_or(u32::MAX)
-                        } else {
-                            0
-                        };
-                        let fde_len = match frame {
-                            Some(fr) if platform != Platform::MacosArm64 || lands => {
-                                let aug_len = if lands { 5usize } else { 1usize };
-                                let raw = 16usize + aug_len + frame_program_len(fr);
-                                let aligned = (raw + 7) & !7;
-                                u32::try_from(aligned).unwrap_or(u32::MAX)
-                            }
-                            _ => 0,
-                        };
-                        RoomMemberMeta { code_len: unwind.code_len(), frame, lands, lsda_len, fde_len }
-                    })
-                    .map_err(|error| ExportError::UnwindRows { symbol: f.symbol, error }),
-            );
+            let from = offsets_slice.get(idx).copied().unwrap_or(0);
+            let to = offsets_slice.get(idx + 1).copied().unwrap_or(from);
+            let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
+            *slot = Some(member_unwind(f, fn_rows).map(|unwind| {
+                let frame = unwind.frame();
+                let lands = frame.is_some() && unwind.lands();
+                let lsda_len = if lands {
+                    u32::try_from(lsda_table_len(&unwind)).unwrap_or(u32::MAX)
+                } else {
+                    0
+                };
+                let fde_len = match frame {
+                    Some(fr) if platform != Platform::MacosArm64 || lands => {
+                        let aug_len = if lands { 5usize } else { 1usize };
+                        let raw = 16usize + aug_len + frame_program_len(fr);
+                        let aligned = (raw + 7) & !7;
+                        u32::try_from(aligned).unwrap_or(u32::MAX)
+                    }
+                    _ => 0,
+                };
+                RoomMemberMeta { code_len: unwind.code_len(), frame, lands, lsda_len, fde_len }
+            }));
         }
     });
 
@@ -1551,9 +1576,9 @@ pub fn eh_sections_with<'a>(
     eh_sections_with_par(laid, functions, personality, platform, outside, alloc, &SequentialExportRunner)
 }
 
-/// Parallel [`eh_sections_with`]: runs per-function `unwind::read`, LSDA encoding, FDE encoding,
-/// and compact-unwind row building across `runner`, producing byte-for-byte identical sections
-/// regardless of worker count (Rule 25).
+/// Parallel [`eh_sections_with`]: runs per-function `unwind::of_rows`, LSDA encoding, FDE
+/// encoding, and compact-unwind row building across `runner`, producing byte-for-byte identical
+/// sections regardless of worker count (Rule 25).
 pub fn eh_sections_with_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     functions: &[Member<'_>],
@@ -1579,6 +1604,9 @@ pub fn eh_sections_with_par<'a, R: ExportRunner>(
             }
         }
     };
+    let (rows_buf, row_offsets) = collect_unwind_rows(functions, alloc);
+    let rows_slice = rows_buf.as_slice();
+    let offsets_slice = row_offsets.as_slice();
     let mut active_placed: AVec<'_, usize> = Vec::with_capacity_in(laid.placed.len(), alloc);
     for (idx, p) in laid.placed.iter().enumerate() {
         if !p.folded {
@@ -1601,9 +1629,12 @@ pub fn eh_sections_with_par<'a, R: ExportRunner>(
                     .and_then(|&v| usize::try_from(v).ok())
                     .unwrap_or(usize::MAX);
                 *slot = Some(match functions.get(m_idx) {
-                    Some(func) => unwind::read(func.record)
-                        .map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
-                        .map_err(|error| ExportError::UnwindRows { symbol: p.symbol, error }),
+                    Some(func) => {
+                        let from = offsets_slice.get(m_idx).copied().unwrap_or(0);
+                        let to = offsets_slice.get(m_idx + 1).copied().unwrap_or(from);
+                        let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
+                        member_unwind(func, fn_rows).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
+                    }
                     None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
                 });
             }
@@ -1626,10 +1657,25 @@ pub fn eh_sections_with_par<'a, R: ExportRunner>(
             for (i, slot) in chunk.iter_mut().enumerate() {
                 let Some(&p_idx) = active_slice.get(start + i) else { continue };
                 let Some(p) = placed_slice.get(p_idx) else { continue };
-                *slot = Some(
-                    read_rows(functions, by_sym_slice, p.symbol)
-                        .map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind }),
-                );
+                let res = match by_sym_slice.binary_search_by(|&m_i| {
+                    let sym = usize::try_from(m_i).ok().and_then(|u| functions.get(u)).map(|m| m.symbol);
+                    sym.cmp(&Some(p.symbol))
+                }) {
+                    Ok(k) => {
+                        let m_idx = by_sym_slice.get(k).and_then(|&v| usize::try_from(v).ok()).unwrap_or(usize::MAX);
+                        match functions.get(m_idx) {
+                            Some(func) => {
+                                let from = offsets_slice.get(m_idx).copied().unwrap_or(0);
+                                let to = offsets_slice.get(m_idx + 1).copied().unwrap_or(from);
+                                let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
+                                member_unwind(func, fn_rows).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
+                            }
+                            None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
+                        }
+                    }
+                    Err(_) => Err(ExportError::EhNoRecord { symbol: p.symbol }),
+                };
+                *slot = Some(res);
             }
         });
     }
@@ -1646,59 +1692,6 @@ pub fn eh_sections_with_par<'a, R: ExportRunner>(
     within_room(laid, tables_par(&covered, personality_at, at, platform, outside, alloc, runner)?)
 }
 
-/// [`eh_room`] over rows already made one `Unwind` each (`(symbol, rows)`, each symbol once, in
-/// any order): what export at the optimized tier (optimized.rs) hands in, from `bzcode02` rows by
-/// blaze-code's `unwind::of_rows`. The same measure as [`eh_room`].
-pub fn eh_room_rows<'a>(functions: &[(Symbol, Unwind<'_>)], personality: Option<Symbol>, platform: Platform, alloc: Alloc<'a>) -> Result<u64, ExportError> {
-    let mut covered: AVec<'_, Covered<'_>> = Vec::with_capacity_in(functions.len(), alloc);
-    let mut at = 0u64;
-    for &(symbol, unwind) in functions {
-        at = up(at, 16);
-        covered.push(Covered { symbol, at, unwind });
-        at += u64::from(unwind.code_len());
-    }
-    let base = up(at, TABLES_ALIGN);
-    let personality_at = personality.map(|_| 0);
-    let measured_end = measure_tables(&covered, personality_at, base, platform, None, alloc)?;
-    Ok(measured_end - base + ROOM_SLACK)
-}
-
-/// [`eh_sections`] over rows already made one `Unwind` each (`(symbol, rows)`, each symbol once,
-/// in any order; [`eh_room_rows`] measured their room). The same tables as [`eh_sections`].
-pub fn eh_sections_rows<'a>(
-    laid: &Laid<'_, '_>,
-    functions: &[(Symbol, Unwind<'_>)],
-    personality: Option<Symbol>,
-    platform: Platform,
-    alloc: Alloc<'a>,
-) -> Result<EhSections<'a>, ExportError> {
-    let personality_at = match personality {
-        None => None,
-        Some(routine) => match laid.placed.iter().find(|p| p.symbol == routine) {
-            Some(p) => Some(p.at),
-            None => return Err(ExportError::PersonalityNotPlaced { personality: routine }),
-        },
-    };
-    let mut by_symbol: AVec<'_, u32> = Vec::with_capacity_in(functions.len(), alloc);
-    for i in 0..functions.len() as u32 {
-        by_symbol.push(i);
-    }
-    by_symbol.sort_unstable_by(|&a, &b| functions[a as usize].0.cmp(&functions[b as usize].0));
-    let mut covered: AVec<'_, Covered<'_>> = Vec::with_capacity_in(laid.placed.len(), alloc);
-    for p in laid.placed.iter() {
-        if p.folded {
-            continue;
-        }
-        let Ok(k) = by_symbol.binary_search_by(|&i| functions[i as usize].0.cmp(&p.symbol)) else {
-            return Err(ExportError::EhNoRecord { symbol: p.symbol });
-        };
-        covered.push(Covered { symbol: p.symbol, at: p.at, unwind: functions[by_symbol[k] as usize].1 });
-    }
-    covered.sort_unstable_by_key(|c| c.at);
-    let at = up(laid.text_end(), TABLES_ALIGN);
-    within_room(laid, tables(&covered, personality_at, at, platform, None, alloc)?)
-}
-
 #[cfg(test)]
 #[path = "eh_out_tests.rs"]
 mod tests;
@@ -1708,6 +1701,7 @@ mod par_tests {
     use super::*;
     use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Target};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
+    use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
     use crate::input::Tier;
     use crate::layout::lay_out;
     use core::fmt::Write as _;
@@ -1715,7 +1709,28 @@ mod par_tests {
     use blaze_own::AString;
 
     use crate::tests::ThreadExportRunner;
-    use crate::{elf, macho};
+    use crate::{elf, macho, v1_to_v2};
+
+    struct TestDeclares;
+    impl Declares for TestDeclares {
+        fn declared(&self, t: Target) -> Option<Declare<'_>> {
+            match t.space {
+                Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+                Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+                Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+                Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+                Space::Outside | Space::WeakOutside => None,
+            }
+        }
+    }
+
+    fn encode_v2<'a>(r: CodeRecord<'a>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        let mut v1 = Vec::new_in(alloc);
+        r.seal().unwrap().encode(&mut v1);
+        let mut v2 = Vec::new_in(alloc);
+        v1_to_v2(CodeView::read(&v1).unwrap(), &TestDeclares, &mut v2, alloc).unwrap();
+        v2
+    }
 
     #[test]
     fn eh_sections_with_par_is_byte_identical_to_serial_tables_across_platforms_and_workers() {
@@ -1728,9 +1743,7 @@ mod par_tests {
         {
             let mut r = CodeRecord::new_in(alloc);
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
-            records.push((personality_sym, enc));
+            records.push((personality_sym, encode_v2(r, alloc)));
         }
         // Mix of plain frames, x-pair + d-pair frames, Cleanup / Catch / Terminate landing pads, and no-frame fns.
         let num_fns = 128usize;
@@ -1790,14 +1803,12 @@ mod par_tests {
                     // No frame description
                 }
             }
-            let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
-            records.push((sym, enc));
+            records.push((sym, encode_v2(r, alloc)));
         }
 
         let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(records.len(), alloc);
         for (sym, bytes) in records.iter() {
-            members.push(Member { symbol: *sym, record: CodeView::read(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
+            members.push(Member { symbol: *sym, record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
         }
 
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
@@ -1811,10 +1822,12 @@ mod par_tests {
 
             // Reference output directly from serial `tables(...)`.
             let personality_at = laid.placed.iter().find(|p| p.symbol == personality_sym).map(|p| p.at);
+            let (rows_buf, row_offsets) = collect_unwind_rows(&members, alloc);
             let mut covered: AVec<'_, Covered<'_>> = Vec::new_in(alloc);
             for (p, &m_idx) in laid.placed.iter().zip(laid.placed_member.iter()) {
                 if !p.folded {
-                    let unwind = unwind::read(members[m_idx as usize].record).unwrap();
+                    let idx = usize::try_from(m_idx).unwrap();
+                    let unwind = member_unwind(&members[idx], &rows_buf[row_offsets[idx]..row_offsets[idx + 1]]).unwrap();
                     covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
                 }
             }
@@ -1902,9 +1915,7 @@ mod par_tests {
         {
             let mut r = CodeRecord::new_in(alloc);
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
-            records.push((personality_sym, enc));
+            records.push((personality_sym, encode_v2(r, alloc)));
         }
         let num_fns = 160usize;
         let mut name_buf = AString::new_in(alloc);
@@ -1929,7 +1940,7 @@ mod par_tests {
             match idx % 5 {
                 0 => {
                     let frame = Frame { x_pairs: 0b00101, d_pairs: 0b0011 };
-                    unwind::fill(&mut r, frame, &[UnwindRow { start: 12, len: 12, landing: 68, action: Action::Cleanup }]).unwrap();
+                    unwind::fill(&mut r, frame, &[UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup }]).unwrap();
                 }
                 1 => {
                     let frame = Frame { x_pairs: 0b11111, d_pairs: 0b1111 };
@@ -1937,36 +1948,35 @@ mod par_tests {
                         &mut r,
                         frame,
                         &[
-                            UnwindRow { start: 12, len: 8, landing: 68, action: Action::Catch },
-                            UnwindRow { start: 20, len: 4, landing: 68, action: Action::Terminate },
+                            UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch },
+                            UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate },
                         ],
                     )
                     .unwrap();
                 }
                 2 => {
-                    unwind::fill(&mut r, Frame::PLAIN, &[UnwindRow { start: 12, len: 12, landing: 68, action: Action::Terminate }]).unwrap();
+                    unwind::fill(&mut r, Frame::PLAIN, &[UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate }]).unwrap();
                 }
                 3 => {
                     unwind::fill(&mut r, Frame { x_pairs: 0b00011, d_pairs: 0 }, &[]).unwrap();
                 }
                 _ => {}
             }
-            let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
-            records.push((sym, enc));
+            records.push((sym, encode_v2(r, alloc)));
         }
 
         let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(records.len(), alloc);
         for (sym, bytes) in records.iter() {
-            members.push(Member { symbol: *sym, record: CodeView::read(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
+            members.push(Member { symbol: *sym, record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
         }
 
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
             // Exact serial `measure_tables` oracle.
+            let (rows_buf, row_offsets) = collect_unwind_rows(&members, alloc);
             let mut covered: AVec<'_, Covered<'_>> = Vec::with_capacity_in(members.len(), alloc);
             let mut at = 0u64;
-            for f in members.iter() {
-                let unwind = unwind::read(f.record).unwrap();
+            for (idx, f) in members.iter().enumerate() {
+                let unwind = member_unwind(f, &rows_buf[row_offsets[idx]..row_offsets[idx + 1]]).unwrap();
                 at = up(at, 16);
                 covered.push(Covered { symbol: f.symbol, at, unwind });
                 at += u64::from(unwind.code_len());
