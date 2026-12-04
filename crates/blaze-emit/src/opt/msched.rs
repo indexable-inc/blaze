@@ -446,7 +446,7 @@ impl InstInfo {
             AddrMode::BaseOff { base, .. } => {
                 self.add_use(base);
             }
-            AddrMode::ScaledIdx { base, idx, .. } => {
+            AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
                 self.add_use(base);
                 self.add_use(idx);
             }
@@ -635,7 +635,7 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             info.lat = fp_lat;
         }
         MOp::VecAlu { op: vec_op, dst, rn, rm, .. } => {
-            if !matches!(vec_op, VecAluOp::Zero) {
+            if !matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
                 info.add_use(rn);
             }
             if let Some(m) = rm {
@@ -650,6 +650,10 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
                     | VecAluOp::Mls
                     | VecAluOp::Fmla
                     | VecAluOp::Fmls
+                    | VecAluOp::InsGpr { .. }
+                    | VecAluOp::InsElem0 { .. }
+                    | VecAluOp::Sdot
+                    | VecAluOp::Udot
             ) {
                 info.add_use(dst);
             }
@@ -663,6 +667,10 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
                     | VecAluOp::Fmul
                     | VecAluOp::Fmla
                     | VecAluOp::Fmls
+                    | VecAluOp::Sdot
+                    | VecAluOp::Udot
+                    | VecAluOp::Umull2d
+                    | VecAluOp::Umull2_2d
             ) {
                 fp_lat.saturating_add(1)
             } else {
@@ -682,7 +690,53 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             info.add_use(base);
             info.mem = MemKind::Load;
         }
+        MOp::Crc32 { dst, rn, rm, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            info.pipe = ExecPipe::Alu;
+            info.lat = 2;
+        }
+        MOp::Ldar { dst, base, .. } | MOp::Ldxr { dst, base, .. } => {
+            info.add_def(dst);
+            info.add_use(base);
+            info.pipe = ExecPipe::LdSt;
+            info.mem = MemKind::Barrier;
+            info.lat = 4;
+        }
+        MOp::Stlr { src, base, .. } => {
+            info.add_use(src);
+            info.add_use(base);
+            info.pipe = ExecPipe::LdSt;
+            info.mem = MemKind::Barrier;
+        }
+        MOp::LseRmw { dst, val, base, .. } => {
+            info.add_def(dst);
+            info.add_use(val);
+            info.add_use(base);
+            info.pipe = ExecPipe::LdSt;
+            info.mem = MemKind::Barrier;
+            info.lat = 5;
+        }
+        MOp::LseCas { dst_expected, new_val, base, .. } => {
+            info.add_use(dst_expected);
+            info.add_use(new_val);
+            info.add_use(base);
+            info.add_def(dst_expected);
+            info.pipe = ExecPipe::LdSt;
+            info.mem = MemKind::Barrier;
+            info.lat = 5;
+        }
+        MOp::Stxr { status, src, base, .. } => {
+            info.add_use(src);
+            info.add_use(base);
+            info.add_def(status);
+            info.pipe = ExecPipe::LdSt;
+            info.mem = MemKind::Barrier;
+            info.lat = 4;
+        }
         MOp::Bl
+        | MOp::BExt
         | MOp::B { .. }
         | MOp::BCond { .. }
         | MOp::Ret
@@ -724,6 +778,7 @@ fn is_sched_barrier(func: &MFunc<'_>, idx: usize) -> bool {
     if matches!(
         *op,
         MOp::Bl
+            | MOp::BExt
             | MOp::Blr { .. }
             | MOp::ParallelCopy { .. }
             | MOp::RawWord { is_mem_barrier: true, .. }
@@ -843,10 +898,12 @@ fn mem_base_vreg(op: &MOp) -> Option<u32> {
         MOp::Ldr { addr, .. } | MOp::Str { addr, .. } => match addr {
             AddrMode::BaseOff { base: MReg::V(b), .. }
             | AddrMode::ScaledIdx { base: MReg::V(b), .. }
+            | AddrMode::UxtwIdx { base: MReg::V(b), .. }
             | AddrMode::PostIdx { base: MReg::V(b), .. }
             | AddrMode::PreIdx { base: MReg::V(b), .. } => Some(b.0),
             AddrMode::BaseOff { .. }
             | AddrMode::ScaledIdx { .. }
+            | AddrMode::UxtwIdx { .. }
             | AddrMode::PostIdx { .. }
             | AddrMode::PreIdx { .. } => None,
         },

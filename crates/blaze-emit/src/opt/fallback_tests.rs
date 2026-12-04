@@ -227,13 +227,13 @@ fn neither_selector_covers_routes_to_reference_naming_the_reason() {
     let control = made(&add(heap.alloc()), &NoNames, opts, Plant::None, heap.alloc()).expect("control: the add emits");
     assert_eq!(control, RecordTier::Opt(SelectorChoice::Misel), "control: misel covers the add");
     let func = copysign(heap.alloc());
-    for plant in [Plant::None, Plant::SelectorFails(Selector::Isel)] {
+    for plant in [Plant::None, Plant::SelectorFails(Selector::Misel)] {
         let tier = made(&func, &NoNames, opts, plant, heap.alloc()).expect("fcopysign goes to the Reference record form");
         let RecordTier::Reference(route @ ReferenceRoute::NotCovered(NotCovered { inst, op, what, misel_refused })) = tier else {
             panic!("expected the NotCovered route ({plant:?}), got {tier:?}");
         };
-        assert_eq!((inst, op, what), (Some(2), Some(Op::Fcopysign), "fcopysign"), "isel's refusal, op named ({plant:?})");
-        assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Optimizer, .. }), "misel refused first: {misel_refused:?}");
+        assert_eq!((inst, op, what), (Some(2), Some(Op::Fcopysign), "fcopysign"), "misel's refusal, op named ({plant:?})");
+        assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Optimizer, .. }), "misel refused: {misel_refused:?}");
         assert_eq!(route.reason(), "fcopysign", "the reason a build counts per function");
     }
 }
@@ -271,25 +271,24 @@ impl Names for ByC {
     }
 }
 
-/// A C-variadic call is covered (`Covers::Yes`): `misel` refuses its signature, `isel` places
-/// its `...` values (pass/variadic.rs `place_of`), and the opt pipeline makes it through
-/// `isel`. Planted control: once covered, a failure of the chosen selector is the error
-/// (`EmitError::Selector` naming `isel`), never the Reference record form.
+/// A C-variadic call is covered (`Covers::Yes`) directly by `misel`: `misel` places its `...`
+/// values (`pass/variadic.rs::place_of`). Planted control: once covered, a failure of `misel`
+/// is the error (`EmitError::Selector` naming `misel`), never the Reference record form.
 #[test]
-fn variadic_call_is_covered_by_isel_and_its_refusal_after_yes_is_an_error() {
+fn variadic_call_is_covered_by_misel_and_its_refusal_after_yes_is_an_error() {
     let heap = blaze_own::testing::heap();
     let func = calls_variadic(heap.alloc());
     for opts in [OptRecordAbiOpts::for_machine_fast(MAC_ARM64), OptRecordAbiOpts::for_machine(MAC_ARM64)] {
-        let tier = made(&func, &ByC, opts, Plant::None, heap.alloc()).expect("isel covers a C-variadic call");
+        let tier = made(&func, &ByC, opts, Plant::None, heap.alloc()).expect("misel covers a C-variadic call");
         assert!(
-            matches!(tier, RecordTier::Opt(SelectorChoice::Isel { misel_refused: TierError::Refused { what: "variadic signature", .. } })),
-            "expected isel chosen after misel refused the variadic signature, got {tier:?}"
+            matches!(tier, RecordTier::Opt(SelectorChoice::Misel)),
+            "expected misel chosen for variadic call, got {tier:?}"
         );
-        let err = made(&func, &ByC, opts, Plant::SelectorFails(Selector::Isel), heap.alloc())
-            .expect_err("a failing isel after Covers::Yes must fail the emit");
+        let err = made(&func, &ByC, opts, Plant::SelectorFails(Selector::Misel), heap.alloc())
+            .expect_err("a failing misel after Covers::Yes must fail the emit");
         assert!(
-            matches!(err, RecordEmitError::Emit(EmitError::Selector { selector: Selector::Isel, .. })),
-            "expected EmitError::Selector naming isel, got {err:?}"
+            matches!(err, RecordEmitError::Emit(EmitError::Selector { selector: Selector::Misel, .. })),
+            "expected EmitError::Selector naming misel, got {err:?}"
         );
     }
 }
