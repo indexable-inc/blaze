@@ -1946,13 +1946,16 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
-            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), and the
-            // rest are refused here ([`Linkage::carried`]).
+            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs),
+            // `compiler_builtins`'s `#[linkage = "weak"]` intrinsic wrappers are carried (bound
+            // internally by `export_shim` / `builtins_shim` with strong definitions winning), and
+            // the rest are refused here ([`Linkage::carried`]).
             "linkage" => {
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                match linkage_of(a.meta, t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                match parse_linkage(a.meta, t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
                     Linkage::ExternWeak => out.extern_weak = true,
                     Linkage::External => {}
+                    Linkage::Weak if super::builtins_shim::is_compiler_builtins_crate(names, krate) => {}
                     other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),
                 }
             }

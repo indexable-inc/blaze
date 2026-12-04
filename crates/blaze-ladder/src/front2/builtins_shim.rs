@@ -45,6 +45,11 @@ use crate::symbols::{SymbolError, encode_instance, fn_symbol_of_name};
 /// The crate whose exports the routines are.
 pub const CRATE: &str = "compiler_builtins";
 
+/// Whether `krate` is the program's `compiler_builtins` crate (root module path `"compiler_builtins"`).
+pub(crate) fn is_compiler_builtins_crate<'n, S: NamesSource<'n>>(names: S, krate: usize) -> bool {
+    names.root_module(krate).and_then(|m| names.module_path(m)) == Some(CRATE)
+}
+
 const COUNT: usize = SoftFloat::ALL.len();
 
 /// What [`find`] found for one routine.
@@ -159,7 +164,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
             Some(false) => {}
             None => return all(Found::Unanswered),
         }
-        if names.root_module(k).and_then(|m| names.module_path(m)) != Some(CRATE) {
+        if !is_compiler_builtins_crate(names, k) {
             continue;
         }
         if krate.replace(k).is_some() {
