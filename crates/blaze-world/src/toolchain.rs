@@ -26,9 +26,9 @@ const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];
 /// - line 13 `cargo:rustc-cfg=netbsd10`: `target_os == "netbsd"` and `RUSTC_STD_NETBSD10` set;
 ///   neither target.
 /// - line 76 `cargo:rustc-cfg=restricted_std`: a `target_os` outside the list at lines 20..33
-///   (which holds "linux", line 20, and "macos", line 28); neither target.
-/// - line 80 `cargo:rustc-cfg=backtrace_in_libstd`: always; both targets (the rows below).
-/// - line 82 `cargo:rustc-env=STD_ENV_ARCH=<CARGO_CFG_TARGET_ARCH>`: always, `aarch64` on both.
+///   (which holds "linux", line 20, "macos", line 28, and "windows", line 33); none of these targets.
+/// - line 80 `cargo:rustc-cfg=backtrace_in_libstd`: always; every target below.
+/// - line 82 `cargo:rustc-env=STD_ENV_ARCH=<CARGO_CFG_TARGET_ARCH>`: always, matching target_arch.
 ///   NOT CARRIED, and std reads it: `pub const ARCH: &str = env!("STD_ENV_ARCH");`
 ///   (library/std/src/env.rs:1112, `std::env::consts::ARCH`). A toolchain crate's environment
 ///   (list.rs, `EnvFacts { package: None, script: None, .. }`) holds no such pair, so
@@ -48,6 +48,8 @@ const STD_SCRIPT_CFG: &[(&str, &[&str])] = &[
     ("x86_64-unknown-linux-gnu", &["backtrace_in_libstd"]),
     // build.rs:33 (`target_os == "windows"` is non-restricted) + build.rs:80 (`backtrace_in_libstd`).
     ("x86_64-pc-windows-msvc", &["backtrace_in_libstd"]),
+    // build.rs:33 + build.rs:80
+    ("x86_64-pc-windows-gnu", &["backtrace_in_libstd"]),
     // build.rs:33 + build.rs:80
     ("aarch64-pc-windows-msvc", &["backtrace_in_libstd"]),
 ];
@@ -403,9 +405,10 @@ mod std_script_cfg_tests {
     use super::std_script_cfg;
 
     #[test]
-    fn windows_msvc_targets_have_std_script_cfg() {
-        assert_eq!(std_script_cfg("x86_64-pc-windows-msvc").expect("x86_64 windows"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("aarch64-pc-windows-msvc").expect("aarch64 windows"), &["backtrace_in_libstd"]);
+    fn windows_targets_have_std_script_cfg() {
+        assert_eq!(std_script_cfg("x86_64-pc-windows-msvc").expect("x86_64 windows msvc"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("x86_64-pc-windows-gnu").expect("x86_64 windows gnu"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("aarch64-pc-windows-msvc").expect("aarch64 windows msvc"), &["backtrace_in_libstd"]);
         assert_eq!(std_script_cfg("x86_64-unknown-linux-gnu").expect("x86_64 linux"), &["backtrace_in_libstd"]);
         assert!(std_script_cfg("wasm32-unknown-unknown").is_err());
     }

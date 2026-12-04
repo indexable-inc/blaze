@@ -131,11 +131,11 @@ case "$os" in
         esac
         ;;
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
-        fail "use PowerShell to install the experimental Windows v0.2 build of blaze:" \
+        fail "use PowerShell to install blaze on Windows:" \
             "irm https://ix.dev/blaze/install.ps1 | iex
-(Track experimental Windows support: https://github.com/$REPO/issues/1389 or https://discord.gg/KWnzdyJpZ3)"
+(Windows x86-64 and ARM64 tracking: https://github.com/$REPO/issues/1389 or https://discord.gg/KWnzdyJpZ3)"
         ;;
-    *) fail "blaze has no build for $os yet." "It runs on macOS with Apple silicon and on Linux (x86-64, ARM64)." ;;
+    *) fail "blaze has no build for $os yet." "It runs on macOS (Apple silicon), Linux (x86-64, ARM64), and Windows (x86-64, ARM64 via install.ps1)." ;;
 esac
 
 # ---------------------------------------------------------------------------------------------

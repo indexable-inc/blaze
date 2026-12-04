@@ -16,6 +16,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [install.md](install.md): Installing blaze: the install script, the release channels and what gets installed.
 - [macos.md](macos.md): Which macOS interfaces blaze uses where a private, undocumented or Apple-only call beats the portable one (rule macos-private-apis), what each buys, its risk, and what is still to measure.
 - [no-rustc.md](no-rustc.md): The no-rustc rule, what counts as running rustc, the end state, and the live list of the places that still name rustc or cargo.
+- [philosophy.md](philosophy.md): Blaze's 2040 philosophy: LLM-first strict explicit language and bstd, zero-LCD hardware-floor native primitives, self-hosted content-addressed formal verification, Code DB as source of truth, and universal sandboxed SFI/hypervisor execution and direct-style actors.
 - [release.md](release.md): Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
 - [terminal.md](terminal.md): What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).

@@ -188,9 +188,10 @@ async function build() {
 	await buildGraphPage(dist);
 	// The live explore page, at <base>/explore, standalone (site/explore/).
 	await buildExplorePage(dist);
-	// The installer, at <base>/install.sh, from site/; the worker also answers <base>/ with it for curl
-	// (`curl -fsSL https://ix.dev/blaze | sh`).
+	// The installers, at <base>/install.sh and <base>/install.ps1, from site/; the worker also
+	// answers <base>/ with install.sh for curl (`curl -fsSL https://ix.dev/blaze | sh`).
 	cpSync(path.join(root, 'install.sh'), path.join(dist, 'install.sh'));
+	cpSync(path.join(root, 'install.ps1'), path.join(dist, 'install.ps1'));
 
 	write(path.join(gen, 'site.cbor'), snap);
 	const at = served(tree);
