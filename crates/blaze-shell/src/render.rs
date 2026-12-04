@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use blaze_ui::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
@@ -309,111 +309,120 @@ impl Renderer {
     }
 
     pub fn draw(&self, layer: &CAMetalLayer, frame: &FrameDraw<'_>) {
-        let Some(drawable) = layer.nextDrawable() else {
-            return;
-        };
-        let rpd = MTLRenderPassDescriptor::new();
-        // SAFETY: color attachment 0 always exists on a freshly allocated descriptor.
-        let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-        att.setTexture(Some(&drawable.texture()));
-        att.setLoadAction(MTLLoadAction::Clear);
-        att.setStoreAction(MTLStoreAction::Store);
-        // The window is see-through: what the scene leaves undrawn (the sidebar's backdrop and
-        // the margin around the content card) stays transparent so the blur behind shows. The
-        // blend writes premultiplied alpha, which CoreAnimation composites as-is.
-        att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-        let Some(cb) = self.queue.commandBuffer() else {
-            return;
-        };
-        let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
-            return;
-        };
-        self.encode_frame(&enc, frame);
-        enc.endEncoding();
-        if layer.presentsWithTransaction() {
-            // Apple Metal / `den-native` synchronized resize protocol: commit, wait until
-            // scheduled, and present inside the active CoreAnimation transaction so the window
-            // border and reflowed pixels move atomically with zero stretching or black gaps.
-            cb.commit();
-            cb.waitUntilScheduled();
-            drawable.present();
-        } else {
-            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
-            cb.commit();
-        }
+        // Drain autoreleased `CAMetalDrawable` (which holds an `IOSurfaceSharedEvent` Mach port),
+        // `MTLCommandBuffer`, and render encoder on every frame so callers outside an AppKit
+        // runloop pool never accumulate drawables or exhaust macOS's 65,535 shared-event table.
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            let rpd = MTLRenderPassDescriptor::new();
+            // SAFETY: color attachment 0 always exists on a freshly allocated descriptor.
+            let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            att.setTexture(Some(&drawable.texture()));
+            att.setLoadAction(MTLLoadAction::Clear);
+            att.setStoreAction(MTLStoreAction::Store);
+            // The window is see-through: what the scene leaves undrawn (the sidebar's backdrop and
+            // the margin around the content card) stays transparent so the blur behind shows. The
+            // blend writes premultiplied alpha, which CoreAnimation composites as-is.
+            att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+            let Some(cb) = self.queue.commandBuffer() else {
+                return;
+            };
+            let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
+                return;
+            };
+            self.encode_frame(&enc, frame);
+            enc.endEncoding();
+            if layer.presentsWithTransaction() {
+                // Apple Metal / `den-native` synchronized resize protocol: commit, wait until
+                // scheduled, and present inside the active CoreAnimation transaction so the window
+                // border and reflowed pixels move atomically with zero stretching or black gaps.
+                cb.commit();
+                cb.waitUntilScheduled();
+                drawable.present();
+            } else {
+                cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+                cb.commit();
+            }
+        });
     }
 
     /// Render a frame directly into an offscreen CPU-readable Metal texture and return it
     /// encoded as PNG (deterministic, zero Screen Recording permissions required). Writing the
     /// file is the caller's: the renderer does no file IO.
     pub fn render_png(&self, width_px: usize, height_px: usize, frame: &FrameDraw<'_>) -> Result<Vec<u8>, RenderError> {
-        let w = width_px.max(1);
-        let h = height_px.max(1);
-        // SAFETY: valid 2D BGRA8Unorm descriptor of positive dimensions.
-        let td = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                PIXEL_FORMAT,
-                w,
-                h,
-                false,
-            )
-        };
-        td.setUsage(MTLTextureUsage::RenderTarget);
-        td.setResourceOptions(MTLResourceOptions::StorageModeShared);
-        let tex = self
-            .dev
-            .newTextureWithDescriptor(&td)
-            .ok_or(RenderError::OffscreenTarget { width: w, height: h })?;
+        // Drain autoreleased descriptor, command buffer, and render encoder even when called
+        // from headless threads or loops without an outer AppKit autorelease pool.
+        autoreleasepool(|_| {
+            let w = width_px.max(1);
+            let h = height_px.max(1);
+            // SAFETY: valid 2D BGRA8Unorm descriptor of positive dimensions.
+            let td = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    PIXEL_FORMAT,
+                    w,
+                    h,
+                    false,
+                )
+            };
+            td.setUsage(MTLTextureUsage::RenderTarget);
+            td.setResourceOptions(MTLResourceOptions::StorageModeShared);
+            let tex = self
+                .dev
+                .newTextureWithDescriptor(&td)
+                .ok_or(RenderError::OffscreenTarget { width: w, height: h })?;
 
-        let rpd = MTLRenderPassDescriptor::new();
-        // SAFETY: color attachment 0 always exists.
-        let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-        att.setTexture(Some(&tex));
-        att.setLoadAction(MTLLoadAction::Clear);
-        att.setStoreAction(MTLStoreAction::Store);
-        att.setClearColor(MTLClearColor {
-            red: f64::from(frame.clear[0]),
-            green: f64::from(frame.clear[1]),
-            blue: f64::from(frame.clear[2]),
-            alpha: 1.0,
-        });
+            let rpd = MTLRenderPassDescriptor::new();
+            // SAFETY: color attachment 0 always exists.
+            let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            att.setTexture(Some(&tex));
+            att.setLoadAction(MTLLoadAction::Clear);
+            att.setStoreAction(MTLStoreAction::Store);
+            att.setClearColor(MTLClearColor {
+                red: f64::from(frame.clear[0]),
+                green: f64::from(frame.clear[1]),
+                blue: f64::from(frame.clear[2]),
+                alpha: 1.0,
+            });
 
-        let cb = self
-            .queue
-            .commandBuffer()
-            .ok_or(RenderError::CommandBuffer)?;
-        let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(RenderError::RenderEncoder)?;
-        self.encode_frame(&enc, frame);
-        enc.endEncoding();
-        cb.commit();
-        cb.waitUntilCompleted();
+            let cb = self
+                .queue
+                .commandBuffer()
+                .ok_or(RenderError::CommandBuffer)?;
+            let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(RenderError::RenderEncoder)?;
+            self.encode_frame(&enc, frame);
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
 
-        let mut bgra = vec![0u8; w * h * 4];
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize { width: w, height: h, depth: 1 },
-        };
-        // SAFETY: `bgra` is `w * h * 4` bytes matching BGRA8Unorm, and `tex` uses
-        // `StorageModeShared` after `waitUntilCompleted()`.
-        unsafe {
-            tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::new(bgra.as_mut_ptr().cast()).expect("non-null"),
-                w * 4,
-                region,
-                0,
-            );
-        }
+            let mut bgra = vec![0u8; w * h * 4];
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: w, height: h, depth: 1 },
+            };
+            // SAFETY: `bgra` is `w * h * 4` bytes matching BGRA8Unorm, and `tex` uses
+            // `StorageModeShared` after `waitUntilCompleted()`.
+            unsafe {
+                tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::new(bgra.as_mut_ptr().cast()).expect("non-null"),
+                    w * 4,
+                    region,
+                    0,
+                );
+            }
 
-        // Convert BGRA8 -> RGBA8.
-        let mut rgba = vec![0u8; w * h * 4];
-        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 0xff;
-        }
+            // Convert BGRA8 -> RGBA8.
+            let mut rgba = vec![0u8; w * h * 4];
+            for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 0xff;
+            }
 
-        Ok(encode_png_rgba(w as u32, h as u32, &rgba))
+            Ok(encode_png_rgba(w as u32, h as u32, &rgba))
+        })
     }
 }
 

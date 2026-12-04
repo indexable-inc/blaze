@@ -2,6 +2,35 @@
 //! & glyph shaders + CoreText, driven by `blaze-sh`'s sans-IO structured pipeline engine,
 //! O(1) CoW session forks, `blaze-vt` PTY terminal blocks, and live Rust cells via `blaze run`.
 
+/// Runloop wait timeout for the custom macOS event loop.
+/// Hidden, minimized, or occluded windows never spin at `0.0` even while `dirty` is set, because
+/// painting is skipped until the window is shown again (`0.0` while hidden caused a 100%-CPU spin).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const fn event_poll_timeout_secs(dirty: bool, is_not_shown: bool) -> f64 {
+    if is_not_shown {
+        0.1
+    } else if dirty {
+        0.0
+    } else {
+        0.008
+    }
+}
+
+#[cfg(test)]
+mod event_loop_tests {
+    use super::event_poll_timeout_secs;
+
+    #[test]
+    fn dirty_hidden_window_does_not_busy_spin() {
+        // When the window is hidden, minimized, or occluded, painting is skipped so `dirty` stays
+        // true; returning `0.0` would spin `nextEventMatchingMask` at 100% CPU.
+        assert!(event_poll_timeout_secs(true, true) > 0.0);
+        assert!(event_poll_timeout_secs(false, true) > 0.0);
+        assert_eq!(event_poll_timeout_secs(true, false), 0.0);
+        assert!(event_poll_timeout_secs(false, false) > 0.0);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -100,8 +129,8 @@ mod macos_app {
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
         NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
-        NSPasteboard, NSPasteboardTypeString, NSResponder, NSView, NSWindow, NSWindowStyleMask,
-        NSWindowTitleVisibility,
+        NSPasteboard, NSPasteboardTypeString, NSResponder, NSView, NSWindow, NSWindowOcclusionState,
+        NSWindowStyleMask, NSWindowTitleVisibility,
     };
     use objc2_core_graphics::CGColor;
     use objc2_foundation::{
@@ -3347,14 +3376,17 @@ mod macos_app {
                 dirty = true;
             }
             let lights = chrome.traffic_lights_visible();
-            if traffic_lights_shown != Some(lights) {
-                set_traffic_lights_visible(&window, lights);
-                traffic_lights_shown = Some(lights);
-            }
             autoreleasepool(|_| {
+                if traffic_lights_shown != Some(lights) {
+                    set_traffic_lights_visible(&window, lights);
+                    traffic_lights_shown = Some(lights);
+                }
                 // SAFETY: `NSDefaultRunLoopMode` is a valid Foundation static string.
                 let mode = unsafe { NSDefaultRunLoopMode };
-                let until = NSDate::dateWithTimeIntervalSinceNow(if dirty { 0.0 } else { 0.008 });
+                let until = NSDate::dateWithTimeIntervalSinceNow(crate::event_poll_timeout_secs(
+                    dirty,
+                    was_hidden,
+                ));
                 let mut events: Vec<Retained<NSEvent>> = Vec::with_capacity(8);
                 {
                     let mut on_resize = |rev: ResizeEvent| {
@@ -6690,6 +6722,10 @@ mod macos_app {
                 });
             });
 
+            // Run the post-event update and render phase inside its own `autoreleasepool` so
+            // AppKit/Foundation temporaries (`window.setTitle`, `NSString`, `NSCursor`, Metal
+            // calls) drain every iteration instead of accumulating on the main thread's root pool.
+            let should_quit = autoreleasepool(|_| -> bool {
             // Distinguish user-closed window from `Cmd+H` (app hidden) or `Cmd+M` (minimized to Dock)
             // so hiding/minimizing keeps the shell alive and repaints cleanly on unhide.
             let is_hidden_or_min = app.isHidden() || window.isMiniaturized();
@@ -6700,9 +6736,15 @@ mod macos_app {
                         ap.pty.hangup();
                     }
                 }
-                break;
+                return true;
             }
-            if is_hidden_or_min {
+            // Occluded windows (another Space or fully covered) cannot be seen; skip drawing and
+            // background folder polling until macOS restores `Visible` so idle instances do not spin.
+            let is_occluded = !window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
+            let is_not_shown = is_hidden_or_min || is_occluded;
+            if is_not_shown {
                 was_hidden = true;
             } else if was_hidden {
                 was_hidden = false;
@@ -6784,8 +6826,9 @@ mod macos_app {
                 }
             }
             let cur_fp_rev = blaze_shell::sysmon_driver::folder_proc_revision();
-            if cur_fp_rev != last_folder_proc_rev
-                || last_folder_poll.elapsed() >= core::time::Duration::from_millis(1200)
+            if !is_not_shown
+                && (cur_fp_rev != last_folder_proc_rev
+                    || last_folder_poll.elapsed() >= core::time::Duration::from_millis(1200))
             {
                 last_folder_proc_rev = cur_fp_rev;
                 last_folder_poll = Instant::now();
@@ -7028,7 +7071,7 @@ mod macos_app {
                 dirty = true;
             }
             if has_animated_images
-                && !is_hidden_or_min
+                && !is_not_shown
                 && last_anim_tick.elapsed().as_millis() >= 15
                 && image_atlas.has_ready_animation_frame(anim_epoch.elapsed().as_millis() as u64)
             {
@@ -7093,7 +7136,7 @@ mod macos_app {
                 }
                 dirty = true;
             }
-            if dirty && !is_hidden_or_min {
+            if dirty && !is_not_shown {
                 // Steady non-blinking cursor (matches Ghostty `cursor-style-blink = false`).
                 let cursor_vis = window.isKeyWindow();
                 let active_drag = pending_drag.as_ref().and_then(|d| {
@@ -7284,6 +7327,11 @@ mod macos_app {
                     apply_cursor(&mut cur_cursor, next);
                 }
                 dirty = trail_start.is_some();
+            }
+            false
+            });
+            if should_quit {
+                break;
             }
         }
         term_server.shutdown();
