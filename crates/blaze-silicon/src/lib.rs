@@ -38,7 +38,10 @@ mod tests;
 pub use ane::{AneDeviceInfo, AneEvalTiming, AneProgram, IoSurfaceBuf};
 pub use error::{ERROR_MSG_CAP, ErrorMsg, FixedMsg, SiliconError};
 pub use fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
-pub use metal::{MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel};
+pub use metal::{
+    MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel,
+    MetalPipelineCacheStats,
+};
 #[cfg(target_os = "macos")]
 pub use objc::{AutoreleasePool, monotonic_ns};
 pub use probe_live::{LiveMetalProbeReport, probe_metal_gpu};

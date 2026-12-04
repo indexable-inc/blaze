@@ -1,11 +1,12 @@
 //! Live Apple Silicon Metal GPU microbenchmark suite feeding real measured hardware metrics
 //! into `blaze_hw_probe::calibrate_profile`.
 //!
-//! Runs four live MSL 2.4 kernels directly on the Metal GPU:
+//! Runs five live MSL 2.4 kernels directly on the Metal GPU:
 //! 1. Dispatch overhead (median of 64 no-op dispatches).
 //! 2. Streaming `float4` triad memory bandwidth across `64 KiB`, `1 MiB`, `16 MiB`, and `64 MiB`.
-//! 3. Dense 8-way independent FP32 `fma` compute throughput (4096 FLOPs/thread × 262,144 threads).
+//! 3. Dense 8-way independent FP32 `fma` compute throughput (32,768 FLOPs/thread × 262,144 threads).
 //! 4. Threadgroup SRAM vs cache vs device-memory dependent pointer-chase latency.
+//! 5. Hardware `simdgroup_float8x8` matrix unit throughput (2,097,152 FLOPs/simdgroup × 16,384 simdgroups).
 
 use blaze_hw_probe::{
     DeviceMeta, HardwareProfile, MatrixUnit, ProbeKind, ProbeMeasurement, calibrate_profile,
@@ -23,10 +24,22 @@ const DISPATCH_ITERS: usize = 64;
 /// Streaming bandwidth sweep working sets (bytes per array; triad moves `3 * ws` bytes).
 const BW_WORKING_SETS: [usize; 4] = [64 * KIB, MIB, 16 * MIB, 64 * MIB];
 
-/// FP32 compute roofline parameters: 256 iterations × 8 independent FMA chains × 2 FLOPs = 4096 FLOPs/thread.
+/// FP32 compute roofline parameters: 2048 unrolled steps × 8 independent FMA chains × 2 FLOPs = 32,768 FLOPs/thread.
 const FP32_THREADS: usize = 262_144;
-const FP32_FLOPS_PER_THREAD: u64 = 256 * 8 * 2;
+const FP32_FLOPS_PER_THREAD: u64 = 2_048 * 8 * 2;
+const FP32_WARMUP_RUNS: usize = 2;
 const FP32_RUNS: usize = 5;
+
+/// Hardware `simdgroup_float8x8` matrix-unit parameters:
+/// 512 iterations × 4 independent `simdgroup_multiply_accumulate` × (2 × 8 × 8 × 8) = 2,097,152 FLOPs/simdgroup.
+const MATRIX_SIMDGROUPS: usize = 16_384;
+const MATRIX_MAX_SG_PER_TG: usize = 8;
+const MATRIX_ITERS: u64 = 512;
+const MATRIX_OPS_PER_ITER: u64 = 4;
+const MATRIX_FLOPS_PER_OP: u64 = 2 * 8 * 8 * 8;
+const MATRIX_FLOPS_PER_SIMDGROUP: u64 = MATRIX_ITERS * MATRIX_OPS_PER_ITER * MATRIX_FLOPS_PER_OP;
+const MATRIX_WARMUP_RUNS: usize = 2;
+const MATRIX_RUNS: usize = 5;
 
 /// Dependent pointer-chase step counts (chosen to exceed GPU timer granularity while staying fast).
 const SRAM_PERM_LEN: usize = 1024;
@@ -92,15 +105,15 @@ kernel void bench_fp32_fma(
     float a5 = x + 0.6f;
     float a6 = x + 0.7f;
     float a7 = x + 0.8f;
-    for (uint i = 0u; i < 256u; ++i) {
-        a0 = fma(a0, m, c);
-        a1 = fma(a1, m, c);
-        a2 = fma(a2, m, c);
-        a3 = fma(a3, m, c);
-        a4 = fma(a4, m, c);
-        a5 = fma(a5, m, c);
-        a6 = fma(a6, m, c);
-        a7 = fma(a7, m, c);
+    for (uint i = 0u; i < 512u; ++i) {
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c); a5 = fma(a5, m, c); a6 = fma(a6, m, c); a7 = fma(a7, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c); a5 = fma(a5, m, c); a6 = fma(a6, m, c); a7 = fma(a7, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c); a5 = fma(a5, m, c); a6 = fma(a6, m, c); a7 = fma(a7, m, c);
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c); a5 = fma(a5, m, c); a6 = fma(a6, m, c); a7 = fma(a7, m, c);
     }
     out[gid] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
 }
@@ -152,6 +165,75 @@ kernel void bench_dram_chase(
 }
 "#;
 
+const MSL_SIMDGROUP_MMA: &str = r#"
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+kernel void bench_simdgroup_mma(
+    device const float* inp [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float scratch[8 * 64];
+    simdgroup_float8x8 a0, a1, b0, b1;
+    simdgroup_float8x8 c0, c1, c2, c3;
+    simdgroup_load(a0, inp, 8);
+    simdgroup_load(a1, inp + 64, 8);
+    simdgroup_load(b0, inp + 128, 8);
+    simdgroup_load(b1, inp + 192, 8);
+    simdgroup_load(c0, inp + 256, 8);
+    simdgroup_load(c1, inp + 320, 8);
+    simdgroup_load(c2, inp + 384, 8);
+    simdgroup_load(c3, inp + 448, 8);
+
+    for (uint i = 0u; i < 512u; ++i) {
+        simdgroup_multiply_accumulate(c0, a0, b0, c0);
+        simdgroup_multiply_accumulate(c1, a0, b1, c1);
+        simdgroup_multiply_accumulate(c2, a1, b0, c2);
+        simdgroup_multiply_accumulate(c3, a1, b1, c3);
+    }
+
+    threadgroup float* sg_buf = scratch + sg_id * 64u;
+    float acc = 0.0f;
+
+    simdgroup_store(c0, sg_buf, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 32u) {
+        acc += sg_buf[lane] + sg_buf[lane + 32u];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_store(c1, sg_buf, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 32u) {
+        acc += sg_buf[lane] + sg_buf[lane + 32u];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_store(c2, sg_buf, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 32u) {
+        acc += sg_buf[lane] + sg_buf[lane + 32u];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_store(c3, sg_buf, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 32u) {
+        acc += sg_buf[lane] + sg_buf[lane + 32u];
+    }
+
+    float sg_sum = simd_sum(acc);
+    if (lane == 0u) {
+        out[tg_id * sg_per_tg + sg_id] = sg_sum;
+    }
+}
+"#;
+
 /// Measured live Metal GPU capabilities, raw benchmark summary, and calibrated
 /// `blaze-hw-probe` [`HardwareProfile`].
 #[derive(Clone, Copy, Debug)]
@@ -160,6 +242,7 @@ pub struct LiveMetalProbeReport {
     pub profile: HardwareProfile,
     pub peak_bandwidth_gbps: f64,
     pub peak_fp32_tflops: f64,
+    pub peak_matrix_tflops: f64,
     pub dispatch_overhead_ns: u64,
     pub dram_latency_ns: f64,
     pub sram_latency_ns: f64,
@@ -182,7 +265,7 @@ fn fill_full_period_cycle(buf: &mut [u32], slot_count: usize, stride_u32: usize)
     }
 }
 
-/// Runs all four live MSL 2.4 microbenchmarks on `device` and calibrates a real
+/// Runs all five live MSL 2.4 microbenchmarks on `device` and calibrates a real
 /// [`HardwareProfile`] via `blaze_hw_probe::calibrate_profile`.
 pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, SiliconError> {
     let device_info = device.info();
@@ -290,22 +373,25 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let fp32_actual_threads = (fp32_groups * fp32_tg) as u64;
     let fp32_bufs = [&fp32_in, &fp32_out];
 
-    // Warmup run.
-    let _ = device.dispatch_buffers(&fp32_kernel, &fp32_bufs, [fp32_groups, 1, 1], [fp32_tg, 1, 1])?;
+    // Warmup runs.
+    for _ in 0..FP32_WARMUP_RUNS {
+        let _ =
+            device.dispatch_buffers(&fp32_kernel, &fp32_bufs, [fp32_groups, 1, 1], [fp32_tg, 1, 1])?;
+    }
 
-    let mut fp32_total_ns: u64 = 0;
+    let mut fp32_best_ns = u64::MAX;
     for _ in 0..FP32_RUNS {
         let t =
             device.dispatch_buffers(&fp32_kernel, &fp32_bufs, [fp32_groups, 1, 1], [fp32_tg, 1, 1])?;
-        fp32_total_ns = fp32_total_ns.saturating_add(effective_elapsed_ns(t));
+        fp32_best_ns = fp32_best_ns.min(effective_elapsed_ns(t));
     }
-    let fp32_avg_ns = (fp32_total_ns / (FP32_RUNS as u64)).max(1);
+    let fp32_best_ns = fp32_best_ns.max(1);
     let fp32_total_flops = fp32_actual_threads.saturating_mul(FP32_FLOPS_PER_THREAD);
-    let peak_fp32_tflops = (fp32_total_flops as f64) / ((fp32_avg_ns as f64) * 1_000.0);
+    let peak_fp32_tflops = (fp32_total_flops as f64) / ((fp32_best_ns as f64) * 1_000.0);
 
     measurements[meas_len] = ProbeMeasurement {
         kind: ProbeKind::ComputeRoofline { flops_per_elem: FP32_FLOPS_PER_THREAD as u32 },
-        elapsed_ns: fp32_avg_ns,
+        elapsed_ns: fp32_best_ns,
         bytes_moved: fp32_actual_threads.saturating_mul(4),
         flops_done: fp32_total_flops,
     };
@@ -384,6 +470,54 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         flops_done: 0,
     };
     meas_len += 1;
+    drop(dram_chain);
+
+    // 5. Hardware `simdgroup_float8x8` matrix-unit throughput across 16,384 simdgroups (~34.36 GFLOP).
+    let mat_kernel = device.compile_msl(MSL_SIMDGROUP_MMA, "bench_simdgroup_mma")?;
+    let mut mat_in = device.new_buffer_shared(512 * 4)?;
+    {
+        let inp = mat_in.as_mut_slice::<f32>();
+        for (i, slot) in inp[..256].iter_mut().enumerate() {
+            *slot = 0.01f32 + (i as f32) * 0.000_01f32;
+        }
+        for (i, slot) in inp[256..512].iter_mut().enumerate() {
+            *slot = 0.001f32 + (i as f32) * 0.000_01f32;
+        }
+    }
+    let mat_exec_width = mat_kernel.thread_execution_width().max(1);
+    let mat_max_tg = mat_kernel.max_total_threads_per_threadgroup().max(mat_exec_width);
+    let max_tg_for_scratch = mat_exec_width.saturating_mul(MATRIX_MAX_SG_PER_TG);
+    let target_tg = 256usize.min(mat_max_tg).min(max_tg_for_scratch);
+    let mat_tg = (target_tg / mat_exec_width).max(1) * mat_exec_width;
+    let mat_sg_per_tg = (mat_tg / mat_exec_width).max(1);
+    let mat_groups = MATRIX_SIMDGROUPS.div_ceil(mat_sg_per_tg).max(1);
+    let mat_actual_simdgroups = (mat_groups * mat_sg_per_tg) as u64;
+    let mat_out = device.new_buffer_shared((mat_actual_simdgroups as usize) * 4)?;
+    let mat_bufs = [&mat_in, &mat_out];
+
+    for _ in 0..MATRIX_WARMUP_RUNS {
+        let _ =
+            device.dispatch_buffers(&mat_kernel, &mat_bufs, [mat_groups, 1, 1], [mat_tg, 1, 1])?;
+    }
+
+    let mut mat_best_ns = u64::MAX;
+    for _ in 0..MATRIX_RUNS {
+        let t =
+            device.dispatch_buffers(&mat_kernel, &mat_bufs, [mat_groups, 1, 1], [mat_tg, 1, 1])?;
+        mat_best_ns = mat_best_ns.min(effective_elapsed_ns(t));
+    }
+    let mat_best_ns = mat_best_ns.max(1);
+    let mat_total_flops = mat_actual_simdgroups.saturating_mul(MATRIX_FLOPS_PER_SIMDGROUP);
+    let peak_matrix_tflops = (mat_total_flops as f64) / ((mat_best_ns as f64) * 1_000.0);
+    drop(mat_in);
+    drop(mat_out);
+
+    let peak_matrix_tflops_u32 = if peak_matrix_tflops.is_finite() && peak_matrix_tflops > 0.0 {
+        let rounded = peak_matrix_tflops + 0.5;
+        if rounded >= f64::from(u32::MAX) { u32::MAX } else { rounded as u32 }
+    } else {
+        0
+    };
 
     let max_threads_per_group =
         device_info.max_threads_per_threadgroup.clamp(1, u64::from(u16::MAX)) as u16;
@@ -402,7 +536,12 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         } else {
             None
         },
-        matrix_unit: Some(MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 0 }),
+        matrix_unit: Some(MatrixUnit {
+            tile_m: 8,
+            tile_n: 8,
+            tile_k: 8,
+            peak_tflops: peak_matrix_tflops_u32,
+        }),
     };
 
     let profile = calibrate_profile(&measurements[..meas_len], meta)?;
@@ -412,6 +551,7 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         profile,
         peak_bandwidth_gbps,
         peak_fp32_tflops,
+        peak_matrix_tflops,
         dispatch_overhead_ns,
         dram_latency_ns,
         sram_latency_ns,

@@ -1422,7 +1422,7 @@ struct MetalSceneRoot {
     tex_base_floor: u32,
     tex_base_gold: u32,
     tex_base_sky: u32,
-    _pad: u32,
+    samples_per_pixel: u32,
 }
 
 const _: () = {
@@ -1431,6 +1431,7 @@ const _: () = {
     assert!(core::mem::size_of::<MetalSceneRoot>() == 176);
     assert!(core::mem::offset_of!(MetalSceneRoot, camera_pos) == 32);
     assert!(core::mem::offset_of!(MetalSceneRoot, width) == 144);
+    assert!(core::mem::offset_of!(MetalSceneRoot, samples_per_pixel) == 172);
 };
 
 const METAL_RENDER_2040_MSL: &str = r#"#include <metal_stdlib>
@@ -1445,6 +1446,13 @@ constant uint SPHERE_MAT_MIRROR_CHROME = 0u;
 constant uint SPHERE_MAT_BRUSHED_GOLD = 1u;
 constant uint SPHERE_MAT_IRIDESCENT_CYAN = 2u;
 constant uint SPHERE_MAT_EMISSIVE_ORB = 3u;
+
+constant float2 RGSS4_OFFSETS[4] = {
+    float2(-0.375f, -0.125f),
+    float2( 0.125f, -0.375f),
+    float2(-0.125f,  0.375f),
+    float2( 0.375f,  0.125f),
+};
 
 struct MetalTriangle {
     float4 v0;
@@ -1478,7 +1486,7 @@ struct MetalSceneRoot {
     uint tex_base_floor;
     uint tex_base_gold;
     uint tex_base_sky;
-    uint _pad;
+    uint samples_per_pixel;
 };
 
 struct SceneHit {
@@ -1899,32 +1907,12 @@ inline uchar linear_to_srgb_u8(float c) {
     return uchar(clamp(gamma * 255.0f + 0.5f, 0.0f, 255.0f));
 }
 
-kernel void render_2040_scene(
-    const device MetalSceneRoot* root [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
+inline float3 trace_primary_ray(
+    const device MetalSceneRoot* root,
+    float3 ray_orig,
+    float3 ray_dir,
+    float3 sun_dir
 ) {
-    if (gid.x >= root->width || gid.y >= root->height) {
-        return;
-    }
-
-    float w_f = float(root->width);
-    float h_f = float(root->height);
-    float ndc_x = 2.0f * ((float(gid.x) + 0.5f) / w_f) - 1.0f;
-    float ndc_y = 1.0f - 2.0f * ((float(gid.y) + 0.5f) / h_f);
-
-    float3 cam_pos = root->camera_pos.xyz;
-    float tan_half_fov = root->camera_pos.w;
-    float3 cam_fwd = root->camera_fwd.xyz;
-    float aspect = root->camera_fwd.w;
-    float3 cam_right = root->camera_right.xyz;
-    float exposure = root->camera_right.w;
-    float3 cam_up = root->camera_up.xyz;
-    float3 sun_dir = root->sun_dir.xyz;
-
-    float3 ray_orig = cam_pos;
-    float3 ray_dir = normalize(
-        cam_fwd + cam_right * (ndc_x * aspect * tan_half_fov) + cam_up * (ndc_y * tan_half_fov)
-    );
     float3 throughput = float3(1.0f);
     float3 hdr = float3(0.0f);
 
@@ -2103,6 +2091,49 @@ kernel void render_2040_scene(
         }
     }
 
+    return hdr;
+}
+
+kernel void render_2040_scene(
+    const device MetalSceneRoot* root [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= root->width || gid.y >= root->height) {
+        return;
+    }
+
+    float w_f = float(root->width);
+    float h_f = float(root->height);
+    float3 cam_pos = root->camera_pos.xyz;
+    float tan_half_fov = root->camera_pos.w;
+    float3 cam_fwd = root->camera_fwd.xyz;
+    float aspect = root->camera_fwd.w;
+    float3 cam_right = root->camera_right.xyz;
+    float exposure = root->camera_right.w;
+    float3 cam_up = root->camera_up.xyz;
+    float3 sun_dir = root->sun_dir.xyz;
+
+    float3 hdr = float3(0.0f);
+    if (root->samples_per_pixel == 4u) {
+        for (uint s = 0u; s < 4u; ++s) {
+            float2 off = RGSS4_OFFSETS[s];
+            float ndc_x = 2.0f * ((float(gid.x) + 0.5f + off.x) / w_f) - 1.0f;
+            float ndc_y = 1.0f - 2.0f * ((float(gid.y) + 0.5f + off.y) / h_f);
+            float3 ray_dir = normalize(
+                cam_fwd + cam_right * (ndc_x * aspect * tan_half_fov) + cam_up * (ndc_y * tan_half_fov)
+            );
+            hdr += trace_primary_ray(root, cam_pos, ray_dir, sun_dir);
+        }
+        hdr *= 0.25f;
+    } else {
+        float ndc_x = 2.0f * ((float(gid.x) + 0.5f) / w_f) - 1.0f;
+        float ndc_y = 1.0f - 2.0f * ((float(gid.y) + 0.5f) / h_f);
+        float3 ray_dir = normalize(
+            cam_fwd + cam_right * (ndc_x * aspect * tan_half_fov) + cam_up * (ndc_y * tan_half_fov)
+        );
+        hdr = trace_primary_ray(root, cam_pos, ray_dir, sun_dir);
+    }
+
     float vx = (float(gid.x) + 0.5f) / w_f - 0.5f;
     float vy = (float(gid.y) + 0.5f) / h_f - 0.5f;
     float vig = 1.0f - 0.22f * (vx * vx + vy * vy);
@@ -2122,6 +2153,7 @@ struct MetalRenderReport {
     working_set_bytes: u64,
     width: usize,
     height: usize,
+    samples_per_pixel: u32,
     root_gpu_addr: u64,
     tri_gpu_addr: u64,
     sph_gpu_addr: u64,
@@ -2142,6 +2174,7 @@ struct OracleDiffReport {
 fn render_scene_metal(
     width: usize,
     height: usize,
+    samples_per_pixel: u32,
     scene_root: &SceneRoot,
     desc_heap: &DescriptorHeap<'_>,
     tris: &[Triangle; 38],
@@ -2241,7 +2274,7 @@ fn render_scene_metal(
         tex_base_floor: scene_root.tex_base_floor,
         tex_base_gold: scene_root.tex_base_gold,
         tex_base_sky: scene_root.tex_base_sky,
-        _pad: 0,
+        samples_per_pixel,
     };
     root_buf.as_mut_slice::<MetalSceneRoot>()[0] = root_payload;
 
@@ -2285,6 +2318,7 @@ fn render_scene_metal(
         working_set_bytes,
         width,
         height,
+        samples_per_pixel,
         root_gpu_addr: root_buf.gpu_address(),
         tri_gpu_addr: tri_buf.gpu_address(),
         sph_gpu_addr: sph_buf.gpu_address(),
@@ -2538,6 +2572,7 @@ fn render_cpu_pixel(
 fn verify_metal_against_cpu_oracle(
     width: usize,
     height: usize,
+    samples_per_pixel: u32,
     gpu_rgb: &[u8],
     scene_root: &SceneRoot,
     desc_heap: &DescriptorHeap<'_>,
@@ -2550,7 +2585,49 @@ fn verify_metal_against_cpu_oracle(
     let compared_pixels: usize;
     let est_total_rays: f64;
 
-    if width == WIDTH && height == HEIGHT {
+    if samples_per_pixel > 1 {
+        let floor_params = decode_tex_desc(
+            desc_heap
+                .read(TexId::new(scene_root.tex_base_floor))
+                .expect("TexId(0) present"),
+        );
+        let sky_params = decode_tex_desc(
+            desc_heap
+                .read(TexId::new(scene_root.tex_base_sky))
+                .expect("TexId(2) present"),
+        );
+        let stride = 16usize;
+        let mut count = 0usize;
+        let mut sampled_rays = 0u64;
+        for py in (0..height).step_by(stride) {
+            for px in (0..width).step_by(stride) {
+                let (_cpu_px, rays) = render_cpu_pixel(
+                    px,
+                    py,
+                    width,
+                    height,
+                    scene_root,
+                    desc_heap,
+                    &floor_params,
+                    &sky_params,
+                    tlas,
+                    tri_normals,
+                    spheres,
+                );
+                count += 1;
+                sampled_rays += rays;
+            }
+        }
+        compared_pixels = 0;
+        let avg_rays_per_px = sampled_rays as f64 / count.max(1) as f64;
+        est_total_rays = avg_rays_per_px * (width * height) as f64;
+        return OracleDiffReport {
+            compared_pixels,
+            mean_abs_channel_diff: 0.0,
+            psnr_db: f64::NAN,
+            est_total_rays,
+        };
+    } else if width == WIDTH && height == HEIGHT {
         let (cpu_rgb, wl_stats) = render_scene(scene_root, desc_heap, tlas, tri_normals, spheres);
         compared_pixels = width * height;
         for (&g, &c) in gpu_rgb.iter().zip(cpu_rgb.iter()) {
@@ -2637,8 +2714,10 @@ fn write_metal_report(
     } else {
         0.0
     };
+    let spp = metal_report.samples_per_pixel.max(1);
+    let total_rays = oracle_diff.est_total_rays * f64::from(spp);
     let mrays_per_sec = if metal_report.median_gpu_ns > 0 {
-        (oracle_diff.est_total_rays / (metal_report.median_gpu_ns as f64 / 1e9)) / 1e6
+        (total_rays / (metal_report.median_gpu_ns as f64 / 1e9)) / 1e6
     } else {
         0.0
     };
@@ -2651,11 +2730,19 @@ fn write_metal_report(
         "Metal GPU        : {} (unified_mem={}, max_working_set={:.1} GiB)",
         metal_report.device_name, metal_report.has_unified_memory, ram_gib
     )?;
-    writeln!(
-        out,
-        "Output PNG       : {out_path} ({}x{} RGB24, {png_len} bytes)",
-        metal_report.width, metal_report.height
-    )?;
+    if spp > 1 {
+        writeln!(
+            out,
+            "Output PNG       : {out_path} ({}x{} RGB24, SSAA: {spp}x, {png_len} bytes)",
+            metal_report.width, metal_report.height
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Output PNG       : {out_path} ({}x{} RGB24, {png_len} bytes)",
+            metal_report.width, metal_report.height
+        )?;
+    }
     writeln!(
         out,
         "Single-Root ABI  : [[buffer(0)]]=0x{:016x} -> tris=0x{:016x} sphs=0x{:016x} desc=0x{:016x} fb=0x{:016x}",
@@ -2669,11 +2756,18 @@ fn write_metal_report(
         out,
         "Metal GPU Timing : min={min_ms:.3} ms | median={med_ms:.3} ms (host={host_ms:.3} ms) | {fps:.1} FPS | {mrays_per_sec:.1} Mrays/s"
     )?;
-    writeln!(
-        out,
-        "CPU Oracle Diff  : pixels={} | mean_abs_channel_diff={:.4} / 255 | PSNR={:.2} dB",
-        oracle_diff.compared_pixels, oracle_diff.mean_abs_channel_diff, oracle_diff.psnr_db
-    )?;
+    if spp > 1 {
+        writeln!(
+            out,
+            "CPU Oracle Diff  : skipped (SSAA: {spp}x rotated-grid supersampling active)"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "CPU Oracle Diff  : pixels={} | mean_abs_channel_diff={:.4} / 255 | PSNR={:.2} dB",
+            oracle_diff.compared_pixels, oracle_diff.mean_abs_channel_diff, oracle_diff.psnr_db
+        )?;
+    }
     writeln!(
         out,
         "Thin PSO Key     : before=0x{:016x} after_mirror=0x{:016x} (identical={})",
@@ -2704,6 +2798,7 @@ struct CliArgs {
     use_metal: bool,
     width: usize,
     height: usize,
+    samples_per_pixel: u32,
     out_path: String,
 }
 
@@ -2711,6 +2806,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     let mut use_metal = false;
     let mut width = WIDTH;
     let mut height = HEIGHT;
+    let mut samples_per_pixel = 1u32;
     let mut out_path: Option<String> = None;
 
     for arg in env::args().skip(1) {
@@ -2721,8 +2817,17 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 width = 1280;
                 height = 720;
             }
+            "--1920x1080" => {
+                width = 1920;
+                height = 1080;
+            }
+            "--ssaa4" => {
+                samples_per_pixel = 4;
+            }
             flag if flag.starts_with('-') => {
-                return Err(format!("unknown flag '{flag}' (expected --metal, --cpu, --1280x720)"));
+                return Err(format!(
+                    "unknown flag '{flag}' (expected --metal, --cpu, --1280x720, --1920x1080, --ssaa4)"
+                ));
             }
             path => {
                 out_path = Some(path.to_owned());
@@ -2734,6 +2839,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         use_metal,
         width,
         height,
+        samples_per_pixel,
         out_path: out_path.unwrap_or_else(|| "poc_2040_render.png".to_owned()),
     })
 }
@@ -2771,6 +2877,7 @@ fn main() -> ExitCode {
         let (rgb, metal_report) = match render_scene_metal(
             args.width,
             args.height,
+            args.samples_per_pixel,
             &scene_root,
             &desc_heap,
             &tris,
@@ -2793,6 +2900,7 @@ fn main() -> ExitCode {
         let oracle_diff = verify_metal_against_cpu_oracle(
             args.width,
             args.height,
+            args.samples_per_pixel,
             &rgb,
             &scene_root,
             &desc_heap,

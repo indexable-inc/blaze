@@ -7,10 +7,12 @@
 
 use core::fmt::Write as _;
 
-use blaze_hw_probe::ProbeError;
+use blaze_hw_probe::{HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, ProbeError};
 
 use crate::error::{ERROR_MSG_CAP, ErrorMsg, SiliconError};
 use crate::fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
+use crate::metal::{MetalDeviceInfo, MetalPipelineCacheStats};
+use crate::probe_live::LiveMetalProbeReport;
 
 #[test]
 fn fp16_exact_normals_and_zeros() {
@@ -177,4 +179,70 @@ fn silicon_error_display_covers_all_variants() {
     let from_probe: SiliconError = ProbeError::EmptyMeasurements.into();
     assert!(matches!(from_probe, SiliconError::ProbeCalibrationFailed(_)));
     assert!(from_probe.message().contains("no measurements"));
+}
+
+#[test]
+fn pipeline_cache_stats_fields_and_equality() {
+    let cold = MetalPipelineCacheStats {
+        cache_hit: false,
+        compile_elapsed_ns: 12_500_000,
+        archive_bytes: 16_384,
+    };
+    let warm = MetalPipelineCacheStats {
+        cache_hit: true,
+        compile_elapsed_ns: 450_000,
+        archive_bytes: 16_384,
+    };
+    assert!(!cold.cache_hit);
+    assert!(warm.cache_hit);
+    assert_eq!(cold.archive_bytes, warm.archive_bytes);
+    assert!(warm.compile_elapsed_ns < cold.compile_elapsed_ns);
+    assert_ne!(cold, warm);
+    let copied = warm;
+    assert_eq!(copied, warm);
+}
+
+#[test]
+fn live_metal_probe_report_includes_matrix_unit_and_peak_matrix_tflops() {
+    let device = MetalDeviceInfo {
+        name: ErrorMsg::from_str_trunc("Apple M5 Max"),
+        has_unified_memory: true,
+        recommended_max_working_set_bytes: 96 * 1024 * 1024 * 1024,
+        max_threadgroup_memory_bytes: 32_768,
+        max_threads_per_threadgroup: 1_024,
+    };
+    let matrix_unit = MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 36 };
+    let profile = HardwareProfile {
+        levels: [None; MAX_MEM_LEVELS],
+        level_count: 0,
+        warp_lanes: 32,
+        max_threads_per_group: 1_024,
+        max_regs_per_thread: 128,
+        has_async_dma: false,
+        has_warp_spec: false,
+        unified_memory: true,
+        launch_overhead_ns: 18_000,
+        matrix_unit: Some(matrix_unit),
+        scalar_peak_gflops: 18_000,
+    };
+    let report = LiveMetalProbeReport {
+        device,
+        profile,
+        peak_bandwidth_gbps: 540.0,
+        peak_fp32_tflops: 18.2,
+        peak_matrix_tflops: 36.4,
+        dispatch_overhead_ns: 18_000,
+        dram_latency_ns: 110.0,
+        sram_latency_ns: 2.5,
+    };
+
+    assert_eq!(report.device.name.as_str(), "Apple M5 Max");
+    assert_eq!(report.profile.matrix_unit, Some(matrix_unit));
+    assert_eq!(report.profile.peak_compute_gflops(), 36_000);
+    assert_eq!(report.peak_matrix_tflops.to_bits(), 36.4f64.to_bits());
+    assert_eq!(report.peak_fp32_tflops.to_bits(), 18.2f64.to_bits());
+    assert_eq!(report.peak_bandwidth_gbps.to_bits(), 540.0f64.to_bits());
+    assert_eq!(report.dispatch_overhead_ns, 18_000);
+    assert_eq!(report.dram_latency_ns.to_bits(), 110.0f64.to_bits());
+    assert_eq!(report.sram_latency_ns.to_bits(), 2.5f64.to_bits());
 }

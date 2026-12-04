@@ -14,11 +14,13 @@ Run Blaze's 2040 compute stack (`crates/blaze-cir` + `gpu::abi` + `crates/blaze-
 ## Today
 
 - **`crates/blaze-silicon`**: Thin, `#![no_std]`, zero-external-dep macOS drivers over:
-  - `Metal.framework`: Aaltonen single-root-pointer `[[buffer(0)]]`, `StorageModeShared` unified memory, 64-bit `gpuAddress` pointers with explicit `useResource` residency, and hardware `GPUStartTime`/`GPUEndTime` timestamps.
+  - `Metal.framework`: Aaltonen single-root-pointer `[[buffer(0)]]`, `StorageModeShared` unified memory, 64-bit `gpuAddress` pointers with explicit `useResource` residency, hardware `GPUStartTime`/`GPUEndTime` timestamps, and content-addressed `MTLBinaryArchive` AGX pipeline caching.
   - `AppleNeuralEngine.framework`: `_ANEInMemoryModel` executing `crates/blaze-cir`'s CoreML MIL 1.3 directly over 64-byte aligned `IOSurface` buffers.
-- **Live hardware probing (`blaze_silicon::probe_live`)**: Runs live MSL 2.4 memory bandwidth, FP32 FMA throughput, dispatch overhead, and SRAM/DRAM pointer-chase microbenchmarks directly into `crates/blaze-hw-probe`'s `calibrate_profile`.
-- **Live Metal 3D renderer (`crates/gpu/examples/poc_2040_renderer.rs`)**: Renders the 3D raytraced scene live on Metal GPU with `--metal`.
-- **Live 3-engine benchmark (`crates/gpu/examples/silicon_bench.rs`)**: Benchmarks `MatMul` and `FusedFlashAttention` live across CPU, Metal GPU, and Apple ANE from a single `crates/blaze-cir` graph.
+- **Hardware-accelerated `crates/blaze-cir/src/lower_gpu.rs`**: Emits Apple Silicon hardware `simdgroup_float8x8` MatMul and register-resident SIMD-cooperative FlashAttention kernels directly from `crates/blaze-cir`.
+- **Direct NVIDIA PTX 8.7 backend (`crates/blaze-cir/src/lower_ptx.rs`)**: Emits `sm_90a` (Hopper) and `sm_100a` (Blackwell) PTX 8.7 directly from the same `crates/blaze-cir` graph — skipping SPIR-V on NVIDIA compute, matching our zero-AIR philosophy on Apple Silicon.
+- **Live hardware probing (`blaze_silicon::probe_live`)**: Runs live MSL 2.4 memory bandwidth, FP32 FMA throughput, `simdgroup_float8x8` matrix throughput, dispatch overhead, and SRAM/DRAM pointer-chase microbenchmarks directly into `crates/blaze-hw-probe`'s `calibrate_profile`.
+- **Live Metal 3D renderer (`crates/gpu/examples/poc_2040_renderer.rs`)**: Renders the 3D raytraced scene live on Metal GPU with `--metal` (`--1280x720`, `--1920x1080`, `--ssaa4`).
+- **Live 3-engine benchmark (`crates/gpu/examples/silicon_bench.rs`)**: Benchmarks `MatMul` and `FusedFlashAttention` live across CPU, Metal GPU, and Apple ANE (plus cold/warm `MTLBinaryArchive` AGX caching and Hopper/Blackwell PTX 8.7 emission) from a single `crates/blaze-cir` graph.
 
 ## Why Blaze Skips Apple AIR (MSL 2.4 on macOS + Direct Apple AGX ISA for Bare-Metal OS)
 
