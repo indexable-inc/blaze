@@ -357,6 +357,18 @@ fn window_input_state_defaults() {
     assert_eq!(input.requested_spp, 0);
     assert_eq!(input.drawable_width, 0);
     assert_eq!(input.drawable_height, 0);
+    assert!(!input.move_fwd);
+    assert!(!input.move_back);
+    assert!(!input.move_left);
+    assert!(!input.move_right);
+    assert!(!input.move_up);
+    assert!(!input.move_down);
+    assert!(!input.boost_held);
+    assert!(!input.jump_pressed);
+    assert!(!input.toggle_ground_mode);
+    assert!(!input.toggle_lens);
+    assert!(!input.cycle_time_of_day);
+    assert!(!input.toggle_xray);
 }
 
 #[test]
