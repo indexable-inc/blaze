@@ -151,6 +151,20 @@ pub struct InitStatic {
     pub priority: Option<u32>,
 }
 
+/// A Rust static placed in a custom `#[link_section = "..."]` section (e.g. ELF `"linkme_ITEMS"`
+/// or Mach-O `"__DATA,__linkme"` / `"__DATA,__linkme,regular,no_dead_strip"`).
+///
+/// All statics naming the same `(segment, section)` are laid out contiguously in deterministic
+/// symbol order so linker-synthesized section boundary symbols (`__start_<sec>` / `__stop_<sec>`
+/// on ELF; `section$start$<SEG>$<SEC>` / `section$end$<SEG>$<SEC>` with optional leading `\x01`
+/// or `_` on Mach-O) bracket the exact merged element array.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SectionStatic<'r> {
+    pub symbol: Symbol,
+    /// Raw `#[link_section = "..."]` attribute value.
+    pub section: &'r str,
+}
+
 /// The program's thread-local runtime symbols (`blaze_code::tls`, THREADS.md D2), when the
 /// program has Rust thread-locals ([`Space::Tls`]): `descriptor` is the `Space::Static` symbol
 /// the code records name for the program-wide 40-byte `Desc` (which `blaze-export` synthesizes

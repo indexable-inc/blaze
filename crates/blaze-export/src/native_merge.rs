@@ -405,12 +405,16 @@ fn resolve_direct<'a>(
     let mut mangled: AVec<'_, u8> = Vec::new_in(alloc);
     for (k, import) in laid.imports.iter().enumerate() {
         let needle: &[u8] = if add_underscore {
-            mangled.clear();
-            mangled.push(b'_');
-            mangled.extend_from_slice(import.name.as_bytes());
-            &mangled[..]
+            if let Some(rest) = import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]) {
+                rest
+            } else {
+                mangled.clear();
+                mangled.push(b'_');
+                mangled.extend_from_slice(import.name.as_bytes());
+                &mangled[..]
+            }
         } else {
-            import.name.as_bytes()
+            import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(import.name.as_bytes())
         };
         if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle))
             && let Some(&(_, at)) = image.exports.get(i)
@@ -862,6 +866,9 @@ mod tests {
             entry: START,
             placed: homes,
             placed_data: Vec::new_in(a),
+            placed_sections: Vec::new_in(a),
+            regular_const_end: 0x8000,
+            regular_data_end: 0xC000,
             placed_member: Vec::new_in(a),
             tables_room: 0x8000 - START,
             inits: None,

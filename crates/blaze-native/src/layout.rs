@@ -39,7 +39,10 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
 /// 3: Linux ELF images synthesize DSO-bound glibc `libc_nonshared.a` stubs (`pthread_atfork`,
 /// `atexit`, `at_quick_exit`, `__stack_chk_fail_local`) using the image's own `__dso_handle`.
-pub const LAYOUT_VERSION: u32 = 3;
+/// 4: ELF `__start_<sec>`/`__stop_<sec>` and Mach-O `section$start$`/`section$end$` section
+/// boundary symbols (including 0-element empty synthesis) and contiguous `(segment, name)`
+/// section grouping across objects.
+pub const LAYOUT_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS: 0x4000, 0x4000; Linux: 0x10000, 0x10000
@@ -588,6 +591,33 @@ impl<'p, 'a> Lay<'p, 'a> {
         for &(o, s) in plan.dropped.iter() {
             self.sec_mut(o, s).class = Class::Dropped;
         }
+        // If a named `(segment, name)` section appears in both `Region::Const` (e.g. a 0-byte
+        // `linkme` sentinel with no relocations) and `Region::Data` (e.g. sibling elements with
+        // `Abs64` function-pointer relocations), promote its `Const` pieces to `Data` so the
+        // entire named section stays one contiguous run for `__start_`/`__stop_` and
+        // `section$start$`/`section$end$`.
+        let mut data_names: AVec<'a, (&'a [u8], &'a [u8])> = Vec::new_in(self.alloc);
+        for (o, pulled) in plan.objects.iter().enumerate() {
+            for (s, sec) in pulled.object.sections.iter().enumerate() {
+                if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(Region::Data))
+                    && !data_names.iter().any(|&(seg, name)| seg == sec.segment && name == sec.name)
+                {
+                    push(&mut data_names, (sec.segment, sec.name))?;
+                }
+            }
+        }
+        if !data_names.is_empty() {
+            for (o, pulled) in plan.objects.iter().enumerate() {
+                for (s, sec) in pulled.object.sections.iter().enumerate() {
+                    let x = self.sec_mut(o as u32, s as u32);
+                    if x.class == Class::Lay(Region::Const)
+                        && data_names.iter().any(|&(seg, name)| seg == sec.segment && name == sec.name)
+                    {
+                        x.class = Class::Lay(Region::Data);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -960,23 +990,57 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Places region `region`'s sections from `at` (aligned to the region); returns its end.
-    fn place(&mut self, region: Region, at: u64) -> u64 {
+    ///
+    /// Except for `Region::Inits` (which preserves strict link order for constructor pointers),
+    /// sections with the same `(segment, name)` are grouped contiguously in first-seen
+    /// `(object, section)` order and aligned to the group's max alignment so section boundary
+    /// symbols (`__start_<sec>`/`__stop_<sec>`, `section$start$`/`section$end$`) bracket one
+    /// exact, contiguous element array across all pulled objects.
+    fn place(&mut self, region: Region, at: u64) -> Result<u64, LayoutError<'a>> {
         let log2 = self.regions[ri(region)].2.max(self.region_align(region));
         let start = align(at, log2);
         let mut at = start;
         let plan = self.plan;
-        for (o, pulled) in plan.objects.iter().enumerate() {
-            for (s, sec) in pulled.object.sections.iter().enumerate() {
-                let x = self.sec_mut(o as u32, s as u32);
-                if x.class == Class::Lay(region) {
-                    at = align(at, sec.align_log2);
-                    x.at = at;
-                    at += sec.size;
+        if region == Region::Inits {
+            for (o, pulled) in plan.objects.iter().enumerate() {
+                for (s, sec) in pulled.object.sections.iter().enumerate() {
+                    let x = self.sec_mut(o as u32, s as u32);
+                    if x.class == Class::Lay(region) {
+                        at = align(at, sec.align_log2);
+                        x.at = at;
+                        at += sec.size;
+                    }
+                }
+            }
+        } else {
+            let mut groups: AVec<'a, (&'a [u8], &'a [u8], u8)> = Vec::new_in(self.alloc);
+            for (o, pulled) in plan.objects.iter().enumerate() {
+                for (s, sec) in pulled.object.sections.iter().enumerate() {
+                    if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
+                        if let Some(g) = groups.iter_mut().find(|g| g.0 == sec.segment && g.1 == sec.name) {
+                            g.2 = g.2.max(sec.align_log2);
+                        } else {
+                            push(&mut groups, (sec.segment, sec.name, sec.align_log2))?;
+                        }
+                    }
+                }
+            }
+            for &(seg, name, group_align) in groups.iter() {
+                at = align(at, group_align);
+                for (o, pulled) in plan.objects.iter().enumerate() {
+                    for (s, sec) in pulled.object.sections.iter().enumerate() {
+                        let x = self.sec_mut(o as u32, s as u32);
+                        if x.class == Class::Lay(region) && sec.segment == seg && sec.name == name {
+                            at = align(at, sec.align_log2);
+                            x.at = at;
+                            at += sec.size;
+                        }
+                    }
                 }
             }
         }
         self.regions[ri(region)] = (start, at - start, log2);
-        at
+        Ok(at)
     }
 
     fn set_region(&mut self, region: Region, start: u64, len: u64, log2: u8) -> u64 {
@@ -1043,15 +1107,27 @@ impl<'p, 'a> Lay<'p, 'a> {
                         run = Some(run.map_or((at, at + size), |(lo, hi)| (lo.min(at), hi.max(at + size))));
                     }
                 });
-                let (lo, hi) = run.ok_or(refuse(NoAddress::NoSection))?;
-                let mut between = None;
-                self.each_laid(|seg, sect, at, size| {
-                    if between.is_none() && (seg != segment || sect != section) && size > 0 && at < hi && at + size > lo {
-                        between = Some((seg, sect));
+                let (lo, hi) = match run {
+                    Some(bounds) => bounds,
+                    // Empty distributed slice (0 elements, only start/end symbols referenced):
+                    // synthesize a 0-byte empty range `[at, at)` at the page-aligned start of
+                    // `Region::Data` (always non-zero, aligned, and `<= self.end`), matching
+                    // GNU ld / lld semantics for `linkme`.
+                    None => {
+                        let empty_at = self.region_at(Region::Data);
+                        (empty_at, empty_at)
                     }
-                });
-                if let Some((other_segment, other_section)) = between {
-                    return Err(refuse(NoAddress::Split { other_segment, other_section }));
+                };
+                if lo < hi {
+                    let mut between = None;
+                    self.each_laid(|seg, sect, at, size| {
+                        if between.is_none() && (seg != segment || sect != section) && size > 0 && at < hi && at + size > lo {
+                            between = Some((seg, sect));
+                        }
+                    });
+                    if let Some((other_segment, other_section)) = between {
+                        return Err(refuse(NoAddress::Split { other_segment, other_section }));
+                    }
                 }
                 Ok(if end { hi } else { lo })
             }
@@ -1132,7 +1208,7 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Text: code, stubs, glibc `libc_nonshared.a` stubs, then a veneer per far `Branch26` target.
     fn place_text(&mut self, at: u64) -> Result<u64, LayoutError<'a>> {
-        let code_end = self.place(Region::Text, at);
+        let code_end = self.place(Region::Text, at)?;
         self.stubs_at = align(code_end, 2);
         self.nonshared_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
         let nonshared_bytes: u64 = self.nonshared.iter().map(|&(s, _)| s.len()).sum();
@@ -1586,7 +1662,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
 
     // The read-only segment.
     let mut at = me.place_text(layout.header_reserve)?;
-    at = me.place(Region::Const, at);
+    at = me.place(Region::Const, at)?;
     let eh_at = align(at, 3);
     at = me.set_region(Region::EhFrame, eh_at, me.eh.len() as u64, 3);
     // The unwind index's size needs only the code's addresses and the counts; its contents
@@ -1623,24 +1699,24 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     let pointers = me.count_word_pointers()?;
     let name_at = descriptor_at + DESCRIPTOR_LEN;
     let pointer_at = align(name_at + names_len, 3);
-    at = me.place(Region::Data, pointer_at + POINTER_ROW_LEN * u64::from(pointers));
+    at = me.place(Region::Data, pointer_at + POINTER_ROW_LEN * u64::from(pointers))?;
     let data_end = at;
     me.regions[ri(Region::Data)].0 = descriptor_at;
     me.regions[ri(Region::Data)].1 = data_end - descriptor_at;
     me.words_at = align(at, 3);
     at = me.set_region(Region::Words, me.words_at, 8 * plan.words.len() as u64, 3);
-    at = me.place(Region::Inits, at);
+    at = me.place(Region::Inits, at)?;
     let inits_at = me.region_at(Region::Inits);
     let inits = me.regions[ri(Region::Inits)].1 / 8;
-    at = me.place(Region::ThreadVars, at);
+    at = me.place(Region::ThreadVars, at)?;
     // The TLV template is ThreadData then ThreadZero: aligned to the larger of the two.
     let tls_log2 = me.region_align(Region::ThreadData).max(me.region_align(Region::ThreadZero));
     me.regions[ri(Region::ThreadData)].2 = tls_log2;
-    at = me.place(Region::ThreadData, at);
+    at = me.place(Region::ThreadData, at)?;
     let init_end = at;
-    at = me.place(Region::ThreadZero, at);
+    at = me.place(Region::ThreadZero, at)?;
     me.tls_start = if me.regions[ri(Region::ThreadData)].1 > 0 { me.region_at(Region::ThreadData) } else { me.region_at(Region::ThreadZero) };
-    at = me.place(Region::Zero, at);
+    at = me.place(Region::Zero, at)?;
     let zero_start = me.region_at(Region::Zero);
     // The winning commons, in name order, after the zero-fill sections.
     for (entry, (_, res)) in plan.names.iter().enumerate() {
@@ -1843,9 +1919,14 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 }
             }
             Resolution::Common { .. } => Target::Common { entry: entry as u32, offset: 0 },
+            // Export section boundary symbols (`__start_<sec>`/`__stop_<sec>`, `section$start$`/`section$end$`)
+            // so Rust callers / `native_merge` / `dlsym` can observe native custom section bounds.
+            // Header/DSO/segment linker names stay image-internal (`___dso_handle` is private extern).
+            Resolution::Linker if matches!(crate::synthetic::of(platform, *name), Some(crate::synthetic::Synthetic::Section { .. })) => {
+                Target::Linker { entry: entry as u32, offset: 0 }
+            }
             // Synthesized `libc_nonshared.a` stubs are exported below under every non-overridden
-            // alias in `stub.export_names()`. A linker name is the image's own, never an export
-            // (lld makes `___dso_handle` private extern).
+            // alias in `stub.export_names()`.
             Resolution::Nonshared { .. } | Resolution::Rust { .. } | Resolution::Import { .. } | Resolution::Linker => continue,
         };
         let o = if let Target::Place { object, .. } = t { object } else { 0 };

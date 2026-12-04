@@ -115,6 +115,8 @@ const N_UNDEF_EXT: u8 = 0x01;
 const LIBSYSTEM_ORDINAL: u16 = 1 << 8;
 /// `N_WEAK_REF` (`<mach-o/nlist.h>`): undefined weak reference (`#[linkage = "extern_weak"]`).
 const N_WEAK_REF: u16 = 0x0040;
+/// `INDIRECT_SYMBOL_LOCAL` (`<mach-o/loader.h>`): GOT slot resolved locally (rebased, not imported).
+const INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000;
 
 /// `__TEXT`'s sections, each always written (an empty one has size 0): `__text`, `__eh_frame`,
 /// `__gcc_except_tab`, `__unwind_info`, `__blaze_ver`.
@@ -135,12 +137,32 @@ pub fn plan() -> Plan {
 /// the layout from the native image's libraries alone (`native_merge::libraries`), so the code's
 /// place depends on them, never on which optional segments the program has.
 pub fn plan_for(native_libraries: Option<&[AString<'_>]>) -> Plan {
-    Plan { page: PAGE, text_at: up(command_room(native_libraries), 16), const_head: 0 }
+    plan_for_with_sections(native_libraries, 0, 0)
+}
+
+/// [`plan_for`] reserving header room for `extra_const_sections` custom `section_64` headers in
+/// `__DATA_CONST` and `extra_data_sections` in `__DATA`.
+pub fn plan_for_with_sections(native_libraries: Option<&[AString<'_>]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
+    Plan { page: PAGE, text_at: up(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16), const_head: 0 }
 }
 
 /// The layout plan for a Mach-O `MH_DYLIB` whose `LC_ID_DYLIB` carries `install_name`.
 pub fn plan_for_dylib(install_name: &str, native_libraries: Option<&[AString<'_>]>) -> Plan {
-    Plan { page: PAGE, text_at: up(command_room_dylib(install_name, native_libraries), 16), const_head: 0 }
+    plan_for_dylib_with_sections(install_name, native_libraries, 0, 0)
+}
+
+/// [`plan_for_dylib`] reserving header room for custom `section_64` headers.
+pub fn plan_for_dylib_with_sections(
+    install_name: &str,
+    native_libraries: Option<&[AString<'_>]>,
+    extra_const_sections: usize,
+    extra_data_sections: usize,
+) -> Plan {
+    Plan {
+        page: PAGE,
+        text_at: up(command_room_dylib_with_sections(install_name, native_libraries, extra_const_sections, extra_data_sections), 16),
+        const_head: 0,
+    }
 }
 
 /// The executable's header and load commands at their largest, in bytes: the list
@@ -150,12 +172,16 @@ pub fn plan_for_dylib(install_name: &str, native_libraries: Option<&[AString<'_>
 /// it builds against the room this kept, as a typed error in every build
 /// (`ExportError::HeaderRoom`).
 pub fn command_room(native_libraries: Option<&[AString<'_>]>) -> u64 {
+    command_room_with_sections(native_libraries, 0, 0)
+}
+
+pub fn command_room_with_sections(native_libraries: Option<&[AString<'_>]>, extra_const_sections: usize, extra_data_sections: usize) -> u64 {
     // __PAGEZERO, __TEXT, __DATA_CONST, __DATA and __LINKEDIT; the native image's two.
     let mut room = commands::HEADER
         + segment_size(0)
         + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_CONST_SECTIONS).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_SECTIONS).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
         + segment_size(0);
     if native_libraries.is_some() {
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
@@ -168,10 +194,19 @@ pub fn command_room(native_libraries: Option<&[AString<'_>]>) -> u64 {
 /// The dylib's header and load commands at their largest, in bytes (no `__PAGEZERO`, no
 /// `LC_LOAD_DYLINKER`, no `LC_MAIN`; adds `LC_ID_DYLIB` and `LC_DYLD_EXPORTS_TRIE`).
 pub fn command_room_dylib(install_name: &str, native_libraries: Option<&[AString<'_>]>) -> u64 {
+    command_room_dylib_with_sections(install_name, native_libraries, 0, 0)
+}
+
+pub fn command_room_dylib_with_sections(
+    install_name: &str,
+    native_libraries: Option<&[AString<'_>]>,
+    extra_const_sections: usize,
+    extra_data_sections: usize,
+) -> u64 {
     let mut room = commands::HEADER
         + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_CONST_SECTIONS).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_SECTIONS).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
         + segment_size(0);
     if native_libraries.is_some() {
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
@@ -188,11 +223,12 @@ struct Tail {
     fixups: (u64, u64),
     trie: (u64, u64),
     /// `symoff`, local function symbol count (`nlocalsym`), external defined count (`nextdefsym`),
-    /// and undefined import count (`nundefsym`, also `nindirectsyms`).
+    /// undefined external import count (`nundefsym`), and indirect GOT entry count (`nindirectsyms`).
     symtab_at: u64,
     n_local: u64,
     n_extdef: u64,
-    n_imports: u64,
+    n_undef: u64,
+    n_indirect: u64,
     strtab: (u64, u64),
     indirect_at: u64,
     entry: u64,
@@ -204,18 +240,18 @@ struct Tail {
 /// the file's values and [`command_room`] with zeros, so the room is this list's size.
 fn tail<'n>(t: &Tail, libraries: &'n [AString<'_>], mut push: impl FnMut(Command<'n>)) {
     push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
-    push(Command::Symtab { symoff: t.symtab_at, nsyms: t.n_local + t.n_imports, stroff: t.strtab.0, strsize: t.strtab.1 });
-    // Local function symbols first (0..n_local), then undefined imports (n_local..n_local + n_imports),
-    // one indirect row per GOT cell pointing at its undefined symbol index.
+    push(Command::Symtab { symoff: t.symtab_at, nsyms: t.n_local + t.n_undef, stroff: t.strtab.0, strsize: t.strtab.1 });
+    // Local function symbols first (0..n_local), then undefined imports (n_local..n_local + n_undef),
+    // one indirect row per GOT cell pointing at its undefined symbol index (or INDIRECT_SYMBOL_LOCAL).
     push(Command::Dysymtab {
         fields: [
             0, t.n_local,
             t.n_local, 0,
-            t.n_local, t.n_imports,
+            t.n_local, t.n_undef,
             0, 0,
             0, 0,
             0, 0,
-            t.indirect_at, t.n_imports,
+            t.indirect_at, t.n_indirect,
             0, 0,
             0, 0,
         ],
@@ -243,7 +279,7 @@ fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: &'n [AString<'_>],
     push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: t.trie.0, size: t.trie.1 });
     push(Command::Symtab {
         symoff: t.symtab_at,
-        nsyms: t.n_local + t.n_extdef + t.n_imports,
+        nsyms: t.n_local + t.n_extdef + t.n_undef,
         stroff: t.strtab.0,
         strsize: t.strtab.1,
     });
@@ -251,11 +287,11 @@ fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: &'n [AString<'_>],
         fields: [
             0, t.n_local,
             t.n_local, t.n_extdef,
-            t.n_local + t.n_extdef, t.n_imports,
+            t.n_local + t.n_extdef, t.n_undef,
             0, 0,
             0, 0,
             0, 0,
-            t.indirect_at, t.n_imports,
+            t.indirect_at, t.n_indirect,
             0, 0,
             0, 0,
         ],
@@ -597,40 +633,72 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
 /// The chained fixups blob, and each fixup slot's encoded value by image offset: the
 /// program's imports are libSystem's (ordinal 1), named with the platform's `_`; a native
 /// image's (native_merge.rs) follow, by flat lookup, with their addends (`Addend64` rows then).
+/// Returns `(lead, name_bytes)` for a Mach-O symbol table / chained-import name: strips
+/// `VERBATIM` (`\x01`) with no leading `_`, otherwise prepends `_`.
+fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
+    match name.as_bytes().split_first() {
+        Some((&blaze_native::resolve::VERBATIM, rest)) => (b"", rest),
+        _ => (b"_", name.as_bytes()),
+    }
+}
+
+/// Resolves program import `import` locally when defined by the merged native image (`native.direct`)
+/// or when it names a Mach-O linker-synthesized symbol (`section$start$...`, `section$end$...`,
+/// `segment$...`, `___dso_handle`, `__mh_*_header`).
+fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_, '_>>, is_dylib: bool, import: u32) -> Option<u64> {
+    if let Some(target) = native.and_then(|m| {
+        m.direct
+            .binary_search_by_key(&import, |&(row, _)| row)
+            .ok()
+            .and_then(|i| m.direct.get(i))
+            .map(|&(_, target)| target)
+    }) {
+        return Some(target);
+    }
+    usize::try_from(import)
+        .ok()
+        .and_then(|idx| laid.imports.get(idx))
+        .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::MacosArm64, is_dylib, imp.name))
+}
+
 fn chained_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     native: Option<&Merged<'_, '_>>,
+    is_dylib: bool,
     segs: &[Seg],
     alloc: Alloc<'a>,
     runner: &R,
-) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>), ExportError> {
+) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>, AVec<'a, u32>, AVec<'a, Option<u32>>), ExportError> {
     let mut chain_segs: AVec<'a, ChainSeg> = Vec::with_capacity_in(segs.len(), alloc);
     for seg in segs {
         chain_segs.push(ChainSeg { vm: seg.vm, vm_size: seg.vm_size, fixups: seg.fixups });
     }
-    // A program import the image defines is a rebase to it (`Merged::direct`); the rows left
-    // keep their order (`kept`, and each import's new row in `row_of`).
-    let direct_slice: &[(u32, u64)] = native.map_or(&[], |m| m.direct.as_slice());
-    let direct = |import: u32| {
-        direct_slice
-            .binary_search_by_key(&import, |&(row, _)| row)
-            .ok()
-            .and_then(|i| direct_slice.get(i))
-            .map(|&(_, target)| target)
-    };
+    // A program import defined by the native image or synthesized by the linker becomes a rebase;
+    // the rows left keep their order (`kept`, and each import's new row in `row_of`).
+    // Pre-resolve into a `Sync` slice (`direct_of`) so the parallel fixup pass captures no `!Sync`
+    // `Laid` reference and resolves each fixup in O(1).
     let mut kept: AVec<'a, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut row_of: AVec<'a, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
+    let mut row_of: AVec<'a, Option<u32>> = Vec::with_capacity_in(laid.imports.len(), alloc);
+    let mut direct_of: AVec<'_, Option<u64>> = Vec::with_capacity_in(laid.imports.len(), alloc);
     for k in 0..laid.imports.len() {
         let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
-        let next_row = u32::try_from(kept.len()).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
-        row_of.push(next_row);
-        if direct(k_u32).is_none() {
-            kept.push(k_u32);
+        match resolve_direct_macho(laid, native, is_dylib, k_u32) {
+            None => {
+                let next_row = u32::try_from(kept.len()).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
+                row_of.push(Some(next_row));
+                direct_of.push(None);
+                kept.push(k_u32);
+            }
+            Some(target) => {
+                row_of.push(None);
+                direct_of.push(Some(target));
+            }
         }
     }
     // Resolve program fixups to `Chain` entries in parallel, then append native fixups (sorted).
     let prog_fixups = laid.fixups.as_slice();
     let row_of_slice = row_of.as_slice();
+    let direct_of_slice = direct_of.as_slice();
     let mut prog_chains: AVec<'_, Result<(u64, Chain), ExportError>> = Vec::with_capacity_in(prog_fixups.len(), alloc);
     prog_chains.resize(prog_fixups.len(), Ok((0, Chain::Bind { import: 0 })));
     runner.for_each_chunk_mut(prog_chains.as_mut_slice(), 512, |start, chunk| {
@@ -639,12 +707,11 @@ fn chained_par<'a, R: ExportRunner>(
             let Some(&f) = prog_fixups.get(start + i) else { continue };
             *slot = match f.to {
                 FixTo::Rebase { target } => rebase(target).map(|to| (f.at, to)),
-                FixTo::Bind { import } => match direct(import) {
+                FixTo::Bind { import } => match usize::try_from(import).ok().and_then(|idx| direct_of_slice.get(idx).copied().flatten()) {
                     Some(target) => rebase(target).map(|to| (f.at, to)),
                     None => usize::try_from(import)
                         .ok()
-                        .and_then(|idx| row_of_slice.get(idx))
-                        .copied()
+                        .and_then(|idx| row_of_slice.get(idx).copied().flatten())
                         .ok_or(ExportError::TooLarge { what: "a program import index", len: u64::from(import) })
                         .map(|row| (f.at, Chain::Bind { import: row })),
                 },
@@ -656,7 +723,24 @@ fn chained_par<'a, R: ExportRunner>(
         all.push(entry?);
     }
     if let Some(m) = native {
-        all.extend_from_slice(&m.fixups);
+        // Rebase native import ordinals when synthetic program imports left `kept` (so `m.fixups`'s
+        // `first_row` counted `laid.imports.len() - m.direct.len()`, whereas `kept.len()` may be
+        // smaller by the number of synthetically resolved program imports).
+        let native_base_orig = laid.imports.len().saturating_sub(m.direct.len());
+        let native_base_actual = kept.len();
+        let shift_ord = u32::try_from(native_base_orig.saturating_sub(native_base_actual))
+            .map_err(|_| ExportError::TooLarge { what: "a chained import base", len: u64::MAX })?;
+        if shift_ord == 0 {
+            all.extend_from_slice(&m.fixups);
+        } else {
+            for &(at, chain) in m.fixups.iter() {
+                let adj = match chain {
+                    Chain::Bind { import } => Chain::Bind { import: import.saturating_sub(shift_ord) },
+                    other => other,
+                };
+                all.push((at, adj));
+            }
+        }
     }
     let (rows, count) = match native {
         None => (ImportRows::Plain, kept.len()),
@@ -667,13 +751,15 @@ fn chained_par<'a, R: ExportRunner>(
         let Some(imp) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
         };
-        all_imports.push(ChainImport { lead: b"_", name: imp.name.as_bytes(), ordinal: 1, weak: imp.weak, addend: 0 });
+        let (lead, name) = macho_sym_parts(imp.name);
+        all_imports.push(ChainImport { lead, name, ordinal: 1, weak: imp.weak, addend: 0 });
     }
     if let Some(m) = native {
         all_imports.extend_from_slice(&m.imports);
     }
-    chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, alloc, runner)
-        .map_err(|e| ExportError::TooLarge { what: e.what, len: e.len })
+    let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, alloc, runner)
+        .map_err(|e| ExportError::TooLarge { what: e.what, len: e.len })?;
+    Ok((blob, slots, kept, row_of))
 }
 
 /// One resolved symbol exported by a Mach-O `MH_DYLIB` (already prefixed with `_` for macOS C ABI,
@@ -699,7 +785,7 @@ fn segment(seg: &Seg, base: u64) -> Segment<'static> {
 }
 
 /// `section_64`: `addr` an image offset, `offset` its file offset (0 for zero fill).
-fn section(name: &'static str, seg: &'static str, base: u64, addr: u64, size: u64, offset: u64, align: u32, flags: u32) -> Section<'static> {
+fn section<'s>(name: &'s str, seg: &'s str, base: u64, addr: u64, size: u64, offset: u64, align: u32, flags: u32) -> Section<'s> {
     Section { name, seg, addr: base + addr, size, offset, align, flags, reserved1: 0 }
 }
 
@@ -941,27 +1027,42 @@ fn write_image_par<'a, R: ExportRunner>(
         section("__unwind_info", "__TEXT", base, eh.unwind_info_at, u64_of(eh.unwind_info.len(), "__unwind_info")?, eh.unwind_info_at, 2, S_REGULAR),
         section(BLAZE_VER_SECTION, "__TEXT", base, ver_at, ver_len, ver_at, 0, S_REGULAR),
     ];
-    let const_sections: [Option<Section<'_>>; DATA_CONST_SECTIONS] = {
+    let mut const_sections: AVec<'_, Section<'_>> = Vec::with_capacity_in(DATA_CONST_SECTIONS + laid.placed_sections.len(), alloc);
+    {
         let mut cursor = laid.got_at + got_size;
-        let mod_init = laid.inits.map(|(at, len)| {
+        if n > 0 {
+            const_sections.push(section("__got", "__DATA_CONST", base, laid.got_at, got_size, laid.got_at, 3, S_NON_LAZY_SYMBOL_POINTERS));
+        }
+        if let Some((at, len)) = laid.inits {
             cursor = at + len;
-            section("__mod_init_func", "__DATA_CONST", base, at, len, at, 3, S_MOD_INIT_FUNC_POINTERS)
-        });
+            const_sections.push(section("__mod_init_func", "__DATA_CONST", base, at, len, at, 3, S_MOD_INIT_FUNC_POINTERS));
+        }
         let const_start = up(cursor, 16);
-        let rest = laid.const_end().saturating_sub(const_start);
-        [
-            (n > 0).then(|| section("__got", "__DATA_CONST", base, laid.got_at, got_size, laid.got_at, 3, S_NON_LAZY_SYMBOL_POINTERS)),
-            mod_init,
-            (rest > 0).then(|| section("__const", "__DATA_CONST", base, const_start, rest, const_start, 4, S_REGULAR)),
-        ]
-    };
-    let data_sections: [Option<Section<'_>>; DATA_SECTIONS] = {
-        let data_len = u64_of(laid.data.len(), "__data")?;
-        [
-            (data_len > 0).then(|| section("__data", "__DATA", base, laid.data_at, data_len, laid.data_at, 4, S_REGULAR)),
-            (laid.zero_len > 0).then(|| section("__bss", "__DATA", base, laid.zero_at, laid.zero_len, 0, 4, S_ZEROFILL)),
-        ]
-    };
+        let rest = laid.regular_const_end.saturating_sub(const_start);
+        if rest > 0 {
+            const_sections.push(section("__const", "__DATA_CONST", base, const_start, rest, const_start, 4, S_REGULAR));
+        }
+        for s in laid.placed_sections.iter() {
+            if !s.writable {
+                const_sections.push(section(s.section, "__DATA_CONST", base, s.at, s.len, s.at, s.align.trailing_zeros(), S_REGULAR));
+            }
+        }
+    }
+    let mut data_sections: AVec<'_, Section<'_>> = Vec::with_capacity_in(DATA_SECTIONS + laid.placed_sections.len(), alloc);
+    {
+        let reg_data_len = laid.regular_data_end.saturating_sub(laid.data_at);
+        if reg_data_len > 0 {
+            data_sections.push(section("__data", "__DATA", base, laid.data_at, reg_data_len, laid.data_at, 4, S_REGULAR));
+        }
+        for s in laid.placed_sections.iter() {
+            if s.writable {
+                data_sections.push(section(s.section, "__DATA", base, s.at, s.len, s.at, s.align.trailing_zeros(), S_REGULAR));
+            }
+        }
+        if laid.zero_len > 0 {
+            data_sections.push(section("__bss", "__DATA", base, laid.zero_at, laid.zero_len, 0, 4, S_ZEROFILL));
+        }
+    }
 
     let dylib_exports: &[DylibExport<'_>] = match kind {
         OutputKind::Executable => &[],
@@ -978,12 +1079,12 @@ fn write_image_par<'a, R: ExportRunner>(
                     }
                 }
                 "__DATA_CONST" => {
-                    for s in const_sections.iter().flatten() {
+                    for s in const_sections.iter() {
                         sect_ranges.push((s.addr - base, s.size));
                     }
                 }
                 "__DATA" => {
-                    for s in data_sections.iter().flatten() {
+                    for s in data_sections.iter() {
                         sect_ranges.push((s.addr - base, s.size));
                     }
                 }
@@ -1014,7 +1115,8 @@ fn write_image_par<'a, R: ExportRunner>(
     }
 
     // `__LINKEDIT`'s pieces, at offsets from its start.
-    let (fixups_blob, slots) = chained_par(laid, native, &segs_with_linkedit(&segs, vm_end, alloc), alloc, runner)?;
+    let (fixups_blob, slots, kept_imports, import_row_of) =
+        chained_par(laid, native, is_dylib, &segs_with_linkedit(&segs, vm_end, alloc), alloc, runner)?;
     let mut link: AVec<'_, u8> = Vec::new_in(alloc);
     let link_off = file_end;
     let fixups_at = u64_of(link.len(), "fixups offset")?;
@@ -1096,9 +1198,10 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     let n_local = local_syms.len();
     let n_extdef = dylib_exports.len();
+    let n_undef = kept_imports.len();
     let mut local_strx: AVec<'_, u32> = Vec::with_capacity_in(n_local, alloc);
     let mut extdef_strx: AVec<'_, u32> = Vec::with_capacity_in(n_extdef, alloc);
-    let mut import_strx: AVec<'_, u32> = Vec::with_capacity_in(n, alloc);
+    let mut import_strx: AVec<'_, u32> = Vec::with_capacity_in(n_undef, alloc);
     let mut strx = 2u32;
     for &(_name, slen, _has_nul, _value) in local_syms.iter() {
         local_strx.push(strx);
@@ -1123,14 +1226,16 @@ fn write_image_par<'a, R: ExportRunner>(
             .checked_add(step)
             .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
     }
-    for import in laid.imports.iter() {
+    for &k in kept_imports.iter() {
+        let Some(import) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+            return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
+        };
+        let (lead, nb) = macho_sym_parts(import.name);
         import_strx.push(strx);
-        strtab_est = strtab_est.saturating_add(import.name.len() + 2);
-        let step = import
-            .name
-            .len()
-            .checked_add(2)
-            .and_then(|v| u32::try_from(v).ok())
+        let total = lead.len().saturating_add(nb.len()).saturating_add(1);
+        strtab_est = strtab_est.saturating_add(total);
+        let step = u32::try_from(total)
+            .ok()
             .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
         strx = strx
             .checked_add(step)
@@ -1138,7 +1243,7 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     let strtab_raw_len = usize::try_from(strx)
         .map_err(|_| ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
-    let total_syms = n_local.saturating_add(n_extdef).saturating_add(n);
+    let total_syms = n_local.saturating_add(n_extdef).saturating_add(n_undef);
     let link_tail_est = total_syms.saturating_mul(16) + n.saturating_mul(4) + strtab_est + 32;
     link.reserve(link_tail_est);
 
@@ -1154,6 +1259,7 @@ fn write_image_par<'a, R: ExportRunner>(
         let extdef_strx_slice = extdef_strx.as_slice();
         let extdef_nsect_slice = extdef_nsect.as_slice();
         let import_strx_slice = import_strx.as_slice();
+        let kept_slice = kept_imports.as_slice();
         let imports_slice = laid.imports.as_slice();
         let extdef_end = n_local.saturating_add(n_extdef);
         if let Some(nlist_region) = link.get_mut(nlist_start..nlist_start + nlist_bytes) {
@@ -1184,9 +1290,10 @@ fn write_image_par<'a, R: ExportRunner>(
                             v_le[0], v_le[1], v_le[2], v_le[3], v_le[4], v_le[5], v_le[6], v_le[7],
                         ];
                     } else {
-                        let imp_idx = idx - extdef_end;
-                        let Some(&s) = import_strx_slice.get(imp_idx) else { continue };
-                        let Some(imp) = imports_slice.get(imp_idx) else { continue };
+                        let undef_idx = idx - extdef_end;
+                        let Some(&s) = import_strx_slice.get(undef_idx) else { continue };
+                        let Some(&orig_idx) = kept_slice.get(undef_idx) else { continue };
+                        let Some(imp) = usize::try_from(orig_idx).ok().and_then(|j| imports_slice.get(j)) else { continue };
                         let desc = LIBSYSTEM_ORDINAL | if imp.weak { N_WEAK_REF } else { 0 };
                         let s_le = s.to_le_bytes();
                         let d_le = desc.to_le_bytes();
@@ -1202,12 +1309,15 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     let indirect_at = u64_of(link.len(), "the indirect symbol table offset")?;
     let undef_base = n_local.saturating_add(n_extdef);
-    for k in 0..n {
-        let sym_idx = undef_base
-            .checked_add(k)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or(ExportError::TooLarge { what: "the indirect symbol table index", len: u64::MAX })?;
-        bytes::u32(&mut link, sym_idx);
+    for row in import_row_of.iter() {
+        let entry = match *row {
+            Some(r) => undef_base
+                .checked_add(usize::try_from(r).unwrap_or(usize::MAX))
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(ExportError::TooLarge { what: "the indirect symbol table index", len: u64::MAX })?,
+            None => INDIRECT_SYMBOL_LOCAL,
+        };
+        bytes::u32(&mut link, entry);
     }
     let strtab_at = u64_of(link.len(), "the Mach-O string table offset")?;
     let strtab_start = link.len();
@@ -1287,18 +1397,24 @@ fn write_image_par<'a, R: ExportRunner>(
         }
         str_pos += nb.len() + 1;
     }
-    for import in laid.imports.iter() {
-        let nb = import.name.as_bytes();
-        if let Some(slot) = link.get_mut(str_pos) {
-            *slot = b'_';
+    for &k in kept_imports.iter() {
+        let Some(import) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+            return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
+        };
+        let (lead, nb) = macho_sym_parts(import.name);
+        if !lead.is_empty() {
+            if let Some(dst) = link.get_mut(str_pos..str_pos + lead.len()) {
+                dst.copy_from_slice(lead);
+            }
+            str_pos += lead.len();
         }
-        if let Some(dst) = link.get_mut(str_pos + 1..str_pos + 1 + nb.len()) {
+        if let Some(dst) = link.get_mut(str_pos..str_pos + nb.len()) {
             dst.copy_from_slice(nb);
         }
-        if let Some(slot) = link.get_mut(str_pos + 1 + nb.len()) {
+        if let Some(slot) = link.get_mut(str_pos + nb.len()) {
             *slot = 0;
         }
-        str_pos += nb.len() + 2;
+        str_pos += nb.len() + 1;
     }
     bytes::pad(&mut link, 8);
     let strtab_len = u64_of(link.len(), "the Mach-O string table size")? - strtab_at;
@@ -1326,8 +1442,8 @@ fn write_image_par<'a, R: ExportRunner>(
     for seg in segs.iter() {
         match seg.name {
             "__TEXT" => cmds.segment(segment(seg, base), text_sections),
-            "__DATA_CONST" => cmds.segment(segment(seg, base), const_sections.into_iter().flatten()),
-            "__DATA" => cmds.segment(segment(seg, base), data_sections.into_iter().flatten()),
+            "__DATA_CONST" => cmds.segment(segment(seg, base), const_sections.iter().copied()),
+            "__DATA" => cmds.segment(segment(seg, base), data_sections.iter().copied()),
             NATIVE_TEXT | NATIVE_DATA => {
                 let sects: &[Sect] = match native {
                     Some(m) if seg.name == NATIVE_TEXT => &m.code,
@@ -1345,14 +1461,16 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     let n_local_u64 = u64_of(n_local, "the Mach-O local symbol count")?;
     let n_extdef_u64 = u64_of(n_extdef, "the Mach-O exported symbol count")?;
-    let n_imports_u64 = u64_of(n, "the Mach-O import symbol count")?;
+    let n_undef_u64 = u64_of(n_undef, "the Mach-O undefined import symbol count")?;
+    let n_indirect_u64 = u64_of(n, "the Mach-O indirect symbol count")?;
     let t = Tail {
         fixups: (link_off + fixups_at, u64_of(fixups_blob.len(), "fixups length")?),
         trie: (link_off + trie_at, trie_len),
         symtab_at: link_off + symtab_at,
         n_local: n_local_u64,
         n_extdef: n_extdef_u64,
-        n_imports: n_imports_u64,
+        n_undef: n_undef_u64,
+        n_indirect: n_indirect_u64,
         strtab: (link_off + strtab_at, strtab_len),
         indirect_at: link_off + indirect_at,
         entry: laid.entry,

@@ -422,3 +422,75 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
     let c_backed_img = lay(&c_backing, &c_backing_inputs, Layout::LINUX_ARM64, alloc).expect("c-backed atexit lay");
     assert!(c_backed_img.exports.iter().any(|&(n, _)| n == b"atexit"));
 }
+
+/// End-to-end ELF `elf::read` -> `resolve::plan` -> `layout::lay` for custom `linkme_ITEMS`
+/// sections across two ELF objects plus an empty 0-element `linkme_EMPTY` slice:
+/// `__start_linkme_ITEMS` / `__stop_linkme_ITEMS` resolve as `Resolution::Linker` (not imports),
+/// bracket the contiguous 16-byte merged section across both objects, and `__start_linkme_EMPTY`
+/// == `__stop_linkme_EMPTY`.
+#[test]
+fn elf_custom_link_section_end_to_end_resolve_and_lay() {
+    use blaze_native::layout::{Layout, lay};
+    use obj::{ElfSection, ElfSymbol, elf, elf_rela, elf_symtab};
+
+    const LINUX: Platform = Platform::LinuxArm64;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Object 0: `.data` holding `[__start_linkme_ITEMS, __stop_linkme_ITEMS, __start_linkme_EMPTY, __stop_linkme_EMPTY]`
+    // plus custom `linkme_ITEMS` entry 1 (`0xAAAA_AAAA_AAAA_AAAA`).
+    let (sym0, str0) = elf_symtab(&[
+        ElfSymbol { name: b"slice_bounds", info: (1 << 4) | 1, other: 0, shndx: 1, value: 0, size: 32 },
+        ElfSymbol { name: b"__start_linkme_ITEMS", info: (1 << 4) | 0, other: 0, shndx: 0, value: 0, size: 0 },
+        ElfSymbol { name: b"__stop_linkme_ITEMS", info: (1 << 4) | 0, other: 0, shndx: 0, value: 0, size: 0 },
+        ElfSymbol { name: b"__start_linkme_EMPTY", info: (1 << 4) | 0, other: 0, shndx: 0, value: 0, size: 0 },
+        ElfSymbol { name: b"__stop_linkme_EMPTY", info: (1 << 4) | 0, other: 0, shndx: 0, value: 0, size: 0 },
+    ]);
+    // R_AARCH64_ABS64 = 257
+    let rela_data0 = elf_rela(&[(0, 2, 257, 0), (8, 3, 257, 0), (16, 4, 257, 0), (24, 5, 257, 0)]);
+    let entry0 = 0xAAAA_AAAA_AAAA_AAAAu64.to_le_bytes();
+    let obj0 = elf(&[
+        ElfSection { name: b".data", kind: 1, flags: 0x3, align: 8, bytes: &[0u8; 32], link: 0, info: 0, entsize: 0 },
+        ElfSection { name: b".rela.data", kind: 4, flags: 0x40, align: 8, bytes: &rela_data0, link: 4, info: 1, entsize: 24 },
+        ElfSection { name: b"linkme_ITEMS", kind: 1, flags: 0x3, align: 8, bytes: &entry0, link: 0, info: 0, entsize: 0 },
+        ElfSection { name: b".symtab", kind: 2, flags: 0, align: 8, bytes: &sym0, link: 5, info: 1, entsize: 24 },
+        ElfSection { name: b".strtab", kind: 3, flags: 0, align: 1, bytes: &str0, link: 0, info: 0, entsize: 0 },
+    ]);
+
+    // Object 1: unrelated `.data` + custom `linkme_ITEMS` entry 2 (`0xBBBB_BBBB_BBBB_BBBB`).
+    let (sym1, str1) = elf_symtab(&[
+        ElfSymbol { name: b"other_data", info: (1 << 4) | 1, other: 0, shndx: 1, value: 0, size: 16 },
+    ]);
+    let entry1 = 0xBBBB_BBBB_BBBB_BBBBu64.to_le_bytes();
+    let obj1 = elf(&[
+        ElfSection { name: b".data", kind: 1, flags: 0x3, align: 8, bytes: &[0x55u8; 16], link: 0, info: 0, entsize: 0 },
+        ElfSection { name: b"linkme_ITEMS", kind: 1, flags: 0x3, align: 8, bytes: &entry1, link: 0, info: 0, entsize: 0 },
+        ElfSection { name: b".symtab", kind: 2, flags: 0, align: 8, bytes: &sym1, link: 4, info: 1, entsize: 24 },
+        ElfSection { name: b".strtab", kind: 3, flags: 0, align: 1, bytes: &str1, link: 0, info: 0, entsize: 0 },
+    ]);
+
+    let inputs = [
+        Input { from: origin("a@1.0.0"), bytes: &obj0, kind: InputKind::Object },
+        Input { from: origin("b@1.0.0"), bytes: &obj1, kind: InputKind::Object },
+    ];
+    let p = plan(LINUX, &inputs, Wanted { roots: &[b"slice_bounds"], rust: &[], libraries: &[] }, FixedState, alloc)
+        .expect("ELF plan with __start_/__stop_ resolves");
+    assert!(p.imports.is_empty(), "section boundary symbols must not become external imports: {:?}", p.imports);
+    for name in [b"__start_linkme_ITEMS".as_slice(), b"__stop_linkme_ITEMS", b"__start_linkme_EMPTY", b"__stop_linkme_EMPTY"] {
+        assert_eq!(resolution_of(&p, name), Some(Resolution::Linker));
+    }
+    let img = lay(&p, &inputs, Layout::LINUX_ARM64, alloc).expect("ELF lay with custom sections succeeds");
+    let read64 = |addr: u64| {
+        let i = (addr - img.file_start) as usize;
+        u64::from_le_bytes(img.bytes[i..i + 8].try_into().expect("8 bytes"))
+    };
+    let bounds_at = img.exports.iter().find(|&&(n, _)| n == b"slice_bounds").expect("slice_bounds").1;
+    let start = read64(bounds_at);
+    let stop = read64(bounds_at + 8);
+    let empty_start = read64(bounds_at + 16);
+    let empty_stop = read64(bounds_at + 24);
+    assert_eq!(stop - start, 16, "two 8-byte custom section elements must be contiguous");
+    assert_eq!(read64(start), 0xAAAA_AAAA_AAAA_AAAA);
+    assert_eq!(read64(start + 8), 0xBBBB_BBBB_BBBB_BBBB);
+    assert_eq!(empty_start, empty_stop, "empty ELF section must resolve with start == stop");
+    assert!(empty_start > 0 && empty_start % 16 == 0);
+}

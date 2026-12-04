@@ -46,6 +46,7 @@ const SYM_LEN: usize = 24;
 const RELA_LEN: usize = 24;
 
 const SHT_NULL: u32 = 0;
+const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
@@ -60,7 +61,9 @@ const SHT_FINI_ARRAY: u32 = 15;
 const SHT_GROUP: u32 = 17;
 const SHT_SYMTAB_SHNDX: u32 = 18;
 
+const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
 const SHF_TLS: u64 = 0x400;
 const SHF_COMPRESSED: u64 = 0x800;
 
@@ -302,6 +305,19 @@ fn kind_of(name: &[u8], h: &Shdr) -> Result<SectionKind, ReadError> {
     Ok(match h.kind {
         SHT_INIT_ARRAY => SectionKind::InitPointers,
         SHT_FINI_ARRAY => SectionKind::TermPointers,
+        // Custom allocated `SHT_PROGBITS` sections (such as `#[link_section = "linkme_ITEMS"]`):
+        // classify by ELF section flags just as Mach-O classifies `S_REGULAR` sections.
+        SHT_PROGBITS => {
+            if h.flags & SHF_TLS != 0 {
+                SectionKind::ThreadData
+            } else if h.flags & SHF_EXECINSTR != 0 {
+                SectionKind::Code
+            } else if h.flags & SHF_WRITE != 0 {
+                SectionKind::Data
+            } else {
+                SectionKind::ReadOnly
+            }
+        }
         _ => SectionKind::Other,
     })
 }

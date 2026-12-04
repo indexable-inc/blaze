@@ -51,6 +51,10 @@ pub enum ExportError {
     /// An [`crate::InitStatic`]'s datum cannot form an initializer table entry (zeroed, empty, or
     /// not an 8-byte multiple).
     InitBadDatum { symbol: Symbol, why: &'static str },
+    /// A [`crate::SectionStatic`] names no `Space::Static` datum in `ProgramIn::data`.
+    SectionNotPlaced { symbol: Symbol },
+    /// A [`crate::SectionStatic`] has an invalid `#[link_section]` name or conflicting assignment.
+    SectionBadDatum { symbol: Symbol, why: &'static str },
     /// `ProgramIn::bootstrap_init` is not among the program's functions.
     BootstrapInitNotPlaced { symbol: Symbol },
     /// An address relocation (`Page21`, `PageOff12`) names a thread-local: a thread-local is
@@ -175,6 +179,12 @@ impl fmt::Display for ExportError {
             }
             ExportError::InitBadDatum { symbol, why } => {
                 write!(f, "export: initializer static {symbol} is invalid: {why}")
+            }
+            ExportError::SectionNotPlaced { symbol } => {
+                write!(f, "export: custom section static {symbol} is not among the program's data ({HOLE})")
+            }
+            ExportError::SectionBadDatum { symbol, why } => {
+                write!(f, "export: custom section static {symbol} is invalid: {why}")
             }
             ExportError::BootstrapInitNotPlaced { symbol } => {
                 write!(f, "export: the bootstrap initializer {symbol} is not among the program's functions")

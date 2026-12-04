@@ -107,6 +107,8 @@ const STT_FUNC: u8 = 2;
 const SHDR: u64 = 64;
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
+const SHF_WRITE: u64 = 0x1;
+const SHF_ALLOC: u64 = 0x2;
 const SHF_MERGE: u64 = 0x10;
 const SHF_STRINGS: u64 = 0x20;
 const SHSTRTAB: &[u8] = b"\0.comment\0.shstrtab\0";
@@ -144,11 +146,11 @@ fn elf_sysv_hash(name: &[u8]) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shdr(out: &mut AVec<'_, u8>, name: u32, kind: u32, flags: u64, offset: u64, size: u64, align: u64, entsize: u64) {
+fn shdr(out: &mut AVec<'_, u8>, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, align: u64, entsize: u64) {
     bytes::u32(out, name);
     bytes::u32(out, kind);
     bytes::u64(out, flags);
-    bytes::u64(out, 0); // sh_addr (non-alloc metadata section)
+    bytes::u64(out, addr);
     bytes::u64(out, offset);
     bytes::u64(out, size);
     bytes::u32(out, 0); // sh_link
@@ -355,21 +357,22 @@ fn write_image_par<'a, R: ExportRunner>(
         ElfKind::Executable => &[],
         ElfKind::Dylib { exports, .. } => exports,
     };
-    // Program imports defined by the native image — plus ELF linker-synthesized symbols such as
-    // `__dso_handle` (the image's ELF header at vaddr 0, matching crtbegin.o / lld's
-    // `ElfSym::__dso_handle`) — become `R_AARCH64_RELATIVE` and leave `.dynsym`.
+    // Program imports defined by the native image — or ELF linker-synthesized symbols such as
+    // `__dso_handle` (vaddr 0) and `__start_<sec>`/`__stop_<sec>` (`linkme` distributed slices) —
+    // become `R_AARCH64_RELATIVE` and leave `.dynsym`.
     let direct = |import: u32| -> Option<u64> {
-        if let Ok(imp_idx) = usize::try_from(import)
-            && laid.imports.get(imp_idx).is_some_and(|imp| imp.name == "__dso_handle")
-        {
-            return Some(0);
-        }
-        native.and_then(|m| {
+        if let Some(at) = native.and_then(|m| {
             m.direct
                 .binary_search_by_key(&import, |&(row, _)| row)
                 .ok()
                 .and_then(|i| m.direct.get(i).map(|&(_, at)| at))
-        })
+        }) {
+            return Some(at);
+        }
+        usize::try_from(import)
+            .ok()
+            .and_then(|imp_idx| laid.imports.get(imp_idx))
+            .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::LinuxArm64, is_dylib, imp.name))
     };
     let mut kept: AVec<'_, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
     let mut row_of: AVec<'_, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
@@ -620,13 +623,24 @@ fn write_image_par<'a, R: ExportRunner>(
     if meta_at + meta_len > 1 << 32 {
         return Err(ExportError::TooLarge { what: "the image's 4 GiB", len: meta_at + meta_len });
     }
-    // Non-alloc `.comment` section (compiler provenance stamp) + `.shstrtab` + 3 section headers.
+    // Non-alloc `.comment` section (compiler provenance stamp) + `.shstrtab` + section headers
+    // (null, `.comment`, `.shstrtab`, followed by any custom `#[link_section]` headers).
+    let mut shstrtab: AVec<'_, u8> = Vec::with_capacity_in(SHSTRTAB.len(), alloc);
+    shstrtab.extend_from_slice(SHSTRTAB);
+    let mut custom_shname: AVec<'_, u32> = Vec::with_capacity_in(laid.placed_sections.len(), alloc);
+    for sec in laid.placed_sections.iter() {
+        custom_shname.push(u32_of(shstrtab.len(), ".shstrtab offset")?);
+        shstrtab.extend_from_slice(sec.section.as_bytes());
+        shstrtab.push(0);
+    }
+    let shnum = 3u64.saturating_add(u64_of(laid.placed_sections.len(), "custom ELF sections")?);
+    let shnum16 = u16::try_from(shnum).map_err(|_| ExportError::TooLarge { what: "e_shnum", len: shnum })?;
     let comment_off = meta_off + meta_len;
     let comment_len = u64_of(producer.len().saturating_add(1), ".comment length")?;
     let shstrtab_off = comment_off + comment_len;
-    let shstrtab_len = u64_of(SHSTRTAB.len(), ".shstrtab length")?;
+    let shstrtab_len = u64_of(shstrtab.len(), ".shstrtab length")?;
     let shoff = up(shstrtab_off + shstrtab_len, 8);
-    let total_file_len = shoff + 3 * SHDR;
+    let total_file_len = shoff + shnum * SHDR;
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
     let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(18 + extra_needed.len(), alloc);
@@ -698,7 +712,7 @@ fn write_image_par<'a, R: ExportRunner>(
     bytes::u16(out, 56); // e_phentsize
     bytes::u16(out, phnum16);
     bytes::u16(out, 64); // e_shentsize
-    bytes::u16(out, 3); // e_shnum (null, .comment, .shstrtab)
+    bytes::u16(out, shnum16); // e_shnum (null, .comment, .shstrtab, plus custom sections)
     bytes::u16(out, 2); // e_shstrndx (.shstrtab)
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
     if !is_dylib {
@@ -792,14 +806,18 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     out.resize(usize_of(meta_off, "meta_off")?, 0);
     out.extend_from_slice(&meta);
-    // `.comment`, `.shstrtab`, and the 3 section headers (non-alloc; outside all `PT_LOAD`s).
+    // `.comment`, `.shstrtab`, and the section headers.
     out.extend_from_slice(producer.as_bytes());
     out.push(0);
-    out.extend_from_slice(SHSTRTAB);
+    out.extend_from_slice(&shstrtab);
     out.resize(usize_of(shoff, "e_shoff")?, 0);
-    shdr(out, 0, 0, 0, 0, 0, 0, 0);
-    shdr(out, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, comment_off, comment_len, 1, 1);
-    shdr(out, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, shstrtab_off, shstrtab_len, 1, 0);
+    shdr(out, 0, 0, 0, 0, 0, 0, 0, 0);
+    shdr(out, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, 0, comment_off, comment_len, 1, 1);
+    shdr(out, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 1, 0);
+    for (sec, &name_off) in laid.placed_sections.iter().zip(custom_shname.iter()) {
+        let flags = SHF_ALLOC | if sec.writable { SHF_WRITE } else { 0 };
+        shdr(out, name_off, SHT_PROGBITS, flags, sec.at, sec.at, sec.len, u64::from(sec.align), 0);
+    }
     let written_total = u64_of(out.len(), "ELF output length")?;
     if written_total != total_file_len {
         return Err(ExportError::Remeasured { what: "the ELF file with .comment section headers", measured: total_file_len, written: written_total });

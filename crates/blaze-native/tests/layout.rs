@@ -279,9 +279,8 @@ fn a_pointer_to_a_linker_name_with_an_addend_is_rebased_or_refused_by_name() {
     }
 }
 
-/// A linker name this image has no address for is refused by its own words (rule 3: lld would
-/// make an empty section; rule 19: the name, the input, why): a boundary of a section that is
-/// not laid, and an executable's header in a dylib image.
+/// A linker name this image has no address for is refused by its own words (rule 19: the name,
+/// the input, why): an unknown segment boundary, and an executable's header in a dylib image.
 #[test]
 fn a_linker_name_with_no_address_is_refused_by_name() {
     use blaze_native::layout::{NoAddress, Unmade};
@@ -297,10 +296,10 @@ fn a_linker_name_with_no_address_is_refused_by_name() {
             Ok(_) => panic!("`{}` was laid", core::str::from_utf8(name).unwrap_or("?")),
         }
     };
-    let none = refused(b"section$start$__DATA$__mod_init_func");
-    assert_eq!(none, LayoutError::Linker(Unmade { name: b"section$start$__DATA$__mod_init_func", from: ORIGIN, why: NoAddress::NoSection }));
+    let none = refused(b"segment$start$__BOGUS");
+    assert_eq!(none, LayoutError::Linker(Unmade { name: b"segment$start$__BOGUS", from: ORIGIN, why: NoAddress::NoSegment }));
     let words = std::format!("{none:?}");
-    assert!(words.contains("section$start$__DATA$__mod_init_func") && words.contains("no section"), "{words}");
+    assert!(words.contains("segment$start$__BOGUS") && words.contains("no such segment"), "{words}");
     let exe = refused(b"__mh_execute_header");
     assert_eq!(exe, LayoutError::Linker(Unmade { name: b"__mh_execute_header", from: ORIGIN, why: NoAddress::OtherKind { kind: "an executable" } }));
     println!("a_linker_name_with_no_address_is_refused_by_name: {words}");
@@ -556,4 +555,181 @@ fn objc_selrefs_data_lays_out_aligned_and_rebased() {
     assert!(image.fixups.contains(&Fixup { at: selrefs_at + 8, to: FixTo::rebase(const_at + init_off as u64) }));
     let ldr = word(&image, text_at + 4);
     assert_eq!(adrp_page(word(&image, text_at), text_at) + imm12(ldr) * 8, selrefs_at);
+}
+
+/// Issue #1496 (ELF): multiple objects with custom `linkme_ITEMS` sections interleaved with `.data`
+/// (plus a 0-byte read-only sentinel in one object and `Abs64` function-pointer entries in two
+/// objects) are merged contiguously, `__start_linkme_ITEMS` / `__stop_linkme_ITEMS` bracket the
+/// exact 16-byte element array, and an empty 0-element slice (`__start_linkme_EMPTY` /
+/// `__stop_linkme_EMPTY`) resolves cleanly with `start == end` (non-zero, aligned).
+#[test]
+fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
+    let fn1 = le(&[0xd65f_03c0]); // ret
+    let fn2 = le(&[0xd503_201f, 0xd65f_03c0]); // nop; ret
+    let obj0 = object(
+        [
+            section(b"", b".data", SectionKind::Data, 3, zeros(32), 0..4),
+            // 0-byte read-only sentinel (like linkme's `static __: [fn() -> u32; 0] = []`),
+            // aligned 1 byte; must promote to Data and align with its 8-byte sibling elements.
+            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 0, &[], 4..4),
+        ],
+        [
+            sym(b"__start_linkme_ITEMS", Def::Undefined, Bind::Global),
+            sym(b"__stop_linkme_ITEMS", Def::Undefined, Bind::Global),
+            sym(b"__start_linkme_EMPTY", Def::Undefined, Bind::Global),
+            sym(b"__stop_linkme_EMPTY", Def::Undefined, Bind::Global),
+        ],
+        [
+            reloc(0, 0, RelocKind::Abs64, 0),
+            reloc(0, 8, RelocKind::Abs64, 1),
+            reloc(0, 16, RelocKind::Abs64, 2),
+            reloc(0, 24, RelocKind::Abs64, 3),
+        ],
+    );
+    let obj1 = object(
+        [
+            section(b"", b".text", SectionKind::Code, 2, fn1, 0..0),
+            section(b"", b".data", SectionKind::Data, 3, zeros(16), 0..0),
+            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 3, zeros(8), 0..1),
+        ],
+        [sym(b"one", Def::In { section: 0, offset: 0 }, Bind::Global)],
+        [reloc(2, 0, RelocKind::Abs64, 0)],
+    );
+    let obj2 = object(
+        [
+            section(b"", b".text", SectionKind::Code, 2, fn2, 0..0),
+            section(b"", b".data", SectionKind::Data, 3, zeros(16), 0..0),
+            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 3, zeros(8), 0..1),
+        ],
+        [sym(b"two", Def::In { section: 0, offset: 0 }, Bind::Global)],
+        [reloc(2, 0, RelocKind::Abs64, 0)],
+    );
+    let p = Plan {
+        objects: Vec::from_array_in(
+            [
+                Pulled { input: 0, member: 0, name: b"slice.o", object: obj0 },
+                Pulled { input: 0, member: 1, name: b"elem1.o", object: obj1 },
+                Pulled { input: 0, member: 2, name: b"elem2.o", object: obj2 },
+            ],
+            a(),
+        ),
+        names: Vec::from_array_in(
+            [
+                (&b"__start_linkme_EMPTY"[..], Resolution::Linker),
+                (&b"__start_linkme_ITEMS"[..], Resolution::Linker),
+                (&b"__stop_linkme_EMPTY"[..], Resolution::Linker),
+                (&b"__stop_linkme_ITEMS"[..], Resolution::Linker),
+                (&b"one"[..], Resolution::Defined { object: 1, symbol: 0 }),
+                (&b"two"[..], Resolution::Defined { object: 2, symbol: 0 }),
+            ],
+            a(),
+        ),
+        words: Vec::new_in(a()),
+        imports: Vec::new_in(a()),
+        dropped: Vec::new_in(a()),
+        libraries: Vec::new_in(a()),
+    };
+    let image = lay(&p, &inputs(), Layout::LINUX_ARM64, a()).expect("ELF custom sections lay out");
+    let (data_at, _) = at(&image, Region::Data);
+    let table = data_at + 48; // obj0's .data starts right after BNL2 descriptor
+    let items_start = dword(&image, table);
+    let items_stop = dword(&image, table + 8);
+    let empty_start = dword(&image, table + 16);
+    let empty_stop = dword(&image, table + 24);
+
+    assert_eq!(items_stop - items_start, 16, "2 contiguous 8-byte elements across obj1 and obj2");
+    assert_eq!(items_start % 8, 0, "group aligned to max element alignment");
+    let one_addr = image.exports.iter().find(|&&(n, _)| n == b"one").expect("one").1;
+    let two_addr = image.exports.iter().find(|&&(n, _)| n == b"two").expect("two").1;
+    assert_eq!(dword(&image, items_start), one_addr, "element 0 points to `one`");
+    assert_eq!(dword(&image, items_start + 8), two_addr, "element 1 points to `two`");
+    assert!(image.fixups.contains(&Fixup { at: items_start, to: FixTo::rebase(one_addr) }));
+    assert!(image.fixups.contains(&Fixup { at: items_start + 8, to: FixTo::rebase(two_addr) }));
+    assert!(image.fixups.contains(&Fixup { at: table, to: FixTo::rebase(items_start) }));
+    assert!(image.fixups.contains(&Fixup { at: table + 8, to: FixTo::rebase(items_stop) }));
+
+    assert_eq!(empty_start, empty_stop, "empty distributed slice has start == stop");
+    assert!(empty_start > 0 && empty_start % 16 == 0, "empty slice pointer is non-null and aligned");
+    assert!(image.fixups.contains(&Fixup { at: table + 16, to: FixTo::rebase(empty_start) }));
+    assert!(image.fixups.contains(&Fixup { at: table + 24, to: FixTo::rebase(empty_stop) }));
+}
+
+/// Issue #1496 (Mach-O): multiple objects with custom `__DATA,__linkme` sections interleaved with
+/// `__DATA,__data` are merged contiguously, `section$start$__DATA$__linkme` /
+/// `section$end$__DATA$__linkme` (including `\x01` and `_` prefixes) bracket the exact element
+/// array, and an empty 0-element custom section resolves cleanly with `start == end`.
+#[test]
+fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty() {
+    let e1: &'static [u8] = Box::leak(0x1122_3344_5566_7788u64.to_le_bytes().to_vec().into_boxed_slice());
+    let e2: &'static [u8] = Box::leak(0x99aa_bbcc_ddee_ff00u64.to_le_bytes().to_vec().into_boxed_slice());
+    let obj0 = object(
+        [
+            section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(48), 0..6),
+            section(b"__DATA", b"__linkme", SectionKind::Data, 3, e1, 6..6),
+        ],
+        [
+            sym(b"\x01section$start$__DATA$__linkme", Def::Undefined, Bind::Global),
+            sym(b"\x01section$end$__DATA$__linkme", Def::Undefined, Bind::Global),
+            sym(b"_section$start$__DATA$__linkme", Def::Undefined, Bind::Global),
+            sym(b"_section$end$__DATA$__linkme", Def::Undefined, Bind::Global),
+            sym(b"section$start$__DATA$__empty", Def::Undefined, Bind::Global),
+            sym(b"section$end$__DATA$__empty", Def::Undefined, Bind::Global),
+        ],
+        [
+            reloc(0, 0, RelocKind::Abs64, 0),
+            reloc(0, 8, RelocKind::Abs64, 1),
+            reloc(0, 16, RelocKind::Abs64, 2),
+            reloc(0, 24, RelocKind::Abs64, 3),
+            reloc(0, 32, RelocKind::Abs64, 4),
+            reloc(0, 40, RelocKind::Abs64, 5),
+        ],
+    );
+    let obj1 = object(
+        [
+            section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(24), 0..0),
+            section(b"__DATA", b"__linkme", SectionKind::Data, 3, e2, 0..0),
+        ],
+        [],
+        [],
+    );
+    let p = Plan {
+        objects: Vec::from_array_in(
+            [
+                Pulled { input: 0, member: 0, name: b"a.o", object: obj0 },
+                Pulled { input: 0, member: 1, name: b"b.o", object: obj1 },
+            ],
+            a(),
+        ),
+        names: Vec::from_array_in(
+            [
+                (&b"\x01section$end$__DATA$__linkme"[..], Resolution::Linker),
+                (&b"\x01section$start$__DATA$__linkme"[..], Resolution::Linker),
+                (&b"_section$end$__DATA$__linkme"[..], Resolution::Linker),
+                (&b"_section$start$__DATA$__linkme"[..], Resolution::Linker),
+                (&b"section$end$__DATA$__empty"[..], Resolution::Linker),
+                (&b"section$start$__DATA$__empty"[..], Resolution::Linker),
+            ],
+            a(),
+        ),
+        words: Vec::new_in(a()),
+        imports: Vec::new_in(a()),
+        dropped: Vec::new_in(a()),
+        libraries: Vec::new_in(a()),
+    };
+    let image = lay(&p, &inputs(), Layout::MACOS_ARM64, a()).expect("Mach-O custom sections lay out");
+    let (data_at, _) = at(&image, Region::Data);
+    let table = data_at + 48;
+    let start_v = dword(&image, table);
+    let end_v = dword(&image, table + 8);
+    let start_u = dword(&image, table + 16);
+    let end_u = dword(&image, table + 24);
+    let empty_start = dword(&image, table + 32);
+    let empty_end = dword(&image, table + 40);
+
+    assert_eq!((start_v, end_v), (start_u, end_u), "verbatim \\x01 and leading-_ spellings resolve identically");
+    assert_eq!(end_v - start_v, 16, "two 8-byte __DATA,__linkme entries merged contiguously");
+    assert_eq!(dword(&image, start_v), 0x1122_3344_5566_7788);
+    assert_eq!(dword(&image, start_v + 8), 0x99aa_bbcc_ddee_ff00);
+    assert_eq!(empty_start, empty_end, "empty Mach-O custom section has start == end");
+    assert!(empty_start > 0 && empty_start % 16 == 0);
 }

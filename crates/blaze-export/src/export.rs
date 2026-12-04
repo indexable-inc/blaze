@@ -13,11 +13,11 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
-use crate::input::{DEFAULT_PRODUCER, DataPlace, Entry, InitStatic, Panic, Platform, ProgramIn, Tier};
+use crate::input::{DEFAULT_PRODUCER, DataPlace, Entry, InitStatic, Panic, Platform, ProgramIn, SectionStatic, Tier};
 use crate::layout::{
-    DeltaPlan, DeltaSlotRelocError, InitPlan, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
+    DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
     SlotExportContext, SlotTable, TlsPlan, hash_raw_record, hash_record_unwind, lay_out_with_tls_par,
-    record_has_lsda, relocate_delta_slot_bytes,
+    parse_link_section, record_has_lsda, relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
@@ -104,9 +104,79 @@ fn panics(program: &ProgramIn<'_>, functions: u32) -> Panics {
     }
 }
 
+/// Counts distinct custom Mach-O sections destined for `__DATA_CONST` vs `__DATA` so
+/// `macho::plan_for_with_sections` reserves exact `section_64` header room ahead of layout.
+fn count_macho_custom_sections(
+    program: &ProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    alloc: Alloc<'_>,
+) -> Result<(usize, usize), ExportError> {
+    if sections.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut parsed: AVec<'_, (&str, &str, bool)> = Vec::with_capacity_in(sections.len(), alloc);
+    for sec in sections {
+        let (seg, name) = parse_link_section(Platform::MacosArm64, sec.section)
+            .map_err(|why| ExportError::SectionBadDatum { symbol: sec.symbol, why })?;
+        let writable = seg == "__DATA"
+            || program
+                .data
+                .iter()
+                .find(|d| d.target == Target { space: Space::Static, symbol: sec.symbol })
+                .is_some_and(|d| d.place == DataPlace::Writable);
+        if let Some(existing) = parsed.iter_mut().find(|e| e.0 == seg && e.1 == name) {
+            existing.2 |= writable;
+        } else {
+            parsed.push((seg, name, writable));
+        }
+    }
+    let mut n_const = 0usize;
+    let mut n_data = 0usize;
+    for &(_, _, writable) in parsed.iter() {
+        if writable {
+            n_data += 1;
+        } else {
+            n_const += 1;
+        }
+    }
+    Ok((n_const, n_data))
+}
+
+/// Counts truly external bound imports after removing symbols resolved directly by the merged
+/// native image (`native_direct`) or synthesized by the linker (`Laid::resolve_synthetic`).
+fn count_bound_imports(
+    laid: &Laid<'_, '_>,
+    platform: Platform,
+    is_dylib: bool,
+    native_direct: &[(u32, u64)],
+    native_imports: usize,
+) -> usize {
+    let mut kept = 0usize;
+    for (k, imp) in laid.imports.iter().enumerate() {
+        let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+        let in_native = native_direct.binary_search_by_key(&k_u32, |&(row, _)| row).is_ok();
+        if !in_native && laid.resolve_synthetic(platform, is_dylib, imp.name).is_none() {
+            kept += 1;
+        }
+    }
+    kept.saturating_add(native_imports)
+}
+
 /// Exports `program` for `platform`: the file's bytes replace `out`'s contents.
 pub fn export<'a>(program: &ProgramIn<'_>, platform: Platform, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<Exported, ExportError> {
     export_par(program, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
+}
+
+/// Exports `program` for `platform` with custom `#[link_section]` statics (`sections`) laid out
+/// contiguously and bracketed by ELF `__start_`/`__stop_` or Mach-O `section$start$`/`section$end$`.
+pub fn export_with_sections<'a>(
+    program: &ProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<Exported, ExportError> {
+    export_par_with_sections(program, sections, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
 }
 
 /// Exports `program` for `platform` sequentially and returns a Mach-O [`SlotTable`] when
@@ -134,6 +204,20 @@ pub fn export_dylib<'a>(
     export_dylib_par(program, platform, exported_symbols, install_name, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
 }
 
+/// [`export_dylib`] with custom `#[link_section]` statics (`sections`).
+pub fn export_dylib_with_sections<'a>(
+    program: &ProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    exported_symbols: &[(&str, Symbol)],
+    install_name: &str,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<Exported, ExportError> {
+    export_dylib_par_with_sections(program, sections, platform, exported_symbols, install_name, out, alloc, &SequentialExportRunner)
+        .map(|(exported, _)| exported)
+}
+
 /// Parallel [`export`] using `runner` for unwind room sizing, fold hashing, text copy + ARM64 site
 /// relocation patching, unwind section emission, segment writes, and Mach-O ad-hoc SHA-256 page
 /// signing, returning both [`Exported`] and fine-grained sub-phase durations
@@ -146,7 +230,19 @@ pub fn export_par<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    export_par_inner(program, platform, out, false, alloc, runner).map(|(exported, times, _)| (exported, times))
+    export_par_inner(program, &[], platform, out, false, alloc, runner).map(|(exported, times, _)| (exported, times))
+}
+
+/// Parallel [`export_with_sections`].
+pub fn export_par_with_sections<'a, R: ExportRunner>(
+    program: &ProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    export_par_inner(program, sections, platform, out, false, alloc, runner).map(|(exported, times, _)| (exported, times))
 }
 
 /// Parallel [`export_par`] that also captures a canonical Mach-O [`SlotTable`] when
@@ -159,11 +255,12 @@ pub fn export_par_with_slots<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
-    export_par_inner(program, platform, out, true, alloc, runner)
+    export_par_inner(program, &[], platform, out, true, alloc, runner)
 }
 
 fn export_par_inner<'a, R: ExportRunner>(
     program: &ProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
     platform: Platform,
     out: &mut AVec<'a, u8>,
     capture_slots: bool,
@@ -221,9 +318,15 @@ fn export_par_inner<'a, R: ExportRunner>(
     };
     let (plan, initial_root, native_tail_len, ver_tail) = match platform {
         Platform::MacosArm64 => {
+            let (extra_const, extra_data) = count_macho_custom_sections(program, sections, alloc)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
                 .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
-            (macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..])), 0u64, 0u64, ver_tail)
+            (
+                macho::plan_for_with_sections(natives.as_ref().map(|(_, libraries)| &libraries[..]), extra_const, extra_data),
+                0u64,
+                0u64,
+                ver_tail,
+            )
         }
         Platform::LinuxArm64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
@@ -241,6 +344,8 @@ fn export_par_inner<'a, R: ExportRunner>(
         bootstrap_init_fn: program.bootstrap_init,
         statics: program.inits,
         native_tail_len,
+        platform,
+        sections,
     };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
@@ -285,7 +390,13 @@ fn export_par_inner<'a, R: ExportRunner>(
                 runner,
                 &mut times,
             )?;
-            let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
+            let bound = count_bound_imports(
+                &laid,
+                Platform::MacosArm64,
+                false,
+                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                merged.as_ref().map_or(0, |m| m.imports()),
+            );
             let slots = if capture_slots {
                 let aux_digest = macho::macho_aux_digest(&eh, program.symbol_names, program.name, alloc);
                 let inputs_digest = program_delta_inputs_digest(program, alloc);
@@ -338,7 +449,13 @@ fn export_par_inner<'a, R: ExportRunner>(
             let eh = eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), alloc, runner)?;
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
             let identity = elf::write_native_with_producer_par(&laid, &eh, merged.as_ref(), producer, &seed, out, alloc, runner, &mut times)?;
-            let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
+            let bound = count_bound_imports(
+                &laid,
+                Platform::LinuxArm64,
+                false,
+                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                merged.as_ref().map_or(0, |m| m.imports()),
+            );
             (eh, identity, bound, None)
         }
     };
@@ -352,6 +469,21 @@ fn export_par_inner<'a, R: ExportRunner>(
 /// `blaze-proc-macro` can `dlopen` + `dlsym` and invoke directly in-process with zero Wasm/IPC.
 pub fn export_dylib_par<'a, R: ExportRunner>(
     program: &ProgramIn<'_>,
+    platform: Platform,
+    exported_symbols: &[(&str, Symbol)],
+    install_name: &str,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    export_dylib_par_with_sections(program, &[], platform, exported_symbols, install_name, out, alloc, runner)
+}
+
+/// Parallel [`export_dylib_with_sections`].
+#[allow(clippy::too_many_arguments)]
+pub fn export_dylib_par_with_sections<'a, R: ExportRunner>(
+    program: &ProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
     platform: Platform,
     exported_symbols: &[(&str, Symbol)],
     install_name: &str,
@@ -420,10 +552,11 @@ pub fn export_dylib_par<'a, R: ExportRunner>(
     };
     let (plan, initial_root, native_tail_len, ver_tail) = match platform {
         Platform::MacosArm64 => {
+            let (extra_const, extra_data) = count_macho_custom_sections(program, sections, alloc)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
                 .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
             (
-                macho::plan_for_dylib(install_name, natives.as_ref().map(|(_, libraries)| &libraries[..])),
+                macho::plan_for_dylib_with_sections(install_name, natives.as_ref().map(|(_, libraries)| &libraries[..]), extra_const, extra_data),
                 0u64,
                 0u64,
                 ver_tail,
@@ -445,6 +578,8 @@ pub fn export_dylib_par<'a, R: ExportRunner>(
         bootstrap_init_fn: program.bootstrap_init,
         statics: program.inits,
         native_tail_len,
+        platform,
+        sections,
     };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
@@ -543,7 +678,13 @@ pub fn export_dylib_par<'a, R: ExportRunner>(
                 runner,
                 &mut times,
             )?;
-            let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
+            let bound = count_bound_imports(
+                &laid,
+                Platform::MacosArm64,
+                true,
+                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                merged.as_ref().map_or(0, |m| m.imports()),
+            );
             (eh, identity, bound)
         }
         Platform::LinuxArm64 => {
@@ -575,7 +716,13 @@ pub fn export_dylib_par<'a, R: ExportRunner>(
                 runner,
                 &mut times,
             )?;
-            let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
+            let bound = count_bound_imports(
+                &laid,
+                Platform::LinuxArm64,
+                true,
+                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                merged.as_ref().map_or(0, |m| m.imports()),
+            );
             (eh, identity, bound)
         }
     };
