@@ -37,7 +37,7 @@ mod quarters;
 use blaze_silicon::{
     FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf,
     MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d, MtlInstanceDescriptor,
-    RtComputePass,
+    RtComputePass, WindowInputState,
 };
 use core::f32::consts::{PI, TAU};
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
@@ -602,33 +602,33 @@ pub fn eval_storm_clouds(rd: Vec3, storm_sky: Vec4, lightning_dir: Vec4, time: f
     let uv_hi: Vec2 = vec2(rd.x * t_hi, rd.z * t_hi) * 0.028 + vec2(time * 0.018, -time * 0.010);
     let d_hi: f32 = storm_fbm(uv_hi + vec2(d_lo * 0.32, w_lo * 0.24));
 
-    let raw_d: f32 = d_lo * 0.62 + d_hi * 0.50;
-    let horiz_fade: f32 = smoothstep(0.008, 0.14, rd.y);
-    let density: f32 = smoothstep(0.32, 0.80, raw_d) * horiz_fade;
+    let raw_d: f32 = d_lo * 0.65 + d_hi * 0.52;
+    let horiz_fade: f32 = smoothstep(0.005, 0.11, rd.y);
+    let density: f32 = smoothstep(0.24, 0.72, raw_d) * horiz_fade;
     if density <= 0.001 {
         return vec4(0.0, 0.0, 0.0, 0.0);
     }
 
-    let break_uv: Vec2 = uv_lo + vec2(break_d.x, break_d.z) * 0.18;
+    let break_uv: Vec2 = uv_lo + vec2(break_d.x, break_d.z) * 0.22;
     let d_toward_break: f32 = storm_fbm(break_uv);
-    let edge_trans: f32 = exp(-d_toward_break * 2.15);
+    let edge_trans: f32 = exp(-d_toward_break * 2.85);
     let break_dot: f32 = dot(rd, break_d).max(0.0);
-    let silver_rim: f32 = pow(break_dot, 5.0) * 0.55 + pow(break_dot, 20.0) * 0.95;
+    let silver_rim: f32 = pow(break_dot, 4.5) * 0.65 + pow(break_dot, 18.0) * 1.15;
 
-    let belly_col: Vec3 = vec3(0.009, 0.014, 0.024);
-    let rim_col: Vec3 = vec3(0.078, 0.115, 0.165);
-    let mut col: Vec3 = mix(belly_col, rim_col, (edge_trans * 0.80).clamp(0.0, 1.0));
-    col += vec3(0.14, 0.20, 0.28) * (silver_rim * (0.28 + 0.72 * edge_trans));
+    let belly_col: Vec3 = vec3(0.004, 0.007, 0.014);
+    let rim_col: Vec3 = vec3(0.068, 0.105, 0.155);
+    let mut col: Vec3 = mix(belly_col, rim_col, (edge_trans * 0.85).clamp(0.0, 1.0));
+    col += vec3(0.16, 0.23, 0.32) * (silver_rim * (0.22 + 0.78 * edge_trans));
 
     if l_int > 0.005 {
         let l_dot: f32 = dot(rd, l_dir).max(0.0);
-        let cell_glow: f32 = pow(l_dot, 4.0) * 0.95 + pow(l_dot, 16.0) * 2.40 + 0.12;
-        let cavity: f32 = (1.0 - smoothstep(0.42, 0.86, d_lo)) * 0.75 + 0.25;
-        let bolt_core: f32 = pow(l_dot, 42.0) * smoothstep(0.35, 0.65, d_hi) * 2.2;
-        col += vec3(0.52, 0.72, 1.25) * (l_int * (cell_glow * cavity * 0.55 + bolt_core));
+        let cell_glow: f32 = pow(l_dot, 5.0) * 1.10 + pow(l_dot, 18.0) * 2.80 + 0.025;
+        let cavity: f32 = (1.0 - smoothstep(0.36, 0.76, d_lo)) * 0.88 + 0.12;
+        let bolt_core: f32 = pow(l_dot, 48.0) * smoothstep(0.32, 0.62, d_hi) * 2.6;
+        col += vec3(0.46, 0.68, 1.28) * (l_int * (cell_glow * cavity * 0.58 + bolt_core));
     }
 
-    vec4(col.x, col.y, col.z, (density * 0.92).clamp(0.0, 0.95))
+    vec4(col.x, col.y, col.z, (density * 0.96).clamp(0.0, 0.98))
 }
 
 #[gpu::helper]
@@ -638,23 +638,23 @@ pub fn eval_storm_sky(rd: Vec3, storm_sky: Vec4, lightning_dir: Vec4, time: f32)
     let break_dot: f32 = dot(rd, break_d).max(0.0);
     let l_int: f32 = lightning_dir.w;
 
-    let zenith: Vec3 = vec3(0.009, 0.015, 0.028);
-    let mid_sky: Vec3 = vec3(0.022, 0.036, 0.056);
-    let horizon: Vec3 = vec3(0.048, 0.072, 0.098);
-    let h_blend: f32 = pow(1.0 - y, 3.6);
-    let z_blend: f32 = pow(y, 0.55);
+    let zenith: Vec3 = vec3(0.004, 0.008, 0.018);
+    let mid_sky: Vec3 = vec3(0.012, 0.022, 0.038);
+    let horizon: Vec3 = vec3(0.032, 0.052, 0.074);
+    let h_blend: f32 = pow(1.0 - y, 3.8);
+    let z_blend: f32 = pow(y, 0.52);
 
     let mut sky: Vec3 = mix(mid_sky, zenith, z_blend);
     sky = mix(sky, horizon, h_blend);
 
-    let break_haze: f32 = pow(break_dot, 4.5) * 0.42 + pow(break_dot, 22.0) * 0.65;
-    let break_band: f32 = exp(-abs(y - 0.11) * 7.5);
-    sky += vec3(0.14, 0.21, 0.28) * (break_haze * (0.45 + 0.55 * break_band));
+    let break_haze: f32 = pow(break_dot, 4.5) * 0.42 + pow(break_dot, 22.0) * 0.72;
+    let break_band: f32 = exp(-abs(y - 0.10) * 7.5);
+    sky += vec3(0.14, 0.21, 0.28) * (break_haze * (0.42 + 0.58 * break_band));
 
     if l_int > 0.005 {
         let l_dot: f32 = dot(rd, lightning_dir.xyz()).max(0.0);
-        let l_scat: f32 = 0.08 + 0.42 * pow(l_dot, 3.0) + 0.95 * pow(l_dot, 14.0);
-        sky += vec3(0.45, 0.64, 1.15) * (l_int * l_scat * 0.42);
+        let l_scat: f32 = 0.018 + 0.36 * pow(l_dot, 4.0) + 1.05 * pow(l_dot, 16.0);
+        sky += vec3(0.42, 0.62, 1.18) * (l_int * l_scat * 0.38);
     }
 
     let clouds: Vec4 = eval_storm_clouds(rd, storm_sky, lightning_dir, time);
@@ -871,16 +871,18 @@ pub fn shade_deck_flowing_water(
         col += spec_l * vec3(0.68, 0.86, 1.45) * (l_int * (ndl_l + 0.08) * 1.8);
     }
 
-    // 4. Aerated white bore & leading-edge splash foam
-    let edge_foam: f32 = smoothstep(0.004, 0.020, path_h) * (1.0 - smoothstep(0.028, 0.095, path_h)) * smoothstep(0.45, 1.8, spd);
-    let froth_n: f32 = storm_fbm(vec2(wn.x * 7.5 + time * 0.8, wn.z * 7.5 - time * 0.6));
-    let total_foam: f32 = ((foam_sim * 0.92 + edge_foam * 0.72) * (0.62 + 0.52 * froth_n)).clamp(0.0, 0.92);
-    let mut foam_col: Vec3 = vec3(0.14, 0.19, 0.24) * (0.68 + 0.32 * wn.y.max(0.0));
-    foam_col += vec3(0.22, 0.28, 0.36) * (ndl_b * 0.75);
+    // 4. Lace-textured aerated white bore foam ONLY on active surging flows (never a flat white carpet!)
+    let edge_foam: f32 = smoothstep(0.010, 0.032, path_h) * (1.0 - smoothstep(0.045, 0.14, path_h)) * smoothstep(0.65, 2.2, spd);
+    let froth_n: f32 = storm_fbm(vec2(wn.x * 11.5 + time * 1.1, wn.z * 11.5 - time * 0.8));
+    let lace: f32 = smoothstep(0.32, 0.78, froth_n);
+    let surge_gate: f32 = smoothstep(0.012, 0.048, path_h);
+    let total_foam: f32 = ((foam_sim * 0.55 + edge_foam * 0.60) * lace * surge_gate).clamp(0.0, 0.72);
+    let mut foam_col: Vec3 = vec3(0.10, 0.15, 0.19) * (0.65 + 0.35 * wn.y.max(0.0));
+    foam_col += vec3(0.16, 0.22, 0.28) * (ndl_b * 0.65);
     if l_int > 0.005 {
-        foam_col += vec3(0.58, 0.74, 1.18) * (l_int * 0.55);
+        foam_col += vec3(0.32, 0.44, 0.72) * (l_int * 0.32);
     }
-    let edge_blend: f32 = smoothstep(0.003, 0.012, path_h);
+    let edge_blend: f32 = smoothstep(0.004, 0.030, path_h);
     mix(under_col, mix(col, foam_col, total_foam), edge_blend)
 }
 
@@ -1375,26 +1377,38 @@ pub fn shade_refl_surface(
     col + emit
 }
 
-/// Evaluates thin, fast, photorealistic slanted North Atlantic rain needle mask (`0.0` for >95% of
-/// pixels so RT roof-occlusion rays are ONLY fired where an actual rain streak exists!).
+/// Evaluates thin, fast, singularity-free 360-deg cylindrical slanted North Atlantic rain needles
+/// (`0.0` for >95% of pixels so RT roof-occlusion rays ONLY fire on active rain streaks!).
 #[gpu::helper]
-pub fn eval_rain_needle(sp: Vec3, lf: f32, time: f32) -> f32 {
-    // Slanted along incoming gale vector `(0.24, 0.94, 0.18)`
-    let u: f32 = sp.x * 0.88 - sp.z * 0.47 - sp.y * 0.26 + lf * 3.7;
+pub fn eval_rain_needle(sp: Vec3, rain_rd: Vec3, shell_r: f32, lf: f32, time: f32) -> f32 {
+    // Singularity-free L1 diamond-angle around camera cylinder (zero tangent fold / ring artifacts!)
+    let h_len: f32 = length(vec2(rain_rd.x, rain_rd.z)).max(0.001);
+    let hx: f32 = rain_rd.x / h_len;
+    let hz: f32 = rain_rd.z / h_len;
+    let l1: f32 = abs(hx) + abs(hz) + 0.0001;
+    let mut ang: f32 = hz / l1;
+    if hx < 0.0 {
+        ang = 2.0 - ang;
+    } else if ang < 0.0 {
+        ang += 4.0;
+    }
+    // Wind slant projected onto cylinder tangent so rain leans naturally with the 3D gale
+    let wind_tan: f32 = -hz * 0.22 + hx * 0.15;
+    let u: f32 = ang * (1.5707963 * shell_r) - sp.y * wind_tan + lf * 3.7;
     let v: f32 = sp.y + time * (21.0 + lf * 3.4) + lf * 5.3;
-    let gx: f32 = u * (15.5 + lf * 4.5);
-    let gy: f32 = v * (0.68 + lf * 0.12);
+    let gx: f32 = u * (16.0 + lf * 4.5);
+    let gy: f32 = v * (0.72 + lf * 0.12);
     let ix: f32 = floor(gx);
     let iy: f32 = floor(gy);
     let rnd: f32 = hash21(vec2(ix + lf * 23.0, iy));
-    if rnd <= 0.86 {
+    if rnd <= 0.87 {
         return 0.0;
     }
     let fx: f32 = fract(gx) - 0.5;
     let fy: f32 = fract(gy);
-    let streak_x: f32 = exp(-fx * fx * 360.0);
-    let streak_y: f32 = smoothstep(0.0, 0.18, fy) * (1.0 - smoothstep(0.45, 1.0, fy));
-    streak_x * streak_y * (0.50 + 0.50 * fract(rnd * 27.1))
+    let streak_x: f32 = exp(-fx * fx * 420.0);
+    let streak_y: f32 = smoothstep(0.0, 0.16, fy) * (1.0 - smoothstep(0.42, 1.0, fy));
+    streak_x * streak_y * (0.48 + 0.52 * fract(rnd * 27.1))
 }
 
 /// Shades a confirmed exterior, roof-unoccluded 3D rain needle illuminated strongly by the warm
@@ -2533,7 +2547,15 @@ pub fn storm_world_pass(
                 let ts: f32 = mix(slab.x, slab.y, sf);
                 let lps: Vec3 = lro + lrd * ts;
                 let du: Vec4 = deck_uv_bilerp(vec2(lps.x, lps.z));
-                let dh_s: f32 = deck_water_tex.load_texel(uvec2(to_u32(du.x).min(63u32), to_u32(du.y).min(127u32))).x;
+                let sx0: u32 = to_u32(du.x).min(63u32);
+                let sz0: u32 = to_u32(du.y).min(127u32);
+                let sx1: u32 = (sx0 + 1u32).min(63u32);
+                let sz1: u32 = (sz0 + 1u32).min(127u32);
+                let dh_s: f32 = mix(
+                    mix(deck_water_tex.load_texel(uvec2(sx0, sz0)).x, deck_water_tex.load_texel(uvec2(sx1, sz0)).x, du.z),
+                    mix(deck_water_tex.load_texel(uvec2(sx0, sz1)).x, deck_water_tex.load_texel(uvec2(sx1, sz1)).x, du.z),
+                    du.w,
+                );
                 let surf_y: f32 = weather_deck_y(lps.x, lps.z) + dh_s;
                 let cur_diff: f32 = lps.y - surf_y;
                 if dh_s > 0.004 && cur_diff <= 0.0 && deck_obstacle_mask(lps.x, lps.z) < 0.5 {
@@ -2555,7 +2577,15 @@ pub fn storm_world_pass(
                 let hl: Vec3 = lro + lrd * t_rt;
                 if hl.z > -10.30 && hl.z < 3.42 && abs(hl.x) < 4.08 && hl.y > 0.65 && hl.y < 1.85 && deck_obstacle_mask(hl.x, hl.z) < 0.5 {
                     let du: Vec4 = deck_uv_bilerp(vec2(hl.x, hl.z));
-                    let dh_h: f32 = deck_water_tex.load_texel(uvec2(to_u32(du.x).min(63u32), to_u32(du.y).min(127u32))).x;
+                    let hx0: u32 = to_u32(du.x).min(63u32);
+                    let hz0: u32 = to_u32(du.y).min(127u32);
+                    let hx1: u32 = (hx0 + 1u32).min(63u32);
+                    let hz1: u32 = (hz0 + 1u32).min(127u32);
+                    let dh_h: f32 = mix(
+                        mix(deck_water_tex.load_texel(uvec2(hx0, hz0)).x, deck_water_tex.load_texel(uvec2(hx1, hz0)).x, du.z),
+                        mix(deck_water_tex.load_texel(uvec2(hx0, hz1)).x, deck_water_tex.load_texel(uvec2(hx1, hz1)).x, du.z),
+                        du.w,
+                    );
                     if dh_h > 0.004 && hl.y <= weather_deck_y(hl.x, hl.z) + dh_h + 0.025 {
                         dw_t = t_rt;
                         dw_lp = hl;
@@ -2646,7 +2676,7 @@ pub fn storm_world_pass(
                 let sp: Vec3 = rain_ro + rain_rd * t_s;
                 let lp: Vec3 = quat_rotate(root.ship_inv_q, sp - root.ship_pos_yaw.xyz());
                 if is_inside_ship_shelter(lp) < 0.5 {
-                    let drop_a: f32 = eval_rain_needle(sp, lf, time);
+                    let drop_a: f32 = eval_rain_needle(sp, rain_rd, shell_r, lf, time);
                     if drop_a > 0.02 {
                         let mut blocked: bool = false;
                         if dot(lp, lp) < 210.0 {
@@ -2758,6 +2788,74 @@ pub fn storm_cinema_present_pass(
     let mapped: Vec3 = cinema_grade(aces_hdr_tonemap(hdr * 1.18, peak) + Vec3::splat(grain));
     let p3: Vec3 = linear_srgb_to_p3(mapped).max(Vec3::splat(0.0));
     out_tex.store(uvec2(px, py), vec4(p3.x, p3.y, p3.z, 1.0));
+}
+
+/// Optional Pass 7 (`--capture <path.ppm>`): Cinema sRGB 8-bit GPU frame capture pass.
+/// Dispatched only on the target capture frame (zero overhead during live 120 Hz play).
+#[gpu::kernel(threads = (8, 8), ir)]
+pub fn storm_capture_srgb_pass(
+    t: Thread,
+    root: &StormFrameRoot,
+    hdr_tex: &Texture2d,
+    out_rgba: &RawOut<u32>,
+) {
+    let gid: UVec3 = t.global();
+    let px: u32 = gid.x;
+    let py: u32 = gid.y;
+    let w: u32 = root.dims.x;
+    let h: u32 = root.dims.y;
+    if px >= w || py >= h {
+        return;
+    }
+
+    let wm1: u32 = w - 1u32;
+    let hm1: u32 = h - 1u32;
+    let c0: Vec3 = hdr_tex.load_texel(uvec2(px, py)).xyz();
+
+    let xl3: u32 = px.max(3u32) - 3u32;
+    let xr3: u32 = (px + 3u32).min(wm1);
+    let xl9: u32 = px.max(9u32) - 9u32;
+    let xr9: u32 = (px + 9u32).min(wm1);
+    let xl17: u32 = px.max(17u32) - 17u32;
+    let xr17: u32 = (px + 17u32).min(wm1);
+    let yu2: u32 = py.max(2u32) - 2u32;
+    let yd2: u32 = (py + 2u32).min(hm1);
+    let yu5: u32 = py.max(5u32) - 5u32;
+    let yd5: u32 = (py + 5u32).min(hm1);
+
+    let th: f32 = 0.85;
+    let mut bloom: Vec3 = Vec3::splat(0.0);
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xl3, py)).xyz(), th) * 0.14;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xr3, py)).xyz(), th) * 0.14;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(px, yu2)).xyz(), th) * 0.11;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(px, yd2)).xyz(), th) * 0.11;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xl9, py)).xyz(), th) * 0.10;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xr9, py)).xyz(), th) * 0.10;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xl17, py)).xyz(), th) * 0.06;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xr17, py)).xyz(), th) * 0.06;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xl9, yu5)).xyz(), th) * 0.045;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xr9, yu5)).xyz(), th) * 0.045;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xl9, yd5)).xyz(), th) * 0.045;
+    bloom += bloom_tap(hdr_tex.load_texel(uvec2(xr9, yd5)).xyz(), th) * 0.045;
+
+    let mut hdr: Vec3 = c0 + bloom * 0.62;
+    let px_f: f32 = to_f32(px);
+    let py_f: f32 = to_f32(py);
+    let vx: f32 = (px_f / to_f32(w)) * 2.0 - 1.0;
+    let vy: f32 = (py_f / to_f32(h)) * 2.0 - 1.0;
+    let r2: f32 = vx * vx * 0.62 + vy * vy;
+    let vig: f32 = (1.0 - 0.18 * r2).clamp(0.52, 1.0);
+    hdr *= vig;
+
+    let mapped: Vec3 = cinema_grade(aces_hdr_tonemap(hdr * 1.48, 1.0)).clamp(Vec3::splat(0.0), Vec3::splat(1.0));
+    let r: u32 = to_u32((pow(mapped.x, 0.45454545) * 255.0 + 0.5).clamp(0.0, 255.0));
+    let g: u32 = to_u32((pow(mapped.y, 0.45454545) * 255.0 + 0.5).clamp(0.0, 255.0));
+    let b: u32 = to_u32((pow(mapped.z, 0.45454545) * 255.0 + 0.5).clamp(0.0, 255.0));
+    let packed: u32 = r + g * 256u32 + b * 65536u32;
+    let out_idx: u32 = py * w + px;
+    unsafe {
+        out_rgba.write(out_idx as usize, packed);
+    }
 }
 
 /// Unified Pure-Rust ShaderModule compiled to Metal 3.2 MSL (+ exact `gpu::diff` ocean gradient!).
@@ -2908,6 +3006,16 @@ const STORM_SHADER_MODULE: ShaderModule<'static> = ShaderModule {
                 IrTy::Void,                     // out_tex: &Texture2dWrite
             ],
             body: storm_cinema_present_pass::IR_BODY,
+        },
+        IrEntry {
+            desc: &storm_capture_srgb_pass::ENTRY,
+            param_types: &[
+                IrTy::Void,                     // t: Thread
+                IrTy::Struct("StormFrameRoot"), // root: &StormFrameRoot
+                IrTy::Void,                     // hdr_tex: &Texture2d
+                IrTy::U32,                      // out_rgba: &RawOut<u32>
+            ],
+            body: storm_capture_srgb_pass::IR_BODY,
         },
     ],
 };
@@ -4159,12 +4267,44 @@ const MAX_INSTANCES: usize = 24;
 
 fn run() -> Result<(), String> {
     let mut smoke_frames: u64 = 0;
+    let mut capture_path: Option<String> = None;
+    let mut capture_frame: u64 = 120;
+    let mut capture_w: u32 = 1920;
+    let mut capture_h: u32 = 1080;
+    let mut cam_preset: Option<String> = None;
+    let mut lightning_override: Option<f32> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--smoke-frames" {
             if let Some(v) = args.next() {
                 smoke_frames =
                     v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
+            }
+        } else if arg == "--capture" {
+            if let Some(v) = args.next() {
+                capture_path = Some(v);
+            }
+        } else if arg == "--capture-frame" {
+            if let Some(v) = args.next() {
+                capture_frame =
+                    v.parse::<u64>().map_err(|_| format!("invalid --capture-frame: {v}"))?;
+            }
+        } else if arg == "--width" {
+            if let Some(v) = args.next() {
+                capture_w = v.parse::<u32>().map_err(|_| format!("invalid --width: {v}"))?;
+            }
+        } else if arg == "--height" {
+            if let Some(v) = args.next() {
+                capture_h = v.parse::<u32>().map_err(|_| format!("invalid --height: {v}"))?;
+            }
+        } else if arg == "--cam" {
+            if let Some(v) = args.next() {
+                cam_preset = Some(v);
+            }
+        } else if arg == "--lightning" {
+            if let Some(v) = args.next() {
+                lightning_override =
+                    Some(v.parse::<f32>().map_err(|_| format!("invalid --lightning: {v}"))?);
             }
         }
     }
@@ -4213,6 +4353,9 @@ fn run() -> Result<(), String> {
     let kernel_present = metal
         .compile_msl_with_version(&msl_src, storm_cinema_present_pass::ENTRY.name, MetalLanguageVersion::V3_2)
         .map_err(|e| format!("Metal 3.2 storm_cinema_present_pass compile failed: {e}"))?;
+    let kernel_capture = metal
+        .compile_msl_with_version(&msl_src, storm_capture_srgb_pass::ENTRY.name, MetalLanguageVersion::V3_2)
+        .map_err(|e| format!("Metal 3.2 storm_capture_srgb_pass compile failed: {e}"))?;
 
     // 2. Upload 128x128 JONSWAP Phillips-Spectrum Buffer (`h0_buf`) & Allocate Fluid Textures & Buoyancy Ring!
     let h0_data = generate_jonswap_h0_spectrum();
@@ -4363,16 +4506,31 @@ fn run() -> Result<(), String> {
     let tlas_ring = [tlas0, tlas1, tlas2];
     let tlas_scratch_ring = [scratch0, scratch1, scratch2];
 
-    // 5. Open 1440x900 120 Hz ProMotion XDR HDR Window ("NORTH SEA")!
-    let mut window = LiveMetalWindow::open_hdr(&metal, "NORTH SEA", 1440, 900)
-        .map_err(|e| format!("LiveMetalWindow::open_hdr failed: {e}"))?;
-    if smoke_frames == 0 {
-        window.enable_fps_mouse_capture();
-    }
+    // 5. Open 1440x900 120 Hz ProMotion XDR HDR Window — OR stay 100% HEADLESS for `--capture`!
+    let headless = capture_path.is_some();
+    let mut window: Option<LiveMetalWindow> = if headless {
+        None
+    } else {
+        let mut win = LiveMetalWindow::open_hdr(&metal, "NORTH SEA", 1440, 900)
+            .map_err(|e| format!("LiveMetalWindow::open_hdr failed: {e}"))?;
+        if smoke_frames == 0 {
+            win.enable_fps_mouse_capture();
+        }
+        Some(win)
+    };
 
-    let mut tex_w = window.width_px().max(1);
-    let mut tex_h = window.height_px().max(1);
+    let mut tex_w = window.as_ref().map(|w| w.width_px().max(1)).unwrap_or(capture_w.max(1));
+    let mut tex_h = window.as_ref().map(|w| w.height_px().max(1)).unwrap_or(capture_h.max(1));
     let mut hdr_tex = alloc_hdr_texture(&metal, tex_w, tex_h)?;
+    let mut capture_buf: Option<MetalBuf<u32>> = if headless {
+        Some(
+            metal
+                .new_typed_buffer((tex_w as usize) * (tex_h as usize))
+                .map_err(|e| format!("capture_buf alloc failed: {e}"))?,
+        )
+    } else {
+        None
+    };
 
     println!(
         "NORTH SEA v3 | {gpu_name} | 128x128 JONSWAP IFFT + 128x128 Hull Wake + 64x128 Deck SWE | \
@@ -4418,10 +4576,22 @@ fn run() -> Result<(), String> {
 
     loop {
         let now = Instant::now();
-        let dt = (now - last_tick).as_secs_f32().clamp(0.0005, 0.05);
+        let dt = if capture_path.is_some() {
+            1.0 / 60.0
+        } else {
+            (now - last_tick).as_secs_f32().clamp(0.0005, 0.05)
+        };
         last_tick = now;
 
-        let input = window.poll_events();
+        let input = if let Some(ref mut win) = window {
+            win.poll_events()
+        } else {
+            WindowInputState {
+                drawable_width: tex_w,
+                drawable_height: tex_h,
+                ..WindowInputState::default()
+            }
+        };
         if input.should_close {
             break;
         }
@@ -4461,7 +4631,11 @@ fn run() -> Result<(), String> {
         let ship_inv_q = quat_conj(ship_q);
 
         let storm_gust = 0.65 + 0.35 * (sim_time * 0.62).sin() + 0.22 * (sim_time * 1.48 + 0.8).cos();
-        let (l_dir, l_int) = lightning.update(dt);
+        let (mut l_dir, mut l_int) = lightning.update(dt);
+        if let Some(ov) = lightning_override {
+            l_dir = normalize(vec3(-0.34, 0.38, -0.86));
+            l_int = ov;
+        }
 
         // Step all 4 pendulum-swinging brass lanterns (sheltered indoor lanterns have zero wind gust!)
         lantern0.step(dt, ship_roll, ship_pitch, r_acc, storm_gust, sim_time);
@@ -4508,12 +4682,25 @@ fn run() -> Result<(), String> {
             walker.floor_y + 1.62 + foot_bob_y,
             walker.pos.y,
         );
-        let cam_pos = ship_pos + quat_rotate(ship_q, eye_local);
-        let is_indoors_u32: u32 = if walker.is_indoors() { 1 } else { 0 };
+        let mut cam_pos = ship_pos + quat_rotate(ship_q, eye_local);
+        let mut is_indoors_u32: u32 = if walker.is_indoors() { 1 } else { 0 };
 
         let roll_lean = (ship_roll * 0.14 + ship_roll_vel * 0.04).clamp(-0.075, 0.075);
         let (sl, cl) = roll_lean.sin_cos();
-        let cam_fwd = raw_cam_fwd;
+        let mut cam_fwd = raw_cam_fwd;
+        if let Some(preset) = cam_preset.as_deref() {
+            let (p_loc, tgt_loc, indoors) = match preset {
+                "hero" => (vec3(13.8, 3.05, -13.2), vec3(-0.4, 2.75, 0.9), 0u32),
+                "deck" => (vec3(2.45, 2.38, -4.75), vec3(-0.35, 2.05, 4.4), 0u32),
+                "bridge" => (vec3(0.42, 3.45, 5.85), vec3(-0.25, 2.90, -5.5), 1u32),
+                "quarters" => (vec3(-0.35, 0.02, 1.45), vec3(3.10, -0.10, -1.55), 1u32),
+                _ => (eye_local, eye_local + vec3(0.0, 0.0, -4.0), is_indoors_u32),
+            };
+            cam_pos = ship_pos + quat_rotate(ship_q, p_loc);
+            let tgt_w = ship_pos + quat_rotate(ship_q, tgt_loc);
+            cam_fwd = normalize(tgt_w - cam_pos);
+            is_indoors_u32 = indoors;
+        }
         let base_right = normalize(cross(cam_fwd, vec3(0.0, 1.0, 0.0)));
         let base_up = normalize(cross(base_right, cam_fwd));
         let cam_right = normalize(base_right * cl + base_up * sl);
@@ -4523,12 +4710,19 @@ fn run() -> Result<(), String> {
         let h = input.drawable_height.max(1);
         if w != tex_w || h != tex_h {
             hdr_tex = alloc_hdr_texture(&metal, w, h)?;
+            if headless {
+                capture_buf = Some(
+                    metal
+                        .new_typed_buffer((w as usize) * (h as usize))
+                        .map_err(|e| format!("capture_buf realloc failed: {e}"))?,
+                );
+            }
             tex_w = w;
             tex_h = h;
         }
 
-        let slot = window.ring_slot();
-        let edr_headroom = window.max_edr_headroom();
+        let slot = window.as_ref().map(|win| win.ring_slot()).unwrap_or((frame_idx as usize) % FRAME_RING_LEN);
+        let edr_headroom = window.as_ref().map(|win| win.max_edr_headroom()).unwrap_or(1.0);
 
         // Populate all Hardware-RT TLAS Instance Descriptors (opaque mask = 0x01, glass mask = 0x02!)
         {
@@ -4717,6 +4911,20 @@ fn run() -> Result<(), String> {
         let p6_present_bufs = [(storm_cinema_present_pass::typed::root.index(), root_ring[slot].raw_buffer_ref())];
         let p6_present_read_tex = [(storm_cinema_present_pass::typed::hdr_tex.index(), &hdr_tex)];
 
+        let do_capture_now = headless && total_frames == capture_frame;
+        let p7_cap_bufs = if let Some(ref cbuf) = capture_buf {
+            [
+                (storm_capture_srgb_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
+                (storm_capture_srgb_pass::typed::out_rgba.index(), cbuf.raw_buffer_ref()),
+            ]
+        } else {
+            [
+                (storm_capture_srgb_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
+                (storm_capture_srgb_pass::typed::out_rgba.index(), root_ring[slot].raw_buffer_ref()),
+            ]
+        };
+        let p7_cap_read_tex = [(storm_capture_srgb_pass::typed::hdr_tex.index(), &hdr_tex)];
+
         let passes = [
             // Pass 0: 128x128 GPU JONSWAP IFFT — Horizontal Rows
             RtComputePass {
@@ -4806,61 +5014,204 @@ fn run() -> Result<(), String> {
                 threadgroups: tg,
                 threads_per_tg: [8, 8, 1],
             },
+            // Optional Pass 7: sRGB GPU Frame Capture (dispatched only on `--capture` target frame)
+            RtComputePass {
+                kernel: &kernel_capture,
+                buffers: &p7_cap_bufs,
+                read_textures: &p7_cap_read_tex,
+                write_textures: &[],
+                bind_drawable_slot: None,
+                tlas: None,
+                threadgroups: tg,
+                threads_per_tg: [8, 8, 1],
+            },
         ];
 
-        let timing = window
-            .present_rt_passes(
-                &metal,
-                &passes,
-                &blas_refs,
-                Some((
-                    &tlas_ring[slot],
-                    inst_desc_ring[slot].raw_buffer_ref(),
-                    MAX_INSTANCES,
-                    &tlas_scratch_ring[slot],
-                )),
-            )
-            .map_err(|e| format!("present_rt_passes failed: {e}"))?;
+        if let Some(ref mut win) = window {
+            let timing = win
+                .present_rt_passes(
+                    &metal,
+                    &passes[..8],
+                    &blas_refs,
+                    Some((
+                        &tlas_ring[slot],
+                        inst_desc_ring[slot].raw_buffer_ref(),
+                        MAX_INSTANCES,
+                        &tlas_scratch_ring[slot],
+                    )),
+                )
+                .map_err(|e| format!("present_rt_passes failed: {e}"))?;
 
-        if timing.presented {
-            // Frame `frame_idx - 3` is 100% completed (zero stall, zero race on 4-slot ring!).
-            if frame_idx >= 3 {
-                let done_slot = ((frame_idx - 3) as usize) & 3;
-                let samples = buoyancy_ring[done_slot].as_slice();
-                let h0 = samples[0].x;
-                let h1 = samples[1].x;
-                let h2 = samples[2].x;
-                let h3 = samples[3].x;
-                let h4 = samples[4].x;
-                if h0.is_finite()
-                    && h1.is_finite()
-                    && h2.is_finite()
-                    && h3.is_finite()
-                    && h4.is_finite()
-                    && h0.abs() < 20.0
-                    && h1.abs() < 20.0
-                    && h2.abs() < 20.0
-                    && h3.abs() < 20.0
-                    && h4.abs() < 20.0
-                {
+            if timing.presented {
+                // Frame `frame_idx - 3` is 100% completed (zero stall, zero race on 4-slot ring!).
+                if frame_idx >= 3 {
+                    let done_slot = ((frame_idx - 3) as usize) & 3;
+                    let samples = buoyancy_ring[done_slot].as_slice();
+                    let h0 = samples[0].x;
+                    let h1 = samples[1].x;
+                    let h2 = samples[2].x;
+                    let h3 = samples[3].x;
+                    let h4 = samples[4].x;
+                    if h0.is_finite()
+                        && h1.is_finite()
+                        && h2.is_finite()
+                        && h3.is_finite()
+                        && h4.is_finite()
+                        && h0.abs() < 20.0
+                        && h1.abs() < 20.0
+                        && h2.abs() < 20.0
+                        && h3.abs() < 20.0
+                        && h4.abs() < 20.0
+                    {
+                        gpu_buoyancy = Some([h0, h1, h2, h3, h4]);
+                    }
+                }
+                frame_idx = frame_idx.wrapping_add(1);
+                title_frames += 1;
+                total_frames += 1;
+            }
+
+            let title_dt = title_timer.elapsed().as_secs_f64();
+            if title_dt >= 1.0 && title_frames > 0 {
+                let fps = (title_frames as f64) / title_dt;
+                let title = format!("NORTH SEA | {fps:.0} FPS");
+                win.set_title(&title);
+                if smoke_frames > 0 {
+                    println!("{title}");
+                }
+                title_timer = Instant::now();
+                title_frames = 0;
+            }
+        } else {
+            // 100% HEADLESS GPU mode (ZERO window opened!):
+            // - Warmup frames (`0..capture_frame`) run only Passes 0..6 (IFFT + buoyancy + wake + 2x deck SWE)!
+            // - Target capture frame runs Passes 0..6 + Pass 5 (RT world) + Pass 7 (sRGB capture) synchronously!
+            if do_capture_now {
+                let cap_passes = [
+                    RtComputePass {
+                        kernel: &kernel_ifft_rows,
+                        buffers: &p0_bufs,
+                        read_textures: &[],
+                        write_textures: &p0_write_tex,
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: tg_ifft,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_ifft_cols,
+                        buffers: &[],
+                        read_textures: &p1_read_tex,
+                        write_textures: &p1_write_tex,
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: tg_ifft,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_buoyancy,
+                        buffers: &p2_buoy_bufs,
+                        read_textures: &p2_buoy_read_tex,
+                        write_textures: &[],
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: [1, 1, 1],
+                        threads_per_tg: [8, 1, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_hull_wake,
+                        buffers: &p3_wake_bufs,
+                        read_textures: &p3_wake_read_tex,
+                        write_textures: &p3_wake_write_tex,
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: tg_ifft,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_deck_swe,
+                        buffers: &p4_swe_bufs,
+                        read_textures: &p4a_swe_read_tex,
+                        write_textures: &p4a_swe_write_tex,
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: tg_swe,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_deck_swe,
+                        buffers: &p4_swe_bufs,
+                        read_textures: &p4b_swe_read_tex,
+                        write_textures: &p4b_swe_write_tex,
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: tg_swe,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_world,
+                        buffers: &p5_world_bufs,
+                        read_textures: &p5_world_read_tex,
+                        write_textures: &p5_world_write_tex,
+                        bind_drawable_slot: None,
+                        tlas: Some((storm_world_pass::typed::scene.index(), &tlas_ring[slot])),
+                        threadgroups: tg,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                    RtComputePass {
+                        kernel: &kernel_capture,
+                        buffers: &p7_cap_bufs,
+                        read_textures: &p7_cap_read_tex,
+                        write_textures: &[],
+                        bind_drawable_slot: None,
+                        tlas: None,
+                        threadgroups: tg,
+                        threads_per_tg: [8, 8, 1],
+                    },
+                ];
+                let gpu_ns = metal
+                    .dispatch_rt_passes_headless(
+                        &cap_passes,
+                        &blas_refs,
+                        Some((
+                            &tlas_ring[slot],
+                            inst_desc_ring[slot].raw_buffer_ref(),
+                            MAX_INSTANCES,
+                            &tlas_scratch_ring[slot],
+                        )),
+                    )
+                    .map_err(|e| format!("dispatch_rt_passes_headless(capture) failed: {e}"))?;
+                if let (Some(path), Some(cbuf)) = (capture_path.as_deref(), capture_buf.as_ref()) {
+                    let pixels = cbuf.as_slice();
+                    let header = format!("P6\n{w} {h}\n255\n");
+                    let mut bytes = Vec::with_capacity(header.len() + (w as usize) * (h as usize) * 3);
+                    bytes.extend_from_slice(header.as_bytes());
+                    for &px in &pixels[..(w as usize) * (h as usize)] {
+                        bytes.push((px & 0xFF) as u8);
+                        bytes.push(((px >> 8) & 0xFF) as u8);
+                        bytes.push(((px >> 16) & 0xFF) as u8);
+                    }
+                    std::fs::write(path, &bytes)
+                        .map_err(|e| format!("failed to write capture PPM {path}: {e}"))?;
+                    println!(
+                        "Headless captured {w}x{h} frame {capture_frame} ({:.2} ms GPU) -> {path}",
+                        (gpu_ns as f64) / 1e6
+                    );
+                }
+                break;
+            } else {
+                // Fast headless fluid-sim warmup (IFFT + buoyancy + wake + 2x deck SWE, ~0.25 ms/frame!)
+                metal
+                    .dispatch_rt_passes_headless(&passes[..6], &blas_refs, None)
+                    .map_err(|e| format!("dispatch_rt_passes_headless(warmup) failed: {e}"))?;
+                let samples = buoyancy_ring[buoy_slot].as_slice();
+                let (h0, h1, h2, h3, h4) = (samples[0].x, samples[1].x, samples[2].x, samples[3].x, samples[4].x);
+                if h0.is_finite() && h1.is_finite() && h2.is_finite() && h3.is_finite() && h4.is_finite() {
                     gpu_buoyancy = Some([h0, h1, h2, h3, h4]);
                 }
+                frame_idx = frame_idx.wrapping_add(1);
+                total_frames += 1;
             }
-            frame_idx = frame_idx.wrapping_add(1);
-            title_frames += 1;
-            total_frames += 1;
-        }
-
-        let title_dt = title_timer.elapsed().as_secs_f64();
-        if title_dt >= 1.0 && title_frames > 0 {
-            let fps = (title_frames as f64) / title_dt;
-            let title = format!("NORTH SEA | {fps:.0} FPS");
-            window.set_title(&title);
-            if smoke_frames > 0 {
-                println!("{title}");
-            }
-            title_timer = Instant::now();
-            title_frames = 0;
         }
 
         if smoke_frames > 0 && total_frames >= smoke_frames {
