@@ -54,6 +54,14 @@ const LARGE_WRITE_REACH: &[&str] = &[
     "large_crash_before_rename",
     "large_crash_after_rename",
     "large_real_over_2mib",
+    "large_sync_failed",
+];
+const REMAT_REACH: &[&str] = &[
+    "remat_sync_failed",
+    "remat_crash_before_rename",
+    "remat_crash_after_rename",
+    "remat_durable_power_cut",
+    "unsynced_named_copy_power_cut",
 ];
 
 fn dir(name: &str) -> FileName {
@@ -331,9 +339,11 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             };
 
             // Age `seg-X` past `WINDOW` so `Liveness::Reached` pruning will sweep it once unrooted.
+            let mut last_kg = key_of(1000);
             for g in 0..(WINDOW as u32 + 2) {
                 let mut w = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
                 let kg = key_of(1000 + g);
+                last_kg = kg;
                 w.put(kg, Namespace::LOCAL, TAG, &payload_of(1000 + g, 64))
                     .map_err(|e| broke_r(ResurrectBroken::Store { doing: "put age", why: e.into_store(TAG) }))?;
                 w.root_for("r.age", &[kg], ROOT_LIFE_NS).map_err(|why| broke_r(ResurrectBroken::Store { doing: "root age", why }))?;
@@ -342,12 +352,15 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             }
 
             // Process A opens while `seg-X` is live (`A.by_id` maps `seg-X`!).
+            // Root `"r.a"` names `[k1, k2, last_kg]` so its own root record is brand new (written
+            // upfront by A) while `last_kg` remains live under `"r.age"`, ensuring `carry()`
+            // carries ONLY `(k1, k2)` — hashing to the exact unlinked `seg-X`!
             let mut proc_a = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, plant, &root)?;
             proc_a.set_stream_commits(stream_commits);
             if large_seg {
                 proc_a.set_commit_piece_bytes(4096);
             }
-            proc_a.root_for("r.a", &[k1, k2], ROOT_LIFE_NS).map_err(|why| broke_r(ResurrectBroken::Store { doing: "root r.a", why }))?;
+            proc_a.root_for("r.a", &[k1, k2, last_kg], ROOT_LIFE_NS).map_err(|why| broke_r(ResurrectBroken::Store { doing: "root r.a", why }))?;
             proc_a.release_lease();
 
             // Process B unsets `"r.x"`, sweeps & retires `seg-X`, advances past `GRACE_NS`, unlinks `seg-X`!
@@ -368,6 +381,9 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             // Process A commits now (`now_ns - started_ns == 0`!):
             // `carry()` copies `(k1, k2)` from `A.maps` -> hashes to `seg-X` -> `already_named`!
             commit_r(&mut sim, &mut proc_a, "proc A commit carry->already_named")?;
+            if plant == Plant::None {
+                assert!(proc_a.materialize_rounds() > 0, "carry() must trigger materialize_already_named for unlinked seg-X");
+            }
 
             tape.reached("carry_already_named_unlinked");
             if large_seg {
@@ -688,6 +704,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     // fast multi-piece segments (`commit_piece_bytes = 4 KiB`) on the rest for deep step coverage.
     let real_over_2mib = tape.below(4, "over 2 MiB") == 0;
     let power_cut = tape.coin("power cut (vs SIGKILL)");
+    let fail_sync = tape.below(6, "fail sync during large write") == 0;
     let cut_step = u32::try_from(tape.int_in(1..=18, "crash after completion")).unwrap_or(1);
 
     let plant = match lplant {
@@ -763,10 +780,83 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
             .put(*k, Namespace::LOCAL, TAG, bytes)
             .map_err(|e| broke_l(LargeWriteBroken::Store { doing: "put large", why: e.into_store(TAG) }))?;
     }
+    if fail_sync {
+        sim.fail_syncs(dir(d));
+    }
     let wall = sim.wall_ns();
     writer
         .commit(&[], wall, &mut effects)
         .map_err(|why| broke_l(LargeWriteBroken::Store { doing: "commit large", why }))?;
+
+    if fail_sync {
+        let mut step = 0u32;
+        for _ in 0..20_000u32 {
+            if !effects.is_empty() {
+                sim.submit(&mut effects);
+            }
+            if sim.exists(&canonical) {
+                return Err(broke_l(LargeWriteBroken::CanonicalExistsBeforeRename {
+                    step,
+                    len: sim.contents(&canonical).len(),
+                }));
+            }
+            if writer.broken().is_some() {
+                break;
+            }
+            if writer.ready() && effects.is_empty() && sim.in_flight() == 0 {
+                return Err(broke_l(LargeWriteBroken::Store {
+                    doing: "large write commit must fail when barrier sync fails",
+                    why: StoreError::Unfinished { what: "commit succeeded despite fail_syncs" },
+                }));
+            }
+            let now = sim.now();
+            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
+            let wall = sim.wall_ns();
+            for c in done.drain(..) {
+                step = step.saturating_add(1);
+                if writer.owns(c.tag) {
+                    writer.complete(c, wall, &mut effects);
+                }
+            }
+        }
+        drop(writer);
+        // `Sim::fail_syncs` persists until a crash/reboot (`sim.crash()`).
+        sim.crash();
+        let next_boot = boot + 1;
+        if sim.exists(&canonical) {
+            return Err(broke_l(LargeWriteBroken::CanonicalExistsBeforeRename {
+                step,
+                len: sim.contents(&canonical).len(),
+            }));
+        }
+        tape.reached("large_sync_failed");
+        if real_over_2mib {
+            tape.reached("large_real_over_2mib");
+        }
+        let mut reader = Plain::new(cfg(d, 2, next_boot, durable, Liveness::Everything, &root), &root);
+        let mut r_fx = Vec::new_in(Global);
+        reader.open_whole(&mut r_fx);
+        for _ in 0..20_000u32 {
+            if !r_fx.is_empty() {
+                sim.submit(&mut r_fx);
+            }
+            if let Some(why) = reader.broken() {
+                return Err(broke_l(LargeWriteBroken::ReaderOpenFailed { step, why: why.clone() }));
+            }
+            if reader.ready() && r_fx.is_empty() && sim.in_flight() == 0 {
+                return Ok(());
+            }
+            let now = sim.now();
+            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
+            let wall = sim.wall_ns();
+            for c in done.drain(..) {
+                if reader.owns(c.tag) {
+                    reader.complete(c, wall, &mut r_fx);
+                }
+            }
+        }
+        return Err(broke_l(LargeWriteBroken::Stalled { doing: "reader open after sync failure", phase: reader.what() }));
+    }
 
     // Drive commit completion-by-completion until `cut_step` (or settle), inspecting `canonical` at
     // every single step!
@@ -840,10 +930,10 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
 
     // STRICT INVARIANT ORACLE ON DISK AFTER CRASH:
     // - Before `RenameUnsynced`, canonical `seg-<id>` MUST NOT exist at all!
-    // - After `RenameUnsynced` (for any SIGKILL, or for power cut when `durable == true` where
-    //   `Barrier(temp)` preceded `RenameUnsynced`!): if `canonical` exists on disk, it MUST be
-    //   at full `expected_len` and pass `format::check_segment` with exact `expected_desc.digest`!
-    //   NEVER 0 bytes, NEVER partial, NEVER torn!
+    // - After `RenameUnsynced` (for ANY SIGKILL OR power cut, independently of `durable`, because
+    //   `Synced::not_durable` ALWAYS emits `Barrier(temp)` before `RenameUnsynced`!): if
+    //   `canonical` exists on disk, it MUST be at full `expected_len` and pass
+    //   `format::check_segment` with exact `expected_desc.digest`! NEVER 0 bytes, partial, or torn!
     if sim.exists(&canonical) {
         let on_disk = sim.contents(&canonical);
         if !rename_completed {
@@ -852,28 +942,26 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
                 len: on_disk.len(),
             }));
         }
-        if !power_cut || durable {
-            if on_disk.len() as u64 != expected_len {
-                return Err(broke_l(LargeWriteBroken::PartialOrZeroCanonicalSegment {
+        if on_disk.len() as u64 != expected_len {
+            return Err(broke_l(LargeWriteBroken::PartialOrZeroCanonicalSegment {
+                step,
+                got_len: on_disk.len(),
+                want_len: expected_len,
+            }));
+        }
+        match format::check_segment(&on_disk) {
+            Ok(desc) if desc.digest == expected_desc.digest => {}
+            Ok(desc) => {
+                return Err(broke_l(LargeWriteBroken::CorruptCanonicalSegment {
                     step,
-                    got_len: on_disk.len(),
-                    want_len: expected_len,
+                    why: format!("digest mismatch: got {:?}, want {:?}", desc.digest, expected_desc.digest),
                 }));
             }
-            match format::check_segment(&on_disk) {
-                Ok(desc) if desc.digest == expected_desc.digest => {}
-                Ok(desc) => {
-                    return Err(broke_l(LargeWriteBroken::CorruptCanonicalSegment {
-                        step,
-                        why: format!("digest mismatch: got {:?}, want {:?}", desc.digest, expected_desc.digest),
-                    }));
-                }
-                Err(why) => {
-                    return Err(broke_l(LargeWriteBroken::CorruptCanonicalSegment {
-                        step,
-                        why: format!("{why}"),
-                    }));
-                }
+            Err(why) => {
+                return Err(broke_l(LargeWriteBroken::CorruptCanonicalSegment {
+                    step,
+                    why: format!("{why}"),
+                }));
             }
         }
     }
@@ -921,4 +1009,626 @@ fn large_segment_crash_never_leaves_partial_canonical_segment() {
 #[test]
 fn the_oracle_catches_direct_canonical_segment_write() {
     blaze_sim::controls(SimConfig::cases(96), large_write_history);
+}
+
+// ---- DST 3: Rematerialization crashes/sync-failures & Unsynced staged rename barrier ----
+
+blaze_sim::plants! {
+    /// Planted-bug controls for rematerialization ordering (`SkipDataSync`, `DirectCanonicalWrite`)
+    /// and `CommitDurability::Unsynced` replacement renames (`UnsyncedRenameSkipsBarrier`).
+    enum RematPlant breaks RematBroken {
+        None,
+        /// Omits `Effect::Barrier` on staged rematerialization temp files before `RenameUnsynced` / flip.
+        SkipDataSync => RematBroken::ReaderOpenFailed { .. }
+            | RematBroken::LostReported { .. }
+            | RematBroken::PartialOrZeroCanonicalSegment { .. }
+            | RematBroken::CorruptCanonicalSegment { .. }
+            | RematBroken::MissingRecord { .. }
+            | RematBroken::CorruptRecord { .. },
+        /// Writes rematerialized segment directly to canonical `seg-<id>` without staging temp + rename.
+        DirectCanonicalWrite => RematBroken::CanonicalExistsBeforeRename { .. }
+            | RematBroken::PartialOrZeroCanonicalSegment { .. }
+            | RematBroken::CorruptCanonicalSegment { .. },
+        /// Allows `CommitDurability::Unsynced` `named_copy` to skip `Effect::Barrier` before
+        /// `RenameUnsynced` onto an existing durable canonical `seg-<id>`.
+        UnsyncedRenameSkipsBarrier => RematBroken::ReaderOpenFailed { .. }
+            | RematBroken::LostReported { .. }
+            | RematBroken::PartialOrZeroCanonicalSegment { .. }
+            | RematBroken::CorruptCanonicalSegment { .. }
+            | RematBroken::MissingRecord { .. }
+            | RematBroken::CorruptRecord { .. },
+    }
+}
+
+#[derive(Debug)]
+enum RematBroken {
+    CanonicalExistsBeforeRename { step: u32, len: usize },
+    PartialOrZeroCanonicalSegment { step: u32, got_len: usize, want_len: u64 },
+    CorruptCanonicalSegment { step: u32, why: String },
+    ReaderOpenFailed { step: &'static str, why: StoreError },
+    LostReported { step: &'static str, count: usize },
+    MissingSegmentOnDisk { step: &'static str, id: u64 },
+    MissingRecord { step: &'static str, key: ContentId },
+    CorruptRecord { step: &'static str, key: ContentId },
+    Store { doing: &'static str, why: StoreError },
+    Stalled { doing: &'static str, phase: &'static str },
+}
+
+impl fmt::Display for RematBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RematBroken::CanonicalExistsBeforeRename { step, len } => {
+                write!(f, "step {step}: canonical seg-<id> appeared on disk ({len} bytes) before RenameUnsynced")
+            }
+            RematBroken::PartialOrZeroCanonicalSegment { step, got_len, want_len } => {
+                write!(f, "step {step}: crash left canonical seg-<id> at {got_len} bytes instead of {want_len}")
+            }
+            RematBroken::CorruptCanonicalSegment { step, why } => {
+                write!(f, "step {step}: crash left canonical seg-<id> failing check_segment: {why}")
+            }
+            RematBroken::ReaderOpenFailed { step, why } => write!(f, "{step}: fresh reader open failed: {why}"),
+            RematBroken::LostReported { step, count } => write!(f, "{step}: fresh reader reported {count} lost durable segment(s)/manifest(s)"),
+            RematBroken::MissingSegmentOnDisk { step, id } => write!(f, "{step}: manifest names seg-{id:016x} missing/corrupt on disk"),
+            RematBroken::MissingRecord { step, key } => write!(f, "{step}: committed record {key:?} missing from reader"),
+            RematBroken::CorruptRecord { step, key } => write!(f, "{step}: committed record {key:?} bytes disagreed"),
+            RematBroken::Store { doing, why } => write!(f, "{doing}: {why}"),
+            RematBroken::Stalled { doing, phase } => write!(f, "{doing}: stalled in phase {phase}"),
+        }
+    }
+}
+
+type RematResult<T> = Result<T, Broken<RematBroken>>;
+
+fn broke_m(fault: RematBroken) -> Broken<RematBroken> {
+    Broken::Oracle(fault)
+}
+
+fn map_r<T>(res: ResurrectResult<T>) -> RematResult<T> {
+    res.map_err(|b| match b {
+        Broken::Oracle(ResurrectBroken::Store { doing, why }) => broke_m(RematBroken::Store { doing, why }),
+        Broken::Oracle(ResurrectBroken::Stalled { doing, phase }) => broke_m(RematBroken::Stalled { doing, phase }),
+        Broken::Oracle(ResurrectBroken::ReaderOpenFailed { step, why }) => broke_m(RematBroken::ReaderOpenFailed { step, why }),
+        Broken::Oracle(ResurrectBroken::MissingSegmentOnDisk { step, id }) => broke_m(RematBroken::MissingSegmentOnDisk { step, id }),
+        Broken::Oracle(ResurrectBroken::MissingRecord { step, key }) => broke_m(RematBroken::MissingRecord { step, key }),
+        Broken::Oracle(ResurrectBroken::CorruptRecord { step, key }) => broke_m(RematBroken::CorruptRecord { step, key }),
+        Broken::Harness(why) => Broken::Harness(why),
+    })
+}
+
+fn check_canonical_on_disk(
+    sim: &Sim,
+    canonical: &FileName,
+    expected_len: u64,
+    expected_digest: ContentId,
+    step: u32,
+) -> RematResult<()> {
+    let on_disk = sim.contents(canonical);
+    if on_disk.len() as u64 != expected_len {
+        return Err(broke_m(RematBroken::PartialOrZeroCanonicalSegment {
+            step,
+            got_len: on_disk.len(),
+            want_len: expected_len,
+        }));
+    }
+    match format::check_segment(&on_disk) {
+        Ok(desc) if desc.digest == expected_digest => Ok(()),
+        Ok(desc) => Err(broke_m(RematBroken::CorruptCanonicalSegment {
+            step,
+            why: format!("digest mismatch: got {:?}, want {expected_digest:?}", desc.digest),
+        })),
+        Err(why) => Err(broke_m(RematBroken::CorruptCanonicalSegment {
+            step,
+            why: format!("{why}"),
+        })),
+    }
+}
+
+fn open_and_check_durable_oracle(
+    sim: &mut Sim,
+    d: &str,
+    next_id: &mut u64,
+    boot: u64,
+    liveness: Liveness,
+    must_exist: &[(Key, std::vec::Vec<u8>)],
+    if_root_present: Option<(&str, &[(Key, std::vec::Vec<u8>)])>,
+    step: &'static str,
+    root: &Frame,
+) -> RematResult<()> {
+    let n = *next_id;
+    *next_id += 1;
+    let mut reader = Plain::new(cfg(d, n, boot, true, liveness, root), root);
+    let mut fx = Vec::new_in(Global);
+    reader.open_whole(&mut fx);
+    if let Err(Broken::Oracle(ResurrectBroken::Store { why, .. })) = settle_r(sim, &mut reader, &mut fx, step) {
+        return Err(broke_m(RematBroken::ReaderOpenFailed { step, why }));
+    }
+    if !reader.report().lost.is_empty() {
+        return Err(broke_m(RematBroken::LostReported { step, count: reader.report().lost.len() }));
+    }
+    for row in reader.named_rows() {
+        if !row.local {
+            continue;
+        }
+        let path = seg_file(d, row.id);
+        if !sim.exists(&path) {
+            return Err(broke_m(RematBroken::MissingSegmentOnDisk { step, id: row.id }));
+        }
+        let bytes = sim.contents(&path);
+        if bytes.len() as u64 != row.file_len() || format::check_segment(&bytes).is_err() {
+            return Err(broke_m(RematBroken::MissingSegmentOnDisk { step, id: row.id }));
+        }
+    }
+    for (k, want) in must_exist {
+        let Some(got) = reader.get(k) else {
+            return Err(broke_m(RematBroken::MissingRecord { step, key: k.0 }));
+        };
+        if got.bytes != want.as_slice() {
+            return Err(broke_m(RematBroken::CorruptRecord { step, key: k.0 }));
+        }
+    }
+    if let Some((rname, extras)) = if_root_present
+        && reader.root_named(rname).is_some()
+    {
+        for (k, want) in extras {
+            let Some(got) = reader.get(k) else {
+                return Err(broke_m(RematBroken::MissingRecord { step, key: k.0 }));
+            };
+            if got.bytes != want.as_slice() {
+                return Err(broke_m(RematBroken::CorruptRecord { step, key: k.0 }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one `blaze_sim::check` case covering:
+/// - Scenario 0: stale-writer `start_materialize` / `MapCopyStream` under tape-driven sync
+///   failures (`Sim::fail_syncs`), mid-rematerialization crashes (power cut + SIGKILL before and
+///   after `RenameUnsynced`), and post-commit power cuts (`Sim::crash()`).
+/// - Scenario 1: `CommitDurability::Unsynced` compaction (`named_copy`) whose pruned output
+///   matches an existing durable non-candidate segment, hit by a power cut immediately after
+///   `RenameUnsynced` (before the compaction flips).
+fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematResult<()> {
+    let root = test_root();
+    let seed = tape.next_u64("sim seed");
+    let scenario = tape.below(2, "fault scenario");
+    let plant = match rplant {
+        RematPlant::None => Plant::None,
+        RematPlant::SkipDataSync => Plant::SkipDataSync,
+        RematPlant::DirectCanonicalWrite => Plant::DirectCanonicalWrite,
+        RematPlant::UnsyncedRenameSkipsBarrier => Plant::UnsyncedRenameSkipsBarrier,
+    };
+    let boot = 1u64;
+
+    if scenario == 0 {
+        let liveness = Liveness::Reached;
+        let large_seg = tape.coin("large rematerialize");
+        let stream_commits = tape.coin("stream commits");
+        let fault_mode = tape.below(3, "rematerialize fault mode");
+        let power_cut = tape.coin("power cut (vs SIGKILL)");
+        let cut_step = u32::try_from(tape.int_in(1..=16, "remat crash step")).unwrap_or(1);
+
+        let d = "plain-remat-fault";
+        let mut sim = Sim::new(seed, Faults::default());
+        let mut next_id = 1u64;
+
+        let k1 = key_of(8101);
+        let k2 = key_of(8102);
+        let k_anchor = key_of(8103);
+        let pay_len = if large_seg { 9_000 } else { 256 };
+        let p1 = payload_of(8101, pay_len);
+        let p2 = payload_of(8102, pay_len);
+        let p_anchor = payload_of(8103, 128);
+
+        // Precompute exact expected bytes for `seg-X` (`{k1, k2}`).
+        let refs_x = [
+            (RecordRef { key: k1.0, tag: TAG }, p1.as_slice()),
+            (RecordRef { key: k2.0, tag: TAG }, p2.as_slice()),
+        ];
+        let mut expected_x_bytes = Default::default();
+        let expected_x_desc = format::seal_segment(Namespace::LOCAL, &refs_x, &mut expected_x_bytes).expect("seal seg-X");
+        let expected_x_len = expected_x_bytes.len() as u64;
+
+        // Durable setup: commit `seg-X` (`k1, k2`), durable anchor `k_anchor`, and age past `WINDOW`.
+        let seg_x_id = {
+            let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            w.put(k1, Namespace::LOCAL, TAG, &p1).map_err(|e| broke_m(RematBroken::Store { doing: "put k1", why: e.into_store(TAG) }))?;
+            w.put(k2, Namespace::LOCAL, TAG, &p2).map_err(|e| broke_m(RematBroken::Store { doing: "put k2", why: e.into_store(TAG) }))?;
+            w.release_lease();
+            let seg_id = map_r(commit_r(&mut sim, &mut w, "commit seg-X"))?.expect("seg-X committed");
+            let mut w2 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            w2.root_for("r.x", &[k1, k2], ROOT_LIFE_NS).map_err(|why| broke_m(RematBroken::Store { doing: "root r.x", why }))?;
+            w2.release_lease();
+            map_r(commit_r(&mut sim, &mut w2, "commit root r.x"))?;
+            let mut w_anchor = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            w_anchor.put(k_anchor, Namespace::LOCAL, TAG, &p_anchor).map_err(|e| broke_m(RematBroken::Store { doing: "put anchor", why: e.into_store(TAG) }))?;
+            w_anchor.root_for("r.anchor", &[k_anchor], ROOT_LIFE_NS).map_err(|why| broke_m(RematBroken::Store { doing: "root r.anchor", why }))?;
+            w_anchor.release_lease();
+            map_r(commit_r(&mut sim, &mut w_anchor, "commit root r.anchor"))?;
+            seg_id
+        };
+        for g in 0..(WINDOW as u32 + 2) {
+            let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            w.root_for("r.anchor", &[k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
+                .map_err(|why| broke_m(RematBroken::Store { doing: "age renew", why }))?;
+            w.release_lease();
+            map_r(commit_r(&mut sim, &mut w, "commit age"))?;
+        }
+
+        // Stale writer A opens while `seg-X` is live (`A.by_id` maps `seg-X`).
+        // Root `"r.a"` names `[k1, k2, k_anchor]` so its own root record is brand new (written
+        // upfront by A) while `k_anchor` remains live under `"r.anchor"`, ensuring `carry()`
+        // carries ONLY `(k1, k2)` — hashing to the exact unlinked `seg-X` and entering
+        // `materialize_already_named` (`materialize_rounds == 1`)!
+        let mut proc_a = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, plant, &root))?;
+        proc_a.set_stream_commits(stream_commits);
+        if large_seg {
+            proc_a.set_commit_piece_bytes(4096);
+        }
+        proc_a.root_for("r.a", &[k1, k2, k_anchor], ROOT_LIFE_NS).map_err(|why| broke_m(RematBroken::Store { doing: "root r.a", why }))?;
+        proc_a.release_lease();
+
+        // Process B unroots `"r.x"`, sweeps & retires `seg-X`, advances past `GRACE_NS`, unlinks `seg-X`.
+        {
+            let mut b = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            b.unroot("r.x");
+            b.release_lease();
+            map_r(commit_r(&mut sim, &mut b, "unset r.x"))?;
+        }
+        map_r(compact_all_r(&mut sim, d, &mut next_id, boot, true, liveness, &root))?;
+        sim.advance(Duration::from_nanos(GRACE_NS + 2_000_000_000));
+        map_r(compact_all_r(&mut sim, d, &mut next_id, boot, true, liveness, &root))?;
+
+        let seg_x_path = seg_file(d, seg_x_id);
+        assert!(!sim.exists(&seg_x_path), "setup: seg-X must be unlinked before rematerialize");
+
+        let prior_expected = std::vec![(k_anchor, p_anchor)];
+        let carry_expected = std::vec![(k1, p1), (k2, p2)];
+
+        // Start A's commit (`carry()` -> `already_named` -> flip detects unlinked -> `start_materialize`).
+        let mut a_fx = Vec::new_in(Global);
+        let mut done: Vec<Completion> = Vec::new_in(Global);
+        let wall = sim.wall_ns();
+        proc_a
+            .commit(&[], wall, &mut a_fx)
+            .map_err(|why| broke_m(RematBroken::Store { doing: "proc A start commit", why }))?;
+
+        match fault_mode {
+            // Fault mode 0: fail syncs right as rematerialization starts (`materialize_rounds > 0`).
+            0 => {
+                let mut remat_started = false;
+                let mut step = 0u32;
+                for _ in 0..50_000u32 {
+                    if proc_a.materialize_rounds() > 0 && !remat_started {
+                        remat_started = true;
+                        sim.fail_syncs(dir(d));
+                    }
+                    if !a_fx.is_empty() {
+                        sim.submit(&mut a_fx);
+                    }
+                    if proc_a.broken().is_some() {
+                        break;
+                    }
+                    if proc_a.ready() && a_fx.is_empty() && sim.in_flight() == 0 {
+                        return Err(broke_m(RematBroken::Store {
+                            doing: "rematerialize commit must fail when syncs fail",
+                            why: StoreError::Unfinished { what: "commit succeeded despite fail_syncs" },
+                        }));
+                    }
+                    let now = sim.now();
+                    sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
+                    let wall = sim.wall_ns();
+                    for c in done.drain(..) {
+                        step = step.saturating_add(1);
+                        if proc_a.owns(c.tag) {
+                            proc_a.complete(c, wall, &mut a_fx);
+                        }
+                    }
+                }
+                assert!(remat_started, "proc A must enter rematerialization");
+                drop(proc_a);
+                // `Sim::fail_syncs` persists until a crash/reboot (`sim.crash()`).
+                sim.crash();
+                let next_boot = boot + 1;
+                if sim.exists(&seg_x_path) {
+                    check_canonical_on_disk(&sim, &seg_x_path, expected_x_len, expected_x_desc.digest, step)?;
+                }
+                tape.reached("remat_sync_failed");
+                open_and_check_durable_oracle(
+                    &mut sim,
+                    d,
+                    &mut next_id,
+                    next_boot,
+                    liveness,
+                    &prior_expected,
+                    Some(("r.a", &carry_expected)),
+                    "after rematerialize sync failure",
+                    &root,
+                )?;
+            }
+
+            // Fault mode 1: crash (power cut or SIGKILL) mid-rematerialization at tape-driven `cut_step`.
+            1 => {
+                let mut remat_started = false;
+                let mut remat_steps = 0u32;
+                let mut rename_submitted = false;
+                let mut rename_completed = false;
+                for _ in 0..50_000u32 {
+                    if proc_a.materialize_rounds() > 0 {
+                        remat_started = true;
+                    }
+                    for eff in &a_fx {
+                        if let Effect::RenameUnsynced { to, .. } = eff
+                            && *to == seg_x_path
+                        {
+                            rename_submitted = true;
+                        }
+                    }
+                    if !a_fx.is_empty() {
+                        sim.submit(&mut a_fx);
+                    }
+                    if remat_started && !rename_submitted && sim.exists(&seg_x_path) {
+                        return Err(broke_m(RematBroken::CanonicalExistsBeforeRename {
+                            step: remat_steps,
+                            len: sim.contents(&seg_x_path).len(),
+                        }));
+                    }
+                    if let Some(why) = proc_a.broken() {
+                        return Err(broke_m(RematBroken::Store { doing: "remat step", why: why.clone() }));
+                    }
+                    if (remat_started && remat_steps >= cut_step)
+                        || (proc_a.ready() && a_fx.is_empty() && sim.in_flight() == 0)
+                    {
+                        break;
+                    }
+                    let now = sim.now();
+                    sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
+                    let wall = sim.wall_ns();
+                    for c in done.drain(..) {
+                        if remat_started {
+                            remat_steps = remat_steps.saturating_add(1);
+                        }
+                        if matches!(c.done, blaze_core::Done::Renamed) && rename_submitted {
+                            rename_completed = true;
+                        }
+                        if proc_a.owns(c.tag) {
+                            proc_a.complete(c, wall, &mut a_fx);
+                        }
+                        if remat_started && !rename_submitted && sim.exists(&seg_x_path) {
+                            return Err(broke_m(RematBroken::CanonicalExistsBeforeRename {
+                                step: remat_steps,
+                                len: sim.contents(&seg_x_path).len(),
+                            }));
+                        }
+                        if remat_started && remat_steps >= cut_step {
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    remat_started,
+                    "proc A must enter rematerialization before crash (materialize_rounds={}, carried={}, what={}, broken={:?})",
+                    proc_a.materialize_rounds(),
+                    proc_a.carried(),
+                    proc_a.what(),
+                    proc_a.broken(),
+                );
+                drop(proc_a);
+                let next_boot = if power_cut {
+                    sim.crash();
+                    boot + 1
+                } else {
+                    sim.processes_died();
+                    boot
+                };
+                if rename_completed {
+                    tape.reached("remat_crash_after_rename");
+                } else {
+                    tape.reached("remat_crash_before_rename");
+                }
+                if sim.exists(&seg_x_path) {
+                    // On SIGKILL (`!power_cut`), Process B's unlink cannot roll back, so
+                    // `seg_x_path` MUST NOT exist before `RenameUnsynced`. On a power cut, B's
+                    // post-flip unsynced `Remove` may legitimately roll back and restore the old
+                    // durable `seg-X` — which MUST still be at full length & valid digest!
+                    if !power_cut && !rename_completed {
+                        return Err(broke_m(RematBroken::CanonicalExistsBeforeRename {
+                            step: remat_steps,
+                            len: sim.contents(&seg_x_path).len(),
+                        }));
+                    }
+                    check_canonical_on_disk(&sim, &seg_x_path, expected_x_len, expected_x_desc.digest, remat_steps)?;
+                }
+                open_and_check_durable_oracle(
+                    &mut sim,
+                    d,
+                    &mut next_id,
+                    next_boot,
+                    liveness,
+                    &prior_expected,
+                    Some(("r.a", &carry_expected)),
+                    "after mid-rematerialize crash",
+                    &root,
+                )?;
+            }
+
+            // Fault mode 2: complete durable rematerialization commit, then hit immediate power cut.
+            _ => {
+                map_r(settle_r(&mut sim, &mut proc_a, &mut a_fx, "remat durable commit"))?;
+                assert!(proc_a.materialize_rounds() > 0, "durable remat commit must enter materialize_already_named");
+                match proc_a.take_committed() {
+                    Some(Ok(_)) => {}
+                    Some(Err(why)) => return Err(broke_m(RematBroken::Store { doing: "remat durable commit", why })),
+                    None => return Err(broke_m(RematBroken::Stalled { doing: "remat durable commit", phase: "no outcome" })),
+                }
+                drop(proc_a);
+                sim.crash();
+                let next_boot = boot + 1;
+                if sim.exists(&seg_x_path) {
+                    check_canonical_on_disk(&sim, &seg_x_path, expected_x_len, expected_x_desc.digest, 0)?;
+                }
+                let mut all_expected = prior_expected;
+                all_expected.extend(carry_expected);
+                tape.reached("remat_durable_power_cut");
+                open_and_check_durable_oracle(
+                    &mut sim,
+                    d,
+                    &mut next_id,
+                    next_boot,
+                    liveness,
+                    &all_expected,
+                    None,
+                    "after durable rematerialize power cut",
+                    &root,
+                )?;
+            }
+        }
+    } else {
+        // Scenario 1: `CommitDurability::Unsynced` compaction (`named_copy`) produces identical
+        // bytes to an already-durable non-candidate segment `seg_same`, renames `temp -> seg_same`,
+        // and suffers a power cut BEFORE flipping. Because `Synced::not_durable` forces
+        // `Effect::Barrier(temp)` before `RenameUnsynced` independently of commit durability,
+        // `seg_same` (still named by the prior durable manifest) MUST survive intact!
+        let liveness = Liveness::Reached;
+        let k_same = key_of(8950);
+        let k_junk = key_of(8951);
+        let k_anchor = key_of(8952);
+        let p_same = payload_of(8950, 1024);
+        let p_junk_big = payload_of(8951, 9_000);
+        let p_anchor = payload_of(8952, 1024);
+        let small_tiers = Tiers::planted(2048, TierPlant::None);
+
+        let refs_same = [(RecordRef { key: k_same.0, tag: TAG }, p_same.as_slice())];
+        let mut expected_same_bytes = Default::default();
+        let expected_same_desc = format::seal_segment(Namespace::LOCAL, &refs_same, &mut expected_same_bytes).expect("seal seg_same");
+        let expected_same_len = expected_same_bytes.len() as u64;
+
+        let d = "plain-unsynced-rename-cut";
+        let mut sim = Sim::new(seed ^ 0x55aa_1357, Faults::default());
+        let mut next_id = 1u64;
+
+        // Durable setup: commit `seg_same`, root `"r.same"`, and `seg_sparse` (`{k_same, k_junk}`).
+        let mut w1 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+        let mut w2 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+        w1.put(k_same, Namespace::LOCAL, TAG, &p_same).map_err(|e| broke_m(RematBroken::Store { doing: "w1 put", why: e.into_store(TAG) }))?;
+        w1.release_lease();
+        let seg_same = map_r(commit_r(&mut sim, &mut w1, "w1 durable commit"))?.expect("seg_same committed");
+
+        {
+            let mut w3 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            w3.put(k_anchor, Namespace::LOCAL, TAG, &p_anchor).map_err(|e| broke_m(RematBroken::Store { doing: "w3 put", why: e.into_store(TAG) }))?;
+            w3.root_for("r.same", &[k_same, k_anchor], ROOT_LIFE_NS).map_err(|why| broke_m(RematBroken::Store { doing: "root same", why }))?;
+            w3.release_lease();
+            map_r(commit_r(&mut sim, &mut w3, "w3 durable root"))?;
+        }
+
+        w2.put(k_same, Namespace::LOCAL, TAG, &p_same).map_err(|e| broke_m(RematBroken::Store { doing: "w2 put same", why: e.into_store(TAG) }))?;
+        w2.put(k_junk, Namespace::LOCAL, TAG, &p_junk_big).map_err(|e| broke_m(RematBroken::Store { doing: "w2 put junk", why: e.into_store(TAG) }))?;
+        w2.release_lease();
+        let seg_sparse = map_r(commit_r(&mut sim, &mut w2, "w2 durable commit"))?.expect("seg_sparse committed");
+        assert_ne!(seg_same, seg_sparse);
+
+        for g in 0..(WINDOW as u32 + 2) {
+            let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
+            w.root_for("r.same", &[k_same, k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
+                .map_err(|why| broke_m(RematBroken::Store { doing: "age renew", why }))?;
+            w.release_lease();
+            map_r(commit_r(&mut sim, &mut w, "age renew commit"))?;
+        }
+
+        // Now open Compactor A with `durable: false` (`CommitDurability::Unsynced`)!
+        let mut gc_a = {
+            let n = next_id;
+            next_id += 1;
+            let mut s = Plain::tiered(cfg(d, n, boot, false, liveness, &root), &root, plant, small_tiers, MERGE_BUFFER, INDEX_CHUNK);
+            let mut fx = Vec::new_in(Global);
+            s.open_whole(&mut fx);
+            map_r(settle_r(&mut sim, &mut s, &mut fx, "open unsynced gc_a"))?;
+            s.handed();
+            s
+        };
+        let seg_same_path = seg_file(d, seg_same);
+        let mut a_fx = Vec::new_in(Global);
+        let mut done: Vec<Completion> = Vec::new_in(Global);
+        assert!(gc_a.compact(&mut a_fx), "unsynced gc_a must start compacting seg_sparse");
+
+        // Drive `gc_a` until `RenameUnsynced { to: seg_same_path }` completes, then crash BEFORE flip!
+        let mut rename_submitted = false;
+        let mut rename_completed = false;
+        let mut step = 0u32;
+        for _ in 0..20_000u32 {
+            for eff in &a_fx {
+                if let Effect::RenameUnsynced { to, .. } = eff
+                    && *to == seg_same_path
+                {
+                    rename_submitted = true;
+                }
+            }
+            if !a_fx.is_empty() {
+                sim.submit(&mut a_fx);
+            }
+            if let Some(why) = gc_a.broken() {
+                return Err(broke_m(RematBroken::Store { doing: "unsynced gc_a", why: why.clone() }));
+            }
+            if rename_completed || (gc_a.ready() && a_fx.is_empty() && sim.in_flight() == 0) {
+                break;
+            }
+            let now = sim.now();
+            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
+            let wall = sim.wall_ns();
+            for c in done.drain(..) {
+                step = step.saturating_add(1);
+                if matches!(c.done, blaze_core::Done::Renamed) && rename_submitted {
+                    rename_completed = true;
+                }
+                if gc_a.owns(c.tag) {
+                    gc_a.complete(c, wall, &mut a_fx);
+                }
+                if rename_completed {
+                    break;
+                }
+            }
+        }
+        assert!(rename_completed, "unsynced gc_a must complete RenameUnsynced onto seg_same");
+
+        // Power cut immediately after `RenameUnsynced`, BEFORE `gc_a` flips!
+        drop(gc_a);
+        sim.crash();
+        let next_boot = boot + 1;
+
+        check_canonical_on_disk(&sim, &seg_same_path, expected_same_len, expected_same_desc.digest, step)?;
+        tape.reached("unsynced_named_copy_power_cut");
+        open_and_check_durable_oracle(
+            &mut sim,
+            d,
+            &mut next_id,
+            next_boot,
+            liveness,
+            &[(k_same, p_same), (k_anchor, p_anchor)],
+            None,
+            "after unsynced named_copy power cut",
+            &root,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// The invariant: stale-writer rematerialization (`start_materialize` / `MapCopyStream`) survives
+/// sync failures and crashes (power cut or SIGKILL) at any step, and staged `RenameUnsynced` onto
+/// canonical `seg-<id>` ALWAYS barriers its temporary file independently of commit durability so
+/// an `Unsynced` compaction copy never corrupts an existing durable segment on power loss.
+#[test]
+fn rematerialize_and_unsynced_rename_survive_crashes_and_sync_failures() {
+    blaze_sim::check(
+        SimConfig::cases(96).must_reach(REMAT_REACH),
+        |tape| remat_and_unsynced_rename_history(tape, RematPlant::None),
+    );
+}
+
+/// Planted-bug controls (rules 23, 43, 53): proves the DST oracle catches `Plant::SkipDataSync`,
+/// `Plant::DirectCanonicalWrite`, and `Plant::UnsyncedRenameSkipsBarrier`.
+#[test]
+fn the_oracle_catches_rematerialize_and_unsynced_rename_ordering_bugs() {
+    blaze_sim::controls(SimConfig::cases(96), remat_and_unsynced_rename_history);
 }

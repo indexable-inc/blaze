@@ -1364,6 +1364,11 @@ pub(crate) enum Plant {
     /// temporary segment and atomically renaming after all pieces complete
     /// (`segment_resurrect_tests` DST control).
     DirectCanonicalWrite,
+    /// Planted bug: allows `CommitDurability::Unsynced` staged renames (`rename_to.is_some()`,
+    /// e.g. `named_copy` / `start_materialize` / large `start_write_par`) to skip `Effect::Barrier`
+    /// on `temp` before `RenameUnsynced` onto canonical `seg-<id>`, letting a power cut corrupt a
+    /// segment still named by a prior durable manifest (`segment_resurrect_tests` DST control).
+    UnsyncedRenameSkipsBarrier,
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -2210,9 +2215,12 @@ mod proof {
             Synced { writing, written: false }
         }
 
-        /// Every piece is written and the store is not durable: no sync is owed.
+        /// Every piece is written and the store is not durable: no sync is owed unless `writing`
+        /// stages a rename onto a canonical `seg-<id>` (`rename_to.is_some()`), which MUST always
+        /// barrier its temporary file before renaming so a power cut cannot persist the replacement
+        /// name without its data and corrupt a segment still named by a prior durable manifest.
         pub(super) fn not_durable(writing: Writing<A>, durable: bool) -> Result<Synced<A>, Writing<A>> {
-            if durable { Err(writing) } else { Ok(Synced { writing, written: true }) }
+            if durable || writing.rename_to.is_some() { Err(writing) } else { Ok(Synced { writing, written: true }) }
         }
 
         /// A planted control's segment, handed on before (or without) its sync: reached only
@@ -6040,10 +6048,10 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Re-materializes an `already_named` segment from its still-valid open mapping in
     /// `self.maps[map]` onto disk after the exclusive flip lock discovered concurrent compaction
-    /// had already retired and unlinked `seg-<id>`: small segments coalesce into one atomic
-    /// `Effect::WriteUnsynced`; large segments stage into a fresh unique temp file via
-    /// [`MapCopyStream`] and atomically rename to `seg-<id>` after all pieces (and barrier, when
-    /// durable) complete.
+    /// had already retired and unlinked `seg-<id>`: both small segments (single-shot
+    /// `Effect::WriteUnsynced`) and large segments (bounded [`MapCopyStream`]) stage into a fresh
+    /// unique temp file, ALWAYS barrier `temp` before renaming (independently of commit
+    /// durability), and atomically `RenameUnsynced` to `seg-<id>`.
     fn start_materialize(&mut self, seg: Segment, file: FileName, map: usize, why: Why<A>, effects: &mut EffectList) {
         let len = seg.file_len();
         let Some(mapped) = self.maps.get(map) else {
@@ -6053,19 +6061,6 @@ impl<A: Allocator + Clone> Plain<A> {
             return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose mapping length disagrees with its row" });
         }
         self.put_path.segments_written += 1;
-        let coalesce_cap = SMALL_SEGMENT_COALESCE_BYTES.min(self.commit_piece_bytes().widen_to::<u64>());
-        if len <= coalesce_cap && self.plant() != Plant::CommitWholeWindow && self.plant() != Plant::SealBeforeBarrier {
-            let cap = len.narrow_or_stop::<usize>();
-            let mut whole = effect_bytes!(cap);
-            whole.extend_from_slice(mapped.bytes());
-            effects.push(Effect::WriteUnsynced { file: file.share(), bytes: whole, tag: self.tag(SEG_PIECE, 0) });
-            let empty = self.alloc_vec();
-            self.phase = Phase::Writing(
-                Box::new(Writing { seg, file, rename_to: None, pieces: empty, left: 1, stream: None, commit: None, map_copy: None }),
-                Box::new(why),
-            );
-            return;
-        }
         let (write_file, rename_to) = if self.plant() == Plant::DirectCanonicalWrite {
             (file, None)
         } else {
@@ -6082,6 +6077,19 @@ impl<A: Allocator + Clone> Plain<A> {
                 Err(why_err) => return self.stop(why_err),
             }
         };
+        let coalesce_cap = SMALL_SEGMENT_COALESCE_BYTES.min(self.commit_piece_bytes().widen_to::<u64>());
+        if len <= coalesce_cap && self.plant() != Plant::CommitWholeWindow && self.plant() != Plant::SealBeforeBarrier {
+            let cap = len.narrow_or_stop::<usize>();
+            let mut whole = effect_bytes!(cap);
+            whole.extend_from_slice(mapped.bytes());
+            effects.push(Effect::WriteUnsynced { file: write_file.share(), bytes: whole, tag: self.tag(SEG_PIECE, 0) });
+            let empty = self.alloc_vec();
+            self.phase = Phase::Writing(
+                Box::new(Writing { seg, file: write_file, rename_to, pieces: empty, left: 1, stream: None, commit: None, map_copy: None }),
+                Box::new(why),
+            );
+            return;
+        }
         effects.push(Effect::Truncate { file: write_file.share(), len, tag: self.tag(SEG_TRUNCATE, 0) });
         let map_copy = MapCopyStream {
             map,
@@ -6244,26 +6252,33 @@ impl<A: Allocator + Clone> Plain<A> {
             self.phase = Phase::Unwriting { writing: Box::new(named), why: Box::new(why), temp };
             return;
         }
-        // Barrier `temp` (when durable) BEFORE `RenameUnsynced` exposes `seg-<id>`, so neither a
-        // process kill nor a power cut can ever leave a partial or unbarriered inode at `seg-<id>`.
+        // ALWAYS barrier `temp` (independently of `self.commit_durability` — enforced by
+        // `Synced::not_durable` whenever `rename_to.is_some()`) BEFORE `RenameUnsynced` exposes
+        // `seg-<id>`, so neither a process kill nor a power cut can ever leave an unbarriered
+        // inode at `seg-<id>` or corrupt an already-durable canonical segment.
         let staged = Writing { seg, file: temp, rename_to: Some(file), pieces: Vec::new_in(self.alloc.clone()), left: 0, stream: None, commit: None, map_copy: None };
         self.segment_done(staged, why, &[], &[], effects);
     }
 
     /// A segment every byte of which is written: ordered by [`Effect::Barrier`]
-    /// (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux) when durable — BEFORE any
-    /// `RenameUnsynced` from a temporary file to canonical `seg-<id>` — then renamed (if staged)
-    /// and handed to [`Plain::segment_written`] (the planted controls hand some to the flip
-    /// before their barrier).
+    /// (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux) when durable OR whenever staged for
+    /// atomic `RenameUnsynced` onto a canonical `seg-<id>` (`rename_to.is_some()`, enforced by
+    /// [`Synced::not_durable`] independently of commit durability), then renamed (if staged) and
+    /// handed to [`Plain::segment_written`] (the planted controls hand some to the flip before
+    /// their barrier).
     fn segment_done(&mut self, writing: Writing<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
         // The planted controls: a segment handed to the flip before its barrier (every
-        // segment's, or a merge's alone), or never barriered.
+        // segment's, or a merge's alone), never barriered, or an `Unsynced` staged rename
+        // skipping its barrier before overwriting a canonical segment.
         let merge_early = self.plant() == Plant::MergeFlipsBeforeSync && matches!(why, Why::Compact { .. });
-        let planted = self.plant() == Plant::SkipDataSync || self.plant() == Plant::FlipBeforeSync || merge_early;
+        let unsynced_rename_plant = self.plant() == Plant::UnsyncedRenameSkipsBarrier
+            && !self.commit_durability.orders_before_flip()
+            && writing.rename_to.is_some();
+        let planted = self.plant() == Plant::SkipDataSync || self.plant() == Plant::FlipBeforeSync || merge_early || unsynced_rename_plant;
         let synced = match Synced::not_durable(writing, self.commit_durability.orders_before_flip()) {
             Ok(synced) => synced,
             Err(writing) if planted => {
-                if self.plant() != Plant::SkipDataSync {
+                if self.plant() != Plant::SkipDataSync && !unsynced_rename_plant {
                     let canonical = writing.rename_to.as_ref().unwrap_or(&writing.file).share();
                     self.late_sync.push(canonical);
                 }
@@ -6279,16 +6294,16 @@ impl<A: Allocator + Clone> Plain<A> {
         self.segment_synced(synced, why, batches, records, effects);
     }
 
-    /// A segment whose bytes are written (and barrier-ordered when durable): if staged under a
-    /// temporary name, atomically renames it to its canonical `seg-<id>` ([`Phase::Renaming`]);
-    /// otherwise hands it directly to [`Plain::segment_written`].
+    /// A segment whose bytes are written (and barrier-ordered when durable or staged for rename):
+    /// if staged under a temporary name, atomically renames it to its canonical `seg-<id>`
+    /// ([`Phase::Renaming`]); otherwise hands it directly to [`Plain::segment_written`].
     fn segment_synced(&mut self, mut synced: Synced<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
         if let Some(canonical) = synced.writing_mut().rename_to.take() {
             let temp = core::mem::replace(&mut synced.writing_mut().file, canonical.share());
-            // Unsynced: its bytes are already ordered by the barrier above (when durable), and
-            // its directory entry is made durable by the flip's `DIR_SYNC` before the slot that
-            // names it. A crash before `DIR_SYNC` either keeps the complete barriered file at
-            // `seg-<id>` or puts it back under its temporary orphan name.
+            // Unsynced rename: `temp`'s bytes are ALWAYS ordered by the barrier above (even under
+            // `CommitDurability::Unsynced`), so a power cut before `DIR_SYNC` either keeps the
+            // complete barriered file at `seg-<id>` or puts it back under its temporary name and
+            // restores any prior durable inode at `seg-<id>` intact.
             effects.push(Effect::RenameUnsynced { from: temp, to: canonical, tag: self.tag(SEG_RENAME, 0) });
             self.phase = Phase::Renaming(Box::new(synced), Box::new(why));
             return;
@@ -9284,6 +9299,12 @@ impl<A: Allocator + Clone> Plain<A> {
     /// count of commits that met a slice landing under them and lost nothing.
     pub fn carried(&self) -> u64 {
         self.carried
+    }
+
+    /// Rounds the current (or most recent) commit re-materialized an unlinked `already_named`
+    /// segment from `Plain::maps` ([`Plain::materialize_already_named`]).
+    pub fn materialize_rounds(&self) -> u32 {
+        self.materialize_rounds
     }
 
     /// A refused commit's held records are held again, for the next.
