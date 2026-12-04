@@ -84,12 +84,7 @@ pub(crate) fn flatten_abi_passes<A: Allocator + Copy>(
 ) -> Result<(Vec<Pass, A>, Pass), BuildError> {
     let flat_ret = match ret {
         AbiPass::Plain(p) => p,
-        AbiPass::Hfa { ty, count: 1 } => Pass::Scalar { ty, ext: Ext::None, agg: false },
-        AbiPass::Hfa { .. } => {
-            return Err(refuse(
-                "a homogeneous float aggregate return of 2..=4 floats (multi-float returns in blaze-emit are not built yet)",
-            ));
-        }
+        AbiPass::Hfa { ty, count } => Pass::Hfa { ty, count },
     };
     let mut flat: Vec<Pass, A> = Vec::with_capacity_in(inputs.len().saturating_add(4), alloc);
     let mut nsrn = 0u8;
@@ -362,10 +357,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     pub(crate) fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<Pass, BuildError> {
         match self.pass_of_abi_hfa(g, abi)? {
             AbiPass::Plain(p) => Ok(p),
-            AbiPass::Hfa { .. } => Err(BuildError::CAbi {
-                stmt: self.stmt,
-                why: "a homogeneous float aggregate (call-site `Pass::Hfa` lowering in term.rs/abi.rs is not wired yet)",
-            }),
+            AbiPass::Hfa { ty, count } => Ok(Pass::Hfa { ty, count }),
         }
     }
 
@@ -609,7 +601,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     };
                     given_words.push((a, size, [Some(w0), w1]));
                 }
-                AbiPass::Hfa { ty, count } => {
+                AbiPass::Hfa { ty, count } | AbiPass::Plain(Pass::Hfa { ty, count }) => {
                     let mut lanes = [None; 4];
                     for slot in lanes.iter_mut().take(usize::from(count)) {
                         *slot = Some(next.next().ok_or(self.malformed("a C HFA parameter without its float register"))?);
@@ -635,7 +627,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         let ptr = next.next().ok_or(self.malformed("a spread indirect parameter without its pointer"))?;
                         self.load_at(ptr, 0, flay)?
                     }
-                    Pass::Memory { .. } | Pass::Words { .. } => return Err(self.malformed("a C pass in a \"rust-call\" tuple")),
+                    Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
+                        return Err(self.malformed("a C pass in a \"rust-call\" tuple"));
+                    }
                 };
                 fvals.push((idx, v, flay));
             }
@@ -697,11 +691,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let (stride, elem_align) = hfa_lane_info(ty);
             let lane_align = align.min(elem_align);
             let held = *self.held.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
-            let (ptr, is_temp) = match held {
-                Held::Slot(_) | Held::At(_) | Held::AtOff(..) => (self.base(a)?, false),
+            let (ptr, temp_slot) = match held {
+                Held::Slot(_) | Held::At(_) | Held::AtOff(..) => (self.base(a)?, None),
                 _ => {
                     let slot = self.new_slot(lay, SlotKind::Temp)?;
-                    (self.b.slot_addr(slot), true)
+                    (self.b.slot_addr(slot), Some(slot))
                 }
             };
             for (k, lane) in lanes.into_iter().take(usize::from(count)).enumerate() {
@@ -710,9 +704,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     self.b.store(Flags::NONE, v, ptr, off, MemAttrs::aligned(lane_align));
                 }
             }
-            if is_temp {
+            if let Some(slot) = temp_slot {
                 let v = self.load_at(ptr, 0, lay)?;
                 self.put(a, v, lay)?;
+                self.b.slot_dead(slot);
             }
         }
         if let Some((last, fvals)) = spread_values {

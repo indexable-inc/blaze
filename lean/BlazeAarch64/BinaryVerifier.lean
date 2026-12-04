@@ -50,6 +50,12 @@ def SLICE_MASK_REG : Reg := 25#5
 /-- Pinned tenant slice length `len` (`0 < len ≤ 2^k`) (`x24`, read-only in tenant code). -/
 def SLICE_LEN_REG : Reg := 24#5
 
+/-- Pinned read-only hostcall jump-table base pointer (`x23`, read-only in tenant code). -/
+def HOSTCALL_TABLE_REG : Reg := 23#5
+
+/-- Scratch register for verified hostcall trampoline dispatch (`x16` / IP0). -/
+def HOSTCALL_SCRATCH_REG : Reg := 16#5
+
 /-- Verification hardening policy enforced on a raw AArch64 machine-code blob. -/
 inductive VerifyPolicy where
   | basic   -- Forbidden-inst rejection + fuel-metered loops + slice isolation
@@ -73,19 +79,55 @@ def isSvcWord (w : BitVec 32) : Bool :=
 def isMrsWord (w : BitVec 32) : Bool :=
   (w &&& MRS_MASK) == MRS_BITS
 
-/-- `true` iff `r` is an immutable pinned sandbox ABI register (`x24, x25, x26, x30`). -/
+/-- `true` iff `r` is an immutable pinned sandbox ABI register (`x23, x24, x25, x26, x30`). -/
 def isPinnedAbiReg (r : Reg) : Bool :=
-  r == SLICE_BASE_REG || r == SLICE_MASK_REG || r == SLICE_LEN_REG || r == LR_REG
+  r == HOSTCALL_TABLE_REG || r == SLICE_BASE_REG || r == SLICE_MASK_REG ||
+  r == SLICE_LEN_REG || r == LR_REG
 
-/-- `true` iff `r` is any reserved sandbox register (`x24, x25, x26, x27, x30`). -/
+/-- `true` iff `r` is any reserved sandbox register (`x23, x24, x25, x26, x27, x30`). -/
 def isReservedReg (r : Reg) : Bool :=
   isPinnedAbiReg r || r == FUEL_REG
 
-/-- `true` iff `inst` is a forbidden indirect transfer (`BR`, `BLR`, `BL`, or non-`LR` `RET`). -/
+/-- `true` iff `inst` is a hostcall jump-table slot load `ldr x16, [x23, #(imm12 * 8)]`. -/
+def isHostcallLoadInst : ArmInst → Bool
+  | .ldrImm64 rt rn _ => rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG
+  | _                 => false
+
+/--
+`true` iff index `i` begins a verified 2-word `x23` hostcall trampoline:
+- `words[i]`     = `ldr x16, [x23, #(imm12 * 8)]`
+- `words[i + 1]` = `blr x16`
+-/
+def isHostcallTrampolineStart (words : List (BitVec 32)) (i : Nat) : Bool :=
+  match words[i]?, words[i + 1]? with
+  | some w0, some w1 =>
+    match decode w0, decode w1 with
+    | some (.ldrImm64 rt rn _), some (.blr rcall) =>
+      rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG && rcall == HOSTCALL_SCRATCH_REG
+    | _, _ => false
+  | _, _ => false
+
+/-- `true` iff index `i` is the `blr x16` of a verified `x23` hostcall trampoline (`i - 1`, `i`). -/
+def isVerifiedHostcallBlrAt (words : List (BitVec 32)) (i : Nat) : Bool :=
+  1 ≤ i && isHostcallTrampolineStart words (i - 1)
+
+/-- `true` iff `inst` is an unconditional/unguarded forbidden indirect transfer (`BR`, `BLR`, `BL`, or non-`LR` `RET`). -/
 def isForbiddenInst : ArmInst → Bool
   | .br _   => true
   | .blr _  => true
   | .bl _   => true
+  | .ret rn => rn != LR_REG
+  | _       => false
+
+/--
+`true` iff `inst` at index `i` is a forbidden indirect transfer:
+forbids ALL `BR`, `BL`, non-`LR` `RET`, and every `BLR` EXCEPT a verified `x23` hostcall
+trampoline (`ldr x16, [x23, #imm]` immediately followed by `blr x16`).
+-/
+def isForbiddenInstAt (words : List (BitVec 32)) (i : Nat) : ArmInst → Bool
+  | .br _   => true
+  | .bl _   => true
+  | .blr rn => !(rn == HOSTCALL_SCRATCH_REG && isVerifiedHostcallBlrAt words i)
   | .ret rn => rn != LR_REG
   | _       => false
 
@@ -234,13 +276,18 @@ def isVerifiedTenantMemAt (words : List (BitVec 32)) (i : Nat) : Bool :=
     | none => false
   | none => false
 
+/-- `true` iff `inst` at index `i` is either stack/slice memory OR a verified `x23` hostcall load. -/
+def isAllowedMemAt (words : List (BitVec 32)) (i : Nat) (inst : ArmInst) : Bool :=
+  isStackOnlyMem inst || (isHostcallLoadInst inst && isHostcallTrampolineStart words i)
+
 /--
-`true` iff index `j` is an interior instruction of a multi-word security/fuel guard that NO
-branch is permitted to jump directly into (preventing guard-bypass jumps!).
+`true` iff index `j` is an interior instruction of a multi-word security/fuel/hostcall guard
+that NO branch is permitted to jump directly into (preventing guard-bypass jumps!).
 -/
 def isGuardInterior (words : List (BitVec 32)) (j : Nat) : Bool :=
   (1 ≤ j && isFuelCheckStart words (j - 1)) ||
   isBackwardBranchAt words j ||
+  isVerifiedHostcallBlrAt words j ||
   (match words[j]? with
    | some w => match decode w with
      | some inst => (tenantMemOffReg inst).isSome
@@ -272,9 +319,9 @@ def checkInstAt (words : List (BitVec 32)) (i : Nat) : Bool :=
       match decode w with
       | none => false
       | some inst =>
-        if isForbiddenInst inst then false
-        else if !isStackOnlyMem inst then false
-        else if (writtenGprs inst).any isPinnedAbiReg then false
+        if isForbiddenInstAt words i inst then false
+        else if !isAllowedMemAt words i inst then false
+        else if (writtenGprs inst).any isPinnedAbiReg && !isVerifiedHostcallBlrAt words i then false
         else if (writtenGprs inst).any (· == FUEL_REG) && !isFuelCheckStart words i then false
         else if !isVerifiedTenantMemAt words i then false
         else
@@ -362,10 +409,10 @@ theorem verifyAarch64Blob_rejects_mrs (words : List (BitVec 32)) (policy : Verif
     | false => rfl
     | true => exact absurd h hv
 
-/-- `verifyAarch64Blob` rejects any blob containing an unguarded indirect transfer (`BR`/`BLR`/`BL`/non-`LR` `RET`). -/
+/-- `verifyAarch64Blob` rejects any blob containing an unguarded indirect transfer (`BR`, `BL`, non-`LR` `RET`, or unguarded `BLR`). -/
 theorem verifyAarch64Blob_rejects_unguarded_indirect (words : List (BitVec 32)) (policy : VerifyPolicy)
     (i : Nat) (hi : i < words.length) (inst : ArmInst)
-    (hdec : decode words[i] = some inst) (hforb : isForbiddenInst inst = true) :
+    (hdec : decode words[i] = some inst) (hforb : isForbiddenInstAt words i inst = true) :
     verifyAarch64Blob words policy = false := by
   by_cases hv : verifyAarch64Blob words policy = true
   · have hc := verifyAarch64Blob_instAt words policy hv i hi
@@ -747,28 +794,37 @@ private theorem writeGprSp_trap_eq (s : ArmState) (r : Reg) (v : BitVec 64) : (w
 
 /-! ### Adversarial Speculative Semantics for Binary Verification (`VeriSpecState`) -/
 
+/-- Read-only hostcall jump table mapped at `x23` (`HOSTCALL_TABLE_REG`), indexed by 12-bit slot. -/
+abbrev HostcallTable := BitVec 12 → BitVec 64
+
 /--
 Adversarial speculative execution state for Zero-TCB binary verification:
 Tracks architectural state `arch`, speculation flag, `CSDB` sync state, EVERY tenant
-register-offset memory address (`LDR`/`STR`) issued in `memTrace`, and EVERY executed raw
-32-bit machine word in `execWords`.
+register-offset memory address (`LDR`/`STR`) issued in `memTrace`, EVERY executed raw
+32-bit machine word in `execWords`, and EVERY invoked hostcall target PC in `hostcallTrace`.
 -/
 structure VeriSpecState where
-  arch        : ArmState
-  speculating : Bool
-  csdbSynced  : Bool
-  memTrace    : List (BitVec 64)
-  execWords   : List (BitVec 32)
+  arch          : ArmState
+  speculating   : Bool
+  csdbSynced    : Bool
+  memTrace      : List (BitVec 64)
+  execWords     : List (BitVec 32)
+  hostcallTrace : List (BitVec 64)
 
 /--
-Single adversarial speculative step on `VeriSpecState`:
+Single adversarial speculative step on `VeriSpecState` with read-only hostcall table `hostcalls`:
 - On `B.cond`: when `mispredict && taken`, the adversary forces fallthrough (`pc + 4`).
 - On `CSDB`: sets `csdbSynced := true`.
 - On `LDR`/`STR` register-offset (`.ldrReg64` / `.strReg64`): records effective address
   `readGprSp rn + readGpr rm` in `memTrace`.
+- On hostcall table load `ldr x16, [x23, #imm12]`: reads `hostcalls imm12` from the hardware
+  read-only hostcall table page mapped at `x23` into `x16`.
+- On `BLR rn`: records target PC `readGpr st.arch rn` in `hostcallTrace` and executes `BLR`
+  (setting `btiActive := true` and `LR := pc + 4`).
 - On EVERY decoded instruction: appends the raw fetched `word : BitVec 32` to `execWords`.
 -/
-def stepVeriSpec (mispredict : Bool) (st : VeriSpecState) : Option VeriSpecState :=
+def stepVeriSpec (hostcalls : HostcallTable) (mispredict : Bool) (st : VeriSpecState) :
+    Option VeriSpecState :=
   match st.arch.trapped with
   | some _ => none
   | none =>
@@ -820,6 +876,22 @@ def stepVeriSpec (mispredict : Bool) (st : VeriSpecState) : Option VeriSpecState
               arch := arch',
               memTrace := st.memTrace ++ [addr],
               execWords := st.execWords ++ [word] }
+          | .ldrImm64 rt rn imm12 =>
+            let val :=
+              if rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG then
+                hostcalls imm12
+              else
+                load64 st.arch.mem (readGprSp st.arch rn + (imm12.zeroExtend 64 <<< 3))
+            let arch' := { writeGpr st.arch rt val with pc := st.arch.pc + 4#64 }
+            some { st with arch := arch', execWords := st.execWords ++ [word] }
+          | .blr rn =>
+            let tgt := readGpr st.arch rn
+            let arch' := { writeGpr st.arch LR_REG (st.arch.pc + 4#64) with
+                           pc := tgt, btiActive := true }
+            some { st with
+              arch := arch',
+              execWords := st.execWords ++ [word],
+              hostcallTrace := st.hostcallTrace ++ [tgt] }
           | other =>
             match execInst other st.arch with
             | none => none
@@ -827,12 +899,12 @@ def stepVeriSpec (mispredict : Bool) (st : VeriSpecState) : Option VeriSpecState
               some { st with arch := arch', execWords := st.execWords ++ [word] }
 
 /-- Run an adversarial speculative schedule `mispredicts : List Bool`. -/
-def stepsVeriSpec : List Bool → VeriSpecState → Option VeriSpecState
+def stepsVeriSpec (hostcalls : HostcallTable) : List Bool → VeriSpecState → Option VeriSpecState
   | [], st => some st
   | m :: ms, st =>
-    match stepVeriSpec m st with
+    match stepVeriSpec hostcalls m st with
     | none => none
-    | some st' => stepsVeriSpec ms st'
+    | some st' => stepsVeriSpec hostcalls ms st'
 
 /-! ### Helper Bitvector Bounds for Slice Containment -/
 
@@ -873,8 +945,14 @@ def tenantMemAt (words : List (BitVec 32)) (i : Nat) (rm : Reg) : Prop :=
     | none => False
     | some inst => tenantMemOffReg inst = some rm
 
+/-- `words[i]` is a verified `x23` hostcall `blr x16` whose preceding word loads slot `imm12`. -/
+def hostcallBlrSlotAt (words : List (BitVec 32)) (i : Nat) (imm12 : BitVec 12) : Prop :=
+  1 ≤ i ∧ isVerifiedHostcallBlrAt words i = true ∧
+  ∃ w0, words[i - 1]? = some w0 ∧
+    decode w0 = some (.ldrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12)
+
 /-- Guard-entry invariant at word index `i` of a verified blob. -/
-def GuardInv (words : List (BitVec 32)) (len : BitVec 64) (k : Nat)
+def GuardInv (words : List (BitVec 32)) (hostcalls : HostcallTable) (len : BitVec 64) (k : Nat)
     (i : Nat) (st : VeriSpecState) : Prop :=
   (∀ rm, tenantMemAt words i rm →
     isMaskGuardedAt words i rm = true → (readGpr st.arch rm).toNat < 2 ^ k) ∧
@@ -887,31 +965,38 @@ def GuardInv (words : List (BitVec 32)) (len : BitVec 64) (k : Nat)
     Cond.eval .lo st.arch.nzcv = decide ((readGpr st.arch rm).toNat < len.toNat)) ∧
   (∀ rm, tenantMemAt words (i + 3) rm →
     isSlhGuardedAt words (i + 3) rm = true →
-    Cond.eval .lo st.arch.nzcv = decide ((readGpr st.arch rm).toNat < len.toNat))
+    Cond.eval .lo st.arch.nzcv = decide ((readGpr st.arch rm).toNat < len.toNat)) ∧
+  (∀ imm12, hostcallBlrSlotAt words i imm12 →
+    readGpr st.arch HOSTCALL_SCRATCH_REG = hostcalls imm12)
 
 /-- Full inductive speculative isolation invariant over `VeriSpecState`. -/
-def VeriSpecInv (words : List (BitVec 32)) (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+def VeriSpecInv (words : List (BitVec 32)) (hostcalls : HostcallTable)
+    (basePc hostRetPc hostcallBase base mask len : BitVec 64) (k : Nat)
     (st : VeriSpecState) : Prop :=
   st.arch.code = loadCode basePc words ∧
+  readGpr st.arch HOSTCALL_TABLE_REG = hostcallBase ∧
   readGpr st.arch SLICE_BASE_REG = base ∧
   readGpr st.arch SLICE_MASK_REG = mask ∧
   readGpr st.arch SLICE_LEN_REG = len ∧
-  readGpr st.arch LR_REG = hostRetPc ∧
+  (readGpr st.arch LR_REG = hostRetPc ∨ st.arch.code st.arch.pc = none) ∧
   (∀ w, w ∈ st.execWords →
     isSvcWord w = false ∧ isMrsWord w = false ∧
-    ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+    ∃ inst, decode w = some inst ∧
+      (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
   (∀ addr, addr ∈ st.memTrace →
     base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+  (∀ tgt, tgt ∈ st.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
   (∀ i, i < words.length → st.arch.pc = basePc + BitVec.ofNat 64 (4 * i) →
-    GuardInv words len k i st)
+    GuardInv words hostcalls len k i st)
 
 /-- Any target index `j` with `isGuardInterior words j = false` vacuously satisfies `GuardInv`. -/
-private theorem guardInv_of_not_interior (words : List (BitVec 32)) (len : BitVec 64) (k : Nat)
+private theorem guardInv_of_not_interior (words : List (BitVec 32)) (hostcalls : HostcallTable)
+    (len : BitVec 64) (k : Nat)
     (j : Nat) (st : VeriSpecState) (hnot : isGuardInterior words j = false) :
-    GuardInv words len k j st := by
+    GuardInv words hostcalls len k j st := by
   simp only [isGuardInterior, Bool.or_eq_false_iff] at hnot
-  rcases hnot with ⟨⟨⟨⟨⟨_, _⟩, hm0⟩, hs1⟩, hs2⟩, hs3⟩
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  rcases hnot with ⟨⟨⟨⟨⟨⟨_, _⟩, hhc⟩, hm0⟩, hs1⟩, hs2⟩, hs3⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro rm hrm _
     unfold tenantMemAt at hrm
     cases hw : words[j]? with
@@ -962,6 +1047,10 @@ private theorem guardInv_of_not_interior (words : List (BitVec 32)) (len : BitVe
       | some inst =>
         simp only [hw, hd] at hrm hs3
         simp [hrm, hslh] at hs3
+  · intro imm12 hslot
+    unfold hostcallBlrSlotAt at hslot
+    rw [hhc] at hslot
+    cases hslot.2.1
 
 private theorem pc_idx_unique (basePc : BitVec 64) (n i j : Nat)
     (hfit : 4 * n < 2 ^ 64) (hi : i < n) (hj : j < n)
@@ -1034,15 +1123,53 @@ private theorem isSlhGuardedAt_elim (words : List (BitVec 32)) (j : Nat) (rm : R
                     | _ => simp at h
   · cases h
 
+private theorem isVerifiedHostcallBlrAt_elim (words : List (BitVec 32)) (i : Nat)
+    (h : isVerifiedHostcallBlrAt words i = true) :
+    1 ≤ i ∧
+    ∃ w0 w1 imm12,
+      words[i - 1]? = some w0 ∧
+      decode w0 = some (.ldrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12) ∧
+      words[i]? = some w1 ∧
+      decode w1 = some (.blr HOSTCALL_SCRATCH_REG) := by
+  simp only [isVerifiedHostcallBlrAt, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨hge1, hstart⟩
+  unfold isHostcallTrampolineStart at hstart
+  have hsub : i - 1 + 1 = i := by omega
+  rw [hsub] at hstart
+  cases hw0 : words[i - 1]? with
+  | none => simp [hw0] at hstart
+  | some w0 =>
+    cases hw1 : words[i]? with
+    | none => simp [hw0, hw1] at hstart
+    | some w1 =>
+      simp only [hw0, hw1] at hstart
+      cases hd0 : decode w0 with
+      | none => simp [hd0] at hstart
+      | some i0 =>
+        cases hd1 : decode w1 with
+        | none => simp [hd0, hd1] at hstart
+        | some i1 =>
+          simp only [hd0, hd1] at hstart
+          cases i0 with
+          | ldrImm64 rt rn imm12 =>
+            cases i1 with
+            | blr rcall =>
+              simp only [Bool.and_eq_true, beq_iff_eq] at hstart
+              rcases hstart with ⟨⟨hrt, hrn⟩, hrc⟩
+              subst hrt; subst hrn; subst hrc
+              exact ⟨hge1, w0, w1, imm12, rfl, hd0, rfl, hd1⟩
+            | _ => simp at hstart
+          | _ => simp at hstart
+
 /-- Helper: extract every clause of `checkInstAt words i = true`. -/
 private theorem checkInstAt_elim (words : List (BitVec 32)) (i : Nat) (hi : i < words.length)
     (hc : checkInstAt words i = true) :
     let w := words[i]
     isSvcWord w = false ∧ isMrsWord w = false ∧
     ∃ inst, decode w = some inst ∧
-      isForbiddenInst inst = false ∧
-      isStackOnlyMem inst = true ∧
-      (writtenGprs inst).any isPinnedAbiReg = false ∧
+      isForbiddenInstAt words i inst = false ∧
+      isAllowedMemAt words i inst = true ∧
+      ((writtenGprs inst).any isPinnedAbiReg = true → isVerifiedHostcallBlrAt words i = true) ∧
       ((writtenGprs inst).any (· == FUEL_REG) = true → isFuelCheckStart words i = true) ∧
       isVerifiedTenantMemAt words i = true ∧
       (∀ d, branchDelta inst = some d →
@@ -1063,16 +1190,20 @@ private theorem checkInstAt_elim (words : List (BitVec 32)) (i : Nat) (hi : i < 
       split at hc
       · cases hc
       · rename_i hforb
-        have hforb_f : isForbiddenInst inst = false := Bool.eq_false_iff.mpr hforb
+        have hforb_f : isForbiddenInstAt words i inst = false := Bool.eq_false_iff.mpr hforb
         split at hc
         · cases hc
         · rename_i hstk
-          have hstk_t : isStackOnlyMem inst = true := by
-            cases h : isStackOnlyMem inst <;> simp_all
+          have hstk_t : isAllowedMemAt words i inst = true := by
+            cases h : isAllowedMemAt words i inst <;> simp_all
           split at hc
           · cases hc
           · rename_i hpin
-            have hpin_f : (writtenGprs inst).any isPinnedAbiReg = false := Bool.eq_false_iff.mpr hpin
+            have hpin_imp : (writtenGprs inst).any isPinnedAbiReg = true → isVerifiedHostcallBlrAt words i = true := by
+              intro hw
+              cases hhc : isVerifiedHostcallBlrAt words i with
+              | true => rfl
+              | false => simp [hw, hhc] at hpin
             split at hc
             · cases hc
             · rename_i hfuel
@@ -1086,7 +1217,7 @@ private theorem checkInstAt_elim (words : List (BitVec 32)) (i : Nat) (hi : i < 
               · rename_i htm
                 have htm_t : isVerifiedTenantMemAt words i = true := by
                   cases h : isVerifiedTenantMemAt words i <;> simp_all
-                refine ⟨hsm_f.1, hsm_f.2, inst, hd, hforb_f, hstk_t, hpin_f, hfuel_imp, htm_t, ?_⟩
+                refine ⟨hsm_f.1, hsm_f.2, inst, hd, hforb_f, hstk_t, hpin_imp, hfuel_imp, htm_t, ?_⟩
                 intro d hbd
                 simp only [hbd] at hc
                 split at hc
@@ -1112,35 +1243,56 @@ private theorem not_mem_of_any_false {α : Type} (p : α → Bool) (xs : List α
   cases this
 
 private theorem pinned_regs_ne_xzr :
-    SLICE_BASE_REG ≠ XZR ∧ SLICE_MASK_REG ≠ XZR ∧ SLICE_LEN_REG ≠ XZR ∧
-    LR_REG ≠ XZR ∧ FUEL_REG ≠ XZR := by
+    HOSTCALL_TABLE_REG ≠ XZR ∧ SLICE_BASE_REG ≠ XZR ∧ SLICE_MASK_REG ≠ XZR ∧
+    SLICE_LEN_REG ≠ XZR ∧ LR_REG ≠ XZR ∧ FUEL_REG ≠ XZR ∧ HOSTCALL_SCRATCH_REG ≠ XZR := by
   decide
 
 private theorem isPinnedAbiReg_true :
+    isPinnedAbiReg HOSTCALL_TABLE_REG = true ∧
     isPinnedAbiReg SLICE_BASE_REG = true ∧
     isPinnedAbiReg SLICE_MASK_REG = true ∧
     isPinnedAbiReg SLICE_LEN_REG = true ∧
     isPinnedAbiReg LR_REG = true := by
   decide
 
+/-- Non-`LR` pinned registers (`x23, x24, x25, x26`) are NEVER written by ANY verified instruction,
+    including verified `x23` hostcall `blr x16` trampolines. -/
+private theorem pinned_non_lr_not_written (words : List (BitVec 32)) (i : Nat) (hi : i < words.length)
+    (inst : ArmInst) (hdec : decode words[i] = some inst)
+    (hpin : (writtenGprs inst).any isPinnedAbiReg = true → isVerifiedHostcallBlrAt words i = true)
+    (r : Reg) (hpr : isPinnedAbiReg r = true) (hneLr : r ≠ LR_REG) :
+    r ∉ writtenGprs inst := by
+  intro hmem
+  have hany : (writtenGprs inst).any isPinnedAbiReg = true :=
+    List.any_eq_true.mpr ⟨r, hmem, hpr⟩
+  have hhc := hpin hany
+  obtain ⟨_, _, w1, _, _, _, hw1, hd1⟩ := isVerifiedHostcallBlrAt_elim words i hhc
+  rw [List.getElem?_eq_getElem hi, Option.some.injEq] at hw1
+  rw [← hw1, hdec, Option.some.injEq] at hd1
+  subst hd1
+  simp only [writtenGprs, List.mem_singleton] at hmem
+  exact hneLr hmem
+
 /-- Single-step preservation of `VeriSpecInv` under ANY adversarial `mispredict : Bool`. -/
 private theorem stepVeriSpec_preserves_inv
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
-    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
+    (basePc hostRetPc hostcallBase base mask len : BitVec 64) (k : Nat)
     (hk : k < 64)
     (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
     (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
     (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (m : Bool) (st st' : VeriSpecState)
-    (hinv : VeriSpecInv words basePc hostRetPc base mask len k st)
-    (hstep : stepVeriSpec m st = some st') :
-    VeriSpecInv words basePc hostRetPc base mask len k st' := by
+    (hinv : VeriSpecInv words hostcalls basePc hostRetPc hostcallBase base mask len k st)
+    (hstep : stepVeriSpec hostcalls m st = some st') :
+    VeriSpecInv words hostcalls basePc hostRetPc hostcallBase base mask len k st' := by
   have hfit : 4 * words.length < 2 ^ 64 := by
     simp only [verifyAarch64Blob, Bool.and_eq_true, decide_eq_true_eq] at hv
     exact hv.1.1.2
-  rcases hinv with ⟨hcode, hbase, hmask_r, hlen_r, hlr_r, hexecW, htrace, hguard⟩
+  rcases hinv with ⟨hcode, hhcBase, hbase, hmask_r, hlen_r, hlr_or, hexecW, htrace, hhcTrace, hguard⟩
   unfold stepVeriSpec at hstep
   cases htr : st.arch.trapped with
   | some _ => simp [htr] at hstep
@@ -1150,6 +1302,10 @@ private theorem stepVeriSpec_preserves_inv
     | none => simp [hfetch] at hstep
     | some w =>
       simp only [hfetch] at hstep
+      have hlr_r : readGpr st.arch LR_REG = hostRetPc := by
+        rcases hlr_or with hlr | hnone
+        · exact hlr
+        · rw [hfetch] at hnone; cases hnone
       have hfetch' : loadCode.go basePc words st.arch.pc = some w := by
         change loadCode basePc words st.arch.pc = some w
         rw [← hcode]; exact hfetch
@@ -1159,17 +1315,17 @@ private theorem stepVeriSpec_preserves_inv
         exact hwi.symm
       subst hwi_eq
       have hci := verifyAarch64Blob_instAt words policy hv i hi
-      obtain ⟨hnsvc, hnmrs, inst, hdec, hforb, hstk, hpin, _hfuelImp, htm, hbr⟩ :=
+      obtain ⟨hnsvc, hnmrs, inst, hdec, hforb, hmemOk, hpin, _hfuelImp, htm, hbr⟩ :=
         checkInstAt_elim words i hi hci
       simp only [hdec] at hstep
+      have hnotHcBase : HOSTCALL_TABLE_REG ∉ writtenGprs inst :=
+        pinned_non_lr_not_written words i hi inst hdec hpin HOSTCALL_TABLE_REG isPinnedAbiReg_true.1 (by decide)
       have hnotBase : SLICE_BASE_REG ∉ writtenGprs inst :=
-        not_mem_of_any_false isPinnedAbiReg _ hpin SLICE_BASE_REG isPinnedAbiReg_true.1
+        pinned_non_lr_not_written words i hi inst hdec hpin SLICE_BASE_REG isPinnedAbiReg_true.2.1 (by decide)
       have hnotMask : SLICE_MASK_REG ∉ writtenGprs inst :=
-        not_mem_of_any_false isPinnedAbiReg _ hpin SLICE_MASK_REG isPinnedAbiReg_true.2.1
+        pinned_non_lr_not_written words i hi inst hdec hpin SLICE_MASK_REG isPinnedAbiReg_true.2.2.1 (by decide)
       have hnotLen : SLICE_LEN_REG ∉ writtenGprs inst :=
-        not_mem_of_any_false isPinnedAbiReg _ hpin SLICE_LEN_REG isPinnedAbiReg_true.2.2.1
-      have hnotLr : LR_REG ∉ writtenGprs inst :=
-        not_mem_of_any_false isPinnedAbiReg _ hpin LR_REG isPinnedAbiReg_true.2.2.2
+        pinned_non_lr_not_written words i hi inst hdec hpin SLICE_LEN_REG isPinnedAbiReg_true.2.2.2.1 (by decide)
       have hguard_i := hguard i hi hpc_i
       have hfall_guard : ∀ (stNext : VeriSpecState),
           stNext.arch.pc = basePc + BitVec.ofNat 64 (4 * (i + 1)) →
@@ -1185,9 +1341,11 @@ private theorem stepVeriSpec_preserves_inv
           (∀ rm, isSlhGuardedAt words (i + 4) rm = true →
             tenantMemAt words (i + 4) rm →
             Cond.eval .lo stNext.arch.nzcv = decide ((readGpr stNext.arch rm).toNat < len.toNat)) →
+          (∀ imm12, hostcallBlrSlotAt words (i + 1) imm12 →
+            readGpr stNext.arch HOSTCALL_SCRATCH_REG = hostcalls imm12) →
           ∀ j, j < words.length → stNext.arch.pc = basePc + BitVec.ofNat 64 (4 * j) →
-            GuardInv words len k j stNext := by
-        intro stNext hpcNext h1 h2 h3 h4 h5 j hj hpcj
+            GuardInv words hostcalls len k j stNext := by
+        intro stNext hpcNext h1 h2 h3 h4 h5 h6 j hj hpcj
         have hjeq : j = i + 1 := by
           have : i + 1 < words.length ∨ i + 1 = words.length := by omega
           rcases this with hlt | heq_len
@@ -1202,15 +1360,27 @@ private theorem stepVeriSpec_preserves_inv
         subst hjeq
         exact ⟨fun rm hr hm => h1 rm hm hr, fun rm hr hs => h2 rm hs hr,
                fun rm hr hs => h3 rm hs hr, fun rm hr hs => h4 rm hs hr,
-               fun rm hr hs => h5 rm hs hr⟩
+               fun rm hr hs => h5 rm hs hr, h6⟩
+      have hinst_allowed : isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG := by
+        cases inst with
+        | br _ => simp [isForbiddenInstAt] at hforb
+        | bl _ => simp [isForbiddenInstAt] at hforb
+        | blr rn =>
+          simp only [isForbiddenInstAt, Bool.not_eq_false', Bool.and_eq_true, beq_iff_eq] at hforb
+          exact Or.inr (congrArg ArmInst.blr hforb.1)
+        | ret rn =>
+          simp only [isForbiddenInstAt] at hforb
+          exact Or.inl hforb
+        | _ => exact Or.inl rfl
       have hexecW_push : ∀ w', w' ∈ st.execWords ++ [words[i]] →
           isSvcWord w' = false ∧ isMrsWord w' = false ∧
-          ∃ inst', decode w' = some inst' ∧ isForbiddenInst inst' = false := by
+          ∃ inst', decode w' = some inst' ∧
+            (isForbiddenInst inst' = false ∨ inst' = .blr HOSTCALL_SCRATCH_REG) := by
         intro w' hw'
         simp only [List.mem_append, List.mem_singleton] at hw'
         rcases hw' with old | rfl
         · exact hexecW w' old
-        · exact ⟨hnsvc, hnmrs, inst, hdec, hforb⟩
+        · exact ⟨hnsvc, hnmrs, inst, hdec, hinst_allowed⟩
       have hmask_at_i : ∀ rm, isMaskGuardedAt words (i + 1) rm = true →
           ∃ rn, inst = .andReg rm rn SLICE_MASK_REG := by
         intro rm hm
@@ -1249,17 +1419,26 @@ private theorem stepVeriSpec_preserves_inv
         rw [hsub, List.getElem?_eq_getElem hi, Option.some.injEq] at hw0
         rw [← hw0, hdec, Option.some.injEq] at hd0
         exact hd0
+      have hhcSlot_at_i : ∀ imm12, hostcallBlrSlotAt words (i + 1) imm12 →
+          inst = .ldrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12 := by
+        intro imm12 hslot
+        rcases hslot with ⟨_, _, w0, hw0, hd0⟩
+        have hsub : i + 1 - 1 = i := by omega
+        rw [hsub, List.getElem?_eq_getElem hi, Option.some.injEq] at hw0
+        rw [← hw0, hdec, Option.some.injEq] at hd0
+        exact hd0
       split at hstep
       · cases inst with
         | btiC =>
           simp only [Option.some.injEq] at hstep; subst hstep
-          refine ⟨hcode, hbase, hmask_r, hlen_r, hlr_r, hexecW_push, htrace, ?_⟩
+          refine ⟨hcode, hhcBase, hbase, hmask_r, hlen_r, Or.inl hlr_r, hexecW_push, htrace, hhcTrace, ?_⟩
           apply hfall_guard _ (by rw [hpc_i, pc_step_next])
           · intro rm hm _; obtain ⟨_, h⟩ := hmask_at_i rm hm; cases h
           · intro rm hs _; cases hslh1_at_i rm hs
           · intro rm hs _; cases hslh2_at_i rm hs
           · intro rm hs _; obtain ⟨_, h⟩ := hslh3_at_i rm hs; cases h
           · intro rm hs _; cases hslh4_at_i rm hs
+          · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
         | _ => simp at hstep
       · rename_i hbtiF
         have hbf : st.arch.btiActive = false := Bool.eq_false_iff.mpr hbtiF
@@ -1268,15 +1447,16 @@ private theorem stepVeriSpec_preserves_inv
           have hbd := hbr imm19.toInt rfl
           split at hstep
           · simp only [Option.some.injEq] at hstep; subst hstep
-            refine ⟨hcode, hbase, hmask_r, hlen_r, hlr_r, hexecW_push, htrace, ?_⟩
+            refine ⟨hcode, hhcBase, hbase, hmask_r, hlen_r, Or.inl hlr_r, hexecW_push, htrace, hhcTrace, ?_⟩
             apply hfall_guard _ (by rw [hpc_i, pc_step_next])
             · intro rm hm _; obtain ⟨_, h⟩ := hmask_at_i rm hm; cases h
             · intro rm hs _; cases hslh1_at_i rm hs
             · intro rm hs _; cases hslh2_at_i rm hs
-            · intro rm hs hrm; exact hguard_i.2.2.2.2 rm hrm hs
+            · intro rm hs hrm; exact hguard_i.2.2.2.2.1 rm hrm hs
             · intro rm hs _; cases hslh4_at_i rm hs
+            · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
           · simp only [Option.some.injEq] at hstep; subst hstep
-            refine ⟨hcode, hbase, hmask_r, hlen_r, hlr_r, hexecW_push, htrace, ?_⟩
+            refine ⟨hcode, hhcBase, hbase, hmask_r, hlen_r, Or.inl hlr_r, hexecW_push, htrace, hhcTrace, ?_⟩
             by_cases htk : cond.eval st.arch.nzcv = true
             · simp only [htk, ↓reduceIte]
               intro j hj hpcj
@@ -1286,27 +1466,31 @@ private theorem stepVeriSpec_preserves_inv
               have hjeq : j = ((i : Int) + imm19.toInt).toNat :=
                 (pc_idx_unique basePc words.length _ j hfit (by omega) hj (hpc_tgt.symm.trans hpcj)).symm
               subst hjeq
-              exact guardInv_of_not_interior words len k _ _ hbd.2.2.1
+              exact guardInv_of_not_interior words hostcalls len k _ _ hbd.2.2.1
             · have htkf : cond.eval st.arch.nzcv = false := Bool.eq_false_iff.mpr htk
               apply hfall_guard _ (by simp only [htkf, Bool.false_eq_true, ↓reduceIte]; rw [hpc_i, pc_step_next])
               · intro rm hm _; obtain ⟨_, h⟩ := hmask_at_i rm hm; cases h
               · intro rm hs _; cases hslh1_at_i rm hs
               · intro rm hs _; cases hslh2_at_i rm hs
-              · intro rm hs hrm; exact hguard_i.2.2.2.2 rm hrm hs
+              · intro rm hs hrm; exact hguard_i.2.2.2.2.1 rm hrm hs
               · intro rm hs _; cases hslh4_at_i rm hs
+              · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
         next =>
           simp only [Option.some.injEq] at hstep; subst hstep
-          refine ⟨hcode, hbase, hmask_r, hlen_r, hlr_r, hexecW_push, htrace, ?_⟩
+          refine ⟨hcode, hhcBase, hbase, hmask_r, hlen_r, Or.inl hlr_r, hexecW_push, htrace, hhcTrace, ?_⟩
           apply hfall_guard _ (by rw [hpc_i, pc_step_next])
           · intro rm hm _; obtain ⟨_, h⟩ := hmask_at_i rm hm; cases h
           · intro rm hs hrm; exact ⟨hguard_i.2.2.1 rm hrm hs, rfl⟩
           · intro rm hs _; cases hslh2_at_i rm hs
           · intro rm hs _; obtain ⟨_, h⟩ := hslh3_at_i rm hs; cases h
           · intro rm hs _; cases hslh4_at_i rm hs
+          · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
         next rt rn rm =>
           simp only [Option.some.injEq] at hstep; subst hstep
           have hrn_eq : rn = SLICE_BASE_REG := by
-            simp only [isStackOnlyMem, beq_iff_eq] at hstk; exact hstk
+            simp only [isAllowedMemAt, isStackOnlyMem, isHostcallLoadInst, Bool.false_and,
+              Bool.or_false, beq_iff_eq] at hmemOk
+            exact hmemOk
           subst hrn_eq
           have htm' := htm
           simp only [isVerifiedTenantMemAt, List.getElem?_eq_getElem hi, hdec, tenantMemOffReg,
@@ -1325,17 +1509,26 @@ private theorem stepVeriSpec_preserves_inv
           have haddr_ok : base.toNat ≤ (base + readGpr st.arch rm).toNat ∧
               (base + readGpr st.arch rm).toNat < base.toNat + 2 ^ k :=
             base_add_off_in_slice base (readGpr st.arch rm) k hbound hrm_lt
-          simp only [writtenGprs, List.mem_singleton] at hnotBase hnotMask hnotLen hnotLr
+          have hnotLr : LR_REG ∉ writtenGprs (.ldrReg64 rt SLICE_BASE_REG rm) := by
+            intro hmem
+            have hany : (writtenGprs (.ldrReg64 rt SLICE_BASE_REG rm)).any isPinnedAbiReg = true :=
+              List.any_eq_true.mpr ⟨LR_REG, hmem, isPinnedAbiReg_true.2.2.2.2⟩
+            obtain ⟨_, _, w1, _, _, _, hw1, hd1⟩ := isVerifiedHostcallBlrAt_elim words i (hpin hany)
+            rw [List.getElem?_eq_getElem hi, Option.some.injEq] at hw1
+            rw [← hw1, hdec, Option.some.injEq] at hd1; cases hd1
+          simp only [writtenGprs, List.mem_singleton] at hnotHcBase hnotBase hnotMask hnotLen hnotLr
           refine ⟨by simp [writeGpr_code_eq, hcode],
+            by change readGpr (writeGpr st.arch rt _) HOSTCALL_TABLE_REG = hostcallBase
+               rw [readGpr_writeGpr_other _ _ _ _ hnotHcBase, hhcBase],
             by change readGpr (writeGpr st.arch rt _) SLICE_BASE_REG = base
                rw [readGpr_writeGpr_other _ _ _ _ hnotBase, hbase],
             by change readGpr (writeGpr st.arch rt _) SLICE_MASK_REG = mask
                rw [readGpr_writeGpr_other _ _ _ _ hnotMask, hmask_r],
             by change readGpr (writeGpr st.arch rt _) SLICE_LEN_REG = len
                rw [readGpr_writeGpr_other _ _ _ _ hnotLen, hlen_r],
-            by change readGpr (writeGpr st.arch rt _) LR_REG = hostRetPc
-               rw [readGpr_writeGpr_other _ _ _ _ hnotLr, hlr_r],
-            hexecW_push, ?_, ?_⟩
+            Or.inl (by change readGpr (writeGpr st.arch rt _) LR_REG = hostRetPc
+                       rw [readGpr_writeGpr_other _ _ _ _ hnotLr, hlr_r]),
+            hexecW_push, ?_, hhcTrace, ?_⟩
           · intro addr hmem
             simp only [List.mem_append, List.mem_singleton] at hmem
             rcases hmem with old | rfl
@@ -1347,10 +1540,13 @@ private theorem stepVeriSpec_preserves_inv
             · intro rm' hs _; cases hslh2_at_i rm' hs
             · intro rm' hs _; obtain ⟨_, h⟩ := hslh3_at_i rm' hs; cases h
             · intro rm' hs _; cases hslh4_at_i rm' hs
+            · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
         next rt rn rm =>
           simp only [Option.some.injEq] at hstep; subst hstep
           have hrn_eq : rn = SLICE_BASE_REG := by
-            simp only [isStackOnlyMem, beq_iff_eq] at hstk; exact hstk
+            simp only [isAllowedMemAt, isStackOnlyMem, isHostcallLoadInst, Bool.false_and,
+              Bool.or_false, beq_iff_eq] at hmemOk
+            exact hmemOk
           subst hrn_eq
           have htm' := htm
           simp only [isVerifiedTenantMemAt, List.getElem?_eq_getElem hi, hdec, tenantMemOffReg,
@@ -1369,7 +1565,7 @@ private theorem stepVeriSpec_preserves_inv
           have haddr_ok : base.toNat ≤ (base + readGpr st.arch rm).toNat ∧
               (base + readGpr st.arch rm).toNat < base.toNat + 2 ^ k :=
             base_add_off_in_slice base (readGpr st.arch rm) k hbound hrm_lt
-          refine ⟨hcode, hbase, hmask_r, hlen_r, hlr_r, hexecW_push, ?_, ?_⟩
+          refine ⟨hcode, hhcBase, hbase, hmask_r, hlen_r, Or.inl hlr_r, hexecW_push, ?_, hhcTrace, ?_⟩
           · intro addr hmem
             simp only [List.mem_append, List.mem_singleton] at hmem
             rcases hmem with old | rfl
@@ -1381,26 +1577,108 @@ private theorem stepVeriSpec_preserves_inv
             · intro rm' hs _; cases hslh2_at_i rm' hs
             · intro rm' hs _; obtain ⟨_, h⟩ := hslh3_at_i rm' hs; cases h
             · intro rm' hs _; cases hslh4_at_i rm' hs
-        next hne_bc hne_csdb hne_ldr hne_str =>
+            · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
+        next rt rn imm12 =>
+          simp only [Option.some.injEq] at hstep; subst hstep
+          have hnotLr : LR_REG ∉ writtenGprs (.ldrImm64 rt rn imm12) := by
+            intro hmem
+            have hany : (writtenGprs (.ldrImm64 rt rn imm12)).any isPinnedAbiReg = true :=
+              List.any_eq_true.mpr ⟨LR_REG, hmem, isPinnedAbiReg_true.2.2.2.2⟩
+            obtain ⟨_, _, w1, _, _, _, hw1, hd1⟩ := isVerifiedHostcallBlrAt_elim words i (hpin hany)
+            rw [List.getElem?_eq_getElem hi, Option.some.injEq] at hw1
+            rw [← hw1, hdec, Option.some.injEq] at hd1; cases hd1
+          simp only [writtenGprs, List.mem_singleton] at hnotHcBase hnotBase hnotMask hnotLen hnotLr
+          refine ⟨by simp [writeGpr_code_eq, hcode],
+            by change readGpr (writeGpr st.arch rt _) HOSTCALL_TABLE_REG = hostcallBase
+               rw [readGpr_writeGpr_other _ _ _ _ hnotHcBase, hhcBase],
+            by change readGpr (writeGpr st.arch rt _) SLICE_BASE_REG = base
+               rw [readGpr_writeGpr_other _ _ _ _ hnotBase, hbase],
+            by change readGpr (writeGpr st.arch rt _) SLICE_MASK_REG = mask
+               rw [readGpr_writeGpr_other _ _ _ _ hnotMask, hmask_r],
+            by change readGpr (writeGpr st.arch rt _) SLICE_LEN_REG = len
+               rw [readGpr_writeGpr_other _ _ _ _ hnotLen, hlen_r],
+            Or.inl (by change readGpr (writeGpr st.arch rt _) LR_REG = hostRetPc
+                       rw [readGpr_writeGpr_other _ _ _ _ hnotLr, hlr_r]),
+            hexecW_push, htrace, hhcTrace, ?_⟩
+          apply hfall_guard _ (by rw [hpc_i, pc_step_next])
+          · intro rm' hm _; obtain ⟨_, h⟩ := hmask_at_i rm' hm; cases h
+          · intro rm' hs _; cases hslh1_at_i rm' hs
+          · intro rm' hs _; cases hslh2_at_i rm' hs
+          · intro rm' hs _; obtain ⟨_, h⟩ := hslh3_at_i rm' hs; cases h
+          · intro rm' hs _; cases hslh4_at_i rm' hs
+          · intro imm12' hslot
+            have heq_ldr := hhcSlot_at_i imm12' hslot
+            injection heq_ldr with hrt hrn himm
+            subst rt; subst rn; subst imm12'
+            dsimp only
+            simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte]
+            exact readGpr_writeGpr_same st.arch HOSTCALL_SCRATCH_REG (hostcalls imm12) pinned_regs_ne_xzr.2.2.2.2.2.2
+        next rn =>
+          simp only [Option.some.injEq] at hstep; subst hstep
+          simp only [isForbiddenInstAt, Bool.not_eq_false', Bool.and_eq_true, beq_iff_eq] at hforb
+          rcases hforb with ⟨hrn_eq, hhc_at_i⟩
+          subst hrn_eq
+          obtain ⟨hge1, w0, _, imm12, hw0, hd0, _, _⟩ := isVerifiedHostcallBlrAt_elim words i hhc_at_i
+          have hslot : hostcallBlrSlotAt words i imm12 := ⟨hge1, hhc_at_i, w0, hw0, hd0⟩
+          have htgt_eq : readGpr st.arch HOSTCALL_SCRATCH_REG = hostcalls imm12 :=
+            hguard_i.2.2.2.2.2 imm12 hslot
+          have hcode_none : (writeGpr st.arch LR_REG (st.arch.pc + 4#64)).code (readGpr st.arch HOSTCALL_SCRATCH_REG) = none := by
+            rw [writeGpr_code_eq, hcode, htgt_eq]
+            cases hq : loadCode basePc words (hostcalls imm12) with
+            | none => rfl
+            | some wq =>
+              obtain ⟨j, hj, hjeq, _⟩ := loadCode_go_idx_of_some basePc words _ wq hq
+              exact absurd hjeq (hhostcallOut imm12 j hj)
+          refine ⟨by simp [writeGpr_code_eq, hcode],
+            by change readGpr (writeGpr st.arch LR_REG (st.arch.pc + 4#64)) HOSTCALL_TABLE_REG = hostcallBase
+               rw [readGpr_writeGpr_other _ _ _ _ (by decide), hhcBase],
+            by change readGpr (writeGpr st.arch LR_REG (st.arch.pc + 4#64)) SLICE_BASE_REG = base
+               rw [readGpr_writeGpr_other _ _ _ _ (by decide), hbase],
+            by change readGpr (writeGpr st.arch LR_REG (st.arch.pc + 4#64)) SLICE_MASK_REG = mask
+               rw [readGpr_writeGpr_other _ _ _ _ (by decide), hmask_r],
+            by change readGpr (writeGpr st.arch LR_REG (st.arch.pc + 4#64)) SLICE_LEN_REG = len
+               rw [readGpr_writeGpr_other _ _ _ _ (by decide), hlen_r],
+            Or.inr hcode_none,
+            hexecW_push, htrace, ?_, ?_⟩
+          · intro tgt htgt
+            simp only [List.mem_append, List.mem_singleton] at htgt
+            rcases htgt with old | rfl
+            · exact hhcTrace tgt old
+            · exact ⟨imm12, htgt_eq⟩
+          · intro j hj hpcj
+            exact absurd (htgt_eq.symm.trans hpcj) (hhostcallOut imm12 j hj)
+        next hne_bc hne_csdb hne_ldr hne_str hne_ldri hne_blr =>
           cases hexec : execInst inst st.arch with
           | none => simp [hexec] at hstep
           | some arch' =>
             simp only [hexec, Option.some.injEq] at hstep; subst hstep
+            have hnotLr : LR_REG ∉ writtenGprs inst := by
+              intro hmem
+              have hany : (writtenGprs inst).any isPinnedAbiReg = true :=
+                List.any_eq_true.mpr ⟨LR_REG, hmem, isPinnedAbiReg_true.2.2.2.2⟩
+              obtain ⟨_, _, w1, _, _, _, hw1, hd1⟩ := isVerifiedHostcallBlrAt_elim words i (hpin hany)
+              rw [List.getElem?_eq_getElem hi, Option.some.injEq] at hw1
+              rw [← hw1, hdec, Option.some.injEq] at hd1
+              exact hne_blr HOSTCALL_SCRATCH_REG hd1
             have hcode' : arch'.code = loadCode basePc words := (execInst_preserves_code inst st.arch arch' hexec).trans hcode
+            have hhcBase' : readGpr arch' HOSTCALL_TABLE_REG = hostcallBase :=
+              (execInst_preserves_unwritten_gpr inst st.arch arch' HOSTCALL_TABLE_REG pinned_regs_ne_xzr.1 hnotHcBase hexec).trans hhcBase
             have hbase' : readGpr arch' SLICE_BASE_REG = base :=
-              (execInst_preserves_unwritten_gpr inst st.arch arch' SLICE_BASE_REG pinned_regs_ne_xzr.1 hnotBase hexec).trans hbase
+              (execInst_preserves_unwritten_gpr inst st.arch arch' SLICE_BASE_REG pinned_regs_ne_xzr.2.1 hnotBase hexec).trans hbase
             have hmask' : readGpr arch' SLICE_MASK_REG = mask :=
-              (execInst_preserves_unwritten_gpr inst st.arch arch' SLICE_MASK_REG pinned_regs_ne_xzr.2.1 hnotMask hexec).trans hmask_r
+              (execInst_preserves_unwritten_gpr inst st.arch arch' SLICE_MASK_REG pinned_regs_ne_xzr.2.2.1 hnotMask hexec).trans hmask_r
             have hlen' : readGpr arch' SLICE_LEN_REG = len :=
-              (execInst_preserves_unwritten_gpr inst st.arch arch' SLICE_LEN_REG pinned_regs_ne_xzr.2.2.1 hnotLen hexec).trans hlen_r
+              (execInst_preserves_unwritten_gpr inst st.arch arch' SLICE_LEN_REG pinned_regs_ne_xzr.2.2.2.1 hnotLen hexec).trans hlen_r
             have hlr' : readGpr arch' LR_REG = hostRetPc :=
-              (execInst_preserves_unwritten_gpr inst st.arch arch' LR_REG pinned_regs_ne_xzr.2.2.2.1 hnotLr hexec).trans hlr_r
-            refine ⟨hcode', hbase', hmask', hlen', hlr', hexecW_push, htrace, ?_⟩
+              (execInst_preserves_unwritten_gpr inst st.arch arch' LR_REG pinned_regs_ne_xzr.2.2.2.2.1 hnotLr hexec).trans hlr_r
+            refine ⟨hcode', hhcBase', hbase', hmask', hlen', Or.inl hlr', hexecW_push, htrace, hhcTrace, ?_⟩
             cases inst with
             | bCond c i19 => exact absurd rfl (hne_bc c i19)
             | csdb => exact absurd rfl hne_csdb
             | ldrReg64 rt rn rm => exact absurd rfl (hne_ldr rt rn rm)
             | strReg64 rt rn rm => exact absurd rfl (hne_str rt rn rm)
+            | ldrImm64 rt rn i12 => exact absurd rfl (hne_ldri rt rn i12)
+            | blr rn => exact absurd rfl (hne_blr rn)
             | b imm26 =>
               have hbd := hbr imm26.toInt rfl
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
@@ -1412,7 +1690,7 @@ private theorem stepVeriSpec_preserves_inv
               have hjeq : j = ((i : Int) + imm26.toInt).toNat :=
                 (pc_idx_unique basePc words.length _ j hfit (by omega) hj (hpc_tgt.symm.trans hpcj)).symm
               subst hjeq
-              exact guardInv_of_not_interior words len k _ _ hbd.2.2.1
+              exact guardInv_of_not_interior words hostcalls len k _ _ hbd.2.2.1
             | cbz rt imm19 =>
               have hbd := hbr imm19.toInt rfl
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
@@ -1426,7 +1704,7 @@ private theorem stepVeriSpec_preserves_inv
                 have hjeq : j = ((i : Int) + imm19.toInt).toNat :=
                   (pc_idx_unique basePc words.length _ j hfit (by omega) hj (hpc_tgt.symm.trans hpcj)).symm
                 subst hjeq
-                exact guardInv_of_not_interior words len k _ _ hbd.2.2.1
+                exact guardInv_of_not_interior words hostcalls len k _ _ hbd.2.2.1
               · have htkf : (readGpr st.arch rt == 0#64) = false := Bool.eq_false_iff.mpr htk
                 apply hfall_guard _ (by simp only [htkf, Bool.false_eq_true, ↓reduceIte]; rw [hpc_i, pc_step_next])
                 · intro rm hm _; obtain ⟨_, h⟩ := hmask_at_i rm hm; cases h
@@ -1434,6 +1712,7 @@ private theorem stepVeriSpec_preserves_inv
                 · intro rm hs _; cases hslh2_at_i rm hs
                 · intro rm hs _; obtain ⟨_, h⟩ := hslh3_at_i rm hs; cases h
                 · intro rm hs _; cases hslh4_at_i rm hs
+                · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
             | cbnz rt imm19 =>
               have hbd := hbr imm19.toInt rfl
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
@@ -1447,7 +1726,7 @@ private theorem stepVeriSpec_preserves_inv
                 have hjeq : j = ((i : Int) + imm19.toInt).toNat :=
                   (pc_idx_unique basePc words.length _ j hfit (by omega) hj (hpc_tgt.symm.trans hpcj)).symm
                 subst hjeq
-                exact guardInv_of_not_interior words len k _ _ hbd.2.2.1
+                exact guardInv_of_not_interior words hostcalls len k _ _ hbd.2.2.1
               · have htkf : (readGpr st.arch rt != 0#64) = false := Bool.eq_false_iff.mpr htk
                 apply hfall_guard _ (by simp only [htkf, Bool.false_eq_true, ↓reduceIte]; rw [hpc_i, pc_step_next])
                 · intro rm hm _; obtain ⟨_, h⟩ := hmask_at_i rm hm; cases h
@@ -1455,12 +1734,12 @@ private theorem stepVeriSpec_preserves_inv
                 · intro rm hs _; cases hslh2_at_i rm hs
                 · intro rm hs _; obtain ⟨_, h⟩ := hslh3_at_i rm hs; cases h
                 · intro rm hs _; cases hslh4_at_i rm hs
-            | bl _ => simp [isForbiddenInst] at hforb
-            | br _ => simp [isForbiddenInst] at hforb
-            | blr _ => simp [isForbiddenInst] at hforb
+                · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
+            | bl _ => simp [isForbiddenInstAt] at hforb
+            | br _ => simp [isForbiddenInstAt] at hforb
             | ret rn =>
               have hrn_lr : rn = LR_REG := by
-                simp only [isForbiddenInst, bne_eq_false_iff_eq] at hforb; exact hforb
+                simp only [isForbiddenInstAt, bne_eq_false_iff_eq] at hforb; exact hforb
               subst hrn_lr
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
               subst hexec
@@ -1508,6 +1787,7 @@ private theorem stepVeriSpec_preserves_inv
               · intro rm hs _; cases hslh2_at_i rm hs
               · intro rm hs _; obtain ⟨_, h⟩ := hslh3_at_i rm hs; cases h
               · intro rm hs _; cases hslh4_at_i rm hs
+              · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
             | subsReg rd rn rl =>
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
               subst hexec
@@ -1532,6 +1812,7 @@ private theorem stepVeriSpec_preserves_inv
                     intro hlt; have := hiff.mpr hlt; rw [hc] at this; cases this
                   change false = decide ((readGpr st.arch rm).toNat < len.toNat)
                   simp [hge]
+              · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
             | csel rd rn rm c =>
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
               subst hexec
@@ -1570,6 +1851,7 @@ private theorem stepVeriSpec_preserves_inv
                 · simp [hlt, hlen_pos]
               · intro rm' hs _; obtain ⟨_, h⟩ := hslh3_at_i rm' hs; cases h
               · intro rm' hs _; cases hslh4_at_i rm' hs
+              · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
             | _ =>
               simp only [execInst, hbf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
               subst hexec
@@ -1579,78 +1861,90 @@ private theorem stepVeriSpec_preserves_inv
               · intro rm hs _; cases hslh2_at_i rm hs
               · intro rm hs _; obtain ⟨_, h⟩ := hslh3_at_i rm hs; cases h
               · intro rm hs _; cases hslh4_at_i rm hs
+              · intro imm12 hslot; cases hhcSlot_at_i imm12 hslot
 
 /--
 Zero-TCB Speculative & Architectural Isolation (`verifyAarch64Blob_speculative_slice_isolation`):
 For ANY raw `words : List (BitVec 32)` accepted by `verifyAarch64Blob words policy = true`
 (no matter how `words` were generated!), executing ANY adversarial branch-misprediction schedule
 `mispredicts : List Bool` from entry `basePc` guarantees:
-1. ZERO `SVC` syscalls, ZERO `MRS` raw timers, ZERO unknown opcodes, ZERO forbidden indirect transfers.
+1. ZERO `SVC` syscalls, ZERO `MRS` raw timers, ZERO unknown opcodes, ZERO unguarded indirect transfers.
 2. EVERY architectural & speculative tenant memory access (`LDR`/`STR` reg-offset) stays strictly inside `[x26, x26 + 2^k)`.
-3. Pinned ABI registers (`x26` base, `x25` mask, `x24` len, `x30` host LR) are preserved identically.
+3. EVERY invoked `BLR` target in `hostcallTrace` comes strictly from the pinned read-only `x23` hostcall table (`hostcalls slot`).
+4. Pinned ABI registers (`x23` hostcall table, `x26` base, `x25` mask, `x24` len) are preserved identically,
+   and `x30` (`LR`) equals `hostRetPc` throughout execution in tenant code.
 -/
 theorem verifyAarch64Blob_speculative_slice_isolation
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
-    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
+    (basePc hostRetPc hostcallBase base mask len : BitVec 64) (k : Nat)
     (hk : k < 64)
     (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
     (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
     (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (st0 : VeriSpecState)
     (hcode0 : st0.arch.code = loadCode basePc words)
     (hpc0 : st0.arch.pc = basePc)
+    (hhcBase0 : readGpr st0.arch HOSTCALL_TABLE_REG = hostcallBase)
     (hbase0 : readGpr st0.arch SLICE_BASE_REG = base)
     (hmask0 : readGpr st0.arch SLICE_MASK_REG = mask)
     (hlen0 : readGpr st0.arch SLICE_LEN_REG = len)
     (hlr0 : readGpr st0.arch LR_REG = hostRetPc)
     (htrace0 : st0.memTrace = [])
     (hexec0 : st0.execWords = [])
+    (hhcTrace0 : st0.hostcallTrace = [])
     (mispredicts : List Bool) (stEnd : VeriSpecState)
-    (hrun : stepsVeriSpec mispredicts st0 = some stEnd) :
+    (hrun : stepsVeriSpec hostcalls mispredicts st0 = some stEnd) :
     (∀ w, w ∈ stEnd.execWords →
       isSvcWord w = false ∧ isMrsWord w = false ∧
-      ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+      ∃ inst, decode w = some inst ∧
+        (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
     (∀ addr, addr ∈ stEnd.memTrace →
       base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+    (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
+    readGpr stEnd.arch HOSTCALL_TABLE_REG = hostcallBase ∧
     readGpr stEnd.arch SLICE_BASE_REG = base ∧
     readGpr stEnd.arch SLICE_MASK_REG = mask ∧
     readGpr stEnd.arch SLICE_LEN_REG = len ∧
-    readGpr stEnd.arch LR_REG = hostRetPc := by
+    (readGpr stEnd.arch LR_REG = hostRetPc ∨ stEnd.arch.code stEnd.arch.pc = none) := by
   have hfit : 4 * words.length < 2 ^ 64 := by
     simp only [verifyAarch64Blob, Bool.and_eq_true, decide_eq_true_eq] at hv
     exact hv.1.1.2
   have hpos : 0 < words.length := by
     simp only [verifyAarch64Blob, Bool.and_eq_true, decide_eq_true_eq] at hv
     exact hv.1.1.1
-  -- Entry `i = 0` cannot be a tenant slice access (`isMaskGuardedAt 0 = false`, `isSlhGuardedAt 0 = false`)
-  -- nor the interior of a 4-word SLH guard (since `0 + 1 < 4`, `0 + 2 < 4`, `0 + 3 < 4`)!
+  -- Entry `i = 0` cannot be a tenant slice access (`isMaskGuardedAt 0 = false`, `isSlhGuardedAt 0 = false`),
+  -- nor the interior of a 4-word SLH guard, nor a hostcall `blr x16` (since `!(1 ≤ 0)`).
   have hguard0 : ∀ i, i < words.length → st0.arch.pc = basePc + BitVec.ofNat 64 (4 * i) →
-      GuardInv words len k i st0 := by
+      GuardInv words hostcalls len k i st0 := by
     intro i hi hpci
     have hi0 : i = 0 := by
       have h0eq : basePc + BitVec.ofNat 64 (4 * 0) = basePc := by simp
       exact (pc_idx_unique basePc words.length 0 i hfit hpos hi (h0eq.trans (hpc0.symm.trans hpci))).symm
     subst hi0
-    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro rm _ hm; simp [isMaskGuardedAt] at hm
     · intro rm _ hs; simp [isSlhGuardedAt] at hs
     · intro rm _ hs; simp [isSlhGuardedAt] at hs
     · intro rm _ hs; simp [isSlhGuardedAt] at hs
     · intro rm _ hs; simp [isSlhGuardedAt] at hs
-  have hinv0 : VeriSpecInv words basePc hostRetPc base mask len k st0 :=
-    ⟨hcode0, hbase0, hmask0, hlen0, hlr0,
+    · intro imm12 hslot; unfold hostcallBlrSlotAt at hslot; omega
+  have hinv0 : VeriSpecInv words hostcalls basePc hostRetPc hostcallBase base mask len k st0 :=
+    ⟨hcode0, hhcBase0, hbase0, hmask0, hlen0, Or.inl hlr0,
      fun _ h => by simp [hexec0] at h,
      fun _ h => by simp [htrace0] at h,
+     fun _ h => by simp [hhcTrace0] at h,
      hguard0⟩
   suffices ∀ (ms : List Bool) (st st' : VeriSpecState),
-      VeriSpecInv words basePc hostRetPc base mask len k st →
-      stepsVeriSpec ms st = some st' →
-      VeriSpecInv words basePc hostRetPc base mask len k st' by
+      VeriSpecInv words hostcalls basePc hostRetPc hostcallBase base mask len k st →
+      stepsVeriSpec hostcalls ms st = some st' →
+      VeriSpecInv words hostcalls basePc hostRetPc hostcallBase base mask len k st' by
     have hinvEnd := this mispredicts st0 stEnd hinv0 hrun
-    exact ⟨hinvEnd.2.2.2.2.2.1, hinvEnd.2.2.2.2.2.2.1,
-           hinvEnd.2.1, hinvEnd.2.2.1, hinvEnd.2.2.2.1, hinvEnd.2.2.2.2.1⟩
+    exact ⟨hinvEnd.2.2.2.2.2.2.1, hinvEnd.2.2.2.2.2.2.2.1, hinvEnd.2.2.2.2.2.2.2.2.1,
+           hinvEnd.2.1, hinvEnd.2.2.1, hinvEnd.2.2.2.1, hinvEnd.2.2.2.2.1, hinvEnd.2.2.2.2.2.1⟩
   intro ms
   induction ms with
   | nil =>
@@ -1660,16 +1954,54 @@ theorem verifyAarch64Blob_speculative_slice_isolation
   | cons m rest ih =>
     intro st st' hinv hr
     simp only [stepsVeriSpec] at hr
-    cases hst : stepVeriSpec m st with
+    cases hst : stepVeriSpec hostcalls m st with
     | none => simp [hst] at hr
     | some st1 =>
       simp only [hst] at hr
       exact ih st1 st'
-        (stepVeriSpec_preserves_inv words policy basePc hostRetPc base mask len k
-          hk hmask hbound hlen_pos hlen_le hretOut hv m st st1 hinv hst)
+        (stepVeriSpec_preserves_inv words policy hostcalls basePc hostRetPc hostcallBase base mask len k
+          hk hmask hbound hlen_pos hlen_le hretOut hhostcallOut hv m st st1 hinv hst)
         hr
 
 /-! ### Zero-TCB Universal Termination Proof (`verifyAarch64Blob_terminates`) -/
+
+/--
+Architectural single step with hardware read-only hostcall table `hostcalls` mapped at `x23`.
+Identical to `stepArch` for every instruction except `ldr x16, [x23, #imm12]`, which loads from
+the `PROT_READ` hostcall jump table `hostcalls imm12`.
+-/
+def stepVeriArch (hostcalls : HostcallTable) (s : ArmState) : Option ArmState :=
+  match s.trapped with
+  | some _ => none
+  | none =>
+    match s.code s.pc with
+    | none => none
+    | some word =>
+      match decode word with
+      | none => none
+      | some inst =>
+        if s.btiActive then
+          execInst inst s
+        else
+          match inst with
+          | .ldrImm64 rt rn imm12 =>
+            if rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG then
+              some { writeGpr s HOSTCALL_SCRATCH_REG (hostcalls imm12) with pc := s.pc + 4#64 }
+            else
+              execInst inst s
+          | _ => execInst inst s
+
+/-- Run `n` architectural steps under hardware read-only hostcall table `hostcalls`. -/
+def stepsVeriArch (hostcalls : HostcallTable) : Nat → ArmState → Option ArmState
+  | 0, s => some s
+  | n + 1, s =>
+    match stepVeriArch hostcalls s with
+    | none => none
+    | some s' => stepsVeriArch hostcalls n s'
+
+private theorem stepsVeriArch_succ (hostcalls : HostcallTable) (n : Nat) (s : ArmState) :
+    stepsVeriArch hostcalls (n + 1) s = (stepVeriArch hostcalls s).bind (stepsVeriArch hostcalls n) := by
+  cases h : stepVeriArch hostcalls s <;> simp [stepsVeriArch, h]
 
 /-- `true` iff `i` is the `B.le trap` word immediately following a `SUBS x27, x27, #w`. -/
 def isFuelBranch (words : List (BitVec 32)) (i : Nat) : Bool :=
@@ -1731,7 +2063,8 @@ private theorem isFuelTrapBranchAt_elim (words : List (BitVec 32)) (i : Nat)
     | _ => simp [hd] at h
 
 /-- Stepping from a `B.le trap` with `LE = true` and `btiActive = false` halts in 2 steps via `BRK`! -/
-private theorem fuel_trap_branch_halts (words : List (BitVec 32)) (basePc : BitVec 64)
+private theorem fuel_trap_branch_halts (words : List (BitVec 32)) (hostcalls : HostcallTable)
+    (basePc : BitVec 64)
     (hfit : 4 * words.length < 2 ^ 64)
     (s : ArmState) (i : Nat)
     (hcode : s.code = loadCode basePc words)
@@ -1739,16 +2072,16 @@ private theorem fuel_trap_branch_halts (words : List (BitVec 32)) (basePc : BitV
     (hpc : s.pc = basePc + BitVec.ofNat 64 (4 * i))
     (hftb : isFuelTrapBranchAt words i = true)
     (hle : Cond.eval .le s.nzcv = true) :
-    ∃ sEnd, stepsArch 2 s = some sEnd ∧ stepArch sEnd = none := by
+    ∃ sEnd, stepsVeriArch hostcalls 2 s = some sEnd ∧ stepVeriArch hostcalls sEnd = none := by
   obtain ⟨hi, imm19, trapImm, hnn, hlt, hdec, hdecT⟩ := isFuelTrapBranchAt_elim words i hftb
   have hfetch1 : s.code s.pc = some words[i] := by rw [hcode, hpc]; exact loadCode_at_idx basePc words hfit i hi
   let tgt := ((i : Int) + imm19.toInt).toNat
   have htgt_lt : tgt < words.length := by omega
   let s1 : ArmState := { s with pc := basePc + BitVec.ofNat 64 (4 * tgt) }
-  have hstep1 : stepArch s = some s1 := by
+  have hstep1 : stepVeriArch hostcalls s = some s1 := by
     have hpcT : s.pc + branchOff19 imm19 = basePc + BitVec.ofNat 64 (4 * tgt) := by
       rw [hpc]; exact pc_branch_off19 basePc i imm19 hnn
-    simp only [stepArch, htrap, hfetch1, hdec, execInst, hbti, Bool.false_eq_true, ↓reduceIte,
+    simp only [stepVeriArch, htrap, hfetch1, hdec, execInst, hbti, Bool.false_eq_true, ↓reduceIte,
       hle, hpcT, s1]
   let s2 : ArmState := { s1 with trapped := some trapImm }
   have hfetch2 : s1.code s1.pc = some words[tgt] := by
@@ -1757,11 +2090,11 @@ private theorem fuel_trap_branch_halts (words : List (BitVec 32)) (basePc : BitV
   have ht1 : s1.trapped = none := htrap
   have hb1 : s1.btiActive = false := hbti
   have hdecT' : decode words[tgt] = some (.brk trapImm) := hdecT
-  have hstep2 : stepArch s1 = some s2 := by
-    simp only [stepArch, ht1, hfetch2, hdecT', execInst, hb1, Bool.false_eq_true, ↓reduceIte, s2]
+  have hstep2 : stepVeriArch hostcalls s1 = some s2 := by
+    simp only [stepVeriArch, ht1, hfetch2, hdecT', execInst, hb1, Bool.false_eq_true, ↓reduceIte, s2]
   refine ⟨s2, ?_, ?_⟩
-  · simp only [stepsArch, hstep1, hstep2]
-  · simp [stepArch, s2]
+  · simp only [stepsVeriArch, hstep1, hstep2]
+  · simp [stepVeriArch, s2]
 
 /-- Helper: if `words[i]` is NOT `SUBS x27, x27, #w`, then `i + 1` is NOT `isFuelBranch`. -/
 private theorem not_fuelBranch_succ_of_not_start (words : List (BitVec 32)) (i : Nat)
@@ -1796,14 +2129,17 @@ private theorem not_backBranch_succ_of_not_fuelBranch (words : List (BitVec 32))
 private theorem termBonus_zero_of_not_interior (words : List (BitVec 32)) (tgt : Nat)
     (h : isGuardInterior words tgt = false) : termBonus words tgt = 0 := by
   simp only [isGuardInterior, Bool.or_eq_false_iff] at h
-  have hfb : isFuelBranch words tgt = false := h.1.1.1.1.1
-  have hbb : isBackwardBranchAt words tgt = false := h.1.1.1.1.2
+  have hfb : isFuelBranch words tgt = false := h.1.1.1.1.1.1
+  have hbb : isBackwardBranchAt words tgt = false := h.1.1.1.1.1.2
   simp [termBonus, hfb, hbb]
 
 /-- Core bounded termination induction on `budget : Nat` (`termPotential words F i ≤ budget`). -/
 private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (hostcalls : HostcallTable)
     (basePc hostRetPc : BitVec 64)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true) :
     ∀ (budget : Nat) (s : ArmState) (i : Nat),
       i < words.length →
@@ -1811,41 +2147,52 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
       readGpr s LR_REG = hostRetPc →
       s.pc = basePc + BitVec.ofNat 64 (4 * i) →
       0 ≤ (readGpr s FUEL_REG).toInt →
+      (isVerifiedHostcallBlrAt words i = true → ∃ slot : BitVec 12, readGpr s HOSTCALL_SCRATCH_REG = hostcalls slot) →
       termPotential words (readGpr s FUEL_REG).toInt.toNat i ≤ budget →
       ∃ steps sEnd,
         steps ≤ budget + 2 ∧
-        stepsArch steps s = some sEnd ∧
-        stepArch sEnd = none := by
+        stepsVeriArch hostcalls steps s = some sEnd ∧
+        stepVeriArch hostcalls sEnd = none := by
   have hfit : 4 * words.length < 2 ^ 64 := by
     simp only [verifyAarch64Blob, Bool.and_eq_true, decide_eq_true_eq] at hv
     exact hv.1.1.2
   intro budget
   induction budget with
   | zero =>
-    intro s i hi _ _ _ _ hpot
+    intro s i hi _ _ _ _ _ hpot
     -- `termPotential ≥ words.length - i ≥ 1`, impossible for `budget = 0`!
     unfold termPotential at hpot; omega
   | succ b ih =>
-    intro s i hi hcode hlr hpc hnn hpot
+    intro s i hi hcode hlr hpc hnn hhcReady hpot
     -- If already trapped or halted, 0 steps!
     cases htr : s.trapped with
-    | some _ => exact ⟨0, s, Nat.zero_le _, rfl, by simp [stepArch, htr]⟩
+    | some _ => exact ⟨0, s, Nat.zero_le _, rfl, by simp [stepVeriArch, htr]⟩
     | none =>
       have hfetch : s.code s.pc = some words[i] := by
         rw [hcode, hpc]; exact loadCode_at_idx basePc words hfit i hi
       have hci := verifyAarch64Blob_instAt words policy hv i hi
       obtain ⟨_, _, inst, hdec, hforb, _, hpin, hfuelImp, _, hbr⟩ := checkInstAt_elim words i hi hci
-      have hnotLr : LR_REG ∉ writtenGprs inst :=
-        not_mem_of_any_false isPinnedAbiReg _ hpin LR_REG isPinnedAbiReg_true.2.2.2
+      have hnotHcBlrSucc : ∀ (hnotLdr : ∀ imm12, inst ≠ .ldrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12),
+          isVerifiedHostcallBlrAt words (i + 1) = false := by
+        intro hnotLdr
+        cases hhc1 : isVerifiedHostcallBlrAt words (i + 1) with
+        | false => rfl
+        | true =>
+          exfalso
+          obtain ⟨_, w0, _, imm12, hw0, hd0, _, _⟩ := isVerifiedHostcallBlrAt_elim words (i + 1) hhc1
+          have hsub : i + 1 - 1 = i := by omega
+          rw [hsub, List.getElem?_eq_getElem hi, Option.some.injEq] at hw0
+          rw [← hw0, hdec, Option.some.injEq] at hd0
+          exact hnotLdr imm12 hd0
       -- Check `btiActive`
       cases hbti : s.btiActive with
       | true =>
         cases inst with
         | btiC =>
           let s1 : ArmState := { s with pc := basePc + BitVec.ofNat 64 (4 * (i + 1)), btiActive := false }
-          have hstep1 : stepArch s = some s1 := by
+          have hstep1 : stepVeriArch hostcalls s = some s1 := by
             have hpc1 : s.pc + 4#64 = basePc + BitVec.ofNat 64 (4 * (i + 1)) := by rw [hpc, pc_step_next]
-            simp only [stepArch, htr, hfetch, hdec, execInst, hbti, ↓reduceIte, hpc1, s1]
+            simp only [stepVeriArch, htr, hfetch, hdec, execInst, hbti, ↓reduceIte, hpc1, s1]
           by_cases hi1 : i + 1 < words.length
           · have hnotStart : isFuelCheckStart words i = false := by
               simp [isFuelCheckStart, List.getElem?_eq_getElem hi, hdec, isFuelDecInst]
@@ -1872,10 +2219,13 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
             have hdrop : termPotential words (readGpr s1 FUEL_REG).toInt.toNat (i + 1) ≤ b := by
               have hr : readGpr s1 FUEL_REG = readGpr s FUEL_REG := rfl
               rw [hr]; unfold termPotential at hpot ⊢; rw [hbon1]; omega
-            obtain ⟨steps, sEnd, hsteps, hrun, hhalt⟩ := ih s1 (i + 1) hi1 hcode hlr rfl hnn hdrop
-            exact ⟨steps + 1, sEnd, by omega, by rw [stepsArch_succ, hstep1]; exact hrun, hhalt⟩
-          · refine ⟨1, s1, by omega, by rw [stepsArch_succ, hstep1]; rfl, ?_⟩
-            unfold stepArch
+            have hhc1 : isVerifiedHostcallBlrAt words (i + 1) = true →
+                ∃ slot : BitVec 12, readGpr s1 HOSTCALL_SCRATCH_REG = hostcalls slot := by
+              intro h; rw [hnotHcBlrSucc (fun _ heq => by cases heq)] at h; cases h
+            obtain ⟨steps, sEnd, hsteps, hrun, hhalt⟩ := ih s1 (i + 1) hi1 hcode hlr rfl hnn hhc1 hdrop
+            exact ⟨steps + 1, sEnd, by omega, by rw [stepsVeriArch_succ, hstep1]; exact hrun, hhalt⟩
+          · refine ⟨1, s1, by omega, by rw [stepsVeriArch_succ, hstep1]; rfl, ?_⟩
+            unfold stepVeriArch
             have ht1 : s1.trapped = none := htr
             have hnone : s1.code s1.pc = none := by
               change s.code (basePc + BitVec.ofNat 64 (4 * (i + 1))) = none
@@ -1892,25 +2242,25 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
                 omega
             simp only [ht1, hnone]
         | _ =>
-          exact ⟨0, s, Nat.zero_le _, rfl, by simp [stepArch, htr, hfetch, hdec, execInst, hbti]⟩
+          exact ⟨0, s, Nat.zero_le _, rfl, by simp [stepVeriArch, htr, hfetch, hdec, execInst, hbti]⟩
       | false =>
-        -- Helper for generic fallthrough step (when `s1.pc = basePc + 4*(i+1)`, `s1.code = s.code`,
-        -- `readGpr s1 LR_REG = hostRetPc`, `0 ≤ fuel'`, and `termPotential fuel' (i+1) ≤ b`)
+        -- Helper for generic fallthrough/branch step
         have finish_at : ∀ (s1 : ArmState) (i1 : Nat),
-            stepArch s = some s1 →
+            stepVeriArch hostcalls s = some s1 →
             s1.code = loadCode basePc words →
             readGpr s1 LR_REG = hostRetPc →
             s1.pc = basePc + BitVec.ofNat 64 (4 * i1) →
             0 ≤ (readGpr s1 FUEL_REG).toInt →
+            (isVerifiedHostcallBlrAt words i1 = true → ∃ slot : BitVec 12, readGpr s1 HOSTCALL_SCRATCH_REG = hostcalls slot) →
             (i1 < words.length → termPotential words (readGpr s1 FUEL_REG).toInt.toNat i1 ≤ b) →
             i1 ≤ words.length →
-            ∃ steps sEnd, steps ≤ b + 1 + 2 ∧ stepsArch steps s = some sEnd ∧ stepArch sEnd = none := by
-          intro s1 i1 hst1 hc1 hlr1 hpc1 hnn1 hpot1 hle1
+            ∃ steps sEnd, steps ≤ b + 1 + 2 ∧ stepsVeriArch hostcalls steps s = some sEnd ∧ stepVeriArch hostcalls sEnd = none := by
+          intro s1 i1 hst1 hc1 hlr1 hpc1 hnn1 hhc1 hpot1 hle1
           by_cases hi1 : i1 < words.length
-          · obtain ⟨steps, sEnd, hsteps, hrun, hhalt⟩ := ih s1 i1 hi1 hc1 hlr1 hpc1 hnn1 (hpot1 hi1)
-            exact ⟨steps + 1, sEnd, by omega, by rw [stepsArch_succ, hst1]; exact hrun, hhalt⟩
-          · refine ⟨1, s1, by omega, by rw [stepsArch_succ, hst1]; rfl, ?_⟩
-            unfold stepArch
+          · obtain ⟨steps, sEnd, hsteps, hrun, hhalt⟩ := ih s1 i1 hi1 hc1 hlr1 hpc1 hnn1 hhc1 (hpot1 hi1)
+            exact ⟨steps + 1, sEnd, by omega, by rw [stepsVeriArch_succ, hst1]; exact hrun, hhalt⟩
+          · refine ⟨1, s1, by omega, by rw [stepsVeriArch_succ, hst1]; rfl, ?_⟩
+            unfold stepVeriArch
             cases htr1 : s1.trapped with
             | some _ => rfl
             | none =>
@@ -1951,9 +2301,9 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
               let flags := (addWithCarry fuel (~~~w64) true).2
               let s1 : ArmState := { writeGpr s FUEL_REG res with
                 pc := basePc + BitVec.ofNat 64 (4 * (i + 1)), nzcv := flags }
-              have hstep1 : stepArch s = some s1 := by
+              have hstep1 : stepVeriArch hostcalls s = some s1 := by
                 have hpc1 : s.pc + 4#64 = basePc + BitVec.ofNat 64 (4 * (i + 1)) := by rw [hpc, pc_step_next]
-                simp only [stepArch, htr, hfetch, hdec, execInst, hbti, Bool.false_eq_true,
+                simp only [stepVeriArch, htr, hfetch, hdec, execInst, hbti, Bool.false_eq_true,
                   ↓reduceIte, hsp27, hpc1, s1, res, flags, w64, fuel]
               have hs1_code : s1.code = loadCode basePc words := by simp [s1, writeGpr_code_eq, hcode]
               have hs1_trap : s1.trapped = none := by simp [s1, writeGpr_trap_eq, htr]
@@ -1968,16 +2318,16 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
                   rw [cmp_le_signed_iff_le fuel w64, hw_int]
                   exact hlow
                 obtain ⟨sEnd, hrun2, hhalt2⟩ :=
-                  fuel_trap_branch_halts words basePc hfit s1 (i + 1) hs1_code hs1_trap hs1_bti rfl hftb1 hle_true
+                  fuel_trap_branch_halts words hostcalls basePc hfit s1 (i + 1) hs1_code hs1_trap hs1_bti rfl hftb1 hle_true
                 refine ⟨3, sEnd, ?_, ?_, hhalt2⟩
                 · unfold termPotential at hpot; omega
-                · rw [stepsArch_succ, hstep1]; exact hrun2
+                · rw [stepsVeriArch_succ, hstep1]; exact hrun2
               · -- Fuel strictly decreases by `weight.toNat ≥ 1`!
                 have hres_eq : res = fuel - w64 := addWithCarry_sub_val fuel w64
                 have hfuel1 : readGpr s1 FUEL_REG = fuel - w64 := by
                   rw [← hres_eq]
                   change readGpr (writeGpr s FUEL_REG res) FUEL_REG = res
-                  exact readGpr_writeGpr_same _ _ _ pinned_regs_ne_xzr.2.2.2.2
+                  exact readGpr_writeGpr_same _ _ _ pinned_regs_ne_xzr.2.2.2.2.2.1
                 have hfuel_lt : fuel.toInt < 2 ^ 63 := by simpa using (BitVec.toInt_lt (x := fuel))
                 have hw_lt : weight.toNat < 2 ^ 12 := weight.isLt
                 have hsub_int : (fuel - w64).toInt = fuel.toInt - (weight.toNat : Int) := by
@@ -2002,7 +2352,10 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
                   change _ ≤ b
                   have hpot' : fuel.toInt.toNat * (words.length + 2) + (words.length - i) + termBonus words i ≤ b + 1 := hpot
                   omega
-                exact finish_at s1 (i + 1) hstep1 hs1_code hs1_lr rfl hnn1 (fun _ => hdrop) (by omega)
+                have hhc1 : isVerifiedHostcallBlrAt words (i + 1) = true →
+                    ∃ slot : BitVec 12, readGpr s1 HOSTCALL_SCRATCH_REG = hostcalls slot := by
+                  intro h; rw [hnotHcBlrSucc (fun _ heq => by cases heq)] at h; cases h
+                exact finish_at s1 (i + 1) hstep1 hs1_code hs1_lr rfl hnn1 hhc1 (fun _ => hdrop) (by omega)
           | _ => simp [isFuelDecInst] at hfdec
         · -- Case 2: NOT a fuel check start (`FUEL_REG` is NOT written by `inst`!)
           have hstartF : isFuelCheckStart words i = false := Bool.eq_false_iff.mpr hstart
@@ -2011,120 +2364,213 @@ private theorem verified_terminates_aux (words : List (BitVec 32)) (policy : Ver
             have hany : (writtenGprs inst).any (· == FUEL_REG) = true :=
               List.any_eq_true.mpr ⟨FUEL_REG, hmem, beq_self_eq_true _⟩
             exact hstart (hfuelImp hany)
-          cases hexec : execInst inst s with
-          | none =>
-            exact ⟨0, s, Nat.zero_le _, rfl, by simp [stepArch, htr, hfetch, hdec, hexec]⟩
-          | some s1 =>
-            have hstep1 : stepArch s = some s1 := by simp [stepArch, htr, hfetch, hdec, hexec]
-            have hc1 : s1.code = loadCode basePc words := (execInst_preserves_code inst s s1 hexec).trans hcode
-            have hlr1 : readGpr s1 LR_REG = hostRetPc :=
-              (execInst_preserves_unwritten_gpr inst s s1 LR_REG pinned_regs_ne_xzr.2.2.2.1 hnotLr hexec).trans hlr
-            have hfuel1 : readGpr s1 FUEL_REG = readGpr s FUEL_REG :=
-              execInst_preserves_unwritten_gpr inst s s1 FUEL_REG pinned_regs_ne_xzr.2.2.2.2 hnotFuel hexec
-            have hnn1 : 0 ≤ (readGpr s1 FUEL_REG).toInt := hfuel1 ▸ hnn
-            -- Helper for a taken branch to `tgt` (guaranteed NOT guard interior!)
-            have finish_branch : ∀ (d : Int), branchDelta inst = some d →
-                s1.pc = basePc + BitVec.ofNat 64 (4 * ((i : Int) + d).toNat) →
-                ∃ steps sEnd, steps ≤ b + 1 + 2 ∧ stepsArch steps s = some sEnd ∧ stepArch sEnd = none := by
-              intro d hbd hpcT
-              have hbrD := hbr d hbd
-              have hbonT : termBonus words ((i : Int) + d).toNat = 0 :=
-                termBonus_zero_of_not_interior words _ hbrD.2.2.1
-              have hdrop : termPotential words (readGpr s1 FUEL_REG).toInt.toNat ((i : Int) + d).toNat ≤ b := by
-                rw [hfuel1]
-                unfold termPotential at hpot ⊢
-                rw [hbonT]
-                by_cases hback : d ≤ 0
-                · have hbb_i : isBackwardBranchAt words i = true := by
-                    simp [isBackwardBranchAt, List.getElem?_eq_getElem hi, hdec, hbd, hback]
-                  have hbon_i : words.length ≤ termBonus words i := by
-                    unfold termBonus; rw [hbb_i]; split <;> simp
-                  omega
-                · omega
-              exact finish_at s1 ((i : Int) + d).toNat hstep1 hc1 hlr1 hpcT hnn1 (fun _ => hdrop) (by omega)
-            -- Helper for a fallthrough step to `i + 1`
-            have finish_fall : s1.pc = basePc + BitVec.ofNat 64 (4 * (i + 1)) →
-                ∃ steps sEnd, steps ≤ b + 1 + 2 ∧ stepsArch steps s = some sEnd ∧ stepArch sEnd = none := by
-              intro hpcF
-              have hfb1 : isFuelBranch words (i + 1) = false := not_fuelBranch_succ_of_not_start words i hstartF
-              have hbon_drop : termBonus words (i + 1) ≤ termBonus words i := by
-                by_cases hfbi : isFuelBranch words i = true
-                · unfold termBonus; simp [hfbi, hfb1]; split <;> omega
-                · have hbb1 := not_backBranch_succ_of_not_fuelBranch words policy hv i (Bool.eq_false_iff.mpr hfbi)
-                  simp [termBonus, hfb1, hbb1]
-              have hdrop : termPotential words (readGpr s1 FUEL_REG).toInt.toNat (i + 1) ≤ b := by
-                rw [hfuel1]
-                unfold termPotential at hpot ⊢
-                omega
-              exact finish_at s1 (i + 1) hstep1 hc1 hlr1 hpcF hnn1 (fun _ => hdrop) (by omega)
-            -- Now dispatch `inst`!
-            cases inst with
-            | b imm26 =>
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              exact finish_branch imm26.toInt rfl (by rw [hpc]; exact pc_branch_off26 basePc i imm26 (hbr imm26.toInt rfl).1)
-            | bCond c imm19 =>
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              by_cases htk : c.eval s.nzcv = true
-              · exact finish_branch imm19.toInt rfl
-                  (by simp only [htk, ↓reduceIte]; rw [hpc]; exact pc_branch_off19 basePc i imm19 (hbr imm19.toInt rfl).1)
-              · exact finish_fall (by simp only [Bool.eq_false_iff.mpr htk, Bool.false_eq_true, ↓reduceIte]; rw [hpc, pc_step_next])
-            | cbz rt imm19 =>
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              by_cases htk : (readGpr s rt == 0#64) = true
-              · exact finish_branch imm19.toInt rfl
-                  (by simp only [htk, ↓reduceIte]; rw [hpc]; exact pc_branch_off19 basePc i imm19 (hbr imm19.toInt rfl).1)
-              · exact finish_fall (by simp only [Bool.eq_false_iff.mpr htk, Bool.false_eq_true, ↓reduceIte]; rw [hpc, pc_step_next])
-            | cbnz rt imm19 =>
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              by_cases htk : (readGpr s rt != 0#64) = true
-              · exact finish_branch imm19.toInt rfl
-                  (by simp only [htk, ↓reduceIte]; rw [hpc]; exact pc_branch_off19 basePc i imm19 (hbr imm19.toInt rfl).1)
-              · exact finish_fall (by simp only [Bool.eq_false_iff.mpr htk, Bool.false_eq_true, ↓reduceIte]; rw [hpc, pc_step_next])
-            | bl _ => simp [isForbiddenInst] at hforb
-            | br _ => simp [isForbiddenInst] at hforb
-            | blr _ => simp [isForbiddenInst] at hforb
-            | ret rn =>
-              have hrn_lr : rn = LR_REG := by
-                simp only [isForbiddenInst, bne_eq_false_iff_eq] at hforb; exact hforb
-              subst hrn_lr
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              refine ⟨1, { s with pc := readGpr s LR_REG }, by omega, by rw [stepsArch, hstep1]; simp [hbti, stepsArch], ?_⟩
-              unfold stepArch
-              have hnone : s.code (readGpr s LR_REG) = none := by
-                rw [hcode, hlr]
-                cases hq : loadCode basePc words hostRetPc with
-                | none => rfl
-                | some w =>
-                  obtain ⟨j, hj, hjeq, _⟩ := loadCode_go_idx_of_some basePc words _ w hq
-                  exact absurd hjeq (hretOut j hj)
-              simp [htr, hnone]
-            | brk imm16 =>
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              exact ⟨1, { s with trapped := some imm16 }, by omega, by rw [stepsArch, hstep1]; simp [hbti, stepsArch],
-                by simp [stepArch]⟩
-            | _ =>
-              simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
-              subst hexec
-              exact finish_fall (by rw [hpc, pc_step_next])
+          -- Case 2a: Verified hostcall `blr x16` — jumps outside `words` to `hostcalls slot` and halts in 1 step!
+          by_cases hblr : ∃ rn, inst = .blr rn
+          · rcases hblr with ⟨rn, hinst_eq⟩
+            subst hinst_eq
+            simp only [isForbiddenInstAt, Bool.not_eq_false', Bool.and_eq_true, beq_iff_eq] at hforb
+            rcases hforb with ⟨hrn_eq, hhc_at_i⟩
+            subst hrn_eq
+            obtain ⟨slot, hslot_eq⟩ := hhcReady hhc_at_i
+            let s1 : ArmState := { writeGpr s LR_REG (s.pc + 4#64) with
+              pc := readGpr s HOSTCALL_SCRATCH_REG, btiActive := true }
+            have hstep1 : stepVeriArch hostcalls s = some s1 := by
+              simp only [stepVeriArch, htr, hfetch, hdec, execInst, hbti, Bool.false_eq_true, ↓reduceIte, s1]
+            refine ⟨1, s1, by omega, by rw [stepsVeriArch_succ, hstep1]; rfl, ?_⟩
+            unfold stepVeriArch
+            have ht1 : s1.trapped = none := by simp [s1, writeGpr_trap_eq, htr]
+            have hnone : s1.code s1.pc = none := by
+              change (writeGpr s LR_REG (s.pc + 4#64)).code (readGpr s HOSTCALL_SCRATCH_REG) = none
+              rw [writeGpr_code_eq, hcode, hslot_eq]
+              cases hq : loadCode basePc words (hostcalls slot) with
+              | none => rfl
+              | some w =>
+                obtain ⟨j, hj, hjeq, _⟩ := loadCode_go_idx_of_some basePc words _ w hq
+                exact absurd hjeq (hhostcallOut slot j hj)
+            simp [ht1, hnone]
+          · have hnotLr : LR_REG ∉ writtenGprs inst := by
+              intro hmem
+              have hany : (writtenGprs inst).any isPinnedAbiReg = true :=
+                List.any_eq_true.mpr ⟨LR_REG, hmem, isPinnedAbiReg_true.2.2.2.2⟩
+              obtain ⟨_, _, w1, _, _, _, hw1, hd1⟩ := isVerifiedHostcallBlrAt_elim words i (hpin hany)
+              rw [List.getElem?_eq_getElem hi, Option.some.injEq] at hw1
+              rw [← hw1, hdec, Option.some.injEq] at hd1
+              exact hblr ⟨HOSTCALL_SCRATCH_REG, hd1⟩
+            -- Case 2b: Hostcall table load `ldr x16, [x23, #imm12]`
+            by_cases hhcLoad : isHostcallLoadInst inst = true
+            · cases inst with
+              | ldrImm64 rt rn imm12 =>
+                simp only [isHostcallLoadInst, Bool.and_eq_true, beq_iff_eq] at hhcLoad
+                rcases hhcLoad with ⟨hrt, hrn⟩
+                subst hrt; subst hrn
+                let s1 : ArmState := { writeGpr s HOSTCALL_SCRATCH_REG (hostcalls imm12) with
+                  pc := basePc + BitVec.ofNat 64 (4 * (i + 1)) }
+                have hstep1 : stepVeriArch hostcalls s = some s1 := by
+                  have hpc1 : s.pc + 4#64 = basePc + BitVec.ofNat 64 (4 * (i + 1)) := by rw [hpc, pc_step_next]
+                  simp only [stepVeriArch, htr, hfetch, hdec, hbti, Bool.false_eq_true, ↓reduceIte,
+                    beq_self_eq_true, Bool.and_self, hpc1, s1]
+                have hc1 : s1.code = loadCode basePc words := by simp [s1, writeGpr_code_eq, hcode]
+                have hlr1 : readGpr s1 LR_REG = hostRetPc := by
+                  change readGpr (writeGpr s HOSTCALL_SCRATCH_REG (hostcalls imm12)) LR_REG = hostRetPc
+                  rw [readGpr_writeGpr_other _ _ _ _ (by decide), hlr]
+                have hfuel1 : readGpr s1 FUEL_REG = readGpr s FUEL_REG := by
+                  change readGpr (writeGpr s HOSTCALL_SCRATCH_REG (hostcalls imm12)) FUEL_REG = readGpr s FUEL_REG
+                  exact readGpr_writeGpr_other _ _ _ _ (by decide)
+                have hnn1 : 0 ≤ (readGpr s1 FUEL_REG).toInt := hfuel1 ▸ hnn
+                have hfb1 : isFuelBranch words (i + 1) = false := not_fuelBranch_succ_of_not_start words i hstartF
+                have hbon_drop : termBonus words (i + 1) ≤ termBonus words i := by
+                  by_cases hfbi : isFuelBranch words i = true
+                  · unfold termBonus; simp [hfbi, hfb1]; split <;> omega
+                  · have hbb1 := not_backBranch_succ_of_not_fuelBranch words policy hv i (Bool.eq_false_iff.mpr hfbi)
+                    simp [termBonus, hfb1, hbb1]
+                have hdrop : termPotential words (readGpr s1 FUEL_REG).toInt.toNat (i + 1) ≤ b := by
+                  rw [hfuel1]; unfold termPotential at hpot ⊢; omega
+                have hhc1 : isVerifiedHostcallBlrAt words (i + 1) = true →
+                    ∃ slot : BitVec 12, readGpr s1 HOSTCALL_SCRATCH_REG = hostcalls slot := by
+                  intro _
+                  refine ⟨imm12, ?_⟩
+                  change readGpr (writeGpr s HOSTCALL_SCRATCH_REG (hostcalls imm12)) HOSTCALL_SCRATCH_REG = hostcalls imm12
+                  exact readGpr_writeGpr_same _ _ _ pinned_regs_ne_xzr.2.2.2.2.2.2
+                exact finish_at s1 (i + 1) hstep1 hc1 hlr1 rfl hnn1 hhc1 (fun _ => hdrop) (by omega)
+              | _ => simp [isHostcallLoadInst] at hhcLoad
+            · -- Case 2c: All other architectural instructions (delegates directly to `execInst`)
+              have hnotHcLdrInst : ∀ imm12, inst ≠ .ldrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12 := by
+                intro imm12 heq; subst heq; simp [isHostcallLoadInst] at hhcLoad
+              have hstep_eq : stepVeriArch hostcalls s = execInst inst s := by
+                unfold stepVeriArch
+                simp only [htr, hfetch, hdec, hbti, Bool.false_eq_true, ↓reduceIte]
+                cases inst with
+                | ldrImm64 rt rn imm12 =>
+                  have hcond : (rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG) = false :=
+                    Bool.eq_false_iff.mpr hhcLoad
+                  simp [hcond]
+                | _ => rfl
+              cases hexec : execInst inst s with
+              | none =>
+                exact ⟨0, s, Nat.zero_le _, rfl, by rw [hstep_eq, hexec]⟩
+              | some s1 =>
+                have hstep1 : stepVeriArch hostcalls s = some s1 := hstep_eq.trans hexec
+                have hc1 : s1.code = loadCode basePc words := (execInst_preserves_code inst s s1 hexec).trans hcode
+                have hlr1 : readGpr s1 LR_REG = hostRetPc :=
+                  (execInst_preserves_unwritten_gpr inst s s1 LR_REG pinned_regs_ne_xzr.2.2.2.2.1 hnotLr hexec).trans hlr
+                have hfuel1 : readGpr s1 FUEL_REG = readGpr s FUEL_REG :=
+                  execInst_preserves_unwritten_gpr inst s s1 FUEL_REG pinned_regs_ne_xzr.2.2.2.2.2.1 hnotFuel hexec
+                have hnn1 : 0 ≤ (readGpr s1 FUEL_REG).toInt := hfuel1 ▸ hnn
+                -- Helper for a taken branch to `tgt` (guaranteed NOT guard interior!)
+                have finish_branch : ∀ (d : Int), branchDelta inst = some d →
+                    s1.pc = basePc + BitVec.ofNat 64 (4 * ((i : Int) + d).toNat) →
+                    ∃ steps sEnd, steps ≤ b + 1 + 2 ∧ stepsVeriArch hostcalls steps s = some sEnd ∧ stepVeriArch hostcalls sEnd = none := by
+                  intro d hbd hpcT
+                  have hbrD := hbr d hbd
+                  have hbonT : termBonus words ((i : Int) + d).toNat = 0 :=
+                    termBonus_zero_of_not_interior words _ hbrD.2.2.1
+                  have hhcT : isVerifiedHostcallBlrAt words ((i : Int) + d).toNat = true →
+                      ∃ slot : BitVec 12, readGpr s1 HOSTCALL_SCRATCH_REG = hostcalls slot := by
+                    intro hhc'
+                    have hgi := hbrD.2.2.1
+                    simp only [isGuardInterior, Bool.or_eq_false_iff] at hgi
+                    rw [hgi.1.1.1.1.2] at hhc'; cases hhc'
+                  have hdrop : termPotential words (readGpr s1 FUEL_REG).toInt.toNat ((i : Int) + d).toNat ≤ b := by
+                    rw [hfuel1]
+                    unfold termPotential at hpot ⊢
+                    rw [hbonT]
+                    by_cases hback : d ≤ 0
+                    · have hbb_i : isBackwardBranchAt words i = true := by
+                        simp [isBackwardBranchAt, List.getElem?_eq_getElem hi, hdec, hbd, hback]
+                      have hbon_i : words.length ≤ termBonus words i := by
+                        unfold termBonus; rw [hbb_i]; split <;> simp
+                      omega
+                    · omega
+                  exact finish_at s1 ((i : Int) + d).toNat hstep1 hc1 hlr1 hpcT hnn1 hhcT (fun _ => hdrop) (by omega)
+                -- Helper for a fallthrough step to `i + 1`
+                have finish_fall : s1.pc = basePc + BitVec.ofNat 64 (4 * (i + 1)) →
+                    ∃ steps sEnd, steps ≤ b + 1 + 2 ∧ stepsVeriArch hostcalls steps s = some sEnd ∧ stepVeriArch hostcalls sEnd = none := by
+                  intro hpcF
+                  have hfb1 : isFuelBranch words (i + 1) = false := not_fuelBranch_succ_of_not_start words i hstartF
+                  have hbon_drop : termBonus words (i + 1) ≤ termBonus words i := by
+                    by_cases hfbi : isFuelBranch words i = true
+                    · unfold termBonus; simp [hfbi, hfb1]; split <;> omega
+                    · have hbb1 := not_backBranch_succ_of_not_fuelBranch words policy hv i (Bool.eq_false_iff.mpr hfbi)
+                      simp [termBonus, hfb1, hbb1]
+                  have hdrop : termPotential words (readGpr s1 FUEL_REG).toInt.toNat (i + 1) ≤ b := by
+                    rw [hfuel1]
+                    unfold termPotential at hpot ⊢
+                    omega
+                  have hhc1 : isVerifiedHostcallBlrAt words (i + 1) = true →
+                      ∃ slot : BitVec 12, readGpr s1 HOSTCALL_SCRATCH_REG = hostcalls slot := by
+                    intro h; rw [hnotHcBlrSucc hnotHcLdrInst] at h; cases h
+                  exact finish_at s1 (i + 1) hstep1 hc1 hlr1 hpcF hnn1 hhc1 (fun _ => hdrop) (by omega)
+                -- Now dispatch `inst`!
+                cases inst with
+                | b imm26 =>
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  exact finish_branch imm26.toInt rfl (by rw [hpc]; exact pc_branch_off26 basePc i imm26 (hbr imm26.toInt rfl).1)
+                | bCond c imm19 =>
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  by_cases htk : c.eval s.nzcv = true
+                  · exact finish_branch imm19.toInt rfl
+                      (by simp only [htk, ↓reduceIte]; rw [hpc]; exact pc_branch_off19 basePc i imm19 (hbr imm19.toInt rfl).1)
+                  · exact finish_fall (by simp only [Bool.eq_false_iff.mpr htk, Bool.false_eq_true, ↓reduceIte]; rw [hpc, pc_step_next])
+                | cbz rt imm19 =>
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  by_cases htk : (readGpr s rt == 0#64) = true
+                  · exact finish_branch imm19.toInt rfl
+                      (by simp only [htk, ↓reduceIte]; rw [hpc]; exact pc_branch_off19 basePc i imm19 (hbr imm19.toInt rfl).1)
+                  · exact finish_fall (by simp only [Bool.eq_false_iff.mpr htk, Bool.false_eq_true, ↓reduceIte]; rw [hpc, pc_step_next])
+                | cbnz rt imm19 =>
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  by_cases htk : (readGpr s rt != 0#64) = true
+                  · exact finish_branch imm19.toInt rfl
+                      (by simp only [htk, ↓reduceIte]; rw [hpc]; exact pc_branch_off19 basePc i imm19 (hbr imm19.toInt rfl).1)
+                  · exact finish_fall (by simp only [Bool.eq_false_iff.mpr htk, Bool.false_eq_true, ↓reduceIte]; rw [hpc, pc_step_next])
+                | bl _ => simp [isForbiddenInstAt] at hforb
+                | br _ => simp [isForbiddenInstAt] at hforb
+                | blr rn => exact absurd ⟨rn, rfl⟩ hblr
+                | ret rn =>
+                  have hrn_lr : rn = LR_REG := by
+                    simp only [isForbiddenInstAt, bne_eq_false_iff_eq] at hforb; exact hforb
+                  subst hrn_lr
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  refine ⟨1, { s with pc := readGpr s LR_REG }, by omega, by simp [stepsVeriArch, hstep1, hbti], ?_⟩
+                  unfold stepVeriArch
+                  have hnone : s.code (readGpr s LR_REG) = none := by
+                    rw [hcode, hlr]
+                    cases hq : loadCode basePc words hostRetPc with
+                    | none => rfl
+                    | some w =>
+                      obtain ⟨j, hj, hjeq, _⟩ := loadCode_go_idx_of_some basePc words _ w hq
+                      exact absurd hjeq (hretOut j hj)
+                  simp [htr, hnone]
+                | brk imm16 =>
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  exact ⟨1, { s with trapped := some imm16 }, by omega, by simp [stepsVeriArch, hstep1, hbti],
+                    by simp [stepVeriArch]⟩
+                | _ =>
+                  simp only [execInst, hbti, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hexec
+                  subst hexec
+                  exact finish_fall (by rw [hpc, pc_step_next])
 
 /--
 Zero-TCB Guaranteed Termination (`verifyAarch64Blob_terminates`):
 For ANY raw `words : List (BitVec 32)` accepted by `verifyAarch64Blob words policy = true`,
-starting at entry `basePc` with non-negative signed fuel `F₀ = (readGpr s0 X27).toInt.toNat`
-and host return address `LR = hostRetPc` outside `words`, architectural execution MUST halt
-(via `RET` to host, `BRK` trap, or exiting `words`) in at most
+starting at entry `basePc` with non-negative signed fuel `F₀ = (readGpr s0 X27).toInt.toNat`,
+host return address `LR = hostRetPc` outside `words`, and read-only hostcall table `hostcalls`
+whose entries lie outside `words`, architectural execution MUST halt (via `RET` to host,
+verified `x23` hostcall `BLR x16`, `BRK` trap, or exiting `words`) in at most
 `F₀ * (words.length + 2) + words.length + 2` steps — ZERO infinite loops on bare AArch64!
 -/
 theorem verifyAarch64Blob_terminates
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
     (basePc hostRetPc : BitVec 64)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (s0 : ArmState)
     (hcode0 : s0.code = loadCode basePc words)
@@ -2133,8 +2579,8 @@ theorem verifyAarch64Blob_terminates
     (hfuel0 : 0 ≤ (readGpr s0 FUEL_REG).toInt) :
     ∃ steps sEnd,
       steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
-      stepsArch steps s0 = some sEnd ∧
-      stepArch sEnd = none := by
+      stepsVeriArch hostcalls steps s0 = some sEnd ∧
+      stepVeriArch hostcalls sEnd = none := by
   have hpos : 0 < words.length := by
     simp only [verifyAarch64Blob, Bool.and_eq_true, decide_eq_true_eq] at hv
     exact hv.1.1.1
@@ -2157,9 +2603,12 @@ theorem verifyAarch64Blob_terminates
   have hpot0 : termPotential words (readGpr s0 FUEL_REG).toInt.toNat 0 ≤
       (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length := by
     unfold termPotential; rw [hbon0]; omega
-  exact verified_terminates_aux words policy basePc hostRetPc hretOut hv
+  have hhc0 : isVerifiedHostcallBlrAt words 0 = true →
+      ∃ slot : BitVec 12, readGpr s0 HOSTCALL_SCRATCH_REG = hostcalls slot := by
+    intro h; simp [isVerifiedHostcallBlrAt] at h
+  exact verified_terminates_aux words policy hostcalls basePc hostRetPc hretOut hhostcallOut hv
     ((readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length)
-    s0 0 hpos hcode0 hlr0 (by simpa using hpc0) hfuel0 hpot0
+    s0 0 hpos hcode0 hlr0 (by simpa using hpc0) hfuel0 hhc0 hpot0
 
 /-! ### Master Zero-TCB Soundness Theorem (`verifyAarch64Blob_sound`) -/
 
@@ -2167,27 +2616,32 @@ theorem verifyAarch64Blob_terminates
 **Master Zero-TCB Soundness Theorem (`verifyAarch64Blob_sound`)**:
 If `verifyAarch64Blob words policy = true`, then **regardless of how `words` were compiled**
 (zero trust in the 200K-line compiler!):
-- **(a) No forbidden instructions:** No `SVC` syscalls, no `MRS` raw timers (`CNTVCT_EL0`),
-  no unknown opcodes, no unguarded `BR`/`BLR`/`BL`, and no non-`LR` `RET` gadgets can ever execute.
-- **(b) Entry hardening:** Under `.slh`/`.strict`, word 0 is `BTI c`; under `.strict`, word 1 is `MSR SSBS, #0`.
-- **(c) Architectural & Spectre v1 Speculative Slice Isolation:** Under ANY adversarial branch-misprediction
-  schedule `mispredicts : List Bool`, every tenant load/store stays strictly inside `[x26, x26 + 2^k)`,
-  and pinned registers (`x26, x25, x24, x30`) remain unmodified.
-- **(d) Guaranteed Termination:** Architectural execution halts in at most
+- **(a) Entry hardening:** Under `.slh`/`.strict`, word 0 is `BTI c`; under `.strict`, word 1 is `MSR SSBS, #0`.
+- **(b) Zero forbidden instructions, verified `x23` hostcall dispatch & Spectre v1 speculative slice isolation:**
+  Under ANY adversarial branch-misprediction schedule `mispredicts : List Bool`:
+  - ZERO `SVC` syscalls, ZERO `MRS` raw timers (`CNTVCT_EL0`), ZERO unknown opcodes, ZERO `BR`/`BL`/non-`LR` `RET`,
+    and every `BLR` is a verified `x23` hostcall trampoline (`ldr x16, [x23, #imm]; blr x16`) targeting
+    strictly `hostcalls slot`,
+  - EVERY tenant load/store stays strictly inside `[x26, x26 + 2^k)`,
+  - Pinned registers (`x23, x26, x25, x24`) remain unmodified (and `x30` equals `hostRetPc` inside tenant code).
+- **(c) Guaranteed Termination:** Architectural execution halts in at most
   `F₀ * (words.length + 2) + words.length + 2` steps — zero infinite loops on bare AArch64!
 -/
 theorem verifyAarch64Blob_sound
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
-    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
+    (basePc hostRetPc hostcallBase base mask len : BitVec 64) (k : Nat)
     (hk : k < 64)
     (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
     (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
     (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (s0 : ArmState)
     (hcode0 : s0.code = loadCode basePc words)
     (hpc0 : s0.pc = basePc)
+    (hhcBase0 : readGpr s0 HOSTCALL_TABLE_REG = hostcallBase)
     (hbase0 : readGpr s0 SLICE_BASE_REG = base)
     (hmask0 : readGpr s0 SLICE_MASK_REG = mask)
     (hlen0 : readGpr s0 SLICE_LEN_REG = len)
@@ -2197,31 +2651,35 @@ theorem verifyAarch64Blob_sound
     ((policy = .slh → ∃ w0, words[0]? = some w0 ∧ decode w0 = some .btiC) ∧
      (policy = .strict → ∃ w0 w1, words[0]? = some w0 ∧ words[1]? = some w1 ∧
        decode w0 = some .btiC ∧ decode w1 = some (.msrSsbs false))) ∧
-    -- (b) Architectural & speculative slice isolation + zero forbidden instructions
+    -- (b) Architectural & speculative slice isolation + zero forbidden instructions + verified x23 hostcalls
     (∀ (mispredicts : List Bool) (stEnd : VeriSpecState),
-      stepsVeriSpec mispredicts ⟨s0, false, false, [], []⟩ = some stEnd →
+      stepsVeriSpec hostcalls mispredicts ⟨s0, false, false, [], [], []⟩ = some stEnd →
         (∀ w, w ∈ stEnd.execWords →
           isSvcWord w = false ∧ isMrsWord w = false ∧
-          ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+          ∃ inst, decode w = some inst ∧
+            (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
         (∀ addr, addr ∈ stEnd.memTrace →
           base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+        (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
+        readGpr stEnd.arch HOSTCALL_TABLE_REG = hostcallBase ∧
         readGpr stEnd.arch SLICE_BASE_REG = base ∧
         readGpr stEnd.arch SLICE_MASK_REG = mask ∧
         readGpr stEnd.arch SLICE_LEN_REG = len ∧
-        readGpr stEnd.arch LR_REG = hostRetPc) ∧
+        (readGpr stEnd.arch LR_REG = hostRetPc ∨ stEnd.arch.code stEnd.arch.pc = none)) ∧
     -- (c) Guaranteed termination in bounded steps (zero infinite loops)
     (∃ steps sEnd,
       steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
-      stepsArch steps s0 = some sEnd ∧
-      stepArch sEnd = none) :=
+      stepsVeriArch hostcalls steps s0 = some sEnd ∧
+      stepVeriArch hostcalls sEnd = none) :=
   ⟨verifyAarch64Blob_entry_hardening words policy hv,
    fun ms stEnd hrun =>
-     verifyAarch64Blob_speculative_slice_isolation words policy basePc hostRetPc base mask len k
-       hk hmask hbound hlen_pos hlen_le hretOut hv
-       ⟨s0, false, false, [], []⟩ hcode0 hpc0 hbase0 hmask0 hlen0 hlr0 rfl rfl ms stEnd hrun,
-   verifyAarch64Blob_terminates words policy basePc hostRetPc hretOut hv s0 hcode0 hpc0 hlr0 hfuel0⟩
+     verifyAarch64Blob_speculative_slice_isolation words policy hostcalls basePc hostRetPc hostcallBase
+       base mask len k hk hmask hbound hlen_pos hlen_le hretOut hhostcallOut hv
+       ⟨s0, false, false, [], [], []⟩ hcode0 hpc0 hhcBase0 hbase0 hmask0 hlen0 hlr0 rfl rfl rfl ms stEnd hrun,
+   verifyAarch64Blob_terminates words policy hostcalls basePc hostRetPc hretOut hhostcallOut hv
+     s0 hcode0 hpc0 hlr0 hfuel0⟩
 
-/-! ### Concrete Positive Witness & Planted-Bug Negative Controls -/
+/-! ### Concrete Positive Witnesses & Planted-Bug Negative Controls -/
 
 /--
 Complete 14-word strict-hardened tenant loop (real raw emitted `BitVec 32` AArch64 words!):
@@ -2256,9 +2714,33 @@ def tenantVerifiedLoop : List (BitVec 32) :=
   , encRet
   , encBrk 0x0BAD#16 ]
 
+/--
+Complete 7-word strict-hardened tenant blob with a verified `x23` hostcall trampoline:
+- `0`: `bti c`                        (`0xD503_245F`)
+- `1`: `msr ssbs, #0`                 (`0xD503_403F`)
+- `2`: `sb`                           (`0xD503_30FF`)
+- `3`: `ldr x16, [x23, #8]`           (slot 1 of immutable hostcall table `x23`)
+- `4`: `blr x16`                      (verified indirect hostcall trampoline!)
+- `5`: `msr ssbs, #1`                 (`0xD503_413F`)
+- `6`: `ret`                          (return to host `x30`)
+-/
+def tenantVerifiedHostcall : List (BitVec 32) :=
+  [ encBtiC
+  , encMsrSsbs false
+  , encSb
+  , encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 1#12
+  , encBlr HOSTCALL_SCRATCH_REG
+  , encMsrSsbs true
+  , encRet ]
+
 /-- Non-vacuity positive witness: `tenantVerifiedLoop` passes `verifyAarch64Blob _ .strict = true`. -/
 theorem verifyAarch64Blob_witness_accepts :
     verifyAarch64Blob tenantVerifiedLoop .strict = true := by
+  decide
+
+/-- Positive witness: `tenantVerifiedHostcall` passes `verifyAarch64Blob _ .strict = true`. -/
+theorem verifyAarch64Blob_hostcall_trampoline_accepts :
+    verifyAarch64Blob tenantVerifiedHostcall .strict = true := by
   decide
 
 /--
@@ -2267,25 +2749,35 @@ Planted-bug negative controls: proves `verifyAarch64Blob` rejects:
 2. `MRS x0, CNTVCT_EL0` (`0xD53B_E040`) raw hardware timer,
 3. Raw unguarded indirect branch `BR x0`,
 4. Unguarded tenant slice load `LDR x0, [x26, x1]`,
-5. Unmetered infinite loop `B .` (`imm26 = 0`).
+5. Unmetered infinite loop `B .` (`imm26 = 0`),
+6. Unguarded `BLR x16` (missing preceding `ldr x16, [x23, #imm]`),
+7. Wrong-register `BLR x0` even after `ldr x16, [x23, #0]`,
+8. Wrong-base `ldr x16, [x0, #0]; blr x16`,
+9. Guard-bypass branch jumping directly onto `blr x16` (`b +2`),
+10. Clobbering pinned hostcall table base `x23` (`add x23, x23, #8`).
 -/
 theorem verifyAarch64Blob_witness_rejects_planted_bugs :
     verifyAarch64Blob [0xD4000001#32] .basic = false ∧
     verifyAarch64Blob [0xD53BE040#32] .basic = false ∧
     verifyAarch64Blob [encBr 0#5] .basic = false ∧
     verifyAarch64Blob [encLdrReg64 0#5 SLICE_BASE_REG 1#5] .basic = false ∧
-    verifyAarch64Blob [encB 0#26] .basic = false := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    verifyAarch64Blob [encB 0#26] .basic = false ∧
+    verifyAarch64Blob [encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
+    verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr 0#5] .basic = false ∧
+    verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG 0#5 0#12, encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
+    verifyAarch64Blob [encB 2#26, encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
+    verifyAarch64Blob [encAddImm HOSTCALL_TABLE_REG HOSTCALL_TABLE_REG 8#12 false] .basic = false := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact verifyAarch64Blob_rejects_svc [0xD4000001#32] .basic 0 (by decide) (by decide)
   · exact verifyAarch64Blob_rejects_mrs [0xD53BE040#32] .basic 0 (by decide) (by decide)
   · exact verifyAarch64Blob_rejects_unguarded_indirect [encBr 0#5] .basic 0 (by decide) (.br 0#5)
       (decode_encBr 0#5) rfl
-  · simp [verifyAarch64Blob, checkAllIndices, checkInstAt, decode_encLdrReg64,
-      isVerifiedTenantMemAt, isMaskGuardedAt, isSlhGuardedAt, tenantMemOffReg,
-      isSvcWord, isMrsWord, isForbiddenInst, isStackOnlyMem, writtenGprs, isPinnedAbiReg]
-  · simp [verifyAarch64Blob, checkAllIndices, checkInstAt, decode_encB,
-      isSvcWord, isMrsWord, isForbiddenInst, isStackOnlyMem, writtenGprs,
-      isVerifiedTenantMemAt, tenantMemOffReg, branchDelta, isGuardInterior,
-      isBackwardBranchAt, isFuelCheckStart]
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
 
 end BlazeAarch64

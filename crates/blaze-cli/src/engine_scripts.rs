@@ -375,8 +375,6 @@ impl<'s> ScriptQueue<'s> {
         store: &mut dyn crate::store::Store<'_>,
         graph_key: Option<Key>,
         handles: &Handles<'s, 'f>,
-        stage_unsafe_scripts: crate::native_module_compile::UnsafeScriptCompilePolicy<'s>,
-        stage_policy_loaded: bool,
     ) -> Result<Option<crate::native_module_compile::CompileInputs<'s>>, CliError>
     where
         'f: 's,
@@ -406,11 +404,6 @@ impl<'s> ScriptQueue<'s> {
                 members.push((entry.id, work::held_str(entry.dir.as_str(), self.jobs), entry.kind));
             }
         }
-        let unsafe_scripts = if stage_policy_loaded {
-            stage_unsafe_scripts
-        } else {
-            load_manifest_unsafe_scripts_from_root(root, self.jobs)
-        };
         let built = crate::native_module_compile::CompileInputs {
             graph: sections.graph,
             lock: side.lock.text,
@@ -420,7 +413,6 @@ impl<'s> ScriptQueue<'s> {
             clock: &handles.env.clock,
             heap: handles.env.heap,
             probes: Some(handles.probes),
-            unsafe_scripts,
         };
         self.compile_inputs = Some(built);
         Ok(self.compile_inputs)
@@ -599,11 +591,6 @@ pub(crate) struct ScriptsStage<'f> {
     reran: u32,
     /// Of those, each whose record came out the bytes its stored row held, with what woke it.
     identical: Vec<IdenticalRun, &'f Frame>,
-    /// Resolved workspace manifest + CLI unsafe-script allowlist policy for Rule-21 `MacroModule`
-    /// keying and on-demand native self-compilation (Rules 21, 73, 74).
-    unsafe_scripts: crate::native_module_compile::UnsafeScriptCompilePolicy<'f>,
-    /// Whether `unsafe_scripts` has already been populated by the command or loaded from root.
-    unsafe_scripts_loaded: bool,
 }
 
 /// The note of a run whose outputs this command used and did not keep (rule 19: what, why).
@@ -1121,91 +1108,6 @@ pub(crate) fn script_module_task_source(
     }
 }
 
-/// [`script_module_task_source`] plus the resolved per-unit `allowlisted` safety bit (rule 21):
-/// toggling a package's allowlist entry invalidates ONLY that unit's `MacroModule` task, while
-/// ignoring free-form `reason` prose.
-pub(crate) fn script_module_task_source_with_policy(
-    closure_source: ContentId,
-    subject: ContentId,
-    script_module_probes: &[(ContentId, PlannedProbe)],
-    allowlisted: bool,
-) -> ContentId {
-    let base = script_module_task_source(closure_source, subject, script_module_probes);
-    crate::script_modules::part_source_with_safety_policy(base, subject, allowlisted)
-}
-
-/// Freezes `[workspace.metadata.blaze.unsafe-scripts]` (from `manifest`), repeatable CLI
-/// `--allow-unsafe-script=<pkg[@ver]>` arguments, and global `--allow-unsafe` into a `Copy + Send
-/// + Sync` [`crate::native_module_compile::UnsafeScriptCompilePolicy`] backed by `frame`.
-pub(crate) fn resolve_unsafe_script_policy<'f>(
-    manifest: Option<&blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist<'_>>,
-    cli_entries: &[&str],
-    allow_all_unsafe: bool,
-    frame: &'f Frame,
-) -> Result<crate::native_module_compile::UnsafeScriptCompilePolicy<'f>, CliError> {
-    let cap = manifest.map_or(0, |m| m.len()) + cli_entries.len();
-    let mut entries = Vec::with_capacity_in(cap, frame);
-    if let Some(allowlist) = manifest {
-        for entry in allowlist.entries.iter() {
-            entries.push(crate::native_module_compile::ResolvedAllowlistEntry {
-                package: work::held_str(entry.package.as_str(), frame),
-                version: entry.version.as_ref().map(|v| work::held_str(v.as_str(), frame)),
-                kind: entry.kind,
-                source: blaze_build_script::safety::AllowlistSource::Manifest,
-                reason: Some(work::held_str(entry.reason.as_str(), frame)),
-            });
-        }
-    }
-    for &raw in cli_entries {
-        let (pkg, ver) = crate::grant_spec::parse_unsafe_script_entry(raw).map_err(CliError::GrantSpec)?;
-        entries.push(crate::native_module_compile::ResolvedAllowlistEntry {
-            package: work::held_str(pkg, frame),
-            version: ver.map(|v| work::held_str(v, frame)),
-            kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind::Both,
-            source: blaze_build_script::safety::AllowlistSource::CliFlag,
-            reason: None,
-        });
-    }
-    Ok(crate::native_module_compile::UnsafeScriptCompilePolicy {
-        entries: entries.into_bump_slice(),
-        allow_all_unsafe,
-    })
-}
-
-/// Loads `[workspace.metadata.blaze.unsafe-scripts]` directly from `<root>/Cargo.toml` into
-/// `frame` when the caller has not already supplied a pre-resolved policy. Fails closed (empty
-/// allowlist) when the file is absent or malformed (rule 3).
-fn load_manifest_unsafe_scripts_from_root<'f>(
-    root: &blaze_proc_macro::script_sandbox::RealRoot,
-    frame: &'f Frame,
-) -> crate::native_module_compile::UnsafeScriptCompilePolicy<'f> {
-    let Ok(manifest_text) = std::fs::read_to_string(root.path().join("Cargo.toml")) else {
-        return crate::native_module_compile::UnsafeScriptCompilePolicy::default();
-    };
-    let scratch = match Frame::new(bstd::mem::Tag::Other) {
-        Ok(f) => f,
-        Err(_) => return crate::native_module_compile::UnsafeScriptCompilePolicy::default(),
-    };
-    let erased = blaze_own::Erased::new(&scratch);
-    let Ok(allowlist) = crate::units::read_unsafe_scripts_manifest(&manifest_text, erased.handle()) else {
-        return crate::native_module_compile::UnsafeScriptCompilePolicy::default();
-    };
-    let mut entries = Vec::with_capacity_in(allowlist.len(), frame);
-    for entry in allowlist.entries.iter() {
-        entries.push(crate::native_module_compile::ResolvedAllowlistEntry {
-            package: work::held_str(entry.package.as_str(), frame),
-            version: entry.version.as_ref().map(|v| work::held_str(v.as_str(), frame)),
-            kind: entry.kind,
-            source: blaze_build_script::safety::AllowlistSource::Manifest,
-            reason: Some(work::held_str(entry.reason.as_str(), frame)),
-        });
-    }
-    crate::native_module_compile::UnsafeScriptCompilePolicy {
-        entries: entries.into_bump_slice(),
-        allow_all_unsafe: false,
-    }
-}
-
 impl<'f> ScriptsStage<'f> {
     pub(crate) fn in_plan(&self) -> bool { !self.runs.is_empty() }
     pub(crate) fn has_runner(&self) -> bool {
@@ -1242,17 +1144,7 @@ impl<'f> ScriptsStage<'f> {
             unkept: Vec::new_in(frame),
             reran: 0,
             identical: Vec::new_in(frame),
-            unsafe_scripts: crate::native_module_compile::UnsafeScriptCompilePolicy::default(),
-            unsafe_scripts_loaded: false,
         }
-    }
-
-    /// Sets the command's resolved workspace manifest + CLI unsafe-script allowlist policy for
-    /// Rule-21 `MacroModule` keying and on-demand native self-compilation.
-    #[allow(dead_code, reason = "called by engine_check.rs integrator wiring for --allow-unsafe-script")]
-    pub(crate) fn set_unsafe_scripts(&mut self, policy: crate::native_module_compile::UnsafeScriptCompilePolicy<'f>) {
-        self.unsafe_scripts = policy;
-        self.unsafe_scripts_loaded = true;
     }
 
     /// The `Given` cells planned this request whose answer moved since the stored answer read
@@ -1468,30 +1360,8 @@ impl<'f> ScriptsStage<'f> {
             }
             (allowed_scripts, allowed_script_modules, allowed_macro_modules)
         });
-        if !self.unsafe_scripts_loaded {
-            if let crate::engine_script_reads::Served::Root(root) = env.served {
-                self.unsafe_scripts = load_manifest_unsafe_scripts_from_root(root, frame);
-            }
-            self.unsafe_scripts_loaded = true;
-        }
         // Wave 0: the proc-macro crates' lookups (they read the graph) and the build scripts'
         // (they read nothing: their source holds the module store's listing).
-        let proc_macro_allowlist = |subject: ContentId| -> bool {
-            use blaze_world::crate_list::CrateGraph as _;
-            let list = names.list();
-            for at in 0..list.len() {
-                if list.proc_macro(at)
-                    && crate::macros::subject_of(list.package(at), list.version(at)) == subject
-                {
-                    return self.unsafe_scripts.allows_unit(
-                        list.package(at),
-                        list.version(at),
-                        blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
-                    );
-                }
-            }
-            false
-        };
         for part in record.parts.iter() {
             if let (Kind::MacroModule, Locate::Source(source)) = (part.name.kind, part.locate) {
                 if let Some((_, _, allowed_macros)) = &scoped_sets
@@ -1499,13 +1369,11 @@ impl<'f> ScriptsStage<'f> {
                 {
                     continue;
                 }
-                let allowlisted = proc_macro_allowlist(part.name.subject);
-                let source = crate::macros::part_source_with_safety_policy(source, part.name.subject, allowlisted);
                 planned.push(Planned { name: part.name, phase: Phase::new(Stage::Scripts, 0), source, file: part.name });
                 self.reads.push((part.name, reads_only(&[unit_graph])));
             }
         }
-        for (subject, package, version) in names.script_module_packages() {
+        for (subject, _, _) in names.script_module_packages() {
             if let Some((_, allowed_modules, _)) = &scoped_sets
                 && !allowed_modules.contains(&subject)
             {
@@ -1513,16 +1381,10 @@ impl<'f> ScriptsStage<'f> {
             }
             let name = crate::script_modules::name(subject);
             let closure_source = names.script_module_source(graph.source, subject).map_err(EngineCheckError::ScriptClosure)?;
-            let allowlisted = self.unsafe_scripts.allows_unit(
-                package,
-                version,
-                blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
-            );
-            let source = script_module_task_source_with_policy(
+            let source = script_module_task_source(
                 closure_source,
                 subject,
                 self.planned_script_probes.as_slice(),
-                allowlisted,
             );
             planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 0), source, file: name });
             self.reads.push((name, reads_only(&[])));
@@ -1935,7 +1797,36 @@ impl<'f> ScriptsStage<'f> {
         } else {
             let task = &task;
             let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
-            let Completed { drive, made, owed, worker } = done;
+            let Completed { drive, mut made, mut owed, mut worker } = done;
+            // Codex #4730283376: revalidate the pinned Linux host sysroot on the coordinator
+            // right before filing and publishing a `Kind::Script` record so a sysroot mutation
+            // between worker completion and coordinator publication can never publish stale outputs
+            // under the earlier SDK key (Rule 21, Rule 25).
+            if name.kind == Kind::Script
+                && made.is_ok()
+                && let Some(Ok(scripts)) = &self.scripts
+                && let Err(why) = scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc())
+            {
+                let text = blaze_text::text_in(frame, |out| {
+                    use blaze_text::PutDisplay as _;
+                    out.put_display(&why)
+                });
+                let words = work::held_str(text.as_str(), frame);
+                made = Err(Failure {
+                    failure: TaskFailure {
+                        name,
+                        why: Why::Refused {
+                            what: "the Linux host sysroot changed before publishing build-script outputs",
+                            rule: crate::scripts::RULE,
+                        },
+                    },
+                    words: Some(words),
+                });
+                owed = true;
+                self.holes.0 += 1;
+                self.holes.1.get_or_insert_with(|| words.into());
+                worker = None;
+            }
             let used_unkept = worker.as_ref().is_some_and(|run| run.unkept.is_some());
             if let Some(run) = worker {
                 if run.produced {
@@ -2158,8 +2049,6 @@ impl<'f> ScriptsStage<'f> {
                 store,
                 graph_key,
                 handles,
-                self.unsafe_scripts,
-                self.unsafe_scripts_loaded,
             )?;
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, compile }), drive));
         }
@@ -2204,8 +2093,6 @@ impl<'f> ScriptsStage<'f> {
             store,
             graph_key,
             handles,
-            self.unsafe_scripts,
-            self.unsafe_scripts_loaded,
         )?;
         let lookup = ModuleJob::Proc { crates: self.macros.as_ref().map(std::sync::Arc::clone), home: side.place.home, checkout: side.place.checkout, graph, compile };
         Ok(Dispatch::Run(ScriptWork::Module(lookup), drive))

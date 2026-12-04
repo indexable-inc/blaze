@@ -1,0 +1,1394 @@
+//! Zero-TCB Lean-4-verified AArch64 SFI binary verifier (`blaze-sfi-verify`).
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` binary checker with:
+//! - zero external dependencies,
+//! - zero heap allocation,
+//! - zero `core::fmt`,
+//! - zero `as` casts,
+//! - Rule-74 private-field proof token [`VerifiedAarch64Blob`] constructible solely by
+//!   [`verify_aarch64_blob`].
+//!
+//! Mirrors `lean/BlazeAarch64/BinaryVerifier.lean` (`verifyAarch64Blob` and master soundness
+//! theorem `verifyAarch64Blob_sound`) bit-for-bit over constants generated directly from
+//! `lean/BlazeAarch64/ExportConstants.lean` ([`constants_gen`]).
+
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![deny(blaze::as_cast)]
+#![forbid(unsafe_code)]
+
+pub mod constants_gen;
+
+use constants_gen::{
+    AARCH64_AND_REG_BITS, AARCH64_AND_REG_MASK, AARCH64_BCOND_BITS, AARCH64_BCOND_MASK,
+    AARCH64_BL_BITS, AARCH64_BL_MASK, AARCH64_BLR_BITS, AARCH64_BLR_MASK, AARCH64_BR_BITS,
+    AARCH64_BR_MASK, AARCH64_BRK_BITS, AARCH64_BRK_MASK, AARCH64_BTI_C, AARCH64_CSDB,
+    AARCH64_CSEL_BITS, AARCH64_CSEL_MASK, AARCH64_HOSTCALL_BLR, AARCH64_HOSTCALL_LDR_BITS,
+    AARCH64_HOSTCALL_LDR_MASK, AARCH64_LDR_IMM64_BITS, AARCH64_LDR_IMM64_MASK,
+    AARCH64_LDR_REG64_BITS, AARCH64_LDR_REG64_MASK, AARCH64_MRS_BITS, AARCH64_MRS_MASK,
+    AARCH64_MSR_SSBS_0, AARCH64_MSR_SSBS_1, AARCH64_NOP, AARCH64_RET_BITS, AARCH64_RET_MASK,
+    AARCH64_SB, AARCH64_STR_IMM64_BITS, AARCH64_STR_IMM64_MASK, AARCH64_STR_REG64_BITS,
+    AARCH64_STR_REG64_MASK, AARCH64_SUBS_IMM_BITS, AARCH64_SUBS_IMM_MASK, AARCH64_SVC_BITS,
+    AARCH64_SVC_MASK, FUEL_REG, HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, LR_REG, SLICE_BASE_REG,
+    SLICE_LEN_REG, SLICE_MASK_REG, SP_REG, XZR_REG,
+};
+
+/// Verification hardening policy enforced on raw 32-bit AArch64 machine words.
+///
+/// Mirrors `BlazeAarch64.VerifyPolicy` in `lean/BlazeAarch64/BinaryVerifier.lean`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SfiVerifyPolicy {
+    /// Forbidden-instruction rejection + verified `x23` hostcalls + `x27` fuel-metered loops +
+    /// `[x26, x26 + 2^k)` slice isolation.
+    Basic,
+    /// `Basic` + mandatory `BTI c` (`0xD503_245F`) at word 0.
+    Slh,
+    /// `Slh` + mandatory `MSR SSBS, #0` (`0xD503_403F`) at word 1.
+    Strict,
+}
+
+/// Rule-74 private-field proof token returned exclusively by [`verify_aarch64_blob`].
+///
+/// Downstream loaders accept `VerifiedAarch64Blob<'_>` so verification runs once and cannot be
+/// bypassed or duplicated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedAarch64Blob<'a> {
+    words: &'a [u32],
+    policy: SfiVerifyPolicy,
+    hostcall_count: u32,
+    fuel_check_count: u32,
+    tenant_mem_count: u32,
+}
+
+impl<'a> VerifiedAarch64Blob<'a> {
+    /// The verified 32-bit AArch64 machine words.
+    #[inline]
+    pub const fn words(&self) -> &'a [u32] {
+        self.words
+    }
+
+    /// The policy under which this blob was verified.
+    #[inline]
+    pub const fn policy(&self) -> SfiVerifyPolicy {
+        self.policy
+    }
+
+    /// Number of verified `x23` hostcall trampolines (`ldr x16, [x23, #imm]; blr x16`).
+    #[inline]
+    pub const fn hostcall_count(&self) -> u32 {
+        self.hostcall_count
+    }
+
+    /// Number of verified `x27` fuel-decrement guards (`subs x27, x27, #w; b.le brk`).
+    #[inline]
+    pub const fn fuel_check_count(&self) -> u32 {
+        self.fuel_check_count
+    }
+
+    /// Number of verified SFI-guarded tenant slice memory accesses (`ldr`/`str [x26, xN]`).
+    #[inline]
+    pub const fn tenant_mem_count(&self) -> u32 {
+        self.tenant_mem_count
+    }
+
+    /// Number of 32-bit instruction words in the verified blob.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.words.len()
+    }
+}
+
+/// Typed, loud refusal returned by [`verify_aarch64_blob`] naming the exact word index and
+/// offending 32-bit AArch64 instruction (Rule 3 `no-fallback`, Rule 19 `errors-name-the-thing`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SfiVerifyError {
+    /// Machine-code blob is empty (`words.is_empty()`).
+    EmptyBlob,
+    /// Machine-code blob exceeds Lean's `4 * words.len() < 2^64` (or `i64`) addressability bound.
+    BlobTooLarge { len: usize },
+    /// Entry word 0 is not `BTI c` (`0xD503_245F`) under `Slh` or `Strict`.
+    MissingEntryBtiC { word: u32 },
+    /// Entry word 1 is not `MSR SSBS, #0` (`0xD503_403F`) under `Strict` (also catches privileged
+    /// `MSR SPSel, #0` = `0xD500_40BF`).
+    MissingEntryMsrSsbs0 { word: u32 },
+    /// Forbidden Armv8-A `SVC #imm16` supervisor syscall word.
+    ForbiddenSvc { index: usize, word: u32 },
+    /// Forbidden Armv8-A `MRS Xt, <sysreg>` read (e.g. `CNTVCT_EL0` raw hardware timer).
+    ForbiddenMrs { index: usize, word: u32 },
+    /// Instruction is outside the Lean-4 verified AArch64 subset (includes `MSR SPSel`, `SMC`,
+    /// `HVC`, `UDF`, arbitrary system instructions, etc.).
+    UnknownInstruction { index: usize, word: u32 },
+    /// Forbidden indirect/direct control transfer (`BR`, `BL`, non-`LR` `RET`).
+    ForbiddenIndirectTransfer { index: usize, word: u32 },
+    /// `BLR` is not a verified `x23` hostcall trampoline (`ldr x16, [x23, #imm]` followed by `blr x16`).
+    UnverifiedHostcallTrampoline { index: usize, word: u32 },
+    /// Non-stack, non-slice, non-verified-hostcall memory base register.
+    DisallowedMemoryBase { index: usize, word: u32 },
+    /// Instruction writes an immutable pinned sandbox ABI register (`x23, x24, x25, x26, x30`).
+    PinnedAbiRegModified { index: usize, word: u32, reg: u8 },
+    /// Instruction writes the pinned fuel counter `x27` outside a verified `subs x27, x27, #w; b.le brk`.
+    UncheckedFuelRegWrite { index: usize, word: u32 },
+    /// Tenant slice register-offset load/store on `x26` lacks an immediate `and rm, _, x25` or
+    /// 4-word SLH (`cmp rm, x24; b.hs; csel rm, rm, xzr, lo; csdb`) guard, or uses a reserved offset reg.
+    UnprotectedTenantMemory { index: usize, word: u32, offset_reg: u8 },
+    /// Relative branch targets an index outside `0..words.len()`.
+    BranchOutOfBounds { index: usize, word: u32, target: i64 },
+    /// Relative branch jumps into the interior of a multi-word security, fuel, or hostcall guard.
+    BranchIntoGuardInterior { index: usize, word: u32, target: usize },
+    /// Backward branch (`delta <= 0`) is not immediately preceded by a verified `x27` fuel check.
+    UnmeteredBackwardBranch { index: usize, word: u32 },
+}
+
+impl SfiVerifyError {
+    /// Static human-readable reason for diagnostics without `core::fmt`.
+    pub const fn reason(&self) -> &'static str {
+        match *self {
+            Self::EmptyBlob => "empty AArch64 code blob",
+            Self::BlobTooLarge { .. } => "AArch64 code blob exceeds addressability bound",
+            Self::MissingEntryBtiC { .. } => "entry word 0 must be BTI c (0xD503_245F)",
+            Self::MissingEntryMsrSsbs0 { .. } => "entry word 1 must be MSR SSBS, #0 (0xD503_403F)",
+            Self::ForbiddenSvc { .. } => "forbidden SVC supervisor syscall instruction",
+            Self::ForbiddenMrs { .. } => "forbidden MRS system-register/timer read instruction",
+            Self::UnknownInstruction { .. } => "instruction outside Lean-4 verified AArch64 subset",
+            Self::ForbiddenIndirectTransfer { .. } => {
+                "forbidden BR, BL, or non-LR RET control transfer"
+            }
+            Self::UnverifiedHostcallTrampoline { .. } => {
+                "BLR must be x16 immediately preceded by ldr x16, [x23, #imm]"
+            }
+            Self::DisallowedMemoryBase { .. } => {
+                "memory access must target SP, x26 slice base, or verified x23 hostcall slot"
+            }
+            Self::PinnedAbiRegModified { .. } => {
+                "modification of immutable pinned ABI register (x23/x24/x25/x26/x30)"
+            }
+            Self::UncheckedFuelRegWrite { .. } => {
+                "modification of fuel register x27 outside verified subs+b.le+brk guard"
+            }
+            Self::UnprotectedTenantMemory { .. } => {
+                "tenant slice memory access lacks mask (and x25) or SLH (cmp+b.hs+csel+csdb) guard"
+            }
+            Self::BranchOutOfBounds { .. } => "branch target lies outside code blob",
+            Self::BranchIntoGuardInterior { .. } => {
+                "branch jumps into interior of security/fuel/hostcall guard"
+            }
+            Self::UnmeteredBackwardBranch { .. } => {
+                "backward branch lacks preceding subs x27, x27, #w + b.le brk fuel guard"
+            }
+        }
+    }
+
+    /// Word index associated with this verification failure (`0` for blob-level/entry errors).
+    pub const fn word_index(&self) -> usize {
+        match *self {
+            Self::EmptyBlob | Self::BlobTooLarge { .. } | Self::MissingEntryBtiC { .. } => 0,
+            Self::MissingEntryMsrSsbs0 { .. } => 1,
+            Self::ForbiddenSvc { index, .. }
+            | Self::ForbiddenMrs { index, .. }
+            | Self::UnknownInstruction { index, .. }
+            | Self::ForbiddenIndirectTransfer { index, .. }
+            | Self::UnverifiedHostcallTrampoline { index, .. }
+            | Self::DisallowedMemoryBase { index, .. }
+            | Self::PinnedAbiRegModified { index, .. }
+            | Self::UncheckedFuelRegWrite { index, .. }
+            | Self::UnprotectedTenantMemory { index, .. }
+            | Self::BranchOutOfBounds { index, .. }
+            | Self::BranchIntoGuardInterior { index, .. }
+            | Self::UnmeteredBackwardBranch { index, .. } => index,
+        }
+    }
+
+    /// Offending 32-bit machine word (`0` for `EmptyBlob` / `BlobTooLarge`).
+    pub const fn word(&self) -> u32 {
+        match *self {
+            Self::EmptyBlob | Self::BlobTooLarge { .. } => 0,
+            Self::MissingEntryBtiC { word }
+            | Self::MissingEntryMsrSsbs0 { word }
+            | Self::ForbiddenSvc { word, .. }
+            | Self::ForbiddenMrs { word, .. }
+            | Self::UnknownInstruction { word, .. }
+            | Self::ForbiddenIndirectTransfer { word, .. }
+            | Self::UnverifiedHostcallTrampoline { word, .. }
+            | Self::DisallowedMemoryBase { word, .. }
+            | Self::PinnedAbiRegModified { word, .. }
+            | Self::UncheckedFuelRegWrite { word, .. }
+            | Self::UnprotectedTenantMemory { word, .. }
+            | Self::BranchOutOfBounds { word, .. }
+            | Self::BranchIntoGuardInterior { word, .. }
+            | Self::UnmeteredBackwardBranch { word, .. } => word,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Zero-`as` bit-field extraction helpers
+// -----------------------------------------------------------------------------
+
+#[inline]
+const fn bits_u8(w: u32, lsb: u32, width: u32) -> u8 {
+    let mask = (1u32 << width) - 1;
+    ((w >> lsb) & mask).to_le_bytes()[0]
+}
+
+#[inline]
+const fn bits_u16(w: u32, lsb: u32, width: u32) -> u16 {
+    let mask = (1u32 << width) - 1;
+    let b = ((w >> lsb) & mask).to_le_bytes();
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+#[inline]
+const fn bits_u32(w: u32, lsb: u32, width: u32) -> u32 {
+    let mask = (1u32 << width) - 1;
+    (w >> lsb) & mask
+}
+
+#[inline]
+const fn sign_extend_i64(val: u32, width: u32) -> i64 {
+    let shift = 64 - width;
+    let b = val.to_le_bytes();
+    let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
+    ((v << shift).cast_signed()) >> shift
+}
+
+// -----------------------------------------------------------------------------
+// Exact Lean-4 `Armv8Isa.decode` Mirror
+// -----------------------------------------------------------------------------
+
+/// AArch64 condition codes (exact 4-bit Armv8-A encodings).
+const COND_HS: u8 = 0b0010;
+const COND_LO: u8 = 0b0011;
+const COND_LE: u8 = 0b1101;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmInst {
+    AddImm { rd: u8 },
+    AddsImm { rd: u8 },
+    SubImm { rd: u8 },
+    SubsImm { rd: u8, rn: u8, imm12: u16, lsl12: bool },
+    Movz { rd: u8 },
+    Movk { rd: u8 },
+    AddReg { rd: u8 },
+    AddsReg { rd: u8 },
+    SubReg { rd: u8 },
+    SubsReg { rd: u8, rn: u8, rm: u8 },
+    AndReg { rd: u8, rm: u8 },
+    OrrReg { rd: u8 },
+    EorReg { rd: u8 },
+    Lslv { rd: u8 },
+    Lsrv { rd: u8 },
+    Asrv { rd: u8 },
+    Madd { rd: u8 },
+    Udiv { rd: u8 },
+    Sdiv { rd: u8 },
+    Csel { rd: u8, rn: u8, rm: u8, cond: u8 },
+    LdrImm64 { rt: u8, rn: u8 },
+    StrImm64 { rn: u8 },
+    LdrReg64 { rt: u8, rn: u8, rm: u8 },
+    StrReg64 { rn: u8, rm: u8 },
+    LdrbImm { rt: u8, rn: u8 },
+    StrbImm { rn: u8 },
+    StpPre64 { rn: u8 },
+    LdpPost64 { rt: u8, rt2: u8, rn: u8 },
+    StpOff64 { rn: u8 },
+    LdpOff64 { rt: u8, rt2: u8, rn: u8 },
+    B { delta: i64 },
+    Bl,
+    BCond { cond: u8, delta: i64 },
+    Cbz { delta: i64 },
+    Cbnz { delta: i64 },
+    Br,
+    Blr { rn: u8 },
+    Ret { rn: u8 },
+    Nop,
+    Csdb,
+    Sb,
+    BtiC,
+    MsrSsbs { val: bool },
+    Brk,
+}
+
+/// Exact 1-to-1 mirror of `BlazeAarch64.decode` in `lean/BlazeAarch64/Armv8Isa.lean`.
+const fn decode(w: u32) -> Option<ArmInst> {
+    if w == AARCH64_NOP {
+        Some(ArmInst::Nop)
+    } else if w == AARCH64_CSDB {
+        Some(ArmInst::Csdb)
+    } else if w == AARCH64_SB {
+        Some(ArmInst::Sb)
+    } else if w == AARCH64_BTI_C {
+        Some(ArmInst::BtiC)
+    } else if w == AARCH64_MSR_SSBS_0 {
+        Some(ArmInst::MsrSsbs { val: false })
+    } else if w == AARCH64_MSR_SSBS_1 {
+        Some(ArmInst::MsrSsbs { val: true })
+    } else if (w & AARCH64_BRK_MASK) == AARCH64_BRK_BITS {
+        Some(ArmInst::Brk)
+    } else if (w & AARCH64_BR_MASK) == AARCH64_BR_BITS {
+        Some(ArmInst::Br)
+    } else if (w & AARCH64_BLR_MASK) == AARCH64_BLR_BITS {
+        Some(ArmInst::Blr { rn: bits_u8(w, 5, 5) })
+    } else if (w & AARCH64_RET_MASK) == AARCH64_RET_BITS {
+        Some(ArmInst::Ret { rn: bits_u8(w, 5, 5) })
+    } else if bits_u32(w, 26, 6) == 0b000101 {
+        Some(ArmInst::B { delta: sign_extend_i64(bits_u32(w, 0, 26), 26) })
+    } else if (w & AARCH64_BL_MASK) == AARCH64_BL_BITS {
+        Some(ArmInst::Bl)
+    } else if (w & AARCH64_BCOND_MASK) == AARCH64_BCOND_BITS {
+        Some(ArmInst::BCond {
+            cond: bits_u8(w, 0, 4),
+            delta: sign_extend_i64(bits_u32(w, 5, 19), 19),
+        })
+    } else if bits_u32(w, 24, 8) == 0b1011_0100 {
+        Some(ArmInst::Cbz { delta: sign_extend_i64(bits_u32(w, 5, 19), 19) })
+    } else if bits_u32(w, 24, 8) == 0b1011_0101 {
+        Some(ArmInst::Cbnz { delta: sign_extend_i64(bits_u32(w, 5, 19), 19) })
+    } else if bits_u32(w, 23, 9) == 0b1_1010_0101 {
+        Some(ArmInst::Movz { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 23, 9) == 0b1_1110_0101 {
+        Some(ArmInst::Movk { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 23, 9) == 0b1_0010_0010 {
+        Some(ArmInst::AddImm { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 23, 9) == 0b1_0110_0010 {
+        Some(ArmInst::AddsImm { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 23, 9) == 0b1_1010_0010 {
+        Some(ArmInst::SubImm { rd: bits_u8(w, 0, 5) })
+    } else if (w & AARCH64_SUBS_IMM_MASK) == AARCH64_SUBS_IMM_BITS {
+        Some(ArmInst::SubsImm {
+            rd: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+            lsl12: bits_u8(w, 22, 1) == 1,
+        })
+    } else if bits_u32(w, 21, 11) == 0b100_0101_1000 && bits_u32(w, 10, 6) == 0 {
+        Some(ArmInst::AddReg { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b101_0101_1000 && bits_u32(w, 10, 6) == 0 {
+        Some(ArmInst::AddsReg { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b110_0101_1000 && bits_u32(w, 10, 6) == 0 {
+        Some(ArmInst::SubReg { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b111_0101_1000 && bits_u32(w, 10, 6) == 0 {
+        Some(ArmInst::SubsReg {
+            rd: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            rm: bits_u8(w, 16, 5),
+        })
+    } else if (w & AARCH64_AND_REG_MASK) == AARCH64_AND_REG_BITS {
+        Some(ArmInst::AndReg { rd: bits_u8(w, 0, 5), rm: bits_u8(w, 16, 5) })
+    } else if bits_u32(w, 21, 11) == 0b101_0101_0000 && bits_u32(w, 10, 6) == 0 {
+        Some(ArmInst::OrrReg { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b110_0101_0000 && bits_u32(w, 10, 6) == 0 {
+        Some(ArmInst::EorReg { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b100_1101_0110 && bits_u32(w, 10, 6) == 0b00_0010 {
+        Some(ArmInst::Udiv { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b100_1101_0110 && bits_u32(w, 10, 6) == 0b00_0011 {
+        Some(ArmInst::Sdiv { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b100_1101_0110 && bits_u32(w, 10, 6) == 0b00_1000 {
+        Some(ArmInst::Lslv { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b100_1101_0110 && bits_u32(w, 10, 6) == 0b00_1001 {
+        Some(ArmInst::Lsrv { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b100_1101_0110 && bits_u32(w, 10, 6) == 0b00_1010 {
+        Some(ArmInst::Asrv { rd: bits_u8(w, 0, 5) })
+    } else if bits_u32(w, 21, 11) == 0b100_1101_1000 && bits_u32(w, 15, 1) == 0 {
+        Some(ArmInst::Madd { rd: bits_u8(w, 0, 5) })
+    } else if (w & AARCH64_CSEL_MASK) == AARCH64_CSEL_BITS {
+        Some(ArmInst::Csel {
+            rd: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            rm: bits_u8(w, 16, 5),
+            cond: bits_u8(w, 12, 4),
+        })
+    } else if (w & AARCH64_LDR_IMM64_MASK) == AARCH64_LDR_IMM64_BITS {
+        Some(ArmInst::LdrImm64 { rt: bits_u8(w, 0, 5), rn: bits_u8(w, 5, 5) })
+    } else if (w & AARCH64_STR_IMM64_MASK) == AARCH64_STR_IMM64_BITS {
+        Some(ArmInst::StrImm64 { rn: bits_u8(w, 5, 5) })
+    } else if bits_u32(w, 22, 10) == 0b00_1110_0101 {
+        Some(ArmInst::LdrbImm { rt: bits_u8(w, 0, 5), rn: bits_u8(w, 5, 5) })
+    } else if bits_u32(w, 22, 10) == 0b00_1110_0100 {
+        Some(ArmInst::StrbImm { rn: bits_u8(w, 5, 5) })
+    } else if (w & AARCH64_LDR_REG64_MASK) == AARCH64_LDR_REG64_BITS {
+        Some(ArmInst::LdrReg64 {
+            rt: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            rm: bits_u8(w, 16, 5),
+        })
+    } else if (w & AARCH64_STR_REG64_MASK) == AARCH64_STR_REG64_BITS {
+        Some(ArmInst::StrReg64 { rn: bits_u8(w, 5, 5), rm: bits_u8(w, 16, 5) })
+    } else if bits_u32(w, 22, 10) == 0b10_1010_0110 {
+        Some(ArmInst::StpPre64 { rn: bits_u8(w, 5, 5) })
+    } else if bits_u32(w, 22, 10) == 0b10_1010_0011 {
+        Some(ArmInst::LdpPost64 {
+            rt: bits_u8(w, 0, 5),
+            rt2: bits_u8(w, 10, 5),
+            rn: bits_u8(w, 5, 5),
+        })
+    } else if bits_u32(w, 22, 10) == 0b10_1010_0100 {
+        Some(ArmInst::StpOff64 { rn: bits_u8(w, 5, 5) })
+    } else if bits_u32(w, 22, 10) == 0b10_1010_0101 {
+        Some(ArmInst::LdpOff64 {
+            rt: bits_u8(w, 0, 5),
+            rt2: bits_u8(w, 10, 5),
+            rn: bits_u8(w, 5, 5),
+        })
+    } else {
+        None
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Exact Lean-4 `BinaryVerifier.lean` Predicates
+// -----------------------------------------------------------------------------
+
+#[inline]
+const fn is_svc_word(w: u32) -> bool {
+    (w & AARCH64_SVC_MASK) == AARCH64_SVC_BITS
+}
+
+#[inline]
+const fn is_mrs_word(w: u32) -> bool {
+    (w & AARCH64_MRS_MASK) == AARCH64_MRS_BITS
+}
+
+#[inline]
+const fn is_pinned_abi_reg(r: u8) -> bool {
+    r == HOSTCALL_TABLE_REG
+        || r == SLICE_BASE_REG
+        || r == SLICE_MASK_REG
+        || r == SLICE_LEN_REG
+        || r == LR_REG
+}
+
+#[inline]
+const fn is_reserved_reg(r: u8) -> bool {
+    is_pinned_abi_reg(r) || r == FUEL_REG
+}
+
+#[inline]
+const fn is_hostcall_load_word(w: u32) -> bool {
+    (w & AARCH64_HOSTCALL_LDR_MASK) == AARCH64_HOSTCALL_LDR_BITS
+}
+
+#[inline]
+fn is_hostcall_trampoline_start(words: &[u32], i: usize) -> bool {
+    match (words.get(i), words.get(i.wrapping_add(1))) {
+        (Some(&w0), Some(&w1)) => is_hostcall_load_word(w0) && w1 == AARCH64_HOSTCALL_BLR,
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_verified_hostcall_blr_at(words: &[u32], i: usize) -> bool {
+    match i.checked_sub(1) {
+        Some(prev) => is_hostcall_trampoline_start(words, prev),
+        None => false,
+    }
+}
+
+#[inline]
+const fn is_stack_only_mem(inst: ArmInst) -> bool {
+    match inst {
+        ArmInst::LdrImm64 { rn, .. }
+        | ArmInst::StrImm64 { rn }
+        | ArmInst::LdrbImm { rn, .. }
+        | ArmInst::StrbImm { rn }
+        | ArmInst::StpPre64 { rn }
+        | ArmInst::LdpPost64 { rn, .. }
+        | ArmInst::StpOff64 { rn }
+        | ArmInst::LdpOff64 { rn, .. } => rn == SP_REG,
+        ArmInst::LdrReg64 { rn, .. } | ArmInst::StrReg64 { rn, .. } => rn == SLICE_BASE_REG,
+        _ => true,
+    }
+}
+
+#[inline]
+const fn is_hostcall_load_inst(inst: ArmInst) -> bool {
+    matches!(inst, ArmInst::LdrImm64 { rt, rn } if rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG)
+}
+
+#[inline]
+fn is_allowed_mem_at(words: &[u32], i: usize, inst: ArmInst) -> bool {
+    is_stack_only_mem(inst) || (is_hostcall_load_inst(inst) && is_hostcall_trampoline_start(words, i))
+}
+
+#[inline]
+const fn branch_delta(inst: ArmInst) -> Option<i64> {
+    match inst {
+        ArmInst::B { delta }
+        | ArmInst::BCond { delta, .. }
+        | ArmInst::Cbz { delta }
+        | ArmInst::Cbnz { delta } => Some(delta),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn is_fuel_dec_inst(inst: ArmInst) -> bool {
+    matches!(
+        inst,
+        ArmInst::SubsImm { rd, rn, imm12, lsl12: false }
+            if rd == FUEL_REG && rn == FUEL_REG && imm12 >= 1
+    )
+}
+
+fn is_fuel_trap_branch_at(words: &[u32], i: usize) -> bool {
+    let Some(&w) = words.get(i) else {
+        return false;
+    };
+    let Some(ArmInst::BCond { cond: COND_LE, delta }) = decode(w) else {
+        return false;
+    };
+    let Ok(i_i64) = i64::try_from(i) else {
+        return false;
+    };
+    let Some(tgt_i64) = i_i64.checked_add(delta) else {
+        return false;
+    };
+    let Ok(tgt) = usize::try_from(tgt_i64) else {
+        return false;
+    };
+    match words.get(tgt) {
+        Some(&tw) => matches!(decode(tw), Some(ArmInst::Brk)),
+        None => false,
+    }
+}
+
+fn is_fuel_check_start(words: &[u32], i: usize) -> bool {
+    let Some(&w) = words.get(i) else {
+        return false;
+    };
+    let Some(inst) = decode(w) else {
+        return false;
+    };
+    let Some(next) = i.checked_add(1) else {
+        return false;
+    };
+    is_fuel_dec_inst(inst) && is_fuel_trap_branch_at(words, next)
+}
+
+fn is_backward_branch_at(words: &[u32], i: usize) -> bool {
+    let Some(&w) = words.get(i) else {
+        return false;
+    };
+    let Some(inst) = decode(w) else {
+        return false;
+    };
+    match branch_delta(inst) {
+        Some(delta) => delta <= 0,
+        None => false,
+    }
+}
+
+#[inline]
+const fn tenant_mem_off_reg(inst: ArmInst) -> Option<u8> {
+    match inst {
+        ArmInst::LdrReg64 { rn, rm, .. } | ArmInst::StrReg64 { rn, rm } if rn == SLICE_BASE_REG => {
+            Some(rm)
+        }
+        _ => None,
+    }
+}
+
+fn is_mask_guarded_at(words: &[u32], i: usize, rm: u8) -> bool {
+    let Some(prev) = i.checked_sub(1) else {
+        return false;
+    };
+    let Some(&w) = words.get(prev) else {
+        return false;
+    };
+    matches!(decode(w), Some(ArmInst::AndReg { rd, rm: rmask }) if rd == rm && rmask == SLICE_MASK_REG)
+}
+
+fn is_slh_guarded_at(words: &[u32], i: usize, rm: u8) -> bool {
+    let Some(i0) = i.checked_sub(4) else {
+        return false;
+    };
+    let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) =
+        (words.get(i0), words.get(i0 + 1), words.get(i0 + 2), words.get(i0 + 3))
+    else {
+        return false;
+    };
+    matches!(
+        (decode(w0), decode(w1), decode(w2), decode(w3)),
+        (
+            Some(ArmInst::SubsReg { rd: XZR_REG, rn, rm: SLICE_LEN_REG }),
+            Some(ArmInst::BCond { cond: COND_HS, .. }),
+            Some(ArmInst::Csel { rd: cd, rn: cn, rm: XZR_REG, cond: COND_LO }),
+            Some(ArmInst::Csdb),
+        ) if rn == rm && cd == rm && cn == rm
+    )
+}
+
+fn is_slh_tenant_mem_at(words: &[u32], idx: usize) -> bool {
+    let Some(&w) = words.get(idx) else {
+        return false;
+    };
+    let Some(inst) = decode(w) else {
+        return false;
+    };
+    match tenant_mem_off_reg(inst) {
+        Some(rm) => is_slh_guarded_at(words, idx, rm),
+        None => false,
+    }
+}
+
+fn is_guard_interior(words: &[u32], j: usize) -> bool {
+    if let Some(prev) = j.checked_sub(1)
+        && is_fuel_check_start(words, prev)
+    {
+        return true;
+    }
+    if is_backward_branch_at(words, j) {
+        return true;
+    }
+    if is_verified_hostcall_blr_at(words, j) {
+        return true;
+    }
+    if let Some(&w) = words.get(j)
+        && let Some(inst) = decode(w)
+        && tenant_mem_off_reg(inst).is_some()
+    {
+        return true;
+    }
+    if let Some(j1) = j.checked_add(1)
+        && is_slh_tenant_mem_at(words, j1)
+    {
+        return true;
+    }
+    if let Some(j2) = j.checked_add(2)
+        && is_slh_tenant_mem_at(words, j2)
+    {
+        return true;
+    }
+    if let Some(j3) = j.checked_add(3)
+        && is_slh_tenant_mem_at(words, j3)
+    {
+        return true;
+    }
+    false
+}
+
+/// Up to 3 architectural GPRs written by `inst` (exact mirror of Lean's `writtenGprs`).
+struct WrittenGprs {
+    regs: [u8; 3],
+    len: usize,
+}
+
+impl WrittenGprs {
+    const fn empty() -> Self {
+        Self { regs: [0; 3], len: 0 }
+    }
+
+    const fn one(r0: u8) -> Self {
+        Self { regs: [r0, 0, 0], len: 1 }
+    }
+
+    const fn two(r0: u8, r1: u8) -> Self {
+        Self { regs: [r0, r1, 0], len: 2 }
+    }
+
+    const fn three(r0: u8, r1: u8, r2: u8) -> Self {
+        Self { regs: [r0, r1, r2], len: 3 }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.regs.get(..self.len).unwrap_or(&[])
+    }
+}
+
+const fn written_gprs(inst: ArmInst) -> WrittenGprs {
+    match inst {
+        ArmInst::AddImm { rd }
+        | ArmInst::AddsImm { rd }
+        | ArmInst::SubImm { rd }
+        | ArmInst::SubsImm { rd, .. }
+        | ArmInst::Movz { rd }
+        | ArmInst::Movk { rd }
+        | ArmInst::AddReg { rd }
+        | ArmInst::AddsReg { rd }
+        | ArmInst::SubReg { rd }
+        | ArmInst::SubsReg { rd, .. }
+        | ArmInst::AndReg { rd, .. }
+        | ArmInst::OrrReg { rd }
+        | ArmInst::EorReg { rd }
+        | ArmInst::Lslv { rd }
+        | ArmInst::Lsrv { rd }
+        | ArmInst::Asrv { rd }
+        | ArmInst::Madd { rd }
+        | ArmInst::Udiv { rd }
+        | ArmInst::Sdiv { rd }
+        | ArmInst::Csel { rd, .. } => WrittenGprs::one(rd),
+        ArmInst::LdrImm64 { rt, .. }
+        | ArmInst::LdrReg64 { rt, .. }
+        | ArmInst::LdrbImm { rt, .. } => WrittenGprs::one(rt),
+        ArmInst::StpPre64 { rn } => {
+            if rn == SP_REG {
+                WrittenGprs::empty()
+            } else {
+                WrittenGprs::one(rn)
+            }
+        }
+        ArmInst::LdpPost64 { rt, rt2, rn } => {
+            if rn == SP_REG {
+                WrittenGprs::two(rt, rt2)
+            } else {
+                WrittenGprs::three(rt, rt2, rn)
+            }
+        }
+        ArmInst::LdpOff64 { rt, rt2, .. } => WrittenGprs::two(rt, rt2),
+        ArmInst::Bl | ArmInst::Blr { .. } => WrittenGprs::one(LR_REG),
+        ArmInst::StrImm64 { .. }
+        | ArmInst::StrReg64 { .. }
+        | ArmInst::StrbImm { .. }
+        | ArmInst::StpOff64 { .. }
+        | ArmInst::B { .. }
+        | ArmInst::BCond { .. }
+        | ArmInst::Cbz { .. }
+        | ArmInst::Cbnz { .. }
+        | ArmInst::Br
+        | ArmInst::Ret { .. }
+        | ArmInst::Nop
+        | ArmInst::Csdb
+        | ArmInst::Sb
+        | ArmInst::BtiC
+        | ArmInst::MsrSsbs { .. }
+        | ArmInst::Brk => WrittenGprs::empty(),
+    }
+}
+
+/// Zero-TCB Lean-4-verified AArch64 binary verifier.
+///
+/// Inspects raw 32-bit AArch64 instruction words directly (trusting zero compiler metadata!) and
+/// returns a Rule-74 proof token [`VerifiedAarch64Blob`] if and only if EVERY Lean-4 invariant
+/// proved in `BlazeAarch64.verifyAarch64Blob_sound` holds:
+/// 1. Entry hardening (`BTI c` under `Slh`/`Strict`, plus `MSR SSBS, #0` under `Strict`).
+/// 2. Zero `SVC`, zero `MRS`, zero unknown instructions, zero `BR`/`BL`/non-`LR` `RET`.
+/// 3. Every `BLR` is a verified `x23` hostcall trampoline (`ldr x16, [x23, #imm]; blr x16`).
+/// 4. Every non-`SP`/non-hostcall memory access targets `x26` with an immediate `and rm, _, x25`
+///    or 4-word Spectre v1 SLH (`cmp rm, x24; b.hs; csel rm, rm, xzr, lo; csdb`) guard.
+/// 5. Immutable pinned ABI registers (`x23, x24, x25, x26, x30`) are never clobbered.
+/// 6. Every `x27` fuel write and every backward branch is guarded by `subs x27, x27, #w; b.le brk`.
+/// 7. Zero branches target out-of-bounds or any multi-word guard interior.
+pub fn verify_aarch64_blob(
+    words: &[u32],
+    policy: SfiVerifyPolicy,
+) -> Result<VerifiedAarch64Blob<'_>, SfiVerifyError> {
+    if words.is_empty() {
+        return Err(SfiVerifyError::EmptyBlob);
+    }
+    let Ok(len_u64) = u64::try_from(words.len()) else {
+        return Err(SfiVerifyError::BlobTooLarge { len: words.len() });
+    };
+    if len_u64.checked_mul(4).is_none() || i64::try_from(words.len()).is_err() {
+        return Err(SfiVerifyError::BlobTooLarge { len: words.len() });
+    }
+
+    // 1. Entry hardening policy (`checkEntryPolicy`).
+    match policy {
+        SfiVerifyPolicy::Basic => {}
+        SfiVerifyPolicy::Slh => {
+            let w0 = words[0];
+            if !matches!(decode(w0), Some(ArmInst::BtiC)) {
+                return Err(SfiVerifyError::MissingEntryBtiC { word: w0 });
+            }
+        }
+        SfiVerifyPolicy::Strict => {
+            let w0 = words[0];
+            if !matches!(decode(w0), Some(ArmInst::BtiC)) {
+                return Err(SfiVerifyError::MissingEntryBtiC { word: w0 });
+            }
+            let Some(&w1) = words.get(1) else {
+                return Err(SfiVerifyError::MissingEntryMsrSsbs0 { word: 0 });
+            };
+            if !matches!(decode(w1), Some(ArmInst::MsrSsbs { val: false })) {
+                return Err(SfiVerifyError::MissingEntryMsrSsbs0 { word: w1 });
+            }
+        }
+    }
+
+    // 2. Per-instruction verification (`checkAllIndices` / `checkInstAt`).
+    let len_i64 = i64::try_from(words.len()).unwrap_or(i64::MAX);
+    let mut hostcall_count: u32 = 0;
+    let mut fuel_check_count: u32 = 0;
+    let mut tenant_mem_count: u32 = 0;
+
+    for (i, &w) in words.iter().enumerate() {
+        if is_svc_word(w) {
+            return Err(SfiVerifyError::ForbiddenSvc { index: i, word: w });
+        }
+        if is_mrs_word(w) {
+            return Err(SfiVerifyError::ForbiddenMrs { index: i, word: w });
+        }
+        let Some(inst) = decode(w) else {
+            return Err(SfiVerifyError::UnknownInstruction { index: i, word: w });
+        };
+
+        // Indirect/direct transfer check (`isForbiddenInstAt`).
+        let verified_hc_blr = is_verified_hostcall_blr_at(words, i);
+        match inst {
+            ArmInst::Br | ArmInst::Bl => {
+                return Err(SfiVerifyError::ForbiddenIndirectTransfer { index: i, word: w });
+            }
+            ArmInst::Ret { rn } if rn != LR_REG => {
+                return Err(SfiVerifyError::ForbiddenIndirectTransfer { index: i, word: w });
+            }
+            ArmInst::Blr { rn } => {
+                if rn != HOSTCALL_SCRATCH_REG || !verified_hc_blr {
+                    return Err(SfiVerifyError::UnverifiedHostcallTrampoline { index: i, word: w });
+                }
+                hostcall_count = hostcall_count.saturating_add(1);
+            }
+            _ => {}
+        }
+
+        // Memory base check (`isAllowedMemAt`).
+        if !is_allowed_mem_at(words, i, inst) {
+            return Err(SfiVerifyError::DisallowedMemoryBase { index: i, word: w });
+        }
+
+        // Pinned ABI register preservation check (`x23, x24, x25, x26, x30`).
+        let writes = written_gprs(inst);
+        if !verified_hc_blr {
+            for &r in writes.as_slice() {
+                if is_pinned_abi_reg(r) {
+                    return Err(SfiVerifyError::PinnedAbiRegModified { index: i, word: w, reg: r });
+                }
+            }
+        }
+
+        // Fuel register (`x27`) write check.
+        let fuel_start = is_fuel_check_start(words, i);
+        if fuel_start {
+            fuel_check_count = fuel_check_count.saturating_add(1);
+        }
+        for &r in writes.as_slice() {
+            if r == FUEL_REG && !fuel_start {
+                return Err(SfiVerifyError::UncheckedFuelRegWrite { index: i, word: w });
+            }
+        }
+
+        // Tenant slice memory containment check (`isVerifiedTenantMemAt`).
+        if let Some(rm) = tenant_mem_off_reg(inst) {
+            if rm == XZR_REG
+                || is_reserved_reg(rm)
+                || (!is_mask_guarded_at(words, i, rm) && !is_slh_guarded_at(words, i, rm))
+            {
+                return Err(SfiVerifyError::UnprotectedTenantMemory {
+                    index: i,
+                    word: w,
+                    offset_reg: rm,
+                });
+            }
+            tenant_mem_count = tenant_mem_count.saturating_add(1);
+        }
+
+        // Branch target bounds, guard-interior non-bypass, and backedge fuel metering.
+        if let Some(delta) = branch_delta(inst) {
+            let i_i64 = i64::try_from(i).unwrap_or(i64::MAX);
+            let Some(tgt_i64) = i_i64.checked_add(delta) else {
+                return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: i64::MAX });
+            };
+            if tgt_i64 < 0 || tgt_i64 >= len_i64 {
+                return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: tgt_i64 });
+            }
+            let Ok(tgt) = usize::try_from(tgt_i64) else {
+                return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: tgt_i64 });
+            };
+            if is_guard_interior(words, tgt) {
+                return Err(SfiVerifyError::BranchIntoGuardInterior { index: i, word: w, target: tgt });
+            }
+            if delta <= 0 {
+                let metered = match i.checked_sub(2) {
+                    Some(start) => is_fuel_check_start(words, start),
+                    None => false,
+                };
+                if !metered {
+                    return Err(SfiVerifyError::UnmeteredBackwardBranch { index: i, word: w });
+                }
+            }
+        }
+    }
+
+    Ok(VerifiedAarch64Blob {
+        words,
+        policy,
+        hostcall_count,
+        fuel_check_count,
+        tenant_mem_count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use constants_gen::AARCH64_RET;
+
+    /// Deterministic SplitMix64 PRNG (zero ambient randomness, zero external deps).
+    struct Rng {
+        state: u64,
+    }
+
+    impl Rng {
+        const fn new(seed: u64) -> Self {
+            Self { state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15) }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let b = self.next_u64().to_le_bytes();
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound <= 1 {
+                return 0;
+            }
+            let b_u64 = u64::try_from(bound).unwrap_or(u64::MAX);
+            usize::try_from(self.next_u64() % b_u64).unwrap_or(0)
+        }
+    }
+
+    // Minimal exact encoders mirroring `lean/BlazeAarch64/Encode.lean` for test fixtures.
+    fn enc_cmp_reg(rn: u8, rm: u8) -> u32 {
+        0xEB00_0000 | (u32::from(rm & 31) << 16) | (u32::from(rn & 31) << 5) | u32::from(XZR_REG)
+    }
+
+    fn enc_b_cond(cond: u8, imm19: i32) -> u32 {
+        let bits = imm19.cast_unsigned() & 0x7_FFFF;
+        AARCH64_BCOND_BITS | (bits << 5) | u32::from(cond & 15)
+    }
+
+    fn enc_b(imm26: i32) -> u32 {
+        let bits = imm26.cast_unsigned() & 0x03FF_FFFF;
+        0x1400_0000 | bits
+    }
+
+    fn enc_bl(imm26: i32) -> u32 {
+        let bits = imm26.cast_unsigned() & 0x03FF_FFFF;
+        AARCH64_BL_BITS | bits
+    }
+
+    fn enc_br(rn: u8) -> u32 {
+        AARCH64_BR_BITS | (u32::from(rn & 31) << 5)
+    }
+
+    fn enc_blr(rn: u8) -> u32 {
+        AARCH64_BLR_BITS | (u32::from(rn & 31) << 5)
+    }
+
+    fn enc_ret(rn: u8) -> u32 {
+        AARCH64_RET_BITS | (u32::from(rn & 31) << 5)
+    }
+
+    fn enc_csel(rd: u8, rn: u8, rm: u8, cond: u8) -> u32 {
+        AARCH64_CSEL_BITS
+            | (u32::from(rm & 31) << 16)
+            | (u32::from(cond & 15) << 12)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rd & 31)
+    }
+
+    fn enc_and_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+        AARCH64_AND_REG_BITS
+            | (u32::from(rm & 31) << 16)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rd & 31)
+    }
+
+    fn enc_add_imm(rd: u8, rn: u8, imm12: u16) -> u32 {
+        0x9100_0000
+            | (u32::from(imm12 & 0xFFF) << 10)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rd & 31)
+    }
+
+    fn enc_subs_imm(rd: u8, rn: u8, imm12: u16) -> u32 {
+        AARCH64_SUBS_IMM_BITS
+            | (u32::from(imm12 & 0xFFF) << 10)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rd & 31)
+    }
+
+    fn enc_ldr_reg64(rt: u8, rn: u8, rm: u8) -> u32 {
+        AARCH64_LDR_REG64_BITS
+            | (u32::from(rm & 31) << 16)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_str_reg64(rt: u8, rn: u8, rm: u8) -> u32 {
+        AARCH64_STR_REG64_BITS
+            | (u32::from(rm & 31) << 16)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_ldr_imm64(rt: u8, rn: u8, imm12: u16) -> u32 {
+        AARCH64_LDR_IMM64_BITS
+            | (u32::from(imm12 & 0xFFF) << 10)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_str_imm64(rt: u8, rn: u8, imm12: u16) -> u32 {
+        AARCH64_STR_IMM64_BITS
+            | (u32::from(imm12 & 0xFFF) << 10)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_brk(imm16: u16) -> u32 {
+        AARCH64_BRK_BITS | (u32::from(imm16) << 5)
+    }
+
+    fn enc_svc(imm16: u16) -> u32 {
+        AARCH64_SVC_BITS | (u32::from(imm16) << 5)
+    }
+
+    /// Privileged `MSR SPSel, #0` (`0xD500_40BF`) — MUST NEVER be accepted as `MSR SSBS, #0`!
+    const MSR_SPSEL_0: u32 = 0xD500_40BF;
+    /// Privileged `MRS x0, CNTVCT_EL0` (`0xD53B_E040`) — raw hardware timer read.
+    const MRS_CNTVCT_EL0: u32 = 0xD53B_E040;
+
+    /// Builds a valid 17-word Strict SFI blob exercising EVERY verified feature:
+    /// entry `BTI c` + `MSR SSBS, #0` + `SB`, SLH-guarded load, mask-guarded store,
+    /// verified `x23` hostcall trampoline, fuel-metered loop backedge, `MSR SSBS, #1`, `RET`, `BRK`.
+    fn build_valid_strict_blob(rng: &mut Rng) -> [u32; 17] {
+        // Pick non-reserved working registers from x0..x15.
+        let r_dst = u8::try_from(rng.below(8)).unwrap_or(0);
+        let r_idx = u8::try_from(8 + rng.below(4)).unwrap_or(8);
+        let r_off = u8::try_from(12 + rng.below(4)).unwrap_or(12);
+        let hc_slot = u16::try_from(rng.below(64)).unwrap_or(0);
+        let fuel_weight = u16::try_from(1 + rng.below(16)).unwrap_or(1);
+
+        [
+            AARCH64_BTI_C,                                          // 0: bti c
+            AARCH64_MSR_SSBS_0,                                     // 1: msr ssbs, #0
+            AARCH64_SB,                                             // 2: sb
+            enc_cmp_reg(r_idx, SLICE_LEN_REG),                      // 3: cmp r_idx, x24
+            enc_b_cond(COND_HS, 12),                                // 4: b.hs +12 -> 16 (brk)
+            enc_csel(r_idx, r_idx, XZR_REG, COND_LO),               // 5: csel r_idx, r_idx, xzr, lo
+            AARCH64_CSDB,                                           // 6: csdb
+            enc_ldr_reg64(r_dst, SLICE_BASE_REG, r_idx),            // 7: ldr r_dst, [x26, r_idx]
+            enc_and_reg(r_off, r_dst, SLICE_MASK_REG),              // 8: and r_off, r_dst, x25
+            enc_str_reg64(r_dst, SLICE_BASE_REG, r_off),            // 9: str r_dst, [x26, r_off]
+            enc_ldr_imm64(HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, hc_slot), // 10: ldr x16, [x23, #slot*8]
+            AARCH64_HOSTCALL_BLR,                                   // 11: blr x16
+            enc_subs_imm(FUEL_REG, FUEL_REG, fuel_weight),          // 12: subs x27, x27, #w
+            enc_b_cond(COND_LE, 3),                                 // 13: b.le +3 -> 16 (brk)
+            enc_b_cond(0b0001 /* NE */, -11),                       // 14: b.ne -11 -> 3 (loop head)
+            AARCH64_RET,                                            // 15: ret x30
+            enc_brk(0xFE12),                                        // 16: brk #0xfe12
+        ]
+    }
+
+    #[test]
+    fn lean_witnesses_accept_and_match_constants() {
+        // Exact mirror of `tenantVerifiedLoop` in `BinaryVerifier.lean`:
+        let lean_loop: [u32; 14] = [
+            AARCH64_BTI_C,
+            AARCH64_MSR_SSBS_0,
+            enc_cmp_reg(1, SLICE_LEN_REG),
+            enc_b_cond(COND_HS, 10),
+            enc_csel(1, 1, XZR_REG, COND_LO),
+            AARCH64_CSDB,
+            enc_ldr_reg64(0, SLICE_BASE_REG, 1),
+            enc_and_reg(2, 0, SLICE_MASK_REG),
+            enc_str_reg64(0, SLICE_BASE_REG, 2),
+            enc_subs_imm(FUEL_REG, FUEL_REG, 1),
+            enc_b_cond(COND_LE, 3),
+            enc_b_cond(0b0001, -9),
+            AARCH64_RET,
+            enc_brk(0x0BAD),
+        ];
+        let proof = match verify_aarch64_blob(&lean_loop, SfiVerifyPolicy::Strict) {
+            Ok(p) => p,
+            Err(e) => panic!("Lean tenantVerifiedLoop rejected: {}", e.reason()),
+        };
+        assert!(proof.len() == 14);
+        assert!(proof.policy() == SfiVerifyPolicy::Strict);
+        assert!(proof.hostcall_count() == 0);
+        assert!(proof.fuel_check_count() == 1);
+        assert!(proof.tenant_mem_count() == 2);
+
+        // Exact mirror of `tenantVerifiedHostcall` in `BinaryVerifier.lean`:
+        let lean_hc: [u32; 7] = [
+            AARCH64_BTI_C,
+            AARCH64_MSR_SSBS_0,
+            AARCH64_SB,
+            enc_ldr_imm64(HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, 1),
+            AARCH64_HOSTCALL_BLR,
+            AARCH64_MSR_SSBS_1,
+            AARCH64_RET,
+        ];
+        let hc_proof = match verify_aarch64_blob(&lean_hc, SfiVerifyPolicy::Strict) {
+            Ok(p) => p,
+            Err(e) => panic!("Lean tenantVerifiedHostcall rejected: {}", e.reason()),
+        };
+        assert!(hc_proof.hostcall_count() == 1);
+        assert!(hc_proof.fuel_check_count() == 0);
+        assert!(hc_proof.tenant_mem_count() == 0);
+    }
+
+    /// The invariant (proved: `lean/BlazeAarch64/BinaryVerifier.lean` `verifyAarch64Blob_sound`):
+    /// Across 256 deterministic seeds, valid SFI blobs pass under all policies, and EVERY SINGLE
+    /// adversarial mutation (SVC, MRS, MSR SPSel, unmasked LDR/STR, unguarded BLR, BR, BL, non-LR RET,
+    /// missing BTI c, missing MSR SSBS #0, missing CSDB, guard-interior branch, unmetered loop,
+    /// pinned ABI reg clobber, unchecked x27 write) is rejected loudly with the exact typed error!
+    #[test]
+    fn adversarial_dst_256_seeds_rejects_100_percent_of_attacks() {
+        let mut total_attacks_checked: u32 = 0;
+
+        for seed in 0u64..256u64 {
+            let mut rng = Rng::new(seed);
+            let base = build_valid_strict_blob(&mut rng);
+
+            // Baseline must pass under Basic, Slh, and Strict.
+            assert!(verify_aarch64_blob(&base, SfiVerifyPolicy::Basic).is_ok());
+            assert!(verify_aarch64_blob(&base, SfiVerifyPolicy::Slh).is_ok());
+            let proof = match verify_aarch64_blob(&base, SfiVerifyPolicy::Strict) {
+                Ok(p) => p,
+                Err(e) => panic!("seed failed baseline Strict verify: {}", e.reason()),
+            };
+            assert!(proof.hostcall_count() == 1);
+            assert!(proof.fuel_check_count() == 1);
+            assert!(proof.tenant_mem_count() == 2);
+
+            // Attack 1: Inject random `SVC #imm16` at neutral slot 2 (exact error) and random slot 2..16.
+            {
+                let svc_imm = bits_u16(rng.next_u32(), 0, 16);
+                let svc_word = enc_svc(svc_imm);
+                let mut mutated_neutral = base;
+                mutated_neutral[2] = svc_word;
+                let res_neutral = verify_aarch64_blob(&mutated_neutral, SfiVerifyPolicy::Strict);
+                assert!(matches!(
+                    res_neutral,
+                    Err(SfiVerifyError::ForbiddenSvc { index: 2, word }) if word == svc_word
+                ));
+                let mut mutated_rand = base;
+                let pos = 2 + rng.below(14);
+                mutated_rand[pos] = svc_word;
+                assert!(verify_aarch64_blob(&mutated_rand, SfiVerifyPolicy::Strict).is_err());
+                total_attacks_checked += 2;
+            }
+
+            // Attack 2: Inject `MRS` (`CNTVCT_EL0` or random sysreg) at neutral slot 2 and random slot 2..16.
+            {
+                let mrs_word = if seed % 2 == 0 {
+                    MRS_CNTVCT_EL0 | u32::from(u8::try_from(rng.below(16)).unwrap_or(0))
+                } else {
+                    AARCH64_MRS_BITS | (rng.next_u32() & 0x000F_FFFF)
+                };
+                let mut mutated_neutral = base;
+                mutated_neutral[2] = mrs_word;
+                let res_neutral = verify_aarch64_blob(&mutated_neutral, SfiVerifyPolicy::Strict);
+                assert!(matches!(
+                    res_neutral,
+                    Err(SfiVerifyError::ForbiddenMrs { index: 2, word }) if word == mrs_word
+                ));
+                let mut mutated_rand = base;
+                let pos = 2 + rng.below(14);
+                mutated_rand[pos] = mrs_word;
+                assert!(verify_aarch64_blob(&mutated_rand, SfiVerifyPolicy::Strict).is_err());
+                total_attacks_checked += 2;
+            }
+
+            // Attack 3: Corrupt entry word 1 (`MSR SSBS, #0`) into privileged `MSR SPSel, #0` (`0xD500_40BF`).
+            {
+                let mut mutated = base;
+                mutated[1] = MSR_SPSEL_0;
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::MissingEntryMsrSsbs0 { word: MSR_SPSEL_0 })
+                ));
+                // Even under Basic, `MSR SPSel, #0` is rejected as UnknownInstruction!
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Basic),
+                    Err(SfiVerifyError::UnknownInstruction { index: 1, word: MSR_SPSEL_0 })
+                ));
+                total_attacks_checked += 2;
+            }
+
+            // Attack 4: Missing entry `BTI c` under Slh and Strict.
+            {
+                let mut mutated = base;
+                mutated[0] = AARCH64_NOP;
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Slh),
+                    Err(SfiVerifyError::MissingEntryBtiC { word: AARCH64_NOP })
+                ));
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::MissingEntryBtiC { word: AARCH64_NOP })
+                ));
+                total_attacks_checked += 2;
+            }
+
+            // Attack 5: Remove `CSDB` inside the 4-word SLH guard (replace word 6 with `NOP`).
+            {
+                let mut mutated = base;
+                mutated[6] = AARCH64_NOP;
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::UnprotectedTenantMemory { index: 7, .. })
+                ));
+                total_attacks_checked += 1;
+            }
+
+            // Attack 6: Remove mask `and r_off, _, x25` before `str [x26, r_off]` (replace word 8 with `NOP`).
+            {
+                let mut mutated = base;
+                mutated[8] = AARCH64_NOP;
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::UnprotectedTenantMemory { index: 9, .. })
+                ));
+                total_attacks_checked += 1;
+            }
+
+            // Attack 7: Unmasked raw base `ldr`/`str` using non-SP/non-x26 base register.
+            {
+                let mut mutated = base;
+                let bad_base = u8::try_from(rng.below(16)).unwrap_or(0);
+                mutated[2] = if seed % 2 == 0 {
+                    enc_ldr_imm64(0, bad_base, 0)
+                } else {
+                    enc_str_imm64(0, bad_base, 0)
+                };
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::DisallowedMemoryBase { index: 2, .. })
+                ));
+                total_attacks_checked += 1;
+            }
+
+            // Attack 8: Unguarded `BLR` (corrupt preceding `ldr x16, [x23, #slot]` to `NOP`, or change `blr` reg).
+            {
+                let mut mutated = base;
+                mutated[10] = AARCH64_NOP;
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::UnverifiedHostcallTrampoline { index: 11, .. })
+                ));
+
+                let mut wrong_reg = base;
+                let bad_reg = u8::try_from(rng.below(15)).unwrap_or(0);
+                wrong_reg[11] = enc_blr(bad_reg);
+                assert!(verify_aarch64_blob(&wrong_reg, SfiVerifyPolicy::Strict).is_err());
+
+                let mut wrong_base = base;
+                wrong_base[10] = enc_ldr_imm64(HOSTCALL_SCRATCH_REG, SP_REG, 0);
+                assert!(matches!(
+                    verify_aarch64_blob(&wrong_base, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::UnverifiedHostcallTrampoline { index: 11, .. })
+                ));
+                total_attacks_checked += 3;
+            }
+
+            // Attack 9: Arbitrary `BR`, `BL`, or non-`LR` `RET`.
+            {
+                let mut m_br = base;
+                m_br[2] = enc_br(u8::try_from(rng.below(16)).unwrap_or(0));
+                assert!(matches!(
+                    verify_aarch64_blob(&m_br, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::ForbiddenIndirectTransfer { index: 2, .. })
+                ));
+
+                let mut m_bl = base;
+                m_bl[2] = enc_bl(1);
+                assert!(matches!(
+                    verify_aarch64_blob(&m_bl, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::ForbiddenIndirectTransfer { index: 2, .. })
+                ));
+
+                let mut m_ret = base;
+                let bad_lr = u8::try_from(rng.below(29)).unwrap_or(0);
+                m_ret[15] = enc_ret(bad_lr);
+                assert!(matches!(
+                    verify_aarch64_blob(&m_ret, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::ForbiddenIndirectTransfer { index: 15, .. })
+                ));
+                total_attacks_checked += 3;
+            }
+
+            // Attack 10: Branch jumping directly into a guard interior (`ldr [x26, r_idx]` at 7, `blr x16` at 11, `b.le` at 13, backedge at 14).
+            {
+                let interior_targets: [usize; 4] = [7, 11, 13, 14];
+                let tgt = interior_targets[rng.below(interior_targets.len())];
+                let mut mutated = base;
+                let delta = i32::try_from(tgt).unwrap_or(7) - 2;
+                mutated[2] = enc_b(delta);
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::BranchIntoGuardInterior { index: 2, target, .. }) if target == tgt
+                ));
+                total_attacks_checked += 1;
+            }
+
+            // Attack 11: Unmetered backward branch (corrupt `subs x27` at 12 or `b.le` at 13).
+            {
+                let mut mutated = base;
+                mutated[12] = AARCH64_NOP;
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::UnmeteredBackwardBranch { index: 14, .. })
+                ));
+                total_attacks_checked += 1;
+            }
+
+            // Attack 12: Clobber any pinned ABI register (`x23, x24, x25, x26, x30`) or unchecked write to `x27`.
+            {
+                let pinned_regs: [u8; 5] = [
+                    HOSTCALL_TABLE_REG,
+                    SLICE_LEN_REG,
+                    SLICE_MASK_REG,
+                    SLICE_BASE_REG,
+                    LR_REG,
+                ];
+                let target_reg = pinned_regs[rng.below(pinned_regs.len())];
+                let mut mutated = base;
+                mutated[2] = enc_add_imm(target_reg, 0, 1);
+                assert!(matches!(
+                    verify_aarch64_blob(&mutated, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::PinnedAbiRegModified { index: 2, reg, .. }) if reg == target_reg
+                ));
+
+                let mut m_fuel = base;
+                m_fuel[2] = enc_add_imm(FUEL_REG, FUEL_REG, 1);
+                assert!(matches!(
+                    verify_aarch64_blob(&m_fuel, SfiVerifyPolicy::Strict),
+                    Err(SfiVerifyError::UncheckedFuelRegWrite { index: 2, .. })
+                ));
+                total_attacks_checked += 2;
+            }
+        }
+
+        // 256 seeds * 21 attack mutations = 5,376 adversarial tests, 100% rejected.
+        assert!(total_attacks_checked == 256 * 21);
+    }
+
+    #[test]
+    fn the_oracle_catches_empty_and_out_of_bounds_blobs() {
+        assert!(matches!(
+            verify_aarch64_blob(&[], SfiVerifyPolicy::Basic),
+            Err(SfiVerifyError::EmptyBlob)
+        ));
+        let oob = [enc_b(5)];
+        assert!(matches!(
+            verify_aarch64_blob(&oob, SfiVerifyPolicy::Basic),
+            Err(SfiVerifyError::BranchOutOfBounds { index: 0, target: 5, .. })
+        ));
+    }
+}

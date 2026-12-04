@@ -361,6 +361,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 }
                 self.load_at(ptr, 0, lay)
             }
+            Pass::Hfa { ty, count } => {
+                let slot = self.new_slot(lay, SlotKind::Temp)?;
+                let ptr = self.b.slot_addr(slot);
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    let lane = next.next().ok_or(self.malformed("a C HFA shim parameter missing its float register"))?;
+                    self.b.store(Flags::NONE, lane, ptr, k * elem_bytes, MemAttrs::aligned(elem_align));
+                }
+                self.load_at(ptr, 0, lay)
+            }
         }
     }
 
@@ -388,6 +399,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 if size > 8 {
                     let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
                     out.push(w1);
+                }
+            }
+            Pass::Hfa { ty, count } => {
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    out.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
                 }
             }
         }
@@ -425,6 +444,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 } else {
                     self.b.ret(&[w0]);
                 }
+            }
+            Pass::Hfa { ty, count } => {
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                let mut vals: Vec<Value, A> = Vec::with_capacity_in(usize::from(count), self.alloc);
+                for k in 0..i32::from(count) {
+                    vals.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+                self.b.ret(&vals);
             }
         }
         Ok(())
@@ -475,11 +504,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     fn ret_value_abi(&mut self, x: V, lay: LayoutId, ret_pass: AbiPass, sret: Option<Value>) -> Result<(), BuildError> {
         match ret_pass {
             AbiPass::Plain(p) => self.ret_value(x, lay, p, sret),
-            AbiPass::Hfa { ty, count: 1 } => self.ret_value(x, lay, Pass::Scalar { ty, ext: Ext::None, agg: false }, sret),
-            AbiPass::Hfa { .. } => Err(BuildError::CAbi {
-                stmt: None,
-                why: "a homogeneous float aggregate return of 2..=4 floats (multi-float returns in blaze-emit are not built yet)",
-            }),
+            AbiPass::Hfa { ty, count } => self.ret_value(x, lay, Pass::Hfa { ty, count }, sret),
         }
     }
 
@@ -570,6 +595,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             values.push(loc);
             passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
         }
+        abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { stmt: None, why })?;
         let (params, rets) = abi::sig_of_in(&passes, ret_pass, self.alloc);
         let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         let r = match target {
@@ -603,6 +629,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     self.write_word(w1, ptr, 0, 8, size - 8, align);
                 } else {
                     self.write_word(r, ptr, 0, 0, size, align);
+                }
+                self.load_at(ptr, 0, ret_lay)
+            }
+            Pass::Hfa { ty, count } => {
+                let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
+                let ptr = self.b.slot_addr(slot);
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                if count == 1 {
+                    self.b.store(Flags::NONE, r, ptr, 0, MemAttrs::aligned(elem_align));
+                } else {
+                    for k in 0..u32::from(count) {
+                        let lane = self.b.project(r, k);
+                        let off = i32::try_from(k).unwrap_or(0) * elem_bytes;
+                        self.b.store(Flags::NONE, lane, ptr, off, MemAttrs::aligned(elem_align));
+                    }
                 }
                 self.load_at(ptr, 0, ret_lay)
             }

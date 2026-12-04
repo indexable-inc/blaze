@@ -183,14 +183,6 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec {
-        long: "allow-unsafe-script",
-        value_name: "PKG",
-        multiple: true,
-        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
-        completers: WORKSPACE_PACKAGE_COMPLETERS,
-        ..
-    },
-    OptSpec {
         long: "color",
         value_name: "WHEN",
         help: "Colorize diagnostics",
@@ -344,14 +336,6 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         completers: GRANT_SHORTHAND_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "allow-unsafe-script",
-        value_name: "PKG",
-        multiple: true,
-        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
-        completers: WORKSPACE_PACKAGE_COMPLETERS,
-        ..
-    },
     OptSpec { long: "target", value_name: "TRIPLE", help: "Build target triple (native)", .. },
     OptSpec {
         long: "output",
@@ -499,14 +483,6 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         completers: GRANT_SHORTHAND_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "allow-unsafe-script",
-        value_name: "PKG",
-        multiple: true,
-        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
-        completers: WORKSPACE_PACKAGE_COMPLETERS,
-        ..
-    },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
         long: "color",
@@ -643,14 +619,6 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)",
         completers: GRANT_SHORTHAND_COMPLETERS,
-        ..
-    },
-    OptSpec {
-        long: "allow-unsafe-script",
-        value_name: "PKG",
-        multiple: true,
-        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
-        completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
@@ -1945,14 +1913,14 @@ mod tests {
         assert!(help.as_str().contains("--aot-experimental"));
         assert!(!help.as_str().contains("--deny-stubs"));
         assert!(help.as_str().contains("--allow-unsafe"));
-        assert!(help.as_str().contains("--allow-unsafe-script <PKG>"));
+        assert!(!help.as_str().contains("--allow-unsafe-script"));
         assert!(help.as_str().contains("--grants <SPEC>"));
         assert!(help.as_str().contains("--grant <SPEC>"));
         assert!(!help.as_str().contains("--standalone"));
     }
 
     #[test]
-    fn build_compile_all_rejects_deny_stubs_and_parses_allow_unsafe_script() {
+    fn build_compile_all_rejects_deny_stubs_and_removed_allow_unsafe_script() {
         let alloc = blaze_own::testing::heap().alloc();
 
         let Ok(ParseOutcome::Matched(eager_build)) =
@@ -1983,30 +1951,14 @@ mod tests {
         ));
 
         for sub in ["check", "build", "run", "test"] {
-            let Ok(ParseOutcome::Matched(parsed)) = parse_in(
-                &BLAZE_APP,
-                &[sub, "--allow-unsafe-script", "foo", "--allow-unsafe-script", "bar"],
-                alloc,
-            ) else {
-                panic!("expected Matched for {sub} --allow-unsafe-script");
-            };
-            let allowed = parsed
-                .opt_all("allow-unsafe-script", alloc)
-                .expect("allow-unsafe-script");
-            assert_eq!(allowed.as_slice(), &["foo", "bar"]);
+            assert!(
+                matches!(
+                    parse_in(&BLAZE_APP, &[sub, "--allow-unsafe-script", "foo"], alloc),
+                    Err(CliError::UnknownFlag { flag: "allow-unsafe-script", .. })
+                ),
+                "{sub} must reject removed --allow-unsafe-script flag"
+            );
         }
-
-        let Ok(ParseOutcome::Matched(pinned)) = parse_in(
-            &BLAZE_APP,
-            &["build", "--allow-unsafe-script", "foo@1.2.3", "--allow-unsafe-script", "bar"],
-            alloc,
-        ) else {
-            panic!("expected Matched for build --allow-unsafe-script pkg@version");
-        };
-        let allowed = pinned
-            .opt_all("allow-unsafe-script", alloc)
-            .expect("allow-unsafe-script");
-        assert_eq!(allowed.as_slice(), &["foo@1.2.3", "bar"]);
     }
 
     #[test]
@@ -2357,13 +2309,6 @@ mod tests {
         assert_eq!(
             parse_in(&BLAZE_APP, &["check", "--alow-unsafe"], alloc),
             Err(CliError::UnknownFlag { flag: "alow-unsafe", suggestion: Some("allow-unsafe") })
-        );
-        assert_eq!(
-            parse_in(&BLAZE_APP, &["check", "--alow-unsafe-script=cc"], alloc),
-            Err(CliError::UnknownFlag {
-                flag: "alow-unsafe-script",
-                suggestion: Some("allow-unsafe-script"),
-            })
         );
         assert_eq!(
             parse_in(&BLAZE_APP, &["check", "--verbos"], alloc),

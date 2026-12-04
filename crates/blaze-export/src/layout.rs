@@ -35,7 +35,7 @@ use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use crate::error::ExportError;
-use crate::input::{Data, DataPlace, InitStatic, Profile, Tier};
+use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, SectionStatic, Tier};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 
 const FOLD_DOMAIN: &str = "blaze-export fold 1";
@@ -77,6 +77,51 @@ pub struct Placed {
 pub struct PlacedData {
     pub target: Target,
     pub at: u64,
+}
+
+/// A contiguous custom `#[link_section = "..."]` section laid out in the image, sorted ascending
+/// by `(segment, section)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlacedSection<'r> {
+    /// Mach-O segment name (e.g. `"__DATA"` or `"__DATA_CONST"`), or `""` on ELF.
+    pub segment: &'r str,
+    /// Section name (e.g. `"__linkme"` on Mach-O, `"linkme_ITEMS"` on ELF).
+    pub section: &'r str,
+    /// Image offset of the first byte of the merged section.
+    pub at: u64,
+    /// Total byte length of the merged section (`end = at + len`).
+    pub len: u64,
+    /// Power-of-two alignment of the merged section.
+    pub align: u32,
+    /// True if placed in writable `data` (`__DATA`), false if in read-only `konst` (`__DATA_CONST`).
+    pub writable: bool,
+}
+
+/// Parses a `#[link_section = "..."]` attribute value for `platform` into `(segment, section)`.
+///
+/// - On Mach-O (`Platform::MacosArm64`), accepts `"<SEG>,<SEC>"` as well as optional trailing
+///   comma-separated section type/attributes (e.g. `"__DATA,__linkme,regular,no_dead_strip"`),
+///   validating that both `<SEG>` and `<SEC>` are non-empty and fit Mach-O's 16-byte fields.
+/// - On ELF (`Platform::LinuxArm64`), returns `("", raw)` after validating non-empty, NUL-free.
+pub fn parse_link_section<'r>(platform: Platform, raw: &'r str) -> Result<(&'r str, &'r str), &'static str> {
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return Err("section name is empty or contains a NUL byte");
+    }
+    match platform {
+        Platform::MacosArm64 => {
+            let mut parts = raw.split(',');
+            let seg = parts.next().map(str::trim).unwrap_or("");
+            let sec = parts.next().map(str::trim).unwrap_or("");
+            if seg.is_empty() || sec.is_empty() {
+                return Err("Mach-O #[link_section] must be `<segment>,<section>`");
+            }
+            if seg.len() > 16 || sec.len() > 16 {
+                return Err("Mach-O segment or section name exceeds 16 bytes");
+            }
+            Ok((seg, sec))
+        }
+        Platform::LinuxArm64 => Ok(("", raw)),
+    }
 }
 
 /// What the loader writes into an 8-byte word.
@@ -144,6 +189,14 @@ pub struct Laid<'a, 'r> {
     pub placed: AVec<'a, Placed>,
     /// Placed static and vtable data, sorted ascending by `target` (for dylib data symbol exports).
     pub placed_data: AVec<'a, PlacedData>,
+    /// Contiguous custom `#[link_section]` regions, sorted ascending by `(segment, section)`.
+    pub placed_sections: AVec<'a, PlacedSection<'r>>,
+    /// Image offset marking the end of regular `__const` bytes inside `konst` (before any
+    /// read-only custom sections).
+    pub regular_const_end: u64,
+    /// Image offset marking the end of regular `__data` bytes inside `data` (before any
+    /// writable custom sections).
+    pub regular_data_end: u64,
     /// Index into `members` corresponding 1:1 with `placed`, so `eh_sections_with` reads unwind
     /// rows in O(1) without re-sorting `by_symbol`.
     pub(crate) placed_member: AVec<'a, u32>,
@@ -188,6 +241,69 @@ impl Laid<'_, '_> {
             .ok()
             .and_then(|i| self.placed_data.get(i))
             .map(|p| p.at)
+    }
+
+    /// Resolves a linker-synthesized symbol (`__dso_handle`, ELF `__start_<sec>` / `__stop_<sec>`,
+    /// Mach-O `section$start$<SEG>$<SEC>` / `section$end$<SEG>$<SEC>` / `segment$...` /
+    /// `__mh_*_header`) to its image offset in `self`, or `None` for an ordinary external symbol.
+    pub fn resolve_synthetic(&self, platform: Platform, is_dylib: bool, name: &str) -> Option<u64> {
+        use blaze_native::Platform as NativePlatform;
+        use blaze_native::synthetic::{self, Synthetic};
+        let native_platform = match platform {
+            Platform::MacosArm64 => NativePlatform::MacosArm64,
+            Platform::LinuxArm64 => NativePlatform::LinuxArm64,
+        };
+        let syn = synthetic::of_unmangled(native_platform, name.as_bytes())?;
+        match syn {
+            Synthetic::DsoHandle => Some(0),
+            Synthetic::DylibHeader => is_dylib.then_some(0),
+            Synthetic::OtherHeader { kind } => (!is_dylib && kind == "an executable").then_some(0),
+            Synthetic::Section { segment, section, end } => {
+                if let (Ok(seg), Ok(sec)) = (core::str::from_utf8(segment), core::str::from_utf8(section)) {
+                    if let Ok(idx) = self.placed_sections.binary_search_by(|p| (p.segment, p.section).cmp(&(seg, sec)))
+                        && let Some(p) = self.placed_sections.get(idx)
+                    {
+                        return Some(if end { p.at + p.len } else { p.at });
+                    }
+                    if platform == Platform::MacosArm64 {
+                        let builtin = match (seg, sec) {
+                            ("__TEXT", "__text") => Some((self.text_at, self.text_end())),
+                            ("__DATA_CONST", "__got") if !self.imports.is_empty() => {
+                                Some((self.got_at, self.got_at + 8 * self.imports.len() as u64))
+                            }
+                            ("__DATA_CONST", "__mod_init_func") => self.inits.map(|(at, len)| (at, at + len)),
+                            ("__DATA_CONST", "__const") => {
+                                let got_end = self.got_at + 8 * self.imports.len() as u64;
+                                let cursor = self.inits.map_or(got_end, |(at, len)| at + len);
+                                let start = up(cursor, 16);
+                                (self.regular_const_end > start).then_some((start, self.regular_const_end))
+                            }
+                            ("__DATA", "__data") if self.regular_data_end > self.data_at => {
+                                Some((self.data_at, self.regular_data_end))
+                            }
+                            ("__DATA", "__bss") if self.zero_len > 0 => Some((self.zero_at, self.zero_at + self.zero_len)),
+                            _ => None,
+                        };
+                        if let Some((lo, hi)) = builtin {
+                            return Some(if end { hi } else { lo });
+                        }
+                    }
+                }
+                // Empty 0-element custom section: synthesize `[empty_at, empty_at)` at a valid,
+                // non-zero, aligned image address (`start == end`).
+                let empty_at = if !self.konst.is_empty() { self.const_at } else { self.text_at };
+                Some(empty_at)
+            }
+            Synthetic::Segment { segment, end } => {
+                let (lo, hi) = match segment {
+                    b"__TEXT" => (0, self.const_at),
+                    b"__DATA_CONST" if !self.konst.is_empty() => (self.const_at, self.const_end()),
+                    b"__DATA" if !self.data.is_empty() || self.zero_len > 0 => (self.data_at, self.zero_at + self.zero_len),
+                    _ => return None,
+                };
+                Some(if end { hi } else { lo })
+            }
+        }
     }
 }
 
@@ -301,9 +417,9 @@ pub(crate) struct TlsPlan {
     pub initial_root: u64,
 }
 
-/// Initializer table layout inputs for [`lay_out_const_and_data`].
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct InitPlan<'a> {
+/// Initializer table and custom section layout inputs for [`lay_out_const_and_data`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InitPlan<'a, 'r> {
     /// On macOS, the `tls_init` function symbol placed first in `__DATA_CONST,__mod_init_func`.
     /// `None` on Linux (where the start wrapper calls `tls_init` directly).
     pub tls_init_fn: Option<Symbol>,
@@ -317,6 +433,23 @@ pub(crate) struct InitPlan<'a> {
     /// `Region::Inits` are present, trailing zeroed bytes reserved at the end of `Laid::inits`
     /// for native C initializers.
     pub native_tail_len: u64,
+    /// Target platform (decides `#[link_section]` parsing and Mach-O segment placement).
+    pub platform: Platform,
+    /// Rust statics placed in custom `#[link_section = "..."]` sections (`linkme`, etc.).
+    pub sections: &'a [SectionStatic<'r>],
+}
+
+impl Default for InitPlan<'_, '_> {
+    fn default() -> Self {
+        Self {
+            tls_init_fn: None,
+            bootstrap_init_fn: None,
+            statics: &[],
+            native_tail_len: 0,
+            platform: Platform::LinuxArm64,
+            sections: &[],
+        }
+    }
 }
 
 /// Returns the image offset of an in-image function, static, or vtable target (including the
@@ -358,9 +491,10 @@ pub(crate) fn rebase_target(from: Symbol, at: u64, target: i64, end: u64) -> Res
 
 /// The const and data regions laid out after the code, together with each member's relro offset,
 /// each datum's image offset, and any synthesized Rust thread-local descriptor/index/row tables.
-pub(crate) struct ConstAndData<'a> {
+pub(crate) struct ConstAndData<'a, 'r> {
     pub(crate) const_at: u64,
     pub(crate) konst: AVec<'a, u8>,
+    pub(crate) regular_const_end: u64,
     pub(crate) got_at: u64,
     pub(crate) inits: Option<(u64, u64)>,
     pub(crate) tls_init_at: Option<u64>,
@@ -376,14 +510,16 @@ pub(crate) struct ConstAndData<'a> {
     pub(crate) tls_targets: AVec<'a, (Symbol, u32)>,
     pub(crate) relro_at: AVec<'a, u64>,
     pub(crate) data_home: AVec<'a, u64>,
+    pub(crate) placed_sections: AVec<'a, PlacedSection<'r>>,
     pub(crate) data_at: u64,
     pub(crate) data: AVec<'a, u8>,
+    pub(crate) regular_data_end: u64,
     pub(crate) zero_at: u64,
     pub(crate) zero_end: u64,
     pub(crate) end: u64,
 }
 
-impl ConstAndData<'_> {
+impl ConstAndData<'_, '_> {
     /// Returns the 0-based index of thread-local `symbol`, or `None` if no `Space::Tls` datum
     /// places it.
     pub(crate) fn tls_index_of(&self, symbol: Symbol) -> Option<u32> {
@@ -409,20 +545,20 @@ impl ConstAndData<'_> {
 /// TLS `VarRow` table, relro parts, read-only data & TLS templates) and the data region
 /// (writable data, optional TLS `Desc`, then zeroed data), refusing images past [`IMAGE_LIMIT`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
+pub(crate) fn lay_out_const_and_data<'a, 'r, M: LayoutMember>(
     members: &[M],
     order: &[u32],
     rep: &[u32],
-    data: &[Data<'_>],
+    data: &[Data<'r>],
     by_target: &[u32],
     imports_len: usize,
     tls_plan: Option<TlsPlan>,
-    init_plan: InitPlan<'_>,
+    init_plan: InitPlan<'_, 'r>,
     text_end: u64,
     plan: Plan,
     tail: u64,
     alloc: Alloc<'a>,
-) -> Result<ConstAndData<'a>, ExportError> {
+) -> Result<ConstAndData<'a, 'r>, ExportError> {
     let n = members.len();
     let page = plan.page;
     // Resolve, validate, deduplicate, and priority-sort Rust initializer statics (ascending
@@ -475,6 +611,79 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         .saturating_add(if init_plan.bootstrap_init_fn.is_some() { 8u64 } else { 0u64 })
         .saturating_add(rust_inits_bytes)
         .saturating_add(init_plan.native_tail_len);
+    // Validate, deduplicate, and deterministically group custom `#[link_section]` statics by
+    // `(segment, section)` with elements ordered by ascending `Symbol` (Rule 25).
+    let mut is_custom: AVec<'_, bool> = Vec::from_elem_in(false, data.len(), alloc);
+    let mut custom_entries: AVec<'_, (&'r str, &'r str, Symbol, u32)> = Vec::with_capacity_in(init_plan.sections.len(), alloc);
+    struct CustomGroup<'r> {
+        segment: &'r str,
+        section: &'r str,
+        start: usize,
+        end: usize,
+        align: u32,
+        writable: bool,
+    }
+    let mut custom_groups: AVec<'_, CustomGroup<'r>> = Vec::new_in(alloc);
+    if !init_plan.sections.is_empty() {
+        for sec in init_plan.sections {
+            let (seg, name) = parse_link_section(init_plan.platform, sec.section)
+                .map_err(|why| ExportError::SectionBadDatum { symbol: sec.symbol, why })?;
+            let target = Target { space: Space::Static, symbol: sec.symbol };
+            let Some(d) = find_data(data, by_target, target) else {
+                return Err(ExportError::SectionNotPlaced { symbol: sec.symbol });
+            };
+            if is_init.get(d).copied().unwrap_or(false) {
+                return Err(ExportError::SectionBadDatum {
+                    symbol: sec.symbol,
+                    why: "static is already placed in an initializer section",
+                });
+            }
+            let d_u32 = u32::try_from(d).map_err(|_| ExportError::TooLarge {
+                what: "a custom section datum index",
+                len: u64::try_from(d).unwrap_or(u64::MAX),
+            })?;
+            custom_entries.push((seg, name, sec.symbol, d_u32));
+        }
+        custom_entries.sort_unstable_by(|a, b| a.2.cmp(&b.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
+        for pair in custom_entries.windows(2) {
+            if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
+                && a.2 == b.2
+                && (a.0, a.1) != (b.0, b.1)
+            {
+                return Err(ExportError::SectionBadDatum {
+                    symbol: a.2,
+                    why: "static is assigned to two different sections",
+                });
+            }
+        }
+        custom_entries.dedup_by(|later, kept| later.2 == kept.2);
+        custom_entries.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        for &(_, _, _, d) in custom_entries.iter() {
+            if let Some(flag) = is_custom.get_mut(d as usize) {
+                *flag = true;
+            }
+        }
+        let mut g_start = 0usize;
+        while g_start < custom_entries.len() {
+            let (seg, name, _, _) = custom_entries[g_start];
+            let mut g_end = g_start + 1;
+            while g_end < custom_entries.len() && custom_entries[g_end].0 == seg && custom_entries[g_end].1 == name {
+                g_end += 1;
+            }
+            let mut group_align = 1u32;
+            let mut writable = init_plan.platform == Platform::MacosArm64 && seg == "__DATA";
+            for &(_, _, _, d) in &custom_entries[g_start..g_end] {
+                if let Some(datum) = data.get(d as usize) {
+                    group_align = group_align.max(datum.align);
+                    if datum.place == DataPlace::Writable {
+                        writable = true;
+                    }
+                }
+            }
+            custom_groups.push(CustomGroup { segment: seg, section: name, start: g_start, end: g_end, align: group_align, writable });
+            g_start = g_end;
+        }
+    }
     // Gather all `Space::Tls` data in deterministic symbol order (already sorted in `by_target`).
     let mut tls_targets: AVec<'a, (Symbol, u32)> = Vec::new_in(alloc);
     for &d in by_target.iter() {
@@ -510,7 +719,7 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     let mut est_data = 0u64;
     for &d in by_target.iter() {
         let idx = usize::try_from(d).unwrap_or(usize::MAX);
-        if is_init.get(idx).copied().unwrap_or(false) {
+        if is_init.get(idx).copied().unwrap_or(false) || is_custom.get(idx).copied().unwrap_or(false) {
             continue;
         }
         let Some(datum) = data.get(idx) else {
@@ -532,6 +741,20 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     }
     if tls_plan.is_some() {
         est_data = up(est_data, 8) + 64;
+    }
+    for g in custom_groups.iter() {
+        let target_est = if g.writable { &mut est_data } else { &mut est_konst };
+        let base = if g.writable { 0 } else { const_at };
+        *target_est = up(base + *target_est, u64::from(g.align)) - base;
+        for &(_, _, _, d) in &custom_entries[g.start..g.end] {
+            if let Some(datum) = data.get(d as usize) {
+                let len = match datum.place {
+                    DataPlace::Zeroed { len } => len,
+                    DataPlace::ReadOnly | DataPlace::Writable => datum.bytes.len() as u64,
+                };
+                *target_est = up(base + *target_est, u64::from(datum.align)) - base + len;
+            }
+        }
     }
     let mut konst: AVec<'a, u8> = Vec::with_capacity_in(usize::try_from(est_konst).unwrap_or(0), alloc);
     konst.resize(plan.const_head as usize, 0);
@@ -600,7 +823,7 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     }
     for &d in by_target.iter() {
         let idx = usize::try_from(d).unwrap_or(usize::MAX);
-        if is_init.get(idx).copied().unwrap_or(false) {
+        if is_init.get(idx).copied().unwrap_or(false) || is_custom.get(idx).copied().unwrap_or(false) {
             continue;
         }
         let Some(datum) = data.get(idx) else {
@@ -621,6 +844,41 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
             }
             konst.extend_from_slice(datum.bytes);
         }
+    }
+    let regular_const_end = const_at + konst.len() as u64;
+    let mut placed_sections: AVec<'a, PlacedSection<'r>> = Vec::with_capacity_in(custom_groups.len(), alloc);
+    for g in custom_groups.iter() {
+        if g.writable {
+            continue;
+        }
+        pad_to(&mut konst, const_at, u64::from(g.align));
+        let sec_start = const_at + konst.len() as u64;
+        for &(_, _, _, d) in &custom_entries[g.start..g.end] {
+            let idx = d as usize;
+            let Some(datum) = data.get(idx) else {
+                continue;
+            };
+            pad_to(&mut konst, const_at, u64::from(datum.align));
+            if let Some(slot) = data_home.get_mut(idx) {
+                *slot = const_at + konst.len() as u64;
+            }
+            match datum.place {
+                DataPlace::Zeroed { len } => {
+                    let add = usize::try_from(len).map_err(|_| ExportError::TooLarge { what: "a custom section datum", len })?;
+                    konst.resize(konst.len().saturating_add(add), 0);
+                }
+                DataPlace::ReadOnly | DataPlace::Writable => konst.extend_from_slice(datum.bytes),
+            }
+        }
+        let sec_end = const_at + konst.len() as u64;
+        placed_sections.push(PlacedSection {
+            segment: g.segment,
+            section: g.section,
+            at: sec_start,
+            len: sec_end - sec_start,
+            align: g.align,
+            writable: false,
+        });
     }
     // Populate each TLS `VarRow` (32 bytes: size, align, init=0 rebased in `finish`, init_len).
     for (k, &(_, d)) in tls_targets.iter().enumerate() {
@@ -647,7 +905,7 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     let mut bytes: AVec<'a, u8> = Vec::with_capacity_in(usize::try_from(est_data).unwrap_or(0), alloc);
     for &d in by_target.iter() {
         let idx = usize::try_from(d).unwrap_or(usize::MAX);
-        if is_init.get(idx).copied().unwrap_or(false) {
+        if is_init.get(idx).copied().unwrap_or(false) || is_custom.get(idx).copied().unwrap_or(false) {
             continue;
         }
         let Some(datum) = data.get(idx) else {
@@ -670,11 +928,46 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         }
         None => None,
     };
+    let regular_data_end = data_at + bytes.len() as u64;
+    for g in custom_groups.iter() {
+        if !g.writable {
+            continue;
+        }
+        pad_to(&mut bytes, data_at, u64::from(g.align));
+        let sec_start = data_at + bytes.len() as u64;
+        for &(_, _, _, d) in &custom_entries[g.start..g.end] {
+            let idx = d as usize;
+            let Some(datum) = data.get(idx) else {
+                continue;
+            };
+            pad_to(&mut bytes, data_at, u64::from(datum.align));
+            if let Some(slot) = data_home.get_mut(idx) {
+                *slot = data_at + bytes.len() as u64;
+            }
+            match datum.place {
+                DataPlace::Zeroed { len } => {
+                    let add = usize::try_from(len).map_err(|_| ExportError::TooLarge { what: "a custom section datum", len })?;
+                    bytes.resize(bytes.len().saturating_add(add), 0);
+                }
+                DataPlace::ReadOnly | DataPlace::Writable => bytes.extend_from_slice(datum.bytes),
+            }
+        }
+        let sec_end = data_at + bytes.len() as u64;
+        placed_sections.push(PlacedSection {
+            segment: g.segment,
+            section: g.section,
+            at: sec_start,
+            len: sec_end - sec_start,
+            align: g.align,
+            writable: true,
+        });
+    }
+    placed_sections.sort_unstable_by(|a, b| (a.segment, a.section).cmp(&(b.segment, b.section)));
     let zero_at = up(data_at + bytes.len() as u64, 16);
     let mut zero_end = zero_at;
     for &d in by_target.iter() {
         let idx = usize::try_from(d).unwrap_or(usize::MAX);
-        if is_init.get(idx).copied().unwrap_or(false) {
+        if is_init.get(idx).copied().unwrap_or(false) || is_custom.get(idx).copied().unwrap_or(false) {
             continue;
         }
         let Some(datum) = data.get(idx) else {
@@ -697,6 +990,7 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     Ok(ConstAndData {
         const_at,
         konst,
+        regular_const_end,
         got_at,
         inits,
         tls_init_at,
@@ -710,8 +1004,10 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         tls_targets,
         relro_at,
         data_home,
+        placed_sections,
         data_at,
         data: bytes,
+        regular_data_end,
         zero_at,
         zero_end,
         end,
@@ -905,12 +1201,12 @@ impl FastIndicesView<'_> {
     }
 }
 
-impl<'a> ConstAndData<'a> {
+impl<'a, 'r> ConstAndData<'a, 'r> {
     /// Emits every placed record's word fixups, every datum's word fixups, and the TLS descriptor,
     /// `VarRow` `init` and `__mod_init_func` fixups into `fixups`, sorts them by offset, and
     /// assembles the final [`Laid`] image.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish<'r, M: LayoutMember>(
+    pub(crate) fn finish<M: LayoutMember>(
         self,
         members: &[M],
         _by_symbol: &[u32],
@@ -949,7 +1245,7 @@ impl<'a> ConstAndData<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_with_indices<'r, M: LayoutMember>(
+    pub(crate) fn finish_with_indices<M: LayoutMember>(
         self,
         members: &[M],
         indices: &FastIndices<'_>,
@@ -970,6 +1266,7 @@ impl<'a> ConstAndData<'a> {
         let Self {
             const_at,
             mut konst,
+            regular_const_end,
             got_at,
             inits,
             tls_init_at,
@@ -983,8 +1280,10 @@ impl<'a> ConstAndData<'a> {
             tls_targets,
             relro_at,
             data_home,
+            placed_sections,
             data_at,
             data: bytes,
+            regular_data_end,
             zero_at,
             zero_end,
             end,
@@ -1155,6 +1454,9 @@ impl<'a> ConstAndData<'a> {
             entry: entry_at,
             placed,
             placed_data,
+            placed_sections,
+            regular_const_end,
+            regular_data_end,
             placed_member,
             tables_room: tail,
             inits,
@@ -2057,7 +2359,7 @@ pub(crate) fn lay_out_with_tls<'a, 'r>(
     plan: Plan,
     tail: u64,
     tls_plan: Option<TlsPlan>,
-    init_plan: InitPlan<'_>,
+    init_plan: InitPlan<'_, 'r>,
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
     let mut times = ExportLinkTimes::default();
@@ -2077,7 +2379,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     plan: Plan,
     tail: u64,
     tls_plan: Option<TlsPlan>,
-    init_plan: InitPlan<'_>,
+    init_plan: InitPlan<'_, 'r>,
     alloc: Alloc<'a>,
     runner: &R,
     times: &mut ExportLinkTimes,

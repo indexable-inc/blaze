@@ -40,11 +40,12 @@ use crate::c_tasks::{Area, CStore, FORM, FileRef, GuestRoot, GuestRoots, LayErro
 use crate::key::HostToolKey;
 use crate::outputs::{CTreeRef, FileMode, OutFileRef, OutputsRef, Snap, StoredFile};
 
-/// The variables every tree runs with, whatever the script gave, sorted: one language, one
-/// clock (`SOURCE_DATE_EPOCH`, which the run's fixed clock also reads), one zone, and archives
-/// with no dates (Apple's `ar` and `ranlib` read `ZERO_AR_DATE`; the shelf's `llvm-ar` writes
-/// none by default).
-pub const FIXED_ENV: [(&str, &str); 4] = [("LC_ALL", "C"), ("SOURCE_DATE_EPOCH", "0"), ("TZ", "UTC"), ("ZERO_AR_DATE", "1")];
+/// The variables every tree runs with, whatever the script gave, sorted: one language
+/// (`LANG=C`, `LC_ALL=C`), one clock (`SOURCE_DATE_EPOCH=0`, which the run's fixed clock also
+/// reads), one zone (`TZ=UTC0`), and archives with no dates (`ZERO_AR_DATE=1`; Apple's `ar` and
+/// `ranlib` read `ZERO_AR_DATE`; the shelf's `llvm-ar` writes none by default).
+/// Shared from [`crate::toolchain::DETERMINISTIC_SCRIPT_ENV`] (Rule 30).
+pub const FIXED_ENV: [(&str, &str); 5] = crate::toolchain::DETERMINISTIC_SCRIPT_ENV;
 
 /// How many of the last lines of a failed step's standard error an error keeps.
 pub const TREE_LINES: usize = 20;

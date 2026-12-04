@@ -847,24 +847,26 @@ impl<A: Allocator> Pass<'_, '_, A> {
         ty.compound_row().is_some() && members.len() == 2 && members.iter().all(|&it| self.width(Ty(it)).is_some())
     }
 
-    /// How many 8-byte words a value takes: 3 for a wide pair, 2 for a pair, an `i128` or an
-    /// `f128`, else 1. Word `w` is at [`Self::value_word_at`].
+    /// How many 8-byte words a value takes: 3 for a wide pair, `bytes / 8` for a multi-float HFA
+    /// compound, 2 for a pair, an `i128` or an `f128`, else 1. Word `w` is at [`Self::value_word_at`].
     fn words_of(&self, value: Value) -> u32 {
         let ty = self.view.ty(value);
         match ty.compound_row() {
             Some(_) if self.wide_pair_at[value.index()] != NONE => 3,
-            Some(_) => 2,
+            Some(_) => frame::float_compound_bytes(self.view, ty).map_or(2, |b| b / 8),
             None if Self::is_wide(ty) => 2,
             None => FloatWidth::of(ty).map_or(1, FloatWidth::words),
         }
     }
 
-    /// The offset from `sp` of word `w` of value `value`: words 0 and 1 in its cell, word 2 (a
-    /// wide pair's member 1) at `wide_pair_at[value]`.
+    /// The offset from `sp` of word `w` of value `value`: words 0 and 1 (and all consecutive
+    /// words of a multi-float HFA compound) in its cell; word 2 of a wide pair at
+    /// `wide_pair_at[value]`.
     fn value_word_at(&self, value: usize, w: u32) -> u32 {
         match w {
             0 | 1 => self.cell_of(value) + 8 * w,
-            _ => self.wide_pair_at[value],
+            _ if self.wide_pair_at[value] != NONE => self.wide_pair_at[value],
+            _ => self.cell_of(value) + 8 * w,
         }
     }
 
@@ -1195,6 +1197,23 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let (pair, k) = (o.value(), o.imm());
                 if self.wide_pair_at[pair.index()] != NONE {
                     return self.wide_project(inst, pair, k);
+                }
+                if let Some((member_off, w)) = frame::float_compound_member(view, view.ty(pair), k) {
+                    let src = self.cell_of(pair.index()) + member_off;
+                    match w {
+                        FloatWidth::Quad => {
+                            let dst = self.cell_of(inst);
+                            self.ld_sp(X9, src);
+                            self.st_sp(X9, dst);
+                            self.ld_sp(X9, src + 8);
+                            self.st_sp(X9, dst + 8);
+                        }
+                        FloatWidth::Half | FloatWidth::Single | FloatWidth::Double => {
+                            self.ld_sp(X9, src);
+                            self.st(X9, inst);
+                        }
+                    }
+                    return Ok(());
                 }
                 self.result_width(inst, op)?;
                 if !self.is_pair(view.ty(pair)) || k > 1 {
@@ -1683,19 +1702,36 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.call_row(self.here(), blocks);
         self.put(enc::blr(X16));
         self.close_varargs(area);
-        // Two returns are a pair in one cell (lib.rs, "Pairs"); one `i128` or float is the cell.
+        // Two integer returns are a pair in one cell (lib.rs, "Pairs"); 1..=4 float returns (an
+        // AAPCS64 HFA in `v0..v3`) occupy consecutive cell words; one `i128` is the cell.
         let mut regs = Regs::new(isa.os);
-        for (k, ret) in sig.rets.iter().enumerate() {
+        let mut off = 0u32;
+        for ret in sig.rets.iter() {
             let ty = Ty(ret.ty);
             match regs.next(ty).ok_or(unsupported(inst, op, "a return past the registers"))? {
                 Loc::X(reg) => {
+                    if sig.rets.len() > 1 && !self.is_pair(view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))) {
+                        return Err(unsupported(inst, op, "an integer return mixed with a non-integer return"));
+                    }
                     let width = self.width(ty).ok_or(unsupported(inst, op, "a return wider than 64 bits"))?;
                     self.narrow(reg, width);
-                    self.st_sp(reg, self.cell_of(inst) + 8 * u32::try_from(k).unwrap_or(0));
+                    self.st_sp(reg, self.cell_of(inst) + off);
+                    off += 8;
                 }
-                Loc::Pair(reg) if sig.rets.len() == 1 => self.st2(reg, reg + 1, inst),
-                Loc::V(v, w) if sig.rets.len() == 1 => self.v_in(v, inst, w),
-                _ => return Err(unsupported(inst, op, "an `i128` or float return beside another return")),
+                Loc::Pair(reg) if sig.rets.len() == 1 => {
+                    self.st2(reg, reg + 1, inst);
+                    off += 16;
+                }
+                Loc::V(v, w) => {
+                    if sig.rets.len() > 1
+                        && frame::float_compound_bytes(view, view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))).is_none()
+                    {
+                        return Err(unsupported(inst, op, "a float return mixed with a non-float return"));
+                    }
+                    self.v_in_at(v, self.cell_of(inst) + off, w);
+                    off += 8 * w.words();
+                }
+                _ => return Err(unsupported(inst, op, "an `i128` return beside another return")),
             }
         }
         Ok(())

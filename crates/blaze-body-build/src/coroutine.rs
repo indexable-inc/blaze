@@ -315,7 +315,7 @@ fn build_poll_entry<A: Allocator + Copy>(
             let bval = b.load(metadata, Flags::NONE, result, sec, MemAttrs::aligned(sb.prim.align()));
             b.ret(&[a, bval]);
         }
-        Pass::Memory { .. } | Pass::Words { .. } => {
+        Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
             return Err(BuildError::Malformed {
                 stmt: None,
                 what: "a C ABI pass returned for Rust `Future::poll`",

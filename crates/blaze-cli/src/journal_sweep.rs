@@ -1171,13 +1171,17 @@ pub(crate) fn marks<'f>(last: &Leaves<'_>, units: &[UnitView<'_>], plant: Journa
 }
 
 /// The replayed unit a row of `kind` at `path` is in, and its path relative to it; `None` for a
-/// row in none. An absolute path (the fact mount) is in no unit of the checkout.
+/// row in none. An absolute path (the fact mount) or an above-checkout include (`../../far/..`)
+/// lies outside the watched checkout tree, so it is in no unit and is always checked by `sweep`.
 fn unit_of<'u, 'a, 'p>(units: &'u [UnitView<'a>], kind: LeafKind, path: &'p str) -> Option<(&'u UnitView<'a>, &'p str)> {
     let at = if kind == LeafKind::HomeListing { Where::Home } else { Where::Checkout };
-    units.iter().filter(|unit| unit.at == at && !(at == Where::Checkout && path.starts_with('/'))).find_map(|unit| match unit.name.is_empty() {
-        true => Some((unit, path)),
-        false => path.strip_prefix(unit.name).and_then(|rest| rest.strip_prefix('/')).map(|rel| (unit, rel)),
-    })
+    units
+        .iter()
+        .filter(|unit| unit.at == at && !(at == Where::Checkout && (path.starts_with('/') || crate::sweep::split_above(path).is_some())))
+        .find_map(|unit| match unit.name.is_empty() {
+            true => Some((unit, path)),
+            false => path.strip_prefix(unit.name).and_then(|rest| rest.strip_prefix('/')).map(|rel| (unit, rel)),
+        })
 }
 
 /// How the journal reaches the rows a build script read through its served tree

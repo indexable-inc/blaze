@@ -19,7 +19,7 @@ use blaze_lir::func::{BlockKind, Conv, Func, RefId, SlotKind};
 use blaze_lir::legalize::{QuadRoutines, SoftFloat, legalize};
 use blaze_lir::{Builder, Flags, Full, Op, Ty};
 
-use super::neon::{IntShape, NeonCall, NeonFn, all};
+use super::neon::{IntShape, NeonCall, NeonFn, NeonShape, ShiftImmRefused, all, shift_amount};
 use super::{Target, named};
 
 /// No `f128` routine is bound: these functions have no `f128` operation.
@@ -39,16 +39,23 @@ fn call(name: &str) -> NeonCall {
     }
 }
 
-/// The result of `call` of the 16-byte operands `ops` (an 8-byte operand reads its first 8),
-/// as its 16 bytes (an 8-byte result: its first 8, the rest 0).
-fn run_ops(call: NeonCall, ops: &[[u8; 16]]) -> [u8; 16] {
+/// The result of `call` of the 16-byte operands `ops` (an 8-byte operand reads its first 8) with
+/// immediate `imm`, as its 16 bytes (an 8-byte result: its first 8, the rest 0).
+fn run_ops_imm(call: NeonCall, ops: &[[u8; 16]], imm: u32) -> [u8; 16] {
     let mut out = [0u8; 16];
-    let words = (call.shape().bytes() / 8) as usize;
+    let shape = call.vec_shape().expect("vector NEON call");
+    let words = (shape.bytes() / 8) as usize;
     for word in 0..words {
-        let bits = word_of_ops(call, ops, (word * 8) as i32);
+        let bits = word_of_ops(call, ops, imm, (word * 8) as i32);
         out[word * 8..word * 8 + 8].copy_from_slice(&bits.to_le_bytes());
     }
     out
+}
+
+/// The result of `call` of the 16-byte operands `ops` (an 8-byte operand reads its first 8),
+/// as its 16 bytes (an 8-byte result: its first 8, the rest 0).
+fn run_ops(call: NeonCall, ops: &[[u8; 16]]) -> [u8; 16] {
+    run_ops_imm(call, ops, 0)
 }
 
 /// The result of `call` of the 16 bytes `a` and `x` (an 8-byte operand reads their first 8),
@@ -57,8 +64,8 @@ fn run(call: NeonCall, a: [u8; 16], x: [u8; 16]) -> [u8; 16] {
     run_ops(call, &[a, x])
 }
 
-/// The 8 bytes at `at` of the result of `call` of `ops`.
-fn word_of_ops(call: NeonCall, ops: &[[u8; 16]], at: i32) -> u64 {
+/// The 8 bytes at `at` of the result of `call` of `ops` with immediate `imm`.
+fn word_of_ops(call: NeonCall, ops: &[[u8; 16]], imm: u32, at: i32) -> u64 {
     let heap = blaze_own::testing::heap();
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
@@ -76,7 +83,7 @@ fn word_of_ops(call: NeonCall, ops: &[[u8; 16]], at: i32) -> u64 {
         }
         operands.push(b.load(shape.ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4)));
     }
-    let r = super::neon::build(&mut b, call, &operands).expect("matching operand count");
+    let r = super::neon::build(&mut b, call, &operands, imm).expect("matching operand count");
     let slot = b.slot(16, 4, SlotKind::Temp);
     let addr = b.slot_addr(slot);
     b.store(Flags::NONE, r, addr, 0, MemAttrs::aligned(4));
@@ -90,6 +97,30 @@ fn word_of_ops(call: NeonCall, ops: &[[u8; 16]], at: i32) -> u64 {
     match run_in(legal.view(), &[], 1_000_000, Global).expect("the evaluator models it") {
         Outcome::Returned(v) => match v.first() {
             Some(Val::Int(i)) => u64::try_from(*i).expect("an i64's bits"),
+            other => panic!("a non-integer result {other:?}"),
+        },
+        other => panic!("the run did not return: {other:?}"),
+    }
+}
+
+/// Runs a scalar `.i32` NEON narrowing-shift call on 64-bit input `a` with immediate `imm`.
+fn run_scalar_i32(call: NeonCall, a: u64, imm: u32) -> u32 {
+    let heap = blaze_own::testing::heap();
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let val = b.iconst(Ty::I64, u128::from(a));
+    let r = super::neon::build(&mut b, call, &[val], imm).expect("scalar narrowing shift builds");
+    b.ret(&[r]);
+    let f: Func<Global> = b.finish_checked().unwrap_or_else(|e| panic!("{}: verifies: {e:?}", call.link_name()));
+    let alloc = heap.alloc();
+    let mut legal = f.view().to_func_in(alloc);
+    legalize(&mut legal, &NoRoutines, alloc).unwrap_or_else(|e| panic!("{}: legalizes: {e:?}", call.link_name()));
+    match run_in(legal.view(), &[], 1_000_000, Global).expect("the evaluator models it") {
+        Outcome::Returned(v) => match v.first() {
+            Some(Val::Int(i)) => u32::try_from(*i).expect("an i32's bits"),
             other => panic!("a non-integer result {other:?}"),
         },
         other => panic!("the run did not return: {other:?}"),
@@ -125,24 +156,31 @@ fn every_neon_name_round_trips() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 64);
+    assert_eq!(seen, 87);
     let tbl = call("llvm.aarch64.neon.tbl1.v16i8");
-    assert_eq!((tbl.func(), tbl.shape()), (NeonFn::Tbl1, IntShape::V16I8));
+    assert_eq!((tbl.func(), tbl.vec_shape()), (NeonFn::Tbl1, Some(IntShape::V16I8)));
     let tbx = call("llvm.aarch64.neon.tbx1.v16i8");
-    assert_eq!((tbx.func(), tbx.shape()), (NeonFn::Tbx1, IntShape::V16I8));
+    assert_eq!((tbx.func(), tbx.vec_shape()), (NeonFn::Tbx1, Some(IntShape::V16I8)));
     let tbl2 = call("llvm.aarch64.neon.tbl2.v16i8");
-    assert_eq!((tbl2.func(), tbl2.shape()), (NeonFn::Tbl2, IntShape::V16I8));
+    assert_eq!((tbl2.func(), tbl2.vec_shape()), (NeonFn::Tbl2, Some(IntShape::V16I8)));
     let tbl3 = call("llvm.aarch64.neon.tbl3.v16i8");
-    assert_eq!((tbl3.func(), tbl3.shape()), (NeonFn::Tbl3, IntShape::V16I8));
+    assert_eq!((tbl3.func(), tbl3.vec_shape()), (NeonFn::Tbl3, Some(IntShape::V16I8)));
     let tbl4 = call("llvm.aarch64.neon.tbl4.v16i8");
-    assert_eq!((tbl4.func(), tbl4.shape()), (NeonFn::Tbl4, IntShape::V16I8));
+    assert_eq!((tbl4.func(), tbl4.vec_shape()), (NeonFn::Tbl4, Some(IntShape::V16I8)));
     let tbx4 = call("llvm.aarch64.neon.tbx4.v16i8");
-    assert_eq!((tbx4.func(), tbx4.shape()), (NeonFn::Tbx4, IntShape::V16I8));
+    assert_eq!((tbx4.func(), tbx4.vec_shape()), (NeonFn::Tbx4, Some(IntShape::V16I8)));
     let ushl = call("llvm.aarch64.neon.ushl.v2i64");
-    assert_eq!((ushl.func(), ushl.shape(), ushl.shape().lanes(), ushl.shape().width()), (NeonFn::Ushl, IntShape::V2I64, 2, 64));
+    let ushl_shape = ushl.vec_shape().expect("vector");
+    assert_eq!((ushl.func(), ushl_shape, ushl_shape.lanes(), ushl_shape.width()), (NeonFn::Ushl, IntShape::V2I64, 2, 64));
+    let sqshrun = call("llvm.aarch64.neon.sqshrun.v4i16");
+    assert_eq!((sqshrun.func(), sqshrun.result_shape(), sqshrun.operands(), sqshrun.shift_imm_max()), (NeonFn::Sqshrun, NeonShape::Vec(IntShape::V4I16), &[IntShape::V4I32][..], Some(16)));
+    let sqshrn_scalar = call("llvm.aarch64.neon.sqshrn.i32");
+    assert_eq!((sqshrn_scalar.func(), sqshrn_scalar.result_shape(), sqshrn_scalar.is_scalar(), sqshrn_scalar.shift_imm_max()), (NeonFn::Sqshrn, NeonShape::ScalarI32, true, Some(32)));
     let refused = named("llvm.aarch64.neon.tbl1.v4i16").expect_err("tbl1 is declared at v8i8 and v16i8 only");
     assert_eq!(refused.to_string(), "`llvm.aarch64.neon.tbl1.v4i16` is not a target intrinsic blaze knows");
     assert!(named("llvm.aarch64.neon.tbl5.v16i8").is_err(), "A64 has no five-register table lookup");
+    assert!(named("llvm.aarch64.neon.sqshrun.v16i8").is_err(), "sqshrun narrows into 64-bit D vectors only");
+    assert!(named("llvm.aarch64.neon.sqshrun.v2i64").is_err(), "A64 has no 128-bit lane narrowing shift");
     println!("{seen} NEON names, each its own; llvm.aarch64.neon.tbl1.v4i16 refused");
 }
 
@@ -220,7 +258,7 @@ fn table_lookup_and_register_shifts() {
     let slot = b.slot(16, 4, SlotKind::Temp);
     let addr = b.slot_addr(slot);
     let v = b.load(IntShape::V16I8.ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4));
-    let r = super::neon::build(&mut b, call("llvm.aarch64.neon.tbl1.v16i8"), &[v, v]).expect("two operands");
+    let r = super::neon::build(&mut b, call("llvm.aarch64.neon.tbl1.v16i8"), &[v, v], 0).expect("two operands");
     b.store(Flags::NONE, r, addr, 0, MemAttrs::aligned(4));
     b.ret(&[]);
     let f: Func<Global> = b.finish_checked().expect("the built function verifies");
@@ -245,7 +283,8 @@ fn pairwise_maximum_and_minimum() {
         for shape in ["v16i8", "v8i8", "v8i16", "v4i32", "v2i32"] {
             let name = format!("llvm.aarch64.neon.{prefix}.{shape}");
             let c = call(&name);
-            let (width, lanes) = ((c.shape().width() / 8) as usize, c.shape().lanes() as usize);
+            let shape_val = c.vec_shape().expect("vector");
+            let (width, lanes) = ((shape_val.width() / 8) as usize, shape_val.lanes() as usize);
             let lane = |bytes: &[u8], k: usize| -> i128 {
                 let mut v = 0u128;
                 for i in 0..width {
@@ -346,4 +385,199 @@ fn sqdmulh_and_sqrdmulh_match_arm_saturation_and_rounding() {
             }
         }
     }
+}
+
+/// Arm A64 infinite-precision reference oracle for the entire NEON narrowing-shift family
+/// (`sqshrn`, `uqshrn`, `sqshrun`, `sqrshrn`, `uqrshrn`, `sqrshrun`, `rshrn`) across every
+/// narrow shape (`v8i8`, `v4i16`, `v2i32`, plus scalar `.i32`), covering `MIN`/`MAX`, rounding
+/// ties (`-0.5 -> 0`, `MAX + 2^(n-1)` overflow prevention), shift = 1 and shift = max lane width,
+/// and Issue #1260's concrete `vqshrun_n_s32::<4>` repro vector.
+#[test]
+fn narrowing_shifts_match_arm_saturation_and_rounding() {
+    #[derive(Clone, Copy)]
+    enum OutKind {
+        SignedSat,
+        UnsignedSat,
+        Wrap,
+    }
+
+    let oracle = |raw: u64, wide_bits: u32, narrow_bits: u32, signed_in: bool, rounding: bool, out: OutKind, shift: u32| -> u64 {
+        let elem: i128 = if signed_in {
+            let mask = if wide_bits == 64 { u64::MAX } else { (1u64 << wide_bits) - 1 };
+            let masked = raw & mask;
+            let sign = 1u64 << (wide_bits - 1);
+            if masked & sign != 0 { i128::from(masked) - (1i128 << wide_bits) } else { i128::from(masked) }
+        } else {
+            i128::from(raw)
+        };
+        let bias = if rounding { 1i128 << (shift - 1) } else { 0 };
+        let shifted = (elem + bias).div_euclid(1i128 << shift);
+        let mask = (1i128 << narrow_bits) - 1;
+        let clamped = match out {
+            OutKind::SignedSat => {
+                let min = -(1i128 << (narrow_bits - 1));
+                let max = (1i128 << (narrow_bits - 1)) - 1;
+                shifted.clamp(min, max)
+            }
+            OutKind::UnsignedSat => shifted.clamp(0, mask),
+            OutKind::Wrap => shifted,
+        };
+        (clamped & mask) as u64
+    };
+
+    // Issue #1260 concrete repro: vqshrun_n_s32::<4>([100_000, -5, 70_000, 1 << 20]) == [6250, 0, 4375, 65535].
+    let repro_in: [i32; 4] = [100_000, -5, 70_000, 1 << 20];
+    let mut repro_bytes = [0u8; 16];
+    for i in 0..4 {
+        repro_bytes[i * 4..i * 4 + 4].copy_from_slice(&repro_in[i].to_le_bytes());
+    }
+    let repro_got = run_ops_imm(call("llvm.aarch64.neon.sqshrun.v4i16"), &[repro_bytes], 4);
+    let repro_lanes: [u16; 4] = core::array::from_fn(|i| u16::from_le_bytes(repro_got[i * 2..i * 2 + 2].try_into().unwrap()));
+    assert_eq!(repro_lanes, [6250, 0, 4375, 65535]);
+    assert_eq!(&repro_got[8..], &[0u8; 8], "8-byte D result leaves upper 8 bytes zero");
+
+    let families: [(&str, bool, bool, OutKind); 7] = [
+        ("sqshrn", true, false, OutKind::SignedSat),
+        ("sqrshrn", true, true, OutKind::SignedSat),
+        ("sqshrun", true, false, OutKind::UnsignedSat),
+        ("sqrshrun", true, true, OutKind::UnsignedSat),
+        ("uqshrn", false, false, OutKind::UnsignedSat),
+        ("uqrshrn", false, true, OutKind::UnsignedSat),
+        ("rshrn", false, true, OutKind::Wrap),
+    ];
+
+    // v8i8 (8 lanes of i16/u16 -> i8/u8), shifts 1, 4, 7, 8.
+    let v16_sets: [[u16; 8]; 2] = [
+        [i16::MIN as u16, i16::MAX as u16, u16::MAX, 0, 1, (-1i16) as u16, (-2i16) as u16, 127],
+        [128, (-128i16) as u16, (-129i16) as u16, 0xFF7F, 0xFF80, 0x7F80, 0x8001, 0x0101],
+    ];
+    for (prefix, signed_in, rounding, out_kind) in families {
+        let c = call(&format!("llvm.aarch64.neon.{prefix}.v8i8"));
+        for &lanes in &v16_sets {
+            let mut bytes = [0u8; 16];
+            for i in 0..8 {
+                bytes[i * 2..i * 2 + 2].copy_from_slice(&lanes[i].to_le_bytes());
+            }
+            for shift in [1u32, 4, 7, 8] {
+                let got = run_ops_imm(c, &[bytes], shift);
+                for i in 0..8 {
+                    let want = oracle(u64::from(lanes[i]), 16, 8, signed_in, rounding, out_kind, shift) as u8;
+                    assert_eq!(got[i], want, "{prefix}.v8i8 shift={shift} lane={i} in={:#06x}", lanes[i]);
+                }
+            }
+        }
+    }
+
+    // v4i16 (4 lanes of i32/u32 -> i16/u16), shifts 1, 4, 15, 16.
+    let v32_sets: [[u32; 4]; 3] = [
+        [i32::MIN as u32, i32::MAX as u32, u32::MAX, 0],
+        [1, (-1i32) as u32, (-2i32) as u32, 0x7FFF_8000],
+        [0xFFFF_7FFF, 0xFFFF_8000, (-32768i32) as u32, (-32769i32) as u32],
+    ];
+    for (prefix, signed_in, rounding, out_kind) in families {
+        let c = call(&format!("llvm.aarch64.neon.{prefix}.v4i16"));
+        for &lanes in &v32_sets {
+            let mut bytes = [0u8; 16];
+            for i in 0..4 {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&lanes[i].to_le_bytes());
+            }
+            for shift in [1u32, 4, 15, 16] {
+                let got = run_ops_imm(c, &[bytes], shift);
+                for i in 0..4 {
+                    let g = u16::from_le_bytes(got[i * 2..i * 2 + 2].try_into().unwrap());
+                    let want = oracle(u64::from(lanes[i]), 32, 16, signed_in, rounding, out_kind, shift) as u16;
+                    assert_eq!(g, want, "{prefix}.v4i16 shift={shift} lane={i} in={:#010x}", lanes[i]);
+                }
+            }
+        }
+    }
+
+    // v2i32 (2 lanes of i64/u64 -> i32/u32), shifts 1, 16, 31, 32.
+    let v64_sets: [[u64; 2]; 4] = [
+        [i64::MIN as u64, i64::MAX as u64],
+        [u64::MAX, 0],
+        [(-1i64) as u64, (-2i64) as u64],
+        [0xFFFF_FFFF_8000_0000, 0x7FFF_FFFF_8000_0000],
+    ];
+    for (prefix, signed_in, rounding, out_kind) in families {
+        let c = call(&format!("llvm.aarch64.neon.{prefix}.v2i32"));
+        for &lanes in &v64_sets {
+            let bytes = lanes64(lanes[0], lanes[1]);
+            for shift in [1u32, 16, 31, 32] {
+                let got = run_ops_imm(c, &[bytes], shift);
+                for i in 0..2 {
+                    let g = u32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap());
+                    let want = oracle(lanes[i], 64, 32, signed_in, rounding, out_kind, shift) as u32;
+                    assert_eq!(g, want, "{prefix}.v2i32 shift={shift} lane={i} in={:#018x}", lanes[i]);
+                }
+            }
+        }
+    }
+
+    // Scalar `.i32` narrowing shifts (`vqshrnd_n_s64` / `vqshrnd_n_u64`).
+    let scalar_inputs: [u64; 8] = [
+        i64::MIN as u64,
+        i64::MAX as u64,
+        u64::MAX,
+        0,
+        1,
+        (-1i64) as u64,
+        (1u64 << 48),
+        (-(1i64 << 48)) as u64,
+    ];
+    for (name, signed_in, out_kind) in [
+        ("llvm.aarch64.neon.sqshrn.i32", true, OutKind::SignedSat),
+        ("llvm.aarch64.neon.uqshrn.i32", false, OutKind::UnsignedSat),
+    ] {
+        let c = call(name);
+        for &x in &scalar_inputs {
+            for shift in [1u32, 16, 31, 32] {
+                let g = run_scalar_i32(c, x, shift);
+                let want = oracle(x, 64, 32, signed_in, false, out_kind, shift) as u32;
+                assert_eq!(g, want, "{name} shift={shift} in={x:#018x}");
+            }
+        }
+    }
+}
+
+/// Narrowing-shift immediates must be constant `i32` values in `1..=result_lane_width`; out-of-range,
+/// wrong-type, or non-constant values are refused cleanly.
+#[test]
+fn narrowing_shift_immediate_validation() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let param = b.param(Ty::I32);
+
+    let one = b.iconst(Ty::I32, 1);
+    let max16 = b.iconst(Ty::I32, 16);
+    let zero = b.iconst(Ty::I32, 0);
+    let too_big = b.iconst(Ty::I32, 17);
+    let neg = b.iconst(Ty::I32, (-1i32) as u32 as u128);
+    let wide_i64 = b.iconst(Ty::I64, 4);
+    let byte4 = b.iconst(Ty::I8, 4);
+    let sext4 = b.convert(Op::Sext, Flags::NONE, Ty::I32, byte4);
+
+    assert_eq!(shift_amount(&b, one, 16), Ok(1));
+    assert_eq!(shift_amount(&b, max16, 16), Ok(16));
+    assert_eq!(shift_amount(&b, sext4, 16), Ok(4));
+    assert_eq!(shift_amount(&b, zero, 16), Err(ShiftImmRefused::OutOfRange));
+    assert_eq!(shift_amount(&b, too_big, 16), Err(ShiftImmRefused::OutOfRange));
+    assert_eq!(shift_amount(&b, neg, 16), Err(ShiftImmRefused::OutOfRange));
+    assert_eq!(shift_amount(&b, wide_i64, 16), Err(ShiftImmRefused::NotConstant));
+    assert_eq!(shift_amount(&b, param, 16), Err(ShiftImmRefused::NotConstant));
+
+    // `neon::build` also refuses out-of-range immediates directly.
+    let slot = b.slot(16, 4, SlotKind::Temp);
+    let addr = b.slot_addr(slot);
+    let v = b.load(IntShape::V4I32.ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4));
+    let sqshrun = call("llvm.aarch64.neon.sqshrun.v4i16");
+    assert!(super::neon::build(&mut b, sqshrun, &[v], 0).is_none());
+    assert!(super::neon::build(&mut b, sqshrun, &[v], 17).is_none());
+    assert!(super::neon::build(&mut b, sqshrun, &[v], 1).is_some());
+    assert!(super::neon::build(&mut b, sqshrun, &[v], 16).is_some());
+    b.ret(&[]);
+    let _: Func<Global> = b.finish_checked().expect("validation builder function verifies");
 }

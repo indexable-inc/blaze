@@ -1113,9 +1113,11 @@ fn lint_file_in(cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>
         let text = core::str::from_utf8(in_hand).map_err(|_| refused("its file is not UTF-8"))?;
         return lint_text_in(cx, frame, text, path, job.items, job.task.planned.name, units.as_slice(), job.prior, under, rules, counts);
     }
-    let at = Path::new(path).map_err(|_: bstd::path::PathError| refused("its file's path is no path"))?;
     let mut bytes = bstd::mem::Bytes::new_in(frame, "a source file, for its lint units");
-    root.read_all(cx, &at, &mut bytes).map_err(|_| refused("its file could not be read"))?;
+    crate::sweep::read_checkout_file(cx, root, path, &mut bytes).map_err(|err| match err {
+        crate::work::Unread::Path(_) => refused("its file's path is no path"),
+        _ => refused("its file could not be read"),
+    })?;
     counts.files_read += 1;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| refused("its file is not UTF-8"))?;
     if edition_source(ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()), job.text.edition) != job.text.source {

@@ -1011,3 +1011,203 @@ fn memoized_freeze_without_drop_handles_shared_dag_and_many_consts() {
         "all 32 CLEAN_DAG borrows promoted, all 32 DIRTY_DAG borrows rejected"
     );
 }
+
+/// Inline `const { .. }` blocks (RFC 2920) and `offset_of!(..)` promote just like `const` items:
+/// - `&const { ScanOps::new(..) }` (a `Freeze` no-drop struct, even when `new` is NOT
+///   `#[rustc_promotable]`, as in `memchr_n`'s `scan_ops` / issue #2986) is promoted;
+/// - `(const { ScanOps::new(..) }).use_ref()` promotes its shared-autoref receiver;
+/// - `&(const { 1u64 }, const { 2u64 })` is promoted;
+/// - `&const { &1u64 }` promotes ONLY the outer borrow (inner borrows stay consteval's);
+/// - `&mut const { [0u8; 0] }` promotes the empty-array mutable borrow;
+/// - `&offset_of!(ScanOps, f1)` is promoted;
+/// - `&const { Cell { .. } }` (`!Freeze`), `&const { HasDrop { .. } }` (`Drop`), and
+///   `&const { .. }` of an unconstrained generic type parameter `T` are NOT promoted.
+#[test]
+fn inline_const_block_and_offset_of_promotion() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let freeze = fx.tr("Freeze", 1, [].into(), &[]);
+    fx.auto(freeze);
+    fx.lang(LangItem::Freeze, freeze);
+    let drop_tr = fx.tr("Drop", 1, [].into(), &[]);
+    fx.lang(LangItem::Drop, drop_tr);
+
+    let u8_ = fx.ty(PNode::Uint(UintTy::U8));
+    let u64_ = fx.ty(PNode::Uint(UintTy::U64));
+    let usize_ = fx.ty(PNode::Uint(UintTy::Usize));
+    let unit = fx.unit();
+    let p0 = fx.param(0);
+
+    let uc = fx.strukt("UnsafeCell", 1, &[("value", p0)]);
+    let uc_p0 = fx.adt(uc, &[p0]);
+    let neg_uc = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], [].into());
+    fx.set_polarity(neg_uc, ImplPolarity::Negative);
+    let uc_u64 = fx.adt(uc, &[u64_]);
+    let cell = fx.strukt("Cell", 0, &[("value", uc_u64)]);
+    let cell_ty = fx.adt(cell, &[]);
+
+    let has_drop = fx.strukt("HasDrop", 0, &[("x", u64_)]);
+    let has_drop_ty = fx.adt(has_drop, &[]);
+    fx.imp("Drop for HasDrop", 0, has_drop_ty, Some((drop_tr, &[])), &[], [].into());
+
+    let scan_ops = fx.strukt("ScanOps", 0, &[("f1", u64_), ("f2", u64_)]);
+    let scan_ops_ty = fx.adt(scan_ops, &[]);
+    // Deliberately NOT `#[rustc_promotable]`: promotion comes from `const { .. }`.
+    let make_ops = fx.func("make_ops", 0, &[u64_, u64_], scan_ops_ty, [].into());
+    let _ = make_ops;
+    let ops_imp = fx.imp("impl ScanOps", 0, scan_ops_ty, None, &[], [].into());
+    let ref_ops = fx.r(Mutbl::Not, scan_ops_ty);
+    fx.impl_fn(ops_imp, "use_ref", true, &[ref_ops], unit);
+    let make_cell = fx.func("make_cell", 0, &[], cell_ty, [].into());
+    let _ = make_cell;
+    let make_drop = fx.func("make_drop", 0, &[], has_drop_ty, [].into());
+    let _ = make_drop;
+    let make_param = fx.func("make_param", 1, &[], p0, [].into());
+    let _ = make_param;
+
+    let ref_u64 = fx.r(Mutbl::Not, u64_);
+    let ref_ref_u64 = fx.r(Mutbl::Not, ref_u64);
+    let pair_ty = fx.tuple(&[u64_, u64_]);
+    let ref_pair = fx.r(Mutbl::Not, pair_ty);
+    let zero = fx.ty(PNode::ConstValue { ty: usize_, bits: 0 });
+    let empty_arr = fx.ty(PNode::Array(u8_, zero));
+    let mut_ref_empty = fx.r(Mutbl::Mut, empty_arr);
+    let ref_usize = fx.r(Mutbl::Not, usize_);
+
+    let f_ops = fx.func("f_ops", 0, &[], ref_ops, [].into());
+    let f_autoref = fx.func("f_autoref", 0, &[], unit, [].into());
+    let f_pair = fx.func("f_pair", 0, &[], ref_pair, [].into());
+    let f_nested_ref = fx.func("f_nested_ref", 0, &[], ref_ref_u64, [].into());
+    let f_mut_empty = fx.func("f_mut_empty", 0, &[], mut_ref_empty, [].into());
+    let f_offset = fx.func("f_offset", 0, &[], ref_usize, [].into());
+    let f_cell = fx.func("f_cell", 0, &[], unit, [].into());
+    let f_drop = fx.func("f_drop", 0, &[], unit, [].into());
+    let f_param = fx.func("f_param", 1, &[], unit, [].into());
+    fx.finish();
+
+    // 1. `&const { make_ops(1, 2) }` -> promoted.
+    {
+        let mut bb = Bb::new();
+        let p = bb.path(&["make_ops"]);
+        let a = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let b = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let call = bb.call(p, &[a, b]);
+        let cb = bb.e_const_block(&[], Some(call));
+        let r = bb.borrow(Mutbl::Not, cb);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_ops, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&const {{ make_ops(1, 2) }}` must be promoted");
+    }
+
+    // 2. `(const { make_ops(1, 2) }).use_ref()` -> shared autoref on const block promoted.
+    {
+        let mut bb = Bb::new();
+        let p = bb.path(&["make_ops"]);
+        let a = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let b = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let call = bb.call(p, &[a, b]);
+        let cb = bb.e_const_block(&[], Some(call));
+        let m = bb.method(cb, "use_ref", &[]);
+        let root = bb.block(&[], Some(m));
+        let c = check_body(&fx, &bb, f_autoref, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[cb][..], "`(const {{ make_ops(1, 2) }}).use_ref()` must promote its const-block receiver");
+    }
+
+    // 3. `&(const { 1u64 }, const { 2u64 })` -> promoted.
+    {
+        let mut bb = Bb::new();
+        let i1 = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let c1 = bb.e_const_block(&[], Some(i1));
+        let i2 = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let c2 = bb.e_const_block(&[], Some(i2));
+        let tup = bb.tuple(&[c1, c2]);
+        let r = bb.borrow(Mutbl::Not, tup);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_pair, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&(const {{ 1u64 }}, const {{ 2u64 }})` must be promoted");
+    }
+
+    // 4. `&const { &1u64 }` -> ONLY outer borrow promoted; inner `&1u64` stays consteval's.
+    {
+        let mut bb = Bb::new();
+        let i = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U64)));
+        let inner = bb.borrow(Mutbl::Not, i);
+        let cb = bb.e_const_block(&[], Some(inner));
+        let outer = bb.borrow(Mutbl::Not, cb);
+        let root = bb.block(&[], Some(outer));
+        let c = check_body(&fx, &bb, f_nested_ref, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[outer][..], "only outer `&const {{ &1u64 }}` is promoted, not inner borrow");
+    }
+
+    // 5. `&mut const { [0u8; 0] }` -> promoted empty array.
+    {
+        let mut bb = Bb::new();
+        let arr = bb.array(&[]);
+        let cb = bb.e_const_block(&[], Some(arr));
+        let r = bb.borrow(Mutbl::Mut, cb);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_mut_empty, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&mut const {{ [] }}` must be promoted");
+    }
+
+    // 6. `&offset_of!(ScanOps, f1)` -> promoted.
+    {
+        let mut bb = Bb::new();
+        let t = bb.ty(PNode::Adt(scan_ops, crate::ids::List::EMPTY));
+        let off = bb.offset_of(t, &["f1"]);
+        let r = bb.borrow(Mutbl::Not, off);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_offset, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&offset_of!(ScanOps, f1)` must be promoted");
+    }
+
+    // Negative 1: `&const { make_cell() }` (`!Freeze`) must NOT promote.
+    {
+        let mut bb = Bb::new();
+        let p = bb.path(&["make_cell"]);
+        let call = bb.call(p, &[]);
+        let cb = bb.e_const_block(&[], Some(call));
+        let r = bb.borrow(Mutbl::Not, cb);
+        let s = bb.semi(r);
+        let root = bb.block(&[s], None);
+        let c = check_body(&fx, &bb, f_cell, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&const {{ make_cell() }}` (`!Freeze`) must NOT promote: {:?}", c.promoted);
+    }
+
+    // Negative 2: `&const { make_drop() }` (`Drop`) must NOT promote.
+    {
+        let mut bb = Bb::new();
+        let p = bb.path(&["make_drop"]);
+        let call = bb.call(p, &[]);
+        let cb = bb.e_const_block(&[], Some(call));
+        let r = bb.borrow(Mutbl::Not, cb);
+        let s = bb.semi(r);
+        let root = bb.block(&[s], None);
+        let c = check_body(&fx, &bb, f_drop, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&const {{ make_drop() }}` (`Drop`) must NOT promote: {:?}", c.promoted);
+    }
+
+    // Negative 3: `&const { make_param::<T>() }` (generic `T` not known `Freeze + !Drop`) must NOT promote.
+    {
+        let mut bb = Bb::new();
+        let bp0 = bb.ty(PNode::Param(0));
+        let p = bb.path_args("make_param", &[bp0]);
+        let call = bb.call(p, &[]);
+        let cb = bb.e_const_block(&[], Some(call));
+        let r = bb.borrow(Mutbl::Not, cb);
+        let s = bb.semi(r);
+        let root = bb.block(&[s], None);
+        let c = check_body(&fx, &bb, f_param, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&const {{ make_param::<T>() }}` must NOT promote: {:?}", c.promoted);
+    }
+}

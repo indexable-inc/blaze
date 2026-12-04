@@ -198,6 +198,42 @@ impl SdkKey {
     }
 }
 
+/// Retained Linux host sysroot resolution inputs + initial 32-byte content digest so deferred C
+/// compilation and process-tree execution revalidate that the live host sysroot did not mutate
+/// before committing any records under the keyed `Setup::sdk_digest` (Rule 21, Rule 25).
+struct LinuxSysrootPin {
+    dir: AString<'static>,
+    lib_dir: Option<AString<'static>>,
+    dynamic_linker: Option<AString<'static>>,
+    rpaths: AVec<'static, AString<'static>>,
+    expected_digest: [u8; 32],
+}
+
+impl LinuxSysrootPin {
+    fn verify_unchanged<'a>(
+        &self,
+        host: &str,
+        alloc: Alloc<'a>,
+    ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+        let mut rpaths: AVec<'a, &str> = Vec::with_capacity_in(self.rpaths.len(), alloc);
+        for rpath in self.rpaths.iter() {
+            rpaths.push(rpath.as_str());
+        }
+        let link = LinuxLinkInputs {
+            lib_dir: self.lib_dir.as_deref(),
+            dynamic_linker: self.dynamic_linker.as_deref(),
+            rpaths: rpaths.as_slice(),
+        };
+        blaze_proc_macro::native_setting::verify_linux_sysroot_unchanged(
+            self.dir.as_str(),
+            link,
+            host,
+            self.expected_digest,
+            alloc,
+        )
+    }
+}
+
 /// The C toolchain of one command's image, set up at the first crate that has requests.
 struct Setup {
     setting: OwnedNativeSetting<'static>,
@@ -210,6 +246,7 @@ struct Setup {
     sysroot: blaze_build_script::toolchain::Sysroot,
     sdk_key: SdkKey,
     sdk_digest: [u8; 32],
+    linux_pin: Option<LinuxSysrootPin>,
 }
 
 /// What [`built_for`] reads beyond one crate: handed by engine_native.rs `image_for`, for the
@@ -326,31 +363,90 @@ fn set_up<'w>(
     let real = std::fs::canonicalize(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
     let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", area.as_str())))?;
     let area = String::from_str_in(real, alloc);
-    let sdk_key = match sdk {
-        TargetSdk::Macos(sdk) => SdkKey::Macos(sdk.identity().key()),
+    let (sdk_key, linux_pin) = match sdk {
+        TargetSdk::Macos(sdk) => (SdkKey::Macos(sdk.identity().key()), None),
         TargetSdk::LinuxHost(_) => {
             let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
                 .ok()
                 .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
-            SdkKey::LinuxHost(bytes)
+            let mut pin_rpaths: AVec<'static, AString<'static>> = Vec::with_capacity_in(link.rpaths.len(), alloc);
+            for rpath in link.rpaths {
+                pin_rpaths.push(String::from_str_in(rpath, alloc));
+            }
+            let pin = LinuxSysrootPin {
+                dir: String::from_str_in(sdk_folder, alloc),
+                lib_dir: link.lib_dir.map(|s| String::from_str_in(s, alloc)),
+                dynamic_linker: link.dynamic_linker.map(|s| String::from_str_in(s, alloc)),
+                rpaths: pin_rpaths,
+                expected_digest: bytes,
+            };
+            (SdkKey::LinuxHost(bytes), Some(pin))
         }
     };
     let mut digest = Hasher::new("blaze-cli c tasks sdk root 1");
     digest.update(sdk_key.as_bytes());
     let sysroot = setting.sysroot;
-    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0 })
+    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0, linux_pin })
 }
 
 /// The command's store as c_tasks' [`CStore`]; the first refusal is kept to be named.
-struct OnCStore<'x, 'm> {
+/// When `pending` is `Some` (Linux host sysroot runs), every `put` is buffered in memory and
+/// flushed to `store` ONLY AFTER post-run sysroot revalidation succeeds (Codex #4730283373), so a
+/// mid-run host sysroot mutation can never persist intermediate object, path-set, or archive
+/// records under the earlier SDK key (Rule 21, Rule 25).
+struct OnCStore<'x, 'm, 'a> {
     store: &'x mut dyn Store<'m>,
     cx: &'x Cx,
     failed: Option<CliError>,
+    pending: Option<(Alloc<'a>, AVec<'a, (ContentId, AVec<'a, u8>)>)>,
 }
 
-impl CStore for OnCStore<'_, '_> {
+impl<'x, 'm, 'a> OnCStore<'x, 'm, 'a> {
+    fn new(store: &'x mut dyn Store<'m>, cx: &'x Cx, buffered: bool, alloc: Alloc<'a>) -> Self {
+        let pending = buffered.then(|| (alloc, Vec::new_in(alloc)));
+        Self { store, cx, failed: None, pending }
+    }
+
+    /// Commits any buffered intermediate C records to `store` after post-run sysroot revalidation.
+    fn flush(self) -> Result<&'x mut dyn Store<'m>, CliError> {
+        let OnCStore { store, cx, failed, pending } = self;
+        if let Some(store_err) = failed {
+            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+        }
+        if let Some((_, entries)) = pending {
+            for (key, bytes) in entries.iter() {
+                store.put(cx, Key(*key), bytes.as_slice())?;
+            }
+        }
+        Ok(store)
+    }
+
+    /// Drops buffered C records without flushing and explicitly records any stashed store error.
+    fn discard(self) {
+        if let Some(store_err) = self.failed {
+            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+        }
+    }
+
+    /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
+    /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
+    fn keep_failed(&mut self, error: CliError) {
+        match self.failed {
+            None => self.failed = Some(error),
+            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
+        }
+    }
+}
+
+impl CStore for OnCStore<'_, '_, '_> {
     fn get(&mut self, key: ContentId, into: &mut AVec<'_, u8>) -> Result<bool, StoreFailed> {
         into.clear();
+        if let Some((_, entries)) = &self.pending
+            && let Some((_, bytes)) = entries.iter().rev().find(|(k, _)| *k == key)
+        {
+            into.extend_from_slice(bytes.as_slice());
+            return Ok(true);
+        }
         match self.store.get(self.cx, Key(key)) {
             Ok(Some(held)) => {
                 into.extend_from_slice(held.bytes);
@@ -365,21 +461,20 @@ impl CStore for OnCStore<'_, '_> {
     }
 
     fn put(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), StoreFailed> {
+        if let Some((alloc, entries)) = &mut self.pending {
+            let mut copy: AVec<'_, u8> = Vec::with_capacity_in(bytes.len(), *alloc);
+            copy.extend_from_slice(bytes);
+            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                *existing = copy;
+            } else {
+                entries.push((key, copy));
+            }
+            return Ok(());
+        }
         self.store.put(self.cx, Key(key), bytes).map_err(|error| {
             self.keep_failed(error);
             StoreFailed
         })
-    }
-}
-
-impl OnCStore<'_, '_> {
-    /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
-    /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
-    fn keep_failed(&mut self, error: CliError) {
-        match self.failed {
-            None => self.failed = Some(error),
-            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
-        }
     }
 }
 
@@ -552,6 +647,12 @@ pub(crate) fn built_for<'s, 'm: 's>(
         digest: setup.sdk_digest,
         name: "the Linux host libc libraries",
     });
+    let sdk_gcc_lib = setup.setting.sdk_gcc_lib.as_ref().map(|host| Laid {
+        guest: "/sdk-gcc",
+        host: host.as_str(),
+        digest: setup.sdk_digest,
+        name: "the Linux host GCC C++ runtime",
+    });
     let mut sdk_rpaths: AVec<'_, Laid<'_>> = Vec::with_capacity_in(setup.setting.sdk_rpaths.len(), alloc);
     for host in setup.setting.sdk_rpaths.iter() {
         sdk_rpaths.push(Laid {
@@ -561,14 +662,20 @@ pub(crate) fn built_for<'s, 'm: 's>(
             name: "a Linux host libc rpath root",
         });
     }
+    let mut sdk_extra_reads: AVec<'_, &str> = Vec::with_capacity_in(setup.setting.sdk_extra_reads.len(), alloc);
+    for path in setup.setting.sdk_extra_reads.iter() {
+        sdk_extra_reads.push(path.as_str());
+    }
     let setting = CTasksSetting {
         clang: setup.clang.as_str(),
         shelf: Laid { guest: GUEST_SHELF, host: setup_shelf, digest: setup.compiler, name: "the pinned clang's shelf" },
         sdk: Laid { guest: GUEST_SDK, host: setup.setting.sdk.as_str(), digest: setup.sdk_digest, name: sdk_name },
         sdk_extra,
         sdk_lib,
+        sdk_gcc_lib,
         sdk_dynamic_linker: setup.setting.sdk_dynamic_linker.as_deref(),
         sdk_rpaths: sdk_rpaths.as_slice(),
+        sdk_extra_reads: sdk_extra_reads.as_slice(),
         sysroot: setup.sysroot,
         work: setup.setting.work.as_str(),
         area: setup.area.as_str(),
@@ -576,18 +683,22 @@ pub(crate) fn built_for<'s, 'm: 's>(
         deadline: COMPILE_DEADLINE,
         heap: c.heap,
     };
-    let mut on = OnCStore { store, cx: &cx, failed: None };
+    if let Some(pin) = setup.linux_pin.as_ref()
+        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        let text = blaze_text::text_in(scratch, |out| {
+            use blaze_text::PutDisplay as _;
+            out.put_display(&why)
+        });
+        return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
+    }
+    let mut on = OnCStore::new(store, &cx, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
-    let OnCStore { store, cx: _, failed } = on;
     let run = match ran_tasks {
-        Ok(run) => {
-            if let Some(store_err) = failed {
-                bstd::error::ignored(store_err, Ignore::AfterFirstStore);
-            }
-            run
-        }
+        Ok(run) => run,
         Err(error) => {
+            let OnCStore { failed, .. } = on;
             let words = match failed {
                 Some(store_err) => {
                     let words = kept(scratch, format_args!("{error}: {store_err}"));
@@ -600,6 +711,28 @@ pub(crate) fn built_for<'s, 'm: 's>(
             return Err(CTaskWhy::Tasks { words });
         }
     };
+    // Revalidate the live Linux host sysroot after deferred C/process-tree execution and BEFORE
+    // flushing buffered intermediate C records or committing the built record so mid-run sysroot
+    // edits cannot persist stale bytes under the earlier key (Codex #4730283373, Rule 21, Rule 25).
+    if let Some(pin) = setup.linux_pin.as_ref()
+        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        on.discard();
+        let text = blaze_text::text_in(scratch, |out| {
+            use blaze_text::PutDisplay as _;
+            out.put_display(&why)
+        });
+        return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
+    }
+    let store = on.flush().map_err(|e| {
+        let text = blaze_text::text_in(scratch, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("the store: ").put_display(&e)
+        });
+        let words = crate::work::held_str(text.as_str(), scratch);
+        bstd::error::ignored(e, Ignore::BuiltInWords);
+        CTaskWhy::Built { words }
+    })?;
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;
     // The built record: the magic, then a `Script` payload (how it ran, the outputs).
     let mut body: AVec<'_, u8> = Vec::new_in(alloc);
@@ -1665,5 +1798,87 @@ mod checkout_tests {
         assert!(msg.contains("--offline"), "must mention --offline: {msg}");
         assert!(msg.contains("blaze warm-toolchain"), "must name `blaze warm-toolchain`: {msg}");
         assert!(msg.contains(&expected.dir), "must name exact shelf dir `{}`: {msg}", expected.dir);
+    }
+
+    /// Codex #4730283373: when `OnCStore` runs buffered (for a pinned Linux host sysroot),
+    /// intermediate object/pathset/archive writes stay in memory (visible to `get` within the run)
+    /// and are NEVER written to the underlying `Store` if post-run sysroot validation fails and
+    /// `flush()` is skipped. Control: calling `flush()` persists every buffered record.
+    #[test]
+    fn on_c_store_buffers_puts_until_flush_and_drops_on_sysroot_mutation() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        struct SpyStore {
+            puts: std::vec::Vec<(Key, std::vec::Vec<u8>)>,
+        }
+        impl<'m> Store<'m> for SpyStore {
+            fn get(&mut self, _: &Cx, _: Key) -> Result<Option<crate::store::Held<'m>>, CliError> {
+                Ok(None)
+            }
+            fn get_into(&mut self, _: &Cx, _: Key, _: &mut bstd::mem::Bytes<'_>) -> Result<bool, CliError> {
+                Ok(false)
+            }
+            fn put(&mut self, _: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
+                self.puts.push((key, bytes.to_vec()));
+                Ok(())
+            }
+            fn put_parts(&mut self, _: &Cx, _: Key, _: &[&[u8]]) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn put_record(&mut self, _: &Cx, _: Key, _: blaze_keyed::kind::Tag, _: &[&[u8]], _: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {
+                unreachable!("unused in SpyStore")
+            }
+            fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn map_all(&mut self, _: &Cx) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn public_crates(&mut self, _: &[ContentId]) {}
+            fn toolchain_crates(&mut self, _: &[ContentId]) {}
+            fn keep_with_toolchain(&mut self, _: Key) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn kept(&self) -> crate::store::StoreKept {
+                crate::store::StoreKept::default()
+            }
+        }
+
+        let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+        let cx = io.cx(core::time::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("sim cx");
+        let alloc = blaze_own::testing::heap().alloc();
+        let k1 = ContentId([0xaa; 32]);
+        let k2 = ContentId([0xbb; 32]);
+
+        // 1. Mid-run sysroot mutation drops buffered `OnCStore` without calling `flush()`:
+        //    ZERO intermediate records reach the backing `Store`.
+        let mut spy = SpyStore { puts: std::vec::Vec::new() };
+        {
+            let mut on = OnCStore::new(&mut spy, &cx, true, alloc);
+            on.put(k1, b"obj-v1").expect("buffered put k1");
+            on.put(k2, b"archive-v1").expect("buffered put k2");
+            let mut got = Vec::new_in(alloc);
+            assert!(on.get(k1, &mut got).expect("buffered get k1"), "buffered put must be readable during run");
+            assert_eq!(got.as_slice(), b"obj-v1");
+            // Drop without flushing (simulates `pin.verify_unchanged` refusing commit).
+        }
+        assert!(spy.puts.is_empty(), "aborted buffered OnCStore must write 0 records to backing store");
+
+        // 2. Control: when sysroot validation succeeds and `flush()` runs, all buffered records commit.
+        {
+            let mut on = OnCStore::new(&mut spy, &cx, true, alloc);
+            on.put(k1, b"obj-v1").expect("buffered put k1");
+            on.put(k1, b"obj-v2").expect("overwrite buffered k1");
+            on.put(k2, b"archive-v1").expect("buffered put k2");
+            if let Err(err) = on.flush() {
+                panic!("flush failed: {err}");
+            }
+        }
+        assert_eq!(spy.puts.len(), 2);
+        assert_eq!(spy.puts[0], (Key(k1), b"obj-v2".to_vec()));
+        assert_eq!(spy.puts[1], (Key(k2), b"archive-v1".to_vec()));
     }
 }

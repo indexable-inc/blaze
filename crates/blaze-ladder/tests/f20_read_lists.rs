@@ -125,8 +125,13 @@ struct Fixture {
 
 /// `HEAD` + `body` solved once, its two records written from the solve.
 fn fixture(body: &str) -> Fixture {
+    fixture_with_head(HEAD, body)
+}
+
+/// `head` + `body` solved once, its two records written from the solve.
+fn fixture_with_head(head: &str, body: &str) -> Fixture {
     let a = alloc();
-    let files = [(String::from(ROOT), format!("{HEAD}{body}"))];
+    let files = [(String::from(ROOT), format!("{head}{body}"))];
     let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
@@ -417,4 +422,137 @@ fn a_rebuilt_make_keeps_one_repr_row_the_right_one() {
     assert_eq!(made.len(), 1, "one `repr` question, asked once ({line})");
     assert_eq!(made, right, "the row is the answer today's program gives once `E`'s head is made ({line})");
     assert_eq!((again.counts.made, again.counts.found, again.counts.stale_reads), (0, again.counts.reached, 0), "the next walk finds and verifies every entry ({line})");
+}
+
+const INTRINSIC_HEAD: &str = "#![feature(no_core, lang_items, intrinsics, rustc_attrs, builtin_syntax)]
+#![no_core]
+#![no_main]
+#![allow(internal_features)]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+mod intrinsics {
+    #[rustc_intrinsic]
+    #[rustc_nounwind]
+    pub const fn size_of<T>() -> usize;
+
+    #[rustc_intrinsic]
+    #[rustc_nounwind]
+    pub const fn align_of<T>() -> usize;
+
+    #[rustc_intrinsic]
+    #[rustc_nounwind]
+    pub const fn needs_drop<T>() -> bool;
+}
+
+trait SizedTypeProperties: Sized {
+    const ALIGN: usize = intrinsics::align_of::<Self>();
+    const SIZE: usize = intrinsics::size_of::<Self>();
+    const NEEDS_DROP: bool = intrinsics::needs_drop::<Self>();
+}
+
+impl<T> SizedTypeProperties for T {}
+
+fn align_of<T>() -> usize {
+    <T as SizedTypeProperties>::ALIGN
+}
+
+fn size_of<T>() -> usize {
+    <T as SizedTypeProperties>::SIZE
+}
+
+fn needs_drop<T>() -> bool {
+    <T as SizedTypeProperties>::NEEDS_DROP
+}
+
+";
+
+/// Regression for incremental multi-target `Adts` read-list verification (`align_of<BigError>`
+/// / `size_of<BigError>` / `needs_drop<BigError>` over >256 transitive ADTs, mirroring
+/// `core::mem::align_of<blaze::engine_records::ReadError>`):
+/// - Walk 1 (cold store) compiles via `make` (`pull_constants_until_done`, which uses `AskProgress`).
+/// - Walk 2 (warm store, fresh `Maker` with empty `store.adts`) verifies the cached entries via
+///   `verify_instance`. Before the fix, `verify_instance`'s `referenced_coroutines` loop stopped
+///   at `MOST_ROUNDS` (256) and failed with `WalkError::Verify`: "`align_of`: a type names ADT
+///   ..., which the build's `Adts` does not describe".
+#[test]
+fn cached_layout_queries_over_wide_adt_graph_verify_on_fresh_maker() {
+    let mut src = String::new();
+    let count = 270usize;
+    for i in 0..count {
+        let field_ty = match i % 4 {
+            0 => "u8",
+            1 => "u16",
+            2 => "u32",
+            _ => "u64",
+        };
+        src.push_str(&format!("struct Leaf{i}({field_ty});\n"));
+    }
+    src.push_str("enum BigError {\n");
+    for i in 0..count {
+        src.push_str(&format!("    V{i}(Leaf{i}),\n"));
+    }
+    src.push_str("}\n");
+    src.push_str(
+        "#[repr(C)]\nstruct Wrap { tag: u8, err: BigError }\n\n\
+         fn offset_err() -> usize {\n    const { builtin # offset_of(Wrap, err) }\n}\n\n\
+         #[unsafe(no_mangle)]\n\
+         pub extern \"C-unwind\" fn main() -> i32 {\n\
+             (align_of::<BigError>() + size_of::<BigError>() + (needs_drop::<BigError>() as usize) + offset_err()) as i32\n\
+         }\n",
+    );
+
+    let f = fixture_with_head(INTRINSIC_HEAD, &src);
+    let mut store = MemoryStore::new_in(alloc());
+    let cold = walk(&f, &mut store, ReadPlant::None);
+    assert!(cold.counts.made >= 4, "cold walk made main + layout helpers: {}", cold.counts);
+
+    let warm = walk(&f, &mut store, ReadPlant::None);
+    assert_eq!(
+        (warm.counts.made, warm.counts.stale_reads, warm.counts.found),
+        (0, 0, warm.counts.reached),
+        "warm walk must verify all cached layout queries on a fresh Maker: {}",
+        warm.counts
+    );
+    assert!(warm.counts.verified >= 1, "warm walk verified cached read lists: {}", warm.counts);
+}
+
+/// Regression for a cached `align_of` / `size_of` / `needs_drop` entry whose read list's
+/// `ReadKind::Const` row names an ADT that no longer exists in today's program (e.g. an edit or
+/// cross-target build where `type Target = GoneInner` changed to `type Target = u32` and
+/// `GoneInner` was removed): `verify_instance` must treat the missing ADT as `Verdict::Stale`
+/// and rebuild cleanly rather than failing verification with `BuildError::NoAdt`.
+#[test]
+fn cached_layout_query_referencing_gone_adt_is_stale_and_rebuilds() {
+    let reader_body = "\
+fn read_layout() -> usize {
+    <Target as SizedTypeProperties>::ALIGN + <Target as SizedTypeProperties>::SIZE + (<Target as SizedTypeProperties>::NEEDS_DROP as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    read_layout() as i32
+}
+";
+    let before = fixture_with_head(
+        INTRINSIC_HEAD,
+        &format!("struct GoneInner(u64, u64);\ntype Target = GoneInner;\n\n{reader_body}"),
+    );
+    let after = fixture_with_head(
+        INTRINSIC_HEAD,
+        &format!("type Target = u32;\n\n{reader_body}"),
+    );
+    let mut store = MemoryStore::new_in(alloc());
+    walk(&before, &mut store, ReadPlant::None);
+    let kept = walk(&after, &mut store, ReadPlant::None);
+    let fresh = walk(&after, &mut MemoryStore::new_in(alloc()), ReadPlant::None);
+    let reader = fn_named(&after, "read_layout");
+    let stale = stale_served(&kept, &fresh);
+    assert!(!kept.of(reader).found, "`read_layout` must be rebuilt when its cached Const read names a gone ADT: {}", kept.counts);
+    assert!(kept.counts.stale_reads >= 1, "`read_layout` must be invalidated via read list: {}", kept.counts);
+    assert!(stale.is_empty(), "rebuilt entries must match fresh oracle: {stale:?}");
 }

@@ -44,7 +44,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             cargo_home: None,
             start: Some("/"),
             sdk: crate::sdk::NONE_IN_TESTS,
-            linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
+            linux_sysroot: Ok(None),
             exe_dir: Err(fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
@@ -64,8 +64,6 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         driver: Some(crate::engine_ready_edit::Driver::Phases),
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: crate::engine_check::CheckScope::Whole,
-        unsafe_script_cli: &[],
-        allow_all_unsafe_scripts: false,
     }
 }
 

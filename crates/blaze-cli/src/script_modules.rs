@@ -66,8 +66,6 @@ pub(crate) fn name(subject: ContentId) -> Name {
 const GRAPH_SOURCE_FACT_TAG: u16 = 1;
 const CLOSURE_FACT_TAG: u16 = 2;
 const DEP_PROBES_FACT_TAG: u16 = 3;
-const SAFETY_POLICY_FACT_TAG: u16 = 4;
-const SAFETY_POLICY_DOMAIN: &str = "blaze-cli build-script module safety policy 1";
 
 /// Seals a build-script module lookup's key proof under [`MacroGrain`] in snapshot `'s`, folding
 /// the explicit [`CoarseDigest`] graph source and checkout `closure` digest through [`Tracked`]
@@ -128,39 +126,6 @@ pub(crate) fn part_source_with_dep_probes(
     let coarse_graph = CoarseDigest::new(graph_source);
     scope(|snap| {
         let proof = seal_part_source_with_dep_probes(snap, coarse_graph, subject, probes_hex);
-        let key = proof.key();
-        proof.discard();
-        key
-    })
-}
-
-/// Seals a build-script module lookup's key proof under [`MacroGrain`] folding the resolved
-/// per-unit `allowlisted` policy bit (never free-form `reason` prose, rule 21).
-pub(crate) fn seal_part_source_with_safety_policy<'s>(
-    snap: Snapshot<'s>,
-    base_source: ContentId,
-    subject: ContentId,
-    allowlisted: bool,
-) -> KeyProof<'s, MacroGrain> {
-    let policy_digest = ContentId::of(SAFETY_POLICY_DOMAIN, &[u8::from(allowlisted)]);
-    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), base_source);
-    let _ = tracked.read(SAFETY_POLICY_FACT_TAG, subject, |_| ((), policy_digest));
-    tracked.seal(base_source)
-}
-
-/// Folds the resolved per-unit `allowlisted` policy bit into a build-script `MacroModule` task
-/// source (rule 21): ignores free-form `reason` prose, and leaves non-allowlisted units at
-/// `base_source` so toggling an allowlist entry invalidates ONLY that unit's `MacroModule` task.
-pub(crate) fn part_source_with_safety_policy(
-    base_source: ContentId,
-    subject: ContentId,
-    allowlisted: bool,
-) -> ContentId {
-    if !allowlisted {
-        return base_source;
-    }
-    scope(|snap| {
-        let proof = seal_part_source_with_safety_policy(snap, base_source, subject, true);
         let key = proof.key();
         proof.discard();
         key
@@ -232,32 +197,6 @@ pub(crate) fn run<'b>(
         Ok(found) => found,
         Err(error) => return Ok(unread(&error)),
     };
-    let allowlisted = compile.is_some_and(|inputs| {
-        inputs.unsafe_scripts.allows_unit(
-            package,
-            version,
-            blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
-        )
-    });
-    let found = match found {
-        Some(record)
-            if !allowlisted
-                && crate::native_module_compile::cached_module_is_allowlisted_unsafe(&record) =>
-        {
-            if compile.is_none() {
-                let words = bstd::mem::format_in!(
-                    held,
-                    "refused cached `allowlisted-unsafe` build script for `{package}` v{version}: no longer allowlisted; add `{package}` under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml or pass `--allow-unsafe-script={package}`"
-                );
-                return Ok(Did::FailedSaying(
-                    refused("build script uses `unsafe` without an explicit allowlist entry"),
-                    held_str(words.as_str(), held),
-                ));
-            }
-            None
-        }
-        other => other,
-    };
     let Some(record) = found else {
         if let Some(inputs) = compile {
             let _compile_cx = cx.span("script module: self-compile build.rs to native binary");
@@ -268,20 +207,6 @@ pub(crate) fn run<'b>(
                     return Ok(Did::Done(made));
                 }
                 Err(why) => {
-                    if let Some(refusal) = why.unsafe_refusal() {
-                        let erased = blaze_own::Erased::new(held);
-                        let encoded = refusal.encode_hex(erased.handle());
-                        return Ok(Did::FailedSaying(
-                            TaskFailure {
-                                name,
-                                why: Why::Refused {
-                                    what: "build script uses `unsafe` without an explicit allowlist entry",
-                                    rule: crate::native_module_compile::UNSAFE_BLOCKED_RULE,
-                                },
-                            },
-                            held_str(encoded.as_str(), held),
-                        ));
-                    }
                     let words = bstd::mem::format_in!(
                         held,
                         "the build script of {package} {version}: native self-compilation failed: {why}"
@@ -446,79 +371,6 @@ mod tests {
             let proof = seal_part_source(snap, CoarseDigest::new(graph), one, before);
             assert_eq!(proof.read_count(), 2);
             assert_eq!(proof.key(), part_source(graph, one, before));
-            proof.discard();
-        });
-    }
-
-    /// Rule 21 safety-policy keying: flipping a unit's resolved `allowlisted` bit moves ONLY
-    /// that unit's `MacroModule` source key; changing free-form `reason` prose in
-    /// `[workspace.metadata.blaze.unsafe-scripts]` leaves every key unchanged.
-    #[test]
-    fn safety_policy_key_flips_on_allowlist_bit_and_ignores_reason_prose() {
-        use super::{part_source, part_source_with_safety_policy, seal_part_source_with_safety_policy};
-        use blaze_ids::ContentId;
-        use blaze_keyed::proof::scope;
-        use blaze_manifest::unsafe_scripts::{UnsafeScriptAllowlist, UnsafeScriptKind};
-
-        let alloc = blaze_own::testing::heap().alloc();
-        let read_allowlist = |toml_text: &str| {
-            blaze_toml::Document::with_parsed(toml_text, blaze_toml::Limits::CARGO, alloc, |doc| {
-                UnsafeScriptAllowlist::read(doc, alloc)
-            })
-            .expect("parse manifest")
-            .expect("read unsafe-scripts")
-        };
-
-        let none = read_allowlist("[workspace]\nmembers = []\n");
-        let allowed_v1 = read_allowlist(
-            "[workspace.metadata.blaze.unsafe-scripts]\ncc = { reason = \"invokes C compiler\", kind = \"build-script\" }\n",
-        );
-        let allowed_v2 = read_allowlist(
-            "[workspace.metadata.blaze.unsafe-scripts]\ncc = { reason = \"updated justification prose for audit\", kind = \"build-script\" }\n",
-        );
-
-        let graph = ContentId::of("test graph source", b"g");
-        let closure = ContentId::of("test closure", b"c");
-        let sub_cc = subject(RanAs::Native, "cc", "1.0.90", &[]);
-        let sub_other = subject(RanAs::Native, "other", "0.1.0", &[]);
-        let base_cc = part_source(graph, sub_cc, closure);
-        let base_other = part_source(graph, sub_other, closure);
-
-        let cc_denied = part_source_with_safety_policy(
-            base_cc,
-            sub_cc,
-            none.policy_digest_for("cc", "1.0.90", UnsafeScriptKind::BuildScript),
-        );
-        let cc_allowed_v1 = part_source_with_safety_policy(
-            base_cc,
-            sub_cc,
-            allowed_v1.policy_digest_for("cc", "1.0.90", UnsafeScriptKind::BuildScript),
-        );
-        let cc_allowed_v2 = part_source_with_safety_policy(
-            base_cc,
-            sub_cc,
-            allowed_v2.policy_digest_for("cc", "1.0.90", UnsafeScriptKind::BuildScript),
-        );
-        assert_ne!(cc_denied, cc_allowed_v1, "toggling allowlisted bit must invalidate cc's MacroModule key");
-        assert_eq!(cc_allowed_v1, cc_allowed_v2, "editing free-form reason prose must NOT change MacroModule key");
-
-        // Unrelated unit `other` is unaffected by toggling `cc`.
-        let other_before = part_source_with_safety_policy(
-            base_other,
-            sub_other,
-            none.policy_digest_for("other", "0.1.0", UnsafeScriptKind::BuildScript),
-        );
-        let other_after = part_source_with_safety_policy(
-            base_other,
-            sub_other,
-            allowed_v1.policy_digest_for("other", "0.1.0", UnsafeScriptKind::BuildScript),
-        );
-        assert_eq!(other_before, other_after, "toggling cc must NOT invalidate unrelated unit's MacroModule key");
-
-        scope(|snap| {
-            let proof = seal_part_source_with_safety_policy(snap, base_cc, sub_cc, true);
-            assert_eq!(proof.read_count(), 1);
-            assert_eq!(proof.key(), cc_allowed_v1);
             proof.discard();
         });
     }

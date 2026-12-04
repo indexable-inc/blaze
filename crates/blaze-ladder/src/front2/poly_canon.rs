@@ -440,7 +440,7 @@ impl AbiClass {
             Pass::Wide { metadata: LirTy::PTR } => Some(AbiClass::WideDyn),
             Pass::Wide { .. } => None,
             Pass::Ref => Some(AbiClass::Indirect),
-            Pass::Memory { .. } | Pass::Words { .. } => None,
+            Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
         }
     }
 }

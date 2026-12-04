@@ -858,8 +858,40 @@ fn safety_marker_controls_verified_safe_dispatch() {
     assert!(!is_verified_safe_marker("verified-safe-bad"));
     assert!(!is_verified_safe_marker("verified-safe zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
 
-    fs::write(dir.join(SAFETY_MARKER_FILE), "allowlisted-unsafe\n").expect("write allowlisted-unsafe");
-    assert!(!module_is_verified_safe(s).expect("allowlisted-unsafe marker"));
+    fs::write(dir.join(SAFETY_MARKER_FILE), "mem-unsafe-only\n").expect("write mem-unsafe-only");
+    assert!(!module_is_verified_safe(s).expect("mem-unsafe-only marker"));
+    fs::write(dir.join(SAFETY_MARKER_FILE), "native-ffi\n").expect("write native-ffi");
+    assert!(!module_is_verified_safe(s).expect("native-ffi marker"));
+
+    // Automatic tier routing (`select_build_script_tier`):
+    // - VerifiedSafe + script.dylib -> InProcVerifiedSafe
+    // - VerifiedSafe + comptime-traced -> TracedConfinedChild
+    // - MemUnsafeOnly + script.dylib + comptime-traced -> TracedConfinedChild (NEVER in-proc!)
+    // - MemUnsafeOnly without comptime-traced -> HermeticNative
+    // - NativeFfi -> HermeticNative even if markers exist
+    use crate::native_unit::{
+        BuildScriptExecTier, COMPTIME_TRACED_MARKER_FILE, select_build_script_tier,
+    };
+    let inproc_lib = dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
+    let traced_marker = dir.join(COMPTIME_TRACED_MARKER_FILE);
+
+    fs::write(dir.join(SAFETY_MARKER_FILE), format!("{VERIFIED_SAFE_MARKER} {proof_hex}\n")).unwrap();
+    assert_eq!(select_build_script_tier(s).unwrap(), BuildScriptExecTier::HermeticNative);
+    fs::write(&traced_marker, b"1\n").unwrap();
+    assert_eq!(select_build_script_tier(s).unwrap(), BuildScriptExecTier::TracedConfinedChild);
+    fs::write(&inproc_lib, b"").unwrap();
+    assert_eq!(select_build_script_tier(s).unwrap(), BuildScriptExecTier::InProcVerifiedSafe);
+
+    // MemUnsafeOnly NEVER runs in-process even if script.dylib is present!
+    fs::write(dir.join(SAFETY_MARKER_FILE), "mem-unsafe-only\n").unwrap();
+    assert_eq!(select_build_script_tier(s).unwrap(), BuildScriptExecTier::TracedConfinedChild);
+    let _ = fs::remove_file(&traced_marker);
+    assert_eq!(select_build_script_tier(s).unwrap(), BuildScriptExecTier::HermeticNative);
+
+    // NativeFfi always runs in HermeticNative.
+    fs::write(&traced_marker, b"1\n").unwrap();
+    fs::write(dir.join(SAFETY_MARKER_FILE), "native-ffi\n").unwrap();
+    assert_eq!(select_build_script_tier(s).unwrap(), BuildScriptExecTier::HermeticNative);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1937,4 +1969,37 @@ fn inproc_script_panic_and_exit_codes_turn_into_typed_errors() {
         matches!(init_err, ComptimeScriptError::Inproc { .. }),
         "expected ComptimeScriptError::Inproc, got {init_err:?}"
     );
+}
+
+#[test]
+fn traced_grant_backing_includes_step_a_deterministic_env() {
+    let alloc = heap();
+    let env = make_env(
+        &[
+            ("CARGO_MANIFEST_DIR", "/package"),
+            ("OUT_DIR", "/target/debug/build/det-0/out"),
+        ],
+        alloc,
+    );
+    let root = ScriptRoot::package();
+    let deps = DepViews::none();
+    let backing = TracedGrantBacking::prepare("det 0.1.0", &root, &env, &deps, alloc)
+        .expect("prepare traced grants");
+    let get = |name: &str| {
+        backing
+            .env_pairs
+            .iter()
+            .find(|(k, _)| k.as_str() == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert!(
+        backing
+            .env_pairs
+            .windows(2)
+            .all(|w| w[0].0.as_str().as_bytes() < w[1].0.as_str().as_bytes()),
+        "TracedGrantBacking::env_pairs must be strictly sorted and deduplicated"
+    );
+    for (k, v) in blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV {
+        assert_eq!(get(k), Some(v), "traced script env missing Step-A var {k}={v}");
+    }
 }

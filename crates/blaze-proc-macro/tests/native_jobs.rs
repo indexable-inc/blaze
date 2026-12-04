@@ -85,7 +85,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     let alloc = blaze_own::testing::heap().alloc();
     let root = std::env::temp_dir().join(format!("blaze-jobs-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
-    for dir in ["package", "out", "shelf", "sdk", "work", "files"] {
+    for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
         std::fs::create_dir_all(root.join(dir)).expect("a test folder");
     }
     let root = root.canonicalize().expect("the folder's real path");
@@ -111,7 +111,14 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     assert_eq!(env.get("NUM_JOBS"), None);
     let c = CInputs {
         shelf: Shelf { dir: &shelf, clang_major: "23" },
+        sysroot_kind: if cfg!(target_os = "macos") {
+            blaze_build_script::toolchain::Sysroot::MacosSdk
+        } else {
+            blaze_build_script::toolchain::Sysroot::LinuxHost
+        },
         sysroot: &sdk,
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
         out_dir: &out,
         package: &package,
         seen: blaze_expand::seen::SeenRoot::Package,
@@ -271,7 +278,14 @@ fn cert_scenario<'a>(
     let env = Env { vars };
     let c = CInputs {
         shelf: Shelf { dir: shelf, clang_major: "23" },
+        sysroot_kind: if cfg!(target_os = "macos") {
+            blaze_build_script::toolchain::Sysroot::MacosSdk
+        } else {
+            blaze_build_script::toolchain::Sysroot::LinuxHost
+        },
         sysroot: sdk,
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
         out_dir: out_dir.as_str(),
         package: pkg_real.as_str(),
         seen,
@@ -322,6 +336,8 @@ fn cert_scenario<'a>(
             laid_folders: &[],
             shim: None,
             pins: None,
+            host: "",
+            table: &blaze_build_script::probe::Table::EMPTY,
             ran: &ran,
             asked: &asked,
         },
@@ -345,7 +361,7 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
         "ws/crates/other",
         "work",
         "shelf",
-        "sdk",
+        "sdk/include",
         "files",
     ] {
         assert!(fs::create_dir_all(root_path.join(dir)).is_ok());

@@ -942,6 +942,151 @@ pub(crate) struct LinuxHostSysroot<'f> {
     pub(crate) rpaths: &'f [&'f str],
 }
 
+/// Resolved Linux host sysroot together with its canonical roots and 32-byte content identity
+/// (`sdk_version` SHA-256) computed once at the command's edge for `Script` task keying and native
+/// execution, and revalidated via [`ResolvedLinuxHost::verify_unchanged`] immediately before
+/// committing native outputs so mid-run mutations on live host paths can never persist stale bytes
+/// under the earlier key (Rule 21, Rule 25, Rule 75).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedLinuxHost<'f> {
+    pub(crate) sysroot: LinuxHostSysroot<'f>,
+    pub(crate) canonical_sdk: &'f str,
+    pub(crate) sdk_extra: Option<&'f str>,
+    pub(crate) sdk_lib: Option<&'f str>,
+    pub(crate) sdk_gcc_lib: Option<&'f str>,
+    pub(crate) sdk_dynamic_linker: Option<&'f str>,
+    pub(crate) sdk_rpaths: &'f [&'f str],
+    pub(crate) sdk_extra_reads: &'f [&'f str],
+    pub(crate) sdk_version: &'f str,
+    pub(crate) id: [u8; 32],
+}
+
+impl<'f> ResolvedLinuxHost<'f> {
+    /// Borrows this already-verified Linux host sysroot record for
+    /// `native_setting::command_native_setting_from_resolved_linux`.
+    pub(crate) fn as_setting(&self) -> blaze_proc_macro::native_setting::ResolvedLinuxSetting<'f> {
+        blaze_proc_macro::native_setting::ResolvedLinuxSetting {
+            sdk: self.canonical_sdk,
+            sdk_extra: self.sdk_extra,
+            sdk_lib: self.sdk_lib,
+            sdk_gcc_lib: self.sdk_gcc_lib,
+            sdk_dynamic_linker: self.sdk_dynamic_linker,
+            sdk_rpaths: self.sdk_rpaths,
+            sdk_extra_reads: self.sdk_extra_reads,
+            sdk_version: self.sdk_version,
+        }
+    }
+
+    /// Copies this resolved Linux host sysroot record into `frame` so shared worker state can
+    /// revalidate it before committing native build-script outputs.
+    pub(crate) fn within<'g>(&self, frame: &'g Frame) -> ResolvedLinuxHost<'g> {
+        let mut sys_rpaths = blaze_own::Vec::with_capacity_in(self.sysroot.rpaths.len(), frame);
+        for r in self.sysroot.rpaths {
+            sys_rpaths.push(crate::work::held_str(r, frame));
+        }
+        let mut rpaths = blaze_own::Vec::with_capacity_in(self.sdk_rpaths.len(), frame);
+        for r in self.sdk_rpaths {
+            rpaths.push(crate::work::held_str(r, frame));
+        }
+        let mut extra_reads = blaze_own::Vec::with_capacity_in(self.sdk_extra_reads.len(), frame);
+        for p in self.sdk_extra_reads {
+            extra_reads.push(crate::work::held_str(p, frame));
+        }
+        ResolvedLinuxHost {
+            sysroot: LinuxHostSysroot {
+                dir: crate::work::held_str(self.sysroot.dir, frame),
+                lib_dir: self.sysroot.lib_dir.map(|s| crate::work::held_str(s, frame)),
+                dynamic_linker: self.sysroot.dynamic_linker.map(|s| crate::work::held_str(s, frame)),
+                rpaths: sys_rpaths.into_bump_slice(),
+            },
+            canonical_sdk: crate::work::held_str(self.canonical_sdk, frame),
+            sdk_extra: self.sdk_extra.map(|s| crate::work::held_str(s, frame)),
+            sdk_lib: self.sdk_lib.map(|s| crate::work::held_str(s, frame)),
+            sdk_gcc_lib: self.sdk_gcc_lib.map(|s| crate::work::held_str(s, frame)),
+            sdk_dynamic_linker: self.sdk_dynamic_linker.map(|s| crate::work::held_str(s, frame)),
+            sdk_rpaths: rpaths.into_bump_slice(),
+            sdk_extra_reads: extra_reads.into_bump_slice(),
+            sdk_version: crate::work::held_str(self.sdk_version, frame),
+            id: self.id,
+        }
+    }
+
+    /// Re-hashes the live Linux host sysroot immediately before committing outputs, failing if
+    /// any hashed file, directory, or symlink changed since initial resolution.
+    pub(crate) fn verify_unchanged<'a>(
+        &self,
+        host: &str,
+        alloc: blaze_own::Alloc<'a>,
+    ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+        let link = blaze_proc_macro::native_setting::LinuxLinkInputs {
+            lib_dir: self.sysroot.lib_dir,
+            dynamic_linker: self.sysroot.dynamic_linker,
+            rpaths: self.sysroot.rpaths,
+        };
+        blaze_proc_macro::native_setting::verify_linux_sysroot_unchanged(self.sysroot.dir, link, host, self.id, alloc)
+    }
+}
+
+/// Computes the canonical roots and 32-byte content digest (`sdk_version` SHA-256) of a resolved
+/// [`LinuxHostSysroot`] at the command's edge, retaining the inputs and digest in `frame` so
+/// execution reuses the resolved paths and revalidates the digest before committing outputs.
+pub(crate) fn linux_host_with_id<'f>(
+    resolved: Result<Option<LinuxHostSysroot<'f>>, LinuxSysrootError<'f>>,
+    alloc: blaze_own::Alloc<'_>,
+    frame: &'f Frame,
+) -> Result<Option<ResolvedLinuxHost<'f>>, &'f str> {
+    let Some(sysroot) = resolved.map_err(|err| {
+        let text = blaze_text::text_in(frame, |out| {
+            use blaze_text::PutDisplay as _;
+            out.put_display(&err)
+        });
+        crate::work::held_str(text.as_str(), frame)
+    })? else {
+        return Ok(None);
+    };
+    let link = blaze_proc_macro::native_setting::LinuxLinkInputs {
+        lib_dir: sysroot.lib_dir,
+        dynamic_linker: sysroot.dynamic_linker,
+        rpaths: sysroot.rpaths,
+    };
+    let keyed = blaze_proc_macro::native_setting::resolve_linux_sysroot(sysroot.dir, link, crate::graph::TRIPLE, alloc)
+        .map_err(|err| {
+            let text = blaze_text::text_in(frame, |out| {
+                use blaze_text::PutDisplay as _;
+                out.put_display(&err)
+            });
+            crate::work::held_str(text.as_str(), frame)
+        })?;
+    let canonical_sdk = crate::work::held_str(keyed.sdk.as_str(), frame);
+    let sdk_extra = keyed.sdk_extra.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
+    let sdk_lib = keyed.sdk_lib.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
+    let sdk_gcc_lib = keyed.sdk_gcc_lib.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
+    let sdk_dynamic_linker = keyed.sdk_dynamic_linker.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
+    let mut rpaths_vec = blaze_own::Vec::with_capacity_in(keyed.sdk_rpaths.len(), frame);
+    for rpath in keyed.sdk_rpaths.iter() {
+        rpaths_vec.push(crate::work::held_str(rpath.as_str(), frame));
+    }
+    let sdk_rpaths: &'f [&'f str] = rpaths_vec.into_bump_slice();
+    let mut reads_vec = blaze_own::Vec::with_capacity_in(keyed.sdk_extra_reads.len(), frame);
+    for path in keyed.sdk_extra_reads.iter() {
+        reads_vec.push(crate::work::held_str(path.as_str(), frame));
+    }
+    let sdk_extra_reads: &'f [&'f str] = reads_vec.into_bump_slice();
+    let sdk_version = crate::work::held_str(keyed.sdk_version.as_str(), frame);
+    Ok(Some(ResolvedLinuxHost {
+        sysroot,
+        canonical_sdk,
+        sdk_extra,
+        sdk_lib,
+        sdk_gcc_lib,
+        sdk_dynamic_linker,
+        sdk_rpaths,
+        sdk_extra_reads,
+        sdk_version,
+        id: keyed.sdk_digest,
+    }))
+}
+
 /// Why Linux host sysroot discovery failed on a concrete host path (rule 3, rule 19):
 /// clean absence (`ENOENT`/`ENOTDIR`) is represented as `Ok(None)`, whereas permission errors,
 /// I/O errors, non-UTF-8 wrapper files, and symlink loops stop discovery immediately naming the

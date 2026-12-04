@@ -60,8 +60,20 @@ fn child() {
     std::fs::write(format!("{out_dir}/env"), seen.join("\n")).expect("OUT_DIR/env");
 }
 
-/// The variables the script reports back, as cargo sets them for a build script.
-const SEEN_VARS: [&str; 6] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "TARGET", "HOST", "PROFILE", "NUM_JOBS"];
+/// The variables the script reports back, as cargo and Step-A determinism set them for a build script.
+const SEEN_VARS: [&str; 11] = [
+    "OUT_DIR",
+    "CARGO_MANIFEST_DIR",
+    "TARGET",
+    "HOST",
+    "PROFILE",
+    "NUM_JOBS",
+    "LANG",
+    "LC_ALL",
+    "SOURCE_DATE_EPOCH",
+    "TZ",
+    "ZERO_AR_DATE",
+];
 
 struct Run {
     answer: std::string::String,
@@ -72,7 +84,7 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let alloc = blaze_own::testing::heap().alloc();
     let root = std::env::temp_dir().join(format!("blaze-n7-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
-    for dir in ["package", "out", "shelf", "sdk", "work", "files"] {
+    for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
         std::fs::create_dir_all(root.join(dir)).expect("a test folder");
     }
     let root = root.canonicalize().expect("the folder's real path");
@@ -102,7 +114,14 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let env = Env { vars };
     let c = CInputs {
         shelf: Shelf { dir: &shelf, clang_major: "23" },
+        sysroot_kind: if cfg!(target_os = "macos") {
+            blaze_build_script::toolchain::Sysroot::MacosSdk
+        } else {
+            blaze_build_script::toolchain::Sysroot::LinuxHost
+        },
         sysroot: &sdk,
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
         out_dir: &out,
         package: &package,
         seen: blaze_expand::seen::SeenRoot::Package,
@@ -132,8 +151,11 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let stored = ran.outputs.stored_file("env").expect("the script's OUT_DIR/env");
     let name = blaze_hex::Hex(&stored.sha256);
     let seen = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored env in the area")).into_owned();
-    // The folders are the real ones (the script writes there); cargo's others as given; one job.
-    let expected = format!("OUT_DIR={out}\nCARGO_MANIFEST_DIR={package}\nTARGET=aarch64-apple-darwin\nHOST=aarch64-apple-darwin\nPROFILE=debug\nNUM_JOBS=1");
+    // The folders are the real ones (the script writes there); cargo's others as given; one job;
+    // Step-A deterministic locale/clock/tz/ar vars always set.
+    let expected = format!(
+        "OUT_DIR={out}\nCARGO_MANIFEST_DIR={package}\nTARGET=aarch64-apple-darwin\nHOST=aarch64-apple-darwin\nPROFILE=debug\nNUM_JOBS=1\nLANG=C\nLC_ALL=C\nSOURCE_DATE_EPOCH=0\nTZ=UTC0\nZERO_AR_DATE=1"
+    );
     assert_eq!(seen, expected, "what the confined script saw of cargo's variables");
     let asked = native_facts::reads(&facts, pins, alloc).unwrap_or_else(|e| panic!("{e}"));
     let reads = asked.reads.iter().map(|r| (r.subject.clone(), r.digest.is_some())).collect();

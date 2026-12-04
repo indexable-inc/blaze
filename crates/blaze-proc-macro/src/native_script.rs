@@ -28,7 +28,7 @@ use blaze_build_script::{
     key::RunLimits,
     host_tools::{self, HostTool},
     outputs::{FileLimits, FileMode, Outputs},
-    toolchain::{CInputs, c_env, depfile_reads, headers_digest, map_paths},
+    toolchain::{CInputs, Sysroot, c_env, depfile_reads, headers_digest, map_paths},
 };
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
@@ -153,6 +153,9 @@ pub enum NativeScriptError {
     /// The script left something in `OUT_DIR` that is not a plain file or a folder (a link, a
     /// socket): the record holds files only, and a link's target is not the script's output.
     NotAFile { folder: std::string::String, name: std::string::String, kind: bstd::fs::EntryKind },
+    /// A kept file in `OUT_DIR` embeds a host sysroot or linker path (e.g. a Nix store `RPATH` or
+    /// `PT_INTERP`), which would violate key/output path-independence (Rule 25).
+    HostPath { file: std::string::String, host: std::string::String },
 }
 
 impl core::fmt::Display for NativeScriptError {
@@ -199,6 +202,13 @@ impl core::fmt::Display for NativeScriptError {
                 f,
                 "{folder}/{name}: the build script left a {kind:?} in OUT_DIR, not a file or a folder; its outputs record holds files only (a link's target is not its output), so it is refused (rule 3)"
             ),
+            NativeScriptError::HostPath { file, host } => {
+                f.write_str("kept output `")?;
+                f.write_str(file)?;
+                f.write_str("` in OUT_DIR embeds host path `")?;
+                f.write_str(host)?;
+                f.write_str("` (rule 25: equal inputs, equal bytes)")
+            }
         }
     }
 }
@@ -220,6 +230,19 @@ fn signal_name(signal: i32) -> &'static str {
         SIGTERM => "SIGTERM",
         SIGPIPE => "SIGPIPE",
         _ => "another signal",
+    }
+}
+
+/// The primary sysroot directory granted read-only to the sandbox: on `Sysroot::LinuxHost` this
+/// is narrowed to `<sysroot>/include` (never blanket `/usr` or unhashed sibling directories) so
+/// Landlock read grants match `resolve_linux_sysroot`'s `sdk_digest` 1:1 (Rule 21).
+fn sysroot_primary_read<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AString<'a> {
+    if c.sysroot_kind == Sysroot::LinuxHost {
+        let mut out = String::from_str_in(c.sysroot, alloc);
+        out.push_str("/include");
+        out
+    } else {
+        String::from_str_in(c.sysroot, alloc)
     }
 }
 
@@ -261,6 +284,32 @@ mod d96_tests {
         assert!(matches!(shown_folders(&no_dir, "s"), Err(NativeScriptError::MissingVar { name: "CARGO_MANIFEST_DIR", .. })));
         let no_out = env(&[("CARGO_MANIFEST_DIR", "/package")]);
         assert!(matches!(shown_folders(&no_out, "s"), Err(NativeScriptError::MissingVar { name: "OUT_DIR", .. })));
+    }
+
+    #[test]
+    fn linux_sysroot_primary_read_narrows_fhs_and_nixos_to_include() {
+        use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot};
+        let alloc = blaze_own::testing::heap().alloc();
+        let make = |sysroot_kind, sysroot| CInputs {
+            shelf: Shelf { dir: "/h/shelf", clang_major: "23" },
+            sysroot_kind,
+            sysroot,
+            sysroot_extra_reads: &[],
+            linux_clang_cfg: None,
+            out_dir: "/h/out",
+            package: "/h/pkg",
+            seen: blaze_expand::seen::SeenRoot::Package,
+            macos_min: "11.0",
+        };
+        assert_eq!(super::sysroot_primary_read(&make(Sysroot::LinuxHost, "/usr"), alloc).as_str(), "/usr/include");
+        assert_eq!(
+            super::sysroot_primary_read(&make(Sysroot::LinuxHost, "/nix/store/abc-glibc-dev"), alloc).as_str(),
+            "/nix/store/abc-glibc-dev/include"
+        );
+        assert_eq!(
+            super::sysroot_primary_read(&make(Sysroot::MacosSdk, "/Applications/Xcode.app/SDKs/MacOSX.sdk"), alloc).as_str(),
+            "/Applications/Xcode.app/SDKs/MacOSX.sdk"
+        );
     }
 }
 
@@ -403,7 +452,141 @@ fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
 /// the record can hold. No length is limited; the count of files is (`limits.files`).
 ///
 /// `out_dir` and `area` are canonical and `area` exists.
+fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Scans a streamed chunk (plus the overlap tail from previous chunks) for any forbidden host path
+/// needle without buffering the whole file in memory.
+fn scan_stream_chunk<'a, 'n>(
+    data: &[u8],
+    forbidden_hosts: &[&'n str],
+    max_needle: usize,
+    tail: &mut AVec<'a, u8>,
+    bridge: &mut AVec<'a, u8>,
+) -> Option<&'n str> {
+    if max_needle == 0 || data.is_empty() {
+        return None;
+    }
+    for &host in forbidden_hosts {
+        if slice_contains(data, host.as_bytes()) {
+            return Some(host);
+        }
+    }
+    let keep = max_needle.saturating_sub(1);
+    if keep > 0 && !tail.is_empty() {
+        bridge.clear();
+        bridge.extend_from_slice(tail.as_slice());
+        let take = data.len().min(keep);
+        if let Some(prefix) = data.get(..take) {
+            bridge.extend_from_slice(prefix);
+        }
+        for &host in forbidden_hosts {
+            if slice_contains(bridge.as_slice(), host.as_bytes()) {
+                return Some(host);
+            }
+        }
+    }
+    if keep > 0 {
+        if data.len() >= keep {
+            tail.clear();
+            if let Some(suffix) = data.get(data.len() - keep..) {
+                tail.extend_from_slice(suffix);
+            }
+        } else {
+            tail.extend_from_slice(data);
+            if tail.len() > keep {
+                let drop = tail.len() - keep;
+                tail.as_mut_slice().copy_within(drop.., 0);
+                tail.truncate(keep);
+            }
+        }
+    }
+    None
+}
+
+/// Builds the `(host, shown)` path-rewrite pairs applied to native build-script stdout (Rule 25).
+/// Laid dependency trees come first, then `OUT_DIR` and package, then on `Sysroot::LinuxHost`
+/// any host-specific C toolchain / sysroot / staged `clang.cfg` directories (longest first) so
+/// scripts echoing `CC`, `CXX`, `AR`, `LIBCLANG_PATH`, `CCC_OVERRIDE_OPTIONS`, or
+/// `BINDGEN_EXTRA_CLANG_ARGS` into `cargo:` directives emit stable host-independent paths.
+fn build_stdout_pairs<'a>(
+    shown: &[(&'a str, &'a str)],
+    c: &CInputs<'a>,
+    linux_cfg_dir: Option<&'a str>,
+    shown_out: &'a str,
+    shown_package: &'a str,
+    alloc: Alloc<'a>,
+) -> AVec<'a, (&'a str, &'a str)> {
+    let mut pairs: AVec<'a, (&'a str, &'a str)> = Vec::new_in(alloc);
+    pairs.extend_from_slice(shown);
+    pairs.push((c.out_dir, shown_out));
+    pairs.push((c.package, shown_package));
+    if c.sysroot_kind == Sysroot::LinuxHost {
+        let mut host_pairs: AVec<'a, (&'a str, &'a str)> = Vec::new_in(alloc);
+        if let Some(cfg_dir) = linux_cfg_dir
+            && !cfg_dir.is_empty()
+        {
+            host_pairs.push((cfg_dir, "/cfg"));
+        }
+        if !c.shelf.dir.is_empty() {
+            host_pairs.push((c.shelf.dir, "/toolchain/clang"));
+        }
+        if c.sysroot != "/usr" && !c.sysroot.is_empty() {
+            host_pairs.push((c.sysroot, "/sdk"));
+        }
+        for extra in c.sysroot_extra_reads {
+            if *extra != "/usr" && !extra.is_empty() && !host_pairs.iter().any(|(h, _)| h == extra) {
+                host_pairs.push((*extra, "/sdk-extra"));
+            }
+        }
+        host_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        pairs.extend_from_slice(host_pairs.as_slice());
+    }
+    pairs
+}
+
+/// Host-specific path prefixes forbidden in kept `OUT_DIR` files on `Sysroot::LinuxHost` so
+/// path-independent keys can never cache machine-specific C toolchain, `clang.cfg`, or Nix/host
+/// sysroot paths (Rule 25).
+fn build_forbidden_hosts<'a>(c: &CInputs<'a>, linux_cfg_dir: Option<&'a str>, alloc: Alloc<'a>) -> AVec<'a, &'a str> {
+    let mut forbidden_hosts: AVec<'a, &'a str> = Vec::new_in(alloc);
+    if c.sysroot_kind == Sysroot::LinuxHost {
+        if !c.shelf.dir.is_empty() {
+            forbidden_hosts.push(c.shelf.dir);
+        }
+        if let Some(cfg_dir) = linux_cfg_dir
+            && !cfg_dir.is_empty()
+            && forbidden_hosts.scan_for(&cfg_dir).is_none()
+        {
+            forbidden_hosts.push(cfg_dir);
+        }
+        if c.sysroot != "/usr" && !c.sysroot.is_empty() && forbidden_hosts.scan_for(&c.sysroot).is_none() {
+            forbidden_hosts.push(c.sysroot);
+        }
+        for extra in c.sysroot_extra_reads {
+            if *extra != "/usr" && !extra.is_empty() && forbidden_hosts.scan_for(extra).is_none() {
+                forbidden_hosts.push(*extra);
+            }
+        }
+    }
+    forbidden_hosts
+}
+
 pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: &mut Outputs<'a>, limits: FileLimits, alloc: Alloc<'a>) -> Result<StoredOutputs, NativeScriptError> {
+    store_out_dir_checked(out_dir, area, listed, outputs, limits, &[], alloc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_out_dir_checked<'a>(
+    out_dir: &str,
+    area: &str,
+    listed: &[Listed],
+    outputs: &mut Outputs<'a>,
+    limits: FileLimits,
+    forbidden_hosts: &[&str],
+    alloc: Alloc<'a>,
+) -> Result<StoredOutputs, NativeScriptError> {
     if listed.is_empty() {
         return Ok(StoredOutputs { peak: 0, files: 0, bytes: 0, present: 0 });
     }
@@ -415,6 +598,10 @@ pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: 
     let mem = io.mem().ok_or_else(|| failed("the world over it offers no memory to stream a digest through".to_owned()))?;
     let arena = mem.arena(DIGEST_ARENA_NAME, DIGEST_ARENA).map_err(|e| failed(format!("{e:?}")))?;
     let mut chunk = arena.bytes();
+    let max_needle = forbidden_hosts.iter().map(|h| h.len()).max().unwrap_or(0);
+    let keep = max_needle.saturating_sub(1);
+    let mut tail: AVec<'a, u8> = Vec::with_capacity_in(keep, alloc);
+    let mut bridge: AVec<'a, u8> = Vec::with_capacity_in(keep.saturating_mul(2), alloc);
     let mut stored = StoredOutputs { peak: 0, files: 0, bytes: 0, present: 0 };
     for file in listed {
         if file.kind != bstd::fs::EntryKind::File {
@@ -430,11 +617,15 @@ pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: 
         let opened = root.open_read(&cx, &from).map_err(|e| named(e.to_string()))?;
         let mut sha = blaze_sha256::Sha256::new();
         let mut at = 0u64;
+        tail.clear();
         loop {
             chunk.clear();
             let n = opened.read_at(&cx, at, CHUNK, &mut chunk).map_err(|e| named(e.to_string()))?;
             if n == 0 {
                 break;
+            }
+            if let Some(host) = scan_stream_chunk(chunk.as_slice(), forbidden_hosts, max_needle, &mut tail, &mut bridge) {
+                return Err(NativeScriptError::HostPath { file: file.name.as_str().into(), host: host.into() });
             }
             sha.update(chunk.as_slice());
             at += n as u64;
@@ -604,6 +795,143 @@ mod stored_tests {
         assert_eq!(common_folder("/a/bc/out", "/a/b/files"), "/a");
         assert_eq!(common_folder("/x/out", "/y/files"), "/");
         assert_eq!(common_folder("/a/b", "/a/b/files"), "/a/b");
+    }
+
+    /// Streaming host-path scan rejects any kept `OUT_DIR` file embedding a forbidden host
+    /// sysroot/linker path — including a path split across `CHUNK` boundaries — without buffering
+    /// the whole file, while clean files pass through unchanged.
+    #[test]
+    fn store_out_dir_checked_rejects_host_path_across_chunk_boundary() {
+        let (root, out, files) = folders("hostpath");
+        let needle = "/nix/store/0123456789abcdef-glibc-2.44/lib";
+        let split_at = super::CHUNK - 10;
+        let mut payload = vec![b'A'; super::CHUNK + 128];
+        payload[split_at..split_at + needle.len()].copy_from_slice(needle.as_bytes());
+        std::fs::write(format!("{out}/leaked.so"), &payload).expect("write leaked.so");
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let listed = listed_under(&out).expect("listed");
+        let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
+        let err = super::store_out_dir_checked(
+            &out,
+            &files,
+            &listed,
+            &mut outputs,
+            FileLimits::DEFAULT,
+            &[needle],
+            alloc,
+        )
+        .expect_err("leaked host path across chunk boundary must be rejected");
+        assert!(
+            matches!(&err, NativeScriptError::HostPath { file, host } if file == "leaked.so" && host == needle),
+            "expected HostPath(leaked.so, {needle}), got {err:?}"
+        );
+
+        // Control: removing the leaked file and writing a clean file passes.
+        std::fs::remove_file(format!("{out}/leaked.so")).expect("rm leaked.so");
+        std::fs::write(format!("{out}/clean.a"), b"!<arch>\nclean bytes\n").expect("write clean.a");
+        let listed_clean = listed_under(&out).expect("listed clean");
+        let mut clean_out = Outputs::new_in("/target/debug/build/x-0/out", alloc);
+        let stored = super::store_out_dir_checked(
+            &out,
+            &files,
+            &listed_clean,
+            &mut clean_out,
+            FileLimits::DEFAULT,
+            &[needle],
+            alloc,
+        )
+        .unwrap_or_else(|e| panic!("clean file must pass: {e}"));
+        _ = std::fs::remove_dir_all(&root);
+        assert_eq!(stored.files, 1);
+    }
+
+    #[test]
+    fn linux_c_env_host_paths_are_normalized_in_stdout_and_rejected_in_kept_out_dir_files() {
+        use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot, c_env, map_paths};
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let script_root = crate::script_sandbox::ScriptRoot::package();
+        let render_stdout = |shelf_dir: &str, sysroot: &str, cfg_dir: &str, out_dir: &str, pkg_dir: &str| {
+            let cfg_file = format!("{cfg_dir}/clang.cfg");
+            let c = CInputs {
+                shelf: Shelf { dir: shelf_dir, clang_major: "23" },
+                sysroot_kind: Sysroot::LinuxHost,
+                sysroot,
+                sysroot_extra_reads: &[],
+                linux_clang_cfg: Some(cfg_file.as_str()),
+                out_dir,
+                package: pkg_dir,
+                seen: script_root.seen(),
+                macos_min: "14.0",
+            };
+            let env = c_env(&c, alloc);
+            let mut raw = std::string::String::new();
+            for (k, v) in env.iter() {
+                if matches!(k.as_str(), "CC" | "CXX" | "AR" | "LIBCLANG_PATH" | "CCC_OVERRIDE_OPTIONS" | "BINDGEN_EXTRA_CLANG_ARGS") {
+                    raw.push_str(&format!("cargo:rustc-env={}={}\n", k.as_str(), v.as_str()));
+                }
+            }
+            let pairs = super::build_stdout_pairs(&[], &c, Some(cfg_dir), "/out", "/package", alloc);
+            let mapped = map_paths(raw.as_bytes(), &pairs, alloc);
+            std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
+        };
+
+        let host_a = render_stdout(
+            "/home/alice/.blaze/toolchain/clang/abc",
+            "/nix/store/aaaa-glibc-dev",
+            "/run/user/1000/blaze-clang-cfg-1",
+            "/home/alice/.blaze/work/out",
+            "/home/alice/repo/pkg",
+        );
+        let host_b = render_stdout(
+            "/srv/ci-runner/.blaze/toolchain/clang/abc",
+            "/nix/store/bbbb-glibc-dev",
+            "/srv/ci-runner/.blaze/cfg-tmp/blaze-clang-cfg-9",
+            "/srv/ci-runner/.blaze/work/out",
+            "/srv/ci-runner/checkout/pkg",
+        );
+        assert_eq!(host_a, host_b, "Linux C env directives must normalize identically across hosts");
+        assert!(!host_a.contains("/home/alice"), "stdout must not leak host home: {host_a}");
+        assert!(!host_a.contains("/nix/store/"), "stdout must not leak Nix store path: {host_a}");
+        assert!(!host_a.contains("/run/user/"), "stdout must not leak runtime cfg dir: {host_a}");
+        assert!(host_a.contains("cargo:rustc-env=CC=/toolchain/clang/bin/clang\n"), "{host_a}");
+        assert!(host_a.contains("cargo:rustc-env=CCC_OVERRIDE_OPTIONS=#^--config=/cfg/clang.cfg"), "{host_a}");
+        assert!(host_a.contains("cargo:rustc-env=BINDGEN_EXTRA_CLANG_ARGS=--sysroot=/sdk -resource-dir /toolchain/clang/lib/clang/23\n"), "{host_a}");
+
+        // Kept OUT_DIR files embedding CC, CCC_OVERRIDE_OPTIONS, or BINDGEN_EXTRA_CLANG_ARGS
+        // must be refused by `store_out_dir_checked` with `NativeScriptError::HostPath`.
+        let (root, out, files) = folders("linux-c-env-leak");
+        let cfg_dir = "/run/user/1000/blaze-clang-cfg-42";
+        let cfg_file = format!("{cfg_dir}/clang.cfg");
+        let c = CInputs {
+            shelf: Shelf { dir: "/home/alice/.blaze/toolchain/clang/abc", clang_major: "23" },
+            sysroot_kind: Sysroot::LinuxHost,
+            sysroot: "/nix/store/aaaa-glibc-dev",
+            sysroot_extra_reads: &[],
+            linux_clang_cfg: Some(cfg_file.as_str()),
+            out_dir: &out,
+            package: "/home/alice/repo/pkg",
+            seen: script_root.seen(),
+            macos_min: "14.0",
+        };
+        let env = c_env(&c, alloc);
+        let forbidden = super::build_forbidden_hosts(&c, Some(cfg_dir), alloc);
+        for var in ["CC", "CCC_OVERRIDE_OPTIONS", "BINDGEN_EXTRA_CLANG_ARGS"] {
+            let val = env.iter().find(|(k, _)| k.as_str() == var).expect("env var").1.as_str();
+            let leaked_path = format!("{out}/leaked_{var}.rs");
+            std::fs::write(&leaked_path, format!("pub const {var}: &str = {val:?};\n")).expect("write leaked file");
+            let listed = listed_under(&out).expect("listed");
+            let mut outputs = Outputs::new_in("/out", alloc);
+            let err = super::store_out_dir_checked(&out, &files, &listed, &mut outputs, FileLimits::DEFAULT, forbidden.as_slice(), alloc)
+                .unwrap_err();
+            assert!(
+                matches!(&err, NativeScriptError::HostPath { file, .. } if file == &format!("leaked_{var}.rs")),
+                "{var} in kept OUT_DIR file must be refused with HostPath, got {err:?}"
+            );
+            std::fs::remove_file(&leaked_path).expect("cleanup leaked file");
+        }
+        _ = std::fs::remove_dir_all(&root);
     }
 
     /// Issue #723: macOS Seatbelt allows `/bin/bash`, `/bin/sh`, and `/bin/zsh` heredocs (`<<EOF`)
@@ -910,69 +1238,97 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         _ => blaze_build_script::Jobs::One,
     };
     let run_env = script.env.for_run(jobs, alloc);
-    // Stage the deterministic, zero-rustc `pinned-rustc-<sha256>.sh` shim beside the file area
-    // (`<store>/build-script/`) so confined native build scripts can invoke `$RUSTC` (e.g.
-    // `libc`'s `$RUSTC --version`) without ever touching host `rustc` (Rule 1 + Rule 9).
-    let shim_dir = Path::new(script.files).parent().ok_or_else(|| NativeScriptError::Files {
-        folder: script.files.to_owned(),
-        why: "the native file area has no parent directory to stage the pinned-rustc shim".to_owned(),
-    })?;
-    let host = run_env
-        .vars
-        .iter()
-        .find(|(k, _)| k.as_str() == "HOST")
-        .map_or("", |(_, v)| v.as_str());
-    let target = run_env
-        .vars
-        .iter()
-        .find(|(k, _)| k.as_str() == "TARGET")
-        .map_or(host, |(_, v)| v.as_str());
-    let pinned_rustc = crate::script::stage_pinned_rustc_shim_in(
-        shim_dir,
-        host,
-        target,
-        run_env.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-    )
-    .map_err(|err| match err {
-        crate::script::PinnedRustcStageError::OpenStore { dir, mode } => NativeScriptError::Files {
-            folder: dir.display().to_string(),
-            why: format!("mode {mode:o} lets group or others write it, so no pinned-rustc shim is staged there"),
-        },
-        crate::script::PinnedRustcStageError::Io { path, why } => NativeScriptError::Files {
-            folder: path.display().to_string(),
-            why,
-        },
-    })?;
-    let pinned_rustc_str = pinned_rustc
-        .to_str()
-        .ok_or_else(|| NativeScriptError::Files {
-            folder: pinned_rustc.display().to_string(),
-            why: "staged pinned-rustc shim path is not UTF-8".to_owned(),
-        })?
-        .to_owned();
+    let shim_rustc: Option<AString<'a>> = script.facts.map(|facts| {
+        let mut p = String::from_str_in(facts.bin.as_str(), alloc);
+        p.push_str("/rustc");
+        p
+    });
+    let shim_cargo: Option<AString<'a>> = script.facts.map(|facts| {
+        let mut p = String::from_str_in(facts.bin.as_str(), alloc);
+        p.push_str("/cargo");
+        p
+    });
+    // When `script.facts` is `Some` (all real runs), `RUSTC` and `CARGO` route directly through
+    // `blaze-fact-shim` (`<facts.bin>/rustc`, `<facts.bin>/cargo`) without needing `/bin/sh` or a
+    // shell wrapper (Rule 1 + Rule 9). Only when `script.facts` is `None` (standalone tests that
+    // pass no fact shim) do we stage `pinned-rustc-<sha256>.sh`.
+    let mut fallback_pinned_rustc: Option<AString<'a>> = None;
     let mut sh_helpers: std::vec::Vec<std::string::String> = std::vec::Vec::new();
     let mut sh_reads: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-    crate::script::append_posix_sh_confinement(&mut sh_helpers, &mut sh_reads);
+    if script.facts.is_none() {
+        let shim_dir = Path::new(script.files).parent().ok_or_else(|| NativeScriptError::Files {
+            folder: script.files.to_owned(),
+            why: "the native file area has no parent directory to stage the pinned-rustc shim".to_owned(),
+        })?;
+        let host = run_env
+            .vars
+            .iter()
+            .find(|(k, _)| k.as_str() == "HOST")
+            .map_or("", |(_, v)| v.as_str());
+        let target = run_env
+            .vars
+            .iter()
+            .find(|(k, _)| k.as_str() == "TARGET")
+            .map_or(host, |(_, v)| v.as_str());
+        let pinned_rustc = crate::script::stage_pinned_rustc_shim_in(
+            shim_dir,
+            host,
+            target,
+            run_env.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .map_err(|err| match err {
+            crate::script::PinnedRustcStageError::OpenStore { dir, mode } => NativeScriptError::Files {
+                folder: dir.display().to_string(),
+                why: format!("mode {mode:o} lets group or others write it, so no pinned-rustc shim is staged there"),
+            },
+            crate::script::PinnedRustcStageError::Io { path, why } => NativeScriptError::Files {
+                folder: path.display().to_string(),
+                why,
+            },
+        })?;
+        let pinned_rustc_str = pinned_rustc
+            .to_str()
+            .ok_or_else(|| NativeScriptError::Files {
+                folder: pinned_rustc.display().to_string(),
+                why: "staged pinned-rustc shim path is not UTF-8".to_owned(),
+            })?;
+        crate::script::append_posix_sh_confinement(&mut sh_helpers, &mut sh_reads);
+        fallback_pinned_rustc = Some(String::from_str_in(pinned_rustc_str, alloc));
+    }
 
     let mut vars: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
     let mut saw_rustc = false;
+    let mut saw_cargo = false;
     for (name, value) in run_env.vars.iter() {
-        // `RUSTC` points to the staged zero-rustc pinned toolchain shim (`pinned-rustc-<sha256>.sh`),
-        // never host `rustc` (Rule 1 + Rule 9).
+        // `RUSTC` and `CARGO` route through the keyed fact shim (never ambient host rustc/cargo, rule 1).
         let value = match name.as_str() {
             "OUT_DIR" => c.out_dir,
             "CARGO_MANIFEST_DIR" => c.package,
             "CARGO_MANIFEST_PATH" => manifest.as_str(),
             "RUSTC" => {
                 saw_rustc = true;
-                pinned_rustc_str.as_str()
+                shim_rustc
+                    .as_deref()
+                    .or(fallback_pinned_rustc.as_deref())
+                    .unwrap_or(value.as_str())
+            }
+            "CARGO" => {
+                saw_cargo = true;
+                shim_cargo.as_deref().unwrap_or(value.as_str())
             }
             _ => value.as_str(),
         };
         vars.push((name.as_str(), value));
     }
-    if !saw_rustc {
-        vars.push(("RUSTC", pinned_rustc_str.as_str()));
+    if !saw_rustc
+        && let Some(rustc_path) = shim_rustc.as_deref().or(fallback_pinned_rustc.as_deref())
+    {
+        vars.push(("RUSTC", rustc_path));
+    }
+    if !saw_cargo
+        && let Some(cargo_path) = shim_cargo.as_deref()
+    {
+        vars.push(("CARGO", cargo_path));
     }
     let toolchain = c_env(c, alloc);
     let mut cleaned_flags: AVec<'a, AString<'a>> = Vec::new_in(alloc);
@@ -1050,10 +1406,18 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     }
 
     // D112: a script granted a tool that runs what the script built under OUT_DIR (sh running
-    // configure's test programs) links those programs: the pinned linker too (the shelf's
-    // clang.cfg says `-fuse-ld=lld`; clang starts `ld64.lld`, a link to `lld`), and it may start
-    // what is under OUT_DIR. Every other script is granted neither.
-    let linker: &[&str] = if runs_out_dir { &["bin/ld64.lld", "bin/ld.lld", "bin/lld"] } else { &[] };
+    // configure's test programs) or linking against a split Linux libc root needs the pinned
+    // linker (`lld`/`ld.lld`/`ld64.lld`); only `runs_out_dir` may start what is under OUT_DIR.
+    let linux_cfg_dir: Option<&str> = c.linux_clang_cfg.and_then(|cfg| cfg.rsplit_once('/').map(|(dir, _)| dir)).filter(|dir| !dir.is_empty());
+    let staged_ld_lld: Option<AString<'a>> = linux_cfg_dir
+        .map(|dir| {
+            let mut p = String::from_str_in(dir, alloc);
+            p.push_str("/ld.lld");
+            p
+        })
+        .filter(|path| Path::new(path.as_str()).exists());
+    let needs_linker = runs_out_dir || c.sysroot_kind == Sysroot::LinuxHost;
+    let linker: &[&str] = if needs_linker { &["bin/ld64.lld", "bin/ld.lld", "bin/lld"] } else { &[] };
     let mut exec: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for name in ["bin/clang-23", "bin/clang", "bin/clang++", "bin/llvm-ar"].iter().chain(linker) {
         let mut path: AString<'a> = String::from_str_in(c.shelf.dir, alloc);
@@ -1085,6 +1449,9 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         for path in exec.iter() {
             push_exec(&mut out, path.as_str());
         }
+        if let Some(ld_lld) = staged_ld_lld.as_deref() {
+            push_exec(&mut out, ld_lld);
+        }
         if let Some((_, dsym_bin)) = dsymutil {
             push_exec(&mut out, dsym_bin.as_str());
         }
@@ -1094,18 +1461,19 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         if runs_out_dir && Path::new("/usr/bin/cmp").is_file() {
             push_exec(&mut out, "/usr/bin/cmp");
         }
-        // The fact shim (N7), started through its links.
+        // The fact shim (N7), started through its links (`rustc`, `cargo`, `pkg-config`, `sw_vers`).
         if let Some(facts) = script.facts {
             push_exec(&mut out, facts.shim.as_str());
             for link in facts.links.iter() {
                 push_exec(&mut out, link.as_str());
             }
         }
-        // The staged zero-rustc pinned toolchain shim and its POSIX `/bin/sh` interpreter
-        // (Rule 1 + Rule 9): granted literal execute + read, never exposing the parent store dir.
-        push_exec(&mut out, pinned_rustc_str.as_str());
-        for helper in sh_helpers.iter() {
-            push_exec(&mut out, helper.as_str());
+        // Standalone tests passing `facts: None` still get the staged pinned-rustc shell shim.
+        if let Some(pinned_rustc_str) = fallback_pinned_rustc.as_deref() {
+            push_exec(&mut out, pinned_rustc_str);
+            for helper in sh_helpers.iter() {
+                push_exec(&mut out, helper.as_str());
+            }
         }
         out
     };
@@ -1113,7 +1481,16 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     if script.confined.is_none() {
         reads.push(c.package);
     }
-    reads.extend_from_slice(&[c.shelf.dir, c.sysroot]);
+    reads.push(c.shelf.dir);
+    let primary_sysroot_read = sysroot_primary_read(c, alloc);
+    reads.push(primary_sysroot_read.as_str());
+    // Linux Landlock split sysroot roots (`<sdk_extra>/include`, `sdk_lib`, `sdk_rpaths`,
+    // external `sdk_dynamic_linker`, keyed FHS/GCC files) and staged `clang.cfg` folder
+    // (deduplicated in `spellings`).
+    reads.extend_from_slice(c.sysroot_extra_reads);
+    if let Some(cfg_dir) = linux_cfg_dir {
+        reads.push(cfg_dir);
+    }
     if let Some((dsym_dir, _)) = dsymutil {
         reads.push(dsym_dir.as_str());
     }
@@ -1187,7 +1564,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     // - the job variables (`Env::for_run`): `NUM_JOBS`, and `CARGO_MAKEFLAGS` with a jobserver;
     // - the C toolchain's (`c_env`: `CC`, `CXX`, `AR`, `CFLAGS`, `CXXFLAGS`, `SDKROOT`,
     //   `MACOSX_DEPLOYMENT_TARGET`, `LIBCLANG_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`,
-    //   `SOURCE_DATE_EPOCH`: the clock below is read from it);
+    //   `LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, `TZ=UTC0`, `ZERO_AR_DATE=1`);
     // - each granted tool's variable (`host_tools::tool_env`, `NM`, ...);
     // - `PATH` (the fact shim's links, then the granted tools' folders), `TMPDIR` (`OUT_DIR`),
     //   and the fact shim's folder variable when it is used.
@@ -1286,11 +1663,8 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     }
 
     // The laid trees first (brief N8): they are the most specific folders; then `OUT_DIR`, then
-    // the package.
-    let mut pairs: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
-    pairs.extend_from_slice(script.shown);
-    pairs.push((c.out_dir, shown_out));
-    pairs.push((c.package, shown_package));
+    // the package, then on Linux any host-specific C toolchain / sysroot / `clang.cfg` roots.
+    let pairs = build_stdout_pairs(script.shown, c, linux_cfg_dir, shown_out, shown_package, alloc);
     let stdout = map_paths(&ran.stdout, &pairs, alloc);
     let output_limits = OutputLimits { line: script.limits.line as usize, output: script.limits.output as usize };
     let mut outputs = Outputs::read(&stdout, shown_out, output_limits, alloc).map_err(|e| NativeScriptError::Output { program: program(), why: format!("{e:?}") })?;
@@ -1318,13 +1692,23 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         for path in read.iter() {
             if let Some(under) = path.strip_prefix(sysroot_prefix.as_str()) {
                 headers.push((under.to_owned(), [0; 32]));
-            } else if path.starts_with('/') && !path.starts_with(c.package) && !path.starts_with(c.out_dir) && !path.starts_with(c.shelf.dir) {
+            } else if path.starts_with('/')
+                && !path.starts_with(c.package)
+                && !path.starts_with(c.out_dir)
+                && !path.starts_with(c.shelf.dir)
+                && !c.sysroot_extra_reads.iter().any(|extra| path.starts_with(extra))
+            {
                 other_reads += 1;
             }
         }
         out_root.remove(&dep_cx, &path, Durable::No).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: {e}") })?;
     }
-    store_out_dir(c.out_dir, script.files, &kept, &mut outputs, file_limits, alloc)?;
+    // On `Sysroot::LinuxHost`, reject any kept output file in `OUT_DIR` that embeds a host
+    // toolchain, `clang.cfg`, or sysroot/linker path (e.g. `CC`, `CCC_OVERRIDE_OPTIONS`,
+    // `BINDGEN_EXTRA_CLANG_ARGS`, or Nix store `RPATH`/`PT_INTERP`), so path-independent keys
+    // can never cache machine-specific output bytes (Rule 25).
+    let forbidden_hosts = build_forbidden_hosts(c, linux_cfg_dir, alloc);
+    store_out_dir_checked(c.out_dir, script.files, &kept, &mut outputs, file_limits, forbidden_hosts.as_slice(), alloc)?;
     headers.sort();
     headers.dedup();
     if !headers.is_empty() {

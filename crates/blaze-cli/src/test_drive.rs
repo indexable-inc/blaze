@@ -31,7 +31,12 @@
 //! is reused, and the records the loop files ([`Filed`]) are counted and named in one closing line
 //! on the error stream ([`Unkept`]), not written (NOT DONE: the store's test records and roots).
 //!
-//! Linux has no test sandbox: the runner answers every run there `CannotRun::NoSandbox`
+//! On Linux each test child runs confined via `test_sandbox.rs` (`sandbox::LinuxSandboxPlan`)
+//! and `Spawner::start_served_test`, with `blaze-launcher` entering
+//! `blaze_sys::linux::confine::enter_test_sandbox` (user/net/ipc/mount namespaces, read-only `/`,
+//! Landlock ABI >= 6, seccomp, capability drop, `RLIMIT_CORE = 0`) while keeping fd-3 code
+//! serving, checked read tracking, and the launcher-owned fd-4 unwind channel intact. On
+//! unsupported hosts (`Host::Other`) the runner answers every run `CannotRun::NoSandbox`
 //! (test_run.rs `Host::has_sandbox`) before this file starts anything.
 //!
 //! Up to the plan's width of children run at once. Their parents take turns serving first
@@ -87,6 +92,8 @@ use crate::store::CommandLent;
 use crate::test_loop::{CannotRun, Effect, Event, LoopConfig, LoopError, Status, SuiteId, TestLoop};
 use crate::test_run::{Answers, ChildEnd, Heard, Host as TestHost, RunError, Runner, Start, Zygotes};
 
+#[path = "test_sandbox.rs"]
+pub(crate) mod sandbox;
 #[path = "test_suite_cache.rs"]
 pub(crate) mod suite_cache;
 
@@ -286,7 +293,9 @@ impl fmt::Display for OneError {
             OneError::Profile { why } => write!(f, "a test's sandbox profile: {why}"),
             #[cfg(target_os = "macos")]
             OneError::Start(error) => write!(f, "a test's launcher did not start under {SANDBOX_EXEC}: {error}"),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            OneError::Start(error) => write!(f, "a test's launcher did not start confined: {error}"),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             OneError::Start(error) => write!(f, "a test's launcher did not start in its sandbox: {error}"),
             OneError::Pipe(error) => write!(f, "a test's output: {error}"),
             OneError::MissingPipe { stream } => write!(f, "the test launcher was started with piped {stream} but supplied no read end"),
@@ -3126,18 +3135,23 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
             vars.push(("BLAZE_LAUNCH_UNWOUND_FILE", unwound.as_str()));
         }
         #[cfg(target_os = "linux")]
-        {
-            vars.push(("BLAZE_LAUNCH_SANDBOX_TEMP", temp.as_str()));
-            if let Some(dir) = bin_dir_text.as_ref() {
-                vars.push(("BLAZE_LAUNCH_BINS_DIR", dir.as_str()));
-            }
-            if let Some(sock_dir) = bin_sock_dir_text.as_ref() {
-                vars.push(("BLAZE_LAUNCH_BINS_SOCK_DIR", sock_dir.as_str()));
-            }
-            if self.tests.harnessed() {
-                vars.push(("BLAZE_LAUNCH_UNWOUND_FILE", "fd:4"));
-            }
-        }
+        let linux_sandbox = {
+            let plan = sandbox::LinuxSandboxPlan::prepare(
+                sandbox::LinuxSandboxInputs {
+                    temp: temp.as_str(),
+                    store: self.store,
+                    launcher: self.launcher,
+                    cwd: self.place.dir,
+                    bins_dir: bin_dir_text.as_ref().map(|s| s.as_str()),
+                    bins_sock_dir: bin_sock_dir_text.as_ref().map(|s| s.as_str()),
+                    native_hex: self.native.map(|send| send.hex),
+                    harnessed: self.tests.harnessed(),
+                },
+                frame,
+            )?;
+            plan.push_env(&mut vars);
+            plan
+        };
         #[cfg(not(target_os = "linux"))]
         let _ = &bin_dir_text;
         // 4. Sandbox + spawn.
@@ -3168,10 +3182,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         #[cfg(target_os = "linux")]
         let (Started { child: mut run, pipes: given }, mut unwound_channel) = {
             let spec = RunSpec { program: self.launcher, arg0: None, args: self.args, env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
-            let sandbox = bstd::procs::TestSandbox {
-                temp: temp.as_str(),
-                unwound_channel: self.tests.harnessed(),
-            };
+            let sandbox = linux_sandbox.bstd_sandbox();
             signals.begin(Doing::Starting);
             self.spawner.start_served_test(cx, &spec, &sandbox).map_err(OneError::Start)?
         };
@@ -4165,7 +4176,7 @@ impl fmt::Display for JsonString<'_> {
 }
 
 /// Listing reads test rows in certificate inventory order without starting a launcher.
-pub(crate) fn list(cx: &Cx, suites: &[(Found<'_>, TestUnit<'_>)], config: LoopConfig<'_>, out: &bstd::out::Out, frame: &Frame) -> Result<Status, DriveError> {
+pub(crate) fn list(cx: &Cx, suites: &[(Found<'_>, TestUnit<'_>)], config: LoopConfig<'_>, check_errors: u32, out: &bstd::out::Out, frame: &Frame) -> Result<Status, DriveError> {
     use blaze_run::report::Format;
     let erased = blaze_own::Erased::new(frame);
     let plan = blaze_run::plan::Plan::new(config.plan, erased.handle()).map_err(LoopError::from)?;
@@ -4194,7 +4205,7 @@ pub(crate) fn list(cx: &Cx, suites: &[(Found<'_>, TestUnit<'_>)], config: LoopCo
         Format::Text => out.line(cx, format_args!("{tests} tests, {benches} benchmarks")),
         Format::Json => out.line(cx, format_args!("{{\"event\":\"listed_summary\",\"tests\":{tests},\"benches\":{benches}}}")),
     }.map_err(|_| DriveError::Print)?;
-    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false })
+    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors, matched_none: false })
 }
 
 pub(crate) struct Suite<'s, 'h> {
@@ -4435,6 +4446,7 @@ pub(crate) fn prepare_suites<'a, 'm: 'a, D: blaze_core::Driver>(
     certificate: &crate::start_list::Certificate,
     tools_digest: [u8; 32],
     config: LoopConfig<'a>,
+    check_errors: u32,
     args: &[&str],
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     watch: &dyn Watch,
@@ -4453,7 +4465,7 @@ pub(crate) fn prepare_suites<'a, 'm: 'a, D: blaze_core::Driver>(
         Ok(())
     };
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Testing));
-    let prepared = prepare_suites_with(specs, ids, certificate, tools_digest, config, args, lent, &now, &mut print, bump)?;
+    let prepared = prepare_suites_with(specs, ids, certificate, tools_digest, config, check_errors, args, lent, &now, &mut print, bump)?;
     if matches!(prepared, PreparedSuites::Done(_)) {
         watch.see(blaze_screen::Step::Says);
     }
@@ -4469,6 +4481,7 @@ pub(crate) fn prepare_suites_with<'a, 'm: 'a, D: blaze_core::Driver>(
     certificate: &crate::start_list::Certificate,
     tools_digest: [u8; 32],
     config: LoopConfig<'a>,
+    check_errors: u32,
     args: &[&str],
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     now: &dyn Fn() -> Nanos,
@@ -4481,6 +4494,7 @@ pub(crate) fn prepare_suites_with<'a, 'm: 'a, D: blaze_core::Driver>(
         certificate,
         tools_digest,
         config,
+        check_errors,
         args,
         lent,
         crate::test_cache::OpenOpts::default(),
@@ -4499,6 +4513,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     certificate: &crate::start_list::Certificate,
     tools_digest: [u8; 32],
     config: LoopConfig<'a>,
+    check_errors: u32,
     args: &[&str],
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     opts: crate::test_cache::OpenOpts<'a, '_>,
@@ -4602,7 +4617,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     let mut pending_runs: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
     let mut looked_misses: AVec<'a, TestId> = Vec::new_in(alloc);
     machine.begin_inventory(rows, owners, heads, postings, moved.as_slice(), filtered, now(), &mut out_effects)?;
-    machine.step(Event::Checked { errors: 0 }, now(), &mut out_effects)?;
+    machine.step(Event::Checked { errors: check_errors }, now(), &mut out_effects)?;
     let mut steps_used = 0usize;
     let mut done = None;
     while !out_effects.is_empty() {
@@ -5986,7 +6001,7 @@ mod zero_spawn_tests {
                 Ok(())
             };
             let cfg1 = make_config(0xaa);
-            let prepared1 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, cfg1, &[], &lent1, &clock, &mut cold_print, blaze_own::testing::bump());
+            let prepared1 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, cfg1, 0, &[], &lent1, &clock, &mut cold_print, blaze_own::testing::bump());
             let Ok(PreparedSuites::Dirty(mut dirty1)) = prepared1 else { panic!("cold run must be Dirty") };
             assert!(dirty1.is_suite_dirty(0) && dirty1.is_suite_dirty(1), "both suites dirty on cold run");
             assert_eq!(dirty1.pending_count(), 2);
@@ -6022,13 +6037,20 @@ mod zero_spawn_tests {
                     None,
                     dirty1.alloc,
                 );
-                let status = bstd::test::expect_ok(cold_status);
+                let status = match cold_status {
+                    Ok(status) => status,
+                    Err(err) => panic!("cold drive failed: {err}"),
+                };
                 assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
                 assert_eq!(mock_runs.spawns.get(), 2, "cold run executes both tests");
             }
-            bstd::test::expect_ok(dirty1.cache.commit(&ids1));
+            if let Err(err) = dirty1.cache.commit(&ids1) {
+                panic!("commit cold cache failed: {err}");
+            }
         }
-        bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
+        if let Err(err) = after_answer(&cx, &lent1, 0) {
+            panic!("after_answer failed: {err}");
+        }
 
         // 2. Repeat run after restart: all tests hit `TestCache` -> `PreparedSuites::Done` with
         // ZERO spawns, ZERO suite materialization, exact output line & exit status.
@@ -6040,7 +6062,7 @@ mod zero_spawn_tests {
             }
             Ok(())
         };
-        let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump());
+        let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), 0, &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump());
         match prepared2 {
             Ok(PreparedSuites::Done(status)) => {
                 assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
@@ -6049,6 +6071,28 @@ mod zero_spawn_tests {
             }
             Ok(PreparedSuites::Dirty(_)) => panic!("all-cached run must return PreparedSuites::Done without spawning workers"),
             Err(err) => panic!("warm prepare failed: {err}"),
+        }
+
+        // 2b. Regression for #1604: warm all-cached run with check_errors > 0 MUST NOT return
+        //     false green (`status.passed()` must be false, `test result: ok` must never print).
+        let mut err_out = String::new_in(heap);
+        let mut err_print = |bytes: &[u8]| -> Result<(), DriveError> {
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                err_out.push_str(text);
+            }
+            Ok(())
+        };
+        let prepared_err = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), 1, &[], &lent2, &clock, &mut err_print, blaze_own::testing::bump());
+        match prepared_err {
+            Ok(PreparedSuites::Done(status)) => {
+                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 1, matched_none: false });
+                assert!(!status.passed(), "warm cached run with check_errors > 0 must fail");
+                assert!(!err_out.contains("test result: ok"), "must never print ok on check error: {err_out}");
+                assert!(err_out.contains("test result: FAILED. ran 0:"), "missing FAILED summary: {err_out}");
+                assert!(err_out.contains("; the check found 1 error"), "missing check error count: {err_out}");
+            }
+            Ok(PreparedSuites::Dirty(_)) => panic!("all-cached run must return PreparedSuites::Done"),
+            Err(err) => panic!("warm prepare with check_errors failed: {err}"),
         }
 
         // 3. Partial edit: only suite 0's body key moves (`0x11` -> `0x99`); suite 1 stays identical.
@@ -6063,7 +6107,7 @@ mod zero_spawn_tests {
             }
             Ok(())
         };
-        let prepared3 = prepare_suites_with(&specs2, &ids2, &cert2, tools_digest, make_config(0xbb), &[], &lent2, &clock, &mut partial_print, blaze_own::testing::bump());
+        let prepared3 = prepare_suites_with(&specs2, &ids2, &cert2, tools_digest, make_config(0xbb), 0, &[], &lent2, &clock, &mut partial_print, blaze_own::testing::bump());
         match prepared3 {
             Ok(PreparedSuites::Dirty(dirty3)) => {
                 assert!(dirty3.is_suite_dirty(0), "changed suite 0 must be dirty");
@@ -6597,7 +6641,7 @@ mod zero_spawn_tests {
                 Ok(())
             };
             let opts = OpenOpts { checkout, changed_items: None, reads: &src_v1, plant: TestCachePlant::None };
-            let Ok(PreparedSuites::Dirty(mut dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, &[], &lent1, opts, &clock, &mut print, blaze_own::testing::bump()) else {
+            let Ok(PreparedSuites::Dirty(mut dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, 0, &[], &lent1, opts, &clock, &mut print, blaze_own::testing::bump()) else {
                 panic!("cold must be dirty");
             };
             let entered_sink: RefCell<AVec<'_, (SuiteId, crate::test_cache::EnteredFn<'_>)>> = RefCell::new(Vec::new_in(dirty.alloc));
@@ -6637,7 +6681,7 @@ mod zero_spawn_tests {
                 Ok(())
             };
             let opts = OpenOpts { checkout, changed_items: None, reads: &src_v1, plant: TestCachePlant::None };
-            let Ok(PreparedSuites::Dirty(dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, &[], &lent2, opts, &clock, &mut print, blaze_own::testing::bump()) else {
+            let Ok(PreparedSuites::Dirty(dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, 0, &[], &lent2, opts, &clock, &mut print, blaze_own::testing::bump()) else {
                 panic!("impure clock suite must keep PreparedSuites::Dirty");
             };
             assert!(!dirty.is_suite_dirty(0), "unchanged fixture suite 0 must hit cache");
@@ -6657,7 +6701,7 @@ mod zero_spawn_tests {
                 Ok(())
             };
             let opts = OpenOpts { checkout, changed_items: None, reads: &src_v2, plant: TestCachePlant::None };
-            let Ok(PreparedSuites::Dirty(dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, &[], &lent2, opts, &clock, &mut print, blaze_own::testing::bump()) else {
+            let Ok(PreparedSuites::Dirty(dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, 0, &[], &lent2, opts, &clock, &mut print, blaze_own::testing::bump()) else {
                 panic!("edited fixture must be dirty");
             };
             assert!(dirty.is_suite_dirty(0), "edited fixture must invalidate reading suite 0");
@@ -7353,5 +7397,42 @@ mod process_per_test_tests {
         assert_eq!((status_par.passed, status_par.failed, skipped_par), (3, 1, 0), "{report_par}");
         assert_eq!(par_runs.started.get(), 4);
         assert!(par_runs.peak.get() >= 2, "process-per-test default must schedule concurrently across slots");
+    }
+
+    #[test]
+    fn list_preserves_check_errors_in_status() {
+        let world = bstd::io::SimWorld::new(77, bstd::io::Limits::USUAL);
+        let io = bstd::io::Io::simulated(world);
+        let cx = io.cx(core::time::Duration::from_secs(5), 1 << 20).expect("cx");
+        let out = io.need_out().expect("out");
+        let config = LoopConfig {
+            plan: Config {
+                width: 1,
+                deadline: Nanos(1_000_000_000),
+                run_all: false,
+                ignored: blaze_run::plan::Ignored::Skip,
+                benches: false,
+                filter: blaze_run::plan::Filter::All,
+                skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
+            },
+            style: blaze_run::report::Style::text(80, false),
+            list: true,
+            run: blaze_run::CheckoutKey([0x77; 32]),
+            suites: 0,
+        };
+        let failed = match list(&cx, &[], config, 2, &out, cx.frame()) {
+            Ok(status) => status,
+            Err(err) => panic!("list with check errors failed: {err}"),
+        };
+        assert_eq!(failed.check_errors, 2);
+        assert!(!failed.passed(), "list with check_errors > 0 must not pass");
+
+        let ok = match list(&cx, &[], config, 0, &out, cx.frame()) {
+            Ok(status) => status,
+            Err(err) => panic!("list clean control failed: {err}"),
+        };
+        assert_eq!(ok.check_errors, 0);
+        assert!(ok.passed(), "list with check_errors == 0 must pass");
     }
 }

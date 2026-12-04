@@ -33,9 +33,18 @@
 //!   values into a vector": result lane `e` is the larger of lanes `2e` and `2e + 1` of `a`'s
 //!   lanes then `b`'s, compared unsigned (`U`) or signed (`S`). Two `shuffle`s (the even and odd
 //!   lanes of the concatenation) and one `umax`/`umin`/`smax`/`smin`.
+//! - `SQSHRN`/`UQSHRN`/`SQSHRUN`/`SQRSHRN`/`UQRSHRN`/`SQRSHRUN`/`RSHRN` (stdarch `vqshrun_n_s32`
+//!   is `"llvm.aarch64.neon.sqshrun.v4i16"`, `fn(a: int32x4_t, n: i32) -> uint16x4_t`, and kin at
+//!   `v8i8`/`v4i16`/`v2i32`, plus scalar `vqshrnd_n_{s,u}64` at `.i32`): shifts each `2W`-bit lane
+//!   right by constant `n in 1..=W`, optionally adding `2^(n-1)` before floor-dividing by `2^n`
+//!   (the rounding variants), optionally saturating to signed `[-2^(W-1), 2^(W-1)-1]` or unsigned
+//!   `[0, 2^W-1]`, and truncates to `W` bits. Rounding uses the exact overflow-free identity
+//!   `floor((a + 2^(n-1)) / 2^n) == floor(a / 2^n) + ((a >> (n - 1)) & 1)`, which never overflows
+//!   signed or unsigned `2W`-bit arithmetic for any `n >= 1`.
 //!
-//! Every operation is on LIR vectors; the Reference and Fast tiers take the function after
-//! blaze-lir's legalize, which makes each lane by lane (as intrinsics/simd_vec.rs's rows).
+//! Every operation is on LIR vectors (or scalars for `.i32`); the Reference and Fast tiers take
+//! the function after blaze-lir's legalize, which makes each lane by lane (as
+//! intrinsics/simd_vec.rs's rows).
 
 use core::alloc::Allocator;
 
@@ -76,6 +85,20 @@ pub enum NeonFn {
     Sqdmulh,
     /// `sqrdmulh`: signed saturating rounding doubling multiply returning high half.
     Sqrdmulh,
+    /// `sqshrn`: signed saturating shift right narrow (immediate `1..=W`).
+    Sqshrn,
+    /// `uqshrn`: unsigned saturating shift right narrow (immediate `1..=W`).
+    Uqshrn,
+    /// `sqshrun`: signed saturating shift right unsigned narrow (immediate `1..=W`).
+    Sqshrun,
+    /// `sqrshrn`: signed saturating rounding shift right narrow (immediate `1..=W`).
+    Sqrshrn,
+    /// `uqrshrn`: unsigned saturating rounding shift right narrow (immediate `1..=W`).
+    Uqrshrn,
+    /// `sqrshrun`: signed saturating rounding shift right unsigned narrow (immediate `1..=W`).
+    Sqrshrun,
+    /// `rshrn`: non-saturating rounding shift right narrow (immediate `1..=W`).
+    Rshrn,
 }
 
 /// The integer vector type an intrinsic is overloaded at: its name's last part.
@@ -95,83 +118,123 @@ pub enum IntShape {
 pub const SHAPES: [IntShape; 8] =
     [IntShape::V8I8, IntShape::V16I8, IntShape::V4I16, IntShape::V8I16, IntShape::V2I32, IntShape::V4I32, IntShape::V1I64, IntShape::V2I64];
 
+/// The result shape of a [`NeonCall`]: a 64- or 128-bit integer vector ([`IntShape`]), or a
+/// scalar 32-bit integer (for `llvm.aarch64.neon.{sqshrn,uqshrn}.i32`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NeonShape {
+    Vec(IntShape),
+    ScalarI32,
+}
+
 /// A call of a NEON integer intrinsic: the function at a shape. Made only from [`NAMES`]'s
-/// rows ([`named`], [`ALL`]), so every value has its link name.
+/// rows ([`named`], [`all`]), so every value has its link name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NeonCall {
     func: NeonFn,
-    shape: IntShape,
+    shape: NeonShape,
+}
+
+const fn vrow(func: NeonFn, shape: IntShape) -> NeonCall {
+    NeonCall { func, shape: NeonShape::Vec(shape) }
+}
+
+const fn s32(func: NeonFn) -> NeonCall {
+    NeonCall { func, shape: NeonShape::ScalarI32 }
 }
 
 /// The set: every call and its link name (one home for the spelling). `tbl1..=tbl4` and
 /// `tbx1..=tbx4` are at the two shapes the library declares them at; the shifts at every integer
 /// shape; the pairwise maximum and minimum at the six the library declares (no 64-bit lanes: A64
-/// has none).
-const NAMES: [(NeonCall, &str); 64] = [
-    (NeonCall { func: NeonFn::Tbl1, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbl1.v8i8"),
-    (NeonCall { func: NeonFn::Tbl1, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbl1.v16i8"),
-    (NeonCall { func: NeonFn::Tbx1, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbx1.v8i8"),
-    (NeonCall { func: NeonFn::Tbx1, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbx1.v16i8"),
-    (NeonCall { func: NeonFn::Tbl2, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbl2.v8i8"),
-    (NeonCall { func: NeonFn::Tbl2, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbl2.v16i8"),
-    (NeonCall { func: NeonFn::Tbx2, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbx2.v8i8"),
-    (NeonCall { func: NeonFn::Tbx2, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbx2.v16i8"),
-    (NeonCall { func: NeonFn::Tbl3, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbl3.v8i8"),
-    (NeonCall { func: NeonFn::Tbl3, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbl3.v16i8"),
-    (NeonCall { func: NeonFn::Tbx3, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbx3.v8i8"),
-    (NeonCall { func: NeonFn::Tbx3, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbx3.v16i8"),
-    (NeonCall { func: NeonFn::Tbl4, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbl4.v8i8"),
-    (NeonCall { func: NeonFn::Tbl4, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbl4.v16i8"),
-    (NeonCall { func: NeonFn::Tbx4, shape: IntShape::V8I8 }, "llvm.aarch64.neon.tbx4.v8i8"),
-    (NeonCall { func: NeonFn::Tbx4, shape: IntShape::V16I8 }, "llvm.aarch64.neon.tbx4.v16i8"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V8I8 }, "llvm.aarch64.neon.ushl.v8i8"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V16I8 }, "llvm.aarch64.neon.ushl.v16i8"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V4I16 }, "llvm.aarch64.neon.ushl.v4i16"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V8I16 }, "llvm.aarch64.neon.ushl.v8i16"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V2I32 }, "llvm.aarch64.neon.ushl.v2i32"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V4I32 }, "llvm.aarch64.neon.ushl.v4i32"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V1I64 }, "llvm.aarch64.neon.ushl.v1i64"),
-    (NeonCall { func: NeonFn::Ushl, shape: IntShape::V2I64 }, "llvm.aarch64.neon.ushl.v2i64"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V8I8 }, "llvm.aarch64.neon.sshl.v8i8"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V16I8 }, "llvm.aarch64.neon.sshl.v16i8"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V4I16 }, "llvm.aarch64.neon.sshl.v4i16"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V8I16 }, "llvm.aarch64.neon.sshl.v8i16"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V2I32 }, "llvm.aarch64.neon.sshl.v2i32"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V4I32 }, "llvm.aarch64.neon.sshl.v4i32"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V1I64 }, "llvm.aarch64.neon.sshl.v1i64"),
-    (NeonCall { func: NeonFn::Sshl, shape: IntShape::V2I64 }, "llvm.aarch64.neon.sshl.v2i64"),
-    (NeonCall { func: NeonFn::Umaxp, shape: IntShape::V8I8 }, "llvm.aarch64.neon.umaxp.v8i8"),
-    (NeonCall { func: NeonFn::Umaxp, shape: IntShape::V16I8 }, "llvm.aarch64.neon.umaxp.v16i8"),
-    (NeonCall { func: NeonFn::Umaxp, shape: IntShape::V4I16 }, "llvm.aarch64.neon.umaxp.v4i16"),
-    (NeonCall { func: NeonFn::Umaxp, shape: IntShape::V8I16 }, "llvm.aarch64.neon.umaxp.v8i16"),
-    (NeonCall { func: NeonFn::Umaxp, shape: IntShape::V2I32 }, "llvm.aarch64.neon.umaxp.v2i32"),
-    (NeonCall { func: NeonFn::Umaxp, shape: IntShape::V4I32 }, "llvm.aarch64.neon.umaxp.v4i32"),
-    (NeonCall { func: NeonFn::Uminp, shape: IntShape::V8I8 }, "llvm.aarch64.neon.uminp.v8i8"),
-    (NeonCall { func: NeonFn::Uminp, shape: IntShape::V16I8 }, "llvm.aarch64.neon.uminp.v16i8"),
-    (NeonCall { func: NeonFn::Uminp, shape: IntShape::V4I16 }, "llvm.aarch64.neon.uminp.v4i16"),
-    (NeonCall { func: NeonFn::Uminp, shape: IntShape::V8I16 }, "llvm.aarch64.neon.uminp.v8i16"),
-    (NeonCall { func: NeonFn::Uminp, shape: IntShape::V2I32 }, "llvm.aarch64.neon.uminp.v2i32"),
-    (NeonCall { func: NeonFn::Uminp, shape: IntShape::V4I32 }, "llvm.aarch64.neon.uminp.v4i32"),
-    (NeonCall { func: NeonFn::Smaxp, shape: IntShape::V8I8 }, "llvm.aarch64.neon.smaxp.v8i8"),
-    (NeonCall { func: NeonFn::Smaxp, shape: IntShape::V16I8 }, "llvm.aarch64.neon.smaxp.v16i8"),
-    (NeonCall { func: NeonFn::Smaxp, shape: IntShape::V4I16 }, "llvm.aarch64.neon.smaxp.v4i16"),
-    (NeonCall { func: NeonFn::Smaxp, shape: IntShape::V8I16 }, "llvm.aarch64.neon.smaxp.v8i16"),
-    (NeonCall { func: NeonFn::Smaxp, shape: IntShape::V2I32 }, "llvm.aarch64.neon.smaxp.v2i32"),
-    (NeonCall { func: NeonFn::Smaxp, shape: IntShape::V4I32 }, "llvm.aarch64.neon.smaxp.v4i32"),
-    (NeonCall { func: NeonFn::Sminp, shape: IntShape::V8I8 }, "llvm.aarch64.neon.sminp.v8i8"),
-    (NeonCall { func: NeonFn::Sminp, shape: IntShape::V16I8 }, "llvm.aarch64.neon.sminp.v16i8"),
-    (NeonCall { func: NeonFn::Sminp, shape: IntShape::V4I16 }, "llvm.aarch64.neon.sminp.v4i16"),
-    (NeonCall { func: NeonFn::Sminp, shape: IntShape::V8I16 }, "llvm.aarch64.neon.sminp.v8i16"),
-    (NeonCall { func: NeonFn::Sminp, shape: IntShape::V2I32 }, "llvm.aarch64.neon.sminp.v2i32"),
-    (NeonCall { func: NeonFn::Sminp, shape: IntShape::V4I32 }, "llvm.aarch64.neon.sminp.v4i32"),
-    (NeonCall { func: NeonFn::Sqdmulh, shape: IntShape::V4I16 }, "llvm.aarch64.neon.sqdmulh.v4i16"),
-    (NeonCall { func: NeonFn::Sqdmulh, shape: IntShape::V8I16 }, "llvm.aarch64.neon.sqdmulh.v8i16"),
-    (NeonCall { func: NeonFn::Sqdmulh, shape: IntShape::V2I32 }, "llvm.aarch64.neon.sqdmulh.v2i32"),
-    (NeonCall { func: NeonFn::Sqdmulh, shape: IntShape::V4I32 }, "llvm.aarch64.neon.sqdmulh.v4i32"),
-    (NeonCall { func: NeonFn::Sqrdmulh, shape: IntShape::V4I16 }, "llvm.aarch64.neon.sqrdmulh.v4i16"),
-    (NeonCall { func: NeonFn::Sqrdmulh, shape: IntShape::V8I16 }, "llvm.aarch64.neon.sqrdmulh.v8i16"),
-    (NeonCall { func: NeonFn::Sqrdmulh, shape: IntShape::V2I32 }, "llvm.aarch64.neon.sqrdmulh.v2i32"),
-    (NeonCall { func: NeonFn::Sqrdmulh, shape: IntShape::V4I32 }, "llvm.aarch64.neon.sqrdmulh.v4i32"),
+/// has none); the narrowing right shifts at `v8i8`, `v4i16`, `v2i32` (plus scalar `.i32` for
+/// `sqshrn` and `uqshrn`).
+const NAMES: [(NeonCall, &str); 87] = [
+    (vrow(NeonFn::Tbl1, IntShape::V8I8), "llvm.aarch64.neon.tbl1.v8i8"),
+    (vrow(NeonFn::Tbl1, IntShape::V16I8), "llvm.aarch64.neon.tbl1.v16i8"),
+    (vrow(NeonFn::Tbx1, IntShape::V8I8), "llvm.aarch64.neon.tbx1.v8i8"),
+    (vrow(NeonFn::Tbx1, IntShape::V16I8), "llvm.aarch64.neon.tbx1.v16i8"),
+    (vrow(NeonFn::Tbl2, IntShape::V8I8), "llvm.aarch64.neon.tbl2.v8i8"),
+    (vrow(NeonFn::Tbl2, IntShape::V16I8), "llvm.aarch64.neon.tbl2.v16i8"),
+    (vrow(NeonFn::Tbx2, IntShape::V8I8), "llvm.aarch64.neon.tbx2.v8i8"),
+    (vrow(NeonFn::Tbx2, IntShape::V16I8), "llvm.aarch64.neon.tbx2.v16i8"),
+    (vrow(NeonFn::Tbl3, IntShape::V8I8), "llvm.aarch64.neon.tbl3.v8i8"),
+    (vrow(NeonFn::Tbl3, IntShape::V16I8), "llvm.aarch64.neon.tbl3.v16i8"),
+    (vrow(NeonFn::Tbx3, IntShape::V8I8), "llvm.aarch64.neon.tbx3.v8i8"),
+    (vrow(NeonFn::Tbx3, IntShape::V16I8), "llvm.aarch64.neon.tbx3.v16i8"),
+    (vrow(NeonFn::Tbl4, IntShape::V8I8), "llvm.aarch64.neon.tbl4.v8i8"),
+    (vrow(NeonFn::Tbl4, IntShape::V16I8), "llvm.aarch64.neon.tbl4.v16i8"),
+    (vrow(NeonFn::Tbx4, IntShape::V8I8), "llvm.aarch64.neon.tbx4.v8i8"),
+    (vrow(NeonFn::Tbx4, IntShape::V16I8), "llvm.aarch64.neon.tbx4.v16i8"),
+    (vrow(NeonFn::Ushl, IntShape::V8I8), "llvm.aarch64.neon.ushl.v8i8"),
+    (vrow(NeonFn::Ushl, IntShape::V16I8), "llvm.aarch64.neon.ushl.v16i8"),
+    (vrow(NeonFn::Ushl, IntShape::V4I16), "llvm.aarch64.neon.ushl.v4i16"),
+    (vrow(NeonFn::Ushl, IntShape::V8I16), "llvm.aarch64.neon.ushl.v8i16"),
+    (vrow(NeonFn::Ushl, IntShape::V2I32), "llvm.aarch64.neon.ushl.v2i32"),
+    (vrow(NeonFn::Ushl, IntShape::V4I32), "llvm.aarch64.neon.ushl.v4i32"),
+    (vrow(NeonFn::Ushl, IntShape::V1I64), "llvm.aarch64.neon.ushl.v1i64"),
+    (vrow(NeonFn::Ushl, IntShape::V2I64), "llvm.aarch64.neon.ushl.v2i64"),
+    (vrow(NeonFn::Sshl, IntShape::V8I8), "llvm.aarch64.neon.sshl.v8i8"),
+    (vrow(NeonFn::Sshl, IntShape::V16I8), "llvm.aarch64.neon.sshl.v16i8"),
+    (vrow(NeonFn::Sshl, IntShape::V4I16), "llvm.aarch64.neon.sshl.v4i16"),
+    (vrow(NeonFn::Sshl, IntShape::V8I16), "llvm.aarch64.neon.sshl.v8i16"),
+    (vrow(NeonFn::Sshl, IntShape::V2I32), "llvm.aarch64.neon.sshl.v2i32"),
+    (vrow(NeonFn::Sshl, IntShape::V4I32), "llvm.aarch64.neon.sshl.v4i32"),
+    (vrow(NeonFn::Sshl, IntShape::V1I64), "llvm.aarch64.neon.sshl.v1i64"),
+    (vrow(NeonFn::Sshl, IntShape::V2I64), "llvm.aarch64.neon.sshl.v2i64"),
+    (vrow(NeonFn::Umaxp, IntShape::V8I8), "llvm.aarch64.neon.umaxp.v8i8"),
+    (vrow(NeonFn::Umaxp, IntShape::V16I8), "llvm.aarch64.neon.umaxp.v16i8"),
+    (vrow(NeonFn::Umaxp, IntShape::V4I16), "llvm.aarch64.neon.umaxp.v4i16"),
+    (vrow(NeonFn::Umaxp, IntShape::V8I16), "llvm.aarch64.neon.umaxp.v8i16"),
+    (vrow(NeonFn::Umaxp, IntShape::V2I32), "llvm.aarch64.neon.umaxp.v2i32"),
+    (vrow(NeonFn::Umaxp, IntShape::V4I32), "llvm.aarch64.neon.umaxp.v4i32"),
+    (vrow(NeonFn::Uminp, IntShape::V8I8), "llvm.aarch64.neon.uminp.v8i8"),
+    (vrow(NeonFn::Uminp, IntShape::V16I8), "llvm.aarch64.neon.uminp.v16i8"),
+    (vrow(NeonFn::Uminp, IntShape::V4I16), "llvm.aarch64.neon.uminp.v4i16"),
+    (vrow(NeonFn::Uminp, IntShape::V8I16), "llvm.aarch64.neon.uminp.v8i16"),
+    (vrow(NeonFn::Uminp, IntShape::V2I32), "llvm.aarch64.neon.uminp.v2i32"),
+    (vrow(NeonFn::Uminp, IntShape::V4I32), "llvm.aarch64.neon.uminp.v4i32"),
+    (vrow(NeonFn::Smaxp, IntShape::V8I8), "llvm.aarch64.neon.smaxp.v8i8"),
+    (vrow(NeonFn::Smaxp, IntShape::V16I8), "llvm.aarch64.neon.smaxp.v16i8"),
+    (vrow(NeonFn::Smaxp, IntShape::V4I16), "llvm.aarch64.neon.smaxp.v4i16"),
+    (vrow(NeonFn::Smaxp, IntShape::V8I16), "llvm.aarch64.neon.smaxp.v8i16"),
+    (vrow(NeonFn::Smaxp, IntShape::V2I32), "llvm.aarch64.neon.smaxp.v2i32"),
+    (vrow(NeonFn::Smaxp, IntShape::V4I32), "llvm.aarch64.neon.smaxp.v4i32"),
+    (vrow(NeonFn::Sminp, IntShape::V8I8), "llvm.aarch64.neon.sminp.v8i8"),
+    (vrow(NeonFn::Sminp, IntShape::V16I8), "llvm.aarch64.neon.sminp.v16i8"),
+    (vrow(NeonFn::Sminp, IntShape::V4I16), "llvm.aarch64.neon.sminp.v4i16"),
+    (vrow(NeonFn::Sminp, IntShape::V8I16), "llvm.aarch64.neon.sminp.v8i16"),
+    (vrow(NeonFn::Sminp, IntShape::V2I32), "llvm.aarch64.neon.sminp.v2i32"),
+    (vrow(NeonFn::Sminp, IntShape::V4I32), "llvm.aarch64.neon.sminp.v4i32"),
+    (vrow(NeonFn::Sqdmulh, IntShape::V4I16), "llvm.aarch64.neon.sqdmulh.v4i16"),
+    (vrow(NeonFn::Sqdmulh, IntShape::V8I16), "llvm.aarch64.neon.sqdmulh.v8i16"),
+    (vrow(NeonFn::Sqdmulh, IntShape::V2I32), "llvm.aarch64.neon.sqdmulh.v2i32"),
+    (vrow(NeonFn::Sqdmulh, IntShape::V4I32), "llvm.aarch64.neon.sqdmulh.v4i32"),
+    (vrow(NeonFn::Sqrdmulh, IntShape::V4I16), "llvm.aarch64.neon.sqrdmulh.v4i16"),
+    (vrow(NeonFn::Sqrdmulh, IntShape::V8I16), "llvm.aarch64.neon.sqrdmulh.v8i16"),
+    (vrow(NeonFn::Sqrdmulh, IntShape::V2I32), "llvm.aarch64.neon.sqrdmulh.v2i32"),
+    (vrow(NeonFn::Sqrdmulh, IntShape::V4I32), "llvm.aarch64.neon.sqrdmulh.v4i32"),
+    (vrow(NeonFn::Sqshrn, IntShape::V8I8), "llvm.aarch64.neon.sqshrn.v8i8"),
+    (vrow(NeonFn::Sqshrn, IntShape::V4I16), "llvm.aarch64.neon.sqshrn.v4i16"),
+    (vrow(NeonFn::Sqshrn, IntShape::V2I32), "llvm.aarch64.neon.sqshrn.v2i32"),
+    (s32(NeonFn::Sqshrn), "llvm.aarch64.neon.sqshrn.i32"),
+    (vrow(NeonFn::Uqshrn, IntShape::V8I8), "llvm.aarch64.neon.uqshrn.v8i8"),
+    (vrow(NeonFn::Uqshrn, IntShape::V4I16), "llvm.aarch64.neon.uqshrn.v4i16"),
+    (vrow(NeonFn::Uqshrn, IntShape::V2I32), "llvm.aarch64.neon.uqshrn.v2i32"),
+    (s32(NeonFn::Uqshrn), "llvm.aarch64.neon.uqshrn.i32"),
+    (vrow(NeonFn::Sqshrun, IntShape::V8I8), "llvm.aarch64.neon.sqshrun.v8i8"),
+    (vrow(NeonFn::Sqshrun, IntShape::V4I16), "llvm.aarch64.neon.sqshrun.v4i16"),
+    (vrow(NeonFn::Sqshrun, IntShape::V2I32), "llvm.aarch64.neon.sqshrun.v2i32"),
+    (vrow(NeonFn::Sqrshrn, IntShape::V8I8), "llvm.aarch64.neon.sqrshrn.v8i8"),
+    (vrow(NeonFn::Sqrshrn, IntShape::V4I16), "llvm.aarch64.neon.sqrshrn.v4i16"),
+    (vrow(NeonFn::Sqrshrn, IntShape::V2I32), "llvm.aarch64.neon.sqrshrn.v2i32"),
+    (vrow(NeonFn::Uqrshrn, IntShape::V8I8), "llvm.aarch64.neon.uqrshrn.v8i8"),
+    (vrow(NeonFn::Uqrshrn, IntShape::V4I16), "llvm.aarch64.neon.uqrshrn.v4i16"),
+    (vrow(NeonFn::Uqrshrn, IntShape::V2I32), "llvm.aarch64.neon.uqrshrn.v2i32"),
+    (vrow(NeonFn::Sqrshrun, IntShape::V8I8), "llvm.aarch64.neon.sqrshrun.v8i8"),
+    (vrow(NeonFn::Sqrshrun, IntShape::V4I16), "llvm.aarch64.neon.sqrshrun.v4i16"),
+    (vrow(NeonFn::Sqrshrun, IntShape::V2I32), "llvm.aarch64.neon.sqrshrun.v2i32"),
+    (vrow(NeonFn::Rshrn, IntShape::V8I8), "llvm.aarch64.neon.rshrn.v8i8"),
+    (vrow(NeonFn::Rshrn, IntShape::V4I16), "llvm.aarch64.neon.rshrn.v4i16"),
+    (vrow(NeonFn::Rshrn, IntShape::V2I32), "llvm.aarch64.neon.rshrn.v2i32"),
 ];
 
 /// Every call of the set, in [`NAMES`]' order.
@@ -229,13 +292,96 @@ impl IntShape {
     }
 }
 
+/// Why a NEON narrowing-shift call's immediate was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShiftImmRefused {
+    /// The shift amount is not a constant `i32` (the A64 instruction encodes it).
+    NotConstant,
+    /// The shift amount is outside `1..=result_lane_width`.
+    OutOfRange,
+}
+
+impl ShiftImmRefused {
+    pub fn why(self) -> &'static str {
+        match self {
+            ShiftImmRefused::NotConstant => "a shift amount that is not a constant `i32` (the A64 instruction encodes it)",
+            ShiftImmRefused::OutOfRange => "a shift amount outside `1..=result_lane_width`",
+        }
+    }
+}
+
+/// The most integer conversions [`shift_amount`] looks through.
+const MOST_SHIFT_CONVERSIONS: usize = 4;
+
+/// A NEON narrowing-shift's immediate `n: i32` from the LIR value built for it: an `iconst`, or a
+/// `sext`/`zext`/`trunc` of one (at most [`MOST_SHIFT_CONVERSIONS`] deep), in `1..=max_shift`.
+pub fn shift_amount<A: Allocator + Clone>(b: &Builder<A, Full>, imm: Value, max_shift: u32) -> Result<u32, ShiftImmRefused> {
+    let view = b.func().view();
+    if b.ty(imm) != Ty::I32 {
+        return Err(ShiftImmRefused::NotConstant);
+    }
+    let mut i = imm.index();
+    for _ in 0..=MOST_SHIFT_CONVERSIONS {
+        if i >= view.len() {
+            return Err(ShiftImmRefused::NotConstant);
+        }
+        match view.op(i) {
+            Op::Iconst => {
+                let word = view.operands(i).word();
+                let bits = view.ty(Value(i as u32)).bits(64);
+                let amount = if bits <= 32 { u64::from(word) } else { word as i32 as i64 as u64 };
+                if amount < 1 || amount > u64::from(max_shift) {
+                    return Err(ShiftImmRefused::OutOfRange);
+                }
+                return Ok(amount as u32);
+            }
+            Op::IconstWide => return Err(ShiftImmRefused::OutOfRange),
+            Op::Sext | Op::Zext | Op::Trunc => i = view.operands(i).value().index(),
+            _ => return Err(ShiftImmRefused::NotConstant),
+        }
+    }
+    Err(ShiftImmRefused::NotConstant)
+}
+
 impl NeonCall {
     pub fn func(self) -> NeonFn {
         self.func
     }
 
-    pub fn shape(self) -> IntShape {
+    /// The result shape (vector or scalar `i32`).
+    pub fn result_shape(self) -> NeonShape {
         self.shape
+    }
+
+    /// The vector result shape, or `None` for scalar `.i32` narrowing shifts.
+    pub fn vec_shape(self) -> Option<IntShape> {
+        match self.shape {
+            NeonShape::Vec(s) => Some(s),
+            NeonShape::ScalarI32 => None,
+        }
+    }
+
+    /// Whether this intrinsic operates on a scalar `i64`/`u64` -> `i32`/`u32`.
+    pub fn is_scalar(self) -> bool {
+        matches!(self.shape, NeonShape::ScalarI32)
+    }
+
+    /// Maximum valid shift immediate (`1..=max`) if this call takes a trailing constant `i32`
+    /// shift amount, or `None` for non-immediate NEON intrinsics.
+    pub fn shift_imm_max(self) -> Option<u32> {
+        match self.func {
+            NeonFn::Sqshrn
+            | NeonFn::Uqshrn
+            | NeonFn::Sqshrun
+            | NeonFn::Sqrshrn
+            | NeonFn::Uqrshrn
+            | NeonFn::Sqrshrun
+            | NeonFn::Rshrn => Some(match self.shape {
+                NeonShape::Vec(s) => s.width(),
+                NeonShape::ScalarI32 => 32,
+            }),
+            _ => None,
+        }
     }
 
     /// The `link_name` the library declares it by.
@@ -244,10 +390,14 @@ impl NeonCall {
         NAMES.iter().find(|&&(call, _)| call == self).map(|&(_, name)| name).expect("every call is a row of `NAMES`")
     }
 
-    /// The shapes of its operands, in order; the result is of [`NeonCall::shape`].
+    /// The shapes of its vector operands, in order; the result is of [`NeonCall::result_shape`].
+    /// Empty for scalar `.i32` calls.
     pub fn operands(self) -> &'static [IntShape] {
         use IntShape::*;
-        match (self.func, self.shape) {
+        let NeonShape::Vec(shape) = self.shape else {
+            return &[];
+        };
+        match (self.func, shape) {
             (NeonFn::Tbl1, V8I8) => &[V16I8, V8I8],
             (NeonFn::Tbl1, V16I8) => &[V16I8, V16I8],
             (NeonFn::Tbx1, V8I8) => &[V8I8, V16I8, V8I8],
@@ -264,6 +414,36 @@ impl NeonCall {
             (NeonFn::Tbl4, V16I8) => &[V16I8, V16I8, V16I8, V16I8, V16I8],
             (NeonFn::Tbx4, V8I8) => &[V8I8, V16I8, V16I8, V16I8, V16I8, V8I8],
             (NeonFn::Tbx4, V16I8) => &[V16I8, V16I8, V16I8, V16I8, V16I8, V16I8],
+            (
+                NeonFn::Sqshrn
+                | NeonFn::Uqshrn
+                | NeonFn::Sqshrun
+                | NeonFn::Sqrshrn
+                | NeonFn::Uqrshrn
+                | NeonFn::Sqrshrun
+                | NeonFn::Rshrn,
+                V8I8,
+            ) => &[V8I16],
+            (
+                NeonFn::Sqshrn
+                | NeonFn::Uqshrn
+                | NeonFn::Sqshrun
+                | NeonFn::Sqrshrn
+                | NeonFn::Uqrshrn
+                | NeonFn::Sqrshrun
+                | NeonFn::Rshrn,
+                V4I16,
+            ) => &[V4I32],
+            (
+                NeonFn::Sqshrn
+                | NeonFn::Uqshrn
+                | NeonFn::Sqshrun
+                | NeonFn::Sqrshrn
+                | NeonFn::Uqrshrn
+                | NeonFn::Sqrshrun
+                | NeonFn::Rshrn,
+                V2I32,
+            ) => &[V2I64],
             (_, V8I8) => &[V8I8, V8I8],
             (_, V16I8) => &[V16I8, V16I8],
             (_, V4I16) => &[V4I16, V4I16],
@@ -276,26 +456,46 @@ impl NeonCall {
     }
 }
 
-/// `call` of the operands `ops`, LIR vectors of [`NeonCall::operands`]' types: the result,
-/// an LIR vector of the call's shape. See the module doc for each function's rule.
-pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, call: NeonCall, ops: &[Value]) -> Option<Value> {
+/// `call` of the operands `ops` (LIR vectors of [`NeonCall::operands`]' types, or `[i64]` for a
+/// scalar `.i32` call) and, for narrowing shifts, the constant shift amount `imm` (from
+/// [`shift_amount`]): the result, an LIR vector or scalar of the call's shape. See the module doc
+/// for each function's rule.
+pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, call: NeonCall, ops: &[Value], imm: u32) -> Option<Value> {
+    if let Some(kind) = NarrowShiftKind::of(call.func) {
+        let &[a] = ops else { return None };
+        let max = call.shift_imm_max()?;
+        if imm < 1 || imm > max {
+            return None;
+        }
+        let (wide_ty, narrow_ty, narrow_width) = match call.shape {
+            NeonShape::ScalarI32 => (Ty::I64, Ty::I32, 32),
+            NeonShape::Vec(narrow) => {
+                let &[wide] = call.operands() else { return None };
+                (wide.ty(), narrow.ty(), narrow.width())
+            }
+        };
+        return Some(narrow_shift_core(b, wide_ty, narrow_ty, narrow_width, kind, a, imm));
+    }
+    let NeonShape::Vec(shape) = call.shape else {
+        return None;
+    };
     match (call.func, ops) {
-        (NeonFn::Tbl1, &[table, index]) => Some(table_lookup(b, call.shape, table, index)),
-        (NeonFn::Tbx1, &[default, table, index]) => Some(table_lookup_ext_n(b, call.shape, default, &[table], index)),
-        (NeonFn::Tbl2, &[t0, t1, index]) => Some(table_lookup_n(b, call.shape, &[t0, t1], index)),
-        (NeonFn::Tbx2, &[default, t0, t1, index]) => Some(table_lookup_ext_n(b, call.shape, default, &[t0, t1], index)),
-        (NeonFn::Tbl3, &[t0, t1, t2, index]) => Some(table_lookup_n(b, call.shape, &[t0, t1, t2], index)),
-        (NeonFn::Tbx3, &[default, t0, t1, t2, index]) => Some(table_lookup_ext_n(b, call.shape, default, &[t0, t1, t2], index)),
-        (NeonFn::Tbl4, &[t0, t1, t2, t3, index]) => Some(table_lookup_n(b, call.shape, &[t0, t1, t2, t3], index)),
-        (NeonFn::Tbx4, &[default, t0, t1, t2, t3, index]) => Some(table_lookup_ext_n(b, call.shape, default, &[t0, t1, t2, t3], index)),
-        (NeonFn::Ushl, &[a, x]) => Some(shift(b, call.shape, false, a, x)),
-        (NeonFn::Sshl, &[a, x]) => Some(shift(b, call.shape, true, a, x)),
-        (NeonFn::Umaxp, &[a, x]) => Some(pairwise(b, call.shape, Op::Umax, a, x)),
-        (NeonFn::Uminp, &[a, x]) => Some(pairwise(b, call.shape, Op::Umin, a, x)),
-        (NeonFn::Smaxp, &[a, x]) => Some(pairwise(b, call.shape, Op::Smax, a, x)),
-        (NeonFn::Sminp, &[a, x]) => Some(pairwise(b, call.shape, Op::Smin, a, x)),
-        (NeonFn::Sqdmulh, &[a, x]) => Some(sqdmulh(b, call.shape, false, a, x)),
-        (NeonFn::Sqrdmulh, &[a, x]) => Some(sqdmulh(b, call.shape, true, a, x)),
+        (NeonFn::Tbl1, &[table, index]) => Some(table_lookup(b, shape, table, index)),
+        (NeonFn::Tbx1, &[default, table, index]) => Some(table_lookup_ext_n(b, shape, default, &[table], index)),
+        (NeonFn::Tbl2, &[t0, t1, index]) => Some(table_lookup_n(b, shape, &[t0, t1], index)),
+        (NeonFn::Tbx2, &[default, t0, t1, index]) => Some(table_lookup_ext_n(b, shape, default, &[t0, t1], index)),
+        (NeonFn::Tbl3, &[t0, t1, t2, index]) => Some(table_lookup_n(b, shape, &[t0, t1, t2], index)),
+        (NeonFn::Tbx3, &[default, t0, t1, t2, index]) => Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2], index)),
+        (NeonFn::Tbl4, &[t0, t1, t2, t3, index]) => Some(table_lookup_n(b, shape, &[t0, t1, t2, t3], index)),
+        (NeonFn::Tbx4, &[default, t0, t1, t2, t3, index]) => Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2, t3], index)),
+        (NeonFn::Ushl, &[a, x]) => Some(shift(b, shape, false, a, x)),
+        (NeonFn::Sshl, &[a, x]) => Some(shift(b, shape, true, a, x)),
+        (NeonFn::Umaxp, &[a, x]) => Some(pairwise(b, shape, Op::Umax, a, x)),
+        (NeonFn::Uminp, &[a, x]) => Some(pairwise(b, shape, Op::Umin, a, x)),
+        (NeonFn::Smaxp, &[a, x]) => Some(pairwise(b, shape, Op::Smax, a, x)),
+        (NeonFn::Sminp, &[a, x]) => Some(pairwise(b, shape, Op::Smin, a, x)),
+        (NeonFn::Sqdmulh, &[a, x]) => Some(sqdmulh(b, shape, false, a, x)),
+        (NeonFn::Sqrdmulh, &[a, x]) => Some(sqdmulh(b, shape, true, a, x)),
         _ => None,
     }
 }
@@ -453,4 +653,105 @@ fn sqdmulh<A: Allocator + Clone>(
     let max_val = splat_w(b, (1u128 << (width - 1)) - 1);
     let sat = b.binary(Op::Smin, Flags::NONE, shifted, max_val);
     b.convert(Op::Trunc, Flags::NONE, shape.ty(), sat)
+}
+
+/// Semantics of a NEON narrowing right shift (`sqshrn`, `uqshrn`, `sqshrun`, `sqrshrn`,
+/// `uqrshrn`, `sqrshrun`, `rshrn`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NarrowShiftKind {
+    /// Signed input `2W` -> signed output `W`, saturating to `[-2^(W-1), 2^(W-1)-1]`.
+    SignedSat { rounding: bool },
+    /// Signed input `2W` -> unsigned output `W`, saturating to `[0, 2^W-1]`.
+    SignedToUnsignedSat { rounding: bool },
+    /// Unsigned input `2W` -> unsigned output `W`, saturating to `[0, 2^W-1]`.
+    UnsignedSat { rounding: bool },
+    /// Non-saturating rounding shift right narrow (`rshrn`): low `W` bits of `floor((a + 2^(n-1)) / 2^n)`.
+    RoundWrap,
+}
+
+impl NarrowShiftKind {
+    fn of(func: NeonFn) -> Option<Self> {
+        Some(match func {
+            NeonFn::Sqshrn => Self::SignedSat { rounding: false },
+            NeonFn::Sqrshrn => Self::SignedSat { rounding: true },
+            NeonFn::Sqshrun => Self::SignedToUnsignedSat { rounding: false },
+            NeonFn::Sqrshrun => Self::SignedToUnsignedSat { rounding: true },
+            NeonFn::Uqshrn => Self::UnsignedSat { rounding: false },
+            NeonFn::Uqrshrn => Self::UnsignedSat { rounding: true },
+            NeonFn::Rshrn => Self::RoundWrap,
+            _ => return None,
+        })
+    }
+}
+
+/// Builds a NEON narrowing right shift on either a vector (`wide_ty = <lanes x 2W>`,
+/// `narrow_ty = <lanes x W>`) or a scalar (`wide_ty = I64`, `narrow_ty = I32`), for `shift` in
+/// `1..=narrow_width`.
+///
+/// Arm A64 semantics (infinite precision):
+/// `shifted = floor((element + (rounding ? 2^(shift-1) : 0)) / 2^shift)`, then saturate (unless
+/// `RoundWrap`) to the narrow output range and truncate to `narrow_width` bits.
+///
+/// Exact overflow-free rounding identity for all integers `a` and `shift >= 1`:
+/// `floor((a + 2^(shift-1)) / 2^shift) == floor(a / 2^shift) + ((a >> (shift - 1)) & 1)`.
+/// Because `shift >= 1`, `floor(a / 2^shift)` leaves at least one full bit of headroom in `2W`-bit
+/// arithmetic, so adding the `0`/`1` round bit never overflows either signed or unsigned `2W`.
+fn narrow_shift_core<A: Allocator + Clone>(
+    b: &mut Builder<A, Full>,
+    wide_ty: Ty,
+    narrow_ty: Ty,
+    narrow_width: u32,
+    kind: NarrowShiftKind,
+    a: Value,
+    shift: u32,
+) -> Value {
+    debug_assert!((1..=narrow_width).contains(&shift));
+    let lane_ty = wide_ty.lane();
+    let konst = |b: &mut Builder<A, Full>, bits: u128| {
+        let c = b.iconst(lane_ty, bits);
+        if wide_ty.is_vector() {
+            b.convert(Op::Splat, Flags::NONE, wide_ty, c)
+        } else {
+            c
+        }
+    };
+    let (signed_in, rounding) = match kind {
+        NarrowShiftKind::SignedSat { rounding } | NarrowShiftKind::SignedToUnsignedSat { rounding } => (true, rounding),
+        NarrowShiftKind::UnsignedSat { rounding } => (false, rounding),
+        NarrowShiftKind::RoundWrap => (false, true),
+    };
+    let sh = konst(b, u128::from(shift));
+    let shift_op = if signed_in { Op::Ashr } else { Op::Lshr };
+    let mut shifted = b.binary(shift_op, Flags::NONE, a, sh);
+    if rounding {
+        let bit_at = if shift == 1 {
+            a
+        } else {
+            let sh_m1 = konst(b, u128::from(shift - 1));
+            b.binary(Op::Lshr, Flags::NONE, a, sh_m1)
+        };
+        let one = konst(b, 1);
+        let round_bit = b.binary(Op::And, Flags::NONE, bit_at, one);
+        shifted = b.binary(Op::Add, Flags::NONE, shifted, round_bit);
+    }
+    let clamped = match kind {
+        NarrowShiftKind::RoundWrap => shifted,
+        NarrowShiftKind::SignedSat { .. } => {
+            let min_v = konst(b, (1u128 << (narrow_width - 1)).wrapping_neg());
+            let max_v = konst(b, (1u128 << (narrow_width - 1)) - 1);
+            let lo = b.binary(Op::Smax, Flags::NONE, shifted, min_v);
+            b.binary(Op::Smin, Flags::NONE, lo, max_v)
+        }
+        NarrowShiftKind::SignedToUnsignedSat { .. } => {
+            let zero = konst(b, 0);
+            let max_v = konst(b, (1u128 << narrow_width) - 1);
+            let lo = b.binary(Op::Smax, Flags::NONE, shifted, zero);
+            b.binary(Op::Smin, Flags::NONE, lo, max_v)
+        }
+        NarrowShiftKind::UnsignedSat { .. } => {
+            let max_v = konst(b, (1u128 << narrow_width) - 1);
+            b.binary(Op::Umin, Flags::NONE, shifted, max_v)
+        }
+    };
+    b.convert(Op::Trunc, Flags::NONE, narrow_ty, clamped)
 }

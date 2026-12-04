@@ -112,6 +112,9 @@ pub fn file_body_left_includes<'c>(
                 ReadKind::IncludeStr | ReadKind::IncludeBytes => {}
                 ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath | ReadKind::ProcMacro | ReadKind::CrateFeature => continue,
             }
+            if !matches!(read.answer, blaze_expand::ReadAnswer::Digest(_)) {
+                continue;
+            }
             let Some(calling) = calling.as_deref() else { return filed };
             let Some(place) = blaze_scope::include_place::include_place(package, seen, calling, reads.subject(read), alloc) else { continue };
             if place.outside_package {

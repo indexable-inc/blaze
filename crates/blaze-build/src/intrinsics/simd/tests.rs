@@ -18,7 +18,7 @@ use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_own::Alloc;
 use blaze_typeck::{IntTy, ItemKey, PNode, PTy, UintTy};
 
-use super::super::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Which, build};
+use super::super::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which, build};
 use super::{SimdOp, TABLE};
 use crate::layout::tests::{F, G, World};
 use crate::layout::{LayoutCx, Layouts, ReprAttrs};

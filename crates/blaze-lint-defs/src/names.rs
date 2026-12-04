@@ -122,6 +122,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::branch_divergent_inner_loop",
             "blaze::dyn_dispatch_in_hot_loop",
             "blaze::aos_hot_traversal",
+            "blaze::unproven_unsafe",
         ],
     ),
     (

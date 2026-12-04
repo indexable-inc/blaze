@@ -1217,3 +1217,62 @@ fn spawns_via_compile_time_and_runtime_env() {
         },
     );
 }
+
+/// Issue #1604 regression: crate-level `compile_error!` (macro-call-failed) in a library target
+/// must fail `blaze test --lib` (both after a warm passing build and on a fresh/list invocation)
+/// with non-zero exit status and `test result: FAILED.` (never false-green `test result: ok.`).
+/// Control (rule 23): removing `compile_error!` restores exit status 0 and `test result: ok.`.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn crate_level_compile_error_fails_test_lib_cold_warm_and_list() {
+    const CLEAN_LIB: &str = "\
+pub fn answer() -> u32 { 42 }
+
+#[test]
+fn answer_is_42() { assert_eq!(answer(), 42); }
+";
+    const BROKEN_LIB: &str = "\
+pub fn answer() -> u32 { 42 }
+
+#[test]
+fn answer_is_42() { assert_eq!(answer(), 42); }
+
+compile_error!(\"BLAZE_COMPILE_ERROR_REPRO\");
+";
+    fixture("test_command_compile_error_1604", &[("Cargo.toml", MANIFEST), ("src/lib.rs", CLEAN_LIB)], |dir, home| {
+        // 1. Clean baseline passes and populates TestCache.
+        let clean = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
+        assert_eq!(clean.code, Some(0), "{}", evidence("clean control passes", &clean));
+        assert!(clean.stdout.contains("test result: ok."), "{}", evidence("clean ok summary", &clean));
+
+        // 2. Add crate-level `compile_error!`: warm run MUST fail non-zero and never print `test result: ok`.
+        write_source(&dir.join("src/lib.rs"), BROKEN_LIB, "src/lib.rs with compile_error!");
+        let warm_broken = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
+        assert_ne!(warm_broken.code, Some(0), "{}", evidence("warm compile_error! must exit non-zero", &warm_broken));
+        assert!(
+            warm_broken.stdout.contains("BLAZE_COMPILE_ERROR_REPRO"),
+            "{}",
+            evidence("diagnostic names compile_error! message", &warm_broken)
+        );
+        assert!(
+            !warm_broken.stdout.contains("test result: ok"),
+            "{}",
+            evidence("must never print test result: ok on compile_error!", &warm_broken)
+        );
+        assert!(
+            warm_broken.stdout.contains("test result: FAILED.") && warm_broken.stdout.contains("the check found 1 error"),
+            "{}",
+            evidence("must print FAILED with check error count", &warm_broken)
+        );
+
+        // 3. `--lib -- --list` on the same broken crate must also exit non-zero.
+        let list_broken = run_cmd(dir, home, "test", &["--lib", "--", "--list"]);
+        assert_ne!(list_broken.code, Some(0), "{}", evidence("--list with compile_error! must exit non-zero", &list_broken));
+
+        // 4. Control: removing `compile_error!` restores exit 0 and `test result: ok.`.
+        write_source(&dir.join("src/lib.rs"), CLEAN_LIB, "src/lib.rs restored");
+        let restored = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
+        assert_eq!(restored.code, Some(0), "{}", evidence("restored control passes", &restored));
+        assert!(restored.stdout.contains("test result: ok."), "{}", evidence("restored ok summary", &restored));
+    });
+}

@@ -325,10 +325,16 @@ impl<'a> TracedGrantBacking<'a> {
             }
         }
 
-        // Keyed environment plus `NUM_JOBS=1` (a traced build script has no threads/jobserver),
-        // sorted bytewise by variable name and deduplicated (last wins).
+        // Keyed environment plus `NUM_JOBS=1` (a traced build script has no threads/jobserver)
+        // and Step-A deterministic defaults (`DETERMINISTIC_SCRIPT_ENV`), sorted bytewise by
+        // variable name and deduplicated (later wins, so explicit keyed vars override defaults).
         let run_env = env.for_run(blaze_build_script::Jobs::One, alloc);
-        let mut env_pairs: AVec<'a, (AString<'a>, AString<'a>)> = OwnVec::with_capacity_in(run_env.vars.len(), alloc);
+        let det = blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV;
+        let mut env_pairs: AVec<'a, (AString<'a>, AString<'a>)> =
+            OwnVec::with_capacity_in(run_env.vars.len() + det.len(), alloc);
+        for (k, v) in det {
+            env_pairs.push((OwnString::from_str_in(k, alloc), OwnString::from_str_in(v, alloc)));
+        }
         for (k, v) in run_env.vars.iter() {
             env_pairs.push((OwnString::from_str_in(k.as_str(), alloc), OwnString::from_str_in(v.as_str(), alloc)));
         }
@@ -759,7 +765,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             Route::Fact(fact) => {
                 if matches!(fact, facts::Fact::CcProbe { .. }) {
                     return Err(refused(
-                        "C compiler probes require the allowlisted-unsafe native runner, not VerifiedSafe traced mode".to_owned(),
+                        "C compiler probes require the hermetic native runner, not VerifiedSafe traced mode".to_owned(),
                     ));
                 }
                 let Some(pins) = self.pins else {

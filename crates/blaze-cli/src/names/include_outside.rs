@@ -47,7 +47,12 @@ fn write_call(out: &mut blaze_own::Vec<u8, Global>, shape: blaze_surface::CallSh
 /// piece), never dropped.
 pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> blaze_own::Vec<Unresolved, Global> {
     let mut own = blaze_own::Vec::new_in(Global);
-    let cut = |path: &str| -> std::string::String { std::string::String::from(path.strip_prefix("/0/").unwrap_or(path)) };
+    let cut = |path: &str| -> std::string::String {
+        match path.trim_end_matches('/') {
+            "/0" => std::string::String::from("."),
+            trimmed => std::string::String::from(trimmed.strip_prefix("/0/").unwrap_or(path)),
+        }
+    };
     for &(from, at, shape, call, path) in left {
         let mut message = blaze_own::Vec::new_in(Global);
         let mut range = (0u32, 0u32);

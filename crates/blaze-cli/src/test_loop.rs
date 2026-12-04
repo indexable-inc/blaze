@@ -1130,8 +1130,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
     /// one collapsed `note  ... not cached (...) · pass --verbose to list` footer line): in the
     /// text form the failed and not-run tests grouped by cause go just above the counts line, so
     /// a whole run's verdict sits in its last lines (at most 2 + 2 * ([`GROUPS_SHOWN`] + 1)
-    /// before the counts); when the filters matched no test the counts line says FAILED and why.
-    fn close(&self, text: &mut AVec<'a, u8>, matched_none: bool) -> Result<(), LoopError> {
+    /// before the counts); when the filters matched no test or the check found errors, the counts
+    /// line says FAILED and why (never green `test result: ok`).
+    fn close(&self, text: &mut AVec<'a, u8>, matched_none: bool, check_errors: u32) -> Result<(), LoopError> {
         let style = self.config.style;
         let json = style.format == Format::Json;
         let mut last = pop_last_line(text)?;
@@ -1145,29 +1146,46 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         if !json {
             self.groups(text)?;
         }
-        if matched_none {
+        if matched_none || check_errors > 0 {
             let (from, to): (&str, &str) = match (json, style.colour) {
                 (true, _) => ("\"result\":\"ok\"", "\"result\":\"FAILED\""),
                 (false, true) => ("test result: \x1b[32mok\x1b[0m", "test result: \x1b[1;31mFAILED\x1b[0m"),
                 (false, false) => ("test result: ok", "test result: FAILED"),
             };
             let from = from.as_bytes();
-            let found = last.windows(from.len()).position(|w| w == from).ok_or(LoopError::SummaryShape)?;
-            // `from` replaced by `to` in place: the tail after it kept, the two joined around `to`.
-            let tail = last.split_off(found + from.len());
-            last.truncate(found);
-            last.extend_from_slice(to.as_bytes());
-            last.extend_from_slice(tail.as_slice());
-            // Drop the line's end ("}\n" in JSON, "\n" in text) and close it with the reason.
-            let keep = last.len() - if json { 2 } else { 1 };
+            if let Some(found) = last.windows(from.len()).position(|w| w == from) {
+                // `from` replaced by `to` in place: the tail after it kept, the two joined around `to`.
+                let tail = last.split_off(found + from.len());
+                last.truncate(found);
+                last.extend_from_slice(to.as_bytes());
+                last.extend_from_slice(tail.as_slice());
+            } else if matched_none {
+                return Err(LoopError::SummaryShape);
+            }
+            // Drop the line's end ("}\n" in JSON, "\n" in text) and close it with the reason(s).
+            let suffix = if json { 2 } else { 1 };
+            let keep = last.len().checked_sub(suffix).ok_or(LoopError::SummaryShape)?;
             last.truncate(keep);
-            let filtered = self.filtered;
-            let close = if json {
-                fmt::write(&mut Text(&mut last), format_args!(",\"matched_none\":true}}\n"))
-            } else {
-                fmt::write(&mut Text(&mut last), format_args!("; the filters matched no test of the {filtered} there (nothing asked was run: not a pass)\n"))
-            };
-            close.map_err(|_| LoopError::Report(ReportError::Write))?;
+            if matched_none {
+                let filtered = self.filtered;
+                let part = if json {
+                    fmt::write(&mut Text(&mut last), format_args!(",\"matched_none\":true"))
+                } else {
+                    fmt::write(&mut Text(&mut last), format_args!("; the filters matched no test of the {filtered} there (nothing asked was run: not a pass)"))
+                };
+                part.map_err(|_| LoopError::Report(ReportError::Write))?;
+            }
+            if check_errors > 0 {
+                let noun = if check_errors == 1 { "error" } else { "errors" };
+                let part = if json {
+                    fmt::write(&mut Text(&mut last), format_args!(",\"check_errors\":{check_errors}"))
+                } else {
+                    fmt::write(&mut Text(&mut last), format_args!("; the check found {check_errors} {noun}"))
+                };
+                part.map_err(|_| LoopError::Report(ReportError::Write))?;
+            }
+            let end: &[u8] = if json { b"}\n" } else { b"\n" };
+            last.extend_from_slice(end);
         }
         text.extend_from_slice(last.as_slice());
         if let Some(note) = trailing_note {
@@ -1234,7 +1252,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         let entries = self.report_entries();
         report::summary_with(&mut Text(&mut text), style, &entries, self.filtered, &self.flaky, &refused, self.alloc)?;
-        self.close(&mut text, false)?;
+        self.close(&mut text, false, 0)?;
         let had = self.entries.len() + refused.len();
         let mut passed = 0u32;
         let mut failed = 0u32;
@@ -1323,7 +1341,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             && self.not_run.is_empty()
             && self.not_built.is_empty();
         if !self.config.list {
-            self.close(&mut text, matched_none)?;
+            self.close(&mut text, matched_none, check_errors)?;
         }
         out.push(Effect::Print { text });
         let mut passed = 0u32;
@@ -2135,5 +2153,90 @@ mod filtered_cache_tests {
             !verbose.contains("not kept rg::pure_test"),
             "pure test must stay kept, got:\n{verbose}"
         );
+    }
+
+    #[test]
+    fn check_errors_fail_status_and_never_print_ok_summary() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let t0 = mk_asked(0x61, "pkg::passes");
+
+        let run_case = |style: Style, check_errors: u32, fail_test: bool| -> (Status, std::string::String) {
+            let cfg = LoopConfig { style, ..mk_config() };
+            let mut machine = TestLoop::new(cfg, alloc).expect("TestLoop::new");
+            let mut asked = Vec::new_in(alloc);
+            asked.push(t0);
+            let owners = [SuiteId(0)];
+            let heads = [Head::EMPTY];
+            let mut out: AVec<'static, Effect<'static>> = Vec::new_in(alloc);
+            machine.begin_inventory(asked, &owners, &heads, Postings::EMPTY, &[], 0, Nanos(0), &mut out).expect("begin");
+            machine.step(Event::Checked { errors: check_errors }, Nanos(0), &mut out).expect("checked");
+            let mut printed = std::string::String::new();
+            let mut done = None;
+            while !out.is_empty() {
+                let mut effects = core::mem::replace(&mut out, Vec::new_in(alloc));
+                for effect in effects.drain(..) {
+                    match effect {
+                        Effect::Run { test, .. } => {
+                            let exit = if fail_test { Exit::Panicked { text: "boom" } } else { Exit::Returned };
+                            let ended = TestEnded {
+                                test,
+                                ran: Ran { exit, keep: Ok(()), micros: 10 },
+                                detail: Detail::NONE,
+                                asks: &[],
+                                reads: &[],
+                                address: Some(Address([0x61; 32])),
+                                held: AtAddress::EMPTY,
+                                output: Captured::NONE,
+                            };
+                            machine.step(Event::Ended(ended), Nanos(10), &mut out).expect("ended");
+                        }
+                        Effect::Print { text } => {
+                            printed.push_str(core::str::from_utf8(text.as_slice()).expect("utf8"));
+                        }
+                        Effect::Done { status } => done = Some(status),
+                        _ => {}
+                    }
+                }
+            }
+            (done.expect("loop must emit Done"), printed)
+        };
+
+        // Plain text with 1 check error and all tests passing: must fail and NEVER print `test result: ok`.
+        let (st_plain, out_plain) = run_case(Style::text(100, false), 1, false);
+        assert_eq!(st_plain.check_errors, 1);
+        assert!(!st_plain.passed(), "check errors must fail Status::passed()");
+        assert!(!out_plain.contains("test result: ok"), "must never print ok:\n{out_plain}");
+        assert!(out_plain.contains("test result: FAILED. ran 1: 1 passed, 0 failed;"), "{out_plain}");
+        assert!(out_plain.contains("; the check found 1 error\n"), "{out_plain}");
+
+        // Colored text with 2 check errors: red FAILED and plural "errors".
+        let (st_color, out_color) = run_case(Style::text(100, true), 2, false);
+        assert_eq!(st_color.check_errors, 2);
+        assert!(!st_color.passed());
+        assert!(!out_color.contains("\x1b[32mok\x1b[0m"), "must never print green ok:\n{out_color}");
+        assert!(out_color.contains("test result: \x1b[1;31mFAILED\x1b[0m. ran 1:"), "{out_color}");
+        assert!(out_color.contains("; the check found 2 errors\n"), "{out_color}");
+
+        // JSON format with 1 check error.
+        let (st_json, out_json) = run_case(Style::json(), 1, false);
+        assert_eq!(st_json.check_errors, 1);
+        assert!(!st_json.passed());
+        assert!(!out_json.contains("\"result\":\"ok\""), "must never emit ok in JSON:\n{out_json}");
+        assert!(out_json.contains("\"result\":\"FAILED\""), "{out_json}");
+        assert!(out_json.contains(",\"check_errors\":1}\n"), "{out_json}");
+
+        // Combined test failure + check error: stays FAILED without SummaryShape error.
+        let (st_both, out_both) = run_case(Style::text(100, false), 2, true);
+        assert_eq!((st_both.failed, st_both.check_errors), (1, 2));
+        assert!(!st_both.passed());
+        assert!(out_both.contains("test result: FAILED. ran 1: 0 passed, 1 failed;"), "{out_both}");
+        assert!(out_both.contains("; the check found 2 errors\n"), "{out_both}");
+
+        // Control: 0 check errors and passing test -> ok.
+        let (st_ok, out_ok) = run_case(Style::text(100, false), 0, false);
+        assert_eq!(st_ok.check_errors, 0);
+        assert!(st_ok.passed());
+        assert!(out_ok.contains("test result: ok. ran 1: 1 passed, 0 failed;"), "{out_ok}");
+        assert!(!out_ok.contains("the check found"), "{out_ok}");
     }
 }

@@ -253,6 +253,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if passes.iter().any(|p| matches!(p, Pass::Memory { .. })) {
             return refuse(BecomeRefusal::MemoryArg);
         }
+        crate::abi::check_c_hfa_args(passes).map_err(|why| BuildError::CAbi { item: None, why })?;
         let (params, rets) = self.sig_of(passes, rpass);
         let (_, own_rets) = self.sig_of(&[], self.ret_pass);
         if rets.as_slice() != own_rets.as_slice() {

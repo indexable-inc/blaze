@@ -24,7 +24,7 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ReadRoot, SourceOrigin, include_target};
-use blaze_own::{AString, Alloc};
+use blaze_own::{AString, AVec, Alloc};
 use blaze_surface::CallShape;
 
 /// The file an include reads: its path in the reader's path space (the package's or the
@@ -69,14 +69,80 @@ pub fn served_tree<'p>(package: &'p str, seen: SeenRoot<'_>) -> Option<&'p str> 
     }
 }
 
-/// The file an include written in the file `calling` (absolute, under the package folder
-/// `package`) names by `written`, for a crate that sees `seen`: see the module's doc. `None`
-/// when the calling file is not under the package, the path leaves the crate's bound, or it is
-/// absolute and not under the root the crate sees for its package. A member whose package
-/// folder does not end in its `dir` is `None` too (the texts and the environment disagree:
-/// nothing is guessed).
+/// The file an include written in the file `calling` (in the reader's path space, under the
+/// package's tree) names by `written`, for a crate that sees `seen`: see the module's doc.
+///
+/// For a workspace member (`SeenRoot::Member`), relative paths (and paths under the member's
+/// own seen root) may climb above the workspace root (`../../far/code.rs`, issue #1638 / rule 4
+/// `superset-of-rust`) and are returned canonically under the workspace tree root
+/// (`/0/../../far/code.rs`) with zero machine path in any key or record (rules 21, 25).
+/// Absolute machine paths (`/etc/passwd`, another member's `/workspace/...`), paths that name
+/// no file beneath the reached folder, and paths leaving a dependency's package or git
+/// repository remain `None` (`Included::Outside`). A member whose package folder does not end
+/// in its `dir` is `None` too (the texts and the environment disagree: nothing is guessed).
 pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, written: &str, alloc: Alloc<'a>) -> Option<IncludePlace<'a>> {
     let package = package.trim_end_matches('/');
+    if let Some(seen @ SeenRoot::Member { dir }) = seen {
+        let base = served_tree(package, seen)?;
+        let (rel_folder, rel_written) = match seen.under(written) {
+            Some(rest) => (dir, rest),
+            None => {
+                if written.starts_with('/') {
+                    return None;
+                }
+                let folder = calling.rsplit_once('/').map_or("", |(d, _)| d);
+                // `calling` may itself lie outside the member's package or above the workspace
+                // root (a nested `include!` inside `/0/../../far/code.rs`): strip `base`, not
+                // `package`.
+                let rel = if folder == base {
+                    ""
+                } else {
+                    folder.strip_prefix(base)?.strip_prefix('/')?
+                };
+                (rel, written)
+            }
+        };
+        let mut up: usize = 0;
+        let mut segments = AVec::new_in(alloc);
+        for segment in rel_folder.split('/').chain(rel_written.split('/')) {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if segments.pop().is_none() {
+                        up = up.checked_add(1)?;
+                    }
+                }
+                name => segments.push(name),
+            }
+        }
+        // Must name a file beneath the reached ancestor, never an empty path or bare `..` chain.
+        if segments.is_empty() {
+            return None;
+        }
+        let outside_package = if up > 0 {
+            true
+        } else {
+            let mut own = dir.split('/').filter(|segment| !segment.is_empty());
+            let mut ours = segments.iter();
+            loop {
+                match (own.next(), ours.next()) {
+                    (None, _) => break false,
+                    (Some(want), Some(have)) if want == *have => {}
+                    _ => break true,
+                }
+            }
+        };
+        let mut path = AString::new_in(alloc);
+        path.push_str(base);
+        for _ in 0..up {
+            path.push_str("/..");
+        }
+        for segment in segments.iter() {
+            path.push('/');
+            path.push_str(segment);
+        }
+        return Some(IncludePlace { path, outside_package });
+    }
     let (folder, written) = match seen.and_then(|seen| seen.under(written)) {
         Some(rest) => ("", rest),
         None => {
@@ -86,7 +152,7 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
     };
     // The folder the path is spelled from and the bound it may not leave.
     let (base, dir, origin) = match seen {
-        Some(seen @ SeenRoot::Member { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::Workspace),
+        Some(SeenRoot::Member { .. }) => unreachable!("handled above"),
         // A git dependency's tree is its fetched repository (D230), as Cargo's checkout is:
         // `include!` may leave the package and stays in the repository's bound.
         Some(seen @ SeenRoot::Git { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::GitCheckout),

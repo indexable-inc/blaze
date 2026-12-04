@@ -2,17 +2,26 @@
 //! small io_uring of its own (`IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN`, no kernel thread)
 //! on which each blocking wait is one request, a futex wait (`IORING_OP_FUTEX_WAIT`, 6.7), a
 //! child's exit (`IORING_OP_WAITID`, 6.7), a poll of one descriptor (`IORING_OP_POLL_ADD`) or
-//! a sleep (`IORING_OP_TIMEOUT` to an absolute time). Each request's deadline is in the ring's
-//! registered wait region (`IORING_REGISTER_MEM_REGION`, 6.13): the region holds the absolute
-//! `CLOCK_MONOTONIC` time and the signal mask, `io_uring_enter` is told only its offset
-//! (`IORING_ENTER_EXT_ARG_REG | ABS_TIMER`), and a retry after an interruption rewrites only
-//! the region's time, recomputed from the wait's clock by [`super::until`]. A request whose
-//! deadline passed is cancelled and its end taken before the wait returns, so the kernel
-//! never writes memory the wait no longer holds.
+//! a sleep (`IORING_OP_TIMEOUT` to an absolute time). Each waiting enter's argument — the
+//! deadline and the waiting signal mask — uses the ring's registered wait region where the
+//! kernel accepts `IORING_REGISTER_MEM_REGION` with `MEM_REGION_REG_WAIT_ARG` (6.13+, told to
+//! `io_uring_enter` by offset with `IORING_ENTER_EXT_ARG_REG | ABS_TIMER`), or an inline
+//! `io_uring_getevents_arg` (`IORING_ENTER_EXT_ARG`, 5.11+) on older kernels (6.7–6.12); a
+//! retry after an interruption waits only for what is left, recomputed from the wait's clock
+//! by [`super::until`]. A request whose deadline passed is cancelled and its end taken before
+//! the wait returns, so the kernel never writes memory the wait no longer holds.
 //!
-//! Linux 7.3 is blaze's floor (docs/plan/design/deadline-waits.md step 5): its fix of
-//! io_uring futex in-flight accounting is what lets an idle pool's threads park here. Nothing
-//! is probed: a kernel without one of these fails the wait with an error naming it.
+//! Which wait-argument form a ring uses is decided once at ring setup by an explicit typed
+//! capability probe ([`wait_arg_of`]): `Ok(())` selects [`WaitArg::Region`], `EINVAL` /
+//! `ENOSYS` (unknown register opcode or flag on Linux 6.7–6.12) selects [`WaitArg::Inline`]
+//! and immediately unmaps the unused region page, and any other refusal (such as a seccomp
+//! filter's `EPERM`, `EACCES`, `EBADF`, or `ENOMEM`) fails ring creation loudly naming the
+//! step (`no-fallback`).
+//!
+//! Linux 6.7 is the wait ring's floor (`IORING_OP_WAITID`, `IORING_OP_FUTEX_WAIT`,
+//! `IORING_OP_FUTEX_WAKE`); the setup flags (6.1) and both wait-argument forms are supported
+//! from there on. Nothing else is probed: a kernel without one of these fails the wait with
+//! an error naming it.
 //!
 //! The sandbox launcher stays off this ring: its seccomp filter refuses io_uring to what it
 //! launches, and it waits between its fork and its exec, where nothing may be made. What it
@@ -22,6 +31,8 @@
 use blaze_sys::{Errno, Fd, Timespec, linux, posix::{proc, signal::siginfo_t, types::{off_t, pid_t}}};
 use core::ffi::{c_int, c_short};
 use std::{
+    alloc::Global,
+    boxed::Box,
     cell::RefCell,
     io,
     os::fd::RawFd,
@@ -141,6 +152,67 @@ impl Drop for Map {
     }
 }
 
+/// Converts a kernel ring offset/index (`u32`) to `usize` without `as` casts.
+fn u32_usize(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Converts a pointer address (`usize`) to `u64` for kernel ABI structs without `as` casts.
+fn ptr_u64<T>(pointer: *const T) -> u64 {
+    u64::try_from(pointer.addr()).unwrap_or(0)
+}
+
+/// How a waiting `io_uring_enter` passes its deadline and signal mask to the kernel, chosen once
+/// at ring setup from the kernel's answer to `IORING_REGISTER_MEM_REGION` ([`wait_arg_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitArgKind {
+    /// Registered wait region (`IORING_REGISTER_MEM_REGION` + `MEM_REGION_REG_WAIT_ARG`,
+    /// Linux 6.13+): `io_uring_enter_reg_wait` names offset 0 with `ABS_TIMER`.
+    Region,
+    /// Inline `io_uring_getevents_arg` (`IORING_ENTER_EXT_ARG`, Linux 5.11+): `io_uring_enter`
+    /// passes the remaining length recomputed by [`until`] before each entry (no `ABS_TIMER`
+    /// before Linux 6.12).
+    Inline,
+}
+
+/// Classifies the kernel's answer to `IORING_REGISTER_MEM_REGION` with
+/// `MEM_REGION_REG_WAIT_ARG`:
+/// - `Ok(())` => registered wait region ([`WaitArgKind::Region`], Linux 6.13+);
+/// - `Err(Errno::Inval | Errno::NoSys)` => kernel lacks `IORING_REGISTER_MEM_REGION`
+///   (Linux 6.7–6.12), use inline `io_uring_getevents_arg` ([`WaitArgKind::Inline`]);
+/// - any other error (`EPERM`, `EACCES`, `EBADF`, `ENOMEM`, ...) fails ring creation loudly,
+///   naming the step (`no-fallback`).
+const fn wait_arg_of(registered: Result<(), Errno>) -> Result<WaitArgKind, Errno> {
+    match registered {
+        Ok(()) => Ok(WaitArgKind::Region),
+        Err(Errno::Inval | Errno::NoSys) => Ok(WaitArgKind::Inline),
+        Err(refused) => Err(refused),
+    }
+}
+
+/// Storage and dispatch mode for waiting `io_uring_enter` calls on a [`WaitRing`].
+enum WaitArg {
+    /// Registered wait region (`IORING_REGISTER_MEM_REGION` + `MEM_REGION_REG_WAIT_ARG`):
+    /// `wait` points at offset 0 of `_region`, which stays mapped until after `WaitRing::fd`
+    /// is closed.
+    Region {
+        wait: *mut linux::RegWait,
+        _region: Map,
+    },
+    /// Inline `io_uring_getevents_arg` (`IORING_ENTER_EXT_ARG`, Linux 5.11+): no registered
+    /// region mapping is retained.
+    Inline,
+}
+
+/// Builds the inline `io_uring_getevents_arg` wait descriptor: remaining duration `left`
+/// (recomputed by [`until`] before each entry; `None` for no timeout) under [`WAITING_MASK`].
+fn inline_wait(left: Option<Duration>) -> linux::EnterWait {
+    linux::EnterWait {
+        left: left.map(Timespec::from_duration),
+        mask: Some(linux::SigSet(WAITING_MASK)),
+    }
+}
+
 /// A thread's wait ring.
 struct WaitRing {
     // Closed first: the kernel ends what is in flight, then the memory it names goes.
@@ -155,34 +227,41 @@ struct WaitRing {
     cq_mask: u32,
     cqes: *const Cqe,
     tail: u32,
-    /// The region's wait argument, which every waiting enter names.
-    wait: *mut linux::RegWait,
+    /// How waiting `io_uring_enter` calls carry their deadline and signal mask (registered
+    /// wait region on Linux 6.13+, or inline `io_uring_getevents_arg` on Linux 6.7–6.12).
+    arg: WaitArg,
     /// What a `waitid` writes of its child, and a sleep's absolute time: the kernel's until
     /// the request ends.
-    info: Box<siginfo_t>,
-    sleep: Box<Timespec>,
+    info: Box<siginfo_t, Global>,
+    sleep: Box<Timespec, Global>,
     /// A cancel that did not end its request in time: the ring is let go after this wait.
     lost: bool,
     _rings: Map,
     _sqe_map: Map,
-    _region: Map,
 }
 
 /// `CLOCK_MONOTONIC` now.
 fn monotonic() -> io::Result<Duration> {
     let now = linux::clock_gettime(linux::ClockId::Monotonic)
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(Duration::new(u64::try_from(now.sec).unwrap_or(0), now.nsec as u32))
+    Ok(Duration::new(
+        u64::try_from(now.sec).unwrap_or(0),
+        u32::try_from(now.nsec).unwrap_or(0),
+    ))
 }
 
 impl WaitRing {
     fn new() -> io::Result<WaitRing> {
+        Self::new_with_override(None)
+    }
+
+    fn new_with_override(force_arg: Option<WaitArgKind>) -> io::Result<WaitRing> {
         let refused = |step: &str, error: io::Error| {
             io::Error::new(
                 error.kind(),
                 // alloc: the error of a setup that failed.
                 format!(
-                    "a thread's wait ring: {step}: {error} (blaze needs Linux 7.3 or later, and this is Linux {})",
+                    "a thread's wait ring: {step}: {error} (blaze's wait ring needs Linux 6.7 or later, and this is Linux {})",
                     crate::cgroup::kernel()
                 ),
             )
@@ -208,80 +287,92 @@ impl WaitRing {
             refused(step, io::Error::from_raw_os_error(i32::from(error.raw())))
         })?;
         let (sq, cq) = (&params.sq_off, &params.cq_off);
-        let sq_len = sq.array as usize + params.sq_entries as usize * size_of::<u32>();
-        let cq_len = cq.cqes as usize + params.cq_entries as usize * size_of::<Cqe>();
+        let sq_len = u32_usize(sq.array) + u32_usize(params.sq_entries) * size_of::<u32>();
+        let cq_len = u32_usize(cq.cqes) + u32_usize(params.cq_entries) * size_of::<Cqe>();
         let rings = Map::new(fd.fd().raw(), sq_len.max(cq_len), OFF_SQ_RING)
             .map_err(|error| refused("mapping its rings", error))?;
         let sqe_map =
-            Map::new(fd.fd().raw(), params.sq_entries as usize * size_of::<Sqe>(), OFF_SQES)
+            Map::new(fd.fd().raw(), u32_usize(params.sq_entries) * size_of::<Sqe>(), OFF_SQES)
                 .map_err(|error| refused("mapping its requests", error))?;
-        let array: *mut u32 = rings.at(sq.array as usize);
+        let array: *mut u32 = rings.at(u32_usize(sq.array));
         for index in 0..params.sq_entries {
             // SAFETY: the kernel's array has `sq_entries` slots in `rings`, not yet read by it.
-            unsafe { array.add(index as usize).write(index) };
+            unsafe { array.add(u32_usize(index)).write(index) };
         }
-        let region = Map::new(-1, REGION, 0).map_err(|error| refused("its wait region", error))?;
-        let mask: *mut u64 = region.at(MASK_AT);
-        // SAFETY: in the region, aligned, and no one else's.
-        unsafe { mask.write(WAITING_MASK) };
-        let wait: *mut linux::RegWait = region.at(0);
-        // SAFETY: as above; the kernel reads it at each waiting enter.
-        unsafe {
-            wait.write(linux::RegWait {
-                sigmask: mask as u64,
-                sigmask_sz: KERNEL_SIGSET,
-                ..linux::RegWait::ZERO
-            });
+        let arg = if force_arg == Some(WaitArgKind::Inline) {
+            WaitArg::Inline
+        } else {
+            let region =
+                Map::new(-1, REGION, 0).map_err(|error| refused("its wait region", error))?;
+            let mask: *mut u64 = region.at(MASK_AT);
+            // SAFETY: in the region, aligned, and no one else's.
+            unsafe { mask.write(WAITING_MASK) };
+            let wait: *mut linux::RegWait = region.at(0);
+            // SAFETY: as above; the kernel reads it at each waiting enter.
+            unsafe {
+                wait.write(linux::RegWait {
+                    sigmask: ptr_u64(mask),
+                    sigmask_sz: KERNEL_SIGSET,
+                    ..linux::RegWait::ZERO
+                });
+            };
+            let mut desc = linux::RegionDesc {
+                user_addr: ptr_u64(region.at.as_ptr()),
+                size: u64::try_from(REGION).unwrap_or(0),
+                flags: linux::MEM_REGION_TYPE_USER,
+                ..linux::RegionDesc::default()
+            };
+            let reg = linux::MemRegionReg {
+                region_uptr: ptr_u64(ptr::from_mut(&mut desc)),
+                flags: linux::MEM_REGION_REG_WAIT_ARG,
+                resv: [0; 2],
+            };
+            // SAFETY: `desc` is a live writable local for the call, and `region` stays mapped in
+            // `WaitArg::Region` until after `fd` is closed (or is dropped below if inline mode is
+            // selected).
+            let registered =
+                unsafe { linux::io_uring_register(fd.fd(), linux::Register::MemRegion(&reg)) };
+            match wait_arg_of(registered) {
+                Ok(WaitArgKind::Region) => WaitArg::Region { wait, _region: region },
+                Ok(WaitArgKind::Inline) => {
+                    drop(region);
+                    WaitArg::Inline
+                }
+                Err(error) => {
+                    return Err(refused(
+                        "registering its wait region",
+                        io::Error::from_raw_os_error(i32::from(error.raw())),
+                    ));
+                }
+            }
         };
-        let mut desc = linux::RegionDesc {
-            user_addr: region.at.as_ptr() as u64,
-            size: REGION as u64,
-            flags: linux::MEM_REGION_TYPE_USER,
-            ..linux::RegionDesc::default()
-        };
-        let reg = linux::MemRegionReg {
-            region_uptr: ptr::from_mut(&mut desc) as u64,
-            flags: linux::MEM_REGION_REG_WAIT_ARG,
-            resv: [0; 2],
-        };
-        // SAFETY: `desc` is a live writable local for the call, and `region` stays mapped in
-        // `WaitRing::_region` until after `fd` is closed.
-        unsafe { linux::io_uring_register(fd.fd(), linux::Register::MemRegion(&reg)) }.map_err(
-            |error| {
-                refused(
-                    "registering its wait region",
-                    io::Error::from_raw_os_error(i32::from(error.raw())),
-                )
-            },
-        )?;
         // Enabled by the thread that waits on it, its one issuer.
         // SAFETY: no submission entries are queued yet; `fd` is a valid ring owned here.
         unsafe { linux::io_uring_register(fd.fd(), linux::Register::EnableRings) }.map_err(
             |error| refused("enabling it", io::Error::from_raw_os_error(i32::from(error.raw()))),
         )?;
         // SAFETY: the kernel put each ring's mask, a `u32` it never changes, at its offset.
-        let sq_mask = unsafe { *rings.at::<u32>(sq.ring_mask as usize) };
+        let sq_mask = unsafe { *rings.at::<u32>(u32_usize(sq.ring_mask)) };
         // SAFETY: as above.
-        let cq_mask = unsafe { *rings.at::<u32>(cq.ring_mask as usize) };
+        let cq_mask = unsafe { *rings.at::<u32>(u32_usize(cq.ring_mask)) };
         Ok(WaitRing {
-            sq_head: rings.at(sq.head as usize),
-            sq_tail: rings.at(sq.tail as usize),
+            sq_head: rings.at(u32_usize(sq.head)),
+            sq_tail: rings.at(u32_usize(sq.tail)),
             sq_mask,
             sq_entries: params.sq_entries,
             sqes: sqe_map.at(0),
-            cq_head: rings.at(cq.head as usize),
-            cq_tail: rings.at(cq.tail as usize),
+            cq_head: rings.at(u32_usize(cq.head)),
+            cq_tail: rings.at(u32_usize(cq.tail)),
             cq_mask,
-            cqes: rings.at(cq.cqes as usize),
+            cqes: rings.at(u32_usize(cq.cqes)),
             tail: 0,
-            wait,
-            info: Box::new(siginfo_t::ZERO), // alloc: once per thread's ring.
-            sleep: Box::new(Timespec::ZERO), // alloc: once per thread's ring.
+            arg,
+            info: Box::new_in(siginfo_t::ZERO, Global), // alloc: once per thread's ring.
+            sleep: Box::new_in(Timespec::ZERO, Global), // alloc: once per thread's ring.
             lost: false,
             fd,
             _rings: rings,
             _sqe_map: sqe_map,
-            _region: region,
         })
     }
 
@@ -293,7 +384,7 @@ impl WaitRing {
             return false;
         }
         // SAFETY: masked below `sq_entries`; a slot past the kernel's tail is not the kernel's.
-        unsafe { self.sqes.add((self.tail & self.sq_mask) as usize).write(sqe) };
+        unsafe { self.sqes.add(u32_usize(self.tail & self.sq_mask)).write(sqe) };
         self.tail = self.tail.wrapping_add(1);
         // SAFETY: only this thread writes the tail; the release publishes the request.
         unsafe { (*self.sq_tail).store(self.tail, Ordering::Release) };
@@ -301,32 +392,51 @@ impl WaitRing {
     }
 
     /// One `io_uring_enter`: submits what was pushed and, with `wait`, waits for a completion
-    /// for up to `left` (no limit for `None`), the absolute time written to the region.
+    /// for up to `left` (no limit for `None`), using the ring's probed [`WaitArg`] form.
     fn enter(&mut self, wait: bool, left: Option<Duration>) -> io::Result<Once<()>> {
         // SAFETY: the kernel's counter, as in `push`.
         let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
         let submit = self.tail.wrapping_sub(head);
-        let entered = if wait {
-            let (ts, ts_flags, flags) = match left {
-                Some(left) => (
-                    Timespec::from_duration(monotonic()?.saturating_add(left)),
-                    linux::REG_WAIT_TS,
-                    linux::EnterFlags::GET_EVENTS | linux::EnterFlags::ABS_TIMER,
-                ),
-                None => (Timespec::ZERO, 0, linux::EnterFlags::GET_EVENTS),
-            };
-            // SAFETY: the region's wait argument; the kernel reads it only inside an enter,
-            // and this thread is its only writer.
-            unsafe {
-                (&raw mut (*self.wait).ts).write(ts);
-                (&raw mut (*self.wait).flags).write(ts_flags);
-            }
-            // SAFETY: the ring's submissions stay live through completion; offset 0 in the
-            // registered wait region was written above and is not modified during the call.
-            unsafe { linux::io_uring_enter_reg_wait(self.fd.fd(), submit, 1, flags, 0) }
-        } else {
+        let entered = if !wait {
             // SAFETY: the ring's submissions stay live through completion.
             unsafe { linux::io_uring_enter(self.fd.fd(), submit, 0, linux::EnterFlags::NONE, None) }
+        } else {
+            match &self.arg {
+                WaitArg::Region { wait, .. } => {
+                    let wait = *wait;
+                    let (ts, ts_flags, flags) = match left {
+                        Some(left) => (
+                            Timespec::from_duration(monotonic()?.saturating_add(left)),
+                            linux::REG_WAIT_TS,
+                            linux::EnterFlags::GET_EVENTS | linux::EnterFlags::ABS_TIMER,
+                        ),
+                        None => (Timespec::ZERO, 0, linux::EnterFlags::GET_EVENTS),
+                    };
+                    // SAFETY: the region's wait argument; the kernel reads it only inside an
+                    // enter, and this thread is its only writer.
+                    unsafe {
+                        (&raw mut (*wait).ts).write(ts);
+                        (&raw mut (*wait).flags).write(ts_flags);
+                    }
+                    // SAFETY: the ring's submissions stay live through completion; offset 0 in the
+                    // registered wait region was written above and is not modified during the call.
+                    unsafe { linux::io_uring_enter_reg_wait(self.fd.fd(), submit, 1, flags, 0) }
+                }
+                WaitArg::Inline => {
+                    let inline = inline_wait(left);
+                    // SAFETY: the ring's submissions stay live through completion; `inline` and
+                    // the timespec/sigmask it holds live for the duration of the syscall.
+                    unsafe {
+                        linux::io_uring_enter(
+                            self.fd.fd(),
+                            submit,
+                            1,
+                            linux::EnterFlags::GET_EVENTS,
+                            Some(&inline),
+                        )
+                    }
+                }
+            }
         };
         match entered {
             Ok(_) => Ok(Once::Ready(())),
@@ -348,7 +458,7 @@ impl WaitRing {
             // SAFETY: masked below the completion ring's entries; posted (the acquire above)
             // and not reused until the head moves past it.
             let Cqe { user_data, res, .. } =
-                unsafe { self.cqes.add((head & self.cq_mask) as usize).read() };
+                unsafe { self.cqes.add(u32_usize(head & self.cq_mask)).read() };
             if user_data == WAITED {
                 waited = Some(res);
             }
@@ -455,7 +565,7 @@ impl WaitRing {
         let sqe = Sqe {
             opcode: OP_FUTEX_WAIT,
             fd: flags,
-            addr: word as u64,
+            addr: ptr_u64(word),
             off: u64::from(expected),
             addr3: FUTEX_ANY,
             ..Sqe::default()
@@ -474,7 +584,7 @@ impl WaitRing {
         let sqe = Sqe {
             opcode: OP_FUTEX_WAKE,
             fd: FUTEX2_U32_PRIVATE,
-            addr: word.as_ptr() as u64,
+            addr: ptr_u64(word.as_ptr()),
             off: 1,
             addr3: FUTEX_ANY,
             user_data: WAKE,
@@ -499,8 +609,8 @@ impl WaitRing {
             opcode: OP_WAITID,
             len: proc::P_PID,
             fd: pid,
-            file_index: options as u32,
-            off: ptr::from_mut(&mut *self.info) as u64,
+            file_index: options.cast_unsigned(),
+            off: ptr_u64(ptr::from_mut(&mut *self.info)),
             ..Sqe::default()
         };
         match self.wait_for(what, sqe, deadline, clock)? {
@@ -518,11 +628,20 @@ impl WaitRing {
         deadline: Option<Deadline>,
         clock: &impl Clock,
     ) -> Result<Waited<c_short>, WaitError> {
-        let sqe =
-            Sqe { opcode: OP_POLL_ADD, fd, op_flags: u32::from(events as u16), ..Sqe::default() };
+        let sqe = Sqe {
+            opcode: OP_POLL_ADD,
+            fd,
+            op_flags: u32::from(events.cast_unsigned()),
+            ..Sqe::default()
+        };
         match self.wait_for(what, sqe, deadline, clock)? {
             Waited::Deadline => Ok(Waited::Deadline),
-            Waited::Ready(res) if res >= 0 => Ok(Waited::Ready(res as c_short)),
+            Waited::Ready(res) if res >= 0 => {
+                let revents = u16::try_from(res)
+                    .map(u16::cast_signed)
+                    .map_err(|_| WaitError::io(what, io::Error::other("io_uring poll revents out of 16-bit range")))?;
+                Ok(Waited::Ready(revents))
+            }
             Waited::Ready(res) => Err(WaitError::io(what, io::Error::from_raw_os_error(-res))),
         }
     }
@@ -538,7 +657,7 @@ impl WaitRing {
         *self.sleep = Timespec::from_duration(at);
         let sqe = Sqe {
             opcode: OP_TIMEOUT,
-            addr: ptr::from_ref(&*self.sleep) as u64,
+            addr: ptr_u64(ptr::from_ref(&*self.sleep)),
             len: 1,
             op_flags: TIMEOUT_ABS,
             ..Sqe::default()
@@ -681,4 +800,130 @@ pub(crate) fn sleep_until(
     clock: &impl Clock,
 ) -> Result<(), WaitError> {
     with_ring(what, |ring| ring.sleep_until(what, deadline, clock))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atomic::AtomicU32;
+    use std::sync::Arc;
+
+    /// The wait argument's form follows the kernel's answer to `IORING_REGISTER_MEM_REGION`:
+    /// registered region when accepted (`Ok(())`), inline `io_uring_getevents_arg` when unknown
+    /// to older Linux 6.7–6.12 kernels (`EINVAL` / `ENOSYS`), and loud failure on any other
+    /// error (`EPERM`, `EACCES`, `EBADF`, `ENOMEM`, `EFAULT`) — never a silent downgrade.
+    #[test]
+    fn the_wait_arguments_form_follows_the_kernels_answer() {
+        assert_eq!(wait_arg_of(Ok(())), Ok(WaitArgKind::Region));
+        assert_eq!(wait_arg_of(Err(Errno::Inval)), Ok(WaitArgKind::Inline));
+        assert_eq!(wait_arg_of(Err(Errno::NoSys)), Ok(WaitArgKind::Inline));
+        for refused in [Errno::Perm, Errno::Acces, Errno::BadF, Errno::NoMem, Errno::Fault] {
+            assert_eq!(wait_arg_of(Err(refused)), Err(refused), "must refuse {refused:?} loudly");
+        }
+    }
+
+    /// The inline form's argument carries the remaining relative duration (not an absolute
+    /// timestamp, since `IORING_ENTER_ABS_TIMER` is 6.12+) under [`WAITING_MASK`], both with
+    /// and without a deadline.
+    #[test]
+    fn the_inline_wait_names_what_is_left_under_the_waiting_mask() {
+        let left = Duration::from_millis(40);
+        let wait = inline_wait(Some(left));
+        assert_eq!(wait.left, Some(Timespec::from_duration(left)));
+        assert_eq!(wait.mask, Some(linux::SigSet(WAITING_MASK)));
+        let endless = inline_wait(None);
+        assert_eq!(endless.left, None);
+        assert_eq!(endless.mask, Some(linux::SigSet(WAITING_MASK)));
+    }
+
+    /// Returns `true` when `io_uring_setup` is reachable on this host (not blocked by a sandbox
+    /// seccomp filter or disabled in the kernel).
+    fn uring_available() -> bool {
+        matches!(linux::probe_setup_null(), Errno::Fault)
+    }
+
+    /// A sleep on this thread's ring ends at its deadline on whichever wait-argument form this
+    /// kernel supports (registered region on 6.13+, inline `getevents` on 6.7–6.12).
+    #[test]
+    fn a_ring_sleep_ends_at_its_deadline() {
+        if !uring_available() {
+            return;
+        }
+        let clock = Monotonic::new();
+        let began = clock.now();
+        sleep_until("a test's sleep", Deadline::after(began, Duration::from_millis(30)), &clock)
+            .expect("the ring sleeps");
+        let slept = clock.now().saturating_sub(began);
+        assert!(slept >= Duration::from_millis(30), "slept {slept:?}");
+        assert!(slept < Duration::from_secs(5), "slept {slept:?}");
+    }
+
+    /// A futex wait through the ring ends at its deadline when unwoken and wakes promptly when
+    /// another thread wakes it (through its own ring's `IORING_OP_FUTEX_WAKE`).
+    #[test]
+    fn a_ring_futex_wait_ends_at_its_deadline_and_at_a_wake() {
+        if !uring_available() {
+            return;
+        }
+        let clock = Monotonic::new();
+        let word = AtomicU32::new(0);
+        let began = clock.now();
+        let waited = Futexes
+            .wait("a test's park", &word, 0, Some(Deadline::after(began, Duration::from_millis(30))), &clock)
+            .expect("the ring waits");
+        assert_eq!(waited, Waited::Deadline);
+
+        let word = Arc::new_in(AtomicU32::new(0), Global);
+        let waker = {
+            let word = Arc::clone(&word);
+            std::thread::spawn(move || {
+                let clock = Monotonic::new();
+                let _ = sleep_until("the waker's delay", Deadline::after(clock.now(), Duration::from_millis(20)), &clock);
+                word.store(1, Ordering::Release);
+                Futexes.wake(&word);
+            })
+        };
+        let began = clock.now();
+        let waited = Futexes
+            .wait("a test's park", &word, 0, Some(Deadline::after(began, Duration::from_secs(5))), &clock)
+            .expect("the ring waits");
+        assert_eq!(waited, Waited::Ready(()));
+        assert!(clock.now().saturating_sub(began) < Duration::from_secs(5));
+        waker.join().expect("the waker");
+    }
+
+    /// Exercises the inline `io_uring_getevents_arg` path directly even on Linux 6.13+ kernels
+    /// that support `IORING_REGISTER_MEM_REGION`, proving both sleep and futex-wait timeouts
+    /// work end-to-end without a registered wait region.
+    #[test]
+    fn an_inline_wait_ring_completes_sleep_and_futex_wait() {
+        if !uring_available() {
+            return;
+        }
+        let mut ring = WaitRing::new_with_override(Some(WaitArgKind::Inline))
+            .expect("inline wait ring setup");
+        assert!(matches!(ring.arg, WaitArg::Inline));
+
+        let clock = Monotonic::new();
+        let began = clock.now();
+        ring.sleep_until("inline ring sleep", Deadline::after(began, Duration::from_millis(25)), &clock)
+            .expect("inline ring sleep");
+        let slept = clock.now().saturating_sub(began);
+        assert!(slept >= Duration::from_millis(25), "slept {slept:?}");
+        assert!(slept < Duration::from_secs(5), "slept {slept:?}");
+
+        let word = AtomicU32::new(0);
+        let began = clock.now();
+        let waited = ring
+            .futex_wait(
+                "inline ring futex wait",
+                word.as_ptr(),
+                FUTEX2_U32_PRIVATE,
+                0,
+                Some(Deadline::after(began, Duration::from_millis(25))),
+                &clock,
+            )
+            .expect("inline ring futex wait");
+        assert_eq!(waited, Waited::Deadline);
+    }
 }

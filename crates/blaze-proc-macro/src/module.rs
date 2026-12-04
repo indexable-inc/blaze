@@ -809,6 +809,53 @@ pub struct ModuleRecord {
     pub compiled: PathBuf,
 }
 
+/// Name of the safety classification marker file written alongside `module.dylib` / `module.so`.
+pub const SAFETY_MARKER_FILE: &str = "safety";
+
+/// Execution tier selected upfront for a compiled native proc-macro module from its published
+/// `<module_dir>/safety` marker (Rules 3, 9, 74).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProcMacroExecTier {
+    /// Verified zero-`unsafe` closure (`verified-safe <64-hex>`): executes directly in-process via
+    /// `dlopen` + `dlsym` (~2 ns call overhead) with traced `host_comptime_frame` + `Sandbox`.
+    InProcVerifiedSafe,
+    /// Lean-4 SFI-verified in-process executor (`sfi-verified <64-hex>`): reserved slot for
+    /// SFI-sandboxed in-process execution.
+    InProcSfiVerified,
+    /// Any proc macro containing `unsafe` (`mem-unsafe-only` / `native-ffi`) or lacking an
+    /// explicit verified-safe proof: executes inside a pooled per-module OS-confined worker
+    /// child process over an FD-4 `socketpair` (macOS Seatbelt SBPL / Linux Landlock + seccomp).
+    ConfinedWorker,
+}
+
+fn is_valid_proof_marker(trimmed: &str, prefix: &str) -> bool {
+    if trimmed == prefix {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(proof_hex) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    proof_hex.len() == 64 && proof_hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Classifies the contents of `<module_dir>/safety` into a [`ProcMacroExecTier`].
+///
+/// Fails closed to [`ProcMacroExecTier::ConfinedWorker`] for any marker that is not an explicit
+/// `verified-safe` or `sfi-verified` proof (Rule 9).
+pub fn classify_safety_marker(text: &str) -> ProcMacroExecTier {
+    let trimmed = text.trim();
+    if is_valid_proof_marker(trimmed, "verified-safe") {
+        ProcMacroExecTier::InProcVerifiedSafe
+    } else if is_valid_proof_marker(trimmed, "sfi-verified") {
+        ProcMacroExecTier::InProcSfiVerified
+    } else {
+        ProcMacroExecTier::ConfinedWorker
+    }
+}
+
 /// A store's folder of compiled module code, under the store (host.rs, "Compiled records").
 pub const COMPILED_DIR: &str = "proc-macro/compiled";
 
@@ -816,6 +863,19 @@ impl ModuleRecord {
     /// The macro `name` of `kind`.
     pub fn find(&self, kind: ProcKind, name: &str) -> Option<&Exported> {
         self.macros.iter().find(|it| it.kind == kind && it.name == name)
+    }
+
+    /// Reads `<dir>/safety` to determine this module's [`ProcMacroExecTier`].
+    ///
+    /// A missing `safety` file fails closed to [`ProcMacroExecTier::ConfinedWorker`] (Rule 9);
+    /// any other I/O error is returned explicitly (Rule 3).
+    pub fn exec_tier(&self) -> Result<ProcMacroExecTier, std::io::Error> {
+        let path = self.dir.join(SAFETY_MARKER_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(classify_safety_marker(&text)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(ProcMacroExecTier::ConfinedWorker),
+            Err(err) => Err(err),
+        }
     }
 
     /// Path to the native shared library (`module.dylib` on macOS, `module.so` on Linux) in

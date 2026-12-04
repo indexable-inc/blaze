@@ -669,6 +669,8 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::dyn_dispatch_in_hot_loop", Warn, "detects `dyn` trait objects (`&dyn`, `&mut dyn`, `&uniq dyn`, `Box<dyn>`) used or called inside `for`/`while`/`loop` bodies or GPU shaders (`#[gpu::kernel]`/`#[gpu::fragment]`/`#[gpu::vertex]`) where an `enum` + `VariantPatTy`, generic `<F: Fn(...)>`, or `for const` comptime dispatch enables inlining and vectorization")
         .externally_loaded(),
-    l("blaze::aos_hot_traversal", Warn, "detects `for item in slice.iter()` / `for item in &slice` loops accessing only 1 distinct named `.field` on `item` with no whole-struct pass where `bstd::soa` / `bstd::rows` columnar storage improves CPU cache-line density and GPU coalesced loads")
+    l("blaze::aos_hot_traversal", Warn, "detects `for item in slice.iter()` / `for item in &slice` loops accessing only 1 distinct named `.field` on `item` with no whole-struct pass where `bstd::soa` / `bstd::rows` columnar storage improves cache density and GPU coalesced loads")
+        .externally_loaded(),
+    l("blaze::unproven_unsafe", Warn, "detects `unsafe { ... }` blocks lacking a machine-checkable `#[blaze::proof(..)]` obligation, enclosing refinement contract, or local `#[blaze::trust(unsafe, reason = \"..\")]` boundary")
         .externally_loaded(),
 ];

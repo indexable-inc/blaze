@@ -335,3 +335,215 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     }
     let _ = linux_code;
 }
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const f64) -> CGRect` in `d0..d3`):
+/// loads 4 `f64`s from `[x0 + 0..32]` directly into hardware registers `d0, d1, d2, d3` and `ret`s.
+fn stub_return_4_f64() -> blaze_inproc::exec::Executable {
+    let words: [u32; 5] = [
+        0xfd40_0000, // ldr d0, [x0, #0]
+        0xfd40_0401, // ldr d1, [x0, #8]
+        0xfd40_0802, // ldr d2, [x0, #16]
+        0xfd40_0c03, // ldr d3, [x0, #24]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_return_4_f64 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(out: *mut f64, d0..d3)`):
+/// stores hardware registers `d0, d1, d2, d3` to `[x0 + 0..32]` and `ret`s.
+fn stub_capture_4_f64() -> blaze_inproc::exec::Executable {
+    let words: [u32; 5] = [
+        0xfd00_0000, // str d0, [x0, #0]
+        0xfd00_0401, // str d1, [x0, #8]
+        0xfd00_0802, // str d2, [x0, #16]
+        0xfd00_0c03, // str d3, [x0, #24]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f64 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const f32) -> [f32; 3]` in `s0..s2`):
+/// loads 3 `f32`s from `[x0 + 0..12]` directly into hardware registers `s0, s1, s2` and `ret`s.
+fn stub_return_3_f32() -> blaze_inproc::exec::Executable {
+    let words: [u32; 4] = [
+        0xbd40_0000, // ldr s0, [x0, #0]
+        0xbd40_0401, // ldr s1, [x0, #4]
+        0xbd40_0802, // ldr s2, [x0, #8]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 16];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_return_3_f32 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(out: *mut f32, s0..s3)`):
+/// stores hardware registers `s0, s1, s2, s3` to `[x0 + 0..16]` and `ret`s.
+fn stub_capture_4_f32() -> blaze_inproc::exec::Executable {
+    let words: [u32; 5] = [
+        0xbd00_0000, // str s0, [x0, #0]
+        0xbd00_0401, // str s1, [x0, #4]
+        0xbd00_0802, // str s2, [x0, #8]
+        0xbd00_0c03, // str s3, [x0, #12]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f32 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const u128) -> [f128; 4]` in `q0..q3`):
+/// loads 4 128-bit quads from `[x0 + 0..64]` directly into hardware registers `q0..q3` and `ret`s.
+fn stub_return_4_f128() -> blaze_inproc::exec::Executable {
+    let words: [u32; 5] = [
+        crate::enc::ldr_q(0, 0, 0),
+        crate::enc::ldr_q(1, 0, 1),
+        crate::enc::ldr_q(2, 0, 2),
+        crate::enc::ldr_q(3, 0, 3),
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_return_4_f128 maps")
+}
+
+/// AAPCS64 HFA returns and arguments (`d0..d3` for 4-`f64` `CGRect`, `s0..s2`/`s0..s3` for
+/// 3/4-`f32`, `q0..q3` for 4-`f128`) work in both directions, for both direct calls and
+/// `extern "C"` fn pointers (`call_indirect`), verified directly against hardware registers
+/// on arm64 (Issue #1259).
+#[test]
+fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
+    let ret4_f64_stub = stub_return_4_f64();
+    let cap4_f64_stub = stub_capture_4_f64();
+    let ret3_f32_stub = stub_return_3_f32();
+    let cap4_f32_stub = stub_capture_4_f32();
+    let ret4_f128_stub = stub_return_4_f128();
+
+    // 1. Emitted caller invoking an `extern "C"` fn pointer (`call_indirect`) returning a 4-`f64`
+    //    HFA (`CGRect` in `d0..d3`), projecting all 4 lanes and storing them to `out: *mut f64`.
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let rect_ret = [Param::of(Ty::F64); 4];
+    let callee_sig = sig(&mut b, &[Param::of(Ty::PTR)], &rect_ret);
+    let rect = b.call_indirect(Flags::NONE, v[0], callee_sig, &[v[1]]);
+    for k in 0..4u32 {
+        let lane = b.project(rect, k);
+        b.store(Flags::NONE, lane, v[2], i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+    }
+    b.ret(&[]);
+    let func = b.finish_checked().expect("CGRect indirect-call LIR verifies");
+    let exec = run::place(&emitted(func.view(), &[]).expect("Reference tier emits 4-f64 HFA call_indirect"), |_| unreachable!());
+    let src = [1.25f64, -2.5, 3.75, 4096.125];
+    let mut dst = [0.0f64; 4];
+    let _ = run::call(&exec, [
+        ret4_f64_stub.code_address() as u64,
+        src.as_ptr() as u64,
+        dst.as_mut_ptr() as u64,
+        0,
+    ]);
+    assert_eq!(dst, src, "Reference tier 4-f64 HFA call_indirect lane mismatch");
+
+    // 2. Emitted caller calling an emitted callee directly (`Op::Call`) that takes 4-`f64` HFA in
+    //    `d0..d3`, transforms each lane, returns 4-`f64` HFA in `d0..d3`, then forwards those 4
+    //    lanes into `cap4_f64_stub(out, d0..d3)` to verify outgoing HFA argument registers too.
+    let (mut cb, cv) = begin(&[Param::of(Ty::F64); 4], &rect_ret);
+    let k1 = cb.fconst(Ty::F64, u128::from(10.0f64.to_bits()));
+    let k2 = cb.fconst(Ty::F64, u128::from(20.0f64.to_bits()));
+    let k3 = cb.fconst(Ty::F64, u128::from(2.0f64.to_bits()));
+    let k4 = cb.fconst(Ty::F64, u128::from(3.0f64.to_bits()));
+    let r0 = cb.binary(Op::Fadd, Flags::NONE, cv[0], k1);
+    let r1 = cb.binary(Op::Fadd, Flags::NONE, cv[1], k2);
+    let r2 = cb.binary(Op::Fmul, Flags::NONE, cv[2], k3);
+    let r3 = cb.binary(Op::Fmul, Flags::NONE, cv[3], k4);
+    cb.ret(&[r0, r1, r2, r3]);
+    let callee_func = cb.finish_checked().expect("4-f64 HFA callee LIR verifies");
+    let callee_exec = run::place(&emitted(callee_func.view(), &[]).expect("Reference tier emits 4-f64 HFA callee"), |_| unreachable!());
+
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let l0 = b.load(Ty::F64, Flags::NONE, v[0], 0, MemAttrs::aligned(3));
+    let l1 = b.load(Ty::F64, Flags::NONE, v[0], 8, MemAttrs::aligned(3));
+    let l2 = b.load(Ty::F64, Flags::NONE, v[0], 16, MemAttrs::aligned(3));
+    let l3 = b.load(Ty::F64, Flags::NONE, v[0], 24, MemAttrs::aligned(3));
+    let transform_sig = sig(&mut b, &[Param::of(Ty::F64); 4], &rect_ret);
+    let transform_ref = b.reference(RefKind::Func, 0);
+    let res = b.call(Flags::NONE, transform_ref, transform_sig, &[l0, l1, l2, l3]);
+    let p0 = b.project(res, 0);
+    let p1 = b.project(res, 1);
+    let p2 = b.project(res, 2);
+    let p3 = b.project(res, 3);
+    let cap_sig = sig(&mut b, &[Param::of(Ty::PTR), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64)], &[]);
+    b.call_indirect(Flags::NONE, v[2], cap_sig, &[v[1], p0, p1, p2, p3]);
+    b.ret(&[]);
+    let caller_func = b.finish_checked().expect("4-f64 HFA caller LIR verifies");
+    let caller_exec = placed(&caller_func, callee_exec.code_address() as u64);
+    let input = [1.0f64, 2.0, 3.0, 4.0];
+    let mut captured = [0.0f64; 4];
+    let _ = run::call(&caller_exec, [
+        input.as_ptr() as u64,
+        captured.as_mut_ptr() as u64,
+        cap4_f64_stub.code_address() as u64,
+        0,
+    ]);
+    assert_eq!(captured, [11.0, 22.0, 6.0, 12.0], "4-f64 HFA direct call + outgoing HFA args mismatch");
+
+    // 3. 3-`f32` HFA (`s0..s2`) via `call_indirect` + 4-`f32` HFA (`s0..s3`) capture.
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let v3_sig = sig(&mut b, &[Param::of(Ty::PTR)], &[Param::of(Ty::F32); 3]);
+    let v3 = b.call_indirect(Flags::NONE, v[0], v3_sig, &[v[1]]);
+    let a = b.project(v3, 0);
+    let c = b.project(v3, 1);
+    let d = b.project(v3, 2);
+    let sum = b.binary(Op::Fadd, Flags::NONE, a, d);
+    let cap_sig = sig(&mut b, &[Param::of(Ty::PTR), Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::F32)], &[]);
+    b.call_indirect(Flags::NONE, v[3], cap_sig, &[v[2], a, c, d, sum]);
+    b.ret(&[]);
+    let f32_func = b.finish_checked().expect("f32 HFA LIR verifies");
+    let f32_exec = run::place(&emitted(f32_func.view(), &[]).expect("Reference tier emits f32 HFA"), |_| unreachable!());
+    let src32 = [1.5f32, -2.25, 7.75];
+    let mut dst32 = [0.0f32; 4];
+    let _ = run::call(&f32_exec, [
+        ret3_f32_stub.code_address() as u64,
+        src32.as_ptr() as u64,
+        dst32.as_mut_ptr() as u64,
+        cap4_f32_stub.code_address() as u64,
+    ]);
+    assert_eq!(dst32, [1.5, -2.25, 7.75, 9.25], "3/4-f32 HFA s0..s3 mismatch");
+
+    // 4. 4-`f128` HFA (`q0..q3`) via `call_indirect` (64-byte W64 cell class!).
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let q4_sig = sig(&mut b, &[Param::of(Ty::PTR)], &[Param::of(Ty::F128); 4]);
+    let q4 = b.call_indirect(Flags::NONE, v[0], q4_sig, &[v[1]]);
+    for k in 0..4u32 {
+        let lane = b.project(q4, k);
+        b.store(Flags::NONE, lane, v[2], i32::try_from(k * 16).unwrap(), MemAttrs::aligned(4));
+    }
+    b.ret(&[]);
+    let f128_func = b.finish_checked().expect("f128 HFA LIR verifies");
+    let f128_exec = run::place(&emitted(f128_func.view(), &[]).expect("Reference tier emits 4-f128 HFA"), |_| unreachable!());
+    let src128: [u128; 4] = [
+        0x3fff_0000_0000_0000_0000_0000_0000_0001,
+        0x4000_0000_0000_0000_0000_0000_0000_0002,
+        0x4001_0000_0000_0000_0000_0000_0000_0003,
+        0x4002_0000_0000_0000_0000_0000_0000_0004,
+    ];
+    let mut dst128 = [0u128; 4];
+    let _ = run::call(&f128_exec, [
+        ret4_f128_stub.code_address() as u64,
+        src128.as_ptr() as u64,
+        dst128.as_mut_ptr() as u64,
+        0,
+    ]);
+    assert_eq!(dst128, src128, "4-f128 HFA q0..q3 mismatch");
+}

@@ -2200,7 +2200,7 @@ pub fn make_item() {}
                 cargo_home: None,
                 start: Some(ws_str),
                 sdk: crate::sdk::NONE_IN_TESTS,
-                linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
+                linux_sysroot: Ok(None),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
@@ -2220,8 +2220,6 @@ pub fn make_item() {}
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope: crate::engine_check::CheckScope::Whole,
-            unsafe_script_cli: &[],
-            allow_all_unsafe_scripts: false,
         };
         let fs = io.need_fs().expect("fs");
         let host = io.need_host().expect("host");

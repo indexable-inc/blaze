@@ -354,18 +354,21 @@ impl<'n> JobTexts<'n> {
     /// the error are held in the job's frame (`self.frame`, `'n`: freed with the job), as the
     /// seam's lifetime asks.
     fn checkout_found(&self, inner: &str) -> Found<&'n [u8], Unread<'n>> {
-        if inner.split('/').any(|part| part == ".." || part == ".") {
+        if crate::sweep::split_above(inner).is_none() && inner.split('/').any(|part| part == ".." || part == ".") {
             return Found::Absent;
         }
-        let Ok(at) = Path::new(inner) else { return Found::Absent };
         let mut bytes = Bytes::new_in(self.frame, "a pool job's checkout files");
-        if let Err(error) = self.root.read_all(self.cx, &at, &mut bytes) {
-            return match error.kind {
-                FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory => Found::Absent,
-                _ => {
-                    let why: &'n bstd::fs::FsError = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
-                    Found::Unknown(Unread { path: held_str(inner, self.frame), why })
-                }
+        if let Err(error) = crate::sweep::read_checkout_file(self.cx, self.root, inner, &mut bytes) {
+            return match error {
+                crate::work::Unread::Path(_) => Found::Absent,
+                crate::work::Unread::Fs(error) => match error.kind {
+                    FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory => Found::Absent,
+                    _ => {
+                        let why: &'n bstd::fs::FsError = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
+                        Found::Unknown(Unread { path: held_str(inner, self.frame), why })
+                    }
+                },
+                crate::work::Unread::Text(_) | crate::work::Unread::Changed => Found::Absent,
             };
         }
         let held: &'n Bytes<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, self.frame));
@@ -373,12 +376,11 @@ impl<'n> JobTexts<'n> {
     }
 
     fn checkout_bytes(&self, inner: &str) -> Option<&'n [u8]> {
-        if inner.split('/').any(|part| part == ".." || part == ".") {
+        if crate::sweep::split_above(inner).is_none() && inner.split('/').any(|part| part == ".." || part == ".") {
             return None;
         }
-        let at = Path::new(inner).ok()?;
         let mut bytes = Bytes::new_in(self.frame, "a pool job's checkout files");
-        self.root.read_all(self.cx, &at, &mut bytes).ok()?;
+        crate::sweep::read_checkout_file(self.cx, self.root, inner, &mut bytes).ok()?;
         let held: &'n Bytes<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, self.frame));
         Some(held.as_slice())
     }

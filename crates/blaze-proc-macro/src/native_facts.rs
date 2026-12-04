@@ -19,13 +19,60 @@
 //! run in the deterministic sandbox. Plain `std::fs` here, as native_unit's folders: these are
 //! the native runner's own folders on this machine, never a record's bytes.
 
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use blaze_build_script::fact_shim::{self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROGRAMS, REFUSED_CODE, SHIM_NAME};
+use blaze_build_script::{
+    fact_shim::{
+        self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, PROGRAMS,
+        REFUSED_CODE, RUSTC_PROBE_PREFIX, SHIM_NAME,
+    },
+    probe::Table,
+    probe_ask::{self, Ask, Snippet},
+};
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Heap, String, Vec};
+use blaze_own::{AString, Alloc, Heap, String, Vec};
+
+const MAX_PROBE_SNIPPET_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    read_bounded(file, alloc)
+}
+
+fn write_file(path: &str, bytes: &[u8]) -> io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+fn read_bounded<'a>(mut reader: impl io::Read, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
+    let mut out = Vec::new_in(alloc);
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(chunk) = buf.get(..n) {
+            out.extend_from_slice(chunk);
+        }
+        if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_PROBE_SNIPPET_BYTES {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+    }
+    Ok(out)
+}
+
+fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = String::new_in(alloc);
+    for part in parts {
+        out.push_str(part);
+    }
+    out
+}
 
 use crate::{
     fact_pins::{FactNow, fact_now},
@@ -96,16 +143,16 @@ fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
 /// placed file's real path. Called once per command at its edge so concurrent or upgraded `blaze`
 /// commands never overwrite one another's shim image mid-run.
 pub fn place_shim(work: &str, from: &str) -> Result<std::string::String, NativeFactsError> {
-    let bytes = std::fs::read(from).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
+    let bytes = std::fs::read(Path::new(from)).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
     let digest = file_answer(&bytes);
     let mut hex_place = [0u8; 2 * 32];
     let hex = blaze_hex::encode_array_str(&digest.0, &mut hex_place);
     let folder = format!("{work}/{SHIM_IN_WORK}/{hex}");
     std::fs::create_dir_all(&folder).map_err(files(&folder))?;
     let path = format!("{folder}/{SHIM_NAME}");
-    if std::fs::read(&path).ok().as_deref() != Some(&bytes[..]) {
+    if std::fs::read(Path::new(&path)).ok().as_deref() != Some(&bytes[..]) {
         let side = format!("{path}.new.{:p}", bytes.as_ptr());
-        std::fs::write(&side, &bytes).map_err(files(&side))?;
+        write_file(&side, &bytes).map_err(files(&side))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o755)).map_err(files(&side))?;
         std::fs::rename(&side, &path).map_err(files(&path))?;
@@ -141,9 +188,24 @@ pub struct ShimRun {
 }
 
 /// A fresh facts folder for the run keyed `key_hex` under `work`, answering from `pins`
-/// (`None`: every question is refused by name).
+/// (`None`: every question is refused by name) and an empty `rustc` probe table.
 pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, alloc: Alloc<'_>) -> Result<ShimRun, NativeFactsError> {
-    let parent = blaze_own::format_in!(alloc, "{work}/facts");
+    prepare_with_probes(shim, work, key_hex, pins, "", &Table::EMPTY, alloc)
+}
+
+/// Like [`prepare`], also writing the command's keyed `rustc` probe table (`host` + `table`)
+/// into `<folder>/probes` so `blaze-fact-shim` answers `autocfg` / try-compile probes with the
+/// exact same sans-IO decider and table as the Wasm runner (Rule 1, Rule 30).
+pub fn prepare_with_probes(
+    shim: &str,
+    work: &str,
+    key_hex: &str,
+    pins: Option<&FactPins>,
+    host: &str,
+    table: &Table<'_>,
+    alloc: Alloc<'_>,
+) -> Result<ShimRun, NativeFactsError> {
+    let parent = join_parts(&[work, "/facts"], alloc);
     std::fs::create_dir_all(parent.as_str()).map_err(files(parent.as_str()))?;
     // The child sees this folder on PATH. Keep it stable for a given run key, and hold the
     // lease until reads() has consumed the log. The lock file lies outside the child's grants.
@@ -177,7 +239,11 @@ pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, a
     let borrowed = pins.map(FactPins::as_pins);
     fact_shim::encode_pins(borrowed.as_ref(), &mut text);
     let pins_path = format!("{folder}/{PINS_FILE}");
-    std::fs::write(&pins_path, text.as_bytes()).map_err(files(&pins_path))?;
+    write_file(&pins_path, text.as_bytes()).map_err(files(&pins_path))?;
+    let mut probes_bytes = Vec::new_in(alloc);
+    fact_shim::encode_probes(host, table, &mut probes_bytes);
+    let probes_path = join_parts(&[folder.as_str(), "/", PROBES_FILE], alloc);
+    write_file(probes_path.as_str(), probes_bytes.as_slice()).map_err(files(probes_path.as_str()))?;
     let links = PROGRAMS.iter().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
     Ok(ShimRun { shim: snapshot.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
 }
@@ -208,11 +274,17 @@ pub fn reads(run: &ShimRun, pins: Option<&FactPins>, alloc: Alloc<'_>) -> Result
     let path = format!("{}/{LOG_FILE}", run.log_dir);
     // prepare() creates an empty log even when no probe runs. A missing log is a failed
     // observation; interpreting it as an empty list would certify a run on missing evidence.
-    let log = std::fs::read(&path).map_err(files(&path))?;
+    let log = std::fs::read(Path::new(&path)).map_err(files(&path))?;
     let entries = fact_shim::log_entries(&log, alloc).map_err(|error| NativeFactsError::Log { path: path.clone(), error })?;
     let mut asked = Asked::default();
     let mut saw_image = false;
     for &(answered, logged) in entries.iter() {
+        if answered && logged.starts_with(RUSTC_PROBE_PREFIX) {
+            // Answered `rustc` try-compile probes are keyed in `KeyInputs::answers` (`Table::id()`);
+            // witness the shim image.
+            saw_image = true;
+            continue;
+        }
         let (subject, digest) = if let Some(text) = logged.strip_prefix(REPLY_V1) {
             let (subject, digest) = receipt(text).filter(|_| answered)
                 .ok_or_else(|| NativeFactsError::Receipt { path: path.clone(), subject: logged.to_owned() })?;
@@ -258,25 +330,66 @@ pub fn shim_main(heap: &Heap) -> i32 {
         Err(_) => return say_refused("an argument is not UTF-8"),
     };
     let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
-    let args: std::vec::Vec<&str> = rest.iter().map(|a| a.as_str()).collect();
+    let mut args = blaze_own::Vec::new_in(alloc);
+    for a in rest {
+        args.push(a.as_str());
+    }
     let Some(folder) = std::env::var_os(FOLDER_VAR) else {
         return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
     };
     let folder = std::path::PathBuf::from(folder);
-    let text = match std::fs::read_to_string(folder.join(PINS_FILE)) {
+    let say_err = |label: &str, msg: &str| -> i32 {
+        let text = if label.is_empty() {
+            join_parts(&["`", argv0, "`: ", msg], alloc)
+        } else {
+            join_parts(&["`", argv0, "`: ", label, ": ", msg], alloc)
+        };
+        say_refused(text.as_str())
+    };
+    let pins_path = folder.join(PINS_FILE);
+    let pins_bytes = match std::fs::read(&pins_path) {
+        Ok(bytes) => bytes,
+        Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
+    };
+    let text = match core::str::from_utf8(&pins_bytes) {
         Ok(text) => text,
-        Err(e) => return say_refused(&format!("`{argv0}`: {}: {e}", folder.join(PINS_FILE).display())),
+        Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
     };
-    let pins = match fact_shim::decode_pins(&text) {
+    let pins = match fact_shim::decode_pins(text) {
         Ok(pins) => pins,
-        Err(e) => return say_refused(&format!("`{argv0}`: {e}")),
+        Err(e) => return say_err("", &e.to_string()),
     };
-    let mut reply = fact_shim::ask(argv0, &args, pins.as_ref(), alloc);
-    let printed = (|| -> std::io::Result<()> {
-        let mut stdout = std::io::stdout().lock();
+    let mut reply = if fact_shim::program_name(argv0) == "rustc"
+        && let Ok(Ask::Compile(compile)) = probe_ask::classify(&args, alloc)
+    {
+        let probes_path = folder.join(PROBES_FILE);
+        let probes_bytes = match std::fs::read(&probes_path) {
+            Ok(bytes) => bytes,
+            Err(e) => return say_err(&probes_path.to_string_lossy(), &e.to_string()),
+        };
+        let (probe_host, probe_rows) = match fact_shim::decode_probes(&probes_bytes, alloc) {
+            Ok(decoded) => decoded,
+            Err(e) => return say_err("", &e.to_string()),
+        };
+        let snippet = match compile.input {
+            Snippet::Stdin => match read_bounded(io::stdin().lock(), alloc) {
+                Ok(bytes) => bytes,
+                Err(e) => return say_err("reading probe stdin", &e.to_string()),
+            },
+            Snippet::File(path) => match read_file_bounded(Path::new(path), alloc) {
+                Ok(bytes) => bytes,
+                Err(e) => return say_err(path, &e.to_string()),
+            },
+        };
+        fact_shim::ask_rustc_probe(&args, snippet.as_slice(), probe_host, &Table { rows: probe_rows.as_slice() }, alloc)
+    } else {
+        fact_shim::ask(argv0, &args, pins.as_ref(), alloc)
+    };
+    let printed = (|| -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
         stdout.write_all(reply.stdout.as_bytes())?;
         stdout.flush()?;
-        let mut stderr = std::io::stderr().lock();
+        let mut stderr = io::stderr().lock();
         stderr.write_all(reply.stderr.as_bytes())?;
         stderr.flush()
     })();
@@ -306,4 +419,95 @@ pub fn shim_main(heap: &Heap) -> i32 {
 fn say_refused(why: &str) -> i32 {
     let _ = writeln!(std::io::stderr(), "{SHIM_NAME}: refused (D112 interim, rule 3): {why}");
     REFUSED_CODE
+}
+
+#[cfg(test)]
+mod rustc_probe_tests {
+    use super::{IMAGE_SUBJECT, LOG_FILE, PROBES_FILE, prepare_with_probes, reads};
+    use blaze_build_script::{
+        fact_shim::{self, Reply},
+        probe::{Row, Table},
+    };
+    use blaze_ids::ContentId;
+    use blaze_own::{String, Vec};
+
+    #[test]
+    fn prepare_with_probes_writes_table_and_reads_accepts_rustc_probe_entries() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let root = std::env::temp_dir().join(format!("blaze-nf-probes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let fake_shim = root.join("blaze-fact-shim");
+        std::fs::write(&fake_shim, b"#!/bin/sh\n").expect("fake shim");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).expect("work");
+
+        let rows = [Row { key: ContentId([0xab; 32]), accepted: true }];
+        let table = Table { rows: &rows };
+        let run = prepare_with_probes(
+            fake_shim.to_str().expect("utf8"),
+            work.to_str().expect("utf8"),
+            "k1",
+            None,
+            "aarch64-unknown-linux-gnu",
+            &table,
+            alloc,
+        )
+        .expect("prepare_with_probes");
+
+        let encoded = std::fs::read(format!("{}/{PROBES_FILE}", run.folder)).expect("read probes");
+        let (host, decoded) = fact_shim::decode_probes(&encoded, alloc).expect("decode probes");
+        assert_eq!(host, "aarch64-unknown-linux-gnu");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].key, ContentId([0xab; 32]));
+        assert!(decoded[0].accepted);
+
+        // Append an answered `rustc-probe\n...` log entry and verify `reads` records the shim
+        // image witness without failing `NotAFact`.
+        let mut entry = Vec::new_in(alloc);
+        let reply = Reply {
+            code: 0,
+            stdout: String::new_in(alloc),
+            stderr: String::new_in(alloc),
+            answered: true,
+            subject: String::from_str_in("rustc-probe\nababababababababababababababababababababababababababababababab", alloc),
+        };
+        fact_shim::log_entry(&reply, &mut entry);
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).expect("write log");
+
+        let asked = reads(&run, None, alloc).expect("reads accepts rustc-probe");
+        assert!(asked.refused.is_empty());
+        assert_eq!(asked.reads.len(), 1);
+        assert_eq!(asked.reads[0].subject, IMAGE_SUBJECT);
+        assert!(asked.reads[0].digest.is_some());
+
+        // File-backed `rustc` probe snippets enforce the exact same 4 MiB bound as stdin probes.
+        let ok_file = root.join("probe.rs");
+        std::fs::write(&ok_file, b"#![no_std]\n").expect("write ok probe");
+        let ok_bytes = super::read_file_bounded(&ok_file, alloc).expect("small probe file allowed");
+        assert_eq!(ok_bytes.as_slice(), b"#![no_std]\n");
+
+        let huge_file = root.join("huge.rs");
+        let f = std::fs::File::create(&huge_file).expect("create huge probe");
+        f.set_len(super::MAX_PROBE_SNIPPET_BYTES + 1).expect("set_len huge probe");
+        drop(f);
+        let err = super::read_file_bounded(&huge_file, alloc).expect_err("over-4MiB probe file must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // `cargo metadata` is refused honestly with exit 127 and recorded in `asked.refused`.
+        let mut meta_log = Vec::new_in(alloc);
+        let refused_meta = fact_shim::ask(
+            "/run/bin/cargo",
+            &["metadata", "--all-features", "--format-version", "1"],
+            None,
+            alloc,
+        );
+        assert_eq!((refused_meta.code, refused_meta.answered), (fact_shim::REFUSED_CODE, false));
+        fact_shim::log_entry(&refused_meta, &mut meta_log);
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), meta_log.as_slice()).expect("write refused meta log");
+        let asked_refused = reads(&run, None, alloc).expect("reads parses refused cargo metadata");
+        assert_eq!(asked_refused.refused, ["cargo metadata --all-features --format-version 1"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

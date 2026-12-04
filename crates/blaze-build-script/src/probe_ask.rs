@@ -197,9 +197,9 @@ pub struct Refused {
     pub why: Why,
 }
 
-impl core::fmt::Display for Why {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
+impl Why {
+    pub const fn words(self) -> &'static str {
+        match self {
             Why::UnknownFlag => "a flag blaze's reader of a probe's compiler line does not know",
             Why::NoValue => "a flag whose value is missing",
             Why::Repeated => "a flag rustc takes once, given twice",
@@ -207,7 +207,13 @@ impl core::fmt::Display for Why {
             Why::TwoInputs => "a second input",
             Why::NoInput => "a compile with no input",
             Why::Emit => "an --emit kind rustc does not have",
-        })
+        }
+    }
+}
+
+impl core::fmt::Display for Why {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.words())
     }
 }
 
@@ -251,6 +257,8 @@ pub struct Compile<'a, 's> {
     /// `-o`'s value: where the output goes (`-` is the child's standard output), never in the
     /// key; `probe_check` refuses a line whose output the script reads.
     pub out: Option<&'s str>,
+    /// `--out-dir`'s value: directory where outputs would be written, never in the key.
+    pub out_dir: Option<&'s str>,
 }
 
 /// One argument, read.
@@ -330,7 +338,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
     let mut flags: AVec<'a, (u8, &'s str)> = Vec::new_in(alloc);
     let (mut emitted, mut codegen, mut test) = (false, false, false);
     let mut emits = Emits(0);
-    let (mut crate_name, mut out): (Option<&'s str>, Option<&'s str>) = (None, None);
+    let (mut crate_name, mut out, mut out_dir): (Option<&'s str>, Option<&'s str>, Option<&'s str>) = (None, None, None);
     let mut at = 0;
     while at < args.len() {
         let (arg, took) = read(args, at)?;
@@ -375,6 +383,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
                     match flag {
                         Flag::CrateName => crate_name = Some(value),
                         Flag::Out => out = Some(value),
+                        Flag::OutDir => out_dir = Some(value),
                         _ => {}
                     }
                 }
@@ -443,6 +452,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
         emits: if emitted { emits } else { Emits::LINK_ONLY },
         crate_name,
         out,
+        out_dir,
     }))
 }
 
@@ -620,6 +630,22 @@ pub enum Open {
     /// Decided accepted if the toolchain ships this crate for the target, and the table holds
     /// no [`ships_key`] row saying it does (no sysroot of that target was handed).
     Sysroot(Needs),
+}
+
+impl Open {
+    pub const fn words(self) -> &'static str {
+        match self {
+            Open::Items { .. } => "snippet contains items",
+            Open::Attribute { .. } => "unmodeled inner attribute",
+            Open::Feature { .. } => "indirect library feature",
+            Open::Features(_) => "missing library feature listing",
+            Open::Flag => "unmodeled compiler flag",
+            Open::CrateType => "unmodeled crate type",
+            Open::Edition => "future edition",
+            Open::Text => "non-UTF-8 or unterminated comment",
+            Open::Sysroot(_) => "missing sysroot ships row",
+        }
+    }
 }
 
 /// What [`decide`] makes of a probe.

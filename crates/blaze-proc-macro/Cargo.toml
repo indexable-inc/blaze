@@ -139,6 +139,12 @@ name = "native_jobs"
 harness = false
 required-features = ["runtime"]
 
+# OS-confined proc-macro worker host (Seatbelt / Landlock+seccomp over FD 4) + automatic
+# VerifiedSafe vs ConfinedWorker routing + write-escape block + crash containment.
+[[test]]
+name = "confined_proc_macro"
+required-features = ["runtime"]
+
 [[example]]
 name = "clang_shelf"
 required-features = ["runtime", "clang-fetch"]

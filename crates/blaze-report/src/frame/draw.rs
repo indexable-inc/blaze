@@ -217,21 +217,6 @@ pub(super) fn frames(
     }
 }
 
-/// Draws a single self-contained inline snippet frame (location header, syntax-highlighted lines
-/// with `source.first_line` gutter offset, span highlight/carets, and label) without repeating a
-/// diagnostic headline or emitting a dangling empty footer — reused by [`super::unsafe_blocked`]
-/// (Rule 30). `min_gutter` lets stacked snippets share one aligned vertical rail.
-pub(crate) fn snippet(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, min_gutter: u32, alloc: Alloc<'_>) {
-    if input.findings.is_empty() {
-        return;
-    }
-    let mut pen = Pen::new(out, caps);
-    let source = &input.sources[input.findings[0].file as usize];
-    let file_lines = Lines::of(source.text, alloc);
-    let counts = Counts::of(input.findings);
-    group(&mut pen, input, &[0], &file_lines, counts, alloc, Plant::Clean, false, min_gutter);
-}
-
 #[expect(clippy::too_many_arguments, reason = "shared frame group renderer for findings and inline snippets")]
 fn group(
     pen: &mut Pen<'_, '_>,

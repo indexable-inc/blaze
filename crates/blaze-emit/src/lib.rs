@@ -218,13 +218,13 @@ mod tier;
 pub use blaze_tier::Machine;
 pub use opt::{
     CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered, RecordFault,
-    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, Optimizer, OptModuleOpts, OptModuleOut,
+    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer, OptModuleOpts, OptModuleOut,
     OptRecordAbiOpts, OptRecordMade,
     choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     can_use_internal_fast_a64, compile_module_a64, compile_module_a64_with_profiles, emit_opt_record_for_machine,
     emit_opt_record_for_machine_with_abi, emit_opt_record_measured, emit_opt_record_measured_routed,
-    emit_opt_record_routed, emit_opt_record_with_profile,
+    emit_opt_record_routed, emit_opt_record_with_profile, emit_sota_sfi_a64,
 };
 pub use tier::Reference;
 pub use asm::AsmToken;

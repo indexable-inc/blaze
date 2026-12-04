@@ -197,6 +197,93 @@ pub enum CallMode {
     DirectBl,
 }
 
+/// Opt-in configuration for Lean-4-verified AArch64 Software Fault Isolation (SFI) + Spectre +
+/// fuel emission in `crates/blaze-emit/src/opt/` (`None` by default so normal non-SFI emission
+/// is 100% untouched).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SfiEmitConfig {
+    /// Hardware Spectre hardening policy (`Off`, `Slh`, `Strict`).
+    pub policy: blaze_lir::tenant_cert::SpectrePolicy,
+    /// Pinned read-only hostcall jump-table base register (default: `x23`).
+    pub hostcall_reg: u8,
+    /// Pinned tenant slice base address register aligned to `2^k` (default: `x26`).
+    pub slice_base_reg: u8,
+    /// Pinned tenant slice mask register `2^k - 1` (default: `x25`).
+    pub slice_mask_reg: u8,
+    /// Pinned tenant slice byte length register for SLH bounds checks (default: `x24`).
+    pub slice_len_reg: u8,
+    /// Pinned deterministic fuel counter register (default: `x27`).
+    pub fuel_reg: u8,
+}
+
+impl SfiEmitConfig {
+    /// Standard Lean-4-verified AArch64 SFI register ABI (`x23` hostcall table, `x24` slice len,
+    /// `x25` slice mask, `x26` slice base, `x27` fuel counter).
+    pub const fn new(policy: blaze_lir::tenant_cert::SpectrePolicy) -> Self {
+        Self {
+            policy,
+            hostcall_reg: 23,
+            slice_base_reg: 26,
+            slice_mask_reg: 25,
+            slice_len_reg: 24,
+            fuel_reg: 27,
+        }
+    }
+
+    /// Standard SLH SFI configuration (`BTI c` + `SB` entry + `CSEL`/`CSDB` hardening).
+    pub const fn slh() -> Self {
+        Self::new(blaze_lir::tenant_cert::SpectrePolicy::Slh)
+    }
+
+    /// Standard Strict SFI configuration (`BTI c` + `MSR SSBS, #0` + `SB` entry, `CSEL`/`CSDB`
+    /// hardening, `MSR SSBS, #1` + `SB` exit).
+    pub const fn strict() -> Self {
+        Self::new(blaze_lir::tenant_cert::SpectrePolicy::Strict)
+    }
+
+    /// Bitmask of pinned GPRs (`x23..=x27` under default ABI) excluded from general allocation.
+    #[inline]
+    pub const fn reserved_gpr_mask(self) -> u32 {
+        (1u32 << (self.hostcall_reg & 31))
+            | (1u32 << (self.slice_base_reg & 31))
+            | (1u32 << (self.slice_mask_reg & 31))
+            | (1u32 << (self.slice_len_reg & 31))
+            | (1u32 << (self.fuel_reg & 31))
+    }
+}
+
+/// Emits one verified LIR function through `opt::misel` in Lean-4-verified AArch64 SFI mode:
+/// reserves `sfi.hostcall_reg..sfi.fuel_reg`, emits entry/exit Spectre barriers, SFI-masked
+/// (and SLH `CSEL`/`CSDB`-hardened) memory accesses, verified `x23` hostcall trampolines, and
+/// `x27` fuel-metered backward branches.
+pub fn emit_sota_sfi_a64<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    sfi: SfiEmitConfig,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, CallClobbers, misel::MIseStats), TierError> {
+    if machine.arch != Arch::Arm64 {
+        return Err(TierError::Machine { tier: TierName::Optimizer, machine });
+    }
+    misel::emit_mfunc_ssa_a64(
+        func,
+        names,
+        misel::MIseOpts {
+            machine,
+            call_mode: CallMode::GotSlot,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: &[],
+            internal_fast: false,
+            internal_fast_calls: &[],
+            fast_mode: true,
+            sfi: Some(sfi),
+        },
+        alloc,
+    )
+}
+
 /// The Non-LLVM AArch64 Optimizing Tier (`TierName::Optimizer`). A function outside its
 /// selector's subset is refused by name ([`TierError`]); no other tier is tried.
 pub struct Optimizer {
@@ -1347,6 +1434,7 @@ pub fn can_use_internal_fast_a64(
             internal_fast: role == InternalFastRole::Callee,
             internal_fast_calls: &[],
             fast_mode: false,
+            sfi: None,
         },
     )
     .is_ok()
@@ -1762,6 +1850,7 @@ fn try_emit_opt_a64_core<'a>(
         internal_fast: opts.internal_fast,
         internal_fast_calls: misel_fast_calls.as_slice(),
         fast_mode: backend_fast_mode,
+        sfi: None,
     };
     // The one selector, chosen before any runs (rule 78); none covering the function is the
     // record path's stated route to the Reference record form, not a failure caught.

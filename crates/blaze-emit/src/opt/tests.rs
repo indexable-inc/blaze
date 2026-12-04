@@ -2962,6 +2962,7 @@ block4 normal:
                 internal_fast: false,
                 internal_fast_calls: &[],
                 fast_mode: true,
+                sfi: None,
             },
             alloc,
         )
@@ -2988,6 +2989,7 @@ block4 normal:
                 internal_fast: false,
                 internal_fast_calls: &[],
                 fast_mode: false,
+                sfi: None,
             },
             alloc,
         )
@@ -3119,6 +3121,7 @@ block4 normal:
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: false,
+                    sfi: None,
                 },
                 alloc,
             )
@@ -3138,6 +3141,7 @@ block4 normal:
                     internal_fast: false,
                     internal_fast_calls: &[],
                     fast_mode: true,
+                    sfi: None,
                 },
                 alloc,
             )
