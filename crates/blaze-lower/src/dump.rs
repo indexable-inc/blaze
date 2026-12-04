@@ -596,8 +596,11 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
             Err(b) => node(p, work, "array", &[W::Ty(elem), W::Bad(b)]),
         },
         TypeRef::Slice(inner) => node(p, work, "slice", &[W::Ty(inner)]),
-        TypeRef::FnPtr { params, ret, unsafety, variadic, .. } => {
+        TypeRef::FnPtr { params, ret, unsafety, variadic, pure, effects, .. } => {
             p.open("fn")?;
+            if pure {
+                p.atom("pure")?;
+            }
             if unsafety {
                 p.atom("unsafe")?;
             }
@@ -605,6 +608,9 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
                 p.atom("...")?;
             }
             work.push(W::Close);
+            if let Some(eff) = effects {
+                work.push(W::Row(eff));
+            }
             if let Some(r) = ret {
                 work.push(W::Close);
                 work.push(W::Ty(r));
@@ -631,6 +637,7 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
         TypeRef::Record(fields) => node(p, work, "record_type", &[W::Rows(fields)]),
         TypeRef::Union(members) => node(p, work, "union_type", &[W::Types(members)]),
         TypeRef::InRegion { ty, region } => node(p, work, "in_region", &[W::Ty(ty), W::Name(region)]),
+        TypeRef::Refined { base, pred } => node(p, work, "refined", &[W::Ty(base), W::Row(pred)]),
         TypeRef::Error => p.atom("(error)"),
     }
 }
@@ -717,6 +724,9 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
                     SelfKind::Ref(Mutbl::Not) => p.atom("&self")?,
                     SelfKind::Ref(Mutbl::Mut) => p.atom("&mut-self")?,
                     SelfKind::Typed => p.atom("self:")?,
+                }
+                if x.flags.is_comptime() {
+                    p.atom("comptime")?;
                 }
                 if x.variadic {
                     p.atom("...")?;
@@ -994,6 +1004,55 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
                 ViewFieldKind::Mut => node(p, work, "mut", &[W::Name(vf.name)]),
                 ViewFieldKind::Exclude => node(p, work, "-", &[W::Name(vf.name)]),
             },
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_EFFECT_ROW => match EffectRowRef::decode(n) {
+            Ok(er) => {
+                p.open(if er.is_var { "effects!" } else { "effects" })?;
+                work.push(W::Close);
+                work.push(W::Rows(er.entries));
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_EFFECT_ENTRY => match EffectEntry::decode(n) {
+            Ok(ee) => match ee.kind {
+                EffectEntryKind::Concrete => {
+                    work.push(W::Name(ee.name));
+                    Ok(())
+                }
+                EffectEntryKind::RowVar => node(p, work, "..", &[W::Name(ee.name)]),
+            },
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_REFINEMENT_PRED => match p.v.refinement_pred(r) {
+            Ok(rp) => node(p, work, "where", &[W::Src(rp.pred)]),
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_MACHINE_ITEM => match MachineItem::decode(n) {
+            Ok(mi) => {
+                p.open("machine")?;
+                work.push(W::Close);
+                work.push(W::Rows(mi.states));
+                if let Some(name) = mi.name {
+                    work.push(W::Name(name));
+                }
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_MACHINE_STATE => match MachineState::decode(n) {
+            Ok(ms) => {
+                p.open(if ms.is_terminal { "state-terminal" } else { "state" })?;
+                work.push(W::Close);
+                work.push(W::Rows(ms.transitions));
+                work.push(W::Name(ms.name));
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_MACHINE_TRANSITION => match MachineTransition::decode(n) {
+            Ok(mt) => node(p, work, "on", &[W::Name(mt.event), W::S("=>"), W::Name(mt.target)]),
             Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
         },
         tag => p.atom_fmt(format_args!("<row tag {tag}>")),

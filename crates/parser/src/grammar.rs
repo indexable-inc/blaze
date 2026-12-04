@@ -346,7 +346,7 @@ fn opt_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if p.at(T![->]) {
         let m = p.start();
         p.bump(T![->]);
-        types::type_no_bounds(p);
+        p.with_ret_type(types::type_no_bounds);
         m.complete(p, RET_TYPE);
         true
     } else {
@@ -392,6 +392,16 @@ fn err_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
         p.error(message);
     } else {
         p.err_and_bump(message);
+    }
+}
+
+fn name_ref<S: Sink>(p: &mut Parser<'_, S>) {
+    if p.at(IDENT) {
+        let m = p.start();
+        p.bump(IDENT);
+        m.complete(p, NAME_REF);
+    } else {
+        err_name(p, "expected identifier");
     }
 }
 

@@ -442,7 +442,7 @@ enum Written {
 
 fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, mut t: lf::TypeId) -> Option<Written> {
     for _ in 0..16 {
-        if let Ok(lf::TypeRef::InRegion { ty: inner, .. }) = v.ty(t) {
+        if let Ok(lf::TypeRef::InRegion { ty: inner, .. } | lf::TypeRef::Refined { base: inner, .. }) = v.ty(t) {
             t = inner;
         } else {
             break;

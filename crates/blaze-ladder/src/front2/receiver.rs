@@ -148,7 +148,7 @@ pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, poi
     for _ in 0..PIN_DEPTH {
         let p = match v.ty(t)? {
             lf::TypeRef::Path(p) => p,
-            lf::TypeRef::InRegion { ty: inner, .. } => {
+            lf::TypeRef::InRegion { ty: inner, .. } | lf::TypeRef::Refined { base: inner, .. } => {
                 t = inner;
                 continue;
             }

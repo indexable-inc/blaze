@@ -1,6 +1,7 @@
 mod comptime;
 mod compute;
 mod do_expr;
+mod lang_2040;
 mod lex_once;
 mod nightly_items;
 mod outline_lex;
