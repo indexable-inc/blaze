@@ -641,6 +641,95 @@ pub(crate) fn collect_idents<'id, A: Allocator>(
 // Snippet classification
 // ---------------------------------------------------------------------------
 
+/// Split a multi-statement or multi-item REPL input into top-level executable units at
+/// delimiter-depth 0 (after `;` and after item-closing `}`), while keeping control-flow blocks
+/// (`if`/`else`, `match`, `loop`) and meta-commands (`:...`) intact.
+pub fn split_snippet_units<'id, A: Allocator>(
+    raw: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> UnmanagedVec<'id, UnmanagedString<'id>> {
+    let mut out = UnmanagedVec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    if trimmed.starts_with(':') && !trimmed.starts_with("::") {
+        out.push(alloc, UnmanagedString::from_str_in(alloc, trimmed));
+        return out;
+    }
+
+    let toks = tokenize(trimmed, alloc);
+    if toks.is_empty() {
+        toks.free(alloc);
+        return out;
+    }
+
+    let mut depth = 0usize;
+    let mut unit_start_byte = 0usize;
+    let mut unit_start_tok = 0usize;
+
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok.kind {
+            TokKind::OpenDelim => depth += 1,
+            TokKind::CloseDelim => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && tok.text == "}" && unit_starts_with_item(&toks.as_slice()[unit_start_tok..=idx]) {
+                    let next_is_semi = toks.get(idx + 1).is_some_and(|t| t.text == ";");
+                    if !next_is_semi {
+                        let end_byte = tok.start + tok.text.len();
+                        let piece = trimmed[unit_start_byte..end_byte].trim();
+                        if !piece.is_empty() {
+                            out.push(alloc, UnmanagedString::from_str_in(alloc, piece));
+                        }
+                        unit_start_byte = end_byte;
+                        unit_start_tok = idx + 1;
+                    }
+                }
+            }
+            TokKind::Punct if depth == 0 && tok.text == ";" => {
+                let end_byte = tok.start + tok.text.len();
+                let piece = trimmed[unit_start_byte..end_byte].trim();
+                if !piece.is_empty() {
+                    out.push(alloc, UnmanagedString::from_str_in(alloc, piece));
+                }
+                unit_start_byte = end_byte;
+                unit_start_tok = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if unit_start_byte < trimmed.len() {
+        let tail = trimmed[unit_start_byte..].trim();
+        if !tail.is_empty() {
+            let tail_toks = tokenize(tail, alloc);
+            let non_empty = !tail_toks.is_empty();
+            tail_toks.free(alloc);
+            if non_empty {
+                out.push(alloc, UnmanagedString::from_str_in(alloc, tail));
+            }
+        }
+    }
+
+    toks.free(alloc);
+    out
+}
+
+fn unit_starts_with_item(unit_toks: &[Tok<'_>]) -> bool {
+    let start = skip_leading_attrs(unit_toks);
+    if start >= unit_toks.len() {
+        return false;
+    }
+    let idx = skip_item_qualifiers(unit_toks, start);
+    if idx >= unit_toks.len() || unit_toks[idx].kind != TokKind::Ident {
+        return false;
+    }
+    matches!(
+        unit_toks[idx].text,
+        "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "macro_rules"
+    )
+}
+
 /// Classify a raw REPL snippet into a meta-command, top-level item, persistent `let` binding,
 /// single-shot expression, or statement block.
 pub fn classify_snippet<'id, A: Allocator>(
@@ -1032,6 +1121,58 @@ fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &
         {
             return head;
         }
+    }
+
+    // Pure numeric arithmetic expression (e.g., `40 + 2`, `-10 * 3`, `1.5 + 2.0`).
+    let mut saw_num = false;
+    let mut saw_float = false;
+    let mut explicit_suf: Option<&'a str> = None;
+    let mut all_arith = true;
+    for tok in toks {
+        match tok.kind {
+            TokKind::Literal => {
+                if tok.text.starts_with('"')
+                    || tok.text.starts_with('\'')
+                    || tok.text.starts_with("r\"")
+                    || tok.text.starts_with("r#")
+                    || tok.text.starts_with("b\"")
+                    || tok.text.starts_with("b'")
+                {
+                    all_arith = false;
+                    break;
+                }
+                saw_num = true;
+                if tok.text.contains('.') {
+                    saw_float = true;
+                }
+                for suf in [
+                    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
+                    "isize", "f32", "f64",
+                ] {
+                    if tok.text.ends_with(suf) {
+                        explicit_suf = Some(suf);
+                        break;
+                    }
+                }
+            }
+            TokKind::OpenDelim if tok.text == "(" => {}
+            TokKind::CloseDelim if tok.text == ")" => {}
+            TokKind::Punct
+                if matches!(
+                    tok.text,
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+                ) => {}
+            _ => {
+                all_arith = false;
+                break;
+            }
+        }
+    }
+    if all_arith && saw_num {
+        if let Some(suf) = explicit_suf {
+            return suf;
+        }
+        return if saw_float { "f64" } else { "i64" };
     }
 
     "_"

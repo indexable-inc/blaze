@@ -18,10 +18,39 @@ use blaze_own::{
 
 use crate::{
     DropFnAddr, EvalDiagnostic, EvalResponse, EvictReason, ItemKind, MetaCommand, RenderOpts,
-    ReplDefKey, ReplEdition, ReplError, ReplSession, ReplStateTable, SlotAddr, Snippet, StateError,
-    VarAccess, classify_snippet, compute_type_layout_hash, decode_eval_response_json,
-    encode_eval_response_json,
+    ReplDefKey, ReplEdition, ReplError, ReplSession, ReplStateTable, SlotAddr, Snippet,
+    StagedCell, StateError, VarAccess, classify_snippet, compute_type_layout_hash,
+    decode_eval_response_json, encode_eval_response_json, infer_rhs_type_hint,
+    render_session_main_rs, split_repl_output, split_snippet_units,
 };
+
+fn stage_ok<'id, A: core::alloc::Allocator>(
+    session: &ReplSession<'id>,
+    snippet: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> StagedCell<'id> {
+    match session.stage(snippet, RenderOpts::default(), alloc) {
+        Ok(staged) => staged,
+        Err(err) => {
+            err.free(alloc);
+            panic!("expected stage Ok for `{snippet}`");
+        }
+    }
+}
+
+fn stage_err<'id, A: core::alloc::Allocator>(
+    session: &ReplSession<'id>,
+    snippet: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> ReplError<'id> {
+    match session.stage(snippet, RenderOpts::default(), alloc) {
+        Ok(staged) => {
+            staged.free(alloc);
+            panic!("expected stage Err for `{snippet}`");
+        }
+        Err(err) => err,
+    }
+}
 
 #[test]
 fn zero_stored_allocator_hardware_floor_layouts() {
@@ -41,9 +70,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         });
 
         // Turn 1: define a non-Serialize handle type `CodeDb`.
-        let st1 = session
-            .stage("pub struct CodeDb { pub epochs: u64 }", RenderOpts::default(), &alloc)
-            .expect("stage struct");
+        let st1 = stage_ok(&session, "pub struct CodeDb { pub epochs: u64 }", &alloc);
         assert!(
             matches!(st1.snippet, Snippet::Item { ref key, .. } if key.kind == ItemKind::Struct)
         );
@@ -57,9 +84,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         out1.drop_with(&alloc);
 
         // Turn 2: bind a live `CodeDb` handle in RAM (simulated runtime ptr/drop_fn).
-        let st2 = session
-            .stage("let mut db: CodeDb = CodeDb { epochs: 1 };", RenderOpts::default(), &alloc)
-            .expect("stage binding");
+        let st2 = stage_ok(&session, "let mut db: CodeDb = CodeDb { epochs: 1 };", &alloc);
         let cell2 = st2.rendered.as_ref().unwrap();
         assert_eq!(cell2.defs_rs.as_str(), defs_after_t1.as_str());
         assert!(cell2.cell_rs.as_str().contains("state.store(\"db\""));
@@ -74,9 +99,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         out2.drop_with(&alloc);
 
         // Turn 3: read `db` in a side-effecting expression (must borrow `&CodeDb`).
-        let st3 = session
-            .stage("db.epochs + 10", RenderOpts::default(), &alloc)
-            .expect("stage read expr");
+        let st3 = stage_ok(&session, "db.epochs + 10", &alloc);
         assert_eq!(st3.var_uses.len(), 1);
         assert_eq!(st3.var_uses[0].name.as_str(), "db");
         assert_eq!(st3.var_uses[0].access, VarAccess::Borrow);
@@ -94,9 +117,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         out3.drop_with(&alloc);
 
         // Turn 4: mutate `db` in place (`&mut CodeDb`) — turn 3's expression is NOT re-emitted!
-        let st4 = session
-            .stage("db.epochs += 1;", RenderOpts::default(), &alloc)
-            .expect("stage mut stmt");
+        let st4 = stage_ok(&session, "db.epochs += 1;", &alloc);
         assert_eq!(st4.var_uses.len(), 1);
         assert_eq!(st4.var_uses[0].access, VarAccess::BorrowMut);
         let cell4 = st4.rendered.as_ref().unwrap();
@@ -130,27 +151,21 @@ fn infer_borrow_borrow_mut_and_move_precisely() {
             s.drop_with(&alloc)
         });
 
-        let s1 = session
-            .stage("let cfg: Config = Config::new();", RenderOpts::default(), &alloc)
-            .unwrap();
+        let s1 = stage_ok(&session, "let cfg: Config = Config::new();", &alloc);
         session.commit_with_slot(s1, SlotAddr(0x10), DropFnAddr(0xA1), None, &alloc).drop_with(&alloc);
 
-        let s2 = session
-            .stage("let mut buf: GpuBuf = GpuBuf::alloc(64);", RenderOpts::default(), &alloc)
-            .unwrap();
+        let s2 = stage_ok(&session, "let mut buf: GpuBuf = GpuBuf::alloc(64);", &alloc);
         session.commit_with_slot(s2, SlotAddr(0x20), DropFnAddr(0xA2), None, &alloc).drop_with(&alloc);
 
-        let s3 = session.stage("let mut count: i64 = 0;", RenderOpts::default(), &alloc).unwrap();
+        let s3 = stage_ok(&session, "let mut count: i64 = 0;", &alloc);
         session.commit_with_slot(s3, SlotAddr(0x30), DropFnAddr(0x0), None, &alloc).drop_with(&alloc);
 
         // 1. Macro formatting + comment + string literal + field name must NOT trigger move.
-        let st_read = session
-            .stage(
-                r#"/* drop(buf) */ let s = "buf = 1"; println!("{:?} {}", cfg, count + 1); other.buf"#,
-                RenderOpts::default(),
-                &alloc,
-            )
-            .unwrap();
+        let st_read = stage_ok(
+            &session,
+            r#"/* drop(buf) */ let s = "buf = 1"; println!("{:?} {}", cfg, count + 1); other.buf"#,
+            &alloc,
+        );
         assert_eq!(st_read.var_uses.len(), 2, "buf only appeared in comment/string/.field");
         assert_eq!(st_read.var_uses[0].name.as_str(), "cfg");
         assert_eq!(st_read.var_uses[0].access, VarAccess::Borrow);
@@ -159,25 +174,24 @@ fn infer_borrow_borrow_mut_and_move_precisely() {
         session.rollback(st_read, &alloc);
 
         // 2. Explicit `&mut buf` and mutating method `buf.push(1)` infer `BorrowMut`.
-        let st_mut_ref = session.stage("upload(&mut buf);", RenderOpts::default(), &alloc).unwrap();
+        let st_mut_ref = stage_ok(&session, "upload(&mut buf);", &alloc);
         assert_eq!(st_mut_ref.var_uses.len(), 1);
         assert_eq!(st_mut_ref.var_uses[0].access, VarAccess::BorrowMut);
         session.rollback(st_mut_ref, &alloc);
 
-        let st_mut_method = session.stage("buf.push(42);", RenderOpts::default(), &alloc).unwrap();
+        let st_mut_method = stage_ok(&session, "buf.push(42);", &alloc);
         assert_eq!(st_mut_method.var_uses.len(), 1);
         assert_eq!(st_mut_method.var_uses[0].access, VarAccess::BorrowMut);
         session.rollback(st_mut_method, &alloc);
 
         // 3. Direct read-only method `buf.len()` infers `Borrow`.
-        let st_len = session.stage("buf.len()", RenderOpts::default(), &alloc).unwrap();
+        let st_len = stage_ok(&session, "buf.len()", &alloc);
         assert_eq!(st_len.var_uses.len(), 1);
         assert_eq!(st_len.var_uses[0].access, VarAccess::Borrow);
         session.rollback(st_len, &alloc);
 
         // 4. Combined read + move (`buf.len()` then `drop(buf)`) joins to `Move`.
-        let st_move =
-            session.stage("let n = buf.len(); drop(buf); n", RenderOpts::default(), &alloc).unwrap();
+        let st_move = stage_ok(&session, "let n = buf.len(); drop(buf); n", &alloc);
         assert_eq!(st_move.var_uses.len(), 1);
         assert_eq!(st_move.var_uses[0].name.as_str(), "buf");
         assert_eq!(st_move.var_uses[0].access, VarAccess::Move);
@@ -216,36 +230,38 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
             s.drop_with(&alloc)
         });
 
-        let st = session.stage("struct Point { x: i32, y: i32 }", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "struct Point { x: i32, y: i32 }", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
-        let st = session.stage("struct Wrapper { inner: Point }", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "struct Wrapper { inner: Point }", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
-        let st = session.stage("struct Tag(u32);", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "struct Tag(u32);", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
 
-        let st = session.stage("let p = Point { x: 1, y: 2 };", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "let p = Point { x: 1, y: 2 };", &alloc);
         session.commit_with_slot(st, SlotAddr(0xA001), DropFnAddr(0xF001), None, &alloc).drop_with(&alloc);
-        let st = session
-            .stage("let w: Wrapper = Wrapper { inner: Point { x: 3, y: 4 } };", RenderOpts::default(), &alloc)
-            .unwrap();
+        let st = stage_ok(&session, "let w: Wrapper = Wrapper { inner: Point { x: 3, y: 4 } };", &alloc);
         session.commit_with_slot(st, SlotAddr(0xA002), DropFnAddr(0xF002), None, &alloc).drop_with(&alloc);
-        let st = session.stage("let t: Tag = Tag(7);", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "let t: Tag = Tag(7);", &alloc);
         session.commit_with_slot(st, SlotAddr(0xA003), DropFnAddr(0xF003), None, &alloc).drop_with(&alloc);
 
         let old_point_hash = session.var("p").unwrap().layout_hash;
         let old_tag_hash = session.var("t").unwrap().layout_hash;
 
         // Redefine `Point` with a different layout!
-        let redef = session
-            .stage("struct Point { x: f64, y: f64, z: f64 }", RenderOpts::default(), &alloc)
-            .unwrap();
+        let redef = stage_ok(&session, "struct Point { x: f64, y: f64, z: f64 }", &alloc);
         assert_eq!(redef.stale_var_names.len(), 2);
         assert!(redef.stale_var_names.iter().any(|n| n.as_str() == "p"));
         assert!(redef.stale_var_names.iter().any(|n| n.as_str() == "w"));
 
         // Before commit, old state is still untouched!
         assert_eq!(session.vars().len(), 3);
-        assert!(session.state_table().check_slot("p", old_point_hash, &alloc).is_ok());
+        match session.state_table().check_slot("p", old_point_hash, &alloc) {
+            Ok(_) => {}
+            Err(err) => {
+                err.free(&alloc);
+                panic!("expected check_slot Ok");
+            }
+        }
 
         let out = session.commit(redef, &alloc);
         assert_eq!(out.evicted_slots.len(), 2);
@@ -270,10 +286,10 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
         assert_eq!(session.vars()[0].layout_hash, old_tag_hash);
 
         let wrong_hash = [0xFFu8; 32];
-        let err = session
-            .state_table()
-            .check_slot("t", wrong_hash, &alloc)
-            .expect_err("must reject stale hash");
+        let err = match session.state_table().check_slot("t", wrong_hash, &alloc) {
+            Ok(_) => panic!("must reject stale hash"),
+            Err(err) => err,
+        };
         assert!(matches!(err, StateError::LayoutMismatch { .. }));
         err.drop_with(&alloc);
     });
@@ -289,9 +305,9 @@ fn compile_error_and_panic_rollback_leaves_session_untouched() {
             s.drop_with(&alloc)
         });
 
-        let s1 = session.stage("struct S { a: u64 }", RenderOpts::default(), &alloc).unwrap();
+        let s1 = stage_ok(&session, "struct S { a: u64 }", &alloc);
         session.commit(s1, &alloc).drop_with(&alloc);
-        let s2 = session.stage("let x: S = S { a: 42 };", RenderOpts::default(), &alloc).unwrap();
+        let s2 = stage_ok(&session, "let x: S = S { a: 42 };", &alloc);
         session.commit_with_slot(s2, SlotAddr(0x5555), DropFnAddr(0x6666), None, &alloc).drop_with(&alloc);
 
         let turn_before = session.turn();
@@ -300,20 +316,17 @@ fn compile_error_and_panic_rollback_leaves_session_untouched() {
         let hash_before = session.var("x").unwrap().layout_hash;
 
         // 1. Broken type redefinition → rollback.
-        let bad_redef =
-            session.stage("struct S { a: NonExistentType }", RenderOpts::default(), &alloc).unwrap();
+        let bad_redef = stage_ok(&session, "struct S { a: NonExistentType }", &alloc);
         assert_eq!(bad_redef.stale_var_names.len(), 1);
         session.rollback(bad_redef, &alloc);
 
         // 2. Runtime panic after move → rollback.
-        let panic_move =
-            session.stage("drop(x); panic!(\"boom\");", RenderOpts::default(), &alloc).unwrap();
+        let panic_move = stage_ok(&session, "drop(x); panic!(\"boom\");", &alloc);
         assert_eq!(panic_move.var_uses[0].access, VarAccess::Move);
         session.rollback(panic_move, &alloc);
 
         // 3. Broken rebinding → rollback.
-        let bad_rebind =
-            session.stage("let x: i32 = \"not an int\";", RenderOpts::default(), &alloc).unwrap();
+        let bad_rebind = stage_ok(&session, "let x: i32 = \"not an int\";", &alloc);
         session.rollback(bad_rebind, &alloc);
 
         assert_eq!(session.turn(), turn_before);
@@ -336,18 +349,16 @@ fn item_redefinition_replaces_same_key_and_preserves_distinct_impls() {
             s.drop_with(&alloc)
         });
 
-        let st = session.stage("fn double(x: i64) -> i64 { x * 2 }", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "fn double(x: i64) -> i64 { x * 2 }", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
-        let st = session.stage("fn double(x: i64) -> i64 { x + x }", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "fn double(x: i64) -> i64 { x + x }", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
         assert_eq!(session.items().len(), 1);
         assert!(session.items()[0].src.as_str().contains("x + x"));
 
-        let st = session.stage("impl Foo { fn a(&self) {} }", RenderOpts::default(), &alloc).unwrap();
+        let st = stage_ok(&session, "impl Foo { fn a(&self) {} }", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
-        let st = session
-            .stage("impl Clone for Foo { fn clone(&self) -> Self { *self } }", RenderOpts::default(), &alloc)
-            .unwrap();
+        let st = stage_ok(&session, "impl Clone for Foo { fn clone(&self) -> Self { *self } }", &alloc);
         session.commit(st, &alloc).drop_with(&alloc);
         assert_eq!(session.items().len(), 3);
     });
@@ -364,28 +375,32 @@ fn meta_commands_and_unknown_refusal() {
         });
 
         let s_help = classify_snippet(":help", &alloc);
-        assert_eq!(s_help, Snippet::Meta(MetaCommand::Help));
+        let expected_help = Snippet::Meta(MetaCommand::Help);
+        assert_eq!(s_help, expected_help);
+        expected_help.free(&alloc);
         s_help.drop_with(&alloc);
 
         let s_ed = classify_snippet(":edition 2024", &alloc);
-        assert_eq!(s_ed, Snippet::Meta(MetaCommand::Edition(ReplEdition::Rust2024)));
+        let expected_ed = Snippet::Meta(MetaCommand::Edition(ReplEdition::Rust2024));
+        assert_eq!(s_ed, expected_ed);
+        expected_ed.free(&alloc);
         s_ed.drop_with(&alloc);
 
-        let err1 = session.stage(":edition rust1999", RenderOpts::default(), &alloc).unwrap_err();
+        let err1 = stage_err(&session, ":edition rust1999", &alloc);
         assert!(matches!(err1, ReplError::UnknownMetaCommand(_)));
         err1.drop_with(&alloc);
 
-        let err2 = session.stage(":bogus", RenderOpts::default(), &alloc).unwrap_err();
+        let err2 = stage_err(&session, ":bogus", &alloc);
         assert!(matches!(err2, ReplError::UnknownMetaCommand(_)));
         err2.drop_with(&alloc);
 
-        let ed = session.stage(":edition 2024", RenderOpts::default(), &alloc).unwrap();
+        let ed = stage_ok(&session, ":edition 2024", &alloc);
         session.commit(ed, &alloc).drop_with(&alloc);
         assert_eq!(session.edition(), ReplEdition::Rust2024);
 
-        let bind = session.stage("let a: i64 = 1;", RenderOpts::default(), &alloc).unwrap();
+        let bind = stage_ok(&session, "let a: i64 = 1;", &alloc);
         session.commit_with_slot(bind, SlotAddr(0x11), DropFnAddr(0x22), None, &alloc).drop_with(&alloc);
-        let reset = session.stage(":reset", RenderOpts::default(), &alloc).unwrap();
+        let reset = stage_ok(&session, ":reset", &alloc);
         let out = session.commit(reset, &alloc);
         assert_eq!(out.turn, 0);
         assert_eq!(out.evicted_slots.len(), 1);
@@ -432,7 +447,10 @@ fn eval_response_json_round_trip_and_strict_refusal() {
             s.drop_with(&alloc)
         });
         let back = LinearGuard::new(
-            decode_eval_response_json(json.as_str(), &alloc).expect("round-trip err EvalResponse"),
+            match decode_eval_response_json(json.as_str(), &alloc) {
+                Ok(v) => v,
+                Err(err) => panic!("round-trip err EvalResponse: {err}"),
+            },
             |r| r.drop_with(&alloc),
         );
         assert_eq!(*back, *err_resp);
@@ -455,13 +473,22 @@ fn eval_response_json_round_trip_and_strict_refusal() {
             r#"{"diagnostics":[],"ok":true,"stderr":"","stdout":"hello\n","turn":5,"value":"42","wall_ms":3}"#
         );
         let ok_back = LinearGuard::new(
-            decode_eval_response_json(ok_json.as_str(), &alloc).expect("round-trip ok"),
+            match decode_eval_response_json(ok_json.as_str(), &alloc) {
+                Ok(v) => v,
+                Err(err) => panic!("round-trip ok: {err}"),
+            },
             |r| r.drop_with(&alloc),
         );
         assert_eq!(*ok_back, *ok_resp);
 
         let bad = r#"{"diagnostics":[],"extra":1,"ok":true,"stderr":"","stdout":"","turn":1,"wall_ms":0}"#;
-        assert!(decode_eval_response_json(bad, &alloc).is_err());
+        match decode_eval_response_json(bad, &alloc) {
+            Ok(v) => {
+                v.free(&alloc);
+                panic!("expected decode_eval_response_json Err");
+            }
+            Err(_) => {}
+        }
     });
     counting.assert_empty();
 }
@@ -550,7 +577,7 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
                 _ => snippet.push_str(&alloc, ":reset"),
             };
 
-            let staged = session.stage(snippet.as_str(), RenderOpts::default(), &alloc).expect("valid stage");
+            let staged = stage_ok(&session, snippet.as_str(), &alloc);
             snippet.free(&alloc);
 
             let simulate_failure = op != 6 && rng.range(4) == 0;
@@ -598,6 +625,62 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
                 );
             }
         }
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn split_snippet_units_and_session_main_helpers() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+
+        let u1 = split_snippet_units("let x: i64 = 40 + 2;\nx", &alloc);
+        assert_eq!(u1.len(), 2);
+        assert_eq!(u1[0].as_str(), "let x: i64 = 40 + 2;");
+        assert_eq!(u1[1].as_str(), "x");
+        u1.free_elements_with(&alloc);
+
+        let u2 = split_snippet_units(
+            "pub struct Pair { pub a: i64 }\nlet p = Pair { a: 7 };\nif p.a > 0 { p.a } else { 0 }",
+            &alloc,
+        );
+        assert_eq!(u2.len(), 3);
+        assert_eq!(u2[0].as_str(), "pub struct Pair { pub a: i64 }");
+        assert_eq!(u2[1].as_str(), "let p = Pair { a: 7 };");
+        assert_eq!(u2[2].as_str(), "if p.a > 0 { p.a } else { 0 }");
+        u2.free_elements_with(&alloc);
+
+        let u_meta = split_snippet_units("  :reset  ", &alloc);
+        assert_eq!(u_meta.len(), 1);
+        assert_eq!(u_meta[0].as_str(), ":reset");
+        u_meta.free_elements_with(&alloc);
+
+        let hint_int = infer_rhs_type_hint("40 + 2", &[], &alloc);
+        assert_eq!(hint_int.as_str(), "i64");
+        hint_int.free(&alloc);
+
+        let hint_float = infer_rhs_type_hint("1.5 * 2.0", &[], &alloc);
+        assert_eq!(hint_float.as_str(), "f64");
+        hint_float.free(&alloc);
+
+        let main_rs = render_session_main_rs(&[1], &[2, 3], "<<TURN>>", "<<VAL>>", &alloc);
+        assert!(main_rs.as_str().contains("mod cell_1;"));
+        assert!(main_rs.as_str().contains("mod cell_2;"));
+        assert!(main_rs.as_str().contains("mod cell_3;"));
+        assert!(main_rs.as_str().contains("cell_1::cell_1(&mut state)"));
+        assert!(main_rs.as_str().contains("print!(\"<<TURN>>\")"));
+        assert!(main_rs.as_str().contains("print!(\"<<VAL>>{val}\")"));
+        main_rs.free(&alloc);
+
+        assert_eq!(
+            split_repl_output("old noise<<TURN>>hello\n<<VAL>>84", "<<TURN>>", "<<VAL>>"),
+            ("hello\n", Some("84"))
+        );
+        assert_eq!(
+            split_repl_output("<<TURN>>just stdout", "<<TURN>>", "<<VAL>>"),
+            ("just stdout", None)
+        );
     });
     counting.assert_empty();
 }
