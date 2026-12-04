@@ -11,7 +11,8 @@ use crate::error::{ErrorMsg, SiliconError};
 #[cfg(target_os = "macos")]
 use crate::objc::{
     self, AutoreleasePool, Id, MtlSize, cls, copy_ns_string, error_description, msg0, msg1, msg2,
-    msg3, ns_string_from_str, release, sel,
+    msg3, msg4, ns_array_of_one, ns_file_url_from_path, ns_string_from_str, posix_file_size,
+    posix_path_exists, release, sel,
 };
 
 /// `MTLResourceStorageModeShared` (`0 << 4`).
@@ -41,6 +42,39 @@ pub struct MetalDeviceInfo {
 pub struct MetalDispatchTiming {
     pub gpu_elapsed_ns: u64,
     pub host_elapsed_ns: u64,
+}
+
+/// Cache lookup outcome, total pipeline load/compile time, and serialized AGX binary archive
+/// size for [`MetalDevice::compile_msl_cached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalPipelineCacheStats {
+    pub cache_hit: bool,
+    pub compile_elapsed_ns: u64,
+    pub archive_bytes: usize,
+}
+
+/// RAII guard for a (+1) retained Objective-C object so early error returns never leak.
+#[cfg(target_os = "macos")]
+struct OwnedId(Id);
+
+#[cfg(target_os = "macos")]
+impl OwnedId {
+    #[inline]
+    fn into_raw(mut self) -> Id {
+        let raw = self.0;
+        self.0 = core::ptr::null_mut();
+        raw
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for OwnedId {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `OwnedId` exclusively owns a (+1) retained Objective-C object.
+            unsafe { release(self.0) };
+        }
+    }
 }
 
 /// Owning handle to the system default Metal GPU device and its command queue.
@@ -215,6 +249,66 @@ impl MetalDevice {
         )))
     }
 
+    #[cfg(target_os = "macos")]
+    fn compile_library_and_function(
+        &self,
+        msl_source: &str,
+        entry_name: &str,
+    ) -> Result<(OwnedId, OwnedId), SiliconError> {
+        let src_ns = ns_string_from_str(msl_source);
+        if src_ns.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "failed to create NSString for MSL source",
+            )));
+        }
+
+        let opts_cls = cls(c"MTLCompileOptions");
+        let opts = if opts_cls.is_null() {
+            OwnedId(core::ptr::null_mut())
+        } else {
+            // SAFETY: `MTLCompileOptions` responds to `+new` returning an owned (+1) instance.
+            OwnedId(unsafe { msg0(opts_cls, sel(c"new")) })
+        };
+
+        let mut err_obj: Id = core::ptr::null_mut();
+        // SAFETY: `self.device` is a valid `id<MTLDevice>`; `src_ns`, `opts.0`, and `&raw mut err_obj`
+        // match `-newLibraryWithSource:options:error:` returning owned (+1) `id<MTLLibrary>` or null.
+        let library_raw: Id = unsafe {
+            msg3(
+                self.device,
+                sel(c"newLibraryWithSource:options:error:"),
+                src_ns,
+                opts.0,
+                &raw mut err_obj,
+            )
+        };
+        drop(opts);
+        if library_raw.is_null() {
+            // SAFETY: `err_obj` is either null or an autoreleased `NSError*` set by Metal.
+            let msg = unsafe { error_description(err_obj, "MSL library compilation failed") };
+            return Err(SiliconError::MetalCompileFailed(msg));
+        }
+        let library = OwnedId(library_raw);
+
+        let entry_ns = ns_string_from_str(entry_name);
+        if entry_ns.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "failed to create NSString for entry function name",
+            )));
+        }
+
+        // SAFETY: `library.0` is a valid `id<MTLLibrary>`; `-newFunctionWithName:` returns an owned
+        // (+1) `id<MTLFunction>` or null.
+        let function_raw: Id = unsafe { msg1(library.0, sel(c"newFunctionWithName:"), entry_ns) };
+        if function_raw.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_fmt(format_args!(
+                "MSL entry function '{entry_name}' not found in compiled library"
+            ))));
+        }
+        let function = OwnedId(function_raw);
+        Ok((library, function))
+    }
+
     /// Compiles Metal Shading Language (`msl_source`) and builds a compute pipeline for `entry_name`.
     #[cfg(target_os = "macos")]
     pub fn compile_msl(
@@ -228,95 +322,36 @@ impl MetalDevice {
             )));
         }
         let _pool = AutoreleasePool::new();
-
-        let src_ns = ns_string_from_str(msl_source);
-        if src_ns.is_null() {
-            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
-                "failed to create NSString for MSL source",
-            )));
-        }
-
-        let opts_cls = cls(c"MTLCompileOptions");
-        let opts: Id = if opts_cls.is_null() {
-            core::ptr::null_mut()
-        } else {
-            // SAFETY: `MTLCompileOptions` responds to `+new` returning an owned (+1) instance.
-            unsafe { msg0(opts_cls, sel(c"new")) }
-        };
-
-        let mut err_obj: Id = core::ptr::null_mut();
-        // SAFETY: `self.device` is a valid `id<MTLDevice>`; `src_ns`, `opts`, and `&raw mut err_obj`
-        // match `-newLibraryWithSource:options:error:` returning owned (+1) `id<MTLLibrary>` or null.
-        let library: Id = unsafe {
-            msg3(
-                self.device,
-                sel(c"newLibraryWithSource:options:error:"),
-                src_ns,
-                opts,
-                &raw mut err_obj,
-            )
-        };
-        if !opts.is_null() {
-            // SAFETY: `opts` was allocated by `+[MTLCompileOptions new]` (+1 owned).
-            unsafe { release(opts) };
-        }
-        if library.is_null() {
-            // SAFETY: `err_obj` is either null or an autoreleased `NSError*` set by Metal.
-            let msg = unsafe { error_description(err_obj, "MSL library compilation failed") };
-            return Err(SiliconError::MetalCompileFailed(msg));
-        }
-
-        let entry_ns = ns_string_from_str(entry_name);
-        if entry_ns.is_null() {
-            // SAFETY: `library` is owned (+1).
-            unsafe { release(library) };
-            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
-                "failed to create NSString for entry function name",
-            )));
-        }
-
-        // SAFETY: `library` is a valid `id<MTLLibrary>`; `-newFunctionWithName:` returns an owned
-        // (+1) `id<MTLFunction>` or null.
-        let function: Id = unsafe { msg1(library, sel(c"newFunctionWithName:"), entry_ns) };
-        if function.is_null() {
-            // SAFETY: `library` is owned (+1).
-            unsafe { release(library) };
-            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_fmt(format_args!(
-                "MSL entry function '{entry_name}' not found in compiled library"
-            ))));
-        }
+        let (library, function) = self.compile_library_and_function(msl_source, entry_name)?;
 
         let mut pipe_err: Id = core::ptr::null_mut();
-        // SAFETY: `self.device` and `function` are valid; `-newComputePipelineStateWithFunction:error:`
+        // SAFETY: `self.device` and `function.0` are valid; `-newComputePipelineStateWithFunction:error:`
         // returns an owned (+1) `id<MTLComputePipelineState>` or null.
-        let pipeline: Id = unsafe {
+        let pipeline_raw: Id = unsafe {
             msg2(
                 self.device,
                 sel(c"newComputePipelineStateWithFunction:error:"),
-                function,
+                function.0,
                 &raw mut pipe_err,
             )
         };
-        if pipeline.is_null() {
-            // SAFETY: `function` is owned (+1).
-            unsafe { release(function) };
-            // SAFETY: `library` is owned (+1).
-            unsafe { release(library) };
+        if pipeline_raw.is_null() {
             // SAFETY: `pipe_err` is null or an autoreleased `NSError*`.
             let msg = unsafe { error_description(pipe_err, "compute pipeline creation failed") };
             return Err(SiliconError::MetalCompileFailed(msg));
         }
+        let pipeline = OwnedId(pipeline_raw);
 
-        // SAFETY: `pipeline` is a valid `id<MTLComputePipelineState>`.
+        // SAFETY: `pipeline.0` is a valid `id<MTLComputePipelineState>`.
         let max_total_threads_per_tg: usize =
-            unsafe { msg0(pipeline, sel(c"maxTotalThreadsPerThreadgroup")) };
-        // SAFETY: `pipeline` is a valid `id<MTLComputePipelineState>`.
-        let thread_exec_width: usize = unsafe { msg0(pipeline, sel(c"threadExecutionWidth")) };
+            unsafe { msg0(pipeline.0, sel(c"maxTotalThreadsPerThreadgroup")) };
+        // SAFETY: `pipeline.0` is a valid `id<MTLComputePipelineState>`.
+        let thread_exec_width: usize = unsafe { msg0(pipeline.0, sel(c"threadExecutionWidth")) };
 
         Ok(MetalKernel {
-            library,
-            function,
-            pipeline,
+            library: library.into_raw(),
+            function: function.into_raw(),
+            pipeline: pipeline.into_raw(),
             max_total_threads_per_tg,
             thread_exec_width,
         })
@@ -331,6 +366,226 @@ impl MetalDevice {
     ) -> Result<MetalKernel, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Metal MSL compilation requires macOS",
+        )))
+    }
+
+    /// Compiles or loads a compute pipeline backed by a persistent `MTLBinaryArchive` at
+    /// `archive_path` so warm launches load precompiled Apple AGX machine code directly from disk.
+    #[cfg(target_os = "macos")]
+    pub fn compile_msl_cached(
+        &self,
+        msl_source: &str,
+        entry_name: &str,
+        archive_path: &str,
+    ) -> Result<(MetalKernel, MetalPipelineCacheStats), SiliconError> {
+        if msl_source.is_empty() || entry_name.is_empty() || archive_path.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "compile_msl_cached requires non-empty msl_source, entry_name, and archive_path",
+            )));
+        }
+
+        let start_ns = objc::monotonic_ns();
+        let _pool = AutoreleasePool::new();
+
+        let cache_hit = posix_path_exists(archive_path).map_err(SiliconError::InvalidArgument)?;
+
+        let path_ns = ns_string_from_str(archive_path);
+        if path_ns.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "failed to create NSString for archive_path",
+            )));
+        }
+        // SAFETY: `path_ns` is a valid autoreleased `NSString*` in the active pool.
+        let url = unsafe { ns_file_url_from_path(path_ns) };
+        if url.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "failed to create NSURL for archive_path",
+            )));
+        }
+
+        let archive_desc_cls = cls(c"MTLBinaryArchiveDescriptor");
+        if archive_desc_cls.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "MTLBinaryArchiveDescriptor class unavailable",
+            )));
+        }
+        // SAFETY: `MTLBinaryArchiveDescriptor` responds to `+alloc` returning an uninitialized object.
+        let archive_desc_alloc: Id = unsafe { msg0(archive_desc_cls, sel(c"alloc")) };
+        if archive_desc_alloc.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "MTLBinaryArchiveDescriptor::alloc returned nil",
+            )));
+        }
+        // SAFETY: `archive_desc_alloc` is freshly allocated; `-init` consumes it and returns (+1).
+        let archive_desc_raw: Id = unsafe { msg0(archive_desc_alloc, sel(c"init")) };
+        if archive_desc_raw.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "MTLBinaryArchiveDescriptor::init returned nil",
+            )));
+        }
+        let archive_desc = OwnedId(archive_desc_raw);
+
+        if cache_hit {
+            // SAFETY: `archive_desc.0` is a valid `MTLBinaryArchiveDescriptor*` and `url` is a valid `NSURL*`.
+            unsafe { msg1::<Id, ()>(archive_desc.0, sel(c"setUrl:"), url) };
+        }
+
+        let mut archive_err: Id = core::ptr::null_mut();
+        // SAFETY: `self.device` and `archive_desc.0` are valid; `-newBinaryArchiveWithDescriptor:error:`
+        // returns an owned (+1) `id<MTLBinaryArchive>` or null.
+        let archive_raw: Id = unsafe {
+            msg2(
+                self.device,
+                sel(c"newBinaryArchiveWithDescriptor:error:"),
+                archive_desc.0,
+                &raw mut archive_err,
+            )
+        };
+        drop(archive_desc);
+        if archive_raw.is_null() {
+            // SAFETY: `archive_err` is null or an autoreleased `NSError*`.
+            let msg = unsafe {
+                error_description(
+                    archive_err,
+                    "MTLDevice::newBinaryArchiveWithDescriptor:error: failed",
+                )
+            };
+            return Err(SiliconError::MetalCompileFailed(msg));
+        }
+        let archive = OwnedId(archive_raw);
+
+        let (library, function) = self.compile_library_and_function(msl_source, entry_name)?;
+
+        let pipe_desc_cls = cls(c"MTLComputePipelineDescriptor");
+        if pipe_desc_cls.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "MTLComputePipelineDescriptor class unavailable",
+            )));
+        }
+        // SAFETY: `MTLComputePipelineDescriptor` responds to `+alloc` returning an uninitialized object.
+        let pipe_desc_alloc: Id = unsafe { msg0(pipe_desc_cls, sel(c"alloc")) };
+        if pipe_desc_alloc.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "MTLComputePipelineDescriptor::alloc returned nil",
+            )));
+        }
+        // SAFETY: `pipe_desc_alloc` is freshly allocated; `-init` consumes it and returns (+1).
+        let pipe_desc_raw: Id = unsafe { msg0(pipe_desc_alloc, sel(c"init")) };
+        if pipe_desc_raw.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "MTLComputePipelineDescriptor::init returned nil",
+            )));
+        }
+        let pipe_desc = OwnedId(pipe_desc_raw);
+
+        // SAFETY: `pipe_desc.0` is a valid `MTLComputePipelineDescriptor*` and `function.0` is a valid `id<MTLFunction>`.
+        unsafe { msg1::<Id, ()>(pipe_desc.0, sel(c"setComputeFunction:"), function.0) };
+
+        if !cache_hit {
+            let mut add_err: Id = core::ptr::null_mut();
+            // SAFETY: `archive.0` is a valid `id<MTLBinaryArchive>` and `pipe_desc.0` is a valid
+            // `MTLComputePipelineDescriptor*`; returns `BOOL` (`u8`).
+            let added: u8 = unsafe {
+                msg2(
+                    archive.0,
+                    sel(c"addComputePipelineFunctionsWithDescriptor:error:"),
+                    pipe_desc.0,
+                    &raw mut add_err,
+                )
+            };
+            if added == 0 {
+                // SAFETY: `add_err` is null or an autoreleased `NSError*`.
+                let msg = unsafe {
+                    error_description(
+                        add_err,
+                        "MTLBinaryArchive::addComputePipelineFunctionsWithDescriptor:error: failed",
+                    )
+                };
+                return Err(SiliconError::MetalCompileFailed(msg));
+            }
+
+            let mut ser_err: Id = core::ptr::null_mut();
+            // SAFETY: `archive.0` is a valid `id<MTLBinaryArchive>` and `url` is a valid `NSURL*`;
+            // returns `BOOL` (`u8`).
+            let serialized: u8 =
+                unsafe { msg2(archive.0, sel(c"serializeToURL:error:"), url, &raw mut ser_err) };
+            if serialized == 0 {
+                // SAFETY: `ser_err` is null or an autoreleased `NSError*`.
+                let msg = unsafe {
+                    error_description(ser_err, "MTLBinaryArchive::serializeToURL:error: failed")
+                };
+                return Err(SiliconError::MetalCompileFailed(msg));
+            }
+        }
+
+        // SAFETY: `archive.0` is a valid Objective-C object inside the active autorelease pool.
+        let archives_arr = unsafe { ns_array_of_one(archive.0) };
+        if archives_arr.is_null() {
+            return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                "failed to create NSArray for MTLBinaryArchive",
+            )));
+        }
+        // SAFETY: `pipe_desc.0` is a valid `MTLComputePipelineDescriptor*` and `archives_arr` is a valid `NSArray*`.
+        unsafe { msg1::<Id, ()>(pipe_desc.0, sel(c"setBinaryArchives:"), archives_arr) };
+
+        let mut pipe_err: Id = core::ptr::null_mut();
+        // SAFETY: `self.device` and `pipe_desc.0` are valid; `options=0` (`MTLPipelineOptionNone`),
+        // `reflection=nil`, and `&raw mut pipe_err` match `-newComputePipelineStateWithDescriptor:options:reflection:error:`.
+        let pipeline_raw: Id = unsafe {
+            msg4(
+                self.device,
+                sel(c"newComputePipelineStateWithDescriptor:options:reflection:error:"),
+                pipe_desc.0,
+                0usize,
+                core::ptr::null_mut::<c_void>(),
+                &raw mut pipe_err,
+            )
+        };
+        if pipeline_raw.is_null() {
+            // SAFETY: `pipe_err` is null or an autoreleased `NSError*`.
+            let msg = unsafe {
+                error_description(
+                    pipe_err,
+                    "MTLDevice::newComputePipelineStateWithDescriptor:options:reflection:error: failed",
+                )
+            };
+            return Err(SiliconError::MetalCompileFailed(msg));
+        }
+        let pipeline = OwnedId(pipeline_raw);
+
+        let archive_bytes =
+            posix_file_size(archive_path).map_err(SiliconError::MetalCompileFailed)?;
+
+        // SAFETY: `pipeline.0` is a valid `id<MTLComputePipelineState>`.
+        let max_total_threads_per_tg: usize =
+            unsafe { msg0(pipeline.0, sel(c"maxTotalThreadsPerThreadgroup")) };
+        // SAFETY: `pipeline.0` is a valid `id<MTLComputePipelineState>`.
+        let thread_exec_width: usize = unsafe { msg0(pipeline.0, sel(c"threadExecutionWidth")) };
+
+        drop(pipe_desc);
+        drop(archive);
+
+        let compile_elapsed_ns = objc::monotonic_ns().saturating_sub(start_ns);
+        let kernel = MetalKernel {
+            library: library.into_raw(),
+            function: function.into_raw(),
+            pipeline: pipeline.into_raw(),
+            max_total_threads_per_tg,
+            thread_exec_width,
+        };
+        Ok((kernel, MetalPipelineCacheStats { cache_hit, compile_elapsed_ns, archive_bytes }))
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn compile_msl_cached(
+        &self,
+        _msl_source: &str,
+        _entry_name: &str,
+        _archive_path: &str,
+    ) -> Result<(MetalKernel, MetalPipelineCacheStats), SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal binary archive pipeline caching requires macOS",
         )))
     }
 

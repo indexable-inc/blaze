@@ -41,9 +41,19 @@ pub(crate) struct MachTimebaseInfo {
 pub(crate) const RTLD_NOW_GLOBAL: c_int = 0x2 | 0x8;
 
 /// POSIX `open(2)` flags on macOS (`<sys/fcntl.h>`).
+pub(crate) const O_RDONLY: c_int = 0x0000;
 pub(crate) const O_WRONLY: c_int = 0x0001;
 pub(crate) const O_CREAT: c_int = 0x0200;
 pub(crate) const O_TRUNC: c_int = 0x0400;
+
+/// POSIX `access(2)` mode flag on macOS (`<sys/unistd.h>`).
+pub(crate) const F_OK: c_int = 0;
+
+/// POSIX `lseek(2)` whence flag on macOS (`<sys/unistd.h>`).
+pub(crate) const SEEK_END: c_int = 2;
+
+/// Maximum stack-buffered POSIX path capacity including NUL terminator.
+const POSIX_PATH_CAP: usize = 1024;
 
 /// POSIX `errno` values on macOS (`<sys/errno.h>`).
 pub(crate) const EINTR: c_int = 4;
@@ -93,7 +103,9 @@ unsafe extern "C" {
     pub(crate) fn mach_absolute_time() -> u64;
     pub(crate) fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
     pub(crate) fn mkdir(path: *const c_char, mode: u16) -> c_int;
+    pub(crate) fn access(path: *const c_char, amode: c_int) -> c_int;
     pub(crate) fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    pub(crate) fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
     pub(crate) fn write(fd: c_int, buf: *const c_void, nbyte: usize) -> isize;
     pub(crate) fn close(fd: c_int) -> c_int;
     pub(crate) fn __error() -> *mut c_int;
@@ -382,6 +394,38 @@ pub(crate) unsafe fn array_add_object(arr: Id, obj: Id) {
     unsafe { msg1::<Id, ()>(arr, sel(c"addObject:"), obj) };
 }
 
+/// Creates an autoreleased `NSURL` for a local file path `NSString`.
+///
+/// Must be called within an active [`AutoreleasePool`].
+pub(crate) unsafe fn ns_file_url_from_path(ns_path: Id) -> Id {
+    if ns_path.is_null() {
+        return core::ptr::null_mut();
+    }
+    let url_cls = cls(c"NSURL");
+    if url_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `ns_path` is a valid `NSString*`; `+[NSURL fileURLWithPath:]`
+    // returns an autoreleased `NSURL*` or null.
+    unsafe { msg1(url_cls, sel(c"fileURLWithPath:"), ns_path) }
+}
+
+/// Creates an autoreleased single-element `NSArray` containing `obj`.
+///
+/// Must be called within an active [`AutoreleasePool`].
+pub(crate) unsafe fn ns_array_of_one(obj: Id) -> Id {
+    if obj.is_null() {
+        return core::ptr::null_mut();
+    }
+    let arr_cls = cls(c"NSArray");
+    if arr_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `obj` is a valid Objective-C object; `+[NSArray arrayWithObject:]`
+    // returns an autoreleased single-element `NSArray*` or null.
+    unsafe { msg1(arr_cls, sel(c"arrayWithObject:"), obj) }
+}
+
 /// Copies the UTF-8 contents of an `NSString` into a fixed-capacity [`FixedMsg`].
 pub(crate) unsafe fn copy_ns_string(ns: Id, dst: &mut FixedMsg) {
     if ns.is_null() {
@@ -427,4 +471,57 @@ pub(crate) unsafe fn posix_open_create_trunc(path_nul: *const c_char) -> c_int {
     // SAFETY: `path_nul` is a valid NUL-terminated path; `mode` is promoted to `c_uint` matching
     // POSIX variadic `open(const char*, int, ...)`.
     unsafe { open(path_nul, flags, mode) }
+}
+
+fn copy_path_nul(path: &str, buf: &mut [u8; POSIX_PATH_CAP]) -> Result<*const c_char, ErrorMsg> {
+    if path.is_empty() {
+        return Err(ErrorMsg::from_str_trunc("POSIX path must not be empty"));
+    }
+    if path.len() >= POSIX_PATH_CAP {
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "POSIX path length {} exceeds max {}",
+            path.len(),
+            POSIX_PATH_CAP - 1
+        )));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(ErrorMsg::from_str_trunc("POSIX path contains interior NUL byte"));
+    }
+    buf[..path.len()].copy_from_slice(path.as_bytes());
+    buf[path.len()] = 0;
+    Ok(buf.as_ptr().cast::<c_char>())
+}
+
+/// Checks whether `path` exists on disk via POSIX `access(path, F_OK) == 0`.
+pub(crate) fn posix_path_exists(path: &str) -> Result<bool, ErrorMsg> {
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    let c_path = copy_path_nul(path, &mut buf)?;
+    // SAFETY: `c_path` points to a valid NUL-terminated path inside `buf` for the duration of `access(2)`.
+    let rc = unsafe { access(c_path, F_OK) };
+    Ok(rc == 0)
+}
+
+/// Queries the byte length of `path` on disk via POSIX `open(O_RDONLY)` + `lseek(SEEK_END)` + `close`.
+pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    let c_path = copy_path_nul(path, &mut buf)?;
+    // SAFETY: `c_path` points to a valid NUL-terminated path; `O_RDONLY` takes no variadic mode argument.
+    let fd = unsafe { open(c_path, O_RDONLY) };
+    if fd < 0 {
+        let err = last_errno();
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "open('{path}', O_RDONLY) failed with errno={err}"
+        )));
+    }
+    // SAFETY: `fd` is a valid open file descriptor returned by `open(2)`.
+    let end = unsafe { lseek(fd, 0, SEEK_END) };
+    let seek_err = if end < 0 { last_errno() } else { 0 };
+    // SAFETY: `fd` is a valid open file descriptor exclusively owned by this function.
+    let _ = unsafe { close(fd) };
+    if end < 0 {
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "lseek('{path}', 0, SEEK_END) failed with errno={seek_err}"
+        )));
+    }
+    usize::try_from(end).map_err(|_| ErrorMsg::from_str_trunc("file size overflows usize"))
 }

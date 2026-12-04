@@ -10,10 +10,11 @@ use blaze_own::{AString, AVec, Alloc};
 use crate::{
     ANE_IOSURFACE_ROW_ALIGN, AneEmitError, CirError, ComputeGraph, ComputeNode, ComputeOp,
     DeviceCostModel, ElemOp, MonoidOp, NpuCostModel, NpuIneligibleReason, NpuProof, NumericPolicy,
-    Placement, PlacementGoal, ScalarTy, Shape, check_npu_eligible, choose_placement,
-    choose_placement_3way, compile_end_to_end, emit_cir_mil, emit_cir_msl, emit_cir_wgsl, eval_f32,
-    iosurface_nchw64_for, lower_graph_to_lir, optimize_graph, parse_and_lower_compute,
-    policy_to_lir_contract_mask, synthesize_graph_schedule,
+    Placement, PlacementGoal, PtxEmitOptions, PtxTarget, ScalarTy, Shape, check_npu_eligible,
+    choose_placement, choose_placement_3way, compile_end_to_end, emit_cir_mil, emit_cir_msl,
+    emit_cir_ptx, emit_cir_wgsl, eval_f32, iosurface_nchw64_for, lower_graph_to_lir,
+    msl_dispatch_grid, optimize_graph, parse_and_lower_compute, policy_to_lir_contract_mask,
+    synthesize_graph_schedule,
 };
 
 fn test_alloc() -> Alloc<'static> {
@@ -924,7 +925,7 @@ fn msl_real_silicon_invariants_matmul_flash_attention_and_bijective_swizzle() {
     let alloc = test_alloc();
     let gpu_profile = calibrated_apple_gpu_profile();
 
-    // 1. MatMul (transpose_rhs = false & true): uses tpg_size.x/y, gid.x/y, and <= 8 KiB SRAM.
+    // 1. MatMul (transpose_rhs = false & true): 64x48x32 uses hardware simdgroup_float8x8 32x32 tiles.
     for transpose_rhs in [false, true] {
         let mut mm = ComputeGraph::new(alloc);
         let a = mm.input(0, Shape::d2(64, 48), ScalarTy::F32, NumericPolicy::FLASH_F32);
@@ -937,26 +938,43 @@ fn msl_real_silicon_invariants_matmul_flash_attention_and_bijective_swizzle() {
         let mut msl = AString::new_in(alloc);
         emit_cir_msl(&mm, Some(&sched), "gemm_gpu", &mut msl).expect("MSL matmul emission");
 
+        assert!(msl.contains("#include <metal_simdgroup_matrix>"));
         assert!(msl.contains("const device GemmGpuRoot* root [[buffer(0)]]"));
         assert!(msl.contains("uint3 tpg_size [[threads_per_threadgroup]]"));
-        assert!(msl.contains("uint tpg_x = max(tpg_size.x, 1u);"));
-        assert!(msl.contains("uint tpg_y = max(tpg_size.y, 1u);"));
+        assert!(msl.contains("simdgroup_float8x8 acc00"));
+        assert!(msl.contains("simdgroup_multiply_accumulate(acc00, a0, b0, acc00);"));
         assert!(msl.contains("swizzled_col"));
-        if transpose_rhs {
-            assert!(msl.contains("root->in1[col * 48u + kb + tk]"), "missing transpose_rhs=true indexing:\n{msl}");
-        } else {
-            assert!(msl.contains("root->in1[(kb + tk) * 32u + col]"), "missing transpose_rhs=false indexing:\n{msl}");
-        }
+        let (tgs, tpg) = msl_dispatch_grid(&mm, Some(&sched));
+        assert_eq!(tgs, [1, 2, 1]);
+        assert_eq!(tpg, [128, 1, 1]);
     }
 
-    // 2. FlashAttention with head_dim = 128 caps KV_TILE <= 24 (2 * 24 * 128 * 4 == 24576 B <= 32 KiB).
+    // 1b. Odd-shaped MatMul (20x12x20) uses the general tiled fallback with tpg_size.x/y.
+    {
+        let mut mm_odd = ComputeGraph::new(alloc);
+        let a = mm_odd.input(0, Shape::d2(20, 12), ScalarTy::F32, NumericPolicy::FLASH_F32);
+        let b = mm_odd.input(1, Shape::d2(12, 20), ScalarTy::F32, NumericPolicy::FLASH_F32);
+        let c = mm_odd.matmul(a, b, false, NumericPolicy::FLASH_F32);
+        mm_odd.set_output(c);
+
+        let mut msl_odd = AString::new_in(alloc);
+        emit_cir_msl(&mm_odd, None, "gemm_odd", &mut msl_odd).expect("MSL odd matmul emission");
+        assert!(msl_odd.contains("uint tpg_x = max(tpg_size.x, 1u);"));
+        assert!(msl_odd.contains("uint tpg_y = max(tpg_size.y, 1u);"));
+    }
+
+    // 2. FlashAttention with head_dim = 128 uses register-resident Q + simd_sum cooperative lanes
+    //    and caps KV_TILE <= 16 (2 * 16 * 128 * 4 == 16384 B <= 24576 B <= 32 KiB).
     let mut fa128 = build_attention_graph(128, 128, 0.088_388_35, false, NumericPolicy::FLASH_F32, alloc);
     assert_eq!(optimize_graph(&mut fa128).flash_attention_fused, 1);
     let sched128 = synthesize_graph_schedule(&fa128, &gpu_profile).expect("fa128 GPU schedule");
     let mut msl128 = AString::new_in(alloc);
     emit_cir_msl(&fa128, Some(&sched128), "fa_128", &mut msl128).expect("MSL fa128 emission");
-    assert!(msl128.contains("uint tg_threads = max(tpg_size.x, 1u);"));
-    assert!(msl128.contains("float acc[128];"));
+    assert!(msl128.contains("float q_reg[4];"));
+    assert!(msl128.contains("float dot = simd_sum(partial);"));
+    let (fa_tgs, fa_tpg) = msl_dispatch_grid(&fa128, Some(&sched128));
+    assert_eq!(fa_tgs, [32, 1, 1]);
+    assert_eq!(fa_tpg, [128, 1, 1]);
     // Verify emitted smem_k element count satisfies 2 * smem_elems * 4 <= 24576 (smem_elems <= 3072).
     let msl128_s: &str = &msl128;
     let smem_marker = "threadgroup float smem_k[";
@@ -1001,4 +1019,165 @@ fn msl_real_silicon_invariants_matmul_flash_attention_and_bijective_swizzle() {
             }
         }
     }
+}
+
+/// Test 11 (Direct NVIDIA PTX 8.7): verifies PTX emission for Hopper (`sm_90a`) FlashAttention,
+/// Blackwell (`sm_100a`) MatMul under both `contract_fma = true` (`FLASH_F32`) and strict IEEE
+/// (`NumericPolicy::STRICT`), and `FusedMapReduce` with Aaltonen single-root-pointer ABI,
+/// `cp.async`, warp butterfly `shfl.sync.bfly.b32`, `bar.sync 0`, and `ex2.approx.ftz.f32`.
+#[test]
+fn ptx_87_emission_hopper_and_blackwell_single_root_pointer() {
+    let alloc = test_alloc();
+    let gpu_profile = calibrated_apple_gpu_profile();
+
+    // Target capability queries.
+    assert_eq!(PtxTarget::Sm80Ampere.ptx_version(), "8.4");
+    assert_eq!(PtxTarget::Sm80Ampere.sm_arch(), "sm_80");
+    assert!(!PtxTarget::Sm80Ampere.supports_wgmma());
+    assert!(!PtxTarget::Sm80Ampere.supports_tcgen05());
+
+    assert_eq!(PtxTarget::Sm89Ada.ptx_version(), "8.4");
+    assert_eq!(PtxTarget::Sm89Ada.sm_arch(), "sm_89");
+    assert!(!PtxTarget::Sm89Ada.supports_wgmma());
+    assert!(!PtxTarget::Sm89Ada.supports_tcgen05());
+
+    assert_eq!(PtxTarget::Sm90aHopper.ptx_version(), "8.7");
+    assert_eq!(PtxTarget::Sm90aHopper.sm_arch(), "sm_90a");
+    assert!(PtxTarget::Sm90aHopper.supports_wgmma());
+    assert!(!PtxTarget::Sm90aHopper.supports_tcgen05());
+
+    assert_eq!(PtxTarget::Sm100aBlackwell.ptx_version(), "8.7");
+    assert_eq!(PtxTarget::Sm100aBlackwell.sm_arch(), "sm_100a");
+    assert!(PtxTarget::Sm100aBlackwell.supports_wgmma());
+    assert!(PtxTarget::Sm100aBlackwell.supports_tcgen05());
+
+    assert_eq!(PtxEmitOptions::HOPPER.target, PtxTarget::Sm90aHopper);
+    assert!(PtxEmitOptions::HOPPER.use_tensor_cores);
+    assert_eq!(PtxEmitOptions::BLACKWELL.target, PtxTarget::Sm100aBlackwell);
+    assert!(PtxEmitOptions::BLACKWELL.use_tensor_cores);
+
+    // 1. FusedFlashAttention on NVIDIA Hopper (sm_90a, PTX 8.7).
+    let mut fa = build_attention_graph(
+        16,
+        8,
+        0.353_553_38,
+        true,
+        NumericPolicy::FLASH_F32,
+        alloc,
+    );
+    assert_eq!(optimize_graph(&mut fa).flash_attention_fused, 1);
+    let fa_sched = synthesize_graph_schedule(&fa, &gpu_profile).expect("FA schedule");
+
+    let mut fa_ptx = AString::new_in(alloc);
+    emit_cir_ptx(&fa, Some(&fa_sched), "flash_attn_ptx", PtxEmitOptions::HOPPER, &mut fa_ptx)
+        .expect("Hopper FlashAttention PTX emission must succeed");
+
+    assert!(fa_ptx.contains(".version 8.7"), "missing .version 8.7:\n{fa_ptx}");
+    assert!(fa_ptx.contains(".target sm_90a"), "missing .target sm_90a:\n{fa_ptx}");
+    assert!(fa_ptx.contains(".address_size 64"), "missing .address_size 64:\n{fa_ptx}");
+    assert!(fa_ptx.contains(".param .u64 root_ptr"), "missing Aaltonen root_ptr:\n{fa_ptx}");
+    assert!(fa_ptx.contains("ld.param.u64    %rd_root, [root_ptr];"), "missing root_ptr load:\n{fa_ptx}");
+    assert!(fa_ptx.contains("[%rd_root + 0]"), "missing in0 load:\n{fa_ptx}");
+    assert!(fa_ptx.contains("[%rd_root + 8]"), "missing in1 load:\n{fa_ptx}");
+    assert!(fa_ptx.contains("[%rd_root + 16]"), "missing in2 load:\n{fa_ptx}");
+    assert!(fa_ptx.contains(".shared .align 16 .b8 smem_k["), "missing smem_k:\n{fa_ptx}");
+    assert!(fa_ptx.contains(".shared .align 16 .b8 smem_v["), "missing smem_v:\n{fa_ptx}");
+    assert!(fa_ptx.contains("cp.async.ca.shared.global"), "missing cp.async staging:\n{fa_ptx}");
+    assert!(fa_ptx.contains("shfl.sync.bfly.b32"), "missing warp butterfly shuffle:\n{fa_ptx}");
+    assert!(fa_ptx.contains("bar.sync 0"), "missing bar.sync 0:\n{fa_ptx}");
+    assert!(fa_ptx.contains("ex2.approx.ftz.f32"), "missing fast ex2.approx.ftz.f32:\n{fa_ptx}");
+    assert!(fa_ptx.contains("0f3FB8AA3B"), "missing exact log2(e) hex float literal:\n{fa_ptx}");
+    assert!(fa_ptx.contains("fma.rn.f32"), "missing fma.rn.f32 under FLASH_F32:\n{fa_ptx}");
+    assert!(fa_ptx.contains("wgmma.mma_async.sync.aligned"), "missing Hopper wgmma note:\n{fa_ptx}");
+    assert!(fa_ptx.contains("ret;"), "missing ret;:\n{fa_ptx}");
+
+    // 2a. MatMul on NVIDIA Blackwell (sm_100a, PTX 8.7) with contract_fma = true (FLASH_F32).
+    let mut mm_fast = ComputeGraph::new(alloc);
+    let a = mm_fast.input(0, Shape::d2(64, 48), ScalarTy::F32, NumericPolicy::FLASH_F32);
+    let b = mm_fast.input(1, Shape::d2(48, 32), ScalarTy::F32, NumericPolicy::FLASH_F32);
+    let c = mm_fast.matmul(a, b, false, NumericPolicy::FLASH_F32);
+    mm_fast.set_output(c);
+    let mm_sched = synthesize_graph_schedule(&mm_fast, &gpu_profile).expect("MatMul schedule");
+
+    let mut mm_fast_ptx = AString::new_in(alloc);
+    emit_cir_ptx(
+        &mm_fast,
+        Some(&mm_sched),
+        "matmul_fast_ptx",
+        PtxEmitOptions::BLACKWELL,
+        &mut mm_fast_ptx,
+    )
+    .expect("Blackwell fast MatMul PTX emission must succeed");
+
+    assert!(mm_fast_ptx.contains(".version 8.7"), "missing .version 8.7:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains(".target sm_100a"), "missing .target sm_100a:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains(".address_size 64"), "missing .address_size 64:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains(".param .u64 root_ptr"), "missing root_ptr:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains(".shared .align 16 .b8 smem_a["), "missing smem_a:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains(".shared .align 16 .b8 smem_b["), "missing smem_b:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("cp.async.ca.shared.global"), "missing cp.async:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("cp.async.commit_group;"), "missing cp.async.commit_group:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("cp.async.wait_group 0;"), "missing cp.async.wait_group 0:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("bar.sync 0"), "missing bar.sync 0:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("fma.rn.f32"), "fast MatMul must emit fma.rn.f32:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("tcgen05.mma"), "missing Blackwell tcgen05 note:\n{mm_fast_ptx}");
+    assert!(mm_fast_ptx.contains("ret;"), "missing ret;:\n{mm_fast_ptx}");
+
+    // 2b. MatMul on NVIDIA Blackwell (sm_100a) under strict IEEE-754 (contract_fma = false).
+    let mut mm_strict = ComputeGraph::new(alloc);
+    let sa = mm_strict.input(0, Shape::d2(64, 48), ScalarTy::F32, NumericPolicy::STRICT);
+    let sb = mm_strict.input(1, Shape::d2(48, 32), ScalarTy::F32, NumericPolicy::STRICT);
+    let sc = mm_strict.matmul(sa, sb, false, NumericPolicy::STRICT);
+    mm_strict.set_output(sc);
+
+    let mut mm_strict_ptx = AString::new_in(alloc);
+    emit_cir_ptx(
+        &mm_strict,
+        Some(&mm_sched),
+        "matmul_strict_ptx",
+        PtxEmitOptions::BLACKWELL,
+        &mut mm_strict_ptx,
+    )
+    .expect("Blackwell strict MatMul PTX emission must succeed");
+
+    assert!(mm_strict_ptx.contains(".version 8.7"));
+    assert!(mm_strict_ptx.contains(".target sm_100a"));
+    assert!(mm_strict_ptx.contains(".address_size 64"));
+    assert!(mm_strict_ptx.contains(".param .u64 root_ptr"));
+    assert!(mm_strict_ptx.contains("bar.sync 0"));
+    assert!(
+        !mm_strict_ptx.contains("fma.rn.f32"),
+        "strict IEEE MatMul must NOT contract into fma.rn.f32:\n{mm_strict_ptx}"
+    );
+    assert!(
+        mm_strict_ptx.contains("mul.rn.f32"),
+        "strict IEEE MatMul must emit separate mul.rn.f32:\n{mm_strict_ptx}"
+    );
+    assert!(
+        mm_strict_ptx.contains("add.rn.f32"),
+        "strict IEEE MatMul must emit separate add.rn.f32:\n{mm_strict_ptx}"
+    );
+    assert!(mm_strict_ptx.contains("ret;"));
+
+    // 3. FusedMapReduce on Blackwell (zero intermediate global buffer).
+    let mut mr = ComputeGraph::new(alloc);
+    let x = mr.input(0, Shape::d2(8, 16), ScalarTy::F32, NumericPolicy::STRICT);
+    let scaled = mr.scale(x, 1.375, NumericPolicy::STRICT);
+    let reduced = mr.reduce(scaled, MonoidOp::Add, 1, NumericPolicy::STRICT);
+    mr.set_output(reduced);
+    assert_eq!(optimize_graph(&mut mr).map_reduce_fused, 1);
+
+    let mut mr_ptx = AString::new_in(alloc);
+    emit_cir_ptx(&mr, None, "map_reduce_ptx", PtxEmitOptions::BLACKWELL, &mut mr_ptx)
+        .expect("FusedMapReduce PTX emission must succeed");
+
+    assert!(mr_ptx.contains(".version 8.7"), "missing .version 8.7:\n{mr_ptx}");
+    assert!(mr_ptx.contains(".target sm_100a"), "missing .target sm_100a:\n{mr_ptx}");
+    assert!(mr_ptx.contains(".address_size 64"), "missing .address_size 64:\n{mr_ptx}");
+    assert!(mr_ptx.contains(".param .u64 root_ptr"), "missing root_ptr:\n{mr_ptx}");
+    assert!(mr_ptx.contains("Fused Map-Reduce"), "missing Fused Map-Reduce comment:\n{mr_ptx}");
+    assert!(mr_ptx.contains("mul.rn.f32"), "missing scale mul.rn.f32:\n{mr_ptx}");
+    assert!(mr_ptx.contains("add.rn.f32"), "missing reduce add.rn.f32:\n{mr_ptx}");
+    assert!(mr_ptx.contains("st.global.f32"), "missing st.global.f32:\n{mr_ptx}");
+    assert!(mr_ptx.contains("ret;"), "missing ret;:\n{mr_ptx}");
 }
