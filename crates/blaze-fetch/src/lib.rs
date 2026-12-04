@@ -52,6 +52,7 @@ pub mod machine;
 pub mod pack;
 pub mod peer;
 pub mod plan;
+pub mod stream_exec;
 pub mod submodule;
 pub mod tree;
 pub mod unpack;
