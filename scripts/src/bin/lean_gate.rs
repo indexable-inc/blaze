@@ -659,13 +659,47 @@ fn lake_run(argv: &[String], cwd: &Path) -> (i32, String) {
     (done.status, universal_newlines(done.out()) + &universal_newlines(done.err()))
 }
 
+/// Whether Mathlib's prebuilt `.olean` cache is already populated under
+/// `<analysis>/.lake/packages/mathlib/.lake/build` (e.g. restored from `actions/cache`).
+fn mathlib_cache_present(analysis_dir: &Path) -> bool {
+    const MAX_DEPTH: usize = 5;
+    const MAX_DIRS: usize = 256;
+    let root = analysis_dir.join(".lake/packages/mathlib/.lake/build");
+    let mut stack = vec![(root, 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH || visited >= MAX_DIRS {
+            continue;
+        }
+        visited += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|e| e == "olean") {
+                return true;
+            }
+            if path.is_dir() && depth < MAX_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
 fn build(root: &Path, lake: &Path, package: &str) -> Vec<String> {
     let dir = package_dir(package);
     let cwd = root.join(dir);
     let lake = lake.display().to_string();
     let mut steps = vec![vec![lake.clone(), "build".to_owned()]];
     if package == "analysis" {
-        steps.insert(0, vec![lake.clone(), "exe".to_owned(), "cache".to_owned(), "get".to_owned()]);
+        if mathlib_cache_present(&cwd) {
+            println!("{SCRIPT}: Mathlib .olean cache already populated in {dir}; skipping `lake exe cache get`");
+        } else {
+            steps.insert(0, vec![lake.clone(), "exe".to_owned(), "cache".to_owned(), "get".to_owned()]);
+        }
     }
     for argv in steps {
         let (code, log) = lake_run(&argv, &cwd);
@@ -981,6 +1015,12 @@ fn selftest(p: &Patterns) {
         written == "{\"outcomes\": [{\"name\": \"lean-gate\", \"verdict\": \"fail\", \"detail\": \"lean/A.lean:2: `sorry` \\\"\\u00e9\\\"\"}]}\n",
         &format!("the out file is json.dumps's bytes: {}", repr_str(&written)),
     );
+    let cache_tmp = TempDir::new("lean-gate-cache-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    expect(!mathlib_cache_present(cache_tmp.path()), "empty analysis dir has no Mathlib .olean cache");
+    let olean_dir = cache_tmp.path().join(".lake/packages/mathlib/.lake/build/lib/Mathlib");
+    std::fs::create_dir_all(&olean_dir).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    std::fs::write(olean_dir.join("Init.olean"), b"olean").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    expect(mathlib_cache_present(cache_tmp.path()), "populated Mathlib .olean dir skips lake exe cache get");
     println!("{SCRIPT} selftest: ok");
 }
 
