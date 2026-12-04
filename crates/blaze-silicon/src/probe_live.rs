@@ -63,9 +63,9 @@ const NA_TOTAL_OPS: u64 = 2 * (NA_DIM as u64) * (NA_DIM as u64) * (NA_DIM as u64
 const NA_FP16_TILE_M: usize = 128;
 const NA_FP16_TILE_N: usize = 64;
 const NA_INT8_TILE_M: usize = 64;
-const NA_INT8_TILE_N: usize = 64;
-const NA_FP32_RLX_TILE_M: usize = 128;
-const NA_FP32_RLX_TILE_N: usize = 64;
+const NA_INT8_TILE_N: usize = 128;
+const NA_FP32_RLX_TILE_M: usize = 64;
+const NA_FP32_RLX_TILE_N: usize = 128;
 const NA_THREADS_PER_TG: usize = 128;
 const NA_WARMUP_RUNS: usize = 4;
 const NA_TIMED_RUNS: usize = 8;
@@ -349,7 +349,7 @@ kernel void bench_na_int8(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tgs [[threadgroups_per_grid]]
 ) {
-    constexpr uint GROUP_M = 8u;
+    constexpr uint GROUP_M = 16u;
     uint num_n = tgs.x;
     uint num_m = tgs.y;
     uint linear = tgid.y * num_n + tgid.x;
@@ -362,7 +362,7 @@ kernel void bench_na_int8(
     uint tile_n_idx = in_group / group_size_m;
 
     int row = int(tile_m_idx * 64u);
-    int col = int(tile_n_idx * 64u);
+    int col = int(tile_n_idx * 128u);
 
     auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
         args.a, dextents<int32_t, 2>(int(args.k), int(args.m)));
@@ -373,7 +373,7 @@ kernel void bench_na_int8(
 
     constexpr auto desc = matmul2d_descriptor(
         64,
-        64,
+        128,
         static_cast<int>(dynamic_extent),
         false,
         false,
@@ -382,8 +382,8 @@ kernel void bench_na_int8(
     matmul2d<desc, execution_simdgroups<4>> op;
 
     auto sA = tA.slice<dynamic_extent, 64>(0, row);
-    auto sB = tB.slice<64, dynamic_extent>(col, 0);
-    auto sC = tC.slice<64, 64>(col, row);
+    auto sB = tB.slice<128, dynamic_extent>(col, 0);
+    auto sC = tC.slice<128, 64>(col, row);
     op.run(sA, sB, sC);
 }
 "#;
@@ -421,8 +421,8 @@ kernel void bench_na_fp32_rlx(
     uint tile_m_idx = first_m + (in_group % group_size_m);
     uint tile_n_idx = in_group / group_size_m;
 
-    int row = int(tile_m_idx * 128u);
-    int col = int(tile_n_idx * 64u);
+    int row = int(tile_m_idx * 64u);
+    int col = int(tile_n_idx * 128u);
 
     auto tA = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
         args.a, dextents<int32_t, 2>(int(args.k), int(args.m)));
@@ -432,8 +432,8 @@ kernel void bench_na_fp32_rlx(
         args.c, dextents<int32_t, 2>(int(args.n), int(args.m)));
 
     constexpr auto desc = matmul2d_descriptor(
-        128,
         64,
+        128,
         static_cast<int>(dynamic_extent),
         false,
         false,
@@ -441,9 +441,9 @@ kernel void bench_na_fp32_rlx(
         matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
 
-    auto sA = tA.slice<dynamic_extent, 128>(0, row);
-    auto sB = tB.slice<64, dynamic_extent>(col, 0);
-    auto sC = tC.slice<64, 128>(col, row);
+    auto sA = tA.slice<dynamic_extent, 64>(0, row);
+    auto sB = tB.slice<128, dynamic_extent>(col, 0);
+    auto sC = tC.slice<128, 64>(col, row);
     op.run(sA, sB, sC);
 }
 "#;

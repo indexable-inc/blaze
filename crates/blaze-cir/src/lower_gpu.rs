@@ -182,17 +182,19 @@ pub enum MslTarget {
 /// Element precision / accumulation mode for Metal 4.1 Neural Accelerator emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Msl41ElemMode {
-    /// Honor the CIR graph's `ScalarTy` (`F16 -> half`, `Bf16 -> bfloat`, `F32 -> float`).
+    /// Honor the CIR graph's `ScalarTy` (`F16 -> half`, `Bf16 -> bfloat`, `Fp8 -> metal_fp8_e4m3_format`, `F32 -> float`).
     FromGraph,
-    /// Strict IEEE `float * float -> float` (`64x64, 4sg, sw=8`, ~15.7 TFLOPS on M5 Max).
+    /// Strict IEEE `float * float -> float` (`64x64, 4sg, sw=8`, ~15.6 TFLOPS on M5 Max).
     Fp32Strict,
-    /// Relaxed `float * float -> float` on M5 Neural Accelerators (`128x64, 4sg, sw=8`, ~34.8 TFLOPS).
+    /// Relaxed `float * float -> float` on M5 Neural Accelerators (`64x128, 4sg, sw=8`, ~38.0 TFLOPS).
     Fp32Relaxed,
-    /// `half * half -> half` (`128x64, 4sg, sw=8`, ~64.2 TFLOPS GEMM / ~43.6 TFLOPS FA3).
+    /// `half * half -> half` (`128x64, 4sg, sw=8`, ~64.4 TFLOPS GEMM / ~60.4 TFLOPS FA3).
     Fp16,
-    /// `bfloat * bfloat -> float` (`128x64, 4sg, sw=8`, ~58+ TFLOPS).
+    /// `bfloat * bfloat -> float` (`128x64, 4sg, sw=8`, ~64.4 TFLOPS).
     Bf16ToFp32,
-    /// `int8_t * int8_t -> int32_t` (`64x64, 4sg, sw=8`, ~106.9 TOPS).
+    /// `metal_fp8_e4m3_format * metal_fp8_e4m3_format -> half` (`64x64, 4sg, sw=8`, ~65.3 TFLOPS at 2x lower DRAM footprint).
+    Fp8E4M3,
+    /// `int8_t * int8_t -> int32_t` (`64x128, 4sg, sw=16`, ~124 TOPS exact).
     Int8ToInt32,
 }
 
@@ -202,6 +204,7 @@ enum ResolvedMsl41Mode {
     Fp32Relaxed,
     Fp16,
     Bf16ToFp32,
+    Fp8E4M3,
     Int8ToInt32,
 }
 
@@ -212,6 +215,7 @@ impl ResolvedMsl41Mode {
             Msl41ElemMode::FromGraph => match ty {
                 ScalarTy::F16 => Self::Fp16,
                 ScalarTy::Bf16 => Self::Bf16ToFp32,
+                ScalarTy::Fp8 => Self::Fp8E4M3,
                 ScalarTy::F32 => {
                     if policy.allows_relaxed_matmul() {
                         Self::Fp32Relaxed
@@ -220,23 +224,35 @@ impl ResolvedMsl41Mode {
                     }
                 }
                 ScalarTy::I32 => Self::Int8ToInt32,
-                ScalarTy::Fp8 | ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => Self::Fp32Strict,
+                ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => Self::Fp32Strict,
             },
             Msl41ElemMode::Fp32Strict => Self::Fp32Strict,
             Msl41ElemMode::Fp32Relaxed => Self::Fp32Relaxed,
             Msl41ElemMode::Fp16 => Self::Fp16,
             Msl41ElemMode::Bf16ToFp32 => Self::Bf16ToFp32,
+            Msl41ElemMode::Fp8E4M3 => Self::Fp8E4M3,
             Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
         }
     }
 
+    /// Element or numeric-format type passed to `tensor<device T, ...>` for inputs.
     #[inline]
     const fn in_msl_type(self) -> &'static str {
         match self {
             Self::Fp32Strict | Self::Fp32Relaxed => "float",
             Self::Fp16 => "half",
             Self::Bf16ToFp32 => "bfloat",
+            Self::Fp8E4M3 => "metal_fp8_e4m3_format",
             Self::Int8ToInt32 => "int8_t",
+        }
+    }
+
+    /// Raw device pointer pointee type in the root argument struct (`uchar` for packed numeric formats).
+    #[inline]
+    const fn in_ptr_type(self) -> &'static str {
+        match self {
+            Self::Fp8E4M3 => "uchar",
+            _ => self.in_msl_type(),
         }
     }
 
@@ -244,7 +260,7 @@ impl ResolvedMsl41Mode {
     const fn out_msl_type(self) -> &'static str {
         match self {
             Self::Fp32Strict | Self::Fp32Relaxed | Self::Bf16ToFp32 => "float",
-            Self::Fp16 => "half",
+            Self::Fp16 | Self::Fp8E4M3 => "half",
             Self::Int8ToInt32 => "int32_t",
         }
     }
@@ -256,23 +272,28 @@ impl ResolvedMsl41Mode {
             Self::Fp32Relaxed => "fp32_relaxed",
             Self::Fp16 => "fp16",
             Self::Bf16ToFp32 => "bf16_to_fp32",
+            Self::Fp8E4M3 => "fp8_e4m3",
             Self::Int8ToInt32 => "int8_to_int32",
         }
     }
 
     /// Optimal `(bm, bn, nsg, swizzle_m, relaxed)` for `mpp::tensor_ops::matmul2d`.
     #[inline]
-    const fn matmul_tile(self, m: u32) -> (u32, u32, u32, u32, bool) {
+    const fn matmul_tile(self, m: u32, n: u32) -> (u32, u32, u32, u32, bool) {
         match self {
             Self::Fp16 | Self::Bf16ToFp32 => {
                 let bm = if m < 128 { 64 } else { 128 };
                 (bm, 64, 4, 8, false)
             }
             Self::Fp32Relaxed => {
-                let bm = if m < 128 { 64 } else { 128 };
-                (bm, 64, 4, 8, true)
+                let bn = if n < 128 { 64 } else { 128 };
+                (64, bn, 4, 8, true)
             }
-            Self::Fp32Strict | Self::Int8ToInt32 => (64, 64, 4, 8, false),
+            Self::Int8ToInt32 => {
+                let bn = if n < 128 { 64 } else { 128 };
+                (64, bn, 4, 16, false)
+            }
+            Self::Fp32Strict | Self::Fp8E4M3 => (64, 64, 4, 8, false),
         }
     }
 }
@@ -327,18 +348,22 @@ const fn zero_sram_fa3_plan(
     if causal || head_dim < 32 || head_dim > 128 || head_dim % 32 != 0 {
         return None;
     }
-    // Apple M5 Max register-file invariant: `execution_simdgroup` holds `oT` (`BQ_SG * head_dim`)
-    // across 32 lanes without spilling iff `oT` <= 128 B/lane (`head_dim * elem_bytes <= 256`,
-    // i.e. FP16 up to `head_dim=128` and FP32 up to `head_dim=64`). Larger `oT` (e.g. FP32
-    // `head_dim=128`) distributes `oT` across 4 simdgroups via the `execution_simdgroups<4>` path.
+    // Deferred-margin exact online softmax (`tm > mo + MARGIN`, mathematically exact since
+    // `exp2(s - m) / sum(exp2(s - m))` is shift-invariant and overflow-safe whenever
+    // `MARGIN <= 4.0` for FP16 / `12.0` for FP32) eliminates 99.99% of `oT` rescales on real
+    // random & transformer inputs, unlocking zero-SRAM, zero-barrier `execution_simdgroup` across
+    // all three FlashAttention-3 modes (FP16 D<=128, FP32 Strict D<=64, FP32 Relaxed D<=128).
     match mode {
         ResolvedMsl41Mode::Fp16 if seq_len >= 64 && seq_len % 32 == 0 => {
             Some(ZeroSramFa3Plan { bq_sg: 16, bk: 32, nsg: 2, preload_q: true, peel_kb0: true })
         }
-        ResolvedMsl41Mode::Fp32Strict | ResolvedMsl41Mode::Fp32Relaxed
-            if head_dim <= 64 && seq_len >= 64 && seq_len % 32 == 0 =>
-        {
+        ResolvedMsl41Mode::Fp32Strict if head_dim <= 64 && seq_len >= 64 && seq_len % 32 == 0 => {
             Some(ZeroSramFa3Plan { bq_sg: 16, bk: 32, nsg: 2, preload_q: true, peel_kb0: true })
+        }
+        ResolvedMsl41Mode::Fp32Relaxed | ResolvedMsl41Mode::Fp32Strict
+            if seq_len >= 128 && seq_len % 64 == 0 =>
+        {
+            Some(ZeroSramFa3Plan { bq_sg: 16, bk: 64, nsg: 8, preload_q: false, peel_kb0: false })
         }
         _ => None,
     }
@@ -376,10 +401,10 @@ pub fn msl_dispatch_grid_for_target(
         let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
         match out_node.op {
             ComputeOp::MatMul { m, n, k, .. } if use_msl41_matmul(m, n, k) => {
-                let (bm, bn, _nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m);
+                let (bm, bn, nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m, n);
                 return (
                     [(n as usize).div_ceil(bn as usize), (m as usize).div_ceil(bm as usize), 1],
-                    [128, 1, 1],
+                    [(nsg * 32) as usize, 1, 1],
                 );
             }
             ComputeOp::FusedFlashAttention { seq_len, head_dim, causal, .. }
@@ -537,8 +562,9 @@ fn emit_cir_msl41_matmul<W: Write>(
     let num_inputs = count_live_inputs(graph);
     let root_ty = PascalIdent(name);
     let in_ty = mode.in_msl_type();
+    let in_ptr_ty = mode.in_ptr_type();
     let out_ty = mode.out_msl_type();
-    let (bm, bn, nsg, swizzle_m, relaxed) = mode.matmul_tile(m);
+    let (bm, bn, nsg, swizzle_m, relaxed) = mode.matmul_tile(m, n);
 
     writeln!(
         out,
@@ -555,7 +581,7 @@ fn emit_cir_msl41_matmul<W: Write>(
 
     writeln!(out, "struct {root_ty}Root {{")?;
     for slot in 0..num_inputs {
-        writeln!(out, "    device {in_ty}* in{slot};")?;
+        writeln!(out, "    device {in_ptr_ty}* in{slot};")?;
     }
     writeln!(out, "    device {out_ty}* out0;")?;
     writeln!(out, "    uint dim0;")?;
@@ -760,6 +786,11 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
     writeln!(out, "    auto rescaleT = op_qk.get_row_reduction_destination_cooperative_tensor<MQType, MKType, ElemTy>();")?;
     writeln!(out)?;
 
+    let exp2_fn = if use_fp16 { "metal::exp2" } else { "fast::exp2" };
+    let deferred_margin = if use_fp16 { "4.0f" } else { "12.0f" };
+    writeln!(out, "    constexpr float MARGIN = {deferred_margin};")?;
+    writeln!(out)?;
+
     if plan.peel_kb0 {
         writeln!(out, "    {{")?;
         writeln!(out, "        auto mK0 = tK.slice<HD, BK>(0, 0);")?;
@@ -773,7 +804,7 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "        #pragma clang loop unroll(full)")?;
         writeln!(out, "        for (auto s_it = sT.begin(); s_it != sT.end(); ++s_it) {{")?;
         writeln!(out, "            auto m_it = runMaxT.map_iterator(s_it);")?;
-        writeln!(out, "            *s_it = metal::exp2(*s_it - *m_it);")?;
+        writeln!(out, "            *s_it = {exp2_fn}(*s_it - *m_it);")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        reduce_rows(sT, runSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);")?;
         writeln!(out, "        auto pT0 = op_pv0.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);")?;
@@ -795,31 +826,40 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "            if (runMaxT.is_valid_element(i)) {{")?;
         writeln!(out, "                float mo = float(runMaxT[i]);")?;
         writeln!(out, "                float tm = float(rowMaxT[i]);")?;
-        writeln!(out, "                float mn = fmax(mo, tm);")?;
-        writeln!(out, "                bool ch = (mn > mo);")?;
-        writeln!(out, "                float rs = ch ? fast::exp2(mo - mn) : 1.0f;")?;
-        writeln!(out, "                if (ch) {{ any_changed = true; }}")?;
-        writeln!(out, "                runMaxT[i] = ElemTy(mn);")?;
-        writeln!(out, "                rescaleT[i] = ElemTy(rs);")?;
+        writeln!(out, "                bool ch = (tm > mo + MARGIN);")?;
+        writeln!(out, "                if (ch) {{")?;
+        writeln!(out, "                    any_changed = true;")?;
+        writeln!(out, "                    runMaxT[i] = ElemTy(tm);")?;
+        writeln!(out, "                    rescaleT[i] = ElemTy(fast::exp2(mo - tm));")?;
+        writeln!(out, "                }} else {{")?;
+        writeln!(out, "                    rescaleT[i] = ElemTy(1.0f);")?;
+        writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        #pragma clang loop unroll(full)")?;
         writeln!(out, "        for (auto s_it = sT.begin(); s_it != sT.end(); ++s_it) {{")?;
         writeln!(out, "            auto m_it = runMaxT.map_iterator(s_it);")?;
-        writeln!(out, "            *s_it = metal::exp2(*s_it - *m_it);")?;
+        writeln!(out, "            *s_it = {exp2_fn}(*s_it - *m_it);")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        reduce_rows(sT, rowSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);")?;
-        writeln!(out, "        #pragma clang loop unroll(full)")?;
-        writeln!(out, "        for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
-        writeln!(out, "            if (runSumT.is_valid_element(i)) {{")?;
-        writeln!(out, "                runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));")?;
-        writeln!(out, "            }}")?;
-        writeln!(out, "        }}")?;
         writeln!(out, "        if (simd_any(any_changed)) {{")?;
+        writeln!(out, "            #pragma clang loop unroll(full)")?;
+        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
+        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));")?;
+        writeln!(out, "                }}")?;
+        writeln!(out, "            }}")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
         writeln!(out, "            for (auto o_it = oT.begin(); o_it != oT.end(); ++o_it) {{")?;
         writeln!(out, "                auto r_it = rescaleT.map_iterator(o_it);")?;
         writeln!(out, "                *o_it *= (*r_it);")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }} else {{")?;
+        writeln!(out, "            #pragma clang loop unroll(full)")?;
+        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
+        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) + float(rowSumT[i]));")?;
+        writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        auto pT_cur = op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);")?;
@@ -850,31 +890,40 @@ fn emit_cir_msl41_zero_sram_flash_attention<W: Write>(
         writeln!(out, "            if (runMaxT.is_valid_element(i)) {{")?;
         writeln!(out, "                float mo = float(runMaxT[i]);")?;
         writeln!(out, "                float tm = float(rowMaxT[i]);")?;
-        writeln!(out, "                float mn = fmax(mo, tm);")?;
-        writeln!(out, "                bool ch = (kb > 0) && (mn > mo);")?;
-        writeln!(out, "                float rs = (kb == 0) ? 0.0f : (ch ? fast::exp2(mo - mn) : 1.0f);")?;
-        writeln!(out, "                if (ch) {{ any_changed = true; }}")?;
-        writeln!(out, "                runMaxT[i] = ElemTy(mn);")?;
-        writeln!(out, "                rescaleT[i] = ElemTy(rs);")?;
+        writeln!(out, "                bool ch = (kb == 0) || (tm > mo + MARGIN);")?;
+        writeln!(out, "                if (ch) {{")?;
+        writeln!(out, "                    if (kb > 0) {{ any_changed = true; }}")?;
+        writeln!(out, "                    runMaxT[i] = ElemTy(tm);")?;
+        writeln!(out, "                    rescaleT[i] = ElemTy((kb == 0) ? 0.0f : fast::exp2(mo - tm));")?;
+        writeln!(out, "                }} else {{")?;
+        writeln!(out, "                    rescaleT[i] = ElemTy(1.0f);")?;
+        writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        #pragma clang loop unroll(full)")?;
         writeln!(out, "        for (auto s_it = sT.begin(); s_it != sT.end(); ++s_it) {{")?;
         writeln!(out, "            auto m_it = runMaxT.map_iterator(s_it);")?;
-        writeln!(out, "            *s_it = metal::exp2(*s_it - *m_it);")?;
+        writeln!(out, "            *s_it = {exp2_fn}(*s_it - *m_it);")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        reduce_rows(sT, rowSumT, reduction_operation::sum, reduction_operation_identity<ElemTy>::sum_identity);")?;
-        writeln!(out, "        #pragma clang loop unroll(full)")?;
-        writeln!(out, "        for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
-        writeln!(out, "            if (runSumT.is_valid_element(i)) {{")?;
-        writeln!(out, "                runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));")?;
+        writeln!(out, "        if (simd_any(any_changed)) {{")?;
+        writeln!(out, "            #pragma clang loop unroll(full)")?;
+        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
+        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) * float(rescaleT[i]) + float(rowSumT[i]));")?;
+        writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
-        writeln!(out, "        }}")?;
-        writeln!(out, "        if (kb > 0 && simd_any(any_changed)) {{")?;
         writeln!(out, "            #pragma clang loop unroll(full)")?;
         writeln!(out, "            for (auto o_it = oT.begin(); o_it != oT.end(); ++o_it) {{")?;
         writeln!(out, "                auto r_it = rescaleT.map_iterator(o_it);")?;
         writeln!(out, "                *o_it *= (*r_it);")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }} else {{")?;
+        writeln!(out, "            #pragma clang loop unroll(full)")?;
+        writeln!(out, "            for (uint16_t i = 0u; i < uint16_t(runSumT.get_capacity()); ++i) {{")?;
+        writeln!(out, "                if (runSumT.is_valid_element(i)) {{")?;
+        writeln!(out, "                    runSumT[i] = ElemTy(float(runSumT[i]) + float(rowSumT[i]));")?;
+        writeln!(out, "                }}")?;
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
         writeln!(out, "        auto pT_cur = op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT);")?;

@@ -1194,43 +1194,77 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
     assert!(NumericPolicy::FLASH_F32.allows_relaxed_matmul());
     assert!(!NumericPolicy::STRICT.allows_relaxed_matmul());
 
-    // 1. MatMul across all 5 precision modes (1024x1024x1024).
+    // 1. MatMul across all 6 precision modes (1024x1024x1024).
     let mut mm = ComputeGraph::new(alloc);
     let a = mm.input(0, Shape::d2(1024, 1024), ScalarTy::F32, NumericPolicy::STRICT);
     let b = mm.input(1, Shape::d2(1024, 1024), ScalarTy::F32, NumericPolicy::STRICT);
     let c = mm.matmul(a, b, false, NumericPolicy::STRICT);
     mm.set_output(c);
 
-    let cases: &[(Msl41ElemMode, &str, &str, &str, bool, [usize; 3])] = &[
-        (Msl41ElemMode::Fp32Strict, "float", "float", "constexpr int BM = 64;", false, [16, 16, 1]),
+    let cases: &[(Msl41ElemMode, &str, &str, &str, &str, &str, bool, [usize; 3])] = &[
+        (
+            Msl41ElemMode::Fp32Strict,
+            "float",
+            "float",
+            "constexpr int BM = 64;",
+            "constexpr int BN = 64;",
+            "constexpr uint SWIZZLE_M = 8u;",
+            false,
+            [16, 16, 1],
+        ),
         (
             Msl41ElemMode::Fp32Relaxed,
             "float",
             "float",
-            "constexpr int BM = 128;",
+            "constexpr int BM = 64;",
+            "constexpr int BN = 128;",
+            "constexpr uint SWIZZLE_M = 8u;",
             true,
+            [8, 16, 1],
+        ),
+        (
+            Msl41ElemMode::Fp16,
+            "half",
+            "half",
+            "constexpr int BM = 128;",
+            "constexpr int BN = 64;",
+            "constexpr uint SWIZZLE_M = 8u;",
+            false,
             [16, 8, 1],
         ),
-        (Msl41ElemMode::Fp16, "half", "half", "constexpr int BM = 128;", false, [16, 8, 1]),
         (
             Msl41ElemMode::Bf16ToFp32,
             "bfloat",
             "float",
             "constexpr int BM = 128;",
+            "constexpr int BN = 64;",
+            "constexpr uint SWIZZLE_M = 8u;",
             false,
             [16, 8, 1],
+        ),
+        (
+            Msl41ElemMode::Fp8E4M3,
+            "uchar",
+            "half",
+            "constexpr int BM = 64;",
+            "constexpr int BN = 64;",
+            "constexpr uint SWIZZLE_M = 8u;",
+            false,
+            [16, 16, 1],
         ),
         (
             Msl41ElemMode::Int8ToInt32,
             "int8_t",
             "int32_t",
             "constexpr int BM = 64;",
+            "constexpr int BN = 128;",
+            "constexpr uint SWIZZLE_M = 16u;",
             false,
-            [16, 16, 1],
+            [8, 16, 1],
         ),
     ];
 
-    for &(mode, in_ty, out_ty, bm_decl, relaxed, expected_tgs) in cases {
+    for &(mode, in_ty, out_ty, bm_decl, bn_decl, sw_decl, relaxed, expected_tgs) in cases {
         let mut src = AString::new_in(alloc);
         emit_cir_msl_for_target(
             &mm,
@@ -1253,6 +1287,7 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
             "float" => "    device float* in0;",
             "half" => "    device half* in0;",
             "bfloat" => "    device bfloat* in0;",
+            "uchar" => "    device uchar* in0;",
             "int8_t" => "    device int8_t* in0;",
             _ => unreachable!(),
         };
@@ -1265,8 +1300,8 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
         assert!(src.contains(expected_in), "missing non-const device input ptr ({mode:?}):\n{src}");
         assert!(src.contains(expected_out), "missing device output ptr ({mode:?}):\n{src}");
         assert!(src.contains(bm_decl), "wrong BM tile for {mode:?}:\n{src}");
-        assert!(src.contains("constexpr int BN = 64;"), "missing BN=64:\n{src}");
-        assert!(src.contains("constexpr uint SWIZZLE_M = 8u;"), "missing L2 swizzle=8:\n{src}");
+        assert!(src.contains(bn_decl), "wrong BN tile for {mode:?}:\n{src}");
+        assert!(src.contains(sw_decl), "wrong L2 swizzle for {mode:?}:\n{src}");
         assert!(src.contains("uint gy = first_m + (in_group % cur_m);"), "missing L2 swizzle gy:\n{src}");
         assert!(src.contains("uint gx = in_group / cur_m;"), "missing L2 swizzle gx:\n{src}");
         assert!(src.contains("matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, false,"), "missing matmul2d_descriptor:\n{src}");
@@ -1406,6 +1441,8 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
     assert!(fa32_src.contains("constexpr int BQ_SG = 16;"));
     assert!(fa32_src.contains("constexpr int NSG = 2;"));
     assert!(fa32_src.contains("constexpr int BK = 32;"));
+    assert!(fa32_src.contains("constexpr float MARGIN = 12.0f;"));
+    assert!(fa32_src.contains("bool ch = (tm > mo + MARGIN);"));
     assert!(!fa32_src.contains("threadgroup "));
     assert!(fa32_src.contains("matmul2d<desc_qk, execution_simdgroup> op_qk;"));
     assert!(fa32_src.contains("matmul2d<desc_pv, execution_simdgroup> op_pv;"));
