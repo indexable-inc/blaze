@@ -44,6 +44,7 @@ mod jit_exec;
 mod job_texts;
 mod launcher_stub;
 mod lints;
+mod live_slot;
 mod macro_files;
 mod macros;
 mod probe_checker;
@@ -132,6 +133,7 @@ mod test_drive;
 mod test_loop;
 mod test_run;
 mod toolchain;
+mod top_command;
 mod units;
 mod unused_deps;
 mod native_module_compile;
@@ -1484,6 +1486,7 @@ fn command(
         None
     };
     let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path);
+    let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
         // (rule 30). `engine-check` is its alias in `BLAZE_APP`.
@@ -1522,6 +1525,7 @@ fn command(
         "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
         "man" => shell_assets::man(cx, args, fs, env, out, heap),
         "prof" => prof::command(cx, args, fs, env, &clock, out, err),
+        "top" => top_command::command(cx, args, fs, env, out),
         "query" => query_command::command(cx, args, fs, out, heap),
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),

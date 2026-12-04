@@ -1,0 +1,420 @@
+//! Behavioral frecency, dwell-time, Navboost query-document voting, and BLAKE3-checksummed
+//! `BSG1` binary persistence.
+
+use core::alloc::Allocator;
+use core::fmt;
+
+use blaze_own::Vec;
+
+use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
+use crate::normalize::for_each_token;
+
+/// Magic header for serialized signal ledgers (`BSG1`).
+pub const BSG1_MAGIC: [u8; 4] = *b"BSG1";
+
+/// Current `BSG1` binary format version.
+pub const BSG1_VERSION: u16 = 1;
+
+/// Default half-life for behavioral frecency decay (14 days in milliseconds).
+pub const DEFAULT_FRECENCY_HALF_LIFE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+
+/// Default half-life for Navboost query-document vote decay (30 days in milliseconds).
+pub const DEFAULT_NAVBOOST_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Maximum magnitude of the clamped Navboost score so votes strongly lift proven hits
+/// without overriding lexical relevance completely.
+const NAVBOOST_MAX_ABS: f32 = 5.0;
+
+/// Header byte size: magic(4) + version(2) + flags(2) + count(4).
+const BSG1_HEADER_LEN: usize = 12;
+
+/// Fixed byte size per serialized [`SignalEvent`] record.
+const BSG1_RECORD_LEN: usize = 28;
+
+/// Maximum unique token hashes buffered on the stack for [`query_signature`].
+const MAX_SIG_TOKENS: usize = 64;
+
+/// Typed error returned when decoding a `BSG1` signal ledger fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LedgerError {
+    InvalidMagic,
+    UnsupportedVersion(u16),
+    Truncated,
+    TrailingBytes,
+    ChecksumMismatch,
+    UnknownActorTag(u8),
+    UnknownEventTag(u8),
+}
+
+impl fmt::Display for LedgerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LedgerError::InvalidMagic => f.write_str("invalid BSG1 magic header"),
+            LedgerError::UnsupportedVersion(v) => write!(f, "unsupported BSG1 version {v}"),
+            LedgerError::Truncated => f.write_str("truncated BSG1 ledger"),
+            LedgerError::TrailingBytes => f.write_str("unexpected trailing bytes in BSG1 ledger"),
+            LedgerError::ChecksumMismatch => f.write_str("BSG1 BLAKE3 checksum mismatch"),
+            LedgerError::UnknownActorTag(tag) => write!(f, "unknown BSG1 actor tag {tag}"),
+            LedgerError::UnknownEventTag(tag) => write!(f, "unknown BSG1 event tag {tag}"),
+        }
+    }
+}
+
+impl core::error::Error for LedgerError {}
+
+/// Computes an order-independent, normalization-invariant 64-bit signature for `query_text`.
+///
+/// Queries with the same folded tokens in any order or case (e.g. `"instagram story"` and
+/// `"Story Instagram!"`) produce the exact same signature.
+pub fn query_signature(query_text: &str) -> u64 {
+    let mut hashes = [0u64; MAX_SIG_TOKENS];
+    let mut count = 0usize;
+    let mut overflow_xor = 0u64;
+    let mut overflow_sum = 0u64;
+
+    for_each_token(query_text, |tok, _, _, _| {
+        let h = blaze_hash::fnv1a_64(tok.as_bytes());
+        if hashes.get(..count).is_some_and(|slice| slice.contains(&h)) {
+            return;
+        }
+        if let Some(slot) = hashes.get_mut(count) {
+            *slot = h;
+            count += 1;
+        } else {
+            overflow_xor ^= h;
+            overflow_sum = overflow_sum.wrapping_add(h);
+        }
+    });
+
+    if count == 0 {
+        return 0;
+    }
+
+    let used = hashes.get_mut(..count).unwrap_or(&mut []);
+    used.sort_unstable();
+
+    // Serialize sorted unique hashes + symmetric overflow accumulators into a fixed stack buffer
+    // and hash with BLAKE3 for uniform 64-bit distribution.
+    let mut buf = [0u8; MAX_SIG_TOKENS * 8 + 16];
+    let mut pos = 0usize;
+    for &h in used.iter() {
+        let le = h.to_le_bytes();
+        if let Some(dst) = buf.get_mut(pos..pos + 8) {
+            dst.copy_from_slice(&le);
+            pos += 8;
+        }
+    }
+    if overflow_xor != 0 || overflow_sum != 0 {
+        if let Some(dst) = buf.get_mut(pos..pos + 8) {
+            dst.copy_from_slice(&overflow_xor.to_le_bytes());
+            pos += 8;
+        }
+        if let Some(dst) = buf.get_mut(pos..pos + 8) {
+            dst.copy_from_slice(&overflow_sum.to_le_bytes());
+            pos += 8;
+        }
+    }
+
+    let digest = blaze_blake3::hash(buf.get(..pos).unwrap_or(&[]));
+    let mut out = [0u8; 8];
+    out.copy_from_slice(digest.get(..8).unwrap_or(&[0; 8]));
+    u64::from_le_bytes(out)
+}
+
+/// Deterministic exponential half-life decay factor $2^{-\Delta t / \tau} \in [0, 1]$.
+#[inline]
+pub fn decay_factor(event_ts_ms: u64, now_ms: u64, half_life_ms: u64) -> f32 {
+    if event_ts_ms >= now_ms || half_life_ms == 0 {
+        return 1.0;
+    }
+    let dt = now_ms - event_ts_ms;
+    let age_half_lives = (dt as f64) / (half_life_ms as f64);
+    if age_half_lives >= 120.0 {
+        return 0.0;
+    }
+    blaze_math::exp2(-age_half_lives) as f32
+}
+
+/// Base weight of a single behavioral event for document frecency.
+#[inline]
+pub fn frecency_event_weight(kind: EventKind) -> f32 {
+    match kind {
+        EventKind::Edit => 3.0,
+        EventKind::Commit => 2.5,
+        EventKind::Cite => 2.5,
+        EventKind::Open => 1.0,
+        EventKind::DwellMs(ms) => {
+            if ms == 0 {
+                0.0
+            } else {
+                let secs = f64::from(ms) / 1000.0;
+                let w = (blaze_math::ln(1.0 + secs) * 0.65) as f32;
+                w.min(3.0)
+            }
+        }
+        EventKind::VoteUp => 2.0,
+        EventKind::VoteDown => -2.0,
+        EventKind::Skip => -0.5,
+    }
+}
+
+/// Base weight of a query-scoped event for live Navboost scoring.
+#[inline]
+fn navboost_event_weight(kind: EventKind) -> f32 {
+    match kind {
+        EventKind::VoteUp => 2.0,
+        EventKind::Cite => 1.5,
+        EventKind::Edit => 1.2,
+        EventKind::Commit => 1.0,
+        EventKind::Open => 0.6,
+        EventKind::DwellMs(ms) => {
+            if ms == 0 {
+                0.0
+            } else {
+                let secs = f64::from(ms) / 1000.0;
+                ((blaze_math::ln(1.0 + secs) * 0.4) as f32).min(1.5)
+            }
+        }
+        EventKind::VoteDown => -2.0,
+        EventKind::Skip => -0.75,
+    }
+}
+
+/// Append-only behavioral signal ledger with exponential-decay frecency, Navboost voting,
+/// and BLAKE3-verified `BSG1` binary serialization.
+pub struct SignalLedger<A: Allocator + Clone> {
+    events: Vec<SignalEvent, A>,
+    alloc: A,
+}
+
+impl<A: Allocator + Clone> SignalLedger<A> {
+    /// Creates an empty signal ledger in `alloc`.
+    pub fn new_in(alloc: A) -> Self {
+        Self { events: Vec::new_in(alloc.clone()), alloc }
+    }
+
+    /// Number of recorded events.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Whether no events have been recorded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Borrowed slice of recorded events in insertion order.
+    #[inline]
+    pub fn events(&self) -> &[SignalEvent] {
+        self.events.as_slice()
+    }
+
+    /// Appends a raw behavioral event.
+    #[inline]
+    pub fn record_event(&mut self, event: SignalEvent) {
+        self.events.push(event);
+    }
+
+    /// Records a query-specific thumbs-up or thumbs-down vote from a human or LLM actor.
+    pub fn record_vote(
+        &mut self,
+        ts_ms: u64,
+        actor: ActorKind,
+        query: &str,
+        doc_id: DocId,
+        up: bool,
+    ) {
+        let sig = query_signature(query);
+        self.events.push(SignalEvent {
+            ts_ms,
+            actor,
+            kind: if up { EventKind::VoteUp } else { EventKind::VoteDown },
+            doc_id,
+            query_sig: Some(sig),
+        });
+    }
+
+    /// Computes the exponentially decayed frecency score for `doc_id` at `now_ms`.
+    pub fn frecency_score(&self, doc_id: DocId, now_ms: u64, half_life_ms: u64) -> f32 {
+        let mut sum = 0.0f64;
+        for ev in self.events.iter() {
+            if ev.doc_id == doc_id {
+                let w = f64::from(frecency_event_weight(ev.kind));
+                let decay = f64::from(decay_factor(ev.ts_ms, now_ms, half_life_ms));
+                sum += w * decay;
+            }
+        }
+        sum as f32
+    }
+
+    /// Computes the capped, exponentially decayed Navboost score for `(query_sig, doc_id)` at `now_ms`.
+    pub fn navboost_score(
+        &self,
+        query_sig: u64,
+        doc_id: DocId,
+        now_ms: u64,
+        half_life_ms: u64,
+    ) -> f32 {
+        if query_sig == 0 {
+            return 0.0;
+        }
+        let mut sum = 0.0f64;
+        for ev in self.events.iter() {
+            if ev.doc_id == doc_id && ev.query_sig == Some(query_sig) {
+                let w = f64::from(navboost_event_weight(ev.kind));
+                let decay = f64::from(decay_factor(ev.ts_ms, now_ms, half_life_ms));
+                sum += w * decay;
+            }
+        }
+        (sum as f32).clamp(-NAVBOOST_MAX_ABS, NAVBOOST_MAX_ABS)
+    }
+
+    /// Encodes the ledger into the compact `BSG1` binary format with a trailing 32-byte
+    /// BLAKE3 integrity checksum, using the ledger's own allocator.
+    pub fn encode_bsg1(&self) -> Vec<u8, A> {
+        self.encode_bsg1_in(self.alloc.clone())
+    }
+
+    /// Encodes the ledger into the compact `BSG1` binary format in `alloc`.
+    pub fn encode_bsg1_in<B: Allocator>(&self, alloc: B) -> Vec<u8, B> {
+        let count = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
+        let emit_events = self.events.get(..count as usize).unwrap_or(&[]);
+        let total_len = BSG1_HEADER_LEN
+            + emit_events.len() * BSG1_RECORD_LEN
+            + blaze_blake3::OUT_LEN;
+        let mut out = Vec::with_capacity_in(total_len, alloc);
+
+        out.extend_from_slice(&BSG1_MAGIC);
+        out.extend_from_slice(&BSG1_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+
+        for ev in emit_events {
+            let actor_tag: u8 = match ev.actor {
+                ActorKind::Human => 0,
+                ActorKind::Llm => 1,
+            };
+            let (event_tag, payload): (u8, u32) = match ev.kind {
+                EventKind::Open => (0, 0),
+                EventKind::Edit => (1, 0),
+                EventKind::Commit => (2, 0),
+                EventKind::Cite => (3, 0),
+                EventKind::DwellMs(ms) => (4, ms),
+                EventKind::VoteUp => (5, 0),
+                EventKind::VoteDown => (6, 0),
+                EventKind::Skip => (7, 0),
+            };
+            let (has_sig, sig_val): (u8, u64) = match ev.query_sig {
+                Some(s) => (1, s),
+                None => (0, 0),
+            };
+
+            out.extend_from_slice(&ev.ts_ms.to_le_bytes());
+            out.extend_from_slice(&ev.doc_id.0.to_le_bytes());
+            out.push(actor_tag);
+            out.push(event_tag);
+            out.push(has_sig);
+            out.push(0u8);
+            out.extend_from_slice(&payload.to_le_bytes());
+            out.extend_from_slice(&sig_val.to_le_bytes());
+        }
+
+        let checksum = blaze_blake3::hash(out.as_slice());
+        out.extend_from_slice(&checksum);
+        out
+    }
+
+    /// Decodes a `BSG1` byte slice after verifying its magic, version, exact length,
+    /// and trailing 32-byte BLAKE3 checksum.
+    pub fn decode_bsg1(bytes: &[u8], alloc: A) -> Result<Self, LedgerError> {
+        let min_len = BSG1_HEADER_LEN + blaze_blake3::OUT_LEN;
+        if bytes.len() < min_len {
+            return Err(LedgerError::Truncated);
+        }
+        if bytes.get(..4) != Some(BSG1_MAGIC.as_slice()) {
+            return Err(LedgerError::InvalidMagic);
+        }
+        let version = read_u16_le(bytes, 4).ok_or(LedgerError::Truncated)?;
+        if version != BSG1_VERSION {
+            return Err(LedgerError::UnsupportedVersion(version));
+        }
+        let count = read_u32_le(bytes, 8).ok_or(LedgerError::Truncated)? as usize;
+        let payload_len = count
+            .checked_mul(BSG1_RECORD_LEN)
+            .and_then(|n| n.checked_add(BSG1_HEADER_LEN))
+            .ok_or(LedgerError::Truncated)?;
+        let expected_len = payload_len
+            .checked_add(blaze_blake3::OUT_LEN)
+            .ok_or(LedgerError::Truncated)?;
+
+        if bytes.len() < expected_len {
+            return Err(LedgerError::Truncated);
+        }
+        if bytes.len() > expected_len {
+            return Err(LedgerError::TrailingBytes);
+        }
+
+        let body = bytes.get(..payload_len).ok_or(LedgerError::Truncated)?;
+        let trailer = bytes.get(payload_len..expected_len).ok_or(LedgerError::Truncated)?;
+        let expected_hash = blaze_blake3::hash(body);
+        if trailer != expected_hash.as_slice() {
+            return Err(LedgerError::ChecksumMismatch);
+        }
+
+        let mut events = Vec::with_capacity_in(count, alloc.clone());
+        let records = body.get(BSG1_HEADER_LEN..).ok_or(LedgerError::Truncated)?;
+        for chunk in records.chunks_exact(BSG1_RECORD_LEN) {
+            let ts_ms = read_u64_le(chunk, 0).ok_or(LedgerError::Truncated)?;
+            let doc_id = DocId(read_u32_le(chunk, 8).ok_or(LedgerError::Truncated)?);
+            let actor_tag = chunk.get(12).copied().ok_or(LedgerError::Truncated)?;
+            let event_tag = chunk.get(13).copied().ok_or(LedgerError::Truncated)?;
+            let has_sig = chunk.get(14).copied().ok_or(LedgerError::Truncated)?;
+            let payload = read_u32_le(chunk, 16).ok_or(LedgerError::Truncated)?;
+            let sig_val = read_u64_le(chunk, 20).ok_or(LedgerError::Truncated)?;
+
+            let actor = match actor_tag {
+                0 => ActorKind::Human,
+                1 => ActorKind::Llm,
+                other => return Err(LedgerError::UnknownActorTag(other)),
+            };
+            let kind = match event_tag {
+                0 => EventKind::Open,
+                1 => EventKind::Edit,
+                2 => EventKind::Commit,
+                3 => EventKind::Cite,
+                4 => EventKind::DwellMs(payload),
+                5 => EventKind::VoteUp,
+                6 => EventKind::VoteDown,
+                7 => EventKind::Skip,
+                other => return Err(LedgerError::UnknownEventTag(other)),
+            };
+            let query_sig = if has_sig != 0 { Some(sig_val) } else { None };
+            events.push(SignalEvent { ts_ms, actor, kind, doc_id, query_sig });
+        }
+
+        Ok(Self { events, alloc })
+    }
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    let arr: [u8; 2] = slice.try_into().ok()?;
+    Some(u16::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}

@@ -480,29 +480,37 @@ impl Drop for SplitPaneDriver {
     }
 }
 
-/// Resolves the live HUD [`Theme`] once at `prepare`:
+/// Resolves a user [`Theme`] and [`ThemePreset`] via `blaze_screen::Theme::load` (Rule 30: one
+/// theme-loading path shared by `blaze run` split-pane HUD and `blaze top`):
 /// 1. Starts from [`Theme::GRUVBOX`].
-/// 2. Applies optional `~/.config/blaze/theme.toml` (or `$XDG_CONFIG_HOME/blaze/theme.toml`)
-///    using bounded `blaze_sys::posix::io` reads.
-/// 3. Applies `BLAZE_THEME=<preset>` if set (overrides the config file preset on the fly).
+/// 2. Applies optional `~/.config/blaze/theme.toml` (or `$XDG_CONFIG_HOME/blaze/theme.toml`).
+/// 3. Applies `BLAZE_THEME=<preset>` if set.
+/// 4. Applies optional CLI `--theme <preset>` override.
+pub(crate) fn load_user_theme<'a>(
+    var: impl Fn(&str) -> Option<&'a str>,
+    cli_override: Option<&str>,
+) -> Result<(Theme, ThemePreset), blaze_screen::ThemeParseError> {
+    #[cfg(unix)]
+    let mut raw = [0u8; MAX_THEME_TOML_BYTES];
+    #[cfg(unix)]
+    let toml_text: Option<&str> = {
+        let mut path_buf = [0u8; 512];
+        build_theme_config_path(&var, &mut path_buf)
+            .and_then(|path| read_bounded_file(path, &mut raw))
+            .and_then(|len| core::str::from_utf8(&raw[..len]).ok())
+    };
+    #[cfg(not(unix))]
+    let toml_text: Option<&str> = None;
+
+    Theme::load(toml_text, var("BLAZE_THEME"), cli_override)
+}
+
 #[cfg(unix)]
 fn resolve_hud_theme<'a>(var: impl Fn(&str) -> Option<&'a str>) -> Theme {
-    let mut theme = Theme::GRUVBOX;
-    let mut path_buf = [0u8; 512];
-    if let Some(path) = build_theme_config_path(&var, &mut path_buf) {
-        let mut raw = [0u8; MAX_THEME_TOML_BYTES];
-        if let Some(len) = read_bounded_file(path, &mut raw)
-            && let Ok(text) = core::str::from_utf8(&raw[..len])
-        {
-            let _ = theme.apply_toml(text);
-        }
+    match load_user_theme(var, None) {
+        Ok((theme, _)) => theme,
+        Err(_) => Theme::GRUVBOX,
     }
-    if let Some(env_name) = var("BLAZE_THEME")
-        && let Some(preset) = ThemePreset::parse(env_name)
-    {
-        theme = preset.theme();
-    }
-    theme
 }
 
 #[cfg(unix)]
@@ -547,7 +555,7 @@ fn read_bounded_file(path: blaze_sys::Path<'_>, buf: &mut [u8]) -> Option<usize>
 
 /// Bounded write-all helper over `blaze_sys::posix::io::write` (Rule 18, zero `std::io` panic).
 #[cfg(unix)]
-fn write_all_fd(fd: Fd, mut bytes: &[u8]) {
+pub(crate) fn write_all_fd(fd: Fd, mut bytes: &[u8]) {
     let mut spins = 0usize;
     while !bytes.is_empty() && spins < MAX_WRITE_SPINS {
         match blaze_sys::posix::io::write(fd, bytes) {

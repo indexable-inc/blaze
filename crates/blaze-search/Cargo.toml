@@ -1,0 +1,30 @@
+[package]
+name = "blaze-search"
+description = "Generic, multi-signal, cross-script search engine (BM25F, multi-branch RRF, sparse PageRank/PPR, behavioral frecency/dwell, Navboost BSG1 ledger, and LLM-first blaze-tab/JSON explain output); pure `no_std`, sans-IO, zero unsafe, zero third-party deps"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-data.workspace = true
+blaze-hash.workspace = true
+blaze-json.workspace = true
+blaze-math.workspace = true
+blaze-own.workspace = true
+blaze-tab.workspace = true
+blaze-unicode.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

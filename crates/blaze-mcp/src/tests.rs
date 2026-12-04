@@ -8,19 +8,21 @@
 
 use core::mem::size_of;
 
-use blaze_api::{CompileMode, Request, Target};
+use blaze_api::{CompileMode, DiagnosticSeverity, Request, Response, ResponseError, Target};
 use blaze_data::{Int, ToValue, Value};
 use blaze_json::{Limits as JsonLimits, read_in};
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{
-    BrandedAlloc, DropWith, LinearGuard, String, UnmanagedString, UnmanagedVec, with_brand,
+    BrandedAlloc, DropWith, LinearGuard, String, UnmanagedString, UnmanagedVec, Vec as BlazeVec,
+    with_brand,
 };
 use blaze_repl::{EvalResponse, ReplEdition};
 
 use crate::{
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, MAX_MESSAGE_BYTES,
     McpCore, PROTOCOL_VERSION, RequestId, SERVER_NAME, Step, encode_error_in,
-    encode_tool_result_in,
+    encode_tool_result_in, format_eval_summary_in, format_rpc_summary_in,
+    parse_blaze_diagnostics, resolve_blaze_home_dir,
 };
 
 #[test]
@@ -124,7 +126,9 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
         );
         match step {
             Step::CallEval { id, code, reset, edition } => {
-                assert_eq!(id, RequestId::Int(Int::from_u64(10)));
+                let expected_id = RequestId::Int(Int::from_u64(10));
+                assert_eq!(id, expected_id);
+                expected_id.free(&alloc);
                 assert_eq!(code.as_str(), "1 + 2");
                 assert!(!reset);
                 assert_eq!(edition, None);
@@ -180,7 +184,9 @@ fn tools_call_blaze_rpc_delegates_strictly_to_blaze_api() {
         );
         match step {
             Step::CallRpc { id, request } => {
-                assert_eq!(id, RequestId::Int(Int::from_u64(20)));
+                let expected_id = RequestId::Int(Int::from_u64(20));
+                assert_eq!(id, expected_id);
+                expected_id.free(&alloc);
                 match request {
                     Request::Build { target, mode, .. } => {
                         assert_eq!(target, Target::package("blaze-mcp", &counting));
@@ -336,7 +342,87 @@ fn assert_error_code<'id, A: core::alloc::Allocator + Clone>(
     let Some(Value::Text(msg)) = err.get("message") else {
         panic!("error missing `message` field: {}", reply.as_str());
     };
-    let out = UnmanagedString::from_str_in(alloc, msg.as_str());
+        let out = UnmanagedString::from_str_in(alloc, msg.as_str());
     reply.free(alloc);
     out
+}
+
+#[test]
+fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
+    assert_eq!(
+        resolve_blaze_home_dir("/Users/andrewgazelka/.cache/blaze/mcp-blaze-home"),
+        "/Users/andrewgazelka/.cache/blaze/mcp-blaze-home"
+    );
+    assert_eq!(
+        resolve_blaze_home_dir("/Users/andrewgazelka/.cache/blaze/mcp-blaze-home/.blaze"),
+        "/Users/andrewgazelka/.cache/blaze/mcp-blaze-home"
+    );
+    assert_eq!(
+        resolve_blaze_home_dir("/Users/andrewgazelka/.cache/blaze/mcp-blaze-home/.blaze/"),
+        "/Users/andrewgazelka/.cache/blaze/mcp-blaze-home"
+    );
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let stderr = "xqz9m  error[types]  src/cell_4.rs:7:30  found `&str`, expected `i32` (E0308 Mismatch)\n\
+                      src/cell_3.rs:12:9: error[E0308]: mismatched types\n\
+                      warning: unused variable\n\
+                      error: aborting due to 1 previous error\n";
+        let diags = parse_blaze_diagnostics(stderr, &alloc);
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(diags[0].code.as_ref().map(|s| s.as_str()), Some("types"));
+        assert_eq!(diags[0].file.as_ref().map(|s| s.as_str()), Some("src/cell_4.rs"));
+        assert_eq!(diags[0].line, Some(7));
+        assert_eq!(diags[0].column, Some(30));
+        assert_eq!(diags[0].message.as_str(), "found `&str`, expected `i32` (E0308 Mismatch)");
+        assert_eq!(diags[1].severity, DiagnosticSeverity::Error);
+        assert_eq!(diags[1].code.as_ref().map(|s| s.as_str()), Some("E0308"));
+        assert_eq!(diags[1].file.as_ref().map(|s| s.as_str()), Some("src/cell_3.rs"));
+        assert_eq!(diags[1].line, Some(12));
+        assert_eq!(diags[1].column, Some(9));
+        assert_eq!(diags[1].message.as_str(), "mismatched types");
+        assert_eq!(diags[2].severity, DiagnosticSeverity::Warning);
+        assert_eq!(diags[3].severity, DiagnosticSeverity::Error);
+
+        let err_eval = EvalResponse {
+            ok: false,
+            turn: 2,
+            value: None,
+            stdout: UnmanagedString::new(),
+            stderr: UnmanagedString::from_str_in(&alloc, stderr),
+            diagnostics: diags,
+            wall_ms: 9,
+        };
+        let eval_text = format_eval_summary_in(&err_eval, &alloc);
+        assert!(eval_text.as_str().contains("error[E0308]: mismatched types"));
+        eval_text.free(&alloc);
+        err_eval.free(&alloc);
+
+        let ok_eval = EvalResponse::ok(
+            3,
+            Some(UnmanagedString::from_str_in(&alloc, "84")),
+            UnmanagedString::from_str_in(&alloc, "hi\n"),
+            UnmanagedString::new(),
+            5,
+        );
+        let ok_text = format_eval_summary_in(&ok_eval, &alloc);
+        assert_eq!(ok_text.as_str(), "hi\n84");
+        ok_text.free(&alloc);
+        ok_eval.free(&alloc);
+
+        let rpc_err = Response::Err {
+            error: ResponseError {
+                code: String::from_str_in("check_error", &counting),
+                message: String::from_str_in("no Cargo.toml found", &counting),
+                path: None,
+            },
+            diagnostics: BlazeVec::new_in(&counting),
+        };
+        let rpc_text = format_rpc_summary_in(&rpc_err, &alloc);
+        assert_eq!(rpc_text.as_str(), "check_error: no Cargo.toml found");
+        rpc_text.free(&alloc);
+    });
+    counting.assert_empty();
 }

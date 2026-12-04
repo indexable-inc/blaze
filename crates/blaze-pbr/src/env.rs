@@ -144,9 +144,9 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                             0.58 + 0.62 * sun_rim,
                             0.54 + 0.28 * sun_rim,
                         ];
-                        for i in 0..3 {
-                            col[i] = col[i] * (1.0 - cloud * 0.62) + cloud_col[i] * (cloud * 0.62);
-                        }
+                        col = core::array::from_fn(|i| {
+                            col[i] * (1.0 - cloud * 0.62) + cloud_col[i] * (cloud * 0.62)
+                        });
                     }
                 }
 
@@ -175,9 +175,7 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                             0.17 + 0.30 * haze_col[1] + 0.44 * snow * sun_face,
                             0.27 + 0.29 * haze_col[2] + 0.36 * snow * sun_face,
                         ];
-                        for i in 0..3 {
-                            col[i] = col[i] + (m_far[i] - col[i]) * edge * 0.85;
-                        }
+                        col = core::array::from_fn(|i| col[i] + (m_far[i] - col[i]) * edge * 0.85);
                     }
                     if u < ridge_near {
                         let edge = smoothstep(ridge_near, ridge_near - 0.004, u);
@@ -189,9 +187,7 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                             0.088 * canopy_var + 0.19 * haze_col[1] * (0.28 + 0.72 * mist),
                             0.082 * canopy_var + 0.15 * haze_col[2] * (0.28 + 0.72 * mist),
                         ];
-                        for i in 0..3 {
-                            col[i] = col[i] + (m_near[i] - col[i]) * edge * 0.94;
-                        }
+                        col = core::array::from_fn(|i| col[i] + (m_near[i] - col[i]) * edge * 0.94);
                     }
                 }
                 col
@@ -384,14 +380,10 @@ fn sample_irradiance(preset: EnvironmentPreset, n: Vec3, t: Vec3, b: Vec3, up: V
         ((n * 0.70710678 + b * 0.70710678).normalized().unwrap_or(n), 0.16),
         ((n * 0.70710678 - b * 0.70710678).normalized().unwrap_or(n), 0.16),
     ];
-    let mut sum = [0.0; 3];
-    for (d, w) in dirs {
+    dirs.into_iter().fold([0.0; 3], |acc, (d, w)| {
         let s = sample_environment(preset, d, up);
-        sum[0] += s[0] * w;
-        sum[1] += s[1] * w;
-        sum[2] += s[2] * w;
-    }
-    sum
+        [acc[0] + s[0] * w, acc[1] + s[1] * w, acc[2] + s[2] * w]
+    })
 }
 
 /// Deterministic 5-tap GGX-cone prefiltered environment lookup (sharp at roughness=0, smoothly
@@ -426,14 +418,10 @@ fn sample_prefiltered_env(
         ((r_dir + v_ax * sy).normalized().unwrap_or(r_dir), 0.17),
         ((r_dir - v_ax * sy).normalized().unwrap_or(r_dir), 0.17),
     ];
-    let mut sum = [0.0; 3];
-    for (d, w) in taps {
+    taps.into_iter().fold([0.0; 3], |acc, (d, w)| {
         let s = sample_environment(preset, d, up);
-        sum[0] += s[0] * w;
-        sum[1] += s[1] * w;
-        sum[2] += s[2] * w;
-    }
-    sum
+        [acc[0] + s[0] * w, acc[1] + s[1] * w, acc[2] + s[2] * w]
+    })
 }
 
 /// Analytic approximation to the GGX split-sum BRDF integration LUT (Lazarov / Unreal Mobile).
@@ -466,4 +454,98 @@ fn basis_from_up(up: Vec3) -> (Vec3, Vec3) {
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_hour_channel_blends_produce_finite_deterministic_radiance() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        // Directions exercising cloud layer (u > 0.04), far alpine ridge, near forest foothill, and ground.
+        let dirs = [
+            Vec3::new(0.45, 0.25, 0.35).normalized().unwrap(),
+            Vec3::new(0.70, 0.50, 0.08).normalized().unwrap(),
+            Vec3::new(0.70, 0.50, 0.01).normalized().unwrap(),
+            Vec3::new(-0.78, -0.52, 0.42).normalized().unwrap(),
+            Vec3::new(0.30, -0.40, -0.50).normalized().unwrap(),
+        ];
+        for dir in dirs {
+            let a = sample_environment(EnvironmentPreset::GoldenHour, dir, up);
+            let b = sample_environment(EnvironmentPreset::GoldenHour, dir, up);
+            assert!(a.map(f64::to_bits) == b.map(f64::to_bits), "GoldenHour must be bit-deterministic");
+            assert!(a.iter().all(|c| c.is_finite() && *c >= 0.0), "non-finite/negative radiance: {a:?}");
+        }
+    }
+
+    #[test]
+    fn irradiance_and_prefiltered_env_fold_match_manual_sum_bits() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let n = Vec3::new(0.3, -0.4, 0.8660254).normalized().unwrap();
+        let t = Vec3::new(0.8, 0.6, 0.0).normalized().unwrap();
+        let b = n.cross(t).normalized().unwrap();
+        let presets = [
+            EnvironmentPreset::StudioSoftbox,
+            EnvironmentPreset::GoldenHour,
+            EnvironmentPreset::OvercastSky,
+            EnvironmentPreset::HangarBay,
+        ];
+
+        for preset in presets {
+            // Verify `sample_irradiance` matches exact left-to-right weighted sum bit-for-bit.
+            let dirs = [
+                (n, 0.36),
+                ((n * 0.70710678 + t * 0.70710678).normalized().unwrap_or(n), 0.16),
+                ((n * 0.70710678 - t * 0.70710678).normalized().unwrap_or(n), 0.16),
+                ((n * 0.70710678 + b * 0.70710678).normalized().unwrap_or(n), 0.16),
+                ((n * 0.70710678 - b * 0.70710678).normalized().unwrap_or(n), 0.16),
+            ];
+            let mut expected_irr = [0.0; 3];
+            for (d, w) in dirs {
+                let s = sample_environment(preset, d, up);
+                expected_irr[0] += s[0] * w;
+                expected_irr[1] += s[1] * w;
+                expected_irr[2] += s[2] * w;
+            }
+            let got_irr = sample_irradiance(preset, n, t, b, up);
+            assert!(
+                got_irr.map(f64::to_bits) == expected_irr.map(f64::to_bits),
+                "sample_irradiance mismatch for {preset:?}: got={got_irr:?} expected={expected_irr:?}"
+            );
+
+            // Verify `sample_prefiltered_env` (rough + anisotropic) matches exact left-to-right sum bit-for-bit.
+            for (roughness, anisotropy) in [(0.55_f64, 0.0_f64), (0.65_f64, 0.4_f64)] {
+                let cone = roughness * roughness * 0.85;
+                let helper = if n.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+                let u_ax = if anisotropy.abs() > 1e-3 {
+                    (t - n * n.dot(t)).normalized().unwrap_or_else(|| helper.cross(n).normalized().unwrap_or(t))
+                } else {
+                    helper.cross(n).normalized().unwrap_or(t)
+                };
+                let v_ax = n.cross(u_ax).normalized().unwrap_or(b);
+                let sx = cone * (1.0 + anisotropy.clamp(-0.85, 0.85));
+                let sy = cone * (1.0 - anisotropy.clamp(-0.85, 0.85));
+                let taps = [
+                    (n, 0.32),
+                    ((n + u_ax * sx).normalized().unwrap_or(n), 0.17),
+                    ((n - u_ax * sx).normalized().unwrap_or(n), 0.17),
+                    ((n + v_ax * sy).normalized().unwrap_or(n), 0.17),
+                    ((n - v_ax * sy).normalized().unwrap_or(n), 0.17),
+                ];
+                let mut expected_pre = [0.0; 3];
+                for (d, w) in taps {
+                    let s = sample_environment(preset, d, up);
+                    expected_pre[0] += s[0] * w;
+                    expected_pre[1] += s[1] * w;
+                    expected_pre[2] += s[2] * w;
+                }
+                let got_pre = sample_prefiltered_env(preset, n, t, b, roughness, anisotropy, up);
+                assert!(
+                    got_pre.map(f64::to_bits) == expected_pre.map(f64::to_bits),
+                    "sample_prefiltered_env mismatch for {preset:?}: got={got_pre:?} expected={expected_pre:?}"
+                );
+            }
+        }
+    }
 }

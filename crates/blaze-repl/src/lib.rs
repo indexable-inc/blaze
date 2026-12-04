@@ -45,7 +45,7 @@ mod tests;
 
 pub use session::{
     CellVarUse, CommitOutcome, ItemEntry, RenderOpts, RenderedCell, ReplSession, StagedBinding,
-    StagedCell, compute_type_layout_hash, render_cell,
+    StagedCell, compute_type_layout_hash, render_cell, render_session_main_rs, split_repl_output,
 };
 pub use state::{
     DropFnAddr, EvictReason, EvictedSlot, ReplStateTable, SlotAddr, StateError, StateSlot,
@@ -53,7 +53,7 @@ pub use state::{
 };
 pub use syntax::{
     ItemKind, MetaCommand, ReplDefKey, Snippet, VarUseIndex, classify_snippet, infer_rhs_type_hint,
-    infer_var_accesses,
+    infer_var_accesses, split_snippet_units,
 };
 
 /// Edition used when compiling REPL session cells.

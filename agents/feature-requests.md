@@ -444,5 +444,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ### 2026-12-03 — `blaze check` / `blaze test` `--features` CLI flag for non-default Cargo features
 
 - **`--features` / `--all-features` / `--no-default-features` on `blaze check`/`test`/`build` (`ergonomics/cli`)**: `crates/blaze-cli/src/graph.rs:317` currently constructs `Ask` with `features: Vec::new_in(..)`, `all_features: false`, `no_default_features: false`, and `blaze test --help` / `blaze check --help` do not yet accept `--features <LIST>`. Testing an opt-in non-default feature (such as `blaze-std`'s `std-bridge`) currently requires a separate consumer crate whose `Cargo.toml` enables the feature. Request: wire `--features` / `-F`, `--all-features`, and `--no-default-features` through `blaze-cli` into `Ask`.
+### 2026-12-03 — `blaze journal-helper` inherits parent stdout/stderr pipe FDs on spawn
+
+- **Area**: `crates/blaze-cli/src/journal_helper.rs`, `tools/blaze-mcp/src/main.rs`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: When a caller spawns `blaze run --quiet` with piped `stdout`/`stderr` (e.g. `blaze-mcp`), `blaze` daemonizes a long-lived `blaze journal-helper` child that inherits the pipe write descriptors, causing the parent's pipe reader threads to block indefinitely after `blaze` itself has exited (until `journal-helper` times out).
+- **Request**: Explicitly redirect `stdin`/`stdout`/`stderr` to `/dev/null` (and set `CLOEXEC` on non-IPC FDs) when spawning `blaze journal-helper`, and add a regression test asserting piped `blaze run` closes stdout/stderr immediately on command exit.
+
+### 2026-12-03 — `diagnostics` arena OOM on `apps/` & orphaned `Signature` after `SIGTERM`
+
 - **1 GiB `diagnostics` arena OOM on large `apps/` check (`memory/engine_bodies`)**: Running `blaze test --manifest-path apps/Cargo.toml -p blaze-sqlite --lib` panicked with `blaze_own: the allocator refused 640 bytes ... diagnostics (made at src/engine_bodies.rs:10214:27) is full: 1073741596 of its 1073741824 bytes used` during `lower_effect_ir`/`view_infer`. Request: bound or reset per-body scratch frames inside `engine_bodies` so `diagnostics` only holds emitted diagnostics rather than transient lowering tokens/slots.
 - **Interrupted `SIGTERM` mid-stage leaves orphaned `Signature` row in stored answer (`store/durability`)**: When a cold `blaze test crates/blaze-cas` was terminated by `timeout` (`SIGTERM`) mid-Bodies, a subsequent run failed with `the answer has a row for Signature(2c76065407e3) whose record the store does not hold (run_ids.rs, engine_start.rs body_ids)`. Request: ensure partial/aborted runs never commit an answer pointing to uncommitted `Signature` records (or verify root completeness before flipping the stored answer pointer).

@@ -24,7 +24,6 @@ use blaze_own::{BrandedAlloc, DropWith, UnmanagedString, UnmanagedVec, replace_l
 
 use crate::state::{
     DropFnAddr, EvictedSlot, ReplStateTable, SlotAddr, StateSlot, VarAccess, VarBinding,
-    remove_shift_unmanaged,
 };
 use crate::syntax::{
     MetaCommand, ReplDefKey, Snippet, canonical_token_text, classify_snippet, collect_idents,
@@ -385,9 +384,9 @@ impl<'id> ReplSession<'id> {
         let next_turn = self.turn + 1;
 
         match snippet {
-            Snippet::Empty => Ok(StagedCell {
+            empty @ Snippet::Empty => Ok(StagedCell {
                 next_turn: self.turn,
-                snippet: Snippet::Empty,
+                snippet: empty,
                 var_uses: UnmanagedVec::new(),
                 stale_var_names: UnmanagedVec::new(),
                 new_binding: None,
@@ -405,24 +404,33 @@ impl<'id> ReplSession<'id> {
             Snippet::Item { key, src } => {
                 let mut cand_items = UnmanagedVec::with_capacity_in(alloc, self.items.len() + 1);
                 let mut replaced = false;
-                let new_entry = ItemEntry {
-                    key: key.clone_in(alloc),
-                    src: src.clone_in(alloc),
-                    self_hash: hash_item_tokens(src.as_str(), alloc),
-                    defined_turn: next_turn,
-                };
+                let new_hash = hash_item_tokens(src.as_str(), alloc);
                 for item in self.items.iter() {
-                    if item.key == new_entry.key {
-                        cand_items.push(alloc, new_entry.clone_in(alloc));
+                    if item.key.kind == key.kind && item.key.name.as_str() == key.name.as_str() {
+                        cand_items.push(
+                            alloc,
+                            ItemEntry {
+                                key: key.clone_in(alloc),
+                                src: src.clone_in(alloc),
+                                self_hash: new_hash,
+                                defined_turn: next_turn,
+                            },
+                        );
                         replaced = true;
                     } else {
                         cand_items.push(alloc, item.clone_in(alloc));
                     }
                 }
                 if !replaced {
-                    cand_items.push(alloc, new_entry);
-                } else {
-                    new_entry.free(alloc);
+                    cand_items.push(
+                        alloc,
+                        ItemEntry {
+                            key: key.clone_in(alloc),
+                            src: src.clone_in(alloc),
+                            self_hash: new_hash,
+                            defined_turn: next_turn,
+                        },
+                    );
                 }
 
                 let mut stale_var_names = UnmanagedVec::new();
@@ -622,12 +630,14 @@ impl<'id> ReplSession<'id> {
         let mut bound_var = None;
 
         match snippet {
-            Snippet::Empty => {
+            empty @ Snippet::Empty => {
+                empty.free(alloc);
                 var_uses.free_elements_with(alloc);
                 new_binding.drop_with(alloc);
                 return CommitOutcome { turn: self.turn, evicted_slots, bound_var, moved_vars };
             }
-            Snippet::Meta(MetaCommand::Reset) => {
+            Snippet::Meta(cmd @ MetaCommand::Reset) => {
+                cmd.free(alloc);
                 var_uses.free_elements_with(alloc);
                 new_binding.drop_with(alloc);
                 let cleared = self.reset(alloc);
@@ -635,11 +645,12 @@ impl<'id> ReplSession<'id> {
                 return CommitOutcome {
                     turn: self.turn,
                     evicted_slots: cleared,
-                    bound_var: None,
+                    bound_var,
                     moved_vars,
                 };
             }
-            Snippet::Meta(MetaCommand::Edition(ed)) => {
+            Snippet::Meta(cmd @ MetaCommand::Edition(ed)) => {
+                cmd.free(alloc);
                 var_uses.free_elements_with(alloc);
                 new_binding.drop_with(alloc);
                 self.edition = ed;
@@ -673,11 +684,11 @@ impl<'id> ReplSession<'id> {
                     });
                     // Preserve eviction order by iterating index 0..len and moving out.
                     while !stale.is_empty() {
-                        let ev = remove_shift_unmanaged(&mut stale, 0);
+                        let ev = stale.remove_shift(0);
                         if let Some(vpos) =
                             self.vars.iter().position(|v| v.name.as_str() == ev.name.as_str())
                         {
-                            let old_var = remove_shift_unmanaged(&mut self.vars, vpos);
+                            let old_var = self.vars.remove_shift(vpos);
                             old_var.free(alloc);
                         }
                         evicted_slots.push(alloc, ev);
@@ -766,7 +777,7 @@ impl<'id> ReplSession<'id> {
                 Err(err) => err.free(alloc),
             }
             if let Some(pos) = self.vars.iter().position(|v| v.name.as_str() == u.name.as_str()) {
-                let old = remove_shift_unmanaged(&mut self.vars, pos);
+                let old = self.vars.remove_shift(pos);
                 old.free(alloc);
             }
             moved_vars.push(alloc, u.name.clone_in(alloc));
@@ -793,6 +804,26 @@ impl<'id> ReplSession<'id> {
         }
         self.turn = 0;
         self.state_table.clear(alloc)
+    }
+
+    /// Deep-clone this session (items, vars, state table, edition, turn) into `alloc` for
+    /// transactional multi-unit staging and rollback.
+    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+        let mut items = UnmanagedVec::with_capacity_in(alloc, self.items.len());
+        for it in self.items.iter() {
+            items.push(alloc, it.clone_in(alloc));
+        }
+        let mut vars = UnmanagedVec::with_capacity_in(alloc, self.vars.len());
+        for v in self.vars.iter() {
+            vars.push(alloc, v.clone_in(alloc));
+        }
+        Self {
+            edition: self.edition,
+            items,
+            vars,
+            state_table: self.state_table.clone_in(alloc),
+            turn: self.turn,
+        }
     }
 
     /// Consume and free all session items, variables, and state slots in `alloc`.
@@ -1094,9 +1125,13 @@ fn render_cell_rs<'id, A: Allocator>(
             out.push_str(alloc, "    None\n");
         }
         Snippet::Binding { name, ty_text, rhs, .. } => {
-            if let Some(ty) = ty_text {
+            let inferred_ty = new_binding
+                .map(|b| b.ty_text.as_str())
+                .filter(|t| *t != "_" && !t.is_empty());
+            let ann = ty_text.as_ref().map(|t| t.as_str()).or(inferred_ty);
+            if let Some(ty) = ann {
                 out.push_str(alloc, "    let __bound_val: ");
-                out.push_str(alloc, ty.as_str());
+                out.push_str(alloc, ty);
                 out.push_str(alloc, " = { ");
                 out.push_str(alloc, rhs.as_str());
                 out.push_str(alloc, " };\n");
@@ -1154,4 +1189,93 @@ fn render_main_rs<'id, A: Allocator>(
     out.push_str(alloc, "    }\n");
     out.push_str(alloc, "}\n");
     out
+}
+
+/// Render `src/main.rs` for a multi-turn incremental REPL session crate where each committed
+/// state-modifying turn lives in its own immutable `src/cell_<turn>.rs` module (hitting Blaze's
+/// item-level cache across turns), followed by `turn_marker`, followed by `active_turns` under
+/// `catch_unwind` isolation emitting `value_marker` before the final evaluated value.
+pub fn render_session_main_rs<'id, A: Allocator>(
+    replay_turns: &[u64],
+    active_turns: &[u64],
+    turn_marker: &str,
+    value_marker: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> UnmanagedString<'id> {
+    let mut out = UnmanagedString::new();
+    out.push_str(alloc, "// Generated by blaze-repl: incremental multi-turn session entry.\n");
+    out.push_str(alloc, "#![allow(dead_code, unused_imports)]\n");
+    out.push_str(alloc, "mod defs;\n");
+    out.push_str(alloc, "mod state_rt;\n");
+    for &t in replay_turns {
+        out.push_str(alloc, "mod cell_");
+        push_u64(&mut out, alloc, t);
+        out.push_str(alloc, ";\n");
+    }
+    for &t in active_turns {
+        if !replay_turns.contains(&t) {
+            out.push_str(alloc, "mod cell_");
+            push_u64(&mut out, alloc, t);
+            out.push_str(alloc, ";\n");
+        }
+    }
+    out.push_str(alloc, "\nfn main() {\n");
+    out.push_str(alloc, "    let mut state = state_rt::ReplState::new();\n");
+    for &t in replay_turns {
+        out.push_str(alloc, "    let _ = cell_");
+        push_u64(&mut out, alloc, t);
+        out.push_str(alloc, "::cell_");
+        push_u64(&mut out, alloc, t);
+        out.push_str(alloc, "(&mut state);\n");
+    }
+    out.push_str(alloc, "    {\n");
+    out.push_str(alloc, "        use std::io::Write as _;\n");
+    out.push_str(alloc, "        let _ = std::io::stdout().flush();\n");
+    out.push_str(alloc, "    }\n");
+    out.push_str(alloc, "    print!(\"");
+    out.push_str(alloc, turn_marker);
+    out.push_str(alloc, "\");\n");
+    out.push_str(alloc, "    {\n");
+    out.push_str(alloc, "        use std::io::Write as _;\n");
+    out.push_str(alloc, "        let _ = std::io::stdout().flush();\n");
+    out.push_str(alloc, "    }\n");
+    out.push_str(alloc, "    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
+    out.push_str(alloc, "        let mut last: Option<String> = None;\n");
+    for &t in active_turns {
+        out.push_str(alloc, "        if let Some(v) = cell_");
+        push_u64(&mut out, alloc, t);
+        out.push_str(alloc, "::cell_");
+        push_u64(&mut out, alloc, t);
+        out.push_str(alloc, "(&mut state) { last = Some(v); }\n");
+    }
+    out.push_str(alloc, "        last\n");
+    out.push_str(alloc, "    }));\n");
+    out.push_str(alloc, "    match res {\n");
+    out.push_str(alloc, "        Ok(Some(val)) => {\n");
+    out.push_str(alloc, "            print!(\"");
+    out.push_str(alloc, value_marker);
+    out.push_str(alloc, "{val}\");\n");
+    out.push_str(alloc, "        }\n");
+    out.push_str(alloc, "        Ok(None) => {}\n");
+    out.push_str(alloc, "        Err(_) => std::process::exit(101),\n");
+    out.push_str(alloc, "    }\n");
+    out.push_str(alloc, "}\n");
+    out
+}
+
+/// Separate the active turn's stdout and optional final evaluated value from the raw stdout
+/// captured from [`render_session_main_rs`].
+pub fn split_repl_output<'a>(
+    raw_stdout: &'a str,
+    turn_marker: &str,
+    value_marker: &str,
+) -> (&'a str, Option<&'a str>) {
+    let active = match raw_stdout.rfind(turn_marker) {
+        Some(pos) => &raw_stdout[pos + turn_marker.len()..],
+        None => raw_stdout,
+    };
+    match active.rfind(value_marker) {
+        Some(pos) => (&active[..pos], Some(&active[pos + value_marker.len()..])),
+        None => (active, None),
+    }
 }

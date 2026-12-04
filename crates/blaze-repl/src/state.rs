@@ -445,7 +445,7 @@ impl<'id> ReplStateTable<'id> {
                 found: self.slots[pos].layout_hash,
             });
         }
-        let old = remove_shift_unmanaged(&mut self.slots, pos);
+        let old = self.slots.remove_shift(pos);
         old.ty_text.free(alloc);
         Ok(EvictedSlot {
             name: old.name,
@@ -470,7 +470,7 @@ impl<'id> ReplStateTable<'id> {
         while i < self.slots.len() {
             let expected = expected_hash(self.slots[i].ty_text.as_str());
             if self.slots[i].layout_hash != expected {
-                let old = remove_shift_unmanaged(&mut self.slots, i);
+                let old = self.slots.remove_shift(i);
                 old.ty_text.free(alloc);
                 evicted.push(
                     alloc,
@@ -533,13 +533,6 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ReplStateTabl
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         self.free(cx);
     }
-}
-
-/// Safe order-preserving removal helper for [`UnmanagedVec`] (until `blaze-own` adds
-/// `UnmanagedVecIdx::remove_shift` directly).
-pub(crate) fn remove_shift_unmanaged<'id, T>(vec: &mut UnmanagedVec<'id, T>, index: usize) -> T {
-    vec.as_mut_slice()[index..].rotate_left(1);
-    vec.pop().expect("removal index < len")
 }
 
 #[cfg(target_pointer_width = "64")]

@@ -150,20 +150,18 @@ fn rows<'t>(t: &'t Tape<'_>, i: u32) -> (&'t Table, &'t [f64]) {
 pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
     let n = [h[5] as usize, h[6] as usize, h[7] as usize];
     let step = h[3];
-    let mut d = [0.0; 3];
-    let mut i0 = [0usize; 3];
-    let mut t = [0.0; 3];
-    let mut e2 = 0.0;
-    for a in 0..3 {
+    let axes: [(f64, usize, f64); 3] = core::array::from_fn(|a| {
         let top = h[a] + (n[a] - 1) as f64 * step;
         let q = p[a].clamp(h[a], top);
-        d[a] = p[a] - q;
-        e2 += d[a] * d[a];
+        let da = p[a] - q;
         let u = (q - h[a]) / step;
         let f = blaze_math::floor(u).clamp(0.0, (n[a] - 2) as f64);
-        i0[a] = f as usize;
-        t[a] = (u - f).clamp(0.0, 1.0);
-    }
+        (da, f as usize, (u - f).clamp(0.0, 1.0))
+    });
+    let d = axes.map(|x| x.0);
+    let i0 = axes.map(|x| x.1);
+    let t = axes.map(|x| x.2);
+    let e2 = d.into_iter().fold(0.0, |acc, da| acc + da * da);
     let at = |a: usize, b: usize, c: usize| v[(i0[0] + a) + n[0] * ((i0[1] + b) + n[1] * (i0[2] + c))];
     let lerp = |p: f64, q: f64, s: f64| p + (q - p) * s;
     let (c000, c100, c010, c110) = (at(0, 0, 0), at(1, 0, 0), at(0, 1, 0), at(1, 1, 0));
@@ -178,12 +176,8 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
     let gx = lerp(lerp(c100 - c000, c110 - c010, t[1]), lerp(c101 - c001, c111 - c011, t[1]), t[2]) / step;
     let gy = lerp(x10 - x00, x11 - x01, t[2]) / step;
     let gz = (y1 - y0) / step;
-    let mut g = [gx, gy, gz];
-    for a in 0..3 {
-        if d[a] != 0.0 {
-            g[a] = 0.0;
-        }
-    }
+    let raw_g = [gx, gy, gz];
+    let g = core::array::from_fn(|a| if d[a] != 0.0 { 0.0 } else { raw_g[a] });
     if e2 > 0.0 {
         let e = blaze_math::sqrt(e2);
         let inner = val - e;
@@ -263,35 +257,42 @@ pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: L
         return Err(EvalError::Lengths { x: pts.x.len() as u64, y: pts.y.len() as u64, z: pts.z.len() as u64, out: n as u64 });
     }
     let recip = plant.has(CadPlant::VectorDivReciprocal);
-    let mut i = 0;
-    match lanes {
-        Lanes::One => {}
+    let (rem_x, rem_y, rem_z, rem_out) = match lanes {
+        Lanes::One => (pts.x, pts.y, pts.z, out),
         Lanes::Four => {
+            let (xc, yc, zc) = (pts.x.chunks_exact(4), pts.y.chunks_exact(4), pts.z.chunks_exact(4));
+            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
+            let mut oc = out.chunks_exact_mut(4);
             if n >= 4 {
                 ensure(&mut s.four, t.regs, Simd::splat(0.0));
-                while i + 4 <= n {
-                    let (x, y, z) = (Simd::from_slice(&pts.x[i..]), Simd::from_slice(&pts.y[i..]), Simd::from_slice(&pts.z[i..]));
-                    run(t, &mut s.four, x, y, z, recip, &mut |_, _| {}).copy_to_slice(&mut out[i..i + 4]);
-                    i += 4;
+                for (o, (x, (y, z))) in core::iter::zip(&mut oc, core::iter::zip(xc, core::iter::zip(yc, zc))) {
+                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
+                    run(t, &mut s.four, vx, vy, vz, recip, &mut |_, _| {}).copy_to_slice(o);
                 }
             }
+            (rx, ry, rz, oc.into_remainder())
         }
         Lanes::Eight => {
+            let (xc, yc, zc) = (pts.x.chunks_exact(8), pts.y.chunks_exact(8), pts.z.chunks_exact(8));
+            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
+            let mut oc = out.chunks_exact_mut(8);
             if n >= 8 {
                 ensure(&mut s.eight, t.regs, Simd::splat(0.0));
-                while i + 8 <= n {
-                    let (x, y, z) = (Simd::from_slice(&pts.x[i..]), Simd::from_slice(&pts.y[i..]), Simd::from_slice(&pts.z[i..]));
-                    run(t, &mut s.eight, x, y, z, recip, &mut |_, _| {}).copy_to_slice(&mut out[i..i + 8]);
-                    i += 8;
+                for (o, (x, (y, z))) in core::iter::zip(&mut oc, core::iter::zip(xc, core::iter::zip(yc, zc))) {
+                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
+                    run(t, &mut s.eight, vx, vy, vz, recip, &mut |_, _| {}).copy_to_slice(o);
                 }
             }
+            (rx, ry, rz, oc.into_remainder())
         }
-    }
-    if i < n {
+    };
+    if !rem_out.is_empty() {
         ensure(&mut s.one, t.regs, 0.0);
-        while i < n {
-            out[i] = run(t, &mut s.one, pts.x[i], pts.y[i], pts.z[i], false, &mut |_, _| {});
-            i += 1;
+        for (o, (&x, (&y, &z))) in core::iter::zip(
+            rem_out.iter_mut(),
+            core::iter::zip(rem_x.iter(), core::iter::zip(rem_y.iter(), rem_z.iter())),
+        ) {
+            *o = run(t, &mut s.one, x, y, z, false, &mut |_, _| {});
         }
     }
     Ok(())
@@ -472,21 +473,22 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
     }
     let n = [h[5] as usize, h[6] as usize, h[7] as usize];
     let step = h[3];
-    let mut lo_i = [0usize; 3];
-    let mut hi_i = [0usize; 3];
-    let (mut e_lo2, mut e_hi2) = (0.0, 0.0);
-    for a in 0..3 {
+    let axes: [(usize, usize, f64, f64); 3] = core::array::from_fn(|a| {
         let top = h[a] + (n[a] - 1) as f64 * step;
         let (plo, phi) = (p[a].lo(), p[a].hi());
         let near = if phi < h[a] { h[a] - phi } else if plo > top { plo - top } else { 0.0 };
         let far = (h[a] - plo).max(phi - top).max(0.0);
-        e_lo2 += near * near;
-        e_hi2 += far * far;
         let (qlo, qhi) = (plo.clamp(h[a], top), phi.clamp(h[a], top));
         let last = (n[a] - 1) as f64;
-        lo_i[a] = blaze_math::floor((qlo - h[a]) / step).clamp(0.0, last) as usize;
-        hi_i[a] = blaze_math::ceil((qhi - h[a]) / step).clamp(0.0, last) as usize;
-    }
+        let lo = blaze_math::floor((qlo - h[a]) / step).clamp(0.0, last) as usize;
+        let hi = blaze_math::ceil((qhi - h[a]) / step).clamp(0.0, last) as usize;
+        (lo, hi, near, far)
+    });
+    let lo_i = axes.map(|x| x.0);
+    let hi_i = axes.map(|x| x.1);
+    let (e_lo2, e_hi2) = axes.into_iter().fold((0.0, 0.0), |(lo2, hi2), (_, _, near, far)| {
+        (lo2 + near * near, hi2 + far * far)
+    });
     let vox_count = (hi_i[0] - lo_i[0] + 1)
         .saturating_mul(hi_i[1] - lo_i[1] + 1)
         .saturating_mul(hi_i[2] - lo_i[2] + 1);
@@ -495,8 +497,7 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
         for k in lo_i[2]..=hi_i[2] {
             for j in lo_i[1]..=hi_i[1] {
                 let row = n[0] * (j + n[1] * k);
-                for i in lo_i[0]..=hi_i[0] {
-                    let v = vals[row + i];
+                for &v in &vals[row + lo_i[0]..=row + hi_i[0]] {
                     vmin = vmin.min(v);
                     vmax = vmax.max(v);
                 }
@@ -514,10 +515,9 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
             for bk in b1_lo[2]..=b1_hi[2] {
                 for bj in b1_lo[1]..=b1_hi[1] {
                     let row = base + bd[0] * (bj + bd[1] * bk);
-                    for bi in b1_lo[0]..=b1_hi[0] {
-                        let pair = blocks[row + bi];
-                        vmin = vmin.min(pair[0]);
-                        vmax = vmax.max(pair[1]);
+                    for &[lo, hi] in &blocks[row + b1_lo[0]..=row + b1_hi[0]] {
+                        vmin = vmin.min(lo);
+                        vmax = vmax.max(hi);
                     }
                 }
             }
@@ -529,10 +529,9 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
             for sk in b2_lo[2]..=b2_hi[2] {
                 for sj in b2_lo[1]..=b2_hi[1] {
                     let row = base + sd[0] * (sj + sd[1] * sk);
-                    for si in b2_lo[0]..=b2_hi[0] {
-                        let pair = blocks[row + si];
-                        vmin = vmin.min(pair[0]);
-                        vmax = vmax.max(pair[1]);
+                    for &[lo, hi] in &blocks[row + b2_lo[0]..=row + b2_hi[0]] {
+                        vmin = vmin.min(lo);
+                        vmax = vmax.max(hi);
                     }
                 }
             }
@@ -564,14 +563,13 @@ pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, p
         return Err(CompileError::WrongChoices { sites: u64::from(t.sites), given: choices.of.len() as u64 });
     }
     let mut site: AVec<'a, Choice> = Vec::with_capacity_in(t.instrs.len(), alloc);
-    let mut k = 0;
-    for i in t.instrs.iter() {
-        if i.op.choice() {
-            site.push(choices.of[k]);
-            k += 1;
+    let mut choice_iter = choices.of.iter().copied();
+    for &Instr { op, .. } in t.instrs.iter() {
+        site.push(if op.choice() {
+            choice_iter.next().unwrap_or(Choice::Both)
         } else {
-            site.push(Choice::Both);
-        }
+            Choice::Both
+        });
     }
     let wrong = plant.has(CadPlant::SimplifyWrongSide);
     let keep = plant.has(CadPlant::SimplifyKeepsBothSides);
@@ -617,28 +615,26 @@ where
     #[inline]
     fn map2_grad(a: Self, b: Self, f: impl Fn(f64, f64) -> (f64, f64, f64)) -> (Self, Self, Self) {
         let (aa, bb) = (a.to_array(), b.to_array());
-        let (mut v, mut gx, mut gy) = ([0.0; N], [0.0; N], [0.0; N]);
-        for i in 0..N {
-            let (vi, xi, yi) = f(aa[i], bb[i]);
-            v[i] = vi;
-            gx[i] = xi;
-            gy[i] = yi;
-        }
-        (Simd::from_array(v), Simd::from_array(gx), Simd::from_array(gy))
+        let out: [(f64, f64, f64); N] = core::array::from_fn(|i| f(aa[i], bb[i]));
+        (
+            Simd::from_array(out.map(|x| x.0)),
+            Simd::from_array(out.map(|x| x.1)),
+            Simd::from_array(out.map(|x| x.2)),
+        )
     }
 
     #[inline]
     fn map3_grad(a: Self, b: Self, c: Self, f: impl Fn(f64, f64, f64) -> (f64, [f64; 3])) -> (Self, [Self; 3]) {
         let (aa, bb, cc) = (a.to_array(), b.to_array(), c.to_array());
-        let (mut v, mut gx, mut gy, mut gz) = ([0.0; N], [0.0; N], [0.0; N], [0.0; N]);
-        for i in 0..N {
-            let (vi, gi) = f(aa[i], bb[i], cc[i]);
-            v[i] = vi;
-            gx[i] = gi[0];
-            gy[i] = gi[1];
-            gz[i] = gi[2];
-        }
-        (Simd::from_array(v), [Simd::from_array(gx), Simd::from_array(gy), Simd::from_array(gz)])
+        let out: [(f64, [f64; 3]); N] = core::array::from_fn(|i| f(aa[i], bb[i], cc[i]));
+        (
+            Simd::from_array(out.map(|x| x.0)),
+            [
+                Simd::from_array(out.map(|x| x.1[0])),
+                Simd::from_array(out.map(|x| x.1[1])),
+                Simd::from_array(out.map(|x| x.1[2])),
+            ],
+        )
     }
 }
 
@@ -708,12 +704,12 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
             Op::BoxBound => {
                 let k = &t.pool[e..e + 6];
                 let mut best = [R::splat(f64::NEG_INFINITY), zero, zero, zero];
-                for (q, (ci, hi)) in [a, b, c].iter().zip([(k[0], k[3]), (k[1], k[4]), (k[2], k[5])]) {
+                for (q, (ci, hi)) in core::iter::zip([a, b, c], [(k[0], k[3]), (k[1], k[4]), (k[2], k[5])]) {
                     let diff = q[0] - R::splat(ci);
                     let v = diff.abs() - R::splat(hi);
                     let take = best[0].lt(v);
                     let sgn = R::select(diff.lt(zero), -one, one);
-                    let mut cand = lin_r(sgn, *q, zero, z4);
+                    let mut cand = lin_r(sgn, q, zero, z4);
                     cand[0] = v;
                     best = select4(take, cand, best);
                 }
@@ -797,48 +793,245 @@ pub fn eval_grads_with(
     }
     let unsigned_abs = plant.has(CadPlant::GradAbsSignIgnored);
     let recip = plant.has(CadPlant::VectorDivReciprocal);
-    let mut i = 0;
-    match lanes {
-        Lanes::One => {}
+    let (rem_x, rem_y, rem_z, rem_vals, rem_grads) = match lanes {
+        Lanes::One => (pts.x, pts.y, pts.z, vals, grads),
         Lanes::Four => {
+            let (xc, yc, zc) = (pts.x.chunks_exact(4), pts.y.chunks_exact(4), pts.z.chunks_exact(4));
+            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
+            let mut vc = vals.chunks_exact_mut(4);
+            let mut gc = grads.chunks_exact_mut(4);
             if n >= 4 {
                 ensure(&mut s.grads_four, t.regs, [Simd::splat(0.0); 4]);
-                while i + 4 <= n {
-                    let (x, y, z) = (Simd::from_slice(&pts.x[i..]), Simd::from_slice(&pts.y[i..]), Simd::from_slice(&pts.z[i..]));
-                    let r = run_grad(t, &mut s.grads_four, x, y, z, unsigned_abs, recip);
-                    r[0].copy_to_slice(&mut vals[i..i + 4]);
+                for ((v_out, g_out), (x, (y, z))) in core::iter::zip(
+                    core::iter::zip(&mut vc, &mut gc),
+                    core::iter::zip(xc, core::iter::zip(yc, zc)),
+                ) {
+                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
+                    let r = run_grad(t, &mut s.grads_four, vx, vy, vz, unsigned_abs, recip);
+                    r[0].copy_to_slice(v_out);
                     let (gx, gy, gz) = (r[1].to_array(), r[2].to_array(), r[3].to_array());
-                    for lane in 0..4 {
-                        grads[i + lane] = Vec3::new(gx[lane], gy[lane], gz[lane]);
-                    }
-                    i += 4;
+                    let g_chunk: [Vec3; 4] = core::array::from_fn(|lane| Vec3::new(gx[lane], gy[lane], gz[lane]));
+                    g_out.copy_from_slice(&g_chunk);
                 }
             }
+            (rx, ry, rz, vc.into_remainder(), gc.into_remainder())
         }
         Lanes::Eight => {
+            let (xc, yc, zc) = (pts.x.chunks_exact(8), pts.y.chunks_exact(8), pts.z.chunks_exact(8));
+            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
+            let mut vc = vals.chunks_exact_mut(8);
+            let mut gc = grads.chunks_exact_mut(8);
             if n >= 8 {
                 ensure(&mut s.grads_eight, t.regs, [Simd::splat(0.0); 4]);
-                while i + 8 <= n {
-                    let (x, y, z) = (Simd::from_slice(&pts.x[i..]), Simd::from_slice(&pts.y[i..]), Simd::from_slice(&pts.z[i..]));
-                    let r = run_grad(t, &mut s.grads_eight, x, y, z, unsigned_abs, recip);
-                    r[0].copy_to_slice(&mut vals[i..i + 8]);
+                for ((v_out, g_out), (x, (y, z))) in core::iter::zip(
+                    core::iter::zip(&mut vc, &mut gc),
+                    core::iter::zip(xc, core::iter::zip(yc, zc)),
+                ) {
+                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
+                    let r = run_grad(t, &mut s.grads_eight, vx, vy, vz, unsigned_abs, recip);
+                    r[0].copy_to_slice(v_out);
                     let (gx, gy, gz) = (r[1].to_array(), r[2].to_array(), r[3].to_array());
-                    for lane in 0..8 {
-                        grads[i + lane] = Vec3::new(gx[lane], gy[lane], gz[lane]);
-                    }
-                    i += 8;
+                    let g_chunk: [Vec3; 8] = core::array::from_fn(|lane| Vec3::new(gx[lane], gy[lane], gz[lane]));
+                    g_out.copy_from_slice(&g_chunk);
                 }
             }
+            (rx, ry, rz, vc.into_remainder(), gc.into_remainder())
         }
-    }
-    if i < n {
+    };
+    if !rem_vals.is_empty() {
         ensure(&mut s.grads, t.regs, [0.0; 4]);
-        while i < n {
-            let r = run_grad(t, &mut s.grads, pts.x[i], pts.y[i], pts.z[i], unsigned_abs, false);
-            vals[i] = r[0];
-            grads[i] = Vec3::new(r[1], r[2], r[3]);
-            i += 1;
+        for ((v_out, g_out), (&x, (&y, &z))) in core::iter::zip(
+            core::iter::zip(rem_vals.iter_mut(), rem_grads.iter_mut()),
+            core::iter::zip(rem_x.iter(), core::iter::zip(rem_y.iter(), rem_z.iter())),
+        ) {
+            let r = run_grad(t, &mut s.grads, x, y, z, unsigned_abs, false);
+            *v_out = r[0];
+            *g_out = Vec3::new(r[1], r[2], r[3]);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_units::Length;
+
+    use super::*;
+    use crate::level::Bound;
+    use crate::{BoxOpts, CompileOpts, Graph, GraphOpts, Placement, SphereOpts, compile};
+
+    fn ref_grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
+        let n = [h[5] as usize, h[6] as usize, h[7] as usize];
+        let step = h[3];
+        let mut d = [0.0; 3];
+        let mut i0 = [0usize; 3];
+        let mut t = [0.0; 3];
+        let mut e2 = 0.0;
+        for a in 0..3 {
+            let top = h[a] + (n[a] - 1) as f64 * step;
+            let q = p[a].clamp(h[a], top);
+            d[a] = p[a] - q;
+            e2 += d[a] * d[a];
+            let u = (q - h[a]) / step;
+            let f = blaze_math::floor(u).clamp(0.0, (n[a] - 2) as f64);
+            i0[a] = f as usize;
+            t[a] = (u - f).clamp(0.0, 1.0);
+        }
+        let at = |a: usize, b: usize, c: usize| v[(i0[0] + a) + n[0] * ((i0[1] + b) + n[1] * (i0[2] + c))];
+        let lerp = |p: f64, q: f64, s: f64| p + (q - p) * s;
+        let (c000, c100, c010, c110) = (at(0, 0, 0), at(1, 0, 0), at(0, 1, 0), at(1, 1, 0));
+        let (c001, c101, c011, c111) = (at(0, 0, 1), at(1, 0, 1), at(0, 1, 1), at(1, 1, 1));
+        let x00 = lerp(c000, c100, t[0]);
+        let x10 = lerp(c010, c110, t[0]);
+        let x01 = lerp(c001, c101, t[0]);
+        let x11 = lerp(c011, c111, t[0]);
+        let y0 = lerp(x00, x10, t[1]);
+        let y1 = lerp(x01, x11, t[1]);
+        let val = lerp(y0, y1, t[2]);
+        let gx = lerp(lerp(c100 - c000, c110 - c010, t[1]), lerp(c101 - c001, c111 - c011, t[1]), t[2]) / step;
+        let gy = lerp(x10 - x00, x11 - x01, t[2]) / step;
+        let gz = (y1 - y0) / step;
+        let mut g = [gx, gy, gz];
+        for a in 0..3 {
+            if d[a] != 0.0 {
+                g[a] = 0.0;
+            }
+        }
+        if e2 > 0.0 {
+            let e = blaze_math::sqrt(e2);
+            let inner = val - e;
+            if e < inner {
+                (inner, [g[0] - d[0] / e, g[1] - d[1] / e, g[2] - d[2] / e])
+            } else {
+                (e, [d[0] / e, d[1] / e, d[2] / e])
+            }
+        } else {
+            (val, g)
+        }
+    }
+
+    #[test]
+    fn grid_at_and_grid_box_match_reference_bits() {
+        let h = [-1.0, -1.0, -1.0, 1.0, 0.0, 3.0, 3.0, 3.0];
+        let mut vals = [0.0; 27];
+        for k in 0..3 {
+            for j in 0..3 {
+                for i in 0..3 {
+                    let (x, y, z) = (-1.0 + i as f64, -1.0 + j as f64, -1.0 + k as f64);
+                    vals[i + 3 * (j + 3 * k)] = blaze_math::sqrt(x * x + y * y + z * z) - 0.5;
+                }
+            }
+        }
+        let samples = [
+            [0.25, -0.35, 0.40],
+            [-0.90, 0.85, -0.10],
+            [1.15, -0.20, 0.10],
+            [2.50, -0.20, 0.10],
+            [-3.00, 2.25, 4.10],
+        ];
+        for p in samples {
+            let got = grid_at(&h, &vals, p);
+            let exp = ref_grid_at(&h, &vals, p);
+            assert!(got.0.to_bits() == exp.0.to_bits(), "grid_at val mismatch at {p:?}: {got:?} vs {exp:?}");
+            assert!(
+                got.1.map(f64::to_bits) == exp.1.map(f64::to_bits),
+                "grid_at grad mismatch at {p:?}: {got:?} vs {exp:?}"
+            );
+        }
+
+        // Verify `grid_box` contains every corner and midpoint for both interior and exterior boxes.
+        let summary = GridSummary { b1_start: 0, b1_dims: [0, 0, 0], b2_start: 0, b2_dims: [0, 0, 0] };
+        let boxes = [
+            [Interval::hull_of(-0.4, 0.6), Interval::hull_of(-0.5, 0.3), Interval::hull_of(-0.2, 0.7)],
+            [Interval::hull_of(1.2, 2.1), Interval::hull_of(-0.5, 0.5), Interval::hull_of(-0.5, 0.5)],
+        ];
+        for bx in boxes {
+            let iv = grid_box(&h, &vals, &summary, &[], bx);
+            for mask in 0..8usize {
+                let corner = [
+                    if mask & 1 == 0 { bx[0].lo() } else { bx[0].hi() },
+                    if mask & 2 == 0 { bx[1].lo() } else { bx[1].hi() },
+                    if mask & 4 == 0 { bx[2].lo() } else { bx[2].hi() },
+                ];
+                let v = grid_at(&h, &vals, corner).0;
+                assert!(iv.contains(v), "grid_box {iv:?} must contain corner {corner:?} val {v}");
+            }
+            let mid = [bx[0].mid(), bx[1].mid(), bx[2].mid()];
+            let vm = grid_at(&h, &vals, mid).0;
+            assert!(iv.contains(vm), "grid_box {iv:?} must contain mid {mid:?} val {vm}");
+        }
+    }
+
+    #[test]
+    fn chunked_points_grads_and_simplify_match_scalar_bits() {
+        let a = blaze_own::testing::heap().alloc();
+        let mut g = Graph::new(GraphOpts { alloc: a, .. });
+        let s = g.sphere(SphereOpts { radius: Length::nm(10_000_000), .. }).unwrap().weaken::<Bound>();
+        let b = g
+            .cuboid(BoxOpts {
+                size: [Length::nm(14_000_000), Length::nm(12_000_000), Length::nm(16_000_000)],
+                round: Length::nm(1_000_000),
+                ..
+            })
+            .unwrap()
+            .weaken::<Bound>();
+        let b = g.place(b, Placement::shift(Length::nm(25_000_000), Length::nm(0), Length::nm(0))).unwrap();
+        let u = g.union(s, b).unwrap();
+        let tape = compile(&g, u.id(), CompileOpts { alloc: a, .. }).unwrap();
+
+        // 11 points (non-multiple of 4 and 8) exercises SIMD chunks + scalar remainder tails.
+        let xs = [-0.015, -0.008, -0.002, 0.004, 0.009, 0.014, 0.019, 0.024, 0.029, 0.033, 0.041];
+        let ys = [-0.011, 0.003, -0.007, 0.012, -0.001, 0.006, -0.009, 0.002, 0.008, -0.004, 0.013];
+        let zs = [0.005, -0.006, 0.009, -0.003, 0.011, -0.008, 0.001, 0.007, -0.012, 0.004, -0.002];
+        let pts = Points { x: &xs, y: &ys, z: &zs };
+        let mut scratch = Scratch::new(a);
+
+        let mut p1 = [0.0; 11];
+        let mut p4 = [0.0; 11];
+        let mut p8 = [0.0; 11];
+        eval_points(&tape, pts, &mut p1, Lanes::One, &mut scratch).unwrap();
+        eval_points(&tape, pts, &mut p4, Lanes::Four, &mut scratch).unwrap();
+        eval_points(&tape, pts, &mut p8, Lanes::Eight, &mut scratch).unwrap();
+        assert!(p1.map(f64::to_bits) == p4.map(f64::to_bits), "Lanes::Four eval_points must match scalar bits");
+        assert!(p1.map(f64::to_bits) == p8.map(f64::to_bits), "Lanes::Eight eval_points must match scalar bits");
+
+        let mut v1 = [0.0; 11];
+        let mut v4 = [0.0; 11];
+        let mut v8 = [0.0; 11];
+        let mut g1 = [Vec3::ZERO; 11];
+        let mut g4 = [Vec3::ZERO; 11];
+        let mut g8 = [Vec3::ZERO; 11];
+        eval_grads(&tape, pts, &mut v1, &mut g1, Lanes::One, &mut scratch).unwrap();
+        eval_grads(&tape, pts, &mut v4, &mut g4, Lanes::Four, &mut scratch).unwrap();
+        eval_grads(&tape, pts, &mut v8, &mut g8, Lanes::Eight, &mut scratch).unwrap();
+        assert!(v1.map(f64::to_bits) == v4.map(f64::to_bits), "Lanes::Four grad vals must match scalar bits");
+        assert!(v1.map(f64::to_bits) == v8.map(f64::to_bits), "Lanes::Eight grad vals must match scalar bits");
+        for i in 0..11 {
+            assert!(g1[i].x.to_bits() == g4[i].x.to_bits() && g1[i].y.to_bits() == g4[i].y.to_bits() && g1[i].z.to_bits() == g4[i].z.to_bits());
+            assert!(g1[i].x.to_bits() == g8[i].x.to_bits() && g1[i].y.to_bits() == g8[i].y.to_bits() && g1[i].z.to_bits() == g8[i].z.to_bits());
+        }
+
+        // Empty and sub-chunk (`n = 3`) slices must also match cleanly.
+        let empty = Points { x: &[], y: &[], z: &[] };
+        eval_points(&tape, empty, &mut [], Lanes::Eight, &mut scratch).unwrap();
+        eval_grads(&tape, empty, &mut [], &mut [], Lanes::Eight, &mut scratch).unwrap();
+
+        let sub = Points { x: &xs[..3], y: &ys[..3], z: &zs[..3] };
+        let mut sub_p = [0.0; 3];
+        let mut sub_v = [0.0; 3];
+        let mut sub_g = [Vec3::ZERO; 3];
+        eval_points(&tape, sub, &mut sub_p, Lanes::Eight, &mut scratch).unwrap();
+        eval_grads(&tape, sub, &mut sub_v, &mut sub_g, Lanes::Eight, &mut scratch).unwrap();
+        assert!(sub_p.map(f64::to_bits) == [p1[0], p1[1], p1[2]].map(f64::to_bits));
+        assert!(sub_v.map(f64::to_bits) == [v1[0], v1[1], v1[2]].map(f64::to_bits));
+
+        // Simplify over a box well inside the sphere's side must agree bit-for-bit with full tape.
+        let region = Aabb3::new(Vec3::new(-0.005, -0.005, -0.005), Vec3::new(0.005, 0.005, 0.005));
+        let (_iv, choices) = eval_box(&tape, &region, &mut scratch);
+        let simp = simplify(&tape, choices, a).unwrap();
+        let probe = Vec3::new(0.001, -0.002, 0.003);
+        let full_v = eval_point(&tape, probe, &mut scratch);
+        let simp_v = eval_point(&simp, probe, &mut scratch);
+        assert!(full_v.to_bits() == simp_v.to_bits(), "simplified tape must match full tape bits");
+    }
 }
