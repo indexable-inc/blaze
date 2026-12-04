@@ -7,7 +7,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **Members (262):** W1 `Cargo.toml` (Stage-0 compiler) 174 · W2 `apps/Cargo.toml` 88
 - **Roles:** `crates/*` 210 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 1
 - **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 156 · `std-allow-rust` 105 · `std-vendored-upstream` 1
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 27 active switches · `tools/ratchets/orphans.txt` 28 orphans
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 27 active switches · `tools/ratchets/orphans.txt` 29 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
