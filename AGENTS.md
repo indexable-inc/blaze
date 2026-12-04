@@ -30,10 +30,10 @@ hardware-floor execution.
 - **Responses:** Lead with the answer; concise prose + true-to-scale HTML bars via `generative_ui`
   (`<agent-embed src="file:///..."></agent-embed>`, inline CSS + `var(--*)`, no
   CDN/`path`/`height`).
-- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message`. **Subagents:** read
-  `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; record
-  lasting owner philosophy in [docs/philosophy.md](docs/philosophy.md); ask if sandbox-blocked.
-  Docs: [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`.
+- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message`; queue in `agents/tasks.json`
+  (`tools/tasks.py`). **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps
+  (`agents/feature-requests.md`) & [philosophy](docs/philosophy.md); ask if blocked. Docs:
+  [README](docs/README.md), `.agents/skills/`.
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds;
   `blaze` builds all else (0 `rustc`/`cargo`). Tier 0: `#[blaze::reflect]` + `inline for` +
   `#[blaze::soa]`. Tier 1: pure-Rust macros/`build.rs` in Lean-4 AArch64 SFI (`blaze-sfi-verify`, 0
@@ -97,7 +97,7 @@ at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
 - **34. work-on-the-mac**: Agent builds/tests/smokes/benches run on Mac; Linux/Windows-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Root: ONLY subagents; workers run crate tests only; ONE merge-train builds/smokes/merges the batch.
+- **48. agents-are-a-cost**: Root: ONLY subagents; queue in agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)

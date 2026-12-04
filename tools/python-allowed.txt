@@ -21,7 +21,9 @@ tools/astlog/scan.py
 tools/cpus.py
 tools/hot_lint.py
 tools/solver_sync.py
+tools/tasks.py
 tools/test_solver_sync.py
+tools/test_tasks.py
 tools/typed-input/src/typed_input/__init__.py
 tools/unicode/casefold.py
 tools/vendor/sync.py
