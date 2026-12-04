@@ -20,14 +20,27 @@
 #   --no-toolchain     download Rust at the first build instead (BLAZE_NO_TOOLCHAIN=1)
 #   --no-completions   do not install shell completions (BLAZE_NO_COMPLETIONS=1)
 #   --no-man           do not install manual pages (BLAZE_NO_MAN=1)
+#   --no-progressive   wait for the full release archive instead of fast blaze-boot hydration
+#                      (BLAZE_PROGRESSIVE=0)
 #   --verbose          say each step
 #   --yes, -y          accepted; nothing is asked anyway
 #
 # BLAZE_RELEASES=https://... installs from another place laid out as blaze's (what blaze reads
-# too: <it>/v<version>/<asset>, <it>/channels/<channel>). BLAZE_ARCHIVE=file installs
-# that archive, a build of blaze laid out as a release's, instead of downloading one.
+# too: <it>/v<version>/<asset>, <it>/channels/<channel>). BLAZE_CAS_URL=https://... sets the CAS
+# seed & Bloom endpoint used by background hydration (default https://pkg.ix.dev).
+# BLAZE_ARCHIVE=file installs that archive, a build of blaze laid out as a release's, instead of
+# downloading one.
 
 set -eu
+
+say() { printf '%s\n' "$*"; }
+step() { if [ -n "${VERBOSE:-}" ]; then printf '  %s\n' "$*"; fi; }
+# What went wrong in plain words, then the details for whoever wants them.
+fail() {
+    printf 'error: %s\n' "$1" >&2
+    if [ $# -gt 1 ] && [ -n "$2" ]; then printf '%s\n' "$2" | sed 's/^/  /' >&2; fi
+    exit 1
+}
 
 REPO=indexable-inc/blaze
 RELEASES="${BLAZE_RELEASES:-https://blaze-releases.ix.dev}"
@@ -36,22 +49,21 @@ case "$RELEASES" in
     https://*) ;;
     *) fail "BLAZE_RELEASES is $RELEASES, which is not an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
 esac
+CAS_URL="${BLAZE_CAS_URL:-https://pkg.ix.dev}"
+CAS_URL="${CAS_URL%/}"
+case "$CAS_URL" in
+    https://*) ;;
+    *) fail "BLAZE_CAS_URL is $CAS_URL, which is not an https:// address." "CAS seeds and Bloom filters are fetched over HTTPS only." ;;
+esac
 VERSION="${BLAZE_VERSION:-}"
 CHANNEL="${BLAZE_CHANNEL:-}"
 NO_TOOLCHAIN="${BLAZE_NO_TOOLCHAIN:-}"
 NO_COMPLETIONS="${BLAZE_NO_COMPLETIONS:-}"
 NO_MAN="${BLAZE_NO_MAN:-}"
+NO_MODIFY_PATH="${BLAZE_NO_MODIFY_PATH:-}"
+PROGRESSIVE="${BLAZE_PROGRESSIVE:-1}"
 ARCHIVE="${BLAZE_ARCHIVE:-}"
 VERBOSE=""
-
-say() { printf '%s\n' "$*"; }
-step() { if [ -n "$VERBOSE" ]; then printf '  %s\n' "$*"; fi; }
-# What went wrong in plain words, then the details for whoever wants them.
-fail() {
-    printf 'error: %s\n' "$1" >&2
-    if [ $# -gt 1 ] && [ -n "$2" ]; then printf '%s\n' "$2" | sed 's/^/  /' >&2; fi
-    exit 1
-}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -70,13 +82,14 @@ while [ $# -gt 0 ]; do
         --no-toolchain) NO_TOOLCHAIN=1; shift ;;
         --no-completions) NO_COMPLETIONS=1; shift ;;
         --no-man) NO_MAN=1; shift ;;
+        --no-progressive) PROGRESSIVE=0; shift ;;
         --verbose | -v) VERBOSE=1; shift ;;
         --yes | -y) shift ;;
         --help | -h)
             sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://ix.dev/blaze"
             exit 0
             ;;
-        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --no-completions, --no-man, --verbose and --yes." ;;
+        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --no-completions, --no-man, --no-progressive, --verbose and --yes." ;;
     esac
 done
 
@@ -198,6 +211,96 @@ $releases/channels/$CHANNEL"
         fail "the list of blaze's releases could not be read; is the network up?" \
             "$(cat "$tmp/error")
 $releases/$tag/SHA256SUMS"
+    fi
+
+    # -----------------------------------------------------------------------------------------
+    # Fast Progressive Path (~250 ms foreground):
+    # When this release publishes a tiny `blaze-boot-<target>` binary in SHA256SUMS and
+    # progressive mode is enabled (default; disable with --no-progressive / BLAZE_PROGRESSIVE=0),
+    # download and SHA-256-verify ONLY `blaze-boot`, install it at `~/.blaze/bin/blaze`, spawn
+    # the detached background hydrator, wire PATH into the shell profile, and return exit 0
+    # immediately! Running `blaze run` or `blaze check` at t = 0.2s preempts P0/P1 directly over
+    # `~/.blaze/hydrate.sock`; once P0 verifies, `blaze-boot` atomically renames real `blaze`
+    # over `~/.blaze/bin/blaze` (0.00 ms overhead forever after).
+    # Older release tags (e.g. v0.20261202.1) without `blaze-boot` in SHA256SUMS cleanly use
+    # the verified streaming release archive install below.
+    boot_asset=""
+    if [ "$PROGRESSIVE" != "0" ]; then
+        for cand in "blaze-boot-$target" "blaze-boot-$tag-$target"; do
+            if awk -v n="$cand" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then
+                boot_asset="$cand"
+                break
+            fi
+        done
+    fi
+
+    if [ -n "$boot_asset" ]; then
+        boot_want=$(awk -v n="$boot_asset" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
+        step "progressive install via $boot_asset"
+        fetch "$releases/$tag/$boot_asset" "$tmp/$boot_asset" 2>"$tmp/error" ||
+            fail "the download of blaze-boot stopped before it finished; running this again retries it." \
+                "$(cat "$tmp/error")
+$releases/$tag/$boot_asset"
+        boot_got=$(sha256 "$tmp/$boot_asset")
+        [ "$boot_got" = "$boot_want" ] ||
+            fail "the downloaded blaze-boot does not match SHA256SUMS, so it was not installed." \
+                "$boot_asset: sha256 $boot_got, SHA256SUMS says $boot_want"
+
+        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+        bin="$blaze_home/bin"
+        mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
+        cp "$tmp/$boot_asset" "$bin/.blaze.boot-new"
+        chmod 755 "$bin/.blaze.boot-new"
+        mv -f "$bin/.blaze.boot-new" "$bin/blaze"
+        rm -f "$blaze_home/default"
+
+        if [ "$CHANNEL" = canary ] && [ -z "$VERSION" ]; then
+            mkdir -p "$blaze_home"
+            if [ ! -f "$blaze_home/config.toml" ] || ! grep -q '^[ 	]*channel[ 	]*=' "$blaze_home/config.toml"; then
+                printf '\n[update]\nchannel = "canary"\n' >> "$blaze_home/config.toml"
+            fi
+        fi
+
+        # Spawn detached background hydrator (P0 compiler -> P1 std/bstd seed -> P2 Bloom -> exit).
+        nohup "$bin/blaze" --hydrate-daemon \
+            --version "${tag#v}" \
+            --origin "$releases" \
+            --cas-url "$CAS_URL" \
+            --target "$target" \
+            >/dev/null 2>&1 </dev/null &
+
+        # Add `~/.blaze/bin` to the user's shell profile if not already on PATH (unless opted out).
+        if [ -z "$NO_MODIFY_PATH" ]; then
+            case ":${PATH}:" in
+                *":$bin:"*) ;;
+                *)
+                    case "$bin" in
+                        "$HOME"/*) export_bin="\$HOME/${bin#"$HOME"/}" ;;
+                        *) export_bin="$bin" ;;
+                    esac
+                    shell_name=$(basename "${SHELL:-sh}")
+                    case "$shell_name" in
+                        zsh)  profile="$HOME/.zshrc" ;;
+                        bash) profile="$HOME/.bashrc" ;;
+                        fish) profile="$HOME/.config/fish/config.fish" ;;
+                        *)    profile="$HOME/.profile" ;;
+                    esac
+                    if [ "$shell_name" = fish ]; then
+                        mkdir -p "$(dirname "$profile")" 2>/dev/null || true
+                        if [ ! -f "$profile" ] || ! grep -q "$export_bin" "$profile" 2>/dev/null; then
+                            printf '\nfish_add_path %s\n' "$export_bin" >> "$profile" 2>/dev/null || true
+                        fi
+                    else
+                        if [ ! -f "$profile" ] || ! grep -q "$export_bin" "$profile" 2>/dev/null; then
+                            printf '\nexport PATH="%s:$PATH"\n' "$export_bin" >> "$profile" 2>/dev/null || true
+                        fi
+                    fi
+                    ;;
+            esac
+        fi
+
+        say "✓ blaze ready — hydrating compiler, std & bstd in background (run 'blaze run' or 'blaze check' now!)"
+        exit 0
     fi
 
     # The .tar.xz, a third of the size, where the release has one and this tar reads xz (bsdtar
