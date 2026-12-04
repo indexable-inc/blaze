@@ -98,35 +98,6 @@ pub(super) fn local_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, ite
     r.store.ensure(r.names, &mut *r.keys, Want::Fn(lib)).map_err(|error| ConstFail::Body { item, error: BodyError::Head { item: lib, error } })
 }
 
-/// Whether `text` names one of `params` (the generic parameters in scope) as an identifier.
-/// A number's digits and suffix (`1usize`) are one token, never an identifier; `Self` is not
-/// a parameter here ([`ground_self`] decides it).
-fn names_param(text: &str, params: &[(Name, u32)]) -> bool {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
-        }
-        if bytes[start].is_ascii_digit() {
-            continue;
-        }
-        // `word` splits only at ASCII bytes, so both ends are char boundaries; a text that
-        // cannot be cut there is taken as naming a parameter (the careful answer: no value).
-        let Some(ident) = text.get(start..i) else { return true };
-        if params.iter().any(|(n, _)| *n == Name::of(ident)) {
-            return true;
-        }
-    }
-    false
-}
-
 /// `Self`'s type and node when the constant expression `text` names `Self`, names no generic
 /// parameter in scope, and `Self` is GROUND and nameable by a key from text: a built-in type
 /// (`impl u16 { .. size_of::<Self>() .. }`) or an ADT with no generic arguments. Then the
@@ -139,7 +110,8 @@ pub(super) fn ground_self(tys: PTys<'_>, env: &Env<'_>, text: &str) -> Option<(P
 }
 
 pub(super) fn ground_self_in(tys: PTys<'_>, self_: SelfTy, params: &[(Name, u32)], text: &str) -> Option<(PTy, PNode)> {
-    if !super::anon::mentions(text, &[]) || names_param(text, params) {
+    let named = super::anon::named(text, params);
+    if !named.self_ty || named.param {
         return None;
     }
     let SelfTy::Ty(t, _) = self_ else { return None };
