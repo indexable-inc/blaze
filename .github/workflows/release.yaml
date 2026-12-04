@@ -279,12 +279,19 @@ jobs:
               )
               ;;
           esac
+          # Always optimize all non-cold/non-noreturn functions in released binaries:
+          # guards both bootstrap builds (with older prebuilt blaze lacking the zero-PGO OptAll
+          # default) and any runner with a partial cached PGO profile.
+          opt_args=()
+          if [ "$aot_flag" = "--aot-experimental" ] && blaze build --help 2>&1 | grep -q -- '--opt-all'; then
+            opt_args=(--opt-all)
+          fi
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
-          run_bounded 3600 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-          run_bounded 3600 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 12000 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 3600 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
         run: |
           set -euo pipefail

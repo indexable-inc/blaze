@@ -1106,6 +1106,24 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
     }
 }
 
+/// Resolves the effective [`AotTierPolicy`] for standalone AOT export (Rule 3, Rule 16):
+/// - `--opt-all` always optimizes every non-`#[cold]`, non-`#[noreturn]` function.
+/// - Without `--opt-all` and WITH a persisted `BPG1` PGO profile, uses `PgoGated` tiering.
+/// - Without `--opt-all` and WITHOUT a PGO profile (`has_pgo == false`), resolves to `OptAll` so
+///   an unprofiled `--aot-experimental` binary never silently degrades to unoptimized
+///   `EmitProfile::Fast` codegen.
+pub(super) const fn select_export_tier_policy(
+    opt_all: bool,
+    has_pgo: bool,
+) -> blaze_ladder::run::make_one::export_lto::AotTierPolicy {
+    use blaze_ladder::run::make_one::export_lto::AotTierPolicy;
+    if opt_all {
+        AotTierPolicy::OptAll
+    } else {
+        AotTierPolicy::pgo_gated_default().resolve(has_pgo)
+    }
+}
+
 /// Outputs of whole-program all-crate ThinLTO + post-LTO extra walk ([`run_export_lto_phase`]).
 pub(super) struct ExportLtoPhaseOut {
     pub(super) lto_times: ExportLtoTimes,
@@ -1228,11 +1246,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         row_call_sources.push(call_src);
     }
     let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
-    lto_opts.tier_policy = if opt_all {
-        blaze_ladder::run::make_one::export_lto::AotTierPolicy::OptAll
-    } else {
-        blaze_ladder::run::make_one::export_lto::AotTierPolicy::pgo_gated_default()
-    };
+    lto_opts.tier_policy = select_export_tier_policy(opt_all, persisted_pgo.is_some());
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = persisted_pgo.as_deref();
