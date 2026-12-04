@@ -9,11 +9,17 @@ inputs:
   job:
     description: caller job name (scripts, lean, or release)
     required: true
+  version:
+    description: optional blaze release version override (empty uses .github/blaze-cli-version)
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
     - id: key
       shell: bash
+      env:
+        BLAZE_CLI_VERSION_OVERRIDE: ${{ inputs.version }}
       run: |
         echo "key=$("$GITHUB_ACTION_PATH/key.sh" "${{ inputs.job }}")" >> "$GITHUB_OUTPUT"
         echo "dir=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_OUTPUT"
@@ -36,6 +42,7 @@ runs:
       id: blaze-setup
       uses: ./.github/actions/blaze
       with:
+        version: ${{ inputs.version }}
         need-clang: "true"
         save-store: "true"
         cache-scope: "scripts"
