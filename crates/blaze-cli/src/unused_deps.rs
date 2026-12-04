@@ -61,14 +61,20 @@ pub(crate) const fn is_unused_dep_rule(rule: u16) -> bool {
 /// Scratch frame reserve for reading crate root files when checking `#![allow(...)]` attributes.
 const ROOT_ATTR_FRAME: usize = 8 << 20;
 
-/// BLAKE3 domain for per-task semantic dependency prefix records (`BSD1`).
-const SEMANTIC_DEPS_DOMAIN: &str = "blaze-cli semantic dep prefixes 1";
+/// BLAKE3 domain for content-addressed `BSD1` semantic dependency-prefix records (v2: keyed by
+/// the encoded `BSD1` bytes themselves, Rule 21 + Rule 25, so two different prefix sets can
+/// never collide under one key and identical sets deduplicate globally across the store).
+const SEMANTIC_DEPS_DOMAIN: &str = "blaze-cli semantic dep prefixes 2";
 const SEMANTIC_DEPS_MAGIC: &[u8; 4] = b"BSD1";
 
-/// BLAKE3 domain for workspace `MemberDeps` summary records (`BMD1`), persisted alongside
-/// `Name::units()` so incremental `Ready`/standing-layout edits re-evaluate `unused-dependency`
-/// with zero manifest I/O.
-const MEMBER_DEPS_DOMAIN: &str = "blaze-cli member deps 1";
+/// BLAKE3 domain for the synthetic `BDR4` `Part::name` carrying a `CrateScope` or `Signature`
+/// task's content-addressed `BSD1` CAS key.
+const SEMANTIC_DEPS_PART_DOMAIN: &str = "blaze-cli semantic deps part 1";
+
+/// BLAKE3 domain for workspace `MemberDeps` summary records (`BMD1`), keyed by `Name::units()`'s
+/// full input task key (`row.key` = `tools.key(Name::units(), &units_source)`, Rule 21) so every
+/// manifest edit, byte span shift, and `[lints]` change produces a distinct key.
+const MEMBER_DEPS_DOMAIN: &str = "blaze-cli member deps 2";
 const MEMBER_DEPS_MAGIC: &[u8; 4] = b"BMD1";
 
 /// Effective lint level for `unused-dependency` on a workspace member.
@@ -100,14 +106,37 @@ impl UnusedDepLevel {
     }
 }
 
-/// Computes the CAS record key for a task's semantic dependency-prefix set (`BSD1`).
-pub(crate) fn semantic_deps_key(task_name: Name, task_out: ContentId) -> Key {
+/// Computes the content-addressed CAS record key for an encoded `BSD1` semantic dependency-prefix
+/// payload (Rule 21 + Rule 25: keyed by its own bytes, like `engine_body_record::key_of`, so two
+/// different prefix sets can never collide under one key across target/bin switches or edits).
+pub(crate) fn semantic_deps_key(bytes: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_DOMAIN);
-    h.update(SEMANTIC_DEPS_MAGIC);
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+    Key(h.finish())
+}
+
+/// Deterministic `BDR4` `Part::name` carrying a `CrateScope` or `Signature` task's
+/// content-addressed `BSD1` CAS key (`Locate::Source(bsd1_key.0)`).
+pub(crate) fn semantic_deps_part_name(task_name: Name) -> Name {
+    let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_PART_DOMAIN);
     h.update(&[task_name.kind as u8]);
     h.update(&task_name.subject.0);
-    h.update(&task_out.0);
-    Key(h.finish())
+    Name::new(task_name.kind, h.finish())
+}
+
+/// Extracts the content-addressed `BSD1` CAS key from a `CrateScope` or `Signature` drive
+/// record's listed `WholeView::parts()`.
+pub(crate) fn semantic_deps_key_from_parts(task_name: Name, whole: &blaze_drive::record::WholeView<'_>) -> Option<Key> {
+    let wanted = semantic_deps_part_name(task_name);
+    for part in whole.parts() {
+        if part.name == wanted
+            && let blaze_drive::Locate::Source(id) = part.locate
+        {
+            return Some(Key(id));
+        }
+    }
+    None
 }
 
 /// Encodes a sorted, deduplicated list of 8-byte foreign crate prefixes into a `BSD1` CAS record:
@@ -175,11 +204,12 @@ fn all_used(used: &[bool]) -> bool {
 }
 
 /// Computes the CAS record key for the workspace `MemberDeps` snapshot (`BMD1`), keyed by
-/// `Name::units()`'s output digest.
-pub(crate) fn member_deps_key(units_out: ContentId) -> Key {
+/// `Name::units()`'s full input task key (`row.key`, covering every manifest file, byte span,
+/// `[lints]` table, and directory listing; Rule 21).
+pub(crate) fn member_deps_key(units_key: Key) -> Key {
     let mut h = blaze_ids::Hasher::new(MEMBER_DEPS_DOMAIN);
     h.update(MEMBER_DEPS_MAGIC);
-    h.update(&units_out.0);
+    h.update(&units_key.0.0);
     Key(h.finish())
 }
 
@@ -864,19 +894,17 @@ fn dep_is_link_or_runtime_provider(
     Ok(false)
 }
 
-/// Checks a single task's `BSD1` semantic dependency-prefix CAS record and marks matching `targets`
-/// in `used`. Returns `Ok(true)` if the `BSD1` record was present and valid, `Ok(false)` if absent
-/// or malformed.
-fn check_task_semantic_deps(
+/// Checks a content-addressed `BSD1` semantic dependency-prefix CAS record by key and marks
+/// matching `targets` in `used`. Returns `Ok(true)` if the `BSD1` record was present and valid,
+/// `Ok(false)` if absent or malformed.
+fn check_semantic_deps_by_key(
     cx: &Cx,
     store: &mut dyn crate::store::Store<'_>,
-    task_name: Name,
-    task_out: ContentId,
+    key: Key,
     targets: &[[u8; 8]],
     used: &mut [bool],
     kept_keys: &mut blaze_engine::SVec<'_, Key>,
 ) -> Result<bool, CliError> {
-    let key = semantic_deps_key(task_name, task_out);
     let Some(held) = store.get(cx, key)? else {
         return Ok(false);
     };
@@ -886,6 +914,60 @@ fn check_task_semantic_deps(
     } else {
         Ok(false)
     }
+}
+
+/// Resolves a `CrateScope` or `Signature` task's content-addressed `BSD1` CAS key from its stored
+/// listed `BDR4` record (`record_key`) and marks matching `targets` in `used`.
+fn check_bdr4_part_semantic_deps(
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'_>,
+    task_name: Name,
+    record_key: Key,
+    targets: &[[u8; 8]],
+    used: &mut [bool],
+    kept_keys: &mut blaze_engine::SVec<'_, Key>,
+) -> Result<bool, CliError> {
+    let bsd1_key = {
+        let Some(held) = store.get(cx, record_key)? else {
+            return Ok(false);
+        };
+        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes) else {
+            return Ok(false);
+        };
+        let Some(bsd1_key) = semantic_deps_key_from_parts(task_name, &view) else {
+            return Ok(false);
+        };
+        bsd1_key
+    };
+    check_semantic_deps_by_key(cx, store, bsd1_key, targets, used, kept_keys)
+}
+
+/// Resolves a `BodyCheck` task's content-addressed `BSD1` CAS key from its stored `BRF2` Form 5
+/// run-facts record (`facts_record_key`) and marks matching `targets` in `used`.
+fn check_body_facts_semantic_deps(
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'_>,
+    facts_record_key: Key,
+    targets: &[[u8; 8]],
+    used: &mut [bool],
+    kept_keys: &mut blaze_engine::SVec<'_, Key>,
+) -> Result<bool, CliError> {
+    let bsd1_key = {
+        let Some(held) = store.get(cx, facts_record_key)? else {
+            return Ok(false);
+        };
+        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes) else {
+            return Ok(false);
+        };
+        let Ok(facts) = crate::engine_body_facts::read(view.payload) else {
+            return Ok(false);
+        };
+        let Some(bsd1_key) = facts.semantic_deps else {
+            return Ok(false);
+        };
+        bsd1_key
+    };
+    check_semantic_deps_by_key(cx, store, bsd1_key, targets, used, kept_keys)
 }
 
 /// Check whether a member's targets in the engine answer completed cleanly enough to report
@@ -1054,17 +1136,18 @@ pub(crate) fn collect(
     laid: Option<&crate::units::Laid<'_>>,
     names: Option<&NamesStage<'_>>,
     finished: &blaze_engine::Finished<'_>,
+    records: &crate::engine_check::RecordKeys<'_>,
     outlined: &[Outlined<'_>],
     skipped_roots: &[&str],
     lines: &mut Lines<'_>,
     kept_keys: &mut blaze_engine::SVec<'_, Key>,
     frame: &Frame,
 ) -> Result<bool, CliError> {
-    let units_out = finished.answer.row_facts(Name::units()).ok().flatten().map(|r| r.out);
+    let units_key = finished.answer.row_facts(Name::units()).ok().flatten().map(|r| r.key);
     let decoded: Option<Vec<MemberDeps<'_>, &Frame>> = match laid {
         Some(laid) => {
-            if let Some(uout) = units_out {
-                let key = member_deps_key(uout);
+            if let Some(ukey) = units_key {
+                let key = member_deps_key(ukey);
                 let bytes = encode_member_deps(laid.member_deps.as_slice(), frame);
                 store.put(cx, key, &bytes)?;
                 kept_keys.push(key);
@@ -1072,10 +1155,10 @@ pub(crate) fn collect(
             None
         }
         None => {
-            let Some(uout) = units_out else {
+            let Some(ukey) = units_key else {
                 return Ok(false);
             };
-            let key = member_deps_key(uout);
+            let key = member_deps_key(ukey);
             let Some(held) = store.get(cx, key)? else {
                 return Ok(false);
             };
@@ -1255,14 +1338,18 @@ pub(crate) fn collect(
                 }
             };
             let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
-            let scope_out = match finished.answer.row_facts(scope_name) {
-                Ok(Some(row)) if !row.failed => row.out,
+            match finished.answer.row_facts(scope_name) {
+                Ok(Some(row)) if !row.failed => {}
                 _ => {
                     *complete = false;
                     continue;
                 }
+            }
+            let Some(scope_record_key) = records.get(scope_name)? else {
+                *complete = false;
+                continue;
             };
-            if !check_task_semantic_deps(cx, store, scope_name, scope_out, targets, used, kept_keys)? {
+            if !check_bdr4_part_semantic_deps(cx, store, scope_name, scope_record_key, targets, used, kept_keys)? {
                 *complete = false;
             }
         }
@@ -1304,18 +1391,36 @@ pub(crate) fn collect(
                     if all_used(used) {
                         break;
                     }
-                    if !matches!(task_name.kind, Kind::Signature | Kind::BodyCheck) {
-                        continue;
-                    }
-                    let row_out = match finished.answer.row_facts(task_name) {
-                        Ok(Some(row)) => row.out,
-                        _ => {
-                            *complete = false;
-                            continue;
+                    match task_name.kind {
+                        Kind::Signature => {
+                            let row_out = match finished.answer.row_facts(task_name) {
+                                Ok(Some(row)) => row.out,
+                                _ => {
+                                    *complete = false;
+                                    continue;
+                                }
+                            };
+                            if row_out == crate::engine_heads::no_units_out(task_name) {
+                                continue;
+                            }
+                            let Some(head_record_key) = records.get(task_name)? else {
+                                *complete = false;
+                                continue;
+                            };
+                            if !check_bdr4_part_semantic_deps(cx, store, task_name, head_record_key, targets, used, kept_keys)? {
+                                *complete = false;
+                            }
                         }
-                    };
-                    if !check_task_semantic_deps(cx, store, task_name, row_out, targets, used, kept_keys)? {
-                        *complete = false;
+                        Kind::BodyCheck => {
+                            let Some(facts_record_key) = records.get(task_name)? else {
+                                *complete = false;
+                                continue;
+                            };
+                            if !check_body_facts_semantic_deps(cx, store, facts_record_key, targets, used, kept_keys)? {
+                                *complete = false;
+                            }
+                        }
+                        _ => continue,
                     }
                 }
             }
@@ -1607,5 +1712,197 @@ mod tests {
         extra.extend_from_slice(bytes.as_slice());
         extra.push(0);
         assert!(decode_member_deps(extra.as_slice(), &frame).is_none());
+    }
+
+    /// Rule-21 + Rule-23 regression test: switching targets (`-p scripts` -> `-p scripts-release`,
+    /// `--bin docs` -> `--bin homes`) and editing a clean body (`3 deps -> 1 dep`) in the SAME
+    /// store must produce ZERO `TwoValues` collisions across `CrateScope`, `Signature` (`Heads`),
+    /// `BodyCheck` (`Bodies`), and `BMD1` (`Units`), while the planted legacy `(task_name, task_out)`
+    /// key MUST trigger `TwoValues` on the exact same store.
+    #[test]
+    fn bsd1_and_bmd1_prevent_two_values_across_target_switches_and_edits() {
+        use blaze_cas::plain::Settings;
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        use crate::store::{CommandStore, Facts, Home, Store};
+
+        let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let heap = blaze_own::testing::heap();
+        let lent = home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc())
+            .expect("open store");
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle())
+            .expect("command store");
+
+        let mk_prefix = |i: u8| [i, i.wrapping_mul(3), i.wrapping_mul(7), 0, 0, 0, 0, i];
+
+        // --- 1. Heads (`Kind::Signature`): same (task_name, task_key, task_out), different
+        //        semantic_deps (40 B = 4 prefixes vs 160 B = 19 prefixes vs 184 B = 22 prefixes).
+        let sig_name = Name::new(Kind::Signature, ContentId([0x11; 32]));
+        let sig_task_key = Key(ContentId([0x12; 32]));
+        let sig_out = ContentId([0x13; 32]);
+        let sig_payload = b"BZFZ-same-frozen-signature";
+
+        let p4: std::vec::Vec<[u8; 8]> = (1u8..=4).map(mk_prefix).collect();
+        let p19: std::vec::Vec<[u8; 8]> = (1u8..=19).map(mk_prefix).collect();
+        let p22: std::vec::Vec<[u8; 8]> = (1u8..=22).map(mk_prefix).collect();
+
+        let bsd_40 = encode_semantic_deps(&p4, std::alloc::Global);
+        let bsd_160 = encode_semantic_deps(&p19, std::alloc::Global);
+        let bsd_184 = encode_semantic_deps(&p22, std::alloc::Global);
+        assert_eq!((bsd_40.len(), bsd_160.len(), bsd_184.len()), (40, 160, 184));
+
+        let k_40 = semantic_deps_key(&bsd_40);
+        let k_160 = semantic_deps_key(&bsd_160);
+        let k_184 = semantic_deps_key(&bsd_184);
+        assert_ne!(k_40, k_160, "different BSD1 payloads must get distinct keys (Rule 21)");
+        assert_ne!(k_40, k_184, "different BSD1 payloads must get distinct keys (Rule 21)");
+        assert_ne!(k_160, k_184, "different BSD1 payloads must get distinct keys (Rule 21)");
+
+        // Put all three BSD1 records and their listed Signature BDR4 records into the SAME store.
+        let mut head_record_keys = std::vec::Vec::new();
+        for (k, bytes) in [(k_40, &bsd_40), (k_160, &bsd_160), (k_184, &bsd_184)] {
+            store.put(&cx, k, bytes.as_slice()).expect("put BSD1 without TwoValues");
+            let part = blaze_drive::Part {
+                name: semantic_deps_part_name(sig_name),
+                locate: blaze_drive::Locate::Source(k.0),
+                place: 0,
+            };
+            let listed = blaze_drive::record::Listed {
+                parts: core::slice::from_ref(&part),
+                paths: &[],
+                findings: &[],
+            };
+            let head = blaze_drive::record::write_listed_head(
+                sig_name,
+                sig_task_key.0,
+                sig_out,
+                &[],
+                &listed,
+                sig_payload.len(),
+                heap.alloc(),
+            );
+            let rec_key = crate::engine_store::listed_record_key(
+                sig_task_key,
+                sig_out,
+                &[],
+                core::slice::from_ref(&part),
+                sig_payload,
+            );
+            store
+                .put_parts(&cx, rec_key, &[head.as_slice(), sig_payload])
+                .expect("put listed Signature BDR4 without TwoValues");
+            head_record_keys.push((rec_key, k));
+        }
+        store.commit_puts().expect("commit Heads wave 0");
+        assert_ne!(head_record_keys[0].0, head_record_keys[1].0);
+        assert_ne!(head_record_keys[0].0, head_record_keys[2].0);
+
+        // Verify each Signature BDR4 record resolves back to its exact BSD1 payload.
+        let mut kept: blaze_engine::SVec<'_, Key> = blaze_engine::SVec::new_in(heap.shared());
+        let mut used_22 = [false; 22];
+        assert!(
+            check_bdr4_part_semantic_deps(&cx, &mut store, sig_name, head_record_keys[2].0, &p22, &mut used_22, &mut kept)
+                .expect("read Signature BSD1")
+        );
+        assert!(used_22.iter().all(|&u| u));
+
+        // --- 2. Bodies (`Kind::BodyCheck`): clean body edit (32 B = 3 deps -> 16 B = 1 dep)
+        //        with identical (body_name, clean_verdict_out) and Form 5 BRF2 run facts.
+        let body_name = Name::new(Kind::BodyCheck, ContentId([0x21; 32]));
+        let body_task_key = Key(ContentId([0x22; 32]));
+        let clean_verdict_out = ContentId([0x23; 32]);
+
+        let b3: std::vec::Vec<[u8; 8]> = (1u8..=3).map(mk_prefix).collect();
+        let b1: std::vec::Vec<[u8; 8]> = (1u8..=1).map(mk_prefix).collect();
+        let bsd_32 = encode_semantic_deps(&b3, std::alloc::Global);
+        let bsd_16 = encode_semantic_deps(&b1, std::alloc::Global);
+        assert_eq!((bsd_32.len(), bsd_16.len()), (32, 16));
+        let k_32 = semantic_deps_key(&bsd_32);
+        let k_16 = semantic_deps_key(&bsd_16);
+        assert_ne!(k_32, k_16);
+
+        let mut body_rec_keys = std::vec::Vec::new();
+        for (k, bytes) in [(k_32, &bsd_32), (k_16, &bsd_16)] {
+            store.put(&cx, k, bytes.as_slice()).expect("put body BSD1 without TwoValues");
+            let mut brf2 = Vec::new_in(heap.alloc());
+            crate::engine_body_facts::write_with_body_ir(
+                crate::engine_body_facts::Class::Clean,
+                &[],
+                None,
+                None,
+                Some(k),
+                &mut brf2,
+            )
+            .expect("write BRF2 Form 5");
+            let rec_key = crate::engine_store::record_key(body_task_key, clean_verdict_out, &[], brf2.as_slice());
+            let head = blaze_drive::record::write_plain_head(
+                body_name,
+                body_task_key.0,
+                clean_verdict_out,
+                &[],
+                brf2.len(),
+                heap.alloc(),
+            );
+            store
+                .put_parts(&cx, rec_key, &[head.as_slice(), brf2.as_slice()])
+                .expect("put BRF2 Form 5 without TwoValues");
+            body_rec_keys.push(rec_key);
+        }
+        store.commit_puts().expect("commit Bodies wave 0");
+        assert_ne!(body_rec_keys[0], body_rec_keys[1]);
+
+        let mut used_b3 = [false; 3];
+        assert!(
+            check_body_facts_semantic_deps(&cx, &mut store, body_rec_keys[0], &b3, &mut used_b3, &mut kept)
+                .expect("read body 3-dep BSD1")
+        );
+        assert_eq!(used_b3, [true, true, true]);
+        let mut used_b1 = [false; 3];
+        assert!(
+            check_body_facts_semantic_deps(&cx, &mut store, body_rec_keys[1], &b3, &mut used_b1, &mut kept)
+                .expect("read body 1-dep BSD1")
+        );
+        assert_eq!(used_b1, [true, false, false]);
+
+        // --- 3. Rule-25 deduplication: identical BSD1 payload re-put under same key succeeds.
+        let bsd_16_dup = encode_semantic_deps(&b1, std::alloc::Global);
+        assert_eq!(semantic_deps_key(&bsd_16_dup), k_16);
+        store.put(&cx, k_16, bsd_16_dup.as_slice()).expect("idempotent duplicate BSD1 put");
+        store.commit_puts().expect("commit idempotent duplicate BSD1");
+
+        // --- 4. BMD1 (`Units`): editing Cargo.toml changes `units_key` even with same `units_out`.
+        let units_key_before = Key(ContentId([0x31; 32]));
+        let units_key_after = Key(ContentId([0x32; 32]));
+        assert_ne!(member_deps_key(units_key_before), member_deps_key(units_key_after));
+
+        // --- 5. Rule-23 planted-bug control: the old `(task_name, task_out)` key WOULD collide
+        //        and fail with `TwoValues` in this exact store.
+        let legacy_key = {
+            let mut h = blaze_ids::Hasher::new("blaze-cli semantic dep prefixes 1");
+            h.update(SEMANTIC_DEPS_MAGIC);
+            h.update(&[sig_name.kind as u8]);
+            h.update(&sig_name.subject.0);
+            h.update(&sig_out.0);
+            Key(h.finish())
+        };
+        store.put(&cx, legacy_key, bsd_40.as_slice()).expect("legacy first put");
+        store.flush_puts().expect("legacy commit");
+        let conflict = store
+            .put(&cx, legacy_key, bsd_184.as_slice())
+            .and_then(|()| store.flush_puts());
+        assert!(
+            matches!(conflict, Err(CliError::Store(crate::store::StoreFailure::TwoValues { .. }))),
+            "Rule-23 control: legacy (task_name, task_out) key MUST refuse TwoValues when 184 B collides with committed 40 B, got: {conflict:?}"
+        );
     }
 }

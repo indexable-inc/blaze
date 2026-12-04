@@ -769,9 +769,10 @@ struct BodyIrPut<'a> {
     bytes: SVec<'a, u8>,
 }
 
-/// One checked body task's `BSD1` semantic dependency-prefix record, keyed by
-/// `unused_deps::semantic_deps_key(name, out)` and persisted in [`BodiesStage::join_runs`].
+/// One checked body task's content-addressed `BSD1` semantic dependency-prefix record, keyed by
+/// `unused_deps::semantic_deps_key(&bytes)` and persisted in [`BodiesStage::join_runs`].
 struct SemanticDepsPut<'a> {
+    check: Name,
     key: Key,
     bytes: SVec<'a, u8>,
 }
@@ -7192,9 +7193,10 @@ impl<'f> BodiesStage<'f> {
         findings.try_reserve_exact(total - findings.len()).map_err(|_| EngineCheckError::Grow { what: "the Bodies stage's findings", had: findings.len() })?;
         let mut made = MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) };
         let mut covers: SVec<'p, [u8; 16]> = SVec::new_in(at_phase);
-        // A run's typed and BZIR01 records' keys by check, sorted: what each body's run facts name.
+        // A run's typed, BZIR01, and BSD1 records' keys by check, sorted: what each body's run facts name.
         let mut typed_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
         let mut body_ir_keys: SVec<'p, (Name, blaze_cas::Key)> = SVec::new_in(at_phase);
+        let mut semantic_deps_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
         for (run_at, (mut out, mut ran, run_out)) in buffers.into_iter().enumerate() {
             buffer.done.append(&mut out.done);
             buffer.made.append(&mut out.made);
@@ -7258,13 +7260,18 @@ impl<'f> BodiesStage<'f> {
                     body_ir_keys.push((one.check, cas_key));
                 }
             }
+            semantic_deps_keys.clear();
             for one in run_out.semantic_deps.iter() {
                 store.put(cx, one.key, &one.bytes)?;
                 self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(one.key);
+                if !preencoded {
+                    semantic_deps_keys.push((one.check, one.key));
+                }
             }
             if !preencoded {
                 typed_keys.sort_unstable_by_key(|one| one.0);
                 body_ir_keys.sort_unstable_by_key(|one| one.0);
+                semantic_deps_keys.sort_unstable_by_key(|one| one.0);
             }
             self.items += run_out.items;
             self.item_tasks += run_out.item_tasks;
@@ -7338,8 +7345,9 @@ impl<'f> BodiesStage<'f> {
                     covers.dedup();
                     let typed = typed_keys.binary_search_by_key(&one.name, |typed| typed.0).ok().map(|at| typed_keys[at].1);
                     let body_ir = body_ir_keys.binary_search_by_key(&one.name, |ir| ir.0).ok().map(|at| body_ir_keys[at].1);
+                    let semantic_deps = semantic_deps_keys.binary_search_by_key(&one.name, |sd| sd.0).ok().map(|at| semantic_deps_keys[at].1);
                     let from = made.bytes.len();
-                    crate::engine_body_facts::write_with_body_ir(class, &covers, typed, body_ir, &mut made.bytes)
+                    crate::engine_body_facts::write_with_body_ir(class, &covers, typed, body_ir, semantic_deps, &mut made.bytes)
                         .map_err(|why| EngineCheckError::BodyFacts { body: one.name, why: crate::engine_body_facts::MakeError::Bytes(why) })?;
                     made.index.push((one.name, u32::try_from(from).unwrap_or(u32::MAX), u32::try_from(made.bytes.len()).unwrap_or(u32::MAX)));
                 }
@@ -8775,7 +8783,7 @@ impl<'f> BodiesStage<'f> {
         }
         let at = self.ran.binary_search_by_key(&name, |one| one.name).map_err(|_| MakeError::NotRan)?;
         let class = crate::engine_body_facts::class_of([note_rule(self.ran[at].said(), false).unwrap_or(work::NOT_RUN)]);
-        crate::engine_body_facts::write_with_body_ir(class, &[], None, None, into).map_err(MakeError::Bytes)
+        crate::engine_body_facts::write_with_body_ir(class, &[], None, None, None, into).map_err(MakeError::Bytes)
     }
 
     /// Every body's note ([`BodiesStage::note`]) in name order, and how many bodies were
@@ -10683,9 +10691,12 @@ fn join_slices<'a, 'b, 'f>(
         }
         merged_semantic_deps.sort_unstable();
         merged_semantic_deps.dedup();
+        let bsd1_bytes = crate::unused_deps::encode_semantic_deps(&merged_semantic_deps, at_phase);
+        let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
         joined.semantic_deps.push(SemanticDepsPut {
-            key: crate::unused_deps::semantic_deps_key(name, out),
-            bytes: crate::unused_deps::encode_semantic_deps(&merged_semantic_deps, at_phase),
+            check: name,
+            key: bsd1_key,
+            bytes: bsd1_bytes,
         });
         found.sort_unstable();
         joined.messages.reserve_exact(total_messages);
@@ -12081,6 +12092,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         }
         let mut entry_typed: Option<Key> = None;
         let mut entry_body_ir: Option<blaze_cas::Key> = None;
+        let mut entry_semantic_deps: Option<Key> = None;
         run_out.d189_held_bodies = run_out.d189_held_bodies.saturating_add(u64::from(result.d189_held_bodies));
         if result.checked {
             run_out.untyped_clean = run_out.untyped_clean.saturating_add(result.untyped_clean);
@@ -12124,9 +12136,13 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 }
             }
             if one.part.is_none() {
+                let bsd1_bytes = crate::unused_deps::encode_semantic_deps(&result.semantic_deps, at_phase);
+                let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
+                entry_semantic_deps = Some(bsd1_key);
                 run_out.semantic_deps.push(SemanticDepsPut {
-                    key: crate::unused_deps::semantic_deps_key(name, result.done.out),
-                    bytes: crate::unused_deps::encode_semantic_deps(&result.semantic_deps, at_phase),
+                    check: name,
+                    key: bsd1_key,
+                    bytes: bsd1_bytes,
                 });
             } else {
                 run_out.slice_semantic_deps.extend_from_slice(&result.semantic_deps);
@@ -12143,7 +12159,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             covers.sort_unstable();
             covers.dedup();
             let from = run_out.facts_bytes.len();
-            match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, entry_body_ir, &mut run_out.facts_bytes) {
+            match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, entry_body_ir, entry_semantic_deps, &mut run_out.facts_bytes) {
                 Ok(()) => {
                     let end = run_out.facts_bytes.len();
                     if let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) {
@@ -14132,16 +14148,16 @@ mod worker_frame_caps_tests {
         assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x99));
 
         let mut facts_with = Vec::new_in(alloc);
-        write_with_body_ir(FactsClass::Clean, &[], None, Some(cas_key), &mut facts_with).expect("write Form 4");
-        let decoded_with = read_facts(facts_with.as_slice()).expect("read Form 4");
+        write_with_body_ir(FactsClass::Clean, &[], None, Some(cas_key), None, &mut facts_with).expect("write Form 5");
+        let decoded_with = read_facts(facts_with.as_slice()).expect("read Form 5");
         assert_eq!(decoded_with.class, FactsClass::Clean);
         assert_eq!(decoded_with.typed, None);
         assert_eq!(decoded_with.body_ir, Some(cas_key));
 
         // Explicit unsupported-construct refusal records body_ir: None without failing check.
         let mut facts_none = Vec::new_in(alloc);
-        write_with_body_ir(FactsClass::Clean, &[], None, None, &mut facts_none).expect("write Form 4 None");
-        let decoded_none = read_facts(facts_none.as_slice()).expect("read Form 4 None");
+        write_with_body_ir(FactsClass::Clean, &[], None, None, None, &mut facts_none).expect("write Form 5 None");
+        let decoded_none = read_facts(facts_none.as_slice()).expect("read Form 5 None");
         assert_eq!(decoded_none.class, FactsClass::Clean);
         assert_eq!(decoded_none.body_ir, None);
     }
