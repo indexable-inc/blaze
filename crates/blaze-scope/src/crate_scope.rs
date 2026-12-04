@@ -276,6 +276,24 @@ impl CrateScope<'_> {
     pub fn dep_export_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepExportRead> {
         crate::asked::summarize_export_reads(&self.asked, alloc)
     }
+
+    /// Returns the sorted, deduplicated list of foreign crate prefixes (`[u8; 8]`) semantically
+    /// referenced during this crate's name resolution and macro expansion (union of resolved
+    /// `extern crate` / `use` / glob / `#[macro_use]` / macro calls in [`CrateNames`] and every
+    /// dependency question asked in `self.asked`, excluding this crate's own prefix).
+    pub fn used_dep_prefixes<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, [u8; 8]> {
+        let own = self.names.key.prefix();
+        let mut out: AVec<'b, [u8; 8]> = AVec::with_capacity_in(self.names.used_dep_prefixes.len() + 8, alloc);
+        for &p in self.names.used_dep_prefixes.iter() {
+            if p != own && p != [0u8; 8] {
+                out.push(p);
+            }
+        }
+        crate::asked::collect_semantic_dep_prefixes(&self.asked, own, &mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// The crates `deps`' records reach that none of `deps` is, sorted and without repeats: what
@@ -1812,5 +1830,99 @@ mod skip_inner_tests {
         assert!(skipped.inner.is_empty(), "write_inner = false must skip inner");
         assert_eq!(&*skipped.record, &*full.record, "exports record must be byte-identical");
         assert!(skipped.names.tree_record.is_empty(), "dead tree_record must be skipped on default path");
+    }
+
+    #[test]
+    fn used_dep_prefixes_tracks_semantic_refs_and_excludes_unused_deps() {
+        let frame = Frame::new(Tag::Nameres).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+
+        let make_dep = |name: &'static str, src: &'static str| {
+            let files: [(&'static str, &'static str); 1] = [("/dep/src/lib.rs", src)];
+            let sources = MapSources(&files);
+            let input = CrateInput {
+                key: CrateItemKey(ContentId::of("blaze-scope used_dep_prefixes dep", name.as_bytes())),
+                name,
+                edition: Edition::E2021,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+                root: "/dep/src/lib.rs",
+                shown_from: "/dep",
+                features: &[],
+                cfg: &[],
+                deps: &[],
+                script: None,
+            };
+            let prepares = Prepares::new_in(bump);
+            let scope = resolve_crate_verified_with(
+                &input,
+                &[],
+                Sysroot::default(),
+                &sources,
+                0,
+                &Serial,
+                prepares,
+                ResolveOpts::default(),
+                bump,
+            )
+            .expect("resolve dep");
+            (input.key, crate::resolve::aligned(&scope.record, bump))
+        };
+
+        // `bstd` simulates a crate whose package name (`blaze-std`) differs from its `[lib] name` (`bstd`).
+        let (bstd_key, bstd_rec) = make_dep("bstd", "#![no_core]\npub fn magic() {}\n");
+        let (ext_key, ext_rec) = make_dep("used_ext", "#![no_core]\npub fn init() {}\n");
+        let (mac_key, mac_rec) = make_dep("used_mac", "#![no_core]\n#[macro_export] macro_rules! emit { () => { pub struct Emitted; }; }\n");
+        let (ghost_key, ghost_rec) = make_dep("ghost", "#![no_core]\npub fn unused() {}\n");
+
+        let app_files: [(&'static str, &'static str); 1] = [(
+            "/app/src/lib.rs",
+            "#![no_core]\nuse bstd::magic;\nextern crate used_ext as _;\nused_mac::emit!();\n// ghost::comment_only\npub const S: &str = \"ghost::string_only\";\n#[cfg(false)]\nuse ghost::unused;\nmod ghost { pub struct LocalShadow; }\npub use ghost::LocalShadow;\n",
+        )];
+        let app_sources = MapSources(&app_files);
+        let deps = [
+            Verified::check(bstd_rec).expect("verify bstd"),
+            Verified::check(ext_rec).expect("verify ext"),
+            Verified::check(mac_rec).expect("verify mac"),
+            Verified::check(ghost_rec).expect("verify ghost"),
+        ];
+        let app_deps = [
+            ("bstd", 0),
+            ("used_ext", 1),
+            ("used_mac", 2),
+            ("ghost", 3),
+        ];
+        let app_input = CrateInput {
+            key: CrateItemKey(ContentId::of("blaze-scope used_dep_prefixes app", b"app")),
+            name: "app",
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/app/src/lib.rs",
+            shown_from: "/app",
+            features: &[],
+            cfg: &[],
+            deps: &app_deps,
+            script: None,
+        };
+        let prepares = Prepares::new_in(bump);
+        let app_scope = resolve_crate_verified_with(
+            &app_input,
+            &deps,
+            Sysroot::default(),
+            &app_sources,
+            0,
+            &Serial,
+            prepares,
+            ResolveOpts::default(),
+            bump,
+        )
+        .expect("resolve app");
+
+        let used = app_scope.used_dep_prefixes(bump.alloc());
+        assert!(used.contains(&bstd_key.prefix()), "bstd (`use bstd::magic`) must be marked used");
+        assert!(used.contains(&ext_key.prefix()), "used_ext (`extern crate used_ext as _`) must be marked used");
+        assert!(used.contains(&mac_key.prefix()), "used_mac (`used_mac::emit!()`) must be marked used");
+        assert!(!used.contains(&ghost_key.prefix()), "ghost (comment/string/cfg(false)/shadowed local) must NOT be marked used");
+        assert!(!used.contains(&app_input.key.prefix()), "own crate prefix must never be returned");
     }
 }

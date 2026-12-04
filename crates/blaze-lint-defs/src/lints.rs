@@ -673,4 +673,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::unproven_unsafe", Warn, "detects `unsafe { ... }` blocks lacking a machine-checkable `#[blaze::proof(..)]` obligation, enclosing refinement contract, or local `#[blaze::trust(unsafe, reason = \"..\")]` boundary")
         .externally_loaded(),
+    l("blaze::unused_dependency", Deny, "detects a dependency declared in `Cargo.toml` that contributes zero semantically resolved items, traits, macros, externs, or link inputs")
+        .crate_level()
+        .externally_loaded(),
 ];

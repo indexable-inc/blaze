@@ -130,6 +130,52 @@ impl TableRead {
     pub fn is_source(self) -> bool {
         matches!(self, Self::Signature { .. } | Self::Text { .. } | Self::File { .. })
     }
+
+    /// Returns the 8-byte crate prefix (`CrateItemKey::prefix`) of the crate semantically
+    /// referenced by this read, or `None` for speculative impl-bucket probes and crate-level
+    /// metadata scans (`TableRead::Impls`, `TableRead::File`, `NameCell::Root`, `Lang`,
+    /// `Incoherent`, `InternalSymbols`, `Links`, `Exports`, `ImplRows`, `Files`, `Extensions`,
+    /// `CfgAtoms`, `Whole`).
+    #[inline]
+    pub fn semantic_dep_prefix(self) -> Option<[u8; 8]> {
+        match self {
+            TableRead::Names(
+                NameCell::Binding { module, .. }
+                | NameCell::Module { module }
+                | NameCell::Textual { module },
+            ) => Some(module.crate_prefix()),
+            TableRead::Names(NameCell::Item { key } | NameCell::Expansion { call: key }) => {
+                Some(key.crate_prefix())
+            }
+            TableRead::Names(NameCell::Members { owner } | NameCell::Variants { owner }) => {
+                Some(owner.crate_prefix())
+            }
+            TableRead::Names(NameCell::MemberOf { member }) => Some(member.crate_prefix()),
+            TableRead::Names(NameCell::VariantOf { variant }) => Some(variant.crate_prefix()),
+            TableRead::Names(NameCell::Beginning { first }) => Some([
+                first[0], first[1], first[2], first[3], first[4], first[5], first[6], first[7],
+            ]),
+            TableRead::Signature { key } | TableRead::Text { key } => Some(key.crate_prefix()),
+            TableRead::Head { item, .. } => Some([
+                item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7],
+            ]),
+            TableRead::Impls { .. }
+            | TableRead::File { .. }
+            | TableRead::Names(
+                NameCell::Root { .. }
+                | NameCell::Lang { .. }
+                | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. }
+                | NameCell::Links { .. }
+                | NameCell::Exports { .. }
+                | NameCell::ImplRows { .. }
+                | NameCell::Files { .. }
+                | NameCell::Extensions { .. }
+                | NameCell::CfgAtoms { .. }
+                | NameCell::Whole { .. },
+            ) => None,
+        }
+    }
 }
 
 /// Where the view puts each read: the recorder, or a test's sink.
@@ -709,6 +755,12 @@ pub struct Recorder<'a> {
     /// Set by [`Recorder::clear_mod_blooms`] so repeat binding lookups on a long-lived recorder
     /// still re-populate the current item's per-module Bloom masks.
     blooms_reset: Cell<bool>,
+    /// Distinct crate prefixes (`[u8; 8]`) observed from semantic (non-speculative) `TableRead`s
+    /// before any `FrozenCrate` widening, used for exact semantic unused-dependency detection.
+    semantic_deps: RefCell<AVec<'a, [u8; 8]>>,
+    /// Single-slot fast cache of the last recorded semantic crate prefix (avoids `RefCell` borrow
+    /// on consecutive lookups into the same crate).
+    last_semantic_dep: Cell<[u8; 8]>,
 }
 
 impl<'a> Recorder<'a> {
@@ -749,7 +801,36 @@ impl<'a> Recorder<'a> {
             binding_keys,
             mod_blooms: RefCell::new(AVec::new_in(opts.alloc)),
             blooms_reset: Cell::new(false),
+            semantic_deps: RefCell::new(AVec::new_in(opts.alloc)),
+            last_semantic_dep: Cell::new([0u8; 8]),
         }
+    }
+
+    /// Records a semantically referenced crate prefix (`[u8; 8]`) observed during head/body
+    /// resolution, ignoring zero sentinels and deduplicating in O(1) for consecutive hits.
+    #[inline]
+    pub fn note_semantic_dep(&self, prefix: [u8; 8]) {
+        if prefix == [0u8; 8] || self.last_semantic_dep.get() == prefix {
+            return;
+        }
+        self.last_semantic_dep.set(prefix);
+        let mut deps = self.semantic_deps.borrow_mut();
+        if !deps.contains(&prefix) {
+            deps.push(prefix);
+        }
+    }
+
+    /// Appends all distinct foreign crate prefixes (`prefix != own`) semantically referenced
+    /// through this recorder into `out`, sorted and deduplicated.
+    pub fn collect_semantic_deps<A: core::alloc::Allocator>(&self, own: [u8; 8], out: &mut blaze_own::Vec<[u8; 8], A>) {
+        let deps = self.semantic_deps.borrow();
+        for &p in deps.iter() {
+            if p != own && p != [0u8; 8] {
+                out.push(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
     }
 
     /// Lazily initializes and returns this recorder's persistent fast-skip filter table
@@ -1119,12 +1200,16 @@ impl<'a> Recorder<'a> {
 
 impl ReadSink for Recorder<'_> {
     fn read(&self, read: TableRead) {
+        if let Some(prefix) = read.semantic_dep_prefix() {
+            self.note_semantic_dep(prefix);
+        }
         if self.offer() {
             self.keep(read, None);
         }
     }
 
     fn binding(&self, module: ItemKey, ns: Namespace, name: &str) {
+        self.note_semantic_dep(module.crate_prefix());
         if let Some(read) = self.first_binding(module, ns, name) {
             self.keep_inner(read, None, true);
         }
@@ -1278,6 +1363,9 @@ impl Recorder<'_> {
     /// searching the crate list and probing the canonical set. A placement error ends the
     /// check; keep its key out of the memo so a later check cannot hide the error.
     pub(super) fn read_mapped<E>(&self, read: TableRead, place: impl FnOnce() -> Result<Option<PlacedCell>, E>) -> Result<(), E> {
+        if let Some(prefix) = read.semantic_dep_prefix() {
+            self.note_semantic_dep(prefix);
+        }
         if !self.offer() {
             return Ok(());
         }
@@ -1944,5 +2032,56 @@ mod tests {
         // With 512 slots and 160 distinct keys, most repeats hit `recent` directly (at 64 slots
         // all 160 would thrash with 0 hits).
         assert!(tally.filtered >= 300, "expected wide 512-slot filter to catch repeats, got {}", tally.filtered);
+    }
+
+    /// Semantic dependency-prefix tracking records real semantic lookups (`Binding`, `Item`,
+    /// `Head`, `Signature`, `Text`, `Members`) while excluding speculative probes (`Impls`, `Lang`,
+    /// `Root`, `Links`, `Incoherent`, `Whole`) and the crate's own prefix.
+    #[test]
+    fn semantic_dep_prefixes_filter_speculative_probes_and_own_crate() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let r = Recorder::new(RecorderOpts { alloc });
+        let mk_key = |tag: u8, id: u8| {
+            let mut b = [0u8; 32];
+            b[0] = tag;
+            b[16] = id;
+            ItemKey(ContentId(b))
+        };
+        let own = mk_key(1, 1).crate_prefix();
+        let dep_head = mk_key(2, 1);
+        let dep_item = mk_key(3, 1);
+        let dep_bind = mk_key(4, 1);
+        let ghost_probe = mk_key(5, 1);
+
+        // Speculative probes on `ghost_probe` MUST NOT count as semantic usage.
+        r.read(TableRead::Impls { krate: [5u8; 16], bucket: [0xaa; 16] });
+        r.read(TableRead::Names(NameCell::Root { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Lang { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Links { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Incoherent { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Whole { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::ImplRows { module: ghost_probe }));
+
+        // Own-crate reads MUST be excluded when collecting with `own`.
+        r.read(TableRead::Head(mk_key(1, 2)));
+        r.read(TableRead::Signature(mk_key(1, 3)));
+
+        // Real semantic lookups on foreign deps MUST be recorded (deduplicated & sorted).
+        r.read(TableRead::Head(dep_head));
+        r.read(TableRead::Head(dep_head));
+        r.read(TableRead::Names(NameCell::Item { key: dep_item }));
+        r.binding(
+            dep_bind,
+            blaze_scope::cell_key::cell_key(Namespace::Types, "Thing"),
+            blaze_scope::names_cells::name_bloom_bit("Thing"),
+        );
+
+        let mut got: blaze_own::Vec<[u8; 8], _> = blaze_own::Vec::new_in(alloc);
+        r.collect_semantic_deps(own, &mut got);
+        assert_eq!(
+            got.as_slice(),
+            &[dep_head.crate_prefix(), dep_item.crate_prefix(), dep_bind.crate_prefix()],
+            "expected exact sorted semantic dep prefixes excluding own crate and speculative probes"
+        );
     }
 }

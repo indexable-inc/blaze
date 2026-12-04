@@ -3187,6 +3187,11 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
         d189_extras.push((sidecar.tree_record_key, sidecar.tree_record_bytes));
         d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
     }
+    if let Some(prefixes) = resolved.used_dep_prefixes() {
+        let bsd1_key = crate::unused_deps::semantic_deps_key(name, record.out);
+        let bsd1_bytes = crate::unused_deps::encode_semantic_deps(prefixes, std::alloc::Global);
+        d189_extras.push((bsd1_key.0, bsd1_bytes));
+    }
     let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
     let header = if has_d189 {
         let listed = blaze_drive::record::Listed { parts: &record.parts, paths: &[], findings: &[] };

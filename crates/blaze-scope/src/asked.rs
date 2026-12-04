@@ -699,6 +699,29 @@ pub(crate) fn summarize_export_reads<'b>(questions: &[Question<'_>], alloc: Allo
     out
 }
 
+/// Appends the 8-byte crate prefix of every non-`Kind::Crate` dependency question in `questions`
+/// (excluding `own` and zero prefixes) into `out`.
+///
+/// `Kind::Crate` is recorded up front for every linked dependency in `slots` (including unused
+/// ones), whereas `Name`/`Globs`/`TextualEntry`/`TextualOut`/`Macro`/`Lookup`/`Shadow` are only
+/// recorded when the crate's resolver actually queries an item, module, glob, or macro in that
+/// dependency.
+pub(crate) fn collect_semantic_dep_prefixes<A: core::alloc::Allocator>(
+    questions: &[Question<'_>],
+    own: [u8; 8],
+    out: &mut blaze_own::Vec<[u8; 8], A>,
+) {
+    for q in questions.iter() {
+        if matches!(q.kind, Kind::Crate) {
+            continue;
+        }
+        let p = q.module.crate_prefix();
+        if p != own && p != [0u8; 8] {
+            out.push(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod dep_read_tests {
     use super::*;
