@@ -12,7 +12,9 @@ use crate::probe::{
     DeviceMeta, ProbeError, ProbeKind, ProbeMeasurement, calibrate_profile, run_live_cpu_probe,
     standard_probe_plan, standard_probe_spec,
 };
-use crate::profile::{HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel};
+use crate::profile::{
+    HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, NeuralAccelerator,
+};
 use crate::synth::{
     ProblemSpec, SynthError, SynthGoal, synthesize_schedule, synthesize_top_k_schedules,
     verify_tile_swizzle,
@@ -616,4 +618,124 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
     }
 
     counting.check().expect("zero allocator leaks during live CPU probe");
+}
+
+fn calibrate_apple_m5_max_gpu_like() -> HardwareProfile {
+    let meta = DeviceMeta {
+        warp_lanes: 32,
+        max_threads_per_group: 1024,
+        max_regs_per_thread: 128,
+        has_async_dma: false,
+        has_warp_spec: false,
+        unified_memory: true,
+        has_explicit_sram: true,
+        sram_word_bytes: 4,
+        coalescing_bytes: 128,
+        main_mem_bytes: Some(96 * GIB),
+        matrix_unit: Some(MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 16 }),
+    };
+
+    let measurements = [
+        // 32 KiB Threadgroup SRAM -> 16 MiB L2/SLC -> 96 GiB Unified DRAM
+        lat_probe(8 * KIB, 10),
+        lat_probe(32 * KIB, 11),
+        lat_probe(128 * KIB, 42),
+        lat_probe(4 * MIB, 45),
+        lat_probe(16 * MIB, 48),
+        lat_probe(64 * MIB, 115),
+        lat_probe(128 * MIB, 120),
+        // Bandwidth sweeps (3200 GB/s SRAM, 1200 GB/s L2, 540 GB/s Unified DRAM)
+        bw_probe(16 * KIB, 128, 3_200),
+        bw_probe(4 * MIB, 128, 1_200),
+        bw_probe(64 * MIB, 128, 540),
+        // 32-bank threadgroup SRAM
+        bank_probe(1, 32, 11, 32),
+        bank_probe(2, 32, 11, 32),
+        bank_probe(4, 32, 11, 32),
+        bank_probe(8, 32, 11, 32),
+        bank_probe(16, 32, 11, 32),
+        bank_probe(32, 32, 11, 32),
+        bank_probe(64, 32, 11, 32),
+        // Compute & launch
+        compute_probe(256, 16_000),
+        launch_probe(2_000),
+    ];
+
+    let mut profile =
+        calibrate_profile(&measurements, meta).expect("Apple-M5-Max-like calibration must succeed");
+    profile.set_neural_accelerator(NeuralAccelerator {
+        peak_fp16_tflops: 64,
+        peak_int8_tops: 107,
+        preferred_tile_m: 128,
+        preferred_tile_n: 64,
+    });
+    profile
+}
+
+/// Test 5: Calibrated Apple M5 Max profile with per-core GPU Neural Accelerators automatically
+/// selects `(128, 64)`, `l2_swizzle_group_m == 8`, and `use_neural_accelerator == true` for
+/// large FP16 GEMM, selects `(64, 64)` with `l2_swizzle_group_m == 8` for FP32 GEMM, and keeps
+/// `l2_swizzle_group_m == 0` for small `32×32×32` problems.
+#[test]
+fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
+    let m5_max = calibrate_apple_m5_max_gpu_like();
+
+    assert_eq!(m5_max.level_count, 3);
+    assert_eq!(
+        m5_max.neural_accelerator(),
+        Some(NeuralAccelerator {
+            peak_fp16_tflops: 64,
+            peak_int8_tops: 107,
+            preferred_tile_m: 128,
+            preferred_tile_n: 64,
+        })
+    );
+    assert_eq!(m5_max.peak_compute_gflops(), 64_000);
+    assert_eq!(m5_max.fast_sram().expect("M5 Max SRAM").capacity_bytes, 32 * KIB);
+    assert_eq!(m5_max.l2_cache().expect("M5 Max L2").capacity_bytes, 16 * MIB);
+    assert_eq!(m5_max.main_mem().expect("M5 Max DRAM").bandwidth_gb_s, 540);
+
+    // 1. Large 4096×4096×4096 FP16 GEMM: Neural Accelerator (128×64) + L2 swizzle group 8.
+    let fp16_large = ProblemSpec {
+        m: 4096,
+        n: 4096,
+        k: 4096,
+        elem_bytes: 2,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let sched_fp16 =
+        synthesize_schedule(fp16_large, &m5_max).expect("M5 Max FP16 4096^3 schedule");
+    assert!(sched_fp16.use_neural_accelerator);
+    assert_eq!(sched_fp16.l2_swizzle_group_m, 8);
+    assert_eq!((sched_fp16.tile_m, sched_fp16.tile_n), (128, 64));
+    assert!(sched_fp16.bank_conflict_free);
+    assert!(sched_fp16.shared_bytes_used <= 32 * KIB);
+
+    // 2. Large 4096×4096×4096 FP32 GEMM: 64×64 tile + L2 swizzle group 8.
+    let fp32_large = ProblemSpec {
+        m: 4096,
+        n: 4096,
+        k: 4096,
+        elem_bytes: 4,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let sched_fp32 =
+        synthesize_schedule(fp32_large, &m5_max).expect("M5 Max FP32 4096^3 schedule");
+    assert_eq!(sched_fp32.l2_swizzle_group_m, 8);
+    assert_eq!((sched_fp32.tile_m, sched_fp32.tile_n), (64, 64));
+    assert!(sched_fp32.bank_conflict_free);
+    assert!(sched_fp32.shared_bytes_used <= 32 * KIB);
+
+    // 3. Small 32×32×32 problem: no L2 swizzle and no Neural Accelerator dispatch.
+    let small = ProblemSpec {
+        m: 32,
+        n: 32,
+        k: 32,
+        elem_bytes: 2,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let sched_small = synthesize_schedule(small, &m5_max).expect("M5 Max 32^3 schedule");
+    assert_eq!(sched_small.l2_swizzle_group_m, 0);
+    assert!(!sched_small.use_neural_accelerator);
+    assert!(sched_small.bank_conflict_free);
 }

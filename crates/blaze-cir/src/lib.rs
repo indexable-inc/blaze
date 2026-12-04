@@ -22,6 +22,7 @@ pub mod ir;
 pub mod lower_ane;
 pub mod lower_gpu;
 pub mod lower_lir;
+pub mod lower_ptx;
 pub mod placement;
 
 #[cfg(test)]
@@ -41,10 +42,14 @@ pub use lower_ane::{
     ANE_IOSURFACE_ROW_ALIGN, AneEmitError, IoSurfaceSpec, NpuIneligibleReason, NpuProof,
     check_npu_eligible, emit_cir_mil, iosurface_nchw64_for,
 };
-pub use lower_gpu::{emit_cir_msl, emit_cir_wgsl};
+pub use lower_gpu::{
+    Msl41ElemMode, MslTarget, emit_cir_msl, emit_cir_msl_for_target, emit_cir_wgsl,
+    msl_dispatch_grid, msl_dispatch_grid_for_target,
+};
 pub use lower_lir::{
     LirLowerError, LirLowerResult, lower_graph_to_lir, policy_to_lir_contract_mask,
 };
+pub use lower_ptx::{PtxEmitOptions, PtxTarget, emit_cir_ptx};
 pub use placement::{
     APPLE_M4_ANE, DEFAULT_CPU_POWER_MW, DEFAULT_GPU_POWER_MW, DeviceCostModel, NpuCostModel,
     Placement, Placement3WayDecision, PlacementDecision, PlacementGoal, choose_placement,

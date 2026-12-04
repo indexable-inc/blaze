@@ -1,0 +1,527 @@
+//! Low-level Objective-C runtime, CoreFoundation, IOSurface, Metal, and POSIX FFI wrappers
+//! for arm64 macOS.
+//!
+//! # ARM64 ABI contract
+//! On Apple Silicon (arm64 macOS), `objc_msgSend` MUST be invoked by transmuting its symbol
+//! address to the exact non-variadic `unsafe extern "C" fn(Id, Sel, ...)` signature for each
+//! call so floating-point (`f64`), struct (`MtlSize`), `u8`/`bool`, `u32`, and pointer
+//! arguments land in the exact AAPCS64 registers (and struct returns use `x8`).
+
+use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+
+use crate::error::{ErrorMsg, FixedMsg};
+
+/// Opaque Objective-C object or class pointer (`id` / `Class`).
+pub(crate) type Id = *mut c_void;
+
+/// Opaque Objective-C selector pointer (`SEL`).
+pub(crate) type Sel = *mut c_void;
+
+/// Opaque CoreFoundation `IOSurfaceRef`.
+pub(crate) type IOSurfaceRef = *mut c_void;
+
+/// `MTLSize` (`{ NSUInteger width, height, depth }`) passed by value to Metal APIs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MtlSize {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) depth: usize,
+}
+
+/// `mach_timebase_info_data_t` from `<mach/mach_time.h>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MachTimebaseInfo {
+    pub(crate) numer: u32,
+    pub(crate) denom: u32,
+}
+
+/// `RTLD_NOW | RTLD_GLOBAL` on macOS (`0x2 | 0x8`).
+pub(crate) const RTLD_NOW_GLOBAL: c_int = 0x2 | 0x8;
+
+/// POSIX `open(2)` flags on macOS (`<sys/fcntl.h>`).
+pub(crate) const O_RDONLY: c_int = 0x0000;
+pub(crate) const O_WRONLY: c_int = 0x0001;
+pub(crate) const O_CREAT: c_int = 0x0200;
+pub(crate) const O_TRUNC: c_int = 0x0400;
+
+/// POSIX `access(2)` mode flag on macOS (`<sys/unistd.h>`).
+pub(crate) const F_OK: c_int = 0;
+
+/// POSIX `lseek(2)` whence flag on macOS (`<sys/unistd.h>`).
+pub(crate) const SEEK_END: c_int = 2;
+
+/// Maximum stack-buffered POSIX path capacity including NUL terminator.
+const POSIX_PATH_CAP: usize = 1024;
+
+/// POSIX `errno` values on macOS (`<sys/errno.h>`).
+pub(crate) const EINTR: c_int = 4;
+pub(crate) const EEXIST: c_int = 17;
+
+/// `NSUTF8StringEncoding` from Foundation.
+const NS_UTF8_STRING_ENCODING: usize = 4;
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    pub(crate) fn objc_getClass(name: *const c_char) -> Id;
+    pub(crate) fn sel_registerName(name: *const c_char) -> Sel;
+    pub(crate) fn objc_msgSend();
+    pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
+    pub(crate) fn objc_retain(obj: Id) -> Id;
+    pub(crate) fn objc_release(obj: Id);
+}
+
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    pub(crate) fn NSTemporaryDirectory() -> Id;
+}
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    pub(crate) fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    pub(crate) fn IOSurfaceCreate(properties: Id) -> IOSurfaceRef;
+    pub(crate) fn IOSurfaceLock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+    pub(crate) fn IOSurfaceUnlock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+    pub(crate) fn IOSurfaceGetBaseAddress(surface: IOSurfaceRef) -> *mut c_void;
+    pub(crate) fn IOSurfaceGetAllocSize(surface: IOSurfaceRef) -> usize;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    pub(crate) fn CFRelease(cf: *const c_void);
+}
+
+unsafe extern "C" {
+    pub(crate) fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    pub(crate) fn dlerror() -> *const c_char;
+    pub(crate) fn mach_absolute_time() -> u64;
+    pub(crate) fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+    pub(crate) fn mkdir(path: *const c_char, mode: u16) -> c_int;
+    pub(crate) fn access(path: *const c_char, amode: c_int) -> c_int;
+    pub(crate) fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    pub(crate) fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+    pub(crate) fn write(fd: c_int, buf: *const c_void, nbyte: usize) -> isize;
+    pub(crate) fn close(fd: c_int) -> c_int;
+    pub(crate) fn __error() -> *mut c_int;
+}
+
+/// RAII Objective-C autorelease pool guard (`objc_autoreleasePoolPush` / `Pop`).
+///
+/// `!Send` and `!Sync` because autorelease pools are strictly thread-local stacks.
+pub struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    /// Pushes a new Objective-C autorelease pool on the current thread.
+    #[inline]
+    pub fn new() -> Self {
+        // SAFETY: `objc_autoreleasePoolPush` initializes a thread-local pool frame and returns
+        // an opaque token to be balanced by `objc_autoreleasePoolPop` on the same thread.
+        let token = unsafe { objc_autoreleasePoolPush() };
+        Self(token)
+    }
+}
+
+impl Default for AutoreleasePool {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AutoreleasePool {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `objc_autoreleasePoolPush` on this thread and
+        // `AutoreleasePool` is `!Send`, so popping it on drop is properly nested.
+        unsafe { objc_autoreleasePoolPop(self.0) };
+    }
+}
+
+/// Returns a monotonic timestamp in nanoseconds using `mach_absolute_time` and
+/// `mach_timebase_info`.
+pub fn monotonic_ns() -> u64 {
+    let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: `&raw mut info` is a valid aligned pointer to `MachTimebaseInfo`.
+    let rc = unsafe { mach_timebase_info(&raw mut info) };
+    // SAFETY: `mach_absolute_time` reads the hardware counter with no preconditions.
+    let ticks = unsafe { mach_absolute_time() };
+    if rc != 0 || info.denom == 0 {
+        return ticks;
+    }
+    ((u128::from(ticks) * u128::from(info.numer)) / u128::from(info.denom)) as u64
+}
+
+/// Reads the current thread's POSIX `errno` via libSystem's `__error()`.
+#[inline]
+pub(crate) fn last_errno() -> c_int {
+    // SAFETY: `__error()` returns a valid pointer to this thread's `errno` slot.
+    let ptr = unsafe { __error() };
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `ptr` is non-null, aligned, and points to thread-local `c_int` storage.
+    unsafe { *ptr }
+}
+
+/// Registers and returns an Objective-C selector for a NUL-terminated ASCII name.
+#[inline]
+pub(crate) fn sel(name: &CStr) -> Sel {
+    // SAFETY: `name` is a valid NUL-terminated C string; `sel_registerName` is thread-safe.
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+/// Looks up an Objective-C class by NUL-terminated name (returns null if not loaded).
+#[inline]
+pub(crate) fn cls(name: &CStr) -> Id {
+    // SAFETY: `name` is a valid NUL-terminated C string; `objc_getClass` returns a Class or null.
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+
+/// Retains a non-null Objective-C object (`objc_retain`).
+#[inline]
+pub(crate) unsafe fn retain(obj: Id) -> Id {
+    if obj.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `obj` is a valid live Objective-C object.
+    unsafe { objc_retain(obj) }
+}
+
+/// Releases a non-null Objective-C object (`objc_release`).
+#[inline]
+pub(crate) unsafe fn release(obj: Id) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `obj` is a valid owned (+1) Objective-C object.
+    unsafe { objc_release(obj) };
+}
+
+/// Sends a 0-argument Objective-C message with exact arm64 AAPCS64 signature.
+#[inline]
+pub(crate) unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
+    // SAFETY: Transmuting `objc_msgSend` to the exact non-variadic `extern "C" fn` signature
+    // matches the arm64 macOS Objective-C dispatch ABI.
+    let f: unsafe extern "C" fn(Id, Sel) -> R =
+        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj` and `selector` match the `(Id, Sel) -> R` method signature.
+    unsafe { f(obj, selector) }
+}
+
+/// Sends a 1-argument Objective-C message with exact arm64 AAPCS64 signature.
+#[inline]
+pub(crate) unsafe fn msg1<A1, R>(obj: Id, selector: Sel, a1: A1) -> R {
+    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    let f: unsafe extern "C" fn(Id, Sel, A1) -> R =
+        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj`, `selector`, and `a1` match the target method signature.
+    unsafe { f(obj, selector, a1) }
+}
+
+/// Sends a 2-argument Objective-C message with exact arm64 AAPCS64 signature.
+#[inline]
+pub(crate) unsafe fn msg2<A1, A2, R>(obj: Id, selector: Sel, a1: A1, a2: A2) -> R {
+    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    let f: unsafe extern "C" fn(Id, Sel, A1, A2) -> R =
+        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
+    unsafe { f(obj, selector, a1, a2) }
+}
+
+/// Sends a 3-argument Objective-C message with exact arm64 AAPCS64 signature.
+#[inline]
+pub(crate) unsafe fn msg3<A1, A2, A3, R>(obj: Id, selector: Sel, a1: A1, a2: A2, a3: A3) -> R {
+    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3) -> R =
+        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
+    unsafe { f(obj, selector, a1, a2, a3) }
+}
+
+/// Sends a 4-argument Objective-C message with exact arm64 AAPCS64 signature.
+#[inline]
+pub(crate) unsafe fn msg4<A1, A2, A3, A4, R>(
+    obj: Id,
+    selector: Sel,
+    a1: A1,
+    a2: A2,
+    a3: A3,
+    a4: A4,
+) -> R {
+    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3, A4) -> R =
+        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
+    unsafe { f(obj, selector, a1, a2, a3, a4) }
+}
+
+/// Sends a 7-argument Objective-C message with exact arm64 AAPCS64 signature (used for
+/// `_ANERequest::requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:`).
+#[inline]
+pub(crate) unsafe fn msg7<A1, A2, A3, A4, A5, A6, A7, R>(
+    obj: Id,
+    selector: Sel,
+    a1: A1,
+    a2: A2,
+    a3: A3,
+    a4: A4,
+    a5: A5,
+    a6: A6,
+    a7: A7,
+) -> R {
+    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3, A4, A5, A6, A7) -> R =
+        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
+    unsafe { f(obj, selector, a1, a2, a3, a4, a5, a6, a7) }
+}
+
+/// Creates an autoreleased `NSString` from a Rust UTF-8 slice without NUL-termination copying.
+///
+/// Must be called within an active [`AutoreleasePool`].
+pub(crate) fn ns_string_from_str(s: &str) -> Id {
+    let string_cls = cls(c"NSString");
+    if string_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `NSString` responds to `+alloc` returning an uninitialized `NSString*`.
+    let raw: Id = unsafe { msg0(string_cls, sel(c"alloc")) };
+    if raw.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `s.as_ptr()` is valid for `s.len()` UTF-8 bytes; `initWithBytes:length:encoding:`
+    // copies the bytes and returns an owned (+1) `NSString*` (or nil).
+    let init: Id = unsafe {
+        msg3(
+            raw,
+            sel(c"initWithBytes:length:encoding:"),
+            s.as_ptr(),
+            s.len(),
+            NS_UTF8_STRING_ENCODING,
+        )
+    };
+    if init.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `init` is an owned (+1) `NSString*`; autoreleasing binds it to the active pool.
+    unsafe { msg0(init, sel(c"autorelease")) }
+}
+
+/// Creates an autoreleased `NSData` copying `bytes`.
+///
+/// Must be called within an active [`AutoreleasePool`].
+pub(crate) fn ns_data_from_bytes(bytes: &[u8]) -> Id {
+    let data_cls = cls(c"NSData");
+    if data_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` bytes; `+dataWithBytes:length:` copies
+    // them into an autoreleased `NSData*`.
+    unsafe { msg2(data_cls, sel(c"dataWithBytes:length:"), bytes.as_ptr(), bytes.len()) }
+}
+
+/// Creates an autoreleased `NSNumber` wrapping an `i32`.
+pub(crate) fn ns_number_i32(val: i32) -> Id {
+    let num_cls = cls(c"NSNumber");
+    if num_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `NSNumber` responds to `+numberWithInt:` returning an autoreleased `NSNumber*`.
+    unsafe { msg1(num_cls, sel(c"numberWithInt:"), val) }
+}
+
+/// Creates an autoreleased `NSNumber` wrapping a `usize`.
+pub(crate) fn ns_number_usize(val: usize) -> Id {
+    let num_cls = cls(c"NSNumber");
+    if num_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `NSNumber` responds to `+numberWithUnsignedLong:` on 64-bit macOS (`usize` == `unsigned long`).
+    unsafe { msg1(num_cls, sel(c"numberWithUnsignedLong:"), val) }
+}
+
+/// Creates an autoreleased empty `NSDictionary`.
+pub(crate) fn ns_empty_dict() -> Id {
+    let dict_cls = cls(c"NSDictionary");
+    if dict_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `NSDictionary` responds to `+dictionary` returning an autoreleased empty dictionary.
+    unsafe { msg0(dict_cls, sel(c"dictionary")) }
+}
+
+/// Creates an autoreleased empty `NSMutableDictionary`.
+pub(crate) fn ns_mutable_dict() -> Id {
+    let dict_cls = cls(c"NSMutableDictionary");
+    if dict_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `NSMutableDictionary` responds to `+dictionary` returning an autoreleased mutable dict.
+    unsafe { msg0(dict_cls, sel(c"dictionary")) }
+}
+
+/// Creates an autoreleased empty `NSMutableArray`.
+pub(crate) fn ns_mutable_array() -> Id {
+    let arr_cls = cls(c"NSMutableArray");
+    if arr_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `NSMutableArray` responds to `+array` returning an autoreleased mutable array.
+    unsafe { msg0(arr_cls, sel(c"array")) }
+}
+
+/// Inserts `(key, val)` into an `NSMutableDictionary`.
+pub(crate) unsafe fn dict_set_object(dict: Id, key: Id, val: Id) {
+    if dict.is_null() || key.is_null() || val.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `dict` is a valid `NSMutableDictionary` and `key`/`val` are valid ObjC objects.
+    unsafe { msg2::<Id, Id, ()>(dict, sel(c"setObject:forKey:"), val, key) };
+}
+
+/// Appends `obj` to an `NSMutableArray`.
+pub(crate) unsafe fn array_add_object(arr: Id, obj: Id) {
+    if arr.is_null() || obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `arr` is a valid `NSMutableArray` and `obj` is a valid ObjC object.
+    unsafe { msg1::<Id, ()>(arr, sel(c"addObject:"), obj) };
+}
+
+/// Creates an autoreleased `NSURL` for a local file path `NSString`.
+///
+/// Must be called within an active [`AutoreleasePool`].
+pub(crate) unsafe fn ns_file_url_from_path(ns_path: Id) -> Id {
+    if ns_path.is_null() {
+        return core::ptr::null_mut();
+    }
+    let url_cls = cls(c"NSURL");
+    if url_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `ns_path` is a valid `NSString*`; `+[NSURL fileURLWithPath:]`
+    // returns an autoreleased `NSURL*` or null.
+    unsafe { msg1(url_cls, sel(c"fileURLWithPath:"), ns_path) }
+}
+
+/// Creates an autoreleased single-element `NSArray` containing `obj`.
+///
+/// Must be called within an active [`AutoreleasePool`].
+pub(crate) unsafe fn ns_array_of_one(obj: Id) -> Id {
+    if obj.is_null() {
+        return core::ptr::null_mut();
+    }
+    let arr_cls = cls(c"NSArray");
+    if arr_cls.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `obj` is a valid Objective-C object; `+[NSArray arrayWithObject:]`
+    // returns an autoreleased single-element `NSArray*` or null.
+    unsafe { msg1(arr_cls, sel(c"arrayWithObject:"), obj) }
+}
+
+/// Copies the UTF-8 contents of an `NSString` into a fixed-capacity [`FixedMsg`].
+pub(crate) unsafe fn copy_ns_string(ns: Id, dst: &mut FixedMsg) {
+    if ns.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `ns` is a valid `NSString*`; `-UTF8String` returns a NUL-terminated
+    // C string owned by the autorelease pool (or null).
+    let cstr: *const c_char = unsafe { msg0(ns, sel(c"UTF8String")) };
+    if cstr.is_null() {
+        return;
+    }
+    // SAFETY: `-UTF8String` returns a valid NUL-terminated C string alive for the enclosing pool.
+    let bytes = unsafe { CStr::from_ptr(cstr) }.to_bytes();
+    dst.push_bytes_lossy(bytes);
+}
+
+/// Extracts `NSError::localizedDescription` (falling back to `-description`) into [`ErrorMsg`].
+pub(crate) unsafe fn error_description(err: Id, fallback_context: &str) -> ErrorMsg {
+    let mut msg = ErrorMsg::new();
+    if !err.is_null() {
+        // SAFETY: Caller guarantees `err` is a valid `NSError*`.
+        let desc: Id = unsafe { msg0(err, sel(c"localizedDescription")) };
+        // SAFETY: `desc` is either null or a valid `NSString*`.
+        unsafe { copy_ns_string(desc, &mut msg) };
+        if msg.is_empty() {
+            // SAFETY: Every `NSObject` responds to `-description` returning an `NSString*`.
+            let raw_desc: Id = unsafe { msg0(err, sel(c"description")) };
+            // SAFETY: `raw_desc` is either null or a valid `NSString*`.
+            unsafe { copy_ns_string(raw_desc, &mut msg) };
+        }
+    }
+    if msg.is_empty() {
+        msg.push_str(fallback_context);
+    }
+    msg
+}
+
+/// Opens a file with `O_WRONLY | O_CREAT | O_TRUNC` and mode `0o644` (explicit `c_uint` for
+/// arm64 variadic C ABI promotion).
+pub(crate) unsafe fn posix_open_create_trunc(path_nul: *const c_char) -> c_int {
+    let flags = O_WRONLY | O_CREAT | O_TRUNC;
+    let mode: c_uint = 0o644;
+    // SAFETY: `path_nul` is a valid NUL-terminated path; `mode` is promoted to `c_uint` matching
+    // POSIX variadic `open(const char*, int, ...)`.
+    unsafe { open(path_nul, flags, mode) }
+}
+
+fn copy_path_nul(path: &str, buf: &mut [u8; POSIX_PATH_CAP]) -> Result<*const c_char, ErrorMsg> {
+    if path.is_empty() {
+        return Err(ErrorMsg::from_str_trunc("POSIX path must not be empty"));
+    }
+    if path.len() >= POSIX_PATH_CAP {
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "POSIX path length {} exceeds max {}",
+            path.len(),
+            POSIX_PATH_CAP - 1
+        )));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(ErrorMsg::from_str_trunc("POSIX path contains interior NUL byte"));
+    }
+    buf[..path.len()].copy_from_slice(path.as_bytes());
+    buf[path.len()] = 0;
+    Ok(buf.as_ptr().cast::<c_char>())
+}
+
+/// Checks whether `path` exists on disk via POSIX `access(path, F_OK) == 0`.
+pub(crate) fn posix_path_exists(path: &str) -> Result<bool, ErrorMsg> {
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    let c_path = copy_path_nul(path, &mut buf)?;
+    // SAFETY: `c_path` points to a valid NUL-terminated path inside `buf` for the duration of `access(2)`.
+    let rc = unsafe { access(c_path, F_OK) };
+    Ok(rc == 0)
+}
+
+/// Queries the byte length of `path` on disk via POSIX `open(O_RDONLY)` + `lseek(SEEK_END)` + `close`.
+pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    let c_path = copy_path_nul(path, &mut buf)?;
+    // SAFETY: `c_path` points to a valid NUL-terminated path; `O_RDONLY` takes no variadic mode argument.
+    let fd = unsafe { open(c_path, O_RDONLY) };
+    if fd < 0 {
+        let err = last_errno();
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "open('{path}', O_RDONLY) failed with errno={err}"
+        )));
+    }
+    // SAFETY: `fd` is a valid open file descriptor returned by `open(2)`.
+    let end = unsafe { lseek(fd, 0, SEEK_END) };
+    let seek_err = if end < 0 { last_errno() } else { 0 };
+    // SAFETY: `fd` is a valid open file descriptor exclusively owned by this function.
+    let _ = unsafe { close(fd) };
+    if end < 0 {
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "lseek('{path}', 0, SEEK_END) failed with errno={seek_err}"
+        )));
+    }
+    usize::try_from(end).map_err(|_| ErrorMsg::from_str_trunc("file size overflows usize"))
+}

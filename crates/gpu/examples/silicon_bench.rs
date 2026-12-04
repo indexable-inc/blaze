@@ -1,0 +1,2122 @@
+//! Live 3-Engine Apple Silicon Benchmark & Apple M5 Max Theoretical-Floor Dashboard
+//! (CPU Oracle + Metal GPU + Metal 4.1 Per-Core Neural Accelerators + Apple Neural Engine).
+//!
+//! Exercises the full Blaze 2040 compute stack end-to-end on real silicon with ZERO silent
+//! fallbacks:
+//! 1. Live Metal GPU discovery, Apple ANE (`h17g`) discovery, live Metal microbenchmark
+//!    probing (including hardware `simdgroup_float8x8` matrix TFLOPS and Metal 4.1 per-core
+//!    GPU Neural Accelerator FP16/INT8 rooflines) into a `blaze_hw_probe::HardwareProfile`,
+//!    and live cold vs. warm `MTLBinaryArchive` AGX pipeline caching.
+//! 2. `blaze-cir` graph construction, e-graph FlashAttention fusion (`optimize_graph`),
+//!    constraint-verified schedule synthesis (`synthesize_schedule`, including L2 2D group
+//!    swizzling and Neural Accelerator targeting), 3-way CPU/GPU/NPU placement
+//!    (`choose_placement_3way`), and multi-backend emission of MSL 2.4 (`emit_cir_msl`),
+//!    Metal 4.1 Neural Accelerator MSL (`emit_cir_msl_for_target`), CoreML MIL 1.3
+//!    (`emit_cir_mil`), and NVIDIA PTX 8.7 (`emit_cir_ptx` for Hopper `sm_90a` and Blackwell
+//!    `sm_100a`) from the exact same CIR graph.
+//! 3. Live execution on CPU, Metal GPU (Aaltonen single-root-pointer `[[buffer(0)]]` with
+//!    `simdgroup_float8x8`, Metal 4.1 `mpp::tensor_ops::matmul2d` & `cooperative_tensor`
+//!    FlashAttention-3), and Apple ANE (64-byte aligned `IOSurface` fp16), with exact
+//!    cross-engine numerical verification.
+
+use blaze_cir::{
+    ComputeGraph, ComputeOp, DeviceCostModel, Msl41ElemMode, MslTarget, NpuCostModel,
+    NumericPolicy, Placement, PlacementGoal, PtxEmitOptions, ScalarTy, Shape,
+    choose_placement_3way, cost_model_from_profile, emit_cir_mil, emit_cir_msl,
+    emit_cir_msl_for_target, emit_cir_ptx, msl_dispatch_grid, msl_dispatch_grid_for_target,
+    optimize_graph,
+};
+use blaze_hw_probe::{
+    HardwareProfile, ProblemSpec, SynthGoal, SynthesizedSchedule, synthesize_schedule,
+    synthesize_top_k_schedules,
+};
+use blaze_own::{Erased, Inline};
+use blaze_silicon::MetalLanguageVersion;
+use blaze_silicon::ane::{AneDeviceInfo, AneProgram, IoSurfaceBuf};
+use blaze_silicon::fp16::{f16_to_f32, f32_to_f16};
+use blaze_silicon::metal::MetalDevice;
+use blaze_silicon::probe_live::{LiveMetalProbeReport, probe_metal_gpu};
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::time::Instant;
+
+const WARMUP_RUNS: usize = 2;
+const TIMED_RUNS: usize = 10;
+const SAMPLED_VERIFY_ROWS: usize = 32;
+const FLOOR_SAMPLED_VERIFY_ROWS: usize = 16;
+const FLOOR_FA_SAMPLED_ROWS_PER_HEAD: usize = 8;
+
+/// Aaltonen single-root-pointer argument struct matching `blaze_cir::emit_cir_msl` for 2-input
+/// `MatMul` kernels (`[[buffer(0)]]` only).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CirMatMulRoot {
+    in0: u64,
+    in1: u64,
+    out0: u64,
+    dim0: u32,
+    dim1: u32,
+    dim2: u32,
+    _pad: u32,
+}
+
+/// Aaltonen single-root-pointer argument struct matching `blaze_cir::emit_cir_msl` for 3-input
+/// `FusedFlashAttention` kernels (`[[buffer(0)]]` only).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CirFlashAttnRoot {
+    in0: u64,
+    in1: u64,
+    in2: u64,
+    out0: u64,
+    dim0: u32,
+    dim1: u32,
+    dim2: u32,
+    _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CirMatMulRoot>() == 40);
+    assert!(core::mem::offset_of!(CirMatMulRoot, dim0) == 24);
+    assert!(core::mem::size_of::<CirFlashAttnRoot>() == 48);
+    assert!(core::mem::offset_of!(CirFlashAttnRoot, dim0) == 32);
+};
+
+struct BenchmarkRow {
+    workload: String,
+    placement_lat: Placement,
+    placement_energy: Placement,
+    flops: f64,
+    /// `Some((cpu_ms, cpu_gflops))` for full CPU oracle runs, or `None` when verified via
+    /// exact 32-row CPU sampling on large (`>= 1024`) roofline workloads.
+    cpu_timing: Option<(f64, f64)>,
+    gpu_ms: f64,
+    gpu_tflops: f64,
+    gpu_max_err: f32,
+    ane_ms: f64,
+    ane_tflops: f64,
+    ane_max_err: f32,
+}
+
+struct TheoreticalFloorRow {
+    workload: String,
+    ops: f64,
+    is_int_ops: bool,
+    best_ms: f64,
+    best_tops: f64,
+    med_ms: f64,
+    med_tops: f64,
+    floor_pct: f64,
+    floor_label: &'static str,
+    max_err_str: String,
+}
+
+/// Deterministic SplitMix64 `f32` matrix in `[-scale, +scale]` (no ambient RNG).
+fn deterministic_matrix(len: usize, mut seed: u64, scale: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let unit = ((z >> 40) as f32) * (1.0 / 16_777_216.0);
+        out.push((unit * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+/// Deterministic SplitMix64 `i8` matrix in `[-3, +3]` (no ambient RNG, overflow-free in `i32`).
+fn deterministic_matrix_i8(len: usize, mut seed: u64) -> Vec<i8> {
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        out.push(((z % 7) as i8) - 3);
+    }
+    out
+}
+
+/// Truncates an IEEE-754 `f32` to its top 16 bits (`bf16` bit pattern).
+#[inline]
+fn f32_to_bf16_bits(val: f32) -> u16 {
+    (val.to_bits() >> 16) as u16
+}
+
+fn max_abs_err(actual: &[f32], expected: &[f32]) -> Result<f32, String> {
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "output length mismatch: got {}, expected {}",
+            actual.len(),
+            expected.len()
+        ));
+    }
+    let mut worst = 0.0_f32;
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        if !a.is_finite() {
+            return Err(format!("non-finite output value {a} at index {i}"));
+        }
+        let d = (a - e).abs();
+        if d > worst {
+            worst = d;
+        }
+    }
+    Ok(worst)
+}
+
+fn sampled_row_indices_count(total_rows: usize, max_rows: usize) -> Vec<usize> {
+    let count = max_rows.min(total_rows);
+    let stride = (total_rows / count.max(1)).max(1);
+    (0..count).map(|r| r * stride).collect()
+}
+
+fn sampled_row_indices(total_rows: usize) -> Vec<usize> {
+    sampled_row_indices_count(total_rows, SAMPLED_VERIFY_ROWS)
+}
+
+/// Checks finiteness across the entire output buffer and computes exact `max_abs_err` over
+/// `expected_rows` (`(row_index, expected_row_values)`).
+fn max_abs_err_sampled_rows(
+    actual: &[f32],
+    expected_rows: &[(usize, Vec<f32>)],
+    cols: usize,
+) -> Result<f32, String> {
+    for (i, &a) in actual.iter().enumerate() {
+        if !a.is_finite() {
+            return Err(format!("non-finite output value {a} at index {i}"));
+        }
+    }
+    let mut worst = 0.0_f32;
+    for (row, expected) in expected_rows {
+        let start = row * cols;
+        let end = start + cols;
+        if end > actual.len() || expected.len() != cols {
+            return Err(format!(
+                "sampled row {row} out of bounds (actual len={}, cols={cols}, expected len={})",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        for (&a, &e) in actual[start..end].iter().zip(expected.iter()) {
+            let d = (a - e).abs();
+            if d > worst {
+                worst = d;
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// Checks finiteness across the entire IEEE-754 binary16 (`u16`) output buffer and computes exact
+/// `max_abs_err` over `expected_rows` using `f16_to_f32`.
+fn max_abs_err_f16_sampled_rows(
+    actual_f16: &[u16],
+    expected_rows: &[(usize, Vec<f32>)],
+    cols: usize,
+) -> Result<f32, String> {
+    for (i, &bits) in actual_f16.iter().enumerate() {
+        let val = f16_to_f32(bits);
+        if !val.is_finite() {
+            return Err(format!("non-finite fp16 output value {val} (0x{bits:04x}) at index {i}"));
+        }
+    }
+    let mut worst = 0.0_f32;
+    for (row, expected) in expected_rows {
+        let start = row * cols;
+        let end = start + cols;
+        if end > actual_f16.len() || expected.len() != cols {
+            return Err(format!(
+                "sampled fp16 row {row} out of bounds (actual len={}, cols={cols}, expected len={})",
+                actual_f16.len(),
+                expected.len()
+            ));
+        }
+        for (&bits, &e) in actual_f16[start..end].iter().zip(expected.iter()) {
+            let d = (f16_to_f32(bits) - e).abs();
+            if d > worst {
+                worst = d;
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// Computes exact worst-case integer difference over `expected_rows` for `i32` MatMul output.
+fn max_abs_err_i32_sampled_rows(
+    actual: &[i32],
+    expected_rows: &[(usize, Vec<i32>)],
+    cols: usize,
+) -> Result<u64, String> {
+    let mut worst = 0u64;
+    for (row, expected) in expected_rows {
+        let start = row * cols;
+        let end = start + cols;
+        if end > actual.len() || expected.len() != cols {
+            return Err(format!(
+                "sampled i32 row {row} out of bounds (actual len={}, cols={cols}, expected len={})",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        for (&a, &e) in actual[start..end].iter().zip(expected.iter()) {
+            let d = u64::from(a.abs_diff(e));
+            if d > worst {
+                worst = d;
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// Computes a single exact FP32 output row `row` of `C[m, n] = A[m, k] * B[k, n]`.
+fn cpu_matmul_row_f32(a: &[f32], b: &[f32], row: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c_row = vec![0.0_f32; n];
+    let a_row = &a[row * k..(row + 1) * k];
+    for kk in 0..k {
+        let av = a_row[kk];
+        let b_row = &b[kk * n..(kk + 1) * n];
+        for j in 0..n {
+            c_row[j] += av * b_row[j];
+        }
+    }
+    c_row
+}
+
+/// Computes a single exact INT32 output row `row` of `C[m, n] = A_i8[m, k] * B_i8[k, n]`.
+fn cpu_matmul_row_i8_to_i32(a: &[i8], b: &[i8], row: usize, n: usize, k: usize) -> Vec<i32> {
+    let mut c_row = vec![0i32; n];
+    let a_row = &a[row * k..(row + 1) * k];
+    for kk in 0..k {
+        let av = i32::from(a_row[kk]);
+        let b_row = &b[kk * n..(kk + 1) * n];
+        for j in 0..n {
+            c_row[j] += av * i32::from(b_row[j]);
+        }
+    }
+    c_row
+}
+
+/// Computes a single exact FP32 output row `row` of non-causal scaled dot-product attention.
+fn cpu_attention_row_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    row: usize,
+    seq_len: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut out_row = vec![0.0_f32; head_dim];
+    let mut scores = vec![0.0_f32; seq_len];
+    let q_row = &q[row * head_dim..(row + 1) * head_dim];
+    let mut row_max = f32::NEG_INFINITY;
+    for j in 0..seq_len {
+        let k_row = &k[j * head_dim..(j + 1) * head_dim];
+        let mut dot = 0.0_f32;
+        for d in 0..head_dim {
+            dot += q_row[d] * k_row[d];
+        }
+        let s = dot * scale;
+        scores[j] = s;
+        if s > row_max {
+            row_max = s;
+        }
+    }
+    let mut sum_exp = 0.0_f32;
+    for s in &mut scores {
+        let w = (*s - row_max).exp();
+        *s = w;
+        sum_exp += w;
+    }
+    let inv_sum = 1.0_f32 / sum_exp;
+    for j in 0..seq_len {
+        let p = scores[j] * inv_sum;
+        let v_row = &v[j * head_dim..(j + 1) * head_dim];
+        for d in 0..head_dim {
+            out_row[d] += p * v_row[d];
+        }
+    }
+    out_row
+}
+
+fn median_u64(samples: &mut [u64]) -> u64 {
+    samples.sort_unstable();
+    let mid = samples.len() / 2;
+    if samples.len().is_multiple_of(2) && mid > 0 {
+        (samples[mid - 1] / 2) + (samples[mid] / 2)
+    } else {
+        samples[mid]
+    }
+}
+
+fn best_and_median_u64(samples: &mut [u64]) -> (u64, u64) {
+    samples.sort_unstable();
+    let best = samples.first().copied().unwrap_or(1).max(1);
+    let mid = samples.len() / 2;
+    let median = if samples.len().is_multiple_of(2) && mid > 0 {
+        (samples[mid - 1] / 2) + (samples[mid] / 2)
+    } else {
+        samples[mid]
+    }
+    .max(1);
+    (best, median)
+}
+
+fn pct_of_floor(achieved: f64, floor: f64) -> f64 {
+    if floor > 0.0 { (achieved / floor) * 100.0 } else { 0.0 }
+}
+
+/// Deterministic FP32 CPU reference MatMul `C[m, n] = A[m, k] * B[k, n]`.
+fn cpu_matmul_f32(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c = vec![0.0_f32; m * n];
+    for i in 0..m {
+        let a_row = &a[i * k..(i + 1) * k];
+        let c_row = &mut c[i * n..(i + 1) * n];
+        for kk in 0..k {
+            let av = a_row[kk];
+            let b_row = &b[kk * n..(kk + 1) * n];
+            for j in 0..n {
+                c_row[j] += av * b_row[j];
+            }
+        }
+    }
+    c
+}
+
+/// Deterministic FP32 CPU reference non-causal scaled dot-product attention:
+/// `O = Softmax((Q * K^T) * scale) * V`.
+fn cpu_attention_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; seq_len * head_dim];
+    let mut scores = vec![0.0_f32; seq_len];
+
+    for i in 0..seq_len {
+        let q_row = &q[i * head_dim..(i + 1) * head_dim];
+        let mut row_max = f32::NEG_INFINITY;
+        for j in 0..seq_len {
+            let k_row = &k[j * head_dim..(j + 1) * head_dim];
+            let mut dot = 0.0_f32;
+            for d in 0..head_dim {
+                dot += q_row[d] * k_row[d];
+            }
+            let s = dot * scale;
+            scores[j] = s;
+            if s > row_max {
+                row_max = s;
+            }
+        }
+
+        let mut sum_exp = 0.0_f32;
+        for s in &mut scores {
+            let w = (*s - row_max).exp();
+            *s = w;
+            sum_exp += w;
+        }
+        let inv_sum = 1.0_f32 / sum_exp;
+
+        let out_row = &mut out[i * head_dim..(i + 1) * head_dim];
+        for j in 0..seq_len {
+            let p = scores[j] * inv_sum;
+            let v_row = &v[j * head_dim..(j + 1) * head_dim];
+            for d in 0..head_dim {
+                out_row[d] += p * v_row[d];
+            }
+        }
+    }
+    out
+}
+
+/// Synthesizes both the unconstrained optimal hardware schedule (`synthesize_schedule`) and the
+/// highest-ranked constraint-verified schedule compatible with `emit_cir_msl`'s threadgroup
+/// layout on this Metal device. Refuses with an error if no feasible schedule exists.
+fn synthesize_metal_schedules(
+    spec: ProblemSpec,
+    profile: &HardwareProfile,
+    max_threads_per_tg: u32,
+    max_tg_mem_bytes: u64,
+    flash_attn_dims: Option<(u32, u32)>,
+) -> Result<(SynthesizedSchedule, SynthesizedSchedule), String> {
+    let optimal = synthesize_schedule(spec, profile)
+        .map_err(|e| format!("synthesize_schedule failed: {e}"))?;
+
+    let arena = Inline::<262_144>::new();
+    let erased = Erased::new(&arena);
+    let top = synthesize_top_k_schedules(spec, profile, 2048, erased.handle())
+        .map_err(|e| format!("synthesize_top_k_schedules failed: {e}"))?;
+
+    let dispatch_sched = if let Some((seq_len, head_dim)) = flash_attn_dims {
+        let row_bytes = head_dim * 4;
+        let src_bit = if row_bytes > 128 {
+            31 - row_bytes.leading_zeros()
+        } else {
+            7
+        };
+        let fits_fa = |s: &SynthesizedSchedule, thread_cap: u32| -> bool {
+            let eff_tk = s.tile_k.min(seq_len.max(1));
+            let smem_bytes = 2 * u64::from(eff_tk) * u64::from(head_dim) * 4;
+            let swizzle_ok = u32::from(s.swizzle_shift) + u32::from(s.swizzle_bits) <= src_bit;
+            s.tile_m <= thread_cap && smem_bytes <= max_tg_mem_bytes && swizzle_ok
+        };
+        top.iter()
+            .copied()
+            .find(|s| fits_fa(s, max_threads_per_tg.min(64)))
+            .or_else(|| {
+                top.iter()
+                    .copied()
+                    .find(|s| fits_fa(s, max_threads_per_tg.min(256)))
+            })
+    } else {
+        let fits_mm = |s: &SynthesizedSchedule, thread_cap: u32| -> bool {
+            let threads = s.tile_m.saturating_mul(s.tile_n);
+            let smem_bytes = (u64::from(s.tile_m) * u64::from(s.tile_k)
+                + u64::from(s.tile_k) * u64::from(s.tile_n))
+                * 4;
+            threads > 0 && threads <= thread_cap && smem_bytes <= max_tg_mem_bytes
+        };
+        top.iter()
+            .copied()
+            .find(|s| fits_mm(s, max_threads_per_tg.min(256)))
+            .or_else(|| top.iter().copied().find(|s| fits_mm(s, max_threads_per_tg)))
+    }
+    .ok_or_else(|| {
+        format!(
+            "no synthesized schedule fits Metal limits (max_threads_per_tg={max_threads_per_tg}, max_tg_mem_bytes={max_tg_mem_bytes})"
+        )
+    })?;
+
+    Ok((optimal, dispatch_sched))
+}
+
+fn format_placement(p: Placement) -> &'static str {
+    match p {
+        Placement::Cpu => "CPU",
+        Placement::Gpu => "GPU",
+        Placement::Npu => "ANE",
+    }
+}
+
+/// Benchmarks cold vs. warm `MTLBinaryArchive` AGX machine-code pipeline caching using the
+/// `MatMul 512x512x512` shader emitted from `blaze-cir`.
+fn run_agx_archive_benchmark(
+    metal: &MetalDevice,
+    live_profile: &HardwareProfile,
+) -> Result<(), String> {
+    let (m, n, k) = (512u32, 512u32, 512u32);
+    let kernel_name = "cir_matmul_512x512_agx_cache";
+    let info = metal.info();
+    let max_threads_per_tg = info.max_threads_per_threadgroup as u32;
+    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes as u64;
+
+    let arena = Inline::<65_536>::new();
+    let erased = Erased::new(&arena);
+    let alloc = erased.handle();
+
+    let mut graph = ComputeGraph::new(alloc);
+    let a_id = graph.input(0, Shape::d2(m, k), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let b_id = graph.input(1, Shape::d2(k, n), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let c_id = graph.matmul(a_id, b_id, false, NumericPolicy::FLASH_F32);
+    graph.set_output(c_id);
+    graph
+        .verify()
+        .map_err(|e| format!("AGX archive bench: CIR verify failed: {e}"))?;
+    let _ = optimize_graph(&mut graph);
+
+    let spec = ProblemSpec { m, n, k, elem_bytes: 4, goal: SynthGoal::MaxThroughput };
+    let (_opt_sched, dispatch_sched) =
+        synthesize_metal_schedules(spec, live_profile, max_threads_per_tg, max_tg_mem_bytes, None)?;
+
+    let mut msl_src = String::new();
+    emit_cir_msl(&graph, Some(&dispatch_sched), kernel_name, &mut msl_src)
+        .map_err(|e| format!("AGX archive bench: emit_cir_msl failed: {e}"))?;
+
+    let archive_pb = std::env::temp_dir().join("blaze_m5_agx_cache_bench.metallib");
+    let _ = std::fs::remove_file(&archive_pb);
+    let archive_path = archive_pb.to_string_lossy().into_owned();
+
+    let cold_res = metal.compile_msl_cached(&msl_src, kernel_name, &archive_path);
+    let (_cold_kernel, cold_stats) = match cold_res {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = std::fs::remove_file(&archive_pb);
+            return Err(format!("MTLBinaryArchive cold compile_msl_cached failed: {e}"));
+        }
+    };
+    if cold_stats.cache_hit {
+        let _ = std::fs::remove_file(&archive_pb);
+        return Err(
+            "MTLBinaryArchive cold pass unexpectedly reported cache_hit == true".to_owned(),
+        );
+    }
+
+    let warm_res = metal.compile_msl_cached(&msl_src, kernel_name, &archive_path);
+    let _ = std::fs::remove_file(&archive_pb);
+    let (_warm_kernel, warm_stats) =
+        warm_res.map_err(|e| format!("MTLBinaryArchive warm compile_msl_cached failed: {e}"))?;
+    if !warm_stats.cache_hit {
+        return Err(
+            "MTLBinaryArchive warm pass unexpectedly reported cache_hit == false".to_owned(),
+        );
+    }
+
+    let cold_ms = cold_stats.compile_elapsed_ns as f64 / 1e6;
+    let warm_ms = warm_stats.compile_elapsed_ns as f64 / 1e6;
+    let speedup = cold_ms / warm_ms.max(1e-6);
+    let archive_bytes = warm_stats.archive_bytes.max(cold_stats.archive_bytes);
+
+    let mut out = std::io::stdout().lock();
+    drop(writeln!(
+        out,
+        "MTLBinaryArchive: cold={cold_ms:.2} ms -> warm={warm_ms:.2} ms ({speedup:.1}x faster, AGX archive={archive_bytes} B)"
+    ));
+    Ok(())
+}
+
+/// Runs Workload A (`MatMul`: `M x K` * `K x N`) across CPU, live Metal GPU, and live Apple ANE.
+fn run_matmul_benchmark(
+    metal: &MetalDevice,
+    live_profile: &HardwareProfile,
+    gpu_cost: &DeviceCostModel,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> Result<BenchmarkRow, String> {
+    let workload = format!("MatMul {m}x{n}x{k}");
+    let kernel_name = format!("cir_matmul_{m}x{n}");
+    let info = metal.info();
+    let max_threads_per_tg = info.max_threads_per_threadgroup as u32;
+    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes as u64;
+
+    // 1. Build `blaze-cir` graph (FP16 tensor storage + FLASH_F32 numeric contract -> dual MSL + MIL).
+    let arena = Inline::<65_536>::new();
+    let erased = Erased::new(&arena);
+    let alloc = erased.handle();
+
+    let mut graph = ComputeGraph::new(alloc);
+    let a_id = graph.input(0, Shape::d2(m, k), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let b_id = graph.input(1, Shape::d2(k, n), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let c_id = graph.matmul(a_id, b_id, false, NumericPolicy::FLASH_F32);
+    graph.set_output(c_id);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: CIR verify failed: {e}"))?;
+    let _rewrite = optimize_graph(&mut graph);
+
+    let flops = graph.estimated_flops() as f64;
+    let cpu_cost = DeviceCostModel::APPLE_M_CPU;
+    let ane_cost = NpuCostModel::APPLE_M4_ANE;
+    let place_lat = choose_placement_3way(&graph, &cpu_cost, gpu_cost, &ane_cost, PlacementGoal::MinLatency);
+    let place_eng = choose_placement_3way(&graph, &cpu_cost, gpu_cost, &ane_cost, PlacementGoal::MinEnergy);
+
+    // 2. Synthesize schedule from the live-probed Metal `HardwareProfile`.
+    let spec = ProblemSpec { m, n, k, elem_bytes: 4, goal: SynthGoal::MaxThroughput };
+    let (opt_sched, dispatch_sched) =
+        synthesize_metal_schedules(spec, live_profile, max_threads_per_tg, max_tg_mem_bytes, None)?;
+
+    // 3. Emit MSL 2.4, CoreML MIL 1.3, and NVIDIA PTX 8.7 (Hopper + Blackwell) from the exact same CIR graph.
+    let mut msl_src = String::new();
+    emit_cir_msl(&graph, Some(&dispatch_sched), &kernel_name, &mut msl_src)
+        .map_err(|e| format!("{workload}: emit_cir_msl failed: {e}"))?;
+
+    let mut mil_src = String::new();
+    emit_cir_mil(&graph, &kernel_name, ane_cost.sram_bytes, &mut mil_src)
+        .map_err(|e| format!("{workload}: emit_cir_mil failed: {e}"))?;
+
+    let mut ptx_sm90a = String::new();
+    emit_cir_ptx(&graph, Some(&dispatch_sched), &kernel_name, PtxEmitOptions::HOPPER, &mut ptx_sm90a)
+        .map_err(|e| format!("{workload}: emit_cir_ptx(HOPPER) failed: {e}"))?;
+
+    let mut ptx_sm100a = String::new();
+    emit_cir_ptx(&graph, Some(&dispatch_sched), &kernel_name, PtxEmitOptions::BLACKWELL, &mut ptx_sm100a)
+        .map_err(|e| format!("{workload}: emit_cir_ptx(BLACKWELL) failed: {e}"))?;
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] synthesized opt=({}x{}x{}, swizzle=({},{})) dispatch=({}x{}x{}, swizzle=({},{})) | MSL={} B | MIL={} B | PTX_sm90a={} B | PTX_sm100a={} B | placement(lat={}, energy={})",
+            opt_sched.tile_m,
+            opt_sched.tile_n,
+            opt_sched.tile_k,
+            opt_sched.swizzle_bits,
+            opt_sched.swizzle_shift,
+            dispatch_sched.tile_m,
+            dispatch_sched.tile_n,
+            dispatch_sched.tile_k,
+            dispatch_sched.swizzle_bits,
+            dispatch_sched.swizzle_shift,
+            msl_src.len(),
+            mil_src.len(),
+            ptx_sm90a.len(),
+            ptx_sm100a.len(),
+            format_placement(place_lat.chosen),
+            format_placement(place_eng.chosen),
+        ));
+    }
+
+    // Well-scaled deterministic inputs so dot products stay well inside FP16 dynamic range.
+    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let sampled_cpu = m >= 1024 || n >= 1024 || k >= 1024;
+    let input_scale = if sampled_cpu { 0.025 } else { 0.05 };
+    let a_data = deterministic_matrix(mu * ku, 0x1001 + u64::from(m), input_scale);
+    let b_data = deterministic_matrix(ku * nu, 0x2002 + u64::from(n), input_scale);
+
+    // 4a. CPU Oracle (full oracle + 3 timed runs for < 1024; exact 32-row sampled verification for >= 1024).
+    let (cpu_out_full, cpu_out_sampled, cpu_timing) = if sampled_cpu {
+        let rows: Vec<(usize, Vec<f32>)> = sampled_row_indices(mu)
+            .into_iter()
+            .map(|r| (r, cpu_matmul_row_f32(&a_data, &b_data, r, nu, ku)))
+            .collect();
+        (None, Some(rows), None)
+    } else {
+        let cpu_out = cpu_matmul_f32(&a_data, &b_data, mu, nu, ku);
+        let mut cpu_ns_samples = [0u64; 3];
+        for slot in &mut cpu_ns_samples {
+            let t0 = Instant::now();
+            let tmp = cpu_matmul_f32(&a_data, &b_data, mu, nu, ku);
+            *slot = t0.elapsed().as_nanos() as u64;
+            core::hint::black_box(&tmp);
+        }
+        let cpu_med_ns = median_u64(&mut cpu_ns_samples).max(1);
+        let cpu_ms = cpu_med_ns as f64 / 1e6;
+        let cpu_gflops = flops / cpu_med_ns as f64;
+        (Some(cpu_out), None, Some((cpu_ms, cpu_gflops)))
+    };
+
+    // 4b. Live Metal GPU execution of emitted `blaze-cir` MSL 2.4 shader (NO FALLBACK).
+    let kernel = metal
+        .compile_msl(&msl_src, &kernel_name)
+        .map_err(|e| format!("{workload}: Metal compile_msl failed: {e}"))?;
+
+    let mut a_buf = metal
+        .new_buffer_shared(a_data.len() * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal a_buf alloc failed: {e}"))?;
+    a_buf.as_mut_slice::<f32>().copy_from_slice(&a_data);
+
+    let mut b_buf = metal
+        .new_buffer_shared(b_data.len() * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal b_buf alloc failed: {e}"))?;
+    b_buf.as_mut_slice::<f32>().copy_from_slice(&b_data);
+
+    let mut c_buf = metal
+        .new_buffer_shared(mu * nu * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal c_buf alloc failed: {e}"))?;
+    c_buf.as_mut_slice::<f32>().fill(0.0);
+
+    let mut root_buf = metal
+        .new_buffer_shared(core::mem::size_of::<CirMatMulRoot>())
+        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
+    root_buf.as_mut_slice::<CirMatMulRoot>()[0] = CirMatMulRoot {
+        in0: a_buf.gpu_address(),
+        in1: b_buf.gpu_address(),
+        out0: c_buf.gpu_address(),
+        dim0: m,
+        dim1: n,
+        dim2: k,
+        _pad: 0,
+    };
+
+    let resident = [&a_buf, &b_buf, &c_buf];
+    let (threadgroups, threads_per_tg) = msl_dispatch_grid(&graph, Some(&dispatch_sched));
+
+    for _ in 0..WARMUP_RUNS {
+        metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal warmup dispatch failed: {e}"))?;
+    }
+    let mut gpu_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in gpu_ns_samples.iter_mut().enumerate() {
+        let timing = metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal timed dispatch {i} failed: {e}"))?;
+        *slot = timing.gpu_elapsed_ns;
+    }
+    let gpu_med_ns = median_u64(&mut gpu_ns_samples).max(1);
+    let gpu_ms = gpu_med_ns as f64 / 1e6;
+    let gpu_tflops = flops / (gpu_med_ns as f64 * 1e3);
+
+    let gpu_out = c_buf.as_slice::<f32>();
+    let gpu_max_err = if let Some(expected) = cpu_out_full.as_deref() {
+        max_abs_err(gpu_out, expected)?
+    } else {
+        max_abs_err_sampled_rows(gpu_out, cpu_out_sampled.as_deref().unwrap_or(&[]), nu)?
+    };
+    if gpu_max_err >= 1e-3 {
+        return Err(format!(
+            "{workload}: Metal GPU verification FAILED (max_abs_err={gpu_max_err:.6e} >= 1e-3)"
+        ));
+    }
+
+    // 4c. Live Apple ANE execution of emitted `blaze-cir` CoreML MIL 1.3 program (NO FALLBACK).
+    let ane_prog = AneProgram::compile_mil(&mil_src)
+        .map_err(|e| format!("{workload}: ANE compile_mil failed: {e}"))?;
+
+    // Pack row-major [1, 1, M, K] and [1, 1, K, N] directly into fp16 IOSurfaces (zero transpose).
+    let mut surf_a = IoSurfaceBuf::new_f16(a_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf A alloc failed: {e}"))?;
+    surf_a
+        .write_f32_as_f16(&a_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf A write failed: {e}"))?;
+
+    let mut surf_b = IoSurfaceBuf::new_f16(b_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf B alloc failed: {e}"))?;
+    surf_b
+        .write_f32_as_f16(&b_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf B write failed: {e}"))?;
+
+    let mut surf_c = IoSurfaceBuf::new_f16(mu * nu)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf C alloc failed: {e}"))?;
+
+    for _ in 0..WARMUP_RUNS {
+        ane_prog
+            .evaluate(&[&surf_a, &surf_b], &[&mut surf_c])
+            .map_err(|e| format!("{workload}: ANE warmup evaluate failed: {e}"))?;
+    }
+    let mut ane_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in ane_ns_samples.iter_mut().enumerate() {
+        let timing = ane_prog
+            .evaluate(&[&surf_a, &surf_b], &[&mut surf_c])
+            .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
+        *slot = timing.elapsed_ns;
+    }
+    let ane_med_ns = median_u64(&mut ane_ns_samples).max(1);
+    let ane_ms = ane_med_ns as f64 / 1e6;
+    let ane_tflops = flops / (ane_med_ns as f64 * 1e3);
+
+    let mut ane_out = vec![0.0_f32; mu * nu];
+    surf_c
+        .read_f16_as_f32(&mut ane_out)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf C read failed: {e}"))?;
+    let ane_max_err = if let Some(expected) = cpu_out_full.as_deref() {
+        max_abs_err(&ane_out, expected)?
+    } else {
+        max_abs_err_sampled_rows(&ane_out, cpu_out_sampled.as_deref().unwrap_or(&[]), nu)?
+    };
+    if ane_max_err >= 5e-2 {
+        return Err(format!(
+            "{workload}: Apple ANE verification FAILED (max_abs_err={ane_max_err:.6e} >= 5e-2)"
+        ));
+    }
+
+    Ok(BenchmarkRow {
+        workload,
+        placement_lat: place_lat.chosen,
+        placement_energy: place_eng.chosen,
+        flops,
+        cpu_timing,
+        gpu_ms,
+        gpu_tflops,
+        gpu_max_err,
+        ane_ms,
+        ane_tflops,
+        ane_max_err,
+    })
+}
+
+/// Runs Workload B (`FusedFlashAttention`: unfused `QK^T -> Scale -> Softmax -> PV` fused via
+/// `blaze_cir::optimize_graph`) across CPU, live Metal GPU, and live Apple ANE.
+fn run_flash_attention_benchmark(
+    metal: &MetalDevice,
+    live_profile: &HardwareProfile,
+    gpu_cost: &DeviceCostModel,
+    seq_len: u32,
+    head_dim: u32,
+) -> Result<BenchmarkRow, String> {
+    let workload = format!("FlashAttn S={seq_len} D={head_dim}");
+    let kernel_name = format!("cir_flash_attn_s{seq_len}_d{head_dim}");
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let info = metal.info();
+    let max_threads_per_tg = info.max_threads_per_threadgroup as u32;
+    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes as u64;
+
+    // 1. Build unfused `MatMul(Q, K^T) -> Scale(1/sqrt(D)) -> Softmax -> MatMul(P, V)` CIR graph
+    //    and fuse via `optimize_graph` e-graph pass!
+    let arena = Inline::<65_536>::new();
+    let erased = Erased::new(&arena);
+    let alloc = erased.handle();
+
+    let mut graph = ComputeGraph::new(alloc);
+    let qkv_shape = Shape::d2(seq_len, head_dim);
+    let q_id = graph.input(0, qkv_shape, ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let k_id = graph.input(1, qkv_shape, ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let v_id = graph.input(2, qkv_shape, ScalarTy::F16, NumericPolicy::FLASH_F32);
+
+    let qk = graph.matmul(q_id, k_id, true, NumericPolicy::FLASH_F32);
+    let scaled = graph.scale(qk, scale, NumericPolicy::FLASH_F32);
+    let probs = graph.softmax(scaled, 1, NumericPolicy::FLASH_F32);
+    let out_id = graph.matmul(probs, v_id, false, NumericPolicy::FLASH_F32);
+    graph.set_output(out_id);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: pre-fusion CIR verify failed: {e}"))?;
+
+    let stats = optimize_graph(&mut graph);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: post-fusion CIR verify failed: {e}"))?;
+    if stats.flash_attention_fused != 1 {
+        return Err(format!(
+            "{workload}: expected e-graph FlashAttention fusion count == 1, got {}",
+            stats.flash_attention_fused
+        ));
+    }
+    let out_node = graph
+        .node(graph.outputs()[0])
+        .ok_or_else(|| format!("{workload}: missing output node"))?;
+    if !matches!(out_node.op, ComputeOp::FusedFlashAttention { .. }) {
+        return Err(format!(
+            "{workload}: expected fused output op to be FusedFlashAttention, got {:?}",
+            out_node.op
+        ));
+    }
+
+    let flops = graph.estimated_flops() as f64;
+    let cpu_cost = DeviceCostModel::APPLE_M_CPU;
+    let ane_cost = NpuCostModel::APPLE_M4_ANE;
+    let place_lat = choose_placement_3way(&graph, &cpu_cost, gpu_cost, &ane_cost, PlacementGoal::MinLatency);
+    let place_eng = choose_placement_3way(&graph, &cpu_cost, gpu_cost, &ane_cost, PlacementGoal::MinEnergy);
+
+    // 2. Synthesize schedule from the live-probed Metal `HardwareProfile`.
+    let spec = ProblemSpec {
+        m: seq_len,
+        n: seq_len,
+        k: head_dim,
+        elem_bytes: 4,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let (opt_sched, dispatch_sched) = synthesize_metal_schedules(
+        spec,
+        live_profile,
+        max_threads_per_tg,
+        max_tg_mem_bytes,
+        Some((seq_len, head_dim)),
+    )?;
+
+    // 3. Emit MSL 2.4, CoreML MIL 1.3, and NVIDIA PTX 8.7 (Hopper + Blackwell) from the exact same fused CIR graph.
+    let mut msl_src = String::new();
+    emit_cir_msl(&graph, Some(&dispatch_sched), &kernel_name, &mut msl_src)
+        .map_err(|e| format!("{workload}: emit_cir_msl failed: {e}"))?;
+
+    let mut mil_src = String::new();
+    emit_cir_mil(&graph, &kernel_name, ane_cost.sram_bytes, &mut mil_src)
+        .map_err(|e| format!("{workload}: emit_cir_mil failed: {e}"))?;
+
+    let mut ptx_sm90a = String::new();
+    emit_cir_ptx(&graph, Some(&dispatch_sched), &kernel_name, PtxEmitOptions::HOPPER, &mut ptx_sm90a)
+        .map_err(|e| format!("{workload}: emit_cir_ptx(HOPPER) failed: {e}"))?;
+
+    let mut ptx_sm100a = String::new();
+    emit_cir_ptx(&graph, Some(&dispatch_sched), &kernel_name, PtxEmitOptions::BLACKWELL, &mut ptx_sm100a)
+        .map_err(|e| format!("{workload}: emit_cir_ptx(BLACKWELL) failed: {e}"))?;
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] e-graph fused (hbm_saved={} KiB) | opt=({}x{}x{}) dispatch=({}x{}x{}, swizzle=({},{})) | MSL={} B | MIL={} B | PTX_sm90a={} B | PTX_sm100a={} B | placement(lat={}, energy={})",
+            stats.hbm_bytes_saved / 1024,
+            opt_sched.tile_m,
+            opt_sched.tile_n,
+            opt_sched.tile_k,
+            dispatch_sched.tile_m,
+            dispatch_sched.tile_n,
+            dispatch_sched.tile_k,
+            dispatch_sched.swizzle_bits,
+            dispatch_sched.swizzle_shift,
+            msl_src.len(),
+            mil_src.len(),
+            ptx_sm90a.len(),
+            ptx_sm100a.len(),
+            format_placement(place_lat.chosen),
+            format_placement(place_eng.chosen),
+        ));
+    }
+
+    let (su, du) = (seq_len as usize, head_dim as usize);
+    let q_data = deterministic_matrix(su * du, 0x3003 + u64::from(seq_len), 0.25);
+    let k_data = deterministic_matrix(su * du, 0x4004 + u64::from(seq_len), 0.25);
+    let v_data = deterministic_matrix(su * du, 0x5005 + u64::from(seq_len), 0.25);
+
+    // 4a. CPU Oracle (full oracle + 3 timed runs for < 1024; exact 32-row sampled verification for >= 1024).
+    let sampled_cpu = seq_len >= 1024;
+    let (cpu_out_full, cpu_out_sampled, cpu_timing) = if sampled_cpu {
+        let rows: Vec<(usize, Vec<f32>)> = sampled_row_indices(su)
+            .into_iter()
+            .map(|r| (r, cpu_attention_row_f32(&q_data, &k_data, &v_data, r, su, du, scale)))
+            .collect();
+        (None, Some(rows), None)
+    } else {
+        let cpu_out = cpu_attention_f32(&q_data, &k_data, &v_data, su, du, scale);
+        let mut cpu_ns_samples = [0u64; 3];
+        for slot in &mut cpu_ns_samples {
+            let t0 = Instant::now();
+            let tmp = cpu_attention_f32(&q_data, &k_data, &v_data, su, du, scale);
+            *slot = t0.elapsed().as_nanos() as u64;
+            core::hint::black_box(&tmp);
+        }
+        let cpu_med_ns = median_u64(&mut cpu_ns_samples).max(1);
+        let cpu_ms = cpu_med_ns as f64 / 1e6;
+        let cpu_gflops = flops / cpu_med_ns as f64;
+        (Some(cpu_out), None, Some((cpu_ms, cpu_gflops)))
+    };
+
+    // 4b. Live Metal GPU execution of emitted `blaze-cir` FusedFlashAttention MSL 2.4 shader.
+    let kernel = metal
+        .compile_msl(&msl_src, &kernel_name)
+        .map_err(|e| format!("{workload}: Metal compile_msl failed: {e}"))?;
+
+    let mut q_buf = metal
+        .new_buffer_shared(q_data.len() * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal q_buf alloc failed: {e}"))?;
+    q_buf.as_mut_slice::<f32>().copy_from_slice(&q_data);
+
+    let mut k_buf = metal
+        .new_buffer_shared(k_data.len() * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal k_buf alloc failed: {e}"))?;
+    k_buf.as_mut_slice::<f32>().copy_from_slice(&k_data);
+
+    let mut v_buf = metal
+        .new_buffer_shared(v_data.len() * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal v_buf alloc failed: {e}"))?;
+    v_buf.as_mut_slice::<f32>().copy_from_slice(&v_data);
+
+    let mut out_buf = metal
+        .new_buffer_shared(su * du * core::mem::size_of::<f32>())
+        .map_err(|e| format!("{workload}: Metal out_buf alloc failed: {e}"))?;
+    out_buf.as_mut_slice::<f32>().fill(0.0);
+
+    let mut root_buf = metal
+        .new_buffer_shared(core::mem::size_of::<CirFlashAttnRoot>())
+        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
+    root_buf.as_mut_slice::<CirFlashAttnRoot>()[0] = CirFlashAttnRoot {
+        in0: q_buf.gpu_address(),
+        in1: k_buf.gpu_address(),
+        in2: v_buf.gpu_address(),
+        out0: out_buf.gpu_address(),
+        dim0: seq_len,
+        dim1: head_dim,
+        dim2: 0,
+        _pad: 0,
+    };
+
+    let resident = [&q_buf, &k_buf, &v_buf, &out_buf];
+    let (threadgroups, threads_per_tg) = msl_dispatch_grid(&graph, Some(&dispatch_sched));
+
+    for _ in 0..WARMUP_RUNS {
+        metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal warmup dispatch failed: {e}"))?;
+    }
+    let mut gpu_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in gpu_ns_samples.iter_mut().enumerate() {
+        let timing = metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal timed dispatch {i} failed: {e}"))?;
+        *slot = timing.gpu_elapsed_ns;
+    }
+    let gpu_med_ns = median_u64(&mut gpu_ns_samples).max(1);
+    let gpu_ms = gpu_med_ns as f64 / 1e6;
+    let gpu_tflops = flops / (gpu_med_ns as f64 * 1e3);
+
+    let gpu_out = out_buf.as_slice::<f32>();
+    let gpu_max_err = if let Some(expected) = cpu_out_full.as_deref() {
+        max_abs_err(gpu_out, expected)?
+    } else {
+        max_abs_err_sampled_rows(gpu_out, cpu_out_sampled.as_deref().unwrap_or(&[]), du)?
+    };
+    if gpu_max_err >= 1e-3 {
+        return Err(format!(
+            "{workload}: Metal GPU verification FAILED (max_abs_err={gpu_max_err:.6e} >= 1e-3)"
+        ));
+    }
+
+    // 4c. Live Apple ANE execution of emitted `blaze-cir` CoreML MIL 1.3 `scaled_dot_product_attention`.
+    let ane_prog = AneProgram::compile_mil(&mil_src)
+        .map_err(|e| format!("{workload}: ANE compile_mil failed: {e}"))?;
+
+    // Pack row-major [1, 1, S, D] directly into fp16 IOSurfaces (zero transpose).
+    let mut surf_q = IoSurfaceBuf::new_f16(q_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf Q alloc failed: {e}"))?;
+    surf_q
+        .write_f32_as_f16(&q_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf Q write failed: {e}"))?;
+
+    let mut surf_k = IoSurfaceBuf::new_f16(k_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf K alloc failed: {e}"))?;
+    surf_k
+        .write_f32_as_f16(&k_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf K write failed: {e}"))?;
+
+    let mut surf_v = IoSurfaceBuf::new_f16(v_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf V alloc failed: {e}"))?;
+    surf_v
+        .write_f32_as_f16(&v_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf V write failed: {e}"))?;
+
+    let mut surf_out = IoSurfaceBuf::new_f16(su * du)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf Out alloc failed: {e}"))?;
+
+    for _ in 0..WARMUP_RUNS {
+        ane_prog
+            .evaluate(&[&surf_q, &surf_k, &surf_v], &[&mut surf_out])
+            .map_err(|e| format!("{workload}: ANE warmup evaluate failed: {e}"))?;
+    }
+    let mut ane_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in ane_ns_samples.iter_mut().enumerate() {
+        let timing = ane_prog
+            .evaluate(&[&surf_q, &surf_k, &surf_v], &[&mut surf_out])
+            .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
+        *slot = timing.elapsed_ns;
+    }
+    let ane_med_ns = median_u64(&mut ane_ns_samples).max(1);
+    let ane_ms = ane_med_ns as f64 / 1e6;
+    let ane_tflops = flops / (ane_med_ns as f64 * 1e3);
+
+    let mut ane_out = vec![0.0_f32; su * du];
+    surf_out
+        .read_f16_as_f32(&mut ane_out)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf Out read failed: {e}"))?;
+    let ane_max_err = if let Some(expected) = cpu_out_full.as_deref() {
+        max_abs_err(&ane_out, expected)?
+    } else {
+        max_abs_err_sampled_rows(&ane_out, cpu_out_sampled.as_deref().unwrap_or(&[]), du)?
+    };
+    if ane_max_err >= 2e-2 {
+        return Err(format!(
+            "{workload}: Apple ANE verification FAILED (max_abs_err={ane_max_err:.6e} >= 2e-2)"
+        ));
+    }
+
+    Ok(BenchmarkRow {
+        workload,
+        placement_lat: place_lat.chosen,
+        placement_energy: place_eng.chosen,
+        flops,
+        cpu_timing,
+        gpu_ms,
+        gpu_tflops,
+        gpu_max_err,
+        ane_ms,
+        ane_tflops,
+        ane_max_err,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum MatMulBenchKind {
+    Fp32Strict,
+    Fp32Relaxed,
+    Fp16,
+    Bf16ToFp32,
+    Int8ToInt32,
+}
+
+#[derive(Clone, Copy)]
+enum FlashAttnBenchKind {
+    Fp32Strict,
+    Fp16,
+}
+
+/// Runs one Section-2 Metal 4.1 Neural Accelerator `MatMul` workload directly from
+/// `blaze_cir::emit_cir_msl_for_target(..., MslTarget::Msl41NeuralAccelerator, mode, ...)`,
+/// compiled with `MetalLanguageVersion::V4_0`, dispatched through Aaltonen's single-root-pointer
+/// `[[buffer(0)]]`, and numerically verified on 16 sampled rows against an exact CPU oracle.
+fn run_msl41_matmul_benchmark(
+    metal: &MetalDevice,
+    probe: &LiveMetalProbeReport,
+    dims: (u32, u32, u32),
+    kind: MatMulBenchKind,
+    workload: &str,
+    kernel_name: &str,
+) -> Result<TheoreticalFloorRow, String> {
+    let (m, n, k) = dims;
+    let (mode, scalar_ty, policy, elem_bytes, is_int_ops, floor, floor_label) = match kind {
+        MatMulBenchKind::Fp32Strict => (
+            Msl41ElemMode::Fp32Strict,
+            ScalarTy::F32,
+            NumericPolicy::STRICT,
+            4u8,
+            false,
+            probe.peak_matrix_tflops,
+            "Matrix_8x8",
+        ),
+        MatMulBenchKind::Fp32Relaxed => (
+            Msl41ElemMode::Fp32Relaxed,
+            ScalarTy::F32,
+            NumericPolicy::FLASH_F32,
+            4u8,
+            false,
+            probe.peak_na_fp16_tflops,
+            "NA_FP16",
+        ),
+        MatMulBenchKind::Fp16 => (
+            Msl41ElemMode::Fp16,
+            ScalarTy::F16,
+            NumericPolicy::FLASH_F32,
+            2u8,
+            false,
+            probe.peak_na_fp16_tflops,
+            "NA_FP16",
+        ),
+        MatMulBenchKind::Bf16ToFp32 => (
+            Msl41ElemMode::Bf16ToFp32,
+            ScalarTy::Bf16,
+            NumericPolicy::FLASH_F32,
+            2u8,
+            false,
+            probe.peak_na_fp16_tflops,
+            "NA_FP16",
+        ),
+        MatMulBenchKind::Int8ToInt32 => (
+            Msl41ElemMode::Int8ToInt32,
+            ScalarTy::I32,
+            NumericPolicy::STRICT,
+            1u8,
+            true,
+            probe.peak_na_int8_tops,
+            "NA_INT8",
+        ),
+    };
+
+    let arena = Inline::<65_536>::new();
+    let erased = Erased::new(&arena);
+    let alloc = erased.handle();
+
+    let mut graph = ComputeGraph::new(alloc);
+    let a_id = graph.input(0, Shape::d2(m, k), scalar_ty, policy);
+    let b_id = graph.input(1, Shape::d2(k, n), scalar_ty, policy);
+    let c_id = graph.matmul(a_id, b_id, false, policy);
+    graph.set_output(c_id);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: CIR verify failed: {e}"))?;
+    let _ = optimize_graph(&mut graph);
+
+    let spec = ProblemSpec { m, n, k, elem_bytes, goal: SynthGoal::MaxThroughput };
+    let sched = synthesize_schedule(spec, &probe.profile)
+        .map_err(|e| format!("{workload}: synthesize_schedule failed: {e}"))?;
+
+    let mut msl_src = String::new();
+    emit_cir_msl_for_target(
+        &graph,
+        Some(&sched),
+        kernel_name,
+        MslTarget::Msl41NeuralAccelerator,
+        mode,
+        &mut msl_src,
+    )
+    .map_err(|e| format!("{workload}: emit_cir_msl_for_target failed: {e}"))?;
+
+    let (threadgroups, threads_per_tg) = msl_dispatch_grid_for_target(
+        &graph,
+        Some(&sched),
+        MslTarget::Msl41NeuralAccelerator,
+        mode,
+        1,
+    );
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] tile=({}x{}x{}), l2_swizzle_m={}, neural_accel={} | MSL4.1={} B | grid={threadgroups:?} tpg={threads_per_tg:?}",
+            sched.tile_m,
+            sched.tile_n,
+            sched.tile_k,
+            sched.l2_swizzle_group_m,
+            sched.use_neural_accelerator,
+            msl_src.len(),
+        ));
+    }
+
+    let kernel = metal
+        .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_0)
+        .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_0) failed: {e}"))?;
+
+    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let sample_rows = sampled_row_indices_count(mu, FLOOR_SAMPLED_VERIFY_ROWS);
+    let ops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k);
+
+    let (a_buf, b_buf, c_buf, expected_f32, expected_i32) = match kind {
+        MatMulBenchKind::Fp32Strict | MatMulBenchKind::Fp32Relaxed => {
+            let a_data = deterministic_matrix(mu * ku, 0xA101 + u64::from(m), 0.02);
+            let b_data = deterministic_matrix(ku * nu, 0xB202 + u64::from(n), 0.02);
+            let expected: Vec<(usize, Vec<f32>)> = sample_rows
+                .iter()
+                .map(|&r| (r, cpu_matmul_row_f32(&a_data, &b_data, r, nu, ku)))
+                .collect();
+
+            let mut a_buf = metal
+                .new_buffer_shared(mu * ku * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal a_buf alloc failed: {e}"))?;
+            a_buf.as_mut_slice::<f32>().copy_from_slice(&a_data);
+
+            let mut b_buf = metal
+                .new_buffer_shared(ku * nu * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal b_buf alloc failed: {e}"))?;
+            b_buf.as_mut_slice::<f32>().copy_from_slice(&b_data);
+
+            let mut c_buf = metal
+                .new_buffer_shared(mu * nu * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal c_buf alloc failed: {e}"))?;
+            c_buf.as_mut_slice::<f32>().fill(0.0);
+
+            (a_buf, b_buf, c_buf, Some(expected), None)
+        }
+        MatMulBenchKind::Fp16 => {
+            let a_data = deterministic_matrix(mu * ku, 0xC303 + u64::from(m), 0.02);
+            let b_data = deterministic_matrix(ku * nu, 0xD404 + u64::from(n), 0.02);
+            let expected: Vec<(usize, Vec<f32>)> = sample_rows
+                .iter()
+                .map(|&r| (r, cpu_matmul_row_f32(&a_data, &b_data, r, nu, ku)))
+                .collect();
+
+            let mut a_buf = metal
+                .new_buffer_shared(mu * ku * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal a_buf(f16) alloc failed: {e}"))?;
+            for (dst, &src) in a_buf.as_mut_slice::<u16>().iter_mut().zip(a_data.iter()) {
+                *dst = f32_to_f16(src);
+            }
+
+            let mut b_buf = metal
+                .new_buffer_shared(ku * nu * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal b_buf(f16) alloc failed: {e}"))?;
+            for (dst, &src) in b_buf.as_mut_slice::<u16>().iter_mut().zip(b_data.iter()) {
+                *dst = f32_to_f16(src);
+            }
+
+            let mut c_buf = metal
+                .new_buffer_shared(mu * nu * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal c_buf(f16) alloc failed: {e}"))?;
+            c_buf.as_mut_slice::<u16>().fill(0);
+
+            (a_buf, b_buf, c_buf, Some(expected), None)
+        }
+        MatMulBenchKind::Bf16ToFp32 => {
+            let a_data = deterministic_matrix(mu * ku, 0xE505 + u64::from(m), 0.02);
+            let b_data = deterministic_matrix(ku * nu, 0xF606 + u64::from(n), 0.02);
+            let expected: Vec<(usize, Vec<f32>)> = sample_rows
+                .iter()
+                .map(|&r| (r, cpu_matmul_row_f32(&a_data, &b_data, r, nu, ku)))
+                .collect();
+
+            let mut a_buf = metal
+                .new_buffer_shared(mu * ku * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal a_buf(bf16) alloc failed: {e}"))?;
+            for (dst, &src) in a_buf.as_mut_slice::<u16>().iter_mut().zip(a_data.iter()) {
+                *dst = f32_to_bf16_bits(src);
+            }
+
+            let mut b_buf = metal
+                .new_buffer_shared(ku * nu * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal b_buf(bf16) alloc failed: {e}"))?;
+            for (dst, &src) in b_buf.as_mut_slice::<u16>().iter_mut().zip(b_data.iter()) {
+                *dst = f32_to_bf16_bits(src);
+            }
+
+            let mut c_buf = metal
+                .new_buffer_shared(mu * nu * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal c_buf(f32) alloc failed: {e}"))?;
+            c_buf.as_mut_slice::<f32>().fill(0.0);
+
+            (a_buf, b_buf, c_buf, Some(expected), None)
+        }
+        MatMulBenchKind::Int8ToInt32 => {
+            let a_data = deterministic_matrix_i8(mu * ku, 0x7707 + u64::from(m));
+            let b_data = deterministic_matrix_i8(ku * nu, 0x8808 + u64::from(n));
+            let expected: Vec<(usize, Vec<i32>)> = sample_rows
+                .iter()
+                .map(|&r| (r, cpu_matmul_row_i8_to_i32(&a_data, &b_data, r, nu, ku)))
+                .collect();
+
+            let mut a_buf = metal
+                .new_buffer_shared(mu * ku * core::mem::size_of::<i8>())
+                .map_err(|e| format!("{workload}: Metal a_buf(i8) alloc failed: {e}"))?;
+            a_buf.as_mut_slice::<i8>().copy_from_slice(&a_data);
+
+            let mut b_buf = metal
+                .new_buffer_shared(ku * nu * core::mem::size_of::<i8>())
+                .map_err(|e| format!("{workload}: Metal b_buf(i8) alloc failed: {e}"))?;
+            b_buf.as_mut_slice::<i8>().copy_from_slice(&b_data);
+
+            let mut c_buf = metal
+                .new_buffer_shared(mu * nu * core::mem::size_of::<i32>())
+                .map_err(|e| format!("{workload}: Metal c_buf(i32) alloc failed: {e}"))?;
+            c_buf.as_mut_slice::<i32>().fill(0);
+
+            (a_buf, b_buf, c_buf, None, Some(expected))
+        }
+    };
+
+    let mut root_buf = metal
+        .new_buffer_shared(core::mem::size_of::<CirMatMulRoot>())
+        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
+    root_buf.as_mut_slice::<CirMatMulRoot>()[0] = CirMatMulRoot {
+        in0: a_buf.gpu_address(),
+        in1: b_buf.gpu_address(),
+        out0: c_buf.gpu_address(),
+        dim0: m,
+        dim1: n,
+        dim2: k,
+        _pad: 0,
+    };
+
+    let resident = [&a_buf, &b_buf, &c_buf];
+    for _ in 0..WARMUP_RUNS {
+        metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal warmup dispatch failed: {e}"))?;
+    }
+    let mut gpu_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in gpu_ns_samples.iter_mut().enumerate() {
+        let timing = metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal timed dispatch {i} failed: {e}"))?;
+        *slot = timing.gpu_elapsed_ns;
+    }
+
+    let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples);
+    let best_ms = best_ns as f64 / 1e6;
+    let best_tops = ops / (best_ns as f64 * 1e3);
+    let med_ms = med_ns as f64 / 1e6;
+    let med_tops = ops / (med_ns as f64 * 1e3);
+    let floor_pct = pct_of_floor(best_tops, floor);
+
+    let max_err_str = match kind {
+        MatMulBenchKind::Fp32Strict => {
+            let err = max_abs_err_sampled_rows(
+                c_buf.as_slice::<f32>(),
+                expected_f32.as_deref().unwrap_or(&[]),
+                nu,
+            )?;
+            if err >= 1e-3 {
+                return Err(format!(
+                    "{workload}: Metal 4.1 verification FAILED (max_abs_err={err:.6e} >= 1e-3)"
+                ));
+            }
+            format!("{err:.2e}")
+        }
+        MatMulBenchKind::Fp32Relaxed => {
+            let err = max_abs_err_sampled_rows(
+                c_buf.as_slice::<f32>(),
+                expected_f32.as_deref().unwrap_or(&[]),
+                nu,
+            )?;
+            if err >= 5e-2 {
+                return Err(format!(
+                    "{workload}: Metal 4.1 verification FAILED (max_abs_err={err:.6e} >= 5e-2)"
+                ));
+            }
+            format!("{err:.2e}")
+        }
+        MatMulBenchKind::Fp16 => {
+            let err = max_abs_err_f16_sampled_rows(
+                c_buf.as_slice::<u16>(),
+                expected_f32.as_deref().unwrap_or(&[]),
+                nu,
+            )?;
+            if err >= 1e-1 {
+                return Err(format!(
+                    "{workload}: Metal 4.1 FP16 verification FAILED (max_abs_err={err:.6e} >= 1e-1)"
+                ));
+            }
+            format!("{err:.2e}")
+        }
+        MatMulBenchKind::Bf16ToFp32 => {
+            let err = max_abs_err_sampled_rows(
+                c_buf.as_slice::<f32>(),
+                expected_f32.as_deref().unwrap_or(&[]),
+                nu,
+            )?;
+            if err >= 1e-1 {
+                return Err(format!(
+                    "{workload}: Metal 4.1 BF16->FP32 verification FAILED (max_abs_err={err:.6e} >= 1e-1)"
+                ));
+            }
+            format!("{err:.2e}")
+        }
+        MatMulBenchKind::Int8ToInt32 => {
+            let err = max_abs_err_i32_sampled_rows(
+                c_buf.as_slice::<i32>(),
+                expected_i32.as_deref().unwrap_or(&[]),
+                nu,
+            )?;
+            if err != 0 {
+                return Err(format!(
+                    "{workload}: Metal 4.1 INT8->INT32 exact verification FAILED (max_abs_err={err} != 0)"
+                ));
+            }
+            "0 (exact)".to_owned()
+        }
+    };
+
+    Ok(TheoreticalFloorRow {
+        workload: workload.to_owned(),
+        ops,
+        is_int_ops,
+        best_ms,
+        best_tops,
+        med_ms,
+        med_tops,
+        floor_pct,
+        floor_label,
+        max_err_str,
+    })
+}
+
+/// Runs one Section-2 Metal 4.1 `cooperative_tensor` FlashAttention-3 workload built from an
+/// unfused `QK^T -> Scale -> Softmax -> PV` CIR graph fused by `optimize_graph`, compiled with
+/// `MetalLanguageVersion::V4_0`, and verified on 8 sampled rows of head 0 & head `batch - 1`.
+fn run_msl41_flash_attn_benchmark(
+    metal: &MetalDevice,
+    probe: &LiveMetalProbeReport,
+    dims: (u16, u32, u32),
+    kind: FlashAttnBenchKind,
+    workload: &str,
+    kernel_name: &str,
+) -> Result<TheoreticalFloorRow, String> {
+    let (batch, seq_len, head_dim) = dims;
+    let (mode, scalar_ty, elem_bytes, input_scale, tol, floor, floor_label) = match kind {
+        FlashAttnBenchKind::Fp32Strict => (
+            Msl41ElemMode::Fp32Strict,
+            ScalarTy::F32,
+            4u8,
+            0.25_f32,
+            2e-3_f32,
+            probe.peak_matrix_tflops,
+            "Matrix_8x8",
+        ),
+        FlashAttnBenchKind::Fp16 => (
+            Msl41ElemMode::Fp16,
+            ScalarTy::F16,
+            2u8,
+            0.2_f32,
+            3e-2_f32,
+            probe.peak_na_fp16_tflops,
+            "NA_FP16",
+        ),
+    };
+
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+    let arena = Inline::<65_536>::new();
+    let erased = Erased::new(&arena);
+    let alloc = erased.handle();
+
+    let mut graph = ComputeGraph::new(alloc);
+    let qkv_shape = Shape::d2(seq_len, head_dim);
+    let q_id = graph.input(0, qkv_shape, scalar_ty, NumericPolicy::FLASH_F32);
+    let k_id = graph.input(1, qkv_shape, scalar_ty, NumericPolicy::FLASH_F32);
+    let v_id = graph.input(2, qkv_shape, scalar_ty, NumericPolicy::FLASH_F32);
+
+    let qk = graph.matmul(q_id, k_id, true, NumericPolicy::FLASH_F32);
+    let scaled = graph.scale(qk, scale, NumericPolicy::FLASH_F32);
+    let probs = graph.softmax(scaled, 1, NumericPolicy::FLASH_F32);
+    let out_id = graph.matmul(probs, v_id, false, NumericPolicy::FLASH_F32);
+    graph.set_output(out_id);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: pre-fusion CIR verify failed: {e}"))?;
+
+    let stats = optimize_graph(&mut graph);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: post-fusion CIR verify failed: {e}"))?;
+    if stats.flash_attention_fused != 1 {
+        return Err(format!(
+            "{workload}: expected e-graph FlashAttention fusion count == 1, got {}",
+            stats.flash_attention_fused
+        ));
+    }
+    let out_node = graph
+        .node(graph.outputs()[0])
+        .ok_or_else(|| format!("{workload}: missing output node"))?;
+    if !matches!(out_node.op, ComputeOp::FusedFlashAttention { .. }) {
+        return Err(format!(
+            "{workload}: expected fused output op to be FusedFlashAttention, got {:?}",
+            out_node.op
+        ));
+    }
+
+    let spec = ProblemSpec {
+        m: seq_len,
+        n: seq_len,
+        k: head_dim,
+        elem_bytes,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let sched = synthesize_schedule(spec, &probe.profile)
+        .map_err(|e| format!("{workload}: synthesize_schedule failed: {e}"))?;
+
+    let mut msl_src = String::new();
+    emit_cir_msl_for_target(
+        &graph,
+        Some(&sched),
+        kernel_name,
+        MslTarget::Msl41NeuralAccelerator,
+        mode,
+        &mut msl_src,
+    )
+    .map_err(|e| format!("{workload}: emit_cir_msl_for_target failed: {e}"))?;
+
+    let (threadgroups, threads_per_tg) = msl_dispatch_grid_for_target(
+        &graph,
+        Some(&sched),
+        MslTarget::Msl41NeuralAccelerator,
+        mode,
+        batch.into(),
+    );
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] e-graph fused (hbm_saved={} KiB/head) | tile=({}x{}x{}), l2_swizzle_m={}, neural_accel={} | MSL4.1={} B | grid={threadgroups:?} tpg={threads_per_tg:?}",
+            stats.hbm_bytes_saved / 1024,
+            sched.tile_m,
+            sched.tile_n,
+            sched.tile_k,
+            sched.l2_swizzle_group_m,
+            sched.use_neural_accelerator,
+            msl_src.len(),
+        ));
+    }
+
+    let kernel = metal
+        .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_0)
+        .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_0) failed: {e}"))?;
+
+    let (bu, su, du) = (usize::from(batch), seq_len as usize, head_dim as usize);
+    let head_elems = su * du;
+    let total_elems = bu * head_elems;
+
+    let q_data = deterministic_matrix(total_elems, 0x3103 + u64::from(head_dim), input_scale);
+    let k_data = deterministic_matrix(total_elems, 0x4204 + u64::from(head_dim), input_scale);
+    let v_data = deterministic_matrix(total_elems, 0x5305 + u64::from(head_dim), input_scale);
+
+    // Exact FP32 CPU attention oracle on 8 sampled rows of head 0 and head `batch - 1` (head 15).
+    let sample_rows = sampled_row_indices_count(su, FLOOR_FA_SAMPLED_ROWS_PER_HEAD);
+    let verified_heads = [0usize, bu.saturating_sub(1)];
+    let mut expected_rows: Vec<(usize, Vec<f32>)> =
+        Vec::with_capacity(verified_heads.len() * sample_rows.len());
+    for &h in &verified_heads {
+        let base = h * head_elems;
+        let q_h = &q_data[base..base + head_elems];
+        let k_h = &k_data[base..base + head_elems];
+        let v_h = &v_data[base..base + head_elems];
+        for &r in &sample_rows {
+            let global_row = h * su + r;
+            expected_rows.push((global_row, cpu_attention_row_f32(q_h, k_h, v_h, r, su, du, scale)));
+        }
+    }
+
+    let (q_buf, k_buf, v_buf, out_buf) = match kind {
+        FlashAttnBenchKind::Fp32Strict => {
+            let mut q_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal q_buf alloc failed: {e}"))?;
+            q_buf.as_mut_slice::<f32>().copy_from_slice(&q_data);
+
+            let mut k_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal k_buf alloc failed: {e}"))?;
+            k_buf.as_mut_slice::<f32>().copy_from_slice(&k_data);
+
+            let mut v_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal v_buf alloc failed: {e}"))?;
+            v_buf.as_mut_slice::<f32>().copy_from_slice(&v_data);
+
+            let mut out_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
+                .map_err(|e| format!("{workload}: Metal out_buf alloc failed: {e}"))?;
+            out_buf.as_mut_slice::<f32>().fill(0.0);
+
+            (q_buf, k_buf, v_buf, out_buf)
+        }
+        FlashAttnBenchKind::Fp16 => {
+            let mut q_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal q_buf(f16) alloc failed: {e}"))?;
+            for (dst, &src) in q_buf.as_mut_slice::<u16>().iter_mut().zip(q_data.iter()) {
+                *dst = f32_to_f16(src);
+            }
+
+            let mut k_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal k_buf(f16) alloc failed: {e}"))?;
+            for (dst, &src) in k_buf.as_mut_slice::<u16>().iter_mut().zip(k_data.iter()) {
+                *dst = f32_to_f16(src);
+            }
+
+            let mut v_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal v_buf(f16) alloc failed: {e}"))?;
+            for (dst, &src) in v_buf.as_mut_slice::<u16>().iter_mut().zip(v_data.iter()) {
+                *dst = f32_to_f16(src);
+            }
+
+            let mut out_buf = metal
+                .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
+                .map_err(|e| format!("{workload}: Metal out_buf(f16) alloc failed: {e}"))?;
+            out_buf.as_mut_slice::<u16>().fill(0);
+
+            (q_buf, k_buf, v_buf, out_buf)
+        }
+    };
+
+    let mut root_buf = metal
+        .new_buffer_shared(core::mem::size_of::<CirFlashAttnRoot>())
+        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
+    root_buf.as_mut_slice::<CirFlashAttnRoot>()[0] = CirFlashAttnRoot {
+        in0: q_buf.gpu_address(),
+        in1: k_buf.gpu_address(),
+        in2: v_buf.gpu_address(),
+        out0: out_buf.gpu_address(),
+        dim0: seq_len,
+        dim1: head_dim,
+        dim2: u32::from(batch),
+        _pad: 0,
+    };
+
+    let resident = [&q_buf, &k_buf, &v_buf, &out_buf];
+    for _ in 0..WARMUP_RUNS {
+        metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal warmup dispatch failed: {e}"))?;
+    }
+    let mut gpu_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in gpu_ns_samples.iter_mut().enumerate() {
+        let timing = metal
+            .dispatch_root(&kernel, &root_buf, &resident, threadgroups, threads_per_tg)
+            .map_err(|e| format!("{workload}: Metal timed dispatch {i} failed: {e}"))?;
+        *slot = timing.gpu_elapsed_ns;
+    }
+
+    let ops = 4.0 * f64::from(batch) * f64::from(seq_len) * f64::from(seq_len) * f64::from(head_dim);
+    let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples);
+    let best_ms = best_ns as f64 / 1e6;
+    let best_tops = ops / (best_ns as f64 * 1e3);
+    let med_ms = med_ns as f64 / 1e6;
+    let med_tops = ops / (med_ns as f64 * 1e3);
+    let floor_pct = pct_of_floor(best_tops, floor);
+
+    let err = match kind {
+        FlashAttnBenchKind::Fp32Strict => {
+            max_abs_err_sampled_rows(out_buf.as_slice::<f32>(), &expected_rows, du)?
+        }
+        FlashAttnBenchKind::Fp16 => {
+            max_abs_err_f16_sampled_rows(out_buf.as_slice::<u16>(), &expected_rows, du)?
+        }
+    };
+    if err >= tol {
+        return Err(format!(
+            "{workload}: Metal 4.1 FlashAttn-3 verification FAILED (max_abs_err={err:.6e} >= {tol:.1e})"
+        ));
+    }
+
+    Ok(TheoreticalFloorRow {
+        workload: workload.to_owned(),
+        ops,
+        is_int_ops: false,
+        best_ms,
+        best_tops,
+        med_ms,
+        med_tops,
+        floor_pct,
+        floor_label,
+        max_err_str: format!("{err:.2e}"),
+    })
+}
+
+/// Runs Section-2 Row 8 (`MatMul FP16 2048³` live on the 16-core `h17g` Apple Neural Engine)
+/// via `blaze_cir::emit_cir_mil` + `AneProgram::compile_mil` and verifies 16 sampled rows against
+/// an exact FP32 CPU oracle.
+fn run_large_ane_matmul_benchmark(
+    m: u32,
+    n: u32,
+    k: u32,
+    workload: &str,
+    kernel_name: &str,
+) -> Result<TheoreticalFloorRow, String> {
+    let arena = Inline::<65_536>::new();
+    let erased = Erased::new(&arena);
+    let alloc = erased.handle();
+
+    let mut graph = ComputeGraph::new(alloc);
+    let a_id = graph.input(0, Shape::d2(m, k), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let b_id = graph.input(1, Shape::d2(k, n), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let c_id = graph.matmul(a_id, b_id, false, NumericPolicy::FLASH_F32);
+    graph.set_output(c_id);
+    graph
+        .verify()
+        .map_err(|e| format!("{workload}: CIR verify failed: {e}"))?;
+    let _ = optimize_graph(&mut graph);
+
+    let ane_cost = NpuCostModel::APPLE_M4_ANE;
+    let mut mil_src = String::new();
+    emit_cir_mil(&graph, kernel_name, ane_cost.sram_bytes, &mut mil_src)
+        .map_err(|e| format!("{workload}: emit_cir_mil failed: {e}"))?;
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] MIL={} B | sram_budget={} MiB",
+            mil_src.len(),
+            ane_cost.sram_bytes / (1024 * 1024),
+        ));
+    }
+
+    let ane_prog = AneProgram::compile_mil(&mil_src)
+        .map_err(|e| format!("{workload}: ANE compile_mil failed: {e}"))?;
+
+    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let a_data = deterministic_matrix(mu * ku, 0x9109 + u64::from(m), 0.02);
+    let b_data = deterministic_matrix(ku * nu, 0x920A + u64::from(n), 0.02);
+    let sample_rows = sampled_row_indices_count(mu, FLOOR_SAMPLED_VERIFY_ROWS);
+    let expected_rows: Vec<(usize, Vec<f32>)> = sample_rows
+        .iter()
+        .map(|&r| (r, cpu_matmul_row_f32(&a_data, &b_data, r, nu, ku)))
+        .collect();
+
+    let mut surf_a = IoSurfaceBuf::new_f16(a_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf A alloc failed: {e}"))?;
+    surf_a
+        .write_f32_as_f16(&a_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf A write failed: {e}"))?;
+
+    let mut surf_b = IoSurfaceBuf::new_f16(b_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf B alloc failed: {e}"))?;
+    surf_b
+        .write_f32_as_f16(&b_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf B write failed: {e}"))?;
+
+    let mut surf_c = IoSurfaceBuf::new_f16(mu * nu)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf C alloc failed: {e}"))?;
+
+    for _ in 0..WARMUP_RUNS {
+        ane_prog
+            .evaluate(&[&surf_a, &surf_b], &[&mut surf_c])
+            .map_err(|e| format!("{workload}: ANE warmup evaluate failed: {e}"))?;
+    }
+    let mut ane_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in ane_ns_samples.iter_mut().enumerate() {
+        let timing = ane_prog
+            .evaluate(&[&surf_a, &surf_b], &[&mut surf_c])
+            .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
+        *slot = timing.elapsed_ns;
+    }
+
+    let ops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k);
+    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples);
+    let best_ms = best_ns as f64 / 1e6;
+    let best_tops = ops / (best_ns as f64 * 1e3);
+    let med_ms = med_ns as f64 / 1e6;
+    let med_tops = ops / (med_ns as f64 * 1e3);
+    let ane_floor_tflops = f64::from(ane_cost.peak_fp16_gflops) / 1000.0;
+    let floor_pct = pct_of_floor(best_tops, ane_floor_tflops);
+
+    let mut ane_out = vec![0.0_f32; mu * nu];
+    surf_c
+        .read_f16_as_f32(&mut ane_out)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf C read failed: {e}"))?;
+    let err = max_abs_err_sampled_rows(&ane_out, &expected_rows, nu)?;
+    if err >= 5e-2 {
+        return Err(format!(
+            "{workload}: Apple ANE verification FAILED (max_abs_err={err:.6e} >= 5e-2)"
+        ));
+    }
+
+    Ok(TheoreticalFloorRow {
+        workload: workload.to_owned(),
+        ops,
+        is_int_ops: false,
+        best_ms,
+        best_tops,
+        med_ms,
+        med_tops,
+        floor_pct,
+        floor_label: "ANE 38T",
+        max_err_str: format!("{err:.2e}"),
+    })
+}
+
+fn run_all() -> Result<(), String> {
+    // -----------------------------------------------------------------------
+    // Step 1: Live Hardware Discovery & Metal GPU Microbenchmark Probing
+    // -----------------------------------------------------------------------
+    let metal =
+        MetalDevice::system_default().map_err(|e| format!("MetalDevice::system_default failed: {e}"))?;
+    let ane_info = AneDeviceInfo::query().map_err(|e| format!("AneDeviceInfo::query failed: {e}"))?;
+    if !ane_info.has_ane {
+        return Err("Apple Neural Engine (ANE) is not available on this host".to_owned());
+    }
+    let probe = probe_metal_gpu(&metal).map_err(|e| format!("probe_metal_gpu failed: {e}"))?;
+
+    let dev = &probe.device;
+    let ram_gib = (dev.recommended_max_working_set_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+
+    // Verify auto-synthesized M5 Max schedule for 4096^3 FP16 from live-probed profile.
+    let na_4096_spec = ProblemSpec {
+        m: 4096,
+        n: 4096,
+        k: 4096,
+        elem_bytes: 2,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let na_4096_sched = synthesize_schedule(na_4096_spec, &probe.profile)
+        .map_err(|e| format!("synthesize_schedule(4096x4096x4096 FP16) failed: {e}"))?;
+    let has_na_unit = probe.profile.neural_accelerator().is_some();
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "=== Blaze 2040 Live 3-Engine Apple Silicon Benchmark & M5 Max Theoretical-Floor Dashboard ==="
+        ));
+        drop(writeln!(
+            out,
+            "Metal GPU      : {} (unified_mem={}, max_working_set={:.1} GiB, tg_mem={} B, max_threads_tg={})",
+            dev.name.as_str(),
+            dev.has_unified_memory,
+            ram_gib,
+            dev.max_threadgroup_memory_bytes,
+            dev.max_threads_per_threadgroup,
+        ));
+        drop(writeln!(
+            out,
+            "Live MetalProbe: DRAM_BW={:.1} GB/s | FP32={:.2} TFLOPS | Matrix_8x8={:.2} TFLOPS | NA_FP16={:.2} TFLOPS | NA_INT8={:.2} TOPS | dispatch={:.1} us | SRAM_lat={:.1} ns | DRAM_lat={:.1} ns | ridge={} FLOP/B",
+            probe.peak_bandwidth_gbps,
+            probe.peak_fp32_tflops,
+            probe.peak_matrix_tflops,
+            probe.peak_na_fp16_tflops,
+            probe.peak_na_int8_tops,
+            (probe.dispatch_overhead_ns as f64) / 1000.0,
+            probe.sram_latency_ns,
+            probe.dram_latency_ns,
+            probe.profile.roofline_ridge_point(),
+        ));
+        drop(writeln!(
+            out,
+            "Auto-Synth 4096x4096x4096 FP16: tile=({}x{}), l2_swizzle_m={}, neural_accel={} (profile_na={})",
+            na_4096_sched.tile_m,
+            na_4096_sched.tile_n,
+            na_4096_sched.l2_swizzle_group_m,
+            na_4096_sched.use_neural_accelerator,
+            has_na_unit,
+        ));
+        drop(writeln!(
+            out,
+            "Apple ANE      : has_ane={} | count={} | cores={} | arch={} | sub_type={}",
+            ane_info.has_ane,
+            ane_info.num_anes,
+            ane_info.num_ane_cores,
+            ane_info.arch_type.as_str(),
+            ane_info.sub_type.as_str(),
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 1b: Live `MTLBinaryArchive` Cold vs. Warm AGX Cache Benchmark
+    // -----------------------------------------------------------------------
+    run_agx_archive_benchmark(&metal, &probe.profile)?;
+    drop(writeln!(std::io::stdout().lock()));
+
+    // -----------------------------------------------------------------------
+    // Section 1: `blaze-cir` -> Schedule Synth -> MSL/MIL/PTX -> Live 3-Engine Run
+    // -----------------------------------------------------------------------
+    let gpu_cost = cost_model_from_profile("live-metal-gpu", &probe.profile);
+
+    let rows = [
+        run_matmul_benchmark(&metal, &probe.profile, &gpu_cost, 256, 256, 256)?,
+        run_matmul_benchmark(&metal, &probe.profile, &gpu_cost, 512, 512, 512)?,
+        run_matmul_benchmark(&metal, &probe.profile, &gpu_cost, 1024, 1024, 1024)?,
+        run_flash_attention_benchmark(&metal, &probe.profile, &gpu_cost, 256, 64)?,
+        run_flash_attention_benchmark(&metal, &probe.profile, &gpu_cost, 512, 64)?,
+        run_flash_attention_benchmark(&metal, &probe.profile, &gpu_cost, 1024, 64)?,
+    ];
+
+    // -----------------------------------------------------------------------
+    // Section 1 Markdown Summary Table
+    // -----------------------------------------------------------------------
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(out));
+        drop(writeln!(
+            out,
+            "| Workload | MFLOPs | Placement (Lat/Eng) | CPU (ms / GFLOPS) | Metal GPU (ms / TFLOPS / max_err) | Apple ANE (ms / TFLOPS / max_err) | GPU vs CPU | ANE vs CPU |"
+        ));
+        drop(writeln!(
+            out,
+            "|---|---:|:---:|---:|---:|---:|---:|---:|"
+        ));
+        for r in &rows {
+            let (cpu_col, gpu_vs_cpu, ane_vs_cpu) = match r.cpu_timing {
+                Some((cpu_ms, cpu_gflops)) => (
+                    format!("{cpu_ms:.3} ms / {cpu_gflops:.1}"),
+                    format!("{:.1}x", cpu_ms / r.gpu_ms.max(1e-9)),
+                    format!("{:.1}x", cpu_ms / r.ane_ms.max(1e-9)),
+                ),
+                None => ("sampled".to_owned(), "—".to_owned(), "—".to_owned()),
+            };
+            drop(writeln!(
+                out,
+                "| {} | {:.2} | {} / {} | {} | {:.3} ms / {:.3} / {:.2e} | {:.3} ms / {:.3} / {:.2e} | {} | {} |",
+                r.workload,
+                r.flops / 1e6,
+                format_placement(r.placement_lat),
+                format_placement(r.placement_energy),
+                cpu_col,
+                r.gpu_ms,
+                r.gpu_tflops,
+                r.gpu_max_err,
+                r.ane_ms,
+                r.ane_tflops,
+                r.ane_max_err,
+                gpu_vs_cpu,
+                ane_vs_cpu,
+            ));
+        }
+        drop(writeln!(out));
+        drop(writeln!(
+            out,
+            "ALL {} LIVE 3-ENGINE WORKLOADS COMPILED, EXECUTED, AND PASSED CROSS-ENGINE VERIFICATION.",
+            rows.len()
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Section 2: Theoretical-Floor Live Metal 4.1 Neural Accelerator Suite & Large ANE Scaling
+    // -----------------------------------------------------------------------
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(out));
+        drop(writeln!(
+            out,
+            "=== Section 2: Theoretical-Floor Live Metal 4.1 Neural Accelerator Suite & Large ANE Scaling ==="
+        ));
+    }
+
+    let floor_rows = [
+        run_msl41_matmul_benchmark(
+            &metal,
+            &probe,
+            (4096, 4096, 4096),
+            MatMulBenchKind::Fp32Strict,
+            "MatMul FP32 Strict 4096³",
+            "cir_msl41_matmul_fp32_strict_4096",
+        )?,
+        run_msl41_matmul_benchmark(
+            &metal,
+            &probe,
+            (4096, 4096, 4096),
+            MatMulBenchKind::Fp32Relaxed,
+            "MatMul FP32 Relaxed 4096³",
+            "cir_msl41_matmul_fp32_relaxed_4096",
+        )?,
+        run_msl41_matmul_benchmark(
+            &metal,
+            &probe,
+            (4096, 4096, 4096),
+            MatMulBenchKind::Fp16,
+            "MatMul FP16 4096³",
+            "cir_msl41_matmul_fp16_4096",
+        )?,
+        run_msl41_matmul_benchmark(
+            &metal,
+            &probe,
+            (4096, 4096, 4096),
+            MatMulBenchKind::Bf16ToFp32,
+            "MatMul BF16->FP32 4096³",
+            "cir_msl41_matmul_bf16_fp32_4096",
+        )?,
+        run_msl41_matmul_benchmark(
+            &metal,
+            &probe,
+            (4096, 4096, 4096),
+            MatMulBenchKind::Int8ToInt32,
+            "MatMul INT8->INT32 4096³",
+            "cir_msl41_matmul_int8_i32_4096",
+        )?,
+        run_msl41_flash_attn_benchmark(
+            &metal,
+            &probe,
+            (16, 4096, 64),
+            FlashAttnBenchKind::Fp32Strict,
+            "FlashAttn-3 FP32 B=16 S=4096 D=64",
+            "cir_msl41_fa3_fp32_b16_s4096_d64",
+        )?,
+        run_msl41_flash_attn_benchmark(
+            &metal,
+            &probe,
+            (16, 4096, 128),
+            FlashAttnBenchKind::Fp16,
+            "FlashAttn-3 FP16 B=16 S=4096 D=128",
+            "cir_msl41_fa3_fp16_b16_s4096_d128",
+        )?,
+        run_large_ane_matmul_benchmark(
+            2048,
+            2048,
+            2048,
+            "MatMul FP16 2048³ on Apple ANE h17g",
+            "cir_matmul_2048x2048_ane",
+        )?,
+    ];
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(out));
+        drop(writeln!(
+            out,
+            "| Workload | GFLOPs/GOPs | Best (ms / TFLOPS) | Median (ms / TFLOPS) | % of M5 Max Floor | Verified max_err |"
+        ));
+        drop(writeln!(out, "|---|---:|---:|---:|---:|---:|"));
+        for r in &floor_rows {
+            let (ops_unit, rate_unit) =
+                if r.is_int_ops { ("GOPs", "TOPS") } else { ("GFLOPs", "TFLOPS") };
+            drop(writeln!(
+                out,
+                "| {} | {:.2} {} | {:.3} ms / {:.2} {} | {:.3} ms / {:.2} {} | {:.1}% ({}) | {} |",
+                r.workload,
+                r.ops / 1e9,
+                ops_unit,
+                r.best_ms,
+                r.best_tops,
+                rate_unit,
+                r.med_ms,
+                r.med_tops,
+                rate_unit,
+                r.floor_pct,
+                r.floor_label,
+                r.max_err_str,
+            ));
+        }
+        drop(writeln!(out));
+        drop(writeln!(
+            out,
+            "ALL {} SECTION-2 THEORETICAL-FLOOR WORKLOADS COMPILED, EXECUTED, AND PASSED EXACT CPU ORACLE VERIFICATION.",
+            floor_rows.len()
+        ));
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run_all() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            drop(writeln!(std::io::stderr().lock(), "error: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}

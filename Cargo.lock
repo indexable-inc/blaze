@@ -1880,6 +1880,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-silicon"
+version = "0.0.0"
+dependencies = [
+ "blaze-hw-probe",
+]
+
+[[package]]
 name = "blaze-sim"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,755 @@
+//! Thin macOS Apple Neural Engine (ANE) live driver over `AppleNeuralEngine.framework` and
+//! `IOSurface`.
+//!
+//! Compiles MIL text graphs in-memory via `_ANEInMemoryModelDescriptor` / `_ANEInMemoryModel`,
+//! stages `<NSTemporaryDirectory()>/<hex_id>/model.mil` using raw `#![no_std]` POSIX syscalls,
+//! loads onto the ANE hardware, and evaluates directly on IEEE-754 FP16 `IOSurface` buffers.
+//! No silent CPU fallback: every failure returns a typed [`SiliconError`].
+
+#[cfg(target_os = "macos")]
+use core::ffi::{CStr, c_char, c_void};
+
+use crate::error::{ErrorMsg, SiliconError};
+#[cfg(target_os = "macos")]
+use crate::fp16;
+#[cfg(target_os = "macos")]
+use crate::objc::{
+    self, AutoreleasePool, EEXIST, EINTR, IOSurfaceRef, Id, RTLD_NOW_GLOBAL, array_add_object, cls,
+    copy_ns_string, dict_set_object, error_description, last_errno, msg0, msg1, msg2, msg3, msg4,
+    msg7, ns_data_from_bytes, ns_empty_dict, ns_mutable_array, ns_mutable_dict, ns_number_i32,
+    ns_number_usize, ns_string_from_str, posix_open_create_trunc, release, retain, sel,
+};
+
+#[cfg(target_os = "macos")]
+const ANE_FRAMEWORK_PATH: &CStr =
+    c"/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine";
+
+/// ANE QoS class used for compile, load, evaluate, and unload.
+#[cfg(target_os = "macos")]
+const ANE_QOS: u32 = 21;
+
+/// `kIOSurfaceLockReadOnly`.
+#[cfg(target_os = "macos")]
+const K_IOSURFACE_LOCK_READ_ONLY: u32 = 1;
+
+/// Hardware capabilities reported by `_ANEDeviceInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AneDeviceInfo {
+    pub has_ane: bool,
+    pub num_anes: u32,
+    pub num_ane_cores: u32,
+    pub sub_type: ErrorMsg,
+    pub arch_type: ErrorMsg,
+}
+
+/// Host wall-clock timing for one ANE hardware evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AneEvalTiming {
+    pub elapsed_ns: u64,
+}
+
+/// Owning handle to an `IOSurfaceRef` backing an ANE FP16 input or output tensor.
+pub struct IoSurfaceBuf {
+    #[cfg(target_os = "macos")]
+    surface: IOSurfaceRef,
+    alloc_bytes: usize,
+    logical_elems: usize,
+}
+
+/// Owning handle to a compiled and loaded `_ANEInMemoryModel` program.
+pub struct AneProgram {
+    #[cfg(target_os = "macos")]
+    model: Id,
+    #[cfg(target_os = "macos")]
+    descriptor: Id,
+    hex_id: ErrorMsg,
+}
+
+#[cfg(target_os = "macos")]
+struct PathBuf1024 {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl PathBuf1024 {
+    const fn new() -> Self {
+        Self { buf: [0u8; 1024], len: 0 }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), SiliconError> {
+        if self.len.saturating_add(bytes.len()) >= self.buf.len() {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+                "ANE temporary MIL path exceeds 1023 bytes",
+            )));
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        self.buf[self.len] = 0;
+        Ok(())
+    }
+
+    fn ends_with_slash(&self) -> bool {
+        self.len > 0 && self.buf[self.len - 1] == b'/'
+    }
+
+    fn as_c_ptr(&self) -> *const c_char {
+        self.buf.as_ptr().cast::<c_char>()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_ane_framework() -> Result<(), SiliconError> {
+    // SAFETY: `ANE_FRAMEWORK_PATH` is a valid NUL-terminated static path; `dlopen` is idempotent.
+    let handle = unsafe { objc::dlopen(ANE_FRAMEWORK_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+    if handle.is_null() {
+        let mut msg = ErrorMsg::from_str_trunc("failed to dlopen AppleNeuralEngine.framework: ");
+        // SAFETY: `dlerror` returns a thread-local NUL-terminated error string or null.
+        let err_ptr = unsafe { objc::dlerror() };
+        if !err_ptr.is_null() {
+            // SAFETY: `err_ptr` is non-null and NUL-terminated from `dlerror()`.
+            let err_bytes = unsafe { CStr::from_ptr(err_ptr) }.to_bytes();
+            msg.push_bytes_lossy(err_bytes);
+        } else {
+            msg.push_str("unknown dlopen error");
+        }
+        return Err(SiliconError::AneUnavailable(msg));
+    }
+    Ok(())
+}
+
+impl AneDeviceInfo {
+    /// Loads `AppleNeuralEngine.framework` and queries `_ANEDeviceInfo`.
+    #[cfg(target_os = "macos")]
+    pub fn query() -> Result<Self, SiliconError> {
+        ensure_ane_framework()?;
+        let _pool = AutoreleasePool::new();
+        let info_cls = cls(c"_ANEDeviceInfo");
+        if info_cls.is_null() {
+            return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
+                "Objective-C class _ANEDeviceInfo not found",
+            )));
+        }
+
+        // SAFETY: `_ANEDeviceInfo` responds to `+hasANE` returning `BOOL` (`u8`).
+        let has_ane_u8: u8 = unsafe { msg0(info_cls, sel(c"hasANE")) };
+        // SAFETY: `_ANEDeviceInfo` responds to `+numANEs` returning `unsigned int` (`u32`).
+        let num_anes: u32 = unsafe { msg0(info_cls, sel(c"numANEs")) };
+        // SAFETY: `_ANEDeviceInfo` responds to `+numANECores` returning `unsigned int` (`u32`).
+        let num_ane_cores: u32 = unsafe { msg0(info_cls, sel(c"numANECores")) };
+
+        let mut sub_type = ErrorMsg::new();
+        // SAFETY: `_ANEDeviceInfo` responds to `+aneSubType` returning an `NSString*`.
+        let sub_ns: Id = unsafe { msg0(info_cls, sel(c"aneSubType")) };
+        // SAFETY: `sub_ns` is null or a valid `NSString*`.
+        unsafe { copy_ns_string(sub_ns, &mut sub_type) };
+
+        let mut arch_type = ErrorMsg::new();
+        // SAFETY: `_ANEDeviceInfo` responds to `+aneArchitectureType` returning an `NSString*`.
+        let arch_ns: Id = unsafe { msg0(info_cls, sel(c"aneArchitectureType")) };
+        // SAFETY: `arch_ns` is null or a valid `NSString*`.
+        unsafe { copy_ns_string(arch_ns, &mut arch_type) };
+
+        Ok(Self {
+            has_ane: has_ane_u8 != 0,
+            num_anes,
+            num_ane_cores,
+            sub_type,
+            arch_type,
+        })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn query() -> Result<Self, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Apple Neural Engine requires macOS",
+        )))
+    }
+}
+
+impl IoSurfaceBuf {
+    /// Allocates an `IOSurface` sized for `elem_count` IEEE-754 FP16 (`u16`) elements
+    /// (at least 64 bytes, rounded up to a 64-byte multiple).
+    pub fn new_f16(elem_count: usize) -> Result<Self, SiliconError> {
+        if elem_count == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "IoSurfaceBuf::new_f16 requires elem_count > 0",
+            )));
+        }
+        let Some(raw_bytes) = elem_count.checked_mul(2) else {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "IoSurfaceBuf::new_f16 byte count overflow",
+            )));
+        };
+        Self::create_surface(raw_bytes, elem_count)
+    }
+
+    /// Allocates an `IOSurface` sized for at least `nbytes` bytes (minimum 64 bytes, rounded up
+    /// to a 64-byte multiple).
+    pub fn new_bytes(nbytes: usize) -> Result<Self, SiliconError> {
+        if nbytes == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "IoSurfaceBuf::new_bytes requires nbytes > 0",
+            )));
+        }
+        Self::create_surface(nbytes, nbytes / 2)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_surface(raw_bytes: usize, logical_elems: usize) -> Result<Self, SiliconError> {
+        let Some(alloc_bytes) = raw_bytes.max(64).checked_next_multiple_of(64) else {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "IOSurface allocation size overflow after 64-byte alignment",
+            )));
+        };
+
+        let _pool = AutoreleasePool::new();
+        let props = ns_mutable_dict();
+        if props.is_null() {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "failed to allocate NSMutableDictionary for IOSurface properties",
+            )));
+        }
+
+        let k_width = ns_string_from_str("IOSurfaceWidth");
+        let k_height = ns_string_from_str("IOSurfaceHeight");
+        let k_bpe = ns_string_from_str("IOSurfaceBytesPerElement");
+        let k_bpr = ns_string_from_str("IOSurfaceBytesPerRow");
+        let k_alloc = ns_string_from_str("IOSurfaceAllocSize");
+        let k_fmt = ns_string_from_str("IOSurfacePixelFormat");
+
+        let v_bytes = ns_number_usize(alloc_bytes);
+        let v_one = ns_number_i32(1);
+        let v_zero = ns_number_i32(0);
+
+        // SAFETY: `props` is a valid `NSMutableDictionary` and keys/values are valid Foundation objects.
+        unsafe { dict_set_object(props, k_width, v_bytes) };
+        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        unsafe { dict_set_object(props, k_height, v_one) };
+        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        unsafe { dict_set_object(props, k_bpe, v_one) };
+        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        unsafe { dict_set_object(props, k_bpr, v_bytes) };
+        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        unsafe { dict_set_object(props, k_alloc, v_bytes) };
+        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        unsafe { dict_set_object(props, k_fmt, v_zero) };
+
+        // SAFETY: `props` is a toll-free bridged `CFDictionaryRef`; `IOSurfaceCreate` returns an
+        // owned (+1) `IOSurfaceRef` or null.
+        let surface = unsafe { objc::IOSurfaceCreate(props) };
+        if surface.is_null() {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceCreate returned null for {alloc_bytes} bytes"
+            ))));
+        }
+
+        // SAFETY: `surface` is a valid non-null `IOSurfaceRef`.
+        let actual_alloc = unsafe { objc::IOSurfaceGetAllocSize(surface) };
+        if actual_alloc < alloc_bytes {
+            // SAFETY: `surface` is owned (+1) and must be released on failure.
+            unsafe { objc::CFRelease(surface.cast_const()) };
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurface alloc size {actual_alloc} smaller than requested {alloc_bytes}"
+            ))));
+        }
+
+        Ok(Self { surface, alloc_bytes: actual_alloc, logical_elems })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn create_surface(_raw_bytes: usize, _logical_elems: usize) -> Result<Self, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "IOSurface allocation requires macOS",
+        )))
+    }
+
+    /// Logical FP16 element count tracked by this buffer.
+    #[inline]
+    pub fn elem_count(&self) -> usize {
+        self.logical_elems
+    }
+
+    /// Backing allocation size in bytes reported by `IOSurfaceGetAllocSize`.
+    #[inline]
+    pub fn alloc_bytes(&self) -> usize {
+        self.alloc_bytes
+    }
+
+    /// Encodes `data` as IEEE-754 binary16 (FP16) and writes it into the locked `IOSurface`.
+    #[cfg(target_os = "macos")]
+    pub fn write_f32_as_f16(&mut self, data: &[f32]) -> Result<(), SiliconError> {
+        let Some(byte_len) = data.len().checked_mul(2) else {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "write_f32_as_f16 byte length overflow",
+            )));
+        };
+        if byte_len > self.alloc_bytes {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "write_f32_as_f16 needs {byte_len} bytes but IOSurface holds {}",
+                self.alloc_bytes
+            ))));
+        }
+
+        // SAFETY: `self.surface` is a valid `IOSurfaceRef`; option `0` locks for CPU write.
+        let lock_rc = unsafe { objc::IOSurfaceLock(self.surface, 0, core::ptr::null_mut()) };
+        if lock_rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceLock(write) failed with kern_return_t={lock_rc}"
+            ))));
+        }
+
+        // SAFETY: `self.surface` is locked; `IOSurfaceGetBaseAddress` returns its mapped CPU base.
+        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
+        if base.is_null() {
+            // SAFETY: Balance the earlier `IOSurfaceLock(..., 0, null)`.
+            let _ = unsafe { objc::IOSurfaceUnlock(self.surface, 0, core::ptr::null_mut()) };
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "IOSurfaceGetBaseAddress returned null while locked for write",
+            )));
+        }
+
+        // SAFETY: `base` is non-null, locked for exclusive CPU write via `&mut self`, and valid
+        // for `byte_len <= self.alloc_bytes` bytes.
+        let dst = unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>(), byte_len) };
+        for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
+            chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
+        }
+
+        // SAFETY: Balance the earlier `IOSurfaceLock(..., 0, null)`.
+        let unlock_rc = unsafe { objc::IOSurfaceUnlock(self.surface, 0, core::ptr::null_mut()) };
+        if unlock_rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceUnlock(write) failed with kern_return_t={unlock_rc}"
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn write_f32_as_f16(&mut self, _data: &[f32]) -> Result<(), SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "IOSurface write requires macOS",
+        )))
+    }
+
+    /// Locks the `IOSurface` read-only and decodes its IEEE-754 binary16 (FP16) contents into `out`.
+    #[cfg(target_os = "macos")]
+    pub fn read_f16_as_f32(&self, out: &mut [f32]) -> Result<(), SiliconError> {
+        let Some(byte_len) = out.len().checked_mul(2) else {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "read_f16_as_f32 byte length overflow",
+            )));
+        };
+        if byte_len > self.alloc_bytes {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "read_f16_as_f32 needs {byte_len} bytes but IOSurface holds {}",
+                self.alloc_bytes
+            ))));
+        }
+
+        // SAFETY: `self.surface` is a valid `IOSurfaceRef`; option `1` locks read-only.
+        let lock_rc = unsafe {
+            objc::IOSurfaceLock(self.surface, K_IOSURFACE_LOCK_READ_ONLY, core::ptr::null_mut())
+        };
+        if lock_rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceLock(read) failed with kern_return_t={lock_rc}"
+            ))));
+        }
+
+        // SAFETY: `self.surface` is locked read-only; returns mapped CPU base address.
+        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
+        if base.is_null() {
+            // SAFETY: Balance the earlier read-only `IOSurfaceLock`.
+            let _ = unsafe {
+                objc::IOSurfaceUnlock(
+                    self.surface,
+                    K_IOSURFACE_LOCK_READ_ONLY,
+                    core::ptr::null_mut(),
+                )
+            };
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "IOSurfaceGetBaseAddress returned null while locked for read",
+            )));
+        }
+
+        // SAFETY: `base` is non-null, locked read-only, and valid for `byte_len <= self.alloc_bytes`.
+        let src = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), byte_len) };
+        for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            *dst = fp16::f16_to_f32(bits);
+        }
+
+        // SAFETY: Balance the earlier read-only `IOSurfaceLock`.
+        let unlock_rc = unsafe {
+            objc::IOSurfaceUnlock(self.surface, K_IOSURFACE_LOCK_READ_ONLY, core::ptr::null_mut())
+        };
+        if unlock_rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceUnlock(read) failed with kern_return_t={unlock_rc}"
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn read_f16_as_f32(&self, _out: &mut [f32]) -> Result<(), SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "IOSurface read requires macOS",
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for IoSurfaceBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.surface` is owned (+1) from `IOSurfaceCreate`.
+        unsafe { objc::CFRelease(self.surface.cast_const()) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stage_mil_file(hex_id: &str, mil_source: &str) -> Result<(), SiliconError> {
+    // SAFETY: `NSTemporaryDirectory` returns an autoreleased `NSString*` in the active pool.
+    let tmp_ns: Id = unsafe { objc::NSTemporaryDirectory() };
+    let mut tmp_dir = ErrorMsg::new();
+    // SAFETY: `tmp_ns` is null or a valid `NSString*`.
+    unsafe { copy_ns_string(tmp_ns, &mut tmp_dir) };
+    if tmp_dir.is_empty() {
+        return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+            "NSTemporaryDirectory returned empty path",
+        )));
+    }
+
+    let mut path = PathBuf1024::new();
+    path.push_bytes(tmp_dir.as_str().as_bytes())?;
+    if !path.ends_with_slash() {
+        path.push_bytes(b"/")?;
+    }
+    path.push_bytes(hex_id.as_bytes())?;
+
+    // SAFETY: `path.as_c_ptr()` is a valid NUL-terminated directory path.
+    let mk_rc = unsafe { objc::mkdir(path.as_c_ptr(), 0o755) };
+    if mk_rc < 0 {
+        let err = last_errno();
+        if err != EEXIST {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                "mkdir for ANE MIL staging dir failed (errno={err})"
+            ))));
+        }
+    }
+
+    path.push_bytes(b"/model.mil")?;
+
+    // SAFETY: `path.as_c_ptr()` is a valid NUL-terminated file path.
+    let fd = unsafe { posix_open_create_trunc(path.as_c_ptr()) };
+    if fd < 0 {
+        let err = last_errno();
+        return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+            "open(model.mil) failed (errno={err})"
+        ))));
+    }
+
+    let bytes = mil_source.as_bytes();
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let rem = &bytes[written..];
+        // SAFETY: `fd` is an open writable descriptor and `rem.as_ptr()` is valid for `rem.len()` bytes.
+        let n = unsafe { objc::write(fd, rem.as_ptr().cast::<c_void>(), rem.len()) };
+        if n < 0 {
+            let err = last_errno();
+            if err == EINTR {
+                continue;
+            }
+            // SAFETY: `fd` is open and must be closed before returning error.
+            let _ = unsafe { objc::close(fd) };
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                "write(model.mil) failed (errno={err})"
+            ))));
+        }
+        if n == 0 {
+            // SAFETY: `fd` is open and must be closed before returning error.
+            let _ = unsafe { objc::close(fd) };
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+                "write(model.mil) returned 0 bytes written",
+            )));
+        }
+        written += n as usize;
+    }
+
+    // SAFETY: `fd` is open and no longer referenced after `close`.
+    let close_rc = unsafe { objc::close(fd) };
+    if close_rc < 0 {
+        let err = last_errno();
+        return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+            "close(model.mil) failed (errno={err})"
+        ))));
+    }
+
+    Ok(())
+}
+
+impl AneProgram {
+    /// Compiles and loads a MIL text graph onto the live Apple Neural Engine.
+    #[cfg(target_os = "macos")]
+    pub fn compile_mil(mil_source: &str) -> Result<Self, SiliconError> {
+        if mil_source.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "AneProgram::compile_mil requires non-empty MIL source",
+            )));
+        }
+
+        let dev_info = AneDeviceInfo::query()?;
+        if !dev_info.has_ane {
+            return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
+                "_ANEDeviceInfo reported hasANE == false",
+            )));
+        }
+
+        let _pool = AutoreleasePool::new();
+        let desc_cls = cls(c"_ANEInMemoryModelDescriptor");
+        let model_cls = cls(c"_ANEInMemoryModel");
+        if desc_cls.is_null() || model_cls.is_null() {
+            return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
+                "ANE private classes _ANEInMemoryModelDescriptor / _ANEInMemoryModel not found",
+            )));
+        }
+
+        let mil_data = ns_data_from_bytes(mil_source.as_bytes());
+        let weights = ns_empty_dict();
+        if mil_data.is_null() || weights.is_null() {
+            return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
+                "failed to construct NSData / NSDictionary for MIL descriptor",
+            )));
+        }
+
+        // SAFETY: `_ANEInMemoryModelDescriptor` responds to `+modelWithMILText:weights:optionsPlist:`
+        // returning an autoreleased descriptor or null.
+        let desc: Id = unsafe {
+            msg3(
+                desc_cls,
+                sel(c"modelWithMILText:weights:optionsPlist:"),
+                mil_data,
+                weights,
+                core::ptr::null_mut::<c_void>(),
+            )
+        };
+        if desc.is_null() {
+            return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
+                "_ANEInMemoryModelDescriptor::modelWithMILText:weights:optionsPlist: returned nil",
+            )));
+        }
+
+        // SAFETY: `_ANEInMemoryModel` responds to `+inMemoryModelWithDescriptor:` returning an
+        // autoreleased model or null.
+        let model: Id = unsafe { msg1(model_cls, sel(c"inMemoryModelWithDescriptor:"), desc) };
+        if model.is_null() {
+            return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
+                "_ANEInMemoryModel::inMemoryModelWithDescriptor: returned nil",
+            )));
+        }
+
+        let mut hex_id = ErrorMsg::new();
+        // SAFETY: `model` responds to `-hexStringIdentifier` returning an `NSString*`.
+        let hex_ns: Id = unsafe { msg0(model, sel(c"hexStringIdentifier")) };
+        // SAFETY: `hex_ns` is null or a valid `NSString*`.
+        unsafe { copy_ns_string(hex_ns, &mut hex_id) };
+        if hex_id.is_empty() {
+            return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
+                "_ANEInMemoryModel::hexStringIdentifier returned empty string",
+            )));
+        }
+
+        stage_mil_file(hex_id.as_str(), mil_source)?;
+
+        let empty_opts = ns_empty_dict();
+        let mut err_obj: Id = core::ptr::null_mut();
+        // SAFETY: `model` responds to `-compileWithQoS:options:error:` returning `BOOL` (`u8`).
+        let compile_ok: u8 = unsafe {
+            msg3(
+                model,
+                sel(c"compileWithQoS:options:error:"),
+                ANE_QOS,
+                empty_opts,
+                &raw mut err_obj,
+            )
+        };
+        if compile_ok == 0 {
+            // SAFETY: `err_obj` is null or an autoreleased `NSError*`.
+            let msg = unsafe { error_description(err_obj, "ANE compileWithQoS failed") };
+            return Err(SiliconError::AneCompileFailed(msg));
+        }
+
+        let mut load_err: Id = core::ptr::null_mut();
+        // SAFETY: `model` is compiled; `-loadWithQoS:options:error:` loads it onto ANE hardware.
+        let load_ok: u8 = unsafe {
+            msg3(model, sel(c"loadWithQoS:options:error:"), ANE_QOS, empty_opts, &raw mut load_err)
+        };
+        if load_ok == 0 {
+            // SAFETY: `load_err` is null or an autoreleased `NSError*`.
+            let msg = unsafe { error_description(load_err, "ANE loadWithQoS failed") };
+            return Err(SiliconError::AneLoadFailed(msg));
+        }
+
+        // Retain descriptor and model so they survive past the enclosing `AutoreleasePool`.
+        // SAFETY: `desc` is a live Objective-C object from `+modelWithMILText:...`.
+        let retained_desc = unsafe { retain(desc) };
+        // SAFETY: `model` is a live Objective-C object from `+inMemoryModelWithDescriptor:`.
+        let retained_model = unsafe { retain(model) };
+
+        Ok(Self { model: retained_model, descriptor: retained_desc, hex_id })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn compile_mil(_mil_source: &str) -> Result<Self, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Apple Neural Engine compilation requires macOS",
+        )))
+    }
+
+    /// Returns the `_ANEInMemoryModel` hex identifier assigned by AppleNeuralEngine.
+    #[inline]
+    pub fn hex_id(&self) -> &str {
+        self.hex_id.as_str()
+    }
+
+    /// Evaluates the loaded ANE program synchronously against the given `IOSurface` inputs and
+    /// outputs.
+    #[cfg(target_os = "macos")]
+    pub fn evaluate(
+        &self,
+        inputs: &[&IoSurfaceBuf],
+        outputs: &[&mut IoSurfaceBuf],
+    ) -> Result<AneEvalTiming, SiliconError> {
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "AneProgram::evaluate requires at least one input and one output IOSurface",
+            )));
+        }
+
+        let _pool = AutoreleasePool::new();
+        let surf_cls = cls(c"_ANEIOSurfaceObject");
+        let req_cls = cls(c"_ANERequest");
+        if surf_cls.is_null() || req_cls.is_null() {
+            return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
+                "ANE private classes _ANEIOSurfaceObject / _ANERequest not found",
+            )));
+        }
+
+        let in_arr = ns_mutable_array();
+        let in_idx = ns_mutable_array();
+        let out_arr = ns_mutable_array();
+        let out_idx = ns_mutable_array();
+        if in_arr.is_null() || in_idx.is_null() || out_arr.is_null() || out_idx.is_null() {
+            return Err(SiliconError::AneEvalFailed(ErrorMsg::from_str_trunc(
+                "failed to allocate NSMutableArray for ANE request",
+            )));
+        }
+
+        for (i, buf) in inputs.iter().enumerate() {
+            // SAFETY: `_ANEIOSurfaceObject` responds to `+objectWithIOSurface:` taking `IOSurfaceRef`.
+            let obj: Id = unsafe { msg1(surf_cls, sel(c"objectWithIOSurface:"), buf.surface) };
+            if obj.is_null() {
+                return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                    "_ANEIOSurfaceObject::objectWithIOSurface: returned nil for input {i}"
+                ))));
+            }
+            // SAFETY: `in_arr` is a valid `NSMutableArray` and `obj` is non-null.
+            unsafe { array_add_object(in_arr, obj) };
+            let idx_num = ns_number_i32(i as i32);
+            // SAFETY: `in_idx` is a valid `NSMutableArray` and `idx_num` is an `NSNumber*`.
+            unsafe { array_add_object(in_idx, idx_num) };
+        }
+
+        for (i, buf) in outputs.iter().enumerate() {
+            // SAFETY: `_ANEIOSurfaceObject` responds to `+objectWithIOSurface:` taking `IOSurfaceRef`.
+            let obj: Id = unsafe { msg1(surf_cls, sel(c"objectWithIOSurface:"), buf.surface) };
+            if obj.is_null() {
+                return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                    "_ANEIOSurfaceObject::objectWithIOSurface: returned nil for output {i}"
+                ))));
+            }
+            // SAFETY: `out_arr` is a valid `NSMutableArray` and `obj` is non-null.
+            unsafe { array_add_object(out_arr, obj) };
+            let idx_num = ns_number_i32(i as i32);
+            // SAFETY: `out_idx` is a valid `NSMutableArray` and `idx_num` is an `NSNumber*`.
+            unsafe { array_add_object(out_idx, idx_num) };
+        }
+
+        let proc_idx = ns_number_i32(0);
+        // SAFETY: `_ANERequest` responds to the 7-argument factory selector with exact arm64 ABI.
+        let req: Id = unsafe {
+            msg7(
+                req_cls,
+                sel(c"requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:"),
+                in_arr,
+                in_idx,
+                out_arr,
+                out_idx,
+                core::ptr::null_mut::<c_void>(),
+                core::ptr::null_mut::<c_void>(),
+                proc_idx,
+            )
+        };
+        if req.is_null() {
+            return Err(SiliconError::AneEvalFailed(ErrorMsg::from_str_trunc(
+                "_ANERequest::requestWithInputs:... returned nil",
+            )));
+        }
+
+        let empty_opts = ns_empty_dict();
+        let mut err_obj: Id = core::ptr::null_mut();
+        let start_ns = objc::monotonic_ns();
+        // SAFETY: `self.model` is loaded; `-evaluateWithQoS:options:request:error:` executes on ANE.
+        let eval_ok: u8 = unsafe {
+            msg4(
+                self.model,
+                sel(c"evaluateWithQoS:options:request:error:"),
+                ANE_QOS,
+                empty_opts,
+                req,
+                &raw mut err_obj,
+            )
+        };
+        let elapsed_ns = objc::monotonic_ns().saturating_sub(start_ns);
+        if eval_ok == 0 {
+            // SAFETY: `err_obj` is null or an autoreleased `NSError*`.
+            let msg = unsafe { error_description(err_obj, "ANE evaluateWithQoS failed") };
+            return Err(SiliconError::AneEvalFailed(msg));
+        }
+
+        Ok(AneEvalTiming { elapsed_ns })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn evaluate(
+        &self,
+        _inputs: &[&IoSurfaceBuf],
+        _outputs: &[&mut IoSurfaceBuf],
+    ) -> Result<AneEvalTiming, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Apple Neural Engine evaluation requires macOS",
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AneProgram {
+    fn drop(&mut self) {
+        let _pool = AutoreleasePool::new();
+        let mut err_obj: Id = core::ptr::null_mut();
+        // SAFETY: `self.model` is a loaded retained `_ANEInMemoryModel`; unload before release.
+        let _ok: u8 =
+            unsafe { msg2(self.model, sel(c"unloadWithQoS:error:"), ANE_QOS, &raw mut err_obj) };
+        // SAFETY: `self.model` was retained (+1) in `compile_mil`.
+        unsafe { release(self.model) };
+        // SAFETY: `self.descriptor` was retained (+1) in `compile_mil`.
+        unsafe { release(self.descriptor) };
+    }
+}

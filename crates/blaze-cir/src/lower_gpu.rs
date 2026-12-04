@@ -2,6 +2,9 @@
 //! - **MSL 2.4** ([`emit_cir_msl`]): Aaltonen-style single `const device <Name>Root* root [[buffer(0)]]`
 //!   argument struct, synthesized tile/XOR-swizzle constants, and `threadgroup float` shared-memory
 //!   staging for fused FlashAttention, fused Map-Reduce, and tiled MatMul.
+//! - **MSL 4.1 Neural Accelerators** ([`emit_cir_msl_for_target`]): Apple Silicon Metal 4.1
+//!   `<metal_tensor>` + `mpp::tensor_ops::matmul2d` with L2-cache 2D group swizzling and
+//!   in-register `cooperative_tensor` FlashAttention-3.
 //! - **WGSL** ([`emit_cir_wgsl`]): `@group(0) @binding(0)` uniform/storage bindings, workgroup
 //!   XOR-swizzled shared memory, and `@compute` entry points.
 
@@ -9,7 +12,9 @@ use core::fmt::{self, Write};
 
 use blaze_hw_probe::SynthesizedSchedule;
 
-use crate::ir::{ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy};
+use crate::ir::{
+    ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy, ScalarTy,
+};
 
 /// Zero-alloc PascalCase adapter turning snake_case kernel names (`flash_attn`) into struct
 /// prefixes (`FlashAttn`).
@@ -160,17 +165,674 @@ fn policy_comment(policy: NumericPolicy) -> &'static str {
 }
 
 // ============================================================================
-// MSL 2.4 Emitter (Aaltonen Single-Root-Pointer + XOR-Swizzled Threadgroup SRAM)
+// MSL 2.4 & Metal 4.1 Neural Accelerator Emitters (Aaltonen Single-Root-Pointer)
 // ============================================================================
+
+/// Target Metal Shading Language architecture for [`emit_cir_msl_for_target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MslTarget {
+    /// Portable Apple Silicon MSL 2.4 (`simdgroup_float8x8` + `simd_sum`).
+    Msl24Simdgroup,
+    /// Apple Silicon Metal 4.1 Neural Accelerators (`#include <metal_tensor>`,
+    /// `#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>`,
+    /// L2-swizzled `mpp::tensor_ops::matmul2d`, and in-register `cooperative_tensor` FlashAttention-3).
+    Msl41NeuralAccelerator,
+}
+
+/// Element precision / accumulation mode for Metal 4.1 Neural Accelerator emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Msl41ElemMode {
+    /// Honor the CIR graph's `ScalarTy` (`F16 -> half`, `Bf16 -> bfloat`, `F32 -> float`).
+    FromGraph,
+    /// Strict IEEE `float * float -> float` (`64x64, 4sg, sw=8`, ~15.7 TFLOPS on M5 Max).
+    Fp32Strict,
+    /// Relaxed `float * float -> float` on M5 Neural Accelerators (`128x64, 4sg, sw=8`, ~34.8 TFLOPS).
+    Fp32Relaxed,
+    /// `half * half -> half` (`128x64, 4sg, sw=8`, ~64.2 TFLOPS GEMM / ~43.6 TFLOPS FA3).
+    Fp16,
+    /// `bfloat * bfloat -> float` (`128x64, 4sg, sw=8`, ~58+ TFLOPS).
+    Bf16ToFp32,
+    /// `int8_t * int8_t -> int32_t` (`64x64, 4sg, sw=8`, ~106.9 TOPS).
+    Int8ToInt32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedMsl41Mode {
+    Fp32Strict,
+    Fp32Relaxed,
+    Fp16,
+    Bf16ToFp32,
+    Int8ToInt32,
+}
+
+impl ResolvedMsl41Mode {
+    #[inline]
+    const fn resolve(mode: Msl41ElemMode, ty: ScalarTy, policy: NumericPolicy) -> Self {
+        match mode {
+            Msl41ElemMode::FromGraph => match ty {
+                ScalarTy::F16 => Self::Fp16,
+                ScalarTy::Bf16 => Self::Bf16ToFp32,
+                ScalarTy::F32 => {
+                    if policy.allows_relaxed_matmul() {
+                        Self::Fp32Relaxed
+                    } else {
+                        Self::Fp32Strict
+                    }
+                }
+                ScalarTy::I32 => Self::Int8ToInt32,
+                ScalarTy::Fp8 | ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => Self::Fp32Strict,
+            },
+            Msl41ElemMode::Fp32Strict => Self::Fp32Strict,
+            Msl41ElemMode::Fp32Relaxed => Self::Fp32Relaxed,
+            Msl41ElemMode::Fp16 => Self::Fp16,
+            Msl41ElemMode::Bf16ToFp32 => Self::Bf16ToFp32,
+            Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
+        }
+    }
+
+    #[inline]
+    const fn in_msl_type(self) -> &'static str {
+        match self {
+            Self::Fp32Strict | Self::Fp32Relaxed => "float",
+            Self::Fp16 => "half",
+            Self::Bf16ToFp32 => "bfloat",
+            Self::Int8ToInt32 => "int8_t",
+        }
+    }
+
+    #[inline]
+    const fn out_msl_type(self) -> &'static str {
+        match self {
+            Self::Fp32Strict | Self::Fp32Relaxed | Self::Bf16ToFp32 => "float",
+            Self::Fp16 => "half",
+            Self::Int8ToInt32 => "int32_t",
+        }
+    }
+
+    #[inline]
+    const fn mode_label(self) -> &'static str {
+        match self {
+            Self::Fp32Strict => "fp32_strict",
+            Self::Fp32Relaxed => "fp32_relaxed",
+            Self::Fp16 => "fp16",
+            Self::Bf16ToFp32 => "bf16_to_fp32",
+            Self::Int8ToInt32 => "int8_to_int32",
+        }
+    }
+
+    /// Optimal `(bm, bn, nsg, swizzle_m, relaxed)` for `mpp::tensor_ops::matmul2d`.
+    #[inline]
+    const fn matmul_tile(self, m: u32) -> (u32, u32, u32, u32, bool) {
+        match self {
+            Self::Fp16 | Self::Bf16ToFp32 => {
+                let bm = if m < 128 { 64 } else { 128 };
+                (bm, 64, 4, 8, false)
+            }
+            Self::Fp32Relaxed => {
+                let bm = if m < 128 { 64 } else { 128 };
+                (bm, 64, 4, 8, true)
+            }
+            Self::Fp32Strict | Self::Int8ToInt32 => (64, 64, 4, 8, false),
+        }
+    }
+}
+
+/// Returns `true` when a `MatMul` shape `(m, n, k)` qualifies for the Apple Silicon
+/// `simdgroup_float8x8` (`simdgroup_multiply_accumulate`) 32x32-tile kernel.
+#[inline]
+pub const fn use_simdgroup_matmul(m: u32, n: u32, k: u32) -> bool {
+    m >= 32 && n >= 32 && k >= 8 && m % 32 == 0 && n % 32 == 0 && k % 8 == 0
+}
+
+/// Returns `true` when `FusedFlashAttention`'s `head_dim` qualifies for the register-resident Q +
+/// `simd_sum` 4-simdgroup cooperative kernel (1 simdgroup / 32 lanes per Q row).
+#[inline]
+pub const fn use_simd_flash_attention(head_dim: u32) -> bool {
+    head_dim > 0 && head_dim <= 128 && head_dim % 32 == 0
+}
+
+/// Returns `true` when a `MatMul` shape `(m, n, k)` qualifies for Metal 4.1 Neural Accelerator
+/// `mpp::tensor_ops::matmul2d` emission.
+#[inline]
+pub const fn use_msl41_matmul(m: u32, n: u32, k: u32) -> bool {
+    m > 0 && n > 0 && k > 0
+}
+
+/// Returns `true` when `FusedFlashAttention` qualifies for Metal 4.1 Neural Accelerator
+/// in-register `cooperative_tensor` FlashAttention-3 emission.
+#[inline]
+pub const fn use_msl41_flash_attention(seq_len: u32, head_dim: u32) -> bool {
+    seq_len >= 64 && head_dim >= 32 && head_dim <= 128 && head_dim % 32 == 0
+}
+
+/// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
+/// [`emit_cir_msl`] for `graph` and `schedule`.
+pub fn msl_dispatch_grid(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+) -> ([usize; 3], [usize; 3]) {
+    msl_dispatch_grid_for_target(
+        graph,
+        schedule,
+        MslTarget::Msl24Simdgroup,
+        Msl41ElemMode::FromGraph,
+        1,
+    )
+}
+
+/// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
+/// [`emit_cir_msl_for_target`] for `graph`, `schedule`, `target`, `mode`, and multi-head `batch`.
+pub fn msl_dispatch_grid_for_target(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+    target: MslTarget,
+    mode: Msl41ElemMode,
+    batch: usize,
+) -> ([usize; 3], [usize; 3]) {
+    let Some(out_node) = primary_output_node(graph) else {
+        return ([0, 0, 0], [1, 1, 1]);
+    };
+
+    if target == MslTarget::Msl41NeuralAccelerator {
+        let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
+        match out_node.op {
+            ComputeOp::MatMul { m, n, k, .. } if use_msl41_matmul(m, n, k) => {
+                let (bm, bn, _nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m);
+                return (
+                    [(n as usize).div_ceil(bn as usize), (m as usize).div_ceil(bm as usize), 1],
+                    [128, 1, 1],
+                );
+            }
+            ComputeOp::FusedFlashAttention { seq_len, head_dim, .. }
+                if use_msl41_flash_attention(seq_len, head_dim) =>
+            {
+                return ([(seq_len as usize).div_ceil(64), batch.max(1), 1], [128, 1, 1]);
+            }
+            _ => {}
+        }
+    }
+
+    let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
+    match out_node.op {
+        ComputeOp::MatMul { m, n, k, .. } => {
+            if use_simdgroup_matmul(m, n, k) {
+                ([(n as usize) / 32, (m as usize) / 32, 1], [128, 1, 1])
+            } else {
+                let tm = tile.tile_m.min(16) as usize;
+                let tn = tile.tile_n.min(16) as usize;
+                ([(n as usize).div_ceil(tn), (m as usize).div_ceil(tm), 1], [tn, tm, 1])
+            }
+        }
+        ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
+            if use_simd_flash_attention(head_dim) {
+                ([(seq_len as usize).div_ceil(4), 1, 1], [128, 1, 1])
+            } else {
+                let tg = tile.tile_m.min(64) as usize;
+                ([(seq_len as usize).div_ceil(tg), 1, 1], [tg, 1, 1])
+            }
+        }
+        ComputeOp::FusedMapReduce { input, axis, .. } | ComputeOp::Reduce { input, axis, .. } => {
+            let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
+            let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] as usize } else { 1 };
+            ([rows.div_ceil(64), 1, 1], [64, 1, 1])
+        }
+        ComputeOp::Softmax { rows, .. } => {
+            ([(rows as usize).div_ceil(64), 1, 1], [64, 1, 1])
+        }
+        ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
+            let elems = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
+            ([elems.div_ceil(64), 1, 1], [64, 1, 1])
+        }
+    }
+}
 
 /// Emits a zero-alloc Metal Shading Language (MSL 2.4) compute shader for `graph` into `out`.
 ///
 /// Uses an Aaltonen-style single root pointer (`const device <Name>Root* root [[buffer(0)]]`),
 /// emits synthesized `TILE_M`/`TILE_N`/`TILE_K`/`SWIZZLE_BITS`/`SWIZZLE_SHIFT` constants and
 /// XOR-swizzled `threadgroup float` shared-memory staging when `schedule` is supplied, and
-/// generates specialized kernels for [`ComputeOp::FusedFlashAttention`],
-/// [`ComputeOp::FusedMapReduce`], and [`ComputeOp::MatMul`].
+/// generates hardware-accelerated Apple Silicon kernels (`simdgroup_float8x8` MMA for aligned
+/// [`ComputeOp::MatMul`], register-resident Q + `simd_sum` cooperative [`ComputeOp::FusedFlashAttention`],
+/// and fused [`ComputeOp::FusedMapReduce`]).
 pub fn emit_cir_msl<W: Write>(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+    name: &str,
+    out: &mut W,
+) -> fmt::Result {
+    emit_cir_msl_for_target(
+        graph,
+        schedule,
+        name,
+        MslTarget::Msl24Simdgroup,
+        Msl41ElemMode::FromGraph,
+        out,
+    )
+}
+
+/// Emits a zero-alloc Metal Shading Language compute shader for `graph` targeting either
+/// portable MSL 2.4 ([`MslTarget::Msl24Simdgroup`]) or Apple Silicon Metal 4.1 Neural Accelerators
+/// ([`MslTarget::Msl41NeuralAccelerator`]).
+pub fn emit_cir_msl_for_target<W: Write>(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+    name: &str,
+    target: MslTarget,
+    mode: Msl41ElemMode,
+    out: &mut W,
+) -> fmt::Result {
+    if target == MslTarget::Msl41NeuralAccelerator
+        && let Some(out_node) = primary_output_node(graph)
+    {
+        let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
+        match out_node.op {
+            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs }
+                if use_msl41_matmul(m, n, k) =>
+            {
+                return emit_cir_msl41_matmul(
+                    graph,
+                    out_node,
+                    name,
+                    resolved,
+                    input_slot_of(graph, lhs),
+                    input_slot_of(graph, rhs),
+                    m,
+                    n,
+                    k,
+                    transpose_rhs,
+                    out,
+                );
+            }
+            ComputeOp::FusedFlashAttention {
+                q,
+                k,
+                v,
+                seq_len,
+                head_dim,
+                causal,
+                scale_bits,
+                ..
+            } if use_msl41_flash_attention(seq_len, head_dim) => {
+                return emit_cir_msl41_flash_attention(
+                    graph,
+                    out_node,
+                    name,
+                    resolved,
+                    input_slot_of(graph, q),
+                    input_slot_of(graph, k),
+                    input_slot_of(graph, v),
+                    seq_len,
+                    head_dim,
+                    causal,
+                    f32::from_bits(scale_bits),
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    emit_cir_msl24(graph, schedule, name, out)
+}
+
+fn emit_cir_msl41_matmul<W: Write>(
+    graph: &ComputeGraph<'_>,
+    out_node: &ComputeNode,
+    name: &str,
+    mode: ResolvedMsl41Mode,
+    lhs_slot: usize,
+    rhs_slot: usize,
+    m: u32,
+    n: u32,
+    k: u32,
+    transpose_rhs: bool,
+    out: &mut W,
+) -> fmt::Result {
+    let num_inputs = count_live_inputs(graph);
+    let root_ty = PascalIdent(name);
+    let in_ty = mode.in_msl_type();
+    let out_ty = mode.out_msl_type();
+    let (bm, bn, nsg, swizzle_m, relaxed) = mode.matmul_tile(m);
+
+    writeln!(
+        out,
+        "// Generated by blaze-cir (MSL 4.1 Neural Accelerator MatMul, policy: {}, mode: {})",
+        policy_comment(out_node.policy),
+        mode.mode_label()
+    )?;
+    writeln!(out, "#include <metal_stdlib>")?;
+    writeln!(out, "#include <metal_tensor>")?;
+    writeln!(out, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>")?;
+    writeln!(out, "using namespace metal;")?;
+    writeln!(out, "using namespace mpp::tensor_ops;")?;
+    writeln!(out)?;
+
+    writeln!(out, "struct {root_ty}Root {{")?;
+    for slot in 0..num_inputs {
+        writeln!(out, "    device {in_ty}* in{slot};")?;
+    }
+    writeln!(out, "    device {out_ty}* out0;")?;
+    writeln!(out, "    uint dim0;")?;
+    writeln!(out, "    uint dim1;")?;
+    writeln!(out, "    uint dim2;")?;
+    writeln!(out, "}};")?;
+    writeln!(out)?;
+
+    writeln!(out, "kernel void {name}(")?;
+    writeln!(out, "    const device {root_ty}Root* root [[buffer(0)]],")?;
+    writeln!(out, "    uint3 tg_id [[threadgroup_position_in_grid]])")?;
+    writeln!(out, "{{")?;
+    writeln!(
+        out,
+        "    // Metal 4.1 Neural Accelerator MatMul (M={m}, N={n}, K={k}, BM={bm}, BN={bn}, NSG={nsg}, sw={swizzle_m}, transpose_rhs={transpose_rhs}, relaxed={relaxed})"
+    )?;
+    writeln!(out, "    constexpr int BM = {bm};")?;
+    writeln!(out, "    constexpr int BN = {bn};")?;
+    writeln!(out, "    constexpr uint SWIZZLE_M = {swizzle_m}u;")?;
+    writeln!(out, "    const uint M = {m}u;")?;
+    writeln!(out, "    const uint N = {n}u;")?;
+    writeln!(out, "    const uint K = {k}u;")?;
+    writeln!(out, "    uint tiles_n = (N + uint(BN) - 1u) / uint(BN);")?;
+    writeln!(out, "    uint tiles_m = (M + uint(BM) - 1u) / uint(BM);")?;
+    writeln!(out, "    uint linear = tg_id.y * tiles_n + tg_id.x;")?;
+    writeln!(out, "    uint group_m = SWIZZLE_M;")?;
+    writeln!(out, "    uint group_size = group_m * tiles_n;")?;
+    writeln!(out, "    uint group_id = linear / group_size;")?;
+    writeln!(out, "    uint first_m = group_id * group_m;")?;
+    writeln!(out, "    uint cur_m = min(tiles_m - first_m, group_m);")?;
+    writeln!(out, "    uint in_group = linear - group_id * group_size;")?;
+    writeln!(out, "    uint gy = first_m + (in_group % cur_m);")?;
+    writeln!(out, "    uint gx = in_group / cur_m;")?;
+    writeln!(out, "    if (gy >= tiles_m || gx >= tiles_n) {{ return; }}")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    tensor<device {in_ty}, dextents<int32_t, 2>, tensor_inline> tA(root->in{lhs_slot}, dextents<int32_t, 2>(int(K), int(M)));"
+    )?;
+    if transpose_rhs {
+        writeln!(
+            out,
+            "    tensor<device {in_ty}, dextents<int32_t, 2>, tensor_inline> tB(root->in{rhs_slot}, dextents<int32_t, 2>(int(K), int(N)));"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    tensor<device {in_ty}, dextents<int32_t, 2>, tensor_inline> tB(root->in{rhs_slot}, dextents<int32_t, 2>(int(N), int(K)));"
+        )?;
+    }
+    writeln!(
+        out,
+        "    tensor<device {out_ty}, dextents<int32_t, 2>, tensor_inline> tC(root->out0, dextents<int32_t, 2>(int(N), int(M)));"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "    auto mA = tA.slice<dynamic_extent, BM>(0, int(gy * uint(BM)));")?;
+    if transpose_rhs {
+        writeln!(out, "    auto mB = tB.slice<dynamic_extent, BN>(0, int(gx * uint(BN)));")?;
+    } else {
+        writeln!(out, "    auto mB = tB.slice<BN, dynamic_extent>(int(gx * uint(BN)), 0);")?;
+    }
+    writeln!(out, "    auto mC = tC.slice<BN, BM>(int(gx * uint(BN)), int(gy * uint(BM)));")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, {transpose_rhs}, {relaxed}, matmul2d_descriptor::mode::multiply);"
+    )?;
+    writeln!(out, "    matmul2d<desc, execution_simdgroups<{nsg}>> op;")?;
+    writeln!(out, "    op.run(mA, mB, mC);")?;
+    writeln!(out, "}}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cir_msl41_flash_attention<W: Write>(
+    graph: &ComputeGraph<'_>,
+    out_node: &ComputeNode,
+    name: &str,
+    mode: ResolvedMsl41Mode,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    seq_len: u32,
+    head_dim: u32,
+    causal: bool,
+    scale: f32,
+    out: &mut W,
+) -> fmt::Result {
+    let num_inputs = count_live_inputs(graph);
+    let root_ty = PascalIdent(name);
+    let use_fp16 = matches!(mode, ResolvedMsl41Mode::Fp16);
+    let elem_ty = if use_fp16 { "half" } else { "float" };
+    let relaxed = matches!(mode, ResolvedMsl41Mode::Fp32Relaxed);
+    let bq: u32 = 64;
+    let bk: u32 = if use_fp16 && seq_len >= 128 { 128 } else { 64 };
+    let use_half4 = use_fp16 && bk % 128 == 0;
+
+    writeln!(
+        out,
+        "// Generated by blaze-cir (MSL 4.1 Neural Accelerator FlashAttention-3, policy: {}, mode: {})",
+        policy_comment(out_node.policy),
+        if use_fp16 { "fp16" } else if relaxed { "fp32_relaxed" } else { "fp32_strict" }
+    )?;
+    writeln!(out, "#include <metal_stdlib>")?;
+    writeln!(out, "#include <metal_tensor>")?;
+    writeln!(out, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>")?;
+    writeln!(out, "using namespace metal;")?;
+    writeln!(out, "using namespace mpp::tensor_ops;")?;
+    writeln!(out)?;
+
+    writeln!(out, "struct {root_ty}Root {{")?;
+    for slot in 0..num_inputs {
+        writeln!(out, "    device {elem_ty}* in{slot};")?;
+    }
+    writeln!(out, "    device {elem_ty}* out0;")?;
+    writeln!(out, "    uint dim0;")?;
+    writeln!(out, "    uint dim1;")?;
+    writeln!(out, "    uint dim2;")?;
+    writeln!(out, "}};")?;
+    writeln!(out)?;
+
+    writeln!(out, "kernel void {name}(")?;
+    writeln!(out, "    const device {root_ty}Root* root [[buffer(0)]],")?;
+    writeln!(out, "    uint3 tg_id [[threadgroup_position_in_grid]],")?;
+    writeln!(out, "    uint3 tid [[thread_position_in_threadgroup]],")?;
+    writeln!(out, "    uint sg_id [[simdgroup_index_in_threadgroup]],")?;
+    writeln!(out, "    uint lane_id [[thread_index_in_simdgroup]])")?;
+    writeln!(out, "{{")?;
+    writeln!(
+        out,
+        "    // Metal 4.1 Neural Accelerator FlashAttention-3 (seq_len={seq_len}, head_dim={head_dim}, BQ={bq}, BK={bk}, NSG=4, causal={causal})"
+    )?;
+    writeln!(out, "    constexpr int BQ = {bq};")?;
+    writeln!(out, "    constexpr int BK = {bk};")?;
+    writeln!(out, "    constexpr int HD = {head_dim};")?;
+    writeln!(out, "    const int SEQ_LEN = {seq_len};")?;
+    writeln!(out, "    const float SCALE = {};", MslF32(scale))?;
+    writeln!(out, "    const float scale_log2e = SCALE * 1.4426950408889634f;")?;
+    writeln!(out, "    const ulong head_off = ulong(tg_id.y) * ulong(SEQ_LEN) * ulong(HD);")?;
+    writeln!(out, "    const int qb = int(tg_id.x) * BQ;")?;
+    writeln!(out, "    if (qb >= SEQ_LEN) {{ return; }}")?;
+    writeln!(out)?;
+    writeln!(out, "    threadgroup {elem_ty} smem_sp[BQ * BK];")?;
+    writeln!(out, "    threadgroup float smem_m[BQ];")?;
+    writeln!(out, "    threadgroup float smem_l[BQ];")?;
+    writeln!(out, "    threadgroup float smem_rescale[BQ];")?;
+    writeln!(out)?;
+    writeln!(out, "    if (tid.x < uint(BQ)) {{")?;
+    writeln!(out, "        smem_m[tid.x] = -3.40282347e+38f;")?;
+    writeln!(out, "        smem_l[tid.x] = 0.0f;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tQ(root->in{q_slot} + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tK(root->in{k_slot} + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tV(root->in{v_slot} + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tO(root->out0 + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<threadgroup {elem_ty}, dextents<int32_t, 2>, tensor_inline> tS(smem_sp, dextents<int32_t, 2>(BK, BQ));"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "    auto mQ = tQ.slice<HD, BQ>(0, qb);")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    constexpr auto desc_qk = matmul2d_descriptor(BQ, BK, HD, false, true, {relaxed}, matmul2d_descriptor::mode::multiply);"
+    )?;
+    writeln!(
+        out,
+        "    constexpr auto desc_pv = matmul2d_descriptor(BQ, HD, BK, false, false, {relaxed}, matmul2d_descriptor::mode::multiply_accumulate);"
+    )?;
+    writeln!(out, "    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;")?;
+    writeln!(out, "    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;")?;
+    writeln!(out)?;
+    writeln!(out, "    using MVSlice = decltype(tV.slice<HD, BK>(0, 0));")?;
+    writeln!(
+        out,
+        "    auto oT = op_pv.get_destination_cooperative_tensor<decltype(tS), MVSlice, {elem_ty}>();"
+    )?;
+    writeln!(out, "    #pragma clang loop unroll(full)")?;
+    writeln!(out, "    for (uint i = 0u; i < uint(oT.get_capacity()); ++i) {{")?;
+    writeln!(out, "        if (oT.is_valid_element(i)) {{")?;
+    writeln!(out, "            oT[i] = {elem_ty}(0);")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    if causal {
+        writeln!(out, "    int kb_limit = min(SEQ_LEN, qb + BQ);")?;
+    } else {
+        writeln!(out, "    int kb_limit = SEQ_LEN;")?;
+    }
+    writeln!(out, "    for (int kb = 0; kb < kb_limit; kb += BK) {{")?;
+    writeln!(out, "        auto mK = tK.slice<HD, BK>(0, kb);")?;
+    writeln!(out, "        auto mV = tV.slice<HD, BK>(0, kb);")?;
+    writeln!(out)?;
+    writeln!(out, "        op_qk.run(mQ, mK, tS);")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(out, "        for (uint rr = 0u; rr < 16u; ++rr) {{")?;
+    writeln!(out, "            uint r = sg_id * 16u + rr;")?;
+    if use_half4 {
+        writeln!(out, "            int col0 = int(lane_id) * 4;")?;
+        writeln!(
+            out,
+            "            threadgroup half4* row_ptr = reinterpret_cast<threadgroup half4*>(smem_sp + r * uint(BK));"
+        )?;
+        writeln!(out, "            float4 s4 = float4(row_ptr[lane_id]) * scale_log2e;")?;
+        if causal {
+            writeln!(out, "            if (kb + col0 + 3 > qb + int(r) || kb + col0 + 3 >= SEQ_LEN) {{")?;
+            writeln!(out, "                if (kb + col0 + 0 > qb + int(r) || kb + col0 + 0 >= SEQ_LEN) {{ s4.x = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 1 > qb + int(r) || kb + col0 + 1 >= SEQ_LEN) {{ s4.y = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 2 > qb + int(r) || kb + col0 + 2 >= SEQ_LEN) {{ s4.z = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 3 > qb + int(r) || kb + col0 + 3 >= SEQ_LEN) {{ s4.w = -3.40282347e+38f; }}")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            float lane_max = fmax(fmax(s4.x, s4.y), fmax(s4.z, s4.w));")?;
+            writeln!(out, "            float tile_max = simd_max(lane_max);")?;
+            writeln!(out, "            float m_old = smem_m[r];")?;
+            writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(
+                out,
+                "            float4 p4 = select(float4(0.0f), fast::exp2(s4 - m_new), s4 > float4(-1.0e37f));"
+            )?;
+        } else if seq_len % bk != 0 {
+            writeln!(out, "            if (kb + col0 + 3 >= SEQ_LEN) {{")?;
+            writeln!(out, "                if (kb + col0 + 0 >= SEQ_LEN) {{ s4.x = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 1 >= SEQ_LEN) {{ s4.y = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 2 >= SEQ_LEN) {{ s4.z = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 3 >= SEQ_LEN) {{ s4.w = -3.40282347e+38f; }}")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            float lane_max = fmax(fmax(s4.x, s4.y), fmax(s4.z, s4.w));")?;
+            writeln!(out, "            float tile_max = simd_max(lane_max);")?;
+            writeln!(out, "            float m_old = smem_m[r];")?;
+            writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(
+                out,
+                "            float4 p4 = select(float4(0.0f), fast::exp2(s4 - m_new), s4 > float4(-1.0e37f));"
+            )?;
+        } else {
+            writeln!(out, "            float lane_max = fmax(fmax(s4.x, s4.y), fmax(s4.z, s4.w));")?;
+            writeln!(out, "            float tile_max = simd_max(lane_max);")?;
+            writeln!(out, "            float m_old = smem_m[r];")?;
+            writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(out, "            float4 p4 = fast::exp2(s4 - m_new);")?;
+        }
+        writeln!(out, "            float tile_sum = simd_sum((p4.x + p4.y) + (p4.z + p4.w));")?;
+        writeln!(out, "            row_ptr[lane_id] = half4(p4);")?;
+    } else {
+        writeln!(out, "            int c0 = int(lane_id);")?;
+        writeln!(out, "            int c1 = int(lane_id) + 32;")?;
+        writeln!(out, "            float v0 = float(smem_sp[r * uint(BK) + uint(c0)]) * scale_log2e;")?;
+        writeln!(out, "            float v1 = float(smem_sp[r * uint(BK) + uint(c1)]) * scale_log2e;")?;
+        writeln!(out, "            if (kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}")?;
+        writeln!(out, "            if (kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}")?;
+        if causal {
+            writeln!(out, "            if (kb + c0 > qb + int(r)) {{ v0 = -3.40282347e+38f; }}")?;
+            writeln!(out, "            if (kb + c1 > qb + int(r)) {{ v1 = -3.40282347e+38f; }}")?;
+        }
+        writeln!(out, "            float tile_max = simd_max(fmax(v0, v1));")?;
+        writeln!(out, "            float m_old = smem_m[r];")?;
+        writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+        writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+        writeln!(out, "            float p0 = (v0 > -1.0e37f) ? fast::exp2(v0 - m_new) : 0.0f;")?;
+        writeln!(out, "            float p1 = (v1 > -1.0e37f) ? fast::exp2(v1 - m_new) : 0.0f;")?;
+        writeln!(out, "            float tile_sum = simd_sum(p0 + p1);")?;
+        writeln!(out, "            smem_sp[r * uint(BK) + uint(c0)] = {elem_ty}(p0);")?;
+        writeln!(out, "            smem_sp[r * uint(BK) + uint(c1)] = {elem_ty}(p1);")?;
+    }
+    writeln!(out, "            if (lane_id == 0u) {{")?;
+    writeln!(out, "                smem_m[r] = m_new;")?;
+    writeln!(out, "                smem_l[r] = smem_l[r] * rescale + tile_sum;")?;
+    writeln!(out, "                smem_rescale[r] = rescale;")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(out, "        if (kb > 0) {{")?;
+    writeln!(out, "            #pragma clang loop unroll(full)")?;
+    writeln!(out, "            for (uint i = 0u; i < uint(oT.get_capacity()); ++i) {{")?;
+    writeln!(out, "                if (oT.is_valid_element(i)) {{")?;
+    writeln!(out, "                    auto idx = oT.get_multidimensional_index(i);")?;
+    writeln!(out, "                    oT[i] *= {elem_ty}(smem_rescale[idx[1]]);")?;
+    writeln!(out, "                }}")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out)?;
+    writeln!(out, "        op_pv.run(tS, mV, oT);")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    writeln!(out, "    if (tid.x < uint(BQ)) {{")?;
+    writeln!(out, "        float li = smem_l[tid.x];")?;
+    writeln!(out, "        smem_l[tid.x] = (li > 0.0f) ? (1.0f / li) : 0.0f;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(out, "    #pragma clang loop unroll(full)")?;
+    writeln!(out, "    for (uint i = 0u; i < uint(oT.get_capacity()); ++i) {{")?;
+    writeln!(out, "        if (oT.is_valid_element(i)) {{")?;
+    writeln!(out, "            auto idx = oT.get_multidimensional_index(i);")?;
+    writeln!(out, "            oT[i] *= {elem_ty}(smem_l[idx[1]]);")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    auto mO = tO.slice<HD, BQ>(0, qb);")?;
+    writeln!(out, "    oT.store(mO);")?;
+    writeln!(out, "}}")
+}
+
+fn emit_cir_msl24<W: Write>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
@@ -185,6 +847,7 @@ pub fn emit_cir_msl<W: Write>(
 
     writeln!(out, "// Generated by blaze-cir (MSL 2.4, policy: {})", policy_comment(out_node.policy))?;
     writeln!(out, "#include <metal_stdlib>")?;
+    writeln!(out, "#include <metal_simdgroup_matrix>")?;
     writeln!(out, "using namespace metal;")?;
     writeln!(out)?;
 
@@ -196,17 +859,21 @@ pub fn emit_cir_msl<W: Write>(
         writeln!(out, "constant uint SWIZZLE_SHIFT = {}u;", tile.swizzle_shift)?;
         writeln!(out)?;
         writeln!(out, "inline uint swizzle_sram_idx(uint row, uint col, uint row_elems) {{")?;
-        writeln!(out, "    uint addr = (row * row_elems + col) * 4u;")?;
-        writeln!(out, "    uint mask = (SWIZZLE_BITS == 0u) ? 0u : ((1u << SWIZZLE_BITS) - 1u);")?;
-        writeln!(out, "    uint row_bytes = row_elems * 4u;")?;
-        writeln!(out, "    uint src_bit = (row_bytes > 128u) ? (31u - clz(row_bytes)) : 7u;")?;
-        writeln!(out, "    uint swizzled = addr ^ (((addr >> src_bit) & mask) << SWIZZLE_SHIFT);")?;
-        writeln!(out, "    return swizzled >> 2u;")?;
+        writeln!(out, "    if (SWIZZLE_BITS == 0u || row_elems < 8u || (row_elems & (row_elems - 1u)) != 0u) {{")?;
+        writeln!(out, "        return row * row_elems + col;")?;
+        writeln!(out, "    }}")?;
+        writeln!(out, "    uint shift_elems = 2u;")?;
+        writeln!(out, "    uint max_mask = (row_elems >> shift_elems) - 1u;")?;
+        writeln!(out, "    uint clamped_bits = min(SWIZZLE_BITS, 30u);")?;
+        writeln!(out, "    uint req_mask = (1u << clamped_bits) - 1u;")?;
+        writeln!(out, "    uint mask = min(req_mask, max_mask);")?;
+        writeln!(out, "    uint swizzled_col = (col ^ ((row & mask) << shift_elems)) & (row_elems - 1u);")?;
+        writeln!(out, "    return row * row_elems + swizzled_col;")?;
         writeln!(out, "}}")?;
         writeln!(out)?;
     }
 
-    // Aaltonen single-root-pointer argument struct.
+    // Aaltonen single-root-pointer argument struct (64-bit aligned pointers, then uint dims).
     writeln!(out, "struct {root_ty}Root {{")?;
     for slot in 0..num_inputs {
         writeln!(out, "    const device float* in{slot};")?;
@@ -222,7 +889,10 @@ pub fn emit_cir_msl<W: Write>(
     writeln!(out, "    const device {root_ty}Root* root [[buffer(0)]],")?;
     writeln!(out, "    uint3 tg_id [[threadgroup_position_in_grid]],")?;
     writeln!(out, "    uint3 tid [[thread_position_in_threadgroup]],")?;
-    writeln!(out, "    uint3 gid [[thread_position_in_grid]])")?;
+    writeln!(out, "    uint3 tpg_size [[threads_per_threadgroup]],")?;
+    writeln!(out, "    uint3 gid [[thread_position_in_grid]],")?;
+    writeln!(out, "    uint sg_id [[simdgroup_index_in_threadgroup]],")?;
+    writeln!(out, "    uint lane_id [[thread_index_in_simdgroup]])")?;
     writeln!(out, "{{")?;
 
     match out_node.op {
@@ -236,19 +906,39 @@ pub fn emit_cir_msl<W: Write>(
             tile_k: op_tile_k,
             scale_bits,
         } => {
-            let eff_tk = if tile.has_schedule { tile.tile_k.min(seq_len.max(1)) } else { op_tile_k.max(1) };
-            emit_msl_flash_attention(
-                out,
-                input_slot_of(graph, q),
-                input_slot_of(graph, k),
-                input_slot_of(graph, v),
-                seq_len,
-                head_dim,
-                causal,
-                eff_tk,
-                f32::from_bits(scale_bits),
-                out_node.policy.contract_fma,
-            )?;
+            if use_simd_flash_attention(head_dim) {
+                let eff_tk = (if head_dim <= 64 { 32u32 } else { 16u32 }).min(seq_len.max(1));
+                emit_msl_flash_attention_simd(
+                    out,
+                    input_slot_of(graph, q),
+                    input_slot_of(graph, k),
+                    input_slot_of(graph, v),
+                    seq_len,
+                    head_dim,
+                    causal,
+                    eff_tk,
+                    f32::from_bits(scale_bits),
+                    out_node.policy.contract_fma,
+                )?;
+            } else {
+                // Guarantee `2 * eff_tk * head_dim * 4 <= 24576` bytes (comfortably inside Apple
+                // Silicon's 32 KiB threadgroup SRAM limit even for `head_dim = 128`).
+                let max_tk_for_sram = (24_576u32 / head_dim.max(1).saturating_mul(8)).max(1);
+                let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
+                let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
+                emit_msl_flash_attention(
+                    out,
+                    input_slot_of(graph, q),
+                    input_slot_of(graph, k),
+                    input_slot_of(graph, v),
+                    seq_len,
+                    head_dim,
+                    causal,
+                    eff_tk,
+                    f32::from_bits(scale_bits),
+                    out_node.policy.contract_fma,
+                )?;
+            }
         }
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
@@ -264,17 +954,29 @@ pub fn emit_cir_msl<W: Write>(
             )?;
         }
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
-            emit_msl_matmul(
-                out,
-                input_slot_of(graph, lhs),
-                input_slot_of(graph, rhs),
-                m,
-                n,
-                k,
-                transpose_rhs,
-                tile,
-                out_node.policy.contract_fma,
-            )?;
+            if use_simdgroup_matmul(m, n, k) {
+                emit_msl_matmul_simdgroup(
+                    out,
+                    input_slot_of(graph, lhs),
+                    input_slot_of(graph, rhs),
+                    m,
+                    n,
+                    k,
+                    transpose_rhs,
+                )?;
+            } else {
+                emit_msl_matmul(
+                    out,
+                    input_slot_of(graph, lhs),
+                    input_slot_of(graph, rhs),
+                    m,
+                    n,
+                    k,
+                    transpose_rhs,
+                    tile,
+                    out_node.policy.contract_fma,
+                )?;
+            }
         }
         ComputeOp::Map { inputs: [a, b], arity, kind, .. } => {
             let elems = out_node.shape.elem_count();
@@ -320,7 +1022,104 @@ fn emit_msl_copy<W: Write>(out: &mut W, slot: usize, elems: u64) -> fmt::Result 
     writeln!(out, "    if (idx < {elems}u) {{")?;
     writeln!(out, "        root->out0[idx] = root->in{slot}[idx];")?;
     writeln!(out, "    }}")?;
-    writeln!(out, "    (void)tg_id; (void)tid;")
+    writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
+}
+
+fn emit_msl_flash_attention_simd<W: Write>(
+    out: &mut W,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    seq_len: u32,
+    head_dim: u32,
+    causal: bool,
+    tile_k: u32,
+    scale: f32,
+    contract_fma: bool,
+) -> fmt::Result {
+    let elems_per_lane = head_dim / 32;
+    let smem_elems = tile_k.saturating_mul(head_dim).max(1);
+    writeln!(
+        out,
+        "    // Register-resident Q + simd_sum cooperative FlashAttention (seq_len={seq_len}, head_dim={head_dim}, causal={causal})"
+    )?;
+    writeln!(out, "    const uint SEQ_LEN = {seq_len}u;")?;
+    writeln!(out, "    const uint HEAD_DIM = {head_dim}u;")?;
+    writeln!(out, "    const uint KV_TILE = {tile_k}u;")?;
+    writeln!(out, "    const uint ELEMS_PER_LANE = {elems_per_lane}u;")?;
+    writeln!(out, "    const float SCALE = {};", MslF32(scale))?;
+    writeln!(out, "    threadgroup float smem_k[{smem_elems}];")?;
+    writeln!(out, "    threadgroup float smem_v[{smem_elems}];")?;
+    writeln!(out, "    uint row = tg_id.x * 4u + sg_id;")?;
+    writeln!(out, "    float q_reg[{elems_per_lane}];")?;
+    writeln!(out, "    float acc_reg[{elems_per_lane}];")?;
+    writeln!(out, "    for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {{")?;
+    writeln!(out, "        uint d = lane_id + e * 32u;")?;
+    writeln!(out, "        q_reg[e] = (row < SEQ_LEN) ? root->in{q_slot}[ulong(row) * ulong(HEAD_DIM) + ulong(d)] : 0.0f;")?;
+    writeln!(out, "        acc_reg[e] = 0.0f;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    float m_i = -3.40282347e+38f;")?;
+    writeln!(out, "    float l_i = 0.0f;")?;
+    if causal {
+        writeln!(out, "    uint kb_limit = min(SEQ_LEN, tg_id.x * 4u + 4u);")?;
+    } else {
+        writeln!(out, "    uint kb_limit = SEQ_LEN;")?;
+    }
+    writeln!(out, "    for (uint kb = 0u; kb < kb_limit; kb += KV_TILE) {{")?;
+    writeln!(out, "        uint tile_len = min(KV_TILE, kb_limit - kb);")?;
+    writeln!(out, "        uint total_tile_elems = tile_len * HEAD_DIM;")?;
+    writeln!(out, "        for (uint idx = tid.x; idx < total_tile_elems; idx += 128u) {{")?;
+    writeln!(out, "            uint tj = idx / HEAD_DIM;")?;
+    writeln!(out, "            uint d = idx - tj * HEAD_DIM;")?;
+    writeln!(out, "            uint k_row = kb + tj;")?;
+    writeln!(out, "            uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
+    writeln!(out, "            smem_k[sidx] = root->in{k_slot}[ulong(k_row) * ulong(HEAD_DIM) + ulong(d)];")?;
+    writeln!(out, "            smem_v[sidx] = root->in{v_slot}[ulong(k_row) * ulong(HEAD_DIM) + ulong(d)];")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "        if (row < SEQ_LEN) {{")?;
+    writeln!(out, "            for (uint tj = 0u; tj < tile_len; ++tj) {{")?;
+    if causal {
+        writeln!(out, "                if (kb + tj > row) {{ break; }}")?;
+    }
+    writeln!(out, "                float partial = 0.0f;")?;
+    writeln!(out, "                for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {{")?;
+    writeln!(out, "                    uint d = lane_id + e * 32u;")?;
+    writeln!(out, "                    uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
+    if contract_fma {
+        writeln!(out, "                    partial = fma(q_reg[e], smem_k[sidx], partial);")?;
+    } else {
+        writeln!(out, "                    partial = partial + (q_reg[e] * smem_k[sidx]);")?;
+    }
+    writeln!(out, "                }}")?;
+    writeln!(out, "                float dot = simd_sum(partial);")?;
+    writeln!(out, "                float score = dot * SCALE;")?;
+    writeln!(out, "                float m_new = fmax(m_i, score);")?;
+    writeln!(out, "                float alpha = (l_i > 0.0f) ? exp(m_i - m_new) : 0.0f;")?;
+    writeln!(out, "                float p = exp(score - m_new);")?;
+    writeln!(out, "                l_i = l_i * alpha + p;")?;
+    writeln!(out, "                for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {{")?;
+    writeln!(out, "                    uint d = lane_id + e * 32u;")?;
+    writeln!(out, "                    uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
+    if contract_fma {
+        writeln!(out, "                    acc_reg[e] = fma(p, smem_v[sidx], acc_reg[e] * alpha);")?;
+    } else {
+        writeln!(out, "                    acc_reg[e] = acc_reg[e] * alpha + p * smem_v[sidx];")?;
+    }
+    writeln!(out, "                }}")?;
+    writeln!(out, "                m_i = m_new;")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    if (row < SEQ_LEN) {{")?;
+    writeln!(out, "        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;")?;
+    writeln!(out, "        for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {{")?;
+    writeln!(out, "            uint d = lane_id + e * 32u;")?;
+    writeln!(out, "            root->out0[ulong(row) * ulong(HEAD_DIM) + ulong(d)] = acc_reg[e] * inv_l;")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    (void)gid; (void)tpg_size;")
 }
 
 fn emit_msl_flash_attention<W: Write>(
@@ -336,35 +1135,41 @@ fn emit_msl_flash_attention<W: Write>(
     contract_fma: bool,
 ) -> fmt::Result {
     let smem_elems = tile_k.saturating_mul(head_dim).max(1);
+    let use_reg_acc = head_dim <= 128;
     writeln!(out, "    // Online-softmax FlashAttention (seq_len={seq_len}, head_dim={head_dim}, causal={causal})")?;
     writeln!(out, "    threadgroup float smem_k[{smem_elems}];")?;
     writeln!(out, "    threadgroup float smem_v[{smem_elems}];")?;
     writeln!(out, "    uint row = gid.x;")?;
+    writeln!(out, "    uint tg_threads = max(tpg_size.x, 1u);")?;
     writeln!(out, "    const uint SEQ_LEN = {seq_len}u;")?;
     writeln!(out, "    const uint HEAD_DIM = {head_dim}u;")?;
     writeln!(out, "    const uint KV_TILE = {tile_k}u;")?;
     writeln!(out, "    const float SCALE = {};", MslF32(scale))?;
-    writeln!(out, "    float m_i = -INFINITY;")?;
+    writeln!(out, "    float m_i = -3.40282347e+38f;")?;
     writeln!(out, "    float l_i = 0.0f;")?;
-    writeln!(out, "    float acc[{head_dim}];")?;
-    writeln!(out, "    for (uint d = 0u; d < HEAD_DIM; ++d) {{ acc[d] = 0.0f; }}")?;
+    if use_reg_acc {
+        writeln!(out, "    float acc[{head_dim}];")?;
+        writeln!(out, "    for (uint d = 0u; d < HEAD_DIM; ++d) {{ acc[d] = 0.0f; }}")?;
+    } else {
+        writeln!(out, "    if (row < SEQ_LEN) {{")?;
+        writeln!(out, "        for (uint d = 0u; d < HEAD_DIM; ++d) {{ root->out0[row * HEAD_DIM + d] = 0.0f; }}")?;
+        writeln!(out, "    }}")?;
+    }
     writeln!(out, "    for (uint kb = 0u; kb < SEQ_LEN; kb += KV_TILE) {{")?;
-    writeln!(out, "        for (uint tj = tid.x; tj < KV_TILE; tj += TILE_M) {{")?;
+    writeln!(out, "        uint tile_len = min(KV_TILE, SEQ_LEN - kb);")?;
+    writeln!(out, "        for (uint tj = tid.x; tj < tile_len; tj += tg_threads) {{")?;
     writeln!(out, "            uint k_row = kb + tj;")?;
-    writeln!(out, "            if (k_row < SEQ_LEN) {{")?;
-    writeln!(out, "                for (uint d = 0u; d < HEAD_DIM; ++d) {{")?;
-    writeln!(out, "                    uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
-    writeln!(out, "                    smem_k[sidx] = root->in{k_slot}[k_row * HEAD_DIM + d];")?;
-    writeln!(out, "                    smem_v[sidx] = root->in{v_slot}[k_row * HEAD_DIM + d];")?;
-    writeln!(out, "                }}")?;
+    writeln!(out, "            for (uint d = 0u; d < HEAD_DIM; ++d) {{")?;
+    writeln!(out, "                uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
+    writeln!(out, "                smem_k[sidx] = root->in{k_slot}[k_row * HEAD_DIM + d];")?;
+    writeln!(out, "                smem_v[sidx] = root->in{v_slot}[k_row * HEAD_DIM + d];")?;
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
     writeln!(out, "        if (row < SEQ_LEN) {{")?;
-    writeln!(out, "            uint tile_len = min(KV_TILE, SEQ_LEN - kb);")?;
     writeln!(out, "            for (uint tj = 0u; tj < tile_len; ++tj) {{")?;
-    writeln!(out, "                uint col = kb + tj;")?;
     if causal {
+        writeln!(out, "                uint col = kb + tj;")?;
         writeln!(out, "                if (col > row) {{ continue; }}")?;
     }
     writeln!(out, "                float dot = 0.0f;")?;
@@ -380,15 +1185,24 @@ fn emit_msl_flash_attention<W: Write>(
     writeln!(out, "                }}")?;
     writeln!(out, "                float score = dot * SCALE;")?;
     writeln!(out, "                float m_new = fmax(m_i, score);")?;
-    writeln!(out, "                float alpha = exp(m_i - m_new);")?;
+    writeln!(out, "                float alpha = (l_i > 0.0f) ? exp(m_i - m_new) : 0.0f;")?;
     writeln!(out, "                float p = exp(score - m_new);")?;
     writeln!(out, "                l_i = l_i * alpha + p;")?;
     writeln!(out, "                for (uint d = 0u; d < HEAD_DIM; ++d) {{")?;
     writeln!(out, "                    uint sidx = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
-    if contract_fma {
-        writeln!(out, "                    acc[d] = fma(p, smem_v[sidx], acc[d] * alpha);")?;
+    if use_reg_acc {
+        if contract_fma {
+            writeln!(out, "                    acc[d] = fma(p, smem_v[sidx], acc[d] * alpha);")?;
+        } else {
+            writeln!(out, "                    acc[d] = acc[d] * alpha + p * smem_v[sidx];")?;
+        }
     } else {
-        writeln!(out, "                    acc[d] = acc[d] * alpha + p * smem_v[sidx];")?;
+        writeln!(out, "                    float prev = root->out0[row * HEAD_DIM + d];")?;
+        if contract_fma {
+            writeln!(out, "                    root->out0[row * HEAD_DIM + d] = fma(p, smem_v[sidx], prev * alpha);")?;
+        } else {
+            writeln!(out, "                    root->out0[row * HEAD_DIM + d] = prev * alpha + p * smem_v[sidx];")?;
+        }
     }
     writeln!(out, "                }}")?;
     writeln!(out, "                m_i = m_new;")?;
@@ -397,12 +1211,16 @@ fn emit_msl_flash_attention<W: Write>(
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < SEQ_LEN) {{")?;
-    writeln!(out, "        float inv_l = 1.0f / l_i;")?;
+    writeln!(out, "        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;")?;
     writeln!(out, "        for (uint d = 0u; d < HEAD_DIM; ++d) {{")?;
-    writeln!(out, "            root->out0[row * HEAD_DIM + d] = acc[d] * inv_l;")?;
+    if use_reg_acc {
+        writeln!(out, "            root->out0[row * HEAD_DIM + d] = acc[d] * inv_l;")?;
+    } else {
+        writeln!(out, "            root->out0[row * HEAD_DIM + d] = root->out0[row * HEAD_DIM + d] * inv_l;")?;
+    }
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
-    writeln!(out, "    (void)tg_id;")
+    writeln!(out, "    (void)tg_id; (void)sg_id; (void)lane_id;")
 }
 
 fn emit_msl_fused_map_reduce<W: Write>(
@@ -425,7 +1243,80 @@ fn emit_msl_fused_map_reduce<W: Write>(
     emit_msl_monoid_update(out, reduce_op, "acc", "mapped")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    root->out0[row] = acc;")?;
-    writeln!(out, "    (void)tg_id; (void)tid;")
+    writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
+}
+
+fn emit_msl_matmul_simdgroup<W: Write>(
+    out: &mut W,
+    lhs_slot: usize,
+    rhs_slot: usize,
+    m: u32,
+    n: u32,
+    k: u32,
+    transpose_rhs: bool,
+) -> fmt::Result {
+    let bk: u32 = if k % 16 == 0 { 16 } else { 8 };
+    let sa: u32 = bk + 4;
+    let sb: u32 = 36;
+    let smem_a_elems: u32 = 32 * sa;
+    let smem_b_elems: u32 = bk * sb;
+    writeln!(
+        out,
+        "    // Hardware simdgroup_float8x8 MatMul (M={m}, N={n}, K={k}, BK={bk}, transpose_rhs={transpose_rhs})"
+    )?;
+    writeln!(out, "    const uint N = {n}u;")?;
+    writeln!(out, "    const uint K = {k}u;")?;
+    writeln!(out, "    const uint BK = {bk}u;")?;
+    writeln!(out, "    const uint SA = {sa}u;")?;
+    writeln!(out, "    const uint SB = {sb}u;")?;
+    writeln!(out, "    threadgroup float smem_a[{smem_a_elems}];")?;
+    writeln!(out, "    threadgroup float smem_b[{smem_b_elems}];")?;
+    writeln!(out, "    uint block_row = tg_id.y * 32u;")?;
+    writeln!(out, "    uint block_col = tg_id.x * 32u;")?;
+    writeln!(out, "    uint sg_row = (sg_id >> 1u) * 16u;")?;
+    writeln!(out, "    uint sg_col = (sg_id & 1u) * 16u;")?;
+    writeln!(out, "    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
+    writeln!(out, "    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
+    writeln!(out, "    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
+    writeln!(out, "    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")?;
+    writeln!(out, "    for (uint kk = 0u; kk < K; kk += BK) {{")?;
+    writeln!(out, "        for (uint idx = tid.x; idx < 32u * BK; idx += 128u) {{")?;
+    writeln!(out, "            uint r = idx / BK;")?;
+    writeln!(out, "            uint c = idx % BK;")?;
+    writeln!(out, "            smem_a[r * SA + c] = root->in{lhs_slot}[ulong(block_row + r) * ulong(K) + ulong(kk + c)];")?;
+    writeln!(out, "        }}")?;
+    if transpose_rhs {
+        writeln!(out, "        for (uint idx = tid.x; idx < 32u * BK; idx += 128u) {{")?;
+        writeln!(out, "            uint c = idx / BK;")?;
+        writeln!(out, "            uint r = idx % BK;")?;
+        writeln!(out, "            smem_b[r * SB + c] = root->in{rhs_slot}[ulong(block_col + c) * ulong(K) + ulong(kk + r)];")?;
+        writeln!(out, "        }}")?;
+    } else {
+        writeln!(out, "        for (uint idx = tid.x; idx < BK * 32u; idx += 128u) {{")?;
+        writeln!(out, "            uint r = idx / 32u;")?;
+        writeln!(out, "            uint c = idx % 32u;")?;
+        writeln!(out, "            smem_b[r * SB + c] = root->in{rhs_slot}[ulong(kk + r) * ulong(N) + ulong(block_col + c)];")?;
+        writeln!(out, "        }}")?;
+    }
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "        for (uint ks = 0u; ks < BK; ks += 8u) {{")?;
+    writeln!(out, "            simdgroup_float8x8 a0, a1, b0, b1;")?;
+    writeln!(out, "            simdgroup_load(a0, smem_a + (sg_row + 0u) * SA + ks, ulong(SA));")?;
+    writeln!(out, "            simdgroup_load(a1, smem_a + (sg_row + 8u) * SA + ks, ulong(SA));")?;
+    writeln!(out, "            simdgroup_load(b0, smem_b + ks * SB + (sg_col + 0u), ulong(SB));")?;
+    writeln!(out, "            simdgroup_load(b1, smem_b + ks * SB + (sg_col + 8u), ulong(SB));")?;
+    writeln!(out, "            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);")?;
+    writeln!(out, "            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);")?;
+    writeln!(out, "            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);")?;
+    writeln!(out, "            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    simdgroup_store(acc00, root->out0 + ulong(block_row + sg_row + 0u) * ulong(N) + ulong(block_col + sg_col + 0u), ulong(N));")?;
+    writeln!(out, "    simdgroup_store(acc01, root->out0 + ulong(block_row + sg_row + 0u) * ulong(N) + ulong(block_col + sg_col + 8u), ulong(N));")?;
+    writeln!(out, "    simdgroup_store(acc10, root->out0 + ulong(block_row + sg_row + 8u) * ulong(N) + ulong(block_col + sg_col + 0u), ulong(N));")?;
+    writeln!(out, "    simdgroup_store(acc11, root->out0 + ulong(block_row + sg_row + 8u) * ulong(N) + ulong(block_col + sg_col + 8u), ulong(N));")?;
+    writeln!(out, "    (void)gid; (void)tpg_size; (void)lane_id;")
 }
 
 fn emit_msl_matmul<W: Write>(
@@ -439,43 +1330,60 @@ fn emit_msl_matmul<W: Write>(
     tile: GpuTileConfig,
     contract_fma: bool,
 ) -> fmt::Result {
-    let smem_a = tile.tile_m.saturating_mul(tile.tile_k).max(1);
-    let smem_b = tile.tile_k.saturating_mul(tile.tile_n).max(1);
+    // Power-of-2 SRAM tile dimensions supporting any 2D threadgroup up to 32x32 (<= 1024 threads)
+    // while keeping total threadgroup SRAM <= 8 KiB (well under Apple Silicon's 32 KiB limit).
+    let mm_tm: u32 = 32;
+    let mm_tn: u32 = 32;
+    let mm_tk: u32 = if tile.tile_k >= 32 { 32 } else { 16 };
+    let smem_a = mm_tm * mm_tk;
+    let smem_b = mm_tk * mm_tn;
     writeln!(out, "    // Tiled MatMul (M={m}, N={n}, K={k}, transpose_rhs={transpose_rhs})")?;
+    writeln!(out, "    const uint MM_TILE_M = {mm_tm}u;")?;
+    writeln!(out, "    const uint MM_TILE_N = {mm_tn}u;")?;
+    writeln!(out, "    const uint MM_TILE_K = {mm_tk}u;")?;
     writeln!(out, "    threadgroup float smem_a[{smem_a}];")?;
     writeln!(out, "    threadgroup float smem_b[{smem_b}];")?;
-    writeln!(out, "    uint row = tg_id.y * TILE_M + tid.y;")?;
-    writeln!(out, "    uint col = tg_id.x * TILE_N + tid.x;")?;
+    writeln!(out, "    uint row = gid.y;")?;
+    writeln!(out, "    uint col = gid.x;")?;
+    writeln!(out, "    uint tpg_x = max(tpg_size.x, 1u);")?;
+    writeln!(out, "    uint tpg_y = max(tpg_size.y, 1u);")?;
     writeln!(out, "    float acc = 0.0f;")?;
-    writeln!(out, "    for (uint kb = 0u; kb < {k}u; kb += TILE_K) {{")?;
-    writeln!(out, "        for (uint tk = tid.x; tk < TILE_K; tk += TILE_N) {{")?;
-    writeln!(out, "            uint a_idx = swizzle_sram_idx(tid.y, tk, TILE_K);")?;
-    writeln!(out, "            smem_a[a_idx] = (row < {m}u && (kb + tk) < {k}u) ? root->in{lhs_slot}[row * {k}u + kb + tk] : 0.0f;")?;
+    writeln!(out, "    for (uint kb = 0u; kb < {k}u; kb += MM_TILE_K) {{")?;
+    writeln!(out, "        if (tid.y < MM_TILE_M) {{")?;
+    writeln!(out, "            for (uint tk = tid.x; tk < MM_TILE_K; tk += tpg_x) {{")?;
+    writeln!(out, "                uint a_idx = swizzle_sram_idx(tid.y, tk, MM_TILE_K);")?;
+    writeln!(out, "                smem_a[a_idx] = (row < {m}u && (kb + tk) < {k}u) ? root->in{lhs_slot}[row * {k}u + kb + tk] : 0.0f;")?;
+    writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
-    writeln!(out, "        for (uint tk = tid.y; tk < TILE_K; tk += TILE_M) {{")?;
-    writeln!(out, "            uint b_idx = swizzle_sram_idx(tk, tid.x, TILE_N);")?;
+    writeln!(out, "        if (tid.x < MM_TILE_N) {{")?;
+    writeln!(out, "            for (uint tk = tid.y; tk < MM_TILE_K; tk += tpg_y) {{")?;
+    writeln!(out, "                uint b_idx = swizzle_sram_idx(tk, tid.x, MM_TILE_N);")?;
     if transpose_rhs {
-        writeln!(out, "            smem_b[b_idx] = (col < {n}u && (kb + tk) < {k}u) ? root->in{rhs_slot}[col * {k}u + kb + tk] : 0.0f;")?;
+        writeln!(out, "                smem_b[b_idx] = (col < {n}u && (kb + tk) < {k}u) ? root->in{rhs_slot}[col * {k}u + kb + tk] : 0.0f;")?;
     } else {
-        writeln!(out, "            smem_b[b_idx] = ((kb + tk) < {k}u && col < {n}u) ? root->in{rhs_slot}[(kb + tk) * {n}u + col] : 0.0f;")?;
+        writeln!(out, "                smem_b[b_idx] = ((kb + tk) < {k}u && col < {n}u) ? root->in{rhs_slot}[(kb + tk) * {n}u + col] : 0.0f;")?;
     }
+    writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
-    writeln!(out, "        for (uint tk = 0u; tk < TILE_K; ++tk) {{")?;
-    writeln!(out, "            float av = smem_a[swizzle_sram_idx(tid.y, tk, TILE_K)];")?;
-    writeln!(out, "            float bv = smem_b[swizzle_sram_idx(tk, tid.x, TILE_N)];")?;
+    writeln!(out, "        uint k_len = min(MM_TILE_K, {k}u - kb);")?;
+    writeln!(out, "        if (tid.y < MM_TILE_M && tid.x < MM_TILE_N) {{")?;
+    writeln!(out, "            for (uint tk = 0u; tk < k_len; ++tk) {{")?;
+    writeln!(out, "                float av = smem_a[swizzle_sram_idx(tid.y, tk, MM_TILE_K)];")?;
+    writeln!(out, "                float bv = smem_b[swizzle_sram_idx(tk, tid.x, MM_TILE_N)];")?;
     if contract_fma {
-        writeln!(out, "            acc = fma(av, bv, acc);")?;
+        writeln!(out, "                acc = fma(av, bv, acc);")?;
     } else {
-        writeln!(out, "            acc = acc + (av * bv);")?;
+        writeln!(out, "                acc = acc + (av * bv);")?;
     }
+    writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < {m}u && col < {n}u) {{")?;
     writeln!(out, "        root->out0[row * {n}u + col] = acc;")?;
     writeln!(out, "    }}")?;
-    writeln!(out, "    (void)gid;")
+    writeln!(out, "    (void)tg_id; (void)sg_id; (void)lane_id;")
 }
 
 fn emit_msl_map<W: Write>(
@@ -500,7 +1408,7 @@ fn emit_msl_map<W: Write>(
         emit_msl_elem_expr(out, kind, "a", "a", "row", "col")?;
     }
     writeln!(out, ";")?;
-    writeln!(out, "    (void)tg_id; (void)tid;")
+    writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
 }
 
 fn emit_msl_softmax<W: Write>(
@@ -511,7 +1419,7 @@ fn emit_msl_softmax<W: Write>(
 ) -> fmt::Result {
     writeln!(out, "    uint row = gid.x;")?;
     writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
-    writeln!(out, "    float row_max = -INFINITY;")?;
+    writeln!(out, "    float row_max = -3.40282347e+38f;")?;
     writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{ row_max = fmax(row_max, root->in{in_slot}[row * {cols}u + c]); }}")?;
     writeln!(out, "    float sum_exp = 0.0f;")?;
     writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{")?;
@@ -519,8 +1427,9 @@ fn emit_msl_softmax<W: Write>(
     writeln!(out, "        root->out0[row * {cols}u + c] = w;")?;
     writeln!(out, "        sum_exp += w;")?;
     writeln!(out, "    }}")?;
-    writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{ root->out0[row * {cols}u + c] /= sum_exp; }}")?;
-    writeln!(out, "    (void)tg_id; (void)tid;")
+    writeln!(out, "    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;")?;
+    writeln!(out, "    for (uint c = 0u; c < {cols}u; ++c) {{ root->out0[row * {cols}u + c] *= inv_sum; }}")?;
+    writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
 }
 
 fn emit_msl_elem_expr<W: Write>(
@@ -604,12 +1513,16 @@ pub fn emit_cir_wgsl<W: Write>(
 
     if tile.has_schedule || matches!(out_node.op, ComputeOp::FusedFlashAttention { .. } | ComputeOp::MatMul { .. }) {
         writeln!(out, "fn swizzle_sram_idx(row: u32, col: u32, row_elems: u32) -> u32 {{")?;
-        writeln!(out, "    let addr: u32 = (row * row_elems + col) * 4u;")?;
-        writeln!(out, "    let mask: u32 = select((1u << SWIZZLE_BITS) - 1u, 0u, SWIZZLE_BITS == 0u);")?;
-        writeln!(out, "    let row_bytes: u32 = row_elems * 4u;")?;
-        writeln!(out, "    let src_bit: u32 = select(7u, 31u - countLeadingZeros(row_bytes), row_bytes > 128u);")?;
-        writeln!(out, "    let swizzled: u32 = addr ^ (((addr >> src_bit) & mask) << SWIZZLE_SHIFT);")?;
-        writeln!(out, "    return swizzled >> 2u;")?;
+        writeln!(out, "    if (SWIZZLE_BITS == 0u || row_elems < 8u || (row_elems & (row_elems - 1u)) != 0u) {{")?;
+        writeln!(out, "        return row * row_elems + col;")?;
+        writeln!(out, "    }}")?;
+        writeln!(out, "    let shift_elems: u32 = 2u;")?;
+        writeln!(out, "    let max_mask: u32 = (row_elems >> shift_elems) - 1u;")?;
+        writeln!(out, "    let clamped_bits: u32 = min(SWIZZLE_BITS, 30u);")?;
+        writeln!(out, "    let req_mask: u32 = (1u << clamped_bits) - 1u;")?;
+        writeln!(out, "    let mask: u32 = min(req_mask, max_mask);")?;
+        writeln!(out, "    let swizzled_col: u32 = (col ^ ((row & mask) << shift_elems)) & (row_elems - 1u);")?;
+        writeln!(out, "    return row * row_elems + swizzled_col;")?;
         writeln!(out, "}}")?;
         writeln!(out)?;
     }
@@ -625,7 +1538,9 @@ pub fn emit_cir_wgsl<W: Write>(
             tile_k: op_tile_k,
             scale_bits,
         } => {
-            let eff_tk = if tile.has_schedule { tile.tile_k.min(seq_len.max(1)) } else { op_tile_k.max(1) };
+            let max_tk_for_sram = (24_576u32 / head_dim.max(1).saturating_mul(8)).max(1);
+            let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
+            let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
             let smem_elems = eff_tk.saturating_mul(head_dim).max(1);
             writeln!(out, "var<workgroup> smem_k: array<f32, {smem_elems}>;")?;
             writeln!(out, "var<workgroup> smem_v: array<f32, {smem_elems}>;")?;
@@ -801,8 +1716,8 @@ fn emit_wgsl_flash_attention<W: Write>(
     writeln!(out, "        if (row < SEQ_LEN) {{")?;
     writeln!(out, "            let tile_len: u32 = min(KV_TILE, SEQ_LEN - kb);")?;
     writeln!(out, "            for (var tj: u32 = 0u; tj < tile_len; tj = tj + 1u) {{")?;
-    writeln!(out, "                let col: u32 = kb + tj;")?;
     if causal {
+        writeln!(out, "                let col: u32 = kb + tj;")?;
         writeln!(out, "                if (col > row) {{ continue; }}")?;
     }
     writeln!(out, "                var dot: f32 = 0.0;")?;
@@ -818,7 +1733,7 @@ fn emit_wgsl_flash_attention<W: Write>(
     writeln!(out, "                }}")?;
     writeln!(out, "                let score: f32 = dot * SCALE;")?;
     writeln!(out, "                let m_new: f32 = max(m_i, score);")?;
-    writeln!(out, "                let alpha: f32 = exp(m_i - m_new);")?;
+    writeln!(out, "                let alpha: f32 = select(0.0, exp(m_i - m_new), l_i > 0.0);")?;
     writeln!(out, "                let p: f32 = exp(score - m_new);")?;
     writeln!(out, "                l_i = l_i * alpha + p;")?;
     writeln!(out, "                for (var d: u32 = 0u; d < HEAD_DIM; d = d + 1u) {{")?;
@@ -835,7 +1750,7 @@ fn emit_wgsl_flash_attention<W: Write>(
     writeln!(out, "        workgroupBarrier();")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < SEQ_LEN) {{")?;
-    writeln!(out, "        let inv_l: f32 = 1.0 / l_i;")?;
+    writeln!(out, "        let inv_l: f32 = select(0.0, 1.0 / l_i, l_i > 0.0);")?;
     writeln!(out, "        for (var d: u32 = 0u; d < HEAD_DIM; d = d + 1u) {{")?;
     writeln!(out, "            out0[row * HEAD_DIM + d] = acc[d] * inv_l;")?;
     writeln!(out, "        }}")?;

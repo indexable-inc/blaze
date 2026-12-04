@@ -283,6 +283,7 @@ blaze-cad-out = { path = "../crates/blaze-cad-out" }
 blaze-cad-picture = { path = "../crates/blaze-cad-picture" }
 blaze-cbor = { path = "../crates/blaze-cbor" }
 blaze-check = { path = "../crates/blaze-check" }
+blaze-cir = { path = "../crates/blaze-cir" }
 blaze-cli-spec = { path = "../crates/blaze-cli-spec" }
 blaze-core = { path = "../crates/blaze-core" }
 blaze-ctx = { path = "../crates/blaze-ctx" }
@@ -302,6 +303,7 @@ blaze-h2 = { path = "../crates/blaze-h2" }
 blaze-hash = { path = "../crates/blaze-hash", features = ["shared"] }
 blaze-hex = { path = "../crates/blaze-hex" }
 blaze-html = { path = "../crates/blaze-html" }
+blaze-hw-probe = { path = "../crates/blaze-hw-probe" }
 blaze-ids = { path = "../crates/blaze-ids" }
 blaze-int = { path = "../crates/blaze-int" }
 blaze-json = { path = "../crates/blaze-json" }
@@ -324,6 +326,7 @@ blaze-sha1 = { path = "../crates/blaze-sha1" }
 blaze-sha256 = { path = "../crates/blaze-sha256" }
 blaze-shell = { path = "../crates/blaze-shell" }
 blaze-shell-config = { path = "../crates/blaze-shell-config" }
+blaze-silicon = { path = "../crates/blaze-silicon" }
 blaze-sim = { path = "../crates/blaze-sim" }
 blaze-site = { path = "../crates/blaze-site" }
 blaze-sniff = { path = "../crates/blaze-sniff" }
