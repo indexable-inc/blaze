@@ -87,7 +87,7 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
 
     /// Appends one expected `(request, answer)` step; records overflow cleanly if full.
     #[inline]
-    pub fn expect_answer(&mut self, request: Req, answer: Ans) {
+    pub fn expect_answer(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, answer: Ans) {
         if self.steps.push(Some(Expect::answer(request, answer))).is_err() {
             self.overflowed = self.overflowed.saturating_add(1);
         }
@@ -95,7 +95,11 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
 
     /// Appends one expected `(request, answer)` step, returning it on overflow.
     #[inline]
-    pub fn try_expect_answer(&mut self, request: Req, answer: Ans) -> Result<(), Expect<Req, Ans>> {
+    pub fn try_expect_answer(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] request: Req,
+        answer: Ans,
+    ) -> Result<(), Expect<Req, Ans>> {
         if self.steps.is_full() {
             return Err(Expect::answer(request, answer));
         }
@@ -106,7 +110,7 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
     /// Appends one expected `(request, Stopped)` cancellation step; records overflow cleanly if
     /// full.
     #[inline]
-    pub fn expect_stop(&mut self, request: Req, stopped: Stopped) {
+    pub fn expect_stop(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, stopped: Stopped) {
         if self.steps.push(Some(Expect::stop(request, stopped))).is_err() {
             self.overflowed = self.overflowed.saturating_add(1);
         }
@@ -115,8 +119,8 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
     /// Appends one expected `(request, Stopped)` cancellation step, returning it on overflow.
     #[inline]
     pub fn try_expect_stop(
-        &mut self,
-        request: Req,
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] request: Req,
         stopped: Stopped,
     ) -> Result<(), Expect<Req, Ans>> {
         if self.steps.is_full() {
@@ -154,6 +158,32 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
             Ok(())
         } else {
             Err(ScriptError::UnconsumedSteps { step: self.cursor, remaining })
+        }
+    }
+
+    /// Consumes a script holding `#[blaze::linear]` requests, draining any unconsumed step
+    /// requests via `consume_req` and returning a linear-free summary status.
+    #[inline]
+    #[blaze::consumes]
+    pub fn finish_with(
+        self,
+        mut consume_req: impl FnMut(Req),
+    ) -> Result<(), ScriptError<()>> {
+        let Self { mut steps, cursor, overflowed } = self;
+        let len = steps.len();
+        while let Some(slot) = steps.pop() {
+            if let Some(expect) = slot {
+                consume_req(expect.request);
+            }
+        }
+        if overflowed != 0 {
+            return Err(ScriptError::CapacityExceeded { cap: N, dropped: overflowed });
+        }
+        let remaining = len.saturating_sub(cursor);
+        if remaining == 0 {
+            Ok(())
+        } else {
+            Err(ScriptError::UnconsumedSteps { step: cursor, remaining })
         }
     }
 }
