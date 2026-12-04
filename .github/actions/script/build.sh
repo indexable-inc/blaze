@@ -62,7 +62,7 @@ total_start=$(date +%s)
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   t0=$(date +%s)
-  if ! run_bounded 600 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p scripts --bin "$name" -o "$fresh/$name"; then
+  if ! run_bounded 1800 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p scripts --bin "$name" -o "$fresh/$name"; then
     die "blaze build $aot_flag -p scripts --bin $name failed"
   fi
   [ -x "$fresh/$name" ] || die "blaze build $aot_flag produced no executable at $fresh/$name"
