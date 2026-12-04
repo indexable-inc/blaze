@@ -7,11 +7,14 @@
 
 use core::fmt::Write as _;
 
-use blaze_hw_probe::{HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, ProbeError};
+use blaze_hw_probe::{
+    DeviceMeta, MatrixUnit, NeuralAccelerator, ProbeError, ProbeKind, ProbeMeasurement,
+    calibrate_profile,
+};
 
 use crate::error::{ERROR_MSG_CAP, ErrorMsg, SiliconError};
 use crate::fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
-use crate::metal::{MetalDeviceInfo, MetalPipelineCacheStats};
+use crate::metal::{MetalDeviceInfo, MetalLanguageVersion, MetalPipelineCacheStats};
 use crate::probe_live::LiveMetalProbeReport;
 
 #[test]
@@ -203,6 +206,15 @@ fn pipeline_cache_stats_fields_and_equality() {
 }
 
 #[test]
+fn metal_language_version_raw_values() {
+    assert_eq!(MetalLanguageVersion::Default.raw_value(), None);
+    assert_eq!(MetalLanguageVersion::V2_4.raw_value(), Some((2 << 16) + 4));
+    assert_eq!(MetalLanguageVersion::V3_2.raw_value(), Some((3 << 16) + 2));
+    assert_eq!(MetalLanguageVersion::V4_0.raw_value(), Some(4 << 16));
+    assert_eq!(MetalLanguageVersion::V4_1.raw_value(), Some((4 << 16) + 1));
+}
+
+#[test]
 fn live_metal_probe_report_includes_matrix_unit_and_peak_matrix_tflops() {
     let device = MetalDeviceInfo {
         name: ErrorMsg::from_str_trunc("Apple M5 Max"),
@@ -212,25 +224,65 @@ fn live_metal_probe_report_includes_matrix_unit_and_peak_matrix_tflops() {
         max_threads_per_threadgroup: 1_024,
     };
     let matrix_unit = MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 36 };
-    let profile = HardwareProfile {
-        levels: [None; MAX_MEM_LEVELS],
-        level_count: 0,
+    let measurements = [
+        ProbeMeasurement {
+            kind: ProbeKind::LaunchOverhead,
+            elapsed_ns: 18_000,
+            bytes_moved: 0,
+            flops_done: 0,
+        },
+        ProbeMeasurement {
+            kind: ProbeKind::LatencyLadder { working_set_bytes: 16 * 1024 * 1024 },
+            elapsed_ns: 110_000,
+            bytes_moved: 8_000,
+            flops_done: 0,
+        },
+        ProbeMeasurement {
+            kind: ProbeKind::BandwidthSweep {
+                working_set_bytes: 16 * 1024 * 1024,
+                stride_bytes: 16,
+            },
+            elapsed_ns: 100_000,
+            bytes_moved: 54_000_000,
+            flops_done: 0,
+        },
+        ProbeMeasurement {
+            kind: ProbeKind::ComputeRoofline { flops_per_elem: 32_768 },
+            elapsed_ns: 1_000_000,
+            bytes_moved: 0,
+            flops_done: 18_000_000_000,
+        },
+    ];
+    let meta = DeviceMeta {
         warp_lanes: 32,
         max_threads_per_group: 1_024,
         max_regs_per_thread: 128,
         has_async_dma: false,
         has_warp_spec: false,
         unified_memory: true,
-        launch_overhead_ns: 18_000,
+        has_explicit_sram: true,
+        sram_word_bytes: 4,
+        coalescing_bytes: 128,
+        main_mem_bytes: Some(96 * 1024 * 1024 * 1024),
         matrix_unit: Some(matrix_unit),
-        scalar_peak_gflops: 18_000,
     };
+    let mut profile =
+        calibrate_profile(&measurements, meta).expect("synthetic M5 Max probe should calibrate");
+    assert_eq!(profile.peak_compute_gflops(), 36_000);
+    profile.set_neural_accelerator(NeuralAccelerator {
+        peak_fp16_tflops: 64,
+        peak_int8_tops: 107,
+        preferred_tile_m: 128,
+        preferred_tile_n: 64,
+    });
     let report = LiveMetalProbeReport {
         device,
         profile,
         peak_bandwidth_gbps: 540.0,
         peak_fp32_tflops: 18.2,
         peak_matrix_tflops: 36.4,
+        peak_na_fp16_tflops: 64.2,
+        peak_na_int8_tops: 107.4,
         dispatch_overhead_ns: 18_000,
         dram_latency_ns: 110.0,
         sram_latency_ns: 2.5,
@@ -238,8 +290,10 @@ fn live_metal_probe_report_includes_matrix_unit_and_peak_matrix_tflops() {
 
     assert_eq!(report.device.name.as_str(), "Apple M5 Max");
     assert_eq!(report.profile.matrix_unit, Some(matrix_unit));
-    assert_eq!(report.profile.peak_compute_gflops(), 36_000);
+    assert!(report.profile.peak_compute_gflops() >= 36_000);
     assert_eq!(report.peak_matrix_tflops.to_bits(), 36.4f64.to_bits());
+    assert_eq!(report.peak_na_fp16_tflops.to_bits(), 64.2f64.to_bits());
+    assert_eq!(report.peak_na_int8_tops.to_bits(), 107.4f64.to_bits());
     assert_eq!(report.peak_fp32_tflops.to_bits(), 18.2f64.to_bits());
     assert_eq!(report.peak_bandwidth_gbps.to_bits(), 540.0f64.to_bits());
     assert_eq!(report.dispatch_overhead_ns, 18_000);

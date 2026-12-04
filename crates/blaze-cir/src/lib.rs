@@ -42,7 +42,10 @@ pub use lower_ane::{
     ANE_IOSURFACE_ROW_ALIGN, AneEmitError, IoSurfaceSpec, NpuIneligibleReason, NpuProof,
     check_npu_eligible, emit_cir_mil, iosurface_nchw64_for,
 };
-pub use lower_gpu::{emit_cir_msl, emit_cir_wgsl, msl_dispatch_grid};
+pub use lower_gpu::{
+    Msl41ElemMode, MslTarget, emit_cir_msl, emit_cir_msl_for_target, emit_cir_wgsl,
+    msl_dispatch_grid, msl_dispatch_grid_for_target,
+};
 pub use lower_lir::{
     LirLowerError, LirLowerResult, lower_graph_to_lir, policy_to_lir_contract_mask,
 };

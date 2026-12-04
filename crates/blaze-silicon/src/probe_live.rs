@@ -1,19 +1,22 @@
 //! Live Apple Silicon Metal GPU microbenchmark suite feeding real measured hardware metrics
 //! into `blaze_hw_probe::calibrate_profile`.
 //!
-//! Runs five live MSL 2.4 kernels directly on the Metal GPU:
+//! Runs six live Metal compute probes directly on the GPU:
 //! 1. Dispatch overhead (median of 64 no-op dispatches).
 //! 2. Streaming `float4` triad memory bandwidth across `64 KiB`, `1 MiB`, `16 MiB`, and `64 MiB`.
 //! 3. Dense 8-way independent FP32 `fma` compute throughput (32,768 FLOPs/thread × 262,144 threads).
 //! 4. Threadgroup SRAM vs cache vs device-memory dependent pointer-chase latency.
 //! 5. Hardware `simdgroup_float8x8` matrix unit throughput (2,097,152 FLOPs/simdgroup × 16,384 simdgroups).
+//! 6. Metal 4.0 Neural Accelerator `mpp::tensor_ops::matmul2d` FP16 (`128×64`) and INT8→INT32
+//!    (`64×64`) peak throughput on `4096×4096×4096` GEMM with L2 2D group swizzle (`group_m = 8`).
 
 use blaze_hw_probe::{
-    DeviceMeta, HardwareProfile, MatrixUnit, ProbeKind, ProbeMeasurement, calibrate_profile,
+    DeviceMeta, HardwareProfile, MatrixUnit, NeuralAccelerator, ProbeKind, ProbeMeasurement,
+    calibrate_profile,
 };
 
 use crate::error::SiliconError;
-use crate::metal::{MetalDevice, MetalDeviceInfo, MetalDispatchTiming};
+use crate::metal::{MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalLanguageVersion};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
@@ -50,6 +53,20 @@ const DRAM_WORKING_SET: usize = 16 * MIB;
 const DRAM_CHASE_STEPS: u64 = 8_192;
 /// 128-byte Apple Silicon cache-line stride in `u32` elements (`128 / 4 = 32`).
 const CACHE_LINE_U32_STRIDE: usize = 32;
+
+/// Metal 4.0 Neural Accelerator (`mpp::tensor_ops::matmul2d`) roofline probe parameters:
+/// `4096×4096×4096` GEMM = `2 * 4096^3 = 137,438,953,472` ops.
+const NA_DIM: usize = 4096;
+const NA_TOTAL_OPS: u64 = 2 * (NA_DIM as u64) * (NA_DIM as u64) * (NA_DIM as u64);
+const NA_FP16_TILE_M: usize = 128;
+const NA_FP16_TILE_N: usize = 64;
+const NA_INT8_TILE_M: usize = 64;
+const NA_INT8_TILE_N: usize = 64;
+const NA_THREADS_PER_TG: usize = 128;
+const NA_WARMUP_RUNS: usize = 4;
+const NA_TIMED_RUNS: usize = 8;
+/// IEEE-754 FP16 `2^-7 = 0.0078125`, so `4096 * (2^-7)^2 = 0.25` stays strictly normal.
+const NA_FP16_INIT_BITS: u16 = 0x2400;
 
 const MSL_NOOP: &str = r#"
 #include <metal_stdlib>
@@ -234,6 +251,139 @@ kernel void bench_simdgroup_mma(
 }
 "#;
 
+const MSL_NA_FP16: &str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct NaFp16Args {
+    device half* a;
+    device half* b;
+    device half* c;
+    uint m;
+    uint n;
+    uint k;
+};
+
+kernel void bench_na_fp16(
+    constant NaFp16Args& args [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tgs [[threadgroups_per_grid]]
+) {
+    constexpr uint GROUP_M = 8u;
+    uint num_n = tgs.x;
+    uint num_m = tgs.y;
+    uint linear = tgid.y * num_n + tgid.x;
+    uint tiles_per_group = GROUP_M * num_n;
+    uint group_id = linear / tiles_per_group;
+    uint first_m = group_id * GROUP_M;
+    uint group_size_m = min(GROUP_M, num_m - first_m);
+    uint in_group = linear - group_id * tiles_per_group;
+    uint tile_m_idx = first_m + (in_group % group_size_m);
+    uint tile_n_idx = in_group / group_size_m;
+
+    int row = int(tile_m_idx * 128u);
+    int col = int(tile_n_idx * 64u);
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        args.a, dextents<int32_t, 2>(int(args.k), int(args.m)));
+    auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        args.b, dextents<int32_t, 2>(int(args.n), int(args.k)));
+    auto tC = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        args.c, dextents<int32_t, 2>(int(args.n), int(args.m)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        128,
+        64,
+        static_cast<int>(dynamic_extent),
+        false,
+        false,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto sA = tA.slice<dynamic_extent, 128>(0, row);
+    auto sB = tB.slice<64, dynamic_extent>(col, 0);
+    auto sC = tC.slice<64, 128>(col, row);
+    op.run(sA, sB, sC);
+}
+"#;
+
+const MSL_NA_INT8: &str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct NaInt8Args {
+    device int8_t* a;
+    device int8_t* b;
+    device int32_t* c;
+    uint m;
+    uint n;
+    uint k;
+};
+
+kernel void bench_na_int8(
+    constant NaInt8Args& args [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tgs [[threadgroups_per_grid]]
+) {
+    constexpr uint GROUP_M = 8u;
+    uint num_n = tgs.x;
+    uint num_m = tgs.y;
+    uint linear = tgid.y * num_n + tgid.x;
+    uint tiles_per_group = GROUP_M * num_n;
+    uint group_id = linear / tiles_per_group;
+    uint first_m = group_id * GROUP_M;
+    uint group_size_m = min(GROUP_M, num_m - first_m);
+    uint in_group = linear - group_id * tiles_per_group;
+    uint tile_m_idx = first_m + (in_group % group_size_m);
+    uint tile_n_idx = in_group / group_size_m;
+
+    int row = int(tile_m_idx * 64u);
+    int col = int(tile_n_idx * 64u);
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        args.a, dextents<int32_t, 2>(int(args.k), int(args.m)));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        args.b, dextents<int32_t, 2>(int(args.n), int(args.k)));
+    auto tC = tensor<device int32_t, dextents<int32_t, 2>, tensor_inline>(
+        args.c, dextents<int32_t, 2>(int(args.n), int(args.m)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        64,
+        64,
+        static_cast<int>(dynamic_extent),
+        false,
+        false,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto sA = tA.slice<dynamic_extent, 64>(0, row);
+    auto sB = tB.slice<64, dynamic_extent>(col, 0);
+    auto sC = tC.slice<64, 64>(col, row);
+    op.run(sA, sB, sC);
+}
+"#;
+
+/// Single-root-pointer (`[[buffer(0)]]`) argument block shared by `bench_na_fp16` and `bench_na_int8`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NaGemmRootArgs {
+    a_ptr: u64,
+    b_ptr: u64,
+    c_ptr: u64,
+    m: u32,
+    n: u32,
+    k: u32,
+    _pad: u32,
+}
+
 /// Measured live Metal GPU capabilities, raw benchmark summary, and calibrated
 /// `blaze-hw-probe` [`HardwareProfile`].
 #[derive(Clone, Copy, Debug)]
@@ -243,6 +393,8 @@ pub struct LiveMetalProbeReport {
     pub peak_bandwidth_gbps: f64,
     pub peak_fp32_tflops: f64,
     pub peak_matrix_tflops: f64,
+    pub peak_na_fp16_tflops: f64,
+    pub peak_na_int8_tops: f64,
     pub dispatch_overhead_ns: u64,
     pub dram_latency_ns: f64,
     pub sram_latency_ns: f64,
@@ -251,6 +403,103 @@ pub struct LiveMetalProbeReport {
 #[inline]
 fn effective_elapsed_ns(timing: MetalDispatchTiming) -> u64 {
     if timing.gpu_elapsed_ns > 0 { timing.gpu_elapsed_ns } else { timing.host_elapsed_ns.max(1) }
+}
+
+#[inline]
+fn round_positive_f64_to_u32(val: f64) -> u32 {
+    if val.is_finite() && val > 0.0 {
+        let rounded = val + 0.5;
+        if rounded >= f64::from(u32::MAX) { u32::MAX } else { rounded as u32 }
+    } else {
+        0
+    }
+}
+
+/// Measures live Metal 4.0 Neural Accelerator peak FP16 (TFLOPS) and INT8→INT32 (TOPS) throughput
+/// using `mpp::tensor_ops::matmul2d` on `4096×4096×4096` GEMM with L2 2D group swizzle.
+pub fn probe_metal4_neural_accel(device: &MetalDevice) -> Result<(f64, f64), SiliconError> {
+    let elem_count = NA_DIM * NA_DIM;
+    let dim_u32 = NA_DIM as u32;
+
+    // 6a. FP16 (`half × half -> half`), 128×64 tile, 4 simdgroups, L2 group_m = 8.
+    let fp16_kernel =
+        device.compile_msl_with_version(MSL_NA_FP16, "bench_na_fp16", MetalLanguageVersion::V4_0)?;
+    let mut fp16_a = device.new_buffer_shared(elem_count * 2)?;
+    let mut fp16_b = device.new_buffer_shared(elem_count * 2)?;
+    let fp16_c = device.new_buffer_shared(elem_count * 2)?;
+    fp16_a.as_mut_slice::<u16>().fill(NA_FP16_INIT_BITS);
+    fp16_b.as_mut_slice::<u16>().fill(NA_FP16_INIT_BITS);
+
+    let mut fp16_root = device.new_buffer_shared(core::mem::size_of::<NaGemmRootArgs>())?;
+    fp16_root.as_mut_slice::<NaGemmRootArgs>()[0] = NaGemmRootArgs {
+        a_ptr: fp16_a.gpu_address(),
+        b_ptr: fp16_b.gpu_address(),
+        c_ptr: fp16_c.gpu_address(),
+        m: dim_u32,
+        n: dim_u32,
+        k: dim_u32,
+        _pad: 0,
+    };
+
+    let fp16_resident = [&fp16_a, &fp16_b, &fp16_c];
+    let fp16_tgs = [NA_DIM / NA_FP16_TILE_N, NA_DIM / NA_FP16_TILE_M, 1];
+    let fp16_tpg = [NA_THREADS_PER_TG, 1, 1];
+    for _ in 0..NA_WARMUP_RUNS {
+        let _ =
+            device.dispatch_root(&fp16_kernel, &fp16_root, &fp16_resident, fp16_tgs, fp16_tpg)?;
+    }
+    let mut fp16_best_ns = u64::MAX;
+    for _ in 0..NA_TIMED_RUNS {
+        let t =
+            device.dispatch_root(&fp16_kernel, &fp16_root, &fp16_resident, fp16_tgs, fp16_tpg)?;
+        fp16_best_ns = fp16_best_ns.min(effective_elapsed_ns(t));
+    }
+    let fp16_best_ns = fp16_best_ns.max(1);
+    let peak_na_fp16_tflops = (NA_TOTAL_OPS as f64) / ((fp16_best_ns as f64) * 1_000.0);
+
+    // Release FP16 buffers before allocating INT8/INT32 buffers to bound peak footprint.
+    drop(fp16_root);
+    drop(fp16_a);
+    drop(fp16_b);
+    drop(fp16_c);
+
+    // 6b. INT8→INT32 (`int8_t × int8_t -> int32_t`), 64×64 tile, 4 simdgroups, L2 group_m = 8.
+    let int8_kernel =
+        device.compile_msl_with_version(MSL_NA_INT8, "bench_na_int8", MetalLanguageVersion::V4_0)?;
+    let mut int8_a = device.new_buffer_shared(elem_count)?;
+    let mut int8_b = device.new_buffer_shared(elem_count)?;
+    let int8_c = device.new_buffer_shared(elem_count * 4)?;
+    int8_a.as_mut_slice::<i8>().fill(1i8);
+    int8_b.as_mut_slice::<i8>().fill(1i8);
+
+    let mut int8_root = device.new_buffer_shared(core::mem::size_of::<NaGemmRootArgs>())?;
+    int8_root.as_mut_slice::<NaGemmRootArgs>()[0] = NaGemmRootArgs {
+        a_ptr: int8_a.gpu_address(),
+        b_ptr: int8_b.gpu_address(),
+        c_ptr: int8_c.gpu_address(),
+        m: dim_u32,
+        n: dim_u32,
+        k: dim_u32,
+        _pad: 0,
+    };
+
+    let int8_resident = [&int8_a, &int8_b, &int8_c];
+    let int8_tgs = [NA_DIM / NA_INT8_TILE_N, NA_DIM / NA_INT8_TILE_M, 1];
+    let int8_tpg = [NA_THREADS_PER_TG, 1, 1];
+    for _ in 0..NA_WARMUP_RUNS {
+        let _ =
+            device.dispatch_root(&int8_kernel, &int8_root, &int8_resident, int8_tgs, int8_tpg)?;
+    }
+    let mut int8_best_ns = u64::MAX;
+    for _ in 0..NA_TIMED_RUNS {
+        let t =
+            device.dispatch_root(&int8_kernel, &int8_root, &int8_resident, int8_tgs, int8_tpg)?;
+        int8_best_ns = int8_best_ns.min(effective_elapsed_ns(t));
+    }
+    let int8_best_ns = int8_best_ns.max(1);
+    let peak_na_int8_tops = (NA_TOTAL_OPS as f64) / ((int8_best_ns as f64) * 1_000.0);
+
+    Ok((peak_na_fp16_tflops, peak_na_int8_tops))
 }
 
 /// Populates a single full-period cyclic permutation over `slot_count` (must be a power of 2)
@@ -265,7 +514,8 @@ fn fill_full_period_cycle(buf: &mut [u32], slot_count: usize, stride_u32: usize)
     }
 }
 
-/// Runs all five live MSL 2.4 microbenchmarks on `device` and calibrates a real
+/// Runs all six live Metal compute microbenchmarks on `device` (five MSL 2.4 probes plus Metal
+/// 4.0 Neural Accelerator FP16 & INT8 `mpp::tensor_ops::matmul2d`) and calibrates a real
 /// [`HardwareProfile`] via `blaze_hw_probe::calibrate_profile`.
 pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, SiliconError> {
     let device_info = device.info();
@@ -512,12 +762,10 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     drop(mat_in);
     drop(mat_out);
 
-    let peak_matrix_tflops_u32 = if peak_matrix_tflops.is_finite() && peak_matrix_tflops > 0.0 {
-        let rounded = peak_matrix_tflops + 0.5;
-        if rounded >= f64::from(u32::MAX) { u32::MAX } else { rounded as u32 }
-    } else {
-        0
-    };
+    let peak_matrix_tflops_u32 = round_positive_f64_to_u32(peak_matrix_tflops);
+
+    // 6. Metal 4.0 Neural Accelerator FP16 (`128×64`) and INT8→INT32 (`64×64`) peak throughput.
+    let (peak_na_fp16_tflops, peak_na_int8_tops) = probe_metal4_neural_accel(device)?;
 
     let max_threads_per_group =
         device_info.max_threads_per_threadgroup.clamp(1, u64::from(u16::MAX)) as u16;
@@ -544,7 +792,13 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         }),
     };
 
-    let profile = calibrate_profile(&measurements[..meas_len], meta)?;
+    let mut profile = calibrate_profile(&measurements[..meas_len], meta)?;
+    profile.set_neural_accelerator(NeuralAccelerator {
+        peak_fp16_tflops: round_positive_f64_to_u32(peak_na_fp16_tflops),
+        peak_int8_tops: round_positive_f64_to_u32(peak_na_int8_tops),
+        preferred_tile_m: 128,
+        preferred_tile_n: 64,
+    });
 
     Ok(LiveMetalProbeReport {
         device: device_info,
@@ -552,6 +806,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         peak_bandwidth_gbps,
         peak_fp32_tflops,
         peak_matrix_tflops,
+        peak_na_fp16_tflops,
+        peak_na_int8_tops,
         dispatch_overhead_ns,
         dram_latency_ns,
         sram_latency_ns,

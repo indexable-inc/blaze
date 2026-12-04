@@ -9,12 +9,13 @@ use blaze_own::{AString, AVec, Alloc};
 
 use crate::{
     ANE_IOSURFACE_ROW_ALIGN, AneEmitError, CirError, ComputeGraph, ComputeNode, ComputeOp,
-    DeviceCostModel, ElemOp, MonoidOp, NpuCostModel, NpuIneligibleReason, NpuProof, NumericPolicy,
-    Placement, PlacementGoal, PtxEmitOptions, PtxTarget, ScalarTy, Shape, check_npu_eligible,
-    choose_placement, choose_placement_3way, compile_end_to_end, emit_cir_mil, emit_cir_msl,
-    emit_cir_ptx, emit_cir_wgsl, eval_f32, iosurface_nchw64_for, lower_graph_to_lir,
-    msl_dispatch_grid, optimize_graph, parse_and_lower_compute, policy_to_lir_contract_mask,
-    synthesize_graph_schedule,
+    DeviceCostModel, ElemOp, MonoidOp, Msl41ElemMode, MslTarget, NpuCostModel,
+    NpuIneligibleReason, NpuProof, NumericPolicy, Placement, PlacementGoal, PtxEmitOptions,
+    PtxTarget, ScalarTy, Shape, check_npu_eligible, choose_placement, choose_placement_3way,
+    compile_end_to_end, emit_cir_mil, emit_cir_msl, emit_cir_msl_for_target, emit_cir_ptx,
+    emit_cir_wgsl, eval_f32, iosurface_nchw64_for, lower_graph_to_lir, msl_dispatch_grid,
+    msl_dispatch_grid_for_target, optimize_graph, parse_and_lower_compute,
+    policy_to_lir_contract_mask, synthesize_graph_schedule,
 };
 
 fn test_alloc() -> Alloc<'static> {
@@ -1180,4 +1181,274 @@ fn ptx_87_emission_hopper_and_blackwell_single_root_pointer() {
     assert!(mr_ptx.contains("add.rn.f32"), "missing reduce add.rn.f32:\n{mr_ptx}");
     assert!(mr_ptx.contains("st.global.f32"), "missing st.global.f32:\n{mr_ptx}");
     assert!(mr_ptx.contains("ret;"), "missing ret;:\n{mr_ptx}");
+}
+
+/// Test 12 (Metal 4.1 Neural Accelerators): verifies `mpp::tensor_ops::matmul2d` + L2-swizzled
+/// GEMM emission across FP32-strict, FP32-relaxed, FP16, BF16->FP32, and INT8->INT32 (including
+/// `transpose_rhs = true`), plus in-register `cooperative_tensor` FlashAttention-3 in FP16 and
+/// FP32 with multi-head batching and exact dispatch grids.
+#[test]
+fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
+    let alloc = test_alloc();
+
+    assert!(NumericPolicy::FLASH_F32.allows_relaxed_matmul());
+    assert!(!NumericPolicy::STRICT.allows_relaxed_matmul());
+
+    // 1. MatMul across all 5 precision modes (1024x1024x1024).
+    let mut mm = ComputeGraph::new(alloc);
+    let a = mm.input(0, Shape::d2(1024, 1024), ScalarTy::F32, NumericPolicy::STRICT);
+    let b = mm.input(1, Shape::d2(1024, 1024), ScalarTy::F32, NumericPolicy::STRICT);
+    let c = mm.matmul(a, b, false, NumericPolicy::STRICT);
+    mm.set_output(c);
+
+    let cases: &[(Msl41ElemMode, &str, &str, &str, bool, [usize; 3])] = &[
+        (Msl41ElemMode::Fp32Strict, "float", "float", "constexpr int BM = 64;", false, [16, 16, 1]),
+        (
+            Msl41ElemMode::Fp32Relaxed,
+            "float",
+            "float",
+            "constexpr int BM = 128;",
+            true,
+            [16, 8, 1],
+        ),
+        (Msl41ElemMode::Fp16, "half", "half", "constexpr int BM = 128;", false, [16, 8, 1]),
+        (
+            Msl41ElemMode::Bf16ToFp32,
+            "bfloat",
+            "float",
+            "constexpr int BM = 128;",
+            false,
+            [16, 8, 1],
+        ),
+        (
+            Msl41ElemMode::Int8ToInt32,
+            "int8_t",
+            "int32_t",
+            "constexpr int BM = 64;",
+            false,
+            [16, 16, 1],
+        ),
+    ];
+
+    for &(mode, in_ty, out_ty, bm_decl, relaxed, expected_tgs) in cases {
+        let mut src = AString::new_in(alloc);
+        emit_cir_msl_for_target(
+            &mm,
+            None,
+            "gemm_na",
+            MslTarget::Msl41NeuralAccelerator,
+            mode,
+            &mut src,
+        )
+        .expect("MSL 4.1 matmul emission must succeed");
+
+        assert!(src.contains("#include <metal_tensor>"), "missing <metal_tensor>:\n{src}");
+        assert!(
+            src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"),
+            "missing MetalPerformancePrimitives header:\n{src}"
+        );
+        assert!(src.contains("using namespace mpp::tensor_ops;"), "missing mpp::tensor_ops:\n{src}");
+        assert!(src.contains("const device GemmNaRoot* root [[buffer(0)]]"), "missing root ptr:\n{src}");
+        let expected_in = match in_ty {
+            "float" => "    device float* in0;",
+            "half" => "    device half* in0;",
+            "bfloat" => "    device bfloat* in0;",
+            "int8_t" => "    device int8_t* in0;",
+            _ => unreachable!(),
+        };
+        let expected_out = match out_ty {
+            "float" => "    device float* out0;",
+            "half" => "    device half* out0;",
+            "int32_t" => "    device int32_t* out0;",
+            _ => unreachable!(),
+        };
+        assert!(src.contains(expected_in), "missing non-const device input ptr ({mode:?}):\n{src}");
+        assert!(src.contains(expected_out), "missing device output ptr ({mode:?}):\n{src}");
+        assert!(src.contains(bm_decl), "wrong BM tile for {mode:?}:\n{src}");
+        assert!(src.contains("constexpr int BN = 64;"), "missing BN=64:\n{src}");
+        assert!(src.contains("constexpr uint SWIZZLE_M = 8u;"), "missing L2 swizzle=8:\n{src}");
+        assert!(src.contains("uint gy = first_m + (in_group % cur_m);"), "missing L2 swizzle gy:\n{src}");
+        assert!(src.contains("uint gx = in_group / cur_m;"), "missing L2 swizzle gx:\n{src}");
+        assert!(src.contains("matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, false,"), "missing matmul2d_descriptor:\n{src}");
+        if relaxed {
+            assert!(src.contains(", false, true, matmul2d_descriptor::mode::multiply);"), "expected relaxed=true:\n{src}");
+        } else {
+            assert!(src.contains(", false, false, matmul2d_descriptor::mode::multiply);"), "expected relaxed=false:\n{src}");
+        }
+        assert!(src.contains("matmul2d<desc, execution_simdgroups<4>> op;"), "missing execution_simdgroups<4>:\n{src}");
+        assert!(src.contains("op.run(mA, mB, mC);"), "missing op.run:\n{src}");
+
+        let (tgs, tpg) = msl_dispatch_grid_for_target(
+            &mm,
+            None,
+            MslTarget::Msl41NeuralAccelerator,
+            mode,
+            1,
+        );
+        assert_eq!(tgs, expected_tgs, "wrong threadgroup grid for {mode:?}");
+        assert_eq!(tpg, [128, 1, 1], "wrong threads_per_threadgroup for {mode:?}");
+    }
+
+    // 1b. Transposed RHS MatMul (`transpose_rhs = true`) with small M=64 clamps BM=64 & slices B transposed.
+    let mut mmt = ComputeGraph::new(alloc);
+    let at = mmt.input(0, Shape::d2(64, 256), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let bt = mmt.input(1, Shape::d2(128, 256), ScalarTy::F16, NumericPolicy::FLASH_F32);
+    let ct = mmt.matmul(at, bt, true, NumericPolicy::FLASH_F32);
+    mmt.set_output(ct);
+
+    let mut mmt_src = AString::new_in(alloc);
+    emit_cir_msl_for_target(
+        &mmt,
+        None,
+        "gemm_t",
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::FromGraph,
+        &mut mmt_src,
+    )
+    .expect("transposed FP16 FromGraph matmul emission");
+    assert!(mmt_src.contains("constexpr int BM = 64;"), "M < 128 must clamp BM=64:\n{mmt_src}");
+    assert!(mmt_src.contains("device half* in0;"), "FromGraph F16 must emit half:\n{mmt_src}");
+    assert!(mmt_src.contains("tB.slice<dynamic_extent, BN>(0, int(gx * uint(BN)))"), "missing transposed B slice:\n{mmt_src}");
+    assert!(mmt_src.contains(", true, false, matmul2d_descriptor::mode::multiply);"), "missing transpose_rhs=true in descriptor:\n{mmt_src}");
+    let (mmt_tgs, mmt_tpg) = msl_dispatch_grid_for_target(
+        &mmt,
+        None,
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::FromGraph,
+        1,
+    );
+    assert_eq!(mmt_tgs, [2, 1, 1]);
+    assert_eq!(mmt_tpg, [128, 1, 1]);
+
+    // 2. FP16 FlashAttention-3 (B=16, S=4096, D=128, causal=true).
+    let mut fa_fp16 = build_attention_graph(
+        4096,
+        128,
+        0.088_388_35,
+        true,
+        NumericPolicy::FLASH_F32,
+        alloc,
+    );
+    assert_eq!(optimize_graph(&mut fa_fp16).flash_attention_fused, 1);
+
+    let mut fa16_src = AString::new_in(alloc);
+    emit_cir_msl_for_target(
+        &fa_fp16,
+        None,
+        "fa3_fp16",
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::Fp16,
+        &mut fa16_src,
+    )
+    .expect("MSL 4.1 FP16 FA3 emission");
+
+    assert!(fa16_src.contains("#include <metal_tensor>"));
+    assert!(fa16_src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"));
+    assert!(fa16_src.contains("device half* in0;"));
+    assert!(fa16_src.contains("device half* out0;"));
+    assert!(fa16_src.contains("constexpr int BQ = 64;"));
+    assert!(fa16_src.contains("constexpr int BK = 128;"));
+    assert!(fa16_src.contains("threadgroup half smem_sp[BQ * BK];"));
+    assert!(fa16_src.contains("threadgroup half4* row_ptr"));
+    assert!(fa16_src.contains("matmul2d_descriptor(BQ, BK, HD, false, true, false, matmul2d_descriptor::mode::multiply)"));
+    assert!(fa16_src.contains("matmul2d_descriptor(BQ, HD, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate)"));
+    assert!(fa16_src.contains("matmul2d<desc_qk, execution_simdgroups<4>> op_qk;"));
+    assert!(fa16_src.contains("matmul2d<desc_pv, execution_simdgroups<4>> op_pv;"));
+    assert!(fa16_src.contains("get_destination_cooperative_tensor<decltype(tS), MVSlice, half>()"));
+    assert!(fa16_src.contains("#pragma clang loop unroll(full)"));
+    assert!(fa16_src.contains("oT.is_valid_element(i)"));
+    assert!(fa16_src.contains("smem_rescale[idx[1]]"));
+    assert!(fa16_src.contains("smem_l[idx[1]]"));
+    assert!(fa16_src.contains("fast::exp2("));
+    assert!(fa16_src.contains("int kb_limit = min(SEQ_LEN, qb + BQ);"));
+    assert!(fa16_src.contains("ulong(tg_id.y) * ulong(SEQ_LEN) * ulong(HD)"));
+    assert!(fa16_src.contains("oT.store(mO);"));
+
+    let (fa16_tgs, fa16_tpg) = msl_dispatch_grid_for_target(
+        &fa_fp16,
+        None,
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::Fp16,
+        16,
+    );
+    assert_eq!(fa16_tgs, [64, 16, 1]);
+    assert_eq!(fa16_tpg, [128, 1, 1]);
+
+    // 3. FP32 FlashAttention-3 (B=16, S=4096, D=64, causal=false).
+    let mut fa_fp32 = build_attention_graph(
+        4096,
+        64,
+        0.125,
+        false,
+        NumericPolicy::FLASH_F32,
+        alloc,
+    );
+    assert_eq!(optimize_graph(&mut fa_fp32).flash_attention_fused, 1);
+
+    let mut fa32_src = AString::new_in(alloc);
+    emit_cir_msl_for_target(
+        &fa_fp32,
+        None,
+        "fa3_fp32",
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::Fp32Strict,
+        &mut fa32_src,
+    )
+    .expect("MSL 4.1 FP32 FA3 emission");
+
+    assert!(fa32_src.contains("device float* in0;"));
+    assert!(fa32_src.contains("device float* out0;"));
+    assert!(fa32_src.contains("constexpr int BQ = 64;"));
+    assert!(fa32_src.contains("constexpr int BK = 64;"));
+    assert!(fa32_src.contains("threadgroup float smem_sp[BQ * BK];"));
+    assert!(fa32_src.contains("get_destination_cooperative_tensor<decltype(tS), MVSlice, float>()"));
+    assert!(fa32_src.contains("oT.is_valid_element(i)"));
+    assert!(fa32_src.contains("smem_rescale[idx[1]]"));
+    assert!(fa32_src.contains("fast::exp2("));
+    assert!(fa32_src.contains("int kb_limit = SEQ_LEN;"));
+    assert!(fa32_src.contains("oT.store(mO);"));
+
+    let (fa32_tgs, fa32_tpg) = msl_dispatch_grid_for_target(
+        &fa_fp32,
+        None,
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::Fp32Strict,
+        16,
+    );
+    assert_eq!(fa32_tgs, [64, 16, 1]);
+    assert_eq!(fa32_tpg, [128, 1, 1]);
+
+    // 4. Small FlashAttention (seq_len=16 < 64) cleanly delegates to MSL 2.4 emitter & grid.
+    let mut fa_small = build_attention_graph(
+        16,
+        32,
+        0.176_776_7,
+        false,
+        NumericPolicy::FLASH_F32,
+        alloc,
+    );
+    assert_eq!(optimize_graph(&mut fa_small).flash_attention_fused, 1);
+
+    let mut small_src = AString::new_in(alloc);
+    emit_cir_msl_for_target(
+        &fa_small,
+        None,
+        "fa_small",
+        MslTarget::Msl41NeuralAccelerator,
+        Msl41ElemMode::Fp16,
+        &mut small_src,
+    )
+    .expect("small FA delegation must succeed");
+    assert!(small_src.contains("#include <metal_simdgroup_matrix>"));
+    assert!(!small_src.contains("#include <metal_tensor>"));
+    assert_eq!(
+        msl_dispatch_grid_for_target(
+            &fa_small,
+            None,
+            MslTarget::Msl41NeuralAccelerator,
+            Msl41ElemMode::Fp16,
+            16,
+        ),
+        msl_dispatch_grid(&fa_small, None)
+    );
 }
