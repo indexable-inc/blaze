@@ -254,6 +254,8 @@ enum X64Loc {
     VecSpill(u32),
     Vec256Spill(u32),
     Vec512Spill(u32),
+    /// A call's two results: spill slots `s` and `s + 1`, member 0 and member 1.
+    PairSpill(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,6 +336,21 @@ fn mem_bytes_of(ty: Ty) -> Option<(u8, bool)> {
 }
 
 #[inline]
+/// The two members of a call's compound result (`rax`/`rdx` for integers and pointers,
+/// `xmm0`/`xmm1` for floats, each class in order), or `None` for any other value.
+fn x64_pair_call(view: &View<'_>, inst: usize) -> Option<[Ty; 2]> {
+    if !matches!(view.op(inst), Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect) {
+        return None;
+    }
+    match view.members(ty_at(view.tys, inst)) {
+        &[a, b] => {
+            let (a, b) = (Ty(a), Ty(b));
+            (is_supported_x64_scalar(a) && is_supported_x64_scalar(b) && a != Ty::NONE && b != Ty::NONE).then_some([a, b])
+        }
+        _ => None,
+    }
+}
+
 fn is_x64_overflow(op: Op) -> bool {
     matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow)
 }
@@ -427,6 +444,10 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<()
         if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !is_supported_x64_scalar(ty) || ty == Ty::NONE {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 return type" });
         }
+        // The function's own two results go out in rax/rdx (`Op::Return`).
+        if inst.is_none() && sig.rets.len() == 2 && is_fp_ty(ty).is_some() {
+            return Err(TierError::Refused { tier: TIER, inst, what: "x86-64 function returning two values with a float among them" });
+        }
     }
     Ok(())
 }
@@ -477,11 +498,12 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             if is_fp_ty(et).is_some() || mem_bytes_of(et).is_none() {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 cmpxchg of other than an integer or pointer" });
             }
+        } else if x64_pair_call(view, inst).is_some() {
         } else if op == Op::Project {
             let at = to_idx(at_u32(view.data, inst));
             let src = to_idx(at_u32(view.extra, at));
             let sop = view.op(src);
-            if !(is_x64_overflow(sop) || sop == Op::Cmpxchg) || at_u32(view.extra, at + 1) > 1 {
+            if !(is_x64_overflow(sop) || sop == Op::Cmpxchg || x64_pair_call(view, src).is_some()) || at_u32(view.extra, at + 1) > 1 {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 project of other than an overflow op's or a cmpxchg's pair" });
             }
         } else if !is_supported_x64_scalar(ty) && vec_ty.is_none() && mask_ty.is_none() {
@@ -1004,6 +1026,21 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         }
     }
 
+    /// Writes `v`, which has no location, into `dst`: a constant, or a stack slot's address (a
+    /// `slot_addr` folded into its memory uses).
+    fn remat_gpr(&self, buf: &mut Vec<u8, Alloc<'a>>, v: u32, dst: XReg) -> Result<(), TierError> {
+        let vi = to_idx(v);
+        if let Some(c) = at_opt(self.const_u64, vi) {
+            x64::mov_imm64(buf, dst, c);
+            return Ok(());
+        }
+        if self.view.op(vi) == Op::SlotAddr {
+            x64::lea_base_disp(buf, true, dst, RSP, at_i32(self.slot_at, to_idx(at_u32(self.view.data, vi))));
+            return Ok(());
+        }
+        Err(TierError::Refused { tier: TIER, inst: Some(v), what: "x86-64 argument with no location that is neither a constant nor a slot address" })
+    }
+
     fn load_xmm(&self, buf: &mut Vec<u8, Alloc<'a>>, v: u32, double: bool, scratch: XReg) -> Result<XReg, TierError> {
         match at_loc(self.loc_of, to_idx(v)) {
             X64Loc::Xmm(r) => Ok(r),
@@ -1158,6 +1195,9 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                     }
                 }
                 X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => xmm_m.push((dst, src)),
+                X64Loc::PairSpill(_) => {
+                    return Err(TierError::Refused { tier: TIER, inst: Some(sv), what: "x86-64 block parameter of a compound type" });
+                }
                 X64Loc::None => {}
             }
         }
@@ -1781,6 +1821,16 @@ pub(crate) fn emit_opt_x64<'a>(
                 || inst_ty == Ty::NONE
                 || !has_flag(inst_flags, inst, X64_HAS_ANY_USE)
             {
+                continue;
+            }
+            // A call's two results: two new slots, busy (the busy list is indexed by slot) until
+            // the pair's last use.
+            if x64_pair_call(&view, inst).is_some() {
+                let end = at_usize(last_use, inst);
+                set_at(loc_of, inst, X64Loc::PairSpill(num_spills));
+                num_spills += 2;
+                spill_busy.push(end);
+                spill_busy.push(end);
                 continue;
             }
             let pp = at_u32(phi_partner, inst);
@@ -3491,7 +3541,7 @@ fn emit_x64_alu_mem_inst<'a>(
                             }
                         }
                         X64Loc::GprSpill(s) => x64::load_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s) + 8),
-                        X64Loc::None => x64::mov_imm64(&mut code, RAX, at_opt(const_u64, to_idx(expected)).unwrap_or(0)),
+                        X64Loc::None => ctx.remat_gpr(&mut code, expected, RAX)?,
                         _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 cmpxchg expected value location" }),
                     }
                     x64::lock_cmpxchg(&mut code, bytes, R11, R10);
@@ -3521,6 +3571,27 @@ fn emit_x64_alu_mem_inst<'a>(
                     let src = to_idx(at_u32(view.extra, at));
                     let want_flag = at_u32(view.extra, at + 1) == 1;
                     let sop = view.op(src);
+                    if let (X64Loc::PairSpill(s), Some(members)) = (at_loc(loc_of, src), x64_pair_call(&view, src)) {
+                        // A call's result member: its slot.
+                        let k = usize::from(want_flag);
+                        let at = spill_off(spill_base, s + u32_of(k));
+                        if let Some(double) = is_fp_ty(members[k]) {
+                            let (vd, sp) = dst_xmm(inst)?;
+                            x64::load_fp_disp(&mut code, double, vd, RSP, at);
+                            if let Some(sl) = sp {
+                                x64::store_fp_disp(&mut code, double, vd, RSP, spill_off(spill_base, sl));
+                            }
+                        } else {
+                            let (rd, sp) = dst_gpr(inst)?;
+                            x64::load_disp(&mut code, 8, rd, RSP, at);
+                            // System V leaves a narrow result's upper bits unspecified.
+                            narrow_x64(&mut code, rd, members[k].bits(64));
+                            if let Some(sl) = sp {
+                                x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, sl));
+                            }
+                        }
+                        return Ok((code, true));
+                    }
                     if sop == Op::Cmpxchg {
                         // Member 0 is the old value (the pair's location); member 1 whether it
                         // was the expected one.
@@ -3625,21 +3696,19 @@ fn emit_x64_alu_mem_inst<'a>(
                     // `memcmp(a, b, len) -> int`. A call position (`x64_bulk_calls`).
                     let at = to_idx(at_u32(view.data, inst));
                     let mut gpr_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::new_in(alloc);
-                    let mut const_writes: Vec<(X64Loc, u64), Alloc<'a>> = Vec::new_in(alloc);
+                    let mut remat: Vec<(XReg, u32), Alloc<'a>> = Vec::new_in(alloc);
                     for (k, reg) in [RDI, RSI, RDX].into_iter().enumerate() {
-                        let v = to_idx(at_u32(view.extra, at + k));
-                        let src = at_loc(loc_of, v);
+                        let v = at_u32(view.extra, at + k);
+                        let src = at_loc(loc_of, to_idx(v));
                         if src == X64Loc::None {
-                            const_writes.push((X64Loc::Gpr(reg), at_opt(const_u64, v).unwrap_or(0)));
+                            remat.push((reg, v));
                         } else {
                             gpr_moves.push((X64Loc::Gpr(reg), src));
                         }
                     }
                     emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
-                    for &(dst, val) in const_writes.iter() {
-                        if let X64Loc::Gpr(r) = dst {
-                            x64::mov_imm64(&mut code, r, val);
-                        }
+                    for &(reg, v) in remat.iter() {
+                        ctx.remat_gpr(&mut code, v, reg)?;
                     }
                     let name = match op {
                         Op::Memcpy => "memcpy",
@@ -3706,23 +3775,11 @@ fn emit_x64_alu_mem_inst<'a>(
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                         }
                         Some(RefKind::Data) => {
-                            let data = *view.datas.get(to_idx(rec.place)).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "missing x64 data entry",
-                            })?;
-                            let align = 8usize.max(1 << data.align.min(12));
-                            out.relro_align = out.relro_align.max(u8_of(data.align.min(12)));
-                            while out.relro.len() % align != 0 {
-                                out.relro.push(0);
-                            }
-                            let off = i64_of(out.relro.len());
-                            let bytes = view.data_bytes_of(blaze_lir::func::DataId(rec.place));
-                            if bytes.is_empty() {
-                                out.relro.extend_from_slice(&[0; 8]);
-                            } else {
-                                out.relro.extend_from_slice(bytes);
-                            }
+                            // The row and every row it points to, with their words and position
+                            // slots (isel.rs `place_data_row`, the one placement of data rows).
+                            let mut rows: Vec<Option<u32>, Alloc<'a>> = Vec::new_in(alloc);
+                            rows.resize(view.datas.len(), None);
+                            let off = i64::from(super::isel::place_data_row(rec.place, &view, names, &mut rows, out, inst, alloc)?);
                             let disp_at = u32_of(x64::lea_rip_rel(&mut code, rd));
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: off - 4 });
                         }
@@ -4030,7 +4087,7 @@ fn emit_x64_alu_mem_inst<'a>(
                                     Ok(scratch)
                                 }
                                 X64Loc::None => {
-                                    x64::mov_imm64(buf, scratch, at_opt(const_u64, to_idx(v)).unwrap_or(0));
+                                    x64::mov_imm64(buf, scratch, at_opt(const_u64, to_idx(v)).ok_or(TierError::Refused { tier: TIER, inst: Some(v), what: "x86-64 operand with no location that is not a constant" })?);
                                     Ok(scratch)
                                 }
                                 _ => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 GPR" }),
@@ -4117,7 +4174,7 @@ fn emit_x64_alu_mem_inst<'a>(
                                 Ok(scratch)
                             }
                             X64Loc::None => {
-                                x64::mov_imm64(buf, scratch, at_opt(const_u64, to_idx(v)).unwrap_or(0));
+                                x64::mov_imm64(buf, scratch, at_opt(const_u64, to_idx(v)).ok_or(TierError::Refused { tier: TIER, inst: Some(v), what: "x86-64 operand with no location that is not a constant" })?);
                                 Ok(scratch)
                             }
                             _ => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 GPR" }),
@@ -4651,6 +4708,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     gpr_moves.clear();
                     xmm_moves.clear();
                     const_writes.clear();
+                    // Arguments with no location (constants, folded slot addresses), written
+                    // after the moves into their registers.
+                    let mut remat: Vec<(XReg, u32), Alloc<'a>> = Vec::new_in(alloc);
                     if !is_direct {
                         let cv = at_u32(view.extra, at);
                         gpr_moves.push((X64Loc::Gpr(R11), at_loc(loc_of, to_idx(cv))));
@@ -4677,7 +4737,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             gk += 1;
                             let src = at_loc(loc_of, avi);
                             if src == X64Loc::None {
-                                const_writes.push((dst, at_opt(const_u64, avi).unwrap_or(0)));
+                                remat.push((reg, av));
                             } else {
                                 gpr_moves.push((dst, src));
                             }
@@ -4685,10 +4745,8 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     }
                     emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);
                     emit_parallel_x64_xmm(&mut code, xmm_moves, spill_base, has_ymm);
-                    for &(dst, val) in const_writes.iter() {
-                        if let X64Loc::Gpr(r) = dst {
-                            x64::mov_imm64(&mut code, r, val);
-                        }
+                    for &(reg, v) in remat.iter() {
+                        ctx.remat_gpr(&mut code, v, reg)?;
                     }
                     if view.sigs.get(sig_id.index()).is_some_and(|s| s.bits & blaze_lir::func::SigRec::VARIADIC != 0) {
                         // System V: `al` is an upper bound of the vector registers used.
@@ -4739,7 +4797,20 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         // covers as "terminate": an ordinary call unwinds on.
                         out.unwind.push(blaze_code::unwind::Row { start: call_start, len: call_len, landing: 0, action: blaze_code::unwind::Action::Continue });
                     }
-                    if loc != X64Loc::None && ty != Ty::NONE {
+                    if let (X64Loc::PairSpill(s), Some(members)) = (loc, x64_pair_call(&view, inst)) {
+                        let (mut gk, mut fk) = (0usize, 0usize);
+                        for (k, m) in members.into_iter().enumerate() {
+                            let at = spill_off(spill_base, s + u32_of(k));
+                            if let Some(double) = is_fp_ty(m) {
+                                // xmm0, then xmm1.
+                                x64::store_fp_disp(&mut code, double, [0, 1][fk], RSP, at);
+                                fk += 1;
+                            } else {
+                                x64::store_disp(&mut code, 8, [RAX, RDX][gk], RSP, at);
+                                gk += 1;
+                            }
+                        }
+                    } else if loc != X64Loc::None && ty != Ty::NONE {
                         if let Some(double) = fp_ty {
                             match loc {
                                 X64Loc::Xmm(d) if d != 0 => x64::movfp_rr(&mut code, double, d, 0),
@@ -4926,28 +4997,41 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let retc = to_idx(at_u32(view.extra, at));
                     if retc == 2 {
                         gpr_moves.clear();
-                        const_writes.clear();
+                        let mut remat: Vec<(XReg, u32), Alloc<'a>> = Vec::new_in(alloc);
                         for ridx in 0..2usize {
                             let rv = at_u32(view.extra, at + 1 + ridx);
                             let rvi = to_idx(rv);
-                            let dst = X64Loc::Gpr(if ridx == 0 { RAX } else { RDX });
+                            let reg = if ridx == 0 { RAX } else { RDX };
                             let src = at_loc(loc_of, rvi);
                             if src == X64Loc::None {
-                                const_writes.push((dst, at_opt(const_u64, rvi).unwrap_or(0)));
+                                remat.push((reg, rv));
                             } else {
-                                gpr_moves.push((dst, src));
+                                gpr_moves.push((X64Loc::Gpr(reg), src));
                             }
                         }
                         emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);
-                        for &(dst, val) in const_writes.iter() {
-                            if let X64Loc::Gpr(r) = dst {
-                                x64::mov_imm64(&mut code, r, val);
-                            }
+                        for &(reg, v) in remat.iter() {
+                            ctx.remat_gpr(&mut code, v, reg)?;
                         }
                     } else if retc == 1 {
                         let rv = at_u32(view.extra, at + 1);
                         let rvi = to_idx(rv);
-                        if let Some(double) = is_fp_ty(ty_at(view.tys, rvi)) {
+                        if let (X64Loc::PairSpill(s), Some(members)) = (at_loc(loc_of, rvi), x64_pair_call(&view, rvi)) {
+                            // A call's two results returned as they came: rax/rdx, xmm0/xmm1.
+                            let (mut gk, mut fk) = (0usize, 0usize);
+                            for (k, m) in members.into_iter().enumerate() {
+                                let from = spill_off(spill_base, s + u32_of(k));
+                                if let Some(double) = is_fp_ty(m) {
+                                    x64::load_fp_disp(&mut code, double, [0, 1][fk], RSP, from);
+                                    fk += 1;
+                                } else {
+                                    x64::load_disp(&mut code, 8, [RAX, RDX][gk], RSP, from);
+                                    gk += 1;
+                                }
+                            }
+                        } else if at_loc(loc_of, rvi) == X64Loc::None && x64_pair_call(&view, rvi).is_some() {
+                            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 return of a call's pair with no location" });
+                        } else if let Some(double) = is_fp_ty(ty_at(view.tys, rvi)) {
                             match at_loc(loc_of, rvi) {
                                 X64Loc::Xmm(s) if s != 0 => x64::movfp_rr(&mut code, double, 0, s),
                                 X64Loc::XmmSpill(s) => x64::load_fp_disp(&mut code, double, 0, RSP, spill_off(spill_base, s)),
@@ -4957,7 +5041,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             match at_loc(loc_of, rvi) {
                                 X64Loc::Gpr(s) if s != RAX => x64::mov_rr(&mut code, true, RAX, s),
                                 X64Loc::GprSpill(s) => x64::load_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s)),
-                                X64Loc::None => x64::mov_imm64(&mut code, RAX, at_opt(const_u64, rvi).unwrap_or(0)),
+                                X64Loc::None => ctx.remat_gpr(&mut code, rv, RAX)?,
                                 _ => {}
                             }
                         }

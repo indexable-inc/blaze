@@ -1968,6 +1968,20 @@ pub fn emit_opt_record_routed<'a>(
     emit_opt_record_planted(func, names, routines, opts, traps, Plant::None, alloc)
 }
 
+/// An x86-64 function's code record: its one selector (opt/x86_64.rs), the record form its
+/// relocations take (`emitted_to_code_record`). Every record path on x86-64 comes here.
+pub(crate) fn emit_x64_record<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32), RecordEmitError> {
+    let emitted = <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), func, names, machine, alloc)
+        .map_err(|error| selector_refused(Selector::X64, Some(func.view()), error))?;
+    emitted_to_code_record(emitted, traps, alloc).map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector: Selector::X64, why }))
+}
+
 /// [`emit_opt_record_routed`] with a test's `plant` ([`Plant`]).
 pub(crate) fn emit_opt_record_planted<'a>(
     func: Verified<'_>,
@@ -1980,10 +1994,7 @@ pub(crate) fn emit_opt_record_planted<'a>(
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     if machine.arch == Arch::X86_64 {
-        let emitted = <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), func, names, machine, alloc)
-            .map_err(|error| selector_refused(Selector::X64, Some(func.view()), error))?;
-        let (record, insts) = emitted_to_code_record(emitted, traps, alloc)
-            .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector: Selector::X64, why }))?;
+        let (record, insts) = emit_x64_record(func, names, machine, traps, alloc)?;
         return Ok(OptRecordMade { record, insts, called: Called::NONE, clobbers: CallClobbers::C_ABI_X64, tier: RecordTier::Opt(SelectorChoice::X64) });
     }
     let isa = Isa { arch: crate::Arch::Arm64, lse: (machine.features & Machine::LSE) != 0, os: match machine.os {

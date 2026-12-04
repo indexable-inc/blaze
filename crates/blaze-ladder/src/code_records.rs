@@ -635,7 +635,10 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
             }
         }
     }
-    Machine { arch: Arch::Arm64, os, features }
+    match isa.arch {
+        Arch::X86_64 => Machine { arch: Arch::X86_64, os, features: 0 },
+        _ => Machine { arch: Arch::Arm64, os, features },
+    }
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features

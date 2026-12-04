@@ -135,9 +135,16 @@ pub(crate) const ROOT_DOMAIN: &str = "blaze-cli warm boot image root 1";
 
 /// Launcher reservation constants matching `blaze-launch-rt/src/run_mode.rs` (`Layout::of`)
 /// and `blaze-launch-rt/src/arch.rs` (`STUB_HEAD`, `STUB`, `THUNK`) and `observe::VENEER`.
+// The launcher's stub and thunk sizes (blaze-launch-rt arch.rs `STUB_HEAD`, `STUB`, `THUNK`).
 const ARCH_STUB_HEAD: usize = 32;
+#[cfg(not(target_arch = "x86_64"))]
 const ARCH_STUB: usize = 8;
+#[cfg(target_arch = "x86_64")]
+const ARCH_STUB: usize = 16;
+#[cfg(not(target_arch = "x86_64"))]
 const ARCH_THUNK: usize = 16;
+#[cfg(target_arch = "x86_64")]
+const ARCH_THUNK: usize = 8;
 const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
 const REACH_BYTES: usize = 2 << 30;
 const HOT_BYTES: usize = 256 << 20;

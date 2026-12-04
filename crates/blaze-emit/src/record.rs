@@ -113,6 +113,16 @@ pub(crate) fn emit_record_sourced<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+    // The Reference tier makes AArch64 code: an x86-64 record is the x86-64 selector's.
+    if isa.arch == blaze_tier::Arch::X86_64 {
+        let os = match isa.os {
+            crate::Os::MacOs => blaze_tier::Os::MacOs,
+            crate::Os::Linux => blaze_tier::Os::Linux,
+        };
+        let machine = blaze_tier::Machine { arch: isa.arch, os, features: 0 };
+        let (record, insts) = crate::opt::emit_x64_record(func, names, machine, traps, alloc)?;
+        return Ok((record, insts, Called::NONE));
+    }
     // Below the entry the pass reads the view; the proof was the entry's to take (D163).
     let func = func.view();
     // The Reference tier takes no vector, `f16` or `f128` arithmetic (INTRINSICS.md 3.2): a

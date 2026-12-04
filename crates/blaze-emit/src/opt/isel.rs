@@ -3815,7 +3815,7 @@ fn emit_routine_call<'a>(
 
 /// Places a `Data` row (and any transitively referenced `Data` rows) into `out.relro`, recording
 /// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position slots!
-fn place_data_row<'a>(
+pub(super) fn place_data_row<'a>(
     root_row: u32,
     view: &View<'_>,
     names: &dyn Names,
