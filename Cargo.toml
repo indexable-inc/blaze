@@ -435,6 +435,7 @@ blaze-file-items = { path = "crates/blaze-file-items" }
 blaze-fixed = { path = "crates/blaze-fixed" }
 blaze-flow = { path = "crates/blaze-flow" }
 blaze-flow-lower = { path = "crates/blaze-flow-lower" }
+blaze-formal = { path = "crates/blaze-formal" }
 blaze-format = { path = "crates/blaze-format" }
 blaze-format-core = { path = "crates/blaze-format-core" }
 blaze-git = { path = "crates/blaze-git" }
