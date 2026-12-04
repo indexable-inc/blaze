@@ -408,13 +408,24 @@ impl<'x, 'm, 'a> OnCStore<'x, 'm, 'a> {
     }
 
     /// Commits any buffered intermediate C records to `store` after post-run sysroot revalidation.
-    fn flush(mut self) -> Result<&'x mut dyn Store<'m>, CliError> {
-        if let Some((_, entries)) = self.pending.take() {
+    fn flush(self) -> Result<&'x mut dyn Store<'m>, CliError> {
+        let OnCStore { store, cx, failed, pending } = self;
+        if let Some(store_err) = failed {
+            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+        }
+        if let Some((_, entries)) = pending {
             for (key, bytes) in entries.iter() {
-                self.store.put(self.cx, Key(*key), bytes.as_slice())?;
+                store.put(cx, Key(*key), bytes.as_slice())?;
             }
         }
-        Ok(self.store)
+        Ok(store)
+    }
+
+    /// Drops buffered C records without flushing and explicitly records any stashed store error.
+    fn discard(self) {
+        if let Some(store_err) = self.failed {
+            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+        }
     }
 
     /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
@@ -685,14 +696,10 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
     let run = match ran_tasks {
-        Ok(run) => {
-            if let Some(store_err) = on.failed.take() {
-                bstd::error::ignored(store_err, Ignore::AfterFirstStore);
-            }
-            run
-        }
+        Ok(run) => run,
         Err(error) => {
-            let words = match on.failed.take() {
+            let OnCStore { failed, .. } = on;
+            let words = match failed {
                 Some(store_err) => {
                     let words = kept(scratch, format_args!("{error}: {store_err}"));
                     bstd::error::ignored(store_err, Ignore::SaidInWords);
@@ -710,6 +717,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     if let Some(pin) = setup.linux_pin.as_ref()
         && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
     {
+        on.discard();
         let text = blaze_text::text_in(scratch, |out| {
             use blaze_text::PutDisplay as _;
             out.put_display(&why)
