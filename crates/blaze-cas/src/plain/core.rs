@@ -6054,10 +6054,11 @@ impl<A: Allocator + Clone> Plain<A> {
     /// durability), and atomically `RenameUnsynced` to `seg-<id>`.
     fn start_materialize(&mut self, seg: Segment, file: FileName, map: usize, why: Why<A>, effects: &mut EffectList) {
         let len = seg.file_len();
-        let Some(mapped) = self.maps.get(map) else {
-            return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" });
+        let mapped_len = match self.maps.get(map) {
+            Some(mapped) => mapped.bytes().len().widen_to::<u64>(),
+            None => return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" }),
         };
-        if mapped.bytes().len().widen_to::<u64>() != len {
+        if mapped_len != len {
             return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose mapping length disagrees with its row" });
         }
         self.put_path.segments_written += 1;
@@ -6079,6 +6080,9 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let coalesce_cap = SMALL_SEGMENT_COALESCE_BYTES.min(self.commit_piece_bytes().widen_to::<u64>());
         if len <= coalesce_cap && self.plant() != Plant::CommitWholeWindow && self.plant() != Plant::SealBeforeBarrier {
+            let Some(mapped) = self.maps.get(map) else {
+                return self.stop(StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" });
+            };
             let cap = len.narrow_or_stop::<usize>();
             let mut whole = effect_bytes!(cap);
             whole.extend_from_slice(mapped.bytes());
