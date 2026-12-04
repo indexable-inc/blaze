@@ -1987,3 +1987,186 @@ fn safe_gpu_cert_is_deterministic_and_policy_sensitive_property() {
     });
     counting.assert_empty();
 }
+
+#[test]
+fn emit_msl_safe_hardware_rt_and_writable_texture_options_zero_leaks() {
+    // 1. Default options remain backwards-compatible (`has_raytracing == false`, `writable_texture_mask == 0`).
+    let default_msl = MslOpts::new("default_cs");
+    assert!(!default_msl.has_raytracing);
+    assert_eq!(default_msl.writable_texture_mask, 0);
+    assert!(!default_msl.is_writable_texture(0));
+
+    // 2. Full `verify_and_harden_gpu_kernel` -> `emit_msl_safe` pipeline with TLAS + read texture +
+    //    writable storage texture (`param 2`) + global output buffer.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(
+        Conv::GpuKernel,
+        Variadic::No,
+        &[
+            Param::of(Ty::TLAS),
+            Param::of(Ty::TEX2D),
+            Param::of(Ty::TEX2D),
+            Param::of(Ty::ptr_in(AddrSpace::Global)),
+        ],
+        &[],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let tlas = b.param(Ty::TLAS);
+    let _in_tex = b.param(Ty::TEX2D);
+    let _out_tex = b.param(Ty::TEX2D);
+    let out_buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let gid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId);
+    let occluded = b.ray_query(Ty::I1, RayQueryKind::Occluded, &[tlas, gid]);
+    let dist = b.ray_query(Ty::F32, RayQueryKind::Trace, &[tlas, gid]);
+    let zero_f = b.fconst(Ty::F32, u128::from(0.0f32.to_bits()));
+    let res = b.select(Flags::NONE, occluded, dist, zero_f);
+    b.store(Flags::NONE, res, out_buf, 0, MemAttrs::default());
+    b.ret(&[]);
+
+    let func = b.finish().expect("build RT + writable texture kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify RT + writable texture kernel");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe RT + writable texture kernel");
+
+        let opts = MslOpts::new("rt_tex_write").with_raytracing(true).with_writable_texture(2);
+        assert!(opts.has_raytracing);
+        assert!(!opts.is_writable_texture(1));
+        assert!(opts.is_writable_texture(2));
+
+        let msl = emit_msl_safe(&safe, opts, &alloc).expect("emit safe RT + writable texture MSL");
+        let src = msl.as_str();
+        assert!(src.contains("#include <metal_raytracing>"), "missing metal_raytracing include:\n{src}");
+        assert!(src.contains("struct RtHit {"), "missing RtHit struct:\n{src}");
+        assert!(src.contains("_gpu_trace_closest("), "missing _gpu_trace_closest intrinsic:\n{src}");
+        assert!(src.contains("_gpu_trace_occluded("), "missing _gpu_trace_occluded intrinsic:\n{src}");
+        assert!(
+            src.contains("instance_acceleration_structure v0 [[buffer(0)]]"),
+            "missing TLAS binding:\n{src}"
+        );
+        assert!(src.contains("texture2d<float> v1 [[texture(0)]]"), "missing sampled texture binding:\n{src}");
+        assert!(
+            src.contains("texture2d<float, access::write> v2 [[texture(1)]]"),
+            "missing writable texture binding:\n{src}"
+        );
+        maybe_metal_syntax_check(src, "safe_rt_and_writable_texture");
+        msl.free(&alloc);
+        safe.free(&alloc);
+    });
+
+    // 3. Explicit `has_raytracing: true` on a non-RT kernel still emits hardware RT preamble + helpers.
+    let mut b2 = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+    let sig2 = b2.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+    b2.set_signature(sig2);
+    let bb = b2.create_block(BlockKind::Normal);
+    b2.begin(bb);
+    let buf = b2.param(Ty::ptr_in(AddrSpace::Global));
+    let one = b2.iconst(Ty::I32, 1);
+    b2.store(Flags::NONE, one, buf, 0, MemAttrs::default());
+    b2.ret(&[]);
+    let func2 = b2.finish().expect("build plain compute kernel");
+    let verified2 = verify_in(func2.view(), TestHeap).expect("verify plain compute kernel");
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let safe2 = verify_and_harden_gpu_kernel(verified2, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe plain compute kernel");
+
+        let msl_default = emit_msl_safe(&safe2, MslOpts::new("plain_no_rt"), &alloc).expect("emit plain MSL");
+        assert!(!msl_default.as_str().contains("#include <metal_raytracing>"));
+        assert!(!msl_default.as_str().contains("struct RtHit"));
+        msl_default.free(&alloc);
+
+        let msl_rt = emit_msl_safe(&safe2, MslOpts::new("plain_with_rt").with_raytracing(true), &alloc)
+            .expect("emit forced-RT MSL");
+        assert!(msl_rt.as_str().contains("#include <metal_raytracing>"), "{}", msl_rt.as_str());
+        assert!(msl_rt.as_str().contains("struct RtHit {"), "{}", msl_rt.as_str());
+        assert!(msl_rt.as_str().contains("_gpu_trace_closest("), "{}", msl_rt.as_str());
+        assert!(msl_rt.as_str().contains("_gpu_trace_occluded("), "{}", msl_rt.as_str());
+        maybe_metal_syntax_check(msl_rt.as_str(), "forced_rt_preamble_on_compute_kernel");
+        msl_rt.free(&alloc);
+        safe2.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn emit_wgsl_safe_writable_texture_and_binding_helpers_zero_leaks() {
+    let default_wgsl = WgslOpts::new("default_wgsl");
+    assert!(!default_wgsl.has_raytracing);
+    assert_eq!(default_wgsl.writable_texture_mask, 0);
+    assert!(!default_wgsl.is_writable_texture(0));
+
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(
+        Conv::GpuKernel,
+        Variadic::No,
+        &[
+            Param::of(Ty::TEX2D),
+            Param::of(Ty::TEX2D),
+            Param::of(Ty::ptr_in(AddrSpace::Global)),
+        ],
+        &[],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let _in_tex = b.param(Ty::TEX2D);
+    let _out_tex = b.param(Ty::TEX2D);
+    let out_buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let gid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId);
+    b.store(Flags::NONE, gid, out_buf, 0, MemAttrs::default());
+    b.ret(&[]);
+
+    let func = b.finish().expect("build WGSL writable texture kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify WGSL writable texture kernel");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe WGSL writable texture kernel");
+
+        let wgsl_opts = WgslOpts::new("tex_write_cs")
+            .with_workgroup_size(8, 8, 1)
+            .with_writable_texture(1);
+        assert!(!wgsl_opts.is_writable_texture(0));
+        assert!(wgsl_opts.is_writable_texture(1));
+
+        let wgsl = emit_wgsl_safe(&safe, wgsl_opts, &alloc).expect("emit safe WGSL writable texture");
+        let src = wgsl.as_str();
+        assert!(src.contains("@group(0) @binding(0) var v0: texture_2d<f32>;"), "missing sampled tex:\n{src}");
+        assert!(
+            src.contains("@group(0) @binding(1) var v1: texture_storage_2d<rgba16float, write>;"),
+            "missing writable rgba16float storage texture:\n{src}"
+        );
+        assert!(
+            src.contains("@group(0) @binding(2) var<storage, read_write> v2: array<u32>;"),
+            "missing storage buffer:\n{src}"
+        );
+        assert!(src.contains("@compute @workgroup_size(8, 8, 1)"), "missing workgroup size:\n{src}");
+        wgsl.free(&alloc);
+
+        // Verify standalone writable texture binding helpers for both MSL and WGSL.
+        let mut msl_decl = blaze_own::UnmanagedString::new();
+        crate::msl::emit_msl_texture2d_write_binding(&mut msl_decl, "out_tex", 3, &alloc);
+        assert_eq!(msl_decl.as_str(), "texture2d<float, access::write> out_tex [[texture(3)]]");
+        msl_decl.free(&alloc);
+
+        let mut wgsl_decl = blaze_own::UnmanagedString::new();
+        crate::wgsl::emit_wgsl_texture2d_write_binding(&mut wgsl_decl, 0, 4, "out_tex", &alloc);
+        assert_eq!(
+            wgsl_decl.as_str(),
+            "@group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;\n"
+        );
+        wgsl_decl.free(&alloc);
+
+        safe.free(&alloc);
+    });
+    counting.assert_empty();
+}

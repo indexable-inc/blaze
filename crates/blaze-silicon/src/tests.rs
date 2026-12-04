@@ -350,7 +350,30 @@ fn window_input_state_defaults() {
     assert_eq!(input.scroll_dy, 0.0);
     assert!(!input.toggle_pause);
     assert!(!input.reset_camera);
+    assert!(!input.toggle_diff_mode);
+    assert!(!input.toggle_denoise);
+    assert!(!input.toggle_hdr_boost);
+    assert!(!input.toggle_optimize);
     assert_eq!(input.requested_spp, 0);
     assert_eq!(input.drawable_width, 0);
     assert_eq!(input.drawable_height, 0);
+}
+
+#[test]
+fn metal_tex_format_raw_pixel_format_values() {
+    assert_eq!(crate::MetalTexFormat::Rgba16Float.raw_pixel_format(), 115);
+    assert_eq!(crate::MetalTexFormat::Rgba32Float.raw_pixel_format(), 125);
+    assert_eq!(crate::MetalTexFormat::R32Float.raw_pixel_format(), 55);
+    assert_eq!(crate::MetalTexFormat::Rg16Float.raw_pixel_format(), 65);
+    assert_eq!(crate::MetalTexFormat::Rgba8Unorm.raw_pixel_format(), 70);
+}
+
+#[test]
+fn window_color_mode_and_frame_ring_len() {
+    assert_eq!(crate::FRAME_RING_LEN, 3);
+    assert_eq!(crate::WindowColorMode::SdrBgra8.raw_pixel_format(), 80);
+    assert_eq!(crate::WindowColorMode::HdrRgba16FloatEdr.raw_pixel_format(), 115);
+    assert_ne!(crate::WindowColorMode::SdrBgra8, crate::WindowColorMode::HdrRgba16FloatEdr);
+    let copied = crate::WindowColorMode::HdrRgba16FloatEdr;
+    assert_eq!(copied, crate::WindowColorMode::HdrRgba16FloatEdr);
 }

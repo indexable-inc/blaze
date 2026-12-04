@@ -154,6 +154,133 @@ impl Slot {
     }
 }
 
+/// Access marker for a read-only uniform/constant buffer (`&T`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UniformAccess;
+
+/// Access marker for a read-only storage buffer (`&[T]`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnly;
+
+/// Access marker for a read-write storage buffer (`&RawOut<T>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadWrite;
+
+/// Access marker for a top-level ray-tracing acceleration structure (`&Tlas`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlasAccess;
+
+/// Access marker for a sampled/readable 2D texture (`&Texture2d`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextureRead;
+
+/// Access marker for a writable 2D storage texture (`&Texture2dWrite`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextureWrite;
+
+/// Access marker for a texture sampler (`&Sampler`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SamplerAccess;
+
+/// A statically typed binding slot carrying the bound resource's element/resource type `T` and its
+/// access mode `A` (e.g. [`UniformAccess`], [`ReadOnly`], [`ReadWrite`], [`TlasAccess`],
+/// [`TextureRead`], [`TextureWrite`], [`SamplerAccess`]).
+///
+/// Generated inside `pub mod typed` for every `#[gpu::kernel]`, `#[gpu::vertex]`, and
+/// `#[gpu::fragment]` entry point so host encoders enforce element types and access modes at
+/// compile time.
+pub struct TypedSlot<T: ?Sized, A> {
+    slot: Slot,
+    _marker: PhantomData<fn() -> (*const T, A)>,
+}
+
+impl<T: ?Sized, A> Copy for TypedSlot<T, A> {}
+
+impl<T: ?Sized, A> Clone for TypedSlot<T, A> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized, A> core::fmt::Debug for TypedSlot<T, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TypedSlot").field("slot", &self.slot).finish()
+    }
+}
+
+impl<T: ?Sized, A> PartialEq for TypedSlot<T, A> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot
+    }
+}
+
+impl<T: ?Sized, A> Eq for TypedSlot<T, A> {}
+
+impl<T: ?Sized, A> TypedSlot<T, A> {
+    /// Wraps a raw [`Slot`] with compile-time element type `T` and access marker `A`.
+    #[inline]
+    pub const fn new(slot: Slot) -> Self {
+        Self { slot, _marker: PhantomData }
+    }
+
+    /// The underlying untyped [`Slot`].
+    #[inline]
+    pub const fn slot(self) -> Slot {
+        self.slot
+    }
+
+    /// The slot index, for an API that takes a `usize` (Metal's `atIndex:`).
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.slot.index()
+    }
+}
+
+/// Maps a GPU resource pointee type (`T: Pod`, `[T]`, [`RawOut<T>`], [`crate::ray::Tlas`],
+/// [`Texture2d`], [`Texture2dWrite`], [`Sampler`]) to its compile-time [`TypedSlot`] element type
+/// and access marker.
+pub trait ResourceParam {
+    type Elem: ?Sized;
+    type Access;
+}
+
+impl<T: Pod> ResourceParam for T {
+    type Elem = T;
+    type Access = UniformAccess;
+}
+
+impl<T: Pod> ResourceParam for [T] {
+    type Elem = [T];
+    type Access = ReadOnly;
+}
+
+impl<T: Pod> ResourceParam for RawOut<T> {
+    type Elem = [T];
+    type Access = ReadWrite;
+}
+
+impl ResourceParam for crate::ray::Tlas {
+    type Elem = crate::ray::Tlas;
+    type Access = TlasAccess;
+}
+
+impl ResourceParam for Texture2d {
+    type Elem = Texture2d;
+    type Access = TextureRead;
+}
+
+impl ResourceParam for Texture2dWrite {
+    type Elem = Texture2dWrite;
+    type Access = TextureWrite;
+}
+
+impl ResourceParam for Sampler {
+    type Elem = Sampler;
+    type Access = SamplerAccess;
+}
+
 /// One parameter: its name in the Rust signature, its kind and its slot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ParamDesc {
@@ -903,6 +1030,18 @@ impl Texture2d {
         // `&'a [Vec4]` of length at least `self.len`, and `offset + count <= self.len`.
         let all = unsafe { core::slice::from_raw_parts(self.ptr, self.len) };
         (w, h, &all[offset..offset + count])
+    }
+
+    /// Loads the unfiltered texel at mip 0 for unsigned pixel coordinate `coord` (returns
+    /// `Vec4::splat(0.0)` out of bounds).
+    /// Lowers to `tex.read(uint2(coord))` in MSL and `textureLoad(tex, coord, 0)` in WGSL.
+    #[inline]
+    pub fn load_texel(&self, coord: UVec2) -> Vec4 {
+        let (w, h, data) = self.mip_slice(0);
+        if coord.x >= w || coord.y >= h {
+            return Vec4::splat(0.0);
+        }
+        data[(coord.y as usize) * (w as usize) + (coord.x as usize)]
     }
 }
 

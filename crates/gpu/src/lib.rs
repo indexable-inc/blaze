@@ -46,6 +46,7 @@ extern crate self as gpu;
 pub mod abi;
 pub mod compute;
 pub mod cpu;
+pub mod diff;
 pub mod emit;
 pub mod emit_abi;
 pub mod entry;
@@ -75,9 +76,11 @@ pub use emit_abi::{
 pub use entry::{
     AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d,
     HostTexture2dWrite, InstanceIndex, Interp, Kind, Linear, MAX_BUFFERS, MAX_SAMPLERS,
-    MAX_TEXTURES, MAX_THREADS, Out, Output, Param, ParamDesc, Pod, Position, RawOut, Sampler, Slot,
-    Stage, Table, Texture2d, Texture2dWrite, Thread, Value, ValueTy, Varying, Varyings,
-    VertexIndex, check, layout, layout_fields, mip_chain_texels, sizes_slot,
+    MAX_TEXTURES, MAX_THREADS, Out, Output, Param, ParamDesc, Pod, Position, RawOut, ReadOnly,
+    ReadWrite, ResourceParam, Sampler, SamplerAccess, Slot, Stage, Table, Texture2d,
+    Texture2dWrite, TextureRead, TextureWrite, Thread, TlasAccess, TypedSlot, UniformAccess, Value,
+    ValueTy, Varying, Varyings, VertexIndex, check, layout, layout_fields, mip_chain_texels,
+    sizes_slot,
 };
 pub use gpu_macros::{Pod, ShaderStruct, Varyings, fragment, helper, kernel, vertex};
 pub use layout::{

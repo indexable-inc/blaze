@@ -27,6 +27,14 @@ const MTL_RESOURCE_USAGE_READ_WRITE: usize = 1 | 2;
 #[cfg(target_os = "macos")]
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 
+/// `MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite` (`0x0001 | 0x0002 = 3`) from `<Metal/MTLTexture.h>`.
+#[cfg(target_os = "macos")]
+const MTL_TEXTURE_USAGE_SHADER_READ_WRITE: usize = 1 | 2;
+
+/// `MTLStorageModePrivate` (`2`) from `<Metal/MTLResource.h>`.
+#[cfg(target_os = "macos")]
+const MTL_STORAGE_MODE_PRIVATE: usize = 2;
+
 /// Static capabilities queried from the live Metal GPU device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalDeviceInfo {
@@ -114,6 +122,35 @@ pub struct MetalDevice {
     queue: Id,
 }
 
+/// Pixel formats for offscreen GPU-private [`MetalTexture2d`] attachments (exact `<Metal/MTLPixelFormat.h>` values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalTexFormat {
+    /// `MTLPixelFormatRGBA16Float` (`115`) — 64-bit linear HDR color / G-buffer / temporal history.
+    Rgba16Float,
+    /// `MTLPixelFormatRGBA32Float` (`125`) — 128-bit full-precision HDR / reservoir accumulation.
+    Rgba32Float,
+    /// `MTLPixelFormatR32Float` (`55`) — 32-bit scalar linear depth / moments / variance.
+    R32Float,
+    /// `MTLPixelFormatRG16Float` (`65`) — 32-bit screen-space motion vectors / octahedral normals.
+    Rg16Float,
+    /// `MTLPixelFormatRGBA8Unorm` (`70`) — 32-bit normalized albedo / material masks.
+    Rgba8Unorm,
+}
+
+impl MetalTexFormat {
+    /// Returns the exact macOS `MTLPixelFormat` (`NSUInteger`) enum value.
+    #[inline]
+    pub const fn raw_pixel_format(self) -> usize {
+        match self {
+            Self::Rgba16Float => 115,
+            Self::Rgba32Float => 125,
+            Self::R32Float => 55,
+            Self::Rg16Float => 65,
+            Self::Rgba8Unorm => 70,
+        }
+    }
+}
+
 /// Owning handle to a `StorageModeShared` Metal buffer with its 64-bit GPU virtual address.
 pub struct MetalBuffer {
     #[cfg(target_os = "macos")]
@@ -123,6 +160,23 @@ pub struct MetalBuffer {
     #[cfg(target_os = "macos")]
     gpu_addr: u64,
     len_bytes: usize,
+}
+
+/// Type-safe owning handle to a `StorageModeShared` Metal buffer storing `len` elements of `T`.
+pub struct MetalBuf<T: Copy> {
+    inner: MetalBuffer,
+    len: usize,
+    _ty: core::marker::PhantomData<T>,
+}
+
+/// Owning handle to a GPU-private (`MTLStorageModePrivate`) offscreen 2D Metal texture usable
+/// for both `shader_read` and `shader_write` across multi-pass compute pipelines with zero host copies.
+pub struct MetalTexture2d {
+    #[cfg(target_os = "macos")]
+    raw: Id,
+    width: u32,
+    height: u32,
+    format: MetalTexFormat,
 }
 
 /// Owning handle to a compiled Metal compute library, entry function, and pipeline state.
@@ -288,6 +342,120 @@ impl MetalDevice {
     pub fn new_buffer_from_bytes(&self, _bytes: &[u8]) -> Result<MetalBuffer, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Metal buffer allocation requires macOS",
+        )))
+    }
+
+    /// Allocates a zero-initialized typed `StorageModeShared` GPU buffer of `len` elements of `T`.
+    pub fn new_typed_buffer<T: Copy>(&self, len: usize) -> Result<MetalBuf<T>, SiliconError> {
+        let elem_size = core::mem::size_of::<T>();
+        if elem_size == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "new_typed_buffer does not support zero-sized types",
+            )));
+        }
+        if len == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "new_typed_buffer requires len > 0",
+            )));
+        }
+        let byte_len = len.checked_mul(elem_size).ok_or_else(|| {
+            SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "new_typed_buffer byte size overflow",
+            ))
+        })?;
+        let inner = self.new_buffer_shared(byte_len)?;
+        let align = core::mem::align_of::<T>();
+        let ptr = inner.contents();
+        if !(ptr as usize).is_multiple_of(align) {
+            return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
+                "Metal buffer pointer {:p} is not aligned to {align}",
+                ptr
+            ))));
+        }
+        Ok(MetalBuf { inner, len, _ty: core::marker::PhantomData })
+    }
+
+    /// Allocates a typed `StorageModeShared` GPU buffer initialized with a copy of `data`.
+    pub fn new_typed_buffer_from_slice<T: Copy>(
+        &self,
+        data: &[T],
+    ) -> Result<MetalBuf<T>, SiliconError> {
+        if data.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "new_typed_buffer_from_slice requires non-empty slice",
+            )));
+        }
+        let mut buf = self.new_typed_buffer::<T>(data.len())?;
+        buf.as_mut_slice().copy_from_slice(data);
+        Ok(buf)
+    }
+
+    /// Allocates a GPU-private (`MTLStorageModePrivate`) 2D offscreen texture with
+    /// `MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite` for zero-copy multi-pass compute
+    /// G-buffers, motion vectors, temporal history ping-pong, and ReSTIR reservoirs.
+    #[cfg(target_os = "macos")]
+    pub fn new_texture_2d(
+        &self,
+        width: u32,
+        height: u32,
+        format: MetalTexFormat,
+    ) -> Result<MetalTexture2d, SiliconError> {
+        if width == 0 || height == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "new_texture_2d requires width > 0 and height > 0",
+            )));
+        }
+        let _pool = AutoreleasePool::new();
+        let desc_cls = cls(c"MTLTextureDescriptor");
+        if desc_cls.is_null() {
+            return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
+                "MTLTextureDescriptor class unavailable",
+            )));
+        }
+        // SAFETY: `+[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:width:height:mipmapped:]`
+        // takes `(MTLPixelFormat, NSUInteger, NSUInteger, BOOL)` and returns an autoreleased descriptor.
+        let desc: Id = unsafe {
+            msg4(
+                desc_cls,
+                sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                format.raw_pixel_format(),
+                width as usize,
+                height as usize,
+                0u8,
+            )
+        };
+        if desc.is_null() {
+            return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
+                "MTLTextureDescriptor returned nil for {width}x{height} format={format:?}"
+            ))));
+        }
+        // SAFETY: `desc` is a valid autoreleased `MTLTextureDescriptor*`; setting `usage` to
+        // `MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite`.
+        unsafe { msg1::<usize, ()>(desc, sel(c"setUsage:"), MTL_TEXTURE_USAGE_SHADER_READ_WRITE) };
+        // SAFETY: `desc` is a valid autoreleased `MTLTextureDescriptor*`; setting `storageMode` to
+        // `MTLStorageModePrivate` so the texture resides purely in GPU-private tile/VRAM memory.
+        unsafe { msg1::<usize, ()>(desc, sel(c"setStorageMode:"), MTL_STORAGE_MODE_PRIVATE) };
+        // SAFETY: `self.device` is a valid `id<MTLDevice>`; `-newTextureWithDescriptor:` returns an
+        // owned (+1) `id<MTLTexture>` or nil.
+        let raw: Id = unsafe { msg1(self.device, sel(c"newTextureWithDescriptor:"), desc) };
+        if raw.is_null() {
+            return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
+                "MTLDevice::newTextureWithDescriptor returned nil for {width}x{height} format={format:?}"
+            ))));
+        }
+        Ok(MetalTexture2d { raw, width, height, format })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn new_texture_2d(
+        &self,
+        _width: u32,
+        _height: u32,
+        _format: MetalTexFormat,
+    ) -> Result<MetalTexture2d, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal texture allocation requires macOS",
         )))
     }
 
@@ -1016,6 +1184,79 @@ impl MetalBuffer {
 impl Drop for MetalBuffer {
     fn drop(&mut self) {
         // SAFETY: `self.raw` is owned (+1) from `-newBufferWithLength:options:` or `-newBufferWithBytes:length:options:`.
+        unsafe { release(self.raw) };
+    }
+}
+
+impl<T: Copy> MetalBuf<T> {
+    /// Views the typed shared buffer contents as an immutable slice of `T`.
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        &self.inner.as_slice::<T>()[..self.len]
+    }
+
+    /// Views the typed shared buffer contents as a mutable slice of `T`.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.inner.as_mut_slice::<T>()[..self.len]
+    }
+
+    /// Number of `T` elements stored in this GPU buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the buffer stores zero elements.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrows the underlying untyped [`MetalBuffer`] for encoder bindings and GPU-address queries.
+    #[inline]
+    pub fn raw_buffer_ref(&self) -> &MetalBuffer {
+        &self.inner
+    }
+
+    /// Returns the 64-bit Apple Silicon GPU virtual address of this buffer.
+    #[inline]
+    pub fn gpu_address(&self) -> u64 {
+        self.inner.gpu_address()
+    }
+}
+
+impl MetalTexture2d {
+    /// Texture width in pixels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Texture height in pixels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Pixel format of this offscreen texture.
+    #[inline]
+    pub fn format(&self) -> MetalTexFormat {
+        self.format
+    }
+
+    /// Returns the raw Objective-C `id<MTLTexture>` handle for internal Metal drivers.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn raw_texture(&self) -> Id {
+        self.raw
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalTexture2d {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is owned (+1) from `-newTextureWithDescriptor:`.
         unsafe { release(self.raw) };
     }
 }

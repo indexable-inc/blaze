@@ -1,32 +1,37 @@
-//! Live 120 Hz ProMotion Hardware Ray-Tracing Window on Apple Silicon — **100% Pure Rust**.
+//! Live 120 Hz ProMotion XDR HDR Hardware Ray-Tracing + Symbolic Differentiation Showcase — **100% Pure Rust**.
 //!
 //! Zero handwritten MSL strings, zero external crates, zero PNG files, zero CPU fallback:
-//! - Every GPU data structure (`RtVertex`, `MeshRange`, `InstanceMeta`, `RtFrameRoot`),
-//!   shading helper (`hash_u32`, `env_sky`, `fresnel_schlick`, `ggx_spec`, `checker_marble`,
-//!   `aces_tonemap`, `to_srgb`), and the `hardware_rt_120hz` compute kernel is written ONCE in
-//!   real, type-checked Rust (`#[derive(gpu::Pod, gpu::ShaderStruct)]`, `#[gpu::helper]`,
-//!   `#[gpu::kernel(threads = (8, 8), ir)]`).
-//! - `gpu::emit::emit_msl` compiles the Rust Shader IR directly into Metal 3.2 MSL using
-//!   `metal::raytracing::intersector<triangle_data, instancing>` and `texture2d<float, access::write>`,
-//!   while binding slots (`hardware_rt_120hz::ROOT`, `SCENE`, `VERTICES`, `OUT_TEX`, ...) are
-//!   verified at compile time by the Rust compiler.
-//! - Real Apple Silicon hardware ray-tracing cores (`MTLAccelerationStructure` BLAS + per-frame
-//!   animated GPU TLAS rebuild in the same command buffer) render 6-bounce physically-based
-//!   reflections, Snell's-law refraction + Beer-Lambert glass/diamond absorption, hardware-RT
-//!   soft shadows, and ACES Filmic tone mapping directly into a triple-buffered 120 Hz ProMotion
-//!   `NSWindow` + `CAMetalLayer`.
+//! - Every GPU struct (`RtVertex`, `MeshRange`, `InstanceMeta`, `PointLight`, `RtFrameRoot`),
+//!   shading helper, and all three pipelined compute kernels (`rt_trace_restir_pass`,
+//!   `svgf_denoise_pass`, `xdr_present_pass`) are written ONCE in real, type-checked Rust
+//!   (`#[derive(gpu::Pod, gpu::ShaderStruct)]`, `#[gpu::helper]`, `#[gpu::kernel(threads = (8, 8), ir)]`).
+//! - `gpu::emit::emit_msl` compiles the Rust Shader IR directly to Metal 3.2 MSL, and
+//!   `gpu::diff::emit_msl_symbolic_grad` synthesizes exact GPU symbolic derivative functions
+//!   (`d_fresnel_scalar_d_cos_t`, `d_ggx_ndf_d_rough`, `grad_torus_field_sdf_p`) automatically.
+//! - Compacted hardware BLASes (`build_compacted_triangle_blas`), 16-byte octahedral-normal vertices,
+//!   64-byte quaternion-rotated instances, triple-buffered zero-bubble per-frame rings, ReSTIR-style
+//!   Weighted Reservoir Sampling over 16 dynamic orbiting area lights, Cauchy RGB diamond dispersion,
+//!   À-Trous + temporal SVGF denoising, and Extended Linear Display P3 XDR HDR presentation.
 //!
 //! Controls:
 //! - Drag mouse: orbit camera
 //! - Scroll wheel / trackpad: zoom in/out
 //! - `Space`: pause / resume animation
 //! - `R`: reset camera
+//! - `D`: toggle live GPU symbolic-derivative heatmap + analytic SDF gradient field
+//! - `V`: toggle SVGF spatiotemporal denoiser (instant A/B comparison)
+//! - `H`: toggle XDR EDR HDR headroom vs SDR tone mapping
+//! - `O`: toggle live 120 Hz inverse-rendering gradient descent on hero gold torus roughness
 //! - `1` / `2` / `4`: switch samples-per-pixel live (1, 2, or 4 SPP)
 //! - `Esc` / `Q` or close button: quit
 
-use blaze_silicon::metal::{MetalDevice, MetalLanguageVersion};
-use blaze_silicon::{LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MtlInstanceDescriptor};
+use blaze_silicon::{
+    FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf,
+    MetalBuffer, MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
+    MtlInstanceDescriptor, RtComputePass,
+};
 use core::f32::consts::{PI, TAU};
+use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
 use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
 use gpu::prelude::*;
 use std::env;
@@ -34,16 +39,16 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 // =============================================================================
-// 1. Shared Rust <-> GPU Shader Structs (100% 16-byte aligned, zero padding)
+// 1. Bandwidth-Optimal GPU Shader Structs (100% 16-byte aligned, zero padding)
 // =============================================================================
 
-/// Smooth triangle vertex shared byte-for-byte between Rust host, hardware BLAS, and GPU kernel.
-/// `build_triangle_blas` reads `pos.xyz` as `MTLAttributeFormatFloat3` with `vertex_stride = 32`.
+/// 16-byte triangle vertex (2× smaller L2 footprint than 32-byte `pos + normal`):
+/// `pos_oct.xyz` = 3D position read directly by `build_compacted_triangle_blas` (`vertex_stride = 16`);
+/// `pos_oct.w` = `asfloat(oct_encode(n))`, unpacked on GPU via `oct_decode` (`asuint`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, gpu::Pod, gpu::ShaderStruct)]
 pub struct RtVertex {
-    pub pos: Vec4,
-    pub normal: Vec4,
+    pub pos_oct: Vec4,
 }
 
 /// Per-BLAS vertex/index offsets inside the unified scene geometry buffers.
@@ -54,23 +59,31 @@ pub struct MeshRange {
     pub offsets: UVec4,
 }
 
-/// Per-instance orientation (upper 3×3 rotation columns) & PBR material properties.
+/// 64-byte per-instance orientation (unit quaternion) & PBR material descriptor.
 /// `flags = (mesh_id, mat_kind, 0, 0)` where `mat_kind`:
 /// `0 = satin dielectric`, `1 = brushed/mirror metal`, `2 = refractive glass/diamond`,
 /// `3 = emissive area light`, `4 = checkered marble + gold inlay floor`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, gpu::Pod, gpu::ShaderStruct)]
 pub struct InstanceMeta {
-    pub rot_col0: Vec4,
-    pub rot_col1: Vec4,
-    pub rot_col2: Vec4,
+    pub quat: Vec4,
     pub albedo_rough: Vec4,
     pub emissive_ior: Vec4,
     pub flags: UVec4,
 }
 
-/// Per-frame uniform camera, dynamic area lights, and viewport parameters.
-/// `cam_pos.w = time_secs`, `dims = (width, height, frame_idx, spp)`.
+/// Dynamic orbiting emissive area light sampled via ReSTIR Weighted Reservoir Sampling (RIS).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, gpu::Pod, gpu::ShaderStruct)]
+pub struct PointLight {
+    pub pos_radius: Vec4,
+    pub color_intensity: Vec4,
+}
+
+/// Per-frame uniform camera basis, viewport, mode toggles, and tuning parameters.
+/// - `dims = (width, height, frame_idx, spp)`
+/// - `flags = (diff_mode, denoise_on, hdr_mode, opt_active)`
+/// - `tuning = (time_secs, edr_headroom, hero_roughness, camera_moved_0_or_1)`
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, gpu::Pod, gpu::ShaderStruct)]
 pub struct RtFrameRoot {
@@ -78,20 +91,22 @@ pub struct RtFrameRoot {
     pub cam_right: Vec4,
     pub cam_up: Vec4,
     pub cam_fwd: Vec4,
-    pub light0_pos: Vec4,
-    pub light1_pos: Vec4,
     pub dims: UVec4,
+    pub flags: UVec4,
+    pub tuning: Vec4,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<RtVertex>() == 32);
+    assert!(core::mem::size_of::<RtVertex>() == 16);
     assert!(core::mem::size_of::<MeshRange>() == 16);
-    assert!(core::mem::size_of::<InstanceMeta>() == 96);
+    assert!(core::mem::size_of::<InstanceMeta>() == 64);
+    assert!(core::mem::size_of::<PointLight>() == 32);
     assert!(core::mem::size_of::<RtFrameRoot>() == 112);
+    assert!(FRAME_RING_LEN == 3);
 };
 
 // =============================================================================
-// 2. Pure-Rust GPU Helper Functions (compiled directly to Metal 3.2 via #[gpu::helper])
+// 2. Pure-Rust GPU Helpers + Symbolic-Differentiation Physics Primitives
 // =============================================================================
 
 #[gpu::helper]
@@ -110,6 +125,105 @@ pub fn rand01(seed: u32) -> f32 {
     to_f32(hash_u32(seed) & 0x00FF_FFFFu32) * (1.0 / 16777216.0)
 }
 
+/// Spatiotemporal R2 quasi-random blue-noise pixel jitter using the plastic constant $\phi_2$.
+#[gpu::helper]
+pub fn r2_jitter(px: u32, py: u32, idx: u32) -> Vec2 {
+    let sp_seed: u32 = (px * 1973u32) ^ (py * 9277u32) ^ 0x68bc21ebu32;
+    let b0: f32 = rand01(sp_seed);
+    let b1: f32 = rand01(sp_seed + 17u32);
+    let fi: f32 = to_f32(idx & 1023u32) + 0.5;
+    let jx: f32 = fract(b0 + fi * 0.75487767);
+    let jy: f32 = fract(b1 + fi * 0.56984029);
+    vec2(jx, jy)
+}
+
+/// Unpacks a 32-bit octahedral-encoded unit normal stored in `RtVertex::pos_oct.w` using `asuint`.
+#[gpu::helper]
+pub fn oct_decode(packed_f: f32) -> Vec3 {
+    let bits: u32 = asuint(packed_f);
+    let qx: u32 = bits & 0xFFFFu32;
+    let qy: u32 = (bits >> 16u32) & 0xFFFFu32;
+    let ex: f32 = (to_f32(qx) - 16384.0) * (1.0 / 16000.0);
+    let ey: f32 = (to_f32(qy) - 16384.0) * (1.0 / 16000.0);
+    let ez: f32 = 1.0 - abs(ex) - abs(ey);
+    let mut rx: f32 = ex;
+    let mut ry: f32 = ey;
+    if ez < 0.0 {
+        let sx: f32 = if ex >= 0.0 { 1.0 } else { -1.0 };
+        let sy: f32 = if ey >= 0.0 { 1.0 } else { -1.0 };
+        rx = (1.0 - abs(ey)) * sx;
+        ry = (1.0 - abs(ex)) * sy;
+    }
+    normalize(vec3(rx, ry, ez))
+}
+
+/// Octahedral normal encoder to `[-1, 1]^2` for full-precision `Rgba16Float` G-buffer storage.
+#[gpu::helper]
+pub fn oct_encode_vec2(n: Vec3) -> Vec2 {
+    let l1: f32 = abs(n.x) + abs(n.y) + abs(n.z);
+    let inv: f32 = 1.0 / l1.max(0.00001);
+    let ox: f32 = n.x * inv;
+    let oy: f32 = n.y * inv;
+    let mut rx: f32 = ox;
+    let mut ry: f32 = oy;
+    if n.z < 0.0 {
+        let sx: f32 = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy: f32 = if oy >= 0.0 { 1.0 } else { -1.0 };
+        rx = (1.0 - abs(oy)) * sx;
+        ry = (1.0 - abs(ox)) * sy;
+    }
+    vec2(rx, ry)
+}
+
+/// Octahedral normal decoder from `[-1, 1]^2` G-buffer channels.
+#[gpu::helper]
+pub fn oct_decode_vec2(e: Vec2) -> Vec3 {
+    let ez: f32 = 1.0 - abs(e.x) - abs(e.y);
+    let mut rx: f32 = e.x;
+    let mut ry: f32 = e.y;
+    if ez < 0.0 {
+        let sx: f32 = if e.x >= 0.0 { 1.0 } else { -1.0 };
+        let sy: f32 = if e.y >= 0.0 { 1.0 } else { -1.0 };
+        rx = (1.0 - abs(e.y)) * sx;
+        ry = (1.0 - abs(e.x)) * sy;
+    }
+    normalize(vec3(rx, ry, ez))
+}
+
+/// Rotates 3D vector `v` by unit quaternion `q = (qx, qy, qz, qw)`.
+#[gpu::helper]
+pub fn quat_rotate(q: Vec4, v: Vec3) -> Vec3 {
+    let qv: Vec3 = q.xyz();
+    let t: Vec3 = cross(qv, v) * 2.0;
+    v + t * q.w + cross(qv, t)
+}
+
+/// Differentiable Schlick Fresnel scalar reflectance (differentiated on GPU w.r.t. `cos_t`).
+#[gpu::helper]
+pub fn fresnel_scalar(cos_t: f32, f0: f32) -> f32 {
+    let m: f32 = (1.0 - cos_t).clamp(0.0, 1.0);
+    let m2: f32 = m * m;
+    let m5: f32 = m2 * m2 * m;
+    f0 + (1.0 - f0) * m5
+}
+
+/// Differentiable GGX microfacet NDF $D(\mathbf{n}\cdot\mathbf{h}, \alpha)$ (differentiated w.r.t. `rough`).
+#[gpu::helper]
+pub fn ggx_ndf(ndh: f32, rough: f32) -> f32 {
+    let r: f32 = rough.max(0.045);
+    let a: f32 = r * r;
+    let a2: f32 = a * a;
+    let denom: f32 = ndh * ndh * (a2 - 1.0) + 1.0;
+    a2 / (3.14159265 * denom * denom + 0.0001)
+}
+
+/// Analytic 3D torus signed distance field (differentiated on GPU w.r.t. `p` for exact $\nabla f(p)$).
+#[gpu::helper]
+pub fn torus_field_sdf(p: Vec3) -> f32 {
+    let q: Vec2 = vec2(length(vec2(p.x, p.z)) - 1.65, p.y - 0.15);
+    length(q) - 0.38
+}
+
 #[gpu::helper]
 pub fn fresnel_schlick(cos_t: f32, f0: Vec3) -> Vec3 {
     let m: f32 = (1.0 - cos_t).clamp(0.0, 1.0);
@@ -126,10 +240,7 @@ pub fn ggx_spec(n: Vec3, v: Vec3, l: Vec3, rough: f32, f0: Vec3) -> Vec3 {
     let ndl: f32 = dot(n, l).max(0.0);
     let vdh: f32 = dot(v, h).max(0.0);
     let r: f32 = rough.max(0.045);
-    let a: f32 = r * r;
-    let a2: f32 = a * a;
-    let denom: f32 = ndh * ndh * (a2 - 1.0) + 1.0;
-    let d: f32 = a2 / (3.14159265 * denom * denom + 0.0001);
+    let d: f32 = ggx_ndf(ndh, r);
     let k: f32 = (r + 1.0) * (r + 1.0) * 0.125;
     let g: f32 = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
     let f: Vec3 = fresnel_schlick(vdh, f0);
@@ -137,21 +248,90 @@ pub fn ggx_spec(n: Vec3, v: Vec3, l: Vec3, rough: f32, f0: Vec3) -> Vec3 {
 }
 
 #[gpu::helper]
+pub fn luma_hdr(c: Vec3) -> f32 {
+    dot(c, vec3(0.2126, 0.7152, 0.0722))
+}
+
+/// Evaluates unshadowed direct lighting contribution from one area light sample (`<= 7` params).
+#[gpu::helper]
+pub fn eval_direct_light(
+    n: Vec3,
+    view_d: Vec3,
+    l_dir: Vec3,
+    dist: f32,
+    albedo_rough: Vec4,
+    f0_diff: Vec4,
+    col_int: Vec4,
+) -> Vec3 {
+    let ndl: f32 = dot(n, l_dir).max(0.0);
+    if ndl <= 0.0 {
+        return Vec3::splat(0.0);
+    }
+    let att: f32 = col_int.w / (dist * dist + 0.42);
+    let spec: Vec3 = ggx_spec(n, view_d, l_dir, albedo_rough.w, f0_diff.xyz());
+    let diff: Vec3 = albedo_rough.xyz() * (f0_diff.w * (1.0 / 3.14159265));
+    col_int.xyz() * (diff + spec) * (ndl * att)
+}
+
+/// Scalar target PDF $\hat{p}(x)$ for ReSTIR Weighted Reservoir Sampling over 16 area lights.
+#[gpu::helper]
+pub fn light_target_pdf(
+    p: Vec3,
+    n: Vec3,
+    view_d: Vec3,
+    albedo_rough: Vec4,
+    f0_diff: Vec4,
+    lt: PointLight,
+) -> f32 {
+    let to_l: Vec3 = lt.pos_radius.xyz() - p;
+    let dist: f32 = length(to_l).max(0.05);
+    let l_dir: Vec3 = to_l / dist;
+    let contrib: Vec3 =
+        eval_direct_light(n, view_d, l_dir, dist, albedo_rough, f0_diff, lt.color_intensity);
+    luma_hdr(contrib)
+}
+
+/// Visualizes live GPU-synthesized symbolic derivatives (`D` key mode):
+/// - warm gold/magenta = $|\partial D_{\text{GGX}} / \partial \text{roughness}|$
+/// - electric cyan = $|\partial F / \partial \cos\theta|$
+/// - floor field = normalized analytic $\nabla \text{torus\_field\_sdf}(p)$ contour bands.
+#[gpu::helper]
+pub fn diff_vis_color(
+    df_dcost: f32,
+    dd_drough: f32,
+    sdf_grad: Vec3,
+    sdf_val: f32,
+    mat_kind: u32,
+) -> Vec3 {
+    let ggx_mag: f32 = (abs(dd_drough) * 0.18).clamp(0.0, 2.2);
+    let fres_mag: f32 = (abs(df_dcost) * 0.65).clamp(0.0, 2.0);
+    let mut glow: Vec3 =
+        vec3(1.15, 0.35, 0.85) * ggx_mag + vec3(0.08, 0.92, 1.35) * fres_mag;
+    if mat_kind == 4u32 {
+        let g_dir: Vec3 = normalize(sdf_grad) * 0.5 + Vec3::splat(0.5);
+        let ring: f32 = exp(-abs(fract(sdf_val * 2.2) - 0.5) * 16.0);
+        let core: f32 = exp(-abs(sdf_val) * 3.5);
+        glow += g_dir * (ring * 0.75 + core * 1.65);
+    }
+    glow
+}
+
+#[gpu::helper]
 pub fn env_sky(d: Vec3) -> Vec3 {
     let t: f32 = (d.y * 0.5 + 0.5).clamp(0.0, 1.0);
-    let zenith: Vec3 = vec3(0.025, 0.045, 0.11);
-    let horizon: Vec3 = vec3(0.14, 0.19, 0.30);
-    let ground: Vec3 = vec3(0.03, 0.035, 0.05);
+    let zenith: Vec3 = vec3(0.022, 0.042, 0.105);
+    let horizon: Vec3 = vec3(0.13, 0.18, 0.29);
+    let ground: Vec3 = vec3(0.028, 0.033, 0.048);
     let mut sky: Vec3 = mix(horizon, zenith, pow(t, 0.65));
     if d.y < 0.0 {
         sky = mix(horizon * 0.65, ground, (-d.y).clamp(0.0, 1.0));
     }
     let key_dir: Vec3 = normalize(vec3(0.52, 0.68, 0.45));
     let key_d: f32 = dot(d, key_dir).max(0.0);
-    sky += vec3(1.0, 0.90, 0.72) * (pow(key_d, 160.0) * 4.5 + pow(key_d, 14.0) * 0.42);
+    sky += vec3(1.0, 0.90, 0.72) * (pow(key_d, 160.0) * 6.0 + pow(key_d, 14.0) * 0.45);
     let rim_dir: Vec3 = normalize(vec3(-0.72, 0.35, -0.58));
     let rim_d: f32 = dot(d, rim_dir).max(0.0);
-    sky += vec3(0.28, 0.62, 1.0) * (pow(rim_d, 48.0) * 1.45 + pow(rim_d, 8.0) * 0.22);
+    sky += vec3(0.28, 0.62, 1.0) * (pow(rim_d, 48.0) * 1.85 + pow(rim_d, 8.0) * 0.24);
     sky
 }
 
@@ -181,39 +361,77 @@ pub fn checker_marble(p: Vec3) -> Vec4 {
 }
 
 #[gpu::helper]
-pub fn aces_tonemap(x: Vec3) -> Vec3 {
+pub fn beer_lambert(tint: Vec3, dist: f32) -> Vec3 {
+    let absorb: Vec3 = (Vec3::splat(1.0) - tint) * 1.65;
+    vec3(exp(-absorb.x * dist), exp(-absorb.y * dist), exp(-absorb.z * dist))
+}
+
+/// Extended-range ACES Filmic tone mapping preserving specular highlights up to `peak` (XDR EDR).
+#[gpu::helper]
+pub fn aces_hdr_tonemap(x: Vec3, peak: f32) -> Vec3 {
+    let p: f32 = peak.max(1.0);
+    let s: Vec3 = x * (1.0 / p);
     let a: f32 = 2.51;
     let b: f32 = 0.03;
     let c: f32 = 2.43;
     let d: f32 = 0.59;
     let e: f32 = 0.14;
-    let num: Vec3 = x * (x * a + Vec3::splat(b));
-    let den: Vec3 = x * (x * c + Vec3::splat(d)) + Vec3::splat(e);
-    (num / den).clamp(Vec3::splat(0.0), Vec3::splat(1.0))
+    let num: Vec3 = s * (s * a + Vec3::splat(b));
+    let den: Vec3 = s * (s * c + Vec3::splat(d)) + Vec3::splat(e);
+    (num / den).clamp(Vec3::splat(0.0), Vec3::splat(1.0)) * p
 }
 
+/// Converts linear Rec.709/sRGB primaries into Extended Linear Display P3 for Apple XDR panels.
 #[gpu::helper]
-pub fn to_srgb(c: Vec3) -> Vec3 {
-    let g: f32 = 1.0 / 2.2;
-    vec3(pow(c.x, g), pow(c.y, g), pow(c.z, g))
-}
-
-#[gpu::helper]
-pub fn beer_lambert(tint: Vec3, dist: f32) -> Vec3 {
-    let absorb: Vec3 = (Vec3::splat(1.0) - tint) * 1.65;
+pub fn linear_srgb_to_p3(c: Vec3) -> Vec3 {
     vec3(
-        exp(-absorb.x * dist),
-        exp(-absorb.y * dist),
-        exp(-absorb.z * dist),
+        c.x * 0.822462 + c.y * 0.177538,
+        c.x * 0.033194 + c.y * 0.966806,
+        c.x * 0.017083 + c.y * 0.072397 + c.z * 0.910520,
     )
 }
 
 // =============================================================================
-// 3. Pure-Rust Hardware Ray-Tracing Compute Kernel (#[gpu::kernel(threads = (8, 8), ir)])
+// 2b. CPU-Side Symbolic Derivative Wrappers (GPU side synthesized via emit_msl_symbolic_grad!)
 // =============================================================================
 
+fn d_fresnel_scalar_d_cos_t(cos_t: f32, f0: f32) -> f32 {
+    eval_symbolic_grad_fn(
+        &fresnel_scalar::IR,
+        "cos_t",
+        &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::F32(f0))],
+    )
+    .ok()
+    .and_then(EvalVal::as_f32)
+    .unwrap_or(0.0)
+}
+
+fn d_ggx_ndf_d_rough(ndh: f32, rough: f32) -> f32 {
+    eval_symbolic_grad_fn(
+        &ggx_ndf::IR,
+        "rough",
+        &[("ndh", EvalVal::F32(ndh)), ("rough", EvalVal::F32(rough))],
+    )
+    .ok()
+    .and_then(EvalVal::as_f32)
+    .unwrap_or(0.0)
+}
+
+fn grad_torus_field_sdf_p(p: Vec3) -> Vec3 {
+    eval_symbolic_grad_fn(&torus_field_sdf::IR, "p", &[("p", EvalVal::Vec3(p))])
+        .ok()
+        .and_then(EvalVal::as_vec3)
+        .unwrap_or(Vec3::splat(0.0))
+}
+
+// =============================================================================
+// 3. Three-Pass Pipelined Pure-Rust Compute Kernels (#[gpu::kernel(threads = (8, 8), ir)])
+// =============================================================================
+
+/// Pass 1: Hardware BVH Ray Tracing + ReSTIR RIS (16 area lights, 1 shadow ray) +
+/// Cauchy RGB Spectral Diamond Dispersion + Russian Roulette + Symbolic Derivative Heatmap.
 #[gpu::kernel(threads = (8, 8), ir)]
-pub fn hardware_rt_120hz(
+pub fn rt_trace_restir_pass(
     t: Thread,
     root: &RtFrameRoot,
     scene: &Tlas,
@@ -221,7 +439,9 @@ pub fn hardware_rt_120hz(
     indices: &[u32],
     meshes: &[MeshRange],
     instances: &[InstanceMeta],
-    out_tex: &Texture2dWrite,
+    lights: &[PointLight],
+    raw_tex: &Texture2dWrite,
+    gbuf_tex: &Texture2dWrite,
 ) {
     let gid: UVec3 = t.global();
     let px: u32 = gid.x;
@@ -234,29 +454,18 @@ pub fn hardware_rt_120hz(
 
     let spp: u32 = root.dims.w;
     let frame_idx: u32 = root.dims.z;
+    let diff_mode: u32 = root.flags.x;
     let aspect: f32 = to_f32(w) / to_f32(h);
     let mut accum: Vec3 = Vec3::splat(0.0);
+    let mut gbuf_out: Vec4 = vec4(0.0, 0.0, 1000.0, 0.0);
 
     let mut s: u32 = 0u32;
     while s < spp {
         let seed_base: u32 =
             (px * 1973u32) ^ (py * 9277u32) ^ ((frame_idx * 17u32 + s * 31u32) * 26699u32);
-        let mut jx: f32 = 0.5;
-        let mut jy: f32 = 0.5;
-        if spp == 2u32 {
-            if s == 0u32 {
-                jx = 0.25;
-                jy = 0.35;
-            } else {
-                jx = 0.75;
-                jy = 0.65;
-            }
-        } else if spp >= 4u32 {
-            jx = (to_f32(s & 1u32) + 0.5) * 0.5;
-            jy = (to_f32((s >> 1u32) & 1u32) + 0.5) * 0.5;
-        }
-        let ndc_x: f32 = ((to_f32(px) + jx) / to_f32(w)) * 2.0 - 1.0;
-        let ndc_y: f32 = 1.0 - ((to_f32(py) + jy) / to_f32(h)) * 2.0;
+        let jit: Vec2 = r2_jitter(px, py, frame_idx * spp + s);
+        let ndc_x: f32 = ((to_f32(px) + jit.x) / to_f32(w)) * 2.0 - 1.0;
+        let ndc_y: f32 = 1.0 - ((to_f32(py) + jit.y) / to_f32(h)) * 2.0;
 
         let mut ro: Vec3 = root.cam_pos.xyz();
         let mut rd: Vec3 = normalize(
@@ -266,10 +475,10 @@ pub fn hardware_rt_120hz(
         );
         let mut throughput: Vec3 = Vec3::splat(1.0);
         let mut radiance: Vec3 = Vec3::splat(0.0);
+        let mut spec_ch: u32 = 3u32;
 
         let mut bounce: u32 = 0u32;
         while bounce < 6u32 {
-            // True Apple Silicon hardware BVH triangle intersection via Metal RT cores!
             let hit: RtHit = scene.trace_closest(ro, rd, 0.0015, 80.0, 0xFFu32);
             if hit.hit == 0u32 {
                 radiance += throughput * env_sky(rd);
@@ -286,16 +495,12 @@ pub fn hardware_rt_120hz(
             let bu: f32 = hit.bary.x;
             let bv: f32 = hit.bary.y;
             let bw: f32 = 1.0 - bu - bv;
-            let n0: Vec3 = at(vertices, i0).normal.xyz();
-            let n1: Vec3 = at(vertices, i1).normal.xyz();
-            let n2: Vec3 = at(vertices, i2).normal.xyz();
+            let n0: Vec3 = oct_decode(at(vertices, i0).pos_oct.w);
+            let n1: Vec3 = oct_decode(at(vertices, i1).pos_oct.w);
+            let n2: Vec3 = oct_decode(at(vertices, i2).pos_oct.w);
             let obj_n: Vec3 = normalize(n0 * bw + n1 * bu + n2 * bv);
+            let world_n: Vec3 = normalize(quat_rotate(meta.quat, obj_n));
 
-            let world_n: Vec3 = normalize(
-                meta.rot_col0.xyz() * obj_n.x
-                    + meta.rot_col1.xyz() * obj_n.y
-                    + meta.rot_col2.xyz() * obj_n.z,
-            );
             let p: Vec3 = ro + rd * hit.t;
             let front: bool = dot(world_n, rd) < 0.0;
             let mut n: Vec3 = world_n;
@@ -305,109 +510,160 @@ pub fn hardware_rt_120hz(
             let view_d: Vec3 = -rd;
             let mat_kind: u32 = meta.flags.y;
 
-            // Emissive orbiting area-light orbs
-            if mat_kind == 3u32 {
-                radiance += throughput * meta.emissive_ior.xyz();
-                break;
-            }
-
             let mut albedo: Vec3 = meta.albedo_rough.xyz();
             let mut rough: f32 = meta.albedo_rough.w;
-            if mat_kind == 4u32 {
-                let cm: Vec4 = checker_marble(p);
-                albedo = cm.xyz();
-                rough = cm.w;
-            }
-
-            // Glass / Diamond dielectric refraction + Beer-Lambert absorption + Fresnel reflection
-            if mat_kind == 2u32 {
-                let ior: f32 = meta.emissive_ior.w;
-                let mut eta: f32 = ior;
-                if front {
-                    eta = 1.0 / ior;
-                } else {
-                    throughput *= beer_lambert(albedo, hit.t);
-                }
-                let cos_i: f32 = dot(-rd, n).clamp(0.0, 1.0);
-                let r0_s: f32 = (1.0 - ior) / (1.0 + ior);
-                let r0: f32 = r0_s * r0_s;
-                let fres: f32 = r0 + (1.0 - r0) * pow(1.0 - cos_i, 5.0);
-
-                let refr_d: Vec3 = refract(rd, n, eta);
-                let tir: bool = dot(refr_d, refr_d) < 0.0001;
-                let pick: f32 = rand01(seed_base + bounce * 97u32);
-                if tir || pick < fres {
-                    ro = p + n * 0.002;
-                    rd = normalize(reflect(rd, n));
-                } else {
-                    ro = p - n * 0.002;
-                    rd = normalize(refr_d);
-                }
-                bounce += 1u32;
-                continue;
-            }
-
-            // Direct lighting with hardware-RT shadow rays to both orbiting lights + studio sun
             let mut f0: Vec3 = Vec3::splat(0.04);
             let mut diff_scale: f32 = 1.0;
-            if mat_kind == 1u32 {
-                f0 = albedo;
-                diff_scale = 0.0;
-            }
-            let p_off: Vec3 = p + n * 0.0025;
-            let j_seed: u32 = seed_base + bounce * 131u32;
-            let j_off: Vec3 = vec3(
-                rand01(j_seed) - 0.5,
-                rand01(j_seed + 1u32) - 0.5,
-                rand01(j_seed + 2u32) - 0.5,
-            ) * 0.16;
 
-            // Light 0 (warm amber orbiting orb)
-            let to_l0: Vec3 = root.light0_pos.xyz() + j_off - p_off;
-            let d0: f32 = length(to_l0);
-            let l0: Vec3 = to_l0 / d0;
-            let ndl0: f32 = dot(n, l0).max(0.0);
-            if ndl0 > 0.0 {
-                if !scene.trace_occluded(p_off, l0, 0.002, d0 - 0.20, 0xFFu32) {
-                    let att0: f32 = 14.0 / (d0 * d0 + 0.45);
-                    let spec0: Vec3 = ggx_spec(n, view_d, l0, rough, f0);
-                    let diff0: Vec3 = albedo * (diff_scale * (1.0 / 3.14159265));
-                    radiance += throughput * vec3(1.0, 0.72, 0.36) * (diff0 + spec0) * (ndl0 * att0);
+            if bounce == 0u32 && s == 0u32 {
+                let g_oct: Vec2 = oct_encode_vec2(n);
+                gbuf_out = vec4(g_oct.x, g_oct.y, hit.t, rough + to_f32(mat_kind) * 2.0);
+            }
+
+            match mat_kind {
+                3u32 => {
+                    radiance += throughput * meta.emissive_ior.xyz();
+                    break;
+                }
+                2u32 => {
+                    let mut ior: f32 = meta.emissive_ior.w;
+                    if ior > 2.0 {
+                        if spec_ch == 3u32 {
+                            let pick_c: u32 = hash_u32(seed_base + bounce * 53u32) % 3u32;
+                            spec_ch = pick_c;
+                            if pick_c == 0u32 {
+                                throughput *= vec3(3.0, 0.0, 0.0);
+                            } else if pick_c == 1u32 {
+                                throughput *= vec3(0.0, 3.0, 0.0);
+                            } else {
+                                throughput *= vec3(0.0, 0.0, 3.0);
+                            }
+                        }
+                        if spec_ch == 0u32 {
+                            ior = 2.38;
+                        } else if spec_ch == 1u32 {
+                            ior = 2.42;
+                        } else {
+                            ior = 2.48;
+                        }
+                    }
+                    let mut eta: f32 = ior;
+                    if front {
+                        eta = 1.0 / ior;
+                    } else {
+                        throughput *= beer_lambert(albedo, hit.t);
+                    }
+                    let cos_i: f32 = dot(view_d, n).clamp(0.0, 1.0);
+                    let r0_s: f32 = (1.0 - ior) / (1.0 + ior);
+                    let fres: f32 = fresnel_scalar(cos_i, r0_s * r0_s);
+                    let refr_d: Vec3 = refract(rd, n, eta);
+                    let tir: bool = dot(refr_d, refr_d) < 0.0001;
+                    let pick_f: f32 = rand01(seed_base + bounce * 97u32);
+                    if tir || pick_f < fres {
+                        ro = p + n * 0.002;
+                        rd = normalize(reflect(rd, n));
+                    } else {
+                        ro = p - n * 0.002;
+                        rd = normalize(refr_d);
+                    }
+                    bounce += 1u32;
+                    continue;
+                }
+                4u32 => {
+                    let cm: Vec4 = checker_marble(p);
+                    albedo = cm.xyz();
+                    rough = cm.w;
+                    f0 = Vec3::splat(0.04);
+                    diff_scale = 1.0;
+                }
+                1u32 => {
+                    f0 = albedo;
+                    diff_scale = 0.0;
+                }
+                0u32 => {
+                    f0 = Vec3::splat(0.04);
+                    diff_scale = 1.0;
+                }
+                _ => {
+                    f0 = Vec3::splat(0.04);
+                    diff_scale = 1.0;
                 }
             }
 
-            // Light 1 (cool cyan orbiting orb)
-            let to_l1: Vec3 = root.light1_pos.xyz() - j_off - p_off;
-            let d1: f32 = length(to_l1);
-            let l1: Vec3 = to_l1 / d1;
-            let ndl1: f32 = dot(n, l1).max(0.0);
-            if ndl1 > 0.0 {
-                if !scene.trace_occluded(p_off, l1, 0.002, d1 - 0.20, 0xFFu32) {
-                    let att1: f32 = 14.0 / (d1 * d1 + 0.45);
-                    let spec1: Vec3 = ggx_spec(n, view_d, l1, rough, f0);
-                    let diff1: Vec3 = albedo * (diff_scale * (1.0 / 3.14159265));
-                    radiance += throughput * vec3(0.32, 0.78, 1.0) * (diff1 + spec1) * (ndl1 * att1);
+            let sun_l: Vec3 = normalize(vec3(0.52, 0.68, 0.45));
+            if diff_mode != 0u32 && bounce == 0u32 {
+                let ndv_d: f32 = dot(n, view_d).clamp(0.001, 0.999);
+                let h_d: Vec3 = normalize(view_d + sun_l);
+                let ndh_d: f32 = dot(n, h_d).clamp(0.0, 1.0);
+                let f0_s: f32 = (f0.x + f0.y + f0.z) * 0.33333334;
+                let df_dc: f32 = d_fresnel_scalar_d_cos_t(ndv_d, f0_s);
+                let dd_dr: f32 = d_ggx_ndf_d_rough(ndh_d, rough);
+                let sdf_g: Vec3 = grad_torus_field_sdf_p(p);
+                let sdf_v: f32 = torus_field_sdf(p);
+                radiance += throughput * diff_vis_color(df_dc, dd_dr, sdf_g, sdf_v, mat_kind);
+            }
+
+            let p_off: Vec3 = p + n * 0.0025;
+            let j_seed: u32 = seed_base + bounce * 131u32;
+            let ar_pack: Vec4 = vec4(albedo.x, albedo.y, albedo.z, rough);
+            let f0_pack: Vec4 = vec4(f0.x, f0.y, f0.z, diff_scale);
+
+            // ReSTIR-style Weighted Reservoir Sampling (RIS) across 6 random candidates of 16 lights -> 1 shadow ray!
+            let mut w_sum: f32 = 0.0;
+            let mut best_li: u32 = 0u32;
+            let mut best_phat: f32 = 0.0;
+            for cand in 0u32..6u32 {
+                let li: u32 = hash_u32(j_seed + cand * 73u32) & 15u32;
+                let lt: PointLight = at(lights, li);
+                let phat: f32 = light_target_pdf(p_off, n, view_d, ar_pack, f0_pack, lt);
+                let wi: f32 = phat * 16.0;
+                w_sum += wi;
+                if w_sum > 0.0 && rand01(j_seed + cand * 97u32 + 5u32) * w_sum < wi {
+                    best_li = li;
+                    best_phat = phat;
+                }
+            }
+            if best_phat > 0.0001 {
+                let w_res: f32 = (w_sum * (1.0 / 6.0)) / best_phat;
+                let win_lt: PointLight = at(lights, best_li);
+                let l_jit: Vec3 = vec3(
+                    rand01(j_seed + 41u32) - 0.5,
+                    rand01(j_seed + 42u32) - 0.5,
+                    rand01(j_seed + 43u32) - 0.5,
+                ) * (win_lt.pos_radius.w * 0.85);
+                let to_l: Vec3 = win_lt.pos_radius.xyz() + l_jit - p_off;
+                let dist_l: f32 = length(to_l).max(0.05);
+                let l_dir: Vec3 = to_l / dist_l;
+                let tmax_s: f32 = (dist_l - win_lt.pos_radius.w - 0.04).max(0.01);
+                if dot(n, l_dir) > 0.0 && !scene.trace_occluded(p_off, l_dir, 0.002, tmax_s, 0xFFu32) {
+                    let dl: Vec3 = eval_direct_light(
+                        n,
+                        view_d,
+                        l_dir,
+                        dist_l,
+                        ar_pack,
+                        f0_pack,
+                        win_lt.color_intensity,
+                    );
+                    radiance += throughput * dl * w_res;
                 }
             }
 
             // Key studio sun light
-            let sun_l: Vec3 = normalize(vec3(0.52, 0.68, 0.45));
             let ndls: f32 = dot(n, sun_l).max(0.0);
-            if ndls > 0.0 {
-                if !scene.trace_occluded(p_off, sun_l, 0.002, 50.0, 0xFFu32) {
-                    let specs: Vec3 = ggx_spec(n, view_d, sun_l, rough, f0);
-                    let diffs: Vec3 = albedo * (diff_scale * (1.0 / 3.14159265));
-                    radiance += throughput * vec3(1.0, 0.94, 0.84) * (diffs + specs) * (ndls * 2.2);
-                }
+            if ndls > 0.0 && !scene.trace_occluded(p_off, sun_l, 0.002, 50.0, 0xFFu32) {
+                let specs: Vec3 = ggx_spec(n, view_d, sun_l, rough, f0);
+                let diffs: Vec3 = albedo * (diff_scale * (1.0 / 3.14159265));
+                radiance += throughput * vec3(1.0, 0.94, 0.84) * (diffs + specs) * (ndls * 2.1);
             }
 
-            // Soft sky ambient fill for diffuse surfaces
             if diff_scale > 0.0 {
-                let amb_sky: Vec3 = mix(vec3(0.03, 0.035, 0.05), vec3(0.11, 0.15, 0.24), n.y * 0.5 + 0.5);
-                radiance += throughput * albedo * amb_sky * 0.35;
+                let amb_sky: Vec3 =
+                    mix(vec3(0.025, 0.03, 0.045), vec3(0.10, 0.14, 0.22), n.y * 0.5 + 0.5);
+                radiance += throughput * albedo * amb_sky * 0.32;
             }
 
-            // Next specular reflection bounce (metals, marble floor, glossy obsidian)
+            // Specular reflection bounce + unbiased Russian Roulette from bounce 2 onward
             let ndv: f32 = dot(n, view_d).max(0.0);
             let fres_refl: Vec3 = fresnel_schlick(ndv, f0);
             let mut refl_weight: Vec3 = fres_refl;
@@ -417,9 +673,13 @@ pub fn hardware_rt_120hz(
                 refl_weight = fres_refl * 0.65;
             }
             throughput *= refl_weight;
-            let energy: f32 = throughput.x.max(throughput.y).max(throughput.z);
-            if energy < 0.015 {
-                break;
+            if bounce >= 2u32 {
+                let p_surv: f32 =
+                    throughput.x.max(throughput.y).max(throughput.z).clamp(0.05, 0.95);
+                if rand01(j_seed + 29u32) > p_surv {
+                    break;
+                }
+                throughput *= 1.0 / p_surv;
             }
 
             let mut next_d: Vec3 = reflect(rd, n);
@@ -444,44 +704,222 @@ pub fn hardware_rt_120hz(
     }
 
     let avg: Vec3 = accum * (1.0 / to_f32(spp));
-    let mapped: Vec3 = aces_tonemap(avg * 1.15);
-    let srgb: Vec3 = to_srgb(mapped);
-    out_tex.store(uvec2(px, py), vec4(srgb.x, srgb.y, srgb.z, 1.0));
+    raw_tex.store(uvec2(px, py), vec4(avg.x, avg.y, avg.z, 1.0));
+    gbuf_tex.store(uvec2(px, py), gbuf_out);
 }
 
-/// Complete pure-Rust ShaderModule compiled directly to Metal 3.2 MSL via `gpu::emit::emit_msl`.
+/// Pass 2: 3×3 Edge-Stopping À-Trous Spatial Filter + Neighborhood-Clamped Temporal SVGF EMA.
+#[gpu::kernel(threads = (8, 8), ir)]
+pub fn svgf_denoise_pass(
+    t: Thread,
+    root: &RtFrameRoot,
+    raw_tex: &Texture2d,
+    gbuf_tex: &Texture2d,
+    hist_in: &Texture2d,
+    hist_out: &Texture2dWrite,
+) {
+    let gid: UVec3 = t.global();
+    let px: u32 = gid.x;
+    let py: u32 = gid.y;
+    let w: u32 = root.dims.x;
+    let h: u32 = root.dims.y;
+    if px >= w || py >= h {
+        return;
+    }
+
+    let c_raw: Vec4 = raw_tex.load_texel(uvec2(px, py));
+    if root.flags.y == 0u32 {
+        hist_out.store(uvec2(px, py), vec4(c_raw.x, c_raw.y, c_raw.z, 1.0));
+        return;
+    }
+
+    let c_col: Vec3 = c_raw.xyz();
+    let c_gbuf: Vec4 = gbuf_tex.load_texel(uvec2(px, py));
+    let c_n: Vec3 = oct_decode_vec2(c_gbuf.xy());
+    let c_d: f32 = c_gbuf.z;
+    let c_luma: f32 = luma_hdr(c_col);
+    let is_sky: bool = c_d > 500.0;
+
+    let mut filt_sum: Vec3 = Vec3::splat(0.0);
+    let mut w_total: f32 = 0.0;
+    let mut nb_min: Vec3 = c_col;
+    let mut nb_max: Vec3 = c_col;
+
+    for dy in 0u32..3u32 {
+        let ny: u32 = ((py + dy).max(1u32) - 1u32).min(h - 1u32);
+        for dx in 0u32..3u32 {
+            let nx: u32 = ((px + dx).max(1u32) - 1u32).min(w - 1u32);
+            let n_col: Vec3 = raw_tex.load_texel(uvec2(nx, ny)).xyz();
+            let n_gbuf: Vec4 = gbuf_tex.load_texel(uvec2(nx, ny));
+            nb_min = nb_min.min(n_col);
+            nb_max = nb_max.max(n_col);
+
+            let mut k_w: f32 = 0.0625;
+            if dx == 1u32 && dy == 1u32 {
+                k_w = 0.25;
+            } else if dx == 1u32 || dy == 1u32 {
+                k_w = 0.125;
+            }
+
+            let mut w_n: f32 = 1.0;
+            if !is_sky {
+                let n_n: Vec3 = oct_decode_vec2(n_gbuf.xy());
+                w_n = pow(dot(c_n, n_n).max(0.0), 32.0);
+            }
+            let w_z: f32 = exp(-abs(c_d - n_gbuf.z) / (c_d * 0.06 + 0.05));
+            let w_l: f32 = exp(-abs(c_luma - luma_hdr(n_col)) / (c_luma * 0.45 + 0.35));
+            let w_i: f32 = k_w * w_n * w_z * w_l;
+            filt_sum += n_col * w_i;
+            w_total += w_i;
+        }
+    }
+
+    let spatial: Vec3 = filt_sum * (1.0 / w_total.max(0.0001));
+    let prev_raw: Vec4 = hist_in.load_texel(uvec2(px, py));
+    let prev_clamped: Vec3 =
+        prev_raw.xyz().clamp(nb_min * 0.85, nb_max * 1.15 + Vec3::splat(0.02));
+
+    let mut alpha: f32 = 0.14;
+    if root.tuning.w > 0.5 {
+        alpha = 0.45;
+    }
+    if root.dims.z == 0u32 || prev_raw.w < 0.5 {
+        alpha = 1.0;
+    }
+    let out_col: Vec3 = mix(prev_clamped, spatial, alpha);
+    hist_out.store(uvec2(px, py), vec4(out_col.x, out_col.y, out_col.z, 1.0));
+}
+
+/// Pass 3: Extended-Range ACES XDR HDR Tone Mapping directly into `CAMetalDrawable.texture`.
+#[gpu::kernel(threads = (8, 8), ir)]
+pub fn xdr_present_pass(
+    t: Thread,
+    root: &RtFrameRoot,
+    hist_tex: &Texture2d,
+    out_tex: &Texture2dWrite,
+) {
+    let gid: UVec3 = t.global();
+    let px: u32 = gid.x;
+    let py: u32 = gid.y;
+    let w: u32 = root.dims.x;
+    let h: u32 = root.dims.y;
+    if px >= w || py >= h {
+        return;
+    }
+
+    let hdr: Vec3 = hist_tex.load_texel(uvec2(px, py)).xyz();
+    let mut peak: f32 = 1.0;
+    if root.flags.z != 0u32 {
+        peak = root.tuning.y.clamp(1.0, 4.0);
+    }
+    let mapped: Vec3 = aces_hdr_tonemap(hdr * 1.15, peak);
+    let p3: Vec3 = linear_srgb_to_p3(mapped).max(Vec3::splat(0.0));
+    out_tex.store(uvec2(px, py), vec4(p3.x, p3.y, p3.z, 1.0));
+}
+
+/// Unified pure-Rust ShaderModule compiled directly to Metal 3.2 MSL via `gpu::emit::emit_msl`
+/// (+ exact symbolic derivatives injected from `gpu::diff::emit_msl_symbolic_grad`).
 const RT_SHADER_MODULE: ShaderModule<'static> = ShaderModule {
-    structs: &[RtVertex::IR, MeshRange::IR, InstanceMeta::IR, RtFrameRoot::IR],
+    structs: &[
+        RtVertex::IR,
+        MeshRange::IR,
+        InstanceMeta::IR,
+        PointLight::IR,
+        RtFrameRoot::IR,
+    ],
     helpers: &[
         hash_u32::IR,
         rand01::IR,
+        r2_jitter::IR,
+        oct_decode::IR,
+        oct_encode_vec2::IR,
+        oct_decode_vec2::IR,
+        quat_rotate::IR,
+        fresnel_scalar::IR,
+        ggx_ndf::IR,
+        torus_field_sdf::IR,
         fresnel_schlick::IR,
         ggx_spec::IR,
+        luma_hdr::IR,
+        eval_direct_light::IR,
+        light_target_pdf::IR,
+        diff_vis_color::IR,
         env_sky::IR,
         checker_marble::IR,
-        aces_tonemap::IR,
-        to_srgb::IR,
         beer_lambert::IR,
+        aces_hdr_tonemap::IR,
+        linear_srgb_to_p3::IR,
     ],
-    entries: &[IrEntry {
-        desc: &hardware_rt_120hz::ENTRY,
-        param_types: &[
-            IrTy::Void,                  // t: Thread
-            IrTy::Struct("RtFrameRoot"), // root: &RtFrameRoot
-            IrTy::Void,                  // scene: &Tlas
-            IrTy::Struct("RtVertex"),    // vertices: &[RtVertex]
-            IrTy::U32,                   // indices: &[u32]
-            IrTy::Struct("MeshRange"),   // meshes: &[MeshRange]
-            IrTy::Struct("InstanceMeta"),// instances: &[InstanceMeta]
-            IrTy::Void,                  // out_tex: &Texture2dWrite
-        ],
-        body: hardware_rt_120hz::IR_BODY,
-    }],
+    entries: &[
+        IrEntry {
+            desc: &rt_trace_restir_pass::ENTRY,
+            param_types: &[
+                IrTy::Void,                   // t: Thread
+                IrTy::Struct("RtFrameRoot"),  // root: &RtFrameRoot
+                IrTy::Void,                   // scene: &Tlas
+                IrTy::Struct("RtVertex"),     // vertices: &[RtVertex]
+                IrTy::U32,                    // indices: &[u32]
+                IrTy::Struct("MeshRange"),    // meshes: &[MeshRange]
+                IrTy::Struct("InstanceMeta"), // instances: &[InstanceMeta]
+                IrTy::Struct("PointLight"),   // lights: &[PointLight]
+                IrTy::Void,                   // raw_tex: &Texture2dWrite
+                IrTy::Void,                   // gbuf_tex: &Texture2dWrite
+            ],
+            body: rt_trace_restir_pass::IR_BODY,
+        },
+        IrEntry {
+            desc: &svgf_denoise_pass::ENTRY,
+            param_types: &[
+                IrTy::Void,                  // t: Thread
+                IrTy::Struct("RtFrameRoot"), // root: &RtFrameRoot
+                IrTy::Void,                  // raw_tex: &Texture2d
+                IrTy::Void,                  // gbuf_tex: &Texture2d
+                IrTy::Void,                  // hist_in: &Texture2d
+                IrTy::Void,                  // hist_out: &Texture2dWrite
+            ],
+            body: svgf_denoise_pass::IR_BODY,
+        },
+        IrEntry {
+            desc: &xdr_present_pass::ENTRY,
+            param_types: &[
+                IrTy::Void,                  // t: Thread
+                IrTy::Struct("RtFrameRoot"), // root: &RtFrameRoot
+                IrTy::Void,                  // hist_tex: &Texture2d
+                IrTy::Void,                  // out_tex: &Texture2dWrite
+            ],
+            body: xdr_present_pass::IR_BODY,
+        },
+    ],
 };
 
 // =============================================================================
-// 4. Procedural Smooth 3D Mesh Generators (for real hardware BLASes)
+// 4. Host Octahedral Packing, Quaternion Transforms & Procedural 3D Meshes
 // =============================================================================
+
+/// Packs a unit 3D normal into two 16-bit signed-centered halfwords whose 32-bit pattern is
+/// guaranteed to be a finite normal IEEE-754 `f32` (never NaN/Inf/subnormal) when stored in
+/// `RtVertex::pos_oct.w` via `asfloat`.
+fn oct_encode(n: Vec3) -> u32 {
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    let inv = if l1 > 1e-8 { 1.0 / l1 } else { 1.0 };
+    let mut ox = n.x * inv;
+    let mut oy = n.y * inv;
+    if n.z < 0.0 {
+        let tx = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        let ty = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+        ox = tx;
+        oy = ty;
+    }
+    let qx = ((ox.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
+    let qy = ((oy.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
+    qx | (qy << 16)
+}
+
+#[inline]
+fn make_vertex(pos: [f32; 3], n: [f32; 3]) -> RtVertex {
+    let packed = oct_encode(normalize(vec3(n[0], n[1], n[2])));
+    RtVertex { pos_oct: vec4(pos[0], pos[1], pos[2], asfloat(packed)) }
+}
 
 fn push_box(
     verts: &mut Vec<RtVertex>,
@@ -551,10 +989,7 @@ fn push_box(
     for (n, corners) in faces {
         let local_base = (verts.len() as u32) - base_v;
         for c in corners {
-            verts.push(RtVertex {
-                pos: vec4(c[0], c[1], c[2], 1.0),
-                normal: vec4(n[0], n[1], n[2], 0.0),
-            });
+            verts.push(make_vertex(c, n));
         }
         idxs.extend_from_slice(&[
             local_base,
@@ -574,10 +1009,7 @@ fn build_gallery_floor(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshR
     let s = 18.0;
     let corners = [[-s, y, -s], [-s, y, s], [s, y, s], [s, y, -s]];
     for c in corners {
-        verts.push(RtVertex {
-            pos: vec4(c[0], c[1], c[2], 1.0),
-            normal: vec4(0.0, 1.0, 0.0, 0.0),
-        });
+        verts.push(make_vertex(c, [0.0, 1.0, 0.0]));
     }
     idxs.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     let tris = 2;
@@ -587,10 +1019,8 @@ fn build_gallery_floor(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshR
 fn build_gallery_pillars(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
     let v0 = verts.len() as u32;
     let i0 = idxs.len() as u32;
-    // Central tiered plinth beneath the hero golden torus knot
     push_box(verts, idxs, v0, [0.0, -1.03, 0.0], [1.15, 0.12, 1.15]);
     push_box(verts, idxs, v0, [0.0, -0.86, 0.0], [0.85, 0.06, 0.85]);
-    // 6 surrounding colonnade pillars framing reflections
     for k in 0..6 {
         let ang = (k as f32) * (TAU / 6.0) + 0.35;
         let r = 5.4;
@@ -620,10 +1050,7 @@ fn build_uv_sphere(
             let x = sin_p * theta.cos();
             let y = cos_p;
             let z = sin_p * theta.sin();
-            verts.push(RtVertex {
-                pos: vec4(x, y, z, 1.0),
-                normal: vec4(x, y, z, 0.0),
-            });
+            verts.push(make_vertex([x, y, z], [x, y, z]));
         }
     }
     let row = (seg_u + 1) as u32;
@@ -670,10 +1097,7 @@ fn build_torus_knot(
             let a = TAU * (iv as f32) / (seg_v as f32);
             let dir = normalize(n * a.cos() + b * a.sin());
             let p = c + dir * tube_r;
-            verts.push(RtVertex {
-                pos: vec4(p.x, p.y, p.z, 1.0),
-                normal: vec4(dir.x, dir.y, dir.z, 0.0),
-            });
+            verts.push(make_vertex([p.x, p.y, p.z], [dir.x, dir.y, dir.z]));
         }
     }
     let row = (seg_v + 1) as u32;
@@ -702,10 +1126,7 @@ fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRan
         let n = normalize(cross(b - a, c - a));
         let base = (verts.len() as u32) - v0;
         for p in [a, b, c] {
-            verts.push(RtVertex {
-                pos: vec4(p.x, p.y, p.z, 1.0),
-                normal: vec4(n.x, n.y, n.z, 0.0),
-            });
+            verts.push(make_vertex([p.x, p.y, p.z], [n.x, n.y, n.z]));
         }
         idxs.extend_from_slice(&[base, base + 1, base + 2]);
     };
@@ -718,40 +1139,49 @@ fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRan
     (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
 }
 
-fn make_transform(
-    pos: [f32; 3],
-    rot_y: f32,
-    rot_x: f32,
-    scale: f32,
-) -> ([[f32; 3]; 4], Vec4, Vec4, Vec4) {
-    let (sy, cy) = rot_y.sin_cos();
-    let (sx, cx) = rot_x.sin_cos();
-    let c0 = [cy, 0.0, -sy];
-    let c1 = [sy * sx, cx, cy * sx];
-    let c2 = [sy * cx, -sx, cy * cx];
+/// Builds a Metal 4×3 column-major affine transform AND the exact matching unit quaternion `q = q_y * q_x`
+/// so hardware BVH geometry and GPU `quat_rotate` normals agree to 1 ULP.
+fn make_transform_quat(pos: [f32; 3], rot_y: f32, rot_x: f32, scale: f32) -> ([[f32; 3]; 4], Vec4) {
+    let (sy, cy) = (rot_y * 0.5).sin_cos();
+    let (sx, cx) = (rot_x * 0.5).sin_cos();
+    // q = (0, sy, 0, cy) * (sx, 0, 0, cx)
+    let q = normalize(vec4(cy * sx, sy * cx, -sy * sx, cy * cx));
+    let (x, y, z, w) = (q.x, q.y, q.z, q.w);
+    let c0 = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)];
+    let c1 = [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)];
+    let c2 = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)];
     let mat = [
         [c0[0] * scale, c0[1] * scale, c0[2] * scale],
         [c1[0] * scale, c1[1] * scale, c1[2] * scale],
         [c2[0] * scale, c2[1] * scale, c2[2] * scale],
         pos,
     ];
-    (
-        mat,
-        vec4(c0[0], c0[1], c0[2], 0.0),
-        vec4(c1[0], c1[1], c1[2], 0.0),
-        vec4(c2[0], c2[1], c2[2], 0.0),
-    )
+    (mat, q)
 }
 
-fn pod_slice_bytes<T: gpu::Pod>(slice: &[T]) -> &[u8] {
-    let ptr = slice.as_ptr().cast::<u8>();
-    let len = core::mem::size_of_val(slice);
-    // SAFETY: `T: gpu::Pod` guarantees zero padding and initialized bytes across `slice`.
-    unsafe { core::slice::from_raw_parts(ptr, len) }
+/// Allocates the 4 GPU-private `Rgba16Float` offscreen attachments for the 3-pass pipeline.
+fn alloc_pipeline_textures(
+    metal: &MetalDevice,
+    w: u32,
+    h: u32,
+) -> Result<(MetalTexture2d, MetalTexture2d, [MetalTexture2d; 2]), String> {
+    let raw = metal
+        .new_texture_2d(w, h, MetalTexFormat::Rgba16Float)
+        .map_err(|e| format!("raw_tex alloc ({w}x{h}) failed: {e}"))?;
+    let gbuf = metal
+        .new_texture_2d(w, h, MetalTexFormat::Rgba16Float)
+        .map_err(|e| format!("gbuf_tex alloc ({w}x{h}) failed: {e}"))?;
+    let h0 = metal
+        .new_texture_2d(w, h, MetalTexFormat::Rgba16Float)
+        .map_err(|e| format!("hist_tex[0] alloc ({w}x{h}) failed: {e}"))?;
+    let h1 = metal
+        .new_texture_2d(w, h, MetalTexFormat::Rgba16Float)
+        .map_err(|e| format!("hist_tex[1] alloc ({w}x{h}) failed: {e}"))?;
+    Ok((raw, gbuf, [h0, h1]))
 }
 
 // =============================================================================
-// 5. Live 120 Hz ProMotion Hardware Ray-Tracing Main Loop
+// 5. Live 120 Hz ProMotion XDR HDR Hardware Ray-Tracing Main Loop
 // =============================================================================
 
 fn run() -> Result<(), String> {
@@ -760,7 +1190,8 @@ fn run() -> Result<(), String> {
     while let Some(arg) = args.next() {
         if arg == "--smoke-frames" {
             if let Some(v) = args.next() {
-                smoke_frames = v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
+                smoke_frames =
+                    v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
             }
         }
     }
@@ -771,17 +1202,54 @@ fn run() -> Result<(), String> {
     }
     let gpu_name = metal.info().name.as_str().to_owned();
 
-    // 1. Compile our pure-Rust `#[gpu::kernel]` + `#[gpu::helper]` shader directly to Metal 3.2 MSL!
-    let mut msl_src = String::with_capacity(16 * 1024);
+    // 1. Emit pure-Rust Shader IR -> Metal 3.2 MSL + exact symbolic derivatives from `gpu::diff`!
+    let mut msl_src = String::with_capacity(32 * 1024);
     emit_msl(&RT_SHADER_MODULE, &mut msl_src)
         .map_err(|e| format!("Rust -> MSL emission failed: {e}"))?;
+
+    let mut diff_msl = String::with_capacity(4 * 1024);
+    emit_msl_symbolic_grad(&fresnel_scalar::IR, "cos_t", &mut diff_msl)
+        .map_err(|e| format!("emit_msl_symbolic_grad(fresnel_scalar) failed: {e}"))?;
+    diff_msl.push('\n');
+    emit_msl_symbolic_grad(&ggx_ndf::IR, "rough", &mut diff_msl)
+        .map_err(|e| format!("emit_msl_symbolic_grad(ggx_ndf) failed: {e}"))?;
+    diff_msl.push('\n');
+    emit_msl_symbolic_grad(&torus_field_sdf::IR, "p", &mut diff_msl)
+        .map_err(|e| format!("emit_msl_symbolic_grad(torus_field_sdf) failed: {e}"))?;
+    diff_msl.push('\n');
+
+    let insert_at = msl_src
+        .find("// workgroup_size")
+        .ok_or_else(|| "emitted MSL missing compute kernel marker".to_owned())?;
+    msl_src.insert_str(insert_at, &diff_msl);
     let msl_bytes = msl_src.len();
+    let diff_bytes = diff_msl.len();
 
-    let kernel = metal
-        .compile_msl_with_version(&msl_src, hardware_rt_120hz::ENTRY.name, MetalLanguageVersion::V3_2)
-        .map_err(|e| format!("Metal 3.2 hardware RT shader compile failed: {e}\n--- emitted MSL ---\n{msl_src}"))?;
+    let kernel_rt = metal
+        .compile_msl_with_version(
+            &msl_src,
+            rt_trace_restir_pass::ENTRY.name,
+            MetalLanguageVersion::V3_2,
+        )
+        .map_err(|e| {
+            format!("Metal 3.2 RT kernel compile failed: {e}\n--- emitted MSL ---\n{msl_src}")
+        })?;
+    let kernel_svgf = metal
+        .compile_msl_with_version(
+            &msl_src,
+            svgf_denoise_pass::ENTRY.name,
+            MetalLanguageVersion::V3_2,
+        )
+        .map_err(|e| format!("Metal 3.2 SVGF kernel compile failed: {e}"))?;
+    let kernel_xdr = metal
+        .compile_msl_with_version(
+            &msl_src,
+            xdr_present_pass::ENTRY.name,
+            MetalLanguageVersion::V3_2,
+        )
+        .map_err(|e| format!("Metal 3.2 XDR present kernel compile failed: {e}"))?;
 
-    // 2. Build 5 smooth triangle meshes and their hardware BLAS BVHs on Apple Silicon RT cores.
+    // 2. Build 5 smooth meshes (16-byte RtVertex) and hardware-compacted BLAS BVHs!
     let mut vertices: Vec<RtVertex> = Vec::with_capacity(20_000);
     let mut indices: Vec<u32> = Vec::with_capacity(80_000);
 
@@ -793,57 +1261,103 @@ fn run() -> Result<(), String> {
     let meshes = [m_floor, m_pillars, m_knot, m_sphere, m_gem];
 
     let vtx_stride = core::mem::size_of::<RtVertex>();
-    let vtx_buf = metal
-        .new_buffer_from_bytes(pod_slice_bytes(&vertices))
-        .map_err(|e| format!("vertex buffer alloc failed: {e}"))?;
-    let idx_buf = metal
-        .new_buffer_from_bytes(pod_slice_bytes(&indices))
-        .map_err(|e| format!("index buffer alloc failed: {e}"))?;
-    let mesh_buf = metal
-        .new_buffer_from_bytes(pod_slice_bytes(&meshes))
-        .map_err(|e| format!("mesh buffer alloc failed: {e}"))?;
+    let vtx_buf: MetalBuf<RtVertex> = metal
+        .new_typed_buffer_from_slice(&vertices)
+        .map_err(|e| format!("typed vertex buffer alloc failed: {e}"))?;
+    let idx_buf: MetalBuf<u32> = metal
+        .new_typed_buffer_from_slice(&indices)
+        .map_err(|e| format!("typed index buffer alloc failed: {e}"))?;
+    let mesh_buf: MetalBuf<MeshRange> = metal
+        .new_typed_buffer_from_slice(&meshes)
+        .map_err(|e| format!("typed mesh buffer alloc failed: {e}"))?;
 
-    let blas_build = |mr: MeshRange, tris: usize| -> Result<blaze_silicon::MetalAccelStruct, String> {
-        let i_start = mr.offsets.y as usize;
-        let i_end = i_start + tris * 3;
-        let v_start = mr.offsets.x as usize;
-        let max_v = indices[i_start..i_end].iter().copied().max().unwrap_or(0) as usize + 1;
-        let vb = metal
-            .new_buffer_from_bytes(pod_slice_bytes(&vertices[v_start..v_start + max_v]))
-            .map_err(|e| format!("BLAS vertex buffer alloc failed: {e}"))?;
-        let ib = metal
-            .new_buffer_from_bytes(pod_slice_bytes(&indices[i_start..i_end]))
-            .map_err(|e| format!("BLAS index buffer alloc failed: {e}"))?;
-        metal
-            .build_triangle_blas(&vb, vtx_stride, &ib, tris)
-            .map_err(|e| format!("build_triangle_blas failed: {e}"))
-    };
+    let build_compacted_blas =
+        |mr: MeshRange, tris: usize| -> Result<(MetalAccelStruct, usize), String> {
+            let i_start = mr.offsets.y as usize;
+            let i_end = i_start + tris * 3;
+            let v_start = mr.offsets.x as usize;
+            let max_v = indices[i_start..i_end].iter().copied().max().unwrap_or(0) as usize + 1;
+            let vb = metal
+                .new_typed_buffer_from_slice(&vertices[v_start..v_start + max_v])
+                .map_err(|e| format!("BLAS vertex buffer alloc failed: {e}"))?;
+            let ib = metal
+                .new_typed_buffer_from_slice(&indices[i_start..i_end])
+                .map_err(|e| format!("BLAS index buffer alloc failed: {e}"))?;
+            metal
+                .build_compacted_triangle_blas(vb.raw_buffer_ref(), vtx_stride, ib.raw_buffer_ref(), tris)
+                .map_err(|e| format!("build_compacted_triangle_blas failed: {e}"))
+        };
 
-    let blas_floor = blas_build(m_floor, t_floor)?;
-    let blas_pillars = blas_build(m_pillars, t_pillars)?;
-    let blas_knot = blas_build(m_knot, t_knot)?;
-    let blas_sphere = blas_build(m_sphere, t_sphere)?;
-    let blas_gem = blas_build(m_gem, t_gem)?;
+    let (blas_floor, raw_floor) = build_compacted_blas(m_floor, t_floor)?;
+    let (blas_pillars, raw_pillars) = build_compacted_blas(m_pillars, t_pillars)?;
+    let (blas_knot, raw_knot) = build_compacted_blas(m_knot, t_knot)?;
+    let (blas_sphere, raw_sphere) = build_compacted_blas(m_sphere, t_sphere)?;
+    let (blas_gem, raw_gem) = build_compacted_blas(m_gem, t_gem)?;
     let blas_refs = [&blas_floor, &blas_pillars, &blas_knot, &blas_sphere, &blas_gem];
 
-    // 3. Allocate 12 live animated hardware TLAS instances + GPU rebuild scratch buffer.
-    const NUM_INSTANCES: usize = 12;
-    let total_instanced_tris = t_floor + t_pillars + t_knot + t_sphere * 7 + t_gem * 2;
+    let total_uncompacted = raw_floor + raw_pillars + raw_knot + raw_sphere + raw_gem;
+    let total_compacted = blas_floor.size_bytes()
+        + blas_pillars.size_bytes()
+        + blas_knot.size_bytes()
+        + blas_sphere.size_bytes()
+        + blas_gem.size_bytes();
+    let knot_ratio = blas_knot.compacted_ratio(raw_knot);
+    let saved_pct = if total_uncompacted > 0 {
+        (1.0 - (total_compacted as f64) / (total_uncompacted as f64)) * 100.0
+    } else {
+        0.0
+    };
 
-    let mut inst_desc_buf = metal
-        .new_buffer_shared(NUM_INSTANCES * core::mem::size_of::<MtlInstanceDescriptor>())
-        .map_err(|e| format!("instance descriptor buffer alloc failed: {e}"))?;
-    let mut inst_meta_buf = metal
-        .new_buffer_shared(NUM_INSTANCES * core::mem::size_of::<InstanceMeta>())
-        .map_err(|e| format!("instance meta buffer alloc failed: {e}"))?;
-    let mut root_buf = metal
-        .new_buffer_shared(core::mem::size_of::<RtFrameRoot>())
-        .map_err(|e| format!("root buffer alloc failed: {e}"))?;
+    // 3. Allocate zero-bubble 3-slot triple-buffered frame rings (26 instances, 16 area lights).
+    const NUM_LIGHTS: usize = 16;
+    const NUM_INSTANCES: usize = 10 + NUM_LIGHTS;
+    let total_instanced_tris =
+        t_floor + t_pillars + t_knot + t_sphere * (5 + NUM_LIGHTS) + t_gem * 2;
+
+    let mut inst_desc_ring: [MetalBuf<MtlInstanceDescriptor>; FRAME_RING_LEN] = [
+        metal
+            .new_typed_buffer(NUM_INSTANCES)
+            .map_err(|e| format!("inst_desc_ring[0] alloc failed: {e}"))?,
+        metal
+            .new_typed_buffer(NUM_INSTANCES)
+            .map_err(|e| format!("inst_desc_ring[1] alloc failed: {e}"))?,
+        metal
+            .new_typed_buffer(NUM_INSTANCES)
+            .map_err(|e| format!("inst_desc_ring[2] alloc failed: {e}"))?,
+    ];
+    let mut inst_meta_ring: [MetalBuf<InstanceMeta>; FRAME_RING_LEN] = [
+        metal
+            .new_typed_buffer(NUM_INSTANCES)
+            .map_err(|e| format!("inst_meta_ring[0] alloc failed: {e}"))?,
+        metal
+            .new_typed_buffer(NUM_INSTANCES)
+            .map_err(|e| format!("inst_meta_ring[1] alloc failed: {e}"))?,
+        metal
+            .new_typed_buffer(NUM_INSTANCES)
+            .map_err(|e| format!("inst_meta_ring[2] alloc failed: {e}"))?,
+    ];
+    let mut lights_ring: [MetalBuf<PointLight>; FRAME_RING_LEN] = [
+        metal
+            .new_typed_buffer(NUM_LIGHTS)
+            .map_err(|e| format!("lights_ring[0] alloc failed: {e}"))?,
+        metal
+            .new_typed_buffer(NUM_LIGHTS)
+            .map_err(|e| format!("lights_ring[1] alloc failed: {e}"))?,
+        metal
+            .new_typed_buffer(NUM_LIGHTS)
+            .map_err(|e| format!("lights_ring[2] alloc failed: {e}"))?,
+    ];
+    let mut root_ring: [MetalBuf<RtFrameRoot>; FRAME_RING_LEN] = [
+        metal.new_typed_buffer(1).map_err(|e| format!("root_ring[0] alloc failed: {e}"))?,
+        metal.new_typed_buffer(1).map_err(|e| format!("root_ring[1] alloc failed: {e}"))?,
+        metal.new_typed_buffer(1).map_err(|e| format!("root_ring[2] alloc failed: {e}"))?,
+    ];
 
     let update_scene = |t: f32,
+                        hero_rough: f32,
                         descs: &mut [MtlInstanceDescriptor],
-                        metas: &mut [InstanceMeta]|
-     -> ([f32; 3], [f32; 3]) {
+                        metas: &mut [InstanceMeta],
+                        lights: &mut [PointLight]| {
         let mut set_inst = |idx: usize,
                             blas_id: u32,
                             pos: [f32; 3],
@@ -855,7 +1369,7 @@ fn run() -> Result<(), String> {
                             emissive: [f32; 3],
                             ior: f32,
                             mat_kind: u32| {
-            let (mat, r0, r1, r2) = make_transform(pos, ry, rx, scale);
+            let (mat, q) = make_transform_quat(pos, ry, rx, scale);
             descs[idx] = MtlInstanceDescriptor {
                 transformation_matrix: mat,
                 options: MTL_INSTANCE_OPTION_OPAQUE,
@@ -864,9 +1378,7 @@ fn run() -> Result<(), String> {
                 acceleration_structure_index: blas_id,
             };
             metas[idx] = InstanceMeta {
-                rot_col0: r0,
-                rot_col1: r1,
-                rot_col2: r2,
+                quat: q,
                 albedo_rough: vec4(albedo[0], albedo[1], albedo[2], rough),
                 emissive_ior: vec4(emissive[0], emissive[1], emissive[2], ior),
                 flags: uvec4(blas_id, mat_kind, 0, 0),
@@ -875,9 +1387,9 @@ fn run() -> Result<(), String> {
 
         // 0: Checkered dark marble + gold inlay reflective gallery floor
         set_inst(0, 0, [0.0, 0.0, 0.0], 0.0, 0.0, 1.0, [0.12, 0.13, 0.16], 0.08, [0.0; 3], 1.5, 4);
-        // 1: Dark satin obsidian pedestals & colonnade pillars
+        // 1: Dark satin obsidian plinth & colonnade pillars
         set_inst(1, 1, [0.0, 0.0, 0.0], 0.0, 0.0, 1.0, [0.08, 0.09, 0.12], 0.22, [0.0; 3], 1.5, 0);
-        // 2: Hero rotating sculpted metallic gold (2,3) Torus Knot
+        // 2: Hero rotating sculpted metallic gold (2,3) Torus Knot (live-optimizable roughness!)
         set_inst(
             2,
             2,
@@ -886,7 +1398,7 @@ fn run() -> Result<(), String> {
             0.35 * (t * 0.37).sin(),
             1.0,
             [0.98, 0.76, 0.34],
-            0.055,
+            hero_rough,
             [0.0; 3],
             1.5,
             1,
@@ -894,7 +1406,7 @@ fn run() -> Result<(), String> {
 
         let orbit_r = 2.15_f32;
         let a0 = t * 0.65;
-        // 3: Pure Diamond Sphere (IOR 2.42)
+        // 3: Pure Diamond Sphere (IOR 2.42 -> Cauchy RGB spectral dispersion!)
         set_inst(
             3,
             3,
@@ -969,19 +1481,10 @@ fn run() -> Result<(), String> {
             1,
         );
 
-        // 8..9: Orbiting warm amber & cool cyan area-light orbs
-        let la0 = -t * 0.95 + 0.4;
-        let light0 = [3.1 * la0.cos(), 1.85 + 0.38 * (t * 1.1).sin(), 3.1 * la0.sin()];
-        set_inst(8, 3, light0, 0.0, 0.0, 0.16, [1.0, 0.85, 0.55], 0.0, [20.0, 13.5, 6.5], 1.0, 3);
-
-        let la1 = -t * 0.95 + PI + 0.4;
-        let light1 = [3.1 * la1.cos(), 1.65 + 0.42 * (t * 1.3 + 1.4).cos(), 3.1 * la1.sin()];
-        set_inst(9, 3, light1, 0.0, 0.0, 0.16, [0.55, 0.90, 1.0], 0.0, [6.5, 15.0, 22.0], 1.0, 3);
-
-        // 10..11: Counter-orbiting faceted ruby & amethyst refractive crystal gems
+        // 8..9: Counter-orbiting faceted ruby & amethyst refractive crystal gems
         let ga0 = -t * 0.48 + 0.9;
         set_inst(
-            10,
+            8,
             4,
             [3.45 * ga0.cos(), 0.72 + 0.25 * (t * 2.1).sin(), 3.45 * ga0.sin()],
             t * 1.35,
@@ -995,7 +1498,7 @@ fn run() -> Result<(), String> {
         );
         let ga1 = ga0 + PI;
         set_inst(
-            11,
+            9,
             4,
             [3.45 * ga1.cos(), 0.72 + 0.25 * (t * 2.1 + PI).sin(), 3.45 * ga1.sin()],
             -t * 1.25,
@@ -1008,37 +1511,117 @@ fn run() -> Result<(), String> {
             2,
         );
 
-        (light0, light1)
+        // 10..25: 16 live orbiting emissive area lights (sampled by ReSTIR RIS in Pass 1!)
+        let palette: [[f32; 3]; 8] = [
+            [1.00, 0.70, 0.32], // warm amber
+            [0.26, 0.78, 1.00], // electric cyan
+            [1.00, 0.32, 0.68], // magenta rose
+            [0.34, 1.00, 0.64], // emerald mint
+            [0.64, 0.42, 1.00], // royal violet
+            [1.00, 0.88, 0.42], // solar gold
+            [0.28, 0.95, 0.92], // aqua prism
+            [1.00, 0.48, 0.28], // sunset coral
+        ];
+        for k in 0..NUM_LIGHTS {
+            let fk = k as f32;
+            let (pos, radius, color, intensity) = if k == 0 {
+                let ang = -t * 0.95 + 0.4;
+                (
+                    [3.1 * ang.cos(), 1.85 + 0.38 * (t * 1.1).sin(), 3.1 * ang.sin()],
+                    0.16,
+                    palette[0],
+                    16.0,
+                )
+            } else if k == 1 {
+                let ang = -t * 0.95 + PI + 0.4;
+                (
+                    [3.1 * ang.cos(), 1.65 + 0.42 * (t * 1.3 + 1.4).cos(), 3.1 * ang.sin()],
+                    0.16,
+                    palette[1],
+                    16.0,
+                )
+            } else {
+                let idx = (k - 2) as f32;
+                let dir_sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let ang = dir_sign * t * (0.42 + 0.04 * (idx % 5.0)) + idx * (TAU / 14.0);
+                let ring_r = 2.65 + 0.55 * (idx * 1.3 + t * 0.5).sin().abs() + 0.75 * ((k % 3) as f32 * 0.5);
+                let y = 0.25 + 1.85 * (0.5 + 0.5 * (t * 0.85 + fk * 0.9).sin());
+                (
+                    [ring_r * ang.cos(), y, ring_r * ang.sin()],
+                    0.075,
+                    palette[k % palette.len()],
+                    5.2,
+                )
+            };
+            lights[k] = PointLight {
+                pos_radius: vec4(pos[0], pos[1], pos[2], radius),
+                color_intensity: vec4(color[0], color[1], color[2], intensity),
+            };
+            let emissive = [color[0] * intensity * 1.35, color[1] * intensity * 1.35, color[2] * intensity * 1.35];
+            set_inst(10 + k, 3, pos, 0.0, 0.0, radius, color, 0.0, emissive, 1.0, 3);
+        }
     };
 
-    // Initial TLAS build on GPU (writes directly into unified shared GPU memory!)
-    update_scene(0.0, inst_desc_buf.as_mut_slice(), inst_meta_buf.as_mut_slice());
-    let (tlas, tlas_scratch) = metal
-        .build_instance_tlas(&blas_refs, &inst_desc_buf, NUM_INSTANCES)
-        .map_err(|e| format!("build_instance_tlas failed: {e}"))?;
+    // Initialize all 3 TLAS slots + GPU scratch buffers in the triple-buffered ring.
+    let mut hero_roughness = 0.065_f32;
+    for slot in 0..FRAME_RING_LEN {
+        update_scene(
+            0.0,
+            hero_roughness,
+            inst_desc_ring[slot].as_mut_slice(),
+            inst_meta_ring[slot].as_mut_slice(),
+            lights_ring[slot].as_mut_slice(),
+        );
+    }
+    let (tlas0, scratch0) = metal
+        .build_instance_tlas(&blas_refs, inst_desc_ring[0].raw_buffer_ref(), NUM_INSTANCES)
+        .map_err(|e| format!("build_instance_tlas[0] failed: {e}"))?;
+    let (tlas1, scratch1) = metal
+        .build_instance_tlas(&blas_refs, inst_desc_ring[1].raw_buffer_ref(), NUM_INSTANCES)
+        .map_err(|e| format!("build_instance_tlas[1] failed: {e}"))?;
+    let (tlas2, scratch2) = metal
+        .build_instance_tlas(&blas_refs, inst_desc_ring[2].raw_buffer_ref(), NUM_INSTANCES)
+        .map_err(|e| format!("build_instance_tlas[2] failed: {e}"))?;
+    let tlas_ring: [MetalAccelStruct; FRAME_RING_LEN] = [tlas0, tlas1, tlas2];
+    let tlas_scratch_ring: [MetalBuffer; FRAME_RING_LEN] = [scratch0, scratch1, scratch2];
 
-    // 4. Open live 120 Hz ProMotion macOS NSWindow + CAMetalLayer!
-    let mut window = LiveMetalWindow::open(
+    // 4. Open live 120 Hz ProMotion XDR HDR macOS NSWindow (`RGBA16Float` + Extended Linear Display P3)!
+    let mut window = LiveMetalWindow::open_hdr(
         &metal,
-        "Blaze Pure-Rust 120 Hz Hardware Ray Tracing",
+        "Blaze Pure-Rust 120 Hz XDR HDR Hardware Ray Tracing + Symbolic Diff",
         1280,
         800,
     )
-    .map_err(|e| format!("LiveMetalWindow::open failed: {e}"))?;
+    .map_err(|e| format!("LiveMetalWindow::open_hdr failed: {e}"))?;
 
+    let mut tex_w = window.width_px().max(1);
+    let mut tex_h = window.height_px().max(1);
+    let (mut raw_tex, mut gbuf_tex, mut hist_tex) = alloc_pipeline_textures(&metal, tex_w, tex_h)?;
+    let mut hist_ping: usize = 0;
+
+    let init_edr = window.max_edr_headroom();
     println!(
-        "Blaze Pure-Rust 120 Hz Hardware Ray Tracing opened on {gpu_name} | \
-         compiled {msl_bytes}B MSL from #[gpu::kernel] | \
-         5 hardware BLASes, {NUM_INSTANCES} live TLAS instances ({total_instanced_tris} tris) | \
-         Drag=orbit, Scroll=zoom, Space=pause, R=reset, 1/2/4=SPP, Esc=quit"
+        "Blaze Pure-Rust 120 Hz XDR HDR RT opened on {gpu_name} | \
+         compiled {msl_bytes}B Metal 3.2 MSL ({diff_bytes}B from gpu::diff) | \
+         Compacted 5 BLASes: {:.1} KB -> {:.1} KB ({saved_pct:.1}% saved, knot ratio {knot_ratio:.2}) | \
+         {NUM_INSTANCES} TLAS instances, {NUM_LIGHTS} ReSTIR lights ({total_instanced_tris} tris) | \
+         EDR headroom {init_edr:.2}x | \
+         Drag=orbit, Scroll=zoom, Space=pause, R=reset, D=diff, V=SVGF, H=HDR, O=opt, 1/2/4=SPP, Esc=quit",
+        (total_uncompacted as f64) / 1024.0,
+        (total_compacted as f64) / 1024.0,
     );
 
     let mut cam_yaw = 0.45_f32;
     let mut cam_pitch = 0.28_f32;
     let mut cam_dist = 5.45_f32;
     let mut paused = false;
+    let mut diff_mode = false;
+    let mut denoise_on = true;
+    let mut hdr_mode = true;
+    let mut opt_active = false;
+    let mut opt_loss = 0.0_f32;
     let mut sim_time = 0.0_f32;
-    let mut spp: u32 = if window.width_px() >= 2000 { 1 } else { 2 };
+    let mut spp: u32 = if tex_w >= 2000 { 1 } else { 2 };
     let mut frame_idx: u32 = 0;
     let mut total_frames: u64 = 0;
 
@@ -1046,15 +1629,6 @@ fn run() -> Result<(), String> {
     let mut hud_timer = Instant::now();
     let mut hud_frames: u32 = 0;
     let mut gpu_ns_ema: f64 = 0.0;
-
-    // Compile-time-verified resource slots generated by `#[gpu::kernel]`!
-    let root_slot = hardware_rt_120hz::root.index();
-    let scene_slot = hardware_rt_120hz::scene.index();
-    let vertices_slot = hardware_rt_120hz::vertices.index();
-    let indices_slot = hardware_rt_120hz::indices.index();
-    let meshes_slot = hardware_rt_120hz::meshes.index();
-    let instances_slot = hardware_rt_120hz::instances.index();
-    let out_tex_slot = hardware_rt_120hz::out_tex.index();
 
     loop {
         let now = Instant::now();
@@ -1065,10 +1639,15 @@ fn run() -> Result<(), String> {
         if input.should_close {
             break;
         }
-        cam_yaw -= input.drag_dx * 0.0065;
-        cam_pitch = (cam_pitch + input.drag_dy * 0.0055).clamp(-0.35, 1.15);
+        let mut camera_moved = false;
+        if input.drag_dx != 0.0 || input.drag_dy != 0.0 {
+            cam_yaw -= input.drag_dx * 0.0065;
+            cam_pitch = (cam_pitch + input.drag_dy * 0.0055).clamp(-0.35, 1.15);
+            camera_moved = true;
+        }
         if input.scroll_dy != 0.0 {
             cam_dist = (cam_dist * (1.0 - input.scroll_dy * 0.035)).clamp(2.4, 14.0);
+            camera_moved = true;
         }
         if input.toggle_pause {
             paused = !paused;
@@ -1077,6 +1656,23 @@ fn run() -> Result<(), String> {
             cam_yaw = 0.45;
             cam_pitch = 0.28;
             cam_dist = 5.45;
+            camera_moved = true;
+        }
+        if input.toggle_diff_mode {
+            diff_mode = !diff_mode;
+            camera_moved = true;
+        }
+        if input.toggle_denoise {
+            denoise_on = !denoise_on;
+        }
+        if input.toggle_hdr_boost {
+            hdr_mode = !hdr_mode;
+        }
+        if input.toggle_optimize {
+            opt_active = !opt_active;
+            if opt_active && (hero_roughness - 0.145).abs() < 0.01 {
+                hero_roughness = 0.38;
+            }
         }
         if input.requested_spp != 0 {
             spp = input.requested_spp;
@@ -1085,17 +1681,54 @@ fn run() -> Result<(), String> {
             sim_time += dt;
         }
 
+        // Live 120 Hz inverse-rendering gradient descent on hero gold torus roughness
+        // using the exact symbolic derivative of `ggx_ndf` (`gpu::diff::eval_symbolic_grad_fn`)!
+        if opt_active {
+            let ndh_probe = 0.96_f32;
+            let target_ndf = 2.65_f32;
+            let cur_ndf = ggx_ndf(ndh_probe, hero_roughness);
+            let err = cur_ndf - target_ndf;
+            opt_loss = 0.5 * err * err;
+            let d_ndf_d_r = eval_symbolic_grad_fn(
+                &ggx_ndf::IR,
+                "rough",
+                &[
+                    ("ndh", EvalVal::F32(ndh_probe)),
+                    ("rough", EvalVal::F32(hero_roughness)),
+                ],
+            )
+            .ok()
+            .and_then(EvalVal::as_f32)
+            .unwrap_or(0.0);
+            let grad_loss = err * d_ndf_d_r;
+            let step = (grad_loss * 0.0018).clamp(-0.0035, 0.0035);
+            hero_roughness = (hero_roughness - step).clamp(0.048, 0.45);
+        }
+
         let w = input.drawable_width.max(1);
         let h = input.drawable_height.max(1);
+        if w != tex_w || h != tex_h {
+            let (rt_new, gb_new, hi_new) = alloc_pipeline_textures(&metal, w, h)?;
+            raw_tex = rt_new;
+            gbuf_tex = gb_new;
+            hist_tex = hi_new;
+            tex_w = w;
+            tex_h = h;
+            frame_idx = 0;
+        }
 
-        // Animate hardware TLAS transforms & materials directly in unified memory
-        let (l0, l1) = update_scene(
+        let slot = window.ring_slot();
+        let edr_headroom = window.max_edr_headroom();
+
+        // Animate all 26 TLAS instances + 16 ReSTIR area lights in this ring slot's unified memory!
+        update_scene(
             sim_time,
-            inst_desc_buf.as_mut_slice(),
-            inst_meta_buf.as_mut_slice(),
+            hero_roughness,
+            inst_desc_ring[slot].as_mut_slice(),
+            inst_meta_ring[slot].as_mut_slice(),
+            lights_ring[slot].as_mut_slice(),
         );
 
-        // Orbit camera basis
         let target = vec3(0.0, 0.12, 0.0);
         let eye = vec3(
             cam_dist * cam_pitch.cos() * cam_yaw.sin(),
@@ -1106,43 +1739,108 @@ fn run() -> Result<(), String> {
         let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
         let up = normalize(cross(right, fwd));
 
-        root_buf.as_mut_slice::<RtFrameRoot>()[0] = RtFrameRoot {
-            cam_pos: vec4(eye.x, eye.y, eye.z, sim_time),
+        root_ring[slot].as_mut_slice()[0] = RtFrameRoot {
+            cam_pos: vec4(eye.x, eye.y, eye.z, 1.0),
             cam_right: vec4(right.x, right.y, right.z, 0.0),
             cam_up: vec4(up.x, up.y, up.z, 0.0),
             cam_fwd: vec4(fwd.x, fwd.y, fwd.z, 0.0),
-            light0_pos: vec4(l0[0], l0[1], l0[2], 0.0),
-            light1_pos: vec4(l1[0], l1[1], l1[2], 0.0),
             dims: uvec4(w, h, frame_idx, spp),
+            flags: uvec4(
+                u32::from(diff_mode),
+                u32::from(denoise_on),
+                u32::from(hdr_mode),
+                u32::from(opt_active),
+            ),
+            tuning: vec4(
+                sim_time,
+                edr_headroom,
+                hero_roughness,
+                if camera_moved { 1.0 } else { 0.0 },
+            ),
         };
 
         let tg = [((w as usize) + 7) / 8, ((h as usize) + 7) / 8, 1];
+        let hist_in = &hist_tex[hist_ping];
+        let hist_out = &hist_tex[1 - hist_ping];
+
+        // Compile-time-verified typed resource slot bindings (`typed::*`) across all 3 passes!
+        let p1_bufs = [
+            (rt_trace_restir_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
+            (rt_trace_restir_pass::typed::vertices.index(), vtx_buf.raw_buffer_ref()),
+            (rt_trace_restir_pass::typed::indices.index(), idx_buf.raw_buffer_ref()),
+            (rt_trace_restir_pass::typed::meshes.index(), mesh_buf.raw_buffer_ref()),
+            (rt_trace_restir_pass::typed::instances.index(), inst_meta_ring[slot].raw_buffer_ref()),
+            (rt_trace_restir_pass::typed::lights.index(), lights_ring[slot].raw_buffer_ref()),
+        ];
+        let p1_write_tex = [
+            (rt_trace_restir_pass::typed::raw_tex.index(), &raw_tex),
+            (rt_trace_restir_pass::typed::gbuf_tex.index(), &gbuf_tex),
+        ];
+
+        let p2_bufs = [(svgf_denoise_pass::typed::root.index(), root_ring[slot].raw_buffer_ref())];
+        let p2_read_tex = [
+            (svgf_denoise_pass::typed::raw_tex.index(), &raw_tex),
+            (svgf_denoise_pass::typed::gbuf_tex.index(), &gbuf_tex),
+            (svgf_denoise_pass::typed::hist_in.index(), hist_in),
+        ];
+        let p2_write_tex = [(svgf_denoise_pass::typed::hist_out.index(), hist_out)];
+
+        let p3_bufs = [(xdr_present_pass::typed::root.index(), root_ring[slot].raw_buffer_ref())];
+        let p3_read_tex = [(xdr_present_pass::typed::hist_tex.index(), hist_out)];
+
+        let passes = [
+            RtComputePass {
+                kernel: &kernel_rt,
+                buffers: &p1_bufs,
+                read_textures: &[],
+                write_textures: &p1_write_tex,
+                bind_drawable_slot: None,
+                tlas: Some((rt_trace_restir_pass::typed::scene.index(), &tlas_ring[slot])),
+                threadgroups: tg,
+                threads_per_tg: [8, 8, 1],
+            },
+            RtComputePass {
+                kernel: &kernel_svgf,
+                buffers: &p2_bufs,
+                read_textures: &p2_read_tex,
+                write_textures: &p2_write_tex,
+                bind_drawable_slot: None,
+                tlas: None,
+                threadgroups: tg,
+                threads_per_tg: [8, 8, 1],
+            },
+            RtComputePass {
+                kernel: &kernel_xdr,
+                buffers: &p3_bufs,
+                read_textures: &p3_read_tex,
+                write_textures: &[],
+                bind_drawable_slot: Some(xdr_present_pass::typed::out_tex.index()),
+                tlas: None,
+                threadgroups: tg,
+                threads_per_tg: [8, 8, 1],
+            },
+        ];
+
         let timing = window
-            .present_rt_frame(
+            .present_rt_passes(
                 &metal,
-                &kernel,
-                &[
-                    (root_slot, &root_buf),
-                    (vertices_slot, &vtx_buf),
-                    (indices_slot, &idx_buf),
-                    (meshes_slot, &mesh_buf),
-                    (instances_slot, &inst_meta_buf),
-                ],
-                scene_slot,
-                &tlas,
+                &passes,
                 &blas_refs,
-                out_tex_slot,
-                Some((&inst_desc_buf, NUM_INSTANCES, &tlas_scratch)),
-                tg,
-                [8, 8, 1],
+                Some((
+                    &tlas_ring[slot],
+                    inst_desc_ring[slot].raw_buffer_ref(),
+                    NUM_INSTANCES,
+                    &tlas_scratch_ring[slot],
+                )),
             )
-            .map_err(|e| format!("present_rt_frame failed: {e}"))?;
+            .map_err(|e| format!("present_rt_passes failed: {e}"))?;
 
         if timing.last_gpu_elapsed_ns > 0 {
             let ns = timing.last_gpu_elapsed_ns as f64;
             gpu_ns_ema = if gpu_ns_ema == 0.0 { ns } else { gpu_ns_ema * 0.90 + ns * 0.10 };
         }
         if timing.presented {
+            hist_ping = 1 - hist_ping;
             frame_idx = frame_idx.wrapping_add(1);
             hud_frames += 1;
             total_frames += 1;
@@ -1152,16 +1850,21 @@ fn run() -> Result<(), String> {
         if hud_dt >= 0.25 && hud_frames > 0 {
             let fps = (hud_frames as f64) / hud_dt;
             let gpu_ms = gpu_ns_ema / 1e6;
-            // ~5.2 hardware rays/sample average (primary + 3 shadow rays + ~1.2 reflection/refraction bounces)
-            let est_rays_per_frame = (w as f64) * (h as f64) * (spp as f64) * 5.2;
-            let grays_per_sec = if gpu_ns_ema > 0.0 {
-                est_rays_per_frame / gpu_ns_ema
+            // ~4.6 hardware rays/sample average (primary + 1 ReSTIR shadow + 1 sun shadow + ~1.6 bounces)
+            let est_rays_per_frame = (w as f64) * (h as f64) * (spp as f64) * 4.6;
+            let grays_per_sec =
+                if gpu_ns_ema > 0.0 { est_rays_per_frame / gpu_ns_ema } else { 0.0 };
+            let hdr_tag = if hdr_mode { format!("HDR {edr_headroom:.1}x") } else { "SDR".into() };
+            let svgf_tag = if denoise_on { "SVGF" } else { "RAW" };
+            let diff_tag = if diff_mode { " | DIFF" } else { "" };
+            let opt_tag = if opt_active {
+                format!(" | OPT r={hero_roughness:.3} L={opt_loss:.3}")
             } else {
-                0.0
+                String::new()
             };
-            let state = if paused { "PAUSED" } else { "LIVE" };
             let title = format!(
-                "Blaze Pure-Rust RT | {gpu_name} | {w}x{h} | {fps:.1} FPS | GPU {gpu_ms:.2} ms | ~{grays_per_sec:.2} Grays/s | {spp} SPP | {state}"
+                "Blaze SOTA RT | {gpu_name} | {w}x{h} | {fps:.1} FPS | GPU {gpu_ms:.2} ms | \
+                 ~{grays_per_sec:.2} Grays/s | {spp} SPP | BVH -{saved_pct:.0}% | {hdr_tag} | {svgf_tag}{diff_tag}{opt_tag}"
             );
             window.set_title(&title);
             if smoke_frames > 0 {
@@ -1172,7 +1875,7 @@ fn run() -> Result<(), String> {
         }
 
         if smoke_frames > 0 && total_frames >= smoke_frames {
-            println!("Smoke test complete ({total_frames} live hardware-RT frames rendered).");
+            println!("Smoke test complete ({total_frames} live 3-pass XDR HDR hardware-RT frames rendered).");
             break;
         }
     }
