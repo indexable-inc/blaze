@@ -372,6 +372,8 @@ fn window_input_state_defaults() {
     assert!(!input.toggle_lens);
     assert!(!input.cycle_time_of_day);
     assert!(!input.toggle_xray);
+    assert!(!input.left_click_pressed);
+    assert!(!input.interact_pressed);
 }
 
 #[test]
