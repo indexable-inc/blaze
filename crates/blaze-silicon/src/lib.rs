@@ -35,7 +35,10 @@ pub mod probe_live;
 #[cfg(test)]
 mod tests;
 
-pub use ane::{AneDeviceInfo, AneEvalTiming, AneProgram, IoSurfaceBuf};
+pub use ane::{
+    ANE_WEIGHT_BLOB_HEADER_BYTES, AneDeviceInfo, AneEvalTiming, AneProgram, IoSurfaceBuf,
+    build_fp16_weight_blob_header,
+};
 pub use error::{ERROR_MSG_CAP, ErrorMsg, FixedMsg, SiliconError};
 pub use fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
 pub use metal::{

@@ -283,6 +283,8 @@ fn live_metal_probe_report_includes_matrix_unit_and_peak_matrix_tflops() {
         peak_matrix_tflops: 36.4,
         peak_na_fp16_tflops: 64.2,
         peak_na_int8_tops: 107.4,
+        peak_na_fp32_relaxed_tflops: 35.0,
+        peak_sfu_gexp2_per_sec: 4_400.0,
         dispatch_overhead_ns: 18_000,
         dram_latency_ns: 110.0,
         sram_latency_ns: 2.5,
@@ -294,9 +296,32 @@ fn live_metal_probe_report_includes_matrix_unit_and_peak_matrix_tflops() {
     assert_eq!(report.peak_matrix_tflops.to_bits(), 36.4f64.to_bits());
     assert_eq!(report.peak_na_fp16_tflops.to_bits(), 64.2f64.to_bits());
     assert_eq!(report.peak_na_int8_tops.to_bits(), 107.4f64.to_bits());
+    assert_eq!(report.peak_na_fp32_relaxed_tflops.to_bits(), 35.0f64.to_bits());
+    assert_eq!(report.peak_sfu_gexp2_per_sec.to_bits(), 4_400.0f64.to_bits());
     assert_eq!(report.peak_fp32_tflops.to_bits(), 18.2f64.to_bits());
     assert_eq!(report.peak_bandwidth_gbps.to_bits(), 540.0f64.to_bits());
     assert_eq!(report.dispatch_overhead_ns, 18_000);
     assert_eq!(report.dram_latency_ns.to_bits(), 110.0f64.to_bits());
     assert_eq!(report.sram_latency_ns.to_bits(), 2.5f64.to_bits());
+}
+
+#[test]
+fn ane_weight_blob_header_layout() {
+    let hdr = crate::build_fp16_weight_blob_header(8_388_608)
+        .expect("valid even FP16 payload size must build header");
+    assert_eq!(hdr.len(), crate::ANE_WEIGHT_BLOB_HEADER_BYTES);
+    assert_eq!(hdr[0], 1);
+    assert_eq!(hdr[4], 2);
+    assert_eq!(u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]]), 0xDEAD_BEEF);
+    assert_eq!(u32::from_le_bytes([hdr[68], hdr[69], hdr[70], hdr[71]]), 2);
+    assert_eq!(u32::from_le_bytes([hdr[72], hdr[73], hdr[74], hdr[75]]), 8_388_608);
+    assert_eq!(u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]), 128);
+    assert!(matches!(
+        crate::build_fp16_weight_blob_header(0),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        crate::build_fp16_weight_blob_header(3),
+        Err(SiliconError::InvalidArgument(_))
+    ));
 }

@@ -1346,10 +1346,15 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
     assert!(fa16_src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"));
     assert!(fa16_src.contains("device half* in0;"));
     assert!(fa16_src.contains("device half* out0;"));
-    assert!(fa16_src.contains("constexpr int BQ = 64;"));
-    assert!(fa16_src.contains("constexpr int BK = 128;"));
+    assert!(fa16_src.contains("constexpr int BQ = 32;"));
+    assert!(fa16_src.contains("constexpr int BK = 256;"));
     assert!(fa16_src.contains("threadgroup half smem_sp[BQ * BK];"));
-    assert!(fa16_src.contains("threadgroup half4* row_ptr"));
+    assert!(fa16_src.contains("threadgroup float smem_m[BQ];"));
+    assert!(fa16_src.contains("threadgroup float smem_l[BQ];"));
+    assert!(fa16_src.contains("threadgroup half smem_rescale[BQ];"));
+    assert!(fa16_src.contains("for (uint r = sg_id; r < uint(BQ); r += 4u)"));
+    assert!(fa16_src.contains("reinterpret_cast<threadgroup half4*>(smem_sp + r * uint(BK))"));
+    assert!(fa16_src.contains("float4 sv[2];"));
     assert!(fa16_src.contains("matmul2d_descriptor(BQ, BK, HD, false, true, false, matmul2d_descriptor::mode::multiply)"));
     assert!(fa16_src.contains("matmul2d_descriptor(BQ, HD, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate)"));
     assert!(fa16_src.contains("matmul2d<desc_qk, execution_simdgroups<4>> op_qk;"));
@@ -1357,8 +1362,8 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
     assert!(fa16_src.contains("get_destination_cooperative_tensor<decltype(tS), MVSlice, half>()"));
     assert!(fa16_src.contains("#pragma clang loop unroll(full)"));
     assert!(fa16_src.contains("oT.is_valid_element(i)"));
-    assert!(fa16_src.contains("smem_rescale[idx[1]]"));
-    assert!(fa16_src.contains("smem_l[idx[1]]"));
+    assert!(fa16_src.contains("oT[i] *= smem_rescale[idx[1]];"));
+    assert!(fa16_src.contains("smem_rescale[tid.x] = half((li > 0.0f) ? (1.0f / li) : 0.0f);"));
     assert!(fa16_src.contains("fast::exp2("));
     assert!(fa16_src.contains("int kb_limit = min(SEQ_LEN, qb + BQ);"));
     assert!(fa16_src.contains("ulong(tg_id.y) * ulong(SEQ_LEN) * ulong(HD)"));
@@ -1371,7 +1376,7 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
         Msl41ElemMode::Fp16,
         16,
     );
-    assert_eq!(fa16_tgs, [64, 16, 1]);
+    assert_eq!(fa16_tgs, [128, 16, 1]);
     assert_eq!(fa16_tpg, [128, 1, 1]);
 
     // 3. FP32 FlashAttention-3 (B=16, S=4096, D=64, causal=false).
@@ -1398,14 +1403,17 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
 
     assert!(fa32_src.contains("device float* in0;"));
     assert!(fa32_src.contains("device float* out0;"));
-    assert!(fa32_src.contains("constexpr int BQ = 64;"));
-    assert!(fa32_src.contains("constexpr int BK = 64;"));
-    assert!(fa32_src.contains("threadgroup float smem_sp[BQ * BK];"));
-    assert!(fa32_src.contains("get_destination_cooperative_tensor<decltype(tS), MVSlice, float>()"));
-    assert!(fa32_src.contains("oT.is_valid_element(i)"));
-    assert!(fa32_src.contains("smem_rescale[idx[1]]"));
-    assert!(fa32_src.contains("fast::exp2("));
-    assert!(fa32_src.contains("int kb_limit = SEQ_LEN;"));
+    assert!(fa32_src.contains("constexpr int BQ_SG = 16;"));
+    assert!(fa32_src.contains("constexpr int NSG = 2;"));
+    assert!(fa32_src.contains("constexpr int BK = 32;"));
+    assert!(!fa32_src.contains("threadgroup "));
+    assert!(fa32_src.contains("matmul2d<desc_qk, execution_simdgroup> op_qk;"));
+    assert!(fa32_src.contains("matmul2d<desc_pv, execution_simdgroup> op_pv;"));
+    assert!(fa32_src.contains("qT.load(mQ_dev);"));
+    assert!(fa32_src.contains("reduce_rows(sT, runMaxT, reduction_operation::max"));
+    assert!(fa32_src.contains("reduce_rows(sT, rowSumT, reduction_operation::sum"));
+    assert!(fa32_src.contains("runMaxT.map_iterator(s_it)"));
+    assert!(fa32_src.contains("op_pv.get_left_input_cooperative_tensor<ElemTy, ElemTy, ElemTy>(sT)"));
     assert!(fa32_src.contains("oT.store(mO);"));
 
     let (fa32_tgs, fa32_tpg) = msl_dispatch_grid_for_target(
@@ -1415,10 +1423,10 @@ fn msl41_neural_accelerator_matmul_and_flash_attention_emission() {
         Msl41ElemMode::Fp32Strict,
         16,
     );
-    assert_eq!(fa32_tgs, [64, 16, 1]);
-    assert_eq!(fa32_tpg, [128, 1, 1]);
+    assert_eq!(fa32_tgs, [128, 16, 1]);
+    assert_eq!(fa32_tpg, [64, 1, 1]);
 
-    // 4. Small FlashAttention (seq_len=16 < 64) cleanly delegates to MSL 2.4 emitter & grid.
+    // 4. Small FlashAttention (seq_len=16 < 32) cleanly delegates to MSL 2.4 emitter & grid.
     let mut fa_small = build_attention_graph(
         16,
         32,
