@@ -529,6 +529,17 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     if seventh.status.passed() != (world.check_errors == 0) {
         return Err(Broke::Oracle(format!("the check found {} errors, and the status is {:?}", world.check_errors, seventh.status)));
     }
+    if world.check_errors > 0 {
+        if seventh.text().contains("test result: ok") || !seventh.text().contains("test result: FAILED.") {
+            return Err(Broke::Oracle(format!(
+                "the check found {} errors, yet the summary did not say FAILED:\n{}",
+                world.check_errors,
+                seventh.text()
+            )));
+        }
+    } else if !seventh.text().contains("test result: ok.") {
+        return Err(Broke::Oracle(format!("clean check did not print test result: ok.:\n{}", seventh.text())));
+    }
     Ok(())
 }
 

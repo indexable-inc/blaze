@@ -2392,7 +2392,7 @@ pub(crate) fn run_tests_status(
     let asked = crate::run_ids::Asked::default();
     let mut ids_line = None;
     let status = if args.list {
-        crate::test_drive::list(cx, &inventory.suites, config, &out, frame).map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
+        crate::test_drive::list(cx, &inventory.suites, config, standing.errors, &out, frame).map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
     } else {
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
         let list = inventory.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
@@ -2504,6 +2504,7 @@ pub(crate) fn run_tests_status(
                 &certificate,
                 tools_digest,
                 config,
+                standing.errors,
                 launch.args,
                 lent,
                 open_opts,
