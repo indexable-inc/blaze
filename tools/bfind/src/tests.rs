@@ -1508,7 +1508,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
     assert!(s.contains(&red_post), "expected bold-crimson `Post` highlight in snippet:\n{s}");
     assert!(s.contains(&red_ig), "expected bold-crimson `Instagram` highlight in snippet:\n{s}");
     // Heat-graded peak green line number `1:` + left heat rail present!
-    assert!(s.contains("\x1b[38;2;172;200;108m   1:\x1b[0m"), "expected peak heat-graded line number in:\n{s}");
+    assert!(s.contains("\x1b[38;2;168;206;108m   1:\x1b[0m"), "expected peak heat-graded line number in:\n{s}");
     assert!(s.contains("┃"), "expected heavy heat rail on hot top hit in:\n{s}");
     // Background refresh hint present in footer!
     assert!(s.contains("refreshing index in background"), "expected bg refresh note in:\n{s}");
@@ -1518,28 +1518,34 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
 fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
     let alloc = test_alloc();
 
-    // 1. Logarithmic heat curve: monotonic across orders of magnitude and dampened for prefix-only hits.
-    let h_top = score_to_heat(250.0, 250.0, false);
-    let h_strong = score_to_heat(80.0, 250.0, false);
-    let h_mid = score_to_heat(15.0, 250.0, false);
-    let h_tail = score_to_heat(1.5, 250.0, false);
-    let h_prefix = score_to_heat(250.0, 250.0, true);
+    // 1. Scale-invariant octave-ratio heat curve: identical relative ratios produce identical heat
+    //    whether scores are in [1..50] or [160..3800], cleanly separating dominant #1 from 5x/10x/23x tails.
+    let h_top = score_to_heat(3808.1, 3808.1, false);
+    let h_half = score_to_heat(1904.0, 3808.1, false);
+    let h_fifth = score_to_heat(809.9, 3808.1, false);
+    let h_tenth = score_to_heat(383.7, 3808.1, false);
+    let h_tail = score_to_heat(167.6, 3808.1, false);
+    let h_prefix = score_to_heat(3808.1, 3808.1, true);
     assert!((h_top - 1.0).abs() < 1e-4, "top hit should reach heat 1.0, got {h_top}");
-    assert!(h_top > h_strong && h_strong > h_mid && h_mid > h_tail && h_tail > 0.0);
-    // Logarithmic property: 80/250 (0.32 linear) still stays visibly warm (> 0.65 heat),
-    // while 1.5/250 recedes deeply (< 0.15 heat).
-    assert!(h_strong > 0.65, "strong sibling (80 vs 250) should stay warm, got {h_strong}");
-    assert!(h_tail < 0.15, "weak tail (1.5 vs 250) should fade deeply, got {h_tail}");
+    assert!(h_top > h_half && h_half > h_fifth && h_fifth > h_tenth && h_tenth > h_tail && h_tail > 0.0);
+    assert!(h_half > 0.68, "half-score sibling (1 octave below) should stay hot, got {h_half}");
+    assert!(h_fifth < 0.48 && h_fifth > 0.30, "5x-weaker hit (809 vs 3808) should be secondary, got {h_fifth}");
+    assert!(h_tenth < 0.25, "10x-weaker hit (383 vs 3808) should visibly fade, got {h_tenth}");
+    assert!(h_tail < 0.06, "23x-weaker tail (167 vs 3808) should fade deeply, got {h_tail}");
     assert!(h_prefix < h_top, "prefix-only match should be dampened below exact top hit");
 
-    // Peak highlight is vivid bold red; tail highlight is non-bold desaturated dusty rose.
+    // Strict scale-invariance check: scaling all scores by 100x must not compress heat.
+    let h_small = score_to_heat(8.099, 38.081, false);
+    assert!((h_fifth - h_small).abs() < 1e-3, "heat must be scale-invariant: {h_fifth} vs {h_small}");
+
+    // Peak highlight is vivid bold red; tail highlight is non-bold deeply muted dusty rose.
     let (rgb_top, bold_top) = match_highlight_rgb(h_top);
     let (rgb_tail, bold_tail) = match_highlight_rgb(h_tail);
     assert!(bold_top, "top match highlight must be bold");
     assert!(!bold_tail, "weak tail match highlight must not be bold");
-    assert!(rgb_top.r > rgb_tail.r + 80, "top red channel ({}) must vastly exceed tail ({})", rgb_top.r, rgb_tail.r);
+    assert!(rgb_top.r > rgb_tail.r + 120, "top red channel ({}) must vastly exceed tail ({})", rgb_top.r, rgb_tail.r);
     assert!(
-        (rgb_top.r - rgb_top.g) > (rgb_tail.r - rgb_tail.g) + 100,
+        (rgb_top.r - rgb_top.g) > (rgb_tail.r - rgb_tail.g) + 140,
         "top red saturation must vastly exceed faded tail"
     );
 
@@ -1576,7 +1582,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
     assert!(hot_score > cold_score * 3.0, "expected large score gap: {hot_score} vs {cold_score}");
 
     // 3. TrueColor output: hot hit gets blazing bold crimson (`ANSI_MATCH_RED`) + heavy rail `┃`,
-    //    cold hit gets visibly lower non-bold red RGB and faded snippet/basename.
+    //    cold hit gets visibly lower non-bold red RGB and faded rail/snippet/basename.
     let meta_tc = RenderMeta {
         query: "alpha beta",
         root_display: "/demo",
@@ -1596,7 +1602,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
     assert!(hot_line.contains(ANSI_MATCH_RED), "hot row should use peak bold crimson:\n{hot_line}");
     assert!(hot_line.contains("┃"), "hot row should use heavy rail:\n{hot_line}");
     assert!(!cold_line.contains(ANSI_MATCH_RED), "cold tail row must NOT use peak bold crimson:\n{cold_line}");
-    assert!(cold_line.contains("│"), "cold tail row should recede to thin rail:\n{cold_line}");
+    assert!(!cold_line.contains("┃"), "cold tail row must NOT use heavy rail:\n{cold_line}");
 
     // 4. Ansi16 fallback: zero 24-bit `38;2;` sequences, bold bright red on hot row, dim `\x1b[2m` on cold row.
     let meta_16 = RenderMeta { color: ColorSupport::Ansi16, ..meta_tc };
