@@ -104,7 +104,7 @@ pub struct PlacedSection<'r> {
 /// - On Mach-O (`Platform::MacosArm64`), accepts `"<SEG>,<SEC>"` as well as optional trailing
 ///   comma-separated section type/attributes (e.g. `"__DATA,__linkme,regular,no_dead_strip"`),
 ///   validating that both `<SEG>` and `<SEC>` are non-empty and fit Mach-O's 16-byte fields.
-/// - On ELF (`Platform::LinuxArm64`), returns `("", raw)` after validating non-empty, NUL-free.
+/// - On ELF (`Platform::LinuxArm64`, `Platform::LinuxX64`), returns `("", raw)` after validating non-empty, NUL-free.
 pub fn parse_link_section<'r>(platform: Platform, raw: &'r str) -> Result<(&'r str, &'r str), &'static str> {
     if raw.is_empty() || raw.as_bytes().contains(&0) {
         return Err("section name is empty or contains a NUL byte");
@@ -122,7 +122,7 @@ pub fn parse_link_section<'r>(platform: Platform, raw: &'r str) -> Result<(&'r s
             }
             Ok((seg, sec))
         }
-        Platform::LinuxArm64 => Ok(("", raw)),
+        Platform::LinuxArm64 | Platform::LinuxX64 => Ok(("", raw)),
     }
 }
 
@@ -256,6 +256,7 @@ impl Laid<'_, '_> {
         let native_platform = match platform {
             Platform::MacosArm64 => NativePlatform::MacosArm64,
             Platform::LinuxArm64 => NativePlatform::LinuxArm64,
+            Platform::LinuxX64 => NativePlatform::LinuxX64,
         };
         let syn = synthetic::of_unmangled(native_platform, name.as_bytes())?;
         match syn {

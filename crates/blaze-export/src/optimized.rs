@@ -670,7 +670,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         let at_home = home[i as usize];
         let own_relro = regions.relro_at[i as usize];
         // The address an address relocation names, its addend added.
-        let address = |reloc: Reloc, regions: &crate::layout::ConstAndData<'_>| -> Result<u64, ExportError> {
+        let address = |reloc: Reloc, regions: &crate::layout::ConstAndData<'_, '_>| -> Result<u64, ExportError> {
             let base = match reloc.target {
                 OWN_CODE => at_home,
                 OWN_RELRO => own_relro,
