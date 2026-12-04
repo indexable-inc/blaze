@@ -504,11 +504,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     fn ret_value_abi(&mut self, x: V, lay: LayoutId, ret_pass: AbiPass, sret: Option<Value>) -> Result<(), BuildError> {
         match ret_pass {
             AbiPass::Plain(p) => self.ret_value(x, lay, p, sret),
-            AbiPass::Hfa { ty, count: 1 } => self.ret_value(x, lay, Pass::Scalar { ty, ext: Ext::None, agg: false }, sret),
-            AbiPass::Hfa { .. } => Err(BuildError::CAbi {
-                stmt: None,
-                why: "a homogeneous float aggregate return of 2..=4 floats (multi-float returns in blaze-emit are not built yet)",
-            }),
+            AbiPass::Hfa { ty, count } => self.ret_value(x, lay, Pass::Hfa { ty, count }, sret),
         }
     }
 

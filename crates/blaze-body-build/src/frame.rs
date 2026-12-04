@@ -357,10 +357,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     pub(crate) fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<Pass, BuildError> {
         match self.pass_of_abi_hfa(g, abi)? {
             AbiPass::Plain(p) => Ok(p),
-            AbiPass::Hfa { .. } => Err(BuildError::CAbi {
-                stmt: self.stmt,
-                why: "a homogeneous float aggregate (call-site `Pass::Hfa` lowering in term.rs/abi.rs is not wired yet)",
-            }),
+            AbiPass::Hfa { ty, count } => Ok(Pass::Hfa { ty, count }),
         }
     }
 
@@ -604,7 +601,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     };
                     given_words.push((a, size, [Some(w0), w1]));
                 }
-                AbiPass::Hfa { ty, count } => {
+                AbiPass::Hfa { ty, count } | AbiPass::Plain(Pass::Hfa { ty, count }) => {
                     let mut lanes = [None; 4];
                     for slot in lanes.iter_mut().take(usize::from(count)) {
                         *slot = Some(next.next().ok_or(self.malformed("a C HFA parameter without its float register"))?);
