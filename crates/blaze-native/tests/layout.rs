@@ -508,3 +508,52 @@ fn nonshared_atfork_exports_all_non_overridden_aliases() {
     assert_eq!(ov_atfork.len(), 1, "pthread_atfork stub must still be exported");
     assert_ne!(ov_atfork[0], ov_dunder[0], "stub and C override must remain distinct");
 }
+
+/// Issue #2987 (`__DATA,__objc_selrefs`, `S_LITERAL_POINTERS`): a pointer-to-literal section
+/// classified as `SectionKind::Data` with `align_log2 = 3` remains 8-byte aligned in `Region::Data`
+/// even after a 4-byte `__DATA,__objc_ivar` section, its `Abs64` relocations into
+/// `__TEXT,__objc_methname` (`SectionKind::CStrings` -> `Region::Const`) emit load-time rebase
+/// fixups, and `ADRP` + `LDR` from `__TEXT,__text` resolves directly to the selector slot.
+#[test]
+fn objc_selrefs_data_lays_out_aligned_and_rebased() {
+    // adrp x8, L_OBJC_SELECTOR_REFERENCES_0@PAGE; ldr x1, [x8, ...@PAGEOFF]
+    let code = le(&[0x9000_0008, 0xf940_0101]);
+    let methname = b"deliverNotification:\0init\0";
+    let init_off = 21i64;
+    let p = plan(
+        object(
+            [
+                section(b"__TEXT", b"__text", SectionKind::Code, 2, code, 0..2),
+                section(b"__TEXT", b"__objc_methname", SectionKind::CStrings, 0, methname, 2..2),
+                section(b"__DATA", b"__objc_ivar", SectionKind::Data, 2, zeros(4), 2..2),
+                section(b"__DATA", b"__objc_selrefs", SectionKind::Data, 3, zeros(16), 2..4),
+            ],
+            [
+                sym(b"L_OBJC_METH_VAR_NAME_0", Def::In { section: 1, offset: 0 }, Bind::Local),
+                sym(b"L_OBJC_SELECTOR_REFERENCES_0", Def::In { section: 3, offset: 0 }, Bind::Local),
+            ],
+            [
+                reloc(0, 0, RelocKind::Page21, 1),
+                reloc(0, 4, RelocKind::PageOff12 { scale_log2: 3 }, 1),
+                reloc(3, 0, RelocKind::Abs64, 0),
+                Reloc { section: 3, offset: 8, kind: RelocKind::Abs64, to: RelocTo::Section(1), addend: init_off },
+            ],
+        ),
+        [],
+        [],
+        [],
+    );
+    let image = laid(&p);
+    let (text_at, _) = at(&image, Region::Text);
+    let (const_at, _) = at(&image, Region::Const);
+    let (data_at, _) = at(&image, Region::Data);
+    // Descriptor (48 bytes) + __objc_ivar (4 bytes) -> padded to 8-byte alignment (+56) for __objc_selrefs.
+    let selrefs_at = data_at + 56;
+    assert_eq!(selrefs_at % 8, 0, "__objc_selrefs must remain 8-byte aligned");
+    assert_eq!(dword(&image, selrefs_at), const_at);
+    assert_eq!(dword(&image, selrefs_at + 8), const_at + init_off as u64);
+    assert!(image.fixups.contains(&Fixup { at: selrefs_at, to: FixTo::rebase(const_at) }));
+    assert!(image.fixups.contains(&Fixup { at: selrefs_at + 8, to: FixTo::rebase(const_at + init_off as u64) }));
+    let ldr = word(&image, text_at + 4);
+    assert_eq!(adrp_page(word(&image, text_at), text_at) + imm12(ldr) * 8, selrefs_at);
+}
