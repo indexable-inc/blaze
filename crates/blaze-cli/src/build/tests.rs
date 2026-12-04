@@ -67,6 +67,27 @@ fn check_export_flags_rejects_opt_all_without_aot_experimental_and_accepts_with_
 }
 
 #[test]
+fn select_export_tier_policy_optimizes_all_when_no_pgo_and_gates_when_pgo_present() {
+    use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, NoPgoBehavior};
+
+    // Unprofiled `--aot-experimental` (no PGO, no `--opt-all`) MUST resolve to `OptAll` so
+    // straight-line and recursive hot paths never silently emit `EmitProfile::Fast` (Rule 3, Rule 16).
+    assert_eq!(select_export_tier_policy(false, false), AotTierPolicy::OptAll);
+    assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
+    assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+
+    // When a persisted `BPG1` PGO profile IS loaded without `--opt-all`, PGO-gated tiering stays active.
+    assert_eq!(
+        select_export_tier_policy(false, true),
+        AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::OptAll,
+        }
+    );
+}
+
+#[test]
 fn check_export_flags_accepts_compile_all_for_jit_and_rejects_with_aot_experimental() {
     let default_compile_all = crate::Flags { compile_all: true, ..crate::Flags::empty() };
     assert!(check_export_flags(&default_compile_all).is_ok());

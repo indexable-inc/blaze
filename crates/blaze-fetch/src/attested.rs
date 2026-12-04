@@ -6,10 +6,10 @@
 //! 1. **Minimal-build whitelist ([`MinimalBundleGuard`], rules 73 & 74):**
 //!    A prebuilt artifact bundle may contain ONLY exact build output paths (`bin/<bin>` for
 //!    [`ArtifactKind::StandaloneAot`], `records/<hex>.blzrec` for
-//!    [`ArtifactKind::SignedJitRecords`], `manifest.json`, and `SHA256SUMS`). Any source file
-//!    (`.rs`, `.c`, `.toml`), secret/hidden path (`.env`, `.git`, `.ssh`, `id_*`), path traversal
-//!    (`..`, absolute `/`), symlink escape, case-colliding duplicate, or oversized bundle is
-//!    refused loudly before any byte is trusted.
+//!    [`ArtifactKind::SignedJitRecords`], optional `profile.blzpgo`, `manifest.json`, and
+//!    `SHA256SUMS`). Any source file (`.rs`, `.c`, `.toml`), secret/hidden path (`.env`, `.git`,
+//!    `.ssh`, `id_*`), path traversal (`..`, absolute `/`), symlink escape, case-colliding
+//!    duplicate, or oversized bundle is refused loudly before any byte is trusted.
 //! 2. **Verify-once GitHub Actions–only proof type ([`VerifiedPrebuiltArtifact`], rule 74):**
 //!    Only [`verify_attested_artifact`] can construct a [`VerifiedPrebuiltArtifact`], after
 //!    checking the GitHub Actions OIDC issuer (`https://token.actions.githubusercontent.com`),
@@ -52,6 +52,9 @@ pub const MAX_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length of a single bundle entry path (rule 18).
 pub const MAX_ENTRY_PATH_BYTES: usize = 160;
+
+/// Exact minimal-bundle path permitted for an optional attested `BLZPGO01` portable PGO profile.
+pub const ATTESTED_PGO_PROFILE_PATH: &str = "profile.blzpgo";
 
 /// Domain separation prefix for canonical SLSA predicate digests.
 const SLSA_PREDICATE_DOMAIN: &[u8] = b"blaze-attested-slsa-v1\0";
@@ -415,7 +418,7 @@ impl Show for MinimalBundleError {
             MinimalBundleError::UnrelatedFile { ref path } => {
                 out.str("minimal bundle refused unrelated/source file `")
                     .str(path.as_str())
-                    .str("` (only bin/<name>, records/<hex>.blzrec, manifest.json, and SHA256SUMS are permitted)");
+                    .str("` (only bin/<name>, records/<hex>.blzrec, optional profile.blzpgo, manifest.json, and SHA256SUMS are permitted)");
             }
             MinimalBundleError::DuplicatePath { ref path } => {
                 out.str("minimal bundle refused duplicate/case-colliding path `")
@@ -451,6 +454,7 @@ pub struct MinimalBundleProof {
     entry_count: usize,
     total_bytes: u64,
     payload_count: usize,
+    has_pgo_profile: bool,
 }
 
 impl MinimalBundleProof {
@@ -467,6 +471,11 @@ impl MinimalBundleProof {
     #[inline]
     pub const fn payload_count(&self) -> usize {
         self.payload_count
+    }
+
+    #[inline]
+    pub const fn has_pgo_profile(&self) -> bool {
+        self.has_pgo_profile
     }
 }
 
@@ -499,6 +508,7 @@ impl MinimalBundleGuard {
         let mut total_bytes = 0u64;
         let mut saw_manifest = false;
         let mut saw_sums = false;
+        let mut has_pgo_profile = false;
         let mut payload_count = 0usize;
 
         let mut idx = 0usize;
@@ -525,8 +535,8 @@ impl MinimalBundleGuard {
                 prev += 1;
             }
 
-            // Strict whitelist: ONLY `manifest.json`, `SHA256SUMS`, `bin/<bin_name>` (AOT),
-            // or `records/<hex>.blzrec` (JIT records).
+            // Strict whitelist: ONLY `manifest.json`, `SHA256SUMS`, optional `profile.blzpgo`,
+            // `bin/<bin_name>` (AOT), or `records/<hex>.blzrec` (JIT records).
             if path == "manifest.json" {
                 if entry.kind != EntryKind::RegularFile {
                     return Err(MinimalBundleError::UnrelatedFile { path: entry.path });
@@ -537,6 +547,11 @@ impl MinimalBundleGuard {
                     return Err(MinimalBundleError::UnrelatedFile { path: entry.path });
                 }
                 saw_sums = true;
+            } else if path == ATTESTED_PGO_PROFILE_PATH {
+                if entry.kind != EntryKind::RegularFile {
+                    return Err(MinimalBundleError::UnrelatedFile { path: entry.path });
+                }
+                has_pgo_profile = true;
             } else {
                 match artifact_kind {
                     ArtifactKind::StandaloneAot => {
@@ -604,6 +619,7 @@ impl MinimalBundleGuard {
             entry_count: entries.len(),
             total_bytes,
             payload_count,
+            has_pgo_profile,
         })
     }
 }
@@ -941,6 +957,7 @@ fn verify_attested_artifact_inner(
             entry_count: manifest.entries().len(),
             total_bytes: payload_len,
             payload_count: 1,
+            has_pgo_profile: false,
         }
     } else {
         MinimalBundleGuard::verify_entries(
@@ -1575,6 +1592,7 @@ impl PrebuiltRunResolver {
                             entry_count: 0,
                             total_bytes: 0,
                             payload_count: 0,
+                            has_pgo_profile: false,
                         },
                     };
                     PrebuiltStep::ReadyPrebuilt { source, artifact: fake_artifact }
@@ -1982,6 +2000,7 @@ mod tests {
         assert!(aot_proof.entry_count() == 3);
         assert!(aot_proof.payload_count() == 1);
         assert!(aot_proof.total_bytes() == 4096 + 256 + 128);
+        assert!(!aot_proof.has_pgo_profile());
 
         let jit_entries = [
             entry(
@@ -2130,6 +2149,199 @@ mod tests {
                 MAX_BUNDLE_BYTES,
             ),
             Err(MinimalBundleError::OversizedBundle { .. })
+        ));
+    }
+
+    #[test]
+    fn attested_minimal_bundle_guard_accepts_optional_profile_blzpgo_and_rejects_strays() {
+        // AOT bundle with optional `profile.blzpgo` must be accepted and report has_pgo_profile().
+        let aot_with_pgo = [
+            entry("bin/demo", EntryKind::Executable, 4096),
+            entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 512),
+            entry("manifest.json", EntryKind::RegularFile, 256),
+            entry("SHA256SUMS", EntryKind::RegularFile, 128),
+        ];
+        let aot_proof = must_ok(
+            MinimalBundleGuard::verify_entries(
+                ArtifactKind::StandaloneAot,
+                "demo",
+                &aot_with_pgo,
+                MAX_BUNDLE_BYTES,
+            ),
+            "AOT bundle with optional profile.blzpgo must pass",
+        );
+        assert!(aot_proof.entry_count() == 4);
+        assert!(aot_proof.payload_count() == 1);
+        assert!(aot_proof.total_bytes() == 4096 + 512 + 256 + 128);
+        assert!(aot_proof.has_pgo_profile());
+
+        // SignedJitRecords bundle with optional `profile.blzpgo` must also pass.
+        let jit_with_pgo = [
+            entry(
+                "records/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blzrec",
+                EntryKind::RegularFile,
+                2048,
+            ),
+            entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 768),
+            entry("manifest.json", EntryKind::RegularFile, 256),
+            entry("SHA256SUMS", EntryKind::RegularFile, 128),
+        ];
+        let jit_proof = must_ok(
+            MinimalBundleGuard::verify_entries(
+                ArtifactKind::SignedJitRecords,
+                "demo",
+                &jit_with_pgo,
+                MAX_BUNDLE_BYTES,
+            ),
+            "JIT-records bundle with optional profile.blzpgo must pass",
+        );
+        assert!(jit_proof.entry_count() == 4);
+        assert!(jit_proof.payload_count() == 1);
+        assert!(jit_proof.has_pgo_profile());
+
+        // Full end-to-end attestation verification with optional `profile.blzpgo` passes cleanly.
+        let payload = b"blaze-attested-aot-with-blzpgo-v1";
+        let (mut manifest, attestation) =
+            make_valid_bundle(REPO, COMMIT, TARGET, "demo", ArtifactKind::StandaloneAot, payload);
+        manifest.entries[manifest.entry_count] =
+            entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 512);
+        manifest.entry_count += 1;
+        let verified = must_ok(
+            verify_attested_artifact(&manifest, &attestation, payload, REPO, COMMIT, TARGET),
+            "attested artifact with optional profile.blzpgo must verify",
+        );
+        assert!(verified.bundle_proof().has_pgo_profile());
+
+        // `profile.blzpgo` alone without `bin/<bin>` or `records/<hex>.blzrec` must be refused.
+        let pgo_only = [
+            entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 512),
+            entry("manifest.json", EntryKind::RegularFile, 256),
+            entry("SHA256SUMS", EntryKind::RegularFile, 128),
+        ];
+        assert!(matches!(
+            MinimalBundleGuard::verify_entries(
+                ArtifactKind::StandaloneAot,
+                "demo",
+                &pgo_only,
+                MAX_BUNDLE_BYTES,
+            ),
+            Err(MinimalBundleError::MissingRequiredFile { .. })
+        ));
+
+        // Executable or symlink `profile.blzpgo` must be refused.
+        let exec_pgo = [
+            entry("bin/demo", EntryKind::Executable, 4096),
+            entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::Executable, 512),
+            entry("manifest.json", EntryKind::RegularFile, 256),
+            entry("SHA256SUMS", EntryKind::RegularFile, 128),
+        ];
+        assert!(matches!(
+            MinimalBundleGuard::verify_entries(
+                ArtifactKind::StandaloneAot,
+                "demo",
+                &exec_pgo,
+                MAX_BUNDLE_BYTES,
+            ),
+            Err(MinimalBundleError::UnrelatedFile { .. })
+        ));
+
+        let sym_pgo = [
+            entry("bin/demo", EntryKind::Executable, 4096),
+            entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::Symlink, 512),
+            entry("manifest.json", EntryKind::RegularFile, 256),
+            entry("SHA256SUMS", EntryKind::RegularFile, 128),
+        ];
+        assert!(matches!(
+            MinimalBundleGuard::verify_entries(
+                ArtifactKind::StandaloneAot,
+                "demo",
+                &sym_pgo,
+                MAX_BUNDLE_BYTES,
+            ),
+            Err(MinimalBundleError::SymlinkEscape { .. })
+        ));
+
+        // Duplicate or case-colliding `profile.blzpgo` must be refused.
+        for dup in ["profile.blzpgo", "Profile.blzpgo"] {
+            let dup_entries = [
+                entry("bin/demo", EntryKind::Executable, 4096),
+                entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 512),
+                entry(dup, EntryKind::RegularFile, 512),
+                entry("manifest.json", EntryKind::RegularFile, 256),
+                entry("SHA256SUMS", EntryKind::RegularFile, 128),
+            ];
+            assert!(matches!(
+                MinimalBundleGuard::verify_entries(
+                    ArtifactKind::StandaloneAot,
+                    "demo",
+                    &dup_entries,
+                    MAX_BUNDLE_BYTES,
+                ),
+                Err(MinimalBundleError::DuplicatePath { .. })
+            ));
+        }
+
+        // Unrelated `.pgo`, nested `src/profile.blzpgo`, wrong-case `PROFILE.BLZPGO`, etc. must fail.
+        for bad_pgo in [
+            "foo.pgo",
+            "other.blzpgo",
+            "src/profile.blzpgo",
+            "bin/profile.blzpgo",
+            "records/profile.blzpgo",
+            "PROFILE.BLZPGO",
+            "profile.blzpgo.bak",
+        ] {
+            let entries = [
+                entry("bin/demo", EntryKind::Executable, 1024),
+                entry("manifest.json", EntryKind::RegularFile, 128),
+                entry("SHA256SUMS", EntryKind::RegularFile, 64),
+                entry(bad_pgo, EntryKind::RegularFile, 64),
+            ];
+            assert!(matches!(
+                MinimalBundleGuard::verify_entries(
+                    ArtifactKind::StandaloneAot,
+                    "demo",
+                    &entries,
+                    MAX_BUNDLE_BYTES,
+                ),
+                Err(MinimalBundleError::UnrelatedFile { .. })
+            ));
+        }
+
+        // Secrets & traversal remain strictly refused even alongside valid `profile.blzpgo`.
+        for bad_secret in [".env", ".profile.blzpgo", ".git/config"] {
+            let entries = [
+                entry("bin/demo", EntryKind::Executable, 1024),
+                entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 512),
+                entry("manifest.json", EntryKind::RegularFile, 128),
+                entry("SHA256SUMS", EntryKind::RegularFile, 64),
+                entry(bad_secret, EntryKind::RegularFile, 32),
+            ];
+            assert!(matches!(
+                MinimalBundleGuard::verify_entries(
+                    ArtifactKind::StandaloneAot,
+                    "demo",
+                    &entries,
+                    MAX_BUNDLE_BYTES,
+                ),
+                Err(MinimalBundleError::SecretPath { .. })
+            ));
+        }
+
+        let traversal_pgo = [
+            entry("bin/demo", EntryKind::Executable, 1024),
+            entry("manifest.json", EntryKind::RegularFile, 128),
+            entry("SHA256SUMS", EntryKind::RegularFile, 64),
+            entry("../profile.blzpgo", EntryKind::RegularFile, 64),
+        ];
+        assert!(matches!(
+            MinimalBundleGuard::verify_entries(
+                ArtifactKind::StandaloneAot,
+                "demo",
+                &traversal_pgo,
+                MAX_BUNDLE_BYTES,
+            ),
+            Err(MinimalBundleError::PathTraversal { .. })
         ));
     }
 
@@ -2464,9 +2676,10 @@ mod tests {
         InjectSourceFile,
         InjectSecretFile,
         InjectPathTraversal,
+        InjectBadPgoFile,
     }
 
-    const SCENARIO_KINDS: [ScenarioKind; 13] = [
+    const SCENARIO_KINDS: [ScenarioKind; 14] = [
         ScenarioKind::Clean,
         ScenarioKind::Unattested,
         ScenarioKind::AllNotFound,
@@ -2480,6 +2693,14 @@ mod tests {
         ScenarioKind::InjectSourceFile,
         ScenarioKind::InjectSecretFile,
         ScenarioKind::InjectPathTraversal,
+        ScenarioKind::InjectBadPgoFile,
+    ];
+
+    const BAD_PGO_PATHS: [&str; 4] = [
+        "foo.pgo",
+        "src/profile.blzpgo",
+        "other.blzpgo",
+        "bin/profile.blzpgo",
     ];
 
     const UNATTESTED_REASONS: [UnattestedReason; 4] = [
@@ -2546,8 +2767,17 @@ mod tests {
             return Err(oracle("empty UNATTESTED_REASONS"));
         };
 
+        let include_pgo_profile = tape.coin("include_pgo_profile");
         let (mut manifest, mut attestation) =
             make_valid_bundle(REPO, COMMIT, TARGET, "demo", kind, &payload[..payload_len]);
+        if include_pgo_profile {
+            tape.reached("with_pgo_profile");
+            manifest.entries[manifest.entry_count] =
+                entry(ATTESTED_PGO_PROFILE_PATH, EntryKind::RegularFile, 256);
+            manifest.entry_count += 1;
+        } else {
+            tape.reached("without_pgo_profile");
+        }
 
         match scenario {
             ScenarioKind::Clean => {
@@ -2625,6 +2855,15 @@ mod tests {
                     entry("../outside", EntryKind::RegularFile, 16);
                 manifest.entry_count += 1;
             }
+            ScenarioKind::InjectBadPgoFile => {
+                tape.reached("inject_bad_pgo_file");
+                let Some(&bad_pgo) = tape.pick(&BAD_PGO_PATHS, "bad_pgo_path") else {
+                    return Err(oracle("empty BAD_PGO_PATHS"));
+                };
+                manifest.entries[manifest.entry_count] =
+                    entry(bad_pgo, EntryKind::RegularFile, 64);
+                manifest.entry_count += 1;
+            }
         }
 
         // Drive PrebuiltRunResolver through LocalCas -> IxEdgeR2 -> GitHubRelease.
@@ -2669,6 +2908,11 @@ mod tests {
                     }
                     if artifact.bundle_blake3() != Blake3::of(&payload[..payload_len]) {
                         return Err(oracle("verified artifact digest mismatch"));
+                    }
+                    if plant == AttestationPlant::None
+                        && artifact.bundle_proof().has_pgo_profile() != include_pgo_profile
+                    {
+                        return Err(oracle("verified bundle_proof has_pgo_profile mismatch"));
                     }
                 }
                 _ => return Err(oracle("clean attested artifact was unexpectedly rejected")),
@@ -2760,6 +3004,9 @@ mod tests {
             "inject_source_file",
             "inject_secret_file",
             "inject_path_traversal",
+            "inject_bad_pgo_file",
+            "with_pgo_profile",
+            "without_pgo_profile",
         ]);
         blaze_sim::check(cfg, |tape| adversarial_tamper_case(tape, AttestationPlant::None));
     }

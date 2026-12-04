@@ -74,26 +74,71 @@ const MAX_LOOP_HEADERS: usize = 256;
 /// Hash domain for deterministic export PGO profile digests (`blaze_export::Profile::digest`).
 const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 
+/// Explicit policy for [`AotTierPolicy::PgoGated`] when no persisted `BPG1` PGO profile is
+/// loaded (`pgo_bytes.is_none()`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoPgoBehavior {
+    /// Default for `--aot-experimental` without PGO: optimize every non-`#[cold]`,
+    /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt` so
+    /// unprofiled standalone AOT binaries never silently degrade by 3–8× on straight-line and
+    /// recursive hot paths (Rule 3, Rule 16).
+    OptAll,
+    /// Promote only loop-bearing and `#[inline(always)]` functions when unprofiled.
+    StaticLoopsOnly,
+    /// Keep all unprofiled functions at `EmitProfile::Fast`.
+    FastOnly,
+}
+
 /// Tiering policy for standalone `--aot-experimental` / `--release` export codegen and ThinLTO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AotTierPolicy {
-    /// Default `--aot-experimental`: `EmitProfile::Fast` for cold ~95%, full ThinLTO + Zero-ABI +
-    /// `EmitProfile::Opt` only for PGO-hot symbols (or static hot loops when no PGO exists).
+    /// Default `--aot-experimental`:
+    /// - When a persisted `BPG1` PGO profile IS loaded (`pgo_bytes.is_some()`): runs full
+    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` for PGO-hot symbols (`weight >= min_pgo_weight`)
+    ///   and unprofiled loop / `#[inline(always)]` functions (`pgo_w == 0` when
+    ///   `promote_unprofiled_loops` is true), emitting genuinely cold functions with
+    ///   `EmitProfile::Fast`.
+    /// - When NO PGO profile is loaded (`pgo_bytes.is_none()`): governed explicitly by
+    ///   `without_pgo` (default [`NoPgoBehavior::OptAll`], so unprofiled standalone binaries
+    ///   are always fully optimized out of the box).
     PgoGated {
         /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
-        /// to promote to opt (default: `100`, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        /// to promote to opt when a PGO profile is loaded (default: `100`, matching
+        /// `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
         min_pgo_weight: u64,
-        /// When `pgo_bytes.is_none()`, promote functions containing loops (`loop_heat.max_depth > 0`)
-        /// or `#[inline(always)]` to opt so zero-PGO `--aot-experimental` still optimizes hot loops.
-        promote_static_loops_without_pgo: bool,
+        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), promote unprofiled
+        /// functions (`pgo_w == 0`) containing loops (`loop_heat.max_depth > 0`) or
+        /// `#[inline(always)]` to `EmitProfile::Opt`.
+        promote_unprofiled_loops: bool,
+        /// Explicit policy when no persisted PGO profile is loaded (`pgo_bytes.is_none()`).
+        without_pgo: NoPgoBehavior,
     },
-    /// `--opt-all`: run opt on every non-cold, non-noreturn function.
+    /// `--opt-all`: run full ThinLTO + Zero-ABI + `EmitProfile::Opt` on every non-`#[cold]`,
+    /// non-`#[noreturn]` function regardless of PGO weights.
     OptAll,
 }
 
 impl AotTierPolicy {
     pub const fn pgo_gated_default() -> Self {
-        Self::PgoGated { min_pgo_weight: 100, promote_static_loops_without_pgo: true }
+        Self::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::OptAll,
+        }
+    }
+
+    /// Resolves the effective tiering policy given whether a persisted `BPG1` PGO profile is
+    /// loaded.
+    ///
+    /// When `!has_pgo` and `without_pgo == NoPgoBehavior::OptAll`, canonicalizes to
+    /// [`Self::OptAll`] so unprofiled `--aot-experimental` and `--aot-experimental --opt-all`
+    /// execute identically and share 100% of `BLZOLT01` SCC cache keys (Rule 21).
+    pub const fn resolve(self, has_pgo: bool) -> Self {
+        match self {
+            Self::OptAll => Self::OptAll,
+            Self::PgoGated { without_pgo: NoPgoBehavior::OptAll, .. } if !has_pgo => Self::OptAll,
+            other => other,
+        }
     }
 }
 
