@@ -325,3 +325,32 @@ fn ane_weight_blob_header_layout() {
         Err(SiliconError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn mtl_instance_descriptor_layout_and_identity() {
+    assert_eq!(core::mem::size_of::<crate::MtlInstanceDescriptor>(), 64);
+    assert_eq!(core::mem::align_of::<crate::MtlInstanceDescriptor>(), 4);
+    let inst = crate::MtlInstanceDescriptor::identity(3);
+    assert_eq!(
+        inst.transformation_matrix,
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]
+    );
+    assert_eq!(inst.options, crate::MTL_INSTANCE_OPTION_OPAQUE);
+    assert_eq!(inst.mask, 0xFF);
+    assert_eq!(inst.intersection_function_table_offset, 0);
+    assert_eq!(inst.acceleration_structure_index, 3);
+}
+
+#[test]
+fn window_input_state_defaults() {
+    let input = crate::WindowInputState::default();
+    assert!(!input.should_close);
+    assert_eq!(input.drag_dx, 0.0);
+    assert_eq!(input.drag_dy, 0.0);
+    assert_eq!(input.scroll_dy, 0.0);
+    assert!(!input.toggle_pause);
+    assert!(!input.reset_camera);
+    assert_eq!(input.requested_spp, 0);
+    assert_eq!(input.drawable_width, 0);
+    assert_eq!(input.drawable_height, 0);
+}
