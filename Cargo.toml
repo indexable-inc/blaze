@@ -377,6 +377,7 @@ blaze-bytes = { path = "crates/blaze-bytes" }
 blaze-bzip2 = { path = "crates/blaze-bzip2" }
 blaze-c = { path = "crates/blaze-c" }
 blaze-c-front = { path = "crates/blaze-c-front" }
+blaze-cap = { path = "crates/blaze-cap" }
 blaze-cas = { path = "crates/blaze-cas" }
 blaze-causal = { path = "crates/blaze-causal" }
 blaze-cbor = { path = "crates/blaze-cbor" }

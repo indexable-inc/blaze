@@ -370,6 +370,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cap"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-text",
+]
+
+[[package]]
 name = "blaze-cas"
 version = "0.0.0"
 dependencies = [
