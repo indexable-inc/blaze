@@ -7,8 +7,13 @@
 //! | [`scene`] | [`Scene`], [`Part`], [`Material`], [`MaterialTextures`], [`TexturePack`] and what a part carries: [`Transform`], [`MassFacts`], [`Joint`], [`Collider`], [`Lod`] |
 //! | [`glb`] | [`glb()`], [`glb_textured()`]: glTF 2.0 in one `.glb`, float or [`KHR_mesh_quantization`](Encoding::Quantized), UVs, tangents, embedded PNG textures |
 //! | [`glb_read`] | [`read_glb()`]: binary glTF 2.0 reader reconstructing meshes, hierarchy, PBR materials, and decoded PNG images |
+//! | [`step`] | [`step()`], [`step_primitive()`], [`step_mesh()`]: ISO 10303-21 STEP AP214 exporter with native analytic surfaces (`PLANE`, `CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `CONICAL_SURFACE`, `TOROIDAL_SURFACE`) and exact planar `MANIFOLD_SOLID_BREP` from verified meshes |
+//! | [`threemf`] | [`threemf()`], [`threemf_mesh()`]: pure `#![no_std]` 3MF OPC ZIP+XML exporter with multi-part assemblies, transforms, units, and `<m:colorgroup>` AMS color palettes |
+//! | [`obj`] | [`obj()`], [`obj_verified()`], [`read_obj()`], [`read_obj_welded()`]: deterministic Wavefront OBJ writer and strict bounded reader |
 //! | [`stl`] | [`stl()`]: standard binary STL from a verified closed manifold mesh, in mm or m |
+//! | [`stl_read`] | [`read_stl()`], [`read_stl_binary()`], [`read_stl_ascii()`], [`read_stl_welded()`]: strict bounded binary & ASCII STL reader |
 //! | [`svg`] | [`svg()`]: standalone SVG 1.1 2D cross-section via Marching Squares with saddle decider |
+//! | [`blueprint`] | [`blueprint()`]: 1200×900 4-view (`Top`, `Front`, `Right`, `Iso`) dimensioned vector engineering blueprint SVG with sharp/silhouette edges and ISO title block |
 //! | [`png`] | [`png()`], [`decode_png()`]: an RGBA8 or 8-bit grey PNG encoder and decoder, zlib on blaze-deflate, CRC-32 per chunk |
 //! | [`summary`] | [`summary()`]: one part per line, plain text |
 //! | `json` | the JSON emitter the glTF's JSON chunk is written with, on blaze-text |
@@ -38,21 +43,31 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod blueprint;
 pub mod flecs;
 pub mod glb;
 pub mod glb_read;
 mod json;
+pub mod obj;
 mod plant;
 pub mod png;
 pub mod scene;
 mod sink;
+pub mod step;
 pub mod stl;
+pub mod stl_read;
 pub mod summary;
 pub mod svg;
+pub mod threemf;
 
+#[cfg(test)]
+mod io_tests;
 #[cfg(test)]
 mod tests;
 
+pub use blueprint::{
+    BLUEPRINT_HEIGHT, BLUEPRINT_WIDTH, BlueprintError, BlueprintOpts, BlueprintUnit, DEFAULT_CREASE_COS, blueprint,
+};
 pub use flecs::{FlecsError, FlecsOpts, flecs_prefab, flecs_prefab_planted};
 pub use glb::{
     Encoding, Field, GlbError, GlbOpts, MaterialField, MeshSlot, NormalBits, glb, glb_planted, glb_textured,
@@ -60,6 +75,10 @@ pub use glb::{
 };
 pub use glb_read::{GlbReadError, GlbReadOpts, LoadedGlb, LoadedImage, LoadedLod, LoadedMaterial, LoadedPart, read_glb};
 pub use json::JsonFault;
+pub use obj::{
+    LoadedObj, ObjError, ObjOpts, ObjPart, ObjReadError, ObjReadOpts, ObjUnit, obj, obj_verified, read_obj,
+    read_obj_welded,
+};
 pub use plant::{FlecsPlant, GlbPlant, PngPlant, StlPlant, SummaryPlant, SvgPlant};
 pub use png::{DecodedPng, Image, PngError, PngKind, PngOpts, decode_png, png, png_planted};
 pub use scene::{
@@ -67,9 +86,19 @@ pub use scene::{
     Matrix, NormalTexture, OcclusionTexture, Part, PbrTextures, Scene, Sheen, Socket, TextureImage, TexturePack,
     TextureRef, Transform, Transmission, Trs, Up,
 };
+pub use step::{
+    DETERMINISTIC_TIMESTAMP, StepAxis, StepError, StepNamedShape, StepOpts, StepPrimitive, StepShape, StepUnit, step,
+    step_mesh, step_primitive,
+};
 pub use stl::{FACET_BYTES, HEADER_BYTES, StlError, StlOpts, StlUnit, stl, stl_planted};
+pub use stl_read::{
+    LoadedStl, StlFormat, StlReadError, StlReadOpts, read_stl, read_stl_ascii, read_stl_binary, read_stl_welded,
+};
 pub use summary::{SummaryError, SummaryOpts, summary, summary_planted};
 pub use svg::{DEFAULT_FILL, DEFAULT_STROKE, SectionGrid, SvgError, SvgOpts, svg, svg_planted};
+pub use threemf::{
+    ThreeMfCompression, ThreeMfError, ThreeMfOpts, ThreeMfPart, ThreeMfUnit, threemf, threemf_mesh,
+};
 
 /// The caps of every writer here (D165: a field each, the shipped values one constant).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
