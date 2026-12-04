@@ -15,8 +15,9 @@ use crate::expr_bridge::{
     CompiledQuery, DocEvalContext, eval_query_on_doc, extract_source_line, find_matching_symbols,
 };
 use crate::format::{
-    ANSI_MATCH_RED, ANSI_RESET, IndexFreshness, OutputFormat, RenderMeta, collect_highlight_spans,
-    render_output, render_spill_file, spill_filename,
+    ANSI_MATCH_RED, ANSI_RESET, ColorSupport, IndexFreshness, OutputFormat, RenderMeta,
+    collect_highlight_spans, match_highlight_rgb, render_output, render_spill_file, score_to_heat,
+    spill_filename,
 };
 use crate::gpu_search::{
     emit_all_msl_text, extract_visual_descriptor, format_gpu_info, rank_similar_via_gpu,
@@ -320,7 +321,7 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         query: "post instagram story",
         root_display: "/Volumes/Projects",
         elapsed_ms: 42,
-        use_color: false,
+        color: ColorSupport::None,
         spill_path: Some("/tmp/bfind-post-instagram-story-12345678.txt"),
         highlight_terms: &["post", "instagram", "story"],
         case_sensitive: false,
@@ -436,7 +437,7 @@ fn structured_tab_json_and_cli_parsing() {
         query: "story",
         root_display: ".",
         elapsed_ms: 1,
-        use_color: false,
+        color: ColorSupport::None,
         spill_path: None,
         highlight_terms: &["story"],
         case_sensitive: false,
@@ -1166,7 +1167,7 @@ fn llm_facets_emitted_in_tab_and_json_formats() {
         query: "story",
         root_display: ".",
         elapsed_ms: 2,
-        use_color: false,
+        color: ColorSupport::None,
         spill_path: None,
         highlight_terms: &["story"],
         case_sensitive: false,
@@ -1463,8 +1464,8 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
     assert_eq!(&"孫志邈 Instagram ストーリー story"[utf8_spans[0].0..utf8_spans[0].1], "Instagram");
     assert_eq!(&"孫志邈 Instagram ストーリー story"[utf8_spans[1].0..utf8_spans[1].1], "story");
 
-    // 3. Render Pretty with `use_color = true`: DIRS paths, RESULTS paths, stem prefix (`insta` for `instagram`),
-    //    and snippet lines all wrap matched spans in bold Gruvbox red (`ANSI_MATCH_RED`)!
+    // 3. Render Pretty with `ColorSupport::TrueColor`: DIRS paths, RESULTS paths, stem prefix
+    //    (`insta` for `instagram`), and snippet lines wrap peak-heat matches in bold crimson (`ANSI_MATCH_RED`)!
     let query = Query::parse("post instagram story", false, alloc);
     let mut stats = CorpusStats::default();
     let mut cands = OwnVec::new_in(alloc);
@@ -1487,7 +1488,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         query: "post instagram story",
         root_display: "/Volumes/Projects",
         elapsed_ms: 12,
-        use_color: true,
+        color: ColorSupport::TrueColor,
         spill_path: None,
         highlight_terms: &["post", "instagram", "story"],
         case_sensitive: false,
@@ -1497,19 +1498,133 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
     let colored = render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc);
     let s = colored.as_str();
 
-    // Stem prefix `insta` highlighted in red inside `andrewgazelka/insta-story`!
+    // Top hit burns at peak crimson (`ANSI_MATCH_RED`) for stem `insta`, `story`, `Post`, and `Instagram`!
     let red_insta = std::format!("{ANSI_MATCH_RED}insta{ANSI_RESET}");
     let red_story = std::format!("{ANSI_MATCH_RED}story{ANSI_RESET}");
     let red_post = std::format!("{ANSI_MATCH_RED}Post{ANSI_RESET}");
     let red_ig = std::format!("{ANSI_MATCH_RED}Instagram{ANSI_RESET}");
-    assert!(s.contains(&red_insta), "expected bold-red `insta` stem highlight in:\n{s}");
-    assert!(s.contains(&red_story), "expected bold-red `story` highlight in:\n{s}");
-    assert!(s.contains(&red_post), "expected bold-red `Post` highlight in snippet:\n{s}");
-    assert!(s.contains(&red_ig), "expected bold-red `Instagram` highlight in snippet:\n{s}");
-    // Green rg-style line number `1:` present!
-    assert!(s.contains("\x1b[38;2;169;182;101m  1:\x1b[0m"), "expected rg-style green line number in:\n{s}");
+    assert!(s.contains(&red_insta), "expected bold-crimson `insta` stem highlight in:\n{s}");
+    assert!(s.contains(&red_story), "expected bold-crimson `story` highlight in:\n{s}");
+    assert!(s.contains(&red_post), "expected bold-crimson `Post` highlight in snippet:\n{s}");
+    assert!(s.contains(&red_ig), "expected bold-crimson `Instagram` highlight in snippet:\n{s}");
+    // Heat-graded peak green line number `1:` + left heat rail present!
+    assert!(s.contains("\x1b[38;2;168;206;108m   1:\x1b[0m"), "expected peak heat-graded line number in:\n{s}");
+    assert!(s.contains("┃"), "expected heavy heat rail on hot top hit in:\n{s}");
     // Background refresh hint present in footer!
     assert!(s.contains("refreshing index in background"), "expected bg refresh note in:\n{s}");
+}
+
+#[test]
+fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
+    let alloc = test_alloc();
+
+    // 1. Scale-invariant octave-ratio heat curve: identical relative ratios produce identical heat
+    //    whether scores are in [1..50] or [160..3800], cleanly separating dominant #1 from 5x/10x/23x tails.
+    let h_top = score_to_heat(3808.1, 3808.1, false);
+    let h_half = score_to_heat(1904.0, 3808.1, false);
+    let h_fifth = score_to_heat(809.9, 3808.1, false);
+    let h_tenth = score_to_heat(383.7, 3808.1, false);
+    let h_tail = score_to_heat(167.6, 3808.1, false);
+    let h_prefix = score_to_heat(3808.1, 3808.1, true);
+    assert!((h_top - 1.0).abs() < 1e-4, "top hit should reach heat 1.0, got {h_top}");
+    assert!(h_top > h_half && h_half > h_fifth && h_fifth > h_tenth && h_tenth > h_tail && h_tail > 0.0);
+    assert!(h_half > 0.68, "half-score sibling (1 octave below) should stay hot, got {h_half}");
+    assert!(h_fifth < 0.48 && h_fifth > 0.30, "5x-weaker hit (809 vs 3808) should be secondary, got {h_fifth}");
+    assert!(h_tenth < 0.25, "10x-weaker hit (383 vs 3808) should visibly fade, got {h_tenth}");
+    assert!(h_tail < 0.06, "23x-weaker tail (167 vs 3808) should fade deeply, got {h_tail}");
+    assert!(h_prefix < h_top, "prefix-only match should be dampened below exact top hit");
+
+    // Strict scale-invariance check: scaling all scores by 100x must not compress heat.
+    let h_small = score_to_heat(8.099, 38.081, false);
+    assert!((h_fifth - h_small).abs() < 1e-3, "heat must be scale-invariant: {h_fifth} vs {h_small}");
+
+    // Peak highlight is vivid bold red; tail highlight is non-bold deeply muted dusty rose.
+    let (rgb_top, bold_top) = match_highlight_rgb(h_top);
+    let (rgb_tail, bold_tail) = match_highlight_rgb(h_tail);
+    assert!(bold_top, "top match highlight must be bold");
+    assert!(!bold_tail, "weak tail match highlight must not be bold");
+    assert!(rgb_top.r > rgb_tail.r + 120, "top red channel ({}) must vastly exceed tail ({})", rgb_top.r, rgb_tail.r);
+    assert!(
+        (rgb_top.r - rgb_top.g) > (rgb_tail.r - rgb_tail.g) + 140,
+        "top red saturation must vastly exceed faded tail"
+    );
+
+    // 2. Real ranked outcome spanning high-score exact phrase+name hit vs low-score single content tail hit.
+    let query = Query::parse("alpha beta", false, alloc);
+    let mut stats = CorpusStats::default();
+    let mut cands = OwnVec::new_in(alloc);
+    if let Some(hot) = make_file_cand(
+        "core/alpha_beta.rs",
+        "core",
+        2,
+        b"pub fn alpha_beta() { let alpha = beta; alpha_beta(); }\n",
+        &query,
+        &mut stats,
+        alloc,
+    ) {
+        let _ = cands.try_push(hot);
+    }
+    if let Some(cold) = make_file_cand(
+        "archive/deep/legacy/notes/misc_99.txt",
+        "archive",
+        5,
+        b"unrelated legacy line mentioning only alpha once in passing\n",
+        &query,
+        &mut stats,
+        alloc,
+    ) {
+        let _ = cands.try_push(cold);
+    }
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    assert_eq!(outcome.top_results.len(), 2);
+    let hot_score = outcome.top_results[0].score;
+    let cold_score = outcome.top_results[1].score;
+    assert!(hot_score > cold_score * 3.0, "expected large score gap: {hot_score} vs {cold_score}");
+
+    // 3. TrueColor output: hot hit gets blazing bold crimson (`ANSI_MATCH_RED`) + heavy rail `┃`,
+    //    cold hit gets visibly lower non-bold red RGB and faded rail/snippet/basename.
+    let meta_tc = RenderMeta {
+        query: "alpha beta",
+        root_display: "/demo",
+        elapsed_ms: 5,
+        color: ColorSupport::TrueColor,
+        spill_path: None,
+        highlight_terms: &["alpha", "beta"],
+        case_sensitive: false,
+        index_freshness: IndexFreshness::Fresh,
+        show_explain: false,
+    };
+    let tc = render_output(&outcome, &stats, OutputFormat::Pretty, meta_tc, alloc);
+    let tc_str = tc.as_str();
+    let results_lines: std::vec::Vec<&str> = tc_str.lines().collect();
+    let hot_line = results_lines.iter().find(|l| l.contains("alpha") && l.contains(".rs")).expect("hot row");
+    let cold_line = results_lines.iter().find(|l| l.contains("misc_99.txt")).expect("cold row");
+    assert!(hot_line.contains(ANSI_MATCH_RED), "hot row should use peak bold crimson:\n{hot_line}");
+    assert!(hot_line.contains("┃"), "hot row should use heavy rail:\n{hot_line}");
+    assert!(!cold_line.contains(ANSI_MATCH_RED), "cold tail row must NOT use peak bold crimson:\n{cold_line}");
+    assert!(!cold_line.contains("┃"), "cold tail row must NOT use heavy rail:\n{cold_line}");
+
+    // 4. Ansi16 fallback: zero 24-bit `38;2;` sequences, bold bright red on hot row, dim `\x1b[2m` on cold row.
+    let meta_16 = RenderMeta { color: ColorSupport::Ansi16, ..meta_tc };
+    let a16 = render_output(&outcome, &stats, OutputFormat::Pretty, meta_16, alloc);
+    let a16_str = a16.as_str();
+    assert!(!a16_str.contains("38;2;"), "Ansi16 must never emit 24-bit TrueColor escapes:\n{a16_str}");
+    assert!(a16_str.contains("\x1b[1;91m"), "Ansi16 hot hit must use bold bright red:\n{a16_str}");
+    assert!(a16_str.contains("\x1b[2m"), "Ansi16 cold tail hit must emit dim fade:\n{a16_str}");
+}
+
+#[test]
+fn color_support_detects_truecolor_ansi16_and_none() {
+    assert_eq!(ColorSupport::detect(false, false, Some("truecolor"), Some("ghostty"), Some("xterm-256color"), true), ColorSupport::None);
+    assert_eq!(ColorSupport::detect(true, true, Some("truecolor"), Some("ghostty"), Some("xterm-256color"), true), ColorSupport::None);
+    assert_eq!(ColorSupport::detect(true, false, None, None, Some("dumb"), false), ColorSupport::None);
+    assert_eq!(ColorSupport::detect(true, false, Some("truecolor"), None, Some("xterm-256color"), false), ColorSupport::TrueColor);
+    assert_eq!(ColorSupport::detect(true, false, Some("24bit"), None, Some("xterm-256color"), false), ColorSupport::TrueColor);
+    assert_eq!(ColorSupport::detect(true, false, None, Some("ghostty"), Some("xterm-256color"), false), ColorSupport::TrueColor);
+    assert_eq!(ColorSupport::detect(true, false, None, Some("iTerm.app"), Some("xterm-256color"), false), ColorSupport::TrueColor);
+    assert_eq!(ColorSupport::detect(true, false, None, None, Some("tmux-direct"), false), ColorSupport::TrueColor);
+    assert_eq!(ColorSupport::detect(true, false, None, Some("Apple_Terminal"), Some("xterm-256color"), false), ColorSupport::Ansi16);
+    assert_eq!(ColorSupport::detect(true, false, None, None, Some("xterm-256color"), false), ColorSupport::Ansi16);
 }
 
 #[test]
@@ -1531,12 +1646,12 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
     }
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
 
-    // 1. Pretty with `use_color = false` -> strictly ZERO `\x1b` bytes!
+    // 1. Pretty with `ColorSupport::None` -> strictly ZERO `\x1b` bytes!
     let meta_plain = RenderMeta {
         query: "post instagram story",
         root_display: "/Volumes/Projects",
         elapsed_ms: 8,
-        use_color: false,
+        color: ColorSupport::None,
         spill_path: None,
         highlight_terms: &["post", "instagram", "story"],
         case_sensitive: false,
@@ -1546,9 +1661,9 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
     let plain = render_output(&outcome, &stats, OutputFormat::Pretty, meta_plain, alloc);
     assert!(!plain.as_str().contains('\x1b'), "plain pretty output must contain 0 ESC bytes");
 
-    // 2. Even if `use_color = true`, Tab / Json / Paths / Spill MUST emit ZERO `\x1b` bytes!
+    // 2. Even if `ColorSupport::TrueColor`, Tab / Json / Paths / Spill MUST emit ZERO `\x1b` bytes!
     let meta_colored = RenderMeta {
-        use_color: true,
+        color: ColorSupport::TrueColor,
         index_freshness: IndexFreshness::ServingCachedBgRefreshing,
         ..meta_plain
     };
@@ -1759,7 +1874,7 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
         query: cq.display_query.as_str(),
         root_display: "/demo",
         elapsed_ms: 4,
-        use_color: false,
+        color: ColorSupport::None,
         spill_path: None,
         highlight_terms: &["instagram", "story"],
         case_sensitive: false,

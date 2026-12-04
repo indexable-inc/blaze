@@ -148,12 +148,14 @@ editing, building, checking, testing, and PR landing to subagents so the root co
 stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
 delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
 owned paths, contracts, and checks, and never start an idle fleet just to summarise). **DAG Task
-Queue (`agents/tasks.json` + `tools/tasks.py`):** Record EVERY user request and multi-step work item
-in `agents/tasks.json` (an acyclic DAG of `deps` and `touches` path prefixes) via `tools/tasks.py
-add` and admin-merge queue updates immediately. Pop maximally parallel, mutually file-disjoint ready
-tasks (`tools/tasks.py ready` / `pop`, automatically respecting active `in_progress` file locks),
-stage each lane's clean commit (`tools/tasks.py stage`) after fast crate-local unit tests with zero
-redundant cold full-workspace builds, and mark merged items complete (`tools/tasks.py done`) to
+Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
+task coordinator):** Record EVERY user request and multi-step work item in the acyclic task DAG
+(`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add",
+...}'` (or the live Git-attested task coordinator once deployed) and admin-merge queue updates
+immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` /
+`{"command": "pop", ...}`, automatically respecting active `in_progress` file locks), stage each
+lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with zero
+redundant cold full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
 Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution stalls:** Never
 pause to present a menu of options, ask which fix to pursue, or serialize independent work whenever
 multiple actionable gaps surface across disjoint areas — across (1) user criticism or design-review
@@ -166,12 +168,13 @@ NEVER duplicate `blaze-cli --release` builds, Rule-68 smokes, or per-branch PRs 
 workers. Instead, ONE dedicated **merge-train integrator** subagent combines all staged cars onto
 `origin/main` in ONE shared warm store, runs ONE release build + combined verification + ONE
 exact-tree Rule-68 `blaze-smoke 2`, admin-merges the batch PR, refreshes installed binaries, marks
-the batch done via `tools/tasks.py done`, and cleans up merged branches/worktrees. For coupled work
-on disjoint files in one directory (`sota-first`, `fan-out-write-only`, `one-directory-for-lanes`),
-fan out write-only coding lanes in one parallel sweep with zero intermediate per-lane builds and
-have the verifier/integrator build and test the combined tree once at the end. There is no cap on
-the number of lanes: what limits them is disjoint files. A lane that finds itself appending to a
-list every other lane appends to has found a duplicated fact: say so, and the list becomes one
+the batch done via `blaze run -q -p scripts --bin tasks -- '{"command": "done", ...}'` (or the live
+Git-attested task coordinator), and cleans up merged branches/worktrees. For coupled work on
+disjoint files in one directory (`sota-first`, `fan-out-write-only`, `one-directory-for-lanes`), fan
+out write-only coding lanes in one parallel sweep with zero intermediate per-lane builds and have
+the verifier/integrator build and test the combined tree once at the end. There is no cap on the
+number of lanes: what limits them is disjoint files. A lane that finds itself appending to a list
+every other lane appends to has found a duplicated fact: say so, and the list becomes one
 declaration. Do not give one lane a numbered list of pieces that do not depend on each other, and do
 not stage intermediate piecemeal waves when the full ideal end-state can be written in one parallel
 sweep. When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is
@@ -252,6 +255,26 @@ PLASTER 🚨🚨🚨 PROMINENTLY ACROSS THE TOP AND BODY OF YOUR RESPONSE. Never
 failures in footnotes, never treat a subset passing as the whole repo working, and never report
 benchmark timings from an incomplete check without 🚨🚨🚨 explicitly naming the repo, exit status,
 unchecked item count, and exact root cause.
+
+## no-python-dogfood-blaze (rule 101)
+
+**Write EVERYTHING in Blaze (`#![no_std]` Rust + `bstd`), NEVER Python (`tools/python-allowed.txt`
+is frozen legacy — zero new `.py` files):** Every repo script (`scripts/src/bin/*.rs`), task queue,
+test/bench harness, code/asset generator, and CI helper MUST be written in pure Blaze (`#![no_std]`,
+`bstd::cli`, strict typed JSON/TAB input per `scripts-take-typed-input`), NEVER Python or any ad-hoc
+external scripting language. `tools/python-allowed.txt` is a strictly shrinking legacy list enforced
+by `blaze run -q -p scripts --bin docs -- check`: NEVER add a path to `tools/python-allowed.txt` and
+NEVER create a new `.py` file; delete legacy `.py` files as they are replaced in Blaze. **Dogfooding
+reflex (treat temptation as a P0 Blaze bug):** if you ever feel tempted to reach for Python because
+`blaze run` startup/cold-build feels slow, or because `bstd`/CLI/tooling lacks a library or
+ergonomic feature, **STOP immediately** — DO NOT bypass Blaze with Python. Instead: (1) write the
+tool in pure Blaze (`scripts/src/bin/*.rs` or `bstd`), (2) log the exact friction, latency, or
+missing library primitive in `agents/feature-requests.md`, and (3) fix the root cause in Blaze or
+graduate the missing primitive into `bstd` (`own-the-language`, `guard-the-cause`,
+`sharpen-your-tools`). Every tool we dogfood in Blaze exposes real latency and ergonomics bugs that
+make Blaze better for every user.
+
+See [docs/plan/design/scripts.md](../../../docs/plan/design/scripts.md).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
