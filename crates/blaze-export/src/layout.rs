@@ -120,7 +120,7 @@ pub fn parse_link_section<'r>(platform: Platform, raw: &'r str) -> Result<(&'r s
             }
             Ok((seg, sec))
         }
-        Platform::LinuxArm64 => Ok(("", raw)),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => Ok(("", raw)),
     }
 }
 
@@ -252,6 +252,7 @@ impl Laid<'_, '_> {
         let native_platform = match platform {
             Platform::MacosArm64 => NativePlatform::MacosArm64,
             Platform::LinuxArm64 => NativePlatform::LinuxArm64,
+            Platform::LinuxX86_64 => NativePlatform::LinuxX86_64,
         };
         let syn = synthetic::of_unmangled(native_platform, name.as_bytes())?;
         match syn {
