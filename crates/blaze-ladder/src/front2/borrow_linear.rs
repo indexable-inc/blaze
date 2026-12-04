@@ -177,21 +177,46 @@ impl<'a> LinearView<'a, '_> {
         let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(self.alloc);
         drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs, self.alloc);
         if !needs.is_empty() {
-            return Some(
-                match drop_with::select_need_for_candidates(
-                    needs.as_slice(),
-                    candidates,
-                    self.store_tys,
-                    work_tys.view(),
-                    scratch,
-                ) {
-                    MultiResolveOutcome::Resolved { .. } => Ok(()),
-                    MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
-                    MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
-                    MultiResolveOutcome::BlockedByBorrow { .. } => Err(LinearKind::DropWithBlockedByBorrow),
-                    MultiResolveOutcome::Uninitialized { .. } => Err(LinearKind::DropWithUninitialized),
-                },
-            );
+            let direct = match drop_with::select_need_for_candidates(
+                needs.as_slice(),
+                candidates,
+                self.store_tys,
+                work_tys.view(),
+                scratch,
+            ) {
+                MultiResolveOutcome::Resolved { .. } => Ok(()),
+                MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
+                MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
+                MultiResolveOutcome::BlockedByBorrow { .. } => Err(LinearKind::DropWithBlockedByBorrow),
+                MultiResolveOutcome::Uninitialized { .. } => Err(LinearKind::DropWithUninitialized),
+            };
+            if let Err(k) = direct {
+                return Some(Err(k));
+            }
+            // Gate G4 parametric `#[blaze::holds]` / `Box<T>` container check: if the container
+            // carries `#[blaze::holds]` (or `Box`) and holds any linear element type argument `T`,
+            // verify that `T` ALSO satisfies `DropWith<C>` against the live context bindings (so
+            // `Vec<LinearNoDropWith>` is never silently dropped, while `Vec<u32>` stays normal and
+            // `Vec<Buf>` / `Vec<Vec<Buf>>` verify element teardown recursively).
+            if let Ok(tc::PNode::Adt(adt_k, args)) = work_tys.view().node(ty)
+                && let Some(n) = self.s.node(adt_k)
+                && (n.adt.holder || n.adt.boxed)
+            {
+                let mut elem_args: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+                if let Ok(list) = work_tys.view().list(args) {
+                    elem_args.extend_from_slice(list);
+                }
+                for &arg in elem_args.iter() {
+                    if !self.ty_holds_linear(work_tys.view(), arg, 0) {
+                        continue;
+                    }
+                    match self.resolve_ty_in_work(work_tys, arg, candidates, scratch, depth + 1)? {
+                        Ok(()) => {}
+                        Err(k) => return Some(Err(k)),
+                    }
+                }
+            }
+            return Some(Ok(()));
         }
 
         // Non-linear sibling field inside a composite needs no `DropWith` context.
@@ -216,7 +241,7 @@ impl<'a> LinearView<'a, '_> {
                         Err(k) => return Some(Err(k)),
                     }
                 }
-                if saw_linear || depth > 0 { Some(Ok(())) } else { None }
+                if saw_linear { Some(Ok(())) } else { None }
             }
             tc::PNode::Array(elem, _) => {
                 if !self.ty_holds_linear(work_tys.view(), elem, 0) {
@@ -226,16 +251,28 @@ impl<'a> LinearView<'a, '_> {
             }
             tc::PNode::Adt(adt_k, args) => {
                 let n = self.s.node(adt_k)?;
-                // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear.
-                if n.adt.mark == Mark::Linear {
-                    return None;
-                }
                 if n.inert {
                     return if depth == 0 { None } else { Some(Ok(())) };
                 }
-                let (v_start, v_count) = n.variants?;
+                // An opaque `#[blaze::holds]` or `Box<T>` container holding a linear element with
+                // NO `DropWith<C>` impl cannot be structurally decomposed through raw pointers.
+                if n.adt.holder || n.adt.boxed {
+                    return None;
+                }
                 let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
                 subst_args.extend_from_slice(work_tys.view().list(args).ok()?);
+                // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear,
+                // EXCEPT when it is a parametric wrapper whose instantiated type arguments hold
+                // linear `DropWith` elements and all owned linear fields satisfy `DropWith`.
+                if n.adt.mark == Mark::Linear {
+                    let has_linear_arg = subst_args
+                        .iter()
+                        .any(|&a| self.ty_holds_linear(work_tys.view(), a, 0));
+                    if !has_linear_arg {
+                        return None;
+                    }
+                }
+                let (v_start, v_count) = n.variants?;
                 let mut saw_linear = false;
                 for v in v_start..v_start + v_count {
                     let (f_start, f_count) = self.s.variants[v as usize];
@@ -263,7 +300,7 @@ impl<'a> LinearView<'a, '_> {
                         }
                     }
                 }
-                if saw_linear || depth > 0 { Some(Ok(())) } else { None }
+                if saw_linear { Some(Ok(())) } else { None }
             }
             _ => None,
         }

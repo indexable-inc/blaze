@@ -789,3 +789,153 @@ pub extern "C" fn main() -> i32 {
     );
     assert_eq!(got, Ok(99), "expected structural enum + mixed Drop/DropWith auto teardown => 99: {got:?}");
 }
+
+#[test]
+fn auto_drop_with_array_loop_512_lifo_and_gate_g4_parametric_vec_composite() {
+    let got = run_main(
+        r#"
+#[lang = "manually_drop"]
+#[repr(transparent)]
+pub struct ManuallyDrop<T: ?Sized> {
+    pub value: T,
+}
+
+impl<T: Copy, const N: usize> Copy for [T; N] {}
+
+#[repr(C)]
+union RawTo512 {
+    raw: [u32; 512],
+    arr: ManuallyDrop<[Buf; 512]>,
+}
+
+pub struct TrackCtx {
+    pub drops: Counter,
+    pub first_id: Counter,
+    pub last_id: Counter,
+    pub vec_drops: Counter,
+}
+
+impl TrackCtx {
+    pub fn new() -> Self {
+        Self {
+            drops: Counter::new(),
+            first_id: Counter::new(),
+            last_id: Counter::new(),
+            vec_drops: Counter::new(),
+        }
+    }
+}
+
+#[blaze::linear]
+pub struct Elem {
+    pub id: u32,
+}
+
+impl<'a> DropWith<&'a TrackCtx> for Elem {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a TrackCtx) {
+        let Elem { id } = self;
+        let prev = cx.drops.get();
+        if prev == 0 {
+            cx.first_id.set(id);
+        }
+        cx.last_id.set(id);
+        cx.drops.set(prev + 1);
+    }
+}
+
+#[repr(C)]
+union RawTo512Elem {
+    raw: [u32; 512],
+    arr: ManuallyDrop<[Elem; 512]>,
+}
+
+// Parametric `#[blaze::linear] #[blaze::holds]` container with `DropWith<&TrackCtx>`.
+#[blaze::linear]
+#[blaze::holds]
+pub struct MiniVec<T> {
+    pub tag: u32,
+    pub ptr: *mut T,
+    pub len: usize,
+}
+
+impl<'a, T: DropWith<&'a TrackCtx>> DropWith<&'a TrackCtx> for MiniVec<T> {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a TrackCtx) {
+        let MiniVec { tag, ptr: _, len: _ } = self;
+        cx.vec_drops.set(cx.vec_drops.get() + tag);
+    }
+}
+
+// Parametric `#[blaze::linear]` wrapper without a direct `DropWith` impl:
+// lifted `adt_is_linear` decomposes its owned `inner: T` when `T` satisfies `DropWith`!
+#[blaze::linear]
+pub struct LinearWrap<T> {
+    pub inner: T,
+    pub meta: u32,
+}
+
+// Gate G4 composite with ZERO hand-written `impl DropWith`:
+// combines `MiniVec<Elem>`, nested `MiniVec<MiniVec<Elem>>`, `LinearWrap<Elem>`, and `[Elem; 512]`!
+pub struct GateG4Scene {
+    pub flat: MiniVec<Elem>,
+    pub nested: MiniVec<MiniVec<Elem>>,
+    pub wrapped: LinearWrap<Elem>,
+    pub big_arr: [Elem; 512],
+}
+
+fn make_512_elems() -> [Elem; 512] {
+    let mut raw = [1u32; 512];
+    raw[0] = 7;
+    raw[511] = 9;
+    let u = RawTo512Elem { raw };
+    unsafe { u.arr.value }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let cx = TrackCtx::new();
+    {
+        let _scene = GateG4Scene {
+            flat: MiniVec { tag: 10, ptr: 0 as *mut Elem, len: 0 },
+            nested: MiniVec { tag: 20, ptr: 0 as *mut MiniVec<Elem>, len: 0 },
+            wrapped: LinearWrap { inner: Elem { id: 3 }, meta: 99 },
+            big_arr: make_512_elems(),
+        };
+    }
+    // Reverse field order:
+    // 1. `big_arr` (`[Elem; 512]` via ArrayLoop): drops index 511 (id=9) FIRST down to index 0 (id=7) => 512 Elem drops
+    // 2. `wrapped` (`LinearWrap<Elem>`): drops inner Elem (id=3) LAST => total 513 Elem drops, last_id=3!
+    // 3. `nested` (`MiniVec<MiniVec<Elem>>`): +20 vec_drops
+    // 4. `flat` (`MiniVec<Elem>`): +10 vec_drops => total 30 vec_drops
+    if cx.drops.get() != 513 {
+        return 100 + (cx.drops.get() % 100) as i32;
+    }
+    if cx.first_id.get() != 9 {
+        return 200 + cx.first_id.get() as i32;
+    }
+    if cx.last_id.get() != 3 {
+        return 210 + cx.last_id.get() as i32;
+    }
+    if cx.vec_drops.get() != 30 {
+        return 220 + cx.vec_drops.get() as i32;
+    }
+    // Also verify raw `[Buf; 512]` standalone ArrayLoop!
+    let bcx = Ctx::new();
+    {
+        let u = RawTo512 { raw: [1u32; 512] };
+        let _arr: [Buf; 512] = unsafe { u.arr.value };
+    }
+    if bcx.drops.get() != 512 {
+        return 240;
+    }
+    77
+}
+"#,
+    );
+    assert_eq!(
+        got,
+        Ok(77),
+        "expected ArrayLoop [Elem; 512] + Gate G4 composite MiniVec<Elem>/MiniVec<MiniVec<Elem>>/LinearWrap<Elem> => 77: {got:?}"
+    );
+}

@@ -23,9 +23,10 @@ use core::fmt;
 
 use blaze_own::{Alloc, Vec};
 use blaze_ty::out_ref_ty::{
-    InitPathVerdict, InitState, OutRefError, OutRefTy, UnwindDropPlan, check_escape,
-    check_exit_state, check_read, join_states, transition_assign, transition_drop_in_place,
-    transition_finish_slice, transition_move_out, transition_write_full,
+    FieldInitMask, InitPathVerdict, InitState, MAX_TRACKED_FIELDS, OutRefError, OutRefTy,
+    PlacementProof, UnwindDropPlan, check_escape, check_exit_state, check_read, check_read_field,
+    join_states, transition_assign, transition_drop_in_place, transition_finish_slice,
+    transition_move_out, transition_move_out_field, transition_write_field, transition_write_full,
     transition_write_slice_prefix,
 };
 
@@ -35,7 +36,7 @@ use crate::error::Stop;
 use crate::ids::{ExprId, Name, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
-use crate::world::World;
+use crate::world::{AdtKind, World};
 
 /// Maximum nested branch depth allowed in one definite-init flow check (Rule 18).
 pub const MAX_FLOW_DEPTH: usize = 64;
@@ -73,6 +74,15 @@ pub enum OutFlowOp {
     /// Surface-language `*dst = val` assignment: raw init-write when `Uninit`/`MovedOut`, or
     /// drop-and-overwrite on the promoted `&mut T` view when already `Init`.
     Assign { expr: ExprId, param: OutParamId },
+    /// Piecewise initialization of struct/tuple field `field` (out of `field_count` fields) via
+    /// `dst.a = val` or `callee(&out dst.a)`. Refuses double-init of an already-initialized field
+    /// and promotes to `InitState::Init` once all `field_count` fields are initialized.
+    WriteField { expr: ExprId, param: OutParamId, field: u8, field_count: u8 },
+    /// Reads or borrows field `field` of an `&out Struct`/`&out Tuple`; succeeds when `field` is
+    /// already initialized even if sibling fields remain uninitialized.
+    ReadField { expr: ExprId, param: OutParamId, field: u8 },
+    /// Moves field `field` (out of `field_count`) out of an initialized `&out Struct`/`&out Tuple`.
+    MoveOutField { expr: ExprId, param: OutParamId, field: u8, field_count: u8 },
     /// Initializes `count` contiguous elements at the frontier of `&out [T]`.
     WriteSlicePrefix { expr: ExprId, param: OutParamId, count: u32 },
     /// Proves that `expected_len` elements of `&out [T]` have been written (`PartialSlice` -> `Init`).
@@ -137,11 +147,13 @@ pub struct UnwindSitePlan {
 }
 
 /// Sealed proof produced by [`check_out_ref_flow`] certifying that every reachable normal exit
-/// leaves every `&out` parameter definitely initialized and recording all unwind cleanup plans.
+/// leaves every `&out` parameter definitely initialized, carrying per-parameter Rule-74
+/// [`PlacementProof`] witnesses and all unwind cleanup plans.
 #[derive(Debug)]
 pub struct InitProof<'a> {
     checked_params: u32,
     normal_exits_verified: u32,
+    placements: Vec<(OutParamId, PlacementProof), Alloc<'a>>,
     unwind_plans: Vec<UnwindSitePlan, Alloc<'a>>,
     _sealed: (),
 }
@@ -157,6 +169,18 @@ impl<'a> InitProof<'a> {
     #[inline]
     pub fn normal_exits_verified(&self) -> u32 {
         self.normal_exits_verified
+    }
+
+    /// Rule-74 zero-copy [`PlacementProof`] witnesses minted for each verified `&out` parameter.
+    #[inline]
+    pub fn placements(&self) -> &[(OutParamId, PlacementProof)] {
+        self.placements.as_slice()
+    }
+
+    /// Looks up the sealed [`PlacementProof`] for `param`.
+    #[inline]
+    pub fn placement_for(&self, param: OutParamId) -> Option<PlacementProof> {
+        self.placements.iter().find_map(|&(id, proof)| (id == param).then_some(proof))
     }
 
     /// All unwind cleanup plans emitted for [`OutFlowOp::UnwindEdge`] and
@@ -353,8 +377,10 @@ pub fn check_out_ref_flow<'a>(
     let _ = validate_block(body.blocks, body.entry)?;
 
     let mut states: Vec<InitState, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
+    let mut piecewise_counts: Vec<Option<u8>, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
     for p in body.params {
         states.push(p.ty.entry_state());
+        piecewise_counts.push(None);
     }
     let mut saved_states: Vec<InitState, Alloc<'a>> =
         Vec::with_capacity_in(param_count.saturating_mul(4), alloc);
@@ -423,6 +449,60 @@ pub fn check_out_ref_flow<'a>(
                                 error,
                             }
                         })?;
+                        *slot = next;
+                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                    }
+                    OutFlowOp::WriteField { expr, param, field, field_count } => {
+                        let ix = find_param_index(body.params, expr, param)?;
+                        let (Some(param_info), Some(slot)) =
+                            (body.params.get(ix), states.get_mut(ix))
+                        else {
+                            return Err(OutInitDiagnostic::UnknownParam { expr, param });
+                        };
+                        let next = transition_write_field(param_info.ty, *slot, field, field_count)
+                            .map_err(|error| OutInitDiagnostic::Violation {
+                                expr,
+                                param,
+                                name: param_info.name,
+                                error,
+                            })?;
+                        *slot = next;
+                        if let Some(pw) = piecewise_counts.get_mut(ix) {
+                            *pw = Some(field_count);
+                        }
+                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                    }
+                    OutFlowOp::ReadField { expr, param, field } => {
+                        let ix = find_param_index(body.params, expr, param)?;
+                        let (Some(param_info), Some(&state)) =
+                            (body.params.get(ix), states.get(ix))
+                        else {
+                            return Err(OutInitDiagnostic::UnknownParam { expr, param });
+                        };
+                        check_read_field(state, field).map_err(|error| {
+                            OutInitDiagnostic::Violation {
+                                expr,
+                                param,
+                                name: param_info.name,
+                                error,
+                            }
+                        })?;
+                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                    }
+                    OutFlowOp::MoveOutField { expr, param, field, field_count } => {
+                        let ix = find_param_index(body.params, expr, param)?;
+                        let (Some(param_info), Some(slot)) =
+                            (body.params.get(ix), states.get_mut(ix))
+                        else {
+                            return Err(OutInitDiagnostic::UnknownParam { expr, param });
+                        };
+                        let next = transition_move_out_field(*slot, field, field_count)
+                            .map_err(|error| OutInitDiagnostic::Violation {
+                                expr,
+                                param,
+                                name: param_info.name,
+                                error,
+                            })?;
                         *slot = next;
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
@@ -801,10 +881,29 @@ pub fn check_out_ref_flow<'a>(
         normal_exits_verified = normal_exits_verified.saturating_add(1);
     }
 
+    let mut placements: Vec<(OutParamId, PlacementProof), Alloc<'a>> =
+        Vec::with_capacity_in(param_count, alloc);
+    for (ix, param) in body.params.iter().enumerate() {
+        let proof = match piecewise_counts.get(ix).copied().flatten().and_then(FieldInitMask::all) {
+            Some(full_mask) if param.ty.is_single() => {
+                PlacementProof::certify_piecewise(param.ty, full_mask)
+            }
+            _ => PlacementProof::certify(param.ty, InitState::Init),
+        }
+        .map_err(|error| OutInitDiagnostic::Violation {
+            expr: body.exit_expr,
+            param: param.id,
+            name: param.name,
+            error,
+        })?;
+        placements.push((param.id, proof));
+    }
+
     let checked_params = u32::try_from(param_count).unwrap_or(u32::MAX);
     Ok(InitProof {
         checked_params,
         normal_exits_verified,
+        placements,
         unwind_plans,
         _sealed: (),
     })
@@ -886,6 +985,37 @@ fn index_out_param(
                 .map(|p| (p, index))
         }
         _ => None,
+    }
+}
+
+/// Recognizes a direct field projection `dst.a`, `(*dst).a`, `dst.0`, or `(*dst).0` on a tracked
+/// struct/tuple/record `&out` parameter, returning `(param, field_idx, total_field_count)`.
+fn field_of_out_param(
+    body: &crate::body::BodyView<'_>,
+    resolved_fields: &[(ExprId, u32, u32)],
+    map: &[(PatId, OutParamId)],
+    field_counts: &[Option<u8>],
+    expr: ExprId,
+) -> Option<(OutParamId, u8, u8)> {
+    let e = strip_parens(body, expr);
+    let (base, fallback_idx) = match body.exprs.get(e.ix()) {
+        Some(&Expr::Field { base, .. }) => (base, None),
+        Some(&Expr::TupleField { base, index }) => (base, Some(index)),
+        _ => return None,
+    };
+    let param = direct_out_param(body, map, base)
+        .or_else(|| deref_out_param(body, map, base))?;
+    let param_ix = usize::try_from(param.0).ok()?;
+    let field_count = field_counts.get(param_ix).copied().flatten()?;
+    let idx = resolved_fields
+        .iter()
+        .find_map(|&(fe, _, fi)| (fe == e).then_some(fi))
+        .or(fallback_idx)?;
+    let field = u8::try_from(idx).ok()?;
+    if field < field_count {
+        Some((param, field, field_count))
+    } else {
+        None
     }
 }
 
@@ -1029,6 +1159,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn check_out_refs(&mut self) -> Result<(), Stop> {
         let mut params: Vec<OutParam, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut pat_map: Vec<(PatId, OutParamId), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut param_field_counts: Vec<Option<u8>, Alloc<'a>> = Vec::new_in(self.alloc);
 
         for &pat in self.body.params {
             let Some(&raw_ty) = self.local_ty.get(pat.ix()) else {
@@ -1039,9 +1170,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             };
             let inner = self.ty.shallow_resolve(inner);
-            let out_ty = match self.view(inner) {
-                TyView::Slice(_) => OutRefTy::Slice(blaze_ty::Ty::ERROR),
-                _ => OutRefTy::Single(blaze_ty::Ty::ERROR),
+            let (out_ty, field_count) = match self.view(inner) {
+                TyView::Slice(_) => (OutRefTy::Slice(blaze_ty::Ty::ERROR), None),
+                TyView::Tuple(l) | TyView::Record(_, l) => {
+                    let count = u8::try_from(self.ty.list_len(l))
+                        .ok()
+                        .filter(|&n| n > 0 && n <= MAX_TRACKED_FIELDS);
+                    (OutRefTy::Single(blaze_ty::Ty::ERROR), count)
+                }
+                TyView::Adt(k, _) => {
+                    let count = match self.reads.adt(k)? {
+                        Some(adt) if adt.kind == AdtKind::Struct => adt
+                            .variants
+                            .first()
+                            .and_then(|v| u8::try_from(v.fields.len).ok())
+                            .filter(|&n| n > 0 && n <= MAX_TRACKED_FIELDS),
+                        _ => None,
+                    };
+                    (OutRefTy::Single(blaze_ty::Ty::ERROR), count)
+                }
+                _ => (OutRefTy::Single(blaze_ty::Ty::ERROR), None),
             };
             let name = match self.body.pats.get(pat.ix()) {
                 Some(&Pat::Bind { name, .. }) => name,
@@ -1050,6 +1198,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let id = OutParamId(u32::try_from(params.len()).unwrap_or(u32::MAX));
             params.push(OutParam { id, name, ty: out_ty });
             pat_map.push((pat, id));
+            param_field_counts.push(field_count);
         }
 
         if params.is_empty() {
@@ -1241,6 +1390,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // Evaluate RHS first so `*dst = *dst` reads before writing.
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Assign { expr, param } });
                                 tasks.push(LowerTask::Expr { block, expr: rhs });
+                            } else if let Some((param, field, field_count)) = field_of_out_param(
+                                &self.body,
+                                self.fields.as_slice(),
+                                &pat_map,
+                                param_field_counts.as_slice(),
+                                lhs,
+                            ) {
+                                // Piecewise field init (`dst.a = x` / `(*dst).a = x` / `dst.0 = x`):
+                                // evaluate RHS first so `dst.a = dst.a` catches uninit read.
+                                tasks.push(LowerTask::Op {
+                                    block,
+                                    op: OutFlowOp::WriteField { expr, param, field, field_count },
+                                });
+                                tasks.push(LowerTask::Expr { block, expr: rhs });
                             } else if let Some((param, idx_e)) = index_out_param(&self.body, &pat_map, lhs) {
                                 tasks.push(LowerTask::Op {
                                     block,
@@ -1257,6 +1420,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             // Compound assignment reads the target before writing it.
                             if let Some(param) = deref_out_param(&self.body, &pat_map, lhs) {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr: lhs, param } });
+                            } else if let Some((param, field, _)) = field_of_out_param(
+                                &self.body,
+                                self.fields.as_slice(),
+                                &pat_map,
+                                param_field_counts.as_slice(),
+                                lhs,
+                            ) {
+                                tasks.push(LowerTask::Op {
+                                    block,
+                                    op: OutFlowOp::ReadField { expr: lhs, param, field },
+                                });
                             } else {
                                 tasks.push(LowerTask::Expr { block, expr: lhs });
                             }
@@ -1273,7 +1447,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             tasks.push(LowerTask::Expr { block, expr: operand });
                         }
                         Expr::Ref { operand, .. } | Expr::RawRef { operand, .. } => {
-                            if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
+                            if let Some((param, field, _)) = field_of_out_param(
+                                &self.body,
+                                self.fields.as_slice(),
+                                &pat_map,
+                                param_field_counts.as_slice(),
+                                operand,
+                            ) {
+                                tasks.push(LowerTask::Op {
+                                    block,
+                                    op: OutFlowOp::ReadField { expr, param, field },
+                                });
+                            } else if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
                                 .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                             {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
@@ -1282,11 +1467,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::OutRef { operand } => {
-                            // Direct call forwarding (`init(&out *dst)`) is handled in `Expr::Call`
-                            // before recursing here. Any OTHER `&out *dst` / `&out dst` (binding to
-                            // an alias local, returning, storing in a tuple/struct) escapes `dst`
+                            // Direct call forwarding (`init(&out *dst)` / `init(&out dst.a)`) is
+                            // handled in `Expr::Call` / `Expr::MethodCall` before recursing here.
+                            // Any OTHER `&out *dst` / `&out dst` / `&out dst.a` (binding to an
+                            // alias local, returning, storing in a tuple/struct) escapes `dst`
                             // and MUST require `dst` to already be initialized (`EscapesUninit`).
-                            if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
+                            if let Some((param, _, _)) = field_of_out_param(
+                                &self.body,
+                                self.fields.as_slice(),
+                                &pat_map,
+                                param_field_counts.as_slice(),
+                                operand,
+                            ) {
+                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } });
+                            } else if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
                                 .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                             {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } });
@@ -1300,7 +1494,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
-                            if let Some(param) = direct_out_param(&self.body, &pat_map, base)
+                            if let Some((param, field, _)) = field_of_out_param(
+                                &self.body,
+                                self.fields.as_slice(),
+                                &pat_map,
+                                param_field_counts.as_slice(),
+                                expr,
+                            ) {
+                                tasks.push(LowerTask::Op {
+                                    block,
+                                    op: OutFlowOp::ReadField { expr, param, field },
+                                });
+                            } else if let Some(param) = direct_out_param(&self.body, &pat_map, base)
                                 .or_else(|| deref_out_param(&self.body, &pat_map, base))
                             {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
@@ -1323,11 +1528,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if is_never {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
                             } else {
-                                // Any `&out` param forwarded directly to a callee taking `&out` is
-                                // initialized upon normal return of the call.
+                                // Any `&out` param or `&out dst.field` projection forwarded
+                                // directly to a callee taking `&out` is initialized upon normal
+                                // return of the call (while `UnwindEdge` captures pre-call state).
                                 for &a in arg_ids.iter().rev() {
-                                    if let Some(param) = direct_out_param(&self.body, &pat_map, a)
-                                        .or_else(|| match self.body.exprs.get(strip_parens(&self.body, a).ix()) {
+                                    let stripped = strip_parens(&self.body, a);
+                                    let a_ty = self
+                                        .expr_ty
+                                        .get(a.ix())
+                                        .copied()
+                                        .map(|t| self.ty.shallow_resolve(t));
+                                    let is_out_ty =
+                                        a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_)));
+                                    if let Some(&Expr::OutRef { operand }) = self.body.exprs.get(stripped.ix())
+                                        && let Some((param, field, field_count)) = field_of_out_param(
+                                            &self.body,
+                                            self.fields.as_slice(),
+                                            &pat_map,
+                                            param_field_counts.as_slice(),
+                                            operand,
+                                        )
+                                    {
+                                        if is_out_ty {
+                                            tasks.push(LowerTask::Op {
+                                                block,
+                                                op: OutFlowOp::WriteField {
+                                                    expr,
+                                                    param,
+                                                    field,
+                                                    field_count,
+                                                },
+                                            });
+                                        } else {
+                                            tasks.push(LowerTask::Op {
+                                                block,
+                                                op: OutFlowOp::ReadField { expr: a, param, field },
+                                            });
+                                        }
+                                    } else if let Some(param) = direct_out_param(&self.body, &pat_map, a)
+                                        .or_else(|| match self.body.exprs.get(stripped.ix()) {
                                             Some(&Expr::OutRef { operand }) => {
                                                 deref_out_param(&self.body, &pat_map, operand)
                                                     .or_else(|| direct_out_param(&self.body, &pat_map, operand))
@@ -1335,12 +1574,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                             _ => None,
                                         })
                                     {
-                                        let a_ty = self
-                                            .expr_ty
-                                            .get(a.ix())
-                                            .copied()
-                                            .map(|t| self.ty.shallow_resolve(t));
-                                        if a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_))) {
+                                        if is_out_ty {
                                             tasks.push(LowerTask::Op {
                                                 block,
                                                 op: OutFlowOp::Assign { expr, param },
@@ -1356,12 +1590,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::UnwindEdge { expr } });
                             }
                             for &a in arg_ids.iter().rev() {
+                                let stripped = strip_parens(&self.body, a);
                                 let is_forwarded_out = direct_out_param(&self.body, &pat_map, a).is_some()
                                     || matches!(
-                                        self.body.exprs.get(strip_parens(&self.body, a).ix()),
+                                        self.body.exprs.get(stripped.ix()),
                                         Some(&Expr::OutRef { operand })
                                             if deref_out_param(&self.body, &pat_map, operand).is_some()
                                                 || direct_out_param(&self.body, &pat_map, operand).is_some()
+                                                || field_of_out_param(
+                                                    &self.body,
+                                                    self.fields.as_slice(),
+                                                    &pat_map,
+                                                    param_field_counts.as_slice(),
+                                                    operand,
+                                                )
+                                                .is_some()
                                     );
                                 if !is_forwarded_out {
                                     tasks.push(LowerTask::Expr { block, expr: a });
@@ -1374,10 +1617,84 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if is_never {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
                             } else {
+                                for &a in arg_ids.iter().rev() {
+                                    let stripped = strip_parens(&self.body, a);
+                                    let a_ty = self
+                                        .expr_ty
+                                        .get(a.ix())
+                                        .copied()
+                                        .map(|t| self.ty.shallow_resolve(t));
+                                    let is_out_ty =
+                                        a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_)));
+                                    if let Some(&Expr::OutRef { operand }) = self.body.exprs.get(stripped.ix())
+                                        && let Some((param, field, field_count)) = field_of_out_param(
+                                            &self.body,
+                                            self.fields.as_slice(),
+                                            &pat_map,
+                                            param_field_counts.as_slice(),
+                                            operand,
+                                        )
+                                    {
+                                        if is_out_ty {
+                                            tasks.push(LowerTask::Op {
+                                                block,
+                                                op: OutFlowOp::WriteField {
+                                                    expr,
+                                                    param,
+                                                    field,
+                                                    field_count,
+                                                },
+                                            });
+                                        } else {
+                                            tasks.push(LowerTask::Op {
+                                                block,
+                                                op: OutFlowOp::ReadField { expr: a, param, field },
+                                            });
+                                        }
+                                    } else if let Some(param) = direct_out_param(&self.body, &pat_map, a)
+                                        .or_else(|| match self.body.exprs.get(stripped.ix()) {
+                                            Some(&Expr::OutRef { operand }) => {
+                                                deref_out_param(&self.body, &pat_map, operand)
+                                                    .or_else(|| direct_out_param(&self.body, &pat_map, operand))
+                                            }
+                                            _ => None,
+                                        })
+                                    {
+                                        if is_out_ty {
+                                            tasks.push(LowerTask::Op {
+                                                block,
+                                                op: OutFlowOp::Assign { expr, param },
+                                            });
+                                        } else {
+                                            tasks.push(LowerTask::Op {
+                                                block,
+                                                op: OutFlowOp::Read { expr: a, param },
+                                            });
+                                        }
+                                    }
+                                }
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::UnwindEdge { expr } });
                             }
                             for &a in arg_ids.iter().rev() {
-                                tasks.push(LowerTask::Expr { block, expr: a });
+                                let stripped = strip_parens(&self.body, a);
+                                let is_forwarded_out = direct_out_param(&self.body, &pat_map, a).is_some()
+                                    || matches!(
+                                        self.body.exprs.get(stripped.ix()),
+                                        Some(&Expr::OutRef { operand })
+                                            if deref_out_param(&self.body, &pat_map, operand).is_some()
+                                                || direct_out_param(&self.body, &pat_map, operand).is_some()
+                                                || field_of_out_param(
+                                                    &self.body,
+                                                    self.fields.as_slice(),
+                                                    &pat_map,
+                                                    param_field_counts.as_slice(),
+                                                    operand,
+                                                )
+                                                .is_some()
+                                    );
+                                if !is_forwarded_out {
+                                    tasks.push(LowerTask::Expr { block, expr: a });
+                                }
                             }
                             // Reading metadata `.len()` on `&out [T]` does not read uninit elements.
                             let is_slice_len = name == Name::of("len") && arg_ids.is_empty();
@@ -1989,6 +2306,303 @@ mod tests {
             bv_bad.requires = &bad_reqs;
             let bad_diags = check_body(&fx, &bv_bad);
             assert!(!bad_diags.is_empty(), "non-bool `requires(x)` must fail typechecking");
+        }
+    }
+
+    #[test]
+    fn piecewise_field_init_flow_double_init_missing_field_and_partial_unwind() {
+        use blaze_ty::out_ref_ty::{FieldInitMask, PlacementKind};
+
+        let h = heap();
+        let p0 = OutParamId(0);
+        let elem = Ty::uint(UintTy::U64);
+        let name = Name::of("pair");
+        let params = [OutParam { id: p0, name, ty: OutRefTy::Single(elem) }];
+
+        // 1. Piecewise init of 3 fields with an unwind edge after fields {0, 2} are initialized:
+        //    - UnwindDropPlan drops ONLY fields {0, 2} (never uninitialized field 1!).
+        //    - Reading initialized field 0 before field 1 is written succeeds.
+        //    - Writing final field 1 promotes to `Init` and mints `PlacementKind::PiecewiseFields { field_count: 3 }`.
+        let ops_ok = [
+            OutFlowOp::WriteField { expr: ExprId(1), param: p0, field: 2, field_count: 3 },
+            OutFlowOp::WriteField { expr: ExprId(2), param: p0, field: 0, field_count: 3 },
+            OutFlowOp::ReadField { expr: ExprId(3), param: p0, field: 0 },
+            OutFlowOp::UnwindEdge { expr: ExprId(4) },
+            OutFlowOp::WriteField { expr: ExprId(5), param: p0, field: 1, field_count: 3 },
+            OutFlowOp::Read { expr: ExprId(6), param: p0 },
+        ];
+        let blocks_ok = [OutFlowBlock { ops: &ops_ok }];
+        let proof = check_out_ref_flow(
+            &OutFlowBody {
+                params: &params,
+                blocks: &blocks_ok,
+                entry: OutBlockId(0),
+                exit_expr: ExprId(7),
+            },
+            h.alloc(),
+        )
+        .expect("piecewise init of all 3 fields must succeed");
+        let placement = proof.placement_for(p0).expect("must mint PlacementProof");
+        assert_eq!(placement.kind(), PlacementKind::PiecewiseFields { field_count: 3 });
+        assert!(placement.is_piecewise());
+        assert!(placement.allows_direct_slot_lowering());
+
+        let expected_mask = FieldInitMask::empty(3)
+            .unwrap()
+            .set_field(2)
+            .unwrap()
+            .set_field(0)
+            .unwrap();
+        assert_eq!(
+            proof.unwind_plans(),
+            &[UnwindSitePlan {
+                expr: ExprId(4),
+                param: p0,
+                plan: UnwindDropPlan::DropFields { elem_ty: elem, mask: expected_mask },
+            }]
+        );
+
+        // 2. Missing field 1 on normal exit is rejected with `NotInitializedOnExit`.
+        let ops_missing = [
+            OutFlowOp::WriteField { expr: ExprId(10), param: p0, field: 0, field_count: 3 },
+            OutFlowOp::WriteField { expr: ExprId(11), param: p0, field: 2, field_count: 3 },
+        ];
+        let blocks_missing = [OutFlowBlock { ops: &ops_missing }];
+        assert_eq!(
+            check_out_ref_flow(
+                &OutFlowBody {
+                    params: &params,
+                    blocks: &blocks_missing,
+                    entry: OutBlockId(0),
+                    exit_expr: ExprId(12),
+                },
+                h.alloc()
+            )
+            .err(),
+            Some(OutInitDiagnostic::Violation {
+                expr: ExprId(12),
+                param: p0,
+                name,
+                error: OutRefError::NotInitializedOnExit,
+            })
+        );
+
+        // 3. Double-init of field 0 is rejected with `DoubleInitWithoutDrop`.
+        let ops_double = [
+            OutFlowOp::WriteField { expr: ExprId(20), param: p0, field: 0, field_count: 2 },
+            OutFlowOp::WriteField { expr: ExprId(21), param: p0, field: 0, field_count: 2 },
+            OutFlowOp::WriteField { expr: ExprId(22), param: p0, field: 1, field_count: 2 },
+        ];
+        let blocks_double = [OutFlowBlock { ops: &ops_double }];
+        assert_eq!(
+            check_out_ref_flow(
+                &OutFlowBody {
+                    params: &params,
+                    blocks: &blocks_double,
+                    entry: OutBlockId(0),
+                    exit_expr: ExprId(23),
+                },
+                h.alloc()
+            )
+            .err(),
+            Some(OutInitDiagnostic::Violation {
+                expr: ExprId(21),
+                param: p0,
+                name,
+                error: OutRefError::DoubleInitWithoutDrop,
+            })
+        );
+
+        // 4. Reading uninitialized field 1 while only field 0 is initialized -> `ReadBeforeInit`.
+        let ops_bad_read = [
+            OutFlowOp::WriteField { expr: ExprId(30), param: p0, field: 0, field_count: 2 },
+            OutFlowOp::ReadField { expr: ExprId(31), param: p0, field: 1 },
+            OutFlowOp::WriteField { expr: ExprId(32), param: p0, field: 1, field_count: 2 },
+        ];
+        let blocks_bad_read = [OutFlowBlock { ops: &ops_bad_read }];
+        assert_eq!(
+            check_out_ref_flow(
+                &OutFlowBody {
+                    params: &params,
+                    blocks: &blocks_bad_read,
+                    entry: OutBlockId(0),
+                    exit_expr: ExprId(33),
+                },
+                h.alloc()
+            )
+            .err(),
+            Some(OutInitDiagnostic::Violation {
+                expr: ExprId(31),
+                param: p0,
+                name,
+                error: OutRefError::ReadBeforeInit,
+            })
+        );
+    }
+
+    #[test]
+    fn typeck_out_ref_piecewise_struct_and_tuple_field_init_end_to_end() {
+        use crate::body::{Expr, IntSuffix, Lit};
+        use crate::diag::DiagCode;
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::UintTy;
+        use crate::infer::InferCtx;
+        use crate::portable::PNode;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let check_body = |fx: &Fx, bv: &crate::body::BodyView<'_>| -> std::vec::Vec<DiagCode> {
+            let mut cx = InferCtx::new_in(heap().alloc());
+            match check(bv, fx, &mut cx, &Needs::new_in(heap().alloc()), heap().alloc()) {
+                Ok(Outcome::Done(ck)) => ck.diags.iter().map(|d| d.code).collect(),
+                Ok(Outcome::Need(n)) => panic!("unexpected world miss: {:?}", n.questions),
+                Err(e) => panic!("unexpected check error: {e:?}"),
+            }
+        };
+
+        let mut fx = Fx::new();
+        let u64_t = fx.ty(PNode::Uint(UintTy::U64));
+        let unit_t = fx.unit();
+        let pair_adt = fx.strukt("Pair", 0, &[("a", u64_t), ("b", u64_t)]);
+        let pair_t = fx.adt(pair_adt, &[]);
+        let tup_t = fx.tuple(&[u64_t, u64_t]);
+        let out_u64 = fx.ty(PNode::OutRef(u64_t));
+        let out_pair = fx.ty(PNode::OutRef(pair_t));
+        let out_tup = fx.ty(PNode::OutRef(tup_t));
+
+        let f_init_u64 = fx.func("init_u64", 0, &[out_u64], unit_t, Default::default());
+        let f_pair = fx.func("init_pair", 0, &[out_pair], unit_t, Default::default());
+        let f_tup = fx.func("init_tup", 0, &[out_tup], unit_t, Default::default());
+        fx.finish();
+        let _ = f_init_u64;
+
+        // 1. Piecewise struct init `dst.a = 1; dst.b = 2;` succeeds cleanly.
+        {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let d1 = b.local(dst);
+            let fa = b.e(Expr::Field { base: d1, name: Name::of("a") });
+            let v1 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a1 = b.e(Expr::Assign { lhs: fa, rhs: v1 });
+            let s1 = b.semi(a1);
+            let d2 = b.local(dst);
+            let fb = b.e(Expr::Field { base: d2, name: Name::of("b") });
+            let v2 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a2 = b.e(Expr::Assign { lhs: fb, rhs: v2 });
+            let s2 = b.semi(a2);
+            let root = b.block(&[s1, s2], None);
+            let diags = check_body(&fx, &b.view(f_pair, root));
+            assert!(diags.is_empty(), "piecewise struct init must succeed, got: {diags:?}");
+        }
+
+        // 2. Missing field `dst.a = 1;` (forgetting `dst.b`) MUST fail with `DiagCode::OutRefInit`.
+        {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let d1 = b.local(dst);
+            let fa = b.e(Expr::Field { base: d1, name: Name::of("a") });
+            let v1 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a1 = b.e(Expr::Assign { lhs: fa, rhs: v1 });
+            let s1 = b.semi(a1);
+            let root = b.block(&[s1], None);
+            let diags = check_body(&fx, &b.view(f_pair, root));
+            assert!(
+                diags.contains(&DiagCode::OutRefInit),
+                "missing field in piecewise struct init must fail with OutRefInit, got: {diags:?}"
+            );
+        }
+
+        // 3. Double-init `dst.a = 1; dst.a = 2; dst.b = 3;` MUST fail with `DiagCode::OutRefInit`.
+        {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let d1 = b.local(dst);
+            let fa1 = b.e(Expr::Field { base: d1, name: Name::of("a") });
+            let v1 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a1 = b.e(Expr::Assign { lhs: fa1, rhs: v1 });
+            let s1 = b.semi(a1);
+            let d2 = b.local(dst);
+            let fa2 = b.e(Expr::Field { base: d2, name: Name::of("a") });
+            let v2 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a2 = b.e(Expr::Assign { lhs: fa2, rhs: v2 });
+            let s2 = b.semi(a2);
+            let d3 = b.local(dst);
+            let fb = b.e(Expr::Field { base: d3, name: Name::of("b") });
+            let v3 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a3 = b.e(Expr::Assign { lhs: fb, rhs: v3 });
+            let s3 = b.semi(a3);
+            let root = b.block(&[s1, s2, s3], None);
+            let diags = check_body(&fx, &b.view(f_pair, root));
+            assert!(
+                diags.contains(&DiagCode::OutRefInit),
+                "double-init of same field must fail with OutRefInit, got: {diags:?}"
+            );
+        }
+
+        // 4. Field projection forwarding `init_u64(&out dst.a); dst.b = dst.a;` succeeds cleanly!
+        {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let d1 = b.local(dst);
+            let fa = b.e(Expr::Field { base: d1, name: Name::of("a") });
+            let out_fa = b.e(Expr::OutRef { operand: fa });
+            let callee = b.path(&["init_u64"]);
+            let c1 = b.call(callee, &[out_fa]);
+            let s1 = b.semi(c1);
+            let d2 = b.local(dst);
+            let fb = b.e(Expr::Field { base: d2, name: Name::of("b") });
+            let d3 = b.local(dst);
+            let fa_read = b.e(Expr::Field { base: d3, name: Name::of("a") });
+            let a2 = b.e(Expr::Assign { lhs: fb, rhs: fa_read });
+            let s2 = b.semi(a2);
+            let root = b.block(&[s1, s2], None);
+            let diags = check_body(&fx, &b.view(f_pair, root));
+            assert!(
+                diags.is_empty(),
+                "forwarding `&out dst.a` and reading initialized `dst.a` must succeed, got: {diags:?}"
+            );
+        }
+
+        // 5. Reading uninitialized sibling `dst.a = dst.b; dst.b = 1;` MUST fail with `DiagCode::OutRefInit`.
+        {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let d1 = b.local(dst);
+            let fa = b.e(Expr::Field { base: d1, name: Name::of("a") });
+            let d2 = b.local(dst);
+            let fb_read = b.e(Expr::Field { base: d2, name: Name::of("b") });
+            let a1 = b.e(Expr::Assign { lhs: fa, rhs: fb_read });
+            let s1 = b.semi(a1);
+            let d3 = b.local(dst);
+            let fb = b.e(Expr::Field { base: d3, name: Name::of("b") });
+            let v1 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a2 = b.e(Expr::Assign { lhs: fb, rhs: v1 });
+            let s2 = b.semi(a2);
+            let root = b.block(&[s1, s2], None);
+            let diags = check_body(&fx, &b.view(f_pair, root));
+            assert!(
+                diags.contains(&DiagCode::OutRefInit),
+                "reading uninitialized sibling field must fail with OutRefInit, got: {diags:?}"
+            );
+        }
+
+        // 6. Piecewise tuple init `dst.0 = 1; dst.1 = 2;` succeeds cleanly.
+        {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let d1 = b.local(dst);
+            let f0 = b.e(Expr::TupleField { base: d1, index: 0 });
+            let v1 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a1 = b.e(Expr::Assign { lhs: f0, rhs: v1 });
+            let s1 = b.semi(a1);
+            let d2 = b.local(dst);
+            let f1 = b.e(Expr::TupleField { base: d2, index: 1 });
+            let v2 = b.e(Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U64)))));
+            let a2 = b.e(Expr::Assign { lhs: f1, rhs: v2 });
+            let s2 = b.semi(a2);
+            let root = b.block(&[s1, s2], None);
+            let diags = check_body(&fx, &b.view(f_tup, root));
+            assert!(diags.is_empty(), "piecewise tuple init must succeed, got: {diags:?}");
         }
     }
 }

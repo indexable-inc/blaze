@@ -3139,6 +3139,9 @@ impl<P: crate::seam::FrontEnd> blaze_body_lower::BodyFacts for FrontEndKeepFacts
     fn adt_is_linear(&self, adt: blaze_typeck::ItemKey) -> bool {
         self.program.adt_is_linear(adt)
     }
+    fn adt_is_holds(&self, adt: blaze_typeck::ItemKey) -> bool {
+        self.program.adt_is_holds(adt)
+    }
     fn int_lit(&self, e: blaze_typeck::ExprId) -> Option<u128> {
         self.program.int_lit(self.owner, e)
     }

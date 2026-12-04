@@ -111,6 +111,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
             ret: Pass::Ref,
             sret: None,
             ref_params: Vec::new_in(alloc),
+            elided_out_moves: Vec::new_in(alloc),
             refs: AllocVec::new_in(alloc),
             ref_ids: Vec::new_in(alloc),
             statics: AllocVec::new_in(alloc),

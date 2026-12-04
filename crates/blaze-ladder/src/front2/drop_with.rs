@@ -167,19 +167,17 @@ pub fn extract_pattern(
     let args = store_tys.list(trait_args.list()).ok()?;
     let &ctx_ty = args.first()?;
     let mut delegates = [None; MAX_DELEGATES];
-    if let Ok(tc::PNode::Param(c_idx)) = store_tys.node(ctx_ty) {
-        let mut count = 0usize;
-        for clause in clauses {
-            if let tc::PClause::Trait { trait_, args: cargs } = *clause
-                && trait_ == drop_with_tr
-                && let Ok(list) = store_tys.list(cargs)
-                && list.len() >= 2
-                && matches!(store_tys.node(list[1]), Ok(tc::PNode::Param(p)) if p == c_idx)
-            {
-                if count < delegates.len() {
-                    delegates[count] = Some(list[0]);
-                    count += 1;
-                }
+    let mut count = 0usize;
+    for clause in clauses {
+        if let tc::PClause::Trait { trait_, args: cargs } = *clause
+            && trait_ == drop_with_tr
+            && let Ok(list) = store_tys.list(cargs)
+            && list.len() >= 2
+            && ptys_equal(store_tys, list[1], store_tys, ctx_ty, 0)
+        {
+            if count < delegates.len() {
+                delegates[count] = Some(list[0]);
+                count += 1;
             }
         }
     }
@@ -516,7 +514,40 @@ fn resolve_all_needs_depth<'a, 'p, F>(
             tc::PNode::Ref(tc::Mutbl::Mut, inner) => (NeedKind::Exclusive, inner),
             _ => (NeedKind::ByValue, pat.ctx_ty),
         };
-        push_unique_need(out, store_tys, MatchedNeed { kind, base_pat, subst });
+        // If this concrete-context impl carries `where T: DropWith<ctx_ty>` delegate bounds
+        // (e.g. `impl<'a, T: DropWith<&'a Ctx>> DropWith<&'a Ctx> for Vec<T>`), verify every
+        // delegated inner type also resolves a compatible need.
+        let mut delegates_ok = true;
+        for del_pat in pat.delegates.into_iter().flatten() {
+            let Ok(tc::PNode::Param(p_idx)) = store_tys.node(del_pat) else {
+                delegates_ok = false;
+                break;
+            };
+            let Some(inner_ty) = subst.get(usize::try_from(p_idx).unwrap_or(usize::MAX)).copied().flatten() else {
+                delegates_ok = false;
+                break;
+            };
+            let mut inner_needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+            resolve_all_needs_depth(
+                lookup_impls,
+                store_tys,
+                body_tys,
+                inner_ty,
+                &mut inner_needs,
+                alloc,
+                depth + 1,
+            );
+            let matched_inner = inner_needs.iter().any(|n| {
+                n.kind == kind && ptys_equal(store_tys, n.base_pat, store_tys, base_pat, 0)
+            });
+            if !matched_inner {
+                delegates_ok = false;
+                break;
+            }
+        }
+        if delegates_ok {
+            push_unique_need(out, store_tys, MatchedNeed { kind, base_pat, subst });
+        }
     }
 }
 
@@ -2274,15 +2305,13 @@ where
             Ok(StructuralBuild::Node(node_id))
         }
         tc::PNode::Array(elem_ty, len_ty) => {
+            const ARRAY_UNROLL_CAP: u64 = 8;
             let Ok(tc::PNode::ConstValue { bits, .. }) = out.tys.view().node(len_ty) else {
                 return Ok(StructuralBuild::NotDropWith);
             };
-            let Ok(len) = u32::try_from(bits) else {
+            let Ok(len) = u64::try_from(bits) else {
                 return Ok(StructuralBuild::NotDropWith);
             };
-            if len > 256 {
-                return Ok(StructuralBuild::NotDropWith);
-            }
             if len == 0 {
                 return Ok(StructuralBuild::Elide);
             }
@@ -2309,24 +2338,68 @@ where
                 StructuralBuild::Elide => return Ok(StructuralBuild::Elide),
                 StructuralBuild::Node(id) => id,
             };
-            let start = out.fields.len() as u32;
-            for offset in (0..len).rev() {
-                out.fields.push(StructuralField {
-                    proj: StructuralProj::ConstIndex { offset, min_length: len },
-                    node: child_id,
-                    maybe_flag: false,
+            if len <= ARRAY_UNROLL_CAP {
+                let Ok(len_u32) = u32::try_from(len) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                let Ok(start) = u32::try_from(out.fields.len()) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                for offset in (0..len_u32).rev() {
+                    out.fields.push(StructuralField {
+                        proj: StructuralProj::ConstIndex { offset, min_length: len_u32 },
+                        node: child_id,
+                        maybe_flag: false,
+                    });
+                }
+                let Ok(end) = u32::try_from(out.fields.len()) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                let Ok(node_id) = u32::try_from(out.nodes.len()) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                out.nodes.push(StructuralDropNode::Fields { start, end });
+                Ok(StructuralBuild::Node(node_id))
+            } else {
+                // Counted LIFO teardown loop (`ArrayLoop`) for arrays of ANY length (> 8).
+                let Ok(usize_ty) = out.tys.intern(tc::PNode::Uint(tc::UintTy::Usize)) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                let Ok(node_id) = u32::try_from(out.nodes.len()) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                out.nodes.push(StructuralDropNode::ArrayLoop {
+                    len,
+                    elem_node: child_id,
+                    usize_ty,
                 });
+                Ok(StructuralBuild::Node(node_id))
             }
-            let end = out.fields.len() as u32;
-            let node_id = out.nodes.len() as u32;
-            out.nodes.push(StructuralDropNode::Fields { start, end });
-            Ok(StructuralBuild::Node(node_id))
         }
         tc::PNode::Adt(adt_k, adt_args) => {
-            // A directly `#[blaze::linear]` ADT with no `DropWith<C>` impl is genuinely linear
-            // and MUST NOT be auto-decomposed.
-            if program.adt_is_linear(adt_k) {
+            let is_linear_adt = program.adt_is_linear(adt_k);
+            let is_holds_adt = program.adt_is_holds(adt_k)
+                || program.lang_item(tc::LangItem::OwnedBox).ok().flatten() == Some(adt_k);
+            // An opaque `#[blaze::holds]` / `Box<T>` container with no direct `DropWith<C>` impl
+            // cannot be decomposed through raw pointers.
+            if is_holds_adt {
                 return Ok(StructuralBuild::NotDropWith);
+            }
+            let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            if let Ok(sl) = out.tys.view().list(adt_args) {
+                subst_args.extend_from_slice(sl);
+            }
+            // A directly `#[blaze::linear]` ADT with no `DropWith<C>` impl is genuinely linear
+            // and MUST NOT be auto-decomposed, EXCEPT when a parametric `DropWith` plan applies
+            // (partially moved `node_is_open` OR generic wrapper instantiated with linear
+            // `DropWith`-bearing type argument(s) whose owned fields decompose cleanly).
+            if is_linear_adt {
+                let has_linear_arg = subst_args
+                    .iter()
+                    .any(|&a| ptys_holds_linear(program, out.tys.view(), a, 0));
+                if !node_is_open && !has_linear_arg {
+                    return Ok(StructuralBuild::NotDropWith);
+                }
             }
             let Some(info) = program.adt(adt_k) else {
                 return Ok(StructuralBuild::NotDropWith);
@@ -2334,13 +2407,13 @@ where
             if matches!(info.kind, tc::AdtKind::Union) {
                 return Ok(StructuralBuild::NotDropWith);
             }
-            let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-            if let Ok(sl) = out.tys.view().list(adt_args) {
-                subst_args.extend_from_slice(sl);
-            }
             if matches!(info.kind, tc::AdtKind::Struct) || info.variants.len() <= 1 {
                 let Some(variant) = info.variants.first() else {
-                    return Ok(StructuralBuild::Elide);
+                    return Ok(if is_linear_adt {
+                        StructuralBuild::NotDropWith
+                    } else {
+                        StructuralBuild::Elide
+                    });
                 };
                 let f_start = variant.fields.start as usize;
                 let f_len = variant.fields.len as usize;
@@ -2348,6 +2421,7 @@ where
                     return Ok(StructuralBuild::NotDropWith);
                 };
                 let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                let mut saw_linear_field = false;
                 for (fi, f) in fields.iter().enumerate().rev() {
                     let fidx = fi as u32;
                     let (skip, maybe_flag, child_flow) = match flow_ctx {
@@ -2379,6 +2453,9 @@ where
                     ) else {
                         return Ok(StructuralBuild::NotDropWith);
                     };
+                    if ptys_holds_linear(program, out.tys.view(), fty, 0) {
+                        saw_linear_field = true;
+                    }
                     match build_structural_plan_node(
                         program,
                         fn_index,
@@ -2410,7 +2487,14 @@ where
                     }
                 }
                 if field_entries.is_empty() {
-                    return Ok(StructuralBuild::Elide);
+                    return Ok(if is_linear_adt && !node_is_open {
+                        StructuralBuild::NotDropWith
+                    } else {
+                        StructuralBuild::Elide
+                    });
+                }
+                if is_linear_adt && !node_is_open && !saw_linear_field {
+                    return Ok(StructuralBuild::NotDropWith);
                 }
                 let start = out.fields.len() as u32;
                 out.fields.extend_from_slice(field_entries.as_slice());
@@ -2553,7 +2637,11 @@ where
                     }
                 }
                 if arm_entries.is_empty() {
-                    return Ok(StructuralBuild::Elide);
+                    return Ok(if is_linear_adt && !node_is_open {
+                        StructuralBuild::NotDropWith
+                    } else {
+                        StructuralBuild::Elide
+                    });
                 }
                 let start = out.arms.len() as u32;
                 out.arms.extend_from_slice(arm_entries.as_slice());
@@ -2986,5 +3074,71 @@ mod tests {
         assert_eq!(pat.delegates[1], Some(p1));
         assert_eq!(pat.delegates[2], Some(p2));
         assert_eq!(pat.delegates[3], Some(p3));
+    }
+
+    #[test]
+    fn g4_parametric_concrete_ctx_delegates_resolve_vec_buf_and_nested_vec_vec_buf() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        let dw_tr = tc::ItemKey(0xD778);
+        let vec_k = tc::ItemKey(0xE001);
+        let buf_k = tc::ItemKey(0xE002);
+        let txn_k = tc::ItemKey(0xE003);
+        let ctx_k = tc::ItemKey(0xC001);
+
+        let mut store = tc::PortableTys::new_in(alloc);
+        let p0 = store.intern(tc::PNode::Param(0)).unwrap();
+        let ctx_ty = store.intern(tc::PNode::Adt(ctx_k, tc::List::EMPTY)).unwrap();
+        let ref_ctx = store.intern(tc::PNode::Ref(tc::Mutbl::Not, ctx_ty)).unwrap();
+        let buf_ty = store.intern(tc::PNode::Adt(buf_k, tc::List::EMPTY)).unwrap();
+        let txn_ty = store.intern(tc::PNode::Adt(txn_k, tc::List::EMPTY)).unwrap();
+        let p0_list = store.intern_list(&[p0]).unwrap();
+        let vec_p0 = store.intern(tc::PNode::Adt(vec_k, p0_list)).unwrap();
+        let buf_list = store.intern_list(&[buf_ty]).unwrap();
+        let vec_buf = store.intern(tc::PNode::Adt(vec_k, buf_list)).unwrap();
+        let vec_buf_list = store.intern_list(&[vec_buf]).unwrap();
+        let vec_vec_buf = store.intern(tc::PNode::Adt(vec_k, vec_buf_list)).unwrap();
+        let txn_list = store.intern_list(&[txn_ty]).unwrap();
+        let vec_txn = store.intern(tc::PNode::Adt(vec_k, txn_list)).unwrap();
+
+        // impl<'a> DropWith<&'a Ctx> for Buf
+        let buf_with_self = store.intern_list(&[buf_ty, ref_ctx]).unwrap();
+        let buf_args = tc::ArgsAfterSelf::split(store.view(), buf_with_self, buf_ty).unwrap();
+        let buf_pat = extract_pattern(dw_tr, store.view(), 0, buf_ty, buf_args, &[])
+            .expect("Buf pattern");
+
+        // impl<'a, T: DropWith<&'a Ctx>> DropWith<&'a Ctx> for Vec<T>
+        let vec_with_self = store.intern_list(&[vec_p0, ref_ctx]).unwrap();
+        let vec_args = tc::ArgsAfterSelf::split(store.view(), vec_with_self, vec_p0).unwrap();
+        let vec_clause_args = store.intern_list(&[p0, ref_ctx]).unwrap();
+        let vec_clauses = [tc::PClause::Trait { trait_: dw_tr, args: vec_clause_args }];
+        let vec_pat = extract_pattern(dw_tr, store.view(), 1, vec_p0, vec_args, &vec_clauses)
+            .expect("Vec<T> pattern");
+        assert_eq!(vec_pat.delegates[0], Some(p0));
+
+        let buf_pats = [buf_pat];
+        let vec_pats = [vec_pat];
+        let lookup = |shape: tc::Shape| -> &[ImplPattern] {
+            if shape == tc::Shape::Adt(buf_k) {
+                &buf_pats
+            } else if shape == tc::Shape::Adt(vec_k) {
+                &vec_pats
+            } else {
+                &[]
+            }
+        };
+
+        let mut needs = AVec::new_in(alloc);
+        resolve_all_needs(&lookup, store.view(), store.view(), vec_buf, &mut needs, alloc);
+        assert_eq!(needs.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
+
+        needs.clear();
+        resolve_all_needs(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs, alloc);
+        assert_eq!(needs.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
+
+        needs.clear();
+        resolve_all_needs(&lookup, store.view(), store.view(), vec_txn, &mut needs, alloc);
+        assert!(needs.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
     }
 }
