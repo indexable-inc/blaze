@@ -31,7 +31,12 @@
 //! is reused, and the records the loop files ([`Filed`]) are counted and named in one closing line
 //! on the error stream ([`Unkept`]), not written (NOT DONE: the store's test records and roots).
 //!
-//! Linux has no test sandbox: the runner answers every run there `CannotRun::NoSandbox`
+//! On Linux each test child runs confined via `test_sandbox.rs` (`sandbox::LinuxSandboxPlan`)
+//! and `Spawner::start_served_test`, with `blaze-launcher` entering
+//! `blaze_sys::linux::confine::enter_test_sandbox` (user/net/ipc/mount namespaces, read-only `/`,
+//! Landlock ABI >= 6, seccomp, capability drop, `RLIMIT_CORE = 0`) while keeping fd-3 code
+//! serving, checked read tracking, and the launcher-owned fd-4 unwind channel intact. On
+//! unsupported hosts (`Host::Other`) the runner answers every run `CannotRun::NoSandbox`
 //! (test_run.rs `Host::has_sandbox`) before this file starts anything.
 //!
 //! Up to the plan's width of children run at once. Their parents take turns serving first
@@ -87,6 +92,8 @@ use crate::store::CommandLent;
 use crate::test_loop::{CannotRun, Effect, Event, LoopConfig, LoopError, Status, SuiteId, TestLoop};
 use crate::test_run::{Answers, ChildEnd, Heard, Host as TestHost, RunError, Runner, Start, Zygotes};
 
+#[path = "test_sandbox.rs"]
+pub(crate) mod sandbox;
 #[path = "test_suite_cache.rs"]
 pub(crate) mod suite_cache;
 
@@ -286,7 +293,9 @@ impl fmt::Display for OneError {
             OneError::Profile { why } => write!(f, "a test's sandbox profile: {why}"),
             #[cfg(target_os = "macos")]
             OneError::Start(error) => write!(f, "a test's launcher did not start under {SANDBOX_EXEC}: {error}"),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            OneError::Start(error) => write!(f, "a test's launcher did not start confined: {error}"),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             OneError::Start(error) => write!(f, "a test's launcher did not start in its sandbox: {error}"),
             OneError::Pipe(error) => write!(f, "a test's output: {error}"),
             OneError::MissingPipe { stream } => write!(f, "the test launcher was started with piped {stream} but supplied no read end"),
@@ -3126,18 +3135,23 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
             vars.push(("BLAZE_LAUNCH_UNWOUND_FILE", unwound.as_str()));
         }
         #[cfg(target_os = "linux")]
-        {
-            vars.push(("BLAZE_LAUNCH_SANDBOX_TEMP", temp.as_str()));
-            if let Some(dir) = bin_dir_text.as_ref() {
-                vars.push(("BLAZE_LAUNCH_BINS_DIR", dir.as_str()));
-            }
-            if let Some(sock_dir) = bin_sock_dir_text.as_ref() {
-                vars.push(("BLAZE_LAUNCH_BINS_SOCK_DIR", sock_dir.as_str()));
-            }
-            if self.tests.harnessed() {
-                vars.push(("BLAZE_LAUNCH_UNWOUND_FILE", "fd:4"));
-            }
-        }
+        let linux_sandbox = {
+            let plan = sandbox::LinuxSandboxPlan::prepare(
+                sandbox::LinuxSandboxInputs {
+                    temp: temp.as_str(),
+                    store: self.store,
+                    launcher: self.launcher,
+                    cwd: self.place.dir,
+                    bins_dir: bin_dir_text.as_ref().map(|s| s.as_str()),
+                    bins_sock_dir: bin_sock_dir_text.as_ref().map(|s| s.as_str()),
+                    native_hex: self.native.map(|send| send.hex),
+                    harnessed: self.tests.harnessed(),
+                },
+                frame,
+            )?;
+            plan.push_env(&mut vars);
+            plan
+        };
         #[cfg(not(target_os = "linux"))]
         let _ = &bin_dir_text;
         // 4. Sandbox + spawn.
@@ -3168,10 +3182,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         #[cfg(target_os = "linux")]
         let (Started { child: mut run, pipes: given }, mut unwound_channel) = {
             let spec = RunSpec { program: self.launcher, arg0: None, args: self.args, env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
-            let sandbox = bstd::procs::TestSandbox {
-                temp: temp.as_str(),
-                unwound_channel: self.tests.harnessed(),
-            };
+            let sandbox = linux_sandbox.bstd_sandbox();
             signals.begin(Doing::Starting);
             self.spawner.start_served_test(cx, &spec, &sandbox).map_err(OneError::Start)?
         };

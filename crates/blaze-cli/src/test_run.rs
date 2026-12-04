@@ -45,8 +45,9 @@
 //! stepped in row order (a timed-out one after the others, by its plan deadline), so a batch
 //! never prints in an order the pipe's timing chose.
 //!
-//! **Refused by name, never guessed.** On a host with no test sandbox (Linux: blaze-launch-rt
-//! zygote.rs `run` stops with `NoSandbox`), every run is answered [`CannotRun::NoSandbox`]
+//! **Refused by name, never guessed.** On a host with no test sandbox (`Host::Other`; macOS
+//! uses Seatbelt and Linux uses `blaze_sys::linux::confine::enter_test_sandbox` via
+//! `test_sandbox.rs` and `start_served_test`), every run is answered [`CannotRun::NoSandbox`]
 //! without starting anything (rule 9). A suite whose program the code builder cannot build is
 //! answered per test by what [`Zygotes::start`] says ([`Unbuilt`], this build's only zygote
 //! source: [`CannotRun::BodiesNotBuilt`], today's `NOT RUN <path>: cannot be run yet: ...`
@@ -1051,3 +1052,86 @@ fn ended<'a, 'r>(
 #[cfg(test)]
 #[path = "tests/test_run_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod host_sandbox_tests {
+    use super::*;
+    use crate::test_loop::CannotRun;
+
+    /// Counts how many times `Runner` starts a suite zygote on a given `Host`.
+    struct CountingZygotes {
+        starts: u32,
+    }
+
+    impl Zygotes for CountingZygotes {
+        fn start(&mut self, _suite: SuiteId, _width: u32) -> Result<Start, RunError> {
+            self.starts += 1;
+            Ok(Start::Cannot(CannotRun::BodiesNotBuilt))
+        }
+        fn ask(&mut self, _row: u32, _test: TestId, _budget: Nanos) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "ask" })
+        }
+        fn end(&mut self) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "end" })
+        }
+        fn kill(&mut self) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "kill" })
+        }
+        fn wait(&mut self, _until: Nanos) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "wait" })
+        }
+        fn heard_len(&self) -> usize {
+            0
+        }
+        fn heard(&self, _at: usize) -> Option<Heard<'_>> {
+            None
+        }
+        fn clear(&mut self) {}
+        fn now(&self) -> Nanos {
+            Nanos(0)
+        }
+        fn parked(&self, _row: u32) -> Nanos {
+            Nanos(0)
+        }
+    }
+
+    /// Both macOS (Seatbelt) and Linux (`enter_test_sandbox` via `test_sandbox.rs`) have a test
+    /// sandbox and proceed to `Zygotes::start`; unsupported hosts (`Host::Other`) refuse every
+    /// run with `CannotRun::NoSandbox` without starting anything.
+    #[test]
+    fn linux_and_macos_start_behind_test_sandbox_while_other_hosts_refuse() {
+        assert!(Host::Macos.has_sandbox());
+        assert!(Host::Linux.has_sandbox());
+        assert!(!Host::Other.has_sandbox());
+
+        let plan = Config {
+            width: 2,
+            deadline: Nanos(5_000_000_000),
+            run_all: false,
+            ignored: blaze_run::plan::Ignored::Skip,
+            benches: false,
+            filter: blaze_run::plan::Filter::All,
+            skip: &[],
+            fail_fast: blaze_run::plan::FailFast::Off,
+        };
+        let alloc = Alloc::global();
+        let effect = Effect::Run {
+            suite: SuiteId(0),
+            test: TestId([1; 32]),
+            row: 0,
+            deadline: Nanos(5_000_000_000),
+        };
+
+        let mut linux_runner = Runner::new(CountingZygotes { starts: 0 }, &plan, Host::Linux, alloc);
+        if let Err(err) = linux_runner.effect(&effect) {
+            panic!("Linux runner starts suite: {err}");
+        }
+        assert_eq!(linux_runner.zygotes().starts, 1, "Linux must start behind the test sandbox");
+
+        let mut other_runner = Runner::new(CountingZygotes { starts: 0 }, &plan, Host::Other, alloc);
+        if let Err(err) = other_runner.effect(&effect) {
+            panic!("Other host queues CannotRun::NoSandbox: {err}");
+        }
+        assert_eq!(other_runner.zygotes().starts, 0, "unsupported host must never start without sandbox");
+    }
+}
