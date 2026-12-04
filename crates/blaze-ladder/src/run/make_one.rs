@@ -2025,6 +2025,14 @@ enum AskKey {
     Adt(ItemKey),
     Object(ItemKey),
     Row(ReadKind, ItemKey),
+    ConstNeed(crate::front2::const_at::ConstNeed),
+}
+
+fn const_at_ask_key(refusal: &crate::front2::const_at::ConstAtRefusal) -> Option<AskKey> {
+    if let crate::front2::const_at::ConstAtWhy::Eval(crate::front2::consts::ConstFail::AdtRow { adt, .. }) = &refusal.why {
+        return Some(AskKey::Adt(*adt));
+    }
+    Some(AskKey::ConstNeed(refusal.need))
 }
 
 fn build_error_ask_key(error: &BuildError) -> Option<AskKey> {
@@ -3117,7 +3125,8 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
         if !verify_held(program, typing, core, checks, &need_tys, tabled, fn_alloc)? {
             return Ok(gone);
         }
-        let mut rounds = 0u32;
+        let mut ask_progress = AskProgress::new_in(fn_alloc);
+        let mut checked_owners = 0usize;
         while !need_tys.is_empty() {
             let found = {
                 let MakerCore { checked, tables, work, .. } = &mut *core;
@@ -3141,8 +3150,8 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                     BuildError::OpaqueOwnerUnchecked { owner, .. }
                     | BuildError::ClosureOwnerUnchecked { owner, .. }
                     | BuildError::CoroutineOwnerUnchecked { owner, .. },
-                ) if rounds < crate::front2::check::MOST_ROUNDS => {
-                    rounds += 1;
+                ) if checked_owners < MOST_HELD_COROUTINES => {
+                    checked_owners += 1;
                     let Some(at) = unless_gone(core.ensure(program, typing, owner, checks, fn_alloc))? else {
                         return Ok(gone);
                     };
@@ -3150,18 +3159,24 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                         return Err(unchecked_owner(&*program, i, owner));
                     }
                 }
-                // As the make's `pull_constants`: what the worlds noted is made and the walk
-                // asked again (bounded, rule 18); nothing made, the refusal is the instance's.
-                // What was noted naming an item gone today ([`unless_gone`]): stale.
+                // As the make's `pull_constants_until_done`: progress-gated `AskProgress`
+                // (`MOST_PROGRESS_ROUNDS`) so wide/deep transitive ADT graphs (e.g.
+                // `core::mem::align_of<ReadError>`) materialize all ADT heads instead of stopping
+                // at `MOST_ROUNDS` (256). What was noted naming an item gone today (`unless_gone`,
+                // or a gone ADT key absent from today's program): stale.
                 Err(error) => {
-                    if rounds < crate::front2::check::MOST_ROUNDS {
+                    if build_error_asks_again(&error) && ask_progress.allow_key(build_error_ask_key(&error)) {
                         let Some(made) = unless_gone(program.make_asked(i))? else {
                             return Ok(gone);
                         };
                         if made {
-                            rounds += 1;
                             continue;
                         }
+                    }
+                    if let BuildError::NoAdt { adt } | BuildError::MissingRecord { item: adt } = error
+                        && program.adt_is_gone(adt)
+                    {
+                        return Ok(gone);
                     }
                     return Err(RunError::Build { function: program.function(i).named(), error, range: None });
                 }
@@ -3177,9 +3192,9 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
     // the instance's refusal, returned (rule 3), never read as "stale".
     let mut relaid: AVec<'_, (blaze_build::CoroutineOf, ContentId)> = blaze_own::Vec::new_in(fn_alloc);
     let mut recorded: AVec<'_, blaze_build::CoroutineOf> = blaze_own::Vec::new_in(fn_alloc);
-    let mut lays = 0usize;
+    let mut lay_owners = 0usize;
+    let mut lay_asks = AskProgress::new_in(fn_alloc);
     while !roots.is_empty() {
-        lays += 1;
         let out = {
             let MakerCore { checked, tables, work, .. } = &mut *core;
             let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
@@ -3196,7 +3211,8 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 break;
             }
             Ok(super::lay_states::Relaid::Unchecked(owner)) => {
-                if lays > MOST_HELD_COROUTINES {
+                lay_owners += 1;
+                if lay_owners > MOST_HELD_COROUTINES {
                     let error = BuildError::UnsupportedSig { what: "a found entry whose coroutine states needed more than 4096 owner fns checked to lay again" };
                     return Err(RunError::Build { function: program.function(i).named(), error, range: None });
                 }
@@ -3208,15 +3224,20 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 }
             }
             Err(e) => {
-                if lays > crate::front2::check::MOST_ROUNDS as usize {
-                    return Err(e);
+                if asks_again(&e) && lay_asks.allow(&e) {
+                    // What was noted naming an item gone today ([`unless_gone`]): stale.
+                    match unless_gone(program.make_asked(i))? {
+                        None => return Ok(stale),
+                        Some(true) => continue,
+                        Some(false) => {}
+                    }
                 }
-                // What was noted naming an item gone today ([`unless_gone`]): stale.
-                match unless_gone(program.make_asked(i))? {
-                    None => return Ok(stale),
-                    Some(false) => return Err(e),
-                    Some(true) => {}
+                if let RunError::Build { error: BuildError::NoAdt { adt } | BuildError::MissingRecord { item: adt }, .. } = &e
+                    && program.adt_is_gone(*adt)
+                {
+                    return Ok(stale);
                 }
+                return Err(e);
             }
         }
     }
@@ -3225,7 +3246,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
     // left to make is the instance's refusal (`RunError::ConstAt`, as the make returns it),
     // never "stale". Every way out passes the forgetting below.
     let verdict = 'asked: {
-        let mut pulled = 0u32;
+        let mut pull_asks = AskProgress::new_in(fn_alloc);
         while !core.work.needs.is_empty() {
             let MakerCore { checked, tables, work, .. } = &mut *core;
             let Some(table) = tables.as_mut() else {
@@ -3240,17 +3261,19 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             ) else {
                 break;
             };
-            if pulled < crate::front2::check::MOST_ROUNDS {
+            if pull_asks.allow_key(const_at_ask_key(&refusal)) {
                 match unless_gone(program.make_asked(i)) {
-                    Ok(Some(true)) => {
-                        pulled += 1;
-                        continue;
-                    }
+                    Ok(Some(true)) => continue,
                     Ok(Some(false)) => {}
                     // What was noted names an item gone today ([`unless_gone`]): stale.
                     Ok(None) => break 'asked Ok(Verdict::Stale { kind: ReadKind::Const, item: tabled }),
                     Err(e) => break 'asked Err(e),
                 }
+            }
+            if let crate::front2::const_at::ConstAtWhy::Eval(crate::front2::consts::ConstFail::AdtRow { adt, .. }) = &refusal.why
+                && program.adt_is_gone(*adt)
+            {
+                break 'asked Ok(Verdict::Stale { kind: ReadKind::Const, item: tabled });
             }
             let path = program.item_named(refusal.need.item());
             break 'asked Err(RunError::ConstAt { function: program.function(i).named(), refusal, path });
@@ -7653,6 +7676,24 @@ mod ask_progress_tests {
         };
         assert!(!asks_again(&non_retryable));
         assert_eq!(ask_key(&non_retryable), None);
+    }
+
+    #[test]
+    fn const_at_ask_key_tracks_adt_row_and_const_need() {
+        use super::const_at_ask_key;
+        use crate::front2::const_at::{ConstAtRefusal, ConstAtWhy, ConstNeed};
+        use crate::front2::consts::ConstFail;
+
+        let need = ConstNeed::Item(ItemKey(0x1234));
+        let adt = ItemKey(0xABCD);
+        let adt_refusal = ConstAtRefusal {
+            need,
+            why: ConstAtWhy::Eval(ConstFail::AdtRow { item: ItemKey(0x1234), adt, why: "unmade".into() }),
+        };
+        assert_eq!(const_at_ask_key(&adt_refusal), Some(AskKey::Adt(adt)));
+
+        let other_refusal = ConstAtRefusal { need, why: ConstAtWhy::NoEvaluator };
+        assert_eq!(const_at_ask_key(&other_refusal), Some(AskKey::ConstNeed(need)));
     }
 
     /// The verifier's re-checks (`verify_instance`, `verify_held`): only an item GONE today

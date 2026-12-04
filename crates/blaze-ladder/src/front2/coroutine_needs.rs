@@ -79,16 +79,23 @@ enum Walk {
     Inline = 1,
 }
 
-fn is_lazy_need(err: &BuildError) -> bool {
+fn is_askable_need(err: &BuildError) -> bool {
     matches!(
         err,
         BuildError::NoAdt { .. }
             | BuildError::MissingRecord { .. }
-            | BuildError::OpaqueOwnerUnchecked { .. }
-            | BuildError::ClosureOwnerUnchecked { .. }
-            | BuildError::CoroutineOwnerUnchecked { .. }
-            | BuildError::Select(_)
+            | BuildError::Select(blaze_typeck::ResolveError::Missing(_))
     )
+}
+
+fn is_lazy_need(err: &BuildError) -> bool {
+    is_askable_need(err)
+        || matches!(
+            err,
+            BuildError::OpaqueOwnerUnchecked { .. }
+                | BuildError::ClosureOwnerUnchecked { .. }
+                | BuildError::CoroutineOwnerUnchecked { .. }
+        )
 }
 
 /// Fast local check on an ADT's type table: returns `true` only if `ty` (within `types`,
@@ -154,6 +161,10 @@ fn collect_coroutines<'a>(
     let mut out_seen: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut args: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+    // Batch all missing ADT / askable needs across the reachable frontier in one traversal so
+    // lazy front ends materialize the entire level in a single `make_asked` round (`O(depth)`
+    // rounds instead of `O(N_adts)` rounds for wide error enums).
+    let mut first_askable: Option<BuildError> = None;
     while let Some((t, mode)) = todo.pop() {
         match seen.get_mut(&t) {
             Some(prev) => {
@@ -190,7 +201,10 @@ fn collect_coroutines<'a>(
                     if mode == Walk::Inline
                         && let Ok(PNode::Adt(key, l)) = ground.view().node(inner)
                     {
-                        let adt = facts.adt(key).ok_or(BuildError::NoAdt { adt: key })?;
+                        let Some(adt) = facts.adt(key) else {
+                            first_askable.get_or_insert(BuildError::NoAdt { adt: key });
+                            continue;
+                        };
                         args.clear();
                         args.extend_from_slice(ground.view().list(l).map_err(past)?);
                         for field in adt.fields {
@@ -199,6 +213,9 @@ fn collect_coroutines<'a>(
                             }
                             match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
                                 Ok(g) => todo.push((g, Walk::Syntactic)),
+                                Err(e) if is_askable_need(&e) => {
+                                    first_askable.get_or_insert(e);
+                                }
                                 Err(e) if !is_lazy_need(&e) => {}
                                 Err(e) => return Err(e),
                             }
@@ -243,7 +260,10 @@ fn collect_coroutines<'a>(
                 }
                 // An ADT whose row is not made is the build's `NoAdt`, the one form of that
                 // need: a lazy program makes the row and the instance is built again.
-                let adt = facts.adt(key).ok_or(BuildError::NoAdt { adt: key })?;
+                let Some(adt) = facts.adt(key) else {
+                    first_askable.get_or_insert(BuildError::NoAdt { adt: key });
+                    continue;
+                };
                 // `Adt::fields` holds every variant's fields: an enum holds each by value in
                 // its variant, a union each in its one place.
                 for field in adt.fields {
@@ -271,8 +291,13 @@ fn collect_coroutines<'a>(
                         }
                         _ => {}
                     }
-                    let g = blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts)?;
-                    todo.push((g, mode));
+                    match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
+                        Ok(g) => todo.push((g, mode)),
+                        Err(e) if is_askable_need(&e) => {
+                            first_askable.get_or_insert(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             PNode::Closure { owner, ordinal, args: l } => {
@@ -289,8 +314,13 @@ fn collect_coroutines<'a>(
                 let Some(closure) = facts.closure(owner, ordinal) else {
                     return Err(BuildError::ClosureOwnerUnchecked { owner, ordinal });
                 };
-                let env = blaze_build::ground(closure.types, closure.env, &args, ground, alloc, facts)?;
-                todo.push((env, mode));
+                match blaze_build::ground(closure.types, closure.env, &args, ground, alloc, facts) {
+                    Ok(env) => todo.push((env, mode)),
+                    Err(e) if is_askable_need(&e) => {
+                        first_askable.get_or_insert(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             PNode::Coroutine { args: l, .. } => {
                 let of = coroutine_of(ground.view(), t).ok_or(BuildError::Malformed {
@@ -325,6 +355,9 @@ fn collect_coroutines<'a>(
                 });
             }
         }
+    }
+    if let Some(err) = first_askable {
+        return Err(err);
     }
     Ok(out)
 }
@@ -480,5 +513,53 @@ mod tests {
             matches!(err, Err(BuildError::ClosureOwnerUnchecked { owner: o, ordinal: 2 }) if o == owner),
             "unchecked closure owner must return ClosureOwnerUnchecked so lazy makers check it and retry: {err:?}"
         );
+    }
+
+    #[test]
+    fn referenced_batches_all_missing_frontier_adts_in_one_pass() {
+        use core::cell::RefCell;
+
+        struct RecordingEmptyFacts<'a> {
+            asked: RefCell<Vec<ItemKey, Alloc<'a>>>,
+        }
+
+        impl LayoutFacts for RecordingEmptyFacts<'_> {
+            fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+                self.asked.borrow_mut().push(key);
+                None
+            }
+            fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> { Err(Missing { item: key }) }
+            fn discriminant(&self, adt: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> { Err(Missing { item: adt }) }
+            fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> { Err(Missing { item: key }) }
+            fn normalize(&self, _trait_: ItemKey, _name: Name, _args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+                Err(BuildError::Malformed { what: "unused" })
+            }
+            fn closure(&self, _owner: ItemKey, _ordinal: u32) -> Option<ClosureFacts<'_>> { None }
+            fn coroutine(&self, _owner: ItemKey, _ordinal: u32) -> Option<CoroutineFacts<'_>> { None }
+            fn coroutine_state(&self, owner: ItemKey, _ordinal: u32, _args: &[PTy], _ground: PTys<'_>) -> Result<Option<StateShape>, Missing> {
+                Err(Missing { item: owner })
+            }
+            fn opaque_hidden(&self, _opaque: ItemKey, _args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+                Err(BuildError::Malformed { what: "unused" })
+            }
+        }
+
+        let Ok(frame) = MemFrame::new(blaze_mem::tag::Tag::Infer) else { unreachable!() };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut ground = PortableTys::new_in(alloc);
+        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
+        let a = ground.intern(PNode::Adt(ItemKey(101), empty)).ok().unwrap_or_else(|| unreachable!());
+        let b = ground.intern(PNode::Adt(ItemKey(102), empty)).ok().unwrap_or_else(|| unreachable!());
+        let c = ground.intern(PNode::Adt(ItemKey(103), empty)).ok().unwrap_or_else(|| unreachable!());
+        let tup_list = ground.intern_list(&[a, b, c]).ok().unwrap_or_else(|| unreachable!());
+        let tup = ground.intern(PNode::Tuple(tup_list)).ok().unwrap_or_else(|| unreachable!());
+
+        let facts = RecordingEmptyFacts { asked: RefCell::new(Vec::new_in(alloc)) };
+        let err = referenced_coroutines(&mut ground, &[tup], &facts, alloc);
+        assert!(matches!(err, Err(BuildError::NoAdt { adt: ItemKey(103) })), "expected first-popped missing ADT: {err:?}");
+        let mut asked = facts.asked.into_inner();
+        asked.sort_unstable();
+        assert_eq!(asked.as_slice(), &[ItemKey(101), ItemKey(102), ItemKey(103)], "all sibling missing ADTs must be asked in one pass");
     }
 }

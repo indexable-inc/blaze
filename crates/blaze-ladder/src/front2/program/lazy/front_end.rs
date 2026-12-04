@@ -129,6 +129,22 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         blaze_build::layout::Missing { item: key }
     }
 
+    /// Whether `adt` does not exist in today's program (neither in `self.store.adts` nor found
+    /// in `self.front.names` / `self.front.keys` by `kind_of_key`): true for an ADT removed or
+    /// cfg-excluded since a cached code entry's read list was written, false for any ADT present
+    /// in today's program (even if unmade or whose head failed to lower, Rule 3).
+    pub fn adt_is_gone(&self, adt: ItemKey) -> bool {
+        if self.store.adts.contains_key(&adt) {
+            return false;
+        }
+        use crate::front2::by_origin::kind_of_key;
+        use crate::front2::fill::FillError;
+        matches!(
+            kind_of_key(self.front.names, &self.front.keys, adt),
+            Err(FillError::UnknownKey(_) | FillError::NoDetail(_))
+        )
+    }
+
     /// `f` over the checker's world of row `i`'s live body: as `Front2Program::in_world`. A ctor
     /// (a row with no body, built as a fn) is asked in its ADT's world (`ctor_world`); any other
     /// row with no live body has no world: the question is the world's own refusal (`Missing`),
