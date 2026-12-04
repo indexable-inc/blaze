@@ -5,11 +5,11 @@ blaze owns every layer of a 2040 Rust stack (language, comptime reflection, pinn
 MIR/LIR, ABI, JIT/PGO, builder, linter, runtime & unikernels): one code path across 128-core Linux,
 Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hardware-floor speed.
 
-- **Open your third eye (silicon & speed-of-light floor):** On any hardware, write the fastest code
-  physically possible — NEVER default to generic TCP/HTTP/tarballs/kernel copies/scalar loops. Hit
-  **speed-of-light** (0-RTT UDP+FEC, min RTTs, single-flight) & **silicon** (NIC bypass: `io_uring`
-  `SEND_ZC`/GSO, `AF_XDP`, `mlx5`/BlueFlame/RDMA, 0-copy DMA/NVMe, SIMD/SME2/crypto, L1/SoA; <=10%
-  floor). Call out when custom/niche HW wins (ConnectX/DPU, NVMe-oF/ZNS, CXL, SME2/GPU/FPGA).
+- **Open your third eye (silicon & speed-of-light floor):** Build zero-cost sans-IO cores so 1
+  codebase hits **speed-of-light** (0-RTT UDP+FEC, min RTTs) & **silicon** (<=10% floor, 0-copy
+  DMA/NVMe, SIMD/L1/SoA; NEVER TCP/HTTP/tarballs) on any HW: commodity NIC -> `io_uring`/`AF_XDP` ->
+  ConnectX `mlx5`/BlueFlame/RDMA -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC. Name the exact bottleneck
+  (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & scale threshold where FPGA/SmartNIC or custom ASIC pays off.
 - **Rethink protocols & eliminate barriers (`Max`, never `Sum`):** NEVER treat legacy protocols,
   tarballs, sequential probes, multi-RTT handshakes, or phase barriers as fixed. Replace clean-slate
   — single-flight streams, Bloom/batch deltas, speculative multi-source racing + cancel, BDP
