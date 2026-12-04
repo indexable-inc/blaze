@@ -1,0 +1,261 @@
+//! `blaze-js`: Blaze's idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with first-class
+//! Cloudflare Edge Worker (`using` -> `env`, `.do` -> `await`, `R2Bucket`, `EdgeCache`) lowering.
+//!
+//! - **`#![no_std]`**, **`#![forbid(unsafe_code)]`**, **`#![blaze::sans_io]`**, zero `core::fmt`,
+//!   zero `as` casts, zero ambient state.
+//! - Reuses Blaze's own `parser` crate (Rule 30) with all Blaze syntax extensions enabled
+//!   (`#![blaze::records]`, `#![blaze::error_unions]`, `#![blaze::uniq]`, `.do`, `using`).
+//! - Fail-closed safety gate (`safety::verify_safe_for_js`, Rules 3, 73, 74): loudly refuses any
+//!   `unsafe` block/item, raw pointer type/cast (`*const`/`*mut`), inline `asm!`, untagged `union`,
+//!   or `extern` block before any JS is emitted.
+//! - Deterministic output (Rule 25): zero host paths, timestamps, or hash-map iteration ordering,
+//!   sealed with a BLAKE3 [`JsDigest`].
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![deny(clippy::as_conversions)]
+
+mod analysis;
+mod cst;
+mod emit_dts;
+mod emit_js;
+mod safety;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+use blaze_own::{AString, AVec, Alloc};
+use blaze_text::{Put, Show, Writes};
+use parser::SyntaxKind;
+
+/// BLAKE3 content digest of a compiled `(js, dts)` emission artifact (Rule 21, Rule 25).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct JsDigest(pub [u8; 32]);
+
+impl JsDigest {
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Show for JsDigest {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let mut i = 0usize;
+        while i < self.0.len() {
+            let _ = out.hex_fixed(self.0[i], 2);
+            i += 1;
+        }
+    }
+}
+
+/// Classification of a `using (...)` capability binding for Cloudflare Edge Workers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EdgeBindingKind {
+    R2Bucket,
+    EdgeCache,
+    EdgeSecret,
+    KvNamespace,
+    D1Database,
+    DurableObjectNamespace,
+    Fetcher,
+    Queue,
+    Custom,
+}
+
+/// One Cloudflare Worker `Env` capability binding lowered from a `using (...)` clause.
+#[derive(PartialEq, Eq, Debug)]
+pub struct EnvBinding<'a> {
+    pub name: AString<'a>,
+    pub rust_type: AString<'a>,
+    pub ts_type: AString<'a>,
+    pub kind: EdgeBindingKind,
+}
+
+/// Resource bounds enforced on every compilation pass (Rule 18: bounded-progress).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JsCompileLimits {
+    pub max_source_bytes: usize,
+    pub max_nodes: usize,
+    pub max_depth: u32,
+    pub max_output_bytes: usize,
+}
+
+impl JsCompileLimits {
+    /// Default bounds suitable for edge workers and library modules.
+    pub const DEFAULT: JsCompileLimits = JsCompileLimits {
+        max_source_bytes: 4 * 1024 * 1024,
+        max_nodes: 250_000,
+        max_depth: 128,
+        max_output_bytes: 8 * 1024 * 1024,
+    };
+}
+
+/// Target runtime profile for JS emission.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JsTarget {
+    /// Standard ES2024 module with first-class Cloudflare Edge Worker `fetch` lowering.
+    CloudflareWorker,
+    /// Pure ES2024 module (same clean Web Standards lowering).
+    Es2024Module,
+}
+
+/// Options struct for [`compile_source_to_js`] (Rule 83).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JsCompileOpts {
+    pub target: JsTarget,
+    pub limits: JsCompileLimits,
+}
+
+impl JsCompileOpts {
+    pub const CLOUDFLARE_WORKER: JsCompileOpts = JsCompileOpts {
+        target: JsTarget::CloudflareWorker,
+        limits: JsCompileLimits::DEFAULT,
+    };
+
+    pub const ES2024_MODULE: JsCompileOpts = JsCompileOpts {
+        target: JsTarget::Es2024Module,
+        limits: JsCompileLimits::DEFAULT,
+    };
+}
+
+/// Deterministic output of compiling Blaze Rust source into ES2024 JS + TypeScript `.d.ts`.
+#[derive(Debug)]
+pub struct JsEmitOutput<'a> {
+    pub js: AString<'a>,
+    pub dts: AString<'a>,
+    pub exported_env_bindings: AVec<'a, EnvBinding<'a>>,
+    pub is_async_worker: bool,
+    pub digest: JsDigest,
+}
+
+/// Fail-closed typed error returned by [`compile_source_to_js`] (Rule 3, Rule 19).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JsEmitError {
+    SourceTooLarge { len: usize, limit: usize },
+    NodeLimitExceeded { nodes: usize, limit: usize },
+    DepthExceeded { depth: u32, limit: u32 },
+    OutputLimitExceeded { limit: usize },
+    ParseError { byte_offset: u32 },
+    UnsupportedUnsafe { byte_offset: u32 },
+    RawPointerNotAllowedInJs { byte_offset: u32 },
+    InlineAsmNotAllowedInJs { byte_offset: u32 },
+    UntaggedUnionNotAllowedInJs { byte_offset: u32 },
+    ExternBlockNotAllowedInJs { byte_offset: u32 },
+    UnsupportedSyntax { kind: SyntaxKind, byte_offset: u32 },
+}
+
+impl Show for JsEmitError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            JsEmitError::SourceTooLarge { len, limit } => {
+                let _ = out
+                    .str("blaze-js: source length ")
+                    .int(len)
+                    .str(" exceeds limit ")
+                    .int(limit);
+            }
+            JsEmitError::NodeLimitExceeded { nodes, limit } => {
+                let _ = out
+                    .str("blaze-js: CST node count ")
+                    .int(nodes)
+                    .str(" exceeds limit ")
+                    .int(limit);
+            }
+            JsEmitError::DepthExceeded { depth, limit } => {
+                let _ = out
+                    .str("blaze-js: nesting depth ")
+                    .int(depth)
+                    .str(" exceeds limit ")
+                    .int(limit);
+            }
+            JsEmitError::OutputLimitExceeded { limit } => {
+                let _ = out
+                    .str("blaze-js: emitted output exceeds byte limit ")
+                    .int(limit);
+            }
+            JsEmitError::ParseError { byte_offset } => {
+                let _ = out
+                    .str("blaze-js: syntax error at byte offset ")
+                    .int(byte_offset);
+            }
+            JsEmitError::UnsupportedUnsafe { byte_offset } => {
+                let _ = out
+                    .str("blaze-js: `unsafe` is not allowed in idiomatic JS target at byte offset ")
+                    .int(byte_offset);
+            }
+            JsEmitError::RawPointerNotAllowedInJs { byte_offset } => {
+                let _ = out
+                    .str("blaze-js: raw pointer type/cast (`*const`/`*mut`) is not allowed in JS target at byte offset ")
+                    .int(byte_offset);
+            }
+            JsEmitError::InlineAsmNotAllowedInJs { byte_offset } => {
+                let _ = out
+                    .str("blaze-js: inline assembly (`asm!`) is not allowed in JS target at byte offset ")
+                    .int(byte_offset);
+            }
+            JsEmitError::UntaggedUnionNotAllowedInJs { byte_offset } => {
+                let _ = out
+                    .str("blaze-js: untagged `union` is not allowed in JS target at byte offset ")
+                    .int(byte_offset);
+            }
+            JsEmitError::ExternBlockNotAllowedInJs { byte_offset } => {
+                let _ = out
+                    .str("blaze-js: `extern` FFI block is not allowed in JS target at byte offset ")
+                    .int(byte_offset);
+            }
+            JsEmitError::UnsupportedSyntax { kind, byte_offset } => {
+                let _ = out
+                    .str("blaze-js: unsupported syntax node ")
+                    .debug(&kind)
+                    .str(" at byte offset ")
+                    .int(byte_offset);
+            }
+        }
+    }
+}
+
+/// Compiles Blaze Rust source code into clean, deterministic ES2024 JavaScript + TypeScript
+/// `.d.ts` declarations using Blaze's own parser and explicit caller-supplied `alloc`.
+pub fn compile_source_to_js<'a>(
+    source: &str,
+    opts: JsCompileOpts,
+    alloc: Alloc<'a>,
+) -> Result<JsEmitOutput<'a>, JsEmitError> {
+    let cst = cst::Cst::parse(source, opts.limits, alloc)?;
+    let safe = safety::verify_safe_for_js(&cst)?;
+    let module = analysis::ModuleInfo::analyze(&safe, opts.limits, alloc)?;
+
+    let js = emit_js::emit_js(&cst, &module, opts.limits, alloc)?;
+    let dts = emit_dts::emit_dts(&cst, &module, opts.limits, alloc)?;
+
+    let digest = compute_output_digest(js.as_str(), dts.as_str(), alloc);
+
+    Ok(JsEmitOutput {
+        js,
+        dts,
+        exported_env_bindings: module.env_bindings,
+        is_async_worker: module.is_async_worker,
+        digest,
+    })
+}
+
+fn compute_output_digest(js: &str, dts: &str, alloc: Alloc<'_>) -> JsDigest {
+    let mut payload = AVec::new_in(alloc);
+    let js_len = u64::try_from(js.len()).unwrap_or(u64::MAX);
+    let dts_len = u64::try_from(dts.len()).unwrap_or(u64::MAX);
+    payload.extend_from_slice(&js_len.to_le_bytes());
+    payload.extend_from_slice(js.as_bytes());
+    payload.extend_from_slice(&dts_len.to_le_bytes());
+    payload.extend_from_slice(dts.as_bytes());
+    JsDigest(blaze_blake3::derive_key("blaze-js-es2024-v1", payload.as_slice()))
+}

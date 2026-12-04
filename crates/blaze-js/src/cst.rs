@@ -1,0 +1,352 @@
+//! Compact flat concrete syntax tree (CST) built directly from Blaze's own `parser`
+//! (`TopEntryPoint::SourceFile.parse_into_tree`) with all Blaze syntax extensions enabled
+//! (`#![blaze::records]`, `#![blaze::error_unions]`, `#![blaze::uniq]`, `.do`, `using`).
+//!
+//! All storage uses caller-supplied explicit `Alloc<'_>` (Rule 11), dense `NodeId(u32)` handles
+//! (Rule 73), and bounded node/depth caps (Rule 18). Zero `unsafe`, zero `core::fmt`, zero `as`.
+
+#![blaze::sans_io]
+
+use blaze_own::{AVec, Alloc};
+use edition::{Edition, Extensions};
+use parser::{LexedStr, Message, SyntaxKind, TopEntryPoint, TreeSink};
+
+use crate::{JsCompileLimits, JsEmitError};
+
+/// Dense index of a node or token inside a [`Cst`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct NodeId(u32);
+
+impl NodeId {
+    #[inline]
+    pub fn index(self) -> usize {
+        usize::try_from(self.0).unwrap_or(0)
+    }
+
+    #[inline]
+    fn from_usize(idx: usize) -> Option<NodeId> {
+        match u32::try_from(idx) {
+            Ok(v) => Some(NodeId(v)),
+            Err(_) => None,
+        }
+    }
+}
+
+/// One node or leaf token in the flat CST arena.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CstNode {
+    pub(crate) kind: SyntaxKind,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) parent: Option<NodeId>,
+    pub(crate) first_child: Option<NodeId>,
+    pub(crate) last_child: Option<NodeId>,
+    pub(crate) next_sibling: Option<NodeId>,
+    pub(crate) is_token: bool,
+}
+
+/// Flat concrete syntax tree borrowing its source text.
+pub(crate) struct Cst<'src, 'alloc> {
+    source: &'src str,
+    nodes: AVec<'alloc, CstNode>,
+    root: NodeId,
+}
+
+impl<'src, 'alloc> Cst<'src, 'alloc> {
+    /// Parses `source` with Blaze's own `parser` crate under Edition 2024 + all Blaze extensions.
+    pub(crate) fn parse(
+        source: &'src str,
+        limits: JsCompileLimits,
+        alloc: Alloc<'alloc>,
+    ) -> Result<Cst<'src, 'alloc>, JsEmitError> {
+        if source.len() > limits.max_source_bytes {
+            return Err(JsEmitError::SourceTooLarge {
+                len: source.len(),
+                limit: limits.max_source_bytes,
+            });
+        }
+        if u32::try_from(source.len()).is_err() {
+            return Err(JsEmitError::SourceTooLarge {
+                len: source.len(),
+                limit: limits.max_source_bytes,
+            });
+        }
+
+        let lexed = LexedStr::new(Edition::Edition2024, source);
+        let input = lexed.to_input(Edition::Edition2024);
+        let exts = Extensions::UNIQ
+            .with(Extensions::ERROR_UNIONS)
+            .with(Extensions::RECORDS);
+        let tokens = input.tokens().with_extensions(exts);
+
+        let mut sink = FlatCstSink {
+            nodes: AVec::new_in(alloc),
+            stack: AVec::new_in(alloc),
+            limits,
+            first_error: None,
+            source_len: source.len(),
+        };
+
+        let consumed_all = TopEntryPoint::SourceFile.parse_into_tree(tokens, &lexed, false, &mut sink);
+        if let Some(err) = sink.first_error {
+            return Err(err);
+        }
+        if !consumed_all || sink.nodes.is_empty() {
+            let offset = u32::try_from(source.len()).unwrap_or(u32::MAX);
+            return Err(JsEmitError::ParseError { byte_offset: offset });
+        }
+
+        Ok(Cst {
+            source,
+            nodes: sink.nodes,
+            root: NodeId(0),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn root(&self) -> NodeId {
+        self.root
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub(crate) fn node(&self, id: NodeId) -> &CstNode {
+        &self.nodes[id.index()]
+    }
+
+    #[inline]
+    pub(crate) fn kind(&self, id: NodeId) -> SyntaxKind {
+        self.nodes[id.index()].kind
+    }
+
+    #[inline]
+    pub(crate) fn start_byte(&self, id: NodeId) -> u32 {
+        self.nodes[id.index()].start
+    }
+
+    #[inline]
+    pub(crate) fn text(&self, id: NodeId) -> &'src str {
+        let n = &self.nodes[id.index()];
+        let start = usize::try_from(n.start).unwrap_or(0);
+        let end = usize::try_from(n.end).unwrap_or(start);
+        match self.source.get(start..end) {
+            Some(s) => s,
+            None => "",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn all_nodes(&self) -> &[CstNode] {
+        self.nodes.as_slice()
+    }
+
+    /// Iterates over all direct children of `parent`, skipping whitespace and comments.
+    #[inline]
+    pub(crate) fn children(&self, parent: NodeId) -> ChildIter<'_, 'src, 'alloc> {
+        ChildIter {
+            cst: self,
+            next: self.nodes[parent.index()].first_child,
+        }
+    }
+
+    /// First direct non-trivia child of `parent` with the given `SyntaxKind`.
+    pub(crate) fn child_of_kind(&self, parent: NodeId, kind: SyntaxKind) -> Option<NodeId> {
+        let mut cur = self.nodes[parent.index()].first_child;
+        while let Some(id) = cur {
+            let n = &self.nodes[id.index()];
+            if n.kind == kind {
+                return Some(id);
+            }
+            cur = n.next_sibling;
+        }
+        None
+    }
+
+    /// Returns whether `parent` has a direct non-trivia child of `kind`.
+    #[inline]
+    pub(crate) fn has_child_kind(&self, parent: NodeId, kind: SyntaxKind) -> bool {
+        self.child_of_kind(parent, kind).is_some()
+    }
+
+    /// Trimmed source text of a node (strips leading/trailing ASCII whitespace).
+    #[inline]
+    pub(crate) fn trimmed_text(&self, id: NodeId) -> &'src str {
+        self.text(id).trim()
+    }
+}
+
+/// Iterator over non-trivia direct children of a CST node.
+pub(crate) struct ChildIter<'a, 'src, 'alloc> {
+    cst: &'a Cst<'src, 'alloc>,
+    next: Option<NodeId>,
+}
+
+impl Iterator for ChildIter<'_, '_, '_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        while let Some(id) = self.next {
+            let n = &self.cst.nodes[id.index()];
+            self.next = n.next_sibling;
+            if !is_trivia(n.kind) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn is_trivia(kind: SyntaxKind) -> bool {
+    matches!(kind, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT)
+}
+
+struct FlatCstSink<'alloc> {
+    nodes: AVec<'alloc, CstNode>,
+    stack: AVec<'alloc, NodeId>,
+    limits: JsCompileLimits,
+    first_error: Option<JsEmitError>,
+    source_len: usize,
+}
+
+impl FlatCstSink<'_> {
+    fn attach_child(&mut self, parent: NodeId, child: NodeId) {
+        let prev_last = self.nodes[parent.index()].last_child;
+        if let Some(prev) = prev_last {
+            self.nodes[prev.index()].next_sibling = Some(child);
+        } else {
+            self.nodes[parent.index()].first_child = Some(child);
+        }
+        self.nodes[parent.index()].last_child = Some(child);
+    }
+
+    fn alloc_node(
+        &mut self,
+        kind: SyntaxKind,
+        start: u32,
+        end: u32,
+        is_token: bool,
+    ) -> Option<NodeId> {
+        if self.nodes.len() >= self.limits.max_nodes {
+            if self.first_error.is_none() {
+                self.first_error = Some(JsEmitError::NodeLimitExceeded {
+                    nodes: self.nodes.len(),
+                    limit: self.limits.max_nodes,
+                });
+            }
+            return None;
+        }
+        let Some(id) = NodeId::from_usize(self.nodes.len()) else {
+            if self.first_error.is_none() {
+                self.first_error = Some(JsEmitError::NodeLimitExceeded {
+                    nodes: self.nodes.len(),
+                    limit: self.limits.max_nodes,
+                });
+            }
+            return None;
+        };
+        let parent = self.stack.last().copied();
+        self.nodes.push(CstNode {
+            kind,
+            start,
+            end,
+            parent,
+            first_child: None,
+            last_child: None,
+            next_sibling: None,
+            is_token,
+        });
+        if let Some(p) = parent {
+            self.attach_child(p, id);
+        }
+        Some(id)
+    }
+}
+
+impl TreeSink for FlatCstSink<'_> {
+    fn start_node(&mut self, kind: SyntaxKind) {
+        if self.first_error.is_some() {
+            return;
+        }
+        let depth = u32::try_from(self.stack.len()).unwrap_or(u32::MAX);
+        if depth >= self.limits.max_depth {
+            self.first_error = Some(JsEmitError::DepthExceeded {
+                depth,
+                limit: self.limits.max_depth,
+            });
+            return;
+        }
+        if let Some(id) = self.alloc_node(kind, u32::MAX, 0, false) {
+            self.stack.push(id);
+        }
+    }
+
+    fn finish_node(&mut self) {
+        if self.first_error.is_some() {
+            return;
+        }
+        if let Some(id) = self.stack.pop() {
+            let (start, end) = {
+                let n = &self.nodes[id.index()];
+                if n.start == u32::MAX {
+                    // Empty node: inherit parent end or 0.
+                    let pos = self
+                        .stack
+                        .last()
+                        .map(|p| self.nodes[p.index()].end)
+                        .unwrap_or(0);
+                    (pos, pos)
+                } else {
+                    (n.start, n.end)
+                }
+            };
+            self.nodes[id.index()].start = start;
+            self.nodes[id.index()].end = end;
+            if let Some(&parent) = self.stack.last() {
+                let pn = &mut self.nodes[parent.index()];
+                if pn.start == u32::MAX || start < pn.start {
+                    pn.start = start;
+                }
+                if end > pn.end {
+                    pn.end = end;
+                }
+            }
+        }
+    }
+
+    fn token(&mut self, kind: SyntaxKind, offset: usize, len: usize) {
+        if self.first_error.is_some() {
+            return;
+        }
+        let end_usize = offset.saturating_add(len).min(self.source_len);
+        let start = u32::try_from(offset).unwrap_or(u32::MAX);
+        let end = u32::try_from(end_usize).unwrap_or(u32::MAX);
+        if self.alloc_node(kind, start, end, true).is_some() {
+            if let Some(&parent) = self.stack.last() {
+                let pn = &mut self.nodes[parent.index()];
+                if pn.start == u32::MAX || start < pn.start {
+                    pn.start = start;
+                }
+                if end > pn.end {
+                    pn.end = end;
+                }
+            }
+        }
+    }
+
+    fn lazy(&mut self, kind: SyntaxKind, offset: usize, len: usize) {
+        self.token(kind, offset, len);
+    }
+
+    fn error(&mut self, _msg: Message, pos: usize) {
+        if self.first_error.is_none() {
+            let byte_offset = u32::try_from(pos).unwrap_or(u32::MAX);
+            self.first_error = Some(JsEmitError::ParseError { byte_offset });
+        }
+    }
+}
