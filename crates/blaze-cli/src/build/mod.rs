@@ -269,7 +269,7 @@ pub(crate) fn command(
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
             match mode {
                 BuildMode::JitOnCall => {
-                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, phases, watch)?;
+                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.pgo_profile, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -277,7 +277,7 @@ pub(crate) fn command(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
-                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, started_ns, phases, bg)?;
+                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.pgo_profile, started_ns, phases, bg)?;
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -325,26 +325,45 @@ struct ExportSummary<'f> {
 }
 
 /// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
-/// checkout-path-free `build_shape` key and roots both pointer and record in `dep_typed_program`.
+/// checkout-path-free `build_shape` key, optionally lattice-merging an external `--pgo-profile`
+/// `.blzpgo` file, and roots both pointer and record in `dep_typed_program`.
 #[inline(never)]
 fn load_export_pgo<D: blaze_core::Driver>(
+    cx: &Cx,
+    fs: &Fs,
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     build_shape: blaze_ids::ContentId,
+    pgo_profile: Option<&str>,
     dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
+    frame: &Frame,
 ) -> Result<Option<AVec<'static, u8>>, CliError> {
     let pgo_ptr_key = crate::pgo_store::pgo_ptr_key(build_shape);
-    match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
+    let existing = match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
         Ok(Some((pgo_rec_key, pgo_bytes))) => {
             dep_typed_program.push(pgo_ptr_key);
             dep_typed_program.push(pgo_rec_key);
-            let mut copied = Vec::with_capacity_in(pgo_bytes.len(), heap.alloc());
-            copied.extend_from_slice(pgo_bytes);
-            Ok(Some(copied))
+            Some(pgo_bytes)
         }
-        Ok(None) => Ok(None),
-        Err(why) => Err(box_err(ExportCliError::Pgo(why), heap)),
+        Ok(None) => None,
+        Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
+    };
+    if let Some(ext_path) = pgo_profile {
+        let (ext_bytes, _digest) = crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)?;
+        let merged = crate::pgo_store::merge_bpg1_with_blzpgo(
+            existing,
+            ext_bytes.as_slice(),
+            blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
+            heap.alloc(),
+        )
+        .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?;
+        return Ok(Some(merged));
     }
+    Ok(existing.map(|pgo_bytes| {
+        let mut copied = Vec::with_capacity_in(pgo_bytes.len(), heap.alloc());
+        copied.extend_from_slice(pgo_bytes);
+        copied
+    }))
 }
 
 /// Core whole-program reachability closure + `blaze_export::export` + atomic write.
@@ -357,6 +376,7 @@ fn export_program<'f>(
     output_flag: Option<&str>,
     _target: BuildTarget,
     opt_all: bool,
+    pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
@@ -502,7 +522,7 @@ fn export_program<'f>(
     let outcomes: AVec<'_, RowOutcome> = Vec::new_in(heap.alloc());
     let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
     let dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
-    let persisted_pgo = load_export_pgo(lent, build_shape, &mut dep_typed_program, heap)?;
+    let persisted_pgo = load_export_pgo(cx, fs, lent, build_shape, pgo_profile, &mut dep_typed_program, heap, frame)?;
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());

@@ -98,6 +98,8 @@ pub(crate) fn command(
         grants: &[],
         grants_specs: &[],
         raw_grants: &[],
+        cap_flags: crate::cap_sandbox::CapCliFlags::EMPTY,
+        pgo_profile: None,
         args: parsed.passthrough(),
     };
     let overrides = OwnOverrides {
@@ -105,6 +107,8 @@ pub(crate) fn command(
         arg0: Some(arg0),
         store_home: Some(manifest.store_home.as_str()),
         pgo_key: Some(pgo_key),
+        workspace_root: Some(manifest.checkout.as_str()),
+        ..OwnOverrides::default()
     };
 
     crate::engine_check::open_pinned_standing(

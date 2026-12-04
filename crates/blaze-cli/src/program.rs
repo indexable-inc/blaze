@@ -38,6 +38,8 @@ pub struct Launch<'a> {
     pub grants: &'a [(&'a str, &'a str)],
     pub grants_specs: &'a [&'a str],
     pub raw_grants: &'a [&'a str],
+    pub cap_flags: crate::cap_sandbox::CapCliFlags<'a>,
+    pub pgo_profile: Option<&'a str>,
     pub args: &'a [&'a str],
 }
 

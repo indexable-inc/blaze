@@ -576,6 +576,7 @@ dependencies = [
  "blaze-blake3",
  "blaze-body",
  "blaze-build-script",
+ "blaze-cap",
  "blaze-cas",
  "blaze-causal",
  "blaze-cert",

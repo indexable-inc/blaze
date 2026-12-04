@@ -722,6 +722,7 @@ pub(super) fn build_jit_program<'f>(
     host: &bstd::host::Host,
     output_flag: Option<&str>,
     compile_all: bool,
+    pgo_profile: Option<&str>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
 ) -> Result<JitBuildSummary<'f>, CliError> {
@@ -781,7 +782,7 @@ pub(super) fn build_jit_program<'f>(
 
     let lent = standing.lent;
     let mut extra_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
-    let pgo_bytes = match crate::pgo_store::load_pgo(lent, &pgo_key) {
+    let pgo_bytes_cas = match crate::pgo_store::load_pgo(lent, &pgo_key) {
         Ok(Some((pgo_rec_key, bytes))) => {
             extra_keys.push(pgo_key);
             extra_keys.push(pgo_rec_key);
@@ -790,6 +791,22 @@ pub(super) fn build_jit_program<'f>(
         Ok(None) => None,
         Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
     };
+    let merged_ext_pgo = match pgo_profile {
+        Some(ext_path) => {
+            let (ext_bytes, _digest) = crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)?;
+            Some(
+                crate::pgo_store::merge_bpg1_with_blzpgo(
+                    pgo_bytes_cas,
+                    ext_bytes.as_slice(),
+                    blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
+                    alloc,
+                )
+                .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?,
+            )
+        }
+        None => None,
+    };
+    let pgo_bytes = merged_ext_pgo.as_deref().or(pgo_bytes_cas);
     let has_pgo = pgo_bytes.is_some();
     let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !compile_all
         && let Some(bytes) = pgo_bytes
