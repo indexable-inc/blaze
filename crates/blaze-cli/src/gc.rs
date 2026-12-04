@@ -404,6 +404,13 @@ pub(crate) fn run_with(
     let mut summary = GcSummary { cap_bytes, ..GcSummary::default() };
 
     if store_exists {
+        #[cfg(target_os = "macos")]
+        if !cx.is_simulated()
+            && let Some(home_abs) = home_str
+        {
+            let store_root_abs = std::path::Path::new(home_abs).join(blaze_paths::home::STORE);
+            crate::store::plain_place::exclude_store_from_backup(&store_root_abs)?;
+        }
         let mut remaining_slices = GC_SLICES_MOST;
         let mut totals = Sliced::default();
         // Open the store ONCE: on a compaction conflict (`slice.aborted`), `Plain` refreshes its
@@ -1073,6 +1080,28 @@ impl AuxSweepCtx {
         }
     }
 
+    /// Entry `i`'s modified stamp from an already-fetched [`bstd::fs::Entries`] listing
+    /// (`getattrlistbulk` on macOS, `fstatat` on Linux, disk inode in `Sim`), avoiding a second
+    /// `stat()` syscall per entry. Falls back to [`Self::modified_ns`] only when the listing
+    /// reported [`bstd::fs::EntryKind::Unknown`] so unreadable entries are surfaced and counted
+    /// in `AuxSummary::unread` rather than treated as epoch `0`.
+    fn entry_modified_ns(
+        &mut self,
+        cx: &Cx,
+        blaze_dir: &Dir<ReadWrite>,
+        entries: &bstd::fs::Entries,
+        i: usize,
+        path: &Path,
+    ) -> Option<u64> {
+        use bstd::fs::EntryKind;
+        let look = entries.look(i);
+        match look.kind {
+            EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => Some(look.modified_ns),
+            EntryKind::Gone => None,
+            EntryKind::Unknown => self.modified_ns(cx, blaze_dir, path),
+        }
+    }
+
     fn remove_tree(&mut self, cx: &Cx, blaze_dir: &Dir<ReadWrite>, path: &Path) -> AuxSummary {
         let gone = remove_tree_budgeted(cx, blaze_dir, path, self.dry_run, &mut self.ops_budget);
         self.summary.files = self.summary.files.saturating_add(gone.files);
@@ -1466,7 +1495,7 @@ fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, 
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         snapshots.push((mtime_ns, name, path));
@@ -1484,7 +1513,12 @@ fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, 
 /// decision core (rule 14; the DST `gc::tests::runs_dst` drives the same core over a model home).
 fn sweep_runs(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe, ctx: &mut AuxSweepCtx) {
     let viewer_active = viewer_lock_is_held(cx, blaze_dir);
-    let folder = RunsOnDisk { cx, blaze_dir, meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "gc run meta read")) };
+    let folder = RunsOnDisk {
+        cx,
+        blaze_dir,
+        meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "gc run meta read")),
+        listed: core::cell::RefCell::new(None),
+    };
     sweep_runs_in(cx.frame(), &folder, probe, viewer_active, ctx, blaze_own::planted::NoPlant);
 }
 
@@ -1540,6 +1574,7 @@ struct RunsOnDisk<'a> {
     cx: &'a Cx,
     blaze_dir: &'a Dir<ReadWrite>,
     meta_buf: core::cell::RefCell<bstd::mem::Bytes<'a>>,
+    listed: core::cell::RefCell<Option<bstd::fs::Entries>>,
 }
 
 impl RunsOnDisk<'_> {
@@ -1564,10 +1599,24 @@ impl RunsFolder for RunsOnDisk<'_> {
                 files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", entries.name(i)), len: entries.len_of(i) });
             }
         }
+        *self.listed.borrow_mut() = Some(entries);
         Seen::Got(files)
     }
 
     fn stamp(&self, name: &str) -> Seen<Stamp> {
+        use bstd::fs::EntryKind;
+        if let Some(entries) = self.listed.borrow().as_ref()
+            && let Some(i) = entries.find(name)
+        {
+            let look = entries.look(i);
+            match look.kind {
+                EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => {
+                    return Seen::Got(Stamp { modified_ns: look.modified_ns, len: look.len });
+                }
+                EntryKind::Gone => return Seen::Gone,
+                EntryKind::Unknown => {}
+            }
+        }
         let Some(path) = self.path(name) else { return Seen::Failed };
         match self.blaze_dir.stat(self.cx, &path) {
             Ok(Some(stat)) => Seen::Got(Stamp { modified_ns: stat.stamp.modified_ns, len: stat.len }),
@@ -1791,7 +1840,7 @@ fn sweep_test_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe, ct
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         let pid_state = parse_pid_prefix(entries.name(i)).map(|p| probe.probe(p));
@@ -1838,7 +1887,7 @@ fn sweep_scratch_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
         let stale = if dead {
             true
         } else {
-            let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
                 continue;
             };
             ctx.now_ns.saturating_sub(mtime_ns) >= SCRATCH_STALE_NS
@@ -1916,7 +1965,7 @@ fn sweep_run_records(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx)
             continue;
         };
         let len = entries.len_of(i);
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS {
@@ -1997,7 +2046,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let Ok(item_path) = items.path(i) else {
                         continue;
                     };
-                    let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                    let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &items, i, &item_path) else {
                         continue;
                     };
                     let pid = items.name(i).parse::<u32>().ok().filter(|p| *p > 0);
@@ -2019,7 +2068,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let Ok(item_path) = items.path(i) else {
                         continue;
                     };
-                    let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                    let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &items, i, &item_path) else {
                         continue;
                     };
                     if ctx.now_ns.saturating_sub(mtime_ns) < CACHE_EXPIRY_NS {
@@ -2055,7 +2104,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let mtime_ns = if dead_pid {
                         0
                     } else {
-                        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &items, i, &item_path) else {
                             continue;
                         };
                         mtime_ns
@@ -2134,7 +2183,7 @@ fn sweep_expired_dirs_shared_cap(
             let Ok(path) = entries.path(i) else {
                 continue;
             };
-            let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
                 continue;
             };
             let expired = ctx.now_ns.saturating_sub(mtime_ns) >= expiry_ns;
@@ -2260,7 +2309,7 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         if ctx.now_ns.saturating_sub(mtime_ns) < CACHE_EXPIRY_NS {
@@ -2332,7 +2381,10 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some("/h")) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let put = |rel: &str, bytes: &[u8]| {
             home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
         };
@@ -2435,7 +2487,10 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some("/h")) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let dir = super::ELF_INODE_RECORDS_DIR;
         let put = |name: &str, bytes: &[u8]| {
             let rel = std::format!("{dir}/{name}");
@@ -2465,5 +2520,83 @@ mod unified_gc_tests {
         let expired = sweep_aux_with(&cx, home.dir(), after_14d, &probe, false, AuxSweepPlant::None);
         assert!(expired.files >= 1, "remaining expired elf-inodes-v1 record must be swept");
         assert!(home.dir().stat(&cx, &Path::new(&std::format!("{dir}/new-rec")).expect("p")).expect("s").is_none());
+    }
+
+    #[test]
+    fn entry_modified_ns_and_runs_on_disk_match_stat_via_entries_look() {
+        use super::{RunsFolder, RunsOnDisk, Seen};
+
+        let io = Io::simulated(SimWorld::new(92, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let home = match Home::of(&cx, &fs, Some("/h")) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
+        let put = |rel: &str, bytes: &[u8]| {
+            home.dir()
+                .publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No)
+                .expect("publish");
+        };
+
+        put("sources/oldest", &[1u8; 64]);
+        put("runs/r1.telem", &[2u8; 32]);
+        clock.sleep(&cx, Duration::from_millis(50)).expect("sleep 1");
+        put("sources/newest", &[3u8; 64]);
+        put("runs/r1.meta", b"pid=42\n");
+        put("store/f5s2/head", b"old-head");
+        put("store/.metadata_never_index", b"");
+
+        let now_ns = clock.wall().as_ns();
+        let mut ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, false, AuxSweepPlant::None);
+        let entries = home.dir().entries(&cx, &Path::new("sources").expect("p")).expect("entries").expect("some");
+        assert_eq!(entries.len(), 2);
+        for i in 0..entries.len() {
+            let path = entries.path(i).expect("path");
+            let from_look = ctx.entry_modified_ns(&cx, home.dir(), &entries, i, &path);
+            let from_stat = ctx.modified_ns(&cx, home.dir(), &path);
+            assert_eq!(from_look, from_stat, "Entries::look mtime must equal stat mtime for {}", path.as_str());
+            assert_eq!(from_look, Some(entries.look(i).modified_ns));
+        }
+
+        // RunsOnDisk populates cached Entries in `files()` and serves `stamp()` from `Entries::look`.
+        let runs = RunsOnDisk {
+            cx: &cx,
+            blaze_dir: home.dir(),
+            meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "test runs meta")),
+            listed: core::cell::RefCell::new(None),
+        };
+        let Seen::Got(listed) = runs.files(cx.frame()) else {
+            panic!("expected Seen::Got from RunsOnDisk::files");
+        };
+        assert_eq!(listed.len(), 2);
+        for name in ["r1.telem", "r1.meta"] {
+            let expected = home
+                .dir()
+                .stat(&cx, &Path::new(&std::format!("runs/{name}")).expect("p"))
+                .expect("stat")
+                .expect("exists");
+            assert_eq!(
+                runs.stamp(name),
+                Seen::Got(super::Stamp { modified_ns: expected.stamp.modified_ns, len: expected.len }),
+                "RunsOnDisk::stamp via Entries::look must match stat for {name}"
+            );
+        }
+
+        // `forms::list` uses `Entries::look` for folder & head mtimes and ignores `.metadata_never_index`.
+        let forms_root = match forms::root() {
+            Ok(root) => root,
+            Err(why) => panic!("forms::root failed: {why}"),
+        };
+        let other_forms = match forms::list(&cx, home.dir(), &forms_root) {
+            Ok(forms) => forms,
+            Err(why) => panic!("forms::list failed: {why}"),
+        };
+        assert_eq!(other_forms.len(), 1, ".metadata_never_index must not appear as a legacy store");
+        let f5s2 = other_forms.iter().next().expect("f5s2 form");
+        let dir_st = home.dir().stat(&cx, &Path::new("store/f5s2").expect("p")).expect("stat").expect("dir");
+        let head_st = home.dir().stat(&cx, &Path::new("store/f5s2/head").expect("p")).expect("stat").expect("head");
+        assert_eq!(f5s2.used_ns, dir_st.stamp.modified_ns.max(head_st.stamp.modified_ns));
     }
 }

@@ -59,63 +59,32 @@ unsafe fn ask<T: Copy>(fd: Fd, request: c_ulong, zero: T) -> Result<T, Errno> {
     Ok(value)
 }
 
-/// `F_PREALLOCATE` (sys/fcntl.h).
-const F_PREALLOCATE: c_int = 42;
-/// `F_PUNCHHOLE` (sys/fcntl.h, 10.12).
-const F_PUNCHHOLE: c_int = 99;
-/// `F_ALLOCATEALL`: all of it or nothing.
-const F_ALLOCATEALL: u32 = 0x4;
-/// `F_PEOFPOSMODE`: the offset is from the physical end of the file.
-const F_PEOFPOSMODE: c_int = 3;
-
-/// `fstore_t` (sys/fcntl.h).
-#[repr(C)]
-struct Fstore {
-    flags: u32,
-    posmode: c_int,
-    offset: i64,
-    length: i64,
-    bytesalloc: i64,
-}
-
-/// `fpunchhole_t` (sys/fcntl.h).
-#[repr(C)]
-struct Fpunchhole {
-    flags: u32,
-    reserved: u32,
-    offset: i64,
-    length: i64,
-}
-
-fn errno_of(said: c_int) -> Result<(), Errno> {
-    match said {
-        -1 => {
-            // SAFETY: `__error` returns the calling thread's `errno`, valid while it runs.
-            let code = unsafe { *crate::macos::ffi::__error() };
-            Err(Errno::from_raw(code as u16))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// `fcntl(F_PREALLOCATE)`: `len` bytes allocated past the file's physical end, all or none
 /// (`F_ALLOCATEALL`), not contiguous. The length is unchanged: `ftruncate` after sets it,
 /// and APFS then reads the allocated range as zeros without writing them. Used by bstd's
 /// block `OverFile` at its making.
+#[blaze::noalloc]
 #[blaze::nopanic]
 pub fn preallocate(fd: Fd, len: u64) -> Result<(), Errno> {
-    let mut store = Fstore { flags: F_ALLOCATEALL, posmode: F_PEOFPOSMODE, offset: 0, length: len as i64, bytesalloc: 0 };
-    // SAFETY: F_PREALLOCATE reads and writes one `fstore_t` through the pointer, a live one here.
-    errno_of(unsafe { crate::macos::ffi::fcntl(fd.raw(), F_PREALLOCATE, core::ptr::from_mut(&mut store)) })
+    let Ok(length) = i64::try_from(len) else {
+        return Err(Errno::Inval);
+    };
+    let mut store = crate::posix::io::Fstore {
+        flags: crate::posix::io::AllocateFlags::ALL,
+        posmode: crate::posix::io::PosMode::PHYSICAL_END,
+        offset: 0,
+        length,
+        bytes_alloc: 0,
+    };
+    crate::posix::io::preallocate(fd, &mut store)
 }
 
 /// `fcntl(F_PUNCHHOLE)`: `len` bytes at `at` deallocated, reading as zeros; both multiples of
 /// the file system's block (APFS refuses others `EINVAL`).
+#[blaze::noalloc]
 #[blaze::nopanic]
 pub fn punch_hole(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
-    let hole = Fpunchhole { flags: 0, reserved: 0, offset: at as i64, length: len as i64 };
-    // SAFETY: F_PUNCHHOLE reads one `fpunchhole_t` through the pointer, a live one here.
-    errno_of(unsafe { crate::macos::ffi::fcntl(fd.raw(), F_PUNCHHOLE, core::ptr::from_ref(&hole)) })
+    crate::posix::io::punch_hole(fd, at, len)
 }
 
 /// The facts of the raw disk `fd`. A descriptor that is not a disk fails `ENOTTY`.

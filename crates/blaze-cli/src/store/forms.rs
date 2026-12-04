@@ -36,6 +36,11 @@ use crate::store::StoreFailure;
 /// store just made, so the look runs once in its life.
 pub(crate) const OTHER_FORMS_LOOKED: &str = "blaze.other-forms-looked";
 
+/// Empty Spotlight exclusion marker placed beside [`CACHEDIR_TAG`] under [`STORE_ROOT`] on macOS
+/// so `mds`/`mdworker` skips indexing the store subtree without touching `blaze-cas`'s own files.
+#[cfg(target_os = "macos")]
+pub(crate) const SPOTLIGHT_NO_INDEX: &str = ".metadata_never_index";
+
 /// How long a store of another form is kept after its last use: 3 days, so superseded store
 /// formats (like `f5s2`/`f5s3`) do not linger for a month consuming tens of gigabytes. A blaze
 /// of that form that still runs updates its head on every commit, and so keeps it alive.
@@ -123,7 +128,7 @@ pub(crate) fn list(cx: &Cx, blaze: &Dir<ReadWrite>, root: &Path) -> Result<Other
         }
     }
     if legacy.files > 0 {
-        legacy.used_ns = used_ns(cx, blaze, root)?;
+        legacy.used_ns = used_ns(cx, blaze, root, None, Some(&entries))?;
         out.push(legacy)?;
     }
     for i in 0..entries.len() {
@@ -134,9 +139,11 @@ pub(crate) fn list(cx: &Cx, blaze: &Dir<ReadWrite>, root: &Path) -> Result<Other
         if forms == FORMS {
             continue;
         }
+        let folder_look = entries.look(i);
         let path = entries.path(i)?;
         let mut form = OtherForm { kind: FormKind::Folder(PlaceName::of(forms)), files: 0, bytes: 0, used_ns: 0 };
-        if let Some(inside) = blaze.entries(cx, &path).map_err(look)? {
+        let inside = blaze.entries(cx, &path).map_err(look)?;
+        if let Some(ref inside) = inside {
             for j in 0..inside.len() {
                 if matches!(inside.kind(j), EntryKind::File | EntryKind::Link) {
                     form.files += 1;
@@ -144,13 +151,33 @@ pub(crate) fn list(cx: &Cx, blaze: &Dir<ReadWrite>, root: &Path) -> Result<Other
                 }
             }
         }
-        form.used_ns = used_ns(cx, blaze, &path)?;
+        form.used_ns = used_ns(cx, blaze, &path, Some(folder_look), inside.as_ref())?;
         out.push(form)?;
     }
     Ok(out)
 }
 
+fn look_modified_ns(
+    cx: &Cx,
+    blaze: &Dir<ReadWrite>,
+    look_opt: Option<bstd::fs::Look>,
+    path: &Path,
+) -> Result<u64, CliError> {
+    if let Some(got) = look_opt {
+        match got.kind {
+            EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => return Ok(got.modified_ns),
+            EntryKind::Gone => return Ok(0),
+            EntryKind::Unknown => {}
+        }
+    }
+    Ok(blaze.stat(cx, path).map_err(look)?.map_or(0, |it| it.stamp.modified_ns))
+}
+
 /// The latest change of the folder `at` and of the head in it.
+///
+/// Reuses `modified_ns` already populated by the directory listing (`getattrlistbulk` on macOS,
+/// `fstatat` on Linux, disk inode in `Sim`) via `folder_look` and `inside` whenever available,
+/// falling back to `stat` only when the listing did not cover the path or reported `Unknown`.
 ///
 /// WHY A MODIFICATION TIME ALONE, where bstd's `Stamp` says it is compared whole, for equality
 /// only (fs.rs, `Stamp`). That rule guards a PROOF: an equal stamp is taken to say "these
@@ -165,9 +192,21 @@ pub(crate) fn list(cx: &Cx, blaze: &Dir<ReadWrite>, root: &Path) -> Result<Other
 /// head) on each of that blaze's commits, so it stays younger than the period while that blaze
 /// runs; and one removed too early costs that blaze a rebuild of its own records, never a
 /// wrong answer.
-fn used_ns(cx: &Cx, blaze: &Dir<ReadWrite>, at: &Path) -> Result<u64, CliError> {
-    let folder = blaze.stat(cx, at).map_err(look)?.map_or(0, |it| it.stamp.modified_ns);
-    let head = blaze.stat(cx, &at.join(&Path::new("head")?)).map_err(look)?.map_or(0, |it| it.stamp.modified_ns);
+fn used_ns(
+    cx: &Cx,
+    blaze: &Dir<ReadWrite>,
+    at: &Path,
+    folder_look: Option<bstd::fs::Look>,
+    inside: Option<&bstd::fs::Entries>,
+) -> Result<u64, CliError> {
+    let folder = look_modified_ns(cx, blaze, folder_look, at)?;
+    let head = match inside {
+        Some(entries) => match entries.find("head") {
+            Some(idx) => look_modified_ns(cx, blaze, Some(entries.look(idx)), &at.join(&Path::new("head")?))?,
+            None => 0,
+        },
+        None => blaze.stat(cx, &at.join(&Path::new("head")?)).map_err(look)?.map_or(0, |it| it.stamp.modified_ns),
+    };
     Ok(folder.max(head))
 }
 
@@ -209,6 +248,13 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
     let tag = root()?.join(&Path::new(CACHEDIR_TAG)?);
     if blaze.stat(cx, &tag).map_err(look)?.is_none() {
         blaze.publish(cx, &tag, Content::bytes(CACHEDIR_SIGNATURE), Durable::No).map_err(look)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let no_index = root()?.join(&Path::new(SPOTLIGHT_NO_INDEX)?);
+        if blaze.stat(cx, &no_index).map_err(look)?.is_none() {
+            blaze.publish(cx, &no_index, Content::bytes(b""), Durable::No).map_err(look)?;
+        }
     }
     let found = list(cx, blaze, &root()?)?;
     if found.len() > 0 {

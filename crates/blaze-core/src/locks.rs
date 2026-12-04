@@ -71,7 +71,7 @@ impl Locks {
             let open = || {
                 OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
             };
-            fs::making_parent(path, open)
+            fs::making_parent_unsynced(path, open)
         });
         // alloc: an error path.
         let named = |error: io::Error| io::Error::new(error.kind(), format!("{file}: {error}"));

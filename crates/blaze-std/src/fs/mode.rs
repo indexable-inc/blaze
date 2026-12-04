@@ -16,7 +16,7 @@
 use blaze_core::{Done, Effect};
 use blaze_text::{Put, Show, Writes as _};
 
-use super::{Dir, Durable, FsError, FsOp, Look, ReadWrite, Rights, Unsynced, call, flush_wait, started, unexpected};
+use super::{Dir, Durable, FsError, FsOp, Look, ReadWrite, Rights, Unsynced, barrier_wait, call, flush_wait, started, unexpected};
 use crate::{cx::Cx, path::Path};
 
 /// Permission bits (`0o777`), with the set-user-id, set-group-id and sticky bits (`0o7000`):
@@ -109,11 +109,17 @@ impl<P: Rights> Dir<P> {
 
 impl Dir<ReadWrite> {
     /// `path`'s permission bits set to `mode`, as durably as `durable` says
-    /// ([`Dir::set_mode_unsynced`] or [`Dir::set_mode_synced`], chosen at run time).
+    /// ([`Dir::set_mode_unsynced`], ordering barrier, or [`Dir::set_mode_synced`], chosen at
+    /// run time).
     pub fn set_mode(&self, cx: &Cx, path: &Path, mode: FileMode, durable: Durable) -> Result<(), FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.set_mode_unsynced(cx, path, mode, unsynced),
-            None => self.set_mode_synced(cx, path, mode),
+        match durable {
+            Durable::No => self.set_mode_unsynced(cx, path, mode, Unsynced::No),
+            Durable::Started => self.set_mode_unsynced(cx, path, mode, Unsynced::Started),
+            Durable::Barrier => {
+                self.set_mode_unsynced(cx, path, mode, Unsynced::No)?;
+                barrier_wait(&self.io, cx, FsOp::SetMode, &self.beneath(path))
+            }
+            Durable::Yes => self.set_mode_synced(cx, path, mode),
         }
     }
 

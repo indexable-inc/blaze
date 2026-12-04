@@ -817,6 +817,8 @@ impl From<PlaceError> for CliError {
 pub struct Home {
     dir: Dir<ReadWrite>,
     bg_gc: crate::gc::BgGc,
+    #[cfg(target_os = "macos")]
+    host_store_root: Option<std::path::PathBuf>,
 }
 
 impl Home {
@@ -825,7 +827,12 @@ impl Home {
     pub fn of(cx: &Cx, fs: &Fs, home: Option<&str>) -> Result<Home, CliError> {
         let Some(home) = home else { return Err(CliError::Store(StoreFailure::NoHome)) };
         match fs.private_home(cx, home, &Path::new(HOME_FOLDER)?) {
-            Ok(dir) => Ok(Home { dir, bg_gc: crate::gc::BgGc::None }),
+            Ok(dir) => Ok(Home {
+                dir,
+                bg_gc: crate::gc::BgGc::None,
+                #[cfg(target_os = "macos")]
+                host_store_root: (!cx.is_simulated()).then(|| std::path::Path::new(home).join(blaze_paths::home::STORE)),
+            }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
     }
@@ -840,12 +847,29 @@ impl Home {
         env_secret::load_or_create(cx, &self.dir, rng, frame).map_err(|err| CliError::Store(StoreFailure::EnvSecret(err)))
     }
 
+    fn host_store_root(&self) -> Option<&std::path::Path> {
+        #[cfg(target_os = "macos")]
+        {
+            self.host_store_root.as_deref()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     /// The command's store, opened lazily on the world's driver lent to [`plain_place::STORE_DIR`]
     /// (one driver a process, drive.md): nothing is mapped until a get probes.
     pub fn open_store(&self, settings: &Settings, facts: Facts, alloc: StoreAlloc) -> Result<Lent<bstd::io::LentDriver, StoreAlloc>, CliError> {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
         let dir = driver.dir().share();
-        let lent = plain_place::open(driver, plain_place::config(dir, settings, facts, alloc), alloc)?;
+        let lent = plain_place::open_par_at(
+            driver,
+            self.host_store_root(),
+            plain_place::config(dir, settings, facts, alloc),
+            alloc,
+            &blaze_cas::plain::Serial,
+        )?;
         lent.set_commit_durability(default_local_durability(settings));
         Ok(lent)
     }
@@ -855,7 +879,13 @@ impl Home {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
         let dir = driver.dir().share();
         let par = CxPar::new(cx);
-        let lent = plain_place::open_par(driver, plain_place::config(dir, settings, facts, alloc), alloc, &par)?;
+        let lent = plain_place::open_par_at(
+            driver,
+            self.host_store_root(),
+            plain_place::config(dir, settings, facts, alloc),
+            alloc,
+            &par,
+        )?;
         lent.set_commit_durability(default_local_durability(settings));
         Ok(lent)
     }
@@ -867,7 +897,7 @@ impl Home {
         let dir = driver.dir().share();
         let mut cfg = plain_place::config(dir, settings, facts, alloc);
         cfg.liveness = liveness;
-        let lent = plain_place::open(driver, cfg, alloc)?;
+        let lent = plain_place::open_par_at(driver, self.host_store_root(), cfg, alloc, &blaze_cas::plain::Serial)?;
         lent.set_commit_durability(default_local_durability(settings));
         Ok(lent)
     }

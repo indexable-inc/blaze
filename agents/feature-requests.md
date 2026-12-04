@@ -444,7 +444,6 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ### 2026-12-03 — `blaze check` / `blaze test` `--features` CLI flag for non-default Cargo features
 
 - **`--features` / `--all-features` / `--no-default-features` on `blaze check`/`test`/`build` (`ergonomics/cli`)**: `crates/blaze-cli/src/graph.rs:317` currently constructs `Ask` with `features: Vec::new_in(..)`, `all_features: false`, `no_default_features: false`, and `blaze test --help` / `blaze check --help` do not yet accept `--features <LIST>`. Testing an opt-in non-default feature (such as `blaze-std`'s `std-bridge`) currently requires a separate consumer crate whose `Cargo.toml` enables the feature. Request: wire `--features` / `-F`, `--all-features`, and `--no-default-features` through `blaze-cli` into `Ask`.
-
 ### 2026-12-03 — `blaze journal-helper` inherits parent stdout/stderr pipe FDs on spawn
 
 - **Area**: `crates/blaze-cli/src/journal_helper.rs`, `tools/blaze-mcp/src/main.rs`
@@ -458,3 +457,8 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind**: `language` / `tooling`
 - **Friction / Bug**: Dropping a generic struct field `Option<Struct<A>>` containing `Vec<T, A>` where `A = &'f Frame` (such as `ReachCache<&Frame>` and `Snapshot` test vectors in `crates/blaze-cas`) fails JIT compilation with `core::ptr::drop_glue [blaze_own::vec::Vec<..., &()>]: selecting an impl: no impl of trait ... holds at these arguments` because `&Frame` is erased to `&()` when constructing the drop glue substs.
 - **Request**: Preserve the concrete pointee type (instead of erasing to `&()`) when monomorphizing `core::ptr::drop_glue` for reference-typed generic parameters that carry trait bounds (`A: Allocator`).
+
+### 2026-12-03 — `diagnostics` arena OOM on `apps/` & orphaned `Signature` after `SIGTERM`
+
+- **1 GiB `diagnostics` arena OOM on large `apps/` check (`memory/engine_bodies`)**: Running `blaze test --manifest-path apps/Cargo.toml -p blaze-sqlite --lib` panicked with `blaze_own: the allocator refused 640 bytes ... diagnostics (made at src/engine_bodies.rs:10214:27) is full: 1073741596 of its 1073741824 bytes used` during `lower_effect_ir`/`view_infer`. Request: bound or reset per-body scratch frames inside `engine_bodies` so `diagnostics` only holds emitted diagnostics rather than transient lowering tokens/slots.
+- **Interrupted `SIGTERM` mid-stage leaves orphaned `Signature` row in stored answer (`store/durability`)**: When a cold `blaze test crates/blaze-cas` was terminated by `timeout` (`SIGTERM`) mid-Bodies, a subsequent run failed with `the answer has a row for Signature(2c76065407e3) whose record the store does not hold (run_ids.rs, engine_start.rs body_ids)`. Request: ensure partial/aborted runs never commit an answer pointing to uncommitted `Signature` records (or verify root completeness before flipping the stored answer pointer).

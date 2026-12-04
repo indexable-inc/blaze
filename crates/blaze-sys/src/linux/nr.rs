@@ -48,6 +48,7 @@
 //! replaces libc::SYS_pread64: nr::PREAD64; replaces libc::syscall(libc::SYS_pread64) by linux::pread
 //! replaces libc::SYS_pwrite64: nr::PWRITE64; replaces libc::syscall(libc::SYS_pwrite64) by linux::pwrite
 //! replaces libc::SYS_preadv: nr::PREADV; replaces libc::syscall(libc::SYS_preadv) by linux::fdctl::preadv
+//! replaces libc::SYS_pwritev: nr::PWRITEV; replaces libc::syscall(libc::SYS_pwritev) by linux::fdctl::pwritev
 //! replaces libc::SYS_fsync: nr::FSYNC; replaces libc::syscall(libc::SYS_fsync) by linux::fsync
 //! replaces libc::SYS_fdatasync: nr::FDATASYNC; replaces libc::syscall(libc::SYS_fdatasync) by linux::fdatasync
 //! replaces libc::SYS_sync_file_range: nr::SYNC_FILE_RANGE; replaces libc::syscall(libc::SYS_sync_file_range) by linux::sync_file_range
@@ -261,6 +262,7 @@ numbers! {
     DUP                 = 32,     23;
     DUP3                = 292,    24;
     PREADV              = 295,    69;
+    PWRITEV             = 296,    70;
     FALLOCATE           = 285,    47;
     MEMFD_CREATE        = 319,    279;
     MINCORE             = 27,     232;

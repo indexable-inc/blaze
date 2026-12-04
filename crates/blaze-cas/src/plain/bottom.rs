@@ -1433,7 +1433,12 @@ fn tag_of(effect: &Effect) -> Tag {
         | Effect::Unwatch { tag, .. }
         | Effect::Stamp { tag, .. }
         | Effect::Entries { tag, .. }
-        | Effect::MapWrite { tag, .. } => *tag,
+        | Effect::MapWrite { tag, .. }
+        | Effect::Allocate { tag, .. }
+        | Effect::Discard { tag, .. }
+        | Effect::ReadAdvise { tag, .. }
+        | Effect::Swap { tag, .. }
+        | Effect::WriteMany { tag, .. } => *tag,
         // The store asks none of the rest; one asked anyway is answered under no tag it owns,
         // and its run stops on the stray completion (the store's `owns`).
         _ => Tag(OWN),
@@ -1462,6 +1467,11 @@ fn kind_of(effect: &Effect) -> &'static str {
         Effect::Stamp { .. } => "Stamp",
         Effect::Entries { .. } => "Entries",
         Effect::MapWrite { .. } => "MapWrite",
+        Effect::Allocate { .. } => "Allocate",
+        Effect::Discard { .. } => "Discard",
+        Effect::ReadAdvise { .. } => "ReadAdvise",
+        Effect::Swap { .. } => "Swap",
+        Effect::WriteMany { .. } => "WriteMany",
         _ => "another",
     }
 }

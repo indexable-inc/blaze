@@ -214,19 +214,31 @@ pub(crate) fn listed(dir: &Path, parent: &DirName, out: &mut Vec<(FileName, Meta
 /// and device: one `getattrlistbulk` per [`BUFFER`] of entries.
 fn each(
     dir: &Path,
+    put: impl FnMut(&std::ffi::OsStr, Stamp, Option<u64>) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::fd::AsFd as _;
+    let fd = super::open_dir(dir)?;
+    each_fd(fd.as_fd(), dir, put)
+}
+
+/// Each entry of the already-opened directory descriptor `fd`, in the order the system packs
+/// them, handed to `put` with its stamp and device: one `getattrlistbulk` per [`BUFFER`] of
+/// entries, reusing the thread-local 64 KiB `BULK_BUF`. Skips `.` and `..`.
+pub(crate) fn each_fd(
+    fd: std::os::fd::BorrowedFd<'_>,
+    label: &Path,
     mut put: impl FnMut(&std::ffi::OsStr, Stamp, Option<u64>) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::os::{fd::AsFd as _, unix::ffi::OsStrExt as _};
+    use std::os::unix::ffi::OsStrExt as _;
     // alloc: an error path.
     let failed =
-        |why: &str| io::Error::other(format!("{}: getattrlistbulk: {why}", dir.display()));
-    let fd = super::open_dir(dir)?;
+        |why: &str| io::Error::other(format!("{}: getattrlistbulk: {why}", label.display()));
     let mut guard = BulkBufGuard::take();
     let buffer = &mut guard.0[..BUFFER];
     loop {
-        let count = crate::raw::attrs_bulk(fd.as_fd(), COMMON, buffer).map_err(|error| {
+        let count = crate::raw::attrs_bulk(fd, COMMON, buffer).map_err(|error| {
             // alloc: an error path.
-            io::Error::new(error.kind(), format!("{}: getattrlistbulk: {error}", dir.display()))
+            io::Error::new(error.kind(), format!("{}: getattrlistbulk: {error}", label.display()))
         })?;
         // No entry is left.
         if count == 0 {
@@ -245,6 +257,9 @@ fn each(
             let Some((leaf, stamp, dev)) = entry(one) else {
                 return Err(failed("an entry with no name, or cut short of its attributes"));
             };
+            if leaf == b"." || leaf == b".." {
+                continue;
+            }
             let leaf = std::ffi::OsStr::from_bytes(leaf);
             let stamp = stamp.map_err(|lacks| {
                 // alloc: an error path.

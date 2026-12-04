@@ -2357,3 +2357,129 @@ fn a_host_effect_that_fails_names_what_it_is_about() {
         other => panic!("a second bind at {local} ended {other:?}"),
     }
 }
+
+/// Runs `Effect::Allocate`, `Effect::WriteMany`, `Effect::Discard`, `Effect::ReadAdvise`, and
+/// `Effect::Swap` through `driver`, verifying identical semantics across `Sim` and native drivers.
+fn run_storage_primitives(driver: &mut impl Driver) {
+    let mut run_one = |effect: Effect| -> Done {
+        let mut seen = Vec::new();
+        run_until_idle(&mut *driver, &mut vec![effect], |it, _| seen.push(it.done))
+            .expect("storage primitive ends");
+        let [done] = &seen[..] else { panic!("expected 1 completion, got {seen:?}") };
+        done.clone()
+    };
+
+    let data = name("storage/data.bin");
+    // 1. Allocate: creates file & parent dirs, extends to 64 KiB of zeros.
+    assert_eq!(run_one(Effect::Allocate { file: data.clone(), len: 64 << 10, tag: Tag(1) }), Done::Allocated);
+    assert_eq!(
+        match run_one(Effect::Stat { file: data.clone(), tag: Tag(2) }) {
+            Done::Stat(Some(meta)) => meta.len,
+            other => panic!("stat after allocate: {other:?}"),
+        },
+        64 << 10
+    );
+    // Allocating a smaller length does not shrink the file.
+    assert_eq!(run_one(Effect::Allocate { file: data.clone(), len: 4 << 10, tag: Tag(3) }), Done::Allocated);
+    assert_eq!(
+        match run_one(Effect::Stat { file: data.clone(), tag: Tag(4) }) {
+            Done::Stat(Some(meta)) => meta.len,
+            other => panic!("stat after smaller allocate: {other:?}"),
+        },
+        64 << 10
+    );
+
+    // 2. WriteMany: gather-write scattered chunks (including an empty chunk) at offset 0 and 16 KiB.
+    let head_a = vec![0xAAu8; 4096];
+    let head_b = vec![0xBBu8; 4096];
+    let body = vec![0xCCu8; 16 << 10];
+    assert_eq!(
+        run_one(Effect::WriteMany {
+            file: data.clone(),
+            at: 0,
+            chunks: vec![head_a.clone(), Vec::new(), head_b.clone()],
+            tag: Tag(5),
+        }),
+        Done::WrittenMany { bytes: 8192 }
+    );
+    assert_eq!(
+        run_one(Effect::WriteMany {
+            file: data.clone(),
+            at: 16 << 10,
+            chunks: vec![body.clone()],
+            tag: Tag(6),
+        }),
+        Done::WrittenMany { bytes: 16 << 10 }
+    );
+    let read_head = run_one(Effect::Read { file: data.clone(), at: 0, len: 8192, tag: Tag(7) });
+    let mut want_head = head_a.clone();
+    want_head.extend_from_slice(&head_b);
+    assert_eq!(read_head, Done::Read(want_head));
+
+    // 3. Discard: punch a 16 KiB hole at [16 KiB..32 KiB], verifying length unchanged and bytes zeroed.
+    assert_eq!(
+        run_one(Effect::Discard { file: data.clone(), offset: 16 << 10, len: 16 << 10, tag: Tag(8) }),
+        Done::Discarded
+    );
+    assert_eq!(
+        match run_one(Effect::Stat { file: data.clone(), tag: Tag(9) }) {
+            Done::Stat(Some(meta)) => meta.len,
+            other => panic!("stat after discard: {other:?}"),
+        },
+        64 << 10
+    );
+    assert_eq!(
+        run_one(Effect::Read { file: data.clone(), at: 16 << 10, len: 16 << 10, tag: Tag(10) }),
+        Done::Read(vec![0u8; 16 << 10])
+    );
+    // Bytes outside the punched hole remain intact.
+    assert_eq!(
+        run_one(Effect::Read { file: data.clone(), at: 0, len: 4096, tag: Tag(11) }),
+        Done::Read(head_a)
+    );
+
+    // 4. ReadAdvise: succeeds on existing file, fails on missing file.
+    assert_eq!(
+        run_one(Effect::ReadAdvise { file: data.clone(), offset: 0, len: 16 << 10, tag: Tag(12) }),
+        Done::Advised
+    );
+    assert!(matches!(
+        run_one(Effect::ReadAdvise { file: name("storage/missing"), offset: 0, len: 4096, tag: Tag(13) }),
+        Done::Failed(_)
+    ));
+
+    // 5. Swap: atomically exchanges two existing files; fails if either is missing.
+    let a = name("storage/swap_a");
+    let b = name("storage/swap_b");
+    assert_eq!(run_one(Effect::WriteUnsynced { file: a.clone(), bytes: b"alpha".to_vec(), tag: Tag(14) }), Done::Written);
+    assert_eq!(run_one(Effect::WriteUnsynced { file: b.clone(), bytes: b"beta".to_vec(), tag: Tag(15) }), Done::Written);
+    assert_eq!(run_one(Effect::Swap { a: a.clone(), b: b.clone(), tag: Tag(16) }), Done::Swapped);
+    assert_eq!(run_one(Effect::ReadAll { file: a.clone(), tag: Tag(17) }), Done::Read(b"beta".to_vec()));
+    assert_eq!(run_one(Effect::ReadAll { file: b.clone(), tag: Tag(18) }), Done::Read(b"alpha".to_vec()));
+    assert!(matches!(
+        run_one(Effect::Swap { a, b: name("storage/missing"), tag: Tag(19) }),
+        Done::Failed(_)
+    ));
+}
+
+#[test]
+fn storage_primitives_work_on_sim_and_native_drivers() {
+    run_storage_primitives(&mut Sim::new(42, Faults::default()));
+    #[cfg(target_os = "macos")]
+    {
+        let root = dir("storage-kqueue");
+        let mut kq = crate::kqueue::Kqueue::new(root.path(), 2).unwrap();
+        run_storage_primitives(&mut kq);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let root = dir("storage-threads");
+        run_storage_primitives(&mut Threads::new(root.path(), 2));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let root = dir("storage-uring");
+        let mut ring = crate::uring::Uring::new(root.path()).unwrap();
+        run_storage_primitives(&mut ring);
+    }
+}

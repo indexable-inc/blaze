@@ -702,7 +702,8 @@ fn for_each_entry(
 /// Kernel-confined directory listing: opens `rel` strictly beneath `root_dir` without following
 /// any symbolic link (`openat2(O_DIRECTORY | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux,
 /// component `openat(O_DIRECTORY | O_NOFOLLOW)` on Unix) and reads entries straight from that
-/// descriptor (`getdents64` on Linux, `fdopendir` + `readdir` on macOS) + `fstatat(AT_SYMLINK_NOFOLLOW)` (zero TOCTOU).
+/// descriptor (`getattrlistbulk` on macOS, `getdents64` + `fstatat(AT_SYMLINK_NOFOLLOW)` on Linux)
+/// with zero TOCTOU.
 #[cfg(unix)]
 pub(crate) fn entries_confined(
     root_dir: &RootDir,
@@ -714,15 +715,31 @@ pub(crate) fn entries_confined(
     const CONFINED_LISTING_MOST: usize = 65_536;
     let mut found = crate::ListingBuilder::new(name.share());
     let mut seen: usize = 0;
-    for_each_entry(dir_fd, |borrowed, cname| {
-        if seen >= CONFINED_LISTING_MOST {
-            return Err(io::Error::other("confined directory listing exceeds entry limit"));
-        }
-        seen += 1;
-        let stamp = super::stamp_at(borrowed, cname);
-        found.push(cname.to_bytes(), stamp)?;
-        Ok(())
-    })?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        super::bulk::each_fd(dir_fd.as_fd(), Path::new(rel.as_str()), |leaf, stamp, _| {
+            if seen >= CONFINED_LISTING_MOST {
+                return Err(io::Error::other("confined directory listing exceeds entry limit"));
+            }
+            seen += 1;
+            found.push(leaf.as_bytes(), stamp)?;
+            Ok(())
+        })?;
+        // `dir_fd` drops cleanly here.
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for_each_entry(dir_fd, |borrowed, cname| {
+            if seen >= CONFINED_LISTING_MOST {
+                return Err(io::Error::other("confined directory listing exceeds entry limit"));
+            }
+            seen += 1;
+            let stamp = super::stamp_at(borrowed, cname);
+            found.push(cname.to_bytes(), stamp)?;
+            Ok(())
+        })?;
+    }
     Ok(found.finish()?)
 }
 
@@ -868,5 +885,63 @@ mod tests {
         let said = error.to_string();
         assert!(said.contains("dir/missing"), "{said}");
         assert!(said.contains(route.name()), "{said}");
+    }
+
+    /// `entries_confined` (using `getattrlistbulk` on macOS, `getdents64` + `fstatat` on Linux)
+    /// matches `lstat` field-for-field across regular files, subdirectories, and symlinks,
+    /// skips `.` and `..`, and returns entries sorted by name.
+    #[test]
+    fn entries_confined_matches_lstat_for_files_dirs_and_symlinks() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use crate::{DirName, Stamp};
+
+        let root = crate::temp::TempDir::for_test("blaze-beneath-entries-");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("alpha.txt"), b"hello world").unwrap();
+        std::fs::write(sub.join("empty"), b"").unwrap();
+        std::fs::write(sub.join("exec.sh"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(sub.join("exec.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(sub.join("nested")).unwrap();
+        std::fs::write(sub.join("nested/inner"), b"x").unwrap();
+        std::os::unix::fs::symlink("alpha.txt", sub.join("link")).unwrap();
+        std::os::unix::fs::symlink("does-not-exist", sub.join("dangling")).unwrap();
+
+        let root_dir = super::RootDir::open(root.path());
+        let rel = FileName::new("sub").unwrap();
+        let dir_name = DirName::Named(rel.clone());
+        let listing = super::entries_confined(&root_dir, root.path(), &rel, &dir_name).unwrap();
+
+        let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
+        let mut expected: Vec<(FileName, Stamp)> = std::fs::read_dir(&sub)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let meta = std::fs::symlink_metadata(e.path()).unwrap();
+                let file = FileName::new(&format!("sub/{}", e.file_name().to_str().unwrap())).unwrap();
+                let stamp = Stamp {
+                    ino: meta.ino(),
+                    size: meta.size(),
+                    mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
+                    ctime_ns: ns(meta.ctime(), meta.ctime_nsec()),
+                    dev: meta.dev(),
+                    mode: meta.mode(),
+                };
+                (file, stamp)
+            })
+            .collect();
+        expected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(listing.len(), expected.len());
+        for (i, (want_file, want_stamp)) in expected.iter().enumerate() {
+            assert_eq!(listing.file(i), *want_file);
+            assert_eq!(listing.stamp(i), *want_stamp, "stamp mismatch for {want_file}");
+        }
+        assert!(listing.find(".").is_none());
+        assert!(listing.find("..").is_none());
+        assert!(listing.stamp(listing.find("alpha.txt").unwrap()).is_file());
+        assert!(listing.stamp(listing.find("nested").unwrap()).is_dir());
+        assert!(listing.stamp(listing.find("link").unwrap()).is_link());
+        assert!(listing.stamp(listing.find("dangling").unwrap()).is_link());
     }
 }

@@ -1,6 +1,6 @@
 //! [`OverFile`]: a file standing in for a block device (D182), through bstd's file calls and so
 //! the file effects every driver completes (`Effect::Read`, `Effect::WriteAt`, `Effect::Sync`,
-//! `Effect::Truncate`) on its one name.
+//! `Effect::Barrier`, `Effect::Allocate`, `Effect::Discard`) on its one name.
 //!
 //! # Its facts, and what a file system can say
 //!
@@ -26,13 +26,12 @@
 //!
 //! # Preallocation
 //!
-//! The file is made to its size by `Effect::Truncate` and synced, so its length (and on APFS
-//! and ext4 its extent map, sparse) is durable before any block is written. That is not
-//! preallocation: a first write into a hole allocates, which is a metadata change the next
-//! flush also waits for. Preallocation is `fallocate(fd, 0, 0, len)` on Linux and
-//! `fcntl(F_PREALLOCATE, F_ALLOCATEALL)` then `ftruncate` on macOS (blaze-sys
-//! `linux::fallocate`, `macos_block::preallocate`, written), which need an `Effect::Allocate`
-//! bstd does not have (the D182 list): until then a correct, slower first write.
+//! The file is preallocated to its size by [`File::preallocate`] (`Effect::Allocate`:
+//! `fallocate(fd, 0, 0, len)` on Linux, `fcntl(F_PREALLOCATE, F_ALLOCATEALL | F_ALLOCATEPERSIST)`
+//! then `ftruncate` on macOS) and synced, so its contiguous extents and length are durable before
+//! any block is written. [`OverFile::discard`] punches holes via [`File::punch_hole`]
+//! (`Effect::Discard`: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
+//! `fcntl(F_PUNCHHOLE)` on macOS).
 
 use blaze_core::FileName;
 
@@ -70,13 +69,15 @@ fn facts(size: Blocks) -> Result<DeviceFacts, BlockKind> {
 }
 
 impl OverFile {
-    /// A new device of `size` blocks at `path` beneath `dir`, all zeros: the file made, cut to
-    /// its length and synced, and its name synced, so it survives a crash whole before this
-    /// returns. A file there is cut to nothing first.
+    /// A new device of `size` blocks at `path` beneath `dir`, all zeros: the file made,
+    /// preallocated to its length via [`File::preallocate`] (`Effect::Allocate`), flushed, and
+    /// its name synced, so it survives a crash whole before this returns. A file there is cut
+    /// to nothing first.
     pub fn create(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, size: Blocks) -> Result<OverFile, BlockError> {
         let file = dir.create(cx, path).map_err(|error| BlockError::of_fs(BlockOp::Open, error))?;
         let made = facts(size).and_then(|facts| {
-            file.set_len_synced(cx, facts.bytes()).map_err(BlockKind::Fs)?;
+            file.preallocate(cx, facts.bytes()).map_err(BlockKind::Fs)?;
+            file.flush(cx).map_err(BlockKind::Fs)?;
             dir.sync_names(cx).map_err(BlockKind::Fs)?;
             Ok(facts)
         });
@@ -155,11 +156,10 @@ impl Device for OverFile {
         self.file.flush(cx).map_err(BlockKind::Fs)
     }
 
-    fn discard(&mut self, _cx: &Cx, _at: Lba, _len: Blocks) -> Result<(), BlockKind> {
-        // Never zeros written in its place (rule no-fallback): a hole punched is the
-        // operation, and bstd has no effect for it.
-        Err(BlockKind::Unbuilt {
-            needs: "Effect::Discard: fallocate(PUNCH_HOLE | KEEP_SIZE) on Linux, fcntl(F_PUNCHHOLE) on macOS",
-        })
+    fn discard(&mut self, cx: &Cx, at: Lba, len: Blocks) -> Result<(), BlockKind> {
+        // Checked by `Block::within`: the range is on the device, whose bytes fit a `u64`.
+        let offset = at.0 * LOGICAL.bytes();
+        let bytes = len.0 * LOGICAL.bytes();
+        self.file.punch_hole(cx, offset, bytes).map_err(BlockKind::Fs)
     }
 }

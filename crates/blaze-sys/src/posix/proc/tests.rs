@@ -58,10 +58,17 @@ fn the_layouts_are_libcs() {
         same_shape!(attrlist, libc::attrlist);
         same_offsets!(attrlist, libc::attrlist, bitmapcount, reserved, commonattr, volattr, dirattr, fileattr, forkattr);
         same_shape!(fstore_t, libc::fstore_t);
-        same_offsets!(fstore_t, libc::fstore_t, fst_flags, fst_posmode, fst_offset, fst_length, fst_bytesalloc);
-        // libc's `radvisory` is unpacked (16 bytes); the header packs it to 4 (12 bytes), and
+        assert_eq!(offset_of!(fstore_t, flags), offset_of!(libc::fstore_t, fst_flags));
+        assert_eq!(offset_of!(fstore_t, posmode), offset_of!(libc::fstore_t, fst_posmode));
+        assert_eq!(offset_of!(fstore_t, offset), offset_of!(libc::fstore_t, fst_offset));
+        assert_eq!(offset_of!(fstore_t, length), offset_of!(libc::fstore_t, fst_length));
+        assert_eq!(offset_of!(fstore_t, bytes_alloc), offset_of!(libc::fstore_t, fst_bytesalloc));
+        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes), and
         // the kernel reads the two fields at these offsets either way.
-        same_offsets!(radvisory, libc::radvisory, ra_offset, ra_count);
+        assert_eq!(size_of::<radvisory>(), 12);
+        assert_eq!(align_of::<radvisory>(), 4);
+        assert_eq!(offset_of!(radvisory, offset), offset_of!(libc::radvisory, ra_offset));
+        assert_eq!(offset_of!(radvisory, count), offset_of!(libc::radvisory, ra_count));
         assert_eq!(size_of::<posix_spawnattr_t>(), size_of::<libc::posix_spawnattr_t>());
         assert_eq!(size_of::<posix_spawn_file_actions_t>(), size_of::<libc::posix_spawn_file_actions_t>());
     }
@@ -100,6 +107,7 @@ fn the_constants_are_libcs() {
         UnmountFlags::FORCE.bits() => libc::MNT_FORCE, UnmountFlags::DETACH.bits() => libc::MNT_DETACH,
         UnmountFlags::EXPIRE.bits() => libc::MNT_EXPIRE, UnmountFlags::NO_FOLLOW.bits() => libc::UMOUNT_NOFOLLOW,
         XattrFlags::CREATE.bits() => libc::XATTR_CREATE, XattrFlags::REPLACE.bits() => libc::XATTR_REPLACE,
+        RenameFlags::EXCL.bits() => libc::RENAME_NOREPLACE, RenameFlags::SWAP.bits() => libc::RENAME_EXCHANGE,
         AT_NULL => libc::AT_NULL,
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -136,6 +144,7 @@ fn the_constants_are_libcs() {
         QOS_CLASS_BACKGROUND => libc::qos_class_t::QOS_CLASS_BACKGROUND,
         QOS_CLASS_UNSPECIFIED => libc::qos_class_t::QOS_CLASS_UNSPECIFIED,
         XATTR_CREATE => libc::XATTR_CREATE, XATTR_REPLACE => libc::XATTR_REPLACE,
+        RenameFlags::SWAP.bits() => libc::RENAME_SWAP, RenameFlags::EXCL.bits() => libc::RENAME_EXCL,
     }
 }
 

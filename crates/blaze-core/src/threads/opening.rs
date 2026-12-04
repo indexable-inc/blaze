@@ -99,7 +99,11 @@ fn covered(effect: &Effect) -> bool {
             | Effect::Read { .. }
             | Effect::WriteAt { .. }
             | Effect::WriteFrom { .. }
+            | Effect::WriteMany { .. }
             | Effect::Truncate { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. }
             | Effect::Barrier { .. }
             | Effect::Sync { .. }
     )
@@ -139,10 +143,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         }
         Effect::Read { file, at, len, .. } => {
             let opened = kept.file(root, &file, Cache::Kept)?;
-            // alloc: the read's payload, as crate::fs::read's.
-            let mut bytes = vec![0; len];
-            let read = crate::fs::read_into(&opened, &mut bytes, at, Cache::Kept).map_err(|error| named(&file, &error))?;
-            bytes.truncate(read);
+            let bytes = crate::fs::read_file_at(&opened, at, len).map_err(|error| named(&file, &error))?;
             Ok(Done::Read(bytes))
         }
         Effect::WriteAt { file, at, bytes, .. } => {
@@ -159,6 +160,11 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
             span.with(|bytes| crate::fs::write_from(&opened, bytes, at)).map_err(|error| named(&file, &error))?;
             Ok(Done::Written)
         }
+        Effect::WriteMany { file, at, chunks, .. } => {
+            let opened = kept.writable(root, &file, Cache::Kept)?;
+            let bytes = crate::fs::write_many_fd(&opened, at, &chunks).map_err(|error| named(&file, &error))?;
+            Ok(Done::WrittenMany { bytes })
+        }
         Effect::Truncate { file, len, tag } => match kept.writable(root, &file, Cache::Kept) {
             // Cut in place: no kept descriptor of the name is let go (the module doc).
             Ok(opened) => {
@@ -171,6 +177,27 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
             }
             Err(error) => Err(error),
         },
+        Effect::Allocate { file, len, tag } => match kept.writable(root, &file, Cache::Kept) {
+            Ok(opened) => {
+                crate::fs::allocate_fd(&opened, len).map_err(|error| named(&file, &error))?;
+                Ok(Done::Allocated)
+            }
+            // Missing: made by its name (the module's rule).
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                by_name(root, kept, count, Effect::Allocate { file, len, tag })
+            }
+            Err(error) => Err(error),
+        },
+        Effect::Discard { file, offset, len, .. } => {
+            let opened = kept.writable(root, &file, Cache::Kept)?;
+            crate::fs::discard_fd(&opened, offset, len).map_err(|error| named(&file, &error))?;
+            Ok(Done::Discarded)
+        }
+        Effect::ReadAdvise { file, offset, len, .. } => {
+            let opened = kept.file(root, &file, Cache::Kept)?;
+            crate::fs::read_advise_fd(&opened, offset, len).map_err(|error| named(&file, &error))?;
+            Ok(Done::Advised)
+        }
         Effect::Barrier { file, tag } => match kept.file(root, &file, Cache::Kept) {
             Ok(opened) => {
                 sys_io::barrier_fsync(Fd::new(opened.as_raw_fd()))

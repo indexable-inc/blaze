@@ -41,7 +41,7 @@ const DIR: &str = "data";
 /// One directly in [`DIR`], one in a directory beneath it.
 const PATHS: [&str; 2] = ["top", "d/deep"];
 
-const DURABLE: [Durable; 3] = [Durable::No, Durable::Started, Durable::Yes];
+const DURABLE: [Durable; 4] = [Durable::No, Durable::Started, Durable::Barrier, Durable::Yes];
 
 #[derive(Clone, Copy, Debug)]
 enum Call {
@@ -119,6 +119,7 @@ fn name(raw: &str) -> FileName {
 fn keeps_contract(call: Call, durable: Durable, asked: &[Effect], from: Option<&FileName>, to: &FileName) -> Result<(), String> {
     let got: Vec<Syncs> = asked.iter().filter_map(syncs).collect();
     let renames_unsynced = asked.iter().any(|it| matches!(it, Effect::RenameUnsynced { to: onto, .. } if onto == to));
+    let wrote_unsynced = asked.iter().any(|it| matches!(it, Effect::WriteUnsynced { file, .. } if file == to));
     let renames = matches!(call, Call::Publish { .. } | Call::Rename { .. });
     let fail = |why: &str| Err(format!("{call:?}: {why}: it asked {got:?} of {} effects", asked.len()));
     match durable {
@@ -126,8 +127,18 @@ fn keeps_contract(call: Call, durable: Durable, asked: &[Effect], from: Option<&
             if !got.is_empty() {
                 return fail("told No, it asked a sync");
             }
-            if renames && !renames_unsynced {
-                return fail("told No, its rename was not `RenameUnsynced`");
+            match call {
+                Call::Publish { .. } => {
+                    if asked.len() != 1 || !wrote_unsynced {
+                        return fail("told No, bytes publish was not a single `WriteUnsynced`");
+                    }
+                }
+                Call::Rename { .. } => {
+                    if !renames_unsynced {
+                        return fail("told No, its rename was not `RenameUnsynced`");
+                    }
+                }
+                Call::Remove { .. } => {}
             }
         }
         Durable::Started => {
@@ -140,8 +151,33 @@ fn keeps_contract(call: Call, durable: Durable, asked: &[Effect], from: Option<&
             if got != wanted {
                 return fail(&format!("told Started, it did not begin exactly {wanted:?}"));
             }
+            match call {
+                Call::Publish { .. } => {
+                    if !wrote_unsynced {
+                        return fail("told Started, bytes publish did not use `WriteUnsynced`");
+                    }
+                }
+                Call::Rename { .. } => {
+                    if !renames_unsynced {
+                        return fail("told Started, its rename was not `RenameUnsynced`");
+                    }
+                }
+                Call::Remove { .. } => {}
+            }
+        }
+        Durable::Barrier => {
+            // clone: the oracle's names, refcounts.
+            let wanted = match (call, from) {
+                (Call::Publish { .. }, Some(temp)) => vec![Syncs::Barrier(temp.clone())],
+                (Call::Rename { .. }, Some(from)) => vec![Syncs::Barrier(from.clone())],
+                (Call::Remove { .. }, None) => Vec::new(),
+                _ => return fail("harness: no barrier source"),
+            };
+            if got != wanted {
+                return fail(&format!("told Barrier, it did not ask exactly {wanted:?} in order"));
+            }
             if renames && !renames_unsynced {
-                return fail("told Started, its rename was not `RenameUnsynced`");
+                return fail("told Barrier, its rename was not `RenameUnsynced`");
             }
         }
         Durable::Yes => {
@@ -167,11 +203,12 @@ fn keeps_contract(call: Call, durable: Durable, asked: &[Effect], from: Option<&
     Ok(())
 }
 
-/// The file a synced publish flushed before its rename: the one its `Sync` names.
+/// The file a synced or barrier publish flushed/ordered before its rename: the one its `Sync`
+/// or `Barrier` names.
 fn temp_of(asked: &[Effect]) -> Option<FileName> {
     // clone: the oracle's name, a refcount.
     asked.iter().find_map(|it| match it {
-        Effect::Sync { file, .. } => Some(file.clone()),
+        Effect::Sync { file, .. } | Effect::Barrier { file, .. } => Some(file.clone()),
         _ => None,
     })
 }
@@ -210,7 +247,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         }
         let asked = io.asked();
         if let Call::Publish { .. } = call
-            && durable == Durable::Yes
+            && matches!(durable, Durable::Yes | Durable::Barrier)
         {
             from = temp_of(&asked);
         }

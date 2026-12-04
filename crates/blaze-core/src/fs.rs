@@ -131,18 +131,58 @@ fn root_child(name: &std::ffi::OsStr, path: impl FnOnce() -> PathBuf) -> io::Res
     }
 }
 
-/// The directories above `path` that are not there made, for any effect that makes a file
-/// there (the folders rule, on [`crate::Effect`]): each made from the top, and its parent
-/// synced after it, so a name made in the last of them, once synced into it, is reachable
-/// after a crash. `create_dir_all` syncs none: a file synced, its name synced into a folder
-/// whose own name was never synced into its parent, is lost with the folder. Before
-/// 2026-11-20 every such file was, the durable `Write` and `Rename` included, and bstd's
-/// `publish_synced`, `close_synced`, kv puts and `Reserve` too where an earlier unsynced
-/// effect of theirs (a truncate, an append, a map) had made the folder: only the making knows
-/// it made one (the model's scenario (5), `sim/host/dir_names/tests.rs`). One directory sync
-/// per directory made, none where all are there.
-#[cfg(unix)]
-pub(crate) fn make_parent(path: &Path) -> io::Result<()> {
+/// The directories above `path` that are not there made, with no directory sync (for unsynced
+/// operations such as `Truncate`, `WriteUnsynced`, `RenameUnsynced`, `Append`, `Link`, `Clone`,
+/// `CopyData`, `MapWrite`, `Allocate`, locks, and Unix sockets).
+pub(crate) fn make_parent_unsynced(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
+        _ => Ok(()),
+    }
+}
+
+/// The directories above `path` that are not there made durably, for durable operations
+/// (`write_atomically` and durable `rename`): on macOS, creates all missing ancestors top-down
+/// and issues one `F_FULLFSYNC` on the deepest created parent's parent at the end (since APFS
+/// `F_FULLFSYNC` flushes the volume transaction); on other Unixes, syncs each created directory
+/// into its parent. No sync where every directory is already there.
+#[cfg(target_os = "macos")]
+pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent().filter(|it| !it.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut missing = 0;
+    for dir in parent.ancestors().take_while(|it| !it.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    for depth in (0..missing).rev() {
+        let dir = parent.ancestors().nth(depth).expect("counted above");
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            // Made by another effect meanwhile: still synced below so this effect's durability
+            // does not rest on the other's sync.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if missing > 0 {
+        match parent.parent() {
+            Some(grand) if !grand.as_os_str().is_empty() => sync_dir(grand)?,
+            _ => sync_dir(parent)?,
+        }
+    }
+    Ok(())
+}
+
+/// [`make_parent_synced`] on non-macOS Unixes: each missing directory made from the top, and
+/// its parent synced after it, so a name made in the last of them, once synced into it, is
+/// reachable after a crash. One directory sync per directory made, none where all are there.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent().filter(|it| !it.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -169,25 +209,38 @@ pub(crate) fn make_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// [`make_parent`] where no directory can be synced (Windows: [`crate::Effect::SyncDir`]
+/// [`make_parent_synced`] where no directory can be synced (Windows: [`crate::Effect::SyncDir`]
 /// fails there, naming that): the directories made, none durable.
 #[cfg(not(unix))]
-pub(crate) fn make_parent(path: &Path) -> io::Result<()> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
-        _ => Ok(()),
-    }
+pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
+    make_parent_unsynced(path)
 }
 
-/// What `make` makes at `path`, asked again once `path`'s directories are made where it
-/// failed for want of one: they are looked up only when missing, not before every call.
-pub(crate) fn making_parent<T>(
+/// What `make` makes at `path`, asked again once `path`'s directories are made (unsynced) where
+/// it failed for want of one: they are looked up only when missing, not before every call.
+pub(crate) fn making_parent_unsynced<T>(
     path: &Path,
     mut make: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
     match make() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            make_parent(path)?;
+            make_parent_unsynced(path)?;
+            make()
+        }
+        other => other,
+    }
+}
+
+/// What `make` makes at `path`, asked again once `path`'s directories are made durably where it
+/// failed for want of one: they are looked up only when missing, not before every call.
+#[cfg(unix)]
+pub(crate) fn making_parent_synced<T>(
+    path: &Path,
+    mut make: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    match make() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            make_parent_synced(path)?;
             make()
         }
         other => other,
@@ -216,7 +269,7 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let cut = {
         let open = || OpenOptions::new().write(true).create(true).truncate(false).open(path);
-        making_parent(path, open).and_then(|file| file.set_len(len))
+        making_parent_unsynced(path, open).and_then(|file| file.set_len(len))
     };
     cut
         // alloc: an error path.
@@ -229,17 +282,30 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
 }
 
 /// `bytes` as the whole of `path`: written to a temporary file next to it, synced, renamed over
-/// it, and the directory synced, so the new name survives a crash.
+/// it, and the directory synced, so the new name survives a crash. On macOS, orders the temp
+/// file with `F_BARRIERFSYNC` before `commit_rename` issues a single `F_FULLFSYNC` on the
+/// directory (avoiding double `F_FULLFSYNC`).
 #[cfg(unix)]
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
         let written = (|| {
             let open = || OpenOptions::new().write(true).create_new(true).open(&*temporary);
-            let mut file = making_parent(path, open)?;
+            let mut file = making_parent_synced(path, open)?;
             file.write_all(bytes)?;
-            // durable: `write_atomically` is `Effect::Write` carried out: the bytes are on disk before the rename
-            file.sync_all()
+            // durable: `write_atomically` is `Effect::Write` carried out: the bytes are ordered
+            // before the rename on macOS (`F_BARRIERFSYNC`), then `commit_rename` flushes with
+            // one `F_FULLFSYNC`.
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd as _;
+                sys_io::barrier_fsync(Fd::new(file.as_raw_fd()))
+                    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                file.sync_all()
+            }
         })();
         if let Err(error) = written {
             _ = std::fs::remove_file(&*temporary);
@@ -259,7 +325,7 @@ pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
         temporary_into(path, temporary);
         let written = (|| {
             let open = || OpenOptions::new().write(true).create_new(true).open(&*temporary);
-            making_parent(path, open)?.write_all(bytes)
+            making_parent_unsynced(path, open)?.write_all(bytes)
         })();
         let renamed = written.and_then(|()| std::fs::rename(&*temporary, path));
         if renamed.is_err() {
@@ -275,7 +341,7 @@ pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn rename_unsynced(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && source_there(from)? => {
-            make_parent(to)?;
+            make_parent_unsynced(to)?;
             std::fs::rename(from, to)
         }
         other => other,
@@ -298,16 +364,56 @@ pub(crate) fn commit_rename(from: &Path, to: &Path) -> io::Result<()> {
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && source_there(from)? => {
-            make_parent(to)?;
+            make_parent_synced(to)?;
             std::fs::rename(from, to)?;
         }
         other => other?,
     }
-    sync_dir_of(to)?;
-    match (from.parent(), to.parent()) {
-        (Some(was), Some(is)) if was != is => sync_dir_of(from),
-        _ => Ok(()),
+    #[cfg(target_os = "macos")]
+    {
+        if let (Some(was), Some(is)) = (from.parent(), to.parent())
+            && was != is
+            && !was.as_os_str().is_empty()
+        {
+            use std::os::fd::AsRawFd as _;
+            let dir = File::open(was)?;
+            sys_io::barrier_fsync(Fd::new(dir.as_raw_fd()))
+                .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+        }
+        sync_dir_of(to)
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        sync_dir_of(to)?;
+        match (from.parent(), to.parent()) {
+            (Some(was), Some(is)) if was != is => sync_dir_of(from),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Up to `len` bytes of the already-opened `file` from `at`, fewer only at its end.
+/// Reads directly into uninitialized spare capacity via `pread` (zero `memset(0)` on Unix).
+pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Result<Vec<u8>> {
+    // alloc: the read's payload (uninitialized until kernel `pread` fills it).
+    let mut bytes = Vec::with_capacity(len);
+    let spare = &mut bytes.spare_capacity_mut()[..len];
+    let mut filled = 0;
+    while filled < len {
+        let pos = at
+            .checked_add(filled as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
+        let n = beneath::read_at_uninit(file, &mut spare[filled..], pos)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes within reserved capacity `len`")]
+    unsafe {
+        bytes.set_len(filled);
+    }
+    Ok(bytes)
 }
 
 /// [`crate::Effect::Read`]: up to `len` bytes of the file at `path` from `at`, fewer only at
@@ -322,22 +428,7 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
-    // alloc: the read's payload (uninitialized until kernel `pread` fills it).
-    let mut bytes = Vec::with_capacity(len);
-    let spare = &mut bytes.spare_capacity_mut()[..len];
-    let mut filled = 0;
-    while filled < len {
-        let n = beneath::read_at_uninit(&file, &mut spare[filled..], at + filled as u64)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes within reserved capacity `len`")]
-    unsafe {
-        bytes.set_len(filled);
-    }
-    Ok(bytes)
+    read_file_at(&file, at, len)
 }
 
 /// [`crate::Effect::ReadAll`] into the asker's memory
@@ -392,7 +483,7 @@ pub(crate) fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         use std::io::Write as _;
         let open = || OpenOptions::new().create(true).append(true).open(path);
-        making_parent(path, open)?.write_all(bytes)
+        making_parent_unsynced(path, open)?.write_all(bytes)
     }
 }
 
@@ -622,13 +713,6 @@ pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
-    // As `uring.rs`'s `O_DIRECT`: a large aligned write stays out of the unified buffer cache;
-    // macOS keeps it coherent with cached and mapped pages.
-    #[cfg(target_os = "macos")]
-    if bytes.len() >= 1 << 20 && at % 4096 == 0 && bytes.len() % 4096 == 0 {
-        use std::os::fd::AsFd as _;
-        crate::raw::no_cache(file.as_fd())?;
-    }
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::write_all_at(&file, bytes, at);
     #[cfg(windows)]
@@ -644,6 +728,287 @@ pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
         }
         Ok(())
     }
+}
+
+/// [`crate::Effect::Allocate`] on an already-opened writable descriptor: preallocates disk
+/// blocks so the file is at least `len` bytes long (`F_PREALLOCATE` with `ALL | PERSIST` +
+/// `ftruncate` on macOS). Never shrinks the file.
+#[cfg(target_os = "macos")]
+pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let cur_len = file.metadata()?.len();
+    if len > cur_len {
+        let add = len - cur_len;
+        let Ok(length) = i64::try_from(add) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "allocate length exceeds i64::MAX",
+            ));
+        };
+        let mut store = sys_io::Fstore {
+            flags: sys_io::AllocateFlags::ALL | sys_io::AllocateFlags::PERSIST,
+            posmode: sys_io::PosMode::PHYSICAL_END,
+            offset: 0,
+            length,
+            bytes_alloc: 0,
+        };
+        sys_io::preallocate(Fd::new(file.as_raw_fd()), &mut store)
+            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+        file.set_len(len)?;
+    }
+    Ok(())
+}
+
+/// [`crate::Effect::Allocate`] on an already-opened writable descriptor: preallocates disk
+/// blocks so the file is at least `len` bytes long (`fallocate(0, 0, len)` on Linux).
+/// Never shrinks the file.
+#[cfg(target_os = "linux")]
+pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    if len == 0 {
+        return Ok(());
+    }
+    sys_io::fallocate(Fd::new(file.as_raw_fd()), sys_io::FallocateFlags::NONE, 0, len)
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+}
+
+/// [`crate::Effect::Allocate`]: creates `path` (and missing parent dirs, unsynced) if needed
+/// and preallocates disk space to `max(cur_len, len)`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn allocate(path: &Path, len: u64) -> io::Result<()> {
+    let open = || OpenOptions::new().write(true).create(true).truncate(false).open(path);
+    let file = making_parent_unsynced(path, open)?;
+    allocate_fd(&file, len)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn allocate(path: &Path, _len: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        // alloc: an error path.
+        format!("{}: Effect::Allocate is not supported on this platform", path.display()),
+    ))
+}
+
+/// [`crate::Effect::Discard`] on an already-opened writable descriptor: punches a hole of
+/// `len` bytes at `offset` (`F_PUNCHHOLE` on macOS).
+#[cfg(target_os = "macos")]
+pub(crate) fn discard_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    if len == 0 {
+        return Ok(());
+    }
+    sys_io::punch_hole(Fd::new(file.as_raw_fd()), offset, len)
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+}
+
+/// [`crate::Effect::Discard`] on an already-opened writable descriptor: punches a hole of
+/// `len` bytes at `offset` (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn discard_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    if len == 0 {
+        return Ok(());
+    }
+    let flags = sys_io::FallocateFlags::PUNCH_HOLE | sys_io::FallocateFlags::KEEP_SIZE;
+    sys_io::fallocate(Fd::new(file.as_raw_fd()), flags, offset, len)
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+}
+
+/// [`crate::Effect::Discard`]: punches a hole of `len` bytes starting at `offset` in `path`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn discard(path: &Path, offset: u64, len: u64) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    discard_fd(&file, offset, len)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn discard(path: &Path, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        // alloc: an error path.
+        format!("{}: Effect::Discard is not supported on this platform", path.display()),
+    ))
+}
+
+/// [`crate::Effect::ReadAdvise`] on an already-opened descriptor: non-blocking kernel
+/// read-ahead of `len` bytes starting at `offset` (`F_RDADVISE` on macOS).
+#[cfg(target_os = "macos")]
+pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let fd = Fd::new(file.as_raw_fd());
+    let mut done = 0u64;
+    while done < len {
+        let chunk = (len - done).min(1 << 30);
+        let at = offset.checked_add(done).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset overflow")
+        })?;
+        sys_io::read_advise(fd, at, chunk as u32)
+            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// [`crate::Effect::ReadAdvise`] on an already-opened descriptor: non-blocking kernel
+/// read-ahead of `len` bytes starting at `offset` (`fadvise64(WILLNEED)` on Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let Ok(at) = i64::try_from(offset) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read_advise offset exceeds i64::MAX",
+        ));
+    };
+    let Ok(count) = i64::try_from(len) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read_advise length exceeds i64::MAX",
+        ));
+    };
+    blaze_sys::linux::task::fadvise64(
+        Fd::new(file.as_raw_fd()),
+        at,
+        count,
+        blaze_sys::linux::task::FileAdvice::WillNeed,
+    )
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+}
+
+/// [`crate::Effect::ReadAdvise`]: non-blocking kernel read-ahead of `len` bytes at `offset`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn read_advise(path: &Path, offset: u64, len: u64) -> io::Result<()> {
+    let file = File::open(path)?;
+    read_advise_fd(&file, offset, len)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn read_advise(path: &Path, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        // alloc: an error path.
+        format!("{}: Effect::ReadAdvise is not supported on this platform", path.display()),
+    ))
+}
+
+/// [`crate::Effect::Swap`]: atomically exchanges `a` and `b` (`renameatx_np(RENAME_SWAP)` on
+/// macOS, `renameat2(RENAME_EXCHANGE)` on Linux). Both names must exist.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    blaze_mem::scratch::with_bytes(|bytes| {
+        bytes.extend_from_slice(a.as_os_str().as_bytes());
+        bytes.push(0);
+        let split = bytes.len();
+        bytes.extend_from_slice(b.as_os_str().as_bytes());
+        bytes.push(0);
+        let (a_bytes, b_bytes) = bytes.split_at(split);
+        let ca = core::ffi::CStr::from_bytes_with_nul(a_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+        let cb = core::ffi::CStr::from_bytes_with_nul(b_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+        sys_proc::rename_at_ex(
+            sys_io::CWD,
+            blaze_sys::Path::new(ca),
+            sys_io::CWD,
+            blaze_sys::Path::new(cb),
+            sys_proc::RenameFlags::SWAP,
+        )
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        // alloc: an error path.
+        format!(
+            "swapping {} and {}: Effect::Swap is not supported on this platform",
+            a.display(),
+            b.display()
+        ),
+    ))
+}
+
+/// [`crate::Effect::WriteMany`] on an already-opened writable descriptor: gather-writes
+/// `chunks` sequentially starting at `at` via `pwritev` (stack array up to 64 iovecs,
+/// advancing offset and slice cursors on short writes). Returns total bytes written.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Result<u64> {
+    use std::os::fd::AsRawFd as _;
+    const BATCH: usize = 64;
+    let fd = Fd::new(file.as_raw_fd());
+    let mut total: u64 = 0;
+    let mut chunk_idx = 0usize;
+    let mut chunk_off = 0usize;
+    let mut interrupted = 0u32;
+    while chunk_idx < chunks.len() {
+        while chunk_idx < chunks.len() && chunk_off >= chunks[chunk_idx].len() {
+            chunk_idx += 1;
+            chunk_off = 0;
+        }
+        if chunk_idx >= chunks.len() {
+            break;
+        }
+        let mut iov = [sys_io::IoSlice::new(&[]); BATCH];
+        let mut count = 0usize;
+        let mut idx = chunk_idx;
+        let mut off = chunk_off;
+        while idx < chunks.len() && count < BATCH {
+            let slice = &chunks[idx][off..];
+            if !slice.is_empty() {
+                iov[count] = sys_io::IoSlice::new(slice);
+                count += 1;
+            }
+            idx += 1;
+            off = 0;
+        }
+        let pos = at.checked_add(total).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "write_many offset overflow")
+        })?;
+        match sys_io::pwritev(fd, &iov[..count], pos) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(mut wrote) => {
+                interrupted = 0;
+                total += wrote as u64;
+                while wrote > 0 {
+                    let rem = chunks[chunk_idx].len() - chunk_off;
+                    if wrote < rem {
+                        chunk_off += wrote;
+                        wrote = 0;
+                    } else {
+                        wrote -= rem;
+                        chunk_idx += 1;
+                        chunk_off = 0;
+                    }
+                }
+            }
+            Err(Errno::Intr) if interrupted < INTERRUPTS => {
+                interrupted += 1;
+            }
+            Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
+        }
+    }
+    Ok(total)
+}
+
+/// [`crate::Effect::WriteMany`]: gather-writes `chunks` sequentially at `at` of `path` (which
+/// must exist), returning total bytes written.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn write_many(path: &Path, at: u64, chunks: &[Vec<u8>]) -> io::Result<u64> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    write_many_fd(&file, at, chunks)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn write_many(path: &Path, _at: u64, _chunks: &[Vec<u8>]) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        // alloc: an error path.
+        format!("{}: Effect::WriteMany is not supported on this platform", path.display()),
+    ))
 }
 
 /// The file at `path`, which exists, opened for [`crate::Effect::ReadInto`] (`write` false) or
@@ -1041,13 +1406,13 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn link(from: &Path, to: &Path) -> io::Result<()> {
-    making_parent(to, || std::fs::hard_link(from, to))
+    making_parent_unsynced(to, || std::fs::hard_link(from, to))
 }
 
 /// `to` made sharing `from`'s blocks, or an error that says the file system cannot.
 #[cfg(unix)]
 pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
-    making_parent(to, || clone_file(from, to)).map_err(|error| match error.raw_os_error() {
+    making_parent_unsynced(to, || clone_file(from, to)).map_err(|error| match error.raw_os_error() {
         Some(code) if refuses_sharing(code) => io::Error::new(
             io::ErrorKind::Unsupported,
             // alloc: an error path.
@@ -1081,15 +1446,24 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
 /// error names both files.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn copy_data(from: &Path, to: &Path) -> io::Result<u64> {
-    making_parent(to, || {
+    making_parent_unsynced(to, || {
         let source = open_source(from)?;
         let len = source.metadata()?.len();
         let target = OpenOptions::new().write(true).create_new(true).open(to)?;
         // The length first, so what no extent writes is a hole of `to`.
         let copied = target.set_len(len).and_then(|()| {
             let mut bytes = 0u64;
+            #[cfg(target_os = "macos")]
+            let mut scratch: Vec<u8> = Vec::new();
             data_extents(&source, len, |data, hole| {
-                bytes += copy_extent(&source, &target, data, hole)?;
+                #[cfg(target_os = "macos")]
+                {
+                    bytes += copy_extent(&source, &target, data, hole, &mut scratch)?;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    bytes += copy_extent(&source, &target, data, hole)?;
+                }
                 Ok(())
             })?;
             Ok(bytes)
@@ -1182,24 +1556,42 @@ fn copy_extent(from: &File, to: &File, data: u64, hole: u64) -> io::Result<u64> 
 }
 
 /// The bytes of `from` from `data` to `hole` read and written to `to` at the same offsets
-/// through one buffer of at most [`COPY_BUFFER`] bytes (`pread`, `pwrite`); the bytes copied.
+/// through one reused scratch buffer of at most [`COPY_BUFFER`] bytes (`pread`, `pwrite`);
+/// the bytes copied.
 #[cfg(target_os = "macos")]
-fn copy_extent(from: &File, to: &File, data: u64, hole: u64) -> io::Result<u64> {
+fn copy_extent(
+    from: &File,
+    to: &File,
+    data: u64,
+    hole: u64,
+    scratch: &mut Vec<u8>,
+) -> io::Result<u64> {
     use std::os::unix::fs::FileExt as _;
-    // alloc: one buffer an extent, at most `COPY_BUFFER` bytes
-    let mut buffer = vec![0u8; ((hole - data) as usize).min(COPY_BUFFER)];
+    let need = ((hole - data) as usize).min(COPY_BUFFER);
+    if scratch.capacity() < need {
+        scratch.clear();
+        // alloc: grows at most once to `COPY_BUFFER` across all extents of one `copy_data`.
+        scratch.reserve_exact(need);
+    }
+    let cap = scratch.capacity().min(COPY_BUFFER);
     let mut at = data;
     // Bounded: each pass copies at least one byte or ends.
     while at < hole {
-        let want = ((hole - at) as usize).min(buffer.len());
-        let read = from.read_at(&mut buffer[..want], at)?;
+        let want = ((hole - at) as usize).min(cap);
+        scratch.clear();
+        let spare = &mut scratch.spare_capacity_mut()[..want];
+        let read = beneath::read_at_uninit(from, spare, at)?;
         if read == 0 {
             // alloc: an error path.
             return Err(io::Error::other(format!(
                 "it ended at {at}, inside data that ran to {hole}: it was cut while it was copied"
             )));
         }
-        to.write_all_at(&buffer[..read], at)?;
+        #[expect(unsafe_code, reason = "read_at_uninit initialized exactly `read` bytes within reserved capacity")]
+        unsafe {
+            scratch.set_len(read);
+        }
+        to.write_all_at(scratch, at)?;
         at += read as u64;
     }
     Ok(hole - data)
@@ -1776,7 +2168,7 @@ mod tests {
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(!root.join("f").exists(), "a rename of nothing made its target's directory");
         let appended = root.join("g/h");
-        let opened = making_parent(&appended, || {
+        let opened = making_parent_unsynced(&appended, || {
             OpenOptions::new().create(true).append(true).open(&appended)
         });
         std::io::Write::write_all(&mut opened.unwrap(), b"line").unwrap();
@@ -1848,6 +2240,36 @@ mod tests {
                 _ => assert_eq!(*stamp, Stamp::GONE, "name {at}"),
             }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `write_atomically` (macOS `F_BARRIERFSYNC` + single `F_FULLFSYNC` in `commit_rename`)
+    /// creates nested parent directories, writes exact bytes, atomically replaces existing
+    /// contents, leaves no temporary files behind, and cross-directory `rename` succeeds.
+    #[test]
+    fn write_atomically_round_trips_and_replaces_existing_file() {
+        let root = dir("atomic-roundtrip");
+        let target = root.join("deep/nested/file.bin");
+        let first = vec![0x42u8; 32 << 10];
+        write_atomically(&target, &first).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), first);
+
+        let second = b"replaced atomically".to_vec();
+        write_atomically(&target, &second).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), second);
+
+        // No leftover temp files next to `target`.
+        let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["file.bin"]);
+
+        // Cross-directory durable rename.
+        let moved = root.join("other/place/moved.bin");
+        rename(&target, &moved).unwrap();
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), second);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -66,8 +66,11 @@ fn an_unsynced_publish_is_lost_by_a_crash_and_a_synced_one_is_not() {
         match held(&cx, &dir, "lost") {
             None => seeds_that_lost += 1,
             Some(part) => {
-                assert!(lost.starts_with(&part), "seed {seed}: an unsynced publish is lost or cut short, never other bytes");
-                if part.len() < lost.len() {
+                assert!(
+                    blaze_core::sim::appended_and_torn(&[], lost, &part),
+                    "seed {seed}: an unsynced publish is lost or torn, never other bytes"
+                );
+                if part != lost {
                     seeds_that_lost += 1;
                 }
             }

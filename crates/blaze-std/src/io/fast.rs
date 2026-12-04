@@ -190,6 +190,7 @@ fn is_readonly_inline(effect: &Effect) -> bool {
             | Effect::ReadLink { .. }
             | Effect::Read { .. }
             | Effect::ReadAll { .. }
+            | Effect::ReadAdvise { .. }
     )
 }
 

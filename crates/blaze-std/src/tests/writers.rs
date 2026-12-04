@@ -84,7 +84,7 @@ fn plan(tape: &Tape) -> Plan {
         0 => Op::Mutable,
         _ => Op::Publish {
             at: tape.int_in(0..=2u64, "at") as usize,
-            durable: *tape.one_of(&[Durable::No, Durable::Started, Durable::Yes], "durable"),
+            durable: *tape.one_of(&[Durable::No, Durable::Started, Durable::Barrier, Durable::Yes], "durable"),
         },
     };
     // The same commands in each checkout (the same edit, so the same packs) or each its own.

@@ -55,9 +55,11 @@ impl Dir<ReadWrite> {
     /// [`Dir::remove_dir_all_synced`], chosen at run time). Cost: one listing a folder, one
     /// removal an entry and a folder, within `opts.limits`.
     pub fn remove_dir_all(&self, cx: &Cx, path: &Path, opts: RemoveAllOpts<'_>, durable: Durable) -> Result<RemovedAll, WalkError<Infallible>> {
-        match durable.unsynced() {
-            Some(unsynced) => self.remove_dir_all_unsynced(cx, path, opts, unsynced),
-            None => self.remove_dir_all_synced(cx, path, opts),
+        match durable {
+            Durable::No => self.remove_dir_all_unsynced(cx, path, opts, Unsynced::No),
+            Durable::Started => self.remove_dir_all_unsynced(cx, path, opts, Unsynced::Started),
+            Durable::Barrier => self.remove_all_in(cx, path, opts, Durable::Barrier),
+            Durable::Yes => self.remove_dir_all_synced(cx, path, opts),
         }
     }
 

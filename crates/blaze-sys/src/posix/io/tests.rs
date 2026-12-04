@@ -111,6 +111,7 @@ fn os_constants() -> Vec<(&'static str, i64, i64)> {
 #[cfg(target_os = "macos")]
 fn os_constants() -> Vec<(&'static str, i64, i64)> {
     vec![
+        ("MAP_NOCACHE", MapFlags::NO_CACHE.bits() as i64, libc::MAP_NOCACHE as i64),
         ("MAP_JIT", MapFlags::JIT.bits() as i64, libc::MAP_JIT as i64),
         ("MADV_RANDOM", Advice::Random.raw() as i64, libc::MADV_RANDOM as i64),
         ("MADV_SEQUENTIAL", Advice::Sequential.raw() as i64, libc::MADV_SEQUENTIAL as i64),
@@ -119,6 +120,11 @@ fn os_constants() -> Vec<(&'static str, i64, i64)> {
         ("MADV_FREE", Advice::Free.raw() as i64, libc::MADV_FREE as i64),
         ("MADV_FREE_REUSABLE", Advice::FreeReusable.raw() as i64, libc::MADV_FREE_REUSABLE as i64),
         ("MADV_FREE_REUSE", Advice::FreeReuse.raw() as i64, libc::MADV_FREE_REUSE as i64),
+        ("MADV_PAGEOUT", Advice::PageOut.raw() as i64, 10),
+        ("O_SHLOCK", OpenFlags::SHLOCK.bits() as i64, libc::O_SHLOCK as i64),
+        ("O_EXLOCK", OpenFlags::EXLOCK.bits() as i64, libc::O_EXLOCK as i64),
+        ("O_RESOLVE_BENEATH", OpenFlags::RESOLVE_BENEATH.bits() as i64, 0x0000_1000),
+        ("O_SYMLINK", OpenFlags::SYMLINK.bits() as i64, libc::O_SYMLINK as i64),
         ("O_DSYNC", OpenFlags::DATA_SYNC.bits() as i64, libc::O_DSYNC as i64),
         ("O_EVTONLY", OpenFlags::EVTONLY.bits() as i64, libc::O_EVTONLY as i64),
         ("EVFILT_READ", Filter::READ.0 as i64, libc::EVFILT_READ as i64),
@@ -149,12 +155,16 @@ fn os_constants() -> Vec<(&'static str, i64, i64)> {
         ("NOTE_EXIT", NoteFlags::EXIT.bits() as i64, libc::NOTE_EXIT as i64),
         ("F_PREALLOCATE", fd::F_PREALLOCATE as i64, libc::F_PREALLOCATE as i64),
         ("F_RDADVISE", fd::F_RDADVISE as i64, libc::F_RDADVISE as i64),
+        ("F_RDAHEAD", fd::F_RDAHEAD as i64, libc::F_RDAHEAD as i64),
         ("F_NOCACHE", fd::F_NOCACHE as i64, libc::F_NOCACHE as i64),
         ("F_GETPATH", F_GETPATH as i64, libc::F_GETPATH as i64),
         ("F_FULLFSYNC", fd::F_FULLFSYNC as i64, libc::F_FULLFSYNC as i64),
+        ("F_GLOBAL_NOCACHE", fd::F_GLOBAL_NOCACHE as i64, libc::F_GLOBAL_NOCACHE as i64),
         ("F_BARRIERFSYNC", fd::F_BARRIERFSYNC as i64, libc::F_BARRIERFSYNC as i64),
+        ("F_PUNCHHOLE", fd::F_PUNCHHOLE as i64, libc::F_PUNCHHOLE as i64),
         ("F_ALLOCATECONTIG", AllocateFlags::CONTIGUOUS.bits() as i64, libc::F_ALLOCATECONTIG as i64),
         ("F_ALLOCATEALL", AllocateFlags::ALL.bits() as i64, libc::F_ALLOCATEALL as i64),
+        ("F_ALLOCATEPERSIST", AllocateFlags::PERSIST.bits() as i64, libc::F_ALLOCATEPERSIST as i64),
         ("F_PEOFPOSMODE", PosMode::PHYSICAL_END.0 as i64, libc::F_PEOFPOSMODE as i64),
         ("F_VOLPOSMODE", PosMode::VOLUME.0 as i64, libc::F_VOLPOSMODE as i64),
         ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
@@ -188,7 +198,13 @@ fn the_layouts_are_libcs() {
         same!(Tm, libc::tm, sec = tm_sec, mday = tm_mday, year = tm_year, isdst = tm_isdst, gmtoff = tm_gmtoff, zone = tm_zone);
         same!(Kevent, libc::kevent, ident = ident, filter = filter, flags = flags, fflags = fflags, data = data, udata = udata);
         same!(TimeValue, libc::time_value_t, seconds = seconds, microseconds = microseconds);
-        same!(Radvisory, libc::radvisory, offset = ra_offset, count = ra_count);
+        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes) to match
+        // macOS `<sys/fcntl.h>` `#pragma pack(4)`.
+        assert_eq!(size_of::<Radvisory>(), 12);
+        assert_eq!(align_of::<Radvisory>(), 4);
+        assert_eq!(offset_of!(Radvisory, offset), offset_of!(libc::radvisory, ra_offset));
+        assert_eq!(offset_of!(Radvisory, count), offset_of!(libc::radvisory, ra_count));
+        assert_eq!(size_of::<Fstore>(), 32);
         same!(Fstore, libc::fstore_t, flags = fst_flags, posmode = fst_posmode, offset = fst_offset, length = fst_length, bytes_alloc = fst_bytesalloc);
     }
 }
@@ -460,4 +476,128 @@ fn pread_uninit_reads_into_uninit_buffer() {
         // SAFETY: `pread_uninit` initialized the first `n_uninit` bytes of `uninit_buf`.
         assert_eq!(unsafe { uninit_buf[i].assume_init() }, init_buf[i]);
     }
+}
+
+/// `pwritev` and `preadv` round-trip scattered buffers at explicit offsets on both macOS and Linux.
+#[test]
+fn pwritev_and_preadv_round_trip() {
+    let dir = std::env::temp_dir().join(format!("blaze-sys-pwritev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vec.bin");
+    let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+
+    let flags = OpenFlags::READ_WRITE
+        .with(OpenFlags::CREATE)
+        .with(OpenFlags::TRUNCATE)
+        .with(OpenFlags::CLOSE_ON_EXEC);
+    let file = openat(CWD, crate::Path::new(&cpath), flags, 0o600).unwrap();
+
+    assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"hello "), IoSlice::new(b"world!")], 0), Ok(12));
+    assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"bl"), IoSlice::new(b"aze!")], 6), Ok(6));
+    assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"x")], u64::MAX), Err(crate::Errno::Inval));
+
+    let (mut a, mut b) = ([0u8; 6], [0u8; 6]);
+    assert_eq!(preadv(file.fd(), &mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)], 0), Ok(12));
+    assert_eq!((&a, &b), (b"hello ", b"blaze!"));
+
+    drop(file);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `rename_at_ex` enforces `EXCL` (refusing an existing target) and atomically swaps with `SWAP`.
+#[test]
+fn rename_at_ex_excl_and_swap() {
+    use crate::posix::proc::{RenameFlags, rename_at_ex};
+
+    let dir = std::env::temp_dir().join(format!("blaze-sys-rename-ex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a");
+    let b = dir.join("b");
+    let c = dir.join("c");
+    std::fs::write(&a, b"alpha").unwrap();
+    std::fs::write(&b, b"beta").unwrap();
+
+    let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    let dir_fd = openat(
+        CWD,
+        crate::Path::new(&cdir),
+        OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC),
+        0,
+    )
+    .unwrap();
+
+    // EXCL refuses to overwrite an existing destination.
+    assert_eq!(
+        rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::EXCL),
+        Err(crate::Errno::Exist)
+    );
+    assert_eq!(std::fs::read(&a).unwrap(), b"alpha");
+    assert_eq!(std::fs::read(&b).unwrap(), b"beta");
+
+    // SWAP atomically exchanges both names.
+    rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::SWAP).unwrap();
+    assert_eq!(std::fs::read(&a).unwrap(), b"beta");
+    assert_eq!(std::fs::read(&b).unwrap(), b"alpha");
+
+    // EXCL succeeds when the destination does not exist.
+    rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"c"), RenameFlags::EXCL).unwrap();
+    assert!(!a.exists());
+    assert_eq!(std::fs::read(&c).unwrap(), b"beta");
+
+    drop(dir_fd);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// macOS `set_read_ahead`, `set_global_no_cache`, `read_advise`, `get_io_policy`/`set_io_policy`,
+/// and `fclonefile_at` work on real descriptors and threads.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_fcntl_cache_read_ahead_and_io_policy() {
+    use crate::posix::proc::{CloneFlags, fclonefile_at};
+
+    let dir = std::env::temp_dir().join(format!("blaze-sys-macos-io-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.bin");
+    let csrc = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
+    let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+
+    let flags = OpenFlags::READ_WRITE
+        .with(OpenFlags::CREATE)
+        .with(OpenFlags::TRUNCATE)
+        .with(OpenFlags::CLOSE_ON_EXEC);
+    let file = openat(CWD, crate::Path::new(&csrc), flags, 0o600).unwrap();
+    let payload = [0x5au8; 4096];
+    assert_eq!(pwrite(file.fd(), &payload, 0), Ok(payload.len()));
+
+    set_read_ahead(file.fd(), false).unwrap();
+    set_read_ahead(file.fd(), true).unwrap();
+    set_global_no_cache(file.fd(), true).unwrap();
+    set_global_no_cache(file.fd(), false).unwrap();
+    read_advise(file.fd(), 0, payload.len() as u32).unwrap();
+
+    let prev = get_io_policy(IoScope::Thread).unwrap();
+    set_io_policy(IoScope::Thread, IoPolicy::Throttle).unwrap();
+    assert_eq!(get_io_policy(IoScope::Thread), Ok(IoPolicy::Throttle));
+    set_io_policy(IoScope::Thread, prev).unwrap();
+    assert_eq!(get_io_policy(IoScope::Thread), Ok(prev));
+
+    let dir_fd = openat(
+        CWD,
+        crate::Path::new(&cdir),
+        OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC),
+        0,
+    )
+    .unwrap();
+    match fclonefile_at(file.fd(), dir_fd.fd(), crate::Path::new(c"cloned.bin"), CloneFlags::NONE) {
+        Ok(()) => assert_eq!(std::fs::read(dir.join("cloned.bin")).unwrap(), payload),
+        Err(crate::Errno::NotSup | crate::Errno::OpNotSupp) => {}
+        Err(other) => panic!("fclonefile_at failed unexpectedly: {other}"),
+    }
+
+    drop(dir_fd);
+    drop(file);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,7 @@
 //! [`OverSim`]: blaze-core's simulated block device (`blaze_core::sim::block`) under the block
-//! grant, its facts drawn by the simulation. A durable write is a forced-unit-access write, as
-//! `RWF_DSYNC` sends one; `Durable::Started` is `No`: a device has no write-back to begin, a
-//! completed write is in its cache already.
+//! grant, its facts drawn by the simulation. A durable write (`Durable::Yes`) is a
+//! forced-unit-access write, as `RWF_DSYNC` sends one; `Durable::Started` and
+//! `Durable::Barrier` are non-FUA: the simulated block device models volatile cache vs FUA only.
 
 use core::alloc::Allocator;
 use core::num::NonZeroU32;

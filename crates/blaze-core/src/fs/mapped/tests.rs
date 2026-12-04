@@ -210,3 +210,39 @@ fn a_range_maps_its_bytes_and_nothing_past_its_length() {
     let whole = unsafe { Mapped::map(&file) }.unwrap();
     assert_eq!((whole.bytes(), whole.slack()), (&bytes[..], 0));
 }
+
+#[test]
+fn mapping_advise_handles_all_advice_variants() {
+    use crate::{MapAdvice, Mapping};
+
+    let dir = dir("advise");
+    let path = dir.join("data");
+    let payload = pattern(64 << 10, 99);
+    std::fs::write(&path, &payload).unwrap();
+
+    let file_map = Mapping::map_file(&path).unwrap();
+    for advice in [
+        MapAdvice::Normal,
+        MapAdvice::Random,
+        MapAdvice::Sequential,
+        MapAdvice::WillNeed,
+        MapAdvice::PageOut,
+    ] {
+        file_map.advise(advice).unwrap();
+    }
+    // Even after PageOut, reading the file-backed mapping re-faults the exact bytes cleanly.
+    assert_eq!(file_map.bytes(), &payload[..]);
+
+    // In-memory / simulated mappings accept all advice variants as no-ops.
+    let mem_map = Mapping::copy(&payload);
+    for advice in [
+        MapAdvice::Normal,
+        MapAdvice::Random,
+        MapAdvice::Sequential,
+        MapAdvice::WillNeed,
+        MapAdvice::PageOut,
+    ] {
+        mem_map.advise(advice).unwrap();
+    }
+    assert_eq!(mem_map.bytes(), &payload[..]);
+}

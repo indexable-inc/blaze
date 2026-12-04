@@ -46,9 +46,10 @@ impl Dir<ReadWrite> {
     /// [`Dir::make_dir_unsynced`] or [`Dir::make_dir_synced`], chosen at run time. Gives the
     /// directory made, with this one's rights and quota.
     pub fn make_dir(&self, cx: &Cx, path: &Path, durable: Durable) -> Result<Dir<ReadWrite>, FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.make_dir_unsynced(cx, path, unsynced),
-            None => self.make_dir_synced(cx, path),
+        match durable {
+            Durable::No | Durable::Barrier => self.make_dir_unsynced(cx, path, Unsynced::No),
+            Durable::Started => self.make_dir_unsynced(cx, path, Unsynced::Started),
+            Durable::Yes => self.make_dir_synced(cx, path),
         }
     }
 
@@ -101,12 +102,13 @@ impl Dir<ReadWrite> {
             Done::Failed(error) => return Err(self.refused(cx, FsOp::RemoveDir, &name, error)),
             done => return Err(unexpected(FsOp::RemoveDir, &name, done)),
         }
-        match durable.unsynced() {
-            Some(unsynced) => {
-                names_started(&self.io, &name, unsynced);
+        match durable {
+            Durable::No | Durable::Barrier => Ok(()),
+            Durable::Started => {
+                names_started(&self.io, &name, Unsynced::Started);
                 Ok(())
             }
-            None => sync_names(&self.io, cx, FsOp::RemoveDir, &name, None),
+            Durable::Yes => sync_names(&self.io, cx, FsOp::RemoveDir, &name, None),
         }
     }
 
