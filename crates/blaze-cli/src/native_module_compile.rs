@@ -3082,7 +3082,7 @@ fn run_dep_build_script(
     } else {
         deps_digest
     };
-    let (c_probes, rustc_probes, spawn_setting) = match dep_probes.shared {
+    let (c_probes, rustc_probes, spawn_setting, native_run) = match dep_probes.shared {
         Some(shared) => {
             let cp = shared.c_probes(cx).map_err(|e| {
                 SelfCompileError::Failed(
@@ -3105,9 +3105,16 @@ fn run_dep_build_script(
                         .into(),
                 )
             })?;
-            (cp, rp, dep_script_spawn_setting(Some(sp)))
+            let nr = shared.native_run(cx, cx.workers().max(1)).map_err(|e| {
+                SelfCompileError::Failed(
+                    bstd::mem::format_in!(&frame, "dep build-script native setting for {}: {e}", unit.name.as_str())
+                        .as_str()
+                        .into(),
+                )
+            })?;
+            (cp, rp, dep_script_spawn_setting(Some(sp)), Some(nr))
         }
-        None => (None, None, SpawnSetting::off()),
+        None => (None, None, SpawnSetting::off(), None),
     };
     let setting = Setting {
         store,
@@ -3118,7 +3125,7 @@ fn run_dep_build_script(
         c_probes: c_probes.map(|cp| cp.with_cx(cx)),
         c_mode: CMode::Deferred,
         mode: Mode::Check,
-        native: None,
+        native: native_run.as_deref().map(crate::scripts::SharedNativeRun::setting),
         spawn_setting: Arc::new(spawn_setting),
         files_digest: files_digest.as_deref(),
         deps_digest: deps_digest.as_deref(),
@@ -3132,35 +3139,15 @@ fn run_dep_build_script(
     }
     side_cfg.sort();
     side_cfg.dedup();
-    let served = script_unit::served_links(graph, bs_id, given)
-        .map_err(|e| std::format!("dep build script {} links: {e}", unit.name.as_str()))?;
-    let (deps_owned, dep_views) = if served.deps.is_empty() {
-        (OwnVec::new_in(alloc), blaze_proc_macro::script_sandbox::dep_mount::DepViews::none())
-    } else {
-        let producer_refs: std::vec::Vec<(&str, &blaze_proc_macro::script_sandbox::dep_mount::DepProducer)> =
-            served.producers.iter().map(|(links, producer)| (*links, producer)).collect();
-        let file_area = store.join("build-script").join("files");
-        let viewed = blaze_proc_macro::script_sandbox::dep_mount::view_with_area(
-            &tree,
-            Some(file_area.as_path()),
-            &producer_refs,
-            &served.deps,
-            alloc,
-        )
-        .map_err(|e| std::format!("dep build script {} links view: {e}", unit.name.as_str()))?;
-        (viewed.values, viewed.views)
-    };
-    let mut dep_meta: AVec<'_, blaze_build_script::env::DepMetadata<'_>> = OwnVec::with_capacity_in(served.deps.len(), alloc);
-    for (dep, value) in served.deps.iter().zip(deps_owned.iter()) {
-        dep_meta.push(blaze_build_script::env::DepMetadata {
-            links: dep.links,
-            key: dep.key,
-            value: value.as_str(),
-        });
-    }
     let kept_tree = blaze_own::Share::share(&tree);
     let kept_root = blaze_own::Share::share(&root);
-    let prepared = script_unit::prepare_viewing_on(
+    // Run through the unified `script_unit::outputs_given` -> `native_unit::native_outputs` path
+    // (exact same runner as normal `[dependencies]` build scripts in `scripts.rs`, Issue #2988)
+    // so `[build-dependencies]` and proc-macro `[dependencies]` with C/asm `build.rs` (e.g.
+    // `ring`, `cc`, `blake3`) receive the pinned clang `CC`/`CXX`/`AR` shelf, SDK sysroot,
+    // Step-A deterministic env (`LANG=C`/`LC_ALL=C`/`TZ=UTC0`/`ZERO_AR_DATE=1`), fact shim,
+    // jobserver, and `<store>/build-script/files` archive storage.
+    let ran = script_unit::outputs_given(
         &rt,
         &setting,
         graph,
@@ -3168,14 +3155,17 @@ fn run_dep_build_script(
         Some(side_cfg.as_slice()),
         tree,
         root,
-        dep_meta.as_slice(),
-        dep_views,
+        given,
         alloc,
     )
-    .map_err(|e| std::format!("prepare dep build script {}: {e}", unit.name.as_str()))?;
-    let ran = rt
-        .run(&prepared.loaded, prepared.script, &prepared.env, alloc)
-        .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
+    .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
+    if let Some(error) = ran.outputs.errors.first() {
+        return Err(SelfCompileError::Failed(std::format!(
+            "dep build script {} printed cargo::error={}",
+            unit.name.as_str(),
+            error.as_str()
+        )));
+    }
     if let (Some(shared), Some(expected)) = (dep_probes.shared, dep_probes.expected_probes) {
         revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
     }
@@ -3672,6 +3662,9 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
     let unit_keys = compute_native_unit_keys(host_triple, graph, unit_order, unit_to_pos, &dep_script_bytes, alloc);
     let mut pm_crate_key: Option<CrateItemKey> = None;
+    let file_area_dir = store.join(blaze_build_script::outputs::FILE_AREA);
+    let mut unit_script_entries: OwnVec<Option<(ContentId, OutputsRef<'a>)>, Bump<'a>> =
+        OwnVec::with_capacity_in(unit_order.len(), bump);
 
     for (pos, &uid) in unit_order.iter().enumerate() {
         let Some(u) = graph.units.get(uid.index()) else {
@@ -3740,9 +3733,19 @@ fn compile_unit_in<'a, 'tc: 'a>(
         feats.dedup();
         let feats_slice: &[&str] = feats.into_bump_slice();
 
-        let script_ref: Option<OutputsRef<'a>> = dep_script_bytes
+        let script_entry: Option<(ContentId, OutputsRef<'a>)> = dep_script_bytes
             .get(&uid)
-            .and_then(|bytes| OutputsRef::open(bytes).ok());
+            .and_then(|bytes| {
+                let opened = OutputsRef::open(bytes).ok()?;
+                let area: &'a blaze_world::StoredFiles = frame.alloc(blaze_world::StoredFiles::new(
+                    Some(file_area_dir.clone()),
+                    opened.stored().map(|file| *file.sha256),
+                ));
+                let out_id = ContentId::of("blaze-cli dep script outputs 1", bytes);
+                Some((out_id, opened.with_area(area)))
+            });
+        let script_ref: Option<OutputsRef<'a>> = script_entry.map(|(_, r)| r);
+        unit_script_entries.push(script_entry);
 
         let mut cfg: OwnVec<(&str, Option<&str>), Bump<'_>> =
             OwnVec::with_capacity_in(base_cfg.len() + feats_slice.len() + 4, bump);
@@ -3907,6 +3910,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let mut kept_expansions: OwnVec<&'a [(LibKey, &'a str)], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_origins: OwnVec<&'a [(LibKey, &'a [u8])], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_mapped_expansions: OwnVec<Option<&'a [u8]>, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_link_tables: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(unit_order.len(), bump);
 
     {
         let scope_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
@@ -3989,6 +3993,12 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     kept_items_proofs.push(
                         blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
                     );
+                    if krate < unit_order.len() {
+                        let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
+                        blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
+                            .map_err(|e| SelfCompileError::Failed(std::format!("native link table for `{}`: {e:?}", c.name)))?;
+                        kept_link_tables.push(bump.alloc_slice_copy(lt_buf.as_slice()));
+                    }
                     if krate >= tc_base {
                         kept_files.push(&[]);
                     } else {
@@ -4153,6 +4163,45 @@ fn compile_unit_in<'a, 'tc: 'a>(
         .unwrap_or_else(|| usize::try_from(cx.workers()).unwrap_or(1))
         .clamp(1, crate::code_pool::MAX_WORKERS);
 
+    // Lay out any native C static archives, system libraries, Rust C exports, and initializer
+    // statics produced by dependency build scripts in link order (dependent before dependency,
+    // Issue #2988). Fast-paths to `None` when every crate has no dep build script and an empty
+    // link table.
+    let native_export: Option<crate::engine_native::ExportNative<'a>> =
+        if let Some(link_platform) = crate::native_image::platform() {
+            let link_order = native_module_link_order(graph, unit_order, unit_to_pos, alloc);
+            let mut layout_crates: OwnVec<crate::engine_native::NativeModuleCrate<'a>, Bump<'a>> =
+                OwnVec::with_capacity_in(link_order.len(), bump);
+            for &pos in link_order.iter() {
+                if let (Some(&table), Some(&outputs), Some(&name)) = (
+                    kept_link_tables.get(pos),
+                    unit_script_entries.get(pos),
+                    crate_names_slice.get(pos),
+                ) {
+                    layout_crates.push(crate::engine_native::NativeModuleCrate {
+                        package: name,
+                        table,
+                        outputs,
+                    });
+                }
+            }
+            let sdk = dep_probes.shared.map(|s| s.sdk());
+            let fs = dep_probes.shared.map(|s| s.fs());
+            crate::engine_native::layout_native_module_crates(
+                cx,
+                link_platform,
+                producers.get::<blaze_ids::producer::Native>(),
+                layout_crates.as_slice(),
+                sdk,
+                fs,
+                frame,
+                bump,
+            )
+            .map_err(SelfCompileError::Failed)?
+        } else {
+            None
+        };
+
     let bytes = emit_native_from_records(
         cx,
         clock,
@@ -4172,6 +4221,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         shim_idx,
         module_name,
         pm_crate_key,
+        native_export.as_ref(),
         worker_budget,
         dep_probes.wave,
         live_slot,
@@ -4182,6 +4232,50 @@ fn compile_unit_in<'a, 'tc: 'a>(
     )?;
 
     Ok(CompiledNative { bytes, macros: exported_macros, safety: published_safety })
+}
+
+/// Computes deterministic link order (reverse post-order DFS: every dependent crate strictly before
+/// every dependency it links against, matching `native_image::closure`) over `0..unit_order.len()`.
+fn native_module_link_order<'a>(
+    graph: &UnitGraph<'_>,
+    unit_order: &[UnitId],
+    unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
+    alloc: Alloc<'a>,
+) -> AVec<'a, usize> {
+    let n = unit_order.len();
+    let mut seen: AVec<'_, bool> = OwnVec::with_capacity_in(n, alloc);
+    seen.resize(n, false);
+    let mut order: AVec<'a, usize> = OwnVec::with_capacity_in(n, alloc);
+    let mut stack: AVec<'_, (usize, bool)> = OwnVec::with_capacity_in(n.saturating_mul(2), alloc);
+    if n > 0 {
+        stack.push((0, false));
+    }
+    while let Some((pos, finished)) = stack.pop() {
+        if finished {
+            order.push(pos);
+            continue;
+        }
+        if seen.get(pos).copied().unwrap_or(true) {
+            continue;
+        }
+        if let Some(slot) = seen.get_mut(pos) {
+            *slot = true;
+        }
+        stack.push((pos, true));
+        if let Some(&uid) = unit_order.get(pos)
+            && let Some(u) = graph.units.get(uid.index())
+        {
+            for dep in u.deps.iter() {
+                if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
+                    && !seen.get(dep_pos).copied().unwrap_or(true)
+                {
+                    stack.push((dep_pos, false));
+                }
+            }
+        }
+    }
+    order.reverse();
+    order
 }
 
 const NATIVE_TC_FACT_DOMAIN: &str = "blaze-cli native wave toolchain fact 1";
@@ -5296,6 +5390,7 @@ fn emit_native_from_records<'a, 'p>(
     shim_idx: Option<usize>,
     module_name: &str,
     pm_crate_key: Option<CrateItemKey>,
+    native_export: Option<&'a crate::engine_native::ExportNative<'a>>,
     worker_budget: usize,
     wave: Option<&NativeWaveCache>,
     slot: crate::engine_status::SlotHandle<'_>,
@@ -5343,11 +5438,13 @@ fn emit_native_from_records<'a, 'p>(
     );
     let mut walk_scratch = WalkScratch::new_in(heap_alloc);
 
+    let native_export_items: &[blaze_id::ItemKey] =
+        native_export.map_or(&[], |n| n.items.as_slice());
     let (entry, personality, maker_entry, maker_start, shim_override, bootstrap_init, dylib_exports) = match mode {
         CompileMode::BuildScript => {
             let roots = {
                 let _span = cx.span("native compile: run_roots");
-                run_roots(records, lang_crates, builder.settings.panic, &[], infer_frame, heap_alloc, alloc)
+                run_roots(records, lang_crates, builder.settings.panic, native_export_items, infer_frame, heap_alloc, alloc)
                     .map_err(|e| std::format!("build-script run_roots failed: {e}"))?
             };
             for i in 0..roots.len() {
@@ -5415,6 +5512,12 @@ fn emit_native_from_records<'a, 'p>(
                 .map_err(|e| SelfCompileError::Failed(std::format!("proc-macro expand root: {e}")))?;
             walk.root_static::<RunError>(decls_item, WALK_MOST)
                 .map_err(|e| SelfCompileError::Failed(std::format!("proc-macro decls root: {e}")))?;
+            for &export_lib_item in native_export_items {
+                let export_item = checker_of(export_lib_item);
+                let (_, export_name) = encode_bare_instance(export_item, alloc)?;
+                walk.root::<RunError>((export_item, export_name.as_slice()), WALK_MOST)
+                    .map_err(|e| SelfCompileError::Failed(std::format!("proc-macro native export root: {e}")))?;
+            }
 
             let personality = match blaze_ladder::personality::personality_of(records, lang_crates, builder.settings.panic)
                 .map_err(|e| SelfCompileError::Failed(std::format!("proc-macro personality routine: {e}")))?
@@ -5440,6 +5543,16 @@ fn emit_native_from_records<'a, 'p>(
             )
         }
     };
+
+    let mut rust_inits: AVec<'a, blaze_export::InitStatic> = OwnVec::new_in(alloc);
+    if let Some(native) = native_export {
+        for &(init_lib_item, priority) in native.inits.iter() {
+            let init_item = checker_of(init_lib_item);
+            walk.root_static::<RunError>(init_item, WALK_MOST)
+                .map_err(|e| SelfCompileError::Failed(std::format!("native module init static root: {e}")))?;
+            rust_inits.push(blaze_export::InitStatic { symbol: static_symbol(init_item), priority });
+        }
+    }
 
     let root_count = walk.len();
     let factory = NativeCompileFactory {
@@ -5716,9 +5829,9 @@ fn emit_native_from_records<'a, 'p>(
         personality,
         tls: tls_runtime,
         profile: None,
-        natives: None,
-        exports: &[],
-        inits: &[],
+        natives: native_export.and_then(|n| n.image.as_ref()),
+        exports: native_export.map_or(&[], |n| n.exports.as_slice()),
+        inits: rust_inits.as_slice(),
         bootstrap_init,
         symbol_names: &[],
         producer: Some(MODULE_PRODUCER),
@@ -6588,5 +6701,164 @@ mod tests {
         assert!(!truncated_reader.load_from_disk_once(&tmp));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn native_module_link_order_places_dependents_before_dependencies_on_diamond() {
+        use blaze_manifest::lock::LockId;
+        use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let make_unit = |idx: u32, name: &str, deps: &[u32]| -> Unit<'_> {
+            let mut dep_vec = OwnVec::with_capacity_in(deps.len(), alloc);
+            for &d in deps {
+                dep_vec.push(UnitDep {
+                    name: Text::from_str_in("dep", alloc),
+                    unit: UnitId(d),
+                });
+            }
+            Unit {
+                package: LockId(idx),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind: if idx == 0 { UnitKind::BuildScript } else { UnitKind::Lib },
+                for_host: true,
+                feature_side: HostFeatureSide::Host,
+                edition,
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in("src/lib.rs", alloc),
+                features: OwnVec::new_in(alloc),
+                cfg: OwnVec::new_in(alloc),
+                deps: dep_vec,
+                build_script: None,
+                links: None,
+            }
+        };
+        // Diamond DAG: 0 (root) -> 1 (b), 0 -> 2 (c), 1 -> 3 (d), 2 -> 3 (d).
+        // Naive DFS pre-order puts [0, 1, 3, 2] (d BEFORE c — wrong for static archive linking).
+        // `native_module_link_order` (reverse post-order) must place BOTH b and c BEFORE d.
+        let mut units = OwnVec::with_capacity_in(4, alloc);
+        units.push(make_unit(0, "root_bs", &[1, 2]));
+        units.push(make_unit(1, "mid_b", &[3]));
+        units.push(make_unit(2, "mid_c", &[3]));
+        units.push(make_unit(3, "leaf_d", &[]));
+        let graph = UnitGraph {
+            units,
+            resolver: blaze_unit_graph::Resolver::V2,
+            meta: OwnVec::new_in(alloc),
+            left_out: OwnVec::new_in(alloc),
+        };
+        let unit_order = [UnitId(0), UnitId(1), UnitId(3), UnitId(2)];
+        let mut unit_to_pos: blaze_own::BTreeMap<UnitId, usize, Alloc<'_>> =
+            blaze_own::BTreeMap::new_in(alloc);
+        for (pos, &uid) in unit_order.iter().enumerate() {
+            unit_to_pos.insert(uid, pos);
+        }
+        let order = super::native_module_link_order(&graph, &unit_order, &unit_to_pos, alloc);
+        assert_eq!(order.len(), 4);
+        let pos_of = |uid: UnitId| {
+            let p = unit_to_pos[&uid];
+            order.iter().position(|&x| x == p).expect("present in link order")
+        };
+        assert_eq!(pos_of(UnitId(0)), 0, "root must come first");
+        assert!(pos_of(UnitId(1)) < pos_of(UnitId(3)), "mid_b must precede leaf_d");
+        assert!(pos_of(UnitId(2)) < pos_of(UnitId(3)), "mid_c must precede leaf_d");
+    }
+
+    /// Rule-23 negative control (Issue #2988): invoking `script_unit::outputs_given` with
+    /// `Setting { native: None, .. }` (the pre-fix bug in `run_dep_build_script`) refuses loudly
+    /// with `NoNativeSetting` naming the crate rather than running a build script without `cc`.
+    #[test]
+    fn dep_build_script_without_native_setting_refuses_loudly() {
+        use blaze_manifest::lock::LockId;
+        use blaze_proc_macro::native_unit::NativeUnitError;
+        use blaze_proc_macro::script::ScriptRuntime;
+        use blaze_proc_macro::script_sandbox::{ScriptRoot, mem_tree};
+        use blaze_proc_macro::script_unit::{self, Setting, UnitScriptError};
+        use blaze_proc_macro::spawn_route::SpawnSetting;
+        use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitGraph, UnitId, UnitKind};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let mut units = OwnVec::with_capacity_in(2, alloc);
+        units.push(Unit {
+            package: LockId(0),
+            name: Text::from_str_in("ring", alloc),
+            version: Text::from_str_in("0.17.14", alloc),
+            kind: UnitKind::Lib,
+            for_host: true,
+            feature_side: HostFeatureSide::Host,
+            edition,
+            crate_name: Text::from_str_in("ring", alloc),
+            root: Text::from_str_in("src/lib.rs", alloc),
+            features: OwnVec::new_in(alloc),
+            cfg: OwnVec::new_in(alloc),
+            deps: OwnVec::new_in(alloc),
+            build_script: Some(UnitId(1)),
+            links: None,
+        });
+        units.push(Unit {
+            package: LockId(0),
+            name: Text::from_str_in("ring", alloc),
+            version: Text::from_str_in("0.17.14", alloc),
+            kind: UnitKind::BuildScript,
+            for_host: true,
+            feature_side: HostFeatureSide::Host,
+            edition,
+            crate_name: Text::from_str_in("build_script_build", alloc),
+            root: Text::from_str_in("build.rs", alloc),
+            features: OwnVec::new_in(alloc),
+            cfg: OwnVec::new_in(alloc),
+            deps: OwnVec::new_in(alloc),
+            build_script: None,
+            links: None,
+        });
+        let graph = UnitGraph {
+            units,
+            resolver: blaze_unit_graph::Resolver::V2,
+            meta: OwnVec::new_in(alloc),
+            left_out: OwnVec::new_in(alloc),
+        };
+        let store = std::env::temp_dir().join(std::format!(
+            "blaze-issue-2988-neg-ctrl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(&store).expect("create temp store");
+        let rt = ScriptRuntime::new(&store).expect("ScriptRuntime");
+        let setting = Setting {
+            store: &store,
+            target: crate::graph::TRIPLE,
+            host: crate::graph::TRIPLE,
+            table: std::sync::Arc::new(std::vec::Vec::new()),
+            probes: None,
+            c_probes: None,
+            c_mode: blaze_build_script::key::CMode::Deferred,
+            mode: blaze_build_script::toolchain::Mode::Check,
+            native: None,
+            spawn_setting: std::sync::Arc::new(SpawnSetting::off()),
+            files_digest: None,
+            deps_digest: None,
+        };
+        let err = script_unit::outputs_given(
+            &rt,
+            &setting,
+            &graph,
+            UnitId(1),
+            None,
+            mem_tree(core::iter::empty::<(&str, &[u8])>(), "", None),
+            ScriptRoot::package(),
+            &[],
+            alloc,
+        )
+        .expect_err("outputs_given with native: None must refuse loudly");
+        let _ = std::fs::remove_dir_all(&store);
+        assert!(
+            matches!(err, UnitScriptError::Native(NativeUnitError::NoNativeSetting { ref package, .. }) if package == "ring 0.17.14"),
+            "expected NoNativeSetting for ring 0.17.14, got: {err}"
+        );
     }
 }

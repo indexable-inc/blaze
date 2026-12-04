@@ -709,7 +709,7 @@ impl ShelfClang<'_> {
     /// `ReportSpec::WholeRoots`). The spec starts no program (`helpers` empty): each run is ONE
     /// driver job, run in clang's own process ([`jobs_of`]).
     fn run_clang<'a>(&self, args: &[&str], roots: Roots<'_>, mounts: &[Mount<'_>], files: &CFiles<'_>, report: ReportSpec<'_>, alloc: Alloc<'a>) -> Result<Result<AVec<'a, AString<'a>>, Compiled<'a>>, Refused<'a>> {
-        let env = [("SOURCE_DATE_EPOCH", "0")];
+        let env = blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV;
         let spec = HermeticSpec::new(HermeticOpts {
             program: Program::Stored { name: "clang", digest: Digest(self.shelf.digest), path: self.clang },
             args,

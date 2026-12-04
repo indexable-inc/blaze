@@ -705,14 +705,31 @@ pub struct CInputs<'c> {
 /// tool in a wasm run, and compiles with an empty `-mmacosx-version-min=`.
 pub const MACOS_MIN: &str = "11.0";
 
+/// Step-A build-script determinism variables, sorted by name (Rule 25, Rule 30):
+/// - `LANG=C` and `LC_ALL=C`: locale-independent collation, diagnostics, and tool output;
+/// - `SOURCE_DATE_EPOCH=0`: deterministic clock for clang (`__DATE__`/`__TIME__`) and tools;
+/// - `TZ=UTC0`: unambiguous POSIX UTC timezone (matches `blaze-spawn`'s fixed environment);
+/// - `ZERO_AR_DATE=1`: zero timestamps in Apple `ar`/`ranlib` archives.
+pub const DETERMINISTIC_SCRIPT_ENV: [(&str, &str); 5] = [
+    ("LANG", "C"),
+    ("LC_ALL", "C"),
+    ("SOURCE_DATE_EPOCH", "0"),
+    ("TZ", "UTC0"),
+    ("ZERO_AR_DATE", "1"),
+];
+
 /// The variables a native script runs with so that `cc` and `bindgen` find only the pinned
 /// toolchain and the granted headers, never by searching the machine's `PATH` (which is empty):
 /// - On [`Sysroot::MacosSdk`]: `AR`, `BINDGEN_EXTRA_CLANG_ARGS`, `CC`, `CFLAGS`, `CXX`,
-///   `CXXFLAGS`, `LIBCLANG_PATH`, `MACOSX_DEPLOYMENT_TARGET`, `SDKROOT`, `SOURCE_DATE_EPOCH`.
+///   `CXXFLAGS`, `LIBCLANG_PATH`, `MACOSX_DEPLOYMENT_TARGET`, `SDKROOT` (so `cc` asks no `xcrun`),
+///   plus [`DETERMINISTIC_SCRIPT_ENV`] (`LANG`, `LC_ALL`, `SOURCE_DATE_EPOCH`, `TZ`, `ZERO_AR_DATE`).
 /// - On [`Sysroot::LinuxHost`] / [`Sysroot::Pinned`]: omits macOS-only `SDKROOT`,
 ///   `MACOSX_DEPLOYMENT_TARGET`, and `-isysroot`; sets `CCC_OVERRIDE_OPTIONS` when
-///   `c.linux_clang_cfg` is provided so `CFLAGS`/`CXXFLAGS`/`LDFLAGS` stay free of host paths.
-/// Sorted by variable name.
+///   `c.linux_clang_cfg` is provided so `CFLAGS`/`CXXFLAGS`/`LDFLAGS` stay free of host paths;
+///   plus [`DETERMINISTIC_SCRIPT_ENV`].
+/// The flags make the outputs the same bytes from any folder (rule 25): `OUT_DIR` and the
+/// package are mapped, the debug folder is `.`; `-MD` leaves each object's header list beside
+/// it ([`depfile_reads`]), which the runner reads into the read list and removes. Sorted by name.
 pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AString<'a>)> {
     let text = |parts: &[&str]| {
         let mut out: AString<'a> = String::new_in(alloc);
@@ -748,7 +765,6 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
             put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
             put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
             put("SDKROOT", text(&[c.sysroot]));
-            put("SOURCE_DATE_EPOCH", text(&["0"]));
         }
         Sysroot::LinuxHost | Sysroot::Pinned { .. } => {
             // Keep `CFLAGS`/`CXXFLAGS` 100% host-path-free on Linux: sysroot, `-resource-dir`,
@@ -766,9 +782,12 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
             put("CXX", clangxx);
             put("CXXFLAGS", flags);
             put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
-            put("SOURCE_DATE_EPOCH", text(&["0"]));
         }
     }
+    for (k, v) in DETERMINISTIC_SCRIPT_ENV {
+        put(k, text(&[v]));
+    }
+    env.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     env
 }
 

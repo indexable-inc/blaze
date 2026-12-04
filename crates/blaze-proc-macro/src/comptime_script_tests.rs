@@ -1970,3 +1970,36 @@ fn inproc_script_panic_and_exit_codes_turn_into_typed_errors() {
         "expected ComptimeScriptError::Inproc, got {init_err:?}"
     );
 }
+
+#[test]
+fn traced_grant_backing_includes_step_a_deterministic_env() {
+    let alloc = heap();
+    let env = make_env(
+        &[
+            ("CARGO_MANIFEST_DIR", "/package"),
+            ("OUT_DIR", "/target/debug/build/det-0/out"),
+        ],
+        alloc,
+    );
+    let root = ScriptRoot::package();
+    let deps = DepViews::none();
+    let backing = TracedGrantBacking::prepare("det 0.1.0", &root, &env, &deps, alloc)
+        .expect("prepare traced grants");
+    let get = |name: &str| {
+        backing
+            .env_pairs
+            .iter()
+            .find(|(k, _)| k.as_str() == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert!(
+        backing
+            .env_pairs
+            .windows(2)
+            .all(|w| w[0].0.as_str().as_bytes() < w[1].0.as_str().as_bytes()),
+        "TracedGrantBacking::env_pairs must be strictly sorted and deduplicated"
+    );
+    for (k, v) in blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV {
+        assert_eq!(get(k), Some(v), "traced script env missing Step-A var {k}={v}");
+    }
+}

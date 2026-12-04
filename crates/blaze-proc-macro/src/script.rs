@@ -528,10 +528,13 @@ fn run_native_build_script(
     let blaze_tmp_str = blaze_tmp.to_str().ok_or_else(|| "non-UTF-8 .blaze-tmp path".to_owned())?;
     let zsh_tmp_prefix = format!("{blaze_tmp_str}/zsh");
 
-    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + 5);
+    let det = blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV;
+    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + det.len() + 4);
     env.push(("CARGO_MANIFEST_DIR", manifest_str));
     env.push(("OUT_DIR", out_str));
-    env.push(("SOURCE_DATE_EPOCH", "0"));
+    for (k, v) in det {
+        env.push((k, v));
+    }
     env.push(("TMPDIR", blaze_tmp_str));
     env.push(("TMPPREFIX", zsh_tmp_prefix.as_str()));
     for &(k, v) in env_vars {
@@ -1757,5 +1760,36 @@ esac
             })
             .expect("pinned-rustc-<sha256>.sh must be staged under <store>/build-script/");
         assert_eq!(fs::metadata(staged_shim.path()).expect("shim meta").mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn run_native_build_script_sets_step_a_deterministic_env() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "blaze-step-a-det-env-test-{}",
+            std::process::id(),
+        ));
+        let _guard = TempDirGuard(root.clone());
+        let manifest = root.join("pkg");
+        let out = root.join("out");
+        let bin = root.join("script.sh");
+        fs::create_dir_all(&manifest).expect("mkdir manifest");
+        fs::create_dir_all(&out).expect("mkdir out");
+        fs::write(
+            &bin,
+            "#!/bin/sh\necho \"cargo:rustc-env=DET=${LANG}:${LC_ALL}:${SOURCE_DATE_EPOCH}:${TZ}:${ZERO_AR_DATE}\"\n",
+        )
+        .expect("write script");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        let res = run_native_build_script(&bin, &manifest, &out, &[], &[], Duration::from_secs(30))
+            .expect("run_native_build_script");
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert!(
+            res.rustc_envs.iter().any(|(k, v)| k == "DET" && v == "C:C:0:UTC0:1"),
+            "expected DET=C:C:0:UTC0:1, got {:?}",
+            res.rustc_envs
+        );
     }
 }

@@ -100,6 +100,16 @@ pub fn placed_in_store(
 pub struct Rpaths<'s>(pub(crate) &'s str);
 
 impl<'s> Rpaths<'s> {
+    /// Wraps a NUL-separated sequence of canonical paths produced by [`Self::as_nul`].
+    pub const fn from_nul(nul: &'s str) -> Self {
+        Self(nul)
+    }
+
+    /// Returns the underlying NUL-separated string for zero-copy storage across handles.
+    pub const fn as_nul(self) -> &'s str {
+        self.0
+    }
+
     /// Iterates each non-empty canonical path in order.
     pub fn iter(self) -> impl Iterator<Item = &'s str> {
         self.0.split('\0').filter(|s| !s.is_empty())

@@ -3,7 +3,7 @@ use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
 use super::{
-    CInputs, ClangPin, Mode, NATIVE_EVERY_MODE, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
+    CInputs, ClangPin, DETERMINISTIC_SCRIPT_ENV, Mode, NATIVE_EVERY_MODE, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
     for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate, headers_digest, nix_dynamic_linker_in_flags,
     placement, shelf_missing_for, sysroot,
 };
@@ -210,6 +210,52 @@ fn c_env_linux_omits_macos_flags_and_sets_ccc_override_options() {
     assert_eq!(mac_get("MACOSX_DEPLOYMENT_TARGET"), Some("11.0"));
     assert_eq!(mac_get("CCC_OVERRIDE_OPTIONS"), None);
     assert!(mac_get("CFLAGS").expect("CFLAGS").contains("-isysroot /sdk"));
+}
+
+/// Step-A build-script determinism (Issue #2988, Rule 25): `DETERMINISTIC_SCRIPT_ENV` and
+/// `c_env` stay strictly sorted and always provide `LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
+/// `TZ=UTC0`, and `ZERO_AR_DATE=1` alongside the pinned clang `CC`/`CXX`/`AR` toolchain.
+#[test]
+fn c_env_includes_step_a_determinism_vars_sorted() {
+    let alloc = blaze_own::testing::heap().alloc();
+    assert!(
+        DETERMINISTIC_SCRIPT_ENV.windows(2).all(|w| w[0].0 < w[1].0),
+        "DETERMINISTIC_SCRIPT_ENV must be strictly sorted by name"
+    );
+    assert_eq!(
+        DETERMINISTIC_SCRIPT_ENV,
+        [
+            ("LANG", "C"),
+            ("LC_ALL", "C"),
+            ("SOURCE_DATE_EPOCH", "0"),
+            ("TZ", "UTC0"),
+            ("ZERO_AR_DATE", "1"),
+        ]
+    );
+    let c = CInputs {
+        shelf: Shelf { dir: "/h/.blaze/toolchain/clang/5d3179db", clang_major: "23" },
+        sysroot_kind: Sysroot::MacosSdk,
+        sysroot: "/sdk",
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
+        out_dir: "/o",
+        package: "/p",
+        seen: blaze_expand::seen::SeenRoot::Package,
+        macos_min: "11.0",
+    };
+    let env = c_env(&c, alloc);
+    assert!(
+        env.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()),
+        "c_env must be strictly sorted with unique keys"
+    );
+    let get = |k: &str| env.iter().find(|(name, _)| name.as_str() == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("CC"), Some("/h/.blaze/toolchain/clang/5d3179db/bin/clang"));
+    assert_eq!(get("CXX"), Some("/h/.blaze/toolchain/clang/5d3179db/bin/clang++"));
+    assert_eq!(get("AR"), Some("/h/.blaze/toolchain/clang/5d3179db/bin/llvm-ar"));
+    for (k, v) in DETERMINISTIC_SCRIPT_ENV {
+        assert_eq!(get(k), Some(v), "c_env missing deterministic var {k}={v}");
+    }
+    assert_eq!(crate::c_tasks_tree::FIXED_ENV, DETERMINISTIC_SCRIPT_ENV);
 }
 
 /// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving its

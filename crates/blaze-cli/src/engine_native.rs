@@ -1152,6 +1152,202 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     Ok(ExportNative { image: Some(image), exports, items, inits })
 }
 
+/// One resolved host-module crate's native link inputs for [`layout_native_module_crates`].
+pub(crate) struct NativeModuleCrate<'a> {
+    pub(crate) package: &'a str,
+    pub(crate) table: &'a [u8],
+    pub(crate) outputs: Option<(ContentId, blaze_build_script::outputs::OutputsRef<'a>)>,
+}
+
+/// Lays out native C archives, system libraries, Rust C exports, and platform initializer statics
+/// for a self-compiled native build-script executable or proc-macro shared library (Issue #2988,
+/// Rule 30: shares `native_links::program_libraries`, `.tbd` stub reading, and
+/// `native_links::program_layout` with [`export_native_for`]).
+///
+/// Returns `Ok(None)` immediately when no crate carries build-script outputs or a non-empty link
+/// table (zero overhead for pure-Rust modules).
+#[expect(clippy::too_many_arguments, reason = "explicit capability parameters for native module archive layout")]
+pub(crate) fn layout_native_module_crates<'s>(
+    cx: &Cx,
+    platform: Platform,
+    producer: ProducerId<Native>,
+    crates: &[NativeModuleCrate<'s>],
+    sdk: Option<Result<blaze_apple_sdk::Sdk<'_>, blaze_apple_sdk::SdkRefused<'_>>>,
+    fs: Option<&bstd::fs::Fs>,
+    out_frame: &'s Frame,
+    out_bump: blaze_own::Bump<'s>,
+) -> Result<Option<ExportNative<'s>>, std::string::String> {
+    if crates.iter().all(|c| c.outputs.is_none() && c.table == EMPTY_LINK_TABLE) {
+        return Ok(None);
+    }
+    let alloc = out_bump.alloc();
+    let mut tables = Vec::with_capacity_in(crates.len(), out_frame);
+    for c in crates.iter() {
+        match native_links::open_table(c.table, alloc) {
+            Ok(Table::Links(links)) => tables.push(links),
+            Ok(Table::Refused(words)) => {
+                let mut msg = std::string::String::from("native link table refused for ");
+                msg.push_str(c.package);
+                msg.push_str(": ");
+                msg.push_str(words);
+                return Err(msg);
+            }
+            Err(why) => {
+                return Err(bstd::mem::format_in!(
+                    out_frame,
+                    "malformed native link table for {}: {why:?}",
+                    c.package
+                )
+                .as_str()
+                .to_owned());
+            }
+        }
+    }
+    let tables = tables.into_bump_slice();
+
+    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
+    for table in tables.iter() {
+        for init in table.inits.iter() {
+            let matches_platform = match platform {
+                Platform::LinuxArm64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
+                Platform::MacosArm64 => {
+                    init.section == "__DATA,__mod_init_func"
+                        || init.section == "__DATA_CONST,__mod_init_func"
+                        || init.section.starts_with("__DATA,__mod_init_func,")
+                        || init.section.starts_with("__DATA_CONST,__mod_init_func,")
+                }
+            };
+            if matches_platform {
+                inits.push((init.item, init.priority));
+            }
+        }
+    }
+    inits.sort_unstable_by(|a, b| {
+        a.1.unwrap_or(u32::MAX)
+            .cmp(&b.1.unwrap_or(u32::MAX))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    inits.dedup_by(|later, kept| later.0 == kept.0);
+
+    let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
+    for (c, table) in crates.iter().zip(tables.iter()) {
+        linked.push(ProgramCrate { package: c.package, outputs: c.outputs, links: table });
+    }
+    let linked: &'s [ProgramCrate<'s>] = linked.into_bump_slice();
+    let producer_ref: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(producer, out_frame));
+    let asked = native_links::program_libraries(linked, platform, producer_ref, alloc)
+        .map_err(|error| {
+            bstd::mem::format_in!(out_frame, "resolving native module libraries: {error:?}")
+                .as_str()
+                .to_owned()
+        })?;
+    let mut installs = Vec::with_capacity_in(asked.len(), out_frame);
+    for one in asked.iter() {
+        let Source::Stub(at) = one.source else { continue };
+        let sdk = match sdk {
+            Some(Ok(sdk)) => sdk,
+            Some(Err(why)) => {
+                return Err(bstd::mem::format_in!(
+                    out_frame,
+                    "macOS SDK required to link native module library for {}: {why}",
+                    one.package
+                )
+                .as_str()
+                .to_owned());
+            }
+            None => {
+                let mut msg = std::string::String::from("macOS SDK unavailable to link native module library for ");
+                msg.push_str(one.package);
+                return Err(msg);
+            }
+        };
+        let Some(fs) = fs else {
+            let mut msg = std::string::String::from("missing filesystem capability to read SDK stub for ");
+            msg.push_str(one.package);
+            return Err(msg);
+        };
+        let folder = bstd::path::Path::new(at.folder()).map_err(|e| e.to_string())?;
+        let file_name = bstd::mem::format_in!(out_frame, "{}", at.file());
+        let file = bstd::path::Path::new(file_name.as_str()).map_err(|e| e.to_string())?;
+        let dir = fs.home(cx, sdk.folder(), &folder).map_err(|e| {
+            bstd::mem::format_in!(out_frame, "opening SDK stub dir for {}: {e}", one.package)
+                .as_str()
+                .to_owned()
+        })?;
+        let mut bytes = bstd::mem::Bytes::new_in(out_frame, "an SDK library stub for native module");
+        dir.read_all(cx, &file, &mut bytes).map_err(|e| {
+            bstd::mem::format_in!(
+                out_frame,
+                "reading SDK stub {}/{at} for {}: {e}",
+                sdk.folder().trim_end_matches('/'),
+                one.package
+            )
+            .as_str()
+            .to_owned()
+        })?;
+        let bytes: &'s bstd::mem::Bytes<'s> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, out_frame));
+        let linked_stub = at.linked(bytes.as_slice()).map_err(|why| {
+            bstd::mem::format_in!(out_frame, "parsing SDK stub for {}: {why}", one.package)
+                .as_str()
+                .to_owned()
+        })?;
+        installs.push(linked_stub);
+    }
+    let installs: &'s [Linked<'s>] = installs.into_bump_slice();
+    let image = native_links::program_layout(linked, installs, platform, producer_ref, blaze_hash::FixedState, out_bump)
+        .map_err(|error| {
+            bstd::mem::format_in!(out_frame, "laying out native module C archives: {error:?}")
+                .as_str()
+                .to_owned()
+        })?;
+    let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
+    let has_extra_lib = image.libraries.iter().any(|l| {
+        let install = l.install().as_bytes();
+        install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
+    });
+    if !has_text && image.words.is_empty() && image.inits == 0 && image.tls.is_empty() && !has_extra_lib {
+        if inits.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(ExportNative {
+            image: None,
+            exports: Vec::new_in(alloc),
+            items: Vec::new_in(alloc),
+            inits,
+        }));
+    }
+    let strip_underscore = platform == Platform::MacosArm64;
+    let mut exports: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
+    let mut items: AVec<'s, blaze_id::ItemKey> = Vec::new_in(alloc);
+    if !image.words.is_empty() {
+        for table in tables.iter() {
+            for export in table.exports.iter() {
+                let raw_name = export.name.as_bytes();
+                let needed = image.words.iter().any(|&word| {
+                    let word = if strip_underscore { word.strip_prefix(b"_").unwrap_or(word) } else { word };
+                    word == raw_name
+                });
+                if !needed {
+                    continue;
+                }
+                let checker = blaze_ladder::front2::keys::checker_of(export.item);
+                let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
+                    .map_err(|why| {
+                        bstd::mem::format_in!(out_frame, "resolving native export symbol {}: {why:?}", export.name)
+                            .as_str()
+                            .to_owned()
+                    })?;
+                exports.push(blaze_export::CExport { name: raw_name, symbol });
+                if items.scan_for(&export.item).is_none() {
+                    items.push(export.item);
+                }
+            }
+        }
+    }
+    exports.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    Ok(Some(ExportNative { image: Some(image), exports, items, inits }))
+}
+
 /// The link table of the crate whose `CrateScope` record `scope` names: that record's `links`
 /// section, in place.
 fn table_of<'m, 'w>(cx: &Cx, store: &mut dyn Store<'m>, scope: &Input, package: &str, ask: &NativeAsk<'w>) -> Result<&'m [u8], NativeError<'w>> {
