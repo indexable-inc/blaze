@@ -20,11 +20,13 @@ mod command;
 mod core_meter;
 mod dashboard;
 mod encode;
+pub mod live_slot;
 mod osc_progress;
 mod run_line;
 pub mod split_pane;
 mod test_tui;
 pub mod theme;
+pub mod top_view;
 
 #[cfg(test)]
 mod dashboard_tests;
@@ -59,7 +61,17 @@ pub use split_pane::{
     SplitPaneOpts, SplitSink, SplitStep, WORKER_SYM_BYTES, WorkerSlot, hud_block_glyph, io_bps_to_pct,
     split_pane_allowed,
 };
+pub use live_slot::{
+    LIVE_FLAG_AOT, LIVE_FLAG_JIT, LIVE_FLAG_LIVE_RELOAD, LIVE_SLOT_MAGIC, LIVE_SLOT_VERSION,
+    LiveKind, LiveSlot, SLOT_BYTES, SLOT_PHASE_BYTES, SLOT_TARGET_BYTES, SLOT_WORKSPACE_BYTES,
+    SlotStr,
+};
 pub use theme::{Rgb, Theme, ThemeParseError, ThemeParseErrorKind, ThemePreset};
+pub use top_view::{
+    DEFAULT_TOP_INTERVAL_MS, ENTER_TOP_ALT, HostSnapshot, LEAVE_TOP_ALT, MAX_TOP_INTERVAL_MS,
+    MAX_TOP_PROCS, MIN_TOP_INTERVAL_MS, TOP_SPARKLINE_LEN, TopAction, TopKey, TopProcRow,
+    TopSnapshot, TopSort, TopView, TopViewOpts, format_bytes_short, parse_key_bytes,
+};
 pub use test_tui::{
     CompletedTestKind, CompletedTestRow, FAIL_REASON_BYTES, FailedPreview, MAX_FAILED_PREVIEW,
     MAX_RECENT_COMPLETED, MAX_RUNNING_TESTS, MAX_SUITES, RecentTestRow, RunningSlotKind, RunningTestSlot,
