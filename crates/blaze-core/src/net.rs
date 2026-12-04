@@ -194,7 +194,7 @@ pub(crate) fn listen(root: &Path, at: &Address, options: &crate::sockopt::Tcp) -
     match at {
         Address::Unix(name) => {
             let path = root.join(name.as_str());
-            crate::fs::make_parent(&path)?;
+            crate::fs::make_parent_unsynced(&path)?;
             if path.exists() {
                 if UnixStream::connect(&path).is_ok() {
                     return Err(io::Error::new(

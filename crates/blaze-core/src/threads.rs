@@ -1110,12 +1110,14 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Write { file, .. }
         | Effect::WriteUnsynced { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::Allocate { file, .. }
         | Effect::Remove { file, .. }
         | Effect::Prewarm { file, .. } => [Some(file.share()), None],
         Effect::RemoveDir { dir, .. } => [Some(dir.share()), None],
         Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => {
             [Some(from.share()), Some(to.share())]
         }
+        Effect::Swap { a, b, .. } => [Some(a.share()), Some(b.share())],
         Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
             [Some(to.share()), None]
         }
@@ -1258,12 +1260,16 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::Barrier { .. }
         | Effect::WriteBack { .. }
         | Effect::Truncate { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
         | Effect::Write { .. }
         | Effect::WriteUnsynced { .. }
-        | Effect::WriteAt { .. } => run_kept_write(root, effect),
+        | Effect::WriteAt { .. }
+        | Effect::WriteMany { .. } => run_kept_write(root, effect),
 
         Effect::Rename { .. }
         | Effect::RenameUnsynced { .. }
+        | Effect::Swap { .. }
         | Effect::Mode { .. }
         | Effect::Seal { .. }
         | Effect::Private { .. }
@@ -1271,6 +1277,7 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::Clone { .. }
         | Effect::CopyData { .. }
         | Effect::Prewarm { .. }
+        | Effect::ReadAdvise { .. }
         | Effect::Link { .. }
         | Effect::Stat { .. }
         | Effect::Lstat { .. } => run_kept_meta(root, effect),
@@ -1394,6 +1401,16 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::truncate(path, len)?;
             Ok(Done::Truncated)
         }),
+        Effect::Allocate { file, len, .. } => at(root, &file, |path| {
+            fs::allocate(path, len)?;
+            Ok(Done::Allocated)
+        })
+        .map_err(|error| named(&file, &error)),
+        Effect::Discard { file, offset, len, .. } => at(root, &file, |path| {
+            fs::discard(path, offset, len)?;
+            Ok(Done::Discarded)
+        })
+        .map_err(|error| named(&file, &error)),
         Effect::Write { file, bytes, .. } => at(root, &file, |path| {
             // durable: carries out `Effect::Write`, whose asker said why
             fs::write_atomically(path, &bytes)?;
@@ -1408,6 +1425,11 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::write_at(path, offset, &bytes)?;
             Ok(Done::Written)
         }),
+        Effect::WriteMany { file, at: offset, chunks, .. } => at(root, &file, |path| {
+            let bytes = fs::write_many(path, offset, &chunks)?;
+            Ok(Done::WrittenMany { bytes })
+        })
+        .map_err(|error| named(&file, &error)),
         _ => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
     }
 }
@@ -1423,6 +1445,11 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
             at(root, &to, |to| fs::rename_unsynced(from, to))?;
             Ok(Done::Renamed)
         }),
+        Effect::Swap { a, b, .. } => at(root, &a, |pa| {
+            at(root, &b, |pb| fs::swap(pa, pb))?;
+            Ok(Done::Swapped)
+        })
+        .map_err(|error| io::Error::new(error.kind(), format!("swapping {a} and {b}: {error}"))),
         Effect::Mode { file, mode, .. } => at(root, &file, |path| {
             fs::set_mode(path, mode)?;
             Ok(Done::Moded)
@@ -1450,6 +1477,11 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
             let bytes = at(root, &file, |file| fs::prewarm(like, file, crate::PREWARM_MOST))?;
             Ok(Done::Prewarmed { bytes })
         }),
+        Effect::ReadAdvise { file, offset, len, .. } => at(root, &file, |path| {
+            fs::read_advise(path, offset, len)?;
+            Ok(Done::Advised)
+        })
+        .map_err(|error| named(&file, &error)),
         Effect::Link { from, to, .. } => at(root, &from, |from| {
             at(root, &to, |to| fs::link(from, to))?;
             Ok(Done::Linked)

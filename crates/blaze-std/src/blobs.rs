@@ -195,12 +195,20 @@ impl<#[blaze::linear] P: Rights> Blobs<P> {
 }
 
 impl Blobs<ReadWrite> {
-    /// `bytes` kept, as durably as `durable` says: their id. [`Blobs::put_unsynced`] or
-    /// [`Blobs::put_synced`], chosen at run time.
+    /// `bytes` kept, as durably as `durable` says: their id. [`Blobs::put_unsynced`],
+    /// ordering barrier ([`Durable::Barrier`]), or [`Blobs::put_synced`], chosen at run time.
     pub fn put(&self, cx: &Cx, bytes: &[u8], durable: Durable) -> Result<BlobId, BlobsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.put_unsynced(cx, bytes, unsynced),
-            None => self.put_synced(cx, bytes),
+        match durable {
+            Durable::No => self.put_unsynced(cx, bytes, Unsynced::No),
+            Durable::Started => self.put_unsynced(cx, bytes, Unsynced::Started),
+            Durable::Barrier => {
+                let id = BlobId::of(bytes);
+                match self.kv.put(cx, &id.key(), bytes, Durable::Barrier) {
+                    Ok(()) => Ok(id),
+                    Err(error) => Err(BlobsError { op: BlobsOp::Put, blob: Some(id), kind: BlobsKind::Store(error) }),
+                }
+            }
+            Durable::Yes => self.put_synced(cx, bytes),
         }
     }
 
@@ -227,9 +235,10 @@ impl Blobs<ReadWrite> {
     /// The blob `id` gone from the store, as durably as `durable` says; gone already is
     /// done. [`Blobs::delete_unsynced`] or [`Blobs::delete_synced`], chosen at run time.
     pub fn delete(&self, cx: &Cx, id: &BlobId, durable: Durable) -> Result<(), BlobsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.delete_unsynced(cx, id, unsynced),
-            None => self.delete_synced(cx, id),
+        match durable {
+            Durable::No | Durable::Barrier => self.delete_unsynced(cx, id, Unsynced::No),
+            Durable::Started => self.delete_unsynced(cx, id, Unsynced::Started),
+            Durable::Yes => self.delete_synced(cx, id),
         }
     }
 

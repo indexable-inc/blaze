@@ -2315,6 +2315,11 @@ impl Uring {
                 Effect::CopyData { from, .. } => ("copy the data of", from.as_str()),
                 Effect::List { dir, .. } => ("list", dir.name().map_or(".", crate::FileName::as_str)),
                 Effect::Private { dir, .. } => ("make private", dir.as_str()),
+                Effect::Allocate { file, .. } => ("allocate", file.as_str()),
+                Effect::Discard { file, .. } => ("discard", file.as_str()),
+                Effect::ReadAdvise { file, .. } => ("read advise", file.as_str()),
+                Effect::Swap { a, .. } => ("swap", a.as_str()),
+                Effect::WriteMany { file, .. } => ("write many", file.as_str()),
                 _ => ("carry out", ""),
             };
             // alloc: clone: the file's name for the span, once a call off the ring
@@ -2826,6 +2831,22 @@ impl Driver for Uring {
                 }
                 // An open, a cut and an `mmap` here, as a directory is made: no ring op maps.
                 effect @ Effect::MapWrite { .. } => {
+                    crate::threads::run(&self.root, &self.descriptors, effect).map(Some)
+                }
+                effect @ Effect::Allocate { .. } => {
+                    if let Effect::Allocate { ref file, .. } = effect {
+                        self.forget(file);
+                    }
+                    crate::threads::run(&self.root, &self.descriptors, effect).map(Some)
+                }
+                effect @ Effect::Swap { .. } => {
+                    if let Effect::Swap { ref a, ref b, .. } = effect {
+                        self.forget(a);
+                        self.forget(b);
+                    }
+                    crate::threads::run(&self.root, &self.descriptors, effect).map(Some)
+                }
+                effect @ (Effect::Discard { .. } | Effect::ReadAdvise { .. } | Effect::WriteMany { .. }) => {
                     crate::threads::run(&self.root, &self.descriptors, effect).map(Some)
                 }
                 // No io_uring op takes a lock, and `flock` without waiting is one call: here on

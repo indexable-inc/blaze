@@ -75,6 +75,10 @@ pub enum Advice {
     Random,
     /// Soon read whole: read ahead now, without waiting.
     WillNeed,
+    /// No longer needed in memory: hint the kernel to page out/reclaim (`MADV_DONTNEED` on both
+    /// macOS and Linux for read-only shared file-backed pages, which re-fault cleanly if read
+    /// again; XNU's `MADV_PAGEOUT = 10` is kernel-internal and returns `ENOTSUP` from userspace).
+    PageOut,
 }
 
 /// How a file is mapped: [`MapOptions::new`], changed by the builders, then
@@ -152,8 +156,8 @@ impl MapOptions {
     pub unsafe fn map(self, file: &File) -> io::Result<Mapped> {
         // `fstat` of the descriptor mapped: the one length every read is bounded by.
         let len = file.metadata()?.len();
-        // SAFETY: the caller's contract, which `map_range`'s is.
-        unsafe { self.map_range(file, 0, len) }
+        // SAFETY: the caller's contract, which `map_range_known`'s is.
+        unsafe { self.map_range_known(file, 0, len, len) }
     }
 
     /// `len` bytes at `at` of `file`, mapped read-only and shared: mapped from `at` rounded down
@@ -167,6 +171,17 @@ impl MapOptions {
     /// As [`MapOptions::map`].
     pub unsafe fn map_range(self, file: &File, at: u64, len: u64) -> io::Result<Mapped> {
         let file_len = file.metadata()?.len();
+        // SAFETY: the caller's contract.
+        unsafe { self.map_range_known(file, at, len, file_len) }
+    }
+
+    /// [`MapOptions::map_range`] when the descriptor's length `file_len` was already read by
+    /// `fstat` (avoiding a second `fstat` on [`MapOptions::map`]).
+    ///
+    /// # Safety
+    ///
+    /// As [`MapOptions::map`].
+    unsafe fn map_range_known(self, file: &File, at: u64, len: u64, file_len: u64) -> io::Result<Mapped> {
         if at.checked_add(len).is_none_or(|end| end > file_len) {
             // alloc: an error path.
             return Err(io::Error::new(
@@ -258,6 +273,18 @@ impl Mapped {
     /// granularity it was mapped from. 0 for a whole file.
     pub fn slack(&self) -> usize {
         self.slack
+    }
+
+    /// Advise the kernel about how this mapping will be accessed (`madvise` on Unix;
+    /// `PrefetchVirtualMemory` for [`Advice::WillNeed`] on Windows). No-op on empty mappings.
+    pub fn advise(&self, advice: Advice) -> io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.base..self.base + self.slack + self.len` is a live read-only
+        // `MAP_SHARED` file mapping; every `Advice` variant preserves the file-backed bytes
+        // (re-faulting from the file if paged out).
+        unsafe { sys::advise_live(self.base, self.slack + self.len, advice) }
     }
 }
 
@@ -351,7 +378,7 @@ pub(crate) fn map_write(path: &Path, len: u64) -> io::Result<crate::MappingWrite
     {
         use std::os::fd::AsRawFd as _;
         let open = || std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path);
-        let file = super::making_parent(path, open)?;
+        let file = super::making_parent_unsynced(path, open)?;
         // Zero bytes of `len`: a hole, which takes no block until written.
         file.set_len(len)?;
         let len = usize::try_from(len)
@@ -421,6 +448,31 @@ mod sys {
         Ok(base)
     }
 
+    fn to_sys_advice(advice: super::Advice) -> sys_io::Advice {
+        use super::Advice;
+        match advice {
+            Advice::Normal => sys_io::Advice::Normal,
+            Advice::Sequential => sys_io::Advice::Sequential,
+            Advice::Random => sys_io::Advice::Random,
+            Advice::WillNeed => sys_io::Advice::WillNeed,
+            // XNU's `MADV_PAGEOUT` (10) is kernel-internal and returns `ENOTSUP` from userspace;
+            // `MADV_DONTNEED` (4) is the supported userspace page-out hint on both macOS and Linux.
+            Advice::PageOut => sys_io::Advice::DontNeed,
+        }
+    }
+
+    /// Advise the kernel about a live read-only file-backed mapping (`madvise`).
+    ///
+    /// # Safety
+    ///
+    /// `at..at + len` is a live read-only shared file mapping.
+    pub(super) unsafe fn advise_live(at: NonNull<u8>, len: usize, advice: super::Advice) -> io::Result<()> {
+        // SAFETY: `at..at + len` is a live read-only shared file mapping; all mapped `Advice`
+        // variants preserve file-backed bytes (re-faulting from the file if paged out).
+        unsafe { sys_io::madvise(at, len, to_sys_advice(advice)) }
+            .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
+    }
+
     /// The mapping's advice, which is only advice: a call the system refuses changes nothing
     /// of the bytes read, so its result is not looked at.
     fn advise(at: *mut core::ffi::c_void, len: usize, options: MapOptions) {
@@ -433,15 +485,9 @@ mod sys {
         }
         {
             use super::Advice;
-            let advice = match options.advice {
-                Advice::Normal => None,
-                Advice::Sequential => Some(sys_io::Advice::Sequential),
-                Advice::Random => Some(sys_io::Advice::Random),
-                Advice::WillNeed => Some(sys_io::Advice::WillNeed),
-            };
-            if let Some(advice) = advice {
-                // SAFETY: the range is live and these hints preserve all its bytes.
-                _ = unsafe { sys_io::madvise(at, len, advice) };
+            if options.advice != Advice::Normal {
+                // SAFETY: the range is live and these hints preserve all its file-backed bytes.
+                _ = unsafe { sys_io::madvise(at, len, to_sys_advice(options.advice)) };
             }
             // macOS has no `MAP_POPULATE`: the whole is read ahead instead.
             #[cfg(target_os = "macos")]
@@ -550,6 +596,24 @@ mod sys {
 
     /// # Safety
     ///
+    /// `at..at + len` is a live read-only view `map` made.
+    pub(super) unsafe fn advise_live(at: NonNull<u8>, len: usize, advice: Advice) -> io::Result<()> {
+        if advice == Advice::WillNeed {
+            let range =
+                WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: at.as_ptr().cast(), NumberOfBytes: len };
+            // SAFETY: a pseudo-handle of this process, which needs no closing.
+            let process = unsafe { GetCurrentProcess() };
+            // SAFETY: one range, of the live view; a prefetch reads its pages in, never changes them.
+            let ok = unsafe { PrefetchVirtualMemory(process, 1, &range, 0) };
+            if ok.0 == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    ///
     /// `at` is a view `map` made, unmapped once, that nothing borrows.
     pub(super) unsafe fn unmap(at: NonNull<u8>, _len: usize) {
         let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: at.as_ptr().cast() };
@@ -581,6 +645,13 @@ mod sys {
             io::ErrorKind::Unsupported,
             "this system has no file mapping blaze uses",
         ))
+    }
+
+    /// # Safety
+    ///
+    /// None: `map` never maps.
+    pub(super) unsafe fn advise_live(_: NonNull<u8>, _: usize, _: super::Advice) -> io::Result<()> {
+        Ok(())
     }
 
     /// # Safety

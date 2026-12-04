@@ -13,10 +13,11 @@
 //!   a block, by construction: made only by [`Aligned::new`] (which checks), or from a
 //!   task's frame ([`AlignedMut::in_frame`], which asks the frame for that alignment).
 //! - [`DeviceFacts`]: the device as it says it is, read once when it is opened.
-//! - [`Durable`]: bstd's file meaning, the same three values. `No`: nothing asked of the
-//!   device; `Started`: the write handed to the device and its write-back begun, waited for by
-//!   nothing; `Yes`: once the call returns a crash keeps the write (`RWF_DSYNC` on a raw
-//!   device, a write then a flush on a file).
+//! - [`Durable`]: bstd's file meaning (`No`, `Started`, `Barrier`, `Yes`). `No`: nothing asked
+//!   of the device; `Started`: write-back begun, waited for by nothing; `Barrier`: ordering
+//!   barrier without a full drive-cache flush (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux);
+//!   `Yes`: once the call returns a crash keeps the write (`RWF_DSYNC` on a raw device, a write
+//!   then a flush on a file).
 //! - [`BlockError`]: the device and the range, the operation, and why.
 //!
 //! # The seam

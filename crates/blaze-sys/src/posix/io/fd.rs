@@ -103,10 +103,10 @@ pub use crate::linux::fdctl::{
 /// replaces libc::FIOCLEX (with ioctl: blaze_sys::posix::io::set_close_on_exec(fd, true), the same flag set by fcntl; both systems)
 #[cfg(target_os = "linux")]
 pub use crate::linux::fdctl::{FIONBIO, fionbio, ioctl};
-/// replaces libc::preadv. Linux: [`crate::linux::fdctl::preadv`] (the offset as the call's
-/// `pos_l`, `pos_h` halves).
+/// replaces libc::preadv, libc::pwritev. Linux: [`crate::linux::fdctl::preadv`],
+/// [`crate::linux::fdctl::pwritev`] (the offset as the call's `pos_l`, `pos_h` halves).
 #[cfg(target_os = "linux")]
-pub use crate::linux::fdctl::preadv;
+pub use crate::linux::fdctl::{preadv, pwritev};
 /// replaces libc::fallocate, libc::FALLOC_FL_KEEP_SIZE, libc::FALLOC_FL_PUNCH_HOLE. Linux:
 /// [`crate::linux::fdctl::fallocate`].
 #[cfg(target_os = "linux")]
@@ -227,6 +227,10 @@ mod on_macos {
             NONBLOCK = 0x0004;
             /// `O_APPEND`. replaces libc::O_APPEND.
             APPEND = 0x0008;
+            /// `O_SHLOCK`: atomically obtain a shared lock on open. replaces libc::O_SHLOCK.
+            SHLOCK = 0x0000_0010;
+            /// `O_EXLOCK`: atomically obtain an exclusive lock on open. replaces libc::O_EXLOCK.
+            EXLOCK = 0x0000_0020;
             /// `O_NOFOLLOW`. replaces libc::O_NOFOLLOW.
             NO_FOLLOW = 0x0100;
             /// `O_CREAT`. replaces libc::O_CREAT.
@@ -235,6 +239,8 @@ mod on_macos {
             TRUNCATE = 0x0400;
             /// `O_EXCL`. replaces libc::O_EXCL.
             EXCLUSIVE = 0x0800;
+            /// `O_RESOLVE_BENEATH`: refuse paths escaping the directory descriptor (macOS 15+).
+            RESOLVE_BENEATH = 0x0000_1000;
             /// `O_EVTONLY`: open for event notifications only (`EVFILT_VNODE`), without blocking
             /// volume unmount or updating access time. replaces libc::O_EVTONLY.
             EVTONLY = 0x8000;
@@ -242,6 +248,9 @@ mod on_macos {
             NO_CONTROLLING_TTY = 0x0002_0000;
             /// `O_DIRECTORY`. replaces libc::O_DIRECTORY.
             DIRECTORY = 0x0010_0000;
+            /// `O_SYMLINK`: open the symbolic link itself rather than its target.
+            /// replaces libc::O_SYMLINK.
+            SYMLINK = 0x0020_0000;
             /// `O_DSYNC`.
             DATA_SYNC = 0x0040_0000;
             /// `O_CLOEXEC`. replaces libc::O_CLOEXEC.
@@ -436,6 +445,8 @@ mod on_macos {
     pub(in crate::posix::io) const F_PREALLOCATE: c_int = 42;
     /// `F_RDADVISE`.
     pub(in crate::posix::io) const F_RDADVISE: c_int = 44;
+    /// `F_RDAHEAD`: turn kernel read-ahead off/on for this descriptor.
+    pub(in crate::posix::io) const F_RDAHEAD: c_int = 45;
     /// `F_NOCACHE`.
     pub(in crate::posix::io) const F_NOCACHE: c_int = 48;
     /// `F_GETPATH` (sys/fcntl.h, macOS): full path of an open descriptor into a `PATH_MAX`
@@ -443,8 +454,12 @@ mod on_macos {
     pub const F_GETPATH: c_int = 50;
     /// `F_FULLFSYNC`.
     pub(in crate::posix::io) const F_FULLFSYNC: c_int = 51;
+    /// `F_GLOBAL_NOCACHE`: turn data caching off/on globally for this file's vnode.
+    pub(in crate::posix::io) const F_GLOBAL_NOCACHE: c_int = 55;
     /// `F_BARRIERFSYNC`.
     pub(in crate::posix::io) const F_BARRIERFSYNC: c_int = 85;
+    /// `F_PUNCHHOLE`: deallocate a block-aligned byte range of a file.
+    pub(in crate::posix::io) const F_PUNCHHOLE: c_int = 99;
 
     /// `fcntl(fd, command, arg)` with a pointer argument, through libSystem's `fcntl`.
     ///
@@ -506,19 +521,38 @@ mod on_macos {
         super::fcntl_int(fd, F_NOCACHE, c_int::from(on)).map(|_| ())
     }
 
-    /// `struct radvisory` (sys/fcntl.h): `F_RDADVISE`'s argument. replaces libc::radvisory.
+    /// `fcntl(F_RDAHEAD)`: turn kernel read-ahead on (`enabled`) or off for this descriptor.
+    /// replaces libc::fcntl with libc::F_RDAHEAD.
+    /// replaces libc::F_RDAHEAD (with fcntl: blaze_sys::posix::io::set_read_ahead(fd, enabled); macOS only)
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn set_read_ahead(fd: Fd, enabled: bool) -> Result<(), Errno> {
+        super::fcntl_int(fd, F_RDAHEAD, c_int::from(enabled)).map(|_| ())
+    }
+
+    /// `fcntl(F_GLOBAL_NOCACHE)`: turn data caching off (`enabled`) or on globally across all
+    /// descriptors referencing this file's vnode. replaces libc::fcntl with libc::F_GLOBAL_NOCACHE.
+    /// replaces libc::F_GLOBAL_NOCACHE (with fcntl: blaze_sys::posix::io::set_global_no_cache(fd, enabled); macOS only)
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn set_global_no_cache(fd: Fd, enabled: bool) -> Result<(), Errno> {
+        super::fcntl_int(fd, F_GLOBAL_NOCACHE, c_int::from(enabled)).map(|_| ())
+    }
+
+    /// `struct radvisory` (sys/fcntl.h): `F_RDADVISE`'s argument. Packed to 4 bytes (`#pragma
+    /// pack(4)`): 12 bytes, `count` right after `offset`. replaces libc::radvisory.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(C)]
+    #[repr(C, packed(4))]
     pub struct Radvisory {
         pub offset: i64,
         pub count: c_int,
     }
 
-    // sys/fcntl.h, macOS arm64, as the libc crate lays it: `off_t ra_offset; int ra_count;`,
-    // padded to 16.
+    // sys/fcntl.h, macOS (`#pragma pack(4)`): `off_t ra_offset; int ra_count;`, 12 bytes,
+    // aligned to 4.
     const _: () = {
-        assert!(size_of::<Radvisory>() == 16);
-        assert!(align_of::<Radvisory>() == 8);
+        assert!(size_of::<Radvisory>() == 12);
+        assert!(align_of::<Radvisory>() == 4);
         assert!(core::mem::offset_of!(Radvisory, offset) == 0);
         assert!(core::mem::offset_of!(Radvisory, count) == 8);
     };
@@ -544,6 +578,9 @@ mod on_macos {
             CONTIGUOUS = 0x0000_0002;
             /// `F_ALLOCATEALL`: all of it, or nothing. replaces libc::F_ALLOCATEALL.
             ALL = 0x0000_0004;
+            /// `F_ALLOCATEPERSIST`: do not free allocated space upon `close(2)`.
+            /// replaces libc::F_ALLOCATEPERSIST.
+            PERSIST = 0x0000_0008;
         }
     }
 
@@ -595,6 +632,99 @@ mod on_macos {
         // SAFETY: `F_PREALLOCATE` reads and writes one `fstore_t`, live for the call (the
         // layout asserted above).
         unsafe { fcntl_ptr(fd, F_PREALLOCATE, core::ptr::from_mut(store).cast()) }.map(|_| ())
+    }
+
+    /// `fpunchhole_t` (sys/fcntl.h): `F_PUNCHHOLE`'s argument.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(C)]
+    struct Fpunchhole {
+        flags: u32,
+        reserved: u32,
+        offset: i64,
+        length: i64,
+    }
+
+    // sys/fcntl.h, macOS: `unsigned int fp_flags; unsigned int reserved; off_t fp_offset;
+    // off_t fp_length;`.
+    const _: () = {
+        assert!(size_of::<Fpunchhole>() == 24);
+        assert!(align_of::<Fpunchhole>() == 8);
+        assert!(core::mem::offset_of!(Fpunchhole, flags) == 0);
+        assert!(core::mem::offset_of!(Fpunchhole, reserved) == 4);
+        assert!(core::mem::offset_of!(Fpunchhole, offset) == 8);
+        assert!(core::mem::offset_of!(Fpunchhole, length) == 16);
+    };
+
+    /// `fcntl(F_PUNCHHOLE)`: deallocate `len` bytes starting at `at`, reading back as zeros;
+    /// both must be multiples of the file system's block size (APFS refuses others with
+    /// [`Errno::Inval`]). replaces libc::fcntl with libc::F_PUNCHHOLE.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn punch_hole(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
+        let (Ok(offset), Ok(length)) = (i64::try_from(at), i64::try_from(len)) else {
+            return Err(Errno::Inval);
+        };
+        let mut hole = Fpunchhole { flags: 0, reserved: 0, offset, length };
+        // SAFETY: `F_PUNCHHOLE` reads one `fpunchhole_t` (layout asserted above), live for the call.
+        unsafe { fcntl_ptr(fd, F_PUNCHHOLE, (&raw mut hole).cast()) }.map(|_| ())
+    }
+
+    /// `IOPOL_TYPE_DISK` (sys/resource.h, macOS).
+    const IOPOL_TYPE_DISK: c_int = 0;
+
+    /// Disk I/O scheduling policy (`IOPOL_*`, sys/resource.h, macOS).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(i32)]
+    pub enum IoPolicy {
+        /// `IOPOL_DEFAULT`.
+        Default = 0,
+        /// `IOPOL_IMPORTANT` (also `IOPOL_NORMAL`).
+        Important = 1,
+        /// `IOPOL_PASSIVE`.
+        Passive = 2,
+        /// `IOPOL_THROTTLE`.
+        Throttle = 3,
+        /// `IOPOL_UTILITY`.
+        Utility = 4,
+        /// `IOPOL_STANDARD` (also `IOPOL_APPLICATION`).
+        Standard = 5,
+    }
+
+    /// Scope of a disk I/O policy query or update (`IOPOL_SCOPE_*`, sys/resource.h, macOS).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(i32)]
+    pub enum IoScope {
+        /// `IOPOL_SCOPE_PROCESS`.
+        Process = 0,
+        /// `IOPOL_SCOPE_THREAD`.
+        Thread = 1,
+    }
+
+    /// `getiopolicy_np(IOPOL_TYPE_DISK, scope)`: query the disk I/O policy of the current
+    /// process or thread.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn get_io_policy(scope: IoScope) -> Result<IoPolicy, Errno> {
+        // SAFETY: `getiopolicy_np` takes only integer constants and touches no memory.
+        let raw = said(unsafe { cold::getiopolicy_np(IOPOL_TYPE_DISK, scope as c_int) })?;
+        match raw {
+            0 => Ok(IoPolicy::Default),
+            1 => Ok(IoPolicy::Important),
+            2 => Ok(IoPolicy::Passive),
+            3 => Ok(IoPolicy::Throttle),
+            4 => Ok(IoPolicy::Utility),
+            5 => Ok(IoPolicy::Standard),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    /// `setiopolicy_np(IOPOL_TYPE_DISK, scope, policy)`: set the disk I/O policy of the current
+    /// process or thread.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn set_io_policy(scope: IoScope, policy: IoPolicy) -> Result<(), Errno> {
+        // SAFETY: `setiopolicy_np` takes only integer constants and touches no memory.
+        said(unsafe { cold::setiopolicy_np(IOPOL_TYPE_DISK, scope as c_int, policy as c_int) }).map(|_| ())
     }
 
     /// `F_DUPFD_CLOEXEC` (sys/fcntl.h, macOS).
@@ -853,6 +983,22 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
     // over live memory of its length the call writes at most that many bytes of; nothing is
     // kept after the call.
     counted(unsafe { crate::macos::cold::preadv(fd.raw(), iov, count, at) })
+}
+
+/// `pwritev`: up to the slices' total written at offset `at`, in order; it may write fewer
+/// than asked (the caller continues). replaces libc::pwritev.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
+    let count = super::c_count(from.len())?;
+    let Ok(at) = i64::try_from(at) else {
+        return Err(Errno::Inval);
+    };
+    let iov = from.as_ptr().cast::<c_void>();
+    // SAFETY: `from` is `count` live `struct iovec`s (`IoSlice` is laid out as one), each
+    // over live memory of its length the call only reads; nothing is kept after the call.
+    counted(unsafe { crate::macos::cold::pwritev(fd.raw(), iov, count, at) })
 }
 
 /// `readlink`: what the symbolic link `path` names, written into `into` and lent back, no NUL

@@ -12,8 +12,8 @@ use blaze_sql::schema::{Column, Schema, Table};
 use blaze_sim::{Config, Tape};
 
 use crate::{
-    ColumnTypeError, Connection, DeclaredType, Error, Found, SchemaDifference, SchemaError,
-    Statement, Step,
+    ColumnTypeError, Connection, DeclaredType, Error, Found, OpenMode, OpenOpts, SchemaDifference,
+    SchemaError, Statement, Step, Synchronous,
 };
 
 const BOOL: RustTy<'static> = RustTy { name: "bool", id: TypeId::of::<bool>() };
@@ -530,4 +530,144 @@ fn create_table_text_on_postgres() {
         "create table \"pair\" (\"a\" bigint not null, \"b\" text not null, \
          \"say \"\"hi\"\"\" double precision, primary key (\"a\", \"b\"))"
     );
+}
+
+/// Temporary database file path removed (along with `-wal` and `-shm` sidecars) before and after
+/// the test.
+struct TempDb {
+    path: String,
+}
+
+impl TempDb {
+    fn new(name: &str) -> TempDb {
+        let mut path = std::env::temp_dir();
+        path.push(format!("blaze-sqlite-{name}-{}.db", std::process::id()));
+        let path = path
+            .into_os_string()
+            .into_string()
+            .unwrap_or_else(|os| panic!("temp path is not UTF-8: {os:?}"));
+        let temp = TempDb { path };
+        temp.cleanup();
+        temp
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn cleanup(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let file = format!("{}{suffix}", self.path);
+            if let Err(error) = std::fs::remove_file(&file)
+                && error.kind() != std::io::ErrorKind::NotFound
+                && !std::thread::panicking()
+            {
+                panic!("failed to remove temp sqlite file `{file}`: {error}");
+            }
+        }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn pragma_int(connection: &Connection, sql: &str) -> i64 {
+    ok(connection.query_int(sql)).unwrap_or_else(|| panic!("`{sql}` gave no row"))
+}
+
+fn pragma_text(connection: &Connection, sql: &str) -> String {
+    ok(connection.query_text(sql))
+        .unwrap_or_else(|| panic!("`{sql}` gave no row"))
+        .as_str()
+        .to_owned()
+}
+
+#[test]
+fn file_open_applies_default_pragmas() {
+    let temp = TempDb::new("file-defaults");
+    let connection = ok(Connection::open(temp.path()));
+
+    assert!(pragma_text(&connection, "pragma journal_mode").eq_ignore_ascii_case("wal"));
+    assert_eq!(pragma_int(&connection, "pragma page_size"), 16_384);
+    assert_eq!(pragma_int(&connection, "pragma synchronous"), 1);
+    assert_eq!(pragma_int(&connection, "pragma mmap_size"), 268_435_456);
+    assert_eq!(pragma_int(&connection, "pragma busy_timeout"), 5_000);
+    assert_eq!(pragma_int(&connection, "pragma temp_store"), 2);
+    assert_eq!(pragma_int(&connection, "select 'A' like 'a'"), 0);
+
+    ok(connection.set_synchronous(Synchronous::Full));
+    assert_eq!(pragma_int(&connection, "pragma synchronous"), 2);
+    ok(connection.set_synchronous(Synchronous::Normal));
+    assert_eq!(pragma_int(&connection, "pragma synchronous"), 1);
+}
+
+#[test]
+fn file_open_with_synchronous_full() {
+    let temp = TempDb::new("file-sync-full");
+    let connection =
+        ok(Connection::open_with(temp.path(), OpenOpts { synchronous: Synchronous::Full, .. }));
+
+    assert!(pragma_text(&connection, "pragma journal_mode").eq_ignore_ascii_case("wal"));
+    assert_eq!(pragma_int(&connection, "pragma page_size"), 16_384);
+    assert_eq!(pragma_int(&connection, "pragma synchronous"), 2);
+}
+
+#[test]
+fn file_database_persists_across_close_and_reopen() {
+    let temp = TempDb::new("file-reopen");
+    let values = [
+        ("id", ValueRef::Integer(42)),
+        ("flag", ValueRef::Boolean(true)),
+        ("amount", ValueRef::Integer(-17)),
+        ("ratio", ValueRef::Real(3.25)),
+        ("label", ValueRef::Text("apfs-wal-row")),
+        ("data", ValueRef::Blob(&[0, 42, 255])),
+    ];
+    let want: Vec<Value> = values.iter().map(|(_, value)| Value::from(*value)).collect();
+    let insert = checked(&SCHEMA, INSERT_KINDS);
+    let select = checked(&SCHEMA, SELECT_KINDS);
+
+    {
+        let connection = ok(Connection::open(temp.path()));
+        ok(connection.create(&SCHEMA));
+        ok(connection.verify(&SCHEMA));
+        assert_eq!(run(&connection, &insert, &values), 1);
+    }
+
+    {
+        let reopened = ok(Connection::open(temp.path()));
+        ok(reopened.verify(&SCHEMA));
+        assert!(pragma_text(&reopened, "pragma journal_mode").eq_ignore_ascii_case("wal"));
+        assert_eq!(pragma_int(&reopened, "pragma page_size"), 16_384);
+        let mut statement = ok(reopened.prepare(&select, &[]));
+        bind_all(&mut statement, &select, &[("id", ValueRef::Integer(42))]);
+        assert_eq!(rows(&mut statement, 6), vec![want.clone()]);
+    }
+
+    {
+        let readonly =
+            ok(Connection::open_with(temp.path(), OpenOpts { mode: OpenMode::ReadOnly, .. }));
+        ok(readonly.verify(&SCHEMA));
+        assert_eq!(pragma_int(&readonly, "pragma busy_timeout"), 5_000);
+        assert_eq!(pragma_int(&readonly, "pragma mmap_size"), 268_435_456);
+        assert_eq!(pragma_int(&readonly, "pragma temp_store"), 2);
+        assert_eq!(pragma_int(&readonly, "pragma page_size"), 16_384);
+        assert_eq!(pragma_int(&readonly, "select 'A' like 'a'"), 0);
+        let mut statement = ok(readonly.prepare(&select, &[]));
+        bind_all(&mut statement, &select, &[("id", ValueRef::Integer(42))]);
+        assert_eq!(rows(&mut statement, 6), vec![want]);
+    }
+}
+
+#[test]
+fn open_memory_stays_clean_without_file_pragmas() {
+    let connection = ok(Connection::open_memory());
+    assert_eq!(pragma_int(&connection, "select 'A' like 'a'"), 0);
+    assert!(pragma_text(&connection, "pragma journal_mode").eq_ignore_ascii_case("memory"));
+    assert_eq!(pragma_int(&connection, "pragma busy_timeout"), 0);
+    ok(connection.create(&SCHEMA));
+    ok(connection.verify(&SCHEMA));
 }

@@ -17,11 +17,14 @@ impl Effect {
             | Effect::WriteUnsynced { .. }
             | Effect::WriteFrom { .. }
             | Effect::WriteAt { .. }
+            | Effect::WriteMany { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
             | Effect::Append { .. }
             | Effect::Truncate { .. } => Call::Write,
             Effect::Map { .. } | Effect::MapWrite { .. } => Call::Mmap,
             Effect::Sync { .. } | Effect::Barrier { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. } => Call::Fsync,
-            Effect::Rename { .. } | Effect::RenameUnsynced { .. } => Call::Rename,
+            Effect::Rename { .. } | Effect::RenameUnsynced { .. } | Effect::Swap { .. } => Call::Rename,
             Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Flush { .. } => Call::FileEvents,
             Effect::Above { op, .. } => match op {
                 AboveOp::Stat => Call::Stat,

@@ -19,6 +19,13 @@
 //! `like` otherwise ignores ASCII case and Postgres's does not; with it on, a statement of the
 //! subset means the same on both engines, and the checker types `like` once for both.
 //!
+//! File-backed connections also configure macOS / APFS-friendly defaults on open:
+//! `busy_timeout = 5000`, `mmap_size = 268435456`, and `temp_store = memory` for all file
+//! connections, plus `page_size = 16384`, `journal_mode = wal`, `synchronous = normal` (or
+//! [`Synchronous::Full`] via [`OpenOpts`] / [`Connection::set_synchronous`]), and a 1 MiB
+//! `SQLITE_FCNTL_CHUNK_SIZE` for read-write file connections. [`Connection::open_memory`] skips
+//! the file-only pragmas.
+//!
 //! The text the driver keeps (a statement's, a name's, a message's) is a [`Text`]: UTF-8 bytes
 //! on the global heap, allocated in the one module that names `Global` (`heap`). This crate is
 //! a driver at the edge of the program, handed no allocator by its callers; an error is made
@@ -31,7 +38,7 @@
 //!
 //! [`prepare`]: Connection::prepare
 
-#![feature(allocator_ext)]
+#![feature(allocator_ext, default_field_values)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::trust(
@@ -378,6 +385,64 @@ pub enum Step {
     Done { changed: u64 },
 }
 
+/// How a database file is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Read-write, creating the file if absent. Applies write-path defaults (`page_size = 16384`,
+    /// `journal_mode = wal`, `synchronous`, `SQLITE_FCNTL_CHUNK_SIZE`) alongside the shared file
+    /// pragmas (`busy_timeout`, `mmap_size`, `temp_store`).
+    ReadWrite,
+    /// Read-only, failing if the file does not exist. Applies only non-mutating pragmas
+    /// (`case_sensitive_like`, `busy_timeout`, `mmap_size`, `temp_store`) and never attempts to
+    /// change `page_size`, `journal_mode`, `synchronous`, or chunk size.
+    ReadOnly,
+}
+
+/// Commit durability (`PRAGMA synchronous`) for read-write file databases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Synchronous {
+    /// `PRAGMA synchronous = normal` (SQLite level `1`): safe against application crashes in WAL
+    /// mode while avoiding per-commit `F_FULLFSYNC` stalls on macOS; checkpoints still sync.
+    Normal,
+    /// `PRAGMA synchronous = full` (SQLite level `2`): syncs every WAL commit so committed
+    /// transactions survive power loss and kernel panics.
+    Full,
+}
+
+impl Synchronous {
+    const fn pragma(self) -> &'static str {
+        match self {
+            Synchronous::Normal => SYNCHRONOUS_NORMAL,
+            Synchronous::Full => SYNCHRONOUS_FULL,
+        }
+    }
+
+    const fn code(self) -> i64 {
+        match self {
+            Synchronous::Normal => SYNCHRONOUS_NORMAL_CODE,
+            Synchronous::Full => SYNCHRONOUS_FULL_CODE,
+        }
+    }
+}
+
+/// Options for [`Connection::open_with`] (`#[blaze::args]`, rule 83).
+#[blaze::args]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenOpts {
+    /// Whether the database file is opened read-write (created if absent) or read-only.
+    pub mode: OpenMode = OpenMode::ReadWrite,
+    /// Commit durability on read-write file connections; ignored when `mode` is
+    /// [`OpenMode::ReadOnly`].
+    pub synchronous: Synchronous = Synchronous::Normal,
+}
+
+/// Whether an open targets an in-memory database or a file on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Memory,
+    File { mode: OpenMode, synchronous: Synchronous },
+}
+
 /// One open SQLite database. Not `Send`, not `Sync`: it is opened without SQLite's mutex.
 ///
 /// # Invariants
@@ -484,6 +549,36 @@ impl CText {
 const CASE_SENSITIVE_LIKE: &str = "pragma case_sensitive_like = on";
 /// The query that proves [`CASE_SENSITIVE_LIKE`] took: it gives 0 once `like` minds case.
 const LIKE_PROBE: &str = "select 'A' like 'a'";
+/// 5 s bounded wait on lock contention instead of instant `SQLITE_BUSY`.
+const BUSY_TIMEOUT_MS: i64 = 5_000;
+const BUSY_TIMEOUT: &str = "pragma busy_timeout = 5000";
+/// 16 KiB pages for newly created file databases: matches Apple Silicon's 16 KiB VM page size
+/// and 4x 4 KiB SSD physical sectors; a harmless no-op on already-initialized databases.
+const PAGE_SIZE: &str = "pragma page_size = 16384";
+/// Sequential-append WAL mode: avoids APFS CoW random-write penalty on hot commits and lets
+/// readers proceed without blocking writers.
+const JOURNAL_MODE_WAL: &str = "pragma journal_mode = wal";
+const WAL_MODE: &str = "wal";
+/// WAL-safe `synchronous = normal` (code 1): avoids per-commit `F_FULLFSYNC` stalls on macOS.
+const SYNCHRONOUS_NORMAL: &str = "pragma synchronous = normal";
+const SYNCHRONOUS_NORMAL_CODE: i64 = 1;
+/// Power-loss-safe `synchronous = full` (code 2).
+const SYNCHRONOUS_FULL: &str = "pragma synchronous = full";
+const SYNCHRONOUS_FULL_CODE: i64 = 2;
+const SYNCHRONOUS_QUERY: &str = "pragma synchronous";
+/// 256 MiB memory-mapped read window through unified memory / the kernel page cache.
+const MMAP_SIZE: &str = "pragma mmap_size = 268435456";
+/// Keep temporary B-trees and sorts in memory rather than spilling to disk.
+const TEMP_STORE_MEMORY: &str = "pragma temp_store = memory";
+const TEMP_STORE_QUERY: &str = "pragma temp_store";
+const TEMP_STORE_MEMORY_CODE: i64 = 2;
+/// 1 MiB file-growth chunk size via `SQLITE_FCNTL_CHUNK_SIZE`, reducing APFS extent fragmentation.
+const CHUNK_SIZE_BYTES: c_int = 1 << 20;
+const CHUNK_SIZE_LABEL: &str = "SQLITE_FCNTL_CHUNK_SIZE = 1048576";
+/// The `main` schema name as a C string for `sqlite3_file_control` and `sqlite3_db_filename`.
+const MAIN_SCHEMA_C: &CStr = c"main";
+/// Display name for an in-memory database.
+const MEMORY_PATH: &str = ":memory:";
 
 /// The tables, views and virtual tables of every attached schema, by name.
 const TABLE_LIST: &str = "select schema, name, type, strict from pragma_table_list order by name";
@@ -541,23 +636,44 @@ const TEXT_ENCODING: u8 = {
 impl Connection {
     /// A new, empty database in memory.
     pub fn open_memory() -> Result<Connection, Error> {
-        Connection::open_named(c":memory:", ":memory:")
+        Connection::open_named(c":memory:", MEMORY_PATH, Target::Memory)
     }
 
-    /// The database file at `path` (UTF-8, as blaze's paths are), read-write, created if absent.
+    /// The database file at `path` (UTF-8, as blaze's paths are), read-write, created if absent,
+    /// configured with blaze's file-backed defaults (`page_size = 16384`, `journal_mode = wal`,
+    /// `synchronous = normal`, `mmap_size = 268435456`, `busy_timeout = 5000`,
+    /// `temp_store = memory`, and 1 MiB `SQLITE_FCNTL_CHUNK_SIZE`).
     /// SQLite opens it itself through its default VFS: the file system is reached in place, not
     /// through a handed `Dir` capability (a bstd gap: a SQLite VFS over `Dir<ReadWrite>`).
     pub fn open(path: &str) -> Result<Connection, Error> {
-        let name = nul_terminated(path.as_bytes(), "a database path", path)?;
-        Connection::open_named(name.as_c_str(), path)
+        Connection::open_with(path, OpenOpts { .. })
     }
 
-    fn open_named(name: &CStr, shown: &str) -> Result<Connection, Error> {
+    /// The database file at `path` (UTF-8), opened with explicit [`OpenOpts`].
+    pub fn open_with(path: &str, opts: OpenOpts) -> Result<Connection, Error> {
+        let name = nul_terminated(path.as_bytes(), "a database path", path)?;
+        Connection::open_named(
+            name.as_c_str(),
+            path,
+            Target::File { mode: opts.mode, synchronous: opts.synchronous },
+        )
+    }
+
+    /// Sets `PRAGMA synchronous` on this connection and verifies it took.
+    pub fn set_synchronous(&self, synchronous: Synchronous) -> Result<(), Error> {
+        let shown = self.db_path();
+        self.apply_synchronous(synchronous, shown.as_str())
+    }
+
+    fn open_named(name: &CStr, shown: &str, target: Target) -> Result<Connection, Error> {
         let mut db: *mut ffi::sqlite3 = ptr::null_mut();
-        let flags = ffi::SQLITE_OPEN_READWRITE
-            | ffi::SQLITE_OPEN_CREATE
-            | ffi::SQLITE_OPEN_NOMUTEX
-            | ffi::SQLITE_OPEN_EXRESCODE;
+        let mode_flags = match target {
+            Target::Memory | Target::File { mode: OpenMode::ReadWrite, .. } => {
+                ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE
+            }
+            Target::File { mode: OpenMode::ReadOnly, .. } => ffi::SQLITE_OPEN_READONLY,
+        };
+        let flags = mode_flags | ffi::SQLITE_OPEN_NOMUTEX | ffi::SQLITE_OPEN_EXRESCODE;
         // SAFETY: `name` is a `CStr`, NUL-terminated (the `# Invariants` of [`CStr`]); upheld by
         // `CStr::from_bytes_with_nul_unchecked` in `CText::as_c_str` and by the `c""` literal.
         // It outlives the call, `db` is a valid place for the handle, and a null VFS name is
@@ -583,7 +699,40 @@ impl Connection {
             });
         }
         connection.case_sensitive_like(shown)?;
+        match target {
+            Target::Memory => {}
+            Target::File { mode: OpenMode::ReadOnly, .. } => {
+                connection.configure_file_common(shown)?;
+            }
+            Target::File { mode: OpenMode::ReadWrite, synchronous } => {
+                connection.configure_file_read_write(shown, synchronous)?;
+            }
+        }
         Ok(connection)
+    }
+
+    /// Non-mutating pragmas shared by all file-backed connections (both read-only and read-write).
+    fn configure_file_common(&self, shown: &str) -> Result<(), Error> {
+        self.apply_busy_timeout(shown)?;
+        self.apply_mmap_size(shown)?;
+        self.apply_temp_store(shown)?;
+        Ok(())
+    }
+
+    /// Full file-backed configuration for read-write connections.
+    ///
+    /// Order matters: `busy_timeout` runs first so `journal_mode = wal` waits on lock contention;
+    /// `page_size = 16384` runs before `journal_mode = wal` so newly created databases initialize
+    /// page 1 with 16 KiB pages (on already-initialized databases, `page_size` is a harmless no-op).
+    fn configure_file_read_write(&self, shown: &str, synchronous: Synchronous) -> Result<(), Error> {
+        self.apply_busy_timeout(shown)?;
+        self.apply_page_size(shown)?;
+        self.apply_journal_mode_wal(shown)?;
+        self.apply_synchronous(synchronous, shown)?;
+        self.apply_mmap_size(shown)?;
+        self.apply_temp_store(shown)?;
+        self.apply_chunk_size(shown)?;
+        Ok(())
     }
 
     /// Turns on case-sensitive `like`, before anything else runs on the connection, and reads
@@ -595,15 +744,155 @@ impl Connection {
         if let Err(error) = self.execute_script(CASE_SENSITIVE_LIKE) {
             return Err(refuse(display(&error)));
         }
-        let mut raw = Raw::prepare(self, Text::of(LIKE_PROBE), 0)?;
-        if !raw.step()? {
-            return Err(refuse(display(&format_args!("`{LIKE_PROBE}` gave no row"))));
-        }
-        match raw.integer_at(0)? {
-            0 => Ok(()),
-            got => Err(refuse(display(&format_args!(
+        match self.query_int(LIKE_PROBE)? {
+            Some(0) => Ok(()),
+            Some(got) => Err(refuse(display(&format_args!(
                 "`{LIKE_PROBE}` is {got} after it, so `like` still ignores case"
             )))),
+            None => Err(refuse(display(&format_args!("`{LIKE_PROBE}` gave no row")))),
+        }
+    }
+
+    fn apply_busy_timeout(&self, shown: &str) -> Result<(), Error> {
+        let refuse =
+            |what: Text| Error::Pragma { path: Text::of(shown), pragma: BUSY_TIMEOUT, what };
+        let got = self.query_int(BUSY_TIMEOUT).map_err(|error| refuse(display(&error)))?;
+        match got {
+            Some(BUSY_TIMEOUT_MS) => Ok(()),
+            Some(other) => Err(refuse(display(&format_args!(
+                "read back {other} ms instead of {BUSY_TIMEOUT_MS} ms"
+            )))),
+            None => Err(refuse(Text::of("gave no row"))),
+        }
+    }
+
+    fn apply_page_size(&self, shown: &str) -> Result<(), Error> {
+        self.execute_script(PAGE_SIZE).map_err(|error| Error::Pragma {
+            path: Text::of(shown),
+            pragma: PAGE_SIZE,
+            what: display(&error),
+        })
+    }
+
+    fn apply_journal_mode_wal(&self, shown: &str) -> Result<(), Error> {
+        let refuse =
+            |what: Text| Error::Pragma { path: Text::of(shown), pragma: JOURNAL_MODE_WAL, what };
+        let got = self.query_text(JOURNAL_MODE_WAL).map_err(|error| refuse(display(&error)))?;
+        match got {
+            Some(mode) if mode.eq_ignore_ascii_case(WAL_MODE) => Ok(()),
+            Some(mode) => Err(refuse(display(&format_args!(
+                "SQLite kept journal_mode `{mode}` instead of `{WAL_MODE}`"
+            )))),
+            None => Err(refuse(Text::of("gave no row"))),
+        }
+    }
+
+    fn apply_synchronous(&self, synchronous: Synchronous, shown: &str) -> Result<(), Error> {
+        let pragma = synchronous.pragma();
+        let refuse = |what: Text| Error::Pragma { path: Text::of(shown), pragma, what };
+        if let Err(error) = self.execute_script(pragma) {
+            return Err(refuse(display(&error)));
+        }
+        let got = self.query_int(SYNCHRONOUS_QUERY).map_err(|error| refuse(display(&error)))?;
+        let want = synchronous.code();
+        match got {
+            Some(value) if value == want => Ok(()),
+            Some(other) => Err(refuse(display(&format_args!(
+                "`{SYNCHRONOUS_QUERY}` read back {other} instead of {want}"
+            )))),
+            None => Err(refuse(display(&format_args!("`{SYNCHRONOUS_QUERY}` gave no row")))),
+        }
+    }
+
+    fn apply_mmap_size(&self, shown: &str) -> Result<(), Error> {
+        let refuse = |what: Text| Error::Pragma { path: Text::of(shown), pragma: MMAP_SIZE, what };
+        let got = self.query_int(MMAP_SIZE).map_err(|error| refuse(display(&error)))?;
+        if let Some(size) = got
+            && size < 0
+        {
+            return Err(refuse(display(&format_args!("read back negative mmap_size {size}"))));
+        }
+        Ok(())
+    }
+
+    fn apply_temp_store(&self, shown: &str) -> Result<(), Error> {
+        let refuse =
+            |what: Text| Error::Pragma { path: Text::of(shown), pragma: TEMP_STORE_MEMORY, what };
+        if let Err(error) = self.execute_script(TEMP_STORE_MEMORY) {
+            return Err(refuse(display(&error)));
+        }
+        let got = self.query_int(TEMP_STORE_QUERY).map_err(|error| refuse(display(&error)))?;
+        match got {
+            Some(TEMP_STORE_MEMORY_CODE) => Ok(()),
+            Some(other) => Err(refuse(display(&format_args!(
+                "`{TEMP_STORE_QUERY}` read back {other} instead of {TEMP_STORE_MEMORY_CODE}"
+            )))),
+            None => Err(refuse(display(&format_args!("`{TEMP_STORE_QUERY}` gave no row")))),
+        }
+    }
+
+    fn apply_chunk_size(&self, shown: &str) -> Result<(), Error> {
+        let mut chunk_size = CHUNK_SIZE_BYTES;
+        // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
+        // `Connection::open_named`. `MAIN_SCHEMA_C` is a static NUL-terminated C string, and
+        // `chunk_size` is a valid `c_int` as `SQLITE_FCNTL_CHUNK_SIZE` specifies.
+        let code = unsafe {
+            ffi::sqlite3_file_control(
+                self.db.as_ptr(),
+                MAIN_SCHEMA_C.as_ptr(),
+                ffi::SQLITE_FCNTL_CHUNK_SIZE,
+                ptr::from_mut(&mut chunk_size).cast(),
+            )
+        };
+        if code != ffi::SQLITE_OK {
+            return Err(Error::Pragma {
+                path: Text::of(shown),
+                pragma: CHUNK_SIZE_LABEL,
+                what: display(&format_args!(
+                    "sqlite3_file_control returned {code} ({})",
+                    Lossy(code_text(code).to_bytes())
+                )),
+            });
+        }
+        Ok(())
+    }
+
+    /// Runs a single-column integer query (used for pragma verification and tests),
+    /// stepping it to completion so any finalization error is reported.
+    pub(crate) fn query_int(&self, sql: &str) -> Result<Option<i64>, Error> {
+        let mut raw = Raw::prepare(self, Text::of(sql), 0)?;
+        if !raw.step()? {
+            return Ok(None);
+        }
+        let value = raw.integer_at(0)?;
+        while raw.step()? {}
+        Ok(Some(value))
+    }
+
+    /// Runs a single-column text query (used for pragma verification and tests),
+    /// stepping it to completion so any finalization error is reported.
+    pub(crate) fn query_text(&self, sql: &str) -> Result<Option<Text>, Error> {
+        let mut raw = Raw::prepare(self, Text::of(sql), 0)?;
+        if !raw.step()? {
+            return Ok(None);
+        }
+        let value = Text::of(raw.text_at(0)?);
+        while raw.step()? {}
+        Ok(Some(value))
+    }
+
+    /// Path of the `main` database as SQLite knows it, or `":memory:"` when unnamed.
+    fn db_path(&self) -> Text {
+        // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
+        // `Connection::open_named`. `MAIN_SCHEMA_C` is a static NUL-terminated C string.
+        let raw = unsafe { ffi::sqlite3_db_filename(self.db.as_ptr(), MAIN_SCHEMA_C.as_ptr()) };
+        // SAFETY: `sqlite3_db_filename` returns null or a NUL-terminated string SQLite keeps
+        // valid until the connection closes, copied here before any other call on it, as
+        // [`c_text`] asks.
+        let path = unsafe { c_text(raw) };
+        match path {
+            Some(path) if !path.to_bytes().is_empty() => Text::lossy(path.to_bytes()),
+            Some(_) | None => Text::of(MEMORY_PATH),
         }
     }
 

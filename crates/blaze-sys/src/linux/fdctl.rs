@@ -13,7 +13,7 @@ use core::{
 };
 
 use super::{
-    IoSliceMut, OpenFlags, OwnedFd,
+    IoSlice, IoSliceMut, OpenFlags, OwnedFd,
     fs::{arg, owned},
     nr, raw,
 };
@@ -229,6 +229,23 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
     // each over live memory of its length the kernel writes at most that many bytes of;
     // nothing is kept after the call.
     raw::check(unsafe { raw::syscall5(nr::PREADV, arg(fd), into.as_mut_ptr() as usize, into.len(), low, high) })
+}
+
+/// `pwritev`: up to the slices' total written at offset `at`, in order; it may write fewer
+/// than asked (the caller continues). [`Errno::Inval`] past `i64::MAX` or past the kernel's
+/// `UIO_MAXIOV` (1024) slices. replaces libc::pwritev.
+///
+/// The offset is passed as the two `unsigned long` halves `pos_l`, `pos_h` (as [`preadv`]).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
+    if i64::try_from(at).is_err() {
+        return Err(Errno::Inval);
+    }
+    let (low, high) = (at as usize, (at >> 32) as usize);
+    // SAFETY: `from` is `from.len()` live `struct iovec`s (`IoSlice` is laid out as one),
+    // each over live memory of its length the kernel only reads; nothing is kept after the call.
+    raw::check(unsafe { raw::syscall5(nr::PWRITEV, arg(fd), from.as_ptr() as usize, from.len(), low, high) })
 }
 
 // ---- fallocate ----

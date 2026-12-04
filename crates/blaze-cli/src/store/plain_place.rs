@@ -227,6 +227,20 @@ pub fn open<D: Driver>(driver: D, cfg: PlainConfig<StoreAlloc>, alloc: StoreAllo
     open_par(driver, cfg, alloc, &Serial)
 }
 
+/// Marks a real native store root (e.g. `<HOME>/.blaze/store`) excluded from Time Machine
+/// (`com.apple.metadata:com_apple_backup_excludeItem`) and Spotlight (`.metadata_never_index`) on
+/// macOS. Read-only and zero-write once already set; a no-op on other targets.
+pub(crate) fn exclude_store_from_backup(store_root: &std::path::Path) -> Result<(), PlaceError> {
+    #[cfg(target_os = "macos")]
+    {
+        Driven::<blaze_core::Native, StoreAlloc>::exclude_from_backup(store_root)
+            .map_err(|why| PlaceError::Open { why })?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = store_root;
+    Ok(())
+}
+
 /// Parallel twin of [`open`]: verifies large earlier-boot segments through `par`.
 pub fn open_par<D: Driver, P: Par>(
     driver: D,
@@ -234,8 +248,24 @@ pub fn open_par<D: Driver, P: Par>(
     alloc: StoreAlloc,
     par: &P,
 ) -> Result<Lent<D, StoreAlloc>, PlaceError> {
+    open_par_at(driver, None, cfg, alloc, par)
+}
+
+/// Opens the plain store through `driver`, and on macOS marks `host_store_root` (when given for
+/// a real native store directory, e.g. `<HOME>/.blaze/store`) excluded from Time Machine and
+/// Spotlight after the store's folder exists.
+pub fn open_par_at<D: Driver, P: Par>(
+    driver: D,
+    host_store_root: Option<&std::path::Path>,
+    cfg: PlainConfig<StoreAlloc>,
+    alloc: StoreAlloc,
+    par: &P,
+) -> Result<Lent<D, StoreAlloc>, PlaceError> {
     // The root path is read only by the native pread path, which this module never takes.
     let store = Driven::with_par(driver, std::path::Path::new("/"), cfg, alloc, par).map_err(|why| PlaceError::Open { why })?;
+    if let Some(store_root) = host_store_root {
+        exclude_store_from_backup(store_root)?;
+    }
     Ok(Lent::with_visibility(store, alloc, VISIBILITY))
 }
 
@@ -1033,5 +1063,39 @@ mod qos_tests {
             let held = reopened.get(&blaze_cas::Key(k.0)).expect("get").expect("durable record");
             assert_eq!(held.bytes, expected);
         }
+    }
+
+    #[test]
+    fn open_par_at_excludes_host_store_root_idempotently() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let store_root = std::env::temp_dir().join(format!(
+            "blaze-plain-place-exclude-{}-{}",
+            std::process::id(),
+            blaze_core::system_wall_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&store_root);
+        std::fs::create_dir_all(&store_root).expect("mkdir store_root");
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg1 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(1), nonce: 8801 }, alloc);
+        let lent1 = super::open_par_at(Sim::new(9, Faults::default()), Some(&store_root), cfg1, alloc, &blaze_cas::plain::Serial)
+            .expect("first open_par_at");
+        let marker = store_root.join(".metadata_never_index");
+        let marker_meta1 = std::fs::symlink_metadata(&marker).expect("Spotlight marker created");
+        assert!(marker_meta1.is_file() && marker_meta1.len() == 0);
+        let dir_meta1 = std::fs::symlink_metadata(&store_root).expect("dir stat 1");
+        let dir_ctime1 = (dir_meta1.ctime(), dir_meta1.ctime_nsec());
+        let sim = lent1.into_store().into_driver();
+
+        let cfg2 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(1), nonce: 8802 }, alloc);
+        let _lent2 = super::open_par_at(sim, Some(&store_root), cfg2, alloc, &blaze_cas::plain::Serial)
+            .expect("second open_par_at is idempotent");
+        let marker_meta2 = std::fs::symlink_metadata(&marker).expect("Spotlight marker preserved");
+        assert_eq!(marker_meta2.ino(), marker_meta1.ino(), "second open must not recreate .metadata_never_index");
+        let dir_meta2 = std::fs::symlink_metadata(&store_root).expect("dir stat 2");
+        assert_eq!((dir_meta2.ctime(), dir_meta2.ctime_nsec()), dir_ctime1, "second open must not rewrite xattr");
+
+        let _ = std::fs::remove_dir_all(&store_root);
     }
 }

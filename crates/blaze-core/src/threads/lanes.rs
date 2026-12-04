@@ -111,7 +111,12 @@ pub fn lane_of(effect: &Effect) -> Option<Lane> {
         | Effect::Stamp { .. }
         | Effect::Entries { .. }
         | Effect::Map { .. }
-        | Effect::MapWrite { .. } => Some(Lane::Fast),
+        | Effect::MapWrite { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Swap { .. }
+        | Effect::WriteMany { .. } => Some(Lane::Fast),
         Effect::Lock { .. }
         | Effect::Unlock { .. }
         | Effect::Timer { .. }

@@ -279,14 +279,13 @@ mod unix {
     /// `to` made a clone of the open file `from` (`fclonefileat`, no flags).
     #[cfg(target_os = "macos")]
     pub(crate) fn fclonefileat(from: BorrowedFd<'_>, to: &CStr) -> io::Result<()> {
-        // SAFETY: a descriptor borrowed open for the call and a NUL-terminated path borrowed
-        // across it, which keeps neither.
-        checked(unsafe {
-            blaze_sys::posix::proc::fclonefileat(
-                from.as_raw_fd(), blaze_sys::posix::thread::AT_FDCWD, to.as_ptr(), 0,
-            )
-        })
-        .map(drop)
+        proc::fclonefile_at(
+            Fd::new(from.as_raw_fd()),
+            sys_io::CWD,
+            blaze_sys::Path::new(to),
+            proc::CloneFlags::NONE,
+        )
+        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// `path`'s permission bits set to `mode`, a symbolic link not followed (`fchmodat` with
@@ -380,21 +379,12 @@ mod unix {
     /// IOPOL_THROTTLE)` (`<sys/resource.h>`, public), what the store's prefetch threads read with.
     #[cfg(target_os = "macos")]
     pub(crate) fn idle_io<R>(f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
-        use blaze_sys::macos::cold::{getiopolicy_np, setiopolicy_np};
-        use core::ffi::c_int;
-        const IOPOL_TYPE_DISK: c_int = 0;
-        const IOPOL_SCOPE_THREAD: c_int = 1;
-        const IOPOL_THROTTLE: c_int = 3;
-        // SAFETY: no pointers; asks the calling thread's disk policy.
-        let was = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD) };
-        if was < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: no pointers; sets the calling thread's disk policy.
-        checked(unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) })?;
+        use sys_io::{IoPolicy, IoScope, get_io_policy, set_io_policy};
+        let os = |errno: blaze_sys::Errno| io::Error::from_raw_os_error(i32::from(errno.raw()));
+        let was = get_io_policy(IoScope::Thread).map_err(os)?;
+        set_io_policy(IoScope::Thread, IoPolicy::Throttle).map_err(os)?;
         let result = f();
-        // SAFETY: as above, back to what it was.
-        unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, was) };
+        let _ = set_io_policy(IoScope::Thread, was);
         result
     }
 
