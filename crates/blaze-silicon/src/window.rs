@@ -300,6 +300,10 @@ pub struct WindowInputState {
     pub cycle_time_of_day: bool,
     /// True on initial non-repeat `X` (`keyCode == 7`) key-down (toggle X-ray view).
     pub toggle_xray: bool,
+    /// True on left-mouse button press when cursor is locked (or when FPS capture is disabled).
+    pub left_click_pressed: bool,
+    /// True on initial non-repeat `E` (`keyCode == 14`) key-down (interact / board / overboard).
+    pub interact_pressed: bool,
 }
 
 /// GPU timing reported for the previously completed swapchain frame (pipelined, zero CPU stall).
@@ -786,6 +790,8 @@ impl LiveMetalWindow {
                         if ev_win == self.window {
                             self.set_cursor_locked(true);
                         }
+                    } else if is_key != 0 {
+                        input.left_click_pressed = true;
                     }
                 }
                 NS_EVENT_LEFT_MOUSE_UP => {
@@ -856,6 +862,7 @@ impl LiveMetalWindow {
                             VK_L => input.toggle_lens = true,
                             VK_T => input.cycle_time_of_day = true,
                             VK_X => input.toggle_xray = true,
+                            VK_E => input.interact_pressed = true,
                             VK_1 => input.requested_spp = 1,
                             VK_2 => input.requested_spp = 2,
                             VK_4 => input.requested_spp = 4,
