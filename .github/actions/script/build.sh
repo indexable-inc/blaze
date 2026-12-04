@@ -34,6 +34,26 @@ else
   aot_flag="--standalone"
 fi
 
+# Temporary one-time pure-blaze bootstrap hop: blaze 0.20261202.1 predates #3036 (confined
+# proc-macros + removal of `[workspace.metadata.blaze.unsafe-scripts]` from Cargo.toml). Pass the
+# exact pre-#3036 allowlist ONLY when building with 0.20261202.1; remove once v0.20261203.0 ships.
+extra_flags=()
+case "$(blaze --version 2>/dev/null || true)" in
+  "blaze 0.20261202.1 "*|"blaze 0.20261202.1")
+    extra_flags=(
+      --allow-unsafe-script=asn1-rs-derive
+      --allow-unsafe-script=asn1-rs-impl
+      --allow-unsafe-script=blake3
+      --allow-unsafe-script=blaze-cli
+      --allow-unsafe-script=blaze-emit
+      --allow-unsafe-script=displaydoc
+      --allow-unsafe-script=ring
+      --allow-unsafe-script=serde_derive
+      --allow-unsafe-script=thiserror-impl
+    )
+    ;;
+esac
+
 bins=$("$here/bins.sh" "$job")
 fresh="$dir.new"
 rm -rf "$fresh"
@@ -42,7 +62,7 @@ total_start=$(date +%s)
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   t0=$(date +%s)
-  if ! run_bounded 600 blaze build "$aot_flag" -p scripts --bin "$name" -o "$fresh/$name"; then
+  if ! run_bounded 600 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p scripts --bin "$name" -o "$fresh/$name"; then
     die "blaze build $aot_flag -p scripts --bin $name failed"
   fi
   [ -x "$fresh/$name" ] || die "blaze build $aot_flag produced no executable at $fresh/$name"

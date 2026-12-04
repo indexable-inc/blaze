@@ -138,7 +138,8 @@ if [ "$job" = scripts ]; then
   extra_inputs+=(tools/gate.txt)
 fi
 
-blaze_ver=$(tr -d '[:space:]' < .github/blaze-cli-version)
+blaze_ver="${BLAZE_CLI_VERSION_OVERRIDE:-$(tr -d '[:space:]' < .github/blaze-cli-version)}"
+blaze_ver="${blaze_ver#v}"
 digest=$({
   printf 'job %s\n' "$job"
   printf 'bins\n%s\n' "$bins"
