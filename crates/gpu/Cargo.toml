@@ -35,6 +35,8 @@ name = "storm_vessel_120hz"
 path = "examples/storm_vessel_120hz.rs"
 
 [dependencies]
+blaze-cad-field.workspace = true
+blaze-units.workspace = true
 blaze-cir.workspace = true
 blaze-hw-probe.workspace = true
 blaze-own.workspace = true
