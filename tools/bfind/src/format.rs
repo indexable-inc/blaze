@@ -21,12 +21,11 @@ use crate::tokenize::{
 };
 
 /// Peak-heat bold crimson TrueColor escape emitted for top-scoring match spans (`heat == 1.0`).
-pub const ANSI_MATCH_RED: &str = "\x1b[1;38;2;255;58;48m";
+pub const ANSI_MATCH_RED: &str = "\x1b[1;38;2;255;48;44m";
 const ANSI_HEADER_GOLD: &str = "\x1b[1;38;2;236;182;96m";
 const ANSI_MUTED_STONE: &str = "\x1b[38;2;134;124;118m";
 const ANSI_FAINT_STONE: &str = "\x1b[38;2;96;90;88m";
 const ANSI_WARN_AMBER: &str = "\x1b[38;2;232;174;88m";
-const ANSI_PROJECT_GREEN: &str = "\x1b[38;2;156;190;112m";
 const ANSI_BOLD: &str = "\x1b[1m";
 const ANSI_DIM: &str = "\x1b[2m";
 pub const ANSI_RESET: &str = "\x1b[0m";
@@ -261,22 +260,28 @@ fn sqrt_f32(x: f32) -> f32 {
     g
 }
 
-/// Computes a perceptual logarithmic relevance heat in `[0.0, 1.0]` for `score` relative to
-/// `max_score` (the strongest hit across the rendered results).
+/// Computes a scale-invariant perceptual logarithmic relevance heat in `[0.0, 1.0]` for `score`
+/// relative to `max_score` (the strongest hit across the rendered results).
 ///
-/// Uses `(ln(1 + score) / ln(1 + max_score))^1.5` so multi-order-of-magnitude BM25F/phrase scores
-/// map smoothly onto the crimson-to-faded palette: top matches burn strong vivid crimson, strong
-/// siblings stay warm and prominent, and weak tail matches visibly recede.
+/// Uses a Weber-Fechner octave-ratio curve: `octaves = log2(max_score / score)` mapped over a
+/// 5-octave (32x) dynamic range and shaped with `raw^1.5`:
+/// - `1.0x` of `#1` (0 octaves): `heat = 1.00` (blazing bold crimson + crisp white)
+/// - `0.5x` of `#1` (1 octave):  `heat = 0.72` (strong bold red, prominent sibling)
+/// - `0.2x` of `#1` (2.3 oct):   `heat = 0.40` (medium warm, clearly secondary)
+/// - `0.1x` of `#1` (3.3 oct):   `heat = 0.20` (visibly faded)
+/// - `<= 0.03x` (5+ octaves):    `heat = 0.00` (deeply faded tail)
+///
+/// Unlike `ln(score) / ln(max_score)`, this is strictly scale-invariant whether scores are in
+/// `[1..50]` or `[160..3800]`.
 pub fn score_to_heat(score: f32, max_score: f32, prefix_only: bool) -> f32 {
     if !score.is_finite() || score <= 0.0 || !max_score.is_finite() || max_score <= 0.0 {
         return 0.0;
     }
-    let denom = ln_f32(1.0 + max_score);
-    if denom <= 0.0 {
-        return 0.0;
-    }
-    let log_rel = (ln_f32(1.0 + score) / denom).clamp(0.0, 1.0);
-    let mut heat = log_rel * sqrt_f32(log_rel);
+    const OCTAVE_RANGE: f32 = 5.0;
+    let inv_ratio = (max_score / score).max(1.0);
+    let octaves_below = ln_f32(inv_ratio) / core::f32::consts::LN_2;
+    let raw = (1.0 - octaves_below / OCTAVE_RANGE).clamp(0.0, 1.0);
+    let mut heat = raw * sqrt_f32(raw);
     if prefix_only {
         heat *= 0.72;
     }
@@ -287,12 +292,12 @@ pub fn score_to_heat(score: f32, max_score: f32, prefix_only: bool) -> f32 {
 #[inline]
 pub fn match_highlight_rgb(heat: f32) -> (Rgb, bool) {
     let rgb = Rgb::gradient3(
-        Rgb::new(138, 92, 88),  // faint tail: muted dusty rose
-        Rgb::new(224, 102, 86), // warm mid: coral-red
-        Rgb::new(255, 58, 48),  // peak #1: blazing crimson
+        Rgb::new(112, 68, 66),  // faint tail: deeply muted dusty rose
+        Rgb::new(206, 92, 78),  // secondary: medium warm red
+        Rgb::new(255, 48, 44),  // peak #1: blazing bold crimson
         heat,
     );
-    (rgb, heat >= 0.52)
+    (rgb, heat >= 0.58)
 }
 
 /// Resolved per-row visual palette derived from logarithmic `heat` and terminal `ColorSupport`.
@@ -307,13 +312,21 @@ struct RowStyle {
     match_hl: AnsiCode,
     score_col: AnsiCode,
     meta: AnsiCode,
+    project_badge: AnsiCode,
+    folded_note: AnsiCode,
     line_no: AnsiCode,
     snippet_text: AnsiCode,
 }
 
 impl RowStyle {
     fn for_hit(heat: f32, is_dir: bool, color: ColorSupport) -> Self {
-        let rail_glyph = if heat >= 0.48 { "┃" } else { "│" };
+        let rail_glyph = if heat >= 0.62 {
+            "┃"
+        } else if heat >= 0.18 {
+            "│"
+        } else {
+            "·"
+        };
         match color {
             ColorSupport::None => Self {
                 rail_glyph: " ",
@@ -325,11 +338,13 @@ impl RowStyle {
                 match_hl: AnsiCode::EMPTY,
                 score_col: AnsiCode::EMPTY,
                 meta: AnsiCode::EMPTY,
+                project_badge: AnsiCode::EMPTY,
+                folded_note: AnsiCode::EMPTY,
                 line_no: AnsiCode::EMPTY,
                 snippet_text: AnsiCode::EMPTY,
             },
             ColorSupport::Ansi16 => {
-                if heat >= 0.65 {
+                if heat >= 0.62 {
                     Self {
                         rail_glyph,
                         rail: AnsiCode::from_static("\x1b[1;91m"),
@@ -340,10 +355,12 @@ impl RowStyle {
                         match_hl: AnsiCode::from_static("\x1b[1;91m"),
                         score_col: AnsiCode::from_static("\x1b[1;91m"),
                         meta: AnsiCode::from_static("\x1b[2m"),
+                        project_badge: AnsiCode::from_static("\x1b[32m"),
+                        folded_note: AnsiCode::from_static("\x1b[33m"),
                         line_no: AnsiCode::from_static("\x1b[32m"),
                         snippet_text: AnsiCode::EMPTY,
                     }
-                } else if heat >= 0.32 {
+                } else if heat >= 0.25 {
                     Self {
                         rail_glyph,
                         rail: AnsiCode::from_static("\x1b[33m"),
@@ -354,6 +371,8 @@ impl RowStyle {
                         match_hl: AnsiCode::from_static("\x1b[31m"),
                         score_col: AnsiCode::from_static("\x1b[33m"),
                         meta: AnsiCode::from_static("\x1b[2m"),
+                        project_badge: AnsiCode::from_static("\x1b[2;32m"),
+                        folded_note: AnsiCode::from_static("\x1b[2;33m"),
                         line_no: AnsiCode::from_static("\x1b[2;32m"),
                         snippet_text: AnsiCode::EMPTY,
                     }
@@ -368,6 +387,8 @@ impl RowStyle {
                         match_hl: AnsiCode::from_static("\x1b[2;31m"),
                         score_col: AnsiCode::from_static("\x1b[2m"),
                         meta: AnsiCode::from_static("\x1b[2m"),
+                        project_badge: AnsiCode::from_static("\x1b[2m"),
+                        folded_note: AnsiCode::from_static("\x1b[2m"),
                         line_no: AnsiCode::from_static("\x1b[2m"),
                         snippet_text: AnsiCode::from_static("\x1b[2m"),
                     }
@@ -376,68 +397,72 @@ impl RowStyle {
             ColorSupport::TrueColor => {
                 let (hl_rgb, hl_bold) = match_highlight_rgb(heat);
                 let rail_rgb = Rgb::gradient3(
-                    Rgb::new(88, 82, 80),
-                    Rgb::new(224, 126, 78),
-                    Rgb::new(255, 64, 50),
+                    Rgb::new(56, 52, 50),   // ghost tail: barely-there whisper dot
+                    Rgb::new(146, 80, 62),  // secondary: muted rust
+                    Rgb::new(255, 52, 46),  // peak #1: blazing crimson bar
                     heat,
                 );
-                let snip_rail_rgb = Rgb::new(72, 68, 66).lerp(Rgb::new(118, 102, 96), heat);
+                let snip_rail_rgb = Rgb::new(48, 45, 44).lerp(Rgb::new(124, 80, 72), heat);
                 let rank_rgb = Rgb::gradient3(
-                    Rgb::new(98, 92, 90),
-                    Rgb::new(152, 138, 126),
-                    Rgb::new(218, 178, 132),
+                    Rgb::new(68, 64, 62),
+                    Rgb::new(126, 114, 106),
+                    Rgb::new(224, 182, 132),
                     heat,
                 );
                 let parent_rgb = Rgb::gradient3(
-                    Rgb::new(100, 94, 98),
-                    Rgb::new(146, 128, 140),
-                    Rgb::new(186, 152, 174),
+                    Rgb::new(72, 68, 70),
+                    Rgb::new(118, 108, 114),
+                    Rgb::new(182, 156, 172),
                     heat,
                 );
                 let basename_rgb = if is_dir {
                     Rgb::gradient3(
-                        Rgb::new(128, 114, 94),
-                        Rgb::new(204, 166, 104),
-                        Rgb::new(248, 198, 104),
+                        Rgb::new(98, 90, 78),
+                        Rgb::new(178, 146, 94),
+                        Rgb::new(252, 204, 108),
                         heat,
                     )
                 } else {
                     Rgb::gradient3(
-                        Rgb::new(122, 116, 114),
-                        Rgb::new(198, 188, 182),
-                        Rgb::new(246, 238, 230),
+                        Rgb::new(92, 88, 86),
+                        Rgb::new(176, 168, 162),
+                        Rgb::new(255, 250, 245),
                         heat,
                     )
                 };
                 let score_rgb = Rgb::gradient3(
-                    Rgb::new(106, 98, 96),
-                    Rgb::new(216, 148, 88),
-                    Rgb::new(255, 86, 62),
+                    Rgb::new(82, 76, 72),
+                    Rgb::new(172, 118, 76),
+                    Rgb::new(255, 76, 58),
                     heat,
                 );
-                let meta_rgb = Rgb::new(92, 86, 84).lerp(Rgb::new(148, 136, 126), heat);
+                let meta_rgb = Rgb::new(68, 64, 62).lerp(Rgb::new(138, 128, 120), heat);
+                let project_rgb = Rgb::new(82, 92, 74).lerp(Rgb::new(156, 196, 112), heat);
+                let folded_rgb = Rgb::new(90, 78, 66).lerp(Rgb::new(218, 164, 84), heat);
                 let line_rgb = Rgb::gradient3(
-                    Rgb::new(92, 100, 84),
-                    Rgb::new(136, 154, 98),
-                    Rgb::new(172, 200, 108),
+                    Rgb::new(72, 78, 66),
+                    Rgb::new(114, 132, 84),
+                    Rgb::new(168, 206, 108),
                     heat,
                 );
                 let snip_rgb = Rgb::gradient3(
-                    Rgb::new(118, 112, 110),
-                    Rgb::new(178, 172, 166),
-                    Rgb::new(232, 226, 218),
+                    Rgb::new(86, 82, 80),
+                    Rgb::new(156, 150, 146),
+                    Rgb::new(236, 230, 224),
                     heat,
                 );
                 Self {
                     rail_glyph,
-                    rail: AnsiCode::fg_rgb(rail_rgb, heat >= 0.72),
+                    rail: AnsiCode::fg_rgb(rail_rgb, heat >= 0.70),
                     snip_rail: AnsiCode::fg_rgb(snip_rail_rgb, false),
                     rank: AnsiCode::fg_rgb(rank_rgb, false),
                     parent: AnsiCode::fg_rgb(parent_rgb, false),
-                    basename: AnsiCode::fg_rgb(basename_rgb, heat >= 0.65),
+                    basename: AnsiCode::fg_rgb(basename_rgb, heat >= 0.62),
                     match_hl: AnsiCode::fg_rgb(hl_rgb, hl_bold),
-                    score_col: AnsiCode::fg_rgb(score_rgb, heat >= 0.72),
+                    score_col: AnsiCode::fg_rgb(score_rgb, heat >= 0.68),
                     meta: AnsiCode::fg_rgb(meta_rgb, false),
+                    project_badge: AnsiCode::fg_rgb(project_rgb, false),
+                    folded_note: AnsiCode::fg_rgb(folded_rgb, false),
                     line_no: AnsiCode::fg_rgb(line_rgb, false),
                     snippet_text: AnsiCode::fg_rgb(snip_rgb, false),
                 }
@@ -584,14 +609,13 @@ fn render_pretty<'a>(
     alloc: SharedAlloc<'a>,
 ) -> OwnString<SharedAlloc<'a>> {
     let mut out = OwnString::new_in(alloc);
-    let (bold, header, stone, faint, warn, project_col, reset) = match meta.color {
+    let (bold, header, stone, faint, warn, reset) = match meta.color {
         ColorSupport::TrueColor => (
             ANSI_BOLD,
             ANSI_HEADER_GOLD,
             ANSI_MUTED_STONE,
             ANSI_FAINT_STONE,
             ANSI_WARN_AMBER,
-            ANSI_PROJECT_GREEN,
             ANSI_RESET,
         ),
         ColorSupport::Ansi16 => (
@@ -600,10 +624,9 @@ fn render_pretty<'a>(
             ANSI_DIM,
             ANSI_DIM,
             "\x1b[33m",
-            "\x1b[32m",
             ANSI_RESET,
         ),
-        ColorSupport::None => ("", "", "", "", "", "", ""),
+        ColorSupport::None => ("", "", "", "", "", ""),
     };
     let colored = meta.color.is_enabled();
 
@@ -677,7 +700,7 @@ fn render_pretty<'a>(
             let _ = write!(out, "{}/{reset}", style.basename.as_str());
             if d.tags.is_project_root {
                 if colored {
-                    let _ = write!(out, "  {project_col}project{reset}");
+                    let _ = write!(out, "  {}project{reset}", style.project_badge.as_str());
                 } else {
                     let _ = write!(out, " [project]");
                 }
@@ -755,7 +778,8 @@ fn render_pretty<'a>(
             if hit.folded_similar > 0 {
                 let _ = write!(
                     out,
-                    " {warn}(+{} more '{}*' folded){reset}",
+                    " {}(+{} more '{}*' folded){reset}",
+                    style.folded_note.as_str(),
                     hit.folded_similar,
                     hit.canonical_stem.as_str()
                 );
