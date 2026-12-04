@@ -897,9 +897,15 @@ pub mod tar {
     pub use blaze_tar::*;
 }
 
-/// SIMD/SWAR byte and substring search (`memchr`, `memchr2`, `memchr3`, `memrchr`, `memmem::Finder`; `blaze-memchr`).
+/// SIMD/SWAR byte and substring search (`memchr`, `memchr2`, `memchr3`, `memrchr`, `memmem::Finder`; `blaze-memchr`)
+/// and Blaze's generic, multi-signal, cross-script search engine (`engine`; `blaze-search`).
 pub mod search {
     pub use blaze_memchr::*;
+
+    /// Generic, multi-signal, cross-script search engine (`blaze-search`).
+    pub mod engine {
+        pub use blaze_search::*;
+    }
 }
 
 /// Zero-dependency typed bitflags macro and `Flags` trait (`blaze-bitflags`).

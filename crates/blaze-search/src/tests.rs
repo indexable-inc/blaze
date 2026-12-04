@@ -1,0 +1,558 @@
+//! Comprehensive `#![no_std]` unit tests for `blaze-search`.
+
+use blaze_own::{Alloc, String, Vec};
+
+use crate::{
+    ActorKind, BSG1_MAGIC, DEFAULT_FRECENCY_HALF_LIFE_MS, DocId, DocInput, DocKind, Edge,
+    EdgeKind, EntityGraph, EventKind, FieldKind, FieldSlice, LedgerError, MAX_COCHANGE_GROUP,
+    QueryBranch, ScriptKind, SearchEngine, SearchQuery, SignalEvent, SignalLedger, dominant_script,
+    fold_text_in, for_each_token, query_signature,
+};
+
+fn heap() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+fn collect_tokens(text: &str) -> Vec<String<Alloc<'static>>, Alloc<'static>> {
+    let a = heap();
+    let mut out = Vec::new_in(a);
+    for_each_token(text, |tok, _, _, _| {
+        out.push(String::from_str_in(tok, a));
+    });
+    out
+}
+
+fn has_token(tokens: &[String<Alloc<'static>>], needle: &str) -> bool {
+    tokens.iter().any(|t| t.as_str() == needle)
+}
+
+#[test]
+fn unicode_diacritics_ligatures_greek_cyrillic_and_cjk_folding() {
+    let a = heap();
+
+    // Latin/European diacritics & ligatures
+    assert_eq!(fold_text_in("Café Über Résumé Naïve Niño Ångström", a).as_str(), "cafe uber resume naive nino angstrom");
+    assert_eq!(fold_text_in("Straße Œuvre Æther", a).as_str(), "strasse oeuvre aether");
+    // Fullwidth ASCII compatibility
+    assert_eq!(fold_text_in("ＢＬＡＺＥ１２３", a).as_str(), "blaze123");
+    // Greek & Cyrillic lowercasing (with Greek final sigma folding)
+    assert_eq!(fold_text_in("ΑΛΓΟΡΙΘΜΟΣ", a).as_str(), "αλγοριθμοσ");
+    assert_eq!(fold_text_in("Поиск ПОИСК", a).as_str(), "поиск поиск");
+
+    // Japanese Katakana -> Hiragana (preserving prolonged mark)
+    assert_eq!(fold_text_in("インスタ", a).as_str(), "いんすた");
+    assert_eq!(fold_text_in("ストーリー", a).as_str(), "すとーりー");
+    assert_eq!(fold_text_in("インスタ", a).as_str(), fold_text_in("いんすた", a).as_str());
+    assert_eq!(fold_text_in("ストーリー", a).as_str(), fold_text_in("すとーりー", a).as_str());
+
+    // Traditional -> Simplified Hanzi
+    assert_eq!(fold_text_in("數據庫軟件網絡", a).as_str(), "数据库软件网络");
+    assert_eq!(fold_text_in("編譯檢索歷史記錄", a).as_str(), "编译检索历史记录");
+
+    // CJK bigrams + single-char CJK
+    let cjk = collect_tokens("投稿写真登录 鍵");
+    assert!(has_token(&cjk, "投稿"));
+    assert!(has_token(&cjk, "稿写"));
+    assert!(has_token(&cjk, "写真"));
+    assert!(has_token(&cjk, "登录"));
+    assert!(has_token(&cjk, "键"));
+
+    // Identifier splitting: CamelCase, acronym boundary, snake_case, kebab-case, path/seg
+    let camel = collect_tokens("parseHTTPServer");
+    assert!(has_token(&camel, "parse"));
+    assert!(has_token(&camel, "http"));
+    assert!(has_token(&camel, "server"));
+    assert!(has_token(&camel, "parsehttpserver"));
+
+    let snake = collect_tokens("search_engine_v2");
+    assert!(has_token(&snake, "search"));
+    assert!(has_token(&snake, "engine"));
+    assert!(has_token(&snake, "v2"));
+    assert!(has_token(&snake, "search_engine_v2"));
+
+    let kebab = collect_tokens("cross-script-query");
+    assert!(has_token(&kebab, "cross"));
+    assert!(has_token(&kebab, "script"));
+    assert!(has_token(&kebab, "query"));
+    assert!(has_token(&kebab, "cross-script-query"));
+
+    let path = collect_tokens("crates/blaze-search/src");
+    assert!(has_token(&path, "crates"));
+    assert!(has_token(&path, "blaze"));
+    assert!(has_token(&path, "search"));
+    assert!(has_token(&path, "src"));
+    assert!(has_token(&path, "crates/blaze-search/src"));
+
+    // Script detection
+    assert_eq!(dominant_script("hello café world"), ScriptKind::Latin);
+    assert_eq!(dominant_script("インスタのストーリー"), ScriptKind::Kana);
+    assert_eq!(dominant_script("数据库软件网络"), ScriptKind::Han);
+    assert_eq!(dominant_script("Поиск по документам"), ScriptKind::Cyrillic);
+}
+
+#[test]
+fn multi_branch_cross_language_llm_rrf_without_translating_corpus() {
+    let a = heap();
+    let mut engine = SearchEngine::new_in(a);
+    let now = 1_700_000_000_000u64;
+
+    let en_id = engine.upsert_doc(DocInput {
+        uri: "note://en/instagram-story",
+        namespace: "social",
+        kind: DocKind::Note,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "Instagram Story Archive Guide"),
+            FieldSlice::new(FieldKind::Body, "How to save and schedule a photo story post."),
+        ],
+    });
+    let ja_id = engine.upsert_doc(DocInput {
+        uri: "note://ja/insta-story",
+        namespace: "social",
+        kind: DocKind::Note,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "インスタのストーリー投稿メモ"),
+            FieldSlice::new(FieldKind::Body, "写真のストーリーを保存する手順。"),
+        ],
+    });
+    let es_id = engine.upsert_doc(DocInput {
+        uri: "note://es/historia-ig",
+        namespace: "social",
+        kind: DocKind::Note,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "Guía de historias y publicación"),
+            FieldSlice::new(FieldKind::Body, "Cómo archivar una foto en la historia rápida."),
+        ],
+    });
+    let _unrelated = engine.upsert_doc(DocInput {
+        uri: "note://en/compiler",
+        namespace: "dev",
+        kind: DocKind::Note,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "Register Allocation Notes"),
+            FieldSlice::new(FieldKind::Body, "Chordal graph coloring over SSA form."),
+        ],
+    });
+
+    // Multi-branch query generated by an LLM: English + Hiragana Japanese (matching Katakana doc!) + accent-stripped Spanish
+    let branches = [
+        QueryBranch::new("instagram story photo", Some("en"), 1.0),
+        QueryBranch::new("いんすた すとーりー 投稿", Some("ja"), 1.0),
+        QueryBranch::new("historia publicacion foto", Some("es"), 1.0),
+    ];
+    let resp = engine.search(&SearchQuery::multi_branch(&branches, now).with_limit(10));
+
+    assert_eq!(resp.total_matched, 3);
+    assert_eq!(resp.hits.len(), 3);
+    let ids: Vec<DocId, _> = {
+        let mut v = Vec::new_in(a);
+        for h in resp.hits.iter() {
+            v.push(h.doc_id);
+        }
+        v
+    };
+    assert!(ids.as_slice().contains(&en_id));
+    assert!(ids.as_slice().contains(&ja_id));
+    assert!(ids.as_slice().contains(&es_id));
+    // Verify script facets capture both Latin (en + es) and Kana (ja)
+    assert!(resp.facets.top_scripts.iter().any(|f| f.label.as_str() == "latin" && f.count == 2));
+    assert!(resp.facets.top_scripts.iter().any(|f| f.label.as_str() == "kana" && f.count == 1));
+}
+
+#[test]
+fn oov_invented_word_with_navboost_and_cochange_beats_static_competitor() {
+    let a = heap();
+    let mut engine = SearchEngine::new_in(a);
+    let now = 1_700_000_000_000u64;
+
+    // Order-independent normalized query signature check
+    assert_eq!(
+        query_signature("xyzzynova protocol"),
+        query_signature("Protocol XYZZYNOVA!")
+    );
+    assert_eq!(
+        query_signature("instagram story"),
+        query_signature("Story Instagram!")
+    );
+
+    // Doc A has higher raw term repetition of the brand-new OOV word "xyzzynova"
+    let noisy_dup = engine.upsert_doc(DocInput {
+        uri: "file://scratch/xyzzynova_draft.md",
+        namespace: "scratch",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "xyzzynova xyzzynova draft"),
+            FieldSlice::new(FieldKind::Body, "xyzzynova protocol draft notes"),
+        ],
+    });
+    // Doc B is the real canonical doc, initially fewer repetitions
+    let canonical = engine.upsert_doc(DocInput {
+        uri: "file://docs/xyzzynova_spec.md",
+        namespace: "core",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "xyzzynova spec"),
+            FieldSlice::new(FieldKind::Body, "authoritative protocol specification"),
+        ],
+    });
+    let helper1 = engine.upsert_doc(DocInput {
+        uri: "file://src/xyzzynova_codec.rs",
+        namespace: "core",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[FieldSlice::new(FieldKind::Body, "codec implementation")],
+    });
+    let helper2 = engine.upsert_doc(DocInput {
+        uri: "file://src/xyzzynova_wire.rs",
+        namespace: "core",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[FieldSlice::new(FieldKind::Body, "wire framing")],
+    });
+
+    // Before signals, the noisy draft with repeated title term outranks canonical
+    let before = engine.search(&SearchQuery::simple("xyzzynova protocol", now));
+    assert_eq!(before.hits.first().map(|h| h.doc_id), Some(noisy_dup));
+
+    // Add live Navboost feedback (VoteUp + Cite on canonical, Skip on noisy_dup) & co-change edges
+    let qsig = query_signature("Protocol XYZZYNOVA!");
+    engine.record_vote(now - 60_000, ActorKind::Human, "Protocol XYZZYNOVA!", canonical, true);
+    engine.record_event(SignalEvent {
+        ts_ms: now - 30_000,
+        actor: ActorKind::Llm,
+        kind: EventKind::Cite,
+        doc_id: canonical,
+        query_sig: Some(qsig),
+    });
+    engine.record_event(SignalEvent {
+        ts_ms: now - 30_000,
+        actor: ActorKind::Human,
+        kind: EventKind::Skip,
+        doc_id: noisy_dup,
+        query_sig: Some(qsig),
+    });
+    engine.add_cochange_group(&[canonical, helper1, helper2], 1.5);
+
+    // After Navboost + co-change signals (zero embeddings!), canonical lifts cleanly to #1
+    let after = engine.search(&SearchQuery::simple("xyzzynova protocol", now));
+    let top = after.hits.first().expect("expected top hit");
+    assert_eq!(top.doc_id, canonical);
+    assert!(top.breakdown.navboost_vote > 0.0);
+    assert!(top.breakdown.frecency > 0.0);
+    assert!(top.breakdown.graph_authority > after.hits[1].breakdown.graph_authority);
+}
+
+#[test]
+fn pagerank_hub_beats_isolated_duplicate_and_ppr_biases_neighborhood() {
+    let a = heap();
+    let mut engine = SearchEngine::new_in(a);
+    let now = 1_700_000_000_000u64;
+
+    // Two lexically identical docs: hub_doc and isolated_doc
+    let isolated_doc = engine.upsert_doc(DocInput {
+        uri: "file://legacy/router.rs",
+        namespace: "legacy",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "Request Router"),
+            FieldSlice::new(FieldKind::Body, "dispatch http request handler"),
+        ],
+    });
+    let hub_doc = engine.upsert_doc(DocInput {
+        uri: "file://core/router.rs",
+        namespace: "core",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "Request Router"),
+            FieldSlice::new(FieldKind::Body, "dispatch http request handler"),
+        ],
+    });
+    // Six callers import/call hub_doc
+    for idx in 0..6u32 {
+        let mut uri = String::from_str_in("file://core/caller_", a);
+        uri.push(char::from_digit(idx, 10).unwrap_or('0'));
+        uri.push_str(".rs");
+        let caller = engine.upsert_doc(DocInput {
+            uri: uri.as_str(),
+            namespace: "core",
+            kind: DocKind::File,
+            updated_ms: now,
+            fields: &[FieldSlice::new(FieldKind::Body, "delegates incoming traffic")],
+        });
+        engine.add_edge(Edge { src: caller, dst: hub_doc, kind: EdgeKind::Import, weight: 1.0 });
+    }
+    // Focal doc in legacy cluster linked to isolated_doc
+    let legacy_focal = engine.upsert_doc(DocInput {
+        uri: "file://legacy/app.rs",
+        namespace: "legacy",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[FieldSlice::new(FieldKind::Body, "legacy entry point")],
+    });
+    engine.add_edge(Edge {
+        src: legacy_focal,
+        dst: isolated_doc,
+        kind: EdgeKind::Call,
+        weight: 2.0,
+    });
+
+    // Global PageRank: central hub outranks isolated duplicate
+    let global_resp = engine.search(&SearchQuery::simple("request router", now));
+    assert_eq!(global_resp.hits.len(), 2);
+    assert_eq!(global_resp.hits[0].doc_id, hub_doc);
+    assert!(
+        global_resp.hits[0].breakdown.graph_authority
+            > global_resp.hits[1].breakdown.graph_authority
+    );
+
+    // Personalized PageRank seeded at legacy_focal flips authority toward legacy neighborhood
+    let ppr_resp = engine.search(
+        &SearchQuery::simple("request router", now).with_focal_seeds(&[(legacy_focal, 1.0)]),
+    );
+    assert_eq!(ppr_resp.hits[0].doc_id, isolated_doc);
+    assert!(
+        ppr_resp.hits[0].breakdown.graph_authority > ppr_resp.hits[1].breakdown.graph_authority
+    );
+
+    // Verify bounded co-change cap prevents quadratic edge blowup
+    let mut g = EntityGraph::new_in(a);
+    let mut huge_commit = Vec::with_capacity_in(100, a);
+    for i in 0..100u32 {
+        huge_commit.push(DocId(i));
+    }
+    g.add_cochange_group(huge_commit.as_slice(), 1.0);
+    assert_eq!(g.edge_count(), MAX_COCHANGE_GROUP * (MAX_COCHANGE_GROUP - 1));
+}
+
+#[test]
+fn frecency_exponential_decay_and_bsg1_roundtrip_and_checksum_rejection() {
+    let a = heap();
+    let mut ledger = SignalLedger::new_in(a);
+    let t0 = 1_700_000_000_000u64;
+    let hl = DEFAULT_FRECENCY_HALF_LIFE_MS;
+    let doc = DocId(42);
+    let qsig = query_signature("memory allocator");
+
+    ledger.record_event(SignalEvent {
+        ts_ms: t0,
+        actor: ActorKind::Human,
+        kind: EventKind::Edit,
+        doc_id: doc,
+        query_sig: None,
+    });
+    ledger.record_event(SignalEvent {
+        ts_ms: t0,
+        actor: ActorKind::Llm,
+        kind: EventKind::DwellMs(15_000),
+        doc_id: doc,
+        query_sig: Some(qsig),
+    });
+    ledger.record_event(SignalEvent {
+        ts_ms: t0,
+        actor: ActorKind::Human,
+        kind: EventKind::Commit,
+        doc_id: DocId(7),
+        query_sig: None,
+    });
+    ledger.record_vote(t0, ActorKind::Llm, "memory allocator", doc, true);
+    ledger.record_vote(t0, ActorKind::Human, "memory allocator", DocId(7), false);
+    ledger.record_event(SignalEvent {
+        ts_ms: t0,
+        actor: ActorKind::Human,
+        kind: EventKind::Open,
+        doc_id: DocId(9),
+        query_sig: None,
+    });
+    ledger.record_event(SignalEvent {
+        ts_ms: t0,
+        actor: ActorKind::Llm,
+        kind: EventKind::Cite,
+        doc_id: DocId(9),
+        query_sig: Some(qsig),
+    });
+    ledger.record_event(SignalEvent {
+        ts_ms: t0,
+        actor: ActorKind::Human,
+        kind: EventKind::Skip,
+        doc_id: DocId(9),
+        query_sig: Some(qsig),
+    });
+
+    // Exact half-life decay: score(t0 + hl) == 0.5 * score(t0), score(t0 + 2*hl) == 0.25 * score(t0)
+    let s0 = ledger.frecency_score(doc, t0, hl);
+    let s1 = ledger.frecency_score(doc, t0 + hl, hl);
+    let s2 = ledger.frecency_score(doc, t0 + 2 * hl, hl);
+    assert!(s0 > 5.0);
+    assert!(blaze_math::absf(s1 - s0 * 0.5) < 1e-4);
+    assert!(blaze_math::absf(s2 - s0 * 0.25) < 1e-4);
+
+    // BSG1 binary round-trip
+    let encoded = ledger.encode_bsg1();
+    assert_eq!(encoded.as_slice().get(..4), Some(BSG1_MAGIC.as_slice()));
+    let decoded = SignalLedger::decode_bsg1(encoded.as_slice(), a).expect("valid BSG1 decode");
+    assert_eq!(decoded.events(), ledger.events());
+
+    // Bit-flip corruption must fail BLAKE3 checksum
+    let mut corrupted = Vec::with_capacity_in(encoded.len(), a);
+    corrupted.extend_from_slice(encoded.as_slice());
+    if let Some(byte) = corrupted.get_mut(16) {
+        *byte ^= 0x01;
+    }
+    assert_eq!(
+        SignalLedger::decode_bsg1(corrupted.as_slice(), a).err(),
+        Some(LedgerError::ChecksumMismatch)
+    );
+
+    // Invalid magic, truncated, trailing bytes
+    let mut bad_magic = Vec::with_capacity_in(encoded.len(), a);
+    bad_magic.extend_from_slice(encoded.as_slice());
+    if let Some(b0) = bad_magic.get_mut(0) {
+        *b0 = b'X';
+    }
+    assert_eq!(
+        SignalLedger::decode_bsg1(bad_magic.as_slice(), a).err(),
+        Some(LedgerError::InvalidMagic)
+    );
+    assert_eq!(
+        SignalLedger::decode_bsg1(encoded.as_slice().get(..20).unwrap_or(&[]), a).err(),
+        Some(LedgerError::Truncated)
+    );
+    let mut trailing = Vec::with_capacity_in(encoded.len() + 1, a);
+    trailing.extend_from_slice(encoded.as_slice());
+    trailing.push(0xFF);
+    assert_eq!(
+        SignalLedger::decode_bsg1(trailing.as_slice(), a).err(),
+        Some(LedgerError::TrailingBytes)
+    );
+}
+
+#[test]
+fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
+    let a = heap();
+    let mut engine = SearchEngine::new_in(a);
+    let now = 1_700_000_000_000u64;
+
+    let file_id = engine.upsert_doc(DocInput {
+        uri: "file://crates/blaze-search/src/engine.rs",
+        namespace: "repo",
+        kind: DocKind::File,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Path, "crates/blaze-search/src/engine.rs"),
+            FieldSlice::new(FieldKind::Body, "multi-signal ranking engine with navboost"),
+        ],
+    });
+    let msg_id = engine.upsert_doc(DocInput {
+        uri: "slack://eng/1234",
+        namespace: "chat",
+        kind: DocKind::Message,
+        updated_ms: now - 10_000,
+        fields: &[
+            FieldSlice::new(FieldKind::Author, "alice"),
+            FieldSlice::new(FieldKind::Body, "navboost ranking shipped today!"),
+        ],
+    });
+    let note_id = engine.upsert_doc(DocInput {
+        uri: "note://arch/search",
+        namespace: "notes",
+        kind: DocKind::Note,
+        updated_ms: now - 20_000,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "Search Ranking Architecture"),
+            FieldSlice::new(FieldKind::Tag, "navboost pagerank"),
+        ],
+    });
+    let mem_id = engine.upsert_doc(DocInput {
+        uri: "mem://agent/search-prefs",
+        namespace: "agent",
+        kind: DocKind::Memory,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "User prefers blaze-tab for ranking explain"),
+            FieldSlice::new(FieldKind::Body, "Use navboost and pagerank signals"),
+        ],
+    });
+
+    // Upsert existing URI preserves DocId and replaces stale text cleanly
+    let same_id = engine.upsert_doc(DocInput {
+        uri: "mem://agent/search-prefs",
+        namespace: "agent",
+        kind: DocKind::Memory,
+        updated_ms: now,
+        fields: &[
+            FieldSlice::new(FieldKind::Title, "User prefers blaze-tab output"),
+            FieldSlice::new(FieldKind::Body, "Always emit navboost ranking breakdown"),
+        ],
+    });
+    assert_eq!(same_id, mem_id);
+    assert_eq!(engine.doc_count(), 4);
+    assert_eq!(engine.doc_by_uri("mem://agent/search-prefs"), Some(mem_id));
+
+    // Heterogeneous query matches all 4 entity kinds
+    let external_dense = [(mem_id, 0.95f32), (note_id, 0.70f32)];
+    let resp = engine
+        .search(
+            &SearchQuery::simple("navboost ranking", now)
+                .with_external_scores(&external_dense),
+        )
+        .with_elapsed_us(42);
+
+    assert_eq!(resp.total_matched, 4);
+    assert_eq!(resp.hits.len(), 4);
+    assert_eq!(resp.elapsed_us, 42);
+    assert_eq!(resp.facets.top_kinds.len(), 4);
+
+    // Every hit's ScoreBreakdown sums to total
+    for hit in resp.hits.iter() {
+        let b = hit.breakdown;
+        let sum = b.lexical
+            + b.rrf
+            + b.graph_authority
+            + b.frecency
+            + b.navboost_vote
+            + b.recency
+            + b.external;
+        assert!(blaze_math::absf(sum - b.total) < 1e-4);
+        assert!(blaze_math::absf(hit.score - b.total) < 1e-6);
+    }
+
+    // Filtered query by DocKind::Message returns only the chat message
+    let only_msg = engine.search(
+        &SearchQuery::simple("navboost ranking", now)
+            .with_kind(DocKind::Message)
+            .with_namespace("chat"),
+    );
+    assert_eq!(only_msg.total_matched, 1);
+    assert_eq!(only_msg.hits[0].doc_id, msg_id);
+
+    // External scorer callback hook works alongside slice scores
+    let boosted = engine.search(
+        &SearchQuery::simple("navboost ranking", now)
+            .with_external_scorer(&|id| if id == file_id { 10.0 } else { 0.0 }),
+    );
+    assert_eq!(boosted.hits[0].doc_id, file_id);
+    assert!(boosted.hits[0].breakdown.external >= 4.9);
+
+    // Verify blaze-tab, JSON, and --explain formatters produce clean structured output
+    let tab = resp.format_tab(a).expect("format_tab failed");
+    assert!(tab.as_str().contains("file://crates/blaze-search/src/engine.rs"));
+    assert!(tab.as_str().contains("slack://eng/1234"));
+    assert!(tab.as_str().contains("[[")); // tabular compression header
+
+    let json = resp.format_json(a).expect("format_json failed");
+    assert!(json.as_str().contains("\"total_matched\":4"));
+    assert!(json.as_str().contains("\"elapsed_us\":42"));
+    assert!(json.as_str().contains("mem://agent/search-prefs"));
+
+    let explain = resp.format_explain(a);
+    assert!(explain.as_str().contains("matched=4 returned=4 elapsed_us=42"));
+    assert!(explain.as_str().contains("nav="));
+    assert!(explain.as_str().contains("auth="));
+}

@@ -17,7 +17,11 @@
 
 pub mod egraph;
 pub mod eval;
+pub mod frontend;
 pub mod ir;
+pub mod lower_ane;
+pub mod lower_gpu;
+pub mod lower_lir;
 pub mod placement;
 
 #[cfg(test)]
@@ -25,10 +29,24 @@ mod tests;
 
 pub use egraph::{EClassId, EGraph, MAX_SATURATION_ROUNDS, RewriteStats, optimize_graph};
 pub use eval::{EvalError, EvalOutputs, eval_f32, eval_f32_verified, exp_f32};
+pub use frontend::{
+    CompiledCompute, FrontendError, compile_end_to_end, cost_model_from_profile,
+    parse_and_lower_compute, problem_spec_for_graph, synthesize_graph_schedule,
+};
 pub use ir::{
     CirError, ComputeGraph, ComputeNode, ComputeOp, DeviceCap, ElemOp, IndexSpace, MonoidOp,
     NodeId, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
 };
+pub use lower_ane::{
+    ANE_IOSURFACE_ROW_ALIGN, AneEmitError, IoSurfaceSpec, NpuIneligibleReason, NpuProof,
+    check_npu_eligible, emit_cir_mil, iosurface_nchw64_for,
+};
+pub use lower_gpu::{emit_cir_msl, emit_cir_wgsl};
+pub use lower_lir::{
+    LirLowerError, LirLowerResult, lower_graph_to_lir, policy_to_lir_contract_mask,
+};
 pub use placement::{
-    DeviceCostModel, Placement, PlacementDecision, choose_placement, estimate_device_ns,
+    APPLE_M4_ANE, DEFAULT_CPU_POWER_MW, DEFAULT_GPU_POWER_MW, DeviceCostModel, NpuCostModel,
+    Placement, Placement3WayDecision, PlacementDecision, PlacementGoal, choose_placement,
+    choose_placement_3way, estimate_device_ns, estimate_energy_nj, estimate_npu_ns,
 };

@@ -153,6 +153,26 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.extensions_at(self.pos).records()
     }
 
+    /// Whether the current token is of a crate that says `#![blaze::compute]`: only then does the
+    /// grammar read pure parallel comprehensions (`for [i: N] { ... }`), algebraic reductions
+    /// (`sum[k: K](...)`), and multi-index tensor accesses (`a[i, k]`).
+    pub(crate) fn compute_enabled(&self) -> bool {
+        self.inp.extensions_at(self.pos).compute()
+    }
+
+    /// Whether the current token is of a crate that says `#![blaze::numeric]`: only then does the
+    /// grammar read lexical numeric contracts (`with numeric(...) { ... }`).
+    pub(crate) fn numeric_enabled(&self) -> bool {
+        self.inp.extensions_at(self.pos).numeric()
+    }
+
+    /// Whether the current token is of a crate that says `#![blaze::schedule]`: only then does
+    /// the grammar enable schedule extensions.
+    #[allow(dead_code)]
+    pub(crate) fn schedule_enabled(&self) -> bool {
+        self.inp.extensions_at(self.pos).schedule()
+    }
+
     /// Whether a typed binding pattern (`e: FsError`, `_: Stopped`) is permitted here under
     /// `#![blaze::error_unions]`.
     pub(crate) fn typed_pat_gate(&self) -> bool {

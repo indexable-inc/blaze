@@ -86,11 +86,23 @@ pub(super) fn atom_expr<S: Sink>(
     if !r.forbid_structs && p.at_contextual_kw(T![defer]) && p.nth(1) == T!['{'] {
         return Some((defer_expr(p), BlockLike::Block));
     }
+    if at_with_numeric_expr(p) {
+        return Some((with_numeric_expr(p), BlockLike::Block));
+    }
     if !r.forbid_structs && at_with_expr(p) {
         return Some((with_expr(p), BlockLike::Block));
     }
+    if at_reduction_expr(p) {
+        return Some((reduction_expr(p), BlockLike::NotBlock));
+    }
     if paths::is_path_start(p) {
-        return Some(path_expr(p, r));
+        let (mut cm, blocklike) = path_expr(p, r);
+        if p.compute_enabled() && cm.kind() == PATH_EXPR {
+            while p.at(T!['[']) && !p.at_fragment_start() {
+                cm = compute_index_expr(p, cm);
+            }
+        }
+        return Some((cm, blocklike));
     }
     let la = p.nth(1);
     let done = match p.current() {
@@ -808,6 +820,42 @@ fn defer_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     m.complete(p, DEFER_EXPR)
 }
 
+fn at_with_numeric_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.numeric_enabled()
+        && p.at_contextual_kw(T![with])
+        && p.nth_at(1, IDENT)
+        && p.nth_at(2, T!['('])
+}
+
+/// Lexical numeric contract block under `#![blaze::numeric]`:
+/// - `with numeric(acc = f32, reassociate, fast_exp = ulp(2)) { ... }`
+fn with_numeric_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(at_with_numeric_expr(p));
+    let m = p.start();
+    p.bump_remap(T![with]);
+    name(p);
+    p.bump(T!['(']);
+    while !p.at(EOF) && !p.at(T![')']) && !p.at(T!['{']) {
+        let bm = p.start();
+        if !p.at(IDENT) {
+            p.err_and_bump("expected numeric contract clause");
+            bm.abandon(p);
+            continue;
+        }
+        name(p);
+        if p.eat(T![=]) {
+            expr(p);
+        }
+        bm.complete(p, WITH_BINDING);
+        if !p.eat(T![,]) {
+            break;
+        }
+    }
+    p.expect(T![')']);
+    block_expr(p);
+    m.complete(p, WITH_EXPR)
+}
+
 fn at_with_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
     if !p.at_contextual_kw(T![with]) {
         return false;
@@ -841,11 +889,18 @@ fn with_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         let bm = p.start();
         p.eat(T![mut]);
         name(p);
-        p.expect(T![=]);
-        if paren {
-            expr(p);
+        if p.numeric_enabled()
+            && !p.at(T![=])
+            && (p.at(T![,]) || (paren && p.at(T![')'])) || (!paren && p.at(T!['{'])))
+        {
+            // Bare numeric contract flag (e.g. `with(acc = f32, reassociate) { ... }`).
         } else {
-            expr_no_struct(p);
+            p.expect(T![=]);
+            if paren {
+                expr(p);
+            } else {
+                expr_no_struct(p);
+            }
         }
         bm.complete(p, WITH_BINDING);
         if !p.eat(T![,]) {
@@ -859,6 +914,76 @@ fn with_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     m.complete(p, WITH_EXPR)
 }
 
+/// Comma-separated `[i: M, j: N]` index-binder list for pure parallel comprehensions
+/// (`for [i: M, j: N] { ... }`) and algebraic reductions (`sum[k: K](...)`).
+fn compute_index_binders<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at(T!['[']));
+    p.bump(T!['[']);
+    while !p.at(EOF) && !p.at(T![']']) && !p.at(T!['{']) {
+        if !p.at(IDENT) {
+            p.err_and_bump("expected index variable name");
+            continue;
+        }
+        name(p);
+        p.expect(T![:]);
+        expr_no_struct(p);
+        if !p.eat(T![,]) {
+            break;
+        }
+    }
+    p.expect(T![']']);
+}
+
+fn at_reduction_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.compute_enabled()
+        && p.at(IDENT)
+        && p.nth_at(1, T!['['])
+        && p.nth_at(2, IDENT)
+        && p.nth_at(3, T![:])
+        && !p.nth_at(3, T![::])
+}
+
+/// Algebraic reduction under `#![blaze::compute]`:
+/// - `sum[k: K](a[i, k] * b[k, j])`
+/// - `max[j: N](scores[j])`
+/// - `min[i: M, j: N](x[i, j])`
+/// - `prod[k: K](v[k])`
+fn reduction_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(at_reduction_expr(p));
+    let call_m = p.start();
+    let idx_m = p.start();
+    let path_m = p.start();
+    paths::expr_path(p);
+    path_m.complete(p, PATH_EXPR);
+    compute_index_binders(p);
+    idx_m.complete(p, INDEX_EXPR);
+    if p.at(T!['(']) {
+        arg_list(p);
+    } else {
+        p.expect(T!['(']);
+    }
+    call_m.complete(p, CALL_EXPR)
+}
+
+/// Multi-index tensor access under `#![blaze::compute]` (`a[i, k]`, `q[h, i, d]`); single-index
+/// accesses (`a[i]`) produce the exact same `INDEX_EXPR` tree as plain Rust.
+fn compute_index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedMarker {
+    assert!(p.at(T!['[']));
+    let m = lhs.precede(p);
+    p.bump(T!['[']);
+    expr(p);
+    while p.eat(T![,]) {
+        if p.at(T![']']) {
+            break;
+        }
+        if expr(p).is_none() {
+            break;
+        }
+    }
+    p.expect(T![']']);
+    m.complete(p, INDEX_EXPR)
+}
+
 // test for_expr
 // fn foo() {
 //     for x in [] {};
@@ -867,6 +992,16 @@ fn for_expr<S: Sink>(p: &mut Parser<'_, S>, m: Option<Marker>) -> CompletedMarke
     assert!(p.at(T![for]));
     let m = m.unwrap_or_else(|| p.start());
     p.bump(T![for]);
+    if p.compute_enabled()
+        && p.at(T!['['])
+        && p.nth_at(1, IDENT)
+        && p.nth_at(2, T![:])
+        && !p.nth_at(2, T![::])
+    {
+        compute_index_binders(p);
+        block_expr(p);
+        return m.complete(p, FOR_EXPR);
+    }
     // `for const f in fields_of::<T>() { .. }` (blaze's `#![feature(blaze_comptime)]`): no Rust
     // program has `const` here, so taking it changes none; lowering refuses it without the
     // feature.

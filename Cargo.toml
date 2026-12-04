@@ -292,6 +292,7 @@ blaze-run.opt-level = 2
 blaze-ask.opt-level = 2
 blaze-cbor.opt-level = 2
 blaze-unicode.opt-level = 2
+blaze-search.opt-level = 2
 blaze-radix.opt-level = 2
 blaze-hashcons.opt-level = 2
 blaze-bitflags.opt-level = 2
@@ -506,6 +507,7 @@ blaze-rungs = { path = "crates/blaze-rungs" }
 blaze-scope = { path = "crates/blaze-scope" }
 blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
+blaze-search = { path = "crates/blaze-search" }
 blaze-semver = { path = "crates/blaze-semver" }
 blaze-sha1 = { path = "crates/blaze-sha1" }
 blaze-sha256 = { path = "crates/blaze-sha256" }

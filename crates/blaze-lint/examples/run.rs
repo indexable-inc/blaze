@@ -381,7 +381,7 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadW
         return Ok(());
     };
     let before = outline(&largest.text, Edition::E2024, alloc);
-    let mut kept: HashSet<(_, u128), Alloc<'static>> = HashSet::new_in(alloc);
+    let mut kept: HashSet<(_, blaze_lint::ScopeKey), Alloc<'static>> = HashSet::new_in(alloc);
     let mut found = Findings::new_in(alloc);
     let scopes = largest.lint_all(&RuleSet::ALL, &mut found, alloc, |_, _, _, _, _| {});
     for (at, item) in before.items().iter().enumerate() {
