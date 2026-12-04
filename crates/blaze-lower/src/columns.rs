@@ -72,8 +72,12 @@ pub mod head {
     pub const ENSURES: usize = 34;
     /// Return-value binding pattern (`PatId`) for `ensures` (`-> (r: T)` or synthetic `result`), or `NONE`.
     pub const ENSURES_RET: usize = 36;
+    /// Optional effect row (`RowIdx` of [`EffectRowRef`]) on a `fn` signature, or `NONE`.
+    pub const EFFECT_ROW: usize = 37;
+    /// Optional verified state machine (`RowIdx` of [`MachineItem`]) on a `machine` signature, or `NONE`.
+    pub const MACHINE: usize = 38;
     /// Reserved zero word keeping `HEAD_WORDS` even (8-byte aligned `LoweredRoot`, zero padding).
-    pub const RESERVED_PAD: usize = 37;
+    pub const RESERVED_PAD: usize = 39;
 }
 
 blaze_format_core::record! {
@@ -84,8 +88,9 @@ blaze_format_core::record! {
     /// Format 4 assigns the reserved last head word to the fn text prefix.
     /// Format 5: `mark_bytes` rows widen from 76 to 84 bytes (`TextMark::hygiene: u64`).
     /// Format 6: `head` widens from 32 to 38 words for `requires`, `ensures`, `ensures_ret`, and pad.
+    /// Format 7: `head` widens from 38 to 40 words for `effect_row`, `machine`, and pad.
     #[derive(Clone, Copy, Debug)]
-    pub struct LoweredRoot: 6 {
+    pub struct LoweredRoot: 7 {
         pub langs: u64,
         pub exprs: Slice<Node>,
         pub expr_ranges: Slice<Range>,
@@ -128,7 +133,7 @@ blaze_format_core::record! {
         // Written as the array itself: the record's compile-time field check (blaze-format-core
         // declared.rs) refuses the alias `Head` here ("a field type that is not its struct's
         // field's", first compile of lane CX17).
-        pub head: [u32; 38],
+        pub head: [u32; 40],
     }
 }
 
@@ -801,6 +806,42 @@ impl<'b> View<'b> {
 
     pub fn view_field(&self, n: Node) -> Result<ViewField, BadRow> {
         ViewField::decode(n)
+    }
+
+    pub fn effect_row(&self, r: RowIdx) -> Result<EffectRowRef, BadRow> {
+        EffectRowRef::decode(self.row(r)?)
+    }
+
+    pub fn effect_entry(&self, n: Node) -> Result<EffectEntry, BadRow> {
+        EffectEntry::decode(n)
+    }
+
+    /// Lowered effect row on a `fn` signature (`! {Alloc, Fs}` or `! E`), if present.
+    pub fn fn_effect_row(&self) -> Result<Option<EffectRowRef>, BadRow> {
+        match self.head_opt(head::EFFECT_ROW) {
+            Some(r) => self.effect_row(RowIdx(r)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn refinement_pred(&self, r: RowIdx) -> Result<RefinementPred, BadRow> {
+        RefinementPred::decode(self.row(r)?, self.lens)
+    }
+
+    /// Lowered verified state machine summary for a `machine Name { ... }` item, if present.
+    pub fn machine_item(&self) -> Result<Option<MachineItem>, BadRow> {
+        match self.head_opt(head::MACHINE) {
+            Some(r) => MachineItem::decode(self.row(RowIdx(r))?).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn machine_state(&self, n: Node) -> Result<MachineState, BadRow> {
+        MachineState::decode(n)
+    }
+
+    pub fn machine_transition(&self, n: Node) -> Result<MachineTransition, BadRow> {
+        MachineTransition::decode(n)
     }
 }
 

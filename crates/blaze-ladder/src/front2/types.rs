@@ -1986,7 +1986,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             lf::TypeRef::Pat { pat, .. } => self.pat_ty(tys, env, v, kids[0], pat, r),
             // `for<'a> fn(&'a T)`: the binder's lifetimes are erased ([`super::preds::lifetimes_only`],
             // checked where `children` lists the inner type), so the type is its inner type.
-            lf::TypeRef::For { .. } | lf::TypeRef::InRegion { .. } => Ok(kids[0]),
+            lf::TypeRef::For { .. } | lf::TypeRef::InRegion { .. } | lf::TypeRef::Refined { .. } => Ok(kids[0]),
             lf::TypeRef::Impl(_) => match env.anon.iter().find(|(at, _)| *at == t) {
                 Some(&(_, ty)) => Ok(ty),
                 // Neither in a fn's parameter types nor in its return type nor in a type
@@ -3010,7 +3010,7 @@ pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf
             super::preds::lifetimes_only(v, binder, r)?;
             out(inner);
         }
-        lf::TypeRef::InRegion { ty, .. } => out(ty),
+        lf::TypeRef::InRegion { ty, .. } | lf::TypeRef::Refined { base: ty, .. } => out(ty),
         lf::TypeRef::Error => return Err(Why::Unsupported("this type", r)),
     }
     Ok(())
@@ -3993,7 +3993,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     let own = lifetime_kind(v, lifetime, r, s)?;
                     s.wrap(n, Some(own))
                 }
-                lf::TypeRef::Ptr { .. } | lf::TypeRef::Slice(_) | lf::TypeRef::Array { .. } | lf::TypeRef::Pat { .. } | lf::TypeRef::InRegion { .. } | lf::TypeRef::Tuple(_) | lf::TypeRef::Never => s.wrap(n, None),
+                lf::TypeRef::Ptr { .. } | lf::TypeRef::Slice(_) | lf::TypeRef::Array { .. } | lf::TypeRef::Pat { .. } | lf::TypeRef::InRegion { .. } | lf::TypeRef::Refined { .. } | lf::TypeRef::Tuple(_) | lf::TypeRef::Never => s.wrap(n, None),
                 lf::TypeRef::Record(fields) => self.record_regions(tys, v, fields, kids, n, s, r)?,
                 lf::TypeRef::Union(_) => {
                     let raw_count: u32 = kids

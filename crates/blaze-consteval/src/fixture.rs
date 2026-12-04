@@ -165,7 +165,7 @@ impl Types for Names<'_> {
                         TypeRef::Never => PNode::Never,
                         // A safe Rust-ABI fn pointer: the inputs, then the output last (unit when none is
                         // written), as blaze-ladder's front reads one.
-                        TypeRef::FnPtr { params, ret, abi: None, unsafety: false, extern_: false, variadic: false } => {
+                        TypeRef::FnPtr { params, ret, abi: None, unsafety: false, extern_: false, variadic: false, .. } => {
                             let rows = v.rows(params)?;
                             for &n in rows {
                                 let p = Param::decode(n)?;

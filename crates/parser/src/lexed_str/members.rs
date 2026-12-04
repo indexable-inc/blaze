@@ -123,7 +123,7 @@ impl Members {
             return;
         }
         let minus = core::mem::replace(&mut self.minus, kind == MINUS);
-        self.arrow = minus && kind == R_ANGLE;
+        let after_arrow = core::mem::replace(&mut self.arrow, minus && kind == R_ANGLE);
         let ident = core::mem::replace(&mut self.ident, kind == IDENT);
         let at_member = self.depth == self.member;
         match kind {
@@ -142,7 +142,7 @@ impl Members {
             }
             _ if !at_member => (),
             SEMICOLON => self.state = State::Start,
-            _ => self.state = self.at_member(kind, &text[range], minus, ident),
+            _ => self.state = self.at_member(kind, &text[range], minus, after_arrow, ident),
         }
     }
 
@@ -155,9 +155,16 @@ impl Members {
         )
     }
 
-    /// The state after a token at member level that opens, closes and ends nothing; `minus`
-    /// and `ident` are what the token before it was.
-    fn at_member(&mut self, kind: SyntaxKind, word: &str, minus: bool, ident: bool) -> State {
+    /// The state after a token at member level that opens, closes and ends nothing; `minus`,
+    /// `after_arrow`, and `ident` are what the token before it was.
+    fn at_member(
+        &mut self,
+        kind: SyntaxKind,
+        word: &str,
+        minus: bool,
+        after_arrow: bool,
+        ident: bool,
+    ) -> State {
         match self.state {
             State::Start => match kind {
                 POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW | CONST_KW
@@ -167,7 +174,7 @@ impl Members {
                 IDENT
                     if matches!(
                         SyntaxKind::from_contextual_keyword(word, self.edition),
-                        Some(DEFAULT_KW | AUTO_KW | SAFE_KW)
+                        Some(DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW)
                     ) =>
                 {
                     State::Start
@@ -196,6 +203,7 @@ impl Members {
                 }
                 EQ if self.state == State::Fn && self.angles == 0 => State::Other,
                 BANG if ident => State::Other,
+                BANG if self.state == State::Fn && !after_arrow && self.angles == 0 => State::Other,
                 _ => self.state,
             },
             State::Other => State::Other,

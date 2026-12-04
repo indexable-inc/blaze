@@ -174,6 +174,10 @@ pub mod sig {
     pub const VARIADIC: u32 = 1 << 13;
     /// Explicitly empty capability clause (`using {}`: pure / no ambient capabilities).
     pub const EXPLICIT_EMPTY_USING: u32 = 1 << 14;
+    /// Contextual `pure fn ...` qualifier.
+    pub const PURE: u32 = 1 << 15;
+    /// Contextual `comptime fn ...` qualifier.
+    pub const COMPTIME: u32 = 1 << 16;
 }
 
 // Frame flags.
@@ -203,6 +207,12 @@ const F_ATTRS: u32 = 1 << 19;
 /// Comptime field-unrolling `inline for pat in iter { body }` / `for const pat in iter { body }`:
 /// preserved as `Expr::InlineFor` instead of desugared to `IntoIterator`.
 const F_INLINE: u32 = 1 << 20;
+/// `pure fn` modifier on a root function.
+const F_PURE: u32 = 1 << 21;
+/// `comptime fn` modifier on a root function.
+const F_COMPTIME: u32 = 1 << 22;
+/// Past `where` in `REFINED_TYPE`/`PATTERN_TYPE`/`SPEC_CLAUSE`, or past `if` before `=>`/`->` in `MACHINE_TRANSITION`.
+const F_WHERE: u32 = 1 << 23;
 
 const NO_RANGE: Range = Range::new(NONE, NONE);
 
@@ -273,6 +283,10 @@ pub(crate) enum V {
     SpecEnsures,
     /// `using {}`: explicitly empty capability clause on a function signature.
     EmptyUsing,
+    /// Lowered effect row (`RowIdx` of `ROW_EFFECT_ROW`).
+    EffectRow,
+    /// Lowered inline refinement predicate (`RowIdx` of `ROW_REFINEMENT_PRED`).
+    RefinementPred,
 }
 
 /// What a placed list holds.
@@ -460,6 +474,7 @@ fn is_item(kind: SyntaxKind) -> bool {
             | IMPL
             | MACRO_RULES
             | MACRO_DEF
+            | MACHINE_DEF
             | MODULE
             | STATIC
             | STRUCT
@@ -491,6 +506,7 @@ fn is_type(kind: SyntaxKind) -> bool {
             | RECORD_TYPE
             | UNION_TYPE
             | IN_REGION_TYPE
+            | REFINED_TYPE
             | UNSAFE_BINDER_TYPE
     )
 }
@@ -1299,6 +1315,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (CLOSURE_EXPR, STATIC_KW) => top.flags |= F_STATIC,
             (FN, ASYNC_KW) if depth == root => top.flags |= F_ASYNC,
             (FN, GEN_KW) if depth == root => top.flags |= F_GEN,
+            (FN, PURE_KW) if depth == root => top.flags |= F_PURE,
+            (FN, COMPTIME_KW) if depth == root => top.flags |= F_COMPTIME,
+            (REFINED_TYPE | PATTERN_TYPE | SPEC_CLAUSE, WHERE_KW) => top.flags |= F_WHERE,
+            (MACHINE_TRANSITION, IF_KW) => top.flags |= F_WHERE,
+            (MACHINE_TRANSITION, FAT_ARROW | THIN_ARROW) => top.flags &= !F_WHERE,
             (ARRAY_EXPR, SEMICOLON) => top.flags |= F_SEMI,
             (FOR_EXPR, INLINE_KW | CONST_KW) => top.flags |= F_INLINE,
             _ => {}
@@ -1311,6 +1332,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         let Some(p) = self.frames.last() else { return false };
         if p.flags & F_EQ != 0 && matches!(p.kind, VARIANT | RECORD_FIELD | KEY_VALUE_META) {
+            return true;
+        }
+        if p.flags & F_WHERE != 0 && matches!(p.kind, REFINED_TYPE | PATTERN_TYPE | SPEC_CLAUSE) {
+            return true;
+        }
+        if p.kind == MACHINE_TRANSITION
+            && (kind == BLOCK_EXPR || (p.flags & F_WHERE != 0 && !matches!(kind, NAME | NAME_REF | ATTR)))
+        {
+            return true;
+        }
+        if p.kind == MACHINE_DEF && is_item(kind) {
             return true;
         }
         if matches!(p.kind, STMT_LIST | MACRO_STMTS) && is_item(kind)
@@ -1347,7 +1379,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     if kind == RET_TYPE && p.kind == FN {
                         return false;
                     }
-                    return matches!(kind, GENERIC_PARAM_LIST | WHERE_CLAUSE | RET_TYPE | VISIBILITY | ABI)
+                    return matches!(kind, GENERIC_PARAM_LIST | WHERE_CLAUSE | RET_TYPE | VISIBILITY | ABI | EFFECT_ROW)
                         || matches!(p.kind, CONST | STATIC) && is_type(kind);
                 }
                 if p.kind == RET_TYPE
@@ -1719,9 +1751,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             RET_TYPE => {
                 let t = self.first(f, V::Type);
                 let p = self.first(f, V::Pat);
+                let refinement = self.first(f, V::RefinementPred);
                 self.done(f);
                 if let Some(t) = t {
-                    self.push(V::Ret, t.id, r);
+                    let tid = match refinement {
+                        Some(rp) => self.put_type(TypeRef::Refined { base: TypeId(t.id), pred: RowIdx(rp.id) }, r).0,
+                        None => t.id,
+                    };
+                    self.push(V::Ret, tid, r);
                 }
                 if self.mode == Mode::Body
                     && let Some(p) = p
@@ -1732,19 +1769,27 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             SPEC_CLAUSE => {
                 let is_requires = self.has_tok(f, REQUIRES_KW);
                 let is_ensures = self.has_tok(f, ENSURES_KW);
-                let exprs = if self.mode == Mode::Body && (is_requires || is_ensures) {
-                    Some(self.put_ids(f, V::Expr))
+                let is_where = self.has_tok(f, WHERE_KW);
+                if is_where {
+                    let pred_range = self.kid(f, 0, |v| matches!(v, V::Skipped(_))).map_or(r, |v| v.range);
+                    self.done(f);
+                    let row = self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
+                    self.push(V::RefinementPred, row.0, pred_range);
                 } else {
-                    None
-                };
-                self.done(f);
-                if let Some(l) = exprs
-                    && l.len > 0
-                {
-                    let mut node = Node::of(0);
-                    node.a = l.len;
-                    let kind = if is_requires { V::SpecRequires } else { V::SpecEnsures };
-                    self.vals.push(Val { v: kind, id: l.start, node, range: r });
+                    let exprs = if self.mode == Mode::Body && (is_requires || is_ensures) {
+                        Some(self.put_ids(f, V::Expr))
+                    } else {
+                        None
+                    };
+                    self.done(f);
+                    if let Some(l) = exprs
+                        && l.len > 0
+                    {
+                        let mut node = Node::of(0);
+                        node.a = l.len;
+                        let kind = if is_requires { V::SpecRequires } else { V::SpecEnsures };
+                        self.vals.push(Val { v: kind, id: l.start, node, range: r });
+                    }
                 }
             }
             TYPE_ARG => {
@@ -1832,8 +1877,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             FN_PTR_TYPE => {
                 let abi = self.first(f, V::Abi);
                 let unsafety = self.has_tok(f, UNSAFE_KW);
+                let pure = self.has_tok(f, PURE_KW);
                 let params = self.list_of(f, L::Params);
                 let ret = self.first(f, V::Ret).map(|v| TypeId(v.id));
+                let effects = self.first(f, V::EffectRow).map(|v| RowIdx(v.id));
                 self.done(f);
                 let params = params.map_or(List { start: 0, len: 0 }, |p| p.0);
                 let variadic = self.variadic(params);
@@ -1844,6 +1891,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     unsafety,
                     extern_: abi.is_some(),
                     variadic,
+                    pure,
+                    effects,
                 };
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
@@ -1871,29 +1920,80 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // expanded, its expansion's, lowered in place (statements stay in their
                 // block's values, each one of its statements).
             }
-            // `builtin # pattern_type(base is pat)`, `base is pat`, or `base is in CONST_EXPR`.
+            // `builtin # pattern_type(base is pat)`, `base is pat`, `base is in CONST_EXPR`, or `base is where EXPR`.
             PATTERN_TYPE => {
                 let base = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let not_null = self.has_tok(f, NOT_NULL);
+                let is_where = self.has_tok(f, WHERE_KW);
                 let const_set = self.first(f, V::Skipped(CONST_ARG)).map(|v| v.range);
+                let where_pred = self.kid(f, 0, |v| matches!(v, V::Skipped(k) if k != CONST_ARG)).map(|v| v.range);
                 let pat_id = self.first(f, V::Pat).map(|v| PatId(v.id));
                 self.done(f);
-                let pat = if not_null {
-                    Some(TyPat::NotNull)
-                } else if let Some(range) = const_set {
-                    Some(TyPat::In(self.put_const(range)))
+                let t = if is_where {
+                    match (base, where_pred) {
+                        (Some(base), Some(pred_range)) => {
+                            let pred =
+                                self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
+                            TypeRef::Refined { base, pred }
+                        }
+                        _ => {
+                            self.unhandled(f.kind, r, Why::Kind);
+                            TypeRef::Error
+                        }
+                    }
                 } else {
-                    pat_id.map(TyPat::Of)
-                };
-                let t = match (base, pat) {
-                    (Some(base), Some(pat)) => TypeRef::Pat { base, pat },
-                    _ => {
-                        self.unhandled(f.kind, r, Why::Kind);
-                        TypeRef::Error
+                    let pat = if not_null {
+                        Some(TyPat::NotNull)
+                    } else if let Some(range) = const_set {
+                        Some(TyPat::In(self.put_const(range)))
+                    } else {
+                        pat_id.map(TyPat::Of)
+                    };
+                    match (base, pat) {
+                        (Some(base), Some(pat)) => TypeRef::Pat { base, pat },
+                        _ => {
+                            self.unhandled(f.kind, r, Why::Kind);
+                            TypeRef::Error
+                        }
                     }
                 };
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
+            }
+            REFINED_TYPE => {
+                let base = self.first(f, V::Type).map(|v| TypeId(v.id));
+                let pred_range = self.kid(f, 0, |v| matches!(v, V::Skipped(_))).map(|v| v.range);
+                self.done(f);
+                let t = match (base, pred_range) {
+                    (Some(base), Some(pred_range)) => {
+                        let pred =
+                            self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
+                        TypeRef::Refined { base, pred }
+                    }
+                    _ => TypeRef::Error,
+                };
+                let t = self.put_type(t, r);
+                self.push(V::Type, t.0, r);
+            }
+            EFFECT_ROW => {
+                let braced = self.has_tok(f, L_CURLY);
+                let mut entries: AVec<'_, (Node, Range)> = Vec::new_in(self.vals.allocator().clone());
+                let mut after_tail = !braced;
+                for i in usize::try_from(f.base).unwrap_or(0)..self.vals.len() {
+                    let v = self.vals[i];
+                    match v.v {
+                        V::Tok(PIPE) | V::Tok(DOT2) => after_tail = true,
+                        V::NameRef(_) => {
+                            let kind = if after_tail { EffectEntryKind::RowVar } else { EffectEntryKind::Concrete };
+                            entries.push((EffectEntry { name: NameIdx(v.id), kind }.encode(), v.range));
+                        }
+                        _ => {}
+                    }
+                }
+                self.done(f);
+                let entries = self.put_rows_of(&entries);
+                let row = self.put_row(EffectRowRef { entries, is_var: !braced }.encode(), r);
+                self.push(V::EffectRow, row.0, r);
             }
             RECORD_TYPE => {
                 let fields = self.list_of(f, L::Fields(Shape::Record)).map_or(List { start: 0, len: 0 }, |l| l.0);
@@ -2059,9 +2159,24 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             PARAM => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
-                let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+                let mut ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let variadic = self.has_tok(f, DOT3);
+                let is_comptime = self.has_tok(f, COMPTIME_KW);
+                let refinement = self.first(f, V::RefinementPred);
+                let view = self.extract_view(f);
+                let view_mut = self.has_tok_before_view(f, MUT_KW) || self.has_tok_before_view(f, UNIQ_KW);
                 self.done(f);
+                if let (Some(v), Some(tid)) = (view, ty)
+                    && let Ok(tidx) = usize::try_from(tid.0)
+                    && let Some(&tnode) = self.out.types.get(tidx)
+                    && let Ok(TypeRef::Ref { mutbl, lifetime, inner, view: None }) = TypeRef::decode(tnode, Lens::BUILDING)
+                {
+                    let merged_mutbl = if view_mut { Mutbl::Mut } else { mutbl };
+                    self.out.types[tidx] = TypeRef::Ref { mutbl: merged_mutbl, lifetime, inner, view: Some(v) }.encode();
+                }
+                if let (Some(rp), Some(base)) = (refinement, ty) {
+                    ty = Some(self.put_type(TypeRef::Refined { base, pred: RowIdx(rp.id) }, r));
+                }
                 let p = Param {
                     pat,
                     ty,
@@ -2072,7 +2187,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     is_using: false,
                     using_name: None,
                     using_mut: false,
-                    view: None,
+                    view,
+                    flags: if is_comptime { ParamFlags::COMPTIME } else { ParamFlags::NONE },
                 };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
@@ -2126,6 +2242,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     using_name,
                     using_mut: is_mut,
                     view: None,
+                    flags: ParamFlags::NONE,
                 };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
@@ -2257,9 +2374,38 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let l = self.put_rows_of(&rows);
                 self.push_list(L::Items, l, r);
             }
+            MACHINE_TRANSITION => {
+                let attrs = self.put_rows(f, ROW_ATTR);
+                let event = self.first(f, V::Name);
+                let target = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
+                let has_guard = self.has_tok(f, IF_KW);
+                let has_body = self.first(f, V::Skipped(BLOCK_EXPR)).is_some();
+                self.done(f);
+                if let (Some(event), Some(target)) = (event, target) {
+                    let tr = MachineTransition {
+                        event: NameIdx(event.id),
+                        target: NameIdx(target.id),
+                        attrs,
+                        has_guard,
+                        has_body,
+                    };
+                    self.push_node(V::Row(ROW_MACHINE_TRANSITION), tr.encode(), r);
+                }
+            }
+            MACHINE_STATE => {
+                let attrs = self.put_rows(f, ROW_ATTR);
+                let name = self.first(f, V::Name);
+                let transitions = self.put_rows(f, ROW_MACHINE_TRANSITION);
+                let is_terminal = self.has_tok(f, SEMICOLON) || transitions.len == 0;
+                self.done(f);
+                if let Some(name) = name {
+                    let st = MachineState { name: NameIdx(name.id), transitions, attrs, is_terminal };
+                    self.push_node(V::Row(ROW_MACHINE_STATE), st.encode(), r);
+                }
+            }
             // Items: the root's, or one skipped.
             FN | STRUCT | ENUM | UNION | TRAIT | IMPL | TYPE_ALIAS | CONST | STATIC | MODULE | USE | MACRO_RULES
-            | MACRO_DEF | EXTERN_BLOCK | EXTERN_CRATE
+            | MACRO_DEF | MACHINE_DEF | EXTERN_BLOCK | EXTERN_CRATE
                 if self.is_root_frame() =>
             {
                 match self.mode {
@@ -3396,12 +3542,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push_list(L::Params, l, r);
     }
 
-    /// Whether frame `f` has token `k` BEFORE any `.{...}` view clause (so per-field `mut`
-    /// inside `&self.{a, mut b}` or `&T.{a, mut b}` never makes the outer reference `Mut`).
+    /// Whether frame `f` has token `k` BEFORE any `.{...}` or prefix `{...}` view clause (so per-field
+    /// `mut` inside `&self.{a, mut b}`, `&{a, mut b} self`, or `&T.{a, mut b}` never makes the outer
+    /// reference `Mut`).
     fn has_tok_before_view(&self, f: &Frame, k: SyntaxKind) -> bool {
-        let vals = &self.vals[f.base as usize..];
-        for (i, v) in vals.iter().enumerate() {
-            if v.v == V::Tok(DOT) && vals.get(i + 1).is_some_and(|next| next.v == V::Tok(L_CURLY)) {
+        let vals = &self.vals[usize::try_from(f.base).unwrap_or(0)..];
+        for v in vals {
+            if v.v == V::Tok(L_CURLY) {
                 break;
             }
             if v.v == V::Tok(k) {
@@ -3411,26 +3558,31 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         false
     }
 
-    /// Extracts an optional `.{...}` view clause (`&self.{a, mut b}`, `&T.{.. - b}`, `&T.{}`)
-    /// from frame `f`'s child values, writing `ViewField` rows and one `ViewClause` row.
+    /// Extracts an optional postfix `.{...}` or prefix `{...}` view clause (`&self.{a, mut b}`,
+    /// `&mut {pos} self`, `&{vel} Body`, `&{vel} other: &Body`) from frame `f`'s child values,
+    /// writing `ViewField` rows and one `ViewClause` row.
     fn extract_view(&mut self, f: &Frame) -> Option<RowIdx> {
-        let base = f.base as usize;
+        let base = usize::try_from(f.base).unwrap_or(0);
         let len = self.vals.len();
-        let mut dot_pos = None;
-        for i in base..len.saturating_sub(1) {
-            if self.vals[i].v == V::Tok(DOT) && self.vals[i + 1].v == V::Tok(L_CURLY) {
-                dot_pos = Some(i);
+        let mut curly_pos = None;
+        for i in base..len {
+            if self.vals[i].v == V::Tok(L_CURLY) {
+                curly_pos = Some(i);
                 break;
             }
         }
-        let start = dot_pos?;
-        let clause_start = self.vals[start].range.start;
-        let mut clause_end = self.vals[start + 1].range.end;
+        let curly = curly_pos?;
+        let clause_start = if curly > base && self.vals[curly - 1].v == V::Tok(DOT) {
+            self.vals[curly - 1].range.start
+        } else {
+            self.vals[curly].range.start
+        };
+        let mut clause_end = self.vals[curly].range.end;
         let mut exclude = false;
         let mut pending_minus = false;
         let mut pending_mut = false;
         let mut entries: AVec<'_, (Node, Range)> = Vec::new_in(self.vals.allocator().clone());
-        for i in (start + 2)..len {
+        for i in (curly + 1)..len {
             let v = self.vals[i];
             match v.v {
                 V::Tok(R_CURLY) => {
@@ -3507,6 +3659,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             using_name: None,
             using_mut: false,
             view,
+            flags: ParamFlags::NONE,
         };
         self.push_node(V::Row(ROW_PARAM), p.encode(), r);
     }
@@ -4084,6 +4237,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (p, _) => p,
         };
         let ret = self.first(f, V::Ret).map(|v| v.id);
+        let effect_row = self.first(f, V::EffectRow).map(|v| v.id);
+        let machine_states = if f.kind == MACHINE_DEF { Some(self.put_rows(f, ROW_MACHINE_STATE)) } else { None };
+        let mut machine_helper_nodes: AVec<'_, (SyntaxKind, Range, Range)> = Vec::new_in(self.vals.allocator().clone());
+        if f.kind == MACHINE_DEF {
+            for i in usize::try_from(f.base).unwrap_or(0)..self.vals.len() {
+                let v = self.vals[i];
+                if let V::Skipped(kind) = v.v
+                    && is_item(kind)
+                {
+                    machine_helper_nodes.push((kind, Range::new(v.node.a, v.node.b), v.range));
+                }
+            }
+        }
         let abi = self.first(f, V::Abi);
         let fields = self
             .kid(f, 0, |v| matches!(v, V::List(L::Fields(_) | L::Variants)))
@@ -4111,6 +4277,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (BANG, sig::NEGATIVE),
             (MUT_KW, sig::MUT),
             (UNDERSCORE, sig::UNDERSCORE),
+            (PURE_KW, sig::PURE),
+            (COMPTIME_KW, sig::COMPTIME),
         ] {
             if self.has_tok(f, tok) {
                 flags |= flag;
@@ -4133,9 +4301,30 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         if empty_using {
             flags |= sig::EXPLICIT_EMPTY_USING;
         }
+        let machine_row = if let Some(states) = machine_states {
+            let mut helper_rows: AVec<'_, (Node, Range)> = Vec::new_in(self.vals.allocator().clone());
+            for &(kind, name_range, range) in machine_helper_nodes.iter() {
+                let item_name = (name_range.start != NONE).then(|| self.name(name_range));
+                let item = LocalItem {
+                    syntax: u16::from(kind),
+                    name: item_name,
+                    range: BodyRange::building(Range::new(0, 0)),
+                    scope: None,
+                };
+                helper_rows.push((item.encode(ROW_ASSOC), range));
+            }
+            let helper_items = self.put_rows_of(&helper_rows);
+            let mi = MachineItem { name: unopt(name).map(NameIdx), states, items: helper_items };
+            let r = self.range_of(f);
+            Some(self.put_row(mi.encode(), r).0)
+        } else {
+            None
+        };
         let h = &mut self.out.head;
-        h[head::SYNTAX] = f.kind as u32;
+        h[head::SYNTAX] = u32::from(u16::from(f.kind));
         h[head::FLAGS] = flags;
+        h[head::EFFECT_ROW] = opt(effect_row);
+        h[head::MACHINE] = opt(machine_row);
         let set_list = |h: &mut crate::columns::Head, word: usize, l: Option<List>| {
             if let Some(l) = l {
                 h[word] = l.start;
@@ -4250,9 +4439,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
                 self.done(f);
+                let mut body_flags = 0u32;
                 if f.flags & F_ASYNC != 0 {
-                    self.out.head[head::FLAGS] = sig::ASYNC;
+                    body_flags |= sig::ASYNC;
                     self.out.head[head::TY] = ret;
+                }
+                if f.flags & F_PURE != 0 {
+                    body_flags |= sig::PURE;
+                }
+                if f.flags & F_COMPTIME != 0 {
+                    body_flags |= sig::COMPTIME;
+                }
+                if body_flags != 0 {
+                    self.out.head[head::FLAGS] = body_flags;
                 }
                 if !req_ids.is_empty() {
                     let l = self.put_ids_of(&req_ids);

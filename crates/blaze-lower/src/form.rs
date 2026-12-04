@@ -664,7 +664,17 @@ pub enum TypeRef {
     Slice(TypeId),
     /// `params` rows of [`Param`]; `abi` the ABI string's range, `None` with no `extern`
     /// or with `extern` alone (then `extern_` is set and the ABI is `"C"`).
-    FnPtr { params: List, ret: Option<TypeId>, abi: Option<BodyRange>, unsafety: bool, extern_: bool, variadic: bool },
+    /// `pure` is set for `pure fn(...)`; `effects` points to a [`ROW_EFFECT_ROW`] row for `! {..}` / `! E`.
+    FnPtr {
+        params: List,
+        ret: Option<TypeId>,
+        abi: Option<BodyRange>,
+        unsafety: bool,
+        extern_: bool,
+        variadic: bool,
+        pure: bool,
+        effects: Option<RowIdx>,
+    },
     /// `dyn A + B`; rows of [`Bound`].
     Dyn(List),
     /// `impl A + B`; rows of [`Bound`].
@@ -689,6 +699,9 @@ pub enum TypeRef {
     /// Carries zero runtime overhead: layout/ABI equals `ty`, while `region` tags the
     /// lexical region or capability binding owning the value.
     InRegion { ty: TypeId, region: NameIdx },
+    /// An inline refinement type (`T where <expr>`, `T is where <expr>`): `base` is the
+    /// underlying type and `pred` points to a [`RefinementPred`] (`ROW_REFINEMENT_PRED`) row.
+    Refined { base: TypeId, pred: RowIdx },
     /// What the lowering cannot make (counted in `unhandled`).
     Error,
 }
@@ -721,13 +734,19 @@ impl TypeRef {
             TypeRef::Tuple(l) => Node { a: l.start, b: l.len, ..n.with(3) },
             TypeRef::Array { elem, len } => Node { a: elem.0, b: len.0, ..n.with(4) },
             TypeRef::Slice(t) => Node { a: t.0, ..n.with(5) },
-            TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic } => Node {
+            TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, pure, effects } => Node {
                 a: params.start,
                 b: params.len,
                 c: opt(ret.map(|t| t.0)),
                 d: abi.map_or(NONE, |r| r.raw().start),
                 e: abi.map_or(NONE, |r| r.raw().end),
-                ..n.with(6 | (unsafety as u16) << 8 | (extern_ as u16) << 9 | (variadic as u16) << 10)
+                f: opt(effects.map(|e| e.0)),
+                ..n.with(
+                    6 | (u16::from(unsafety) << 8)
+                        | (u16::from(extern_) << 9)
+                        | (u16::from(variadic) << 10)
+                        | (u16::from(pure) << 11),
+                )
             },
             TypeRef::Dyn(l) => Node { a: l.start, b: l.len, ..n.with(7) },
             TypeRef::Impl(l) => Node { a: l.start, b: l.len, ..n.with(8) },
@@ -743,6 +762,7 @@ impl TypeRef {
             TypeRef::Union(l) => Node { a: l.start, b: l.len, ..n.with(16) },
             TypeRef::OutRef { lifetime, inner } => Node { a: inner.0, b: opt(lifetime.map(|l| l.0)), ..n.with(17) },
             TypeRef::InRegion { ty, region } => Node { a: ty.0, b: region.0, ..n.with(18) },
+            TypeRef::Refined { base, pred } => Node { a: base.0, b: pred.0, ..n.with(19) },
         }
     }
 
@@ -770,6 +790,8 @@ impl TypeRef {
                 unsafety: n.flags & (1 << 8) != 0,
                 extern_: n.flags & (1 << 9) != 0,
                 variadic: n.flags & (1 << 10) != 0,
+                pure: n.flags & (1 << 11) != 0,
+                effects: unopt(n.f).map(RowIdx),
             },
             7 => TypeRef::Dyn(list(n.a, n.b)),
             8 => TypeRef::Impl(list(n.a, n.b)),
@@ -785,6 +807,7 @@ impl TypeRef {
             16 => TypeRef::Union(list(n.a, n.b)),
             17 => TypeRef::OutRef { lifetime: unopt(n.b).map(NameIdx), inner: TypeId(n.a) },
             18 => TypeRef::InRegion { ty: TypeId(n.a), region: NameIdx(n.b) },
+            19 => TypeRef::Refined { base: TypeId(n.a), pred: RowIdx(n.b) },
             _ => return Err(bad("types", n.tag)),
         })
     }
@@ -1376,6 +1399,12 @@ pub(crate) const ROW_ASM_OPTIONS: u16 = 24;
 pub(crate) const ROW_ASM_CLOBBER: u16 = 25;
 pub(crate) const ROW_VIEW: u16 = 26;
 pub(crate) const ROW_VIEW_FIELD: u16 = 27;
+pub(crate) const ROW_EFFECT_ROW: u16 = 28;
+pub(crate) const ROW_EFFECT_ENTRY: u16 = 29;
+pub(crate) const ROW_REFINEMENT_PRED: u16 = 30;
+pub(crate) const ROW_MACHINE_ITEM: u16 = 31;
+pub(crate) const ROW_MACHINE_STATE: u16 = 32;
+pub(crate) const ROW_MACHINE_TRANSITION: u16 = 33;
 
 macro_rules! check_tag {
     ($n:expr, $tag:expr, $column:expr) => {
@@ -1576,6 +1605,26 @@ pub enum SelfKind {
     Typed,
 }
 
+/// Bitflags on a lowered [`Param`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ParamFlags(pub u8);
+
+impl ParamFlags {
+    pub const NONE: ParamFlags = ParamFlags(0);
+    /// `comptime` parameter qualifier (`fn serialize(comptime T: Type, val: &T)`).
+    pub const COMPTIME: ParamFlags = ParamFlags(1 << 0);
+
+    #[inline]
+    pub const fn contains(self, other: ParamFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn is_comptime(self) -> bool {
+        self.contains(Self::COMPTIME)
+    }
+}
+
 /// A parameter of a fn, a fn pointer or a closure: its pattern (none in a fn pointer's
 /// unnamed parameter or a 2015 trait method's), its type (none in a closure's untyped one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1595,8 +1644,11 @@ pub struct Param {
     pub using_name: Option<NameIdx>,
     /// Whether `mut` was written on a `using` parameter (`using mut alloc: Alloc`).
     pub using_mut: bool,
-    /// Optional `#![blaze::views]` clause on `&self.{...}` / `&mut self.{...}`, a row of [`ViewClause`].
+    /// Optional `#![blaze::views]` clause on `&self.{...}` / `&mut {pos} self` / `&{vel} x: &T`,
+    /// a row of [`ViewClause`].
     pub view: Option<RowIdx>,
+    /// Additional parameter qualifier flags ([`ParamFlags::COMPTIME`]).
+    pub flags: ParamFlags,
 }
 
 impl Param {
@@ -1619,9 +1671,10 @@ impl Param {
             f: extra,
             ..Node::of(ROW_PARAM).with(
                 kind
-                    | (self.variadic as u16) << 4
-                    | (self.is_using as u16) << 5
-                    | (self.using_mut as u16) << 6,
+                    | (u16::from(self.variadic) << 4)
+                    | (u16::from(self.is_using) << 5)
+                    | (u16::from(self.using_mut) << 6)
+                    | (u16::from(self.flags.0) << 7),
             )
         }
     }
@@ -1647,6 +1700,7 @@ impl Param {
             using_name: if is_using { unopt(n.f).map(NameIdx) } else { None },
             using_mut: n.flags & (1 << 6) != 0,
             view: if is_using { None } else { unopt(n.f).map(RowIdx) },
+            flags: ParamFlags(u8::try_from((n.flags >> 7) & 0xff).unwrap_or(0)),
         })
     }
 }
@@ -1702,12 +1756,196 @@ pub struct ViewClause {
 
 impl ViewClause {
     pub(crate) fn encode(self) -> Node {
-        Node { a: self.fields.start, b: self.fields.len, ..Node::of(ROW_VIEW).with(self.exclude as u16) }
+        Node { a: self.fields.start, b: self.fields.len, ..Node::of(ROW_VIEW).with(u16::from(self.exclude)) }
     }
 
     pub fn decode(n: Node) -> Result<ViewClause, BadRow> {
         check_tag!(n, ROW_VIEW, "view clauses");
         Ok(ViewClause { fields: list(n.a, n.b), exclude: n.flags & 1 != 0 })
+    }
+}
+
+/// Kind of one entry inside a lowered [`EffectRowRef`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectEntryKind {
+    /// Named concrete effect in `! {Alloc, Fs, Net, Panic}`.
+    Concrete,
+    /// Polymorphic effect row variable in `! E` or `! {Alloc | E}` / `! {Alloc, ..E}`.
+    RowVar,
+}
+
+/// One entry inside a lowered [`EffectRowRef`] (`ROW_EFFECT_ENTRY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectEntry {
+    pub name: NameIdx,
+    pub kind: EffectEntryKind,
+}
+
+impl EffectEntry {
+    pub(crate) fn encode(self) -> Node {
+        let k = match self.kind {
+            EffectEntryKind::Concrete => 0,
+            EffectEntryKind::RowVar => 1,
+        };
+        Node { a: self.name.0, ..Node::of(ROW_EFFECT_ENTRY).with(k) }
+    }
+
+    pub fn decode(n: Node) -> Result<EffectEntry, BadRow> {
+        check_tag!(n, ROW_EFFECT_ENTRY, "effect entries");
+        let kind = match n.flags & 0x3 {
+            0 => EffectEntryKind::Concrete,
+            1 => EffectEntryKind::RowVar,
+            _ => return Err(bad("effect entries", n.tag)),
+        };
+        Ok(EffectEntry { name: NameIdx(n.a), kind })
+    }
+}
+
+/// A lowered effect row `! {Alloc, Fs, Net, Panic}`, `! {}`, `! E`, or `! {Alloc | E}` (`ROW_EFFECT_ROW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectRowRef {
+    /// Rows of [`EffectEntry`] in source order.
+    pub entries: List,
+    /// True when written as a bare row variable (`! E`) rather than a braced set (`! {..}`).
+    pub is_var: bool,
+}
+
+impl EffectRowRef {
+    pub(crate) fn encode(self) -> Node {
+        Node { a: self.entries.start, b: self.entries.len, ..Node::of(ROW_EFFECT_ROW).with(u16::from(self.is_var)) }
+    }
+
+    pub fn decode(n: Node) -> Result<EffectRowRef, BadRow> {
+        check_tag!(n, ROW_EFFECT_ROW, "effect rows");
+        Ok(EffectRowRef { entries: list(n.a, n.b), is_var: n.flags & 1 != 0 })
+    }
+}
+
+/// Inline refinement predicate expression of a [`TypeRef::Refined`] (`ROW_REFINEMENT_PRED`).
+/// Holds the exact item-relative source range of `<expr>` in `T where <expr>` / `T is where <expr>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefinementPred {
+    pub pred: BodyRange,
+}
+
+impl RefinementPred {
+    pub(crate) fn encode(self) -> Node {
+        let raw = self.pred.raw();
+        Node { a: raw.start, b: raw.end, ..Node::of(ROW_REFINEMENT_PRED) }
+    }
+
+    pub(crate) fn decode(n: Node, lens: Lens) -> Result<RefinementPred, BadRow> {
+        check_tag!(n, ROW_REFINEMENT_PRED, "refinement predicates");
+        Ok(RefinementPred { pred: BodyRange::new(Range::new(n.a, n.b), lens) })
+    }
+}
+
+/// One state transition inside a [`MachineState`] (`ROW_MACHINE_TRANSITION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineTransition {
+    /// Event/label name (`Connect`, `Send`, `Close`, `Cancel`, ...).
+    pub event: NameIdx,
+    /// Target state name (`Open`, `Closed`, `Done`, `Fail`, `Abandon`, ...).
+    pub target: NameIdx,
+    /// Transition attributes (`#[cancel]`, `#[open(0)]`, `#[close(0)]`, ...), rows of [`Attr`].
+    pub attrs: List,
+    /// Whether an `if <guard>` condition was written.
+    pub has_guard: bool,
+    /// Whether an action block `{ ... }` was written.
+    pub has_body: bool,
+}
+
+impl MachineTransition {
+    pub(crate) fn encode(self) -> Node {
+        let flags = u16::from(self.has_guard) | (u16::from(self.has_body) << 1);
+        Node {
+            a: self.event.0,
+            b: self.target.0,
+            c: self.attrs.start,
+            d: self.attrs.len,
+            ..Node::of(ROW_MACHINE_TRANSITION).with(flags)
+        }
+    }
+
+    pub fn decode(n: Node) -> Result<MachineTransition, BadRow> {
+        check_tag!(n, ROW_MACHINE_TRANSITION, "machine transitions");
+        Ok(MachineTransition {
+            event: NameIdx(n.a),
+            target: NameIdx(n.b),
+            attrs: list(n.c, n.d),
+            has_guard: n.flags & 1 != 0,
+            has_body: n.flags & (1 << 1) != 0,
+        })
+    }
+}
+
+/// One declared state inside a [`MachineItem`] (`ROW_MACHINE_STATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineState {
+    /// State name (`Idle`, `Open`, `Closed`, ...).
+    pub name: NameIdx,
+    /// Outgoing transitions from this state (rows of [`MachineTransition`]).
+    pub transitions: List,
+    /// State attributes (`#[entry]`, `#[loop]`, `#[accept]`, `#[terminal]`, ...), rows of [`Attr`].
+    pub attrs: List,
+    /// True when the state is declared with `;` or has no outgoing transitions.
+    pub is_terminal: bool,
+}
+
+impl MachineState {
+    pub(crate) fn encode(self) -> Node {
+        Node {
+            a: self.name.0,
+            b: self.transitions.start,
+            c: self.transitions.len,
+            d: self.attrs.start,
+            e: self.attrs.len,
+            ..Node::of(ROW_MACHINE_STATE).with(u16::from(self.is_terminal))
+        }
+    }
+
+    pub fn decode(n: Node) -> Result<MachineState, BadRow> {
+        check_tag!(n, ROW_MACHINE_STATE, "machine states");
+        Ok(MachineState {
+            name: NameIdx(n.a),
+            transitions: list(n.b, n.c),
+            attrs: list(n.d, n.e),
+            is_terminal: n.flags & 1 != 0,
+        })
+    }
+}
+
+/// Lowered HIR summary of a `machine Name { ... }` item (`ROW_MACHINE_ITEM`),
+/// ready for `MachineGraph` -> `myhill_nerode` + `buchi` verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineItem {
+    /// Machine item name.
+    pub name: Option<NameIdx>,
+    /// Declared states in source order (rows of [`MachineState`]).
+    pub states: List,
+    /// Helper items declared inside the machine body (rows of [`LocalItem`]).
+    pub items: List,
+}
+
+impl MachineItem {
+    pub(crate) fn encode(self) -> Node {
+        Node {
+            a: opt(self.name.map(|n| n.0)),
+            b: self.states.start,
+            c: self.states.len,
+            d: self.items.start,
+            e: self.items.len,
+            ..Node::of(ROW_MACHINE_ITEM)
+        }
+    }
+
+    pub fn decode(n: Node) -> Result<MachineItem, BadRow> {
+        check_tag!(n, ROW_MACHINE_ITEM, "machine items");
+        Ok(MachineItem {
+            name: unopt(n.a).map(NameIdx),
+            states: list(n.b, n.c),
+            items: list(n.d, n.e),
+        })
     }
 }
 

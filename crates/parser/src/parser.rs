@@ -56,6 +56,10 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// (tuples, tuple structs, slices, parens); false at top-level `let`, `fn`, and closure
     /// parameter bindings where `:` belongs to the surrounding item.
     typed_pats: bool,
+    /// Whether the type being parsed is the outer return type of a `fn` or `fn(...)` pointer
+    /// right after `->`, outside any delimiter: there `! {Alloc}` / `! E` belongs to the
+    /// enclosing function's effect row, not a `MACRO_TYPE` (`Parser::with_ret_type`).
+    ret_type: bool,
 }
 
 const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15_000_000 };
@@ -105,6 +109,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             unions: inp.any_extensions().error_unions(),
             pattern_base: false,
             typed_pats: false,
+            ret_type: false,
         }
     }
 
@@ -195,11 +200,71 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn with_unions(&mut self, allowed: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let pattern_base = self.pattern_base && !allowed;
         let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
+        let ret_type = self.ret_type && !allowed;
+        let ret_type_before = core::mem::replace(&mut self.ret_type, ret_type);
         let allowed = allowed && self.inp.any_extensions().error_unions();
         let before = core::mem::replace(&mut self.unions, allowed);
         parse(self);
         self.unions = before;
+        self.ret_type = ret_type_before;
         self.pattern_base = pattern_base_before;
+    }
+
+    /// Runs `parse` on the outer return type of a `fn` or `fn(...)` pointer right after `->`:
+    /// until a delimiter opens, `! E` or a spaced/generic `! {Effects}` belongs to the
+    /// function's effect row rather than a `MACRO_TYPE`.
+    pub(crate) fn with_ret_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
+        let before = core::mem::replace(&mut self.ret_type, true);
+        parse(self);
+        self.ret_type = before;
+    }
+
+    /// Whether `!` at `self.pos` starts a Blaze 2040 effect row (`! E`, `! {Alloc, Fs}`, `! {}`)
+    /// rather than a Rust `MACRO_TYPE` (`m!{u8}`, `m!(u8)`).
+    pub(crate) fn at_ret_effect_bang(&self) -> bool {
+        if self.pos >= self.inp.len() || self.inp.kind(self.pos) != T![!] {
+            return false;
+        }
+        if self.inp.is_joint(self.pos) && self.peek_kind(1) == T![=] {
+            return false;
+        }
+        if self.peek_kind(1) == SyntaxKind::IDENT {
+            return true;
+        }
+        if !self.ret_type || self.peek_kind(1) != T!['{'] {
+            return false;
+        }
+        if self.pos > 0 && self.inp.kind(self.pos - 1) == T![>] {
+            return true;
+        }
+        !self.inp.is_joint(self.pos) && self.is_braced_effect_row(1)
+    }
+
+    /// Bounded check whether `self.pos + brace_offset` is `{}` or `{Ident (, Ident)* (| Ident | , ..Ident)?}`.
+    fn is_braced_effect_row(&self, brace_offset: usize) -> bool {
+        let limit = self.inp.len();
+        let start = self.pos + brace_offset;
+        if start >= limit || self.inp.kind(start) != T!['{'] {
+            return false;
+        }
+        let mut pos = start + 1;
+        for _ in 0..128 {
+            if pos >= limit {
+                return false;
+            }
+            match self.inp.kind(pos) {
+                T!['}'] => return true,
+                SyntaxKind::IDENT | T![,] | T![|] => pos += 1,
+                T![.] if pos + 1 < limit
+                    && self.inp.is_joint(pos)
+                    && self.inp.kind(pos + 1) == T![.] =>
+                {
+                    pos += 2;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// In an outline, the number of tokens of the `fn` body at the current `{` when it can be
@@ -303,6 +368,103 @@ impl<'t, S: Sink> Parser<'t, S> {
             pos += 1;
         }
         false
+    }
+
+    /// Bounded lookahead for Blaze 2040 contextual `fn` modifiers (`pure`, `comptime`): whether
+    /// tokens starting at `self.pos + start_offset` form a valid `fn` modifier prefix ending at `fn`.
+    pub(crate) fn is_fn_after_modifiers(&self, start_offset: usize) -> bool {
+        let limit = self.inp.len();
+        let mut pos = self.pos + start_offset;
+        for _ in 0..8 {
+            if pos >= limit {
+                return false;
+            }
+            match self.inp.kind(pos) {
+                T![fn] => return true,
+                T![const] | T![async] | T![gen] | T![unsafe] | T![final] => pos += 1,
+                T![extern] => {
+                    pos += 1;
+                    if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
+                        pos += 1;
+                    }
+                }
+                SyntaxKind::IDENT
+                    if matches!(
+                        self.inp.contextual_kind(pos),
+                        T![pure] | T![comptime] | T![safe] | T![default]
+                    ) =>
+                {
+                    pos += 1;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Scans a bounded prefix field-view brace list `{a, mut b}` / `{.. - b}` / `{}` starting at
+    /// `self.pos + brace_offset` and returns the offset relative to `self.pos` immediately after
+    /// the matching `}`. Rejects record types (`{ a: u8 }`) immediately on `:`.
+    pub(crate) fn prefix_view_end(&self, brace_offset: usize) -> Option<usize> {
+        let limit = self.inp.len();
+        let start = self.pos + brace_offset;
+        if start >= limit || self.inp.kind(start) != T!['{'] {
+            return None;
+        }
+        let mut pos = start + 1;
+        for _ in 0..256 {
+            if pos >= limit {
+                return None;
+            }
+            match self.inp.kind(pos) {
+                T!['}'] => return Some((pos + 1) - self.pos),
+                SyntaxKind::IDENT | SyntaxKind::INT_NUMBER | T![mut] | T![,] | T![-] => pos += 1,
+                T![.] if pos + 1 < limit
+                    && self.inp.is_joint(pos)
+                    && self.inp.kind(pos + 1) == T![.] =>
+                {
+                    pos += 2;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Bounded token kind lookup at `self.pos + offset` (returns `EOF` past input end).
+    pub(crate) fn peek_kind(&self, offset: usize) -> SyntaxKind {
+        let pos = self.pos + offset;
+        if pos < self.inp.len() { self.inp.kind(pos) } else { EOF }
+    }
+
+    /// Whether `self.pos + offset` is an isolated `self` (not followed by `::`).
+    pub(crate) fn is_isolated_self_at(&self, offset: usize) -> bool {
+        let pos = self.pos + offset;
+        let limit = self.inp.len();
+        if pos >= limit || self.inp.kind(pos) != T![self] {
+            return false;
+        }
+        !(pos + 2 < limit
+            && self.inp.kind(pos + 1) == T![:]
+            && self.inp.is_joint(pos + 1)
+            && self.inp.kind(pos + 2) == T![:])
+    }
+
+    /// Whether `self.pos + offset` is `<ident_or_wild> :` (single `:`, not `::`).
+    pub(crate) fn is_name_before_colon_at(&self, offset: usize) -> bool {
+        let pos = self.pos + offset;
+        let limit = self.inp.len();
+        if pos + 1 >= limit {
+            return false;
+        }
+        let name = self.inp.kind(pos);
+        if !(name.is_any_identifier() || name == T![_]) {
+            return false;
+        }
+        if self.inp.kind(pos + 1) != T![:] {
+            return false;
+        }
+        !(pos + 2 < limit && self.inp.is_joint(pos + 1) && self.inp.kind(pos + 2) == T![:])
     }
 
     /// The index of the current token, for [`Parser::curly_closes`].

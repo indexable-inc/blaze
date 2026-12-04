@@ -392,6 +392,17 @@ pub enum SyntaxKind {
     USING_KW,
     WITH_KW,
     REGION_KW,
+    // Blaze 2040 Wave 1 contextual keywords and AST node kinds, after the others so every
+    // earlier kind keeps its discriminant.
+    COMPTIME_KW,
+    MACHINE_KW,
+    STATE_KW,
+    ON_KW,
+    EFFECT_ROW,
+    REFINED_TYPE,
+    MACHINE_DEF,
+    MACHINE_STATE,
+    MACHINE_TRANSITION,
     #[doc(hidden)]
     __LAST,
 }
@@ -522,6 +533,11 @@ impl SyntaxKind {
             | WITH_BINDING
             | REGION_STMT
             | IN_REGION_TYPE
+            | EFFECT_ROW
+            | REFINED_TYPE
+            | MACHINE_DEF
+            | MACHINE_STATE
+            | MACHINE_TRANSITION
             | OR_PAT
             | PARAM
             | PARAM_LIST
@@ -757,6 +773,10 @@ impl SyntaxKind {
             USING_KW => Some("using"),
             WITH_KW => Some("with"),
             REGION_KW => Some("region"),
+            COMPTIME_KW => Some("comptime"),
+            MACHINE_KW => Some("machine"),
+            STATE_KW => Some("state"),
+            ON_KW => Some("on"),
             YEET_KW => Some("yeet"),
             ASYNC_KW => Some("async"),
             AWAIT_KW => Some("await"),
@@ -881,6 +901,10 @@ impl SyntaxKind {
             USING_KW => true,
             WITH_KW => true,
             REGION_KW => true,
+            COMPTIME_KW => true,
+            MACHINE_KW => true,
+            STATE_KW => true,
+            ON_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -993,6 +1017,10 @@ impl SyntaxKind {
             USING_KW => true,
             WITH_KW => true,
             REGION_KW => true,
+            COMPTIME_KW => true,
+            MACHINE_KW => true,
+            STATE_KW => true,
+            ON_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -1266,6 +1294,10 @@ macro_rules ! T_ {
     [using] => { $ crate :: SyntaxKind :: USING_KW };
     [with] => { $ crate :: SyntaxKind :: WITH_KW };
     [region] => { $ crate :: SyntaxKind :: REGION_KW };
+    [comptime] => { $ crate :: SyntaxKind :: COMPTIME_KW };
+    [machine] => { $ crate :: SyntaxKind :: MACHINE_KW };
+    [state] => { $ crate :: SyntaxKind :: STATE_KW };
+    [on] => { $ crate :: SyntaxKind :: ON_KW };
     [yeet] => { $ crate :: SyntaxKind :: YEET_KW };
     [async] => { $ crate :: SyntaxKind :: ASYNC_KW };
     [await] => { $ crate :: SyntaxKind :: AWAIT_KW };
