@@ -25,7 +25,7 @@
   "sysroots": {
     "aarch64-apple-darwin": "macos-sdk",
     "aarch64-unknown-linux-gnu": "linux-host",
-    "x86_64-unknown-linux-gnu": null
+    "x86_64-unknown-linux-gnu": "linux-host"
   },
   "shelf_programs_comment": "shelf-pins: each program placed on a host's shelf, pinned one by one beside the archive's digest: per program row, `member` is its path in the archive and `sha256` the member's own SHA-256; its place on the shelf is the member without the archive's top folder (one of blaze_build_script::toolchain::SHELF_MEMBERS). The step that places a program checks the extracted member against its row and refuses it by name when no row pins it or the digest differs (blaze_build_script::shelf_pins::place_member). A host tool's `shelf` names one of these rows. `names` is sorted and each row's last field.",
   "shelf_programs": {

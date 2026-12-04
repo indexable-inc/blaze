@@ -31,15 +31,16 @@ fn the_pin_table_holds_both_archives() {
     assert_eq!(clang_pin(PIN, "x86_64-pc-windows-msvc"), Err(PinError::NoRow { target: "x86_64-pc-windows-msvc" }));
 }
 
-/// macOS takes the machine's SDK, Linux ARM64 uses the host `/usr` sysroot, and Linux x86_64
-/// remains unpinned (`null`: a typed refusal).
+/// macOS takes the machine's SDK, Linux ARM64 and x86_64 use the host `/usr` sysroot, and
+/// unknown targets remain unpinned (a typed refusal).
 #[test]
 fn linux_has_no_sysroot_pinned_yet() {
     assert_eq!(sysroot(PIN, "aarch64-apple-darwin"), Ok(Sysroot::MacosSdk));
     assert_eq!(sysroot(PIN, "aarch64-unknown-linux-gnu"), Ok(Sysroot::LinuxHost));
-    let refused = sysroot(PIN, "x86_64-unknown-linux-gnu").expect_err("no sysroot is pinned for x86_64");
-    assert_eq!(refused, PinError::NoSysroot { target: "x86_64-unknown-linux-gnu" });
-    assert!(refused.to_string().contains("no sysroot pinned for x86_64-unknown-linux-gnu"), "{refused}");
+    assert_eq!(sysroot(PIN, "x86_64-unknown-linux-gnu"), Ok(Sysroot::LinuxHost));
+    let refused = sysroot(PIN, "riscv64-unknown-linux-gnu").expect_err("no sysroot is pinned for riscv64");
+    assert_eq!(refused, PinError::NoSysroot { target: "riscv64-unknown-linux-gnu" });
+    assert!(refused.to_string().contains("no sysroot pinned for riscv64-unknown-linux-gnu"), "{refused}");
 }
 
 /// Linux shelves require `lib/libclang.so` (for `bindgen`/`clang-sys`) and do not require

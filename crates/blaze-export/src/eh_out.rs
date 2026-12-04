@@ -229,9 +229,10 @@ fn finish(f: &mut AVec<'_, u8>, start: usize) -> Result<(), ExportError> {
 }
 
 /// Appends a CIE: id 0, version 1, the augmentation (`zPLR` with a personality, else `zR`),
-/// code factor 4, data factor -8, return address `x30`, the augmentation data, and the frame
-/// address `sp + 0` at a function's entry.
-fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>) -> Result<(), ExportError> {
+/// target-specific code factor / return register / initial CFA rule (AArch64: code factor 4,
+/// return register `x30` (30), `CFA = sp + 0`; x86-64 System V AMD64: code factor 1, return
+/// register `rip` (16), `CFA = rsp + 8`, `rip = *(CFA - 8)`), data factor -8, and augmentation.
+fn cie(f: &mut AVec<'_, u8>, platform: Platform, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>) -> Result<(), ExportError> {
     let start = f.len();
     f.extend_from_slice(&[0; 8]);
     f.push(1);
@@ -239,9 +240,13 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         Some(_) => f.extend_from_slice(b"zPLR\0"),
         None => f.extend_from_slice(b"zR\0"),
     }
-    blaze_leb128::write_u64_in(f, CODE_ALIGN);
+    let (code_align, ra_reg): (u64, u64) = match platform {
+        Platform::LinuxX86_64 => (1, 16), // x86-64: variable-length insns, DWARF reg 16 = RIP
+        Platform::MacosArm64 | Platform::LinuxArm64 => (CODE_ALIGN, u64::from(reg::LR)),
+    };
+    blaze_leb128::write_u64_in(f, code_align);
     blaze_leb128::write_i64_in(f, DATA_ALIGN);
-    blaze_leb128::write_u64_in(f, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(f, ra_reg);
     match personality {
         Some(routine) => {
             // P: its encoding and the pointer; L: the FDEs' LSDA encoding; R: their pc encoding.
@@ -257,9 +262,21 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
             f.push(PCREL_SDATA4);
         }
     }
-    f.push(CFA_DEF_CFA);
-    blaze_leb128::write_u64_in(f, u64::from(reg::SP));
-    blaze_leb128::write_u64_in(f, 0);
+    match platform {
+        Platform::LinuxX86_64 => {
+            // System V AMD64 entry: RSP points at return address, so CFA = RSP + 8, RIP at CFA - 8.
+            f.push(CFA_DEF_CFA);
+            blaze_leb128::write_u64_in(f, 7); // DWARF reg 7 = RSP
+            blaze_leb128::write_u64_in(f, 8);
+            f.push(CFA_OFFSET | 16); // DWARF reg 16 = RIP
+            blaze_leb128::write_u64_in(f, 1); // 1 * (-8) = -8
+        }
+        Platform::MacosArm64 | Platform::LinuxArm64 => {
+            f.push(CFA_DEF_CFA);
+            blaze_leb128::write_u64_in(f, u64::from(reg::SP));
+            blaze_leb128::write_u64_in(f, 0);
+        }
+    }
     finish(f, start)
 }
 
@@ -302,10 +319,10 @@ fn measure_tables(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, None, &mut scratch_patches)?;
+            cie(&mut scratch_cie, platform, None, &mut scratch_patches)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -316,7 +333,7 @@ fn measure_tables(
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, Some(routine), &mut scratch_patches)?;
+            cie(&mut scratch_cie, platform, Some(routine), &mut scratch_patches)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -396,7 +413,7 @@ fn measure_tables(
             }
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
-        Platform::LinuxArm64 => 12 + 8 * u64::from(functions),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
     };
 
     let end = (eh_frame_at + eh_frame_len)
@@ -721,9 +738,9 @@ fn tables_par<'a, R: ExportRunner>(
     let mut cie_patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let offset = cie_bytes.len();
-            cie(&mut cie_bytes, None, &mut cie_patches)?;
+            cie(&mut cie_bytes, platform, None, &mut cie_patches)?;
             Some(offset)
         }
     };
@@ -731,7 +748,7 @@ fn tables_par<'a, R: ExportRunner>(
         (0, _) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = cie_bytes.len();
-            cie(&mut cie_bytes, Some(routine), &mut cie_patches)?;
+            cie(&mut cie_bytes, platform, Some(routine), &mut cie_patches)?;
             Some(offset)
         }
     };
@@ -895,7 +912,7 @@ fn tables_par<'a, R: ExportRunner>(
     let mut eh_frame_hdr: AVec<'a, u8> = Vec::new_in(alloc);
     match platform {
         Platform::MacosArm64 => write_unwind_info_par(covered, &given, outside, native_at, alloc, &mut unwind_info, runner)?,
-        Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
     }
     Ok(EhSections {
         platform,
@@ -1017,9 +1034,9 @@ fn tables<'a>(
     let mut patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let offset = f.len();
-            cie(&mut f, None, &mut patches)?;
+            cie(&mut f, platform, None, &mut patches)?;
             Some(offset)
         }
     };
@@ -1027,7 +1044,7 @@ fn tables<'a>(
         (0, _) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = f.len();
-            cie(&mut f, Some(routine), &mut patches)?;
+            cie(&mut f, platform, Some(routine), &mut patches)?;
             Some(offset)
         }
     };
@@ -1110,7 +1127,7 @@ fn tables<'a>(
     let mut eh_frame_hdr: AVec<'a, u8> = Vec::new_in(alloc);
     match platform {
         Platform::MacosArm64 => write_unwind_info(covered, &given, outside, native_at, alloc, &mut unwind_info)?,
-        Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
     }
     Ok(EhSections {
         platform,
@@ -1343,6 +1360,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let page = match platform {
         Platform::MacosArm64 => NATIVE_PAGE,
         Platform::LinuxArm64 => crate::elf::PAGE,
+        Platform::LinuxX86_64 => crate::elf::PAGE_X86_64,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
     let outside = standin.as_ref();
@@ -1368,10 +1386,10 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, None, &mut scratch_patches)?;
+            cie(&mut scratch_cie, platform, None, &mut scratch_patches)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -1382,7 +1400,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, Some(routine), &mut scratch_patches)?;
+            cie(&mut scratch_cie, platform, Some(routine), &mut scratch_patches)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -1491,7 +1509,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
             }
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
-        Platform::LinuxArm64 => 12 + 8 * u64::from(fn_count),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(fn_count),
     };
 
     let measured_end = (eh_frame_at + eh_frame_len)
@@ -1786,6 +1804,7 @@ mod par_tests {
             let plan = match platform {
                 Platform::MacosArm64 => macho::plan(),
                 Platform::LinuxArm64 => elf::plan(),
+                Platform::LinuxX86_64 => elf::plan_x86_64(),
             };
             let room = eh_room(&members, Some(personality_sym), platform, alloc).unwrap();
             let laid = lay_out(&members, &[], main_sym, None, plan, room, alloc).unwrap();

@@ -153,6 +153,6 @@ pub use crate::descriptor::{LEN as DESCRIPTOR_LEN, MAGIC as DESCRIPTOR_MAGIC};
 pub fn descriptor_name(platform: Platform) -> &'static [u8] {
     match platform {
         Platform::MacosArm64 => b"___blaze_native_v1",
-        Platform::LinuxArm64 => b"__blaze_native_v1",
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => b"__blaze_native_v1",
     }
 }

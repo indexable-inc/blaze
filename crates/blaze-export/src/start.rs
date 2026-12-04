@@ -16,12 +16,16 @@
 //! sys/pal/unix: the value the compiler passes when no `#[unix_sigpipe]` is written).
 
 use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, RET, Reg, STP_FP_LR};
+use blaze_code::image::ImageError;
+use blaze_code::place::PlaceError;
 use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_tier::record::{Emitted, Reloc, RelocKind, declare, encode, seal};
 
 use crate::error::ExportError;
 use crate::input::{Entry, Platform, TlsRuntime};
+use crate::optimized::StartBound;
 
 const START_DOMAIN: &str = "blaze-export start 1";
 
@@ -171,6 +175,11 @@ fn tls_init_record<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) ->
             let sites = [(8, SiteKind::Load, desc), (16, SiteKind::Load, ender)];
             made(&code, &sites, Some((24, "pthread_key_create")), alloc)
         }
+        Platform::LinuxX86_64 => Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+            symbol: tls.descriptor,
+            at: 0,
+            want: "bzcode02 record via export_optimized for x86-64 (bzcode01 start sites are arm64-only)",
+        }))),
     }
 }
 
@@ -272,6 +281,13 @@ pub fn main_of(entry: Entry) -> Symbol {
 
 /// The start records `entry` needs on `platform`.
 pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, alloc: Alloc<'a>) -> Result<Start<'a>, ExportError> {
+    if platform == Platform::LinuxX86_64 {
+        return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+            symbol: main_of(entry),
+            at: 0,
+            want: "bzcode02 record via export_optimized for x86-64 (bzcode01 start sites are arm64-only)",
+        })));
+    }
     let mut records: AVec<'a, (Symbol, AVec<'a, u8>)> = Vec::new_in(alloc);
     let mut tls_init_mod = None;
     let mut wrapper_init = None;
@@ -280,7 +296,7 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
         records.push((init_sym, tls_init_record(tls, platform, alloc)?));
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
-            Platform::LinuxArm64 => wrapper_init = Some(init_sym),
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => wrapper_init = Some(init_sym),
         }
     }
     let wrapper_symbol = start_symbol("wrapper");
@@ -293,7 +309,7 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
     };
     let entry = match platform {
         Platform::MacosArm64 => c_main,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let code = [
                 MOV_X29_0, MOV_X30_0, MOV_X5_X0, LDR_X1_SP, ADD_X2_SP_8, MOV_X6_SP, ADRP_X0, LDR_X0, MOV_X3_0, MOV_X4_0, ADRP_X16,
                 LDR_X16, BLR_X16, BRK_0,
@@ -305,4 +321,221 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
         }
     };
     Ok(Start { records, entry, tls_init: tls_init_mod })
+}
+
+/// Encoded `bzcode02` start records produced directly for System V AMD64 (`Platform::LinuxX86_64`).
+pub struct StartV2<'a> {
+    pub records: AVec<'a, (Symbol, AVec<'a, u8>)>,
+    pub entry: Symbol,
+    pub tls_init: Option<Symbol>,
+}
+
+fn made_x64<'a>(
+    symbol: Symbol,
+    code: &[u8],
+    relocs: &[(u32, RelocKind, Target, i64)],
+    outside: Option<(u32, RelocKind, &str, i64)>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, ExportError> {
+    let mut e = Emitted::new_in(alloc);
+    e.code.extend_from_slice(code);
+    for &(at, kind, target, addend) in relocs {
+        let idx = match e.targets.iter().position(|t| *t == target) {
+            Some(i) => i,
+            None => {
+                let i = e.targets.len();
+                e.targets.push(target);
+                i
+            }
+        };
+        let target_u32 = u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "start target index", len: u64::MAX })?;
+        e.relocs.push(Reloc { at, in_relro: false, kind, target: target_u32, addend });
+    }
+    if let Some((at, kind, name, addend)) = outside {
+        let sym = Symbol::of_name(name);
+        let target = Target { space: Space::Outside, symbol: sym };
+        let idx = match e.targets.iter().position(|t| *t == target) {
+            Some(i) => i,
+            None => {
+                let i = e.targets.len();
+                e.targets.push(target);
+                let text_at = u32::try_from(e.text.len()).map_err(|_| ExportError::TooLarge { what: "start text offset", len: u64::MAX })?;
+                let text_len = u32::try_from(name.len()).map_err(|_| ExportError::TooLarge { what: "start name length", len: u64::MAX })?;
+                e.text.extend_from_slice(name.as_bytes());
+                e.names.push((sym, text_at, text_len));
+                i
+            }
+        };
+        let target_u32 = u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "start target index", len: u64::MAX })?;
+        e.relocs.push(Reloc { at, in_relro: false, kind, target: target_u32, addend });
+    }
+    declare(&mut e, &StartBound).map_err(|error| ExportError::Record { symbol, error })?;
+    let sealed = seal(e).map_err(|error| ExportError::Record { symbol, error })?;
+    let mut out = Vec::new_in(alloc);
+    encode(&sealed, &mut out);
+    Ok(out)
+}
+
+/// System V AMD64 (`x86_64`) Linux `tls_init`: calls `pthread_key_create(&DESC.key, ender)` and
+/// traps (`ud2`) on failure.
+fn tls_init_x64<'a>(symbol: Symbol, tls: TlsRuntime, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+    let code: [u8; 32] = [
+        0x55, // push rbp
+        0x48, 0x89, 0xE5, // mov rbp, rsp
+        0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea rdi, [rip + DESC]   (disp at 7)
+        0x48, 0x8D, 0x35, 0, 0, 0, 0, // lea rsi, [rip + ender]  (disp at 14)
+        0xFF, 0x15, 0, 0, 0, 0, // call [rip + pthread_key_create@GOTPCREL] (disp at 20)
+        0x85, 0xC0, // test eax, eax
+        0x74, 0x02, // jz +2
+        0x0F, 0x0B, // ud2
+        0x5D, // pop rbp
+        0xC3, // ret
+    ];
+    let relocs = [
+        (7, RelocKind::Pc32, static_target(tls.descriptor), -4),
+        (14, RelocKind::Pc32, func(tls.ender), -4),
+    ];
+    made_x64(symbol, &code, &relocs, Some((20, RelocKind::GotPc32, "pthread_key_create", -4)), alloc)
+}
+
+/// System V AMD64 (`x86_64`) C-main wrapper for `entry`.
+fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ExportError> {
+    match (entry, init) {
+        (Entry::CMain { .. }, None) => Ok(None),
+        (Entry::CMain { main }, Some(init)) => {
+            let code: [u8; 44] = [
+                0x55, // push rbp
+                0x48, 0x89, 0xE5, // mov rbp, rsp
+                0x48, 0x83, 0xEC, 0x20, // sub rsp, 32
+                0x48, 0x89, 0x7D, 0xF8, // mov [rbp-8], rdi
+                0x48, 0x89, 0x75, 0xF0, // mov [rbp-16], rsi
+                0x48, 0x89, 0x55, 0xE8, // mov [rbp-24], rdx
+                0xE8, 0, 0, 0, 0, // call init (disp at 21)
+                0x48, 0x8B, 0x7D, 0xF8, // mov rdi, [rbp-8]
+                0x48, 0x8B, 0x75, 0xF0, // mov rsi, [rbp-16]
+                0x48, 0x8B, 0x55, 0xE8, // mov rdx, [rbp-24]
+                0xE8, 0, 0, 0, 0, // call main (disp at 38)
+                0xC9, // leave
+                0xC3, // ret
+            ];
+            let relocs = [
+                (21, RelocKind::Pc32, func(init), -4),
+                (38, RelocKind::Pc32, func(main), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+        }
+        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::RustMain { main }, None) => {
+            let code: [u8; 13] = [
+                0x55, // push rbp
+                0x48, 0x89, 0xE5, // mov rbp, rsp
+                0xE8, 0, 0, 0, 0, // call main (disp at 5)
+                0x31, 0xC0, // xor eax, eax
+                0x5D, // pop rbp
+                0xC3, // ret
+            ];
+            made_x64(symbol, &code, &[(5, RelocKind::Pc32, func(main), -4)], None, alloc).map(Some)
+        }
+        (Entry::RustMain { main }, Some(init)) => {
+            let code: [u8; 18] = [
+                0x55, // push rbp
+                0x48, 0x89, 0xE5, // mov rbp, rsp
+                0xE8, 0, 0, 0, 0, // call init (disp at 5)
+                0xE8, 0, 0, 0, 0, // call main (disp at 10)
+                0x31, 0xC0, // xor eax, eax
+                0x5D, // pop rbp
+                0xC3, // ret
+            ];
+            let relocs = [
+                (5, RelocKind::Pc32, func(init), -4),
+                (10, RelocKind::Pc32, func(main), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+        }
+        (Entry::LangStart { lang_start, main }, None) => {
+            let code: [u8; 26] = [
+                0x55, // push rbp
+                0x48, 0x89, 0xE5, // mov rbp, rsp
+                0x48, 0x89, 0xF2, // mov rdx, rsi (argv)
+                0x48, 0x63, 0xF7, // movsxd rsi, edi (argc as isize)
+                0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea rdi, [rip + main] (disp at 13)
+                0x31, 0xC9, // xor ecx, ecx (sigpipe = 0)
+                0xE8, 0, 0, 0, 0, // call lang_start (disp at 20)
+                0x5D, // pop rbp
+                0xC3, // ret
+            ];
+            let relocs = [
+                (13, RelocKind::Pc32, func(main), -4),
+                (20, RelocKind::Pc32, func(lang_start), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+        }
+        (Entry::LangStart { lang_start, main }, Some(init)) => {
+            let code: [u8; 45] = [
+                0x55, // push rbp
+                0x48, 0x89, 0xE5, // mov rbp, rsp
+                0x48, 0x83, 0xEC, 0x10, // sub rsp, 16
+                0x48, 0x89, 0x7D, 0xF8, // mov [rbp-8], rdi (argc)
+                0x48, 0x89, 0x75, 0xF0, // mov [rbp-16], rsi (argv)
+                0xE8, 0, 0, 0, 0, // call init (disp at 17)
+                0x48, 0x63, 0x75, 0xF8, // movsxd rsi, dword ptr [rbp-8]
+                0x48, 0x8B, 0x55, 0xF0, // mov rdx, [rbp-16]
+                0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea rdi, [rip + main] (disp at 32)
+                0x31, 0xC9, // xor ecx, ecx (sigpipe = 0)
+                0xE8, 0, 0, 0, 0, // call lang_start (disp at 39)
+                0xC9, // leave
+                0xC3, // ret
+            ];
+            let relocs = [
+                (17, RelocKind::Pc32, func(init), -4),
+                (32, RelocKind::Pc32, func(main), -4),
+                (39, RelocKind::Pc32, func(lang_start), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+        }
+    }
+}
+
+/// System V AMD64 (`x86_64`) Linux `_start` + optional wrapper + optional `tls_init` as `bzcode02`
+/// records (glibc `sysdeps/x86_64/start.S` ABI).
+pub fn start_x86_64<'a>(entry: Entry, tls: Option<TlsRuntime>, alloc: Alloc<'a>) -> Result<StartV2<'a>, ExportError> {
+    let mut records: AVec<'a, (Symbol, AVec<'a, u8>)> = Vec::new_in(alloc);
+    let mut wrapper_init = None;
+    if let Some(tls) = tls {
+        let init_sym = start_symbol("tls_init");
+        records.push((init_sym, tls_init_x64(init_sym, tls, alloc)?));
+        wrapper_init = Some(init_sym);
+    }
+    let wrapper_symbol = start_symbol("wrapper");
+    let c_main = match wrapper_x64(wrapper_symbol, entry, wrapper_init, alloc)? {
+        Some(bytes) => {
+            records.push((wrapper_symbol, bytes));
+            wrapper_symbol
+        }
+        None => main_of(entry),
+    };
+    let start_sym = start_symbol("_start");
+    let code: [u8; 35] = [
+        0x31, 0xED, // xor ebp, ebp
+        0x49, 0x89, 0xD1, // mov r9, rdx (rtld_fini)
+        0x5E, // pop rsi (argc)
+        0x48, 0x89, 0xE2, // mov rdx, rsp (argv)
+        0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        0x50, // push rax (padding)
+        0x54, // push rsp (stack_end)
+        0x45, 0x31, 0xC0, // xor r8d, r8d (fini = NULL)
+        0x31, 0xC9, // xor ecx, ecx (init = NULL)
+        0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea rdi, [rip + c_main] (disp at 23)
+        0xFF, 0x15, 0, 0, 0, 0, // call [rip + __libc_start_main@GOTPCREL] (disp at 29)
+        0x0F, 0x0B, // ud2
+    ];
+    let bytes = made_x64(
+        start_sym,
+        &code,
+        &[(23, RelocKind::Pc32, func(c_main), -4)],
+        Some((29, RelocKind::GotPc32, "__libc_start_main", -4)),
+        alloc,
+    )?;
+    records.push((start_sym, bytes));
+    Ok(StartV2 { records, entry: start_sym, tls_init: None })
 }

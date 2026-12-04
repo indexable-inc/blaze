@@ -97,8 +97,13 @@ fn linux_fact_pins_answers_clang_and_pkg_config_and_refuses_sw_vers() {
     assert_eq!(answer(&pkg, &pins, alloc).expect("answered").code, 1);
     let sw = question("sw_vers", &["-productVersion"]).expect("a fact");
     assert_eq!(answer(&sw, &pins, alloc), Err(FactRefused::NoAppleUserland));
+    let x64 = linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).expect("linux x86_64 pins");
     assert_eq!(
-        linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).err(),
-        Some(FactPinsError::NoTriple { target: "x86_64-unknown-linux-gnu" })
+        x64.clang_version_text.as_str(),
+        "clang version 23.1.4 (https://github.com/llvm/llvm-project 7a941dfb2877a0b8cf30323fefa85ad019e0b0f5)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin\n"
+    );
+    assert_eq!(
+        linux_fact_pins(PIN, "riscv64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).err(),
+        Some(FactPinsError::NoTriple { target: "riscv64-unknown-linux-gnu" })
     );
 }

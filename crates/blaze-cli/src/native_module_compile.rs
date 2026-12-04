@@ -2124,13 +2124,18 @@ fn host_platform() -> Result<Platform, SelfCompileError> {
     {
         Ok(Platform::LinuxArm64)
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok(Platform::LinuxX86_64)
+    }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "aarch64")
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )))]
     {
         Err(SelfCompileError::Failed(std::format!(
-            "unsupported host platform {}-{} for native proc-macro/build-script compilation (only arm64 macOS and arm64 Linux are supported)",
+            "unsupported host platform {}-{} for native proc-macro/build-script compilation (only arm64 macOS, arm64 Linux, and x86_64 Linux are supported)",
             std::env::consts::ARCH,
             std::env::consts::OS
         )))
@@ -2141,6 +2146,9 @@ fn host_isa() -> Result<Isa, SelfCompileError> {
     match host_platform()? {
         Platform::MacosArm64 => Ok(Isa { lse: true, os: Os::MacOs }),
         Platform::LinuxArm64 => Ok(Isa { lse: true, os: Os::Linux }),
+        Platform::LinuxX86_64 => Err(SelfCompileError::Failed(std::string::String::from(
+            "native proc-macro/build-script compilation on x86_64 Linux requires the x86_64 Optimizer codegen path (`blaze-emit::Isa` is arm64-only)",
+        ))),
     }
 }
 

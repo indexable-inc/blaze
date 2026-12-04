@@ -40,6 +40,7 @@ pub(crate) fn platform() -> Option<Platform> {
     match crate::graph::TRIPLE {
         "aarch64-apple-darwin" => Some(Platform::MacosArm64),
         "aarch64-unknown-linux-gnu" => Some(Platform::LinuxArm64),
+        "x86_64-unknown-linux-gnu" => Some(Platform::LinuxX86_64),
         _ => None,
     }
 }

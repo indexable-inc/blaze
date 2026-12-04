@@ -281,17 +281,21 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
             RefKind::CondBranch19 | RefKind::TestBranch14 => return Err(not(r.at, "a short branch out of its atom")),
             RefKind::Abs64 | RefKind::Abs32 | RefKind::Rel32 | RefKind::Rel64 => return Err(not(r.at, "an address written into code")),
             RefKind::Delta32 | RefKind::Delta64 => return Err(not(r.at, "a difference of two addresses")),
-            RefKind::GotRel32 => return Err(not(r.at, "a pointer to a GOT entry")),
+            RefKind::GotRel32 | RefKind::GotPcRel32 => return Err(not(r.at, "a pointer to a GOT entry")),
+            RefKind::Plt32 => return Err(not(r.at, "an x86-64 PLT32 call (bzcode01 cunit lowering is arm64-only)")),
             RefKind::TlvPage21
             | RefKind::TlvPageOff12
             | RefKind::TlsDescPage21
             | RefKind::TlsDescLo12
             | RefKind::TlsDescAdd
             | RefKind::TlsDescCall
+            | RefKind::TlsDescPcRel32
             | RefKind::TlsIePage21
             | RefKind::TlsIeLo12
+            | RefKind::TlsIePcRel32
             | RefKind::TlsLeHi12
-            | RefKind::TlsLeLo12 => return Err(not(r.at, "a thread-local access")),
+            | RefKind::TlsLeLo12
+            | RefKind::TlsLe32 => return Err(not(r.at, "a thread-local access")),
         }
     }
     record.seal().map_err(|why| LowerError::Record { atom: shown, why })
