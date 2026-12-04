@@ -173,6 +173,10 @@ struct Pass<'a, 'c, A: Allocator> {
     /// For a C-variadic fn definition, how `blaze.va_start` / `blaze.va_start_aapcs64`
     /// initializes the trailing `VaList` (pass/target.rs). `None` for non-variadic functions.
     va_start: Option<VaStart>,
+    /// Exact byte length of this function's incoming stacked parameter area (`[fp + 16 ..]`),
+    /// computed from the prologue's `Nsaa` walk. A `tail_call` with stacked arguments reuses
+    /// this caller-allocated area in place whenever `callee_nsaa.end() <= incoming_stack_bytes`.
+    incoming_stack_bytes: u32,
 }
 
 /// Runs the pass (see [`crate::emit`]).
@@ -263,6 +267,7 @@ pub(crate) fn run<A: Allocator>(
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
         va_start: None,
+        incoming_stack_bytes: 0,
     };
 
     if is_naked {
@@ -367,6 +372,7 @@ pub(crate) fn run<A: Allocator>(
             false => pass.st(reg, inst),
         }
     }
+    pass.incoming_stack_bytes = nsaa.end();
     if is_variadic {
         let stack_off = 16 + nsaa.end().next_multiple_of(8);
         pass.va_start = Some(match va_save_at {
@@ -1776,24 +1782,80 @@ impl<A: Allocator> Pass<'_, '_, A> {
             _ => None,
         };
         let mut regs = Regs::new(isa.os);
+        let mut nsaa = stack::Nsaa::new(isa.os);
+        let mut sret_arg: Option<Value> = None;
+        let mut reg_args: blaze_own::AVec<'_, (Value, Loc, u32)> =
+            blaze_own::AVec::with_capacity_in(args.len(), self.scratch);
+        let mut stacked_args: blaze_own::AVec<'_, stack::StackedArg> =
+            blaze_own::AVec::new_in(self.scratch);
         for (arg, param) in args.iter().zip(sig.params) {
-            match ParamKind::from_byte(param.kind) {
-                Some(ParamKind::Byval) => return Err(unsupported(inst, op, "a `byval` tail-call argument")),
-                Some(ParamKind::Sret) => {
-                    self.ld(X8, arg);
-                    continue;
-                }
-                _ => {}
+            if ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
+                sret_arg = Some(arg);
+                continue;
             }
-            let Some(at) = regs.next(Ty(param.ty)) else {
-                return Err(unsupported(inst, op, "a stacked tail-call argument"));
+            // Note: on AArch64 AAPCS64, a `ParamKind::Byval` tail-call argument already points
+            // to a surviving grandcaller-owned buffer populated by the builder, so it passes
+            // through the next `x` register (or stacked pointer slot) identically to `Ty::PTR`.
+            let sext = if Ext::from_byte(param.ext) == Some(Ext::Sext) {
+                self.width_of(inst, op, arg)?
+            } else {
+                0
             };
+            match regs.next(Ty(param.ty)) {
+                Some(at) => reg_args.push((arg, at, sext)),
+                None => {
+                    let Some(slot) = nsaa.place(Ty(param.ty)) else {
+                        return Err(unsupported(inst, op, "a stacked tail-call argument"));
+                    };
+                    stacked_args.push(stack::StackedArg { value: arg, slot, sext, byval: None });
+                }
+            }
+        }
+        if !stacked_args.is_empty() && nsaa.end() > self.incoming_stack_bytes {
+            return Err(unsupported(inst, op, "a stacked tail-call argument"));
+        }
+        // Write stacked tail-call arguments into the caller's incoming stacked parameter area
+        // (`[fp + 16 + slot.at]`) BEFORE loading register arguments (`x0..x8`/`v0..v7`) or `x16`,
+        // because every caller parameter was copied to its own cell in the prologue (`sp < fp`)
+        // and `x9`/`FAR` are free here.
+        for sarg in stacked_args.iter() {
+            let from_u32 = 16u32
+                .checked_add(sarg.slot.at)
+                .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+            let from = i32::try_from(from_u32)
+                .map_err(|_| EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+            let cell = self.cell_of(sarg.value.index());
+            if sarg.slot.bytes == 16 {
+                let from_hi = from
+                    .checked_add(8)
+                    .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+                self.ld_sp(X9, cell);
+                self.mem(false, Size::X, X9, FP, from);
+                self.ld_sp(X9, cell + 8);
+                self.mem(false, Size::X, X9, FP, from_hi);
+            } else {
+                let sz = match sarg.slot.bytes {
+                    1 => Size::B,
+                    2 => Size::H,
+                    4 => Size::W,
+                    _ => Size::X,
+                };
+                self.ld_sp(X9, cell);
+                if sarg.sext != 0 {
+                    self.widen_signed(X9, sarg.sext);
+                }
+                self.mem(false, sz, X9, FP, from);
+            }
+        }
+        if let Some(arg) = sret_arg {
+            self.ld(X8, arg);
+        }
+        for &(arg, at, sext) in reg_args.iter() {
             match at {
                 Loc::X(gpr) => {
                     self.ld(gpr, arg);
-                    if Ext::from_byte(param.ext) == Some(Ext::Sext) {
-                        let width = self.width_of(inst, op, arg)?;
-                        self.widen_signed(gpr, width);
+                    if sext != 0 {
+                        self.widen_signed(gpr, sext);
                     }
                 }
                 Loc::Pair(gpr) => self.ld2(gpr, gpr + 1, arg),

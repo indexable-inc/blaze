@@ -861,6 +861,7 @@ name = "blaze-effects"
 version = "0.0.0"
 dependencies = [
  "blaze-body",
+ "blaze-cap",
  "blaze-int",
  "blaze-own",
  "blaze-ty",

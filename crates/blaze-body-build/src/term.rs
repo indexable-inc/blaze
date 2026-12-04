@@ -12,7 +12,7 @@ use blaze_build::layout::{LayoutCx, LayoutId, Prim};
 use blaze_build::vtable::{self, HEADER_WORDS};
 use blaze_build::{Abi, BecomeRefusal, CallerSite, Instance, Intrinsic, OverflowChecks, Panic, PanicConst, abi};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
-use blaze_lir::func::{BlockKind, Conv, Ext, ParamKind, RefId, SigId, SlotKind};
+use blaze_lir::func::{BlockKind, Conv, Ext, RefId, SigId, SlotKind};
 use blaze_lir::{Block, Flags, IntCond, Ty, Value};
 use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy};
 
@@ -1097,9 +1097,6 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
 
         // The ABI reasons a callee cannot reuse this frame, in blaze-build walk/tail_call.rs
         // `emit_tail_call`'s order.
-        if passes.iter().any(|p| matches!(p, Pass::Memory { .. })) {
-            return refuse(BecomeRefusal::MemoryArg);
-        }
         let (_, own_rets) = abi::sig_of_in(&[], self.ret, self.alloc);
         if rets.as_slice() != own_rets.as_slice() {
             return refuse(BecomeRefusal::ReturnDiffers);
@@ -1109,33 +1106,86 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         if need_sret != have_sret {
             return refuse(BecomeRefusal::SretDiffers);
         }
-        if params.iter().any(|p| p.kind == ParamKind::Byval) {
-            return refuse(BecomeRefusal::Byval);
+        if let (
+            Pass::Memory { size: need_sz, align: need_al },
+            Pass::Memory { size: have_sz, align: have_al },
+        ) = (rpass, self.ret)
+            && (need_sz > have_sz || need_al > have_al)
+        {
+            return refuse(BecomeRefusal::SretDiffers);
         }
-        // Whether the arguments fit the target's argument registers is the emitter's check, for
-        // the target it emits for (blaze-emit pass.rs `tail_call`; opt/x86_64.rs
-        // `check_x64_sig`): this LIR is target-neutral, so no host `cfg!` decides it here.
-        let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
-        let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
-        used.resize(self.ref_params.len(), false);
-        for &(_, lay, pass, _) in arg_vals.iter() {
-            if pass == Pass::Ref {
+
+        // Build the caller-owned indirect parameter buffer pool: `self.ref_params` (incoming
+        // `Pass::Ref` buffers) plus any incoming `Pass::Memory` parameter buffers held via
+        // `Held::At(ptr)` in `self.held` (which live in the grandcaller's frame).
+        let mut caller_bufs: Vec<(Value, u64, u8), A> = Vec::with_capacity_in(self.ref_params.len() + 2, self.alloc);
+        caller_bufs.extend_from_slice(&self.ref_params);
+        for local_ix in 1..self.v.locals() {
+            let local = blaze_body::Local(local_ix);
+            if !matches!(self.v.local(local).kind, blaze_body::LocalKind::Arg) {
+                continue;
+            }
+            if let Some(crate::Held::At(ptr)) = self.held.get(local.index()).copied()
+                && !caller_bufs.iter().any(|&(p, _, _)| p == ptr)
+                && let Some(&lay) = self.lays.get(local.index())
+            {
                 let l = *self.layouts.get(lay);
-                let mut chosen = None;
-                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
-                    if !*used_slot && in_size >= l.size && in_align >= l.align {
+                caller_bufs.push((ptr, l.size, l.align));
+            }
+        }
+
+        // Match outgoing indirect (`Pass::Ref` and C `Pass::Memory` / `byval`) arguments against
+        // `caller_bufs`: direct zero-copy forwarding first, then descending `(size, align)`
+        // best-fit so swapped/reordered aggregate arguments always succeed cleanly.
+        let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
+        ref_match.resize(arg_vals.len(), None);
+        let mut used: Vec<bool, A> = Vec::with_capacity_in(caller_bufs.len(), self.alloc);
+        used.resize(caller_bufs.len(), false);
+        let mut pending: Vec<(usize, u64, u8, bool), A> = Vec::new_in(self.alloc);
+
+        for (i, &(v, lay, pass, _)) in arg_vals.iter().enumerate() {
+            let (need_size, need_align, is_mem) = match pass {
+                Pass::Ref => {
+                    let l = *self.layouts.get(lay);
+                    (l.size, l.align, false)
+                }
+                Pass::Memory { size, align } => (u64::from(size), align, true),
+                _ => continue,
+            };
+            let mut matched_self = false;
+            if let V::Mem { ptr: src_ptr, off: 0, .. } = v {
+                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(caller_bufs.iter()) {
+                    if !*used_slot && ptr == src_ptr && in_size >= need_size && in_align >= need_align {
                         *used_slot = true;
-                        chosen = Some(ptr);
+                        ref_match[i] = Some(ptr);
+                        matched_self = true;
                         break;
                     }
                 }
-                if chosen.is_none() {
-                    return refuse(BecomeRefusal::RefArgUnmatched);
-                }
-                ref_match.push(chosen);
-            } else {
-                ref_match.push(None);
             }
+            if !matched_self {
+                pending.push((i, need_size, need_align, is_mem));
+            }
+        }
+        pending.sort_unstable_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        for &(i, need_size, need_align, is_mem) in pending.iter() {
+            let mut best: Option<(usize, Value, u64, u8)> = None;
+            for (slot_idx, (&is_used, &(ptr, in_size, in_align))) in used.iter().zip(caller_bufs.iter()).enumerate() {
+                if !is_used && in_size >= need_size && in_align >= need_align {
+                    let better = match best {
+                        None => true,
+                        Some((_, _, best_sz, best_al)) => (in_size, in_align) < (best_sz, best_al),
+                    };
+                    if better {
+                        best = Some((slot_idx, ptr, in_size, in_align));
+                    }
+                }
+            }
+            let Some((slot_idx, ptr, _, _)) = best else {
+                return refuse(if is_mem { BecomeRefusal::MemoryArg } else { BecomeRefusal::RefArgUnmatched });
+            };
+            used[slot_idx] = true;
+            ref_match[i] = Some(ptr);
         }
 
         let mut values: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
@@ -1145,14 +1195,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let mut ref_copies: Vec<(LayoutId, V, Value), A> = Vec::new_in(self.alloc);
         for (i, &(v, lay, pass, moved)) in arg_vals.iter().enumerate() {
-            if pass == Pass::Ref {
+            if matches!(pass, Pass::Ref | Pass::Memory { .. }) {
                 let dst_ptr = ref_match
                     .get(i)
                     .copied()
                     .flatten()
-                    .ok_or(self.malformed("a `Pass::Ref` tail-call arg without a matched buffer"))?;
+                    .ok_or(self.malformed("an indirect tail-call arg without a matched buffer"))?;
+                if matches!(v, V::Mem { ptr, off: 0, .. } if ptr == dst_ptr) {
+                    // Zero-copy direct forwarding: argument already lives in its target buffer.
+                    values.push(dst_ptr);
+                    continue;
+                }
                 let src = match v {
-                    V::Mem { ptr, .. } if self.ref_params.iter().any(|&(rp, _, _)| rp == ptr) => {
+                    V::Mem { ptr, .. } if caller_bufs.iter().any(|&(rp, _, _)| rp == ptr) => {
                         let tmp = self.new_slot(lay, SlotKind::Temp)?;
                         let tptr = self.b.slot_addr(tmp);
                         self.store_v(tptr, 0, lay, v)?;

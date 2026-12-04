@@ -914,7 +914,7 @@ fn effect_poly_specialize_call_rejects_disallowed_and_unbound() {
 #[test]
 fn effect_row_set_algebra_properties() {
     fn draw_set(tape: &Tape, name: &'static str) -> EffectSet {
-        EffectSet::from_bits(tape.int_in(0u8..=31, name))
+        EffectSet::from_bits(u16::from(tape.int_in(0u8..=31, name)))
     }
     fn draw_row(tape: &Tape) -> EffectRowSet {
         let mut row = EffectRowSet::concrete(draw_set(tape, "base"));
@@ -1088,7 +1088,7 @@ fn syscall_set_algebra_and_soundness_properties() {
         SyscallSet::from_bits(tape.int_in(0u8..=u8::MAX, name))
     }
     fn draw_effects(tape: &Tape, name: &'static str) -> EffectSet {
-        EffectSet::from_bits(tape.int_in(0u8..=31, name))
+        EffectSet::from_bits(u16::from(tape.int_in(0u8..=31, name)))
     }
 
     blaze_sim::check(Config::cases(500), |tape| {

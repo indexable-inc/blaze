@@ -165,14 +165,30 @@ pub(crate) fn string_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Option<Vec<u8, A
 }
 
 /// `#[repr(..)]`'s arguments (`args`, the parenthesized list) into `out`: `Rust`, `C`,
-/// `transparent`, `simd`, an integer type, `packed`, `packed(n)`, `align(n)`, comma separated.
-/// `Err` names the construct refused.
+/// `transparent`, `simd`, `soa`, `wire(vN)`, an integer type, `packed`, `packed(n)`, `align(n)`,
+/// comma separated. `Err` names the construct refused.
 pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static str> {
     let args = args.trim();
     let inner = args.strip_prefix('(').and_then(|a| a.strip_suffix(')')).unwrap_or(args);
     let pow2 = |n: &str| -> Result<u8, &'static str> {
         let n = int_value(n.trim()).filter(|n| n.is_power_of_two() && *n <= 1 << 29);
-        n.map(|n| n.trailing_zeros() as u8).ok_or("a `repr` alignment that is no power of two")
+        n.and_then(|n| u8::try_from(n.trailing_zeros()).ok())
+            .ok_or("a `repr` alignment that is no power of two")
+    };
+    let parse_wire_version = |raw: &str| -> Result<u16, &'static str> {
+        let trimmed = raw.trim();
+        let digits = trimmed
+            .strip_prefix('v')
+            .ok_or("a `repr(wire(..))` version that is not `vN` (1..=65535)")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("a `repr(wire(..))` version that is not `vN` (1..=65535)");
+        }
+        let v = digits
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v != 0)
+            .ok_or("a `repr(wire(..))` version that is not `vN` (1..=65535)")?;
+        Ok(v)
     };
     for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let int = |i| Some(IntRepr::Signed(i));
@@ -187,6 +203,7 @@ pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static
             "transparent" => out.transparent = true,
             "packed" => out.packed = Some(0),
             "simd" => out.simd = true,
+            "soa" => out.soa = true,
             "i8" => out.int = int(tc::IntTy::I8),
             "i16" => out.int = int(tc::IntTy::I16),
             "i32" => out.int = int(tc::IntTy::I32),
@@ -202,6 +219,15 @@ pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static
             p => match p.split_once('(').map(|(k, v)| (k.trim(), v.trim().strip_suffix(')'))) {
                 Some(("packed", Some(n))) => out.packed = Some(pow2(n)?),
                 Some(("align", Some(n))) => out.align = Some(pow2(n)?),
+                Some(("wire", Some(v))) => {
+                    let version = parse_wire_version(v)?;
+                    if let Some(prev) = out.wire_version
+                        && prev != version
+                    {
+                        return Err("conflicting `repr(wire(..))` versions");
+                    }
+                    out.wire_version = Some(version);
+                }
                 _ => return Err("this `repr`"),
             },
         }
@@ -371,5 +397,31 @@ mod tests {
         assert_eq!(repr_parts("(packed ( 4 ))", &mut packed_spaced), Ok(()));
         assert_eq!(packed_spaced, ReprAttrs { packed: Some(2), ..ReprAttrs::default() });
         assert_eq!(repr_parts("(align(16)", &mut ReprAttrs::default()), Err("this `repr`"));
+    }
+
+    #[test]
+    fn repr_soa_and_wire_versions_parse_and_reject_bad_versions() {
+        use super::{ReprAttrs, repr_parts};
+
+        let mut soa = ReprAttrs::default();
+        assert_eq!(repr_parts("(soa)", &mut soa), Ok(()));
+        assert_eq!(soa, ReprAttrs { soa: true, ..ReprAttrs::default() });
+
+        let mut wire_v1 = ReprAttrs::default();
+        assert_eq!(repr_parts("(wire(v1))", &mut wire_v1), Ok(()));
+        assert_eq!(wire_v1, ReprAttrs { wire_version: Some(1), ..ReprAttrs::default() });
+
+        let mut wire_spaced = ReprAttrs::default();
+        assert_eq!(repr_parts("(wire ( v42 ), align ( 16 ))", &mut wire_spaced), Ok(()));
+        assert_eq!(
+            wire_spaced,
+            ReprAttrs { wire_version: Some(42), align: Some(4), ..ReprAttrs::default() }
+        );
+
+        for bad in ["(wire(v0))", "(wire(1))", "(wire(v))", "(wire(v99999))", "(wire(v-1))"] {
+            assert!(repr_parts(bad, &mut ReprAttrs::default()).is_err(), "expected error for {bad}");
+        }
+        let mut conflict = ReprAttrs::default();
+        assert!(repr_parts("(wire(v1), wire(v2))", &mut conflict).is_err());
     }
 }

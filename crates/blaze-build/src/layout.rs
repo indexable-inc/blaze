@@ -137,12 +137,82 @@ pub struct ReprAttrs {
     /// The type hides its fields' niches: `UnsafeCell` (the `unsafe_cell` lang item) and
     /// `UnsafePinned`.
     pub hide_niche: bool,
+    /// `repr(soa)`: Structure-of-Arrays columnar layout (`Layouts::soa_plan`).
+    pub soa: bool,
+    /// `repr(wire(vN))`: canonical zero-padding little-endian wire layout of version `N`
+    /// (`v1` -> `Some(1)`).
+    pub wire_version: Option<u16>,
 }
 
 impl ReprAttrs {
     /// No attribute: `repr(Rust)`.
-    pub const RUST: ReprAttrs =
-        ReprAttrs { c: false, int: None, transparent: false, packed: None, align: None, simd: false, hide_niche: false };
+    pub const RUST: ReprAttrs = ReprAttrs {
+        c: false,
+        int: None,
+        transparent: false,
+        packed: None,
+        align: None,
+        simd: false,
+        hide_niche: false,
+        soa: false,
+        wire_version: None,
+    };
+}
+
+/// One columnar field lane in a [`SoaPlan`], derived from a `#[repr(soa)]` struct's field layouts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SoaColumn {
+    /// Declaration-order field index (`0..field_count`).
+    pub field_index: u32,
+    /// Ground type of this field's column elements.
+    pub ty: PTy,
+    /// Element byte stride (size of one field value).
+    pub elem_size: u64,
+    /// Element log2 byte alignment (`1 << elem_align` bytes).
+    pub elem_align: u8,
+    /// True iff this field is zero-sized (needs no backing column buffer).
+    pub is_zst: bool,
+}
+
+/// Columnar Structure-of-Arrays layout summary for a `#[repr(soa)]` struct (zero stored
+/// allocators; columns live in the caller's buffer passed to [`Layouts::soa_plan`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SoaPlan {
+    /// Ground type of the `#[repr(soa)]` struct.
+    pub ty: PTy,
+    /// Number of columns written in declaration order.
+    pub column_count: u32,
+    /// Sum of non-ZST element sizes across all columns (bytes per logical row, zero inter-field padding).
+    pub row_bytes: u64,
+    /// Maximum log2 alignment across all columns (for single-allocation slab partitioning).
+    pub max_align: u8,
+}
+
+impl SoaPlan {
+    /// Computes aligned byte offsets for each column in a single contiguous slab holding `count`
+    /// logical rows, writing one offset per column into `offsets_out` (must have length
+    /// `columns.len()`) and returning the total slab size in bytes rounded up to `max_align`.
+    ///
+    /// Zero-sized columns receive offset `0` and consume zero bytes.
+    pub fn slab_offsets(columns: &[SoaColumn], count: u64, offsets_out: &mut [u64]) -> Result<u64, Refusal> {
+        if offsets_out.len() != columns.len() {
+            return Err(Refusal::Malformed("SoA slab offset buffer length does not match column count"));
+        }
+        let mut cursor = 0u64;
+        let mut max_align = 0u8;
+        for (col, slot) in columns.iter().zip(offsets_out.iter_mut()) {
+            max_align = max_align.max(col.elem_align);
+            if col.is_zst || count == 0 {
+                *slot = 0;
+                continue;
+            }
+            let at = align_up(cursor, col.elem_align)?;
+            let bytes = col.elem_size.checked_mul(count).filter(|&s| s <= MAX_SIZE).ok_or(Refusal::TooLarge)?;
+            cursor = at.checked_add(bytes).filter(|&s| s <= MAX_SIZE).ok_or(Refusal::TooLarge)?;
+            *slot = at;
+        }
+        align_up(cursor, max_align)
+    }
 }
 
 /// An integer `repr`.
@@ -816,6 +886,73 @@ fn niche_single_scalar_enum_over_plain_newtype_matches_underlying_scalar_rust_pa
     // Control: the plain newtype struct itself stays indirect (`Pass::Ref`).
     let err_row = lay(&w, &mut g, &mut ls, error_i32).unwrap();
     assert_eq!(ls.get(err_row).rust_pass(g.t.view()).unwrap(), Pass::Ref);
+}
+
+#[cfg(test)]
+#[test]
+fn repr_soa_plan_and_repr_wire_declaration_order() {
+    use self::tests::{F, G, World, lay};
+    use blaze_typeck::List;
+
+    let soa_repr = ReprAttrs { soa: true, ..ReprAttrs::RUST };
+    let wire_repr = ReprAttrs { wire_version: Some(1), ..ReprAttrs::RUST };
+    let mut w = World::default();
+    let particle = w.strukt(
+        0,
+        &[
+            F::Leaf(PNode::Uint(UintTy::U8)),
+            F::Leaf(PNode::Uint(UintTy::U64)),
+            F::Leaf(PNode::Tuple(List::EMPTY)),
+            F::Leaf(PNode::Uint(UintTy::U32)),
+        ],
+        soa_repr,
+    );
+    let plain = w.strukt(0, &[F::Leaf(PNode::Uint(UintTy::U8)), F::Leaf(PNode::Uint(UintTy::U64))], ReprAttrs::RUST);
+    let wire_pkt = w.strukt(0, &[F::Leaf(PNode::Uint(UintTy::U8)), F::Leaf(PNode::Uint(UintTy::U64))], wire_repr);
+
+    let mut g = G::new();
+    let particle_ty = g.adt(particle, &[]);
+    let plain_ty = g.adt(plain, &[]);
+    let wire_ty = g.adt(wire_pkt, &[]);
+
+    let heap = blaze_own::testing::heap();
+    let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
+    let mut cols: Vec<SoaColumn, _> = Vec::new_in(heap.alloc());
+    let plan = {
+        let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
+        ls.soa_plan(particle_ty, &mut cx, &mut cols).expect("repr(soa) struct must produce SoaPlan")
+    };
+    assert_eq!(plan.ty, particle_ty);
+    assert_eq!(plan.column_count, 4);
+    assert_eq!(plan.row_bytes, 1 + 8 + 4); // ZST omitted, zero inter-field padding!
+    assert_eq!(plan.max_align, 3); // 8-byte alignment (log2 = 3)
+    assert_eq!(cols.len(), 4);
+    assert_eq!((cols[0].field_index, cols[0].elem_size, cols[0].elem_align, cols[0].is_zst), (0, 1, 0, false));
+    assert_eq!((cols[1].field_index, cols[1].elem_size, cols[1].elem_align, cols[1].is_zst), (1, 8, 3, false));
+    assert_eq!((cols[2].field_index, cols[2].elem_size, cols[2].elem_align, cols[2].is_zst), (2, 0, 0, true));
+    assert_eq!((cols[3].field_index, cols[3].elem_size, cols[3].elem_align, cols[3].is_zst), (3, 4, 2, false));
+
+    // Slab offsets for 10 rows: col0 [0..10], col1 aligned to 8 -> [16..96], col2 ZST -> 0, col3 [96..136], total 136.
+    let mut offsets = [0u64; 4];
+    let total = SoaPlan::slab_offsets(&cols, 10, &mut offsets).expect("slab offsets");
+    assert_eq!(offsets, [0, 16, 0, 96]);
+    assert_eq!(total, 136);
+
+    // Non-`#[repr(soa)]` struct is refused loudly by `soa_plan`.
+    let mut dummy_cols: Vec<SoaColumn, _> = Vec::new_in(heap.alloc());
+    let err = {
+        let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
+        ls.soa_plan(plain_ty, &mut cx, &mut dummy_cols)
+    };
+    assert!(err.is_err(), "non-repr(soa) struct must be refused by soa_plan");
+
+    // `#[repr(wire(v1))]` preserves declaration field order (unlike `repr(Rust)` which reorders).
+    let wire_row = lay(&w, &mut g, &mut ls, wire_ty).expect("wire layout");
+    assert_eq!(ls.field_offset(wire_row, 0), Some(0));
+    assert_eq!(ls.field_offset(wire_row, 1), Some(8));
+    let rust_row = lay(&w, &mut g, &mut ls, plain_ty).expect("rust layout");
+    assert_eq!(ls.field_offset(rust_row, 1), Some(0));
+    assert_eq!(ls.field_offset(rust_row, 0), Some(8));
 }
 
 #[cfg(test)]
@@ -1569,6 +1706,88 @@ impl<A: Allocator + Clone> Layouts<A> {
         Ok(())
     }
 
+    /// Computes the Structure-of-Arrays columnar plan for a concrete sized `#[repr(soa)]` struct
+    /// `ty`, appending one [`SoaColumn`] per declaration-order field into `columns_out` and
+    /// returning the [`SoaPlan`] summary.
+    ///
+    /// Refuses non-ADT types, non-struct ADTs (enums/unions), unsized structs, and structs
+    /// without `#[repr(soa)]` loudly with [`LayoutError`].
+    pub fn soa_plan<B: Allocator>(
+        &mut self,
+        ty: PTy,
+        cx: &mut LayoutCx<'_, '_>,
+        columns_out: &mut Vec<SoaColumn, B>,
+    ) -> Result<SoaPlan, LayoutError> {
+        let layout_id = self.of(ty, cx)?;
+        if self.get(layout_id).tail != Tail::Sized {
+            return Err(LayoutError {
+                ty,
+                why: Refusal::Unsupported("an unsized `#[repr(soa)]` struct"),
+            });
+        }
+        let node = cx
+            .ground
+            .view()
+            .node(ty)
+            .map_err(|_| LayoutError { ty, why: Refusal::Malformed("a type past the ground table") })?;
+        let PNode::Adt(key, _) = node else {
+            return Err(LayoutError {
+                ty,
+                why: Refusal::Unsupported("`soa_plan` on a non-ADT type"),
+            });
+        };
+        let adt = cx.facts.adt(key).ok_or(LayoutError { ty, why: Refusal::NoAdt(key) })?;
+        if adt.kind != AdtKind::Struct {
+            return Err(LayoutError {
+                ty,
+                why: Refusal::Unsupported("`#[repr(soa)]` on an enum or union (only structs supported)"),
+            });
+        }
+        let attrs = cx.facts.repr(key).map_err(|m| LayoutError { ty, why: m.head() })?;
+        if !attrs.soa {
+            return Err(LayoutError {
+                ty,
+                why: Refusal::Unsupported("`soa_plan` on a struct without `#[repr(soa)]`"),
+            });
+        }
+
+        let mut field_tys: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
+        self.parts(ty, cx, &mut field_tys).map_err(|why| LayoutError { ty, why })?;
+
+        let mut row_bytes = 0u64;
+        let mut max_align = 0u8;
+        for (idx, &fty) in field_tys.iter().enumerate() {
+            let flay_id = self.of(fty, cx)?;
+            let flay = *self.get(flay_id);
+            if flay.tail != Tail::Sized {
+                return Err(LayoutError {
+                    ty,
+                    why: Refusal::Unsupported("an unsized field inside `#[repr(soa)]`"),
+                });
+            }
+            let field_index = u32::try_from(idx)
+                .map_err(|_| LayoutError { ty, why: Refusal::TooLarge })?;
+            let is_zst = flay.is_zst();
+            if !is_zst {
+                row_bytes = row_bytes
+                    .checked_add(flay.size)
+                    .filter(|&s| s <= MAX_SIZE)
+                    .ok_or(LayoutError { ty, why: Refusal::TooLarge })?;
+            }
+            max_align = max_align.max(flay.align);
+            columns_out.push(SoaColumn {
+                field_index,
+                ty: fty,
+                elem_size: flay.size,
+                elem_align: flay.align,
+                is_zst,
+            });
+        }
+        let column_count = u32::try_from(field_tys.len())
+            .map_err(|_| LayoutError { ty, why: Refusal::TooLarge })?;
+        Ok(SoaPlan { ty, column_count, row_bytes, max_align })
+    }
+
     /// The types `t` holds by value, whose layouts its own needs: in declaration order, an
     /// enum's variants one after another.
     fn parts<B: Allocator>(&mut self, t: PTy, cx: &mut LayoutCx<'_, '_>, out: &mut Vec<PTy, B>) -> Result<(), Refusal> {
@@ -2012,7 +2231,11 @@ impl<A: Allocator + Clone> Layouts<A> {
             Some(last) if fix_last || self.get(*last).tail != Tail::Sized => ids.len() - 1,
             _ => ids.len(),
         };
-        let order = if attrs.c || attrs.packed.is_some() { Order::Declaration } else { order };
+        let order = if attrs.c || attrs.packed.is_some() || attrs.wire_version.is_some() {
+            Order::Declaration
+        } else {
+            order
+        };
         match order {
             Order::Declaration => {}
             Order::Decreasing => place[..sortable].sort_by_key(|&i| core::cmp::Reverse(field_align(self.get(ids[i as usize])))),

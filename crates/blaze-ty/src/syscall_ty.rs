@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn check_async_signal_safe_exhaustive_oracle_over_all_effects_and_syscalls() {
-        for eff_bits in 0u8..=31 {
+        for eff_bits in 0u16..=31 {
             let effects = EffectSet::from_bits(eff_bits);
             for sys_bits in 0u8..=u8::MAX {
                 let syscalls = SyscallSet::from_bits(sys_bits);

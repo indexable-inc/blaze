@@ -900,7 +900,10 @@ fn adt_answer(adt: Option<Adt<'_>>, scratch: Alloc<'_>) -> Result<ContentId, Sto
 }
 
 fn repr_answer(r: ReprAttrs) -> ContentId {
-    answer(ReadKind::Repr, &(r.c, r.int.map(IntReprPart), r.transparent, r.packed, r.align, r.simd, r.hide_niche))
+    answer(
+        ReadKind::Repr,
+        &(r.c, r.int.map(IntReprPart), r.transparent, r.packed, r.align, r.simd, r.hide_niche, r.soa, r.wire_version),
+    )
 }
 
 /// A type answer of `kind` (`Normalize`, `OpaqueHidden`): the type by its structure, or the
@@ -1865,6 +1868,9 @@ mod tests {
         }
         repr.push((label("repr", "c"), repr_answer(ReprAttrs { c: true, ..ReprAttrs::default() })));
         repr.push((label("repr", "align 0"), repr_answer(ReprAttrs { align: Some(0), ..ReprAttrs::default() })));
+        repr.push((label("repr", "soa"), repr_answer(ReprAttrs { soa: true, ..ReprAttrs::default() })));
+        repr.push((label("repr", "wire v1"), repr_answer(ReprAttrs { wire_version: Some(1), ..ReprAttrs::default() })));
+        repr.push((label("repr", "wire v2"), repr_answer(ReprAttrs { wire_version: Some(2), ..ReprAttrs::default() })));
         by_kind.push((ReadKind::Repr, repr));
 
         let empty = Adt { kind: blaze_typeck::AdtKind::Struct, generics: 0, variants: &[], fields: &[], types: PTys::EMPTY };
