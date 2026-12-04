@@ -498,6 +498,7 @@ blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
 blaze-search = { path = "crates/blaze-search" }
 blaze-semver = { path = "crates/blaze-semver" }
+blaze-sfi-verify = { path = "crates/blaze-sfi-verify" }
 blaze-sha1 = { path = "crates/blaze-sha1" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
 blaze-sim = { path = "crates/blaze-sim" }

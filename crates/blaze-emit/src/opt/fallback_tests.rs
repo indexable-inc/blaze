@@ -320,6 +320,7 @@ fn variadic_definition_is_not_covered_and_says_why() {
         internal_fast: false,
         internal_fast_calls: &[],
         fast_mode: true,
+        sfi: None,
     };
     let plain = body(Variadic::No);
     assert!(

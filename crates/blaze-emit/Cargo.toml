@@ -42,6 +42,8 @@ blaze-lir = { workspace = true, features = ["eval", "random"] }
 blaze-sim.workspace = true
 # `Executable`: emitted code made executable in the test process and called.
 blaze-inproc.workspace = true
+# Lean-4-verified AArch64 SFI binary checker for end-to-end SFI emission tests.
+blaze-sfi-verify.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "blaze-sfi-verify"
+description = "Zero-TCB Lean-4-verified AArch64 SFI binary verifier (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero deps, zero heap alloc, zero `core::fmt`, zero `as` casts)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true
