@@ -195,6 +195,123 @@ pub(crate) fn detect_tail_calls<'a>(
     is_tail
 }
 
+/// Marks direct/indirect call instructions eligible for x86-64 Tail-Call Optimization
+/// (`jmp rel32` / `jmp r11` after epilogue), enforcing exact x86-64 ABI register limits:
+/// - **SysV64 (`Conv::C` / `Conv::SysV64`)**: at most 6 GPR + 8 XMM arguments (independent).
+/// - **Win64 (`Conv::Win64`)**: at most 4 positional argument slots (GPR or XMM per slot).
+///
+/// Cross-ABI calls (`SysV64 <-> Win64`) are never implicitly tail-called because their
+/// callee-saved register sets and 32-byte home-space rules differ.
+pub(crate) fn detect_tail_calls_x64<'a>(
+    view: &View<'_>,
+    allow_direct_tco: bool,
+    alloc: Alloc<'a>,
+) -> Vec<bool, Alloc<'a>> {
+    let len = view.len();
+    let mut is_tail: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
+    for inst in 0..len {
+        is_tail.push(matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect));
+    }
+    if !view.slots.is_empty() {
+        return is_tail;
+    }
+    let abi_of = |conv_byte: u8| -> Option<bool> {
+        match Conv::from_byte(conv_byte) {
+            Some(Conv::C | Conv::SysV64) => Some(false), // SysV64
+            Some(Conv::Win64) => Some(true),             // Win64
+            _ => None,
+        }
+    };
+    let func_sig = view.sig(SigId(view.head.sig));
+    let Some(func_is_win64) = abi_of(func_sig.conv) else {
+        return is_tail;
+    };
+    let has_stacked = |sig: blaze_lir::func::Sig<'_>, is_win64: bool| -> bool {
+        if is_win64 {
+            return sig.params.len() > 4;
+        }
+        let (mut gpr, mut fp) = (0usize, 0usize);
+        for p in sig.params {
+            let ty = Ty(p.ty);
+            if ty.is_scalar() && ty.is_float() {
+                fp += 1;
+            } else {
+                gpr += 1;
+            }
+        }
+        gpr > 6 || fp > 8
+    };
+    if func_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value))
+        || has_stacked(func_sig, func_is_win64)
+    {
+        return is_tail;
+    }
+
+    for b in 0..view.blocks() {
+        let range = view.block(Block(u32_of(b)));
+        if range.len() < 2 {
+            continue;
+        }
+        let term = range.end - 1;
+        let prev = term - 1;
+        if view.op(term) != Op::Return {
+            continue;
+        }
+        let op = view.op(prev);
+        let eligible_op = (op == Op::Call && allow_direct_tco) || op == Op::CallIndirect;
+        if !eligible_op {
+            continue;
+        }
+        let Some(&call_at_raw) = view.data.get(prev) else {
+            continue;
+        };
+        let call_at = idx(call_at_raw);
+        let Some(&call_sig_raw) = view.extra.get(call_at + 1) else {
+            continue;
+        };
+        let call_sig = view.sig(SigId(call_sig_raw));
+        if abi_of(call_sig.conv) != Some(func_is_win64) {
+            continue;
+        }
+        if call_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
+            continue;
+        }
+        if call_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value))
+            || has_stacked(call_sig, func_is_win64)
+        {
+            continue;
+        }
+        if call_sig.rets.len() != func_sig.rets.len() {
+            continue;
+        }
+        let rets_match = call_sig.rets.iter().zip(func_sig.rets.iter()).all(|(a, b)| {
+            a.ty == b.ty && a.kind == b.kind && a.ext == b.ext
+        });
+        if !rets_match {
+            continue;
+        }
+        let Some(&ret_at_raw) = view.data.get(term) else {
+            continue;
+        };
+        let ret_at = idx(ret_at_raw);
+        let Some(&retc_raw) = view.extra.get(ret_at) else {
+            continue;
+        };
+        let retc = idx(retc_raw);
+        let returns_call = match retc {
+            0 => view.tys.get(prev).copied().map(Ty) == Some(Ty::NONE),
+            1 => view.extra.get(ret_at + 1).copied().map(idx) == Some(prev),
+            _ => false,
+        };
+        if returns_call {
+            if let Some(slot) = is_tail.get_mut(prev) {
+                *slot = true;
+            }
+        }
+    }
+    is_tail
+}
+
 /// Checks if a switch terminator qualifies for a dense PC-relative jump table (`O(1)` dispatch).
 ///
 /// Returns `Some((min_val, span))` where `span = (max_val - min_val) as usize + 1` when:
