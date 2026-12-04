@@ -11,7 +11,6 @@ crates/blaze-c-front	library product (PR 1): pure-Rust `#![no_std]` zero-stored-
 crates/blaze-cad	library product (D183): the CAD library a program imports; no in-tree user (blaze-cad-cloth names blaze-cad-field, -mesh, -out and -picture, not it)
 crates/blaze-cad-cloth	library product: garment CAD and cloth physics over blaze-cad-*; no in-tree user
 crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
-crates/blaze-cert	UNKNOWN: trait-goal certificates (certificates.md; runtime.md rows V1, X2); neither blaze-solve nor the check names it
 crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
