@@ -201,3 +201,105 @@ fn plain_rust_unchanged_and_extensions_strictly_gated() {
         "for [i: N] / sum[k: K] must be gated on Extensions::COMPUTE"
     );
 }
+
+#[test]
+fn autodiff_and_stencil_comprehensions_under_compute() {
+    let autodiff_and_stencil = "\
+fn ocean_step<const W: usize, const H: usize>(
+    h: &Tensor<f32, H, W>,
+    p: Params,
+    t: f32,
+) -> Tensor<f32, H, W> {
+    let dp = grad[p](storm_ocean(p, t));
+    let dxy = grad[x, y](loss(x, y));
+    let dtyped = grad[p: Params](storm_ocean(p, t));
+    let pull = vjp[x](loss);
+    let pull2 = vjp[x, y](loss);
+    let push = jvp[x](f(x));
+    let push2 = jvp[x, y](f(x, y));
+    let smoothed = stencil [x: 64, z: 128] {
+        (h[x - 1, z] + h[x + 1, z] + h[x, z - 1] + h[x, z + 1]) * 0.25
+    };
+    stencil [x: W, z: H] {
+        smoothed[x, z] + dp[x, z]
+    }
+}
+";
+    for ext in [Extensions::COMPUTE, Extensions::BLAZE_2027] {
+        let tree = clean_with(autodiff_and_stencil, ext);
+        assert_eq!(tree.iter().filter(|it| *it == "FOR_EXPR").count(), 2, "{ext:?}: {tree:#?}");
+        assert!(
+            has_run(
+                &tree,
+                &[
+                    "FOR_EXPR",
+                    "INDEX_EXPR",
+                    "PATH_EXPR",
+                    "PATH",
+                    "PATH_SEGMENT",
+                    "NAME_REF",
+                    "IDENT \"stencil\""
+                ]
+            ),
+            "{ext:?}: {tree:#?}"
+        );
+        assert!(
+            has_run(&tree, &["IDENT \"grad\"", "L_BRACK \"[\""]),
+            "{ext:?}: {tree:#?}"
+        );
+        assert!(
+            has_run(&tree, &["IDENT \"vjp\"", "L_BRACK \"[\""]),
+            "{ext:?}: {tree:#?}"
+        );
+        assert!(
+            has_run(&tree, &["IDENT \"jvp\"", "L_BRACK \"[\""]),
+            "{ext:?}: {tree:#?}"
+        );
+    }
+
+    // Additional forms: statement-position stencil without semicolon, trailing commas, nested
+    // autodiff, and field-indexed multi-index reads inside stencil bodies.
+    for extra in [
+        "fn f() { stencil [x: 64, z: 128] { h[x, z] } next(); }",
+        "fn f() { let _ = stencil [x: 64, z: 128,] { state.h[x - 1, z] + state.h[x + 1, z] }; }",
+        "fn f() { let _ = grad[x](grad[y](f(x, y))); }",
+        "fn f() { let _ = vjp[x](loss)(cotangent); let _ = jvp[x](f(x), tangent); }",
+        "fn f() { let _ = grad[x, y,](storm_ocean(x, y)); }",
+    ] {
+        clean_with(extra, Extensions::COMPUTE);
+        clean_with(extra, Extensions::BLAZE_2027);
+    }
+
+    // Strict gating: multi-var autodiff, typed autodiff binders, and stencil comprehensions
+    // MUST be rejected when `Extensions::COMPUTE` is OFF (`Extensions::NONE` or `NUMERIC` only).
+    for gated in [
+        "fn f() { let _ = grad[x, y](storm_ocean(x, y)); }",
+        "fn f() { let _ = grad[p: Params](storm_ocean(p, t)); }",
+        "fn f() { let _ = vjp[x, y](loss); }",
+        "fn f() { let _ = vjp[x: Tensor](loss); }",
+        "fn f() { let _ = jvp[x, y](f(x, y)); }",
+        "fn f() { let _ = jvp[x: Tensor](f(x)); }",
+        "fn f() { let _ = stencil [x: 64, z: 128] { h[x, z] }; }",
+        "fn f() { stencil [x: W, z: H] { h[x - 1, z] + h[x + 1, z] } }",
+    ] {
+        let (_, none_errs) = parse_with_extensions(gated, Extensions::NONE);
+        assert!(!none_errs.is_empty(), "expected syntax error under Extensions::NONE for: {gated}");
+        let (_, numeric_errs) = parse_with_extensions(gated, Extensions::NUMERIC);
+        assert!(
+            !numeric_errs.is_empty(),
+            "expected syntax error under Extensions::NUMERIC for: {gated}"
+        );
+    }
+
+    // Plain Rust single-index call expressions (`arr[i](arg)`) remain byte-for-byte identical
+    // under both `Extensions::NONE` and `Extensions::BLAZE_2027` (Rule 4: superset-of-rust).
+    for plain in [
+        "fn f() { let _ = grad[p](storm_ocean(p, t)); }",
+        "fn f() { let _ = vjp[x](loss); }",
+        "fn f() { let _ = jvp[x](f(x)); }",
+    ] {
+        let none_tree = clean_with(plain, Extensions::NONE);
+        let blaze_tree = clean_with(plain, Extensions::BLAZE_2027);
+        assert_eq!(none_tree, blaze_tree, "plain Rust tree changed for: {plain}");
+    }
+}

@@ -221,6 +221,26 @@ impl<'id> StructuredCfg<'id> {
     pub fn returns(&self, range: RangeU32) -> &[Value] {
         &self.ret_vals.as_slice()[range.as_range()]
     }
+
+    /// Returns `true` iff `id` syntactically ends with an unconditional structured terminator
+    /// (`Jump`, `Return`, `Discard`, `Trap`, or `Unreachable`) along its trailing `Seq` chain.
+    pub(crate) fn stmt_ends_with_terminator(&self, mut id: StmtId) -> bool {
+        for _ in 0..MAX_SCOPE_DEPTH {
+            match self.stmt(id) {
+                Stmt::Jump { .. }
+                | Stmt::Return(_)
+                | Stmt::Discard
+                | Stmt::Trap(_)
+                | Stmt::Unreachable => return true,
+                Stmt::Seq(range) => match self.seq(range).last() {
+                    Some(&last) => id = last,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StructuredCfg<'id> {

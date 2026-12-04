@@ -19,7 +19,10 @@ use crate::{
     bounds::{BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot},
     error::{EmitError, push_hex_u32, push_i64, push_indent, push_u32, push_u64},
     gpu_fuel::LoopFuelPlan,
-    safe_kernel::{UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel},
+    safe_kernel::{
+        SharedBufferSpec, UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel,
+        resolve_safe_shared_buffers,
+    },
     structurize::{JumpKind, Stmt, StmtId, StructuredCfg, structurize},
 };
 
@@ -73,11 +76,26 @@ pub struct MslOpts<'a> {
     /// Bitmask of entry parameter indices whose `Ty::TEX2D` handles emit as writable storage
     /// textures (`texture2d<float, access::write>`) rather than sampled `texture2d<float>`.
     pub writable_texture_mask: u64,
+    /// Optional workgroup-shared memory buffers emitted as `threadgroup <T> <name>[<len>];` at
+    /// kernel body entry (defaults to `&[]`; when empty on [`emit_msl`], inherits any buffers
+    /// verified on [`VerifiedSafeGpuKernel`]).
+    pub shared_buffers: &'a [SharedBufferSpec],
 }
 
 impl<'a> MslOpts<'a> {
     pub const fn new(entry_name: &'a str) -> Self {
-        Self { entry_name, has_raytracing: false, writable_texture_mask: 0 }
+        Self {
+            entry_name,
+            has_raytracing: false,
+            writable_texture_mask: 0,
+            shared_buffers: &[],
+        }
+    }
+
+    /// Declares workgroup-shared memory buffers emitted as `threadgroup <T> <name>[<len>];`.
+    pub const fn with_shared_buffers(mut self, shared_buffers: &'a [SharedBufferSpec]) -> Self {
+        self.shared_buffers = shared_buffers;
+        self
     }
 
     /// Enables Metal hardware ray-tracing headers (`#include <metal_raytracing>`) and emits
@@ -125,12 +143,14 @@ pub fn emit_msl<'id, A: Allocator>(
     opts: MslOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, EmitError> {
+    let shared_buffers = resolve_safe_shared_buffers(kernel, opts.shared_buffers)?;
     emit_msl_inner(
         kernel.view(),
         kernel.conv(),
         kernel.structured(),
         Some(kernel.bounds()),
         Some(kernel.fuel()),
+        shared_buffers,
         opts,
         alloc,
     )
@@ -161,7 +181,7 @@ pub fn emit_msl_unchecked_opt_out<'id, A: Allocator>(
         return Err(EmitError::UnsupportedConv(conv));
     }
     let structured = LinearGuard::new(structurize(func, alloc)?, |s: StructuredCfg<'id>| s.free(alloc));
-    emit_msl_inner(view, conv, &structured, None, None, opts, alloc)
+    emit_msl_inner(view, conv, &structured, None, None, opts.shared_buffers, opts, alloc)
 }
 
 fn emit_msl_inner<'id, 'c, A: Allocator>(
@@ -170,6 +190,7 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
     structured: &StructuredCfg<'c>,
     bounds: Option<&BoundsPlan<'c>>,
     fuel: Option<&LoopFuelPlan<'c>>,
+    shared_buffers: &[SharedBufferSpec],
     opts: MslOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, EmitError> {
@@ -411,6 +432,17 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
             push_u32(ctx.out, alloc, s_idx as u32);
             ctx.out.push(alloc, '[');
             push_u32(ctx.out, alloc, size);
+            ctx.out.push_str(alloc, "];\n");
+        }
+
+        // 4b. Declared workgroup-shared memory buffers (`threadgroup <T> <name>[<len>];`).
+        for spec in shared_buffers {
+            ctx.out.push_str(alloc, "  threadgroup ");
+            ctx.out.push_str(alloc, spec.elem_ty.msl_name());
+            ctx.out.push(alloc, ' ');
+            ctx.out.push_str(alloc, spec.name);
+            ctx.out.push(alloc, '[');
+            push_u32(ctx.out, alloc, spec.len);
             ctx.out.push_str(alloc, "];\n");
         }
 
@@ -754,18 +786,47 @@ impl<'a, 'v, 'id, 'c> MslCtx<'a, 'v, 'id, 'c> {
                 if arm_list.is_empty() {
                     self.emit_stmt(default_body, indent, alloc)?;
                 } else {
-                    for (i, arm) in arm_list.iter().enumerate() {
-                        push_indent(self.out, alloc, indent);
-                        self.out.push_str(alloc, if i == 0 { "if (v" } else { "} else if (v" });
-                        push_u32(self.out, alloc, scrutinee.0);
-                        self.out.push_str(alloc, " == ");
-                        push_u64(self.out, alloc, arm.value as u64);
-                        self.out.push_str(alloc, ") {\n");
-                        self.emit_stmt(arm.body, indent + 1, alloc)?;
-                    }
+                    let scr_elem = self.view.ty(scrutinee).elem();
+                    let is_u64 = scr_elem == Scalar::I64;
                     push_indent(self.out, alloc, indent);
-                    self.out.push_str(alloc, "} else {\n");
-                    self.emit_stmt(default_body, indent + 1, alloc)?;
+                    match scr_elem {
+                        Scalar::I8 => self.out.push_str(alloc, "switch (uint(uchar(v"),
+                        Scalar::I16 => self.out.push_str(alloc, "switch (uint(ushort(v"),
+                        Scalar::I64 => self.out.push_str(alloc, "switch (ulong(v"),
+                        _ => self.out.push_str(alloc, "switch (uint(v"),
+                    }
+                    push_u32(self.out, alloc, scrutinee.0);
+                    match scr_elem {
+                        Scalar::I8 | Scalar::I16 => self.out.push_str(alloc, "))) {\n"),
+                        _ => self.out.push_str(alloc, ")) {\n"),
+                    }
+                    for arm in arm_list {
+                        push_indent(self.out, alloc, indent + 1);
+                        self.out.push_str(alloc, "case ");
+                        if is_u64 {
+                            push_u64(self.out, alloc, arm.value as u64);
+                            self.out.push_str(alloc, "ul: {\n");
+                        } else {
+                            push_u32(self.out, alloc, arm.value as u32);
+                            self.out.push_str(alloc, "u: {\n");
+                        }
+                        self.emit_stmt(arm.body, indent + 2, alloc)?;
+                        if !self.cfg.stmt_ends_with_terminator(arm.body) {
+                            push_indent(self.out, alloc, indent + 2);
+                            self.out.push_str(alloc, "break;\n");
+                        }
+                        push_indent(self.out, alloc, indent + 1);
+                        self.out.push_str(alloc, "}\n");
+                    }
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "default: {\n");
+                    self.emit_stmt(default_body, indent + 2, alloc)?;
+                    if !self.cfg.stmt_ends_with_terminator(default_body) {
+                        push_indent(self.out, alloc, indent + 2);
+                        self.out.push_str(alloc, "break;\n");
+                    }
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "}\n");
                     push_indent(self.out, alloc, indent);
                     self.out.push_str(alloc, "}\n");
                 }

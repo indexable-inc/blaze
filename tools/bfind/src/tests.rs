@@ -1975,3 +1975,273 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
         plan.file_ids.as_slice()
     );
 }
+
+#[test]
+fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
+    let alloc = test_alloc();
+    let cq_phrase = CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc).unwrap();
+    let q_phrase = &cq_phrase.legacy;
+
+    // 1. Content scanning: every identifier style (including CamelCase/PascalCase!) gets exact
+    //    word hits AND phrase_hits == 1!
+    let styles: [(&str, &[u8]); 6] = [
+        ("src/a.rs", b"pub struct ThisIsCool { val: u32 }\n"),
+        ("src/b.rs", b"pub fn thisIsCool() -> bool { true }\n"),
+        ("src/c.rs", b"pub fn this_is_cool() -> bool { true }\n"),
+        ("src/d.rs", b"pub const THIS_IS_COOL: u32 = 1;\n"),
+        ("src/e.md", b"feature flag: this-is-cool\n"),
+        ("src/f.md", b"// Yes, this is cool!\n"),
+    ];
+
+    let mut stats = CorpusStats::default();
+    let mut cands = OwnVec::new_in(alloc);
+
+    for (path, body) in styles {
+        let scan = scan_content(body, q_phrase, 2, alloc)
+            .unwrap_or_else(|| panic!("expected content hit for {path}"));
+        assert_eq!(scan.phrase_hits, 1, "expected phrase hit for {path}");
+        for (ti, h) in scan.term_hits.iter().enumerate() {
+            assert!(
+                h.exact_word >= 1,
+                "expected exact_word >= 1 for term `{}` in {path}, got {h:?}",
+                q_phrase.terms[ti].raw.as_str()
+            );
+        }
+        if let Some(c) = make_file_cand(path, "demo", 2, body, q_phrase, &mut stats, alloc) {
+            let _ = cands.try_push(c);
+        }
+    }
+
+    // Negative controls: scattered words & cross-statement newlines must NOT trigger phrase_hits!
+    let scattered = b"let this = 1;\nlet is = 2;\nlet cool = 3;\n";
+    let scan_scattered = scan_content(scattered, q_phrase, 2, alloc).unwrap();
+    assert_eq!(scan_scattered.phrase_hits, 0, "scattered lines must not match phrase");
+    let semi_nl = b"this;\nis;\ncool;\n";
+    let scan_semi = scan_content(semi_nl, q_phrase, 2, alloc).unwrap();
+    assert_eq!(scan_semi.phrase_hits, 0, "newline/semicolon separation must not match phrase");
+
+    if let Some(c) = make_file_cand("src/noise_cool.rs", "demo", 2, b"let cool = 42;\n", q_phrase, &mut stats, alloc) {
+        let _ = cands.try_push(c);
+    }
+    if let Some(c) = make_file_cand("src/noise_scattered.rs", "demo", 2, scattered, q_phrase, &mut stats, alloc) {
+        let _ = cands.try_push(c);
+    }
+
+    let outcome = rank_and_diversify(
+        cands,
+        &stats,
+        q_phrase,
+        RankConfig { max_per_project: 20, ..RankConfig::default() },
+        alloc,
+    );
+    // All 6 identifier-style files must have `has_phrase == true`, `has_exact_token == true`,
+    // `!prefix_only`, and rank strictly above both distractors!
+    assert!(outcome.top_results.len() >= 8);
+    for hit in outcome.top_results.iter().take(6) {
+        assert!(hit.tags.has_phrase, "expected has_phrase on {}", hit.rel_path.as_str());
+        assert!(hit.tags.has_exact_token, "expected has_exact_token on {}", hit.rel_path.as_str());
+        assert!(!hit.tags.prefix_only, "must not mark {} as prefix_only", hit.rel_path.as_str());
+    }
+    let min_style_score = outcome.top_results.iter().take(6).map(|h| h.score).fold(f32::INFINITY, f32::min);
+    let max_noise_score = outcome.top_results.iter().skip(6).map(|h| h.score).fold(0.0f32, f32::max);
+    assert!(
+        min_style_score > max_noise_score,
+        "all 6 styles (min={min_style_score}) must beat distractors (max={max_noise_score})"
+    );
+
+    // 2. Path / basename matching for `"this is cool"` across all filename styles!
+    for p in ["pkg/ThisIsCool.rs", "pkg/this_is_cool.rs", "pkg/THIS_IS_COOL.rs", "pkg/this-is-cool.rs"] {
+        let pm = score_path_against_query(p, q_phrase, false);
+        assert_eq!(pm.phrase_hits, 1, "expected path phrase hit for {p}");
+        assert_eq!(pm.best_basename_kind, MatchKind::ExactToken, "expected ExactToken for {p}");
+    }
+
+    // 3. Acronym & digit-upper CamelCase boundaries (`HTTPServer`, `v2Api`)!
+    let q_http = Query::parse("\"http server\"", false, alloc);
+    let scan_http = scan_content(b"struct HTTPServer {}\n", &q_http, 1, alloc).unwrap();
+    assert_eq!(scan_http.phrase_hits, 1);
+    assert_eq!(scan_http.term_hits[0].exact_word, 1);
+    assert_eq!(scan_http.term_hits[1].exact_word, 1);
+
+    let q_v2 = Query::parse("\"v2 api\"", false, alloc);
+    let scan_v2 = scan_content(b"fn call_v2Api() {}\n", &q_v2, 1, alloc).unwrap();
+    assert_eq!(scan_v2.phrase_hits, 1);
+    assert_eq!(scan_v2.term_hits[0].exact_word, 1);
+    assert_eq!(scan_v2.term_hits[1].exact_word, 1);
+}
+
+#[test]
+fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
+    let alloc = test_alloc();
+    let root_hash = hash_root_path(b"/Volumes/Projects/compound-test");
+    let mut builder = IndexBuilder::new(root_hash, default_test_index_cfg(), 1_750_000_000, alloc);
+    let mut extractor = TrigramExtractor::new();
+
+    let corpus: [(&str, &[u8]); 9] = [
+        ("a/ThisIsCool.rs", b"pub struct ThisIsCool {}\n"),
+        ("b/this_is_cool.rs", b"pub fn this_is_cool() {}\n"),
+        ("c/THIS_IS_COOL.rs", b"pub const THIS_IS_COOL: u32 = 1;\n"),
+        ("d/this-is-cool.md", b"# this-is-cool\n"),
+        ("e/prose.md", b"Yes, this is cool.\n"),
+        ("f/utf8_emoji.rs", "/// 🚀 cool helper\npub fn this_is_cool() {}\n".as_bytes()),
+        ("g/flat.txt", b"slug=thisiscool\n"),
+        ("h/scattered.rs", b"let this = 1;\nlet cool = 2;\n"),
+        ("i/http.rs", b"pub struct HTTPServer {}\n"),
+    ];
+
+    for &(path, body) in corpus.iter() {
+        builder.add_file_with_bytes(
+            path,
+            "proj",
+            2,
+            body.len() as u64,
+            1_750_000_000,
+            FileClass::Code,
+            Some(body),
+            &mut extractor,
+        );
+    }
+    let (bytes, _) = builder.finish_to_bytes().unwrap();
+    let view = IndexView::open(bytes.as_slice(), Some(root_hash)).unwrap();
+
+    // 1. 100% trigram superset recall across every identifier query convention!
+    for q_str in [
+        "\"this is cool\"",
+        "this is cool",
+        "ThisIsCool",
+        "this_is_cool",
+        "THIS_IS_COOL",
+        "this-is-cool",
+        "HTTPServer",
+        "http_server",
+    ] {
+        let cq = CompiledQuery::from_cli_str(q_str, false, &[], alloc).unwrap();
+        let plan = query_candidates(&view, &cq.legacy, usize::MAX, &[], alloc).unwrap();
+        for &(path, body) in corpus.iter() {
+            if scan_content(body, &cq.legacy, 0, alloc).is_some() {
+                let rec = view.find_file_by_path(path).unwrap();
+                assert!(
+                    plan.file_ids.as_slice().binary_search(&rec.file_id).is_ok(),
+                    "RECALL BUG for `{q_str}`: brute-force matched `{path}` but trigram index missed it!"
+                );
+            }
+        }
+    }
+
+    // 2. Compound queries cross-match all identifier styles + UTF-8 emoji file, prefer exact
+    //    literal spelling over cross-style hits, and reject scattered lines!
+    for (q_str, exact_idx) in [
+        ("ThisIsCool", 0usize),
+        ("this_is_cool", 1usize),
+        ("THIS_IS_COOL", 2usize),
+        ("this-is-cool", 3usize),
+    ] {
+        let q = Query::parse(q_str, false, alloc);
+        let mut exact_tf = 0u32;
+        let mut cross_tf = u32::MAX;
+        for (idx, &(path, body)) in corpus[..6].iter().enumerate() {
+            let scan = scan_content(body, &q, 1, alloc)
+                .unwrap_or_else(|| panic!("query `{q_str}` must match `{path}`"));
+            assert!(scan.term_hits[0].exact_word >= 1, "query `{q_str}` exact_word on `{path}`");
+            if idx == exact_idx {
+                exact_tf = scan.term_hits[0].exact_word;
+            } else if idx < 5 {
+                cross_tf = cross_tf.min(scan.term_hits[0].exact_word);
+            }
+        }
+        assert!(
+            exact_tf > cross_tf,
+            "query `{q_str}` exact literal spelling (tf={exact_tf}) should outrank cross-style (tf={cross_tf})"
+        );
+        assert!(
+            scan_content(corpus[7].1, &q, 1, alloc).is_none(),
+            "compound query `{q_str}` must NOT match scattered `this` / `cool` lines"
+        );
+        // Path matching across styles achieves ExactName on stem!
+        for p in ["a/ThisIsCool.rs", "b/this_is_cool.rs", "c/THIS_IS_COOL.rs", "d/this-is-cool.md"] {
+            let pm = score_path_against_query(p, &q, false);
+            assert_eq!(
+                pm.best_basename_kind,
+                MatchKind::ExactName,
+                "compound query `{q_str}` should achieve ExactName on `{p}`"
+            );
+        }
+    }
+
+    // 3. `--case-sensitive` stays strictly literal!
+    let q_cs = Query::parse("ThisIsCool", true, alloc);
+    assert!(scan_content(corpus[0].1, &q_cs, 1, alloc).is_some());
+    assert!(scan_content(corpus[1].1, &q_cs, 1, alloc).is_none());
+    assert!(scan_content(corpus[2].1, &q_cs, 1, alloc).is_none());
+    assert!(scan_content(corpus[3].1, &q_cs, 1, alloc).is_none());
+    assert!(score_path_against_query("a/ThisIsCool.rs", &q_cs, false).any_hit());
+    assert!(!score_path_against_query("b/this_is_cool.rs", &q_cs, false).any_hit());
+
+    // 4. Strict boolean & code-symbol queries cross-match (`fn:ThisIsCool` -> `fn this_is_cool`)!
+    let cq_fn = CompiledQuery::from_cli_str("fn:ThisIsCool", false, &[], alloc).unwrap();
+    let syms_snake = bfind_extract::extract_code_symbols(
+        b"pub fn this_is_cool() {}\n",
+        bfind_extract::CodeLang::Rust,
+        bfind_extract::DEFAULT_MAX_SYMBOLS,
+        alloc,
+    );
+    let ctx_fn = DocEvalContext {
+        is_dir: false,
+        rel_path: "b/this_is_cool.rs",
+        basename: "this_is_cool.rs",
+        parent: "b",
+        ext: Some("rs"),
+        depth: 2,
+        file_size: 25,
+        mtime_secs: 1000,
+        now_secs: 2000,
+        file_class: FileClass::Code,
+        content_bytes: Some(b"pub fn this_is_cool() {}\n"),
+        code_symbols: Some(syms_snake.as_slice()),
+        pdf: None,
+        video: None,
+        image: None,
+        subtitle_text: None,
+        case_sensitive: false,
+    };
+    assert!(eval_query_on_doc(&cq_fn, &ctx_fn));
+    assert_eq!(find_matching_symbols(&cq_fn, syms_snake.as_slice(), 4, alloc).len(), 1);
+
+    // 5. Highlighting spans cover the full cross-style identifier!
+    for sample in ["struct ThisIsCool {}", "fn this_is_cool() {}", "const THIS_IS_COOL = 1;"] {
+        let spans_phrase = collect_highlight_spans(sample, &["this is cool"], false, alloc);
+        assert_eq!(spans_phrase.len(), 1, "expected 1 merged highlight span for phrase on `{sample}`");
+        let (s, e) = spans_phrase[0];
+        let highlighted = &sample[s..e];
+        assert!(
+            matches!(highlighted, "ThisIsCool" | "this_is_cool" | "THIS_IS_COOL"),
+            "unexpected highlighted slice `{highlighted}` in `{sample}`"
+        );
+
+        let spans_camel = collect_highlight_spans(sample, &["ThisIsCool"], false, alloc);
+        assert_eq!(spans_camel.len(), 1, "expected 1 highlight span for `ThisIsCool` on `{sample}`");
+    }
+
+    // 6. Budgeted trigram cap with stopword-heavy quoted phrase (`"this is cool"`):
+    //    500 `cool`-only distractors + 3 `ThisIsCool`/`this_is_cool`/`THIS_IS_COOL` files
+    //    under a tight cap of 50 MUST retain all 3 target files!
+    let mut b_cap = IndexBuilder::new([9u8; 32], default_test_index_cfg(), 1_750_000_000, alloc);
+    for i in 0..500u32 {
+        let p = std::format!("z/noise_{i:04}.rs");
+        b_cap.add_file_with_bytes(&p, "proj", 2, 16, 1_750_000_000, FileClass::Code, Some(b"let cool = 1;\n"), &mut extractor);
+    }
+    b_cap.add_file_with_bytes("z/target_camel.rs", "proj", 2, 24, 1_750_000_000, FileClass::Code, Some(b"struct ThisIsCool {}\n"), &mut extractor);
+    b_cap.add_file_with_bytes("z/target_snake.rs", "proj", 2, 24, 1_750_000_000, FileClass::Code, Some(b"fn this_is_cool() {}\n"), &mut extractor);
+    b_cap.add_file_with_bytes("z/target_upper.rs", "proj", 2, 24, 1_750_000_000, FileClass::Code, Some(b"const THIS_IS_COOL: u8 = 1;\n"), &mut extractor);
+    let (cap_bytes, _) = b_cap.finish_to_bytes().unwrap();
+    let cap_view = IndexView::open(cap_bytes.as_slice(), Some([9u8; 32])).unwrap();
+    let cq_p = CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc).unwrap();
+    let cap_plan = query_candidates(&cap_view, &cq_p.legacy, 50, &[], alloc).unwrap();
+    for target in ["z/target_camel.rs", "z/target_snake.rs", "z/target_upper.rs"] {
+        let fid = cap_view.find_file_by_path(target).unwrap().file_id;
+        assert!(
+            cap_plan.file_ids.as_slice().binary_search(&fid).is_ok(),
+            "budgeted trigram cap dropped `{target}` for quoted phrase `\"this is cool\"`!"
+        );
+    }
+}

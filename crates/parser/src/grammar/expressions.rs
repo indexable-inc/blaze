@@ -676,6 +676,16 @@ fn index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> Completed
     let m = lhs.precede(p);
     p.bump(T!['[']);
     expr(p);
+    if p.compute_enabled() {
+        while p.eat(T![,]) {
+            if p.at(T![']']) {
+                break;
+            }
+            if expr(p).is_none() {
+                break;
+            }
+        }
+    }
     p.expect(T![']']);
     m.complete(p, INDEX_EXPR)
 }

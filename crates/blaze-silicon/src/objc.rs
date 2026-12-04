@@ -501,6 +501,41 @@ pub(crate) fn posix_path_exists(path: &str) -> Result<bool, ErrorMsg> {
     Ok(rc == 0)
 }
 
+/// Ensures directory `path` exists via POSIX `access(F_OK)` + `mkdir(path, 0o755)`.
+pub(crate) fn posix_ensure_dir(path: &str) -> Result<(), ErrorMsg> {
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    let c_path = copy_path_nul(path, &mut buf)?;
+    // SAFETY: `c_path` points to a valid NUL-terminated path inside `buf` for the duration of `access(2)`.
+    if unsafe { access(c_path, F_OK) } == 0 {
+        return Ok(());
+    }
+    let len = path.len();
+    for i in 1..=len {
+        if i < len && buf[i] != b'/' {
+            continue;
+        }
+        let saved = buf[i];
+        buf[i] = 0;
+        let prefix = buf.as_ptr().cast::<c_char>();
+        // SAFETY: `prefix` points to a valid NUL-terminated prefix inside `buf` for `access(2)`.
+        let exists = unsafe { access(prefix, F_OK) } == 0;
+        if !exists {
+            // SAFETY: `prefix` points to a valid NUL-terminated prefix inside `buf` for `mkdir(2)`.
+            let rc = unsafe { mkdir(prefix, 0o755) };
+            if rc != 0 {
+                let err = last_errno();
+                if err != EEXIST {
+                    return Err(ErrorMsg::from_fmt(format_args!(
+                        "mkdir('{path}', 0o755) failed with errno={err}"
+                    )));
+                }
+            }
+        }
+        buf[i] = saved;
+    }
+    Ok(())
+}
+
 /// Queries the byte length of `path` on disk via POSIX `open(O_RDONLY)` + `lseek(SEEK_END)` + `close`.
 pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
     let mut buf = [0u8; POSIX_PATH_CAP];

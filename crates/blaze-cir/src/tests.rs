@@ -8,10 +8,10 @@ use blaze_lir::verify::verify_in;
 use blaze_own::{AString, AVec, Alloc};
 
 use crate::{
-    ANE_IOSURFACE_ROW_ALIGN, AneEmitError, CirError, ComputeGraph, ComputeNode, ComputeOp,
-    CotangentSeed, DeviceCostModel, DiffError, DiffMode, ElemOp, MonoidOp, Msl41ElemMode,
-    MslTarget, NodeId, NpuCostModel, NpuIneligibleReason, NpuProof, NumericPolicy, Placement,
-    PlacementGoal, PtxEmitOptions, PtxTarget, ScalarTy, Shape, check_npu_eligible,
+    ANE_IOSURFACE_ROW_ALIGN, AneEmitError, BoundaryMode, CirError, ComputeGraph, ComputeNode,
+    ComputeOp, CotangentSeed, DeviceCostModel, DiffError, DiffMode, ElemOp, MonoidOp,
+    Msl41ElemMode, MslTarget, NodeId, NpuCostModel, NpuIneligibleReason, NpuProof, NumericPolicy,
+    Placement, PlacementGoal, PtxEmitOptions, PtxTarget, ScalarTy, Shape, check_npu_eligible,
     choose_placement, choose_placement_3way, compile_end_to_end, differentiate_forward,
     differentiate_reverse, emit_cir_mil, emit_cir_msl, emit_cir_msl_for_target, emit_cir_ptx,
     emit_cir_wgsl, eval_f32, exp_f32, iosurface_nchw64_for, lower_graph_to_lir, msl_dispatch_grid,
@@ -1902,4 +1902,329 @@ fn cir_diff_fused_map_reduce_and_error_cases() {
         differentiate_reverse(&rmax, ro, CotangentSeed::Unit, alloc),
         Err(DiffError::UnsupportedOp(_))
     ));
+}
+
+#[test]
+fn fft2d_roundtrip_oracle_verify_roofline_and_gpu_emit() {
+    let alloc = test_alloc();
+    let height = 8u32;
+    let width = 8u32;
+    let elems_complex = (height * width * 2) as usize;
+    let input_data = deterministic_matrix(elems_complex, 2040, alloc);
+
+    // 1. Forward + Inverse complex 2D FFT round-trip on CPU oracle matches input to < 1e-4.
+    let mut rt = ComputeGraph::new(alloc);
+    let x = rt.input(0, Shape::d3(height, width, 2), ScalarTy::F32, NumericPolicy::STRICT);
+    let spec = rt.fft2d(x, false, NumericPolicy::STRICT);
+    let back = rt.fft2d(spec, true, NumericPolicy::STRICT);
+    rt.set_output(back);
+    rt.verify().expect("complex 2D FFT round-trip graph must verify");
+
+    let rt_out = eval_f32(&rt, &[input_data.as_slice()], alloc).expect("fft2d round-trip eval");
+    let err = max_abs_diff(rt_out.output(0).unwrap(), input_data.as_slice());
+    assert!(err < 1e-4, "FFT2d forward+inverse round-trip max abs diff {err} exceeded 1e-4");
+
+    // 2. Single-op FFT2d roofline FLOPs (5 * N * log2(N)), ANE ineligibility, MSL, WGSL, PTX, LIR.
+    let mut fwd = ComputeGraph::new(alloc);
+    let fx = fwd.input(0, Shape::d3(height, width, 2), ScalarTy::F32, NumericPolicy::STRICT);
+    let fy = fwd.fft2d(fx, false, NumericPolicy::STRICT);
+    fwd.set_output(fy);
+    fwd.verify().expect("single fft2d verifies");
+
+    // N = 64, log2(N) = 6 => 5 * 64 * 6 = 1920 FLOPs.
+    let (flops, hbm_bytes) = fwd.estimate_flops_and_bytes();
+    assert_eq!(flops, 5 * 64 * 6);
+    assert_eq!(hbm_bytes, 2 * (elems_complex as u64) * 4);
+
+    // ANE cleanly reports NpuIneligibleReason::UnsupportedOp.
+    assert_eq!(
+        check_npu_eligible(&fwd, NpuCostModel::APPLE_M4_ANE.sram_bytes),
+        Err(NpuIneligibleReason::UnsupportedOp { node: fy, op: "Fft2d" })
+    );
+    let p3 = choose_placement_3way(
+        &fwd,
+        &DeviceCostModel::APPLE_M_CPU,
+        &DeviceCostModel::APPLE_M_GPU,
+        &NpuCostModel::APPLE_M4_ANE,
+        PlacementGoal::MinLatency,
+    );
+    assert_eq!(
+        p3.npu_ineligible,
+        Some(NpuIneligibleReason::UnsupportedOp { node: fy, op: "Fft2d" })
+    );
+
+    // Emit MSL (threadgroup float2 s_buf + threadgroup_barrier + Radix-2 Cooley-Tukey).
+    let mut msl = AString::new_in(alloc);
+    emit_cir_msl(&fwd, None, "ocean_fft2d", &mut msl).expect("MSL FFT2d emit");
+    assert!(msl.contains("threadgroup float2 s_buf["), "MSL missing threadgroup float2 s_buf:\n{msl}");
+    assert!(
+        msl.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"),
+        "MSL missing threadgroup_barrier:\n{msl}"
+    );
+    assert!(msl.contains("reverse_bits("), "MSL missing Radix-2 bit-reversal:\n{msl}");
+    let (grid, tpg) = msl_dispatch_grid(&fwd, None);
+    assert_eq!(grid, [1, 1, 1]);
+    assert_eq!(tpg, [8, 1, 1]);
+
+    // Emit WGSL (var<workgroup> s_buf + workgroupBarrier + reverseBits).
+    let mut wgsl = AString::new_in(alloc);
+    emit_cir_wgsl(&fwd, None, "ocean_fft2d", &mut wgsl).expect("WGSL FFT2d emit");
+    assert!(wgsl.contains("var<workgroup> s_buf:"), "WGSL missing workgroup s_buf:\n{wgsl}");
+    assert!(wgsl.contains("workgroupBarrier();"), "WGSL missing workgroupBarrier:\n{wgsl}");
+    assert!(wgsl.contains("reverseBits("), "WGSL missing Radix-2 reverseBits:\n{wgsl}");
+
+    // Emit PTX and LIR cleanly without panic.
+    let mut ptx = AString::new_in(alloc);
+    emit_cir_ptx(&fwd, None, "ocean_fft2d", PtxEmitOptions::HOPPER, &mut ptx).expect("PTX FFT2d");
+    assert!(ptx.contains("smem_fft["), "PTX missing shared FFT staging:\n{ptx}");
+    let lir = lower_graph_to_lir(&fwd, None, alloc).expect("LIR FFT2d lowering");
+    verify_in(lir.func.view(), alloc).expect("LIR FFT2d verifies");
+
+    // Large 64x64 grid (> 2048 elements) emits line-staged SRAM FFT (s_buf[64]).
+    let mut big = ComputeGraph::new(alloc);
+    let bx = big.input(0, Shape::d3(64, 64, 2), ScalarTy::F32, NumericPolicy::STRICT);
+    let by = big.fft2d(bx, true, NumericPolicy::STRICT);
+    big.set_output(by);
+    big.verify().expect("64x64 FFT2d verifies");
+    let mut big_msl = AString::new_in(alloc);
+    emit_cir_msl(&big, None, "big_ifft", &mut big_msl).expect("large MSL IFFT2d emit");
+    assert!(big_msl.contains("threadgroup float2 s_buf[64];"), "{big_msl}");
+
+    // Verification rejects non-power-of-two and > 1024 FFT dimensions.
+    let mut bad_pow2 = ComputeGraph::new(alloc);
+    let bp_in = bad_pow2.input(0, Shape::d2(6, 8), ScalarTy::F32, NumericPolicy::STRICT);
+    let bp_out = bad_pow2.fft2d(bp_in, false, NumericPolicy::STRICT);
+    bad_pow2.set_output(bp_out);
+    assert_eq!(bad_pow2.verify().unwrap_err(), CirError::InvalidBound { node: bp_out });
+
+    let mut bad_max = ComputeGraph::new(alloc);
+    let bm_in = bad_max.input(0, Shape::d2(2048, 8), ScalarTy::F32, NumericPolicy::STRICT);
+    let bm_out = bad_max.fft2d(bm_in, false, NumericPolicy::STRICT);
+    bad_max.set_output(bm_out);
+    assert_eq!(bad_max.verify().unwrap_err(), CirError::InvalidBound { node: bm_out });
+}
+
+#[test]
+fn stencil2d_map_fusion_oracle_and_gpu_emit() {
+    let alloc = test_alloc();
+    let h = 8u32;
+    let w = 8u32;
+    let x_data = deterministic_matrix((h * w) as usize, 3030, alloc);
+
+    for (radius, boundary) in [
+        (1u8, BoundaryMode::Neumann),
+        (2u8, BoundaryMode::Wrap),
+        (1u8, BoundaryMode::Clamp),
+    ] {
+        let mut g = ComputeGraph::new(alloc);
+        let x = g.input(0, Shape::d2(h, w), ScalarTy::F32, NumericPolicy::STRICT);
+        let scaled = g.scale(x, 0.75, NumericPolicy::STRICT);
+        let st = g.stencil2d(scaled, radius, boundary, NumericPolicy::STRICT);
+        g.set_output(st);
+        g.verify().expect("pre-fusion map+stencil verifies");
+
+        let pre_hbm = g.estimated_hbm_bytes();
+        let pre_out = eval_f32(&g, &[x_data.as_slice()], alloc).expect("pre-fusion stencil eval");
+
+        let stats = optimize_graph(&mut g);
+        g.verify().expect("post-fusion map+stencil verifies");
+        let post_out = eval_f32(&g, &[x_data.as_slice()], alloc).expect("post-fusion stencil eval");
+
+        assert_eq!(stats.map_stencil_fused, 1);
+        assert!(stats.hbm_bytes_saved > 0);
+        assert_eq!(pre_hbm - g.estimated_hbm_bytes(), stats.hbm_bytes_saved);
+        assert!(g.is_dead(scaled), "intermediate Map node must be eliminated");
+        assert!(matches!(
+            g.node(st).unwrap().op,
+            ComputeOp::FusedMapStencil {
+                input,
+                map_op: ElemOp::Scale(_),
+                width: 8,
+                height: 8,
+                radius: r,
+                boundary: b,
+            } if input == x && r == radius && b == boundary
+        ));
+
+        let diff = max_abs_diff(pre_out.output(0).unwrap(), post_out.output(0).unwrap());
+        assert_eq!(diff, 0.0, "FusedMapStencil must match unfused Map->Stencil2d bit-for-bit");
+
+        // Emit tiled threadgroup halo-cached MSL, WGSL, PTX, and verified LIR.
+        let mut msl = AString::new_in(alloc);
+        emit_cir_msl(&g, None, "wave_stencil", &mut msl).expect("MSL fused stencil emit");
+        assert!(msl.contains("threadgroup float s_tile["), "{msl}");
+        assert!(msl.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"), "{msl}");
+
+        let mut wgsl = AString::new_in(alloc);
+        emit_cir_wgsl(&g, None, "wave_stencil", &mut wgsl).expect("WGSL fused stencil emit");
+        assert!(wgsl.contains("var<workgroup> s_tile:"), "{wgsl}");
+        assert!(wgsl.contains("workgroupBarrier();"), "{wgsl}");
+
+        let mut ptx = AString::new_in(alloc);
+        emit_cir_ptx(&g, None, "wave_stencil", PtxEmitOptions::HOPPER, &mut ptx)
+            .expect("PTX fused stencil emit");
+        assert!(ptx.contains("smem_tile["), "{ptx}");
+
+        let lir = lower_graph_to_lir(&g, None, alloc).expect("LIR fused stencil lowering");
+        verify_in(lir.func.view(), alloc).expect("LIR fused stencil verifies");
+    }
+
+    // Verification rejects out-of-range stencil radius (0 and 5).
+    for bad_r in [0u8, 5u8] {
+        let mut bad = ComputeGraph::new(alloc);
+        let bx = bad.input(0, Shape::d2(8, 8), ScalarTy::F32, NumericPolicy::STRICT);
+        let bs = bad.stencil2d(bx, bad_r, BoundaryMode::Neumann, NumericPolicy::STRICT);
+        bad.set_output(bs);
+        assert_eq!(bad.verify().unwrap_err(), CirError::InvalidBound { node: bs });
+    }
+}
+
+#[test]
+fn autodiff_reverse_and_forward_through_fft2d_and_stencil2d() {
+    let alloc = test_alloc();
+
+    // 1. Complex Fft2d (forward & inverse): reverse VJP & forward JVP vs central FD and <Jv, w> == <v, J^T w>.
+    for inverse in [false, true] {
+        let mut g = ComputeGraph::new(alloc);
+        let x = g.input(0, Shape::d3(4, 4, 2), ScalarTy::F32, NumericPolicy::STRICT);
+        let y = g.fft2d(x, inverse, NumericPolicy::STRICT);
+        g.set_output(y);
+
+        let x_data = deterministic_matrix(32, 4100 + u64::from(inverse), alloc);
+        let dy_data = deterministic_matrix(32, 4200 + u64::from(inverse), alloc);
+        let vx_data = deterministic_matrix(32, 4300 + u64::from(inverse), alloc);
+
+        let rev = differentiate_reverse(&g, y, CotangentSeed::ExplicitInput, alloc)
+            .expect("fft2d reverse diff");
+        let rev_out = rev
+            .eval_f32(&[x_data.as_slice()], Some(dy_data.as_slice()), alloc)
+            .expect("fft2d reverse eval");
+        let fd = central_fd_grad(&g, &[x_data.as_slice()], 0, Some(dy_data.as_slice()), 1e-3, alloc);
+        let fd_err = max_abs_diff(rev_out.output(0).unwrap(), fd.as_slice());
+        assert!(fd_err < 2e-2, "fft2d(inverse={inverse}) VJP vs FD mismatch: {fd_err}");
+
+        let fwd = differentiate_forward(&g, alloc).expect("fft2d forward diff");
+        let fwd_out = fwd
+            .eval_f32(&[x_data.as_slice()], &[vx_data.as_slice()], alloc)
+            .expect("fft2d forward eval");
+        let jv = fwd_out.output(fwd.outputs[0].tangent_output_index).unwrap();
+        let lhs_ip = dot_slice(jv, dy_data.as_slice());
+        let rhs_ip = dot_slice(rev_out.output(0).unwrap(), vx_data.as_slice());
+        assert!(
+            (lhs_ip - rhs_ip).abs() < 1e-3,
+            "fft2d(inverse={inverse}) JVP-VJP inner product mismatch: {lhs_ip} vs {rhs_ip}"
+        );
+    }
+
+    // 2. Stencil2d (Wrap & Neumann) + FusedMapStencil: exact VJP & JVP vs central FD and inner product.
+    for boundary in [BoundaryMode::Wrap, BoundaryMode::Neumann] {
+        let mut sg = ComputeGraph::new(alloc);
+        let x = sg.input(0, Shape::d2(4, 4), ScalarTy::F32, NumericPolicy::STRICT);
+        let y = sg.stencil2d(x, 1, boundary, NumericPolicy::STRICT);
+        sg.set_output(y);
+
+        let x_data = deterministic_matrix(16, 4400 + boundary as u64, alloc);
+        let dy_data = deterministic_matrix(16, 4500 + boundary as u64, alloc);
+        let vx_data = deterministic_matrix(16, 4600 + boundary as u64, alloc);
+
+        let rev = differentiate_reverse(&sg, y, CotangentSeed::ExplicitInput, alloc)
+            .expect("stencil2d reverse diff");
+        let rev_out = rev
+            .eval_f32(&[x_data.as_slice()], Some(dy_data.as_slice()), alloc)
+            .expect("stencil2d reverse eval");
+        let fd = central_fd_grad(&sg, &[x_data.as_slice()], 0, Some(dy_data.as_slice()), 1e-3, alloc);
+        let fd_err = max_abs_diff(rev_out.output(0).unwrap(), fd.as_slice());
+        assert!(fd_err < 1e-3, "stencil2d({boundary:?}) VJP vs FD mismatch: {fd_err}");
+
+        let fwd = differentiate_forward(&sg, alloc).expect("stencil2d forward diff");
+        let fwd_out = fwd
+            .eval_f32(&[x_data.as_slice()], &[vx_data.as_slice()], alloc)
+            .expect("stencil2d forward eval");
+        let jv = fwd_out.output(fwd.outputs[0].tangent_output_index).unwrap();
+        let lhs_ip = dot_slice(jv, dy_data.as_slice());
+        let rhs_ip = dot_slice(rev_out.output(0).unwrap(), vx_data.as_slice());
+        assert!(
+            (lhs_ip - rhs_ip).abs() < 1e-4,
+            "stencil2d({boundary:?}) JVP-VJP inner product mismatch: {lhs_ip} vs {rhs_ip}"
+        );
+    }
+
+    // 3. FusedMapStencil (`exp(x)` -> `stencil2d(..., Neumann)`) reverse & forward diff.
+    let mut fg = ComputeGraph::new(alloc);
+    let fx = fg.input(0, Shape::d2(4, 4), ScalarTy::F32, NumericPolicy::STRICT);
+    let fe = fg.exp(fx, NumericPolicy::STRICT);
+    let fy = fg.stencil2d(fe, 1, BoundaryMode::Neumann, NumericPolicy::STRICT);
+    fg.set_output(fy);
+    assert_eq!(optimize_graph(&mut fg).map_stencil_fused, 1);
+
+    let fx_data = deterministic_matrix(16, 4700, alloc);
+    let fdy_data = deterministic_matrix(16, 4800, alloc);
+    let fvx_data = deterministic_matrix(16, 4900, alloc);
+    let frev = differentiate_reverse(&fg, fy, CotangentSeed::ExplicitInput, alloc)
+        .expect("fused map-stencil reverse diff");
+    let frev_out = frev
+        .eval_f32(&[fx_data.as_slice()], Some(fdy_data.as_slice()), alloc)
+        .expect("fused map-stencil reverse eval");
+    let ffd = central_fd_grad(&fg, &[fx_data.as_slice()], 0, Some(fdy_data.as_slice()), 1e-3, alloc);
+    assert!(max_abs_diff(frev_out.output(0).unwrap(), ffd.as_slice()) < 2e-3);
+
+    let ffwd = differentiate_forward(&fg, alloc).expect("fused map-stencil forward diff");
+    let ffwd_out = ffwd
+        .eval_f32(&[fx_data.as_slice()], &[fvx_data.as_slice()], alloc)
+        .expect("fused map-stencil forward eval");
+    let flhs = dot_slice(
+        ffwd_out.output(ffwd.outputs[0].tangent_output_index).unwrap(),
+        fdy_data.as_slice(),
+    );
+    let frhs = dot_slice(frev_out.output(0).unwrap(), fvx_data.as_slice());
+    assert!((flhs - frhs).abs() < 1e-4);
+}
+
+#[test]
+fn frontend_parses_fft2d_ifft2d_stencil2d_and_grad() {
+    let alloc = test_alloc();
+
+    let spectral_src = "
+        H = 8, W = 8
+        input field: [H, W, 2] f32
+        let spec = fft2d(field)
+        let recon = ifft2d(spec)
+        output recon
+    ";
+    let g_fft = parse_and_lower_compute(spectral_src, alloc).expect("parse fft2d/ifft2d");
+    assert!(matches!(
+        g_fft.node(g_fft.outputs()[0]).unwrap().op,
+        ComputeOp::Fft2d { width: 8, height: 8, inverse: true, .. }
+    ));
+    let data = deterministic_matrix(128, 5100, alloc);
+    let out = eval_f32(&g_fft, &[data.as_slice()], alloc).expect("eval parsed fft2d/ifft2d");
+    assert!(max_abs_diff(out.output(0).unwrap(), data.as_slice()) < 1e-4);
+
+    let stencil_src = "
+        input h: [8, 8] f32
+        let scaled = scale(h, 0.5)
+        let s1 = stencil2d(scaled, radius = 1, boundary = neumann)
+        let s2 = stencil2d(s1, radius = 2, boundary = wrap)
+        let s3 = stencil2d(s2, radius = 1, boundary = clamp)
+        output s3
+    ";
+    let mut g_st = parse_and_lower_compute(stencil_src, alloc).expect("parse stencil2d modes");
+    let stats = optimize_graph(&mut g_st);
+    assert_eq!(stats.map_stencil_fused, 1);
+    g_st.verify().expect("optimized parsed stencil graph verifies");
+
+    let grad_src = "
+        input x: [4, 4] f32
+        let e = exp(x)
+        let s = stencil2d(e, radius = 1, boundary = wrap)
+        let dx = grad(s, x)
+        output dx
+    ";
+    let g_grad = parse_and_lower_compute(grad_src, alloc).expect("parse grad(out, inp)");
+    let gx_in = deterministic_matrix(16, 5200, alloc);
+    let gx_out = eval_f32(&g_grad, &[gx_in.as_slice()], alloc).expect("eval grad(s, x)");
+    // sum(stencil2d_wrap(exp(x))) == sum(exp(x)), so d/dx == exp(x)!
+    for (i, &xv) in gx_in.iter().enumerate() {
+        assert!((gx_out.output(0).unwrap()[i] - exp_f32(xv)).abs() < 1e-5);
+    }
 }

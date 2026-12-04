@@ -41,6 +41,10 @@ pub const COMPTIME_CONST_DOMAIN: &str = "blaze hot comptime const 1";
 /// BLAKE3 derive-key domain for uniform-buffer layout schema hashes built directly in `hot_gpu`.
 pub const UNIFORM_LAYOUT_DOMAIN: &str = "blaze hot uniform layout 1";
 
+/// BLAKE3 derive-key domain for content-addressed binary archive cache keys shared across
+/// `blaze-gpu-emit` and `blaze-silicon`'s `MTLBinaryArchive`.
+pub const BINARY_ARCHIVE_KEY_DOMAIN: &str = "blaze gpu binary archive key 1";
+
 #[inline]
 const fn digest_to_u128(d: [u8; 32]) -> u128 {
     u128::from_le_bytes([
@@ -303,6 +307,17 @@ impl<'id> CompiledShaderBlob<'id> {
         }
         self.source_bytes.free(alloc);
     }
+}
+
+/// Computes the canonical content-addressed binary archive cache key for `blob` on `device_name`,
+/// hashing `(blob.content_hash, blob.target, blob.stage, device_name)` deterministically with
+/// BLAKE3 so `blaze-gpu-emit` and `blaze-silicon`'s `MTLBinaryArchive` share one cache key.
+pub fn binary_archive_key(blob: &CompiledShaderBlob<'_>, device_name: &str) -> ShaderContentHash {
+    let mut h = Hasher::new_derive_key(BINARY_ARCHIVE_KEY_DOMAIN);
+    h.update(&blob.content_hash.as_u128().to_le_bytes());
+    h.update(&[blob.target as u8, blob.stage as u8]);
+    hash_part(&mut h, device_name.as_bytes());
+    ShaderContentHash(digest_to_u128(h.finalize()))
 }
 
 /// Options controlling [`compile_shader_blob`].

@@ -13,7 +13,8 @@ use core::fmt::{self, Write};
 use blaze_hw_probe::SynthesizedSchedule;
 
 use crate::ir::{
-    ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy, ScalarTy,
+    BoundaryMode, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy,
+    ScalarTy,
 };
 
 /// Zero-alloc PascalCase adapter turning snake_case kernel names (`flash_attn`) into struct
@@ -108,6 +109,13 @@ impl GpuTileConfig {
             }
             ComputeOp::MatMul { m, n, k, .. } => {
                 (m.clamp(1, 16), n.clamp(1, 16), k.clamp(1, 16))
+            }
+            ComputeOp::Fft2d { width, height, .. } => {
+                (height.clamp(1, 32), width.clamp(1, 32), 1)
+            }
+            ComputeOp::Stencil2d { width, height, radius, .. }
+            | ComputeOp::FusedMapStencil { width, height, radius, .. } => {
+                (height.clamp(1, 16), width.clamp(1, 16), u32::from(radius) * 2 + 1)
             }
             ComputeOp::Input { .. }
             | ComputeOp::Map { .. }
@@ -453,6 +461,18 @@ pub fn msl_dispatch_grid_for_target(
         ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
             let elems = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
             ([elems.div_ceil(64), 1, 1], [64, 1, 1])
+        }
+        ComputeOp::Fft2d { width, height, .. } => {
+            let tg_threads = width.max(height).clamp(1, 256) as usize;
+            if width.saturating_mul(height) <= 2048 {
+                ([1, 1, 1], [tg_threads, 1, 1])
+            } else {
+                ([height.max(width) as usize, 1, 1], [tg_threads, 1, 1])
+            }
+        }
+        ComputeOp::Stencil2d { width, height, .. }
+        | ComputeOp::FusedMapStencil { width, height, .. } => {
+            ([(width as usize).div_ceil(16), (height as usize).div_ceil(16), 1], [16, 16, 1])
         }
     }
 }
@@ -1490,6 +1510,39 @@ fn emit_cir_msl24<W: Write>(
         ComputeOp::Worklist { initial, .. } => {
             emit_msl_copy(out, input_slot_of(graph, initial), out_node.shape.elem_count())?;
         }
+        ComputeOp::Fft2d { input, width, height, inverse } => {
+            let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
+            emit_msl_fft2d(
+                out,
+                input_slot_of(graph, input),
+                width,
+                height,
+                inverse,
+                is_complex,
+            )?;
+        }
+        ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
+            emit_msl_stencil2d(
+                out,
+                input_slot_of(graph, input),
+                width,
+                height,
+                radius,
+                boundary,
+                None,
+            )?;
+        }
+        ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+            emit_msl_stencil2d(
+                out,
+                input_slot_of(graph, input),
+                width,
+                height,
+                radius,
+                boundary,
+                Some(map_op),
+            )?;
+        }
     }
 
     writeln!(out, "}}")
@@ -1501,6 +1554,338 @@ fn emit_msl_copy<W: Write>(out: &mut W, slot: usize, elems: u64) -> fmt::Result 
     writeln!(out, "        root->out0[idx] = root->in{slot}[idx];")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
+}
+
+/// Emits a real on-chip `threadgroup float2` SRAM Radix-2 Cooley-Tukey 2D FFT kernel in MSL.
+///
+/// - When `width * height <= 2048` (<= 16 KiB SRAM), stages the entire 2D grid in `s_buf[H * W]`
+///   and runs both row and column Radix-2 butterfly passes completely in on-chip SRAM.
+/// - When `width * height > 2048`, stages one 1D line of length `N = max(W, H)` (<= 8 KiB SRAM)
+///   per threadgroup, executing row pass (`root->dim2 == 0u`) or column pass (`root->dim2 == 1u`).
+fn emit_msl_fft2d<W: Write>(
+    out: &mut W,
+    in_slot: usize,
+    width: u32,
+    height: u32,
+    inverse: bool,
+    is_complex: bool,
+) -> fmt::Result {
+    let sign_lit = if inverse { "1.0f" } else { "-1.0f" };
+    let total = width.saturating_mul(height);
+    let log2_w = width.trailing_zeros();
+    let log2_h = height.trailing_zeros();
+
+    writeln!(
+        out,
+        "    // On-chip threadgroup SRAM Radix-2 Cooley-Tukey 2D FFT (width={width}, height={height}, inverse={inverse}, complex={is_complex})"
+    )?;
+    writeln!(out, "    const uint W = {width}u;")?;
+    writeln!(out, "    const uint H = {height}u;")?;
+    writeln!(out, "    const float SIGN = {sign_lit};")?;
+    writeln!(out, "    const float TWO_PI = 6.2831853071795864f;")?;
+    writeln!(out, "    uint tg_threads = max(tpg_size.x, 1u);")?;
+
+    if total <= 2048 {
+        let inv_total = 1.0_f32 / (total.max(1) as f32);
+        writeln!(out, "    threadgroup float2 s_buf[{total}];")?;
+        writeln!(out, "    for (uint i = tid.x; i < {total}u; i += tg_threads) {{")?;
+        if is_complex {
+            writeln!(
+                out,
+                "        s_buf[i] = float2(root->in{in_slot}[i * 2u], root->in{in_slot}[i * 2u + 1u]);"
+            )?;
+        } else {
+            writeln!(out, "        s_buf[i] = float2(root->in{in_slot}[i], 0.0f);")?;
+        }
+        writeln!(out, "    }}")?;
+        writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+
+        if width > 1 {
+            let shift_w = 32 - log2_w;
+            writeln!(out, "    // Row-wise Radix-2 Cooley-Tukey FFT in threadgroup SRAM")?;
+            writeln!(out, "    for (uint y = 0u; y < H; ++y) {{")?;
+            writeln!(out, "        uint row_off = y * W;")?;
+            writeln!(out, "        for (uint x = tid.x; x < W; x += tg_threads) {{")?;
+            writeln!(out, "            uint rev = reverse_bits(x) >> {shift_w}u;")?;
+            writeln!(out, "            if (x < rev) {{")?;
+            writeln!(out, "                float2 tmp = s_buf[row_off + x];")?;
+            writeln!(out, "                s_buf[row_off + x] = s_buf[row_off + rev];")?;
+            writeln!(out, "                s_buf[row_off + rev] = tmp;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+            writeln!(out, "        for (uint stage_len = 2u; stage_len <= W; stage_len <<= 1u) {{")?;
+            writeln!(out, "            uint half_len = stage_len >> 1u;")?;
+            writeln!(out, "            for (uint b = tid.x; b < (W >> 1u); b += tg_threads) {{")?;
+            writeln!(out, "                uint grp = b / half_len;")?;
+            writeln!(out, "                uint k = b - grp * half_len;")?;
+            writeln!(out, "                uint i0 = row_off + grp * stage_len + k;")?;
+            writeln!(out, "                uint i1 = i0 + half_len;")?;
+            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
+            writeln!(out, "                float2 u = s_buf[i0];")?;
+            writeln!(out, "                float2 v = s_buf[i1];")?;
+            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[i0] = u + tv;")?;
+            writeln!(out, "                s_buf[i1] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
+        }
+
+        if height > 1 {
+            let shift_h = 32 - log2_h;
+            writeln!(out, "    // Column-wise Radix-2 Cooley-Tukey FFT in threadgroup SRAM")?;
+            writeln!(out, "    for (uint x = 0u; x < W; ++x) {{")?;
+            writeln!(out, "        for (uint y = tid.x; y < H; y += tg_threads) {{")?;
+            writeln!(out, "            uint rev = reverse_bits(y) >> {shift_h}u;")?;
+            writeln!(out, "            if (y < rev) {{")?;
+            writeln!(out, "                float2 tmp = s_buf[y * W + x];")?;
+            writeln!(out, "                s_buf[y * W + x] = s_buf[rev * W + x];")?;
+            writeln!(out, "                s_buf[rev * W + x] = tmp;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+            writeln!(out, "        for (uint stage_len = 2u; stage_len <= H; stage_len <<= 1u) {{")?;
+            writeln!(out, "            uint half_len = stage_len >> 1u;")?;
+            writeln!(out, "            for (uint b = tid.x; b < (H >> 1u); b += tg_threads) {{")?;
+            writeln!(out, "                uint grp = b / half_len;")?;
+            writeln!(out, "                uint k = b - grp * half_len;")?;
+            writeln!(out, "                uint y0 = grp * stage_len + k;")?;
+            writeln!(out, "                uint y1 = y0 + half_len;")?;
+            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
+            writeln!(out, "                float2 u = s_buf[y0 * W + x];")?;
+            writeln!(out, "                float2 v = s_buf[y1 * W + x];")?;
+            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[y0 * W + x] = u + tv;")?;
+            writeln!(out, "                s_buf[y1 * W + x] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
+        }
+
+        writeln!(out, "    for (uint i = tid.x; i < {total}u; i += tg_threads) {{")?;
+        if inverse {
+            writeln!(out, "        float2 res = s_buf[i] * {};", MslF32(inv_total))?;
+        } else {
+            writeln!(out, "        float2 res = s_buf[i];")?;
+        }
+        if is_complex {
+            writeln!(out, "        root->out0[i * 2u] = res.x;")?;
+            writeln!(out, "        root->out0[i * 2u + 1u] = res.y;")?;
+        } else {
+            writeln!(out, "        root->out0[i] = res.x;")?;
+        }
+        writeln!(out, "    }}")?;
+        writeln!(out, "    (void)tg_id; (void)gid; (void)sg_id; (void)lane_id;")
+    } else {
+        let n_line = width.max(height);
+        let inv_w = 1.0_f32 / (width.max(1) as f32);
+        let inv_h = 1.0_f32 / (height.max(1) as f32);
+        writeln!(out, "    threadgroup float2 s_buf[{n_line}];")?;
+        writeln!(out, "    if (root->dim2 == 0u) {{")?;
+        writeln!(out, "        uint row = tg_id.x;")?;
+        writeln!(out, "        if (row >= H) {{ return; }}")?;
+        writeln!(out, "        uint row_off = row * W;")?;
+        writeln!(out, "        for (uint x = tid.x; x < W; x += tg_threads) {{")?;
+        if width > 1 {
+            let shift_w = 32 - log2_w;
+            writeln!(out, "            uint rev = reverse_bits(x) >> {shift_w}u;")?;
+        } else {
+            writeln!(out, "            uint rev = x;")?;
+        }
+        if is_complex {
+            writeln!(out, "            uint g = (row_off + x) * 2u;")?;
+            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);")?;
+        } else {
+            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[row_off + x], 0.0f);")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+        if width > 1 {
+            writeln!(out, "        for (uint stage_len = 2u; stage_len <= W; stage_len <<= 1u) {{")?;
+            writeln!(out, "            uint half_len = stage_len >> 1u;")?;
+            writeln!(out, "            for (uint b = tid.x; b < (W >> 1u); b += tg_threads) {{")?;
+            writeln!(out, "                uint grp = b / half_len;")?;
+            writeln!(out, "                uint k = b - grp * half_len;")?;
+            writeln!(out, "                uint i0 = grp * stage_len + k;")?;
+            writeln!(out, "                uint i1 = i0 + half_len;")?;
+            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
+            writeln!(out, "                float2 u = s_buf[i0];")?;
+            writeln!(out, "                float2 v = s_buf[i1];")?;
+            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[i0] = u + tv;")?;
+            writeln!(out, "                s_buf[i1] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+            writeln!(out, "        }}")?;
+        }
+        writeln!(out, "        for (uint x = tid.x; x < W; x += tg_threads) {{")?;
+        if inverse {
+            writeln!(out, "            float2 res = s_buf[x] * {};", MslF32(inv_w))?;
+        } else {
+            writeln!(out, "            float2 res = s_buf[x];")?;
+        }
+        if is_complex {
+            writeln!(out, "            uint g = (row_off + x) * 2u;")?;
+            writeln!(out, "            root->out0[g] = res.x;")?;
+            writeln!(out, "            root->out0[g + 1u] = res.y;")?;
+        } else {
+            writeln!(out, "            root->out0[row_off + x] = res.x;")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }} else {{")?;
+        writeln!(out, "        uint col = tg_id.x;")?;
+        writeln!(out, "        if (col >= W) {{ return; }}")?;
+        writeln!(out, "        for (uint y = tid.x; y < H; y += tg_threads) {{")?;
+        if height > 1 {
+            let shift_h = 32 - log2_h;
+            writeln!(out, "            uint rev = reverse_bits(y) >> {shift_h}u;")?;
+        } else {
+            writeln!(out, "            uint rev = y;")?;
+        }
+        if is_complex {
+            writeln!(out, "            uint g = (y * W + col) * 2u;")?;
+            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);")?;
+        } else {
+            writeln!(out, "            s_buf[rev] = float2(root->in{in_slot}[y * W + col], 0.0f);")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+        if height > 1 {
+            writeln!(out, "        for (uint stage_len = 2u; stage_len <= H; stage_len <<= 1u) {{")?;
+            writeln!(out, "            uint half_len = stage_len >> 1u;")?;
+            writeln!(out, "            for (uint b = tid.x; b < (H >> 1u); b += tg_threads) {{")?;
+            writeln!(out, "                uint grp = b / half_len;")?;
+            writeln!(out, "                uint k = b - grp * half_len;")?;
+            writeln!(out, "                uint i0 = grp * stage_len + k;")?;
+            writeln!(out, "                uint i1 = i0 + half_len;")?;
+            writeln!(out, "                float angle = SIGN * TWO_PI * float(k) / float(stage_len);")?;
+            writeln!(out, "                float2 tw = float2(cos(angle), sin(angle));")?;
+            writeln!(out, "                float2 u = s_buf[i0];")?;
+            writeln!(out, "                float2 v = s_buf[i1];")?;
+            writeln!(out, "                float2 tv = float2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[i0] = u + tv;")?;
+            writeln!(out, "                s_buf[i1] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+            writeln!(out, "        }}")?;
+        }
+        writeln!(out, "        for (uint y = tid.x; y < H; y += tg_threads) {{")?;
+        if inverse {
+            writeln!(out, "            float2 res = s_buf[y] * {};", MslF32(inv_h))?;
+        } else {
+            writeln!(out, "            float2 res = s_buf[y];")?;
+        }
+        if is_complex {
+            writeln!(out, "            uint g = (y * W + col) * 2u;")?;
+            writeln!(out, "            root->out0[g] = res.x;")?;
+            writeln!(out, "            root->out0[g + 1u] = res.y;")?;
+        } else {
+            writeln!(out, "            root->out0[y * W + col] = res.x;")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+        writeln!(out, "    (void)gid; (void)sg_id; (void)lane_id;")
+    }
+}
+
+/// Emits a tiled `threadgroup` halo-cached 2D stencil kernel in MSL (with optional fused inline
+/// elementwise map eliminating the intermediate DRAM buffer).
+fn emit_msl_stencil2d<W: Write>(
+    out: &mut W,
+    in_slot: usize,
+    width: u32,
+    height: u32,
+    radius: u8,
+    boundary: BoundaryMode,
+    fused_map: Option<ElemOp>,
+) -> fmt::Result {
+    let r = u32::from(radius);
+    let diam = 2 * r + 1;
+    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let halo_w = 16 + 2 * r;
+    let halo_h = 16 + 2 * r;
+    let halo_elems = halo_w * halo_h;
+
+    writeln!(
+        out,
+        "    // Tiled threadgroup halo-cached 2D Stencil (width={width}, height={height}, radius={radius}, boundary={boundary:?}, fused={})",
+        fused_map.is_some()
+    )?;
+    writeln!(out, "    constexpr uint TILE_X = 16u;")?;
+    writeln!(out, "    constexpr uint TILE_Y = 16u;")?;
+    writeln!(out, "    constexpr int R = {r};")?;
+    writeln!(out, "    constexpr uint HALO_W = {halo_w}u;")?;
+    writeln!(out, "    constexpr uint HALO_H = {halo_h}u;")?;
+    writeln!(out, "    const uint W = {width}u;")?;
+    writeln!(out, "    const uint H = {height}u;")?;
+    writeln!(out, "    threadgroup float s_tile[{halo_elems}];")?;
+    writeln!(out, "    for (uint ly = tid.y; ly < HALO_H; ly += TILE_Y) {{")?;
+    writeln!(out, "        int gy = int(tg_id.y * TILE_Y) + int(ly) - R;")?;
+    emit_msl_boundary_resolve(out, "gy", "H", "sy", boundary)?;
+    writeln!(out, "        for (uint lx = tid.x; lx < HALO_W; lx += TILE_X) {{")?;
+    writeln!(out, "            int gx = int(tg_id.x * TILE_X) + int(lx) - R;")?;
+    emit_msl_boundary_resolve(out, "gx", "W", "sx", boundary)?;
+    writeln!(out, "            float raw = root->in{in_slot}[sy * W + sx];")?;
+    if let Some(op) = fused_map {
+        write!(out, "            float val = ")?;
+        emit_msl_elem_expr(out, op, "raw", "raw", "sy", "sx")?;
+        writeln!(out, ";")?;
+        writeln!(out, "            s_tile[ly * HALO_W + lx] = val;")?;
+    } else {
+        writeln!(out, "            s_tile[ly * HALO_W + lx] = raw;")?;
+    }
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "    uint ox = tg_id.x * TILE_X + tid.x;")?;
+    writeln!(out, "    uint oy = tg_id.y * TILE_Y + tid.y;")?;
+    writeln!(out, "    if (ox < W && oy < H) {{")?;
+    writeln!(out, "        float acc = 0.0f;")?;
+    writeln!(out, "        for (uint dy = 0u; dy < {diam}u; ++dy) {{")?;
+    writeln!(out, "            for (uint dx = 0u; dx < {diam}u; ++dx) {{")?;
+    writeln!(out, "                acc += s_tile[(tid.y + dy) * HALO_W + (tid.x + dx)];")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        root->out0[oy * W + ox] = acc * {};", MslF32(inv_area))?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    (void)tpg_size; (void)gid; (void)sg_id; (void)lane_id;")
+}
+
+fn emit_msl_boundary_resolve<W: Write>(
+    out: &mut W,
+    coord: &str,
+    extent: &str,
+    dst: &str,
+    boundary: BoundaryMode,
+) -> fmt::Result {
+    match boundary {
+        BoundaryMode::Clamp => {
+            writeln!(out, "            uint {dst} = uint(clamp({coord}, 0, int({extent}) - 1));")
+        }
+        BoundaryMode::Wrap => {
+            writeln!(
+                out,
+                "            uint {dst} = uint((({coord} % int({extent})) + int({extent})) % int({extent}));"
+            )
+        }
+        BoundaryMode::Neumann => {
+            writeln!(out, "            int {dst}_p = int({extent}) * 2;")?;
+            writeln!(
+                out,
+                "            int {dst}_m = (({coord} % {dst}_p) + {dst}_p) % {dst}_p;"
+            )?;
+            writeln!(
+                out,
+                "            uint {dst} = uint(({dst}_m < int({extent})) ? {dst}_m : ({dst}_p - 1 - {dst}_m));"
+            )
+        }
+    }
 }
 
 fn emit_msl_flash_attention_simd<W: Write>(
@@ -2145,6 +2530,40 @@ pub fn emit_cir_wgsl<W: Write>(
         ComputeOp::Worklist { initial, .. } => {
             emit_wgsl_copy(out, name, input_slot_of(graph, initial), out_node.shape.elem_count())
         }
+        ComputeOp::Fft2d { input, width, height, inverse } => {
+            let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
+            emit_wgsl_fft2d(
+                out,
+                name,
+                input_slot_of(graph, input),
+                width,
+                height,
+                inverse,
+                is_complex,
+            )
+        }
+        ComputeOp::Stencil2d { input, width, height, radius, boundary } => emit_wgsl_stencil2d(
+            out,
+            name,
+            input_slot_of(graph, input),
+            width,
+            height,
+            radius,
+            boundary,
+            None,
+        ),
+        ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+            emit_wgsl_stencil2d(
+                out,
+                name,
+                input_slot_of(graph, input),
+                width,
+                height,
+                radius,
+                boundary,
+                Some(map_op),
+            )
+        }
     }
 }
 
@@ -2154,6 +2573,334 @@ fn emit_wgsl_copy<W: Write>(out: &mut W, name: &str, slot: usize, elems: u64) ->
     writeln!(out, "    let idx: u32 = gid.x;")?;
     writeln!(out, "    if (idx < {elems}u) {{ out0[idx] = in{slot}[idx]; }}")?;
     writeln!(out, "}}")
+}
+
+/// Emits an on-chip `var<workgroup>` Radix-2 Cooley-Tukey 2D FFT kernel in WGSL.
+fn emit_wgsl_fft2d<W: Write>(
+    out: &mut W,
+    name: &str,
+    in_slot: usize,
+    width: u32,
+    height: u32,
+    inverse: bool,
+    is_complex: bool,
+) -> fmt::Result {
+    let total = width.saturating_mul(height);
+    let wg_x = width.max(height).clamp(1, 256);
+    let sign_lit = if inverse { "1.0" } else { "-1.0" };
+    let log2_w = width.trailing_zeros();
+    let log2_h = height.trailing_zeros();
+    let buf_elems = if total <= 2048 { total } else { width.max(height) };
+
+    writeln!(out, "var<workgroup> s_buf: array<vec2<f32>, {buf_elems}>;")?;
+    writeln!(out)?;
+    writeln!(out, "@compute @workgroup_size({wg_x}, 1, 1)")?;
+    writeln!(
+        out,
+        "fn {name}(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{"
+    )?;
+    writeln!(out, "    const W: u32 = {width}u;")?;
+    writeln!(out, "    const H: u32 = {height}u;")?;
+    writeln!(out, "    const WG_X: u32 = {wg_x}u;")?;
+    writeln!(out, "    const SIGN: f32 = {sign_lit};")?;
+    writeln!(out, "    const TWO_PI: f32 = 6.2831853071795864;")?;
+
+    if total <= 2048 {
+        let inv_total = 1.0_f32 / (total.max(1) as f32);
+        writeln!(out, "    let _wg: u32 = wg_id.x;")?;
+        writeln!(out, "    for (var i: u32 = lid.x; i < {total}u; i = i + WG_X) {{")?;
+        if is_complex {
+            writeln!(out, "        s_buf[i] = vec2<f32>(in{in_slot}[i * 2u], in{in_slot}[i * 2u + 1u]);")?;
+        } else {
+            writeln!(out, "        s_buf[i] = vec2<f32>(in{in_slot}[i], 0.0);")?;
+        }
+        writeln!(out, "    }}")?;
+        writeln!(out, "    workgroupBarrier();")?;
+
+        if width > 1 {
+            let shift_w = 32 - log2_w;
+            writeln!(out, "    for (var y: u32 = 0u; y < H; y = y + 1u) {{")?;
+            writeln!(out, "        let row_off: u32 = y * W;")?;
+            writeln!(out, "        for (var x: u32 = lid.x; x < W; x = x + WG_X) {{")?;
+            writeln!(out, "            let rev: u32 = reverseBits(x) >> {shift_w}u;")?;
+            writeln!(out, "            if (x < rev) {{")?;
+            writeln!(out, "                let tmp: vec2<f32> = s_buf[row_off + x];")?;
+            writeln!(out, "                s_buf[row_off + x] = s_buf[row_off + rev];")?;
+            writeln!(out, "                s_buf[row_off + rev] = tmp;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        workgroupBarrier();")?;
+            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= W; stage_len = stage_len << 1u) {{")?;
+            writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
+            writeln!(out, "            for (var b: u32 = lid.x; b < (W >> 1u); b = b + WG_X) {{")?;
+            writeln!(out, "                let grp: u32 = b / half_len;")?;
+            writeln!(out, "                let k: u32 = b - grp * half_len;")?;
+            writeln!(out, "                let i0: u32 = row_off + grp * stage_len + k;")?;
+            writeln!(out, "                let i1: u32 = i0 + half_len;")?;
+            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
+            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(out, "                let u: vec2<f32> = s_buf[i0];")?;
+            writeln!(out, "                let v: vec2<f32> = s_buf[i1];")?;
+            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[i0] = u + tv;")?;
+            writeln!(out, "                s_buf[i1] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            workgroupBarrier();")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
+        }
+
+        if height > 1 {
+            let shift_h = 32 - log2_h;
+            writeln!(out, "    for (var x: u32 = 0u; x < W; x = x + 1u) {{")?;
+            writeln!(out, "        for (var y: u32 = lid.x; y < H; y = y + WG_X) {{")?;
+            writeln!(out, "            let rev: u32 = reverseBits(y) >> {shift_h}u;")?;
+            writeln!(out, "            if (y < rev) {{")?;
+            writeln!(out, "                let tmp: vec2<f32> = s_buf[y * W + x];")?;
+            writeln!(out, "                s_buf[y * W + x] = s_buf[rev * W + x];")?;
+            writeln!(out, "                s_buf[rev * W + x] = tmp;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        workgroupBarrier();")?;
+            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= H; stage_len = stage_len << 1u) {{")?;
+            writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
+            writeln!(out, "            for (var b: u32 = lid.x; b < (H >> 1u); b = b + WG_X) {{")?;
+            writeln!(out, "                let grp: u32 = b / half_len;")?;
+            writeln!(out, "                let k: u32 = b - grp * half_len;")?;
+            writeln!(out, "                let y0: u32 = grp * stage_len + k;")?;
+            writeln!(out, "                let y1: u32 = y0 + half_len;")?;
+            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
+            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(out, "                let u: vec2<f32> = s_buf[y0 * W + x];")?;
+            writeln!(out, "                let v: vec2<f32> = s_buf[y1 * W + x];")?;
+            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[y0 * W + x] = u + tv;")?;
+            writeln!(out, "                s_buf[y1 * W + x] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            workgroupBarrier();")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
+        }
+
+        writeln!(out, "    for (var i: u32 = lid.x; i < {total}u; i = i + WG_X) {{")?;
+        if inverse {
+            writeln!(out, "        let res: vec2<f32> = s_buf[i] * {};", WgslF32(inv_total))?;
+        } else {
+            writeln!(out, "        let res: vec2<f32> = s_buf[i];")?;
+        }
+        if is_complex {
+            writeln!(out, "        out0[i * 2u] = res.x;")?;
+            writeln!(out, "        out0[i * 2u + 1u] = res.y;")?;
+        } else {
+            writeln!(out, "        out0[i] = res.x;")?;
+        }
+        writeln!(out, "    }}")?;
+    } else {
+        let inv_w = 1.0_f32 / (width.max(1) as f32);
+        let inv_h = 1.0_f32 / (height.max(1) as f32);
+        writeln!(out, "    if (params.dim2 == 0u) {{")?;
+        writeln!(out, "        let row: u32 = wg_id.x;")?;
+        writeln!(out, "        if (row >= H) {{ return; }}")?;
+        writeln!(out, "        let row_off: u32 = row * W;")?;
+        writeln!(out, "        for (var x: u32 = lid.x; x < W; x = x + WG_X) {{")?;
+        if width > 1 {
+            let shift_w = 32 - log2_w;
+            writeln!(out, "            let rev: u32 = reverseBits(x) >> {shift_w}u;")?;
+        } else {
+            writeln!(out, "            let rev: u32 = x;")?;
+        }
+        if is_complex {
+            writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
+            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);")?;
+        } else {
+            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[row_off + x], 0.0);")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "        workgroupBarrier();")?;
+        if width > 1 {
+            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= W; stage_len = stage_len << 1u) {{")?;
+            writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
+            writeln!(out, "            for (var b: u32 = lid.x; b < (W >> 1u); b = b + WG_X) {{")?;
+            writeln!(out, "                let grp: u32 = b / half_len;")?;
+            writeln!(out, "                let k: u32 = b - grp * half_len;")?;
+            writeln!(out, "                let i0: u32 = grp * stage_len + k;")?;
+            writeln!(out, "                let i1: u32 = i0 + half_len;")?;
+            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
+            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(out, "                let u: vec2<f32> = s_buf[i0];")?;
+            writeln!(out, "                let v: vec2<f32> = s_buf[i1];")?;
+            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[i0] = u + tv;")?;
+            writeln!(out, "                s_buf[i1] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            workgroupBarrier();")?;
+            writeln!(out, "        }}")?;
+        }
+        writeln!(out, "        for (var x: u32 = lid.x; x < W; x = x + WG_X) {{")?;
+        if inverse {
+            writeln!(out, "            let res: vec2<f32> = s_buf[x] * {};", WgslF32(inv_w))?;
+        } else {
+            writeln!(out, "            let res: vec2<f32> = s_buf[x];")?;
+        }
+        if is_complex {
+            writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
+            writeln!(out, "            out0[g] = res.x;")?;
+            writeln!(out, "            out0[g + 1u] = res.y;")?;
+        } else {
+            writeln!(out, "            out0[row_off + x] = res.x;")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }} else {{")?;
+        writeln!(out, "        let col: u32 = wg_id.x;")?;
+        writeln!(out, "        if (col >= W) {{ return; }}")?;
+        writeln!(out, "        for (var y: u32 = lid.x; y < H; y = y + WG_X) {{")?;
+        if height > 1 {
+            let shift_h = 32 - log2_h;
+            writeln!(out, "            let rev: u32 = reverseBits(y) >> {shift_h}u;")?;
+        } else {
+            writeln!(out, "            let rev: u32 = y;")?;
+        }
+        if is_complex {
+            writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
+            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);")?;
+        } else {
+            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[y * W + col], 0.0);")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "        workgroupBarrier();")?;
+        if height > 1 {
+            writeln!(out, "        for (var stage_len: u32 = 2u; stage_len <= H; stage_len = stage_len << 1u) {{")?;
+            writeln!(out, "            let half_len: u32 = stage_len >> 1u;")?;
+            writeln!(out, "            for (var b: u32 = lid.x; b < (H >> 1u); b = b + WG_X) {{")?;
+            writeln!(out, "                let grp: u32 = b / half_len;")?;
+            writeln!(out, "                let k: u32 = b - grp * half_len;")?;
+            writeln!(out, "                let i0: u32 = grp * stage_len + k;")?;
+            writeln!(out, "                let i1: u32 = i0 + half_len;")?;
+            writeln!(out, "                let angle: f32 = SIGN * TWO_PI * f32(k) / f32(stage_len);")?;
+            writeln!(out, "                let tw: vec2<f32> = vec2<f32>(cos(angle), sin(angle));")?;
+            writeln!(out, "                let u: vec2<f32> = s_buf[i0];")?;
+            writeln!(out, "                let v: vec2<f32> = s_buf[i1];")?;
+            writeln!(out, "                let tv: vec2<f32> = vec2<f32>(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);")?;
+            writeln!(out, "                s_buf[i0] = u + tv;")?;
+            writeln!(out, "                s_buf[i1] = u - tv;")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            workgroupBarrier();")?;
+            writeln!(out, "        }}")?;
+        }
+        writeln!(out, "        for (var y: u32 = lid.x; y < H; y = y + WG_X) {{")?;
+        if inverse {
+            writeln!(out, "            let res: vec2<f32> = s_buf[y] * {};", WgslF32(inv_h))?;
+        } else {
+            writeln!(out, "            let res: vec2<f32> = s_buf[y];")?;
+        }
+        if is_complex {
+            writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
+            writeln!(out, "            out0[g] = res.x;")?;
+            writeln!(out, "            out0[g + 1u] = res.y;")?;
+        } else {
+            writeln!(out, "            out0[y * W + col] = res.x;")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+    }
+    writeln!(out, "}}")
+}
+
+/// Emits a tiled `var<workgroup>` halo-cached 2D stencil kernel in WGSL (with optional fused
+/// inline elementwise map eliminating the intermediate DRAM spill).
+#[allow(clippy::too_many_arguments)]
+fn emit_wgsl_stencil2d<W: Write>(
+    out: &mut W,
+    name: &str,
+    in_slot: usize,
+    width: u32,
+    height: u32,
+    radius: u8,
+    boundary: BoundaryMode,
+    fused_map: Option<ElemOp>,
+) -> fmt::Result {
+    let r = u32::from(radius);
+    let diam = 2 * r + 1;
+    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let halo_w = 16 + 2 * r;
+    let halo_h = 16 + 2 * r;
+    let halo_elems = halo_w * halo_h;
+
+    writeln!(out, "var<workgroup> s_tile: array<f32, {halo_elems}>;")?;
+    writeln!(out)?;
+    writeln!(out, "@compute @workgroup_size(16, 16, 1)")?;
+    writeln!(
+        out,
+        "fn {name}(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{"
+    )?;
+    writeln!(out, "    const TILE_X: u32 = 16u;")?;
+    writeln!(out, "    const TILE_Y: u32 = 16u;")?;
+    writeln!(out, "    const R: i32 = {r}i;")?;
+    writeln!(out, "    const HALO_W: u32 = {halo_w}u;")?;
+    writeln!(out, "    const HALO_H: u32 = {halo_h}u;")?;
+    writeln!(out, "    const W: u32 = {width}u;")?;
+    writeln!(out, "    const H: u32 = {height}u;")?;
+    writeln!(out, "    for (var ly: u32 = lid.y; ly < HALO_H; ly = ly + TILE_Y) {{")?;
+    writeln!(out, "        let gy: i32 = i32(wg_id.y * TILE_Y) + i32(ly) - R;")?;
+    emit_wgsl_boundary_resolve(out, "gy", "H", "sy", boundary)?;
+    writeln!(out, "        for (var lx: u32 = lid.x; lx < HALO_W; lx = lx + TILE_X) {{")?;
+    writeln!(out, "            let gx: i32 = i32(wg_id.x * TILE_X) + i32(lx) - R;")?;
+    emit_wgsl_boundary_resolve(out, "gx", "W", "sx", boundary)?;
+    writeln!(out, "            let raw: f32 = in{in_slot}[sy * W + sx];")?;
+    if let Some(op) = fused_map {
+        write!(out, "            let val: f32 = ")?;
+        emit_wgsl_elem_expr(out, op, "raw", "raw", "sy", "sx")?;
+        writeln!(out, ";")?;
+        writeln!(out, "            s_tile[ly * HALO_W + lx] = val;")?;
+    } else {
+        writeln!(out, "            s_tile[ly * HALO_W + lx] = raw;")?;
+    }
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    workgroupBarrier();")?;
+    writeln!(out, "    let ox: u32 = wg_id.x * TILE_X + lid.x;")?;
+    writeln!(out, "    let oy: u32 = wg_id.y * TILE_Y + lid.y;")?;
+    writeln!(out, "    if (ox < W && oy < H) {{")?;
+    writeln!(out, "        var acc: f32 = 0.0;")?;
+    writeln!(out, "        for (var dy: u32 = 0u; dy < {diam}u; dy = dy + 1u) {{")?;
+    writeln!(out, "            for (var dx: u32 = 0u; dx < {diam}u; dx = dx + 1u) {{")?;
+    writeln!(out, "                acc = acc + s_tile[(lid.y + dy) * HALO_W + (lid.x + dx)];")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        out0[oy * W + ox] = acc * {};", WgslF32(inv_area))?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}")
+}
+
+fn emit_wgsl_boundary_resolve<W: Write>(
+    out: &mut W,
+    coord: &str,
+    extent: &str,
+    dst: &str,
+    boundary: BoundaryMode,
+) -> fmt::Result {
+    match boundary {
+        BoundaryMode::Clamp => {
+            writeln!(out, "            let {dst}: u32 = u32(clamp({coord}, 0i, i32({extent}) - 1i));")
+        }
+        BoundaryMode::Wrap => {
+            writeln!(
+                out,
+                "            let {dst}: u32 = u32((({coord} % i32({extent})) + i32({extent})) % i32({extent}));"
+            )
+        }
+        BoundaryMode::Neumann => {
+            writeln!(out, "            let {dst}_p: i32 = i32({extent}) * 2i;")?;
+            writeln!(
+                out,
+                "            let {dst}_m: i32 = (({coord} % {dst}_p) + {dst}_p) % {dst}_p;"
+            )?;
+            writeln!(
+                out,
+                "            let {dst}: u32 = u32(select({dst}_p - 1i - {dst}_m, {dst}_m, {dst}_m < i32({extent})));"
+            )
+        }
+    }
 }
 
 fn emit_wgsl_flash_attention<W: Write>(

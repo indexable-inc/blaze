@@ -46,25 +46,27 @@ mod tests;
 
 pub use bounds::{
     BoundsAction, BoundsPlan, MemAccessPlan, NonPodReason, PtrRoot, analyze_gpu_bounds,
-    analyze_gpu_bounds_planted, is_pod_gpu_ty,
+    analyze_gpu_bounds_planted, is_pod_gpu_ty, verify_shared_buffers,
 };
 pub use error::EmitError;
 pub use gpu_fuel::{
     IvRange, LoopFuelAction, LoopFuelPlan, analyze_gpu_loops, analyze_gpu_loops_planted,
 };
 pub use hot_gpu::{
-    COMPTIME_CONST_DOMAIN, CompiledShaderBlob, ComptimeConstBlob, ConstTableDeltaEntry,
-    SHADER_CONTENT_DOMAIN, SHADER_ID_DOMAIN, ShaderBlobOpts, ShaderChangeKind, ShaderContentHash,
-    ShaderDelta, ShaderDeltaEntry, ShaderId, ShaderStage, ShaderTarget, UNIFORM_LAYOUT_DOMAIN,
-    UniformFieldDiff, UniformFieldDiffKind, UniformFieldOwned, UniformFieldSpec,
-    UniformLayoutChange, UniformLayoutSnapshot, UniformLayoutSpec, UniformSchemaHash,
-    compile_shader_blob, diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout,
+    BINARY_ARCHIVE_KEY_DOMAIN, COMPTIME_CONST_DOMAIN, CompiledShaderBlob, ComptimeConstBlob,
+    ConstTableDeltaEntry, SHADER_CONTENT_DOMAIN, SHADER_ID_DOMAIN, ShaderBlobOpts,
+    ShaderChangeKind, ShaderContentHash, ShaderDelta, ShaderDeltaEntry, ShaderId, ShaderStage,
+    ShaderTarget, UNIFORM_LAYOUT_DOMAIN, UniformFieldDiff, UniformFieldDiffKind,
+    UniformFieldOwned, UniformFieldSpec, UniformLayoutChange, UniformLayoutSnapshot,
+    UniformLayoutSpec, UniformSchemaHash, binary_archive_key, compile_shader_blob,
+    diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout,
 };
 pub use msl::{MSL_STD_FLAG, MslOpts, emit_msl, emit_msl_safe, emit_msl_unchecked_opt_out};
 pub use plant::{SafetyPlant, StructurizePlant};
 pub use safe_kernel::{
-    BufferSpec, GpuSafetyCert, GpuSafetyError, GpuSafetyPolicy, UnsafeUncheckedGpuOptOut,
-    VerifiedSafeGpuKernel, verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted,
+    BufferSpec, DEFAULT_MAX_SHARED_BYTES, GpuSafetyCert, GpuSafetyError, GpuSafetyPolicy,
+    SharedBufferSpec, SharedElemTy, UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel,
+    verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted,
 };
 pub use spirv::{
     BLAZE_GENERATOR_ID, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvOpts, SpirvStats,

@@ -435,7 +435,7 @@ pub(crate) fn expand_shader_struct(input: TokenStream) -> TokenStream {
                 let ty_ts = match lower_field_ir_ty(&ftoks, i + 2, j, fname.span()) {
                     Ok(ts) => ts,
                     Err(reason) => {
-                        let mut msg = SmallStr::<256>::new();
+                        let mut msg = SmallStr::<1024>::new();
                         let _ = write!(
                             msg,
                             "#[derive(gpu::ShaderStruct)] {}::{}: {}",
@@ -530,7 +530,7 @@ pub(crate) fn emit_ir_body_const(
 /// Emit `#[gpu::helper]` companion module `pub mod <name> { pub const IR: ::gpu::emit::IrFn<'static> = ...; }`.
 pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
     let mut out = TokenStream::new();
-    let toks = TokBuf::<256>::from_stream(item);
+    let toks = TokBuf::<512>::from_stream(item);
     // Re-emit original function verbatim AND find fn name, params, ret, body.
     let mut fn_pos = 0usize;
     let mut i = 0usize;
@@ -725,7 +725,7 @@ enum BlockParent {
 }
 
 struct BlockFrame {
-    toks: TokBuf<2048>,
+    toks: TokBuf<8192>,
     pos: usize,
     out: TokenStream,
     is_fn_root: bool,
@@ -865,7 +865,7 @@ fn lower_block(
                 f.pos += 1;
                 continue;
             }
-            // `let [mut] name [: Ty] = expr;`
+            // `let [mut] name [: Ty] = expr;` (including `let mut name [: [T; N]] = workgroup_shared[::<T, N>]();`)
             if is_id(f.toks.get(p), "let") {
                 let mut cur = p + 1;
                 let mutable = is_id(f.toks.get(cur), "mut");
@@ -880,8 +880,11 @@ fn lower_block(
                     cur += 1;
                 }
                 let mut ty_opt: Option<SmallStr<64>> = None;
+                let mut ty_start = cur;
+                let mut ty_end = cur;
                 if is_p(f.toks.get(cur), ':') {
                     cur += 1;
+                    ty_start = cur;
                     let mut tname = SmallStr::<64>::new();
                     while cur < f.toks.len && !is_p(f.toks.get(cur), '=') && !is_p(f.toks.get(cur), ';') {
                         if let Some(TokenTree::Ident(tid)) = f.toks.get(cur) {
@@ -890,6 +893,7 @@ fn lower_block(
                         }
                         cur += 1;
                     }
+                    ty_end = cur;
                     if !tname.as_str().is_empty() {
                         ty_opt = Some(tname);
                     }
@@ -901,8 +905,19 @@ fn lower_block(
                 while cur < f.toks.len && !is_p(f.toks.get(cur), ';') {
                     cur += 1;
                 }
-                let init = lower_expr_range(&f.toks, expr_start, cur, sp);
-                emit_let_stmt(&mut f.out, var_name.as_str(), ty_opt.as_ref().map(SmallStr::as_str), mutable, init, sp);
+                if !try_emit_workgroup_shared(
+                    &mut f.out,
+                    var_name.as_str(),
+                    &f.toks,
+                    ty_start,
+                    ty_end,
+                    expr_start,
+                    cur,
+                    sp,
+                ) {
+                    let init = lower_expr_range(&f.toks, expr_start, cur, sp);
+                    emit_let_stmt(&mut f.out, var_name.as_str(), ty_opt.as_ref().map(SmallStr::as_str), mutable, init, sp);
+                }
                 f.pos = if cur < f.toks.len { cur + 1 } else { cur };
                 continue;
             }
@@ -1149,12 +1164,7 @@ fn lower_block(
                 } else if is_id(f.toks.get(p), "discard") {
                     p_path(&mut f.out, &["gpu", "emit", "IrStmt", "Discard"], sp);
                     p_punct(&mut f.out, ',', Spacing::Alone, sp);
-                } else if is_id(f.toks.get(p), "workgroup_barrier")
-                    || ((is_id(f.toks.get(p), "gpu") || is_id(f.toks.get(p), "crate"))
-                        && is_jp(f.toks.get(p + 1), ':')
-                        && is_p(f.toks.get(p + 2), ':')
-                        && is_id(f.toks.get(p + 3), "workgroup_barrier"))
-                {
+                } else if is_workgroup_barrier_call(&f.toks, p, cur) {
                     p_path(&mut f.out, &["gpu", "emit", "IrStmt", "WorkgroupBarrier"], sp);
                     p_punct(&mut f.out, ',', Spacing::Alone, sp);
                 } else if cur == p + 4
@@ -1194,7 +1204,7 @@ fn next_match_arm(
     scrut_var: &str,
     span: Span,
 ) -> Option<(Option<TokenStream>, TokenStream, TokenStream)> {
-    let toks = TokBuf::<2048>::from_stream(stream);
+    let toks = TokBuf::<8192>::from_stream(stream);
     let mut pos = 0usize;
     while pos < toks.len && is_p(toks.get(pos), ',') {
         pos += 1;
@@ -1268,6 +1278,227 @@ fn next_match_arm(
     }
 
     Some((cond_opt, arm_body, rest))
+}
+
+fn is_workgroup_barrier_call<const N: usize>(toks: &TokBuf<N>, start: usize, end: usize) -> bool {
+    if end < start + 2 {
+        return false;
+    }
+    let Some(TokenTree::Group(cg)) = toks.get(end - 1) else {
+        return false;
+    };
+    if cg.delimiter() != Delimiter::Parenthesis {
+        return false;
+    }
+    let mut k = start;
+    if is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':') {
+        k += 2;
+    }
+    let mut last_is_barrier = false;
+    while k < end - 1 {
+        let Some(TokenTree::Ident(id)) = toks.get(k) else {
+            return false;
+        };
+        last_is_barrier = id_eq(id, "workgroup_barrier");
+        k += 1;
+        if k < end - 1 {
+            if !(is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':')) {
+                return false;
+            }
+            k += 2;
+        }
+    }
+    last_is_barrier
+}
+
+fn parse_array_len_u32_ts<const N: usize>(
+    toks: &TokBuf<N>,
+    start: usize,
+    end: usize,
+    span: Span,
+) -> Option<TokenStream> {
+    if start >= end {
+        return None;
+    }
+    let len_count = end - start;
+    let mut len_ts = TokenStream::new();
+    if len_count == 1 {
+        if let Some(TokenTree::Literal(lit)) = toks.get(start) {
+            let mut ls = SmallStr::<64>::new();
+            let _ = write!(ls, "{lit}");
+            if let Some(n) = parse_dec_u32(ls.as_str()) {
+                let mut ulit = Literal::u32_unsuffixed(n);
+                ulit.set_span(lit.span());
+                len_ts.extend([TokenTree::Literal(ulit)]);
+                return Some(len_ts);
+            }
+        }
+        if let Some(tt) = toks.get(start) {
+            reemit_tt(&mut len_ts, tt);
+            p_ident(&mut len_ts, "as", span);
+            p_ident(&mut len_ts, "u32", span);
+            return Some(len_ts);
+        }
+        return None;
+    }
+    let mut expr_inner = TokenStream::new();
+    let mut m = start;
+    while m < end {
+        if let Some(tt) = toks.get(m) {
+            reemit_tt(&mut expr_inner, tt);
+        }
+        m += 1;
+    }
+    p_group(&mut len_ts, Delimiter::Parenthesis, expr_inner, span);
+    p_ident(&mut len_ts, "as", span);
+    p_ident(&mut len_ts, "u32", span);
+    Some(len_ts)
+}
+
+/// Recognizes workgroup shared SRAM declarations:
+/// - `let mut s_re: [f32; 128] = workgroup_shared();`
+/// - `let mut s_re = workgroup_shared::<f32, 128>();`
+/// (with optional `gpu::` / `crate::` / `gpu::compute::` path prefix).
+/// Emits `::gpu::emit::IrStmt::SharedArray { name, elem_ty, len }`.
+#[allow(clippy::too_many_arguments)]
+fn try_emit_workgroup_shared<const N: usize>(
+    out: &mut TokenStream,
+    var_name: &str,
+    toks: &TokBuf<N>,
+    ty_start: usize,
+    ty_end: usize,
+    expr_start: usize,
+    expr_end: usize,
+    span: Span,
+) -> bool {
+    if var_name.is_empty() || expr_end < expr_start + 2 {
+        return false;
+    }
+    let Some(TokenTree::Group(call_g)) = toks.get(expr_end - 1) else {
+        return false;
+    };
+    if call_g.delimiter() != Delimiter::Parenthesis {
+        return false;
+    }
+    if TokBuf::<4>::from_stream(call_g.stream()).len != 0 {
+        return false;
+    }
+
+    // Walk leading path segments `[::][path::]*workgroup_shared`
+    let mut k = expr_start;
+    if is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':') {
+        k += 2;
+    }
+    let mut found_ws = false;
+    while k < expr_end - 1 {
+        let Some(TokenTree::Ident(id)) = toks.get(k) else {
+            return false;
+        };
+        found_ws = id_eq(id, "workgroup_shared");
+        k += 1;
+        if k < expr_end - 1 {
+            if is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':') {
+                k += 2;
+                if found_ws && is_p(toks.get(k), '<') {
+                    break;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    if !found_ws {
+        return false;
+    }
+
+    // Extract `(elem_ty_name, len_ts)` from either turbofish `::<T, N>` or `: [T; N]`.
+    let mut elem_ty_name = SmallStr::<64>::new();
+    let mut len_ts_opt: Option<TokenStream> = None;
+
+    if k < expr_end - 1 && is_p(toks.get(k), '<') {
+        // Turbofish `<T, N>` ending at `>` right before `()`
+        let close_pos = expr_end - 2;
+        if !is_p(toks.get(close_pos), '>') || close_pos <= k + 1 {
+            return false;
+        }
+        let mut comma_pos: Option<usize> = None;
+        let mut m = k + 1;
+        while m < close_pos {
+            if is_p(toks.get(m), ',') {
+                comma_pos = Some(m);
+                break;
+            }
+            m += 1;
+        }
+        let Some(cpos) = comma_pos else {
+            return false;
+        };
+        let mut t = k + 1;
+        while t < cpos {
+            if let Some(TokenTree::Ident(tid)) = toks.get(t) {
+                elem_ty_name = SmallStr::new();
+                let _ = write!(elem_ty_name, "{tid}");
+            }
+            t += 1;
+        }
+        len_ts_opt = parse_array_len_u32_ts(toks, cpos + 1, close_pos, span);
+    } else if k == expr_end - 1 && ty_end == ty_start + 1 {
+        // Type annotation `: [T; N]`
+        let Some(TokenTree::Group(bg)) = toks.get(ty_start) else {
+            return false;
+        };
+        if bg.delimiter() != Delimiter::Bracket {
+            return false;
+        }
+        let inner = TokBuf::<64>::from_stream(bg.stream());
+        let mut semi_pos: Option<usize> = None;
+        let mut m = 0usize;
+        while m < inner.len {
+            if is_p(inner.get(m), ';') {
+                semi_pos = Some(m);
+                break;
+            }
+            m += 1;
+        }
+        let Some(spos) = semi_pos else {
+            return false;
+        };
+        let mut t = 0usize;
+        while t < spos {
+            if let Some(TokenTree::Ident(tid)) = inner.get(t) {
+                elem_ty_name = SmallStr::new();
+                let _ = write!(elem_ty_name, "{tid}");
+            }
+            t += 1;
+        }
+        len_ts_opt = parse_array_len_u32_ts(&inner, spos + 1, inner.len, span);
+    } else {
+        return false;
+    }
+
+    if elem_ty_name.as_str().is_empty() {
+        return false;
+    }
+    let Some(len_ts) = len_ts_opt else {
+        return false;
+    };
+
+    p_path(out, &["gpu", "emit", "IrStmt", "SharedArray"], span);
+    let mut b = TokenStream::new();
+    p_ident(&mut b, "name", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    p_str(&mut b, var_name, span);
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "elem_ty", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    b.extend(map_ir_ty(elem_ty_name.as_str(), span));
+    p_punct(&mut b, ',', Spacing::Alone, span);
+    p_ident(&mut b, "len", span);
+    p_punct(&mut b, ':', Spacing::Alone, span);
+    b.extend(len_ts);
+    p_group(out, Delimiter::Brace, b, span);
+    p_punct(out, ',', Spacing::Alone, span);
+    true
 }
 
 fn try_emit_raw_out_write<const N: usize>(
@@ -1541,7 +1772,7 @@ enum ExprKind {
 }
 
 struct ExprFrame {
-    toks: TokBuf<256>,
+    toks: TokBuf<512>,
     pos: usize,
     end: usize,
     expect_operand: bool,
@@ -1554,7 +1785,7 @@ struct ExprFrame {
 }
 
 impl ExprFrame {
-    fn new(toks: TokBuf<256>, pos: usize, end: usize, kind: ExprKind, span: Span) -> Self {
+    fn new(toks: TokBuf<512>, pos: usize, end: usize, kind: ExprKind, span: Span) -> Self {
         Self {
             toks,
             pos,
@@ -1642,7 +1873,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
         }
         i += 1;
     }
-    let root_buf = TokBuf::<256>::from_stream(sub);
+    let root_buf = TokBuf::<512>::from_stream(sub);
     let root_len = root_buf.len;
 
     let mut stack: [Option<ExprFrame>; 20] = [const { None }; 20];
@@ -1664,7 +1895,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
             match f.kind {
                 ExprKind::SelectCond { then_stream, else_stream, span } => {
                     let cond = last_val.unwrap_or_else(|| mk_lit_bool(false, span));
-                    let buf = TokBuf::<256>::from_stream(then_stream);
+                    let buf = TokBuf::<512>::from_stream(then_stream);
                     let blen = buf.len;
                     if let Some(slot) = stack.get_mut(top) {
                         *slot = Some(ExprFrame::new(
@@ -1679,7 +1910,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                 }
                 ExprKind::SelectThen { cond, else_stream, span } => {
                     let then_val = last_val.unwrap_or_else(|| mk_lit_f32(0.0, span));
-                    let buf = TokBuf::<256>::from_stream(else_stream);
+                    let buf = TokBuf::<512>::from_stream(else_stream);
                     let blen = buf.len;
                     if let Some(slot) = stack.get_mut(top) {
                         *slot = Some(ExprFrame::new(
@@ -1832,7 +2063,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                             }
                         }
                     }
-                    let cond_buf = TokBuf::<256>::from_stream(cond_stream);
+                    let cond_buf = TokBuf::<512>::from_stream(cond_stream);
                     let clen = cond_buf.len;
                     f.pos = cur;
                     next_frame = Some(ExprFrame::new(
@@ -1844,7 +2075,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     ));
                 } else if let Some(TokenTree::Group(g)) = f.toks.get(p) {
                     if g.delimiter() == Delimiter::Parenthesis {
-                        let buf = TokBuf::<256>::from_stream(g.stream());
+                        let buf = TokBuf::<512>::from_stream(g.stream());
                         let blen = buf.len;
                         f.pos = p + 1;
                         next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Paren, sp));
@@ -1884,7 +2115,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         f.pos = cur;
                     } else if let Some(TokenTree::Group(cg)) = f.toks.get(cur) {
                         if cg.delimiter() == Delimiter::Parenthesis {
-                            let buf = TokBuf::<256>::from_stream(cg.stream());
+                            let buf = TokBuf::<512>::from_stream(cg.stream());
                             let blen = buf.len;
                             f.pos = cur + 1;
                             next_frame = Some(ExprFrame::new(
@@ -1895,7 +2126,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                                 sp,
                             ));
                         } else if cg.delimiter() == Delimiter::Brace && name.as_str() == "unsafe" {
-                            let buf = TokBuf::<256>::from_stream(cg.stream());
+                            let buf = TokBuf::<512>::from_stream(cg.stream());
                             let blen = buf.len;
                             f.pos = cur + 1;
                             next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Paren, sp));
@@ -1904,7 +2135,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                             let mut ty_name = SmallStr::<64>::new();
                             ty_name.push_str(short);
                             let args_stream = extract_struct_lit_args(cg.stream(), sp);
-                            let buf = TokBuf::<256>::from_stream(args_stream);
+                            let buf = TokBuf::<512>::from_stream(args_stream);
                             let blen = buf.len;
                             f.pos = cur + 1;
                             next_frame = Some(ExprFrame::new(
@@ -1956,7 +2187,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         };
                         if let Some(ms) = mg_stream {
                             let obj = f.pop_val();
-                            let buf = TokBuf::<256>::from_stream(ms);
+                            let buf = TokBuf::<512>::from_stream(ms);
                             let blen = buf.len;
                             f.pos = p + 3;
                             next_frame = Some(ExprFrame::new(
@@ -1984,7 +2215,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     _ => None,
                 } {
                     let base = f.pop_val();
-                    let buf = TokBuf::<256>::from_stream(ig_stream);
+                    let buf = TokBuf::<512>::from_stream(ig_stream);
                     let blen = buf.len;
                     f.pos = p + 1;
                     next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Index { base, span: sp }, sp));
@@ -2043,7 +2274,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
     }
 }
 
-fn match_binop(toks: &TokBuf<256>, p: usize) -> Option<(&'static str, u8, usize)> {
+fn match_binop<const N: usize>(toks: &TokBuf<N>, p: usize) -> Option<(&'static str, u8, usize)> {
     let t0 = toks.get(p);
     let t1 = toks.get(p + 1);
     if is_jp(t0, '|') && is_p(t1, '|') {
@@ -2153,6 +2384,16 @@ fn finalize_call(
             p_punct(&mut list, ',', Spacing::Alone, span);
             list.extend(mk_lit_f32(1.0, span));
             mk_call("clamp", list, span)
+        }
+        "select" if argc == 3 => {
+            let cond = take(args, 0);
+            let then_val = take(args, 1);
+            let else_val = take(args, 2);
+            mk_select(cond, then_val, else_val, span)
+        }
+        "atan2" if argc == 2 => {
+            let list = join_args(args, argc, span);
+            mk_call("atan2", list, span)
         }
         "lerp" => {
             let list = join_args(args, argc, span);
@@ -2330,7 +2571,7 @@ fn finalize_method(
         "wrapping_add" if argc == 1 => mk_binary("Add", obj, take(args, 0), span),
         "wrapping_sub" if argc == 1 => mk_binary("Sub", obj, take(args, 0), span),
         "abs" | "floor" | "ceil" | "round" | "sqrt" | "length" => mk_call(method, obj, span),
-        "min" | "max" | "pow" | "dot" => {
+        "min" | "max" | "pow" | "dot" | "atan2" => {
             let mut list = obj;
             p_punct(&mut list, ',', Spacing::Alone, span);
             list.extend(take(args, 0));
@@ -2427,14 +2668,13 @@ fn mk_trace_expr(
 }
 
 fn repeat_arg(a0: TokenStream, count: usize, span: Span) -> TokenStream {
-    let mut s = SmallStr::<256>::new();
-    let _ = write!(s, "{a0}");
-    let mut out = a0;
+    // Re-stream through a temporary `Group` so arbitrarily complex `VecN::splat(...)`
+    // arguments are duplicated losslessly with exact spans and zero truncation.
+    let holder = Group::new(Delimiter::Parenthesis, a0);
+    let mut out = holder.stream();
     for _ in 1..count {
         p_punct(&mut out, ',', Spacing::Alone, span);
-        if let Ok(p) = s.as_str().parse::<TokenStream>() {
-            out.extend(p);
-        }
+        out.extend(holder.stream());
     }
     out
 }

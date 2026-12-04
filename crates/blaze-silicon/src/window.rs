@@ -63,6 +63,7 @@ impl WindowColorMode {
 /// `MTLCommandBuffer`, ensuring Metal's automatic hazard tracking inserts exact GPU memory and
 /// texture barriers between passes (e.g. RT primary/bounce -> SVGF denoise -> XDR output) with
 /// zero CPU round-trips.
+#[derive(Clone, Copy)]
 pub struct RtComputePass<'a> {
     pub kernel: &'a MetalKernel,
     pub buffers: &'a [(usize, &'a MetalBuffer)],
@@ -1164,5 +1165,160 @@ impl Drop for LiveMetalWindow {
             release(self.layer);
             release(self.window);
         }
+    }
+}
+
+impl MetalDevice {
+    /// Executes an ordered sequence of hardware-RT / compute passes completely **headless**
+    /// (zero `NSWindow`, zero `CAMetalLayer`, zero swapchain drawable) in a single Metal command
+    /// buffer, optionally rebuilding the hardware TLAS first, and waits for GPU completion.
+    ///
+    /// Returns GPU execution time in nanoseconds. Any pass with `bind_drawable_slot.is_some()` is
+    /// rejected with [`SiliconError::InvalidArgument`] (use `write_textures` or `buffers` instead).
+    #[cfg(target_os = "macos")]
+    pub fn dispatch_rt_passes_headless(
+        &self,
+        passes: &[RtComputePass<'_>],
+        blases: &[&MetalAccelStruct],
+        tlas_rebuild: Option<(&MetalAccelStruct, &MetalBuffer, usize, &MetalBuffer)>,
+    ) -> Result<u64, SiliconError> {
+        if passes.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "dispatch_rt_passes_headless requires at least one compute pass",
+            )));
+        }
+        for pass in passes {
+            if pass.bind_drawable_slot.is_some() {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "dispatch_rt_passes_headless does not support bind_drawable_slot",
+                )));
+            }
+        }
+
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Creating ONE command buffer on `self.raw_queue()` for TLAS + all headless passes.
+        let cmd_buf: Id = unsafe { msg0(self.raw_queue(), sel(c"commandBuffer")) };
+        if cmd_buf.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "commandBuffer returned nil during dispatch_rt_passes_headless",
+            )));
+        }
+
+        if let Some((tlas, instance_buf, instance_count, scratch_buf)) = tlas_rebuild {
+            self.encode_tlas_rebuild_on_cmd_buf(
+                cmd_buf,
+                tlas,
+                blases,
+                instance_buf,
+                instance_count,
+                scratch_buf,
+            )?;
+        }
+
+        for pass in passes {
+            // SAFETY: Creating compute command encoder on live `cmd_buf`.
+            let enc: Id = unsafe { msg0(cmd_buf, sel(c"computeCommandEncoder")) };
+            if enc.is_null() {
+                return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                    "computeCommandEncoder returned nil during dispatch_rt_passes_headless",
+                )));
+            }
+            let tg_size = MtlSize {
+                width: pass.threadgroups[0].max(1),
+                height: pass.threadgroups[1].max(1),
+                depth: pass.threadgroups[2].max(1),
+            };
+            let tpg_size = MtlSize {
+                width: pass.threads_per_tg[0].max(1),
+                height: pass.threads_per_tg[1].max(1),
+                depth: pass.threads_per_tg[2].max(1),
+            };
+            // SAFETY: Binding compiled pipeline state, buffers, read/write textures, optional TLAS
+            // + BLAS residency, and dispatching compute threadgroups on `enc`.
+            unsafe {
+                msg1::<Id, ()>(enc, sel(c"setComputePipelineState:"), pass.kernel.raw_pipeline());
+                for &(buf_slot, buf) in pass.buffers {
+                    msg3::<Id, usize, usize, ()>(
+                        enc,
+                        sel(c"setBuffer:offset:atIndex:"),
+                        buf.raw_buffer(),
+                        0,
+                        buf_slot,
+                    );
+                }
+                for &(tex_slot, tex) in pass.read_textures {
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"setTexture:atIndex:"),
+                        tex.raw_texture(),
+                        tex_slot,
+                    );
+                }
+                for &(tex_slot, tex) in pass.write_textures {
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"setTexture:atIndex:"),
+                        tex.raw_texture(),
+                        tex_slot,
+                    );
+                }
+                if let Some((tlas_slot, tlas)) = pass.tlas {
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"setAccelerationStructure:atBufferIndex:"),
+                        tlas.raw_accel(),
+                        tlas_slot,
+                    );
+                    for blas in blases {
+                        msg2::<Id, usize, ()>(
+                            enc,
+                            sel(c"useResource:usage:"),
+                            blas.raw_accel(),
+                            MTL_RESOURCE_USAGE_READ,
+                        );
+                    }
+                    msg2::<Id, usize, ()>(
+                        enc,
+                        sel(c"useResource:usage:"),
+                        tlas.raw_accel(),
+                        MTL_RESOURCE_USAGE_READ,
+                    );
+                }
+                msg2::<MtlSize, MtlSize, ()>(
+                    enc,
+                    sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+                    tg_size,
+                    tpg_size,
+                );
+                msg0::<()>(enc, sel(c"endEncoding"));
+            }
+        }
+
+        // SAFETY: Commit and wait synchronously on `cmd_buf`, then query hardware GPU timestamps.
+        let gpu_ns = unsafe {
+            msg0::<()>(cmd_buf, sel(c"commit"));
+            msg0::<()>(cmd_buf, sel(c"waitUntilCompleted"));
+            let start_s: f64 = msg0(cmd_buf, sel(c"GPUStartTime"));
+            let end_s: f64 = msg0(cmd_buf, sel(c"GPUEndTime"));
+            if end_s > start_s && start_s > 0.0 {
+                ((end_s - start_s) * 1e9) as u64
+            } else {
+                0
+            }
+        };
+        Ok(gpu_ns)
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn dispatch_rt_passes_headless(
+        &self,
+        _passes: &[RtComputePass<'_>],
+        _blases: &[&MetalAccelStruct],
+        _tlas_rebuild: Option<(&MetalAccelStruct, &MetalBuffer, usize, &MetalBuffer)>,
+    ) -> Result<u64, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "headless Metal RT dispatch requires macOS",
+        )))
     }
 }

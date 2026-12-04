@@ -18,7 +18,10 @@ use crate::{
     bounds::{BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot},
     error::{EmitError, push_hex_u32, push_i64, push_indent, push_u32, push_u64},
     gpu_fuel::LoopFuelPlan,
-    safe_kernel::{UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel},
+    safe_kernel::{
+        SharedBufferSpec, SharedElemTy, UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel,
+        resolve_safe_shared_buffers,
+    },
     structurize::{JumpKind, Stmt, StmtId, StructuredCfg, structurize},
 };
 
@@ -37,6 +40,10 @@ pub struct WgslOpts<'a> {
     /// Bitmask of entry parameter indices whose `Ty::TEX2D` handles emit as writable storage
     /// textures (`texture_storage_2d<rgba16float, write>`) rather than sampled `texture_2d<f32>`.
     pub writable_texture_mask: u64,
+    /// Optional workgroup-shared memory buffers emitted as `var<workgroup> <name>: array<T, N>;`
+    /// at module scope (defaults to `&[]`; when empty on [`emit_wgsl`], inherits any buffers
+    /// verified on [`VerifiedSafeGpuKernel`]).
+    pub shared_buffers: &'a [SharedBufferSpec],
 }
 
 impl<'a> WgslOpts<'a> {
@@ -46,7 +53,14 @@ impl<'a> WgslOpts<'a> {
             workgroup_size: [64, 1, 1],
             has_raytracing: false,
             writable_texture_mask: 0,
+            shared_buffers: &[],
         }
+    }
+
+    /// Declares workgroup-shared memory buffers emitted at module scope (`var<workgroup>`).
+    pub const fn with_shared_buffers(mut self, shared_buffers: &'a [SharedBufferSpec]) -> Self {
+        self.shared_buffers = shared_buffers;
+        self
     }
 
     pub const fn with_workgroup_size(mut self, x: u32, y: u32, z: u32) -> Self {
@@ -102,12 +116,14 @@ pub fn emit_wgsl<'id, A: Allocator>(
     opts: WgslOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, EmitError> {
+    let shared_buffers = resolve_safe_shared_buffers(kernel, opts.shared_buffers)?;
     emit_wgsl_inner(
         kernel.view(),
         kernel.conv(),
         kernel.structured(),
         Some(kernel.bounds()),
         Some(kernel.fuel()),
+        shared_buffers,
         opts,
         alloc,
     )
@@ -138,7 +154,7 @@ pub fn emit_wgsl_unchecked_opt_out<'id, A: Allocator>(
         return Err(EmitError::UnsupportedConv(conv));
     }
     let structured = LinearGuard::new(structurize(func, alloc)?, |s: StructuredCfg<'id>| s.free(alloc));
-    emit_wgsl_inner(view, conv, &structured, None, None, opts, alloc)
+    emit_wgsl_inner(view, conv, &structured, None, None, opts.shared_buffers, opts, alloc)
 }
 
 fn emit_wgsl_inner<'id, 'c, A: Allocator>(
@@ -147,6 +163,7 @@ fn emit_wgsl_inner<'id, 'c, A: Allocator>(
     structured: &StructuredCfg<'c>,
     bounds: Option<&BoundsPlan<'c>>,
     fuel: Option<&LoopFuelPlan<'c>>,
+    shared_buffers: &[SharedBufferSpec],
     opts: WgslOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, EmitError> {
@@ -154,7 +171,7 @@ fn emit_wgsl_inner<'id, 'c, A: Allocator>(
 
     let mut used_builtins = [false; 9];
     let mut uses_subgroups = false;
-    let mut uses_f16 = false;
+    let mut uses_f16 = shared_buffers.iter().any(|s| s.elem_ty == SharedElemTy::F16);
     for i in 0..view.len() {
         let ty = Ty(view.tys[i]);
         if ty.elem() == Scalar::F16 {
@@ -281,6 +298,15 @@ fn emit_wgsl_inner<'id, 'c, A: Allocator>(
                 push_u32(ctx.out, alloc, words);
                 ctx.out.push_str(alloc, ">;\n");
             }
+        }
+        for spec in shared_buffers {
+            ctx.out.push_str(alloc, "var<workgroup> ");
+            ctx.out.push_str(alloc, spec.name);
+            ctx.out.push_str(alloc, ": array<");
+            ctx.out.push_str(alloc, spec.elem_ty.wgsl_name());
+            ctx.out.push_str(alloc, ", ");
+            push_u32(ctx.out, alloc, spec.len);
+            ctx.out.push_str(alloc, ">;\n");
         }
         ctx.out.push(alloc, '\n');
 
@@ -680,18 +706,32 @@ impl<'a, 'v, 'id, 'c> WgslCtx<'a, 'v, 'id, 'c> {
                 if arm_list.is_empty() {
                     self.emit_stmt(default_body, indent, alloc)?;
                 } else {
-                    for (i, arm) in arm_list.iter().enumerate() {
-                        push_indent(self.out, alloc, indent);
-                        self.out.push_str(alloc, if i == 0 { "if (v" } else { "} else if (v" });
-                        push_u32(self.out, alloc, scrutinee.0);
-                        self.out.push_str(alloc, " == ");
-                        push_u64(self.out, alloc, arm.value as u64);
-                        self.out.push_str(alloc, "i) {\n");
-                        self.emit_stmt(arm.body, indent + 1, alloc)?;
-                    }
                     push_indent(self.out, alloc, indent);
-                    self.out.push_str(alloc, "} else {\n");
-                    self.emit_stmt(default_body, indent + 1, alloc)?;
+                    self.out.push_str(alloc, "switch (u32(v");
+                    push_u32(self.out, alloc, scrutinee.0);
+                    self.out.push_str(alloc, ")) {\n");
+                    for arm in arm_list {
+                        push_indent(self.out, alloc, indent + 1);
+                        self.out.push_str(alloc, "case ");
+                        push_u32(self.out, alloc, arm.value as u32);
+                        self.out.push_str(alloc, "u: {\n");
+                        self.emit_stmt(arm.body, indent + 2, alloc)?;
+                        if !self.cfg.stmt_ends_with_terminator(arm.body) {
+                            push_indent(self.out, alloc, indent + 2);
+                            self.out.push_str(alloc, "break;\n");
+                        }
+                        push_indent(self.out, alloc, indent + 1);
+                        self.out.push_str(alloc, "}\n");
+                    }
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "default: {\n");
+                    self.emit_stmt(default_body, indent + 2, alloc)?;
+                    if !self.cfg.stmt_ends_with_terminator(default_body) {
+                        push_indent(self.out, alloc, indent + 2);
+                        self.out.push_str(alloc, "break;\n");
+                    }
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "}\n");
                     push_indent(self.out, alloc, indent);
                     self.out.push_str(alloc, "}\n");
                 }

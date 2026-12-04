@@ -16,8 +16,8 @@ use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 
 use crate::rank::{ClusterKind, CorpusStats, EntryKind, MatchTags, RankedHit, SearchOutcome};
 use crate::tokenize::{
-    TokenIter, eq_ignore_ascii_case, file_extension, split_path, starts_with_ignore_ascii_case,
-    to_ascii_lowercase_in,
+    TokenIter, eq_ignore_ascii_case, file_extension, find_token_sequence_span_from, split_path,
+    starts_with_ignore_ascii_case, to_ascii_lowercase_in,
 };
 
 /// Gruvbox-inspired `rg`-style ANSI truecolor palette (used ONLY in `Pretty` mode when color is enabled).
@@ -374,7 +374,21 @@ pub fn collect_highlight_spans<'a>(
                 i += 1;
             }
         }
-        // 2. Identifier-token stem prefix matches (e.g. `insta` token in `insta-story` matching `instagram`).
+        // 2. Cross-style identifier-sequence / phrase matches (e.g. `"this is cool"` or `ThisIsCool`
+        //    highlighting `this_is_cool`, `THIS_IS_COOL`, `this-is-cool`, `ThisIsCool`).
+        if !case_sensitive && spans.len() < MAX_SPANS {
+            let mut pos = 0usize;
+            while spans.len() < MAX_SPANS {
+                let Some(sp) = find_token_sequence_span_from(hay, pos, tb) else {
+                    break;
+                };
+                if text.is_char_boundary(sp.start) && text.is_char_boundary(sp.end) {
+                    let _ = spans.try_push((sp.start, sp.end));
+                }
+                pos = sp.end.max(pos + 1);
+            }
+        }
+        // 3. Identifier-token stem prefix matches (e.g. `insta` token in `insta-story` matching `instagram`).
         if tlen >= 5 && spans.len() < MAX_SPANS {
             for tok in TokenIter::new(hay) {
                 if spans.len() >= MAX_SPANS {

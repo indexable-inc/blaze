@@ -41,8 +41,8 @@ pub use frontend::{
     parse_and_lower_compute, problem_spec_for_graph, synthesize_graph_schedule,
 };
 pub use ir::{
-    CirError, ComputeGraph, ComputeNode, ComputeOp, DeviceCap, ElemOp, IndexSpace, MonoidOp,
-    NodeId, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
+    BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, DeviceCap, ElemOp, IndexSpace,
+    MonoidOp, NodeId, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
 };
 pub use lower_ane::{
     ANE_IOSURFACE_ROW_ALIGN, AneEmitError, IoSurfaceSpec, NpuIneligibleReason, NpuProof,

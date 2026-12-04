@@ -33,7 +33,7 @@ use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 use crate::{
     gpu_fuel::{LoopFuelPlan, const_i128},
     plant::SafetyPlant,
-    safe_kernel::{GpuSafetyError, GpuSafetyPolicy},
+    safe_kernel::{GpuSafetyError, GpuSafetyPolicy, SharedBufferSpec},
     structurize::RangeU32,
 };
 
@@ -99,6 +99,9 @@ pub struct BoundsPlan<'id> {
     pub clamped_static: u32,
     /// Count of memory accesses clamped against a runtime buffer length.
     pub clamped_dynamic: u32,
+    /// Total verified workgroup-shared SRAM bytes across LIR `WorkgroupShared` slots and
+    /// declared [`SharedBufferSpec`] arrays.
+    pub shared_memory_bytes: u32,
 }
 
 impl<'id> BoundsPlan<'id> {
@@ -218,6 +221,80 @@ fn is_pod_gpu_ty_depth(view: View<'_>, ty: Ty, depth: u32) -> Result<u32, NonPod
     }
 }
 
+fn is_valid_gpu_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Verifies all declared [`SharedBufferSpec`] entries and LIR `SlotKind::WorkgroupShared` slots
+/// against `max_shared_bytes` (default `32_768` bytes for Apple Silicon / WGSL threadgroup SRAM).
+///
+/// Enforces:
+/// - Every `SharedBufferSpec` has a valid non-empty GPU identifier and no duplicate names.
+/// - Every `SharedBufferSpec` has `len > 0` with non-overflowing byte size.
+/// - Total shared SRAM bytes across all LIR workgroup-shared slots and declared buffers is
+///   `<= max_shared_bytes`, else returns [`GpuSafetyError::SharedMemoryBudgetExceeded`].
+pub fn verify_shared_buffers(
+    view: View<'_>,
+    shared_buffers: &[SharedBufferSpec],
+    max_shared_bytes: u32,
+) -> Result<u32, GpuSafetyError> {
+    let mut total_bytes: u64 = 0;
+
+    for slot in view.slots {
+        if SlotKind::from_byte(slot.kind) == Some(SlotKind::WorkgroupShared) {
+            total_bytes = total_bytes.saturating_add(u64::from(slot.size.max(1)));
+        }
+    }
+
+    for (i, spec) in shared_buffers.iter().enumerate() {
+        if !is_valid_gpu_ident(spec.name) {
+            return Err(GpuSafetyError::InvalidPolicy {
+                what: "shared buffer name must be a non-empty valid GPU identifier",
+            });
+        }
+        if spec.len == 0 {
+            return Err(GpuSafetyError::InvalidPolicy {
+                what: "shared buffer len must be > 0",
+            });
+        }
+        for prev in &shared_buffers[..i] {
+            if prev.name == spec.name {
+                return Err(GpuSafetyError::InvalidPolicy {
+                    what: "duplicate shared buffer name",
+                });
+            }
+        }
+        let buf_bytes = u64::from(spec.len).saturating_mul(u64::from(spec.elem_ty.byte_size()));
+        total_bytes = total_bytes.saturating_add(buf_bytes);
+    }
+
+    if total_bytes > u64::from(max_shared_bytes) {
+        if total_bytes > u64::from(u32::MAX) && max_shared_bytes == u32::MAX {
+            return Err(GpuSafetyError::InvalidPolicy {
+                what: "shared memory total bytes overflow u32",
+            });
+        }
+        let required = if total_bytes > u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            total_bytes as u32
+        };
+        return Err(GpuSafetyError::SharedMemoryBudgetExceeded {
+            required,
+            max: max_shared_bytes,
+        });
+    }
+
+    Ok(total_bytes as u32)
+}
+
 /// Runs `Pod`, raw-pointer rejection, and static/dynamic buffer-bounds analysis on `view`.
 pub fn analyze_gpu_bounds<'id, A: Allocator>(
     view: View<'_>,
@@ -257,8 +334,13 @@ pub fn analyze_gpu_bounds_planted<'id, A: Allocator, P: Planted<SafetyPlant>>(
             proven_in_bounds: 0,
             clamped_static: 0,
             clamped_dynamic: 0,
+            shared_memory_bytes: 0,
         });
     }
+
+    // 0. Verify workgroup-shared SRAM declarations & LIR shared slots fit within budget.
+    let shared_memory_bytes =
+        verify_shared_buffers(view, policy.shared_buffers, policy.max_shared_bytes)?;
 
     // 1. Validate entry parameters: reject generic/untyped raw pointers (`AddrSpace::Generic`),
     //    while allowing concrete GPU buffer spaces (`Global`, `Shared`, `Constant`, `Param`)
@@ -532,6 +614,7 @@ pub fn analyze_gpu_bounds_planted<'id, A: Allocator, P: Planted<SafetyPlant>>(
         proven_in_bounds,
         clamped_static,
         clamped_dynamic,
+        shared_memory_bytes,
     })
 }
 
