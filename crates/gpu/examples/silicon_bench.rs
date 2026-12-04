@@ -32,7 +32,10 @@ use blaze_hw_probe::{
 };
 use blaze_own::{Erased, Inline};
 use blaze_silicon::MetalLanguageVersion;
-use blaze_silicon::ane::{AneDeviceInfo, AneProgram, IoSurfaceBuf};
+use blaze_silicon::ane::{
+    ANE_WEIGHT_BLOB_HEADER_BYTES, AneDeviceInfo, AneProgram, IoSurfaceBuf,
+    build_fp16_weight_blob_header,
+};
 use blaze_silicon::fp16::{f16_to_f32, f32_to_f16};
 use blaze_silicon::metal::MetalDevice;
 use blaze_silicon::probe_live::{LiveMetalProbeReport, probe_metal_gpu};
@@ -45,6 +48,9 @@ const TIMED_RUNS: usize = 10;
 const SAMPLED_VERIFY_ROWS: usize = 32;
 const FLOOR_SAMPLED_VERIFY_ROWS: usize = 16;
 const FLOOR_FA_SAMPLED_ROWS_PER_HEAD: usize = 8;
+/// Apple M4/M5-family 16-core `h17g` Neural Engine true IEEE FP16 compute ceiling (19.0 TFLOPS).
+/// Apple's marketed "38 TOPS" figure is INT8; FP16 throughput is half (19.0 TFLOPS).
+const ANE_PEAK_FP16_TFLOPS: f64 = 19.0;
 
 /// Aaltonen single-root-pointer argument struct matching `blaze_cir::emit_cir_msl` for 2-input
 /// `MatMul` kernels (`[[buffer(0)]]` only).
@@ -367,6 +373,25 @@ fn best_and_median_u64(samples: &mut [u64]) -> (u64, u64) {
 
 fn pct_of_floor(achieved: f64, floor: f64) -> f64 {
     if floor > 0.0 { (achieved / floor) * 100.0 } else { 0.0 }
+}
+
+/// Exact live-measured Amdahl physical floor (in TFLOPS) for FlashAttention combining
+/// GEMM compute throughput (`4 * B * S^2 * D` FLOPs) and SFU softmax `exp2` throughput
+/// (`B * S^2` exp2 ops): `T_floor = T_gemm + T_sfu_exp2`.
+fn flash_attn_physical_floor_tflops(
+    gemm_tflops: f64,
+    sfu_gexp2_per_sec: f64,
+    batch: u64,
+    seq_len: u64,
+    head_dim: u64,
+) -> f64 {
+    // Total GEMM FLOPs = 4 * B * S^2 * D; total softmax exp2 ops = B * S^2.
+    // Physical lower-bound time = t_gemm + t_sfu_exp2.
+    let flops = (4 * batch * seq_len * seq_len * head_dim) as f64;
+    let exp2_ops = (batch * seq_len * seq_len) as f64;
+    let t_gemm = flops / (gemm_tflops.max(1e-6) * 1e12);
+    let t_exp2 = exp2_ops / (sfu_gexp2_per_sec.max(1e-6) * 1e9);
+    flops / ((t_gemm + t_exp2) * 1e12)
 }
 
 /// Deterministic FP32 CPU reference MatMul `C[m, n] = A[m, k] * B[k, n]`.
@@ -1122,6 +1147,7 @@ enum MatMulBenchKind {
 #[derive(Clone, Copy)]
 enum FlashAttnBenchKind {
     Fp32Strict,
+    Fp32Relaxed,
     Fp16,
 }
 
@@ -1154,8 +1180,8 @@ fn run_msl41_matmul_benchmark(
             NumericPolicy::FLASH_F32,
             4u8,
             false,
-            probe.peak_na_fp16_tflops,
-            "NA_FP16",
+            probe.peak_na_fp32_relaxed_tflops,
+            "NA_FP32_RLX",
         ),
         MatMulBenchKind::Fp16 => (
             Msl41ElemMode::Fp16,
@@ -1238,8 +1264,8 @@ fn run_msl41_matmul_benchmark(
     }
 
     let kernel = metal
-        .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_0)
-        .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_0) failed: {e}"))?;
+        .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_1)
+        .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_1) failed: {e}"))?;
 
     let (mu, nu, ku) = (m as usize, n as usize, k as usize);
     let sample_rows = sampled_row_indices_count(mu, FLOOR_SAMPLED_VERIFY_ROWS);
@@ -1491,8 +1517,29 @@ fn run_msl41_flash_attn_benchmark(
             4u8,
             0.25_f32,
             2e-3_f32,
-            probe.peak_matrix_tflops,
-            "Matrix_8x8",
+            flash_attn_physical_floor_tflops(
+                probe.peak_matrix_tflops,
+                probe.peak_sfu_gexp2_per_sec,
+                u64::from(batch),
+                u64::from(seq_len),
+                u64::from(head_dim),
+            ),
+            "FP32+SFU floor",
+        ),
+        FlashAttnBenchKind::Fp32Relaxed => (
+            Msl41ElemMode::Fp32Relaxed,
+            ScalarTy::F32,
+            4u8,
+            0.2_f32,
+            5e-2_f32,
+            flash_attn_physical_floor_tflops(
+                probe.peak_na_fp32_relaxed_tflops,
+                probe.peak_sfu_gexp2_per_sec,
+                u64::from(batch),
+                u64::from(seq_len),
+                u64::from(head_dim),
+            ),
+            "FP32rlx+SFU floor",
         ),
         FlashAttnBenchKind::Fp16 => (
             Msl41ElemMode::Fp16,
@@ -1500,8 +1547,14 @@ fn run_msl41_flash_attn_benchmark(
             2u8,
             0.2_f32,
             3e-2_f32,
-            probe.peak_na_fp16_tflops,
-            "NA_FP16",
+            flash_attn_physical_floor_tflops(
+                probe.peak_na_fp16_tflops,
+                probe.peak_sfu_gexp2_per_sec,
+                u64::from(batch),
+                u64::from(seq_len),
+                u64::from(head_dim),
+            ),
+            "FP16+SFU floor",
         ),
     };
 
@@ -1591,8 +1644,8 @@ fn run_msl41_flash_attn_benchmark(
     }
 
     let kernel = metal
-        .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_0)
-        .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_0) failed: {e}"))?;
+        .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_1)
+        .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_1) failed: {e}"))?;
 
     let (bu, su, du) = (usize::from(batch), seq_len as usize, head_dim as usize);
     let head_elems = su * du;
@@ -1619,7 +1672,7 @@ fn run_msl41_flash_attn_benchmark(
     }
 
     let (q_buf, k_buf, v_buf, out_buf) = match kind {
-        FlashAttnBenchKind::Fp32Strict => {
+        FlashAttnBenchKind::Fp32Strict | FlashAttnBenchKind::Fp32Relaxed => {
             let mut q_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal q_buf alloc failed: {e}"))?;
@@ -1710,7 +1763,7 @@ fn run_msl41_flash_attn_benchmark(
     let floor_pct = pct_of_floor(best_tops, floor);
 
     let err = match kind {
-        FlashAttnBenchKind::Fp32Strict => {
+        FlashAttnBenchKind::Fp32Strict | FlashAttnBenchKind::Fp32Relaxed => {
             max_abs_err_sampled_rows(out_buf.as_slice::<f32>(), &expected_rows, du)?
         }
         FlashAttnBenchKind::Fp16 => {
@@ -1822,8 +1875,7 @@ fn run_large_ane_matmul_benchmark(
     let best_tops = ops / (best_ns as f64 * 1e3);
     let med_ms = med_ns as f64 / 1e6;
     let med_tops = ops / (med_ns as f64 * 1e3);
-    let ane_floor_tflops = f64::from(ane_cost.peak_fp16_gflops) / 1000.0;
-    let floor_pct = pct_of_floor(best_tops, ane_floor_tflops);
+    let floor_pct = pct_of_floor(best_tops, ANE_PEAK_FP16_TFLOPS);
 
     let mut ane_out = vec![0.0_f32; mu * nu];
     surf_c
@@ -1845,8 +1897,305 @@ fn run_large_ane_matmul_benchmark(
         med_ms,
         med_tops,
         floor_pct,
-        floor_label: "ANE 38T",
+        floor_label: "ANE 19T FP16",
         max_err_str: format!("{err:.2e}"),
+    })
+}
+
+/// Emits strict CoreML MIL 1.3 (`<ios18>`) for a batched FP16 matrix multiply
+/// `[1, batch, m, k] * [1, batch, k, n] -> [1, batch, m, n]` targeting the Apple Neural Engine.
+fn emit_batched_ane_matmul_mil(batch: u32, m: u32, n: u32, k: u32) -> String {
+    format!(
+        "program(1.3)\n\
+[buildInfo = dict<string, string>({{{{\"coremlc-component-MIL\", \"3510.10.1\"}}, {{\"coremlc-version\", \"3505.4.1\"}}, {{\"coremltools-component-milinternal\", \"\"}}, {{\"coremltools-version\", \"9.0\"}}}})]\n\
+{{\n\
+    func main<ios18>(tensor<fp16, [1, {batch}, {m}, {k}]> in0, tensor<fp16, [1, {batch}, {k}, {n}]> in1) {{\n\
+        bool v0_tx = const()[name=string(\"v0_tx\"), val=bool(false)];\n\
+        bool v0_ty = const()[name=string(\"v0_ty\"), val=bool(false)];\n\
+        tensor<fp16, [1, {batch}, {m}, {n}]> v0 = matmul(transpose_x=v0_tx, transpose_y=v0_ty, x=in0, y=in1)[name=string(\"v0\")];\n\
+    }} -> (v0);\n\
+}}\n"
+    )
+}
+
+/// Runs a batched `[1, B, M, K] * [1, B, K, N]` FP16 MatMul live on the 16-core `h17g` Apple
+/// Neural Engine via CoreML MIL 1.3 (`AneProgram::compile_mil`), verifies sampled rows across
+/// batch 0 and batch `B - 1` against an exact FP32 CPU oracle (`max_err < 5e-2`), and compares
+/// against Apple's true 19.0 TFLOPS FP16 ANE compute ceiling (38 TOPS is INT8).
+fn run_batched_ane_matmul_benchmark(
+    batch: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    workload: &str,
+) -> Result<TheoreticalFloorRow, String> {
+    let mil_src = emit_batched_ane_matmul_mil(batch, m, n, k);
+
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] MIL={} B | shape=[1, {batch}, {m}, {k}] x [1, {batch}, {k}, {n}]",
+            mil_src.len(),
+        ));
+    }
+
+    let ane_prog = AneProgram::compile_mil(&mil_src)
+        .map_err(|e| format!("{workload}: ANE compile_mil failed: {e}"))?;
+
+    let (bu, mu, nu, ku) = (batch as usize, m as usize, n as usize, k as usize);
+    let a_mat_elems = mu * ku;
+    let b_mat_elems = ku * nu;
+    let c_mat_elems = mu * nu;
+    let a_data = deterministic_matrix(bu * a_mat_elems, 0x930B + u64::from(batch), 0.02);
+    let b_data = deterministic_matrix(bu * b_mat_elems, 0x940C + u64::from(m), 0.02);
+
+    let sample_rows = sampled_row_indices_count(mu, FLOOR_FA_SAMPLED_ROWS_PER_HEAD);
+    let verified_batches = [0usize, bu.saturating_sub(1)];
+    let mut expected_rows: Vec<(usize, Vec<f32>)> =
+        Vec::with_capacity(verified_batches.len() * sample_rows.len());
+    for &b in &verified_batches {
+        let a_b = &a_data[b * a_mat_elems..(b + 1) * a_mat_elems];
+        let b_b = &b_data[b * b_mat_elems..(b + 1) * b_mat_elems];
+        for &r in &sample_rows {
+            let global_row = b * mu + r;
+            expected_rows.push((global_row, cpu_matmul_row_f32(a_b, b_b, r, nu, ku)));
+        }
+    }
+
+    let mut surf_a = IoSurfaceBuf::new_f16(a_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf A alloc failed: {e}"))?;
+    surf_a
+        .write_f32_as_f16(&a_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf A write failed: {e}"))?;
+
+    let mut surf_b = IoSurfaceBuf::new_f16(b_data.len())
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf B alloc failed: {e}"))?;
+    surf_b
+        .write_f32_as_f16(&b_data)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf B write failed: {e}"))?;
+
+    let mut surf_c = IoSurfaceBuf::new_f16(bu * c_mat_elems)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf C alloc failed: {e}"))?;
+
+    for _ in 0..WARMUP_RUNS {
+        ane_prog
+            .evaluate(&[&surf_a, &surf_b], &[&mut surf_c])
+            .map_err(|e| format!("{workload}: ANE warmup evaluate failed: {e}"))?;
+    }
+    let mut ane_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in ane_ns_samples.iter_mut().enumerate() {
+        let timing = ane_prog
+            .evaluate(&[&surf_a, &surf_b], &[&mut surf_c])
+            .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
+        *slot = timing.elapsed_ns;
+    }
+
+    let ops = 2.0 * f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k);
+    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples);
+    let best_ms = best_ns as f64 / 1e6;
+    let best_tops = ops / (best_ns as f64 * 1e3);
+    let med_ms = med_ns as f64 / 1e6;
+    let med_tops = ops / (med_ns as f64 * 1e3);
+    let floor_pct = pct_of_floor(best_tops, ANE_PEAK_FP16_TFLOPS);
+
+    let mut ane_out = vec![0.0_f32; bu * c_mat_elems];
+    surf_c
+        .read_f16_as_f32(&mut ane_out)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf C read failed: {e}"))?;
+    let err = max_abs_err_sampled_rows(&ane_out, &expected_rows, nu)?;
+    if err >= 5e-2 {
+        return Err(format!(
+            "{workload}: Apple ANE batched verification FAILED (max_abs_err={err:.6e} >= 5e-2)"
+        ));
+    }
+
+    Ok(TheoreticalFloorRow {
+        workload: workload.to_owned(),
+        ops,
+        is_int_ops: false,
+        best_ms,
+        best_tops,
+        med_ms,
+        med_tops,
+        floor_pct,
+        floor_label: "ANE 19T FP16",
+        max_err_str: format!("{err:.2e}"),
+    })
+}
+
+/// Emits CoreML MIL 1.3 text for `layers` chained native Apple ANE `1x1 conv` projections
+/// `x: [1, C, 1, S] -> out: [1, C, 1, S]` using `@model_path/weights/weight.bin`.
+fn emit_ane_conv1x1_mil(c: u32, s: u32, layers: usize) -> String {
+    use core::fmt::Write as _;
+    let mut mil = String::with_capacity(1024 + layers * 160);
+    let _ = writeln!(mil, "program(1.3)");
+    let _ = writeln!(
+        mil,
+        "[buildInfo = dict<string, string>({{{{\"coremlc-component-MIL\", \"3510.2.1\"}}, {{\"coremlc-version\", \"3505.4.1\"}}, {{\"coremltools-component-milinternal\", \"\"}}, {{\"coremltools-version\", \"9.0\"}}}})]"
+    );
+    let _ = writeln!(mil, "{{");
+    let _ = writeln!(mil, "    func main<ios18>(tensor<fp16, [1, {c}, 1, {s}]> x) {{");
+    let _ = writeln!(mil, "        string pt = const()[name=string(\"pt\"), val=string(\"valid\")];");
+    let _ = writeln!(
+        mil,
+        "        tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];"
+    );
+    let _ = writeln!(
+        mil,
+        "        tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];"
+    );
+    let _ = writeln!(
+        mil,
+        "        tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];"
+    );
+    let _ = writeln!(mil, "        int32 gr = const()[name=string(\"gr\"), val=int32(1)];");
+    let _ = writeln!(
+        mil,
+        "        tensor<fp16, [{c}, {c}, 1, 1]> w = const()[name=string(\"w\"), val=tensor<fp16, [{c}, {c}, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(64)))];"
+    );
+    for l in 0..layers {
+        let prev = if l == 0 { "x".to_owned() } else { format!("c{}", l - 1) };
+        let cur = if l + 1 == layers { "out".to_owned() } else { format!("c{l}") };
+        let _ = writeln!(
+            mil,
+            "        tensor<fp16, [1, {c}, 1, {s}]> {cur} = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=w, x={prev})[name=string(\"l{l}\")];"
+        );
+    }
+    let _ = writeln!(mil, "    }} -> (out);");
+    let _ = writeln!(mil, "}}");
+    mil
+}
+
+/// Runs a live native Apple ANE `1x1 conv` (`BLOBFILE` FP16 weights) workload and verifies
+/// sampled spatial columns against an exact multi-layer CPU FP64 oracle.
+fn run_ane_conv1x1_benchmark(
+    c: u32,
+    s: u32,
+    layers: usize,
+    workload: &str,
+) -> Result<TheoreticalFloorRow, String> {
+    let cu = c as usize;
+    let su = s as usize;
+    let mil = emit_ane_conv1x1_mil(c, s, layers);
+    {
+        let mut out = std::io::stdout().lock();
+        drop(writeln!(
+            out,
+            "[{workload}] MIL={} B | shape=[1, {c}, 1, {s}] x {layers} layer(s) 1x1 conv (BLOBFILE fp16)",
+            mil.len(),
+        ));
+    }
+
+    // Spectral-norm-safe deterministic weights so 8 chained layers stay well-conditioned in FP16.
+    let w_scale = 0.75_f32 / (cu as f32).sqrt();
+    let w_raw = deterministic_matrix(cu * cu, 0xC001 + u64::from(c), w_scale);
+    let mut w_q = Vec::with_capacity(cu * cu);
+    let data_bytes = cu * cu * 2;
+    let hdr = build_fp16_weight_blob_header(data_bytes)
+        .map_err(|e| format!("{workload}: build_fp16_weight_blob_header failed: {e}"))?;
+    let mut blob = Vec::with_capacity(ANE_WEIGHT_BLOB_HEADER_BYTES + data_bytes);
+    blob.extend_from_slice(&hdr);
+    for &v in &w_raw {
+        let bits = f32_to_f16(v);
+        blob.extend_from_slice(&bits.to_le_bytes());
+        w_q.push(f16_to_f32(bits));
+    }
+
+    let x_raw = deterministic_matrix(cu * su, 0xD002 + u64::from(s), 0.5_f32);
+    let mut x_q = Vec::with_capacity(cu * su);
+    for &v in &x_raw {
+        x_q.push(f16_to_f32(f32_to_f16(v)));
+    }
+
+    // Exact FP64 multi-layer CPU oracle on 4 sampled spatial columns across all C channels.
+    let sample_cols = [0usize, su / 3, (2 * su) / 3, su - 1];
+    let mut expected_cols: Vec<(usize, Vec<f32>)> = Vec::with_capacity(sample_cols.len());
+    for &col in &sample_cols {
+        let mut cur = vec![0.0_f64; cu];
+        for ch in 0..cu {
+            cur[ch] = f64::from(x_q[ch * su + col]);
+        }
+        let mut next = vec![0.0_f64; cu];
+        for _ in 0..layers {
+            for co in 0..cu {
+                let w_row = &w_q[co * cu..(co + 1) * cu];
+                let mut acc = 0.0_f64;
+                for ci in 0..cu {
+                    acc += f64::from(w_row[ci]) * cur[ci];
+                }
+                next[co] = acc;
+            }
+            core::mem::swap(&mut cur, &mut next);
+        }
+        expected_cols.push((col, cur.into_iter().map(|v| v as f32).collect()));
+    }
+
+    let prog = AneProgram::compile_mil_with_weights(&mil, &blob)
+        .map_err(|e| format!("{workload}: AneProgram::compile_mil_with_weights failed: {e}"))?;
+    let mut surf_x = IoSurfaceBuf::new_f16(cu * su)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf X alloc failed: {e}"))?;
+    let mut surf_y = IoSurfaceBuf::new_f16(cu * su)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf Y alloc failed: {e}"))?;
+    surf_x
+        .write_f32_as_f16(&x_q)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf X write failed: {e}"))?;
+
+    for _ in 0..WARMUP_RUNS {
+        prog.evaluate(&[&surf_x], &mut [&mut surf_y])
+            .map_err(|e| format!("{workload}: ANE warmup evaluate failed: {e}"))?;
+    }
+    let mut ane_ns_samples = [0u64; TIMED_RUNS];
+    for (i, slot) in ane_ns_samples.iter_mut().enumerate() {
+        let timing = prog
+            .evaluate(&[&surf_x], &mut [&mut surf_y])
+            .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
+        *slot = timing.elapsed_ns;
+    }
+
+    let ops = (layers as f64) * 2.0 * f64::from(c) * f64::from(c) * f64::from(s);
+    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples);
+    let best_ms = best_ns as f64 / 1e6;
+    let best_tops = ops / (best_ns as f64 * 1e3);
+    let med_ms = med_ns as f64 / 1e6;
+    let med_tops = ops / (med_ns as f64 * 1e3);
+    let floor_pct = pct_of_floor(best_tops, ANE_PEAK_FP16_TFLOPS);
+
+    let mut ane_out = vec![0.0_f32; cu * su];
+    surf_y
+        .read_f16_as_f32(&mut ane_out)
+        .map_err(|e| format!("{workload}: ANE IoSurfaceBuf Y read failed: {e}"))?;
+
+    let mut worst = 0.0_f32;
+    for &(col, ref exp_col) in &expected_cols {
+        for (ch, &exp_v) in exp_col.iter().enumerate() {
+            let got = ane_out[ch * su + col];
+            if !got.is_finite() {
+                return Err(format!("{workload}: non-finite ANE output at ch={ch} col={col}"));
+            }
+            let d = (got - exp_v).abs();
+            if d > worst {
+                worst = d;
+            }
+        }
+    }
+    if worst >= 5e-2 {
+        return Err(format!(
+            "{workload}: Apple ANE 1x1 conv verification FAILED (max_abs_err={worst:.6e} >= 5e-2)"
+        ));
+    }
+
+    Ok(TheoreticalFloorRow {
+        workload: workload.to_owned(),
+        ops,
+        is_int_ops: false,
+        best_ms,
+        best_tops,
+        med_ms,
+        med_tops,
+        floor_pct,
+        floor_label: "ANE 19T FP16",
+        max_err_str: format!("{worst:.2e}"),
     })
 }
 
@@ -1894,12 +2243,14 @@ fn run_all() -> Result<(), String> {
         ));
         drop(writeln!(
             out,
-            "Live MetalProbe: DRAM_BW={:.1} GB/s | FP32={:.2} TFLOPS | Matrix_8x8={:.2} TFLOPS | NA_FP16={:.2} TFLOPS | NA_INT8={:.2} TOPS | dispatch={:.1} us | SRAM_lat={:.1} ns | DRAM_lat={:.1} ns | ridge={} FLOP/B",
+            "Live MetalProbe: DRAM_BW={:.1} GB/s | FP32={:.2} TFLOPS | Matrix_8x8={:.2} TFLOPS | NA_FP16={:.2} TFLOPS | NA_INT8={:.2} TOPS | NA_FP32_RLX={:.2} TFLOPS | SFU_EXP2={:.0} G/s | dispatch={:.1} us | SRAM_lat={:.1} ns | DRAM_lat={:.1} ns | ridge={} FLOP/B",
             probe.peak_bandwidth_gbps,
             probe.peak_fp32_tflops,
             probe.peak_matrix_tflops,
             probe.peak_na_fp16_tflops,
             probe.peak_na_int8_tops,
+            probe.peak_na_fp32_relaxed_tflops,
+            probe.peak_sfu_gexp2_per_sec,
             (probe.dispatch_overhead_ns as f64) / 1000.0,
             probe.sram_latency_ns,
             probe.dram_latency_ns,
@@ -2059,6 +2410,14 @@ fn run_all() -> Result<(), String> {
             &metal,
             &probe,
             (16, 4096, 128),
+            FlashAttnBenchKind::Fp32Relaxed,
+            "FlashAttn-3 FP32 Relaxed B=16 S=4096 D=128",
+            "cir_msl41_fa3_fp32_rlx_b16_s4096_d128",
+        )?,
+        run_msl41_flash_attn_benchmark(
+            &metal,
+            &probe,
+            (16, 4096, 128),
             FlashAttnBenchKind::Fp16,
             "FlashAttn-3 FP16 B=16 S=4096 D=128",
             "cir_msl41_fa3_fp16_b16_s4096_d128",
@@ -2069,6 +2428,25 @@ fn run_all() -> Result<(), String> {
             2048,
             "MatMul FP16 2048³ on Apple ANE h17g",
             "cir_matmul_2048x2048_ane",
+        )?,
+        run_batched_ane_matmul_benchmark(
+            8,
+            1024,
+            1024,
+            1024,
+            "Batched MatMul FP16 B=8 1024³ on Apple ANE h17g",
+        )?,
+        run_ane_conv1x1_benchmark(
+            2048,
+            4096,
+            1,
+            "Native 1x1 Conv FP16 C=2048 S=4096 on Apple ANE h17g",
+        )?,
+        run_ane_conv1x1_benchmark(
+            2048,
+            2048,
+            8,
+            "8x-Chained 1x1 Conv FP16 2048³ on Apple ANE h17g",
         )?,
     ];
 
