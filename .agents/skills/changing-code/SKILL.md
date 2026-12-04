@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (LLMs run ~95% of work; never CLI-only because Bash is limited — expose typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` with maximal high-bandwidth structured primitives even when alien to human tools, and dual front ends over one typed core: a non-terminal front end with zero PTY/ANSI friction paired with a terminal/`blaze-shell` front end keeping familiar `cd`/`ls`/pipes/TUIs while calling the same typed APIs, never weakening LLM power for human ergonomics), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep`, zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -203,44 +203,52 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 
 ## sota-first (rule 62)
 
-**Make everything 2040 (North Star for every decision):** Anchor EVERY architectural, language,
-primitive, and product/UX decision to **how things should be in 2040** — build the architecture,
-primitives, and ergonomics that people and agents will expect in 2040, never incremental 2026
-patches or legacy workflows carried forward out of habit. **Zero backward compatibility
-(`whole-ports`):** everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time —
-never keep compat shims, aliases, deprecated wrappers, or legacy paths because LLMs own and rewrite
-callers trivially. Before designing or editing anything, ask: *"If we were building this clean-slate
-for 2040 with no legacy baggage, what would the architecture, primitives, and UX look like?"* and
-build that directly, deleting the old shape in one whole port. **Everything is LLM-first
-(`scripts-take-typed-input`):** LLMs run ~95% of work and can express far richer operations than
-humans — never be CLI-only (Bash is limited): expose tools/capabilities as typed callable APIs in
-**`blaze-repl`** (`blaze repl`) and **`blaze-shell`/`blaze-sh`** for rich, stateful, typed
-workflows, and give LLMs the most powerful, high-bandwidth structured interfaces possible (typed
-schemas, multi-hypothesis/relational queries, batch ops, raw structured data), even when alien or
-out-of-distribution to normal human tools. Ship **dual front ends over one typed core** — a
-**non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for
-LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (so terminal users keep
-familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) — making human
-surfaces genuinely clear and great while ALWAYS preserving full-power LLM-native access (never
-weaken LLM power for human ergonomics). **Architecture-first before ANY optimization (avoid
-*micro-optimizing a flawed design*):** Whenever tasked with optimizing or speeding up anything — or
-whenever a profile shows unexpected cost — STOP before tuning the existing implementation and
-explicitly ask: *"Is the underlying approach, data model, or set of primitives fundamentally
-wrong?"* State specifically what better architecture or primitives reach a fundamentally higher
-ceiling or lower hardware floor, and replace the flawed architecture outright in one sweep
-(`whole-ports`, `own-the-language`) instead of polishing a broken one. This applies across every
-subsystem class: (a) **lint/checker primitives** — replacing ad-hoc regex/text or per-file AST
-rescans with a single incremental semantic/Datalog/comptime-typed pass or making the invariant
-structural in the type system; (b) **incremental caching & indexing vs brute-force scans** —
-replacing full-tree walks, crate-wide revalidation, or `O(N)`/`O(N^2)` linear scans with
-item-grained content-addressed records, inverted indexes, and SoA packed tables
-(`incremental-first`, `granular-caching`); and (c) **startup, IPC, and execution pipelines** —
-replacing repeated process spawns, redundant deserialization/copy hops, or heavy runtime/VM
-indirections with zero-copy `mmap` records, direct in-process native/JIT execution, or batched
-sans-IO protocols. Never settle for squeezing 20% out of an approach whose ceiling is 10x–100x worse
-than the right primitives. **LLM era = infinite engineering time — ALWAYS build the true 2040 SOTA
-end-state, even if unconventional** — never reject rewriting dependencies, frontends, or whole
-layers cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental
+**Open your third eye — compute the speed-of-light & hardware floor and rethink protocols
+clean-slate:** Anchor EVERY architectural, protocol, language, primitive, and product/UX decision to
+**physics and 2040** — never incremental 2026 patches or legacy workflows carried forward out of
+habit. Before designing or optimizing anything, derive the physical floor: **speed-of-light floor**
+(minimum RTTs, 0-RTT/overlapped prefetch, single-flight framed streams, minimum wire bytes) AND
+**hardware floor** (IPC, L1/L2 cache lines, SIMD width, RAM/NVMe IOPS, zero-copy, zero unnecessary
+syscalls/allocations). **NEVER treat legacy protocols, cache tarballs, sequential probes, multi-RTT
+handshakes, or phase barriers as immutable constraints:** replace them outright with the optimal
+end-to-end design — single-flight framed streams, content-addressed Bloom/batch deltas, speculative
+multi-source racing with proactive cancellation, cooperative BDP work-stealing, Kahn forward-wake
+DAGs, zero-copy `#[repr(wire)]` / `#[repr(soa)]` layouts — even when it looks alien to existing
+systems. **Zero backward compatibility (`whole-ports`):** everything (language, `bstd`, APIs, CLI,
+formats, wire) can break at any time — lock the optimal path into types (`using`, `machine`,
+`#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens) and deny-by-default lints, and
+delete old shapes/shims/aliases/deprecated wrappers in one whole-port because LLMs rewrite callers
+trivially. **Everything is LLM-first (`scripts-take-typed-input`):** LLMs run ~95% of work and can
+express far richer operations than humans — never be CLI-only (Bash is limited): expose
+tools/capabilities as typed callable APIs in **`blaze-repl`** (`blaze repl`) and
+**`blaze-shell`/`blaze-sh`** for rich, stateful, typed workflows, and give LLMs the most powerful,
+high-bandwidth structured interfaces possible (typed schemas, multi-hypothesis/relational queries,
+batch ops, raw structured data), even when alien or out-of-distribution to normal human tools. Ship
+**dual front ends over one typed core** — a **non-terminal front end** (structured REPL,
+`blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for LLMs/IDEs/apps) paired with a **terminal /
+`blaze-shell` front end** (so terminal users keep familiar `cd`/`ls`/commands/pipes/TUIs while
+calling the exact same typed Blaze APIs) — making human surfaces genuinely clear and great while
+ALWAYS preserving full-power LLM-native access (never weaken LLM power for human ergonomics).
+**Architecture-first before ANY optimization (avoid *micro-optimizing a flawed design*):** Whenever
+tasked with optimizing or speeding up anything — or whenever a profile shows unexpected cost — STOP
+before tuning the existing implementation and explicitly ask: *"Is the underlying protocol,
+approach, data model, or set of primitives fundamentally wrong?"* State specifically what better
+architecture or primitives reach a fundamentally higher ceiling or lower physical floor, and replace
+the flawed architecture outright in one sweep (`whole-ports`, `own-the-language`) instead of
+polishing a broken one. This applies across every subsystem class: (a) **lint/checker primitives** —
+replacing ad-hoc regex/text or per-file AST rescans with a single incremental
+semantic/Datalog/comptime-typed pass or making the invariant structural in the type system; (b)
+**incremental caching & indexing vs brute-force scans** — replacing full-tree walks, crate-wide
+revalidation, or `O(N)`/`O(N^2)` linear scans with item-grained content-addressed records, inverted
+indexes, and SoA packed tables (`incremental-first`, `granular-caching`); and (c) **protocols,
+startup, IPC, and execution pipelines** — replacing cache tarballs, sequential probes, multi-RTT
+handshakes, repeated process spawns, redundant deserialization/copy hops, or phase barriers with
+single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing,
+zero-copy `mmap` records, direct in-process native/JIT execution, or batched sans-IO protocols.
+Never settle for squeezing 20% out of an approach whose ceiling is 10x–100x worse than the right
+primitives. **LLM era = infinite engineering time — ALWAYS build the true 2040 SOTA end-state, even
+if unconventional** — never reject rewriting dependencies, frontends, protocols, or whole layers
+cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental
 workarounds when the end-design is cleaner. Target the **latest specs, hardware features, and OS/API
 versions** (e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, DX12/WHPX, C23, modern
 `io_uring`/Winsock `RIO`, latest ARMv9/x86-64 ISAs) rather than legacy 2023/2024 baselines unless an
@@ -359,39 +367,42 @@ are rebuilt on the new item layer (docs/plan/design/bottom.md).
 
 ## type-then-lint-then-rule (rule 73)
 
-When you see suboptimal, WET, drifted, or error-prone code (yours, a lane's, or existing in the
-tree), diagnose **why** it was written that way and apply the highest-leverage fix along this strict
-ladder, then sweep the whole class and land it agentically (PR + smoke + admin-merge). (1)
-**Language/`#[comptime]` or `bstd` primitive -> closed/proof type** so the wrong or duplicated code
-cannot even be written: a missing unified `using alloc` `bstd` container (`Soa`, `Buckets`, `Lists`,
-`BitCol`), `#[comptime]` reflection (`bstd::reflect::Enum`), an allocator parameter with no default,
-a position type that is item-relative, a lock that cannot be made without a name, a key type built
-only from all its inputs, one home for a closed vocabulary, a tool whose only mode is the right one.
-Embrace the newtype: when a number, a string or a `bool` means something (an id, an index into one
-table, a byte offset, a line, a length, a count, a tick, a size in bytes, a percentage, a name of
-one kind), wrap it, even for one use, and when in doubt, wrap; it costs nothing at run time. A key,
-a digest or an id is its own type per kind (a digest per record kind, a dense id per table), never
-raw bytes, a `u64` or a `usize`; a length, an offset or a count has checked arithmetic;
-item-relative and absolute positions are two types (`item-relative-positions`); a state is an enum
-or a typestate, not a flag beside the data; a unit (bytes, pages, nanoseconds) is in the type. A
-value that must be handed over or consumed (a lease, a reservation, a write to commit or abort) is
-linear (`#[blaze::linear]`): dropping it is an error. What was checked is a proof type only its
-checker can make (`verify-once`). At function and capability boundaries, a bare `bool` flag is a
-two-variant enum or a `#[blaze::args]` options struct (`options-struct`), adjacent parameters of one
-primitive type are avoided (`blaze::bool_param`, `blaze::swappable_parameters`,
-`blaze::primitive_meaning`), a result is a named struct, never an anonymous tuple like `(Option<T>,
-bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities narrow monotonically
-(`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
-language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
-once, naming itself. (3) **Compiler lint or ambient ratchet** — a `blaze-lint` with a
-MachineApplicable fix, a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an
-`ambient` ratchet (`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by
-default and sweep the whole tree in the same change. (4) **Instruction/skill/rule last:** only last,
-a line in `scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and
-is the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
-short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
-that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
-that covers it, or say in the change why none does.
+When you see suboptimal, WET, drifted, slow, or error-prone code (yours, a lane's, or existing in
+the tree), diagnose **why** it was written that way and make the old/slow way impossible along this
+strict ladder, deleting old paths in one whole-port (`whole-ports`), then sweep the whole class and
+land it agentically (PR + smoke + admin-merge). (1) **Language/`#[comptime]` or `bstd` primitive ->
+closed/proof type** so the wrong, slow, copying, or duplicated code cannot even be written: `using`
+explicit capabilities, `machine` protocol/state-machine types, `#[blaze::linear]` obligations,
+`#[repr(wire)]` zero-copy wire layouts, `#[repr(soa)]` cache-line-packed layouts, unified `using
+alloc` `bstd` containers (`Soa`, `Buckets`, `Lists`, `BitCol`), `#[comptime]` reflection
+(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
+item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
+one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
+a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
+line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
+for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
+own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
+`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
+are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
+data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
+consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
+dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
+At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
+`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
+avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
+is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
+(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
+`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
+Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
+**Deny-by-default compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix,
+a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an `ambient` ratchet
+(`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by default and sweep
+the whole tree in the same change. (4) **Instruction/skill/rule last:** only last, a line in
+`scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and is the
+weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
+one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
+already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that
+covers it, or say in the change why none does.
 
 ## correct-by-construction (rule 76)
 
