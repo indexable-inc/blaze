@@ -78,11 +78,15 @@ pub mod coroutine;
 /// The zero-`Pin` sans-IO Machine ABI lowering and verification pass for one-shot lexical `.do`
 /// coroutines (docs/plan/design/sans-io-machines.md).
 pub mod coroutine_machine;
+/// Whole-program defunctionalization of closed indirect-call sets into direct `Call` / dense `Switch`.
+pub mod defunc;
 /// The reference evaluator backends are tested against: in this crate's tests, and for a
 /// backend's tests through the `eval` feature. Never in a build.
 #[cfg(any(test, feature = "eval"))]
 pub mod eval;
 pub mod flags;
+/// Hopcroft `O(n log n)` Myhill-Nerode state-machine minimization and canonical `Switch` emission.
+pub mod fsm_min;
 /// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
 pub mod fuel;
 pub mod func;
@@ -108,6 +112,10 @@ pub mod parse;
 pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
+/// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
+pub mod portable_pgo;
+/// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
+pub mod pre;
 pub mod print;
 /// Sub-byte & quantized numerics lowering, bit-exact IEEE/OCP FP8 oracles, and NEON helpers.
 pub mod quant;

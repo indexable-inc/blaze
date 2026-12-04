@@ -370,6 +370,115 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cad"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-cad-picture",
+ "blaze-deflate",
+ "blaze-math",
+ "blaze-own",
+ "blaze-pbr",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-cloth"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-cad-picture",
+ "blaze-data",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-json",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-field"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-hash",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-mesh"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cad-field",
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-out"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-mesh",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-picture"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-math",
+ "blaze-own",
+ "blaze-pbr",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cad-print"
+version = "0.0.0"
+dependencies = [
+ "blaze-cad",
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-text",
+ "blaze-units",
+]
+
+[[package]]
+name = "blaze-cap"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-text",
+]
+
+[[package]]
 name = "blaze-cas"
 version = "0.0.0"
 dependencies = [
@@ -811,10 +920,12 @@ version = "0.0.0"
 dependencies = [
  "blaze-build-script",
  "blaze-code",
+ "blaze-emit",
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
  "blaze-leb128",
+ "blaze-lir",
  "blaze-mem",
  "blaze-native",
  "blaze-own",
@@ -895,6 +1006,16 @@ dependencies = [
  "blaze-own",
  "blaze-query",
  "blaze-typeck",
+]
+
+[[package]]
+name = "blaze-formal"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-text",
 ]
 
 [[package]]
@@ -1121,6 +1242,17 @@ dependencies = [
  "blaze-lex",
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-js"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-text",
+ "edition",
+ "parser",
 ]
 
 [[package]]
@@ -1504,6 +1636,14 @@ dependencies = [
 [[package]]
 name = "blaze-paths"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-pbr"
+version = "0.0.0"
+dependencies = [
+ "blaze-math",
+ "blaze-own",
+]
 
 [[package]]
 name = "blaze-phf"
@@ -1968,6 +2108,13 @@ dependencies = [
  "blaze-bitflags",
  "blaze-bytes",
  "blaze-bzip2",
+ "blaze-cad",
+ "blaze-cad-cloth",
+ "blaze-cad-field",
+ "blaze-cad-mesh",
+ "blaze-cad-out",
+ "blaze-cad-picture",
+ "blaze-cad-print",
  "blaze-cbor",
  "blaze-check",
  "blaze-columns",
@@ -1997,6 +2144,7 @@ dependencies = [
  "blaze-meter",
  "blaze-own",
  "blaze-paths",
+ "blaze-pbr",
  "blaze-phf",
  "blaze-pqc",
  "blaze-radix",
@@ -2158,6 +2306,16 @@ name = "blaze-trace"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-tts"
+version = "0.0.0"
+dependencies = [
+ "blaze-gpu-emit",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-std",
 ]
 
 [[package]]

@@ -54,11 +54,14 @@ pub enum GraphMode {
     Spatial,
 }
 
-/// Snapshot metadata for one synced node (kept beside `World` for label lookup).
-pub struct NodeEntry<A: Allocator + Copy> {
+/// Snapshot metadata for one synced node (kept beside `World` for label lookup). Zero stored
+/// allocator bytes: `name_start..name_end` indexes into `ExplorerApp::entry_names`.
+#[derive(Clone, Copy)]
+pub struct NodeEntry {
     pub entity: Entity,
     pub slot: u32,
-    pub name: OwnString<A>,
+    pub name_start: usize,
+    pub name_end: usize,
     pub parent_slot: Option<u32>,
     pub prefab_slot: Option<u32>,
 }
@@ -124,7 +127,8 @@ pub fn f64_to_f32(v: f64) -> f32 {
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
 pub fn step_and_pack<A: Allocator + Copy + 'static>(
     world: &mut World<A>,
-    entries: &[NodeEntry<A>],
+    entries: &[NodeEntry],
+    entry_names: &str,
     mode: GraphMode,
     dt_raw: f32,
     selected_slot: Option<u32>,
@@ -438,7 +442,8 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
             0
         };
         let _ = write!(out.labels, "[{},{:.2},{:.2},\"", s.slot, s.px, s.py);
-        write_json_escaped(&mut out.labels, entry.name.as_str());
+        let label = entry_names.get(entry.name_start..entry.name_end).unwrap_or("");
+        write_json_escaped(&mut out.labels, label);
         let _ = write!(out.labels, "\",{}]", label_flags);
     }
     let _ = out.labels.try_push_str("]");
@@ -468,7 +473,7 @@ fn push_edge<A: Allocator + Copy>(
 /// Hit-test graph nodes in world coordinates, returning the matching server entity slot.
 pub fn pick_node<A: Allocator + Copy + 'static>(
     world: &World<A>,
-    entries: &[NodeEntry<A>],
+    entries: &[NodeEntry],
     mode: GraphMode,
     wx: f32,
     wy: f32,
@@ -500,7 +505,7 @@ pub fn pick_node<A: Allocator + Copy + 'static>(
 /// Compute `[center_x, center_y, span_w, span_h]` bounding box of active nodes for auto-fit.
 pub fn fit_bounds<A: Allocator + Copy + 'static>(
     world: &World<A>,
-    entries: &[NodeEntry<A>],
+    entries: &[NodeEntry],
     mode: GraphMode,
 ) -> (f32, f32, f32, f32) {
     let mut min_x = f32::MAX;

@@ -27,6 +27,7 @@
 extern crate std;
 
 pub mod ar;
+pub mod coff;
 pub mod descriptor;
 pub mod elf;
 pub mod image;
@@ -40,9 +41,22 @@ pub mod tbd;
 pub mod unwind;
 
 /// The platform a native object is built for: it fixes the one object format accepted
-/// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 on both).
+/// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 or x86-64).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     MacosArm64,
     LinuxArm64,
+    LinuxX86_64,
+}
+
+impl Platform {
+    /// Whether this platform uses Linux ELF64 conventions (unprefixed C names, `.so`, glibc).
+    pub const fn is_linux(self) -> bool {
+        matches!(self, Platform::LinuxArm64 | Platform::LinuxX86_64)
+    }
+
+    /// Whether this platform targets System V AMD64 (`x86_64`).
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Platform::LinuxX86_64)
+    }
 }

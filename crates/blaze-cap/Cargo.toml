@@ -1,0 +1,26 @@
+[package]
+name = "blaze-cap"
+description = "Compiler-enforced capability sandbox core: fine-grained FS/Net/Env/Proc policies, monotone attenuation, per-crate isolation broker, canonical .blzcap manifests, and Tier-2 OS confinement synthesis (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

@@ -18,7 +18,7 @@ use crate::{
     ConverterEntry, ConverterSlice, EnumDesc, EnumVariantDesc, FieldDesc, FieldFlags, FieldId,
     FnPatch, FnSigHash, GenEpoch, HotPatchLimits, HotPatchPlant, HotPatchSession, HotReloadRefused,
     HotState, HotStateSlot, LayoutFieldDesc, LayoutFlags, MigrationPlan, NoConverters, PatchAction,
-    PrimTy, RawEnumLayout, RawMigrationHooks, RawStructLayout, RawVariantLayout,
+    PrimTy, RawEnumLayout, RawMigrationHooks, RawStructLayout, RawVariantSpec,
     ReflectedFieldInfo, ReflectedSchemaField, ReloadDelta, ReloadEffect, ReloadEvent, ReloadHost,
     ReloadLimits, ReloadPhase, SchemaDesc, SlotId, StateBytes, StateError, StateId,
     StateLayoutUpdate, StatePlant, StateQuery, StateRoot, StateSchema, TypeDesc, TypeLayoutId,
@@ -1303,33 +1303,18 @@ fn comptime_reflection_bridge_builds_schema_and_raw_layout() {
     assert_eq!(from_reflect.hash, SimpleV1::SCHEMA_HASH);
 
     // 4. `RawEnumLayout::try_new` validates discriminant & variants and hashes deterministically.
-    let mut variants = OwnVec::new_in(alloc);
-    variants.push(RawVariantLayout {
-        name: OwnString::from_str_in("Idle", alloc),
-        discriminant: 0,
-        payload_offset: 0,
-        fields: OwnVec::new_in(alloc),
-    });
-    let mut running_fields = OwnVec::new_in(alloc);
-    running_fields.push(raw_field(
-        "speed",
-        TypeLayoutId::of_prim(PrimTy::F32),
-        4,
-        4,
-        4,
-        FieldFlags::POD,
-        alloc,
-    ));
-    variants.push(RawVariantLayout {
-        name: OwnString::from_str_in("Running", alloc),
-        discriminant: 1,
-        payload_offset: 4,
-        fields: running_fields,
-    });
-    let enum_layout =
-        RawEnumLayout::try_new(OwnString::from_str_in("AnimState", alloc), 8, 4, 0, 1, variants)
-            .expect("enum layout");
-    assert_ne!(enum_layout.layout_id.0, 0);
+    let running_fields = [ReflectedFieldInfo::of_prim::<f32>("speed", 0, 4, PrimTy::F32, FieldFlags::POD)];
+    let variants = [
+        RawVariantSpec { name: "Idle", discriminant: 0, payload_offset: 0, fields: &[] },
+        RawVariantSpec { name: "Running", discriminant: 1, payload_offset: 4, fields: &running_fields },
+    ];
+    let erased = blaze_own::Erased::new(&alloc);
+    with alloc = blaze_own::Provide::provide(&erased) {
+        let enum_layout =
+            RawEnumLayout::try_new("AnimState", 8, 4, 0, 1, &variants).expect("enum layout");
+        assert_ne!(enum_layout.layout_id.0, 0);
+        enum_layout.free();
+    }
 
     // 5. Malformed layouts refused loudly up front.
     assert!(matches!(
@@ -1683,14 +1668,9 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
 
     // 1. ABI signature mismatch refused loudly; session unchanged!
     let mut bad_sig = ReloadDelta::new_in(alloc);
-    bad_sig.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("leaf_fn", alloc),
-        sig_hash: sig_leaf_bad,
-        code_hash: ContentId([9u8; 32]),
-        code_bytes_len: 64,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
+    bad_sig
+        .push_fn_patch(SlotId(1), "leaf_fn", sig_leaf_bad, ContentId([9u8; 32]), 64, &[])
+        .expect("push");
     assert!(matches!(
         session.plan_reload(&bad_sig, &NoConverters, alloc),
         Err(HotReloadRefused::SignatureChanged { .. })
@@ -1700,14 +1680,9 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
 
     // 2. Editing `leaf_fn` WITHOUT updating inlining `caller_fn` refused with StaleInlinedCaller!
     let mut stale_inliner = ReloadDelta::new_in(alloc);
-    stale_inliner.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("leaf_fn", alloc),
-        sig_hash: sig_leaf,
-        code_hash: ContentId([3u8; 32]),
-        code_bytes_len: 80,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
+    stale_inliner
+        .push_fn_patch(SlotId(1), "leaf_fn", sig_leaf, ContentId([3u8; 32]), 80, &[])
+        .expect("push");
     assert!(matches!(
         session.plan_reload(&stale_inliner, &NoConverters, alloc),
         Err(HotReloadRefused::StaleInlinedCaller { callee_slot: SlotId(1), .. })
@@ -1719,24 +1694,17 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
     assert_eq!(frame.page_id(), leaf_page0);
 
     let mut good = ReloadDelta::new_in(alloc);
-    good.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("leaf_fn", alloc),
-        sig_hash: sig_leaf,
-        code_hash: ContentId([3u8; 32]),
-        code_bytes_len: 80,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
-    let mut caller_inlines = OwnVec::new_in(alloc);
-    caller_inlines.push(SlotId(1));
-    good.fn_patches.push(FnPatch {
-        slot_id: SlotId(2),
-        fn_name: OwnString::from_str_in("caller_fn", alloc),
-        sig_hash: sig_caller,
-        code_hash: ContentId([4u8; 32]),
-        code_bytes_len: 144,
-        inlined_callees: caller_inlines,
-    });
+    good.push_fn_patch(SlotId(1), "leaf_fn", sig_leaf, ContentId([3u8; 32]), 80, &[])
+        .expect("push");
+    good.push_fn_patch(
+        SlotId(2),
+        "caller_fn",
+        sig_caller,
+        ContentId([4u8; 32]),
+        144,
+        &[SlotId(1)],
+    )
+    .expect("push");
     good.state_updates.push(StateLayoutUpdate { state_id: StateId(0), new_layout: st_v2 });
     good.blob_updates.push(BlobUpdate {
         asset_id: AssetId(10),
@@ -2165,14 +2133,9 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
 
     // D1. FnSigHash mismatch MUST be refused.
     let mut bad_sig_delta = ReloadDelta::new_in(alloc);
-    bad_sig_delta.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("fn_a", alloc),
-        sig_hash: sig_a_bad,
-        code_hash: ContentId([0xAA; 32]),
-        code_bytes_len: 64,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
+    bad_sig_delta
+        .push_fn_patch(SlotId(1), "fn_a", sig_a_bad, ContentId([0xAA; 32]), 64, &[])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "push bad_sig", error: Some(e) }))?;
     if !matches!(
         session.plan_reload_planted(&bad_sig_delta, &NoConverters, alloc, plant),
         Err(HotReloadRefused::SignatureChanged { .. })
@@ -2182,14 +2145,9 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
 
     // D2. Editing `fn_a` without invalidating inliner `fn_b` MUST be refused.
     let mut stale_caller_delta = ReloadDelta::new_in(alloc);
-    stale_caller_delta.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("fn_a", alloc),
-        sig_hash: sig_a,
-        code_hash: ContentId([0xBB; 32]),
-        code_bytes_len: 64,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
+    stale_caller_delta
+        .push_fn_patch(SlotId(1), "fn_a", sig_a, ContentId([0xBB; 32]), 64, &[])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "push stale", error: Some(e) }))?;
     if !matches!(
         session.plan_reload_planted(&stale_caller_delta, &NoConverters, alloc, plant),
         Err(HotReloadRefused::StaleInlinedCaller { .. })
@@ -2199,24 +2157,12 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
 
     // D3. Valid fn patches paired with a failing state update MUST leave live slots 100% untouched!
     let mut partial_fail = ReloadDelta::new_in(alloc);
-    partial_fail.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("fn_a", alloc),
-        sig_hash: sig_a,
-        code_hash: ContentId([0xCC; 32]),
-        code_bytes_len: 64,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
-    let mut b_inlines = OwnVec::new_in(alloc);
-    b_inlines.push(SlotId(1));
-    partial_fail.fn_patches.push(FnPatch {
-        slot_id: SlotId(2),
-        fn_name: OwnString::from_str_in("fn_b", alloc),
-        sig_hash: sig_b,
-        code_hash: ContentId([0xDD; 32]),
-        code_bytes_len: 96,
-        inlined_callees: b_inlines,
-    });
+    partial_fail
+        .push_fn_patch(SlotId(1), "fn_a", sig_a, ContentId([0xCC; 32]), 64, &[])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "push p1", error: Some(e) }))?;
+    partial_fail
+        .push_fn_patch(SlotId(2), "fn_b", sig_b, ContentId([0xDD; 32]), 96, &[SlotId(1)])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "push p2", error: Some(e) }))?;
     // Type change on `x` (u32 -> u64) with NoConverters -> refused!
     let bad_state = pack_raw_layout(
         "NonZeroTest",
@@ -2246,24 +2192,12 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     }
 
     let mut ok_delta = ReloadDelta::new_in(alloc);
-    ok_delta.fn_patches.push(FnPatch {
-        slot_id: SlotId(1),
-        fn_name: OwnString::from_str_in("fn_a", alloc),
-        sig_hash: sig_a,
-        code_hash: ContentId([0x11; 32]),
-        code_bytes_len: 72,
-        inlined_callees: OwnVec::new_in(alloc),
-    });
-    let mut b_inlines2 = OwnVec::new_in(alloc);
-    b_inlines2.push(SlotId(1));
-    ok_delta.fn_patches.push(FnPatch {
-        slot_id: SlotId(2),
-        fn_name: OwnString::from_str_in("fn_b", alloc),
-        sig_hash: sig_b,
-        code_hash: ContentId([0x22; 32]),
-        code_bytes_len: 100,
-        inlined_callees: b_inlines2,
-    });
+    ok_delta
+        .push_fn_patch(SlotId(1), "fn_a", sig_a, ContentId([0x11; 32]), 72, &[])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "push ok1", error: Some(e) }))?;
+    ok_delta
+        .push_fn_patch(SlotId(2), "fn_b", sig_b, ContentId([0x22; 32]), 100, &[SlotId(1)])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "push ok2", error: Some(e) }))?;
     let batch = session
         .plan_reload_planted(&ok_delta, &NoConverters, alloc, plant)
         .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "ok_reload", error: Some(e) }))?;

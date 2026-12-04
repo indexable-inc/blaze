@@ -11,6 +11,10 @@ pub enum Plant {
     /// The Mach-O writer computes the code signature's page hashes before it writes the last
     /// chained-fixup slot.
     SignBeforeLastFixup,
+    /// The x86-64 ELF writer stamps `EM_AARCH64` instead of `EM_X86_64` in `e_machine`.
+    WrongElfMachine,
+    /// The x86-64 ELF writer emits AArch64 dynamic relocation codes in `.rela.dyn`.
+    WrongElfRelocArch,
 }
 
 #[cfg(test)]

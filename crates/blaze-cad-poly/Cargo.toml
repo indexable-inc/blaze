@@ -1,0 +1,29 @@
+[package]
+name = "blaze-cad-poly"
+workspace = "../../apps"
+description = "Direct polyhedral B-Rep kernel (f64 n-gon PolyMesh with persistent topological lineage, composable semantic FaceSelector/EdgeSelector algebra, extrude/inset/bevel/Catmull-Clark subsurf/bisect/lattice-FFD ops, and BVH-localized mesh-arrangement CSG booleans); no_std, forbid(unsafe_code), sans_io, zero external deps"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-cad-mesh.workspace = true
+blaze-int.workspace = true
+blaze-math.workspace = true
+blaze-own.workspace = true
+blaze-units.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

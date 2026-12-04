@@ -104,6 +104,15 @@ blaze-unicode.workspace = true
 blaze-units.workspace = true
 # bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.
 blaze-git = { workspace = true, optional = true }
+# bstd::cad: pure `#![no_std]` sans-IO implicit/mesh CAD, PBR, 3D-print DFM, and garment cloth stack.
+blaze-cad = { workspace = true, optional = true }
+blaze-cad-cloth = { workspace = true, optional = true }
+blaze-cad-field = { workspace = true, optional = true }
+blaze-cad-mesh = { workspace = true, optional = true }
+blaze-cad-out = { workspace = true, optional = true }
+blaze-cad-picture = { workspace = true, optional = true }
+blaze-cad-print = { workspace = true, optional = true }
+blaze-pbr = { workspace = true, optional = true }
 
 # bstd::video's VideoToolbox provider (src/video/videotoolbox.rs).
 # The runtime's own system calls (a stream's terminal facts; on macOS the topology and QoS,
@@ -139,6 +148,19 @@ sim-draws = ["dep:blaze-sim"]
 image = []
 # `bstd::git`: fast sans-IO Starship-class Git prompt and status driven over `bstd::fs`.
 git = ["dep:blaze-git"]
+# `bstd::cad`: implicit SDF/CSG CAD, verified meshing, PBR baking/rendering, GLB/STL/SVG/PNG export.
+cad = [
+    "dep:blaze-cad",
+    "dep:blaze-cad-field",
+    "dep:blaze-cad-mesh",
+    "dep:blaze-cad-out",
+    "dep:blaze-cad-picture",
+    "dep:blaze-pbr",
+]
+# `bstd::cad::print`: deterministic 9-check 3D printing DFM, printer/material/insert tables, auto-orient & heatmaps.
+cad-print = ["cad", "dep:blaze-cad-print"]
+# `bstd::cad::cloth`: parametric garment CAD, XPBD continuum shell physics, and skinned glTF 2.0 export.
+cad-cloth = ["cad", "dep:blaze-cad-cloth"]
 # `bstd::test::native`: a test's native world, from a test's root of real-OS authority
 # (`blaze_core::testing::os()`); a crate's dev-dependencies turn it on, never its build.
 testing = ["blaze-core/testing", "blaze-own/testing"]

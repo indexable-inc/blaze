@@ -1,0 +1,27 @@
+[package]
+name = "blaze-js"
+description = "Blaze's `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with first-class Cloudflare Edge Worker (`using` -> `env`, `.do` -> `await`, `R2Bucket`, `EdgeCache`) lowering over Blaze's own parser"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
+edition.workspace = true
+parser.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

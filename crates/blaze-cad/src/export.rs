@@ -16,11 +16,12 @@ use blaze_cad_mesh::{
     decompose, lod_chain, optimize_vertex_cache, optimize_vertex_fetch,
 };
 use blaze_cad_out::{
-    Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, GlbOpts, Limits, Lod, MassFacts, Material, Matrix, SectionGrid, StlOpts,
-    StlUnit, SvgError, SvgOpts, Transform, Up, glb, stl, svg,
+    Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, GlbOpts, Limits, Lod, MassFacts, Material, Matrix, PngOpts, SectionGrid,
+    StlOpts, StlUnit, SvgError, SvgOpts, Transform, Up, glb, stl, svg,
 };
 use blaze_cad_picture::{
-    MeshPictureOpts, MeshScenePart, Picture, PictureOpts, Shading, StudioOpts, View, render, render_mesh, render_mesh_scene,
+    MeshPictureOpts, MeshScenePart, Picture, PictureOpts, QuadOpts, Shading, StudioOpts, View, quad_preview, render,
+    render_mesh, render_mesh_scene,
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
@@ -723,4 +724,36 @@ pub fn picture_exported_scene<'a>(
         }
     }
     render_mesh_scene(&parts, scene.materials, view, o).map_err(ModelError::Picture)
+}
+
+/// 1-call 4-view (`Front`, `Right`, `Top`, `Iso`) studio sheet of `solid` with feature-edge ink
+/// overlay, returning the composed 2×2 [`Picture`].
+pub fn quad_preview_solid<'a, K: Ex, P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    solid: Solid<K>,
+    o: QuadOpts,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Picture<'a>, ModelError> {
+    let t = compile(g, solid.id(), CompileOpts { alloc: scratch, detail: Detail::Full, .. }).map_err(ModelError::Compile)?;
+    quad_preview(&t, o, alloc, scratch).map_err(ModelError::Picture)
+}
+
+/// 1-call 4-view (`Front`, `Right`, `Top`, `Iso`) studio sheet of `solid` encoded directly to PNG
+/// bytes.
+pub fn quad_preview_png<'a, K: Ex, P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    solid: Solid<K>,
+    o: QuadOpts,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Vec<u8, Alloc<'a>>, ModelError> {
+    let pic = quad_preview_solid(g, solid, o, scratch, scratch)?;
+    pic.png(PngOpts {
+        level: blaze_deflate::Level::Fast,
+        limits: Limits::SHIPPED,
+        alloc,
+        scratch,
+    })
+    .map_err(ModelError::Png)
 }

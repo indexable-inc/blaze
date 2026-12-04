@@ -1668,6 +1668,13 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         }
         ends[slot] = end;
         let import = is_import(x.kind);
+        // x86-64 `Pc32`/`GotPc32` relocations follow ELF's `S + A - P` convention where the
+        // 4-byte displacement sits at the end of the instruction (`RIP = P + 4`), so a zero
+        // symbol offset is encoded as `addend == -4` (as emitted by `blaze-emit/src/opt/x86_64.rs`).
+        let zero_addend: i64 = match x.kind {
+            RelocKind::Pc32 | RelocKind::GotPc32 => -4,
+            _ => 0,
+        };
         match x.target {
             OWN_CODE | OWN_RELRO => {
                 if import {
@@ -1676,13 +1683,13 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             }
             index => {
                 let target = target_of(x.at, index)?;
-                if import && x.addend != 0 {
+                if import && x.addend != zero_addend {
                     return Err(FormError::RelocImport { at: x.at });
                 }
                 if target.space == Space::Tls && !import && x.kind != RelocKind::Abs64 {
                     return Err(FormError::RelocTlsAddress { at: x.at });
                 }
-                if target.space.is_outside() && x.addend != 0 {
+                if target.space.is_outside() && x.addend != zero_addend {
                     return Err(FormError::OutsideAddend { at: x.at });
                 }
             }

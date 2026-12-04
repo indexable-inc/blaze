@@ -63,9 +63,12 @@ mod camera_fidelity;
 mod check;
 mod export;
 mod fidelity;
+mod lint;
 mod part;
+mod place;
 mod region;
 mod surface;
+mod tx;
 
 #[cfg(test)]
 mod math_tests;
@@ -93,8 +96,9 @@ pub use blaze_cad_out::{
 pub use blaze_cad_picture::{
     Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, HighlightStyle, MaterialLook, MaterialMaps, MeshHighlight,
     MeshNormalSource, MeshPictureOpts, MeshScenePart, PbrOpts, PbrRenderParams, PictureDiff, PreparedMeshScene,
-    PreparedMeshSceneRef, RenderMode, Shading, SmartMaterial, StripLight, StudioOpts, SurfaceMasks, TextureMap, TextureView,
-    ToneMap, Wireframe, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures, finish_pbr_frame,
+    PreparedMeshSceneRef, QuadOpts, QuadView, RenderMode, Shading, SmartMaterial, StripLight, StudioOpts, SurfaceMasks,
+    TextureMap, TextureView, ToneMap, Wireframe, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures,
+    finish_pbr_frame, quad_preview, quad_view,
 };
 pub use blaze_pbr::{OwnedTexture, ProceduralKind, SurfacePbr, SynthesizedPack, synthesize_cc0_pack};
 pub use camera_fidelity::{
@@ -116,8 +120,14 @@ pub use blaze_text::Shown;
 pub use export::{
     ColliderMode, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedStl, LodProjection, PartCount, STEEL, STEEL_ONLY,
     SectionSvgOpts, export_glb, export_section_svg, export_stl, picture, picture_exported_scene, picture_mesh, picture_studio,
-    transform_of,
+    quad_preview_png, quad_preview_solid, transform_of,
 };
+pub use lint::{LintFinding, LintKind, LintOpts, LintPlant, LintReport, MAX_LINT_FINDINGS, lint_model, lint_model_planted};
+pub use place::{
+    AlignAnchor, AlignAxis, ContactKind, ContactOpts, ContactPair, SectionMetricsOpts, SectionReport, align_part, align_to_part,
+    contact_graph, exact_bounds, place_on, section_metrics,
+};
+pub use tx::{CheckpointId, ModelTx};
 pub use fidelity::{
     FeatureKind, FeatureReport, FeatureSpec, FeatureTarget, FeatureTargetOpts, FidelityChecked, FidelityFinding, FidelityMetrics,
     FidelityOpts, FidelityPlant, FidelityReport, check_mesh_fidelity, check_mesh_fidelity_planted, check_mesh_fidelity_report,
@@ -492,58 +502,78 @@ impl<'a> Model<'a> {
     pub fn no_interference(&mut self, o: InterferenceOpts<'_>) -> Result<Checked<AssemblyInterference>, ModelError> {
         no_interference_assembly(&mut self.graph, &self.parts, o)
     }
+
+    /// Restores the model's part list and critical features from immutable snapshot slices
+    /// (used by [`ModelTx::rollback`] and [`ModelTx::undo`]; the hash-consed [`Graph`] is
+    /// append-only so every existing [`Solid`] id remains valid).
+    pub fn restore_snapshot(&mut self, parts: &[Part], features: &[PartFeature]) -> Result<(), ModelError> {
+        self.parts.clear();
+        self.parts
+            .try_extend_from_slice(parts)
+            .map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+        self.features.clear();
+        self.features
+            .try_extend_from_slice(features)
+            .map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+        Ok(())
+    }
 }
 
 /// Everything a model is written with, in one `use`.
 pub mod prelude {
     pub use blaze_cad_field::{
-        AffineOpts, Axis, BendOpts, BlendOpts, Bound, BoxOpts, CadError, CapsuleOpts, CircularOpts, CompileOpts, ConeOpts,
-        CylinderOpts, Detail, EdgeSelect, EllipsoidOpts, Exact, ExtrudeOpts, Graph, GraphOpts, GuideRail, GuidedLoftOpts,
-        GuidedStation, GyroidOpts, HalfSpaceOpts, Inside, Join, LoftContinuity, LoftOpts, MirrorOpts, OffsetOpts, Outside,
-        Placement, Profile, ProfileOpts, RadiusProfile, RadiusStop, RailPoint, RepeatOpts, RevolveOpts, RoundOpts, ScaleOpts,
-        ShellOpts, Solid, SphereOpts, Station, SuperellipsoidOpts, SweepCrossSection, SweepFrame, SweepFramesOpts, TaperOpts,
-        TorusOpts, TwistOpts, VariableBlendOpts, VariableOffsetOpts,
+        AffineOpts, Axis, BendOpts, BezierCurve3, BlendOpts, Bound, BoxOpts, CadError, CapsuleOpts, CircularOpts, CompileOpts,
+        ConeOpts, CylinderOpts, Detail, EdgeSelect, EllipsoidOpts, Exact, ExtrudeOpts, GearOpts, Graph, GraphOpts, GuideRail,
+        GuidedLoftOpts, GuidedStation, GyroidOpts, HalfSpaceOpts, Inside, Join, LoftContinuity, LoftOpts, MAX_NURBS_DEGREE,
+        MirrorOpts, NurbsCurve3, OffsetOpts, Outside, Placement, Profile, ProfileOpts, ProfileWithHoles, RadiusProfile,
+        RadiusStop, RailPoint, RepeatOpts, RevolveOpts, RoundOpts, ScaleOpts, ShellOpts, Solid, SphereOpts, Station,
+        SuperellipsoidOpts, SweepCrossSection, SweepFrame, SweepFramesOpts, TaperOpts, Text3dOpts, ThreadOpts, ThreadProfile,
+        TorusOpts, TwistOpts, VariableBlendOpts, VariableOffsetOpts, clamped_uniform_knots, gear_outer_radius,
+        gear_pitch_radius, gear_root_radius,
     };
     pub use blaze_cad_picture::{
         Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, HighlightStyle, MaterialLook, MaterialMaps, MeshHighlight,
         MeshNormalSource, MeshPictureOpts, MeshScenePart, PbrOpts, PbrRenderParams, PictureDiff, PictureOpts, PreparedMeshScene,
-        PreparedMeshSceneRef, Projection, RenderMode, Shading, SmartMaterial, StripLight, StudioOpts, SurfaceMasks, TextureMap,
-        TextureView, ToneMap, View, Wireframe, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures, finish_pbr_frame,
+        PreparedMeshSceneRef, Projection, QuadOpts, QuadView, RenderMode, Shading, SmartMaterial, StripLight, StudioOpts,
+        SurfaceMasks, TextureMap, TextureView, ToneMap, View, Wireframe, ZebraOpts, compose_grid, compose_side_by_side,
+        diff_pictures, finish_pbr_frame, quad_preview, quad_view,
     };
     pub use blaze_pbr::{OwnedTexture, ProceduralKind, SurfacePbr, SynthesizedPack, synthesize_cc0_pack};
     pub use blaze_units::{Angle, Area, Density, Length, Mass, Volume};
 
     pub use crate::Shown;
     pub use crate::{
-        Anisotropy, AssemblyInterference, AssetBakeOpts, AssetFidelityPolicy, AssetPreset, AssetReport, AttachmentFrame,
-        BakeError, BakeMaskMapOpts, BakeNormalOpts, BakeOpts, BakeSurfaceOpts, BakedImage, BakedMaps, BakedTexture, BudgetInput,
-        BudgetStatus, CameraFidelityOpts, CameraFidelityPlant, CameraFidelityReport, CameraLodReport, Clearcoat, ColliderMode,
-        CreaseProfile, CreaseProfileOpts, Curve2dPoint, Decal, DecalLegibility, DecalMaterial, DecalOpts, DecalProjection,
-        DecalSample, DecalShape, DecalSpec, DecimatePartOpts, DecimateStats, Decimated, DerivedPanel, DraftFace, DraftOpts,
-        EdgeWearMask, Encoding, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedPart, ExportedStl, FeatureKind,
-        FeatureProtect, FeatureRegion, FeatureReport, FeatureSpec, FeatureTarget, FeatureTargetOpts, FeatureZone,
-        FidelityChecked, FidelityFinding, FidelityMetrics, FidelityOpts, FidelityReport, FieldTransform, FilletKind,
-        FinishAssignment, FinishSample, FitOpts, FlecsError, FlecsOpts, GameAsset, GameAssetOpts, GameCameraPreset,
-        GameCameraRig, GlbPreviewOpts, GlbRenderSet, GlbRevisionComparison, GlbRevisionView, GlbViewRender, GridSizing,
-        ImageData, ImageId, InterferenceOpts, LodProjection, Material, MaterialRegion, MaterialRole, MaterialRule,
-        MaterialTextures, MeshLimits, MeshPartOpts, MinWallOpts, Model, ModelError, ModelOpts, NamedCamera, NormalTexture,
-        OcclusionTexture, OverhangFace, OverhangOpts, PanelOpts, Part, PartBudget, PartDecal, PartFeature, PartFeatureReport,
-        PartId, PartMaterialRegion, PartOpts, PartReport, PartSocket, PatternOpts, PatternResult, PbrMeshOpts, PbrTextures,
-        PieceCache, PieceCacheOpts, ProjectCurveOpts, ProjectUvError, ProjectUvOpts, PublishCheckOpts, PublishFailure,
-        PublishProof, RegionSelector, RoundEdgesOpts, SeamClip, SeamSpec, SeamVisibility, SectionSvgOpts, SelectedRoundOpts,
-        Sheen, SilhouetteShift, Socket, StlUnit, Stop, SurfaceAlphaMode, SurfaceCurve, SurfaceCurvePoint, SurfaceFinish,
-        SurfacePattern, SurfaceRegion, SurfaceRegionOpts, SurfaceSweepOpts, SweptSurfaceFeature, TangentOpts, Target,
-        TextureImage, TexturePack, TextureRef, Topology, Transmission, TriangleBudget, TrimMode, Up, UvAxis, UvError,
-        UvGrainAxis, UvMapped, UvMode, UvOpts, Verdict, allocate_budgets, assemble, assign_material_regions, attach_tangents,
-        auto_grid, bake_sdf_mask_map, bake_sdf_normal_map, bake_sdf_surface, bake_surface_maps, baked_material,
-        build_game_asset, check_camera_fidelity, check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions,
-        compute_tangents, crease_profile, decal_feature_target, decal_stroke_width, decimate_mesh, derive_panel,
-        draft_angle_check, evaluate_decal, evaluate_finish, export_glb, export_section_svg, export_stl, fill_region_pattern,
-        fits_within, flecs_prefab, glb_textured, gyroid, intersect_all, mass_properties, mesh_part, min_wall, mm3,
-        no_interference, no_interference_assembly, overhang_check, parse_svg_path, part_tape, picture, picture_exported_scene,
-        picture_mesh, picture_studio, placed_tape, project_curve_to_surface, project_uvs, publish_game_asset, read_glb,
-        render_glb_views, resolve_region, round_edges, round_selected_edges, snap_to_surface, sweep_on_surface, topology,
-        union_all, unwrap_uvs,
+        AlignAnchor, AlignAxis, Anisotropy, AssemblyInterference, AssetBakeOpts, AssetFidelityPolicy, AssetPreset, AssetReport,
+        AttachmentFrame, BakeError, BakeMaskMapOpts, BakeNormalOpts, BakeOpts, BakeSurfaceOpts, BakedImage, BakedMaps,
+        BakedTexture, BudgetInput, BudgetStatus, CameraFidelityOpts, CameraFidelityPlant, CameraFidelityReport, CameraLodReport,
+        CheckpointId, Clearcoat, ColliderMode, ContactKind, ContactOpts, ContactPair, CreaseProfile, CreaseProfileOpts,
+        Curve2dPoint, Decal, DecalLegibility, DecalMaterial, DecalOpts, DecalProjection, DecalSample, DecalShape, DecalSpec,
+        DecimatePartOpts, DecimateStats, Decimated, DerivedPanel, DraftFace, DraftOpts, EdgeWearMask, Encoding, ExportLodOpts,
+        ExportOpts, ExportStlOpts, Exported, ExportedPart, ExportedStl, FeatureKind, FeatureProtect, FeatureRegion,
+        FeatureReport, FeatureSpec, FeatureTarget, FeatureTargetOpts, FeatureZone, FidelityChecked, FidelityFinding,
+        FidelityMetrics, FidelityOpts, FidelityReport, FieldTransform, FilletKind, FinishAssignment, FinishSample, FitOpts,
+        FlecsError, FlecsOpts, GameAsset, GameAssetOpts, GameCameraPreset, GameCameraRig, GlbPreviewOpts, GlbRenderSet,
+        GlbRevisionComparison, GlbRevisionView, GlbViewRender, GridSizing, ImageData, ImageId, InterferenceOpts, LintFinding,
+        LintKind, LintOpts, LintPlant, LintReport, LodProjection, MAX_LINT_FINDINGS, Material, MaterialRegion, MaterialRole,
+        MaterialRule, MaterialTextures, MeshLimits, MeshPartOpts, MinWallOpts, Model, ModelError, ModelOpts, ModelTx,
+        NamedCamera, NormalTexture, OcclusionTexture, OverhangFace, OverhangOpts, PanelOpts, Part, PartBudget, PartDecal,
+        PartFeature, PartFeatureReport, PartId, PartMaterialRegion, PartOpts, PartReport, PartSocket, PatternOpts,
+        PatternResult, PbrMeshOpts, PbrTextures, PieceCache, PieceCacheOpts, ProjectCurveOpts, ProjectUvError, ProjectUvOpts,
+        PublishCheckOpts, PublishFailure, PublishProof, RegionSelector, RoundEdgesOpts, SeamClip, SeamSpec, SeamVisibility,
+        SectionMetricsOpts, SectionReport, SectionSvgOpts, SelectedRoundOpts, Sheen, SilhouetteShift, Socket, StlUnit, Stop,
+        SurfaceAlphaMode, SurfaceCurve, SurfaceCurvePoint, SurfaceFinish, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
+        SurfaceSweepOpts, SweptSurfaceFeature, TangentOpts, Target, TextureImage, TexturePack, TextureRef, Topology,
+        Transmission, TriangleBudget, TrimMode, Up, UvAxis, UvError, UvGrainAxis, UvMapped, UvMode, UvOpts, Verdict, align_part,
+        align_to_part, allocate_budgets, assemble, assign_material_regions, attach_tangents, auto_grid, bake_sdf_mask_map,
+        bake_sdf_normal_map, bake_sdf_surface, bake_surface_maps, baked_material, build_game_asset, check_camera_fidelity,
+        check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions, compute_tangents, contact_graph, crease_profile,
+        decal_feature_target, decal_stroke_width, decimate_mesh, derive_panel, draft_angle_check, evaluate_decal,
+        evaluate_finish, exact_bounds, export_glb, export_section_svg, export_stl, fill_region_pattern, fits_within,
+        flecs_prefab, glb_textured, gyroid, intersect_all, lint_model, lint_model_planted, mass_properties, mesh_part, min_wall,
+        mm3, no_interference, no_interference_assembly, overhang_check, parse_svg_path, part_tape, picture,
+        picture_exported_scene, picture_mesh, picture_studio, place_on, placed_tape, project_curve_to_surface, project_uvs,
+        publish_game_asset, quad_preview_png, quad_preview_solid, read_glb, render_glb_views, resolve_region, round_edges,
+        round_selected_edges, section_metrics, snap_to_surface, sweep_on_surface, topology, union_all, unwrap_uvs,
     };
 }
 

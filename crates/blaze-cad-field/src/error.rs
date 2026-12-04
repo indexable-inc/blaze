@@ -55,6 +55,11 @@ pub enum NodeKind {
     Detail,
     Redistance,
     Empty,
+    Gear,
+    Thread,
+    ProfileWithHoles,
+    Nurbs,
+    Text3d,
 }
 
 impl NodeKind {
@@ -104,6 +109,11 @@ impl NodeKind {
             NodeKind::Detail => "detail",
             NodeKind::Redistance => "redistance",
             NodeKind::Empty => "empty",
+            NodeKind::Gear => "involute gear",
+            NodeKind::Thread => "helical thread",
+            NodeKind::ProfileWithHoles => "profile with holes",
+            NodeKind::Nurbs => "NURBS curve",
+            NodeKind::Text3d => "3D text",
         }
     }
 }

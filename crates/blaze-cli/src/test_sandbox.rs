@@ -208,10 +208,12 @@ mod tests {
     use super::*;
     use blaze_own::String;
 
+    const MOCK_STORE: &str = "/home/user/mock-store";
+
     fn base_inputs<'a>() -> LinuxSandboxInputs<'a> {
         LinuxSandboxInputs {
             temp: "/home/user/.blaze/test/tmp/suite/0",
-            store: "/home/user/.blaze/store",
+            store: MOCK_STORE,
             launcher: "/home/user/.blaze/bin/blaze-launcher",
             cwd: "/workspace/crates/demo",
             bins_dir: None,
@@ -255,12 +257,12 @@ mod tests {
 
         let mut env: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
         env.push(("BLAZE_LAUNCH_FD", "3"));
-        env.push(("BLAZE_LAUNCH_STORE", "/home/user/.blaze/store"));
+        env.push(("BLAZE_LAUNCH_STORE", MOCK_STORE));
         env.push(("BLAZE_LAUNCH_WORKSPACE", "/workspace"));
         plan.push_env(&mut env);
 
         assert!(env.iter().any(|&(k, v)| k == "BLAZE_LAUNCH_FD" && v == "3"));
-        assert!(env.iter().any(|&(k, v)| k == "BLAZE_LAUNCH_STORE" && v == "/home/user/.blaze/store"));
+        assert!(env.iter().any(|&(k, v)| k == "BLAZE_LAUNCH_STORE" && v == MOCK_STORE));
         assert!(env.iter().any(|&(k, v)| k == "BLAZE_LAUNCH_WORKSPACE" && v == "/workspace"));
         assert!(env.iter().any(|&(k, v)| k == VAR_SANDBOX_TEMP && v == plan.temp()));
         assert!(env.iter().any(|&(k, v)| k == VAR_BINS_DIR && v == "/tmp/blaze-bins/row-0"));

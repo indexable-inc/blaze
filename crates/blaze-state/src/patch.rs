@@ -182,30 +182,21 @@ pub struct CodePageMeta {
     pub slot_ref_count: u32,
 }
 
-/// Live entry in [`HotPatchSession`]'s function slot table.
-pub struct SlotEntry<A: Allocator> {
+/// Live entry in [`HotPatchSession`]'s function slot table. Zero stored allocator bytes:
+/// `name_start..name_end` indexes into `HotPatchSession::names` and `callees_start..callees_end`
+/// indexes into `HotPatchSession::inlined_callees`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SlotEntry {
     pub slot_id: SlotId,
-    pub fn_name: OwnString<A>,
+    pub name_start: usize,
+    pub name_end: usize,
     pub sig_hash: FnSigHash,
     pub code_hash: ContentId,
     pub gen_epoch: GenEpoch,
     pub page_id: PageId,
-    /// Callee slots whose bodies were inlined into this slot's compiled machine code.
-    pub inlined_callees: OwnVec<SlotId, A>,
-}
-
-impl<A: Allocator> fmt::Debug for SlotEntry<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SlotEntry")
-            .field("slot_id", &self.slot_id)
-            .field("fn_name", &self.fn_name)
-            .field("sig_hash", &self.sig_hash)
-            .field("code_hash", &self.code_hash)
-            .field("gen_epoch", &self.gen_epoch)
-            .field("page_id", &self.page_id)
-            .field("inlined_callees", &self.inlined_callees)
-            .finish()
-    }
+    /// Range in `HotPatchSession::inlined_callees` whose bodies were inlined into this slot.
+    pub callees_start: usize,
+    pub callees_end: usize,
 }
 
 /// Live `#[hot_state]` registry entry tracked by [`HotPatchSession`].
@@ -216,23 +207,30 @@ pub struct LiveStateEntry<A: Allocator> {
     pub active_borrows: u32,
 }
 
-/// Live `ShaderAsset` / `ComptimeBlob` registry entry tracked by [`HotPatchSession`].
-pub struct AssetEntry<A: Allocator> {
+/// Live `ShaderAsset` / `ComptimeBlob` registry entry tracked by [`HotPatchSession`]. Zero stored
+/// allocator bytes: `name_start..name_end` indexes into `HotPatchSession::names`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AssetEntry {
     pub asset_id: AssetId,
-    pub name: OwnString<A>,
+    pub name_start: usize,
+    pub name_end: usize,
     pub content_hash: ContentId,
     pub gen_epoch: GenEpoch,
 }
 
-/// One edited function body submitted in a [`ReloadDelta`].
-pub struct FnPatch<A: Allocator> {
+/// One edited function body submitted in a [`ReloadDelta`]. Zero stored allocator bytes:
+/// `name_start..name_end` and `callees_start..callees_end` index into [`ReloadDelta`]'s flat pools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FnPatch {
     pub slot_id: SlotId,
-    pub fn_name: OwnString<A>,
+    pub name_start: usize,
+    pub name_end: usize,
     pub sig_hash: FnSigHash,
     pub code_hash: ContentId,
     pub code_bytes_len: usize,
     /// Callee slots inlined into the NEW machine code body of `slot_id`.
-    pub inlined_callees: OwnVec<SlotId, A>,
+    pub callees_start: usize,
+    pub callees_end: usize,
 }
 
 /// One edited `#[hot_state]` layout submitted in a [`ReloadDelta`].
@@ -250,7 +248,9 @@ pub struct BlobUpdate {
 
 /// Complete atomic hot-reload delta fed to [`HotPatchSession::plan_reload`].
 pub struct ReloadDelta<A: Allocator> {
-    pub fn_patches: OwnVec<FnPatch<A>, A>,
+    pub fn_patches: OwnVec<FnPatch, A>,
+    fn_names: OwnString<A>,
+    fn_callees: OwnVec<SlotId, A>,
     pub state_updates: OwnVec<StateLayoutUpdate<A>, A>,
     pub blob_updates: OwnVec<BlobUpdate, A>,
 }
@@ -260,9 +260,54 @@ impl<A: Allocator + Copy> ReloadDelta<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             fn_patches: OwnVec::new_in(alloc),
+            fn_names: OwnString::new_in(alloc),
+            fn_callees: OwnVec::new_in(alloc),
             state_updates: OwnVec::new_in(alloc),
             blob_updates: OwnVec::new_in(alloc),
         }
+    }
+
+    /// Append a function patch into this delta's flat name and callee pools (zero per-patch
+    /// nested `String`/`Vec` allocations).
+    pub fn push_fn_patch(
+        &mut self,
+        slot_id: SlotId,
+        fn_name: &str,
+        sig_hash: FnSigHash,
+        code_hash: ContentId,
+        code_bytes_len: usize,
+        inlined_callees: &[SlotId],
+    ) -> Result<(), HotReloadRefused> {
+        let name_start = self.fn_names.len();
+        self.fn_names.try_push_str(fn_name)?;
+        let name_end = self.fn_names.len();
+        let callees_start = self.fn_callees.len();
+        self.fn_callees.try_extend_from_slice(inlined_callees)?;
+        let callees_end = self.fn_callees.len();
+        self.fn_patches
+            .try_push(FnPatch {
+                slot_id,
+                name_start,
+                name_end,
+                sig_hash,
+                code_hash,
+                code_bytes_len,
+                callees_start,
+                callees_end,
+            })
+            .map_err(|r| HotReloadRefused::Alloc(r.why))
+    }
+
+    /// Borrow the function name of `patch`.
+    #[inline]
+    pub fn fn_patch_name(&self, patch: &FnPatch) -> &str {
+        self.fn_names.as_str().get(patch.name_start..patch.name_end).unwrap_or("")
+    }
+
+    /// Borrow the inlined callees of `patch`.
+    #[inline]
+    pub fn fn_patch_callees(&self, patch: &FnPatch) -> &[SlotId] {
+        self.fn_callees.as_slice().get(patch.callees_start..patch.callees_end).unwrap_or(&[])
     }
 }
 
@@ -388,20 +433,23 @@ pub struct StagedReload<A: Allocator> {
     expected_epoch: GenEpoch,
     next_epoch: GenEpoch,
     planned_migrations: OwnVec<(StateId, RawMigrationPlan<A>, RawStructLayout<A>), A>,
-    planned_swaps: OwnVec<StagedFnSwap<A>, A>,
+    planned_swaps: OwnVec<StagedFnSwap, A>,
+    swap_callees: OwnVec<SlotId, A>,
     planned_blobs: OwnVec<(AssetId, ContentId, ContentId), A>,
     new_page_id: Option<PageId>,
     new_page_bytes: usize,
 }
 
-struct StagedFnSwap<A: Allocator> {
+#[derive(Clone, Copy)]
+struct StagedFnSwap {
     slot_idx: usize,
     slot_id: SlotId,
     old_page: PageId,
     new_page: PageId,
     code_hash: ContentId,
     sig_hash: FnSigHash,
-    inlined_callees: OwnVec<SlotId, A>,
+    callees_start: usize,
+    callees_end: usize,
 }
 
 impl<A: Allocator> StagedReload<A> {
@@ -423,10 +471,12 @@ pub struct HotPatchSession<A: Allocator + Copy> {
     limits: HotPatchLimits,
     current_epoch: GenEpoch,
     next_page_id: u64,
-    slots: OwnVec<SlotEntry<A>, A>,
+    slots: OwnVec<SlotEntry, A>,
     pages: OwnVec<CodePageMeta, A>,
     states: OwnVec<LiveStateEntry<A>, A>,
-    assets: OwnVec<AssetEntry<A>, A>,
+    assets: OwnVec<AssetEntry, A>,
+    names: OwnString<A>,
+    inlined_callees: OwnVec<SlotId, A>,
     alloc: A,
 }
 
@@ -441,6 +491,8 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
             pages: OwnVec::new_in(alloc),
             states: OwnVec::new_in(alloc),
             assets: OwnVec::new_in(alloc),
+            names: OwnString::new_in(alloc),
+            inlined_callees: OwnVec::new_in(alloc),
             alloc,
         }
     }
@@ -456,7 +508,7 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
     }
 
     #[inline]
-    pub fn slots(&self) -> &[SlotEntry<A>] {
+    pub fn slots(&self) -> &[SlotEntry] {
         self.slots.as_slice()
     }
 
@@ -471,13 +523,25 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
     }
 
     #[inline]
-    pub fn assets(&self) -> &[AssetEntry<A>] {
+    pub fn assets(&self) -> &[AssetEntry] {
         self.assets.as_slice()
     }
 
     /// Look up a registered function slot by [`SlotId`].
-    pub fn slot(&self, slot_id: SlotId) -> Option<&SlotEntry<A>> {
+    pub fn slot(&self, slot_id: SlotId) -> Option<&SlotEntry> {
         self.slots.as_slice().iter().find(|s| s.slot_id == slot_id)
+    }
+
+    /// Borrow the registered function name of `slot`.
+    #[inline]
+    pub fn slot_name(&self, slot: &SlotEntry) -> &str {
+        self.names.as_str().get(slot.name_start..slot.name_end).unwrap_or("")
+    }
+
+    /// Borrow the inlined callees of `slot`.
+    #[inline]
+    pub fn slot_inlined_callees(&self, slot: &SlotEntry) -> &[SlotId] {
+        self.inlined_callees.as_slice().get(slot.callees_start..slot.callees_end).unwrap_or(&[])
     }
 
     /// Look up a code page's metadata by [`PageId`].
@@ -491,8 +555,14 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
     }
 
     /// Look up a registered asset/blob by [`AssetId`].
-    pub fn asset(&self, asset_id: AssetId) -> Option<&AssetEntry<A>> {
+    pub fn asset(&self, asset_id: AssetId) -> Option<&AssetEntry> {
         self.assets.as_slice().iter().find(|a| a.asset_id == asset_id)
+    }
+
+    /// Borrow the registered name of `asset`.
+    #[inline]
+    pub fn asset_name(&self, asset: &AssetEntry) -> &str {
+        self.names.as_str().get(asset.name_start..asset.name_end).unwrap_or("")
     }
 
     /// Register an initial live function slot, allocating a dedicated initial code page for it.
@@ -524,8 +594,12 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         let page_id = PageId(self.next_page_id);
         self.next_page_id = self.next_page_id.saturating_add(1);
 
-        let mut callees = OwnVec::try_with_capacity_in(inlined_callees.len(), self.alloc)?;
-        callees.try_extend_from_slice(inlined_callees)?;
+        let name_start = self.names.len();
+        self.names.try_push_str(fn_name)?;
+        let name_end = self.names.len();
+        let callees_start = self.inlined_callees.len();
+        self.inlined_callees.try_extend_from_slice(inlined_callees)?;
+        let callees_end = self.inlined_callees.len();
 
         self.pages
             .try_push(CodePageMeta {
@@ -541,12 +615,14 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         self.slots
             .try_push(SlotEntry {
                 slot_id,
-                fn_name: OwnString::try_from_str_in(fn_name, self.alloc)?,
+                name_start,
+                name_end,
                 sig_hash,
                 code_hash,
                 gen_epoch: self.current_epoch,
                 page_id,
-                inlined_callees: callees,
+                callees_start,
+                callees_end,
             })
             .map_err(|r| HotReloadRefused::Alloc(r.why))?;
 
@@ -589,10 +665,14 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         if self.asset(asset_id).is_some() {
             return Err(HotReloadRefused::bound_exceeded("duplicate asset_id", 1));
         }
+        let name_start = self.names.len();
+        self.names.try_push_str(name)?;
+        let name_end = self.names.len();
         self.assets
             .try_push(AssetEntry {
                 asset_id,
-                name: OwnString::try_from_str_in(name, self.alloc)?,
+                name_start,
+                name_end,
                 content_hash,
                 gen_epoch: self.current_epoch,
             })
@@ -721,10 +801,12 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
 
         let new_page_id = if has_fn_patches { Some(PageId(self.next_page_id)) } else { None };
         let mut planned_swaps = OwnVec::try_with_capacity_in(delta.fn_patches.len(), alloc)?;
+        let mut swap_callees = OwnVec::new_in(alloc);
 
         // 1. Validate EVERY edited function's slot & `FnSigHash` ABI match.
         for patch in delta.fn_patches.as_slice() {
-            if patch.inlined_callees.len() > self.limits.max_inlined_callees_per_slot {
+            let patch_callees = delta.fn_patch_callees(patch);
+            if patch_callees.len() > self.limits.max_inlined_callees_per_slot {
                 return Err(HotReloadRefused::bound_exceeded(
                     "inlined callees",
                     self.limits.max_inlined_callees_per_slot,
@@ -740,9 +822,10 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
                 return Err(HotReloadRefused::SlotNotRegistered { slot_id: patch.slot_id });
             };
 
+            let live_name = self.slot_name(live);
             if live.sig_hash != patch.sig_hash && !plant.has(HotPatchPlant::SkipFnSigCheck) {
                 return Err(HotReloadRefused::signature_changed(
-                    live.fn_name.as_str(),
+                    live_name,
                     live.sig_hash,
                     patch.sig_hash,
                 ));
@@ -750,12 +833,13 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
 
             new_page_bytes = new_page_bytes.checked_add(patch.code_bytes_len).ok_or_else(|| {
                 HotReloadRefused::LayoutSizeOverflow {
-                    type_name: TextHead::of(live.fn_name.as_str()),
+                    type_name: TextHead::of(live_name),
                 }
             })?;
 
-            let mut callees = OwnVec::try_with_capacity_in(patch.inlined_callees.len(), alloc)?;
-            callees.try_extend_from_slice(patch.inlined_callees.as_slice())?;
+            let callees_start = swap_callees.len();
+            swap_callees.try_extend_from_slice(patch_callees)?;
+            let callees_end = swap_callees.len();
 
             let dst_page = new_page_id.unwrap_or(live.page_id);
             planned_swaps
@@ -766,7 +850,8 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
                     new_page: dst_page,
                     code_hash: patch.code_hash,
                     sig_hash: patch.sig_hash,
-                    inlined_callees: callees,
+                    callees_start,
+                    callees_end,
                 })
                 .map_err(|r| HotReloadRefused::Alloc(r.why))?;
         }
@@ -780,12 +865,12 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
                 if caller_updated {
                     continue;
                 }
-                for &inlined in live.inlined_callees.as_slice() {
+                for &inlined in self.slot_inlined_callees(live) {
                     let callee_edited =
                         delta.fn_patches.as_slice().iter().any(|p| p.slot_id == inlined);
                     if callee_edited {
                         return Err(HotReloadRefused::StaleInlinedCaller {
-                            caller_fn: TextHead::of(live.fn_name.as_str()),
+                            caller_fn: TextHead::of(self.slot_name(live)),
                             callee_slot: inlined,
                         });
                     }
@@ -834,6 +919,7 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
             next_epoch,
             planned_migrations,
             planned_swaps,
+            swap_callees,
             planned_blobs,
             new_page_id,
             new_page_bytes,
@@ -907,12 +993,21 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         // 3. Emit `SwapSlotAtomic` and decrement old page reference counts.
         let mut fns_swapped = 0usize;
         for swap in staged.planned_swaps {
+            let new_callees = staged
+                .swap_callees
+                .as_slice()
+                .get(swap.callees_start..swap.callees_end)
+                .unwrap_or(&[]);
+            let callees_start = self.inlined_callees.len();
+            self.inlined_callees.try_extend_from_slice(new_callees)?;
+            let callees_end = self.inlined_callees.len();
             if let Some(live_slot) = self.slots.get_mut(swap.slot_idx) {
                 live_slot.page_id = swap.new_page;
                 live_slot.code_hash = swap.code_hash;
                 live_slot.sig_hash = swap.sig_hash;
                 live_slot.gen_epoch = next_epoch;
-                live_slot.inlined_callees = swap.inlined_callees;
+                live_slot.callees_start = callees_start;
+                live_slot.callees_end = callees_end;
             }
             if swap.old_page != swap.new_page
                 && let Some(old_meta) =

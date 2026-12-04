@@ -230,7 +230,7 @@ fn file_offset(file: &[u8], at: u64, what: &'static str) -> Result<usize, Descri
 pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), DescriptorError> {
     match platform {
         Platform::MacosArm64 => {}
-        Platform::LinuxArm64 => return so::read(file),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => return so::read(file),
     }
     // `__DATA,__data`'s address: the descriptor is its first 48 bytes (layout.rs).
     let data = each_command(file, |c, cmd| {

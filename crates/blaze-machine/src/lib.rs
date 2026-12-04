@@ -36,9 +36,11 @@
 #![forbid(unsafe_code)]
 
 pub use blaze_fixed::fixed;
+pub mod buchi;
 pub mod durable;
 pub mod graph;
 pub mod lease;
+pub mod myhill_nerode;
 pub use blaze_fixed::planted;
 pub mod record;
 pub mod script;
@@ -49,6 +51,10 @@ mod tests;
 
 use core::fmt;
 
+pub use buchi::{
+    BuchiError, BuchiPlant, FairnessRule, LassoCounterexample, LivenessProof, LivenessSpec,
+    verify_buchi_liveness, verify_buchi_liveness_with,
+};
 pub use durable::{
     DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurableHandlerError,
     DurableJournal, DurablePlant, DurableRecorder, DurableReplayHandler, DurableRequest,
@@ -63,6 +69,11 @@ pub use graph::{
 pub use lease::{
     Brand, BufferRing, DEFAULT_RING_WORDS, LeaseError, LeasePlant, LeasedBuf, ReturnBuf, RingBufId,
     RingGroupId, with_brand,
+};
+pub use myhill_nerode::{
+    MAX_MINIMIZE_EDGES, MinimalityProof, MinimizeError, MinimizePlant, MinimizedMachine,
+    MinimizedMachineGraph, QuotientError, StateEquivalenceMap, StateMappingEntry,
+    UnverifiedMinimization, minimize_graph, minimize_graph_unverified_with, verify_minimality,
 };
 pub use planted::{NoPlant, Plant, Planted, Plants};
 pub use record::{RecordHandler, RecordableRequest, StepCopy, TranscriptEntry};

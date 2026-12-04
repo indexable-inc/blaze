@@ -99,13 +99,17 @@ pub struct Termios {
     pub c_cc: [u8; 19],
 }
 
-/// Placeholder `Termios` on unsupported targets.
+/// Saved console mode snapshot on Windows (`GetConsoleMode`/`SetConsoleMode`), or placeholder on
+/// other unsupported targets.
 #[cfg(not(any(
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 )))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Termios {
+    #[cfg(target_os = "windows")]
+    pub mode: u32,
+    #[cfg(not(target_os = "windows"))]
     _unused: (),
 }
 
@@ -142,11 +146,27 @@ impl Termios {
     /// output newlines and escape rendering remain intact.
     #[cfg(any(
         target_os = "macos",
+        target_os = "windows",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn to_raw(self, mode: RawMode) -> Termios {
+        #[cfg(target_os = "windows")]
+        {
+            const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+            const ENABLE_LINE_INPUT: u32 = 0x0002;
+            const ENABLE_ECHO_INPUT: u32 = 0x0004;
+            const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
+            let clear = match mode {
+                RawMode::PassThrough => {
+                    ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+                }
+                RawMode::KeepSignals => ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT,
+            };
+            Termios { mode: (self.mode & !clear) | ENABLE_VIRTUAL_TERMINAL_INPUT }
+        }
         #[cfg(target_os = "macos")]
         {
             const BRKINT: u64 = 0x0002;
@@ -236,6 +256,7 @@ impl TermiosGuard {
         let saved = get_termios(fd)?;
         #[cfg(any(
             target_os = "macos",
+            target_os = "windows",
             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
         ))]
         {
@@ -245,6 +266,7 @@ impl TermiosGuard {
         }
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "windows",
             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
         )))]
         {
@@ -299,7 +321,25 @@ const fn unsupported(operation: &'static str) -> TtyError {
     TtyError::Unsupported(Unbuilt { operation, target: "non-unix" })
 }
 
-/// Reads the terminal window size of `fd` (`ioctl(TIOCGWINSZ)`).
+#[cfg(target_os = "windows")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn win_std_handle(fd: Fd) -> Result<crate::windows::Handle, TtyError> {
+    let stream = match fd.raw() {
+        0 => crate::windows::console::StdStream::Input,
+        1 => crate::windows::console::StdStream::Output,
+        2 => crate::windows::console::StdStream::Error,
+        _ => return Err(TtyError::Os { op: "GetStdHandle", errno: Errno::BadF }),
+    };
+    match crate::windows::console::std_handle(stream) {
+        Ok(Some(h)) => Ok(h),
+        Ok(None) => Err(TtyError::Os { op: "GetStdHandle", errno: Errno::NoTty }),
+        Err(err) => Err(TtyError::Os { op: "GetStdHandle", errno: err.to_errno() }),
+    }
+}
+
+/// Reads the terminal window size of `fd` (`ioctl(TIOCGWINSZ)` on Unix,
+/// `GetConsoleScreenBufferInfo` on Windows).
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn get_winsize(fd: Fd) -> Result<WindowSize, TtyError> {
@@ -311,8 +351,23 @@ pub fn get_winsize(fd: Fd) -> Result<WindowSize, TtyError> {
     {
         crate::linux::window_size(fd).map_err(|errno| TtyError::Os { op: "TIOCGWINSZ", errno })
     }
+    #[cfg(target_os = "windows")]
+    {
+        let stream = match fd.raw() {
+            0 => crate::windows::console::StdStream::Input,
+            1 => crate::windows::console::StdStream::Output,
+            2 => crate::windows::console::StdStream::Error,
+            _ => return Err(TtyError::Os { op: "GetConsoleScreenBufferInfo", errno: Errno::BadF }),
+        };
+        match crate::windows::console::window_size(stream) {
+            Ok(Some(size)) => Ok(size),
+            Ok(None) => Err(TtyError::Os { op: "GetConsoleScreenBufferInfo", errno: Errno::NoTty }),
+            Err(err) => Err(TtyError::Os { op: "GetConsoleScreenBufferInfo", errno: err.to_errno() }),
+        }
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "windows",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     )))]
     {
@@ -394,8 +449,28 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
             .map(|_| t)
             .map_err(|errno| TtyError::Os { op: "TCGETS", errno })
     }
+    #[cfg(target_os = "windows")]
+    {
+        let handle = win_std_handle(fd)?;
+        let mut mode: crate::windows::console::CONSOLE_MODE = 0;
+        // SAFETY: `mode` is a live `u32` written by `GetConsoleMode`.
+        if !unsafe { crate::windows::console::GetConsoleMode(handle, &raw mut mode) }.is_true() {
+            let err = crate::windows::WinError::last();
+            let code = err.code();
+            let errno = if code == crate::windows::foundation::ERROR_INVALID_HANDLE
+                || code == crate::windows::foundation::ERROR_INVALID_FUNCTION
+            {
+                Errno::NoTty
+            } else {
+                err.to_errno()
+            };
+            return Err(TtyError::Os { op: "GetConsoleMode", errno });
+        }
+        Ok(Termios { mode })
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "windows",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     )))]
     {
@@ -404,7 +479,8 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
     }
 }
 
-/// Applies `termios` immediately to `fd` (`TCSANOW`). Async-signal-safe (`ioctl` only).
+/// Applies `termios` immediately to `fd` (`TCSANOW` on Unix, `SetConsoleMode` on Windows).
+/// Async-signal-safe (`ioctl` only on Unix).
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
@@ -430,8 +506,21 @@ pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
             .map(|_| ())
             .map_err(|errno| TtyError::Os { op: "TCSETS", errno })
     }
+    #[cfg(target_os = "windows")]
+    {
+        let handle = win_std_handle(fd)?;
+        // SAFETY: `handle` is a standard handle and `termios.mode` is a plain `CONSOLE_MODE` mask.
+        if !unsafe { crate::windows::console::SetConsoleMode(handle, termios.mode) }.is_true() {
+            return Err(TtyError::Os {
+                op: "SetConsoleMode",
+                errno: crate::windows::WinError::last().to_errno(),
+            });
+        }
+        Ok(())
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "windows",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     )))]
     {

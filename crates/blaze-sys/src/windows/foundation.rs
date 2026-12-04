@@ -72,6 +72,10 @@ pub const ERROR_FILE_NOT_FOUND: WIN32_ERROR = 2u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND
 pub const ERROR_PATH_NOT_FOUND: WIN32_ERROR = 3u32;
+/// `ERROR_TOO_MANY_OPEN_FILES` (4).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES
+pub const ERROR_TOO_MANY_OPEN_FILES: WIN32_ERROR = 4u32;
 /// `ERROR_ACCESS_DENIED` (5).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
@@ -80,10 +84,30 @@ pub const ERROR_ACCESS_DENIED: WIN32_ERROR = 5u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE
 pub const ERROR_INVALID_HANDLE: WIN32_ERROR = 6u32;
+/// `ERROR_NOT_ENOUGH_MEMORY` (8).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_NOT_ENOUGH_MEMORY: WIN32_ERROR = 8u32;
+/// `ERROR_OUTOFMEMORY` (14).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY
+pub const ERROR_OUTOFMEMORY: WIN32_ERROR = 14u32;
+/// `ERROR_NOT_SAME_DEVICE` (17).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE
+pub const ERROR_NOT_SAME_DEVICE: WIN32_ERROR = 17u32;
 /// `ERROR_NO_MORE_FILES` (18).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES
 pub const ERROR_NO_MORE_FILES: WIN32_ERROR = 18u32;
+/// `ERROR_WRITE_PROTECT` (19).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_WRITE_PROTECT
+pub const ERROR_WRITE_PROTECT: WIN32_ERROR = 19u32;
+/// `ERROR_SHARING_VIOLATION` (32).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION
+pub const ERROR_SHARING_VIOLATION: WIN32_ERROR = 32u32;
 /// `ERROR_LOCK_VIOLATION` (33): another process holds a conflicting byte-range lock.
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION
@@ -92,10 +116,18 @@ pub const ERROR_LOCK_VIOLATION: WIN32_ERROR = 33u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_HANDLE_EOF
 pub const ERROR_HANDLE_EOF: WIN32_ERROR = 38u32;
+/// `ERROR_NOT_SUPPORTED` (50).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED
+pub const ERROR_NOT_SUPPORTED: WIN32_ERROR = 50u32;
 /// `ERROR_NETNAME_DELETED` (64).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_NETNAME_DELETED
 pub const ERROR_NETNAME_DELETED: WIN32_ERROR = 64u32;
+/// `ERROR_FILE_EXISTS` (80).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_FILE_EXISTS
+pub const ERROR_FILE_EXISTS: WIN32_ERROR = 80u32;
 /// `ERROR_INVALID_PARAMETER` (87).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
@@ -104,6 +136,10 @@ pub const ERROR_INVALID_PARAMETER: WIN32_ERROR = 87u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE
 pub const ERROR_BROKEN_PIPE: WIN32_ERROR = 109u32;
+/// `ERROR_DISK_FULL` (112).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_DISK_FULL
+pub const ERROR_DISK_FULL: WIN32_ERROR = 112u32;
 /// `ERROR_INSUFFICIENT_BUFFER` (122).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER
@@ -112,6 +148,10 @@ pub const ERROR_INSUFFICIENT_BUFFER: WIN32_ERROR = 122u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_INVALID_NAME
 pub const ERROR_INVALID_NAME: WIN32_ERROR = 123u32;
+/// `ERROR_DIR_NOT_EMPTY` (145).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY
+pub const ERROR_DIR_NOT_EMPTY: WIN32_ERROR = 145u32;
 /// `ERROR_BAD_PATHNAME` (161).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_BAD_PATHNAME
@@ -120,10 +160,18 @@ pub const ERROR_BAD_PATHNAME: WIN32_ERROR = 161u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
 pub const ERROR_ALREADY_EXISTS: WIN32_ERROR = 183u32;
+/// `ERROR_FILENAME_EXCED_RANGE` (206).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE
+pub const ERROR_FILENAME_EXCED_RANGE: WIN32_ERROR = 206u32;
 /// `ERROR_NO_DATA` (232).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_NO_DATA
 pub const ERROR_NO_DATA: WIN32_ERROR = 232u32;
+/// `ERROR_MORE_DATA` (234).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_MORE_DATA
+pub const ERROR_MORE_DATA: WIN32_ERROR = 234u32;
 /// `ERROR_PIPE_BUSY` (231): every instance of the named pipe is busy.
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_PIPE_BUSY
@@ -180,11 +228,90 @@ pub const ERROR_CONNECTION_ABORTED: WIN32_ERROR = 1236u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_CANT_ACCESS_FILE
 pub const ERROR_CANT_ACCESS_FILE: WIN32_ERROR = 1920u32;
+/// `ERROR_CANT_RESOLVE_FILENAME` (1921): symlink loop or unresolvable reparse target.
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME
+pub const ERROR_CANT_RESOLVE_FILENAME: WIN32_ERROR = 1921u32;
 
+/// `STATUS_SUCCESS` (`0x00000000`).
+///
+/// replaces windows_sys::Win32::Foundation::STATUS_SUCCESS
+pub const STATUS_SUCCESS: NTSTATUS = 0i32;
+/// `STATUS_PENDING` (`0x00000103`).
+///
+/// replaces windows_sys::Win32::Foundation::STATUS_PENDING
+pub const STATUS_PENDING: NTSTATUS = 0x0000_0103i32;
 /// `STATUS_COMMITMENT_LIMIT` (`0xC000012D`): the system's commit limit was reached.
 ///
 /// replaces windows_sys::Win32::Foundation::STATUS_COMMITMENT_LIMIT
 pub const STATUS_COMMITMENT_LIMIT: NTSTATUS = 0xC000012D_u32 as _;
+
+/// `OBJ_CASE_INSENSITIVE` (`0x00000040`): case-insensitive NT object lookup (`OBJECT_ATTRIBUTES`).
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32;
+
+/// `UNICODE_STRING` (winternl.h): counted UTF-16 string passed to `ntdll` calls (`NtCreateFile`).
+///
+/// replaces windows_sys::Win32::Foundation::UNICODE_STRING
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct UNICODE_STRING {
+    /// Length in bytes (not including any trailing NUL).
+    pub Length: u16,
+    /// Allocated buffer length in bytes.
+    pub MaximumLength: u16,
+    /// Pointer to UTF-16 code units.
+    pub Buffer: *mut u16,
+}
+
+/// `OBJECT_ATTRIBUTES` (winternl.h): root directory and relative name for `NtCreateFile`.
+///
+/// replaces windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct OBJECT_ATTRIBUTES {
+    pub Length: u32,
+    pub RootDirectory: Handle,
+    pub ObjectName: *const UNICODE_STRING,
+    pub Attributes: u32,
+    pub SecurityDescriptor: *mut c_void,
+    pub SecurityQualityOfService: *mut c_void,
+}
+
+/// `IO_STATUS_BLOCK` (winternl.h): completion status and byte/information count for `Nt*File`.
+///
+/// replaces windows_sys::Win32::System::IO::IO_STATUS_BLOCK
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct IO_STATUS_BLOCK {
+    pub Anonymous: IO_STATUS_BLOCK_0,
+    pub Information: usize,
+}
+
+/// `IO_STATUS_BLOCK`'s unnamed union (winternl.h).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub union IO_STATUS_BLOCK_0 {
+    pub Status: NTSTATUS,
+    pub Pointer: *mut c_void,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<UNICODE_STRING>() == 16 && align_of::<UNICODE_STRING>() == 8);
+    assert!(offset_of!(UNICODE_STRING, Length) == 0);
+    assert!(offset_of!(UNICODE_STRING, MaximumLength) == 2);
+    assert!(offset_of!(UNICODE_STRING, Buffer) == 8);
+    assert!(size_of::<OBJECT_ATTRIBUTES>() == 48 && align_of::<OBJECT_ATTRIBUTES>() == 8);
+    assert!(offset_of!(OBJECT_ATTRIBUTES, Length) == 0);
+    assert!(offset_of!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
+    assert!(offset_of!(OBJECT_ATTRIBUTES, ObjectName) == 16);
+    assert!(offset_of!(OBJECT_ATTRIBUTES, Attributes) == 24);
+    assert!(offset_of!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
+    assert!(offset_of!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
+    assert!(size_of::<IO_STATUS_BLOCK>() == 16 && align_of::<IO_STATUS_BLOCK>() == 8);
+    assert!(offset_of!(IO_STATUS_BLOCK, Information) == 8);
+};
 
 /// `WAIT_OBJECT_0` (0): the object is signaled.
 ///
@@ -279,6 +406,20 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::Foundation::RtlNtStatusToDosError
     pub fn RtlNtStatusToDosError(status: NTSTATUS) -> u32;
+}
+
+/// Converts a Win32 `BOOL` return value into `Ok(())` or `Err(WinError::last())`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn check_bool(ok: Bool) -> Result<(), WinError> {
+    if ok.is_true() { Ok(()) } else { Err(WinError::last()) }
+}
+
+/// Converts an `NTSTATUS` into `Ok(())` when non-negative or `Err(WinError::from_ntstatus)`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn check_ntstatus(status: NTSTATUS) -> Result<(), WinError> {
+    if status >= 0 { Ok(()) } else { Err(WinError::from_ntstatus(status)) }
 }
 
 /// `CloseHandle`: closes `handle`; the handle is gone afterwards whatever the result.

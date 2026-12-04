@@ -190,6 +190,10 @@ pub mod boot;
 pub mod bridge;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
 pub mod budget;
+/// Pure `#![no_std]` sans-IO CAD stack: implicit SDF/CSG modeling, verified meshing, DFM & 3D
+/// printing (`cad-print`), garment cloth physics (`cad-cloth`), PBR rendering, and GLB/STL/SVG export.
+#[cfg(feature = "cad")]
+pub mod cad;
 #[expect(
     unsafe_code,
     reason = "a token cell's two views of its value and its `Sync`, each with its SAFETY"
@@ -261,6 +265,7 @@ pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
 pub mod html;
 pub mod host;
+pub mod hw;
 // The heavy areas, each behind its feature (Cargo.toml, "[features]"; std.md, "What a program
 // pays for at start"): a program that turns none on links none of their dependencies.
 #[cfg(feature = "image")]
@@ -673,11 +678,16 @@ pub mod set {
 }
 
 /// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers
-/// (`Vec`, `CompactVec`, `SmallVec`, `String`, `CompactString`, `SmallString`, `Box`),
+/// (`Vec`, `CompactVec`, `SmallVec`, `String`, `CompactString`, `SmallString`, `Box`, `Map`, `Set`),
 /// `Provide` / `with_alloc`, and zero-alloc `ScratchBuf` / `SliceWriter`
-/// (`docs/plan/design/using-alloc-unification.md`, Option A Wave 1).
+/// (`docs/plan/design/using-alloc-unification.md`, Option A Waves 1–2).
 #[cfg(not(blaze_stage0_rustc))]
 pub mod cap {
+    pub use blaze_hash::cap::{
+        Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, Set,
+        VacantEntry as VacantMapEntry,
+    };
+    pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
     pub use blaze_own::cap::{
         Box, CompactString, CompactVec, SmallString, SmallVec, String, StringIdx, Vec, VecIdx,
     };
@@ -1343,5 +1353,29 @@ mod pod_reexport_tests {
         assert!(<bool as BitValid>::is_valid_bit_pattern(&1u8));
         assert!(!<bool as BitValid>::is_valid_bit_pattern(&2u8));
         assert_eq!(pod::try_checked_cast::<u8, bool>(1), Ok(true));
+    }
+}
+
+#[cfg(all(test, not(blaze_stage0_rustc)))]
+mod cap_reexport_tests {
+    use crate::cap::{Erased, FixedState, Map, Set};
+
+    #[test]
+    fn bstd_cap_map_and_set_reexports() {
+        let scratch = blaze_own::Inline::<4096>::new();
+        let erased = Erased::new(&scratch);
+        with alloc = erased.handle() {
+            let mut map: Map<u32, u32, FixedState> = Map::new();
+            assert!(map.try_insert(1, 10).is_ok());
+            assert!(map.try_insert(2, 20).is_ok());
+            assert_eq!(map.get(&1), Some(&10));
+            assert_eq!(map.get(&2), Some(&20));
+            map.free();
+
+            let mut set: Set<u32, FixedState> = Set::new();
+            assert!(set.try_insert(42).is_ok());
+            assert!(set.contains(&42));
+            set.free();
+        }
     }
 }

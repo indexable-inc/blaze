@@ -70,7 +70,8 @@ never stripping capabilities from the LLM-native interface.
 
 ## docs-stay-small (rule 49)
 
-The plan is one page (`docs/plan.md`), with the decisions (`docs/plan/decisions.json`), the bounds
+The plan is one page (`docs/plan.md`), with the decisions (`docs/plan/decisions.json`), the bounds,
+lasting owner philosophy/direction insights (`docs/philosophy.md`, kept crisp and non-redundant),
 and one spec per design that is not yet built. Write no lane notes, pass reports, status files or
 indexes of indexes: what was done is the commit and the pull request. A design that changes edits
 its spec in place; a spec whose design is built is deleted or becomes a current doc. Delete a doc

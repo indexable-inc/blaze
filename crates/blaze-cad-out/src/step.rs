@@ -1,0 +1,1026 @@
+//! ISO 10303-21 STEP AP214 (`AUTOMOTIVE_DESIGN`) B-Rep exporter: true analytic surfaces
+//! (`PLANE`, `CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `CONICAL_SURFACE`, `TOROIDAL_SURFACE`)
+//! for exact primitive solids AND exact planar `MANIFOLD_SOLID_BREP` from any
+//! [`Verified`] triangle mesh.
+//!
+//! # Determinism
+//!
+//! Every exported STEP file is a pure function of its input (rule 25):
+//! - Fixed ISO-8601 epoch timestamp `1970-01-01T00:00:00` in `FILE_NAME`.
+//! - Sequential `#1`, `#2`, ... entity numbering in canonical order (no hash tables).
+//! - Undirected mesh edges deduplicated by sorted `(lo, hi)` vertex pairs in scratch memory.
+//! - ISO 10303-21 REAL literals always include a decimal point (`0.0`, `1.0E16`), formatted
+//!   directly via `blaze-text` with canonical `+0.0` (zero `core::fmt`, zero `as` casts).
+
+#![blaze::sans_io]
+
+use blaze_cad_mesh::Verified;
+use blaze_cad_mesh::geom::{D3, add, cross, dot, scale, sub, tri_normal, unit, wide};
+use blaze_int::{Int, idx};
+use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_text::{Put, Writes};
+
+use crate::Limits;
+use crate::sink::Bytes;
+
+/// Deterministic epoch timestamp mandated for reproducible STEP AP214 headers.
+pub const DETERMINISTIC_TIMESTAMP: &str = "1970-01-01T00:00:00";
+
+const MM_PER_M: f64 = 1000.0;
+const MM_PER_INCH: f64 = 25.4;
+const INCH_PER_M: f64 = MM_PER_M / MM_PER_INCH;
+const HALF_PI: f64 = core::f64::consts::FRAC_PI_2;
+const FRAC_PI_6: f64 = core::f64::consts::FRAC_PI_6;
+/// `sqrt(3)` (correctly rounded f64).
+const SQRT_3: f64 = 1.732_050_807_568_877_2;
+/// `tan(pi / 12) = 2 - sqrt(3)`.
+const TAN_PI_12: f64 = 0.267_949_192_431_122_7;
+
+/// Length unit declared in the STEP AP214 geometric representation context.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepUnit {
+    /// Millimetres (`SI_UNIT(.MILLI.,.METRE.)`): CAD industry standard.
+    Millimeter,
+    /// Metres (`SI_UNIT($,.METRE.)`): native SI unit of `blaze-cad-mesh`.
+    Meter,
+    /// International inches (`CONVERSION_BASED_UNIT('INCH', ...)` = 25.4 mm).
+    Inch,
+}
+
+impl StepUnit {
+    /// Multiplier converting metres to this unit.
+    #[inline]
+    pub const fn scale_from_metres(self) -> f64 {
+        match self {
+            StepUnit::Millimeter => MM_PER_M,
+            StepUnit::Meter => 1.0,
+            StepUnit::Inch => INCH_PER_M,
+        }
+    }
+}
+
+/// Right-handed local coordinate frame in metres for placing an analytic STEP primitive.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct StepAxis {
+    /// Origin in metres.
+    pub origin: D3,
+    /// Primary Z axis direction (normalized on emit; must be non-zero).
+    pub axis: D3,
+    /// Reference X axis direction (orthogonalized against `axis` on emit).
+    pub ref_dir: D3,
+}
+
+impl StepAxis {
+    /// World origin with standard Z-up axis and X reference direction.
+    pub const STANDARD: StepAxis = StepAxis {
+        origin: [0.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        ref_dir: [1.0, 0.0, 0.0],
+    };
+}
+
+/// Exact analytic solid primitives emitted with native ISO 10303-42 surfaces (all dimensions in
+/// metres, scaled into [`StepUnit`] on export).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StepPrimitive {
+    /// Axis-aligned box from `origin` with positive extents `size = [dx, dy, dz]` (6 `PLANE` faces).
+    Box { origin: D3, size: D3 },
+    /// Right circular cylinder along `axis.axis` from `z = 0` to `z = height`
+    /// (`CYLINDRICAL_SURFACE` + 2 `PLANE` caps).
+    Cylinder { axis: StepAxis, radius: f64, height: f64 },
+    /// Sphere centred at `center` with positive `radius` (`SPHERICAL_SURFACE`).
+    Sphere { center: D3, radius: f64 },
+    /// Right circular cone or frustum along `axis.axis` from `z = 0` (`bottom_radius`) to
+    /// `z = height` (`top_radius`), with `bottom_radius != top_radius` (`CONICAL_SURFACE` + caps).
+    Cone { axis: StepAxis, bottom_radius: f64, top_radius: f64, height: f64 },
+    /// Ring torus around `axis.axis` with `major_radius > minor_radius > 0` (`TOROIDAL_SURFACE`).
+    Torus { axis: StepAxis, major_radius: f64, minor_radius: f64 },
+}
+
+/// One solid body exported into a STEP AP214 `ADVANCED_BREP_SHAPE_REPRESENTATION`.
+#[derive(Clone, Copy, Debug)]
+pub enum StepShape<'a> {
+    /// Exact analytic primitive with native curved surfaces.
+    Analytic(StepPrimitive),
+    /// Verified closed manifold triangle mesh written as an exact planar `MANIFOLD_SOLID_BREP`.
+    Mesh(&'a Verified<'a>),
+}
+
+/// A named solid body inside a multi-body STEP AP214 export.
+#[derive(Clone, Copy, Debug)]
+pub struct StepNamedShape<'a> {
+    pub name: &'a str,
+    pub shape: StepShape<'a>,
+}
+
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct StepOpts<'a, 's, 't> {
+    /// Product and file name inside the STEP header and `PRODUCT` entity.
+    pub name: &'t str,
+    /// Declared length unit for all coordinates and radii.
+    pub unit: StepUnit,
+    /// Output size and part-count caps.
+    pub limits: Limits,
+    /// Maximum output bytes allowed (default 256 MiB).
+    pub max_bytes: u64 = 1 << 28,
+    pub alloc: Alloc<'a>,
+    pub scratch: Alloc<'s>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepError {
+    /// Zero shapes were supplied to [`step`].
+    EmptyShapes,
+    /// Shape count exceeded `limits.most_parts`.
+    TooManyShapes { shapes: usize, most: u32 },
+    /// Output size exceeded `opts.max_bytes`.
+    TooLarge { bytes: u64, most: u64 },
+    /// An analytic primitive had non-finite, non-positive, or degenerate parameters.
+    InvalidPrimitive { shape: usize, why: &'static str },
+    /// A mesh triangle produced a degenerate plane or non-finite scaled coordinate.
+    DegenerateFace { shape: usize, triangle: u32 },
+    /// Entity counter overflowed `u64` or triangle count overflowed `u32`.
+    CountOverflow,
+    Alloc(AllocFailure),
+}
+
+impl From<AllocFailure> for StepError {
+    fn from(e: AllocFailure) -> StepError {
+        StepError::Alloc(e)
+    }
+}
+
+/// Export a single [`Verified`] triangle mesh as an ISO 10303-21 STEP AP214 planar
+/// `MANIFOLD_SOLID_BREP`.
+pub fn step_mesh<'a>(mesh: &Verified<'_>, opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+    let items = [StepNamedShape { name: opts.name, shape: StepShape::Mesh(mesh) }];
+    step(&items, opts)
+}
+
+/// Export a single analytic [`StepPrimitive`] as an ISO 10303-21 STEP AP214 solid with native
+/// curved surfaces.
+pub fn step_primitive<'a>(
+    primitive: StepPrimitive,
+    opts: StepOpts<'a, '_, '_>,
+) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+    let items = [StepNamedShape { name: opts.name, shape: StepShape::Analytic(primitive) }];
+    step(&items, opts)
+}
+
+/// Export one or more named analytic primitives and/or [`Verified`] meshes into a single
+/// ISO 10303-21 STEP AP214 file.
+pub fn step<'a>(shapes: &[StepNamedShape<'_>], opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+    if shapes.is_empty() {
+        return Err(StepError::EmptyShapes);
+    }
+    if shapes.len() > idx(opts.limits.most_parts) {
+        return Err(StepError::TooManyShapes { shapes: shapes.len(), most: opts.limits.most_parts });
+    }
+
+    let mut w = StepWriter {
+        out: Bytes::new(opts.alloc),
+        next_id: 1,
+        scale: opts.unit.scale_from_metres(),
+    };
+
+    let product_name = if opts.name.is_empty() { "blaze_part" } else { opts.name };
+
+    // 1. ISO 10303-21 HEADER section.
+    w.out.str("ISO-10303-21;\nHEADER;\n");
+    w.out.str("FILE_DESCRIPTION(('blaze-cad-out STEP AP214'),'2;1');\n");
+    w.out.str("FILE_NAME('");
+    step_escape(product_name, &mut w.out);
+    w.out.str(".stp','");
+    w.out.str(DETERMINISTIC_TIMESTAMP);
+    w.out.str("',('blaze-cad'),('blaze'),'blaze-cad-out','blaze','');\n");
+    w.out.str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n");
+    w.out.str("ENDSEC;\nDATA;\n");
+
+    // 2. AP214 product metadata & geometric representation context.
+    let app_ctx = w.emit_line("APPLICATION_CONTEXT('automotive design')");
+    let _app_proto = w.emit_with(|out| {
+        out.str("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#")
+            .int(app_ctx)
+            .byte(b')');
+    });
+    let prod_ctx = w.emit_with(|out| {
+        out.str("PRODUCT_CONTEXT('',#").int(app_ctx).str(",'mechanical')");
+    });
+    let prod = w.emit_with(|out| {
+        out.str("PRODUCT('");
+        step_escape(product_name, out);
+        out.str("','");
+        step_escape(product_name, out);
+        out.str("','',(#").int(prod_ctx).str("))");
+    });
+    let pdf = w.emit_with(|out| {
+        out.str("PRODUCT_DEFINITION_FORMATION('','',#").int(prod).byte(b')');
+    });
+    let pdc = w.emit_with(|out| {
+        out.str("PRODUCT_DEFINITION_CONTEXT('part definition',#").int(app_ctx).str(",'design')");
+    });
+    let pd = w.emit_with(|out| {
+        out.str("PRODUCT_DEFINITION('design','',#").int(pdf).str(",#").int(pdc).byte(b')');
+    });
+    let pds = w.emit_with(|out| {
+        out.str("PRODUCT_DEFINITION_SHAPE('','',#").int(pd).byte(b')');
+    });
+
+    // Units context.
+    let len_unit = match opts.unit {
+        StepUnit::Millimeter => w.emit_line("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))"),
+        StepUnit::Meter => w.emit_line("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))"),
+        StepUnit::Inch => {
+            let mm_unit = w.emit_line("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))");
+            let dim_exp = w.emit_line("DIMENSIONAL_EXPONENTS(1.0,0.0,0.0,0.0,0.0,0.0,0.0)");
+            let measure = w.emit_with(|out| {
+                out.str("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#").int(mm_unit).byte(b')');
+            });
+            w.emit_with(|out| {
+                out.str("(CONVERSION_BASED_UNIT('INCH',#")
+                    .int(measure)
+                    .str(") LENGTH_UNIT() NAMED_UNIT(#")
+                    .int(dim_exp)
+                    .str("))");
+            })
+        }
+    };
+    let angle_unit = w.emit_line("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))");
+    let solid_angle_unit = w.emit_line("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())");
+    let uncertainty = w.emit_with(|out| {
+        out.str("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-6),#")
+            .int(len_unit)
+            .str(",'distance_accuracy_value','confusion accuracy')");
+    });
+    let geom_ctx = w.emit_with(|out| {
+        out.str("(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#")
+            .int(uncertainty)
+            .str(")) GLOBAL_UNIT_ASSIGNED_CONTEXT((#")
+            .int(len_unit)
+            .str(",#")
+            .int(angle_unit)
+            .str(",#")
+            .int(solid_angle_unit)
+            .str(")) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))");
+    });
+
+    // World placement axis.
+    let world_axis = w.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+
+    // 3. Emit each solid body.
+    let mut solid_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(shapes.len(), opts.scratch)?;
+    for (shape_idx, item) in shapes.iter().enumerate() {
+        let label = if item.name.is_empty() { product_name } else { item.name };
+        let solid_id = match item.shape {
+            StepShape::Analytic(prim) => emit_primitive(&mut w, shape_idx, label, prim)?,
+            StepShape::Mesh(mesh) => emit_verified_mesh(&mut w, shape_idx, label, mesh, opts.scratch)?,
+        };
+        solid_ids.try_push(solid_id).map_err(|r| r.why)?;
+    }
+
+    // 4. Bind solids to the AP214 shape representation.
+    let rep = w.emit_with(|out| {
+        out.str("ADVANCED_BREP_SHAPE_REPRESENTATION('");
+        step_escape(product_name, out);
+        out.str("',(#").int(world_axis);
+        for &sid in solid_ids.iter() {
+            out.str(",#").int(sid);
+        }
+        out.str("),#").int(geom_ctx).byte(b')');
+    });
+    let _sdr = w.emit_with(|out| {
+        out.str("SHAPE_DEFINITION_REPRESENTATION(#").int(pds).str(",#").int(rep).byte(b')');
+    });
+
+    w.out.str("ENDSEC;\nEND-ISO-10303-21;\n");
+    let bytes = w.out.finish().map_err(StepError::Alloc)?;
+    let len_u64 = bytes.len().widen_to::<u64>();
+    if len_u64 > opts.max_bytes {
+        return Err(StepError::TooLarge { bytes: len_u64, most: opts.max_bytes });
+    }
+    Ok(bytes)
+}
+
+struct StepWriter<'a> {
+    out: Bytes<'a>,
+    next_id: u64,
+    scale: f64,
+}
+
+impl StepWriter<'_> {
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn emit_line(&mut self, body: &str) -> u64 {
+        let id = self.alloc_id();
+        self.out.byte(b'#').int(id).byte(b'=').str(body).str(";\n");
+        id
+    }
+
+    fn emit_with(&mut self, f: impl FnOnce(&mut Bytes<'_>)) -> u64 {
+        let id = self.alloc_id();
+        self.out.byte(b'#').int(id).byte(b'=');
+        f(&mut self.out);
+        self.out.str(";\n");
+        id
+    }
+
+    fn emit_point_scaled(&mut self, p_m: D3) -> u64 {
+        let s = self.scale;
+        let p = [p_m[0] * s, p_m[1] * s, p_m[2] * s];
+        self.emit_with(|out| {
+            out.str("CARTESIAN_POINT('',(");
+            put_step_real(out, p[0]);
+            out.byte(b',');
+            put_step_real(out, p[1]);
+            out.byte(b',');
+            put_step_real(out, p[2]);
+            out.str("))");
+        })
+    }
+
+    fn emit_dir(&mut self, d: D3) -> u64 {
+        self.emit_with(|out| {
+            out.str("DIRECTION('',(");
+            put_step_real(out, d[0]);
+            out.byte(b',');
+            put_step_real(out, d[1]);
+            out.byte(b',');
+            put_step_real(out, d[2]);
+            out.str("))");
+        })
+    }
+
+    fn emit_axis2(&mut self, origin_m: D3, z_dir: D3, x_dir: D3) -> u64 {
+        let p = self.emit_point_scaled(origin_m);
+        let z = self.emit_dir(z_dir);
+        let x = self.emit_dir(x_dir);
+        self.emit_with(|out| {
+            out.str("AXIS2_PLACEMENT_3D('',#").int(p).str(",#").int(z).str(",#").int(x).byte(b')');
+        })
+    }
+
+    fn emit_vertex(&mut self, pt_id: u64) -> u64 {
+        self.emit_with(|out| {
+            out.str("VERTEX_POINT('',#").int(pt_id).byte(b')');
+        })
+    }
+
+    fn emit_line_edge(&mut self, p0_m: D3, p1_m: D3, v0: u64, v1: u64) -> Option<u64> {
+        let dir = unit(sub(p1_m, p0_m))?;
+        let pt = self.emit_point_scaled(p0_m);
+        let d = self.emit_dir(dir);
+        let vec_id = self.emit_with(|out| {
+            out.str("VECTOR('',#").int(d).str(",1.0)");
+        });
+        let line_id = self.emit_with(|out| {
+            out.str("LINE('',#").int(pt).str(",#").int(vec_id).byte(b')');
+        });
+        let ec = self.emit_with(|out| {
+            out.str("EDGE_CURVE('',#").int(v0).str(",#").int(v1).str(",#").int(line_id).str(",.T.)");
+        });
+        Some(ec)
+    }
+
+    fn emit_circle_edge(&mut self, axis_id: u64, radius_m: f64, v0: u64, v1: u64) -> u64 {
+        let r_scaled = radius_m * self.scale;
+        let circle = self.emit_with(|out| {
+            out.str("CIRCLE('',#").int(axis_id).byte(b',');
+            put_step_real(out, r_scaled);
+            out.byte(b')');
+        });
+        self.emit_with(|out| {
+            out.str("EDGE_CURVE('',#").int(v0).str(",#").int(v1).str(",#").int(circle).str(",.T.)");
+        })
+    }
+
+    fn emit_oriented_edge(&mut self, edge_curve: u64, same_sense: bool) -> u64 {
+        self.emit_with(|out| {
+            out.str("ORIENTED_EDGE('',*,*,#")
+                .int(edge_curve)
+                .str(if same_sense { ",.T.)" } else { ",.F.)" });
+        })
+    }
+
+    fn emit_face_from_edges(&mut self, surface_id: u64, oriented_edges: &[u64], same_sense: bool) -> u64 {
+        let el = self.emit_with(|out| {
+            out.str("EDGE_LOOP('',(");
+            for (k, &oe) in oriented_edges.iter().enumerate() {
+                if k > 0 {
+                    out.byte(b',');
+                }
+                out.byte(b'#').int(oe);
+            }
+            out.str("))");
+        });
+        let fob = self.emit_with(|out| {
+            out.str("FACE_OUTER_BOUND('',#").int(el).str(",.T.)");
+        });
+        self.emit_with(|out| {
+            out.str("ADVANCED_FACE('',(#")
+                .int(fob)
+                .str("),#")
+                .int(surface_id)
+                .str(if same_sense { ",.T.)" } else { ",.F.)" });
+        })
+    }
+
+    fn emit_solid(&mut self, name: &str, faces: &[u64]) -> u64 {
+        let shell = self.emit_with(|out| {
+            out.str("CLOSED_SHELL('',(");
+            for (k, &f) in faces.iter().enumerate() {
+                if k > 0 {
+                    out.byte(b',');
+                }
+                out.byte(b'#').int(f);
+            }
+            out.str("))");
+        });
+        self.emit_with(|out| {
+            out.str("MANIFOLD_SOLID_BREP('");
+            step_escape(name, out);
+            out.str("',#").int(shell).byte(b')');
+        })
+    }
+}
+
+/// Orthonormal frame `(origin, u_x, v_y, w_z)` validated from a [`StepAxis`].
+struct Frame {
+    o: D3,
+    u: D3,
+    v: D3,
+    w: D3,
+}
+
+fn validate_frame(shape: usize, axis: StepAxis) -> Result<Frame, StepError> {
+    if !all_finite(axis.origin) || !all_finite(axis.axis) || !all_finite(axis.ref_dir) {
+        return Err(StepError::InvalidPrimitive { shape, why: "non-finite axis coordinate" });
+    }
+    let Some(w) = unit(axis.axis) else {
+        return Err(StepError::InvalidPrimitive { shape, why: "zero axis vector" });
+    };
+    let proj = sub(axis.ref_dir, scale(w, dot(axis.ref_dir, w)));
+    let u = match unit(proj) {
+        Some(u) => u,
+        None => {
+            // Pick a deterministic orthogonal reference vector when `ref_dir` is parallel to `w`.
+            let seed = if w[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let Some(u) = unit(cross(w, seed)) else {
+                return Err(StepError::InvalidPrimitive { shape, why: "degenerate axis basis" });
+            };
+            u
+        }
+    };
+    let v = cross(w, u);
+    Ok(Frame { o: axis.origin, u, v, w })
+}
+
+fn emit_primitive(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    prim: StepPrimitive,
+) -> Result<u64, StepError> {
+    match prim {
+        StepPrimitive::Box { origin, size } => emit_box(w, shape, name, origin, size),
+        StepPrimitive::Cylinder { axis, radius, height } => emit_cylinder(w, shape, name, axis, radius, height),
+        StepPrimitive::Sphere { center, radius } => emit_sphere(w, shape, name, center, radius),
+        StepPrimitive::Cone { axis, bottom_radius, top_radius, height } => {
+            emit_cone(w, shape, name, axis, bottom_radius, top_radius, height)
+        }
+        StepPrimitive::Torus { axis, major_radius, minor_radius } => {
+            emit_torus(w, shape, name, axis, major_radius, minor_radius)
+        }
+    }
+}
+
+fn emit_box(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    origin: D3,
+    size: D3,
+) -> Result<u64, StepError> {
+    if !all_finite(origin) || !all_finite(size) || size[0] <= 0.0 || size[1] <= 0.0 || size[2] <= 0.0 {
+        return Err(StepError::InvalidPrimitive { shape, why: "box requires finite origin and positive size" });
+    }
+    let [x0, y0, z0] = origin;
+    let [x1, y1, z1] = [x0 + size[0], y0 + size[1], z0 + size[2]];
+    let corners: [D3; 8] = [
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let mut verts = [0u64; 8];
+    for i in 0..8 {
+        let pt = w.emit_point_scaled(corners[i]);
+        verts[i] = w.emit_vertex(pt);
+    }
+    let edge_pairs: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0), // bottom loop (0..4)
+        (4, 5), (5, 6), (6, 7), (7, 4), // top loop    (4..8)
+        (0, 4), (1, 5), (2, 6), (3, 7), // verticals   (8..12)
+    ];
+    let mut edges = [0u64; 12];
+    for i in 0..12 {
+        let (a, b) = edge_pairs[i];
+        edges[i] = w.emit_line_edge(corners[a], corners[b], verts[a], verts[b]).ok_or(
+            StepError::InvalidPrimitive { shape, why: "degenerate box edge" },
+        )?;
+    }
+
+    // 6 outward-oriented planar faces: (origin_corner, normal, ref_dir, [(edge_idx, sense); 4]).
+    let face_defs: [(usize, D3, D3, [(usize, bool); 4]); 6] = [
+        (0, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [(3, false), (2, false), (1, false), (0, false)]),
+        (4, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [(4, true), (5, true), (6, true), (7, true)]),
+        (0, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [(0, true), (9, true), (4, false), (8, false)]),
+        (2, [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [(2, true), (11, true), (6, false), (10, false)]),
+        (0, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [(3, true), (8, true), (7, false), (11, false)]),
+        (1, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(1, true), (10, true), (5, false), (9, false)]),
+    ];
+    let mut faces = [0u64; 6];
+    for (fi, &(c_idx, normal, ref_dir, loop_edges)) in face_defs.iter().enumerate() {
+        let ax = w.emit_axis2(corners[c_idx], normal, ref_dir);
+        let plane = w.emit_with(|out| {
+            out.str("PLANE('',#").int(ax).byte(b')');
+        });
+        let mut oes = [0u64; 4];
+        for k in 0..4 {
+            let (e_idx, sense) = loop_edges[k];
+            oes[k] = w.emit_oriented_edge(edges[e_idx], sense);
+        }
+        faces[fi] = w.emit_face_from_edges(plane, &oes, true);
+    }
+    Ok(w.emit_solid(name, &faces))
+}
+
+fn emit_cylinder(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    axis: StepAxis,
+    radius: f64,
+    height: f64,
+) -> Result<u64, StepError> {
+    if !(radius.is_finite() && radius > 0.0 && height.is_finite() && height > 0.0) {
+        return Err(StepError::InvalidPrimitive { shape, why: "cylinder requires finite positive radius and height" });
+    }
+    let f = validate_frame(shape, axis)?;
+    let top_origin = add(f.o, scale(f.w, height));
+    let p_bot = add(f.o, scale(f.u, radius));
+    let p_top = add(top_origin, scale(f.u, radius));
+
+    let pt_bot = w.emit_point_scaled(p_bot);
+    let v_bot = w.emit_vertex(pt_bot);
+    let pt_top = w.emit_point_scaled(p_top);
+    let v_top = w.emit_vertex(pt_top);
+
+    let bot_axis = w.emit_axis2(f.o, f.w, f.u);
+    let top_axis = w.emit_axis2(top_origin, f.w, f.u);
+
+    let e_bot = w.emit_circle_edge(bot_axis, radius, v_bot, v_bot);
+    let e_top = w.emit_circle_edge(top_axis, radius, v_top, v_top);
+    let e_seam = w.emit_line_edge(p_bot, p_top, v_bot, v_top).ok_or(
+        StepError::InvalidPrimitive { shape, why: "degenerate cylinder seam" },
+    )?;
+
+    // Lateral CYLINDRICAL_SURFACE.
+    let cyl_surf = w.emit_with(|out| {
+        out.str("CYLINDRICAL_SURFACE('',#").int(bot_axis).byte(b',');
+        put_step_real(out, radius * w.scale);
+        out.byte(b')');
+    });
+    let oe_bot = w.emit_oriented_edge(e_bot, true);
+    let oe_seam_up = w.emit_oriented_edge(e_seam, true);
+    let oe_top_rev = w.emit_oriented_edge(e_top, false);
+    let oe_seam_dn = w.emit_oriented_edge(e_seam, false);
+    let f_lat = w.emit_face_from_edges(cyl_surf, &[oe_bot, oe_seam_up, oe_top_rev, oe_seam_dn], true);
+
+    // Bottom cap PLANE (normal = -w).
+    let bot_cap_axis = w.emit_axis2(f.o, scale(f.w, -1.0), f.u);
+    let bot_plane = w.emit_with(|out| {
+        out.str("PLANE('',#").int(bot_cap_axis).byte(b')');
+    });
+    let oe_bot_cap = w.emit_oriented_edge(e_bot, false);
+    let f_bot = w.emit_face_from_edges(bot_plane, &[oe_bot_cap], true);
+
+    // Top cap PLANE (normal = +w).
+    let top_plane = w.emit_with(|out| {
+        out.str("PLANE('',#").int(top_axis).byte(b')');
+    });
+    let oe_top_cap = w.emit_oriented_edge(e_top, true);
+    let f_top = w.emit_face_from_edges(top_plane, &[oe_top_cap], true);
+
+    Ok(w.emit_solid(name, &[f_lat, f_bot, f_top]))
+}
+
+fn emit_sphere(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    center: D3,
+    radius: f64,
+) -> Result<u64, StepError> {
+    if !all_finite(center) || !(radius.is_finite() && radius > 0.0) {
+        return Err(StepError::InvalidPrimitive { shape, why: "sphere requires finite center and positive radius" });
+    }
+    let sphere_axis = w.emit_axis2(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surf = w.emit_with(|out| {
+        out.str("SPHERICAL_SURFACE('',#").int(sphere_axis).byte(b',');
+        put_step_real(out, radius * w.scale);
+        out.byte(b')');
+    });
+
+    let p_south = [center[0], center[1], center[2] - radius];
+    let p_north = [center[0], center[1], center[2] + radius];
+    let pt_s = w.emit_point_scaled(p_south);
+    let v_s = w.emit_vertex(pt_s);
+    let pt_n = w.emit_point_scaled(p_north);
+    let v_n = w.emit_vertex(pt_n);
+
+    // Meridian seam circle in the XZ plane (normal = -Y).
+    let seam_axis = w.emit_axis2(center, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]);
+    let e_seam = w.emit_circle_edge(seam_axis, radius, v_s, v_n);
+    let oe_fwd = w.emit_oriented_edge(e_seam, true);
+    let oe_rev = w.emit_oriented_edge(e_seam, false);
+    let face = w.emit_face_from_edges(surf, &[oe_fwd, oe_rev], true);
+
+    Ok(w.emit_solid(name, &[face]))
+}
+
+fn emit_cone(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    axis: StepAxis,
+    bottom_radius: f64,
+    top_radius: f64,
+    height: f64,
+) -> Result<u64, StepError> {
+    if !(bottom_radius.is_finite()
+        && top_radius.is_finite()
+        && height.is_finite()
+        && bottom_radius >= 0.0
+        && top_radius >= 0.0
+        && height > 0.0
+        && (bottom_radius > 0.0 || top_radius > 0.0))
+    {
+        return Err(StepError::InvalidPrimitive {
+            shape,
+            why: "cone requires finite non-negative radii (at least one positive) and positive height",
+        });
+    }
+    let dr = (top_radius - bottom_radius).abs();
+    if dr == 0.0 {
+        return Err(StepError::InvalidPrimitive {
+            shape,
+            why: "cone requires distinct bottom_radius and top_radius (use Cylinder when equal)",
+        });
+    }
+    let f = validate_frame(shape, axis)?;
+    let semi_angle = atan_pos(dr / height);
+    let top_origin = add(f.o, scale(f.w, height));
+
+    // ISO 10303-42 CONICAL_SURFACE expands in its +Z direction with radius(z) = r0 + z * tan(semi_angle).
+    let (cone_axis, cone_base_r) = if top_radius > bottom_radius {
+        (w.emit_axis2(f.o, f.w, f.u), bottom_radius)
+    } else {
+        (w.emit_axis2(top_origin, scale(f.w, -1.0), f.u), top_radius)
+    };
+    let cone_surf = w.emit_with(|out| {
+        out.str("CONICAL_SURFACE('',#").int(cone_axis).byte(b',');
+        put_step_real(out, cone_base_r * w.scale);
+        out.byte(b',');
+        put_step_real(out, semi_angle);
+        out.byte(b')');
+    });
+
+    let p_bot = add(f.o, scale(f.u, bottom_radius));
+    let p_top = add(top_origin, scale(f.u, top_radius));
+    let pt_bot = w.emit_point_scaled(p_bot);
+    let v_bot = w.emit_vertex(pt_bot);
+    let pt_top = w.emit_point_scaled(p_top);
+    let v_top = w.emit_vertex(pt_top);
+
+    let e_seam = w.emit_line_edge(p_bot, p_top, v_bot, v_top).ok_or(
+        StepError::InvalidPrimitive { shape, why: "degenerate cone seam" },
+    )?;
+
+    let mut face_buf = [0u64; 3];
+    let mut face_count = 0usize;
+
+    let mut loop_buf = [0u64; 4];
+    let mut loop_len = 0usize;
+
+    let e_bot = if bottom_radius > 0.0 {
+        let bot_ax = w.emit_axis2(f.o, f.w, f.u);
+        let ec = w.emit_circle_edge(bot_ax, bottom_radius, v_bot, v_bot);
+        loop_buf[loop_len] = w.emit_oriented_edge(ec, true);
+        loop_len += 1;
+        Some(ec)
+    } else {
+        None
+    };
+
+    loop_buf[loop_len] = w.emit_oriented_edge(e_seam, true);
+    loop_len += 1;
+
+    let e_top = if top_radius > 0.0 {
+        let top_ax = w.emit_axis2(top_origin, f.w, f.u);
+        let ec = w.emit_circle_edge(top_ax, top_radius, v_top, v_top);
+        loop_buf[loop_len] = w.emit_oriented_edge(ec, false);
+        loop_len += 1;
+        Some((ec, top_ax))
+    } else {
+        None
+    };
+
+    loop_buf[loop_len] = w.emit_oriented_edge(e_seam, false);
+    loop_len += 1;
+
+    face_buf[face_count] = w.emit_face_from_edges(cone_surf, &loop_buf[..loop_len], true);
+    face_count += 1;
+
+    if let Some(ec) = e_bot {
+        let bot_cap_ax = w.emit_axis2(f.o, scale(f.w, -1.0), f.u);
+        let plane = w.emit_with(|out| {
+            out.str("PLANE('',#").int(bot_cap_ax).byte(b')');
+        });
+        let oe = w.emit_oriented_edge(ec, false);
+        face_buf[face_count] = w.emit_face_from_edges(plane, &[oe], true);
+        face_count += 1;
+    }
+
+    if let Some((ec, top_ax)) = e_top {
+        let plane = w.emit_with(|out| {
+            out.str("PLANE('',#").int(top_ax).byte(b')');
+        });
+        let oe = w.emit_oriented_edge(ec, true);
+        face_buf[face_count] = w.emit_face_from_edges(plane, &[oe], true);
+        face_count += 1;
+    }
+
+    Ok(w.emit_solid(name, &face_buf[..face_count]))
+}
+
+fn emit_torus(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    axis: StepAxis,
+    major_radius: f64,
+    minor_radius: f64,
+) -> Result<u64, StepError> {
+    if !(major_radius.is_finite()
+        && minor_radius.is_finite()
+        && minor_radius > 0.0
+        && major_radius > minor_radius)
+    {
+        return Err(StepError::InvalidPrimitive {
+            shape,
+            why: "torus requires finite radii with major_radius > minor_radius > 0",
+        });
+    }
+    let f = validate_frame(shape, axis)?;
+    let torus_axis = w.emit_axis2(f.o, f.w, f.u);
+    let surf = w.emit_with(|out| {
+        out.str("TOROIDAL_SURFACE('',#").int(torus_axis).byte(b',');
+        put_step_real(out, major_radius * w.scale);
+        out.byte(b',');
+        put_step_real(out, minor_radius * w.scale);
+        out.byte(b')');
+    });
+
+    let p_seam = add(f.o, scale(f.u, major_radius + minor_radius));
+    let pt_seam = w.emit_point_scaled(p_seam);
+    let v_seam = w.emit_vertex(pt_seam);
+
+    let e_major = w.emit_circle_edge(torus_axis, major_radius + minor_radius, v_seam, v_seam);
+    let minor_center = add(f.o, scale(f.u, major_radius));
+    let minor_axis = w.emit_axis2(minor_center, scale(f.v, -1.0), f.u);
+    let e_minor = w.emit_circle_edge(minor_axis, minor_radius, v_seam, v_seam);
+
+    let oe_maj_t = w.emit_oriented_edge(e_major, true);
+    let oe_min_t = w.emit_oriented_edge(e_minor, true);
+    let oe_maj_f = w.emit_oriented_edge(e_major, false);
+    let oe_min_f = w.emit_oriented_edge(e_minor, false);
+    let face = w.emit_face_from_edges(surf, &[oe_maj_t, oe_min_t, oe_maj_f, oe_min_f], true);
+
+    Ok(w.emit_solid(name, &[face]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct UndirEdge {
+    lo: u32,
+    hi: u32,
+}
+
+impl UndirEdge {
+    #[inline]
+    fn new(a: u32, b: u32) -> (UndirEdge, bool) {
+        if a <= b {
+            (UndirEdge { lo: a, hi: b }, true)
+        } else {
+            (UndirEdge { lo: b, hi: a }, false)
+        }
+    }
+}
+
+fn emit_verified_mesh(
+    w: &mut StepWriter<'_>,
+    shape: usize,
+    name: &str,
+    mesh: &Verified<'_>,
+    scratch: Alloc<'_>,
+) -> Result<u64, StepError> {
+    let view = mesh.view();
+    let positions = view.positions();
+    let n_verts = positions.len();
+    let n_tris = view.triangle_count();
+
+    // 1. Emit one CARTESIAN_POINT + VERTEX_POINT per mesh vertex.
+    let mut vert_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, scratch)?;
+    for &p in positions {
+        let pm = wide(p);
+        let scaled = scale(pm, w.scale);
+        if !all_finite(scaled) {
+            return Err(StepError::DegenerateFace { shape, triangle: 0 });
+        }
+        let pt = w.emit_point_scaled(pm);
+        let vp = w.emit_vertex(pt);
+        vert_ids.try_push(vp).map_err(|r| r.why)?;
+    }
+
+    // 2. Collect and deduplicate undirected mesh edges deterministically via sort.
+    let n_tris_usize = idx(n_tris);
+    let mut edges_key: Vec<UndirEdge, Alloc<'_>> = Vec::try_with_capacity_in(n_tris_usize * 3, scratch)?;
+    for t in 0..n_tris {
+        let tri = view.triangles()[idx(t)];
+        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let (key, _) = UndirEdge::new(a, b);
+            edges_key.try_push(key).map_err(|r| r.why)?;
+        }
+    }
+    edges_key.sort_unstable();
+    // Deduplicate in place.
+    let mut unique_len = 0usize;
+    for i in 0..edges_key.len() {
+        if unique_len == 0 || edges_key[i] != edges_key[unique_len - 1] {
+            edges_key[unique_len] = edges_key[i];
+            unique_len += 1;
+        }
+    }
+    edges_key.truncate(unique_len);
+
+    // 3. Emit one LINE + EDGE_CURVE per unique undirected edge.
+    let mut edge_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(unique_len, scratch)?;
+    for &e in edges_key.iter() {
+        let p0 = wide(positions[idx(e.lo)]);
+        let p1 = wide(positions[idx(e.hi)]);
+        let ec = w
+            .emit_line_edge(p0, p1, vert_ids[idx(e.lo)], vert_ids[idx(e.hi)])
+            .ok_or(StepError::DegenerateFace { shape, triangle: 0 })?;
+        edge_ids.try_push(ec).map_err(|r| r.why)?;
+    }
+
+    // 4. Emit one planar ADVANCED_FACE per triangle.
+    let mut face_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(n_tris_usize, scratch)?;
+    for t in 0..n_tris {
+        let tri = view.triangles()[idx(t)];
+        let p0 = wide(positions[idx(tri[0])]);
+        let p1 = wide(positions[idx(tri[1])]);
+        let p2 = wide(positions[idx(tri[2])]);
+        let Some(n) = unit(tri_normal(p0, p1, p2)) else {
+            return Err(StepError::DegenerateFace { shape, triangle: t });
+        };
+        let Some(ref_dir) = unit(sub(p1, p0)) else {
+            return Err(StepError::DegenerateFace { shape, triangle: t });
+        };
+        let ax = w.emit_axis2(p0, n, ref_dir);
+        let plane = w.emit_with(|out| {
+            out.str("PLANE('',#").int(ax).byte(b')');
+        });
+        let pairs = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+        let mut oes = [0u64; 3];
+        for (k, &(a, b)) in pairs.iter().enumerate() {
+            let (key, sense) = UndirEdge::new(a, b);
+            let Ok(pos) = edges_key.binary_search(&key) else {
+                return Err(StepError::DegenerateFace { shape, triangle: t });
+            };
+            oes[k] = w.emit_oriented_edge(edge_ids[pos], sense);
+        }
+        let face = w.emit_face_from_edges(plane, &oes, true);
+        face_ids.try_push(face).map_err(|r| r.why)?;
+    }
+
+    Ok(w.emit_solid(name, &face_ids))
+}
+
+#[inline]
+fn all_finite(v: D3) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+/// Pure-IEEE `#![no_std]` `atan(z)` for `z >= 0.0`, accurate to `< 1e-15` rad.
+fn atan_pos(z: f64) -> f64 {
+    if z > 1.0 {
+        return HALF_PI - atan_unit(1.0 / z);
+    }
+    atan_unit(z)
+}
+
+/// `atan(z)` for `0 <= z <= 1` via reduction to `|u| <= tan(pi/12) < 0.268` and alternating series.
+fn atan_unit(z: f64) -> f64 {
+    let (u, offset) = if z > TAN_PI_12 {
+        ((SQRT_3 * z - 1.0) / (SQRT_3 + z), FRAC_PI_6)
+    } else {
+        (z, 0.0)
+    };
+    let u2 = u * u;
+    let mut sum = 0.0;
+    let mut term = u;
+    let mut sign = 1.0;
+    for k in 0u32..13 {
+        let denom = f64::from(2 * k + 1);
+        sum += sign * term / denom;
+        term *= u2;
+        sign = -sign;
+    }
+    offset + sum
+}
+
+/// Escape `text` into a STEP single-quoted string literal (`'` doubled, control chars sanitized).
+fn step_escape(text: &str, out: &mut Bytes<'_>) {
+    for b in text.bytes() {
+        match b {
+            b'\'' => {
+                out.str("''");
+            }
+            0x20..=0x7E => {
+                out.byte(b);
+            }
+            _ => {
+                out.byte(b'_');
+            }
+        }
+    }
+}
+
+struct RealBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl Put for RealBuf {
+    fn put_str(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+}
+
+/// Write `x` as a valid ISO 10303-21 REAL literal (canonical `+0.0`, always containing `.`,
+/// uppercase `E` exponent).
+fn put_step_real(out: &mut Bytes<'_>, x: f64) {
+    let v = if x == 0.0 { 0.0 } else { x };
+    let mut rb = RealBuf { buf: [0u8; 64], len: 0 };
+    rb.float_debug(v);
+    let slice = &rb.buf[..rb.len];
+    let mut has_dot = false;
+    let mut exp_pos: Option<usize> = None;
+    for (i, &b) in slice.iter().enumerate() {
+        if b == b'.' {
+            has_dot = true;
+        } else if b == b'e' || b == b'E' {
+            exp_pos = Some(i);
+        }
+    }
+    match (has_dot, exp_pos) {
+        (true, None) => out.raw(slice),
+        (true, Some(ep)) => {
+            out.raw(&slice[..ep]);
+            out.byte(b'E');
+            out.raw(&slice[ep + 1..]);
+        }
+        (false, None) => {
+            out.raw(slice);
+            out.str(".0");
+        }
+        (false, Some(ep)) => {
+            out.raw(&slice[..ep]);
+            out.str(".0E");
+            out.raw(&slice[ep + 1..]);
+        }
+    }
+}

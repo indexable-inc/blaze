@@ -1,0 +1,31 @@
+[package]
+name = "blaze-tts"
+description = "Pure-Rust #![no_std] sans-IO Text-to-Speech engine dogfooding bstd::gpu and blaze-gpu-emit: deterministic text normalizer/G2P/prosody planner, zero-weight parallel Klatt formant synthesizer, verified GPU compute vocoder pipeline with CPU reference parity, and PCM16/Float32 WAV encoder"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Safe GPU verification & hardening (`VerifiedSafeGpuKernel`, `GpuSafetyCert`, `UniformSchemaHash`, WGSL/MSL emitters).
+blaze-gpu-emit.workspace = true
+# Columnar SSA LIR builder & verifier for real GPU compute kernel proof construction.
+blaze-lir.workspace = true
+# Zero-stored-allocator branded collections (`BrandedAlloc`, `UnmanagedVec`, `UnmanagedString`, `DropWith`) & `Pod`.
+blaze-own.workspace = true
+# Blaze standard library (`bstd::gpu`, `bstd::math`, `bstd::digest`, `bstd::audio`, `bstd::machine`, `bstd::sync`).
+blaze-std.workspace = true
+
+[dev-dependencies]
+# Leak-counting allocator (`Counting`) and `TestHeap` for zero-leak proofs.
+blaze-own = { workspace = true, features = ["std", "testing"] }
+
+[lints]
+workspace = true

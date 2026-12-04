@@ -330,12 +330,94 @@ impl CpuFeatures {
         Ok(found)
     }
 
+    /// The features of an ARM64 Windows host mapped from `IsProcessorFeaturePresent` (`PF_ARM_*`).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn from_win_arm64_features(
+        crypto: bool,
+        crc32: bool,
+        atomics: bool,
+        sha3: bool,
+        sha512: bool,
+        sve: bool,
+        sve2: bool,
+    ) -> CpuFeatures {
+        let mut found = CpuFeatures::NEON;
+        if crypto {
+            found = found
+                .with(CpuFeatures::AES)
+                .with(CpuFeatures::PMULL)
+                .with(CpuFeatures::SHA1)
+                .with(CpuFeatures::SHA2);
+        }
+        if crc32 {
+            found = found.with(CpuFeatures::CRC32);
+        }
+        if atomics {
+            found = found.with(CpuFeatures::LSE);
+        }
+        if sha3 {
+            found = found.with(CpuFeatures::SHA3);
+        }
+        if sha512 {
+            found = found.with(CpuFeatures::SHA512);
+        }
+        if sve {
+            found = found.with(CpuFeatures::SVE);
+        }
+        if sve2 {
+            found = found.with(CpuFeatures::SVE2);
+        }
+        found
+    }
+
+    /// Logical processor count reported by `GetSystemInfo` on Windows.
+    #[cfg(target_os = "windows")]
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn windows_logical_processors() -> u32 {
+        crate::windows::system::get_system_info().dwNumberOfProcessors
+    }
+
+    /// This CPU's features on ARM64 Windows via `GetSystemInfo` + `IsProcessorFeaturePresent`.
+    #[cfg(all(target_arch = "aarch64", target_os = "windows", not(miri)))]
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn detect() -> Result<CpuFeatures, CpuError> {
+        use crate::windows::system::{
+            PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE, PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE,
+            PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE, PF_ARM_SVE_INSTRUCTIONS_AVAILABLE,
+            PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE, PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE,
+            PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE, get_system_info,
+            is_processor_feature_present,
+        };
+        // Ensure `GetSystemInfo` reports at least one processor on this host.
+        if get_system_info().dwNumberOfProcessors == 0 {
+            return Err(CpuError::Unbuilt(crate::Unbuilt {
+                operation: "cpu_features",
+                target: "Windows",
+            }));
+        }
+        Ok(CpuFeatures::from_win_arm64_features(
+            is_processor_feature_present(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE),
+            is_processor_feature_present(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE),
+            is_processor_feature_present(PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE),
+            is_processor_feature_present(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE),
+            is_processor_feature_present(PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE),
+            is_processor_feature_present(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE),
+            is_processor_feature_present(PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE),
+        ))
+    }
+
     /// No detection is built for this target: the refusal names it.
     #[cfg(any(
         miri,
         not(any(
             target_arch = "x86_64",
-            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            all(
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            )
         ))
     ))]
     #[blaze::noalloc]
@@ -531,5 +613,25 @@ mod tests {
                 assert_eq!(found.contains(feature), said, "{feature:?}");
             }
         }
+    }
+
+    #[test]
+    fn win_arm64_features_map_cleanly() {
+        assert_eq!(
+            CpuFeatures::from_win_arm64_features(false, false, false, false, false, false, false),
+            CpuFeatures::NEON
+        );
+        let full = CpuFeatures::from_win_arm64_features(true, true, true, true, true, true, true);
+        assert!(full.contains(CpuFeatures::NEON));
+        assert!(full.contains(CpuFeatures::AES));
+        assert!(full.contains(CpuFeatures::PMULL));
+        assert!(full.contains(CpuFeatures::SHA1));
+        assert!(full.contains(CpuFeatures::SHA2));
+        assert!(full.contains(CpuFeatures::CRC32));
+        assert!(full.contains(CpuFeatures::LSE));
+        assert!(full.contains(CpuFeatures::SHA3));
+        assert!(full.contains(CpuFeatures::SHA512));
+        assert!(full.contains(CpuFeatures::SVE));
+        assert!(full.contains(CpuFeatures::SVE2));
     }
 }

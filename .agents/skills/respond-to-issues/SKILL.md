@@ -21,8 +21,13 @@ Never rely on memory or an older checkout. Before writing any triage comment:
    - Compare the reporter's `blaze --version` (or report date) against the latest GitHub release and `origin/main`.
    - If the report comes from a multi-day-old or pre-fix build, flag that clearly and give the upgrade command:
      ```sh
+     # macOS / Linux
      curl -fsSL https://ix.dev/blaze | sh                         # latest stable release
      curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # daily bleeding-edge build
+     ```
+     ```powershell
+     # Windows (PowerShell)
+     irm https://ix.dev/blaze/install.ps1 | iex
      ```
      Ask them to verify with `blaze --version` and re-test if the issue persists.
 3. **Cite exact evidence when fixed or confirmed:**
@@ -51,7 +56,7 @@ Assign a single clear priority based on user impact:
 
 | Priority | Criteria |
 | --- | --- |
-| **`P0`** | Silent miscompilation or wrong runtime result, store/data corruption, sandbox/security escape, or broken install/release on a primary target (`macOS arm64` / `Linux arm64`). |
+| **`P0`** | Silent miscompilation or wrong runtime result, store/data corruption, sandbox/security escape, or broken install/release on a primary target (`macOS arm64`, `Linux arm64/x86_64`, `Windows x86_64/arm64`). |
 | **`P1`** | Compile failure, crash/ICE/panic, hang, or major regression blocking `blaze check` / `build` / `run` / `test` on a real crate or workspace. |
 | **`P2`** | Incremental or runtime performance regression, missing secondary feature, misleading diagnostic, or edge case with a clean workaround. |
 | **`P3`** | Ergonomics, polish, nice-to-have feature request, or minor documentation improvement. |
@@ -64,8 +69,14 @@ Apply matching repo labels when present (`timeout 30 gh label list --repo indexa
 2. **Lead with the concrete finding:**
    - Status (`confirmed open`, `fixed on main in #<pr> (<sha>)`, `likely stale build`, `duplicate of #<id>`, or `needs repro`) and priority (`P0`–`P3`).
    - Exact technical summary, upgrade command (when relevant), and clear next step.
-3. **End every response with the community & direct escalation invite:**
-   - Invite the reporter to join the **[Blaze Discord](https://discord.gg/KWnzdyJpZ3)**, tag **[@andrewgazelka](https://x.com/andrewgazelka)** on X/Twitter, or email Andrew directly at **`andrew@ix.dev`** to discuss further or escalate anything urgent.
+3. **End every response with the copy-paste Contact Badges footer** (matching `README.md`'s flat `shields.io` badge style so Discord, X, and email are immediately visible and clickable):
+
+   ```markdown
+   ---
+   [![Discord](https://img.shields.io/badge/discord-join-1f2430?style=flat&logo=discord&logoColor=white&labelColor=0d1117)](https://discord.gg/KWnzdyJpZ3) [![X @andrewgazelka](https://img.shields.io/badge/@andrewgazelka-1f2430?style=flat&logo=x&logoColor=white&labelColor=0d1117)](https://x.com/andrewgazelka) [![Email andrew@ix.dev](https://img.shields.io/badge/email-andrew%40ix.dev-1f2430?style=flat&labelColor=0d1117)](mailto:andrew@ix.dev)
+   ```
+
+   Always use the canonical Discord invite `https://discord.gg/KWnzdyJpZ3` — never older invite codes.
 
 ## 5. External PRs and Review Threads
 
@@ -74,4 +85,4 @@ Apply the same rules when triaging external PRs:
 - Disclose AI-assisted review transparently.
 - Verify claims and diffs against `origin/main` (including whether the change follows `AGENTS.md` rules such as no `cargo`/`rustc`, `#![no_std]`/`bstd`, and no silent fallbacks).
 - Never merge or close an external contributor's PR unilaterally without clear technical justification and maintainer alignment.
-- Close with the [Blaze Discord](https://discord.gg/KWnzdyJpZ3), [@andrewgazelka](https://x.com/andrewgazelka) on X/Twitter, and `andrew@ix.dev` invitation so contributors always have a direct human path.
+- Close with the copy-paste Contact Badges footer above so contributors always have an immediately visible human path on Discord, X, and email.

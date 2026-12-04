@@ -350,26 +350,50 @@ mod tests {
 
             // 1. Existing non-empty file reads back exact bytes into caller-owned DmaBuf.
             let buf = DmaBuf::with_capacity_in(ByteLen((expected.len() + 32) as u32), alloc);
-            let filled = drive(
+            let filled = match drive(
                 &mut handler,
                 &mut (),
                 StoredFileFetchMachine::new(ro, present.clone(), buf),
                 DriveOpts { max_steps: 8 },
-            )
-            .expect("present file fetch succeeds");
+            ) {
+                Ok(filled) => filled,
+                Err(DriveError::Machine(err)) => {
+                    match err {
+                        StoredFileFetchError::NotFound { buf, .. }
+                        | StoredFileFetchError::Io { buf, .. }
+                        | StoredFileFetchError::CloseFailed { buf, .. } => buf.release(),
+                        StoredFileFetchError::Cancelled { .. }
+                        | StoredFileFetchError::UnexpectedState { .. } => {}
+                    }
+                    panic!("present file fetch failed");
+                }
+                Err(other) => panic!("present file fetch driver failed: {other:?}"),
+            };
             assert_eq!(filled.filled, ByteLen(expected.len() as u32));
             assert_eq!(filled.buf.as_slice(), expected);
             filled.buf.release();
 
             // 2. Existing 0-byte file succeeds with ByteLen(0) (distinct from NotFound).
             let empty_buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
-            let empty_filled = drive(
+            let empty_filled = match drive(
                 &mut handler,
                 &mut (),
                 StoredFileFetchMachine::new(ro, empty.clone(), empty_buf),
                 DriveOpts { max_steps: 8 },
-            )
-            .expect("empty file fetch succeeds");
+            ) {
+                Ok(filled) => filled,
+                Err(DriveError::Machine(err)) => {
+                    match err {
+                        StoredFileFetchError::NotFound { buf, .. }
+                        | StoredFileFetchError::Io { buf, .. }
+                        | StoredFileFetchError::CloseFailed { buf, .. } => buf.release(),
+                        StoredFileFetchError::Cancelled { .. }
+                        | StoredFileFetchError::UnexpectedState { .. } => {}
+                    }
+                    panic!("empty file fetch failed");
+                }
+                Err(other) => panic!("empty file fetch driver failed: {other:?}"),
+            };
             assert_eq!(empty_filled.filled, ByteLen(0));
             assert!(empty_filled.buf.is_empty());
             empty_filled.buf.release();
@@ -521,18 +545,31 @@ mod tests {
             let buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
             let mut cancel_handler = CancelOnReadHandler { inner: &mut direct };
 
-            let res = drive(
+            match drive(
                 &mut cancel_handler,
                 &mut (),
                 StoredFileFetchMachine::new(ro, file.clone(), buf),
                 DriveOpts { max_steps: 8 },
-            );
-            assert!(matches!(
-                res,
+            ) {
                 Err(DriveError::Machine(StoredFileFetchError::Cancelled {
                     reason: CancelReason::Cancelled,
-                }))
-            ));
+                })) => {}
+                Ok(filled) => {
+                    filled.buf.release();
+                    panic!("expected Cancelled during read, got Ok");
+                }
+                Err(DriveError::Machine(err)) => {
+                    match err {
+                        StoredFileFetchError::NotFound { buf, .. }
+                        | StoredFileFetchError::Io { buf, .. }
+                        | StoredFileFetchError::CloseFailed { buf, .. } => buf.release(),
+                        StoredFileFetchError::Cancelled { .. }
+                        | StoredFileFetchError::UnexpectedState { .. } => {}
+                    }
+                    panic!("expected Cancelled during read");
+                }
+                Err(other) => panic!("expected Cancelled during read, got {other:?}"),
+            }
             assert_eq!(direct.finish_checked(), Ok(()));
         });
     }

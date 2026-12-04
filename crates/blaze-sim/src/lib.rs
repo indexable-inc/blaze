@@ -24,6 +24,7 @@
 //! - [`draw`]: the draws tests need beyond the tape's own (floats, text, maps, options), built
 //!   only from the tape's public draws, so they replay and shrink with no code of their own.
 //! - [`flight`]: answers in flight, delivered by choice, oldest first when calm, gone at a kill.
+//! - [`formal`]: formal concurrency, linearizability, Büchi liveness, and quorum/FLP verifiers.
 //! - [`scaling`]: empirical complexity scaling oracle over deterministic work units and allocated
 //!   bytes (no wall-clock timing), verifying `O(1)`..`O(N^2)` growth on time and space axes.
 //! - [`text`]: a tape as text, which a failure prints and `BLAZE_SIM_TAPE` gives back.
@@ -79,6 +80,8 @@ pub mod observe;
 pub mod scaling;
 #[macro_use]
 pub mod search;
+// Declared after `#[macro_use] pub mod search;` so `formal::tests` can invoke `broke!` by textual scope.
+pub mod formal;
 pub mod shape;
 pub mod shrink;
 pub mod tape;

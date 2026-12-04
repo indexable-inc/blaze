@@ -1,0 +1,646 @@
+//! Wavefront OBJ (`.obj`) deterministic writer and strict bounded reader.
+//!
+//! # Writer
+//!
+//! Emits canonical UTF-8 Wavefront OBJ via `blaze-text` (zero `core::fmt`, zero `as` casts):
+//! vertices (`v`), optional texture coordinates (`vt`), vertex normals (`vn`), object/group
+//! headers (`o`, `g`), material library (`mtllib`) and material groups (`usemtl`), and 1-based
+//! triangle faces (`f v/vt/vn` or `f v//vn`).
+//!
+//! # Reader
+//!
+//! Strictly bounded parser supporting comments (`#`), CRLF/LF, `v` (3 or homogeneous 4 floats),
+//! `vt`, `vn`, `o`, `g`, `usemtl`, and `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, positive and
+//! negative relative indices, and fan triangulation of convex polygons (`>= 3` corners). Returns
+//! [`LoadedObj`] with [`LoadedObj::as_soup`] ready for [`blaze_cad_mesh::weld`] and
+//! [`blaze_cad_mesh::check`], or fails loudly with exact 1-based line numbers on corrupt,
+//! non-finite, out-of-range, or oversized input.
+
+#![blaze::sans_io]
+
+use blaze_cad_mesh::geom::{P3, narrow, plus_zeros, wide};
+use blaze_cad_mesh::ids::{MaterialRole, PartId};
+use blaze_cad_mesh::{MeshLimits, MeshView, Soup, Twins, Verified, WeldError, WeldOpts, Welded, weld};
+use blaze_int::{Int, idx};
+use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_text::Writes;
+
+use crate::Limits;
+use crate::sink::Bytes;
+
+const MM_PER_M: f64 = 1000.0;
+const MM_PER_INCH: f64 = 25.4;
+
+/// Coordinate length unit for Wavefront OBJ import and export.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObjUnit {
+    /// Metres (`m × 1`): native SI unit of `blaze-cad-mesh`.
+    Meter,
+    /// Millimetres (`m × 1000`): common CAD/slicer export unit.
+    Millimeter,
+    /// International inches (`m × 1000 / 25.4`).
+    Inch,
+}
+
+impl ObjUnit {
+    #[inline]
+    pub const fn scale_from_metres(self) -> f64 {
+        match self {
+            ObjUnit::Meter => 1.0,
+            ObjUnit::Millimeter => MM_PER_M,
+            ObjUnit::Inch => MM_PER_M / MM_PER_INCH,
+        }
+    }
+
+    #[inline]
+    pub const fn scale_to_metres(self) -> f64 {
+        match self {
+            ObjUnit::Meter => 1.0,
+            ObjUnit::Millimeter => 1.0 / MM_PER_M,
+            ObjUnit::Inch => MM_PER_INCH / MM_PER_M,
+        }
+    }
+
+    #[inline]
+    const fn label(self) -> &'static str {
+        match self {
+            ObjUnit::Meter => "m",
+            ObjUnit::Millimeter => "mm",
+            ObjUnit::Inch => "in",
+        }
+    }
+}
+
+/// One named mesh group to export into a Wavefront OBJ file.
+#[derive(Clone, Copy, Debug)]
+pub struct ObjPart<'a> {
+    pub name: &'a str,
+    pub mesh: MeshView<'a>,
+    /// Optional material names indexed by [`MaterialRole::0`].
+    pub material_names: &'a [&'a str],
+}
+
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ObjOpts<'a, 't> {
+    /// Optional comment title written in the header.
+    pub title: &'t str,
+    /// Unit for emitted vertex coordinates.
+    pub unit: ObjUnit,
+    /// Optional `mtllib` filename (omitted when empty).
+    pub mtllib: &'t str = "",
+    pub limits: Limits,
+    /// Maximum output size in bytes (default 256 MiB).
+    pub max_bytes: u64 = 1 << 28,
+    pub alloc: Alloc<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObjError {
+    EmptyParts,
+    TooManyParts { parts: usize, most: u32 },
+    TooLarge { bytes: u64, most: u64 },
+    NonFinite { part: usize, vertex: usize },
+    IndexOverflow,
+    Alloc(AllocFailure),
+}
+
+impl From<AllocFailure> for ObjError {
+    fn from(e: AllocFailure) -> ObjError {
+        ObjError::Alloc(e)
+    }
+}
+
+/// Export a single [`Verified`] mesh as deterministic Wavefront OBJ.
+pub fn obj_verified<'a>(mesh: &Verified<'_>, opts: ObjOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, ObjError> {
+    let parts = [ObjPart {
+        name: if opts.title.is_empty() { "part" } else { opts.title },
+        mesh: mesh.view(),
+        material_names: &[],
+    }];
+    obj(&parts, opts)
+}
+
+/// Export one or more [`ObjPart`]s as deterministic Wavefront OBJ.
+pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, ObjError> {
+    if parts.is_empty() {
+        return Err(ObjError::EmptyParts);
+    }
+    if parts.len() > idx(opts.limits.most_parts) {
+        return Err(ObjError::TooManyParts { parts: parts.len(), most: opts.limits.most_parts });
+    }
+
+    let scale = opts.unit.scale_from_metres();
+    let mut out = Bytes::new(opts.alloc);
+    out.str("# blaze-cad-out Wavefront OBJ (").str(opts.unit.label()).str(")\n");
+    if !opts.title.is_empty() {
+        out.str("# ");
+        obj_sanitize(opts.title, &mut out);
+        out.byte(b'\n');
+    }
+    if !opts.mtllib.is_empty() {
+        out.str("mtllib ");
+        obj_sanitize(opts.mtllib, &mut out);
+        out.byte(b'\n');
+    }
+
+    let mut v_off: u64 = 1;
+    let mut vt_off: u64 = 1;
+    let mut vn_off: u64 = 1;
+
+    for (pi, part) in parts.iter().enumerate() {
+        let view = part.mesh;
+        let pname = if part.name.is_empty() { "part" } else { part.name };
+        out.str("o ");
+        obj_sanitize(pname, &mut out);
+        out.byte(b'\n');
+        out.str("g ");
+        obj_sanitize(pname, &mut out);
+        out.byte(b'\n');
+
+        let positions = view.positions();
+        for (vi, &pos) in positions.iter().enumerate() {
+            let p = wide(pos);
+            let sx = canon(p[0] * scale);
+            let sy = canon(p[1] * scale);
+            let sz = canon(p[2] * scale);
+            if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+                return Err(ObjError::NonFinite { part: pi, vertex: vi });
+            }
+            out.str("v ").float(sx).byte(b' ').float(sy).byte(b' ').float(sz).byte(b'\n');
+        }
+
+        let uvs = view.uvs().unwrap_or(&[]);
+        let has_uvs = !uvs.is_empty();
+        for (vi, &uv) in uvs.iter().enumerate() {
+            let u = canon(f64::from(uv[0]));
+            let v = canon(f64::from(uv[1]));
+            if !(u.is_finite() && v.is_finite()) {
+                return Err(ObjError::NonFinite { part: pi, vertex: vi });
+            }
+            out.str("vt ").float(u).byte(b' ').float(v).byte(b'\n');
+        }
+
+        let normals = view.normals();
+        for (vi, &n) in normals.iter().enumerate() {
+            let nx = canon(f64::from(n[0]));
+            let ny = canon(f64::from(n[1]));
+            let nz = canon(f64::from(n[2]));
+            if !(nx.is_finite() && ny.is_finite() && nz.is_finite()) {
+                return Err(ObjError::NonFinite { part: pi, vertex: vi });
+            }
+            out.str("vn ").float(nx).byte(b' ').float(ny).byte(b' ').float(nz).byte(b'\n');
+        }
+
+        let roles = view.roles();
+        let emit_roles = !part.material_names.is_empty() || roles.iter().any(|r| r.0 != 0);
+        let mut active_role: Option<MaterialRole> = None;
+
+        for (ti, &tri) in view.triangles().iter().enumerate() {
+            if emit_roles {
+                let role = roles[ti];
+                if active_role != Some(role) {
+                    active_role = Some(role);
+                    out.str("usemtl ");
+                    if let Some(&mname) = part.material_names.get(idx(role.0)) {
+                        if mname.is_empty() {
+                            out.str("mat_").int(role.0);
+                        } else {
+                            obj_sanitize(mname, &mut out);
+                        }
+                    } else {
+                        out.str("mat_").int(role.0);
+                    }
+                    out.byte(b'\n');
+                }
+            }
+            out.byte(b'f');
+            for &corner in &tri {
+                let c_u64 = u64::from(corner);
+                let vi = v_off.checked_add(c_u64).ok_or(ObjError::IndexOverflow)?;
+                let ni = vn_off.checked_add(c_u64).ok_or(ObjError::IndexOverflow)?;
+                out.byte(b' ').int(vi);
+                if has_uvs {
+                    let ti_idx = vt_off.checked_add(c_u64).ok_or(ObjError::IndexOverflow)?;
+                    out.byte(b'/').int(ti_idx).byte(b'/').int(ni);
+                } else {
+                    out.str("//").int(ni);
+                }
+            }
+            out.byte(b'\n');
+        }
+
+        v_off = v_off.checked_add(positions.len().widen_to::<u64>()).ok_or(ObjError::IndexOverflow)?;
+        vt_off = vt_off.checked_add(uvs.len().widen_to::<u64>()).ok_or(ObjError::IndexOverflow)?;
+        vn_off = vn_off.checked_add(normals.len().widen_to::<u64>()).ok_or(ObjError::IndexOverflow)?;
+    }
+
+    let bytes = out.finish().map_err(ObjError::Alloc)?;
+    let len_u64 = bytes.len().widen_to::<u64>();
+    if len_u64 > opts.max_bytes {
+        return Err(ObjError::TooLarge { bytes: len_u64, most: opts.max_bytes });
+    }
+    Ok(bytes)
+}
+
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ObjReadOpts<'a, 's> {
+    /// Unit of coordinates in the input OBJ (converted back into metres).
+    pub unit: ObjUnit,
+    pub limits: Limits,
+    /// Maximum input byte length allowed (default 256 MiB).
+    pub max_bytes: u64 = 1 << 28,
+    /// Maximum `v` vertices allowed (default 2^24).
+    pub max_vertices: u32 = 1 << 24,
+    /// Maximum triangulated faces allowed (default 2^24).
+    pub max_triangles: u32 = 1 << 24,
+    pub alloc: Alloc<'a>,
+    pub scratch: Alloc<'s>,
+}
+
+/// Decoded Wavefront OBJ geometry in metres, ready to weld via [`LoadedObj::as_soup`].
+#[derive(Debug)]
+pub struct LoadedObj<'a> {
+    /// Raw `v` table converted into metres.
+    pub positions: Vec<P3, Alloc<'a>>,
+    /// Raw `vn` table.
+    pub normals: Vec<P3, Alloc<'a>>,
+    /// Raw `vt` table.
+    pub uvs: Vec<[f32; 2], Alloc<'a>>,
+    /// Triangulated face corners in metres.
+    pub corners: Vec<[P3; 3], Alloc<'a>>,
+    /// Per-triangle vertex normals when all three corners referenced a `vn` entry.
+    pub corner_normals: Vec<Option<[P3; 3]>, Alloc<'a>>,
+    /// Per-triangle UVs when all three corners referenced a `vt` entry.
+    pub corner_uvs: Vec<Option<[[f32; 2]; 3]>, Alloc<'a>>,
+    /// Sequential part id per triangle (from `o`/`g` declarations).
+    pub parts: Vec<PartId, Alloc<'a>>,
+    /// Sequential material role per triangle (from `usemtl` declarations).
+    pub roles: Vec<MaterialRole, Alloc<'a>>,
+    /// Number of distinct `o`/`g` groups observed (at least 1 when non-empty).
+    pub part_count: u32,
+    /// Number of distinct `usemtl` material groups observed (at least 1 when non-empty).
+    pub role_count: u32,
+}
+
+impl LoadedObj<'_> {
+    /// Borrow the triangulated faces as a [`Soup`] for [`blaze_cad_mesh::weld`].
+    #[inline]
+    pub fn as_soup(&self) -> Soup<'_> {
+        Soup {
+            corners: self.corners.as_slice(),
+            parts: self.parts.as_slice(),
+            roles: self.roles.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ObjReadError {
+    TooLarge { bytes: u64, most: u64 },
+    TooManyVertices { vertices: u32, most: u32 },
+    TooManyTriangles { triangles: u32, most: u32 },
+    InvalidUtf8,
+    Empty,
+    Syntax { line: u32, expected: &'static str },
+    BadFloat { line: u32 },
+    NonFinite { line: u32 },
+    ZeroWeight { line: u32 },
+    ZeroIndex { line: u32 },
+    IndexOutOfRange { line: u32, index: i64, len: usize },
+    DegenerateFace { line: u32, corners: usize },
+    Weld(WeldError),
+    Alloc(AllocFailure),
+}
+
+impl From<AllocFailure> for ObjReadError {
+    fn from(e: AllocFailure) -> ObjReadError {
+        ObjReadError::Alloc(e)
+    }
+}
+
+/// Strictly parse a Wavefront OBJ byte buffer into [`LoadedObj`] (coordinates scaled into metres).
+pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj<'a>, ObjReadError> {
+    let byte_len = bytes.len().widen_to::<u64>();
+    if byte_len > opts.max_bytes {
+        return Err(ObjReadError::TooLarge { bytes: byte_len, most: opts.max_bytes });
+    }
+    let text = core::str::from_utf8(bytes).map_err(|_| ObjReadError::InvalidUtf8)?;
+    let to_m = opts.unit.scale_to_metres();
+
+    let mut positions: Vec<P3, Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut normals: Vec<P3, Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut uvs: Vec<[f32; 2], Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut corners: Vec<[P3; 3], Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut corner_normals: Vec<Option<[P3; 3]>, Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut corner_uvs: Vec<Option<[[f32; 2]; 3]>, Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut parts: Vec<PartId, Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(opts.alloc);
+
+    // Track distinct group and material slices (borrowed directly from `text`, zero string copies).
+    let mut group_names: Vec<&str, Alloc<'_>> = Vec::new_in(opts.scratch);
+    let mut mat_names: Vec<&str, Alloc<'_>> = Vec::new_in(opts.scratch);
+    let mut face_verts: Vec<FaceCorner, Alloc<'_>> = Vec::new_in(opts.scratch);
+
+    let mut current_part = PartId(0);
+    let mut current_role = MaterialRole(0);
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line_no = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
+        let no_comment = match raw_line.split_once('#') {
+            Some((head, _)) => head,
+            None => raw_line,
+        };
+        let line = no_comment.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut tokens = line.split_ascii_whitespace();
+        let Some(keyword) = tokens.next() else {
+            continue;
+        };
+        match keyword {
+            "v" => {
+                let count = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+                if count >= opts.max_vertices {
+                    return Err(ObjReadError::TooManyVertices {
+                        vertices: count.saturating_add(1),
+                        most: opts.max_vertices,
+                    });
+                }
+                let x = parse_next_f64(&mut tokens, line_no, "vertex x")?;
+                let y = parse_next_f64(&mut tokens, line_no, "vertex y")?;
+                let z = parse_next_f64(&mut tokens, line_no, "vertex z")?;
+                let w = match tokens.next() {
+                    Some(tok) => {
+                        let wv = parse_finite_f64(tok, line_no)?;
+                        if wv == 0.0 {
+                            return Err(ObjReadError::ZeroWeight { line: line_no });
+                        }
+                        wv
+                    }
+                    None => 1.0,
+                };
+                let p_m = narrow([(x / w) * to_m, (y / w) * to_m, (z / w) * to_m]);
+                if !p_m.iter().all(|c| c.is_finite()) {
+                    return Err(ObjReadError::NonFinite { line: line_no });
+                }
+                positions.try_push(plus_zeros(p_m)).map_err(|r| r.why)?;
+            }
+            "vn" => {
+                let count = u32::try_from(normals.len()).unwrap_or(u32::MAX);
+                if count >= opts.max_vertices {
+                    return Err(ObjReadError::TooManyVertices {
+                        vertices: count.saturating_add(1),
+                        most: opts.max_vertices,
+                    });
+                }
+                let x = parse_next_f64(&mut tokens, line_no, "normal x")?;
+                let y = parse_next_f64(&mut tokens, line_no, "normal y")?;
+                let z = parse_next_f64(&mut tokens, line_no, "normal z")?;
+                let n = narrow([x, y, z]);
+                if !n.iter().all(|c| c.is_finite()) {
+                    return Err(ObjReadError::NonFinite { line: line_no });
+                }
+                normals.try_push(plus_zeros(n)).map_err(|r| r.why)?;
+            }
+            "vt" => {
+                let count = u32::try_from(uvs.len()).unwrap_or(u32::MAX);
+                if count >= opts.max_vertices {
+                    return Err(ObjReadError::TooManyVertices {
+                        vertices: count.saturating_add(1),
+                        most: opts.max_vertices,
+                    });
+                }
+                let u = parse_next_f64(&mut tokens, line_no, "texcoord u")?;
+                let v = match tokens.next() {
+                    Some(tok) => parse_finite_f64(tok, line_no)?,
+                    None => 0.0,
+                };
+                let uv3 = narrow([u, v, 0.0]);
+                if !(uv3[0].is_finite() && uv3[1].is_finite()) {
+                    return Err(ObjReadError::NonFinite { line: line_no });
+                }
+                uvs.try_push([plus_zero(uv3[0]), plus_zero(uv3[1])]).map_err(|r| r.why)?;
+            }
+            "o" | "g" => {
+                let name = tokens.next().unwrap_or("default");
+                current_part = PartId(intern_name(&mut group_names, name, opts.limits.most_parts, line_no)?);
+            }
+            "usemtl" => {
+                let name = tokens.next().unwrap_or("default");
+                current_role = MaterialRole(intern_name(&mut mat_names, name, opts.limits.most_parts, line_no)?);
+            }
+            "f" => {
+                face_verts.clear();
+                for tok in tokens {
+                    let fc = parse_face_corner(tok, line_no, positions.len(), uvs.len(), normals.len())?;
+                    face_verts.try_push(fc).map_err(|r| r.why)?;
+                }
+                if face_verts.len() < 3 {
+                    return Err(ObjReadError::DegenerateFace { line: line_no, corners: face_verts.len() });
+                }
+                let fan_tris = face_verts.len() - 2;
+                let cur_tris = u32::try_from(corners.len()).unwrap_or(u32::MAX);
+                let next_tris = cur_tris.saturating_add(u32::try_from(fan_tris).unwrap_or(u32::MAX));
+                if next_tris > opts.max_triangles {
+                    return Err(ObjReadError::TooManyTriangles {
+                        triangles: next_tris,
+                        most: opts.max_triangles,
+                    });
+                }
+                let c0 = face_verts[0];
+                for i in 1..(face_verts.len() - 1) {
+                    let c1 = face_verts[i];
+                    let c2 = face_verts[i + 1];
+                    corners
+                        .try_push([positions[c0.v], positions[c1.v], positions[c2.v]])
+                        .map_err(|r| r.why)?;
+                    let tri_n = match (c0.vn, c1.vn, c2.vn) {
+                        (Some(a), Some(b), Some(c)) => Some([normals[a], normals[b], normals[c]]),
+                        _ => None,
+                    };
+                    let tri_uv = match (c0.vt, c1.vt, c2.vt) {
+                        (Some(a), Some(b), Some(c)) => Some([uvs[a], uvs[b], uvs[c]]),
+                        _ => None,
+                    };
+                    corner_normals.try_push(tri_n).map_err(|r| r.why)?;
+                    corner_uvs.try_push(tri_uv).map_err(|r| r.why)?;
+                    parts.try_push(current_part).map_err(|r| r.why)?;
+                    roles.try_push(current_role).map_err(|r| r.why)?;
+                }
+            }
+            // Standard non-geometry directives ignored cleanly.
+            "mtllib" | "s" | "l" | "p" | "vp" | "cstype" | "deg" | "bmat" | "step" | "curv" | "curv2" | "surf"
+            | "parm" | "trim" | "hole" | "scrv" | "sp" | "end" | "con" | "bevel" | "c_interp" | "d_interp" | "lod"
+            | "shadow_obj" | "trace_obj" | "ctech" | "stech" => {}
+            _ => {
+                return Err(ObjReadError::Syntax { line: line_no, expected: "valid OBJ directive" });
+            }
+        }
+    }
+
+    if corners.is_empty() {
+        return Err(ObjReadError::Empty);
+    }
+
+    let part_count = u32::try_from(group_names.len().max(1)).unwrap_or(u32::MAX);
+    let role_count = u32::try_from(mat_names.len().max(1)).unwrap_or(u32::MAX);
+
+    Ok(LoadedObj {
+        positions,
+        normals,
+        uvs,
+        corners,
+        corner_normals,
+        corner_uvs,
+        parts,
+        roles,
+        part_count,
+        role_count,
+    })
+}
+
+/// Parse a Wavefront OBJ buffer and immediately weld its triangle soup into an indexed [`Welded`]
+/// mesh in `opts.alloc`.
+pub fn read_obj_welded<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<Welded<'a>, ObjReadError> {
+    let loaded = read_obj(
+        bytes,
+        ObjReadOpts {
+            unit: opts.unit,
+            limits: opts.limits,
+            max_bytes: opts.max_bytes,
+            max_vertices: opts.max_vertices,
+            max_triangles: opts.max_triangles,
+            alloc: opts.scratch,
+            scratch: opts.scratch,
+        },
+    )?;
+    let mut mlimits = MeshLimits::SHIPPED;
+    mlimits.most_triangles = opts.max_triangles;
+    mlimits.most_vertices = opts.max_vertices;
+    weld(
+        loaded.as_soup(),
+        WeldOpts { twins: Twins::Keep, limits: mlimits, alloc: opts.alloc, scratch: opts.scratch },
+    )
+    .map_err(ObjReadError::Weld)
+}
+
+#[derive(Clone, Copy)]
+struct FaceCorner {
+    v: usize,
+    vt: Option<usize>,
+    vn: Option<usize>,
+}
+
+fn parse_face_corner(
+    tok: &str,
+    line: u32,
+    v_len: usize,
+    vt_len: usize,
+    vn_len: usize,
+) -> Result<FaceCorner, ObjReadError> {
+    let mut parts = tok.split('/');
+    let Some(v_str) = parts.next() else {
+        return Err(ObjReadError::Syntax { line, expected: "vertex index" });
+    };
+    let v = resolve_obj_index(v_str, v_len, line)?;
+    let vt = match parts.next() {
+        None | Some("") => None,
+        Some(s) => Some(resolve_obj_index(s, vt_len, line)?),
+    };
+    let vn = match parts.next() {
+        None | Some("") => None,
+        Some(s) => Some(resolve_obj_index(s, vn_len, line)?),
+    };
+    if parts.next().is_some() {
+        return Err(ObjReadError::Syntax { line, expected: "at most v/vt/vn" });
+    }
+    Ok(FaceCorner { v, vt, vn })
+}
+
+fn resolve_obj_index(tok: &str, len: usize, line: u32) -> Result<usize, ObjReadError> {
+    let raw = tok.parse::<i64>().map_err(|_| ObjReadError::Syntax { line, expected: "integer index" })?;
+    if raw == 0 {
+        return Err(ObjReadError::ZeroIndex { line });
+    }
+    let resolved: i64 = if raw > 0 {
+        raw - 1
+    } else {
+        let len_i64 = i64::try_from(len).map_err(|_| ObjReadError::IndexOutOfRange { line, index: raw, len })?;
+        len_i64.checked_add(raw).ok_or(ObjReadError::IndexOutOfRange { line, index: raw, len })?
+    };
+    let Ok(u) = usize::try_from(resolved) else {
+        return Err(ObjReadError::IndexOutOfRange { line, index: raw, len });
+    };
+    if u >= len {
+        return Err(ObjReadError::IndexOutOfRange { line, index: raw, len });
+    }
+    Ok(u)
+}
+
+fn intern_name<'t>(
+    table: &mut Vec<&'t str, Alloc<'_>>,
+    name: &'t str,
+    most: u32,
+    line: u32,
+) -> Result<u32, ObjReadError> {
+    for (i, &existing) in table.iter().enumerate() {
+        if existing == name {
+            return u32::try_from(i).map_err(|_| ObjReadError::Syntax { line, expected: "group id in u32" });
+        }
+    }
+    let id = u32::try_from(table.len()).unwrap_or(u32::MAX);
+    if id >= most {
+        return Err(ObjReadError::Syntax { line, expected: "group count within limits" });
+    }
+    table.try_push(name).map_err(|r| r.why)?;
+    Ok(id)
+}
+
+fn parse_next_f64<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+    line: u32,
+    expected: &'static str,
+) -> Result<f64, ObjReadError> {
+    let Some(tok) = tokens.next() else {
+        return Err(ObjReadError::Syntax { line, expected });
+    };
+    parse_finite_f64(tok, line)
+}
+
+fn parse_finite_f64(tok: &str, line: u32) -> Result<f64, ObjReadError> {
+    if tok.is_empty()
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+    {
+        return Err(ObjReadError::BadFloat { line });
+    }
+    let v = tok.parse::<f64>().map_err(|_| ObjReadError::BadFloat { line })?;
+    if !v.is_finite() {
+        return Err(ObjReadError::NonFinite { line });
+    }
+    Ok(v)
+}
+
+#[inline]
+fn canon(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+#[inline]
+fn plus_zero(x: f32) -> f32 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+fn obj_sanitize(text: &str, out: &mut Bytes<'_>) {
+    for b in text.bytes() {
+        if (0x21..=0x7E).contains(&b) {
+            out.byte(b);
+        } else {
+            out.byte(b'_');
+        }
+    }
+}

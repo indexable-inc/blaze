@@ -98,8 +98,8 @@ pub enum RelocTo {
     Section(u32),
 }
 
-/// The relocation's computation, named by what it writes (AArch64 ELF ABI's and Mach-O
-/// `ARM64_RELOC_*`'s forms merged where they write the same field the same way).
+/// The relocation's computation, named by what it writes (AArch64 ELF ABI's, x86-64 System V
+/// psABI's, and Mach-O `ARM64_RELOC_*`'s forms merged where they write the same field the same way).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RelocKind {
     Abs64,
@@ -126,6 +126,16 @@ pub enum RelocKind {
     TlsIeLo12,
     TlsLeHi12,
     TlsLeLo12,
+    /// x86-64 `R_X86_64_PLT32`: `L + A - P` (direct `S + A - P` for internal code, PLT stub for imports/words).
+    Plt32,
+    /// x86-64 `R_X86_64_GOTPCREL` / `GOTPCRELX` / `REX_GOTPCRELX`: `G + GOT + A - P` (cell for addend 0).
+    GotPcRel32,
+    /// x86-64 `R_X86_64_GOTTPOFF`: initial-exec TLS GOT entry (`G + GOT + A - P`, `R_X86_64_TPOFF64`).
+    TlsIePcRel32,
+    /// x86-64 `R_X86_64_GOTPC32_TLSDESC`: TLSDESC GOT pair (`G + GOT + A - P`, `R_X86_64_TLSDESC`).
+    TlsDescPcRel32,
+    /// x86-64 `R_X86_64_TPOFF32`: local-exec TLS (refused in shared objects, matching AArch64 `TlsLe*`).
+    TlsLe32,
 }
 
 /// One relocation: at `offset` in section `section`, write `kind` of `to` plus `addend`.
@@ -189,11 +199,11 @@ pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result
             }
             crate::macho::read(bytes, alloc)
         }
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
-            crate::elf::read(bytes, alloc)
+            crate::elf::read_for(platform, bytes, alloc)
         }
     }
 }

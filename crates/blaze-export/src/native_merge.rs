@@ -314,7 +314,7 @@ fn u32_of_usize(n: usize, what: &'static str) -> Result<u32, MergeError> {
 pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, MergeError> {
     let bases: &[&str] = match image.platform {
         NativePlatform::MacosArm64 => &[macho::LIB_SYSTEM],
-        NativePlatform::LinuxArm64 => &[elf::LIBC, elf::LIBM, elf::LIBGCC_S],
+        NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => &[elf::LIBC, elf::LIBM, elf::LIBGCC_S],
     };
     let mut paths: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for (k, library) in image.libraries.iter().enumerate() {
@@ -540,12 +540,12 @@ pub fn merge_elf<'a, 'i>(
     libraries: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<MergedElf<'a, 'i>, MergeError> {
-    if image.platform != NativePlatform::LinuxArm64 {
+    if !image.platform.is_linux() {
         return Err(MergeError::Platform);
     }
     check_exports(exports)?;
     let region = |r: Region| image.region(r).ok_or(MergeError::NoRegion { region: r });
-    let blocks = place_blocks(laid, image, elf::PAGE)?;
+    let blocks = place_blocks(laid, image, elf::ElfArch::of_native(image.platform).page())?;
     let shift = blocks.shift;
     let got_at = blocks.got_at;
     let got_end = got_at + blocks.got_len;

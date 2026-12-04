@@ -344,6 +344,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
 /// What a checked ELF file says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ElfFacts {
+    /// ELF `e_machine` (`183` for `EM_AARCH64`, `62` for `EM_X86_64`).
+    pub machine: u16,
     pub entry: u64,
     pub relative: u32,
     pub binds: u32,
@@ -366,12 +368,26 @@ struct Load {
 
 const MAX_LOADS: usize = 8;
 
-/// Checks an AArch64 ELF executable (including executables with merged native C images).
+/// Checks an x86-64 (`EM_X86_64`) ELF executable, refusing any other machine.
+pub fn elf_x86_64(file: &[u8]) -> Result<ElfFacts, CheckError> {
+    let facts = elf(file)?;
+    field(facts.machine == crate::elf::EM_X86_64, "e_machine (EM_X86_64)", u64::from(facts.machine))?;
+    Ok(facts)
+}
+
+/// Checks an AArch64 (`EM_AARCH64`) or x86-64 (`EM_X86_64`) ELF executable (including executables
+/// with merged native C images).
 pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     within(file, 0, 64, "Elf64_Ehdr")?;
     field(file[..4] == [0x7F, b'E', b'L', b'F'] && file[4] == 2 && file[5] == 1, "e_ident", 0)?;
     field(get16(file, 16) == 3, "e_type", u64::from(get16(file, 16)))?;
-    field(get16(file, 18) == 183, "e_machine", u64::from(get16(file, 18)))?;
+    let machine = get16(file, 18);
+    field(
+        machine == crate::elf::EM_AARCH64 || machine == crate::elf::EM_X86_64,
+        "e_machine",
+        u64::from(machine),
+    )?;
+    let is_x86_64 = machine == crate::elf::EM_X86_64;
     let entry = get64(file, 24);
     let phoff = get64(file, 32);
     field(get16(file, 54) == 56, "e_phentsize", u64::from(get16(file, 54)))?;
@@ -444,8 +460,16 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     let Some(interp) = interp else { return Err(CheckError::Missing { what: "PT_INTERP" }) };
     field(interp.filesz > 0, "PT_INTERP's size", 0)?;
     let path = file_of(interp.vaddr, interp.filesz, false, "PT_INTERP")?;
-    let interp_term = usize::try_from(path + interp.filesz - 1).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
-    field(file.get(interp_term).copied() == Some(0), "PT_INTERP's terminator", 0)?;
+    let interp_start = usize::try_from(path).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
+    let interp_end = usize::try_from(path + interp.filesz).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
+    let interp_bytes = file.get(interp_start..interp_end).ok_or(CheckError::Bounds { what: "PT_INTERP", at: path })?;
+    field(interp_bytes.last().copied() == Some(0), "PT_INTERP's terminator", 0)?;
+    let expected_interp = if is_x86_64 { crate::elf::INTERP_X86_64 } else { crate::elf::INTERP_AARCH64 };
+    field(
+        &interp_bytes[..interp_bytes.len().saturating_sub(1)] == expected_interp.as_bytes(),
+        "PT_INTERP's dynamic linker path",
+        interp.filesz,
+    )?;
     let Some(relro) = relro else { return Err(CheckError::Missing { what: "PT_GNU_RELRO" }) };
     file_of(relro.vaddr, relro.filesz, true, "PT_GNU_RELRO")?;
     if let Some(eh) = eh_frame_hdr
@@ -466,6 +490,7 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     let Some(dynamic) = dynamic else { return Err(CheckError::Missing { what: "PT_DYNAMIC" }) };
     let dyn_at = file_of(dynamic.vaddr, dynamic.filesz, true, "PT_DYNAMIC")?;
     let (mut rela, mut relasz, mut relacount, mut strtab, mut strsz, mut hash) = (None, None, None, None, None, None);
+    let (mut jmprel, mut pltrelsz, mut pltrel) = (None, None, None);
     let (mut init_array, mut init_arraysz) = (None, None);
     let mut needed = 0u32;
     let mut k = 0u64;
@@ -479,11 +504,14 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
         match tag {
             0 => break,
             1 => needed += 1,
+            2 => pltrelsz = Some(value),
             4 => hash = Some(value),
             5 => strtab = Some(value),
             7 => rela = Some(value),
             8 => relasz = Some(value),
             10 => strsz = Some(value),
+            20 => pltrel = Some(value),
+            23 => jmprel = Some(value),
             25 => init_array = Some(value),
             27 => init_arraysz = Some(value),
             0x6FFF_FFF9 => relacount = Some(value),
@@ -530,48 +558,83 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     let image_end = loads.iter().map(|l| l.vaddr + l.memsz).max().unwrap_or(0);
     let (mut relative, mut binds, mut tls_relocs) = (0u32, 0u32, 0u32);
     let mut saw_non_relative = false;
+    let (want_rel, want_glob_dat, want_abs64, want_jump_slot, want_tprel, want_tlsdesc) = if is_x86_64 {
+        (
+            crate::elf::R_X86_64_RELATIVE,
+            crate::elf::R_X86_64_GLOB_DAT,
+            crate::elf::R_X86_64_64,
+            crate::elf::R_X86_64_JUMP_SLOT,
+            crate::elf::R_X86_64_TPOFF64,
+            crate::elf::R_X86_64_TLSDESC,
+        )
+    } else {
+        (
+            crate::elf::R_AARCH64_RELATIVE,
+            crate::elf::R_AARCH64_GLOB_DAT,
+            crate::elf::R_AARCH64_ABS64,
+            1026u64, // R_AARCH64_JUMP_SLOT
+            1030u64, // R_AARCH64_TLS_TPREL64
+            1031u64, // R_AARCH64_TLSDESC
+        )
+    };
     for r in 0..relasz / 24 {
         let at = usize::try_from(rela_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_RELA", at: rela_at })?;
         let offset = get64(file, at);
         let info = get64(file, at + 8);
         let addend = get64(file, at + 16);
-        match info & 0xFFFF_FFFF {
-            1027 => {
-                file_of(offset, 8, true, "a relocation's word")?;
-                field(!saw_non_relative, "an R_AARCH64_RELATIVE after a non-relative relocation", r)?;
-                let target = addend & ((1u64 << 56) - 1);
-                field(info >> 32 == 0 && target < image_end, "an R_AARCH64_RELATIVE", addend)?;
-                relative += 1;
-            }
-            1025 | 257 => {
-                saw_non_relative = true;
-                file_of(offset, 8, true, "a relocation's word")?;
-                field(info >> 32 != 0 && info >> 32 < nsyms, "a bind's symbol", info >> 32)?;
-                binds += 1;
-            }
-            1030 => {
-                saw_non_relative = true;
-                file_of(offset, 8, true, "a TLS_TPREL64 relocation's word")?;
-                let Some((_, tls_memsz, _)) = tls_facts else {
-                    return Err(CheckError::Missing { what: "PT_TLS for R_AARCH64_TLS_TPREL64" });
-                };
-                field(info >> 32 == 0 && addend < tls_memsz, "an R_AARCH64_TLS_TPREL64", addend)?;
-                tls_relocs += 1;
-            }
-            1031 => {
-                saw_non_relative = true;
-                file_of(offset, 16, true, "a TLSDESC relocation's pair")?;
-                let Some((_, tls_memsz, _)) = tls_facts else {
-                    return Err(CheckError::Missing { what: "PT_TLS for R_AARCH64_TLSDESC" });
-                };
-                field(info >> 32 == 0 && addend < tls_memsz, "an R_AARCH64_TLSDESC", addend)?;
-                tls_relocs += 1;
-            }
-            other => return Err(CheckError::Field { what: "a relocation's type", value: other }),
+        let rtype = info & 0xFFFF_FFFF;
+        if rtype == want_rel {
+            file_of(offset, 8, true, "a relocation's word")?;
+            field(!saw_non_relative, "a RELATIVE relocation after a non-relative relocation", r)?;
+            let target = addend & ((1u64 << 56) - 1);
+            field(info >> 32 == 0 && target < image_end, "a RELATIVE relocation", addend)?;
+            relative += 1;
+        } else if rtype == want_glob_dat || rtype == want_abs64 || rtype == want_jump_slot {
+            saw_non_relative = true;
+            file_of(offset, 8, true, "a relocation's word")?;
+            field(info >> 32 != 0 && info >> 32 < nsyms, "a bind's symbol", info >> 32)?;
+            binds += 1;
+        } else if rtype == want_tprel {
+            saw_non_relative = true;
+            file_of(offset, 8, true, "a TLS_TPREL64 relocation's word")?;
+            let Some((_, tls_memsz, _)) = tls_facts else {
+                return Err(CheckError::Missing { what: "PT_TLS for TLS TPREL relocation" });
+            };
+            field(info >> 32 == 0 && addend < tls_memsz, "a TLS TPREL relocation", addend)?;
+            tls_relocs += 1;
+        } else if rtype == want_tlsdesc {
+            saw_non_relative = true;
+            file_of(offset, 16, true, "a TLSDESC relocation's pair")?;
+            let Some((_, tls_memsz, _)) = tls_facts else {
+                return Err(CheckError::Missing { what: "PT_TLS for TLSDESC relocation" });
+            };
+            field(info >> 32 == 0 && addend < tls_memsz, "a TLSDESC relocation", addend)?;
+            tls_relocs += 1;
+        } else {
+            return Err(CheckError::Field { what: "a relocation's type", value: rtype });
         }
     }
     if let Some(count) = relacount {
         field(count == u64::from(relative), "DT_RELACOUNT", count)?;
     }
-    Ok(ElfFacts { entry, relative, binds, tls_relocs, needed, init_array: init_facts, tls: tls_facts })
+    match (jmprel, pltrelsz, pltrel) {
+        (None, None, None) => {}
+        (Some(jmp_vaddr), Some(jmp_sz), Some(jmp_kind)) => {
+            field(jmp_kind == 7, "DT_PLTREL (DT_RELA)", jmp_kind)?;
+            field(jmp_sz.is_multiple_of(24), "DT_PLTRELSZ", jmp_sz)?;
+            let jmp_at = file_of(jmp_vaddr, jmp_sz, false, "DT_JMPREL")?;
+            for r in 0..jmp_sz / 24 {
+                let at = usize::try_from(jmp_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_JMPREL", at: jmp_at })?;
+                let offset = get64(file, at);
+                let info = get64(file, at + 8);
+                let rtype = info & 0xFFFF_FFFF;
+                field(rtype == want_jump_slot, "a PLT relocation's type (JUMP_SLOT)", rtype)?;
+                file_of(offset, 8, true, "a PLT relocation's slot")?;
+                field(info >> 32 != 0 && info >> 32 < nsyms, "a PLT bind's symbol", info >> 32)?;
+                binds += 1;
+            }
+        }
+        _ => return Err(CheckError::Missing { what: "matching DT_JMPREL / DT_PLTRELSZ / DT_PLTREL" }),
+    }
+    Ok(ElfFacts { machine, entry, relative, binds, tls_relocs, needed, init_array: init_facts, tls: tls_facts })
 }

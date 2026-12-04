@@ -1778,7 +1778,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::MacosArm64 => {
                 check::macho(&seq_out).expect("sequential Mach-O must validate");
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
         }
@@ -2605,7 +2605,7 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
                 check::macho(&def1).expect("Mach-O default producer passes check::macho");
                 check::macho(&cust1).expect("Mach-O custom producer passes check::macho");
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 check::elf(&def1).expect("ELF default producer passes check::elf");
                 check::elf(&cust1).expect("ELF custom producer passes check::elf");
             }

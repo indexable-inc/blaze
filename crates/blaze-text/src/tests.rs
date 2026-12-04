@@ -11,13 +11,16 @@ use std::{
     vec::Vec as StdVec,
 };
 
-use blaze_own::{Alloc, FixedString, Overflow, ParseIn, String, Vec, planted::Planted};
+use blaze_own::{
+    Alloc, Erased, FixedString, Overflow, ParseIn, Provide, String, Vec, planted::Planted,
+    testing::Counting,
+};
 use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
 
 use crate::{
     Count, Fixed, Float, IntSyntax, Integer, Parse, ParseError, Put, Show, Shown, TextPlant, Unquoted, Writes,
     parse::{opt, sep_by, tag, take_while},
-    parse_all, parse_int, parse_quoted_in,
+    parse_all, parse_int, parse_quoted,
 };
 
 /// The tests' allocator: blaze-own's test heap.
@@ -510,31 +513,54 @@ fn quoted_strings_borrow_unless_escaped() {
     assert_eq!(<&str>::parse("\"abc\" rest"), Ok(("abc", " rest")));
     assert_eq!(
         <&str>::parse("\"ab\\nc\""),
-        Err(ParseError { at: 3, expected: "a string without escapes (read it with `parse_quoted_in`)" })
+        Err(ParseError { at: 3, expected: "a string without escapes (read it with `parse_quoted`)" })
     );
     assert_eq!(<&str>::parse("\"abc"), Err(ParseError { at: 4, expected: "the closing `\"`" }));
-    match parse_quoted_in("\"abc\"!", heap()) {
-        Ok((unquoted, rest)) => {
-            assert!(unquoted.is_borrowed());
-            assert_eq!((unquoted.as_str(), rest), ("abc", "!"));
+
+    let counting = Counting::new(heap());
+    let erased = Erased::new(&counting);
+    with alloc = erased.provide() {
+        match parse_quoted("\"abc\"!") {
+            Ok((unquoted, rest)) => {
+                assert!(unquoted.is_borrowed());
+                assert_eq!((unquoted.as_str(), rest), ("abc", "!"));
+                unquoted.free();
+            }
+            Err(_) => panic!("refused"),
         }
-        Err(_) => panic!("refused"),
+        match parse_quoted("\"a\\n\\u{e9}\\x41\\\"z\" tail") {
+            Ok((Unquoted::Owned(owned), rest)) => {
+                assert_eq!((owned.as_str(), rest), ("a\néA\"z", " tail"));
+                owned.free();
+            }
+            Ok((Unquoted::Borrowed(_), _)) => panic!("expected owned"),
+            Err(_) => panic!("not unescaped"),
+        }
+        match parse_quoted("\"a\\q\"") {
+            Err(ParseIn::Invalid(error)) => assert_eq!(error.at, 2),
+            Ok((u, _)) => {
+                u.free();
+                panic!("a bad escape read");
+            }
+            Err(_) => panic!("wrong error"),
+        }
+        // What `escaped` writes reads back.
+        let original = "tab\t \"quote\" \\ nul\0 esc\u{1b} é";
+        let written = text(|o| _ = o.escaped(original));
+        match parse_quoted(&written) {
+            Ok((unquoted, "")) => {
+                assert_eq!(unquoted.as_str(), original);
+                unquoted.free();
+            }
+            Ok((unquoted, _)) => {
+                unquoted.free();
+                panic!("{written:?} left trailing text");
+            }
+            Err(_) => panic!("{written:?} did not read back"),
+        }
     }
-    match parse_quoted_in("\"a\\n\\u{e9}\\x41\\\"z\" tail", heap()) {
-        Ok((Unquoted::Owned(owned), rest)) => assert_eq!((owned.as_str(), rest), ("a\néA\"z", " tail")),
-        _ => panic!("not unescaped"),
-    }
-    match parse_quoted_in("\"a\\q\"", heap()) {
-        Err(ParseIn::Invalid(error)) => assert_eq!(error.at, 2),
-        _ => panic!("a bad escape read"),
-    }
-    // What `escaped` writes reads back.
-    let original = "tab\t \"quote\" \\ nul\0 esc\u{1b} é";
-    let written = text(|o| _ = o.escaped(original));
-    match parse_quoted_in(&written, heap()) {
-        Ok((unquoted, "")) => assert_eq!(unquoted.as_str(), original),
-        _ => panic!("{written:?} did not read back"),
-    }
+    assert_eq!(counting.live(), 0);
+    assert_eq!(counting.live_bytes(), 0);
 }
 
 #[test]

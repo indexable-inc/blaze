@@ -877,15 +877,17 @@ mod stored_tests {
             std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
         };
 
+        let shelf_a = format!("/home/alice/{}/clang/abc", blaze_paths::home::TOOLCHAIN);
+        let shelf_b = format!("/srv/ci-runner/{}/clang/abc", blaze_paths::home::TOOLCHAIN);
         let host_a = render_stdout(
-            "/home/alice/.blaze/toolchain/clang/abc",
+            &shelf_a,
             "/nix/store/aaaa-glibc-dev",
             "/run/user/1000/blaze-clang-cfg-1",
             "/home/alice/.blaze/work/out",
             "/home/alice/repo/pkg",
         );
         let host_b = render_stdout(
-            "/srv/ci-runner/.blaze/toolchain/clang/abc",
+            &shelf_b,
             "/nix/store/bbbb-glibc-dev",
             "/srv/ci-runner/.blaze/cfg-tmp/blaze-clang-cfg-9",
             "/srv/ci-runner/.blaze/work/out",
@@ -905,7 +907,7 @@ mod stored_tests {
         let cfg_dir = "/run/user/1000/blaze-clang-cfg-42";
         let cfg_file = format!("{cfg_dir}/clang.cfg");
         let c = CInputs {
-            shelf: Shelf { dir: "/home/alice/.blaze/toolchain/clang/abc", clang_major: "23" },
+            shelf: Shelf { dir: &shelf_a, clang_major: "23" },
             sysroot_kind: Sysroot::LinuxHost,
             sysroot: "/nix/store/aaaa-glibc-dev",
             sysroot_extra_reads: &[],

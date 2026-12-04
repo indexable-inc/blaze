@@ -8,13 +8,14 @@
 # crate dir	why it may stay
 crates/blaze-audit	library product, no in-tree user yet: `blaze audit`'s sans-IO core (sources pinned by digest, RustSec advisories, yanked versions); no command calls it
 crates/blaze-c-front	library product (PR 1): pure-Rust `#![no_std]` zero-stored-allocator C11/C23 lexer, sans-IO preprocessor, source map, and SoA AST, pending `blaze-c` wiring
-crates/blaze-cad	library product (D183): the CAD library a program imports; no in-tree user (blaze-cad-cloth names blaze-cad-field, -mesh, -out and -picture, not it)
-crates/blaze-cad-cloth	library product: garment CAD and cloth physics over blaze-cad-*; no in-tree user
+crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
+crates/blaze-cap	library product (Batch 14B): compiler-enforced capability sandbox core (FS/Net/Env/Proc policies, monotone attenuation, `.blzcap` manifests, OS confinement synthesis), pending CLI/driver wiring
 crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
 crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
-crates/blaze-gpu-emit	library product (PR-G2): Blaze-native GPU backends (Beyond-Relooper structurizer + direct MSL 4.1, SPIR-V 1.6, WGSL emitters), pending CLI/GPU driver wiring
+crates/blaze-formal	library product (2040 Formal): `#![no_std]` zero-unsafe sans-IO formal verification & abstract interpretation engine (Octagon, SCT, TV, CEGAR, Rely-Guarantee, Stuttering), pending CLI/typeck wiring
+crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring
 crates/blaze-layout-table	library product (unified-compute-pl): `#![no_std]` sans-IO layout-polymorphic table storage (AoS/SoA/AoSoA/Swizzled2D/AneNchw64), pending kernel driver wiring
 crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-mcp	library product: thin `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector (`blaze_eval` + `blaze_rpc`), pending `blaze mcp` CLI wiring
@@ -30,6 +31,7 @@ crates/blaze-sfi-verify	library product: zero-TCB Lean-4-verified AArch64 SFI bi
 crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
 crates/blaze-store-check	library product: BLAZE_VERIFY_STORE sampled store-hit verifier (`no_std`); sole former dep `blaze-v2-proof` deleted in Wave 3
+crates/blaze-tts	library product (Batch 14B): `#![no_std]` sans-IO Text-to-Speech engine dogfooding `bstd::gpu` & `blaze-gpu-emit` (text normalizer, Klatt formant synth, verified GPU vocoder, WAV encoder)
 crates/blaze-verify	library product: `#![no_std]` `#![forbid(unsafe_code)]` `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, SMT-LIB2 emitter) for `requires`/`ensures`/`invariant` contracts, pending typeck/CLI wiring
 crates/harness/harness-native-shaders	shader module leaf: harness renderer shaders in Rust (`docs/future/gpu/shaders.md`), compiled separately from host binary via `harness-native-render`
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)

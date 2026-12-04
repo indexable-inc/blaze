@@ -1,0 +1,3343 @@
+//! Idiomatic, deterministic ES2024 JavaScript emitter over [`VerifiedSafeTree`] + [`ModuleInfo`].
+//!
+//! Features:
+//! - Direct 1-to-1 Blaze -> ES2024 lowering (zero WASM glue, zero bloated runtime).
+//! - Tree-shaken 1-line runtime helpers emitted ONLY when actually referenced.
+//! - `.do` / `.await` -> native JS `await` + automatic `async` function marking.
+//! - `using (...)` -> Cloudflare Worker `env` destructuring + `export default { async fetch(req, env, ctx) { ... } }`.
+//! - Structural records (`{ ok: true, count: 42 }`) -> plain JS object literals.
+//! - Enums / `Option` / `Result` -> `{ tag: "...", ... }` discriminated unions + `switch (x.tag)`.
+//! - `Result` / `Option` `?` propagation -> hoisted early-return checks (safe with `await`).
+//! - `format!("...", args...)` -> native ES2024 template literals `` `...${arg}...` ``.
+//! - Cloudflare Edge primitives (`Request`, `Response`, `Headers`, `URL`, `R2Bucket`, `EdgeCache`, `Crypto`).
+//!
+//! Zero `unsafe`, zero `core::fmt`, zero `as` casts, zero ambient state.
+
+#![blaze::sans_io]
+
+use blaze_own::{AString, AVec, Alloc};
+use blaze_text::{Put, Writes};
+use parser::SyntaxKind;
+
+use crate::analysis::{FnInfo, ModuleInfo, ReturnWrapper, VariantPayload};
+use crate::cst::{Cst, NodeId};
+use crate::types::{
+    BoundedSink, last_path_segment, seg_ident_name, write_js_ident, write_js_string_escaped,
+};
+use crate::{EdgeBindingKind, JsCompileLimits, JsEmitError};
+
+/// Tree-shaken bitset of 1-line runtime helpers emitted only when referenced.
+#[derive(Clone, Copy, Default, Debug)]
+struct HelperFlags {
+    opt: bool,
+    strip_prefix: bool,
+    strip_suffix: bool,
+    unwrap_or: bool,
+    with_header: bool,
+    sha256_hex: bool,
+    sha256_bytes: bool,
+    const_time_eq: bool,
+}
+
+impl HelperFlags {
+    fn any(self) -> bool {
+        self.opt
+            || self.strip_prefix
+            || self.strip_suffix
+            || self.unwrap_or
+            || self.with_header
+            || self.sha256_hex
+            || self.sha256_bytes
+            || self.const_time_eq
+    }
+}
+
+/// Destination for a lowered expression or block.
+enum Target<'a> {
+    /// Expression value discarded (statement position).
+    Discard,
+    /// Value returned from the enclosing function (`return ...;`).
+    Return,
+    /// Value assigned to an existing mutable JS variable (`<var> = ...;`).
+    Assign(&'a str),
+}
+
+/// Per-function lowering context (capabilities, return wrapper, temp counter).
+struct FnCtx<'a, 'src, 'alloc> {
+    cst: &'a Cst<'src, 'alloc>,
+    module: &'a ModuleInfo<'src, 'alloc>,
+    limits: JsCompileLimits,
+    alloc: Alloc<'alloc>,
+    helpers: &'a mut HelperFlags,
+    has_env: bool,
+    ret_wrapper: ReturnWrapper,
+    current_fn: Option<&'a FnInfo<'src, 'alloc>>,
+    temp_counter: u32,
+}
+
+impl<'a, 'src, 'alloc> FnCtx<'a, 'src, 'alloc> {
+    fn next_temp(&mut self, prefix: &str) -> AString<'alloc> {
+        let id = self.temp_counter;
+        self.temp_counter = self.temp_counter.saturating_add(1);
+        let mut s = AString::new_in(self.alloc);
+        s.push_str(prefix);
+        let _ = Writes::int(&mut s, id);
+        s
+    }
+
+    fn is_request_param(&self, ident: &str) -> bool {
+        if let Some(f) = self.current_fn {
+            for p in f.params.as_slice() {
+                if p.name == ident {
+                    let t = p.rust_type.trim_start_matches('&').trim();
+                    if t == "Request" || t.ends_with("::Request") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn using_binding_kind(&self, ident: &str) -> Option<EdgeBindingKind> {
+        if let Some(f) = self.current_fn {
+            for u in f.using_params.as_slice() {
+                if u.name == ident {
+                    return Some(u.kind);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn emit_js<'src, 'alloc>(
+    cst: &Cst<'src, 'alloc>,
+    module: &ModuleInfo<'src, 'alloc>,
+    limits: JsCompileLimits,
+    alloc: Alloc<'alloc>,
+) -> Result<AString<'alloc>, JsEmitError> {
+    let mut helpers = HelperFlags::default();
+    let mut body = AString::new_in(alloc);
+
+    // 1. Emit top-level `const` declarations.
+    for c in module.consts.as_slice() {
+        let mut prelude = AString::new_in(alloc);
+        let mut ctx = FnCtx {
+            cst,
+            module,
+            limits,
+            alloc,
+            helpers: &mut helpers,
+            has_env: false,
+            ret_wrapper: ReturnWrapper::Plain,
+            current_fn: None,
+            temp_counter: 0,
+        };
+        let mut val_buf = AString::new_in(alloc);
+        if let Some(expr) = c.value_expr {
+            emit_expr(&mut ctx, expr, &mut val_buf, &mut prelude, 0, 0)?;
+        } else {
+            val_buf.push_str("undefined");
+        }
+        let mut sink = BoundedSink::new(&mut body, limits.max_output_bytes);
+        if !prelude.is_empty() {
+            sink.put_str(prelude.as_str());
+        }
+        if c.is_pub {
+            sink.put_str("export ");
+        }
+        sink.put_str("const ");
+        write_js_ident(&mut sink, c.name);
+        sink.put_str(" = ");
+        sink.put_str(val_buf.as_str());
+        sink.put_str(";\n\n");
+        sink.check()?;
+    }
+
+    // 2. Emit non-worker helper & exported functions.
+    for f in module.functions.as_slice() {
+        if f.is_worker_fetch {
+            continue;
+        }
+        let mut ctx = FnCtx {
+            cst,
+            module,
+            limits,
+            alloc,
+            helpers: &mut helpers,
+            has_env: !f.using_params.is_empty(),
+            ret_wrapper: f.ret_wrapper,
+            current_fn: Some(f),
+            temp_counter: 0,
+        };
+        emit_fn_decl(&mut ctx, f, &mut body)?;
+    }
+
+    // 3. Emit Cloudflare Worker `export default { async fetch(req, env, ctx) { ... } };`.
+    for f in module.functions.as_slice() {
+        if !f.is_worker_fetch {
+            continue;
+        }
+        let mut ctx = FnCtx {
+            cst,
+            module,
+            limits,
+            alloc,
+            helpers: &mut helpers,
+            has_env: !f.using_params.is_empty(),
+            ret_wrapper: f.ret_wrapper,
+            current_fn: Some(f),
+            temp_counter: 0,
+        };
+        emit_worker_fetch(&mut ctx, f, &mut body)?;
+    }
+
+    // Assemble final output: header + tree-shaken helpers + body.
+    let mut final_js = AString::new_in(alloc);
+    let mut out = BoundedSink::new(&mut final_js, limits.max_output_bytes);
+    out.put_str("// Generated by blaze-js (deterministic ES2024)\n");
+    if helpers.any() {
+        out.put_byte(b'\n');
+        emit_helpers(&mut out, helpers);
+    }
+    if !body.is_empty() {
+        out.put_byte(b'\n');
+        out.put_str(body.as_str());
+    }
+    out.check()?;
+    Ok(final_js)
+}
+
+fn emit_helpers<P: Put + ?Sized>(out: &mut P, h: HelperFlags) {
+    if h.opt {
+        out.put_str(
+            "const __opt = (v) => (v == null ? { tag: \"None\" } : { tag: \"Some\", value: v });\n",
+        );
+    }
+    if h.strip_prefix {
+        out.put_str(
+            "const __stripPrefix = (s, p) => (s.startsWith(p) ? { tag: \"Some\", value: s.slice(p.length) } : { tag: \"None\" });\n",
+        );
+    }
+    if h.strip_suffix {
+        out.put_str(
+            "const __stripSuffix = (s, p) => (s.endsWith(p) ? { tag: \"Some\", value: s.slice(0, s.length - p.length) } : { tag: \"None\" });\n",
+        );
+    }
+    if h.unwrap_or {
+        out.put_str(
+            "const __unwrapOr = (v, d) => (v.tag === \"Some\" || v.tag === \"Ok\" ? v.value : d);\n",
+        );
+    }
+    if h.with_header {
+        out.put_str(
+            "const __withHeader = (res, k, v) => { const h = new Headers(res.headers); h.set(k, v); return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h }); };\n",
+        );
+    }
+    if h.sha256_hex {
+        out.put_str(
+            "const __sha256Hex = async (data) => { const bytes = typeof data === \"string\" ? new TextEncoder().encode(data) : data; const buf = await crypto.subtle.digest(\"SHA-256\", bytes); return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, \"0\")).join(\"\"); };\n",
+        );
+    }
+    if h.sha256_bytes {
+        out.put_str(
+            "const __sha256Bytes = async (data) => { const bytes = typeof data === \"string\" ? new TextEncoder().encode(data) : data; return new Uint8Array(await crypto.subtle.digest(\"SHA-256\", bytes)); };\n",
+        );
+    }
+    if h.const_time_eq {
+        out.put_str(
+            "const __constTimeEq = (a, b) => { if (a.length !== b.length) return false; let diff = 0; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i); return diff === 0; };\n",
+        );
+    }
+}
+
+fn emit_fn_decl<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    f: &FnInfo<'src, 'alloc>,
+    out: &mut AString<'alloc>,
+) -> Result<(), JsEmitError> {
+    if f.is_pub {
+        out.push_str("export ");
+    }
+    if f.is_async {
+        out.push_str("async ");
+    }
+    out.push_str("function ");
+    write_js_ident(out, f.name);
+    out.push_str("(");
+    let mut first = true;
+    for p in f.params.as_slice() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_js_ident(out, p.name);
+    }
+    if !f.using_params.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        out.push_str("env");
+    }
+    out.push_str(") {\n");
+    emit_using_destructure(f, out, 1);
+    if let Some(body) = f.body {
+        let target = if f.ret_type.is_some() {
+            Target::Return
+        } else {
+            Target::Discard
+        };
+        emit_block_contents(ctx, body, out, 1, target, 0)?;
+    }
+    out.push_str("}\n\n");
+    if out.len() > ctx.limits.max_output_bytes {
+        return Err(JsEmitError::OutputLimitExceeded {
+            limit: ctx.limits.max_output_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn emit_worker_fetch<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    f: &FnInfo<'src, 'alloc>,
+    out: &mut AString<'alloc>,
+) -> Result<(), JsEmitError> {
+    let req_name = f.params.first().map(|p| p.name).unwrap_or("req");
+    out.push_str("export default {\n  ");
+    if f.is_async {
+        out.push_str("async ");
+    }
+    out.push_str("fetch(");
+    write_js_ident(out, req_name);
+    out.push_str(", env, ctx) {\n");
+    emit_using_destructure(f, out, 2);
+    if let Some(body) = f.body {
+        emit_block_contents(ctx, body, out, 2, Target::Return, 0)?;
+    }
+    out.push_str("  },\n};\n");
+    if out.len() > ctx.limits.max_output_bytes {
+        return Err(JsEmitError::OutputLimitExceeded {
+            limit: ctx.limits.max_output_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn emit_using_destructure<'src, 'alloc>(
+    f: &FnInfo<'src, 'alloc>,
+    out: &mut AString<'alloc>,
+    indent: usize,
+) {
+    if f.using_params.is_empty() {
+        return;
+    }
+    push_indent(out, indent);
+    out.push_str("const { ");
+    let mut first = true;
+    for u in f.using_params.as_slice() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_js_ident(out, u.name);
+    }
+    out.push_str(" } = env;\n");
+}
+
+fn emit_block_contents<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    block: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    target: Target<'_>,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    if depth > ctx.limits.max_depth {
+        return Err(JsEmitError::DepthExceeded {
+            depth,
+            limit: ctx.limits.max_depth,
+        });
+    }
+    let Some(stmt_list) = ctx.cst.child_of_kind(block, SyntaxKind::STMT_LIST) else {
+        return Ok(());
+    };
+
+    // Collect statements and optional tail expression.
+    let mut items = AVec::new_in(ctx.alloc);
+    for child in ctx.cst.children(stmt_list) {
+        let kind = ctx.cst.kind(child);
+        if matches!(kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY) {
+            continue;
+        }
+        items.push(child);
+    }
+
+    let len = items.len();
+    let mut idx = 0usize;
+    while idx < len {
+        let item = items[idx];
+        let is_last = idx + 1 == len;
+        let kind = ctx.cst.kind(item);
+
+        if is_last && is_expr_node(kind) {
+            // Tail expression of the block (no trailing semicolon).
+            emit_expr_into_target(ctx, item, out, indent, target, depth + 1)?;
+            return Ok(());
+        }
+
+        match kind {
+            SyntaxKind::LET_STMT => {
+                emit_let_stmt(ctx, item, out, indent, depth + 1)?;
+            }
+            SyntaxKind::EXPR_STMT => {
+                if let Some(expr) = first_expr_child(ctx.cst, item) {
+                    let has_semi = ctx.cst.has_child_kind(item, SyntaxKind::SEMICOLON);
+                    if is_last && !has_semi {
+                        emit_expr_into_target(ctx, expr, out, indent, target, depth + 1)?;
+                        return Ok(());
+                    }
+                    emit_expr_into_target(ctx, expr, out, indent, Target::Discard, depth + 1)?;
+                }
+            }
+            SyntaxKind::CONST => {
+                // Local const inside block.
+                if let Some(name_node) = ctx.cst.child_of_kind(item, SyntaxKind::NAME) {
+                    let mut val_expr = None;
+                    let mut saw_eq = false;
+                    for c in ctx.cst.children(item) {
+                        if ctx.cst.kind(c) == SyntaxKind::EQ {
+                            saw_eq = true;
+                            continue;
+                        }
+                        if saw_eq && is_expr_node(ctx.cst.kind(c)) {
+                            val_expr = Some(c);
+                            break;
+                        }
+                    }
+                    let mut prelude = AString::new_in(ctx.alloc);
+                    let mut val_buf = AString::new_in(ctx.alloc);
+                    if let Some(e) = val_expr {
+                        emit_expr(ctx, e, &mut val_buf, &mut prelude, indent, depth + 1)?;
+                    } else {
+                        val_buf.push_str("undefined");
+                    }
+                    out.push_str(prelude.as_str());
+                    push_indent(out, indent);
+                    out.push_str("const ");
+                    write_js_ident(out, ctx.cst.trimmed_text(name_node));
+                    out.push_str(" = ");
+                    out.push_str(val_buf.as_str());
+                    out.push_str(";\n");
+                }
+            }
+            _ if is_expr_node(kind) => {
+                emit_expr_into_target(ctx, item, out, indent, Target::Discard, depth + 1)?;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    Ok(())
+}
+
+fn emit_let_stmt<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    stmt: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut pat = None;
+    let mut init = None;
+    let mut let_else = None;
+    let mut saw_eq = false;
+
+    for child in ctx.cst.children(stmt) {
+        let kind = ctx.cst.kind(child);
+        if kind == SyntaxKind::EQ {
+            saw_eq = true;
+            continue;
+        }
+        if kind == SyntaxKind::LET_ELSE {
+            let_else = Some(child);
+            continue;
+        }
+        if !saw_eq && pat.is_none() && is_pat_node(kind) {
+            pat = Some(child);
+        } else if saw_eq && init.is_none() && is_expr_node(kind) {
+            init = Some(child);
+        }
+    }
+
+    let Some(pat_node) = pat else {
+        return Ok(());
+    };
+
+    // Handle `let PAT = EXPR else { ... };`
+    if let Some(else_node) = let_else {
+        let Some(init_expr) = init else {
+            return Ok(());
+        };
+        let mut prelude = AString::new_in(ctx.alloc);
+        let mut init_buf = AString::new_in(ctx.alloc);
+        emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, depth + 1)?;
+        out.push_str(prelude.as_str());
+
+        let tmp = ctx.next_temp("__letelse_");
+        push_indent(out, indent);
+        out.push_str("const ");
+        out.push_str(tmp.as_str());
+        out.push_str(" = ");
+        out.push_str(init_buf.as_str());
+        out.push_str(";\n");
+
+        let mut cond = AString::new_in(ctx.alloc);
+        let mut binds = AString::new_in(ctx.alloc);
+        emit_pattern_match_check(ctx, pat_node, tmp.as_str(), &mut cond, &mut binds, indent)?;
+
+        push_indent(out, indent);
+        out.push_str("if (!(");
+        out.push_str(cond.as_str());
+        out.push_str(")) {\n");
+        if let Some(else_blk) = ctx.cst.child_of_kind(else_node, SyntaxKind::BLOCK_EXPR) {
+            emit_block_contents(ctx, else_blk, out, indent + 1, Target::Discard, depth + 1)?;
+        }
+        push_indent(out, indent);
+        out.push_str("}\n");
+        out.push_str(binds.as_str());
+        return Ok(());
+    }
+
+    // Optimize `let x = match ...;` and `let x = if ...;` with direct variable assignment
+    // (zero IIFE overhead, full `await` and `return` support inside branches!).
+    if let Some(init_expr) = init {
+        let init_kind = ctx.cst.kind(init_expr);
+        if ctx.cst.kind(pat_node) == SyntaxKind::IDENT_PAT
+            && matches!(init_kind, SyntaxKind::MATCH_EXPR | SyntaxKind::IF_EXPR)
+        {
+            if let Some(ident) = ident_pat_name(ctx.cst, pat_node) {
+                let mut js_name = AString::new_in(ctx.alloc);
+                write_js_ident(&mut js_name, ident);
+                push_indent(out, indent);
+                out.push_str("let ");
+                out.push_str(js_name.as_str());
+                out.push_str(";\n");
+                emit_expr_into_target(
+                    ctx,
+                    init_expr,
+                    out,
+                    indent,
+                    Target::Assign(js_name.as_str()),
+                    depth + 1,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+
+    let is_mut = pat_has_mut(ctx.cst, pat_node);
+    let mut prelude = AString::new_in(ctx.alloc);
+    let mut init_buf = AString::new_in(ctx.alloc);
+    if let Some(init_expr) = init {
+        emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, depth + 1)?;
+    }
+
+    out.push_str(prelude.as_str());
+    push_indent(out, indent);
+    if ctx.cst.kind(pat_node) == SyntaxKind::WILDCARD_PAT {
+        if !init_buf.is_empty() {
+            out.push_str(init_buf.as_str());
+            out.push_str(";\n");
+        }
+        return Ok(());
+    }
+
+    out.push_str(if is_mut || init.is_none() { "let " } else { "const " });
+    emit_binding_pattern(ctx.cst, pat_node, out);
+    if !init_buf.is_empty() {
+        out.push_str(" = ");
+        out.push_str(init_buf.as_str());
+    }
+    out.push_str(";\n");
+    Ok(())
+}
+
+fn emit_expr_into_target<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    target: Target<'_>,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    if depth > ctx.limits.max_depth {
+        return Err(JsEmitError::DepthExceeded {
+            depth,
+            limit: ctx.limits.max_depth,
+        });
+    }
+
+    match ctx.cst.kind(expr) {
+        SyntaxKind::IF_EXPR => {
+            emit_if_stmt(ctx, expr, out, indent, target, depth + 1)?;
+            return Ok(());
+        }
+        SyntaxKind::MATCH_EXPR => {
+            emit_match_stmt(ctx, expr, out, indent, target, depth + 1)?;
+            return Ok(());
+        }
+        SyntaxKind::BLOCK_EXPR => {
+            emit_block_contents(ctx, expr, out, indent, target, depth + 1)?;
+            return Ok(());
+        }
+        SyntaxKind::RETURN_EXPR => {
+            let inner = first_expr_child(ctx.cst, expr);
+            if let Some(e) = inner {
+                // Push `return` into `match` / `if` cleanly!
+                if matches!(ctx.cst.kind(e), SyntaxKind::MATCH_EXPR | SyntaxKind::IF_EXPR) {
+                    emit_expr_into_target(ctx, e, out, indent, Target::Return, depth + 1)?;
+                    return Ok(());
+                }
+                let mut prelude = AString::new_in(ctx.alloc);
+                let mut buf = AString::new_in(ctx.alloc);
+                emit_expr(ctx, e, &mut buf, &mut prelude, indent, depth + 1)?;
+                out.push_str(prelude.as_str());
+                push_indent(out, indent);
+                out.push_str("return ");
+                out.push_str(buf.as_str());
+                out.push_str(";\n");
+            } else {
+                push_indent(out, indent);
+                out.push_str("return;\n");
+            }
+            return Ok(());
+        }
+        SyntaxKind::FOR_EXPR => {
+            emit_for_stmt(ctx, expr, out, indent, depth + 1)?;
+            return Ok(());
+        }
+        SyntaxKind::WHILE_EXPR => {
+            emit_while_stmt(ctx, expr, out, indent, depth + 1)?;
+            return Ok(());
+        }
+        SyntaxKind::LOOP_EXPR => {
+            push_indent(out, indent);
+            out.push_str("while (true) {\n");
+            if let Some(blk) = ctx.cst.child_of_kind(expr, SyntaxKind::BLOCK_EXPR) {
+                emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+            }
+            push_indent(out, indent);
+            out.push_str("}\n");
+            return Ok(());
+        }
+        SyntaxKind::BREAK_EXPR => {
+            push_indent(out, indent);
+            out.push_str("break;\n");
+            return Ok(());
+        }
+        SyntaxKind::CONTINUE_EXPR => {
+            push_indent(out, indent);
+            out.push_str("continue;\n");
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let mut prelude = AString::new_in(ctx.alloc);
+    let mut buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, expr, &mut buf, &mut prelude, indent, depth + 1)?;
+    out.push_str(prelude.as_str());
+
+    push_indent(out, indent);
+    match target {
+        Target::Discard => {
+            out.push_str(buf.as_str());
+            out.push_str(";\n");
+        }
+        Target::Return => {
+            out.push_str("return ");
+            out.push_str(buf.as_str());
+            out.push_str(";\n");
+        }
+        Target::Assign(var) => {
+            out.push_str(var);
+            out.push_str(" = ");
+            out.push_str(buf.as_str());
+            out.push_str(";\n");
+        }
+    }
+    Ok(())
+}
+
+fn emit_if_stmt<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    if_node: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    target: Target<'_>,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut cond_node = None;
+    let mut then_blk = None;
+    let mut else_branch = None;
+    let mut saw_else = false;
+
+    for child in ctx.cst.children(if_node) {
+        let kind = ctx.cst.kind(child);
+        if kind == SyntaxKind::IF_KW {
+            continue;
+        }
+        if kind == SyntaxKind::ELSE_KW {
+            saw_else = true;
+            continue;
+        }
+        if !saw_else {
+            if cond_node.is_none() && is_expr_node(kind) {
+                cond_node = Some(child);
+            } else if then_blk.is_none() && kind == SyntaxKind::BLOCK_EXPR {
+                then_blk = Some(child);
+            }
+        } else if else_branch.is_none() {
+            else_branch = Some(child);
+        }
+    }
+
+    let Some(cond) = cond_node else {
+        return Ok(());
+    };
+
+    // Handle `if let PAT = EXPR { ... } else { ... }`.
+    if ctx.cst.kind(cond) == SyntaxKind::LET_EXPR {
+        let mut pat = None;
+        let mut rhs = None;
+        let mut saw_eq = false;
+        for c in ctx.cst.children(cond) {
+            let k = ctx.cst.kind(c);
+            if k == SyntaxKind::EQ {
+                saw_eq = true;
+                continue;
+            }
+            if !saw_eq && pat.is_none() && is_pat_node(k) {
+                pat = Some(c);
+            } else if saw_eq && rhs.is_none() && is_expr_node(k) {
+                rhs = Some(c);
+            }
+        }
+        if let (Some(pat_node), Some(rhs_expr)) = (pat, rhs) {
+            let mut prelude = AString::new_in(ctx.alloc);
+            let mut rhs_buf = AString::new_in(ctx.alloc);
+            emit_expr(ctx, rhs_expr, &mut rhs_buf, &mut prelude, indent, depth + 1)?;
+            out.push_str(prelude.as_str());
+
+            let tmp = ctx.next_temp("__iflet_");
+            push_indent(out, indent);
+            out.push_str("const ");
+            out.push_str(tmp.as_str());
+            out.push_str(" = ");
+            out.push_str(rhs_buf.as_str());
+            out.push_str(";\n");
+
+            let mut check = AString::new_in(ctx.alloc);
+            let mut binds = AString::new_in(ctx.alloc);
+            emit_pattern_match_check(
+                ctx,
+                pat_node,
+                tmp.as_str(),
+                &mut check,
+                &mut binds,
+                indent + 1,
+            )?;
+
+            push_indent(out, indent);
+            out.push_str("if (");
+            out.push_str(check.as_str());
+            out.push_str(") {\n");
+            out.push_str(binds.as_str());
+            if let Some(tb) = then_blk {
+                emit_block_contents(ctx, tb, out, indent + 1, target_copy(&target), depth + 1)?;
+            }
+            if let Some(eb) = else_branch {
+                push_indent(out, indent);
+                out.push_str("} else {\n");
+                if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR {
+                    emit_if_stmt(ctx, eb, out, indent + 1, target, depth + 1)?;
+                } else {
+                    emit_block_contents(ctx, eb, out, indent + 1, target, depth + 1)?;
+                }
+            }
+            push_indent(out, indent);
+            out.push_str("}\n");
+            return Ok(());
+        }
+    }
+
+    let mut prelude = AString::new_in(ctx.alloc);
+    let mut cond_buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, cond, &mut cond_buf, &mut prelude, indent, depth + 1)?;
+    out.push_str(prelude.as_str());
+
+    push_indent(out, indent);
+    out.push_str("if (");
+    out.push_str(cond_buf.as_str());
+    out.push_str(") {\n");
+    if let Some(tb) = then_blk {
+        emit_block_contents(ctx, tb, out, indent + 1, target_copy(&target), depth + 1)?;
+    }
+    if let Some(eb) = else_branch {
+        if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR && !if_is_let(ctx.cst, eb) {
+            push_indent(out, indent);
+            out.push_str("} else ");
+            let mut else_if_buf = AString::new_in(ctx.alloc);
+            emit_if_stmt(ctx, eb, &mut else_if_buf, indent, target, depth + 1)?;
+            out.push_str(else_if_buf.as_str().trim_start());
+            return Ok(());
+        }
+        push_indent(out, indent);
+        out.push_str("} else {\n");
+        if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR {
+            emit_if_stmt(ctx, eb, out, indent + 1, target, depth + 1)?;
+        } else {
+            emit_block_contents(ctx, eb, out, indent + 1, target, depth + 1)?;
+        }
+    }
+    push_indent(out, indent);
+    out.push_str("}\n");
+    Ok(())
+}
+
+fn if_is_let(cst: &Cst<'_, '_>, if_node: NodeId) -> bool {
+    for child in cst.children(if_node) {
+        let kind = cst.kind(child);
+        if kind == SyntaxKind::IF_KW {
+            continue;
+        }
+        return kind == SyntaxKind::LET_EXPR;
+    }
+    false
+}
+
+fn target_copy<'a>(t: &'a Target<'a>) -> Target<'a> {
+    match t {
+        Target::Discard => Target::Discard,
+        Target::Return => Target::Return,
+        Target::Assign(s) => Target::Assign(s),
+    }
+}
+
+fn emit_match_stmt<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    match_node: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    target: Target<'_>,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut scrutinee = None;
+    let mut arm_list = None;
+    for child in ctx.cst.children(match_node) {
+        let kind = ctx.cst.kind(child);
+        if kind == SyntaxKind::MATCH_KW {
+            continue;
+        }
+        if kind == SyntaxKind::MATCH_ARM_LIST {
+            arm_list = Some(child);
+        } else if scrutinee.is_none() && is_expr_node(kind) {
+            scrutinee = Some(child);
+        }
+    }
+    let (Some(scrut_expr), Some(arms_node)) = (scrutinee, arm_list) else {
+        return Ok(());
+    };
+
+    let mut prelude = AString::new_in(ctx.alloc);
+    let mut scrut_buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, scrut_expr, &mut scrut_buf, &mut prelude, indent, depth + 1)?;
+    out.push_str(prelude.as_str());
+
+    let tmp = ctx.next_temp("__match_");
+    push_indent(out, indent);
+    out.push_str("const ");
+    out.push_str(tmp.as_str());
+    out.push_str(" = ");
+    out.push_str(scrut_buf.as_str());
+    out.push_str(";\n");
+
+    let mut arms = AVec::new_in(ctx.alloc);
+    for child in ctx.cst.children(arms_node) {
+        if ctx.cst.kind(child) == SyntaxKind::MATCH_ARM {
+            arms.push(child);
+        }
+    }
+
+    // Decide between clean `switch (__match_N.tag)` (enum discriminated unions),
+    // clean `switch (__match_N)` (scalar literals), or general `if / else if / else`.
+    let can_switch_tag = !arms.is_empty() && all_arms_switchable_tag(ctx, arms.as_slice());
+    let can_switch_lit = !can_switch_tag
+        && !arms.is_empty()
+        && all_arms_switchable_literal(ctx, arms.as_slice());
+
+    if can_switch_tag {
+        push_indent(out, indent);
+        out.push_str("switch (");
+        out.push_str(tmp.as_str());
+        out.push_str(".tag) {\n");
+
+        for &arm in arms.as_slice() {
+            let (Some(pat), _, Some(body_expr)) = split_match_arm(ctx.cst, arm) else {
+                continue;
+            };
+            if is_wildcard_or_catchall_pat(ctx, pat) {
+                push_indent(out, indent + 1);
+                out.push_str("default: {\n");
+                if ctx.cst.kind(pat) == SyntaxKind::IDENT_PAT {
+                    if let Some(ident) = ident_pat_name(ctx.cst, pat) {
+                        push_indent(out, indent + 2);
+                        out.push_str("const ");
+                        write_js_ident(out, ident);
+                        out.push_str(" = ");
+                        out.push_str(tmp.as_str());
+                        out.push_str(";\n");
+                    }
+                }
+            } else {
+                let tag = extract_variant_tag(ctx, pat).unwrap_or("Unknown");
+                push_indent(out, indent + 1);
+                out.push_str("case \"");
+                out.push_str(tag);
+                out.push_str("\": {\n");
+                emit_variant_bindings(ctx, pat, tmp.as_str(), out, indent + 2);
+            }
+            emit_expr_into_target(
+                ctx,
+                body_expr,
+                out,
+                indent + 2,
+                target_copy(&target),
+                depth + 1,
+            )?;
+            if !matches!(target, Target::Return) {
+                push_indent(out, indent + 2);
+                out.push_str("break;\n");
+            }
+            push_indent(out, indent + 1);
+            out.push_str("}\n");
+        }
+
+        push_indent(out, indent);
+        out.push_str("}\n");
+        return Ok(());
+    }
+
+    if can_switch_lit {
+        push_indent(out, indent);
+        out.push_str("switch (");
+        out.push_str(tmp.as_str());
+        out.push_str(") {\n");
+
+        for &arm in arms.as_slice() {
+            let (Some(pat), _, Some(body_expr)) = split_match_arm(ctx.cst, arm) else {
+                continue;
+            };
+            if is_wildcard_or_catchall_pat(ctx, pat) {
+                push_indent(out, indent + 1);
+                out.push_str("default: {\n");
+                if ctx.cst.kind(pat) == SyntaxKind::IDENT_PAT {
+                    if let Some(ident) = ident_pat_name(ctx.cst, pat) {
+                        push_indent(out, indent + 2);
+                        out.push_str("const ");
+                        write_js_ident(out, ident);
+                        out.push_str(" = ");
+                        out.push_str(tmp.as_str());
+                        out.push_str(";\n");
+                    }
+                }
+            } else if ctx.cst.kind(pat) == SyntaxKind::OR_PAT {
+                let mut sub_pats = AVec::new_in(ctx.alloc);
+                for c in ctx.cst.children(pat) {
+                    if is_pat_node(ctx.cst.kind(c)) {
+                        sub_pats.push(c);
+                    }
+                }
+                let last_idx = sub_pats.len().saturating_sub(1);
+                for (i, &sp) in sub_pats.as_slice().iter().enumerate() {
+                    push_indent(out, indent + 1);
+                    out.push_str("case ");
+                    emit_literal_pat(ctx.cst, sp, out);
+                    if i == last_idx {
+                        out.push_str(": {\n");
+                    } else {
+                        out.push_str(":\n");
+                    }
+                }
+            } else {
+                push_indent(out, indent + 1);
+                out.push_str("case ");
+                emit_literal_pat(ctx.cst, pat, out);
+                out.push_str(": {\n");
+            }
+            emit_expr_into_target(
+                ctx,
+                body_expr,
+                out,
+                indent + 2,
+                target_copy(&target),
+                depth + 1,
+            )?;
+            if !matches!(target, Target::Return) {
+                push_indent(out, indent + 2);
+                out.push_str("break;\n");
+            }
+            push_indent(out, indent + 1);
+            out.push_str("}\n");
+        }
+
+        push_indent(out, indent);
+        out.push_str("}\n");
+        return Ok(());
+    }
+
+    // General pattern match chain (`if (...) { ... } else if (...) { ... } else { ... }`).
+    let mut first = true;
+    for &arm in arms.as_slice() {
+        let (Some(pat), guard, Some(body_expr)) = split_match_arm(ctx.cst, arm) else {
+            continue;
+        };
+        let is_unconditional_wildcard = guard.is_none() && is_wildcard_or_catchall_pat(ctx, pat);
+
+        let mut cond = AString::new_in(ctx.alloc);
+        let mut binds = AString::new_in(ctx.alloc);
+        emit_pattern_match_check(ctx, pat, tmp.as_str(), &mut cond, &mut binds, indent + 1)?;
+
+        if let Some(g_node) = guard {
+            if let Some(g_expr) = first_expr_child(ctx.cst, g_node) {
+                let mut g_pre = AString::new_in(ctx.alloc);
+                let mut g_buf = AString::new_in(ctx.alloc);
+                emit_expr(ctx, g_expr, &mut g_buf, &mut g_pre, indent, depth + 1)?;
+                if cond.as_str() == "true" {
+                    cond.clear();
+                    cond.push_str(g_buf.as_str());
+                } else {
+                    cond.push_str(" && (");
+                    cond.push_str(g_buf.as_str());
+                    cond.push_str(")");
+                }
+            }
+        }
+
+        push_indent(out, indent);
+        if first {
+            if is_unconditional_wildcard {
+                out.push_str("{\n");
+            } else {
+                out.push_str("if (");
+                out.push_str(cond.as_str());
+                out.push_str(") {\n");
+            }
+            first = false;
+        } else if is_unconditional_wildcard {
+            out.push_str("else {\n");
+        } else {
+            out.push_str("else if (");
+            out.push_str(cond.as_str());
+            out.push_str(") {\n");
+        }
+        out.push_str(binds.as_str());
+        emit_expr_into_target(
+            ctx,
+            body_expr,
+            out,
+            indent + 1,
+            target_copy(&target),
+            depth + 1,
+        )?;
+        push_indent(out, indent);
+        out.push_str("}\n");
+    }
+
+    Ok(())
+}
+
+fn split_match_arm(cst: &Cst<'_, '_>, arm: NodeId) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
+    let mut pat = None;
+    let mut guard = None;
+    let mut expr = None;
+    let mut saw_arrow = false;
+    for child in cst.children(arm) {
+        let kind = cst.kind(child);
+        if kind == SyntaxKind::FAT_ARROW {
+            saw_arrow = true;
+            continue;
+        }
+        if !saw_arrow {
+            if kind == SyntaxKind::MATCH_GUARD {
+                guard = Some(child);
+            } else if pat.is_none() && is_pat_node(kind) {
+                pat = Some(child);
+            }
+        } else if expr.is_none() && is_expr_node(kind) {
+            expr = Some(child);
+        }
+    }
+    (pat, guard, expr)
+}
+
+fn all_arms_switchable_tag(ctx: &FnCtx<'_, '_, '_>, arms: &[NodeId]) -> bool {
+    let mut saw_variant = false;
+    for &arm in arms {
+        let (Some(pat), guard, _) = split_match_arm(ctx.cst, arm) else {
+            return false;
+        };
+        if guard.is_some() {
+            return false;
+        }
+        if is_wildcard_or_catchall_pat(ctx, pat) {
+            continue;
+        }
+        if extract_variant_tag(ctx, pat).is_some() {
+            saw_variant = true;
+            continue;
+        }
+        return false;
+    }
+    saw_variant
+}
+
+fn all_arms_switchable_literal(ctx: &FnCtx<'_, '_, '_>, arms: &[NodeId]) -> bool {
+    let mut saw_lit = false;
+    for &arm in arms {
+        let (Some(pat), guard, _) = split_match_arm(ctx.cst, arm) else {
+            return false;
+        };
+        if guard.is_some() {
+            return false;
+        }
+        if is_wildcard_or_catchall_pat(ctx, pat) {
+            continue;
+        }
+        if is_literal_pat_or_or_lit(ctx.cst, pat) {
+            saw_lit = true;
+            continue;
+        }
+        return false;
+    }
+    saw_lit
+}
+
+fn is_literal_pat_or_or_lit(cst: &Cst<'_, '_>, pat: NodeId) -> bool {
+    match cst.kind(pat) {
+        SyntaxKind::LITERAL_PAT => true,
+        SyntaxKind::OR_PAT => {
+            let mut any = false;
+            for c in cst.children(pat) {
+                if is_pat_node(cst.kind(c)) {
+                    any = true;
+                    if cst.kind(c) != SyntaxKind::LITERAL_PAT {
+                        return false;
+                    }
+                }
+            }
+            any
+        }
+        _ => false,
+    }
+}
+
+fn is_wildcard_or_catchall_pat(ctx: &FnCtx<'_, '_, '_>, pat: NodeId) -> bool {
+    match ctx.cst.kind(pat) {
+        SyntaxKind::WILDCARD_PAT => true,
+        SyntaxKind::IDENT_PAT => {
+            if let Some(name) = ident_pat_name(ctx.cst, pat) {
+                // `None` or a unit enum variant is NOT a catchall binding!
+                if name == "None" || ctx.module.find_variant(None, name).is_some() {
+                    return false;
+                }
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn extract_variant_tag<'src>(ctx: &FnCtx<'_, 'src, '_>, pat: NodeId) -> Option<&'src str> {
+    match ctx.cst.kind(pat) {
+        SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT => {
+            let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
+            let seg = last_path_segment(ctx.cst, path)?;
+            Some(seg_ident_name(ctx.cst, seg))
+        }
+        SyntaxKind::PATH_PAT => {
+            let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
+            let seg = last_path_segment(ctx.cst, path)?;
+            let name = seg_ident_name(ctx.cst, seg);
+            if name == "None"
+                || ctx.module.find_variant(None, name).is_some()
+                || ctx.cst.trimmed_text(path).contains("::")
+            {
+                return Some(name);
+            }
+            None
+        }
+        SyntaxKind::IDENT_PAT => {
+            let name = ident_pat_name(ctx.cst, pat)?;
+            if name == "None" || ctx.module.find_variant(None, name).is_some() {
+                return Some(name);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn emit_variant_bindings<'src, 'alloc>(
+    ctx: &FnCtx<'_, 'src, 'alloc>,
+    pat: NodeId,
+    scrut: &str,
+    out: &mut AString<'alloc>,
+    indent: usize,
+) {
+    match ctx.cst.kind(pat) {
+        SyntaxKind::TUPLE_STRUCT_PAT => {
+            let tag = extract_variant_tag(ctx, pat).unwrap_or("");
+            let mut sub_pats = AVec::new_in(ctx.alloc);
+            for child in ctx.cst.children(pat) {
+                let k = ctx.cst.kind(child);
+                if k != SyntaxKind::PATH && is_pat_node(k) {
+                    sub_pats.push(child);
+                }
+            }
+            if sub_pats.len() == 1 {
+                let p = sub_pats[0];
+                if ctx.cst.kind(p) != SyntaxKind::WILDCARD_PAT {
+                    push_indent(out, indent);
+                    out.push_str("const ");
+                    emit_binding_pattern(ctx.cst, p, out);
+                    out.push_str(" = ");
+                    out.push_str(scrut);
+                    if tag == "Err" {
+                        out.push_str(".error;\n");
+                    } else {
+                        out.push_str(".value;\n");
+                    }
+                }
+            } else {
+                for (i, &p) in sub_pats.as_slice().iter().enumerate() {
+                    if ctx.cst.kind(p) == SyntaxKind::WILDCARD_PAT {
+                        continue;
+                    }
+                    push_indent(out, indent);
+                    out.push_str("const ");
+                    emit_binding_pattern(ctx.cst, p, out);
+                    out.push_str(" = ");
+                    out.push_str(scrut);
+                    out.push_str("._");
+                    let _ = Writes::int(out, i);
+                    out.push_str(";\n");
+                }
+            }
+        }
+        SyntaxKind::RECORD_PAT => {
+            if let Some(flist) = ctx.cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
+                let mut fields = AVec::new_in(ctx.alloc);
+                for f in ctx.cst.children(flist) {
+                    if ctx.cst.kind(f) == SyntaxKind::RECORD_PAT_FIELD {
+                        fields.push(f);
+                    }
+                }
+                if !fields.is_empty() {
+                    push_indent(out, indent);
+                    out.push_str("const { ");
+                    let mut first = true;
+                    for &f in fields.as_slice() {
+                        if !first {
+                            out.push_str(", ");
+                        }
+                        first = false;
+                        if let Some(nr) = ctx.cst.child_of_kind(f, SyntaxKind::NAME_REF) {
+                            write_js_ident(out, ctx.cst.trimmed_text(nr));
+                            if let Some(sub) = first_pat_child(ctx.cst, f) {
+                                out.push_str(": ");
+                                emit_binding_pattern(ctx.cst, sub, out);
+                            }
+                        } else if let Some(sub) = first_pat_child(ctx.cst, f) {
+                            emit_binding_pattern(ctx.cst, sub, out);
+                        }
+                    }
+                    out.push_str(" } = ");
+                    out.push_str(scrut);
+                    out.push_str(";\n");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_pattern_match_check<'src, 'alloc>(
+    ctx: &FnCtx<'_, 'src, 'alloc>,
+    pat: NodeId,
+    scrut: &str,
+    cond_out: &mut AString<'alloc>,
+    binds_out: &mut AString<'alloc>,
+    indent: usize,
+) -> Result<(), JsEmitError> {
+    match ctx.cst.kind(pat) {
+        SyntaxKind::WILDCARD_PAT => {
+            cond_out.push_str("true");
+        }
+        SyntaxKind::IDENT_PAT => {
+            if let Some(tag) = extract_variant_tag(ctx, pat) {
+                cond_out.push_str(scrut);
+                cond_out.push_str(".tag === \"");
+                cond_out.push_str(tag);
+                cond_out.push_str("\"");
+            } else {
+                cond_out.push_str("true");
+                if let Some(name) = ident_pat_name(ctx.cst, pat) {
+                    push_indent(binds_out, indent);
+                    binds_out.push_str("const ");
+                    write_js_ident(binds_out, name);
+                    binds_out.push_str(" = ");
+                    binds_out.push_str(scrut);
+                    binds_out.push_str(";\n");
+                }
+            }
+        }
+        SyntaxKind::LITERAL_PAT => {
+            cond_out.push_str(scrut);
+            cond_out.push_str(" === ");
+            emit_literal_pat(ctx.cst, pat, cond_out);
+        }
+        SyntaxKind::OR_PAT => {
+            let mut first = true;
+            for c in ctx.cst.children(pat) {
+                if is_pat_node(ctx.cst.kind(c)) {
+                    if !first {
+                        cond_out.push_str(" || ");
+                    }
+                    first = false;
+                    let mut sub_cond = AString::new_in(ctx.alloc);
+                    let mut sub_binds = AString::new_in(ctx.alloc);
+                    emit_pattern_match_check(
+                        ctx,
+                        c,
+                        scrut,
+                        &mut sub_cond,
+                        &mut sub_binds,
+                        indent,
+                    )?;
+                    cond_out.push_str("(");
+                    cond_out.push_str(sub_cond.as_str());
+                    cond_out.push_str(")");
+                }
+            }
+        }
+        SyntaxKind::TUPLE_PAT => {
+            let mut idx = 0usize;
+            let mut wrote = false;
+            for c in ctx.cst.children(pat) {
+                if !is_pat_node(ctx.cst.kind(c)) {
+                    continue;
+                }
+                let mut elem_scrut = AString::new_in(ctx.alloc);
+                elem_scrut.push_str(scrut);
+                elem_scrut.push_str("[");
+                let _ = Writes::int(&mut elem_scrut, idx);
+                elem_scrut.push_str("]");
+                let mut sub_cond = AString::new_in(ctx.alloc);
+                emit_pattern_match_check(
+                    ctx,
+                    c,
+                    elem_scrut.as_str(),
+                    &mut sub_cond,
+                    binds_out,
+                    indent,
+                )?;
+                if sub_cond.as_str() != "true" {
+                    if wrote {
+                        cond_out.push_str(" && ");
+                    }
+                    wrote = true;
+                    cond_out.push_str(sub_cond.as_str());
+                }
+                idx += 1;
+            }
+            if !wrote {
+                cond_out.push_str("true");
+            }
+        }
+        SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT | SyntaxKind::PATH_PAT => {
+            if let Some(tag) = extract_variant_tag(ctx, pat) {
+                cond_out.push_str(scrut);
+                cond_out.push_str(".tag === \"");
+                cond_out.push_str(tag);
+                cond_out.push_str("\"");
+                emit_variant_bindings(ctx, pat, scrut, binds_out, indent);
+            } else {
+                cond_out.push_str("true");
+            }
+        }
+        _ => {
+            cond_out.push_str("true");
+        }
+    }
+    Ok(())
+}
+
+fn emit_for_stmt<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    for_node: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut pat = None;
+    let mut iter_expr = None;
+    let mut body = None;
+    let mut saw_in = false;
+
+    for child in ctx.cst.children(for_node) {
+        let kind = ctx.cst.kind(child);
+        if kind == SyntaxKind::IN_KW {
+            saw_in = true;
+            continue;
+        }
+        if !saw_in && pat.is_none() && is_pat_node(kind) {
+            pat = Some(child);
+        } else if saw_in && iter_expr.is_none() && is_expr_node(kind) {
+            iter_expr = Some(child);
+        } else if kind == SyntaxKind::BLOCK_EXPR {
+            body = Some(child);
+        }
+    }
+
+    let (Some(pat_node), Some(iter_node)) = (pat, iter_expr) else {
+        return Ok(());
+    };
+
+    // Fast native `for (let i = start; i < end; i++)` for range expressions `start..end` / `start..=end`.
+    if ctx.cst.kind(iter_node) == SyntaxKind::RANGE_EXPR
+        && ctx.cst.kind(pat_node) == SyntaxKind::IDENT_PAT
+    {
+        let mut start_e = None;
+        let mut end_e = None;
+        let mut inclusive = false;
+        let mut saw_dots = false;
+        for c in ctx.cst.children(iter_node) {
+            let k = ctx.cst.kind(c);
+            if k == SyntaxKind::DOT2 {
+                saw_dots = true;
+                continue;
+            }
+            if k == SyntaxKind::DOT2EQ {
+                saw_dots = true;
+                inclusive = true;
+                continue;
+            }
+            if !saw_dots && is_expr_node(k) {
+                start_e = Some(c);
+            } else if saw_dots && is_expr_node(k) {
+                end_e = Some(c);
+            }
+        }
+        if let (Some(se), Some(ee), Some(var_name)) =
+            (start_e, end_e, ident_pat_name(ctx.cst, pat_node))
+        {
+            let mut prelude = AString::new_in(ctx.alloc);
+            let mut s_buf = AString::new_in(ctx.alloc);
+            let mut e_buf = AString::new_in(ctx.alloc);
+            emit_expr(ctx, se, &mut s_buf, &mut prelude, indent, depth + 1)?;
+            emit_expr(ctx, ee, &mut e_buf, &mut prelude, indent, depth + 1)?;
+            out.push_str(prelude.as_str());
+
+            push_indent(out, indent);
+            out.push_str("for (let ");
+            write_js_ident(out, var_name);
+            out.push_str(" = ");
+            out.push_str(s_buf.as_str());
+            out.push_str("; ");
+            write_js_ident(out, var_name);
+            out.push_str(if inclusive { " <= " } else { " < " });
+            out.push_str(e_buf.as_str());
+            out.push_str("; ");
+            write_js_ident(out, var_name);
+            out.push_str("++) {\n");
+            if let Some(blk) = body {
+                emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+            }
+            push_indent(out, indent);
+            out.push_str("}\n");
+            return Ok(());
+        }
+    }
+
+    let mut prelude = AString::new_in(ctx.alloc);
+    let mut iter_buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, iter_node, &mut iter_buf, &mut prelude, indent, depth + 1)?;
+    out.push_str(prelude.as_str());
+
+    push_indent(out, indent);
+    out.push_str("for (const ");
+    emit_binding_pattern(ctx.cst, pat_node, out);
+    out.push_str(" of ");
+    out.push_str(iter_buf.as_str());
+    out.push_str(") {\n");
+    if let Some(blk) = body {
+        emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+    }
+    push_indent(out, indent);
+    out.push_str("}\n");
+    Ok(())
+}
+
+fn emit_while_stmt<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    while_node: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut cond = None;
+    let mut body = None;
+    for child in ctx.cst.children(while_node) {
+        let kind = ctx.cst.kind(child);
+        if kind == SyntaxKind::WHILE_KW {
+            continue;
+        }
+        if cond.is_none() && is_expr_node(kind) {
+            cond = Some(child);
+        } else if kind == SyntaxKind::BLOCK_EXPR {
+            body = Some(child);
+        }
+    }
+    let Some(cond_expr) = cond else {
+        return Ok(());
+    };
+    let mut prelude = AString::new_in(ctx.alloc);
+    let mut cond_buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, cond_expr, &mut cond_buf, &mut prelude, indent, depth + 1)?;
+    out.push_str(prelude.as_str());
+
+    push_indent(out, indent);
+    out.push_str("while (");
+    out.push_str(cond_buf.as_str());
+    out.push_str(") {\n");
+    if let Some(blk) = body {
+        emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+    }
+    push_indent(out, indent);
+    out.push_str("}\n");
+    Ok(())
+}
+
+fn emit_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    if depth > ctx.limits.max_depth {
+        return Err(JsEmitError::DepthExceeded {
+            depth,
+            limit: ctx.limits.max_depth,
+        });
+    }
+
+    match ctx.cst.kind(expr) {
+        SyntaxKind::LITERAL => {
+            emit_literal(ctx.cst, expr, out);
+        }
+        SyntaxKind::PATH_EXPR => {
+            emit_path_expr(ctx, expr, out);
+        }
+        SyntaxKind::PAREN_EXPR => {
+            out.push_str("(");
+            if let Some(inner) = first_expr_child(ctx.cst, expr) {
+                emit_expr(ctx, inner, out, prelude, indent, depth + 1)?;
+            }
+            out.push_str(")");
+        }
+        SyntaxKind::TUPLE_EXPR => {
+            let mut elems = AVec::new_in(ctx.alloc);
+            for child in ctx.cst.children(expr) {
+                if is_expr_node(ctx.cst.kind(child)) {
+                    elems.push(child);
+                }
+            }
+            if elems.is_empty() {
+                out.push_str("undefined");
+            } else {
+                out.push_str("[");
+                for (i, &e) in elems.as_slice().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    emit_expr(ctx, e, out, prelude, indent, depth + 1)?;
+                }
+                out.push_str("]");
+            }
+        }
+        SyntaxKind::ARRAY_EXPR => {
+            emit_array_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+        }
+        SyntaxKind::RECORD_EXPR => {
+            emit_record_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+        }
+        SyntaxKind::DO_EXPR | SyntaxKind::AWAIT_EXPR => {
+            if let Some(inner) = first_expr_child(ctx.cst, expr) {
+                let wrap_opt = is_nullable_edge_async_call(ctx, inner);
+                if wrap_opt {
+                    ctx.helpers.opt = true;
+                    out.push_str("__opt(");
+                }
+                out.push_str("await ");
+                emit_expr_raw_edge_call(ctx, inner, out, prelude, indent, depth + 1)?;
+                if wrap_opt {
+                    out.push_str(")");
+                }
+            }
+        }
+        SyntaxKind::TRY_EXPR => {
+            if let Some(inner) = first_expr_child(ctx.cst, expr) {
+                let mut inner_buf = AString::new_in(ctx.alloc);
+                emit_expr(ctx, inner, &mut inner_buf, prelude, indent, depth + 1)?;
+                let tmp = ctx.next_temp("__try_");
+                push_indent(prelude, indent);
+                prelude.push_str("const ");
+                prelude.push_str(tmp.as_str());
+                prelude.push_str(" = ");
+                prelude.push_str(inner_buf.as_str());
+                prelude.push_str(";\n");
+
+                push_indent(prelude, indent);
+                match ctx.ret_wrapper {
+                    ReturnWrapper::Option => {
+                        prelude.push_str("if (");
+                        prelude.push_str(tmp.as_str());
+                        prelude.push_str(".tag === \"None\") return ");
+                        prelude.push_str(tmp.as_str());
+                        prelude.push_str(";\n");
+                    }
+                    ReturnWrapper::Result | ReturnWrapper::Plain => {
+                        prelude.push_str("if (");
+                        prelude.push_str(tmp.as_str());
+                        prelude.push_str(".tag === \"Err\") return ");
+                        prelude.push_str(tmp.as_str());
+                        prelude.push_str(";\n");
+                    }
+                }
+                out.push_str(tmp.as_str());
+                out.push_str(".value");
+            }
+        }
+        SyntaxKind::CALL_EXPR => {
+            emit_call_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+        }
+        SyntaxKind::METHOD_CALL_EXPR => {
+            emit_method_call_expr(ctx, expr, out, prelude, indent, depth + 1, false)?;
+        }
+        SyntaxKind::FIELD_EXPR => {
+            let mut base = None;
+            let mut field_tok = None;
+            for c in ctx.cst.children(expr) {
+                let k = ctx.cst.kind(c);
+                if base.is_none() && is_expr_node(k) {
+                    base = Some(c);
+                } else if matches!(k, SyntaxKind::NAME_REF | SyntaxKind::INT_NUMBER) {
+                    field_tok = Some(c);
+                }
+            }
+            if let Some(b) = base {
+                emit_expr(ctx, b, out, prelude, indent, depth + 1)?;
+            }
+            if let Some(f) = field_tok {
+                let ft = ctx.cst.trimmed_text(f);
+                if ctx.cst.kind(f) == SyntaxKind::INT_NUMBER
+                    || ft.bytes().all(|b| b.is_ascii_digit())
+                {
+                    out.push_str("[");
+                    out.push_str(ft);
+                    out.push_str("]");
+                } else {
+                    out.push_str(".");
+                    write_js_ident(out, ft);
+                }
+            }
+        }
+        SyntaxKind::INDEX_EXPR => {
+            let mut exprs = AVec::new_in(ctx.alloc);
+            for c in ctx.cst.children(expr) {
+                if is_expr_node(ctx.cst.kind(c)) {
+                    exprs.push(c);
+                }
+            }
+            if exprs.len() >= 2 {
+                emit_expr(ctx, exprs[0], out, prelude, indent, depth + 1)?;
+                out.push_str("[");
+                emit_expr(ctx, exprs[1], out, prelude, indent, depth + 1)?;
+                out.push_str("]");
+            }
+        }
+        SyntaxKind::BIN_EXPR => {
+            emit_bin_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+        }
+        SyntaxKind::PREFIX_EXPR => {
+            let mut op = None;
+            let mut inner = None;
+            for c in ctx.cst.children(expr) {
+                let k = ctx.cst.kind(c);
+                if is_expr_node(k) {
+                    inner = Some(c);
+                } else if matches!(k, SyntaxKind::BANG | SyntaxKind::MINUS | SyntaxKind::STAR) {
+                    op = Some(k);
+                }
+            }
+            if let Some(i) = inner {
+                match op {
+                    Some(SyntaxKind::BANG) => {
+                        out.push_str("!");
+                        emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
+                    }
+                    Some(SyntaxKind::MINUS) => {
+                        out.push_str("-");
+                        emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
+                    }
+                    _ => {
+                        // Safe deref `*x` is transparent in JS.
+                        emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
+                    }
+                }
+            }
+        }
+        SyntaxKind::REF_EXPR => {
+            // `&x` / `&mut x` / `&uniq x` are transparent pass-through in JS.
+            if let Some(inner) = first_expr_child(ctx.cst, expr) {
+                emit_expr(ctx, inner, out, prelude, indent, depth + 1)?;
+            }
+        }
+        SyntaxKind::CAST_EXPR => {
+            // Safe numeric cast (raw pointer casts were already rejected by `safety.rs`).
+            if let Some(inner) = first_expr_child(ctx.cst, expr) {
+                emit_expr(ctx, inner, out, prelude, indent, depth + 1)?;
+            }
+        }
+        SyntaxKind::CLOSURE_EXPR => {
+            emit_closure_expr(ctx, expr, out, indent, depth + 1)?;
+        }
+        SyntaxKind::MACRO_EXPR => {
+            emit_macro_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+        }
+        SyntaxKind::IF_EXPR => {
+            // Expression-position `if`: use crisp ternary if simple, else hoist into prelude!
+            if try_emit_simple_ternary_if(ctx, expr, out, prelude, indent, depth + 1)? {
+                return Ok(());
+            }
+            let tmp = ctx.next_temp("__if_");
+            push_indent(prelude, indent);
+            prelude.push_str("let ");
+            prelude.push_str(tmp.as_str());
+            prelude.push_str(";\n");
+            emit_if_stmt(
+                ctx,
+                expr,
+                prelude,
+                indent,
+                Target::Assign(tmp.as_str()),
+                depth + 1,
+            )?;
+            out.push_str(tmp.as_str());
+        }
+        SyntaxKind::MATCH_EXPR => {
+            // Expression-position `match`: hoist temp into prelude (supports `await` & `return`!).
+            let tmp = ctx.next_temp("__match_val_");
+            push_indent(prelude, indent);
+            prelude.push_str("let ");
+            prelude.push_str(tmp.as_str());
+            prelude.push_str(";\n");
+            emit_match_stmt(
+                ctx,
+                expr,
+                prelude,
+                indent,
+                Target::Assign(tmp.as_str()),
+                depth + 1,
+            )?;
+            out.push_str(tmp.as_str());
+        }
+        SyntaxKind::BLOCK_EXPR => {
+            // Single-expression block `{ expr }` unwraps cleanly; multi-statement block hoists.
+            if let Some(single) = block_single_tail_expr(ctx.cst, expr) {
+                emit_expr(ctx, single, out, prelude, indent, depth + 1)?;
+            } else {
+                let tmp = ctx.next_temp("__blk_");
+                push_indent(prelude, indent);
+                prelude.push_str("let ");
+                prelude.push_str(tmp.as_str());
+                prelude.push_str(";\n");
+                push_indent(prelude, indent);
+                prelude.push_str("{\n");
+                emit_block_contents(
+                    ctx,
+                    expr,
+                    prelude,
+                    indent + 1,
+                    Target::Assign(tmp.as_str()),
+                    depth + 1,
+                )?;
+                push_indent(prelude, indent);
+                prelude.push_str("}\n");
+                out.push_str(tmp.as_str());
+            }
+        }
+        other => {
+            return Err(JsEmitError::UnsupportedSyntax {
+                kind: other,
+                byte_offset: ctx.cst.start_byte(expr),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn try_emit_simple_ternary_if<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    if_node: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<bool, JsEmitError> {
+    if if_is_let(ctx.cst, if_node) {
+        return Ok(false);
+    }
+    let mut cond = None;
+    let mut then_blk = None;
+    let mut else_node = None;
+    let mut saw_else = false;
+    for child in ctx.cst.children(if_node) {
+        let kind = ctx.cst.kind(child);
+        if kind == SyntaxKind::IF_KW {
+            continue;
+        }
+        if kind == SyntaxKind::ELSE_KW {
+            saw_else = true;
+            continue;
+        }
+        if !saw_else {
+            if cond.is_none() && is_expr_node(kind) {
+                cond = Some(child);
+            } else if then_blk.is_none() && kind == SyntaxKind::BLOCK_EXPR {
+                then_blk = Some(child);
+            }
+        } else if else_node.is_none() {
+            else_node = Some(child);
+        }
+    }
+    let (Some(c), Some(tb), Some(eb)) = (cond, then_blk, else_node) else {
+        return Ok(false);
+    };
+    if ctx.cst.kind(eb) != SyntaxKind::BLOCK_EXPR {
+        return Ok(false);
+    }
+    let (Some(t_expr), Some(e_expr)) = (
+        block_single_tail_expr(ctx.cst, tb),
+        block_single_tail_expr(ctx.cst, eb),
+    ) else {
+        return Ok(false);
+    };
+    // Avoid ternary if either branch has nested control flow or `?`.
+    if matches!(
+        ctx.cst.kind(t_expr),
+        SyntaxKind::IF_EXPR | SyntaxKind::MATCH_EXPR | SyntaxKind::TRY_EXPR
+    ) || matches!(
+        ctx.cst.kind(e_expr),
+        SyntaxKind::IF_EXPR | SyntaxKind::MATCH_EXPR | SyntaxKind::TRY_EXPR
+    ) {
+        return Ok(false);
+    }
+
+    let mut c_buf = AString::new_in(ctx.alloc);
+    let mut t_buf = AString::new_in(ctx.alloc);
+    let mut e_buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, c, &mut c_buf, prelude, indent, depth + 1)?;
+    emit_expr(ctx, t_expr, &mut t_buf, prelude, indent, depth + 1)?;
+    emit_expr(ctx, e_expr, &mut e_buf, prelude, indent, depth + 1)?;
+
+    out.push_str("(");
+    out.push_str(c_buf.as_str());
+    out.push_str(" ? ");
+    out.push_str(t_buf.as_str());
+    out.push_str(" : ");
+    out.push_str(e_buf.as_str());
+    out.push_str(")");
+    Ok(true)
+}
+
+fn block_single_tail_expr(cst: &Cst<'_, '_>, block: NodeId) -> Option<NodeId> {
+    let stmt_list = cst.child_of_kind(block, SyntaxKind::STMT_LIST)?;
+    let mut found = None;
+    for child in cst.children(stmt_list) {
+        let k = cst.kind(child);
+        if matches!(k, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        if is_expr_node(k) {
+            found = Some(child);
+        } else {
+            return None;
+        }
+    }
+    found
+}
+
+fn emit_array_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut is_repeat = false;
+    let mut elems = AVec::new_in(ctx.alloc);
+    for c in ctx.cst.children(expr) {
+        let k = ctx.cst.kind(c);
+        if k == SyntaxKind::SEMICOLON {
+            is_repeat = true;
+        } else if is_expr_node(k) {
+            elems.push(c);
+        }
+    }
+    if is_repeat && elems.len() == 2 {
+        let mut val_buf = AString::new_in(ctx.alloc);
+        let mut len_buf = AString::new_in(ctx.alloc);
+        emit_expr(ctx, elems[0], &mut val_buf, prelude, indent, depth + 1)?;
+        emit_expr(ctx, elems[1], &mut len_buf, prelude, indent, depth + 1)?;
+        out.push_str("Array.from({ length: ");
+        out.push_str(len_buf.as_str());
+        out.push_str(" }, () => ");
+        out.push_str(val_buf.as_str());
+        out.push_str(")");
+        return Ok(());
+    }
+    out.push_str("[");
+    for (i, &e) in elems.as_slice().iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        emit_expr(ctx, e, out, prelude, indent, depth + 1)?;
+    }
+    out.push_str("]");
+    Ok(())
+}
+
+fn emit_record_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    // Check if this is an enum record variant constructor (e.g., `Route::Resolve { name }`).
+    let mut variant_tag: Option<&'src str> = None;
+    if let Some(path) = ctx.cst.child_of_kind(expr, SyntaxKind::PATH) {
+        let path_text = ctx.cst.trimmed_text(path);
+        if let Some(seg) = last_path_segment(ctx.cst, path) {
+            let last = seg_ident_name(ctx.cst, seg);
+            let enum_hint = path_text.split("::").next();
+            if path_text.contains("::") {
+                if let Some(eh) = enum_hint {
+                    if ctx.module.find_variant(Some(eh.trim()), last).is_some()
+                        || ctx.module.is_enum_name(eh.trim())
+                    {
+                        variant_tag = Some(last);
+                    }
+                }
+            } else if ctx.module.find_variant(None, last).is_some() {
+                variant_tag = Some(last);
+            }
+        }
+    }
+
+    out.push_str("{ ");
+    let mut first = true;
+    if let Some(tag) = variant_tag {
+        out.push_str("tag: \"");
+        out.push_str(tag);
+        out.push_str("\"");
+        first = false;
+    }
+
+    if let Some(flist) = ctx.cst.child_of_kind(expr, SyntaxKind::RECORD_EXPR_FIELD_LIST) {
+        let mut saw_spread = false;
+        for child in ctx.cst.children(flist) {
+            let k = ctx.cst.kind(child);
+            if k == SyntaxKind::DOT2 {
+                saw_spread = true;
+                continue;
+            }
+            if saw_spread && is_expr_node(k) {
+                saw_spread = false;
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push_str("...");
+                emit_expr(ctx, child, out, prelude, indent, depth + 1)?;
+                continue;
+            }
+            if k != SyntaxKind::RECORD_EXPR_FIELD {
+                continue;
+            }
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+
+            let name_ref = ctx.cst.child_of_kind(child, SyntaxKind::NAME_REF);
+            let val_expr = first_expr_child(ctx.cst, child);
+
+            match (name_ref, val_expr) {
+                (Some(nr), Some(ve)) => {
+                    let fname = ctx.cst.trimmed_text(nr);
+                    let mut vbuf = AString::new_in(ctx.alloc);
+                    emit_expr(ctx, ve, &mut vbuf, prelude, indent, depth + 1)?;
+                    let mut escaped_fname = AString::new_in(ctx.alloc);
+                    write_js_ident(&mut escaped_fname, fname);
+                    if escaped_fname.as_str() == vbuf.as_str() {
+                        out.push_str(escaped_fname.as_str());
+                    } else {
+                        out.push_str(escaped_fname.as_str());
+                        out.push_str(": ");
+                        out.push_str(vbuf.as_str());
+                    }
+                }
+                (None, Some(ve)) => {
+                    // Shorthand field `{ ok, count }` -> `{ ok, count }`.
+                    emit_expr(ctx, ve, out, prelude, indent, depth + 1)?;
+                }
+                (Some(nr), None) => {
+                    write_js_ident(out, ctx.cst.trimmed_text(nr));
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    if first {
+        // Empty `{}`: strip trailing space cleanly.
+        out.pop();
+        out.push_str("}");
+    } else {
+        out.push_str(" }");
+    }
+    Ok(())
+}
+
+fn emit_path_expr<'src, 'alloc>(
+    ctx: &FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+) {
+    let text = ctx.cst.trimmed_text(expr);
+    if text == "None" || text == "Option::None" {
+        out.push_str("{ tag: \"None\" }");
+        return;
+    }
+    if let Some(path) = ctx.cst.child_of_kind(expr, SyntaxKind::PATH) {
+        if let Some(seg) = last_path_segment(ctx.cst, path) {
+            let last = seg_ident_name(ctx.cst, seg);
+            if text.contains("::") {
+                let head = text.split("::").next().unwrap_or("").trim();
+                if ctx.module.find_variant(Some(head), last).is_some()
+                    || ctx.module.is_enum_name(head)
+                {
+                    out.push_str("{ tag: \"");
+                    out.push_str(last);
+                    out.push_str("\" }");
+                    return;
+                }
+            } else if let Some(v) = ctx.module.find_variant(None, last) {
+                if v.payload == VariantPayload::Unit {
+                    out.push_str("{ tag: \"");
+                    out.push_str(last);
+                    out.push_str("\" }");
+                    return;
+                }
+            }
+            write_js_ident(out, last);
+            return;
+        }
+    }
+    write_js_ident(out, text);
+}
+
+fn emit_call_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut callee = None;
+    let mut arg_list = None;
+    for c in ctx.cst.children(expr) {
+        let k = ctx.cst.kind(c);
+        if k == SyntaxKind::ARG_LIST {
+            arg_list = Some(c);
+        } else if callee.is_none() && is_expr_node(k) {
+            callee = Some(c);
+        }
+    }
+    let Some(callee_node) = callee else {
+        return Ok(());
+    };
+
+    let mut args = AVec::new_in(ctx.alloc);
+    if let Some(al) = arg_list {
+        for c in ctx.cst.children(al) {
+            if is_expr_node(ctx.cst.kind(c)) {
+                args.push(c);
+            }
+        }
+    }
+
+    let mut lowered_args = AVec::new_in(ctx.alloc);
+    for &a in args.as_slice() {
+        let mut abuf = AString::new_in(ctx.alloc);
+        emit_expr(ctx, a, &mut abuf, prelude, indent, depth + 1)?;
+        lowered_args.push(abuf);
+    }
+
+    if ctx.cst.kind(callee_node) == SyntaxKind::PATH_EXPR {
+        let path_text = ctx.cst.trimmed_text(callee_node);
+
+        // Built-in Option/Result constructors.
+        match path_text {
+            "Some" | "Option::Some" => {
+                out.push_str("{ tag: \"Some\", value: ");
+                out.push_str(arg_or(&lowered_args, 0, "undefined"));
+                out.push_str(" }");
+                return Ok(());
+            }
+            "Ok" | "Result::Ok" => {
+                out.push_str("{ tag: \"Ok\", value: ");
+                out.push_str(arg_or(&lowered_args, 0, "undefined"));
+                out.push_str(" }");
+                return Ok(());
+            }
+            "Err" | "Result::Err" => {
+                out.push_str("{ tag: \"Err\", error: ");
+                out.push_str(arg_or(&lowered_args, 0, "undefined"));
+                out.push_str(" }");
+                return Ok(());
+            }
+            // Cloudflare Edge Web Standards `Response::*` constructors.
+            "Response::ok" => {
+                out.push_str("new Response(");
+                out.push_str(arg_or(&lowered_args, 0, "\"\""));
+                out.push_str(", { status: 200 })");
+                return Ok(());
+            }
+            "Response::text" => {
+                out.push_str("new Response(");
+                out.push_str(arg_or(&lowered_args, 0, "\"\""));
+                out.push_str(", { status: 200, headers: { \"content-type\": \"text/plain; charset=utf-8\" } })");
+                return Ok(());
+            }
+            "Response::json" => {
+                out.push_str("Response.json(");
+                out.push_str(arg_or(&lowered_args, 0, "null"));
+                out.push_str(")");
+                return Ok(());
+            }
+            "Response::json_status" => {
+                out.push_str("Response.json(");
+                out.push_str(arg_or(&lowered_args, 1, "null"));
+                out.push_str(", { status: ");
+                out.push_str(arg_or(&lowered_args, 0, "200"));
+                out.push_str(" })");
+                return Ok(());
+            }
+            "Response::bytes" => {
+                out.push_str("new Response(");
+                out.push_str(arg_or(&lowered_args, 0, "new Uint8Array()"));
+                out.push_str(", { status: 200, headers: { \"content-type\": \"application/octet-stream\" } })");
+                return Ok(());
+            }
+            "Response::status" => {
+                if lowered_args.len() >= 2 {
+                    out.push_str("new Response(");
+                    out.push_str(lowered_args[1].as_str());
+                    out.push_str(", { status: ");
+                    out.push_str(lowered_args[0].as_str());
+                    out.push_str(" })");
+                } else {
+                    out.push_str("new Response(null, { status: ");
+                    out.push_str(arg_or(&lowered_args, 0, "200"));
+                    out.push_str(" })");
+                }
+                return Ok(());
+            }
+            "Response::not_found" => {
+                out.push_str("new Response(\"Not Found\", { status: 404 })");
+                return Ok(());
+            }
+            "Response::unauthorized" => {
+                out.push_str("new Response(\"Unauthorized\", { status: 401 })");
+                return Ok(());
+            }
+            "Response::bad_request" => {
+                out.push_str("new Response(");
+                out.push_str(arg_or(&lowered_args, 0, "\"Bad Request\""));
+                out.push_str(", { status: 400 })");
+                return Ok(());
+            }
+            "Response::method_not_allowed" => {
+                out.push_str("new Response(\"Method Not Allowed\", { status: 405 })");
+                return Ok(());
+            }
+            "Headers::new" => {
+                out.push_str("new Headers()");
+                return Ok(());
+            }
+            "URL::new" | "URL::parse" => {
+                out.push_str("new URL(");
+                out.push_str(arg_or(&lowered_args, 0, "\"\""));
+                out.push_str(")");
+                return Ok(());
+            }
+            "Crypto::sha256" => {
+                ctx.helpers.sha256_hex = true;
+                out.push_str("__sha256Hex(");
+                out.push_str(arg_or(&lowered_args, 0, "new Uint8Array()"));
+                out.push_str(")");
+                return Ok(());
+            }
+            "Crypto::sha256_bytes" => {
+                ctx.helpers.sha256_bytes = true;
+                out.push_str("__sha256Bytes(");
+                out.push_str(arg_or(&lowered_args, 0, "new Uint8Array()"));
+                out.push_str(")");
+                return Ok(());
+            }
+            "Crypto::constant_time_eq" => {
+                ctx.helpers.const_time_eq = true;
+                out.push_str("__constTimeEq(");
+                out.push_str(arg_or(&lowered_args, 0, "\"\""));
+                out.push_str(", ");
+                out.push_str(arg_or(&lowered_args, 1, "\"\""));
+                out.push_str(")");
+                return Ok(());
+            }
+            "Vec::new" => {
+                out.push_str("[]");
+                return Ok(());
+            }
+            "String::from" => {
+                out.push_str("String(");
+                out.push_str(arg_or(&lowered_args, 0, "\"\""));
+                out.push_str(")");
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // User enum tuple variant constructor (e.g., `MyEnum::Msg(x)` or `MyEnum::Pair(a, b)`).
+        if let Some(path) = ctx.cst.child_of_kind(callee_node, SyntaxKind::PATH) {
+            if let Some(seg) = last_path_segment(ctx.cst, path) {
+                let last = seg_ident_name(ctx.cst, seg);
+                let enum_hint = if path_text.contains("::") {
+                    path_text.split("::").next().map(|s| s.trim())
+                } else {
+                    None
+                };
+                if let Some(vinfo) = ctx.module.find_variant(enum_hint, last) {
+                    out.push_str("{ tag: \"");
+                    out.push_str(vinfo.variant_name);
+                    out.push_str("\"");
+                    if lowered_args.len() == 1 {
+                        out.push_str(", value: ");
+                        out.push_str(lowered_args[0].as_str());
+                    } else {
+                        for (i, a) in lowered_args.as_slice().iter().enumerate() {
+                            out.push_str(", _");
+                            let _ = Writes::int(out, i);
+                            out.push_str(": ");
+                            out.push_str(a.as_str());
+                        }
+                    }
+                    out.push_str(" }");
+                    return Ok(());
+                }
+            }
+        }
+
+        // Check if callee is a module function with `using (...)` -> auto-thread `env`!
+        let needs_env = ctx
+            .module
+            .find_fn(path_text)
+            .map(|target_fn| !target_fn.using_params.is_empty())
+            .unwrap_or(false);
+
+        write_js_ident(out, path_text);
+        out.push_str("(");
+        let mut first = true;
+        for a in lowered_args.as_slice() {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            out.push_str(a.as_str());
+        }
+        if needs_env && ctx.has_env {
+            if !first {
+                out.push_str(", ");
+            }
+            out.push_str("env");
+        }
+        out.push_str(")");
+        return Ok(());
+    }
+
+    // General callable expression (e.g., closure call `f(x)`).
+    emit_expr(ctx, callee_node, out, prelude, indent, depth + 1)?;
+    out.push_str("(");
+    for (i, a) in lowered_args.as_slice().iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(a.as_str());
+    }
+    out.push_str(")");
+    Ok(())
+}
+
+fn is_nullable_edge_async_call(ctx: &FnCtx<'_, '_, '_>, expr: NodeId) -> bool {
+    if ctx.cst.kind(expr) != SyntaxKind::METHOD_CALL_EXPR {
+        return false;
+    }
+    let Some(recv) = first_expr_child(ctx.cst, expr) else {
+        return false;
+    };
+    let Some(name_ref) = ctx.cst.child_of_kind(expr, SyntaxKind::NAME_REF) else {
+        return false;
+    };
+    let method_raw = ctx.cst.trimmed_text(name_ref);
+    let method = method_raw.strip_prefix("r#").unwrap_or(method_raw);
+    if ctx.cst.kind(recv) == SyntaxKind::PATH_EXPR {
+        let recv_name = ctx.cst.trimmed_text(recv);
+        if let Some(kind) = ctx.using_binding_kind(recv_name) {
+            return match kind {
+                EdgeBindingKind::R2Bucket => matches!(method, "get" | "head"),
+                EdgeBindingKind::EdgeCache => matches!(method, "match" | "get"),
+                EdgeBindingKind::KvNamespace => method == "get",
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+fn emit_expr_raw_edge_call<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    if ctx.cst.kind(expr) == SyntaxKind::METHOD_CALL_EXPR {
+        return emit_method_call_expr(ctx, expr, out, prelude, indent, depth + 1, true);
+    }
+    emit_expr(ctx, expr, out, prelude, indent, depth + 1)
+}
+
+fn emit_method_call_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+    inside_await: bool,
+) -> Result<(), JsEmitError> {
+    let mut recv = None;
+    let mut name_ref = None;
+    let mut arg_list = None;
+    for c in ctx.cst.children(expr) {
+        let k = ctx.cst.kind(c);
+        if recv.is_none() && is_expr_node(k) {
+            recv = Some(c);
+        } else if k == SyntaxKind::NAME_REF && name_ref.is_none() {
+            name_ref = Some(c);
+        } else if k == SyntaxKind::ARG_LIST {
+            arg_list = Some(c);
+        }
+    }
+    let (Some(recv_node), Some(method_node)) = (recv, name_ref) else {
+        return Ok(());
+    };
+    let method_raw = ctx.cst.trimmed_text(method_node);
+    let method = method_raw.strip_prefix("r#").unwrap_or(method_raw);
+
+    let mut recv_buf = AString::new_in(ctx.alloc);
+    emit_expr(ctx, recv_node, &mut recv_buf, prelude, indent, depth + 1)?;
+
+    let mut lowered_args = AVec::new_in(ctx.alloc);
+    if let Some(al) = arg_list {
+        for c in ctx.cst.children(al) {
+            if is_expr_node(ctx.cst.kind(c)) {
+                let mut abuf = AString::new_in(ctx.alloc);
+                emit_expr(ctx, c, &mut abuf, prelude, indent, depth + 1)?;
+                lowered_args.push(abuf);
+            }
+        }
+    }
+
+    let recv_is_request = ctx.cst.kind(recv_node) == SyntaxKind::PATH_EXPR
+        && ctx.is_request_param(ctx.cst.trimmed_text(recv_node));
+    let recv_is_edge_cache = ctx.cst.kind(recv_node) == SyntaxKind::PATH_EXPR
+        && ctx.using_binding_kind(ctx.cst.trimmed_text(recv_node))
+            == Some(EdgeBindingKind::EdgeCache);
+
+    // `EdgeCache::get(req)` -> Web Standards `Cache.prototype.match(req)`
+    if recv_is_edge_cache && method == "get" {
+        out.push_str(recv_buf.as_str());
+        out.push_str(".match(");
+        for (i, a) in lowered_args.as_slice().iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(a.as_str());
+        }
+        out.push_str(")");
+        return Ok(());
+    }
+
+    // Standard Rust / Blaze / Web Standards idiomatic method lowerings.
+    match method {
+        "len" if lowered_args.is_empty() => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".length");
+            return Ok(());
+        }
+        "is_empty" if lowered_args.is_empty() => {
+            out.push_str("(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".length === 0)");
+            return Ok(());
+        }
+        "starts_with" => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".startsWith(");
+            out.push_str(arg_or(&lowered_args, 0, "\"\""));
+            out.push_str(")");
+            return Ok(());
+        }
+        "ends_with" => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".endsWith(");
+            out.push_str(arg_or(&lowered_args, 0, "\"\""));
+            out.push_str(")");
+            return Ok(());
+        }
+        "contains" => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".includes(");
+            out.push_str(arg_or(&lowered_args, 0, "\"\""));
+            out.push_str(")");
+            return Ok(());
+        }
+        "strip_prefix" => {
+            ctx.helpers.strip_prefix = true;
+            out.push_str("__stripPrefix(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(", ");
+            out.push_str(arg_or(&lowered_args, 0, "\"\""));
+            out.push_str(")");
+            return Ok(());
+        }
+        "strip_suffix" => {
+            ctx.helpers.strip_suffix = true;
+            out.push_str("__stripSuffix(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(", ");
+            out.push_str(arg_or(&lowered_args, 0, "\"\""));
+            out.push_str(")");
+            return Ok(());
+        }
+        "to_lowercase" if lowered_args.is_empty() => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".toLowerCase()");
+            return Ok(());
+        }
+        "to_uppercase" if lowered_args.is_empty() => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".toUpperCase()");
+            return Ok(());
+        }
+        "as_str" if lowered_args.is_empty() => {
+            out.push_str(recv_buf.as_str());
+            return Ok(());
+        }
+        "as_bytes" if lowered_args.is_empty() => {
+            out.push_str("new TextEncoder().encode(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(")");
+            return Ok(());
+        }
+        "to_string" | "to_owned" if lowered_args.is_empty() => {
+            out.push_str("String(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(")");
+            return Ok(());
+        }
+        "unwrap_or" => {
+            ctx.helpers.unwrap_or = true;
+            out.push_str("__unwrapOr(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(", ");
+            out.push_str(arg_or(&lowered_args, 0, "undefined"));
+            out.push_str(")");
+            return Ok(());
+        }
+        "is_some" if lowered_args.is_empty() => {
+            out.push_str("(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".tag === \"Some\")");
+            return Ok(());
+        }
+        "is_none" if lowered_args.is_empty() => {
+            out.push_str("(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".tag === \"None\")");
+            return Ok(());
+        }
+        "is_ok" if lowered_args.is_empty() => {
+            out.push_str("(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".tag === \"Ok\")");
+            return Ok(());
+        }
+        "is_err" if lowered_args.is_empty() => {
+            out.push_str("(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".tag === \"Err\")");
+            return Ok(());
+        }
+        // Cloudflare Edge Web Standards getters & Response helpers.
+        "with_header" if lowered_args.len() == 2 => {
+            ctx.helpers.with_header = true;
+            out.push_str("__withHeader(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(", ");
+            out.push_str(lowered_args[0].as_str());
+            out.push_str(", ");
+            out.push_str(lowered_args[1].as_str());
+            out.push_str(")");
+            return Ok(());
+        }
+        "header" if lowered_args.len() == 1 => {
+            ctx.helpers.opt = true;
+            out.push_str("__opt(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".headers.get(");
+            out.push_str(lowered_args[0].as_str());
+            out.push_str("))");
+            return Ok(());
+        }
+        "headers" | "method" | "url" | "status" | "body" | "size" | "etag" | "origin" | "host"
+        | "search"
+            if lowered_args.is_empty() =>
+        {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".");
+            out.push_str(method);
+            return Ok(());
+        }
+        "http_etag" if lowered_args.is_empty() => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".httpEtag");
+            return Ok(());
+        }
+        "path" | "pathname" if lowered_args.is_empty() => {
+            if recv_is_request {
+                out.push_str("new URL(");
+                out.push_str(recv_buf.as_str());
+                out.push_str(".url).pathname");
+            } else {
+                out.push_str(recv_buf.as_str());
+                out.push_str(".pathname");
+            }
+            return Ok(());
+        }
+        "search_param" if lowered_args.len() == 1 => {
+            ctx.helpers.opt = true;
+            out.push_str("__opt(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".searchParams.get(");
+            out.push_str(lowered_args[0].as_str());
+            out.push_str("))");
+            return Ok(());
+        }
+        "array_buffer" if lowered_args.is_empty() => {
+            out.push_str(recv_buf.as_str());
+            out.push_str(".arrayBuffer()");
+            return Ok(());
+        }
+        "get" if !inside_await && recv_buf.as_str().ends_with(".headers") => {
+            ctx.helpers.opt = true;
+            out.push_str("__opt(");
+            out.push_str(recv_buf.as_str());
+            out.push_str(".get(");
+            out.push_str(arg_or(&lowered_args, 0, "\"\""));
+            out.push_str("))");
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Default method call: `recv.method(arg0, arg1, ...)`
+    out.push_str(recv_buf.as_str());
+    out.push_str(".");
+    // Note: JS allows keywords as property names (e.g. `cache.match(req)`, `r2.delete(key)`),
+    // so emit raw method identifier without `$` prefix!
+    out.push_str(method.strip_prefix("r#").unwrap_or(method));
+    out.push_str("(");
+    for (i, a) in lowered_args.as_slice().iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(a.as_str());
+    }
+    out.push_str(")");
+    Ok(())
+}
+
+fn emit_bin_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut lhs = None;
+    let mut op = None;
+    let mut rhs = None;
+    for c in ctx.cst.children(expr) {
+        let k = ctx.cst.kind(c);
+        if is_expr_node(k) {
+            if lhs.is_none() {
+                lhs = Some(c);
+            } else if rhs.is_none() {
+                rhs = Some(c);
+            }
+        } else if op.is_none() && is_bin_op_token(k) {
+            op = Some(k);
+        }
+    }
+    let (Some(l), Some(op_kind), Some(r)) = (lhs, op, rhs) else {
+        return Ok(());
+    };
+    emit_expr(ctx, l, out, prelude, indent, depth + 1)?;
+    out.push_str(" ");
+    out.push_str(js_bin_op(op_kind));
+    out.push_str(" ");
+    emit_expr(ctx, r, out, prelude, indent, depth + 1)?;
+    Ok(())
+}
+
+fn emit_closure_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let is_async = ctx.cst.has_child_kind(expr, SyntaxKind::ASYNC_KW)
+        || crate::analysis::subtree_contains_suspension(ctx.cst, expr, ctx.alloc);
+    if is_async {
+        out.push_str("async ");
+    }
+    out.push_str("(");
+    if let Some(plist) = ctx.cst.child_of_kind(expr, SyntaxKind::PARAM_LIST) {
+        let mut first = true;
+        for p in ctx.cst.children(plist) {
+            if ctx.cst.kind(p) != SyntaxKind::PARAM {
+                continue;
+            }
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            if let Some(pat) = first_pat_child(ctx.cst, p) {
+                emit_binding_pattern(ctx.cst, pat, out);
+            } else {
+                out.push_str("_");
+            }
+        }
+    }
+    out.push_str(") => ");
+
+    let body = last_expr_child(ctx.cst, expr);
+    if let Some(b) = body {
+        if ctx.cst.kind(b) == SyntaxKind::BLOCK_EXPR {
+            out.push_str("{\n");
+            emit_block_contents(ctx, b, out, indent + 1, Target::Return, depth + 1)?;
+            push_indent(out, indent);
+            out.push_str("}");
+        } else {
+            let mut inner_pre = AString::new_in(ctx.alloc);
+            let mut inner_buf = AString::new_in(ctx.alloc);
+            emit_expr(ctx, b, &mut inner_buf, &mut inner_pre, indent + 1, depth + 1)?;
+            if inner_pre.is_empty() {
+                out.push_str(inner_buf.as_str());
+            } else {
+                out.push_str("{\n");
+                out.push_str(inner_pre.as_str());
+                push_indent(out, indent + 1);
+                out.push_str("return ");
+                out.push_str(inner_buf.as_str());
+                out.push_str(";\n");
+                push_indent(out, indent);
+                out.push_str("}");
+            }
+        }
+    } else {
+        out.push_str("undefined");
+    }
+    Ok(())
+}
+
+fn emit_macro_expr<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    expr: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let Some(call) = ctx.cst.child_of_kind(expr, SyntaxKind::MACRO_CALL) else {
+        return Err(JsEmitError::UnsupportedSyntax {
+            kind: SyntaxKind::MACRO_EXPR,
+            byte_offset: ctx.cst.start_byte(expr),
+        });
+    };
+    let Some(path) = ctx.cst.child_of_kind(call, SyntaxKind::PATH) else {
+        return Err(JsEmitError::UnsupportedSyntax {
+            kind: SyntaxKind::MACRO_CALL,
+            byte_offset: ctx.cst.start_byte(call),
+        });
+    };
+    let macro_name = ctx.cst.trimmed_text(path);
+    let last_name = macro_name.rsplit("::").next().unwrap_or(macro_name).trim();
+    let tt = ctx.cst.child_of_kind(call, SyntaxKind::TOKEN_TREE);
+
+    match last_name {
+        "format" => {
+            if let Some(tt_node) = tt {
+                emit_format_template_literal(ctx, tt_node, out, prelude, indent, depth + 1)?;
+                return Ok(());
+            }
+            out.push_str("\"\"");
+            Ok(())
+        }
+        "vec" => {
+            if let Some(tt_node) = tt {
+                let raw = strip_outer_delims(ctx.cst.trimmed_text(tt_node));
+                out.push_str("[");
+                if !raw.is_empty() {
+                    emit_comma_separated_raw_exprs(ctx, raw, out, prelude, indent, depth + 1)?;
+                }
+                out.push_str("]");
+                return Ok(());
+            }
+            out.push_str("[]");
+            Ok(())
+        }
+        "panic" | "todo" | "unimplemented" => {
+            let msg = tt
+                .map(|n| strip_outer_delims(ctx.cst.trimmed_text(n)).trim())
+                .unwrap_or("\"panic\"");
+            out.push_str("(() => { throw new Error(");
+            if msg.is_empty() {
+                out.push_str("\"panic\"");
+            } else if msg.starts_with('"') {
+                out.push_str(msg);
+            } else {
+                write_js_string_escaped(out, msg);
+            }
+            out.push_str("); })()");
+            Ok(())
+        }
+        _ => Err(JsEmitError::UnsupportedSyntax {
+            kind: SyntaxKind::MACRO_CALL,
+            byte_offset: ctx.cst.start_byte(call),
+        }),
+    }
+}
+
+/// Lowers `format!("cas/{}/meta/{name}", hash)` into a clean ES2024 template literal
+/// `` `cas/${hash}/meta/${name}` ``!
+fn emit_format_template_literal<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    tt_node: NodeId,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let raw = strip_outer_delims(ctx.cst.trimmed_text(tt_node)).trim();
+    let mut parts = AVec::new_in(ctx.alloc);
+    split_top_level_commas(raw, &mut parts);
+    if parts.is_empty() {
+        out.push_str("``");
+        return Ok(());
+    }
+
+    let fmt_str_raw = parts[0].trim();
+    let Some(fmt_inner) = unquote_rust_string(fmt_str_raw) else {
+        // Non-literal format string: pass through as String(...).
+        out.push_str("String(");
+        out.push_str(fmt_str_raw);
+        out.push_str(")");
+        return Ok(());
+    };
+
+    // Lower positional arguments as JS expressions by parsing each arg slice with Blaze's parser!
+    let mut lowered_args = AVec::new_in(ctx.alloc);
+    let mut arg_idx = 1usize;
+    while arg_idx < parts.len() {
+        let arg_src = parts[arg_idx].trim();
+        if !arg_src.is_empty() {
+            let lowered = lower_inline_expr_fragment(ctx, arg_src, prelude, indent, depth + 1)?;
+            lowered_args.push(lowered);
+        }
+        arg_idx += 1;
+    }
+
+    out.push_str("`");
+    let bytes = fmt_inner.as_bytes();
+    let mut i = 0usize;
+    let mut next_pos_arg = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                out.push_str("{");
+                i += 2;
+                continue;
+            }
+            // Find matching `}`.
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end < bytes.len() {
+                let spec = &fmt_inner[start..end];
+                let name_part = match spec.split(':').next() {
+                    Some(n) => n.trim(),
+                    None => "",
+                };
+                out.push_str("${");
+                if name_part.is_empty() {
+                    if next_pos_arg < lowered_args.len() {
+                        out.push_str(lowered_args[next_pos_arg].as_str());
+                        next_pos_arg += 1;
+                    } else {
+                        out.push_str("undefined");
+                    }
+                } else {
+                    write_js_ident(out, name_part);
+                }
+                out.push_str("}");
+                i = end + 1;
+                continue;
+            }
+        } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            out.push_str("}");
+            i += 2;
+            continue;
+        } else if b == b'`' {
+            out.push_str("\\`");
+            i += 1;
+            continue;
+        } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            out.push_str("\\$");
+            i += 1;
+            continue;
+        }
+        // Copy UTF-8 char verbatim (already unescaped/escaped inside Rust string literal).
+        if let Some(ch) = fmt_inner[i..].chars().next() {
+            let mut buf = [0u8; 4];
+            out.push_str(ch.encode_utf8(&mut buf));
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out.push_str("`");
+    Ok(())
+}
+
+fn emit_comma_separated_raw_exprs<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    raw: &str,
+    out: &mut AString<'alloc>,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<(), JsEmitError> {
+    let mut parts = AVec::new_in(ctx.alloc);
+    split_top_level_commas(raw, &mut parts);
+    let mut first = true;
+    for part in parts.as_slice() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let lowered = lower_inline_expr_fragment(ctx, trimmed, prelude, indent, depth + 1)?;
+        out.push_str(lowered.as_str());
+    }
+    Ok(())
+}
+
+/// Parses a small expression fragment (from `format!` / `vec!` token trees) using Blaze's own
+/// parser inside a synthetic `fn __f() { <frag> }` wrapper, verifying safety before lowering!
+fn lower_inline_expr_fragment<'src, 'alloc>(
+    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+    frag: &str,
+    prelude: &mut AString<'alloc>,
+    indent: usize,
+    depth: u32,
+) -> Result<AString<'alloc>, JsEmitError> {
+    let mut wrapped = AString::new_in(ctx.alloc);
+    wrapped.push_str("fn __frag() { ");
+    wrapped.push_str(frag);
+    wrapped.push_str(" }");
+
+    let sub_cst = Cst::parse(wrapped.as_str(), ctx.limits, ctx.alloc)?;
+    let safe = crate::safety::verify_safe_for_js(&sub_cst)?;
+    let sub_mod = ModuleInfo::analyze(&safe, ctx.limits, ctx.alloc)?;
+    let mut result = AString::new_in(ctx.alloc);
+    if let Some(f) = sub_mod.functions.first() {
+        if let Some(body) = f.body {
+            if let Some(tail) = block_single_tail_expr(&sub_cst, body) {
+                let mut sub_ctx = FnCtx {
+                    cst: &sub_cst,
+                    module: &sub_mod,
+                    limits: ctx.limits,
+                    alloc: ctx.alloc,
+                    helpers: ctx.helpers,
+                    has_env: ctx.has_env,
+                    ret_wrapper: ctx.ret_wrapper,
+                    current_fn: None,
+                    temp_counter: ctx.temp_counter,
+                };
+                emit_expr(&mut sub_ctx, tail, &mut result, prelude, indent, depth + 1)?;
+                ctx.temp_counter = sub_ctx.temp_counter;
+                return Ok(result);
+            }
+        }
+    }
+    result.push_str(frag);
+    Ok(result)
+}
+
+fn split_top_level_commas<'a>(raw: &'a str, out: &mut AVec<'_, &'a str>) {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start <= raw.len() {
+        out.push(&raw[start..]);
+    }
+}
+
+fn strip_outer_delims(s: &str) -> &str {
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        let first = b[0];
+        let last = b[b.len() - 1];
+        if (first == b'(' && last == b')')
+            || (first == b'[' && last == b']')
+            || (first == b'{' && last == b'}')
+        {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}
+
+fn unquote_rust_string(s: &str) -> Option<&str> {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        return Some(&s[1..s.len() - 1]);
+    }
+    // Raw string `r"..."` or `r#"..."#`.
+    if let Some(rest) = s.strip_prefix('r') {
+        let mut hashes = 0usize;
+        for b in rest.bytes() {
+            if b == b'#' {
+                hashes += 1;
+            } else {
+                break;
+            }
+        }
+        let after = &rest[hashes..];
+        if after.starts_with('"') && after.len() >= 2 + hashes {
+            let inner_end = after.len() - 1 - hashes;
+            if after.as_bytes()[inner_end] == b'"' {
+                return Some(&after[1..inner_end]);
+            }
+        }
+    }
+    None
+}
+
+fn emit_literal_pat(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
+    if let Some(lit) = cst.child_of_kind(pat, SyntaxKind::LITERAL) {
+        emit_literal(cst, lit, out);
+    } else {
+        out.push_str(cst.trimmed_text(pat));
+    }
+}
+
+fn emit_literal(cst: &Cst<'_, '_>, lit: NodeId, out: &mut AString<'_>) {
+    let raw = cst.trimmed_text(lit);
+    if raw == "true" || raw == "false" {
+        out.push_str(raw);
+        return;
+    }
+    if let Some(inner) = unquote_rust_string(raw) {
+        if raw.starts_with('r') {
+            write_js_string_escaped(out, inner);
+        } else {
+            out.push_str(raw);
+        }
+        return;
+    }
+    // Char literal `'a'` -> `"a"`.
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        let inner = &raw[1..raw.len() - 1];
+        out.push_str("\"");
+        if inner == "\"" {
+            out.push_str("\\\"");
+        } else {
+            out.push_str(inner);
+        }
+        out.push_str("\"");
+        return;
+    }
+    // Numeric literal: strip Rust integer/float type suffixes (`42u32`, `1.5f64`, `0xff_usize`).
+    let stripped = strip_rust_num_suffix(raw);
+    out.push_str(stripped);
+}
+
+fn strip_rust_num_suffix(raw: &str) -> &str {
+    const SUFFIXES: [&str; 14] = [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "f64", "f32",
+    ];
+    let is_hex = raw.starts_with("0x") || raw.starts_with("0X");
+    for suf in SUFFIXES {
+        if is_hex && (suf == "f32" || suf == "f64") {
+            continue;
+        }
+        if let Some(base) = raw.strip_suffix(suf) {
+            let trimmed = base.trim_end_matches('_');
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    raw
+}
+
+fn emit_binding_pattern(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
+    match cst.kind(pat) {
+        SyntaxKind::IDENT_PAT => {
+            if let Some(name) = ident_pat_name(cst, pat) {
+                write_js_ident(out, name);
+            } else {
+                out.push_str("_");
+            }
+        }
+        SyntaxKind::WILDCARD_PAT => {
+            out.push_str("_");
+        }
+        SyntaxKind::TUPLE_PAT => {
+            out.push_str("[");
+            let mut first = true;
+            for c in cst.children(pat) {
+                if is_pat_node(cst.kind(c)) {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    emit_binding_pattern(cst, c, out);
+                }
+            }
+            out.push_str("]");
+        }
+        SyntaxKind::RECORD_PAT => {
+            out.push_str("{ ");
+            let mut first = true;
+            if let Some(flist) = cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
+                for f in cst.children(flist) {
+                    if cst.kind(f) != SyntaxKind::RECORD_PAT_FIELD {
+                        continue;
+                    }
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    if let Some(nr) = cst.child_of_kind(f, SyntaxKind::NAME_REF) {
+                        write_js_ident(out, cst.trimmed_text(nr));
+                        if let Some(sub) = first_pat_child(cst, f) {
+                            out.push_str(": ");
+                            emit_binding_pattern(cst, sub, out);
+                        }
+                    } else if let Some(sub) = first_pat_child(cst, f) {
+                        emit_binding_pattern(cst, sub, out);
+                    }
+                }
+            }
+            out.push_str(" }");
+        }
+        _ => {
+            out.push_str("_");
+        }
+    }
+}
+
+fn ident_pat_name<'src>(cst: &Cst<'src, '_>, pat: NodeId) -> Option<&'src str> {
+    if let Some(n) = cst.child_of_kind(pat, SyntaxKind::NAME) {
+        return Some(cst.trimmed_text(n));
+    }
+    None
+}
+
+fn pat_has_mut(cst: &Cst<'_, '_>, pat: NodeId) -> bool {
+    if cst.has_child_kind(pat, SyntaxKind::MUT_KW) {
+        return true;
+    }
+    for c in cst.children(pat) {
+        if is_pat_node(cst.kind(c)) && cst.has_child_kind(c, SyntaxKind::MUT_KW) {
+            return true;
+        }
+    }
+    false
+}
+
+fn arg_or<'a>(args: &'a AVec<'_, AString<'_>>, idx: usize, default: &'a str) -> &'a str {
+    match args.get(idx) {
+        Some(s) => s.as_str(),
+        None => default,
+    }
+}
+
+fn push_indent(out: &mut AString<'_>, level: usize) {
+    let mut i = 0usize;
+    while i < level {
+        out.push_str("  ");
+        i += 1;
+    }
+}
+
+fn first_expr_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+    for c in cst.children(parent) {
+        if is_expr_node(cst.kind(c)) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn last_expr_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+    let mut found = None;
+    for c in cst.children(parent) {
+        if is_expr_node(cst.kind(c)) {
+            found = Some(c);
+        }
+    }
+    found
+}
+
+fn first_pat_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+    for c in cst.children(parent) {
+        if is_pat_node(cst.kind(c)) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn is_expr_node(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::ARRAY_EXPR
+            | SyntaxKind::AWAIT_EXPR
+            | SyntaxKind::BIN_EXPR
+            | SyntaxKind::BLOCK_EXPR
+            | SyntaxKind::BREAK_EXPR
+            | SyntaxKind::CALL_EXPR
+            | SyntaxKind::CAST_EXPR
+            | SyntaxKind::CLOSURE_EXPR
+            | SyntaxKind::CONTINUE_EXPR
+            | SyntaxKind::DO_EXPR
+            | SyntaxKind::FIELD_EXPR
+            | SyntaxKind::FOR_EXPR
+            | SyntaxKind::IF_EXPR
+            | SyntaxKind::INDEX_EXPR
+            | SyntaxKind::LET_EXPR
+            | SyntaxKind::LITERAL
+            | SyntaxKind::LOOP_EXPR
+            | SyntaxKind::MACRO_EXPR
+            | SyntaxKind::MATCH_EXPR
+            | SyntaxKind::METHOD_CALL_EXPR
+            | SyntaxKind::PAREN_EXPR
+            | SyntaxKind::PATH_EXPR
+            | SyntaxKind::PREFIX_EXPR
+            | SyntaxKind::RANGE_EXPR
+            | SyntaxKind::RECORD_EXPR
+            | SyntaxKind::REF_EXPR
+            | SyntaxKind::RETURN_EXPR
+            | SyntaxKind::TRY_EXPR
+            | SyntaxKind::TUPLE_EXPR
+            | SyntaxKind::UNDERSCORE_EXPR
+            | SyntaxKind::WHILE_EXPR
+    )
+}
+
+fn is_pat_node(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::IDENT_PAT
+            | SyntaxKind::LITERAL_PAT
+            | SyntaxKind::OR_PAT
+            | SyntaxKind::PAREN_PAT
+            | SyntaxKind::PATH_PAT
+            | SyntaxKind::RANGE_PAT
+            | SyntaxKind::RECORD_PAT
+            | SyntaxKind::REF_PAT
+            | SyntaxKind::REST_PAT
+            | SyntaxKind::SLICE_PAT
+            | SyntaxKind::TUPLE_PAT
+            | SyntaxKind::TUPLE_STRUCT_PAT
+            | SyntaxKind::WILDCARD_PAT
+    )
+}
+
+fn is_bin_op_token(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::EQ
+            | SyntaxKind::EQ2
+            | SyntaxKind::NEQ
+            | SyntaxKind::L_ANGLE
+            | SyntaxKind::LTEQ
+            | SyntaxKind::R_ANGLE
+            | SyntaxKind::GTEQ
+            | SyntaxKind::AMP2
+            | SyntaxKind::PIPE2
+            | SyntaxKind::PLUS
+            | SyntaxKind::MINUS
+            | SyntaxKind::STAR
+            | SyntaxKind::SLASH
+            | SyntaxKind::PERCENT
+            | SyntaxKind::AMP
+            | SyntaxKind::PIPE
+            | SyntaxKind::CARET
+            | SyntaxKind::SHL
+            | SyntaxKind::SHR
+            | SyntaxKind::PLUSEQ
+            | SyntaxKind::MINUSEQ
+            | SyntaxKind::STAREQ
+            | SyntaxKind::SLASHEQ
+            | SyntaxKind::PERCENTEQ
+            | SyntaxKind::AMPEQ
+            | SyntaxKind::PIPEEQ
+            | SyntaxKind::CARETEQ
+            | SyntaxKind::SHLEQ
+            | SyntaxKind::SHREQ
+    )
+}
+
+const fn js_bin_op(kind: SyntaxKind) -> &'static str {
+    match kind {
+        SyntaxKind::EQ => "=",
+        SyntaxKind::EQ2 => "===",
+        SyntaxKind::NEQ => "!==",
+        SyntaxKind::L_ANGLE => "<",
+        SyntaxKind::LTEQ => "<=",
+        SyntaxKind::R_ANGLE => ">",
+        SyntaxKind::GTEQ => ">=",
+        SyntaxKind::AMP2 => "&&",
+        SyntaxKind::PIPE2 => "||",
+        SyntaxKind::PLUS => "+",
+        SyntaxKind::MINUS => "-",
+        SyntaxKind::STAR => "*",
+        SyntaxKind::SLASH => "/",
+        SyntaxKind::PERCENT => "%",
+        SyntaxKind::AMP => "&",
+        SyntaxKind::PIPE => "|",
+        SyntaxKind::CARET => "^",
+        SyntaxKind::SHL => "<<",
+        SyntaxKind::SHR => ">>",
+        SyntaxKind::PLUSEQ => "+=",
+        SyntaxKind::MINUSEQ => "-=",
+        SyntaxKind::STAREQ => "*=",
+        SyntaxKind::SLASHEQ => "/=",
+        SyntaxKind::PERCENTEQ => "%=",
+        SyntaxKind::AMPEQ => "&=",
+        SyntaxKind::PIPEEQ => "|=",
+        SyntaxKind::CARETEQ => "^=",
+        SyntaxKind::SHLEQ => "<<=",
+        SyntaxKind::SHREQ => ">>=",
+        _ => "+",
+    }
+}

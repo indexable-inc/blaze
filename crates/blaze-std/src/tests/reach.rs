@@ -69,6 +69,8 @@ fn allowed(file: &str, reach: &str) -> bool {
         // `local.rs`: compile-time `const _` assertion checking `SOCKET_PATH_MOST == sockaddr_un::ZERO.sun_path.len()`;
         // a pure layout check, not a runtime syscall.
         || (file == "local.rs" && reach == "blaze_sys::")
+        // `fs/probe.rs`: thin runtime mount probe calling safe `blaze-sys` `fstatfs`/`open` once per mount root.
+        || (file == "fs/probe.rs" && reach == "blaze_sys::")
 }
 
 /// Files that are tests, which run on the host's std and are not the program: `tests.rs`,

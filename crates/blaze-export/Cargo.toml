@@ -46,6 +46,9 @@ blaze-mem.workspace = true
 blaze-build-script.workspace = true
 blaze-pins.workspace = true
 blaze-paths.workspace = true
+# tests/x86_64_opt_elf.rs: end-to-end LIR -> Optimizer (Arch::X86_64) -> bzcode10 -> Linux x86-64 ELF64.
+blaze-emit.workspace = true
+blaze-lir.workspace = true
 
 [lints]
 workspace = true

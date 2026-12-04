@@ -65,6 +65,7 @@ pub mod zygote;
 pub mod offer;
 pub mod promote;
 pub mod serve_loop;
+pub mod warm_reuse;
 
 #[cfg(test)]
 mod sim;

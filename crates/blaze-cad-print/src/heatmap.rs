@@ -1,0 +1,440 @@
+//! Deterministic per-face DFM severity heatmap classifier, RGB/RGBA color buffers, software
+//! Z-buffered orthographic renderer, and deterministic PNG encoder (`blaze-cad-out::png`).
+//!
+//! Color legend:
+//! - **Green** (`COLOR_PASS`): clean printable face
+//! - **Amber** (`COLOR_WARN`): moderate overhang or thin wall warning
+//! - **Red** (`COLOR_FAIL`): floating island, unsupported flat ceiling, severe overhang, or out-of-volume / exclusion hit
+
+#![blaze::sans_io]
+
+use blaze_cad_mesh::MeshView;
+use blaze_cad_out::{Image, Limits as OutLimits, PngKind, PngOpts, png};
+use blaze_deflate::Level;
+use blaze_int::{Int, idx};
+use blaze_math::{Mat3, Vec3, asin};
+use blaze_own::{Alloc, Vec};
+use blaze_text::{Put, Show, Writes};
+
+use crate::dfm::{
+    DfmOpts, DfmSeverity, detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m,
+    measure_face_wall_m, validate_opts, with_tri_geom, with_triangle_adjacency,
+};
+use crate::{PrintError, f64_floor_to_i32, f64_to_u8_clamped, filled, len_u32, push};
+
+const RAD_TO_DEG: f64 = 57.295_779_513_082_32;
+
+/// Clean printable face: emerald green RGBA8.
+pub const COLOR_PASS: [u8; 4] = [46, 204, 113, 255];
+/// Moderate overhang or thin wall warning: amber RGBA8.
+pub const COLOR_WARN: [u8; 4] = [245, 166, 35, 255];
+/// Floating island, unsupported ceiling, severe overhang, or build-volume violation: crimson red RGBA8.
+pub const COLOR_FAIL: [u8; 4] = [231, 76, 60, 255];
+
+/// Primary DFM finding assigned to one mesh triangle.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FaceIssue {
+    Pass,
+    ThinWall,
+    ModerateOverhang,
+    SevereOverhang,
+    UnsupportedCeiling,
+    FloatingIsland,
+    OutOfVolume,
+    ExclusionZone,
+}
+
+impl Show for FaceIssue {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            FaceIssue::Pass => out.str("pass"),
+            FaceIssue::ThinWall => out.str("thin_wall"),
+            FaceIssue::ModerateOverhang => out.str("moderate_overhang"),
+            FaceIssue::SevereOverhang => out.str("severe_overhang"),
+            FaceIssue::UnsupportedCeiling => out.str("unsupported_ceiling"),
+            FaceIssue::FloatingIsland => out.str("floating_island"),
+            FaceIssue::OutOfVolume => out.str("out_of_volume"),
+            FaceIssue::ExclusionZone => out.str("exclusion_zone"),
+        };
+    }
+}
+
+/// Per-face DFM classification and severity color.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FaceAudit {
+    pub severity: DfmSeverity,
+    pub issue: FaceIssue,
+    pub rgba: [u8; 4],
+}
+
+impl FaceAudit {
+    #[inline]
+    pub const fn new(severity: DfmSeverity, issue: FaceIssue) -> FaceAudit {
+        let rgba = match severity {
+            DfmSeverity::Pass => COLOR_PASS,
+            DfmSeverity::Warn => COLOR_WARN,
+            DfmSeverity::Fail => COLOR_FAIL,
+        };
+        FaceAudit { severity, issue, rgba }
+    }
+}
+
+/// Rendering options for [`render_heatmap_rgba`] and [`render_heatmap_png`] (no stored allocator).
+#[blaze::args]
+#[derive(Clone, Copy, PartialEq)]
+pub struct HeatmapOpts {
+    pub width: u32 = 512,
+    pub height: u32 = 512,
+    /// Direction from the model center toward the orthographic camera (`+Z` is build-plate up).
+    pub camera_dir: [f64; 3] = [1.0, -1.0, 0.75],
+    /// Background RGBA8 clear color.
+    pub background: [u8; 4] = [24, 26, 32, 255],
+    /// Orientation rotation applied to the mesh before projection.
+    pub rotation: Mat3 = Mat3::IDENTITY,
+    /// PNG zlib compression level.
+    pub compression: Level = Level::Default,
+    /// Maximum output pixel count bound.
+    pub most_pixels: u64 = 1 << 24,
+}
+
+/// Classify every triangle in `view` with its worst DFM severity and heatmap RGBA8 color.
+pub fn classify_faces<'a>(
+    view: MeshView<'_>,
+    opts: DfmOpts<'_, '_>,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Vec<FaceAudit, Alloc<'a>>, PrintError> {
+    classify_faces_oriented(view, Mat3::IDENTITY, opts, alloc, scratch)
+}
+
+/// Classify every triangle in `view` under orientation `rotation`.
+pub fn classify_faces_oriented<'a>(
+    view: MeshView<'_>,
+    rotation: Mat3,
+    opts: DfmOpts<'_, '_>,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Vec<FaceAudit, Alloc<'a>>, PrintError> {
+    validate_opts("classify_faces", &view, &opts)?;
+
+    with_tri_geom(&view, rotation, opts.bed_placement, opts.printer, scratch, |geom| {
+        with_triangle_adjacency(&view, scratch, |adj| {
+            let layer_h_m = effective_layer_height_m(&opts);
+            let plate_tol_m = opts.plate_tolerance.as_m().max(0.0);
+
+            let (_, is_island) = detect_floating_islands_faces(
+                &geom,
+                &adj,
+                opts.material,
+                layer_h_m,
+                plate_tol_m,
+                opts.limits.most_layers,
+                scratch,
+            )?;
+            let (_, is_unsupported_ceiling) =
+                detect_bridges_and_ceilings_faces(&geom, &adj, opts.material, plate_tol_m, scratch)?;
+
+            let bv = [
+                opts.printer.build_volume[0].as_m(),
+                opts.printer.build_volume[1].as_m(),
+                opts.printer.build_volume[2].as_m(),
+            ];
+            let plate_z = geom.min.z + plate_tol_m;
+            let max_deg = opts.material.max_overhang.as_degrees();
+            let min_wall_m = opts.material.min_wall.as_m();
+            let check_walls = geom.len() <= idx(opts.limits.most_wall_samples);
+
+            let mut out: Vec<FaceAudit, Alloc<'a>> = Vec::new_in(alloc);
+            out.try_reserve_exact(geom.len())?;
+
+            for t in 0..geom.len() {
+                let tmin = geom.v0[t].min(geom.v1[t]).min(geom.v2[t]);
+                let tmax = geom.v0[t].max(geom.v1[t]).max(geom.v2[t]);
+
+                let out_of_vol = tmin.x < -1e-7
+                    || tmin.y < -1e-7
+                    || tmin.z < -1e-7
+                    || tmax.x > bv[0] + 1e-7
+                    || tmax.y > bv[1] + 1e-7
+                    || tmax.z > bv[2] + 1e-7;
+                if out_of_vol {
+                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::OutOfVolume))?;
+                    continue;
+                }
+
+                let mut in_excl = false;
+                for zone in opts.printer.exclusion_zones {
+                    let zmin = Vec3::new(zone.min[0].as_m(), zone.min[1].as_m(), zone.min[2].as_m());
+                    let zmax = Vec3::new(zone.max[0].as_m(), zone.max[1].as_m(), zone.max[2].as_m());
+                    if tmin.x < zmax.x
+                        && tmax.x > zmin.x
+                        && tmin.y < zmax.y
+                        && tmax.y > zmin.y
+                        && tmin.z < zmax.z
+                        && tmax.z > zmin.z
+                    {
+                        in_excl = true;
+                        break;
+                    }
+                }
+                if in_excl {
+                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::ExclusionZone))?;
+                    continue;
+                }
+
+                if !opts.material.self_supporting_powder && is_island[t] {
+                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::FloatingIsland))?;
+                    continue;
+                }
+
+                if !opts.material.self_supporting_powder && is_unsupported_ceiling[t] {
+                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::UnsupportedCeiling))?;
+                    continue;
+                }
+
+                if !opts.material.self_supporting_powder && geom.tri_max_z[t] > plate_z && geom.normals[t].z < 0.0 {
+                    let deg = asin((-geom.normals[t].z).clamp(0.0, 1.0)) * RAD_TO_DEG;
+                    if deg > max_deg + 10.0 {
+                        push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang))?;
+                        continue;
+                    }
+                    if deg > max_deg + 0.5 {
+                        push(&mut out, FaceAudit::new(DfmSeverity::Warn, FaceIssue::ModerateOverhang))?;
+                        continue;
+                    }
+                }
+
+                if check_walls {
+                    if let Some(wall_m) = measure_face_wall_m(&geom, t) {
+                        if wall_m < min_wall_m * 0.99 {
+                            push(&mut out, FaceAudit::new(DfmSeverity::Warn, FaceIssue::ThinWall))?;
+                            continue;
+                        }
+                    }
+                }
+
+                push(&mut out, FaceAudit::new(DfmSeverity::Pass, FaceIssue::Pass))?;
+            }
+
+            Ok(out)
+        })
+    })
+}
+
+/// Extract a flat per-face RGB8 color buffer (`3` bytes per triangle) from `audits`.
+pub fn face_colors_rgb<'a>(audits: &[FaceAudit], alloc: Alloc<'a>) -> Result<Vec<[u8; 3], Alloc<'a>>, PrintError> {
+    let mut out = Vec::new_in(alloc);
+    out.try_reserve_exact(audits.len())?;
+    for a in audits {
+        push(&mut out, [a.rgba[0], a.rgba[1], a.rgba[2]])?;
+    }
+    Ok(out)
+}
+
+/// Extract a flat per-face RGBA8 color buffer (`4` bytes per triangle) from `audits`.
+pub fn face_colors_rgba<'a>(audits: &[FaceAudit], alloc: Alloc<'a>) -> Result<Vec<[u8; 4], Alloc<'a>>, PrintError> {
+    let mut out = Vec::new_in(alloc);
+    out.try_reserve_exact(audits.len())?;
+    for a in audits {
+        push(&mut out, a.rgba)?;
+    }
+    Ok(out)
+}
+
+/// Deterministically rasterize `view` colored by `audits` into a row-major RGBA8 pixel buffer
+/// (`width * height * 4` bytes).
+pub fn render_heatmap_rgba<'a>(
+    view: MeshView<'_>,
+    audits: &[FaceAudit],
+    opts: HeatmapOpts,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Vec<u8, Alloc<'a>>, PrintError> {
+    let tcount = idx(view.triangle_count());
+    if tcount == 0 {
+        return Err(PrintError::EmptyMesh { function: "render_heatmap_rgba" });
+    }
+    if audits.len() != tcount {
+        return Err(PrintError::FaceAuditLength { want: tcount, got: audits.len() });
+    }
+    if opts.width == 0 || opts.height == 0 {
+        return Err(PrintError::Argument {
+            function: "render_heatmap_rgba",
+            arg: "width/height",
+            accepted: "positive non-zero image dimensions",
+        });
+    }
+    let pixel_count = u64::from(opts.width) * u64::from(opts.height);
+    if pixel_count > opts.most_pixels {
+        return Err(PrintError::LimitExceeded {
+            what: "heatmap pixels",
+            got: pixel_count,
+            most: opts.most_pixels,
+        });
+    }
+    let npix = pixel_count.narrow::<usize>().map_err(|_| PrintError::LimitExceeded {
+        what: "heatmap pixels",
+        got: pixel_count,
+        most: opts.most_pixels,
+    })?;
+
+    // Build orthonormal camera basis from `camera_dir` looking at mesh bounding-box center.
+    let fwd = Vec3::from_array(opts.camera_dir)
+        .normalized()
+        .unwrap_or(Vec3::new(0.577_350_269_189_625_8, -0.577_350_269_189_625_8, 0.577_350_269_189_625_8));
+    let world_up = if fwd.z.abs() < 0.95 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let right = world_up.cross(fwd).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let up = fwd.cross(right);
+
+    // Transform positions once and measure orthographic projection bounds.
+    let vcount = view.positions().len();
+    let mut cam_pts: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
+    cam_pts.try_reserve_exact(vcount)?;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in view.positions() {
+        let wp = opts.rotation.apply(Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+        let cx = wp.dot(right);
+        let cy = wp.dot(up);
+        let cz = wp.dot(fwd);
+        if cx < min_x {
+            min_x = cx;
+        }
+        if cx > max_x {
+            max_x = cx;
+        }
+        if cy < min_y {
+            min_y = cy;
+        }
+        if cy > max_y {
+            max_y = cy;
+        }
+        push(&mut cam_pts, Vec3::new(cx, cy, cz))?;
+    }
+
+    let span_x = (max_x - min_x).max(1e-6);
+    let span_y = (max_y - min_y).max(1e-6);
+    let wf = f64::from(opts.width);
+    let hf = f64::from(opts.height);
+    let scale = (0.84 * wf / span_x).min(0.84 * hf / span_y);
+    let mid_x = 0.5 * (min_x + max_x);
+    let mid_y = 0.5 * (min_y + max_y);
+
+    let mut rgba: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    rgba.try_reserve_exact(npix * 4)?;
+    for _ in 0..npix {
+        push(&mut rgba, opts.background[0])?;
+        push(&mut rgba, opts.background[1])?;
+        push(&mut rgba, opts.background[2])?;
+        push(&mut rgba, opts.background[3])?;
+    }
+
+    let mut zbuf: Vec<f64, Alloc<'_>> = filled(npix, f64::NEG_INFINITY, scratch)?;
+
+    let light_dir = Vec3::new(0.35, 0.55, 0.75).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let w_i32 = opts.width.saturate::<i32>();
+    let h_i32 = opts.height.saturate::<i32>();
+    let w_usize = idx(opts.width);
+
+    for (ti, tri) in view.triangles().iter().enumerate() {
+        let a = cam_pts[idx(tri[0])];
+        let b = cam_pts[idx(tri[1])];
+        let c = cam_pts[idx(tri[2])];
+
+        // Screen coordinates: +X right, +Y down.
+        let sx0 = (a.x - mid_x) * scale + 0.5 * wf;
+        let sy0 = 0.5 * hf - (a.y - mid_y) * scale;
+        let sx1 = (b.x - mid_x) * scale + 0.5 * wf;
+        let sy1 = 0.5 * hf - (b.y - mid_y) * scale;
+        let sx2 = (c.x - mid_x) * scale + 0.5 * wf;
+        let sy2 = 0.5 * hf - (c.y - mid_y) * scale;
+
+        let area2 = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
+        if area2.abs() <= 1e-9 {
+            continue;
+        }
+        let inv_area = 1.0 / area2;
+
+        // Modulate severity RGB with subtle deterministic Lambertian shading so 3D form is legible.
+        let cam_n = (b - a).cross(c - a).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let ndotl = cam_n.dot(light_dir).abs();
+        let shade = 0.52 + 0.48 * ndotl;
+        let base = audits[ti].rgba;
+        let shaded = [
+            f64_to_u8_clamped(f64::from(base[0]) * shade),
+            f64_to_u8_clamped(f64::from(base[1]) * shade),
+            f64_to_u8_clamped(f64::from(base[2]) * shade),
+            base[3],
+        ];
+
+        let min_px = f64_floor_to_i32(sx0.min(sx1).min(sx2), 0, w_i32 - 1);
+        let max_px = f64_floor_to_i32(sx0.max(sx1).max(sx2), 0, w_i32 - 1);
+        let min_py = f64_floor_to_i32(sy0.min(sy1).min(sy2), 0, h_i32 - 1);
+        let max_py = f64_floor_to_i32(sy0.max(sy1).max(sy2), 0, h_i32 - 1);
+
+        let sign = if area2 > 0.0 { 1.0 } else { -1.0 };
+        let mut py = min_py;
+        while py <= max_py {
+            let cy_p = f64::from(py) + 0.5;
+            let row_off = idx(py.saturate::<u32>()) * w_usize;
+            let mut px = min_px;
+            while px <= max_px {
+                let cx_p = f64::from(px) + 0.5;
+                let w0 = edge_fn(sx1, sy1, sx2, sy2, cx_p, cy_p) * sign;
+                let w1 = edge_fn(sx2, sy2, sx0, sy0, cx_p, cy_p) * sign;
+                let w2 = edge_fn(sx0, sy0, sx1, sy1, cx_p, cy_p) * sign;
+                if w0 >= -1e-9 && w1 >= -1e-9 && w2 >= -1e-9 {
+                    let abs_inv = inv_area * sign;
+                    let z = (w0 * a.z + w1 * b.z + w2 * c.z) * abs_inv;
+                    let p_idx = row_off + idx(px.saturate::<u32>());
+                    if z > zbuf[p_idx] {
+                        zbuf[p_idx] = z;
+                        let dst = p_idx * 4;
+                        rgba[dst] = shaded[0];
+                        rgba[dst + 1] = shaded[1];
+                        rgba[dst + 2] = shaded[2];
+                        rgba[dst + 3] = shaded[3];
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    let _ = len_u32(tcount);
+    Ok(rgba)
+}
+
+/// Render a deterministic per-face DFM severity heatmap PNG via `blaze_cad_out::png`.
+pub fn render_heatmap_png<'a>(
+    view: MeshView<'_>,
+    audits: &[FaceAudit],
+    opts: HeatmapOpts,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Vec<u8, Alloc<'a>>, PrintError> {
+    let pixels = render_heatmap_rgba(view, audits, opts, scratch, scratch)?;
+    let bytes = png(
+        Image {
+            width: opts.width,
+            height: opts.height,
+            kind: PngKind::Rgba8,
+            pixels: &pixels,
+        },
+        PngOpts {
+            level: opts.compression,
+            limits: OutLimits::SHIPPED,
+            alloc,
+            scratch,
+        },
+    )?;
+    Ok(bytes)
+}
+
+#[inline]
+fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}

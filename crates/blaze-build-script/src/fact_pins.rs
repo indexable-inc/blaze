@@ -183,6 +183,7 @@ fn triple_stem(target: &str) -> Option<&'static str> {
 fn linux_triple(target: &str) -> Option<&'static str> {
     match target {
         "aarch64-unknown-linux-gnu" => Some("aarch64-unknown-linux-gnu"),
+        "x86_64-unknown-linux-gnu" => Some("x86_64-unknown-linux-gnu"),
         _ => None,
     }
 }

@@ -30,7 +30,11 @@ pub mod answer;
 pub mod digest;
 pub mod executor;
 pub mod request;
+/// Unified deterministic hypervisor Sentry core (`hvbox` macOS + KVM Linux) and pooled RPCs.
+pub mod sentry;
 
+#[cfg(test)]
+mod sentry_tests;
 #[cfg(test)]
 mod tests;
 
