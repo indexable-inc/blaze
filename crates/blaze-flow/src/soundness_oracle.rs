@@ -1,0 +1,2962 @@
+//! Concrete operational cell-memory soundness oracle and exhaustive soundness-hole hunter
+//! directly on [`crate::flow::Flow`] (Miri-for-Flow).
+//!
+//! Instead of abstracting places by syntactic tree prefixes, every `Local` is backed by
+//! [`CELLS_PER_LOCAL`] (= 4) concrete memory cells supporting both 1D arrays/structs (`0..4`)
+//! and 2D arrays (`[[T; 2]; 2]` with concrete cells `(0,0), (0,1), (1,0), (1,1)`).
+//!
+//! Every `Proj::Index` nondeterministically branches across **every** concrete runtime index
+//! `0..len` and every `Switch` / `Suspend` branches across **every** successor block under a
+//! bounded BFS explorer ([`explore_concrete_ub`]).
+//!
+//! **Soundness law ([`check_flow_soundness_against_oracle`]):**
+//! If [`explore_concrete_ub`] discovers ANY concrete execution trace reaching a [`UbKind`]
+//! while [`crate::record::check`] accepted the flow (`proof.is_some()`), then the checker has
+//! a soundness hole and [`SoundnessCheckResult::SoundnessHoleDetected`] is returned.
+#![blaze::sans_io]
+
+use blaze_own::{ADeque, AString, AVec, Alloc, format_in};
+use core::alloc::Allocator;
+use core::fmt;
+
+use crate::flow::{
+    Block, BorrowKind, Flow, FlowBuilder, Loan, Local, Operand, Place, Proj, Span, Stmt,
+    StmtKind, Value,
+};
+use crate::record;
+
+/// Concrete memory cells modeled per local (supports 1D `[T; 4]`, structs `0..4`, and 2D `[[T; 2]; 2]`).
+pub const CELLS_PER_LOCAL: usize = 4;
+
+/// Maximum locals tracked by the fixed-width concrete cell machine.
+pub const MAX_TRACKED_LOCALS: usize = 24;
+
+/// Maximum origins tracked in bitmasks.
+pub const MAX_TRACKED_ORIGINS: usize = 32;
+
+/// Maximum loans tracked in `u32` per-cell borrow bitmasks.
+pub const MAX_TRACKED_LOANS: usize = 32;
+
+/// Default bounded BFS state budget used by [`check_flow_soundness_against_oracle`].
+pub const DEFAULT_MAX_STATES: usize = 256;
+
+const CELL_ALL_MASK: u8 = 0b1111;
+const ZERO_SPAN: Span = Span { lo: 0, hi: 0 };
+
+// --------------------------------------------------------------------------- public oracle types
+
+/// Concrete operational state of one memory cell inside a [`Local`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CellState {
+    /// Whether this concrete cell currently holds an initialized value.
+    pub init: bool,
+    /// Bitmask of active shared, shallow, or reserved two-phase loans referencing this cell.
+    pub shared_loans: u32,
+    /// Bitmask of active mutable (or activated two-phase) loans referencing this cell.
+    pub mut_loans: u32,
+    /// Whether this cell was explicitly moved out since last initialization.
+    pub was_moved: bool,
+}
+
+impl CellState {
+    pub const fn uninit() -> Self {
+        Self { init: false, shared_loans: 0, mut_loans: 0, was_moved: false }
+    }
+
+    pub const fn initialized() -> Self {
+        Self { init: true, shared_loans: 0, mut_loans: 0, was_moved: false }
+    }
+}
+
+/// Concrete undefined behavior detected by the operational cell-memory machine.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UbKind {
+    /// Reading, copying, moving, or borrowing a concrete cell with `init == false`.
+    UseAfterMoveOrUninit { stmt: Stmt, local: Local, cell: u8 },
+    /// Writing, moving, or dropping a concrete cell with `shared_loans != 0 || mut_loans != 0`
+    /// while a loan on that cell is later used.
+    WriteWhileBorrowed { stmt: Stmt, local: Local, cell: u8 },
+    /// Reading or shared-borrowing a cell with `mut_loans != 0`, or mut-borrowing / activating
+    /// a cell with `shared_loans != 0 || mut_loans != 0`, while the conflicting loan is later used.
+    MutAliasing { stmt: Stmt, local: Local, cell: u8 },
+    /// Moving out of a concrete cell that was already moved out.
+    DoubleMove { stmt: Stmt, local: Local, cell: u8 },
+}
+
+impl fmt::Display for UbKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::UseAfterMoveOrUninit { stmt, local, cell } => {
+                write!(f, "UseAfterMoveOrUninit at {stmt} on {local}[cell {cell}]")
+            }
+            Self::WriteWhileBorrowed { stmt, local, cell } => {
+                write!(f, "WriteWhileBorrowed at {stmt} on {local}[cell {cell}]")
+            }
+            Self::MutAliasing { stmt, local, cell } => {
+                write!(f, "MutAliasing at {stmt} on {local}[cell {cell}]")
+            }
+            Self::DoubleMove { stmt, local, cell } => {
+                write!(f, "DoubleMove at {stmt} on {local}[cell {cell}]")
+            }
+        }
+    }
+}
+
+/// One concrete execution step in a [`ConcreteUbTrace`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TraceStep {
+    pub stmt: Stmt,
+    /// Concrete runtime index chosen for `Proj::Index` during this step, if any.
+    pub index_choice: Option<u8>,
+    /// Target basic block taken on a control-flow edge, if any.
+    pub branch_target: Option<Block>,
+}
+
+/// A concrete execution witness reaching undefined behavior in [`Flow`].
+#[derive(Debug)]
+pub struct ConcreteUbTrace<'a> {
+    pub kind: UbKind,
+    pub path: AVec<'a, TraceStep>,
+}
+
+impl<'a> ConcreteUbTrace<'a> {
+    /// Formats the concrete UB witness and its executed statement path into `alloc`.
+    pub fn format_trace(&self, alloc: Alloc<'a>) -> AString<'a> {
+        let mut out = format_in!(alloc, "UB: {} (steps={}):", self.kind, self.path.len());
+        for step in self.path.iter() {
+            let chunk = match (step.index_choice, step.branch_target) {
+                (Some(idx), Some(blk)) => format_in!(alloc, " {}[i={idx}->{blk}]", step.stmt),
+                (Some(idx), None) => format_in!(alloc, " {}[i={idx}]", step.stmt),
+                (None, Some(blk)) => format_in!(alloc, " {}[->{blk}]", step.stmt),
+                (None, None) => format_in!(alloc, " {}", step.stmt),
+            };
+            out.push_str(chunk.as_str());
+        }
+        out
+    }
+}
+
+/// Result of verifying [`crate::record::check`] against the concrete cell-memory oracle.
+#[derive(Debug)]
+pub enum SoundnessCheckResult<'a> {
+    /// Either no concrete UB exists within the state bound, or `blaze-flow` rejected the flow.
+    Sound,
+    /// CRITICAL: a concrete UB execution trace exists AND `blaze-flow` accepted the flow!
+    SoundnessHoleDetected(ConcreteUbTrace<'a>),
+}
+
+impl SoundnessCheckResult<'_> {
+    pub fn is_sound(&self) -> bool {
+        matches!(self, Self::Sound)
+    }
+}
+
+/// Concrete cell geometry inferred for a single [`Local`] from the flow's place table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LocalLayout {
+    /// Number of outer elements (`1..=4`).
+    pub outer_len: u8,
+    /// Number of concrete cells per outer element (`1` for 1D, `2` for 2D `2x2`).
+    pub outer_stride: u8,
+    /// Number of inner elements per outer element (`1` for 1D, `2` for 2D `2x2`).
+    pub inner_len: u8,
+    /// Whether multiple distinct `Proj::Downcast` variants appear on this local.
+    pub has_multi_downcast: bool,
+}
+
+impl LocalLayout {
+    const fn default_flat() -> Self {
+        Self { outer_len: 4, outer_stride: 1, inner_len: 1, has_multi_downcast: false }
+    }
+
+    /// Total active concrete cells for this local (`1..=4`).
+    #[inline]
+    pub const fn total_cells(self) -> u8 {
+        let total = self.outer_len.saturating_mul(self.outer_stride);
+        if total == 0 {
+            1
+        } else if total > 4 {
+            4
+        } else {
+            total
+        }
+    }
+
+    /// Bitmask covering all active concrete cells of this local.
+    #[inline]
+    pub const fn full_mask(self) -> u8 {
+        let count = self.total_cells();
+        if count >= 4 { CELL_ALL_MASK } else { (1u8 << count) - 1 }
+    }
+}
+
+/// One concrete cell resolution result for a [`Place`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResolvedCells {
+    pub local: Local,
+    /// Low 4 bits indicate which concrete cells `0..4` of `local` are addressed.
+    pub cell_mask: u8,
+    /// Last concrete runtime index chosen while resolving `Proj::Index`, if any.
+    pub chosen_index: Option<u8>,
+}
+
+/// Summary report returned by [`run_soundness_hunter_suite`].
+#[derive(Debug)]
+pub struct HunterSummary<'a> {
+    pub gallery_checked: u32,
+    pub gallery_ub_caught_by_both: u32,
+    pub random_checked: u32,
+    pub both_accepted_safe: u32,
+    pub both_rejected_ub: u32,
+    pub checker_conservative_rejects: u32,
+    pub soundness_holes: u32,
+    pub first_hole: Option<ConcreteUbTrace<'a>>,
+    pub first_hole_description: Option<AString<'a>>,
+}
+
+// --------------------------------------------------------------------------- projection resolution
+
+const MAX_PLACE_DEPTH: usize = 16;
+
+/// Infers a consistent concrete cell layout per local from `flow.places`.
+///
+/// Guarantees that any two places `blaze-flow` proves disjoint (`Field(x) != Field(y)`,
+/// `Downcast(x) != Downcast(y)`, or `constant_disjoint` on `ConstantIndex`/`Subslice`)
+/// map to strictly disjoint cell masks (never aliasing via modulo wraparound).
+fn infer_local_layouts<A: Allocator>(flow: &Flow<A>) -> [LocalLayout; MAX_TRACKED_LOCALS] {
+    let mut layouts = [LocalLayout::default_flat(); MAX_TRACKED_LOCALS];
+    let mut max_depth = [0u8; MAX_TRACKED_LOCALS];
+    let mut d1_req = [0u32; MAX_TRACKED_LOCALS];
+    let mut d2_req = [0u32; MAX_TRACKED_LOCALS];
+    let mut first_downcast = [u32::MAX; MAX_TRACKED_LOCALS];
+    let mut multi_downcast = [false; MAX_TRACKED_LOCALS];
+
+    for p_idx in 0..flow.places.len() {
+        let Ok(p_u32) = u32::try_from(p_idx) else {
+            break;
+        };
+        let place = Place(p_u32);
+        let row = flow.place(place);
+        let li = row.local.index();
+        if li >= MAX_TRACKED_LOCALS {
+            continue;
+        }
+        let mut projs = [Proj::Deref; MAX_PLACE_DEPTH];
+        let mut proj_len = 0usize;
+        let mut cur = place;
+        while let Some(proj) = flow.place(cur).proj {
+            if proj_len < MAX_PLACE_DEPTH {
+                projs[proj_len] = proj;
+                proj_len += 1;
+            }
+            match flow.place(cur).parent {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        projs[..proj_len].reverse();
+
+        let mut struct_depth = 0u8;
+        for &proj in &projs[..proj_len] {
+            let req = match proj {
+                Proj::Deref | Proj::DerefBox => continue,
+                Proj::Downcast(variant) => {
+                    if first_downcast[li] == u32::MAX {
+                        first_downcast[li] = variant;
+                    } else if first_downcast[li] != variant {
+                        multi_downcast[li] = true;
+                    }
+                    continue;
+                }
+                Proj::Field(field) => field.saturating_add(1),
+                Proj::Fields(_) => 4,
+                Proj::Index => 2,
+                Proj::ConstantIndex { offset, min_length, from_end: false } => {
+                    min_length.max(offset.saturating_add(1))
+                }
+                Proj::ConstantIndex { offset, min_length, from_end: true } => {
+                    min_length.max(offset)
+                }
+                Proj::Subslice { from, to, from_end: false } => from.max(to),
+                Proj::Subslice { from, to, from_end: true } => {
+                    // Request one extra slot so `from..(len - to)` is non-empty when <= 4.
+                    from.saturating_add(to).saturating_add(1)
+                }
+            };
+            struct_depth = struct_depth.saturating_add(1);
+            if struct_depth == 1 {
+                if req > d1_req[li] {
+                    d1_req[li] = req;
+                }
+            } else if struct_depth == 2 && req > d2_req[li] {
+                d2_req[li] = req;
+            }
+        }
+        if struct_depth > max_depth[li] {
+            max_depth[li] = struct_depth;
+        }
+    }
+
+    for li in 0..MAX_TRACKED_LOCALS {
+        let md = max_depth[li];
+        let r1 = d1_req[li];
+        let r2 = d2_req[li];
+        if md >= 2 && r1 <= 2 && r2 <= 2 {
+            layouts[li] = LocalLayout {
+                outer_len: 2,
+                outer_stride: 2,
+                inner_len: 2,
+                has_multi_downcast: multi_downcast[li],
+            };
+        } else {
+            let clamped = if r1 == 0 || r1 >= 4 {
+                4u8
+            } else {
+                u8::try_from(r1).unwrap_or(4)
+            };
+            layouts[li] = LocalLayout {
+                outer_len: clamped,
+                outer_stride: 1,
+                inner_len: 1,
+                has_multi_downcast: multi_downcast[li],
+            };
+        }
+    }
+    layouts
+}
+
+#[derive(Clone, Copy)]
+struct CellRange {
+    start: u8,
+    len: u8,
+    step_index: u8,
+    chosen_index: Option<u8>,
+}
+
+impl CellRange {
+    fn to_mask(self) -> u8 {
+        if self.len == 0 || self.start >= 4 {
+            return 0;
+        }
+        let end = self.start.saturating_add(self.len).min(4);
+        let mut mask = 0u8;
+        let mut c = self.start;
+        while c < end {
+            mask |= 1u8 << c;
+            c += 1;
+        }
+        mask
+    }
+}
+
+/// Resolves `place` to one or more concrete cell masks inside its [`Local`].
+///
+/// - When `runtime_index_choices` is non-empty, each `Proj::Index` consumes the next concrete
+///   index from `runtime_index_choices`.
+/// - When `runtime_index_choices` is empty (`&[]`), each `Proj::Index` exhaustively branches
+///   across **every** concrete runtime index `0..len` in the local's layout.
+pub fn resolve_cells<'a, A: Allocator>(
+    flow: &Flow<A>,
+    place: Place,
+    runtime_index_choices: &[u8],
+    alloc: Alloc<'a>,
+) -> AVec<'a, ResolvedCells> {
+    let layouts = infer_local_layouts(flow);
+    resolve_cells_with_layouts(flow, &layouts, place, runtime_index_choices, alloc)
+}
+
+fn resolve_cells_with_layouts<'a, A: Allocator>(
+    flow: &Flow<A>,
+    layouts: &[LocalLayout; MAX_TRACKED_LOCALS],
+    place: Place,
+    runtime_index_choices: &[u8],
+    alloc: Alloc<'a>,
+) -> AVec<'a, ResolvedCells> {
+    let mut out = AVec::new_in(alloc);
+    let row = flow.place(place);
+    let li = row.local.index();
+    if li >= MAX_TRACKED_LOCALS {
+        return out;
+    }
+    let layout = layouts[li];
+
+    // Collect projections from root local down to `place`.
+    let mut projs = [Proj::Deref; MAX_PLACE_DEPTH];
+    let mut proj_len = 0usize;
+    let mut cur = place;
+    while let Some(proj) = flow.place(cur).proj {
+        if proj_len >= MAX_PLACE_DEPTH {
+            return out;
+        }
+        projs[proj_len] = proj;
+        proj_len += 1;
+        match flow.place(cur).parent {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    projs[..proj_len].reverse();
+
+    let mut frontier = AVec::with_capacity_in(4, alloc);
+    let mut next_frontier = AVec::with_capacity_in(4, alloc);
+    frontier.push(CellRange {
+        start: 0,
+        len: layout.total_cells(),
+        step_index: 0,
+        chosen_index: None,
+    });
+
+    let mut choice_cursor = 0usize;
+    for &proj in &projs[..proj_len] {
+        next_frontier.clear();
+        let supplied_choice = if matches!(proj, Proj::Index) && !runtime_index_choices.is_empty() {
+            let c = runtime_index_choices.get(choice_cursor).copied();
+            choice_cursor += 1;
+            c
+        } else {
+            None
+        };
+        let explicit_mode = !runtime_index_choices.is_empty();
+
+        for range in frontier.iter().copied() {
+            let stride = if range.step_index == 0 && layout.outer_stride > 1 {
+                layout.outer_stride
+            } else {
+                1u8
+            };
+            let elem_count = range.len / stride;
+
+            match proj {
+                Proj::Deref | Proj::DerefBox | Proj::Fields(_) => {
+                    next_frontier.push(range);
+                }
+                Proj::Downcast(variant) => {
+                    if layout.has_multi_downcast {
+                        if let Ok(v) = u8::try_from(variant)
+                            && v < elem_count
+                        {
+                            next_frontier.push(CellRange {
+                                start: range.start.saturating_add(v.saturating_mul(stride)),
+                                len: stride,
+                                step_index: range.step_index.saturating_add(1),
+                                chosen_index: range.chosen_index,
+                            });
+                        }
+                    } else {
+                        next_frontier.push(range);
+                    }
+                }
+                Proj::Field(field) => {
+                    if let Ok(f) = u8::try_from(field)
+                        && f < elem_count
+                    {
+                        next_frontier.push(CellRange {
+                            start: range.start.saturating_add(f.saturating_mul(stride)),
+                            len: stride,
+                            step_index: range.step_index.saturating_add(1),
+                            chosen_index: range.chosen_index,
+                        });
+                    }
+                }
+                Proj::ConstantIndex { offset, min_length, from_end } => {
+                    let elem_u32 = u32::from(elem_count);
+                    if elem_u32 < min_length {
+                        continue;
+                    }
+                    let idx_opt = if from_end {
+                        if offset >= 1 && offset <= elem_u32 {
+                            u8::try_from(elem_u32 - offset).ok()
+                        } else {
+                            None
+                        }
+                    } else if offset < elem_u32 {
+                        u8::try_from(offset).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = idx_opt {
+                        next_frontier.push(CellRange {
+                            start: range.start.saturating_add(idx.saturating_mul(stride)),
+                            len: stride,
+                            step_index: range.step_index.saturating_add(1),
+                            chosen_index: range.chosen_index,
+                        });
+                    }
+                }
+                Proj::Subslice { from, to, from_end } => {
+                    let elem_u32 = u32::from(elem_count);
+                    let bounds_opt = if from_end {
+                        if from.saturating_add(to) <= elem_u32 {
+                            let hi = elem_u32 - to;
+                            match (u8::try_from(from), u8::try_from(hi)) {
+                                (Ok(lo8), Ok(hi8)) if lo8 <= hi8 => Some((lo8, hi8)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else if to <= elem_u32 && from <= to {
+                        match (u8::try_from(from), u8::try_from(to)) {
+                            (Ok(lo8), Ok(hi8)) => Some((lo8, hi8)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((lo8, hi8)) = bounds_opt {
+                        let sub_len = hi8.saturating_sub(lo8).saturating_mul(stride);
+                        if sub_len > 0 {
+                            next_frontier.push(CellRange {
+                                start: range.start.saturating_add(lo8.saturating_mul(stride)),
+                                len: sub_len,
+                                step_index: range.step_index.saturating_add(1),
+                                chosen_index: range.chosen_index,
+                            });
+                        }
+                    }
+                }
+                Proj::Index => {
+                    if explicit_mode {
+                        if let Some(c) = supplied_choice
+                            && c < elem_count
+                        {
+                            next_frontier.push(CellRange {
+                                start: range.start.saturating_add(c.saturating_mul(stride)),
+                                len: stride,
+                                step_index: range.step_index.saturating_add(1),
+                                chosen_index: Some(c),
+                            });
+                        }
+                    } else {
+                        for idx in 0..elem_count {
+                            next_frontier.push(CellRange {
+                                start: range.start.saturating_add(idx.saturating_mul(stride)),
+                                len: stride,
+                                step_index: range.step_index.saturating_add(1),
+                                chosen_index: Some(idx),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        core::mem::swap(&mut frontier, &mut next_frontier);
+        if frontier.is_empty() {
+            return out;
+        }
+    }
+
+    for range in frontier.iter().copied() {
+        let mask = range.to_mask();
+        if mask != 0 {
+            out.push(ResolvedCells {
+                local: row.local,
+                cell_mask: mask,
+                chosen_index: range.chosen_index,
+            });
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------------- concrete machine
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ConflictCause {
+    /// 0 = none, 1 = WriteWhileBorrowed, 2 = MutAliasing
+    tag: u8,
+    cell: u8,
+    local: u16,
+    stmt: u32,
+}
+
+impl ConflictCause {
+    const NONE: Self = Self { tag: 0, cell: 0, local: 0, stmt: 0 };
+
+    fn to_ub(self) -> Option<UbKind> {
+        let stmt = Stmt(self.stmt);
+        let local = Local(u32::from(self.local));
+        match self.tag {
+            1 => Some(UbKind::WriteWhileBorrowed { stmt, local, cell: self.cell }),
+            2 => Some(UbKind::MutAliasing { stmt, local, cell: self.cell }),
+            _ => None,
+        }
+    }
+}
+
+/// Complete concrete machine state (dedup key for BFS).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct MachineState {
+    pc: u32,
+    init_mask: [u8; MAX_TRACKED_LOCALS],
+    moved_mask: [u8; MAX_TRACKED_LOCALS],
+    shared_loans: [[u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
+    mut_loans: [[u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
+    local_loans: [u32; MAX_TRACKED_LOCALS],
+    invalidated_loans: u32,
+    loan_cell_mask: [u8; MAX_TRACKED_LOANS],
+}
+
+impl MachineState {
+    fn initial<A: Allocator>(flow: &Flow<A>, layouts: &[LocalLayout; MAX_TRACKED_LOCALS]) -> Self {
+        let mut init_mask = [0u8; MAX_TRACKED_LOCALS];
+        let tracked = usize::try_from(flow.locals).unwrap_or(0).min(MAX_TRACKED_LOCALS);
+        for li in 0..tracked {
+            let l_u32 = u32::try_from(li).unwrap_or(0);
+            if l_u32 >= 1 && l_u32 <= flow.args {
+                init_mask[li] = layouts[li].full_mask();
+            }
+        }
+        Self {
+            pc: flow.entry().0,
+            init_mask,
+            moved_mask: [0u8; MAX_TRACKED_LOCALS],
+            shared_loans: [[0u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
+            mut_loans: [[0u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
+            local_loans: [0u32; MAX_TRACKED_LOCALS],
+            invalidated_loans: 0,
+            loan_cell_mask: [0u8; MAX_TRACKED_LOANS],
+        }
+    }
+
+    fn cell_state(&self, local: Local, cell: usize) -> CellState {
+        let li = local.index();
+        if li >= MAX_TRACKED_LOCALS || cell >= CELLS_PER_LOCAL {
+            return CellState::uninit();
+        }
+        let bit = 1u8 << cell;
+        CellState {
+            init: (self.init_mask[li] & bit) != 0,
+            shared_loans: self.shared_loans[li][cell],
+            mut_loans: self.mut_loans[li][cell],
+            was_moved: (self.moved_mask[li] & bit) != 0,
+        }
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |acc: &mut u64, v: u64| {
+            *acc ^= v;
+            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3u64);
+        };
+        mix(&mut h, u64::from(self.pc));
+        mix(&mut h, u64::from(self.invalidated_loans));
+        for li in 0..MAX_TRACKED_LOCALS {
+            let packed = u64::from(self.init_mask[li])
+                | (u64::from(self.moved_mask[li]) << 8)
+                | (u64::from(self.local_loans[li]) << 16);
+            if packed != 0 {
+                mix(&mut h, packed ^ (u64::try_from(li).unwrap_or(0) << 56));
+            }
+            for c in 0..CELLS_PER_LOCAL {
+                let s = self.shared_loans[li][c];
+                let m = self.mut_loans[li][c];
+                if s != 0 || m != 0 {
+                    mix(&mut h, u64::from(s) | (u64::from(m) << 32));
+                }
+            }
+        }
+        for (idx, &mask) in self.loan_cell_mask.iter().enumerate() {
+            if mask != 0 {
+                mix(&mut h, u64::from(mask) | (u64::try_from(idx).unwrap_or(0) << 8));
+            }
+        }
+        h
+    }
+}
+
+/// Precomputed static metadata of a `Flow` for fast concrete execution.
+struct OracleCtx {
+    layouts: [LocalLayout; MAX_TRACKED_LOCALS],
+    local_origin_mask: [u32; MAX_TRACKED_LOCALS],
+    local_drop_origin_mask: [u32; MAX_TRACKED_LOCALS],
+    /// Transitive closure of `flow.subsets`: bit `j` set in `origin_reaches[i]` iff `i ->* j`.
+    origin_reaches: [u32; MAX_TRACKED_ORIGINS],
+    loan_origin: [u8; MAX_TRACKED_LOANS],
+}
+
+impl OracleCtx {
+    fn new<A: Allocator>(flow: &Flow<A>) -> Self {
+        let layouts = infer_local_layouts(flow);
+        let mut local_origin_mask = [0u32; MAX_TRACKED_LOCALS];
+        let mut local_no_drop_mask = [0u32; MAX_TRACKED_LOCALS];
+
+        for &(l, o) in flow.local_origins.iter() {
+            let li = l.index();
+            let oi = o.index();
+            if li < MAX_TRACKED_LOCALS && oi < MAX_TRACKED_ORIGINS {
+                local_origin_mask[li] |= 1u32 << oi;
+            }
+        }
+        for &(l, o) in flow.local_no_drop_origins.iter() {
+            let li = l.index();
+            let oi = o.index();
+            if li < MAX_TRACKED_LOCALS && oi < MAX_TRACKED_ORIGINS {
+                local_no_drop_mask[li] |= 1u32 << oi;
+            }
+        }
+        let mut local_drop_origin_mask = [0u32; MAX_TRACKED_LOCALS];
+        for li in 0..MAX_TRACKED_LOCALS {
+            local_drop_origin_mask[li] = local_origin_mask[li] & !local_no_drop_mask[li];
+        }
+
+        let mut origin_reaches = [0u32; MAX_TRACKED_ORIGINS];
+        for oi in 0..MAX_TRACKED_ORIGINS {
+            origin_reaches[oi] = 1u32 << oi;
+        }
+        for &(_, from, into) in flow.subsets.iter() {
+            let fi = from.index();
+            let ti = into.index();
+            if fi < MAX_TRACKED_ORIGINS && ti < MAX_TRACKED_ORIGINS {
+                origin_reaches[fi] |= 1u32 << ti;
+            }
+        }
+        // Floyd-Warshall bitset transitive closure over <= 32 origins.
+        for k in 0..MAX_TRACKED_ORIGINS {
+            let k_bit = 1u32 << k;
+            let k_row = origin_reaches[k];
+            for row in origin_reaches.iter_mut() {
+                if (*row & k_bit) != 0 {
+                    *row |= k_row;
+                }
+            }
+        }
+
+        let mut loan_origin = [u8::MAX; MAX_TRACKED_LOANS];
+        for (idx, row) in flow.loans.iter().enumerate() {
+            if idx >= MAX_TRACKED_LOANS {
+                break;
+            }
+            if let Ok(o8) = u8::try_from(row.origin.0)
+                && usize::from(o8) < MAX_TRACKED_ORIGINS
+            {
+                loan_origin[idx] = o8;
+            }
+        }
+
+        Self {
+            layouts,
+            local_origin_mask,
+            local_drop_origin_mask,
+            origin_reaches,
+            loan_origin,
+        }
+    }
+
+    fn filter_loans_for_local(&self, local: Local, candidate_loans: u32) -> u32 {
+        let li = local.index();
+        if li >= MAX_TRACKED_LOCALS || candidate_loans == 0 {
+            return 0;
+        }
+        let target_origins = self.local_origin_mask[li];
+        if target_origins == 0 {
+            return 0;
+        }
+        let mut kept = 0u32;
+        let mut rem = candidate_loans;
+        while rem != 0 {
+            let bit_idx = usize::try_from(rem.trailing_zeros()).unwrap_or(0);
+            let bit = 1u32 << bit_idx;
+            rem &= rem - 1;
+            let o = usize::from(self.loan_origin[bit_idx]);
+            if o < MAX_TRACKED_ORIGINS && (self.origin_reaches[o] & target_origins) != 0 {
+                kept |= bit;
+            }
+        }
+        kept
+    }
+
+    fn filter_drop_loans_for_local(&self, local: Local, candidate_loans: u32) -> u32 {
+        let li = local.index();
+        if li >= MAX_TRACKED_LOCALS || candidate_loans == 0 {
+            return 0;
+        }
+        let drop_origins = self.local_drop_origin_mask[li];
+        if drop_origins == 0 {
+            return 0;
+        }
+        let mut kept = 0u32;
+        let mut rem = candidate_loans;
+        while rem != 0 {
+            let bit_idx = usize::try_from(rem.trailing_zeros()).unwrap_or(0);
+            let bit = 1u32 << bit_idx;
+            rem &= rem - 1;
+            let o = usize::from(self.loan_origin[bit_idx]);
+            if o < MAX_TRACKED_ORIGINS && (self.origin_reaches[o] & drop_origins) != 0 {
+                kept |= bit;
+            }
+        }
+        kept
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AccessSpec {
+    stmt: Stmt,
+    place: Place,
+    write: bool,
+    deep: bool,
+    drop: bool,
+    is_borrow_or_activate: bool,
+    except: Option<Loan>,
+}
+
+/// Checks whether a loan and a concrete cell access touch the same side of any `Proj::Deref`
+/// boundary (separating a stack pointer slot from its heap/referent target).
+fn deref_boundary_allows_conflict<A: Allocator>(
+    flow: &Flow<A>,
+    loan_id: Loan,
+    access: AccessSpec,
+) -> bool {
+    let loan_row = flow.loan(loan_id);
+    let ra = flow.place(loan_row.place);
+    let rb = flow.place(access.place);
+    if ra.local != rb.local {
+        return false;
+    }
+    if rb.depth <= ra.depth {
+        if !access.deep && flow.deref_below(loan_row.place, rb.depth) {
+            return false;
+        }
+    } else if loan_row.kind == BorrowKind::Shallow && flow.deref_below(access.place, ra.depth) {
+        return false;
+    }
+
+    if rb.depth < ra.depth && flow.is_prefix(access.place, loan_row.place) {
+        for d in (rb.depth + 1)..=ra.depth {
+            let step = flow.place(flow.ancestor(loan_row.place, d));
+            if step.of_shared_ref {
+                return false;
+            }
+        }
+        if access.drop {
+            for d in (rb.depth + 1)..=ra.depth {
+                let step = flow.place(flow.ancestor(loan_row.place, d));
+                if step.of_drop_type {
+                    break;
+                }
+                if step.proj == Some(Proj::Deref) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Removes `loan_bit` from all cell loan bitmasks of `loan_local`.
+fn clear_loan_from_cells(state: &mut MachineState, loan_local: usize, loan_bit: u32) {
+    if loan_local >= MAX_TRACKED_LOCALS {
+        return;
+    }
+    for c in 0..CELLS_PER_LOCAL {
+        state.shared_loans[loan_local][c] &= !loan_bit;
+        state.mut_loans[loan_local][c] &= !loan_bit;
+    }
+}
+
+/// Checks whether using `loans_mask` touches any previously invalidated loan.
+fn check_invalidated_loans(
+    state: &MachineState,
+    causes: &[ConflictCause; MAX_TRACKED_LOANS],
+    loans_mask: u32,
+) -> Option<UbKind> {
+    let bad = loans_mask & state.invalidated_loans;
+    if bad == 0 {
+        return None;
+    }
+    let idx = usize::try_from(bad.trailing_zeros()).unwrap_or(0);
+    causes[idx].to_ub()
+}
+
+/// Checks initialization of every concrete cell in `cell_mask` of `local`.
+fn check_cells_initialized(
+    state: &MachineState,
+    stmt: Stmt,
+    local: Local,
+    cell_mask: u8,
+    is_move: bool,
+) -> Option<UbKind> {
+    let li = local.index();
+    if li >= MAX_TRACKED_LOCALS {
+        return None;
+    }
+    let uninit = cell_mask & !state.init_mask[li];
+    if uninit == 0 {
+        return None;
+    }
+    let cell = u8::try_from(uninit.trailing_zeros()).unwrap_or(0);
+    let cs = state.cell_state(local, usize::from(cell));
+    if is_move && cs.was_moved {
+        Some(UbKind::DoubleMove { stmt, local, cell })
+    } else {
+        Some(UbKind::UseAfterMoveOrUninit { stmt, local, cell })
+    }
+}
+
+/// Applies concrete loan conflict detection on `cell_mask` of `local`.
+///
+/// Any conflicting active loan is marked invalidated (recording the exact `WriteWhileBorrowed`
+/// or `MutAliasing` cause) and removed from active cell masks; if that loan is subsequently used
+/// (or escapes live), the machine reports the recorded [`UbKind`].
+fn apply_loan_conflicts<A: Allocator>(
+    flow: &Flow<A>,
+    state: &mut MachineState,
+    causes: &mut [ConflictCause; MAX_TRACKED_LOANS],
+    local: Local,
+    cell_mask: u8,
+    access: AccessSpec,
+) {
+    let li = local.index();
+    if li >= MAX_TRACKED_LOCALS || cell_mask == 0 {
+        return;
+    }
+    let cause_tag: u8 = if access.is_borrow_or_activate || !access.write { 2 } else { 1 };
+    let local_u16 = u16::try_from(local.0).unwrap_or(u16::MAX);
+
+    for c in 0..CELLS_PER_LOCAL {
+        if (cell_mask & (1u8 << c)) == 0 {
+            continue;
+        }
+        let mut conflicting = if access.write {
+            state.shared_loans[li][c] | state.mut_loans[li][c]
+        } else {
+            state.mut_loans[li][c]
+        };
+        if let Some(ex) = access.except {
+            let ex_idx = ex.index();
+            if ex_idx < MAX_TRACKED_LOANS {
+                conflicting &= !(1u32 << ex_idx);
+            }
+        }
+        while conflicting != 0 {
+            let loan_idx = usize::try_from(conflicting.trailing_zeros()).unwrap_or(0);
+            let loan_bit = 1u32 << loan_idx;
+            conflicting &= conflicting - 1;
+            let Ok(loan_u32) = u32::try_from(loan_idx) else {
+                continue;
+            };
+            if !deref_boundary_allows_conflict(flow, Loan(loan_u32), access) {
+                continue;
+            }
+            state.invalidated_loans |= loan_bit;
+            if causes[loan_idx].tag == 0 {
+                causes[loan_idx] = ConflictCause {
+                    tag: cause_tag,
+                    cell: u8::try_from(c).unwrap_or(0),
+                    local: local_u16,
+                    stmt: access.stmt.0,
+                };
+            }
+            clear_loan_from_cells(state, li, loan_bit);
+        }
+    }
+}
+
+/// Applies `loans::kills`: overwriting a prefix `dest` detaches any active loan below `dest`.
+fn apply_kills<A: Allocator>(flow: &Flow<A>, state: &mut MachineState, dest: Place) {
+    let dest_local = flow.place(dest).local.index();
+    if dest_local >= MAX_TRACKED_LOCALS {
+        return;
+    }
+    let mut active_on_local = 0u32;
+    for c in 0..CELLS_PER_LOCAL {
+        active_on_local |= state.shared_loans[dest_local][c] | state.mut_loans[dest_local][c];
+    }
+    while active_on_local != 0 {
+        let loan_idx = usize::try_from(active_on_local.trailing_zeros()).unwrap_or(0);
+        let loan_bit = 1u32 << loan_idx;
+        active_on_local &= active_on_local - 1;
+        let Ok(loan_u32) = u32::try_from(loan_idx) else {
+            continue;
+        };
+        if flow.is_prefix(dest, flow.loan(Loan(loan_u32)).place) {
+            clear_loan_from_cells(state, dest_local, loan_bit);
+        }
+    }
+}
+
+/// Checks whether a destination place passes through `Deref` or `DerefBox`, and if so verifies
+/// the pointer prefix above the deref is initialized and holds no invalidated loans.
+fn check_dest_deref_prefix<A: Allocator>(
+    flow: &Flow<A>,
+    ctx: &OracleCtx,
+    state: &MachineState,
+    causes: &[ConflictCause; MAX_TRACKED_LOANS],
+    stmt: Stmt,
+    dest: Place,
+    alloc: Alloc<'_>,
+) -> Option<UbKind> {
+    let mut cur = dest;
+    let mut saw_deref = false;
+    while let Some(parent) = flow.place(cur).parent {
+        if matches!(flow.place(cur).proj, Some(Proj::Deref | Proj::DerefBox)) {
+            saw_deref = true;
+        }
+        cur = parent;
+        if saw_deref {
+            let li = flow.place(cur).local.index();
+            if li < MAX_TRACKED_LOCALS
+                && let Some(ub) = check_invalidated_loans(state, causes, state.local_loans[li])
+            {
+                return Some(ub);
+            }
+            let prefix_res = resolve_cells_with_layouts(flow, &ctx.layouts, cur, &[], alloc);
+            for res in prefix_res.iter() {
+                if let Some(ub) =
+                    check_cells_initialized(state, stmt, res.local, res.cell_mask, false)
+                {
+                    return Some(ub);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct BranchState {
+    state: MachineState,
+    causes: [ConflictCause; MAX_TRACKED_LOANS],
+    index_choice: Option<u8>,
+    incoming_loans: u32,
+}
+
+fn push_branch_capped(
+    out: &mut AVec<'_, BranchState>,
+    branch: &BranchState,
+    cap: usize,
+) {
+    if out.len() < cap {
+        out.push(*branch);
+    }
+}
+
+/// Applies one operand (`Copy` / `Move` / `Const`) across every concrete state in `frontier`.
+fn apply_operand_frontier<'a, A: Allocator>(
+    flow: &Flow<A>,
+    ctx: &OracleCtx,
+    stmt: Stmt,
+    op: Operand,
+    frontier: &mut AVec<'a, BranchState>,
+    next_frontier: &mut AVec<'a, BranchState>,
+    branch_cap: usize,
+    alloc: Alloc<'_>,
+) -> Option<(UbKind, Option<u8>)> {
+    let (place, is_move) = match op {
+        Operand::Copy(p) => (p, false),
+        Operand::Move(p) => (p, true),
+        Operand::Const => return None,
+    };
+    let resolved = resolve_cells_with_layouts(flow, &ctx.layouts, place, &[], alloc);
+    next_frontier.clear();
+
+    for br in frontier.iter() {
+        let li = flow.place(place).local.index();
+        if li < MAX_TRACKED_LOCALS
+            && let Some(ub) =
+                check_invalidated_loans(&br.state, &br.causes, br.state.local_loans[li])
+        {
+            return Some((ub, br.index_choice));
+        }
+        if resolved.is_empty() {
+            let mut updated = *br;
+            if li < MAX_TRACKED_LOCALS {
+                updated.incoming_loans |= br.state.local_loans[li];
+            }
+            push_branch_capped(next_frontier, &updated, branch_cap);
+            continue;
+        }
+        for res in resolved.iter() {
+            let idx_choice = res.chosen_index.or(br.index_choice);
+            if let Some(ub) =
+                check_cells_initialized(&br.state, stmt, res.local, res.cell_mask, is_move)
+            {
+                return Some((ub, idx_choice));
+            }
+            let mut updated = *br;
+            updated.index_choice = idx_choice;
+            apply_loan_conflicts(
+                flow,
+                &mut updated.state,
+                &mut updated.causes,
+                res.local,
+                res.cell_mask,
+                AccessSpec {
+                    stmt,
+                    place,
+                    write: is_move,
+                    deep: true,
+                    drop: false,
+                    is_borrow_or_activate: false,
+                    except: None,
+                },
+            );
+            if li < MAX_TRACKED_LOCALS {
+                updated.incoming_loans |= updated.state.local_loans[li];
+                if is_move {
+                    updated.state.init_mask[li] &= !res.cell_mask;
+                    updated.state.moved_mask[li] |= res.cell_mask;
+                    if flow.place(place).depth == 0 {
+                        updated.state.local_loans[li] = 0;
+                    }
+                }
+            }
+            push_branch_capped(next_frontier, &updated, branch_cap);
+        }
+    }
+    core::mem::swap(frontier, next_frontier);
+    None
+}
+
+/// Applies destination write `dest` across every state in `frontier`.
+fn apply_dest_frontier<'a, A: Allocator>(
+    flow: &Flow<A>,
+    ctx: &OracleCtx,
+    stmt: Stmt,
+    dest: Place,
+    frontier: &mut AVec<'a, BranchState>,
+    next_frontier: &mut AVec<'a, BranchState>,
+    branch_cap: usize,
+    alloc: Alloc<'_>,
+) -> Option<(UbKind, Option<u8>)> {
+    let dest_row = flow.place(dest);
+    let dest_li = dest_row.local.index();
+    let resolved = resolve_cells_with_layouts(flow, &ctx.layouts, dest, &[], alloc);
+    next_frontier.clear();
+
+    for br in frontier.iter() {
+        if let Some(ub) =
+            check_dest_deref_prefix(flow, ctx, &br.state, &br.causes, stmt, dest, alloc)
+        {
+            return Some((ub, br.index_choice));
+        }
+        if dest_row.depth > 0
+            && dest_li < MAX_TRACKED_LOCALS
+            && let Some(ub) =
+                check_invalidated_loans(&br.state, &br.causes, br.state.local_loans[dest_li])
+        {
+            return Some((ub, br.index_choice));
+        }
+        if resolved.is_empty() {
+            let mut updated = *br;
+            if dest_li < MAX_TRACKED_LOCALS {
+                let filtered = ctx.filter_loans_for_local(dest_row.local, updated.incoming_loans);
+                if dest_row.depth == 0 {
+                    updated.state.local_loans[dest_li] = filtered;
+                } else {
+                    updated.state.local_loans[dest_li] |= filtered;
+                }
+            }
+            push_branch_capped(next_frontier, &updated, branch_cap);
+            continue;
+        }
+        for res in resolved.iter() {
+            let idx_choice = res.chosen_index.or(br.index_choice);
+            let mut updated = *br;
+            updated.index_choice = idx_choice;
+            apply_loan_conflicts(
+                flow,
+                &mut updated.state,
+                &mut updated.causes,
+                res.local,
+                res.cell_mask,
+                AccessSpec {
+                    stmt,
+                    place: dest,
+                    write: true,
+                    deep: false,
+                    drop: false,
+                    is_borrow_or_activate: false,
+                    except: None,
+                },
+            );
+            apply_kills(flow, &mut updated.state, dest);
+            if dest_li < MAX_TRACKED_LOCALS {
+                updated.state.init_mask[dest_li] |= res.cell_mask;
+                updated.state.moved_mask[dest_li] &= !res.cell_mask;
+                let filtered = ctx.filter_loans_for_local(dest_row.local, updated.incoming_loans);
+                if dest_row.depth == 0 {
+                    updated.state.local_loans[dest_li] = filtered;
+                } else {
+                    updated.state.local_loans[dest_li] |= filtered;
+                }
+            }
+            push_branch_capped(next_frontier, &updated, branch_cap);
+        }
+    }
+    core::mem::swap(frontier, next_frontier);
+    None
+}
+
+struct BfsNode {
+    state: MachineState,
+    causes: [ConflictCause; MAX_TRACKED_LOANS],
+    parent: Option<usize>,
+    step: TraceStep,
+}
+
+fn build_trace<'a>(
+    nodes: &[BfsNode],
+    parent_idx: usize,
+    final_step: TraceStep,
+    kind: UbKind,
+    alloc: Alloc<'a>,
+) -> ConcreteUbTrace<'a> {
+    let mut path = AVec::new_in(alloc);
+    path.push(final_step);
+    let mut cur = parent_idx;
+    while let Some(prev) = nodes[cur].parent {
+        path.push(nodes[cur].step);
+        cur = prev;
+    }
+    path.reverse();
+    ConcreteUbTrace { kind, path }
+}
+
+/// Exhaustively explores concrete executions of `flow` up to `max_states` distinct states.
+///
+/// Branches across every successor of `Switch`/`Suspend` AND every concrete runtime index
+/// `i in 0..len` of `Proj::Index`. Returns the first concrete [`ConcreteUbTrace`] discovered,
+/// or `None` if all explored executions are UB-free.
+pub fn explore_concrete_ub<'a, A: Allocator>(
+    flow: &Flow<A>,
+    max_states: usize,
+    alloc: Alloc<'a>,
+) -> Option<ConcreteUbTrace<'a>> {
+    if max_states == 0 || flow.blocks.is_empty() || flow.stmts.is_empty() {
+        return None;
+    }
+    let entry_range = flow.blocks[0];
+    if entry_range.end <= entry_range.start {
+        return None;
+    }
+
+    let ctx = OracleCtx::new(flow);
+    let initial = MachineState::initial(flow, &ctx.layouts);
+
+    let mut nodes: AVec<'a, BfsNode> = AVec::with_capacity_in(max_states.min(256), alloc);
+    let mut hashes: AVec<'a, u64> = AVec::with_capacity_in(max_states.min(256), alloc);
+    let mut queue: ADeque<'a, usize> = ADeque::with_capacity_in(max_states.min(256), alloc);
+
+    let init_hash = initial.fingerprint();
+    nodes.push(BfsNode {
+        state: initial,
+        causes: [ConflictCause::NONE; MAX_TRACKED_LOANS],
+        parent: None,
+        step: TraceStep { stmt: flow.entry(), index_choice: None, branch_target: None },
+    });
+    hashes.push(init_hash);
+    queue.push_back(0);
+
+    let mut frontier: AVec<'_, BranchState> = AVec::with_capacity_in(16, alloc);
+    let mut next_frontier: AVec<'_, BranchState> = AVec::with_capacity_in(16, alloc);
+    let branch_cap = max_states.clamp(16, 64);
+
+    while let Some(node_idx) = queue.pop_front() {
+        let cur_state = nodes[node_idx].state;
+        let cur_causes = nodes[node_idx].causes;
+        let stmt = Stmt(cur_state.pc);
+        if stmt.index() >= flow.stmts.len() {
+            continue;
+        }
+        let kind = flow.stmt(stmt).kind;
+
+        frontier.clear();
+        frontier.push(BranchState {
+            state: cur_state,
+            causes: cur_causes,
+            index_choice: None,
+            incoming_loans: 0,
+        });
+
+        match kind {
+            StmtKind::Assign { dest, value } => match value {
+                Value::Use(op) => {
+                    if let Some((ub, idx_choice)) = apply_operand_frontier(
+                        flow,
+                        &ctx,
+                        stmt,
+                        op,
+                        &mut frontier,
+                        &mut next_frontier,
+                        branch_cap,
+                        alloc,
+                    ) {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                            alloc,
+                        ));
+                    }
+                    if let Some((ub, idx_choice)) = apply_dest_frontier(
+                        flow,
+                        &ctx,
+                        stmt,
+                        dest,
+                        &mut frontier,
+                        &mut next_frontier,
+                        branch_cap,
+                        alloc,
+                    ) {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                            alloc,
+                        ));
+                    }
+                }
+                Value::Aggregate(ops) => {
+                    for &op in flow.ops(ops) {
+                        if let Some((ub, idx_choice)) = apply_operand_frontier(
+                            flow,
+                            &ctx,
+                            stmt,
+                            op,
+                            &mut frontier,
+                            &mut next_frontier,
+                            branch_cap,
+                            alloc,
+                        ) {
+                            return Some(build_trace(
+                                &nodes,
+                                node_idx,
+                                TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                                ub,
+                                alloc,
+                            ));
+                        }
+                    }
+                    if let Some((ub, idx_choice)) = apply_dest_frontier(
+                        flow,
+                        &ctx,
+                        stmt,
+                        dest,
+                        &mut frontier,
+                        &mut next_frontier,
+                        branch_cap,
+                        alloc,
+                    ) {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                            alloc,
+                        ));
+                    }
+                }
+                Value::Borrow { kind: bkind, place, loan } => {
+                    let place_li = flow.place(place).local.index();
+                    let resolved_borrow =
+                        resolve_cells_with_layouts(flow, &ctx.layouts, place, &[], alloc);
+                    let is_write = matches!(bkind, BorrowKind::Mut | BorrowKind::Out);
+                    let is_deep = !matches!(bkind, BorrowKind::Shallow);
+                    let through_deref = flow.deref_below(place, 0);
+                    let loan_idx = loan.index();
+                    let loan_bit = if loan_idx < MAX_TRACKED_LOANS {
+                        1u32 << loan_idx
+                    } else {
+                        0u32
+                    };
+
+                    next_frontier.clear();
+                    for br in frontier.iter() {
+                        if place_li < MAX_TRACKED_LOCALS
+                            && let Some(ub) = check_invalidated_loans(
+                                &br.state,
+                                &br.causes,
+                                br.state.local_loans[place_li],
+                            )
+                        {
+                            return Some(build_trace(
+                                &nodes,
+                                node_idx,
+                                TraceStep {
+                                    stmt,
+                                    index_choice: br.index_choice,
+                                    branch_target: None,
+                                },
+                                ub,
+                                alloc,
+                            ));
+                        }
+                        if resolved_borrow.is_empty() {
+                            let mut updated = *br;
+                            if loan_bit != 0 {
+                                updated.incoming_loans |= loan_bit;
+                            }
+                            if through_deref && place_li < MAX_TRACKED_LOCALS {
+                                updated.incoming_loans |= updated.state.local_loans[place_li];
+                            }
+                            push_branch_capped(&mut next_frontier, &updated, branch_cap);
+                            continue;
+                        }
+                        for res in resolved_borrow.iter() {
+                            let idx_choice = res.chosen_index.or(br.index_choice);
+                            if let Some(ub) = check_cells_initialized(
+                                &br.state,
+                                stmt,
+                                res.local,
+                                res.cell_mask,
+                                false,
+                            ) {
+                                return Some(build_trace(
+                                    &nodes,
+                                    node_idx,
+                                    TraceStep {
+                                        stmt,
+                                        index_choice: idx_choice,
+                                        branch_target: None,
+                                    },
+                                    ub,
+                                    alloc,
+                                ));
+                            }
+                            let mut updated = *br;
+                            updated.index_choice = idx_choice;
+                            apply_loan_conflicts(
+                                flow,
+                                &mut updated.state,
+                                &mut updated.causes,
+                                res.local,
+                                res.cell_mask,
+                                AccessSpec {
+                                    stmt,
+                                    place,
+                                    write: is_write,
+                                    deep: is_deep,
+                                    drop: false,
+                                    is_borrow_or_activate: true,
+                                    except: None,
+                                },
+                            );
+                            if loan_idx < MAX_TRACKED_LOANS {
+                                updated.state.loan_cell_mask[loan_idx] = res.cell_mask;
+                                updated.incoming_loans |= loan_bit;
+                            }
+                            if through_deref && place_li < MAX_TRACKED_LOCALS {
+                                updated.incoming_loans |= updated.state.local_loans[place_li];
+                            }
+                            push_branch_capped(&mut next_frontier, &updated, branch_cap);
+                        }
+                    }
+                    core::mem::swap(&mut frontier, &mut next_frontier);
+
+                    // Write destination (shallow write before loan issuance at Mid(s)).
+                    if let Some((ub, idx_choice)) = apply_dest_frontier(
+                        flow,
+                        &ctx,
+                        stmt,
+                        dest,
+                        &mut frontier,
+                        &mut next_frontier,
+                        branch_cap,
+                        alloc,
+                    ) {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                            alloc,
+                        ));
+                    }
+
+                    // Issue loan into place's resolved concrete cells at Mid(s).
+                    if loan_idx < MAX_TRACKED_LOANS && place_li < MAX_TRACKED_LOCALS {
+                        let dest_li = flow.place(dest).local.index();
+                        for br in frontier.iter_mut() {
+                            clear_loan_from_cells(&mut br.state, place_li, loan_bit);
+                            // If no other local still holds an old invalidated instance of this
+                            // static loan id (e.g. a loop overwriting its own ref), clear its
+                            // invalidated mark on fresh re-issuance.
+                            let mut held_elsewhere = false;
+                            for (li, &m) in br.state.local_loans.iter().enumerate() {
+                                if li != dest_li && (m & loan_bit) != 0 {
+                                    held_elsewhere = true;
+                                    break;
+                                }
+                            }
+                            if !held_elsewhere {
+                                br.state.invalidated_loans &= !loan_bit;
+                                br.causes[loan_idx] = ConflictCause::NONE;
+                            }
+                            let mask = br.state.loan_cell_mask[loan_idx];
+                            for c in 0..CELLS_PER_LOCAL {
+                                if (mask & (1u8 << c)) == 0 {
+                                    continue;
+                                }
+                                match bkind {
+                                    BorrowKind::Mut | BorrowKind::Out => {
+                                        br.state.mut_loans[place_li][c] |= loan_bit;
+                                    }
+                                    BorrowKind::Shared
+                                    | BorrowKind::TwoPhase
+                                    | BorrowKind::Shallow => {
+                                        br.state.shared_loans[place_li][c] |= loan_bit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            StmtKind::Call { args, dest } => {
+                for &op in flow.ops(args) {
+                    if let Some((ub, idx_choice)) = apply_operand_frontier(
+                        flow,
+                        &ctx,
+                        stmt,
+                        op,
+                        &mut frontier,
+                        &mut next_frontier,
+                        branch_cap,
+                        alloc,
+                    ) {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                            alloc,
+                        ));
+                    }
+                }
+                if let Some((ub, idx_choice)) = apply_dest_frontier(
+                    flow,
+                    &ctx,
+                    stmt,
+                    dest,
+                    &mut frontier,
+                    &mut next_frontier,
+                    branch_cap,
+                    alloc,
+                ) {
+                    return Some(build_trace(
+                        &nodes,
+                        node_idx,
+                        TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                        ub,
+                        alloc,
+                    ));
+                }
+            }
+            StmtKind::StorageLive(l) => {
+                let li = l.index();
+                if li < MAX_TRACKED_LOCALS {
+                    for br in frontier.iter_mut() {
+                        br.state.init_mask[li] = 0;
+                        br.state.moved_mask[li] = 0;
+                        br.state.local_loans[li] = 0;
+                    }
+                }
+            }
+            StmtKind::StorageDead(l) => {
+                let li = l.index();
+                if li < MAX_TRACKED_LOCALS {
+                    let full_mask = ctx.layouts[li].full_mask();
+                    let lp = flow.local_place(l);
+                    for br in frontier.iter_mut() {
+                        apply_loan_conflicts(
+                            flow,
+                            &mut br.state,
+                            &mut br.causes,
+                            l,
+                            full_mask,
+                            AccessSpec {
+                                stmt,
+                                place: lp,
+                                write: true,
+                                deep: false,
+                                drop: false,
+                                is_borrow_or_activate: false,
+                                except: None,
+                            },
+                        );
+                        apply_kills(flow, &mut br.state, lp);
+                        br.state.init_mask[li] = 0;
+                        br.state.moved_mask[li] = 0;
+                        br.state.local_loans[li] = 0;
+                    }
+                }
+            }
+            StmtKind::Drop(place) => {
+                let row = flow.place(place);
+                let li = row.local.index();
+                let resolved = resolve_cells_with_layouts(flow, &ctx.layouts, place, &[], alloc);
+                next_frontier.clear();
+                for br in frontier.iter() {
+                    if resolved.is_empty() {
+                        push_branch_capped(&mut next_frontier, br, branch_cap);
+                        continue;
+                    }
+                    for res in resolved.iter() {
+                        let idx_choice = res.chosen_index.or(br.index_choice);
+                        let mut updated = *br;
+                        updated.index_choice = idx_choice;
+                        if li < MAX_TRACKED_LOCALS {
+                            let live_cells = updated.state.init_mask[li] & res.cell_mask;
+                            if live_cells != 0 {
+                                let drop_loans = ctx.filter_drop_loans_for_local(
+                                    row.local,
+                                    updated.state.local_loans[li],
+                                );
+                                if let Some(ub) =
+                                    check_invalidated_loans(&updated.state, &updated.causes, drop_loans)
+                                {
+                                    return Some(build_trace(
+                                        &nodes,
+                                        node_idx,
+                                        TraceStep {
+                                            stmt,
+                                            index_choice: idx_choice,
+                                            branch_target: None,
+                                        },
+                                        ub,
+                                        alloc,
+                                    ));
+                                }
+                                apply_loan_conflicts(
+                                    flow,
+                                    &mut updated.state,
+                                    &mut updated.causes,
+                                    res.local,
+                                    res.cell_mask,
+                                    AccessSpec {
+                                        stmt,
+                                        place,
+                                        write: true,
+                                        deep: true,
+                                        drop: true,
+                                        is_borrow_or_activate: false,
+                                        except: None,
+                                    },
+                                );
+                                updated.state.init_mask[li] &= !res.cell_mask;
+                                updated.state.moved_mask[li] &= !res.cell_mask;
+                                if row.depth == 0 {
+                                    updated.state.local_loans[li] = 0;
+                                }
+                            }
+                        }
+                        push_branch_capped(&mut next_frontier, &updated, branch_cap);
+                    }
+                }
+                core::mem::swap(&mut frontier, &mut next_frontier);
+            }
+            StmtKind::Activate(loan) => {
+                let loan_idx = loan.index();
+                if loan_idx < MAX_TRACKED_LOANS {
+                    let loan_bit = 1u32 << loan_idx;
+                    let loan_place = flow.loan(loan).place;
+                    let loan_local = flow.place(loan_place).local;
+                    let li = loan_local.index();
+                    for br in frontier.iter_mut() {
+                        if let Some(ub) = check_invalidated_loans(&br.state, &br.causes, loan_bit) {
+                            return Some(build_trace(
+                                &nodes,
+                                node_idx,
+                                TraceStep {
+                                    stmt,
+                                    index_choice: br.index_choice,
+                                    branch_target: None,
+                                },
+                                ub,
+                                alloc,
+                            ));
+                        }
+                        let mask = br.state.loan_cell_mask[loan_idx];
+                        if mask == 0 || li >= MAX_TRACKED_LOCALS {
+                            continue;
+                        }
+                        apply_loan_conflicts(
+                            flow,
+                            &mut br.state,
+                            &mut br.causes,
+                            loan_local,
+                            mask,
+                            AccessSpec {
+                                stmt,
+                                place: loan_place,
+                                write: true,
+                                deep: true,
+                                drop: false,
+                                is_borrow_or_activate: true,
+                                except: Some(loan),
+                            },
+                        );
+                        for c in 0..CELLS_PER_LOCAL {
+                            if (mask & (1u8 << c)) != 0 {
+                                br.state.shared_loans[li][c] &= !loan_bit;
+                                br.state.mut_loans[li][c] |= loan_bit;
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::Mention(place) => {
+                if let Some(l) = flow.mention_use(place) {
+                    let li = l.index();
+                    if li < MAX_TRACKED_LOCALS {
+                        for br in frontier.iter() {
+                            if let Some(ub) = check_invalidated_loans(
+                                &br.state,
+                                &br.causes,
+                                br.state.local_loans[li],
+                            ) {
+                                return Some(build_trace(
+                                    &nodes,
+                                    node_idx,
+                                    TraceStep {
+                                        stmt,
+                                        index_choice: br.index_choice,
+                                        branch_target: None,
+                                    },
+                                    ub,
+                                    alloc,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::Switch { on, targets } => {
+                let on_li = flow.place(on).local.index();
+                let resolved = resolve_cells_with_layouts(flow, &ctx.layouts, on, &[], alloc);
+                next_frontier.clear();
+                for br in frontier.iter() {
+                    if on_li < MAX_TRACKED_LOCALS
+                        && let Some(ub) = check_invalidated_loans(
+                            &br.state,
+                            &br.causes,
+                            br.state.local_loans[on_li],
+                        )
+                    {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep {
+                                stmt,
+                                index_choice: br.index_choice,
+                                branch_target: None,
+                            },
+                            ub,
+                            alloc,
+                        ));
+                    }
+                    if resolved.is_empty() {
+                        push_branch_capped(&mut next_frontier, br, branch_cap);
+                        continue;
+                    }
+                    for res in resolved.iter() {
+                        let idx_choice = res.chosen_index.or(br.index_choice);
+                        if let Some(ub) =
+                            check_cells_initialized(&br.state, stmt, res.local, res.cell_mask, false)
+                        {
+                            return Some(build_trace(
+                                &nodes,
+                                node_idx,
+                                TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                                ub,
+                                alloc,
+                            ));
+                        }
+                        let mut updated = *br;
+                        updated.index_choice = idx_choice;
+                        apply_loan_conflicts(
+                            flow,
+                            &mut updated.state,
+                            &mut updated.causes,
+                            res.local,
+                            res.cell_mask,
+                            AccessSpec {
+                                stmt,
+                                place: on,
+                                write: false,
+                                deep: false,
+                                drop: false,
+                                is_borrow_or_activate: false,
+                                except: None,
+                            },
+                        );
+                        push_branch_capped(&mut next_frontier, &updated, branch_cap);
+                    }
+                }
+                core::mem::swap(&mut frontier, &mut next_frontier);
+
+                let succ_start = usize::try_from(targets.start).unwrap_or(0);
+                let succ_end = usize::try_from(targets.end).unwrap_or(0);
+                for br in frontier.iter() {
+                    for &target_blk in &flow.succ[succ_start..succ_end] {
+                        let Some(blk_range) = flow.blocks.get(target_blk.index()) else {
+                            continue;
+                        };
+                        let mut next_state = br.state;
+                        next_state.pc = blk_range.start;
+                        enqueue_unique(
+                            &mut nodes,
+                            &mut hashes,
+                            &mut queue,
+                            max_states,
+                            &next_state,
+                            &br.causes,
+                            node_idx,
+                            TraceStep {
+                                stmt,
+                                index_choice: br.index_choice,
+                                branch_target: Some(target_blk),
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+            StmtKind::Goto(target_blk) => {
+                if let Some(blk_range) = flow.blocks.get(target_blk.index()) {
+                    let next_pc = blk_range.start;
+                    for br in frontier.iter() {
+                        let mut next_state = br.state;
+                        next_state.pc = next_pc;
+                        enqueue_unique(
+                            &mut nodes,
+                            &mut hashes,
+                            &mut queue,
+                            max_states,
+                            &next_state,
+                            &br.causes,
+                            node_idx,
+                            TraceStep {
+                                stmt,
+                                index_choice: br.index_choice,
+                                branch_target: Some(target_blk),
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+            StmtKind::Suspend { resume, cancel } => {
+                let targets = [resume, cancel];
+                for br in frontier.iter() {
+                    for target_blk in targets {
+                        let Some(blk_range) = flow.blocks.get(target_blk.index()) else {
+                            continue;
+                        };
+                        let mut next_state = br.state;
+                        next_state.pc = blk_range.start;
+                        enqueue_unique(
+                            &mut nodes,
+                            &mut hashes,
+                            &mut queue,
+                            max_states,
+                            &next_state,
+                            &br.causes,
+                            node_idx,
+                            TraceStep {
+                                stmt,
+                                index_choice: br.index_choice,
+                                branch_target: Some(target_blk),
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+            StmtKind::Return => {
+                if flow.locals > 0 {
+                    let ret_mask = ctx.layouts[0].full_mask();
+                    for br in frontier.iter() {
+                        if let Some(ub) =
+                            check_cells_initialized(&br.state, stmt, Local(0), ret_mask, false)
+                        {
+                            return Some(build_trace(
+                                &nodes,
+                                node_idx,
+                                TraceStep {
+                                    stmt,
+                                    index_choice: br.index_choice,
+                                    branch_target: None,
+                                },
+                                ub,
+                                alloc,
+                            ));
+                        }
+                        if let Some(ub) =
+                            check_invalidated_loans(&br.state, &br.causes, br.state.local_loans[0])
+                        {
+                            return Some(build_trace(
+                                &nodes,
+                                node_idx,
+                                TraceStep {
+                                    stmt,
+                                    index_choice: br.index_choice,
+                                    branch_target: None,
+                                },
+                                ub,
+                                alloc,
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+            StmtKind::Unreachable => {
+                continue;
+            }
+        }
+
+        // Non-terminator statement falls through to `stmt + 1`.
+        let next_pc = stmt.0.saturating_add(1);
+        for br in frontier.iter() {
+            let mut next_state = br.state;
+            next_state.pc = next_pc;
+            enqueue_unique(
+                &mut nodes,
+                &mut hashes,
+                &mut queue,
+                max_states,
+                &next_state,
+                &br.causes,
+                node_idx,
+                TraceStep { stmt, index_choice: br.index_choice, branch_target: None },
+            );
+        }
+    }
+
+    None
+}
+
+fn enqueue_unique<'a>(
+    nodes: &mut AVec<'a, BfsNode>,
+    hashes: &mut AVec<'a, u64>,
+    queue: &mut ADeque<'a, usize>,
+    max_states: usize,
+    next_state: &MachineState,
+    causes: &[ConflictCause; MAX_TRACKED_LOANS],
+    parent_idx: usize,
+    step: TraceStep,
+) {
+    if nodes.len() >= max_states {
+        return;
+    }
+    let fp = next_state.fingerprint();
+    for (idx, &existing_fp) in hashes.iter().enumerate() {
+        if existing_fp == fp && nodes[idx].state == *next_state {
+            return;
+        }
+    }
+    let new_idx = nodes.len();
+    nodes.push(BfsNode { state: *next_state, causes: *causes, parent: Some(parent_idx), step });
+    hashes.push(fp);
+    queue.push_back(new_idx);
+}
+
+// --------------------------------------------------------------------------- soundness law checker
+
+/// Checks the fundamental soundness law on `flow`:
+/// runs BOTH [`crate::record::check`] and [`explore_concrete_ub`] (budget 256 states).
+///
+/// If a concrete UB trace is found AND `blaze_flow::record::check` returned `proof.is_some()`
+/// (accepted the flow with zero findings), returns [`SoundnessCheckResult::SoundnessHoleDetected`].
+pub fn check_flow_soundness_against_oracle<'a>(
+    flow: &Flow<Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> SoundnessCheckResult<'a> {
+    let checker_accepted = match record::check(flow, alloc) {
+        Ok(rec) => rec.proof.is_some(),
+        Err(_) => false,
+    };
+    let concrete_ub = explore_concrete_ub(flow, DEFAULT_MAX_STATES, alloc);
+    match concrete_ub {
+        Some(trace) if checker_accepted => SoundnessCheckResult::SoundnessHoleDetected(trace),
+        Some(_) | None => SoundnessCheckResult::Sound,
+    }
+}
+
+// --------------------------------------------------------------------------- hard regression gallery
+
+/// Builds Dave Plummer's nested-index UAF flow on `arr: [[Box<T>; 2]; 2]`:
+/// `let [row, _] = arr;` (`ConstantIndex(0)` move) followed by `&mut arr[i][j]` (`Index`, `Index` borrow).
+pub fn build_dave_plummer_nested_index_uaf<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(4, 1, alloc);
+    let p_arr = b.local(1);
+    let p_row0 = b.project(p_arr, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+    let p_arr_i = b.project(p_arr, Proj::Index);
+    let p_arr_i_j = b.project(p_arr_i, Proj::Index);
+    let o0 = b.origin(false);
+    b.mentions(3, o0);
+
+    let bb0 = b.block();
+    b.start(bb0);
+    let dest_row = b.local(2);
+    b.assign(dest_row, Operand::Move(p_row0), ZERO_SPAN);
+    let dest_ref = b.local(3);
+    let _loan = b.borrow(dest_ref, BorrowKind::Mut, p_arr_i_j, o0, ZERO_SPAN);
+    let dest_ret = b.local(0);
+    b.assign(dest_ret, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+    b.finish().expect("valid dave plummer flow")
+}
+
+/// Builds `Subslice(0..1)` move followed by `Index` borrow (`UseAfterMoveOrUninit`).
+pub fn build_subslice_move_then_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(4, 1, alloc);
+    let p_arr = b.local(1);
+    let p_sub = b.project(p_arr, Proj::Subslice { from: 0, to: 1, from_end: false });
+    let p_idx = b.project(p_arr, Proj::Index);
+    let o0 = b.origin(false);
+    b.mentions(3, o0);
+
+    let bb0 = b.block();
+    b.start(bb0);
+    let dest_sub = b.local(2);
+    b.assign(dest_sub, Operand::Move(p_sub), ZERO_SPAN);
+    let dest_ref = b.local(3);
+    let _loan = b.borrow(dest_ref, BorrowKind::Shared, p_idx, o0, ZERO_SPAN);
+    let dest_ret = b.local(0);
+    b.assign(dest_ret, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+    b.finish().expect("valid subslice uaf flow")
+}
+
+/// Builds `ConstantIndex { offset: 1, from_end: true }` move followed by `Index` borrow.
+pub fn build_from_end_move_then_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(4, 1, alloc);
+    let p_arr = b.local(1);
+    let p_last =
+        b.project(p_arr, Proj::ConstantIndex { offset: 1, min_length: 2, from_end: true });
+    let p_idx = b.project(p_arr, Proj::Index);
+    let o0 = b.origin(false);
+    b.mentions(3, o0);
+
+    let bb0 = b.block();
+    b.start(bb0);
+    let dest_last = b.local(2);
+    b.assign(dest_last, Operand::Move(p_last), ZERO_SPAN);
+    let dest_ref = b.local(3);
+    let _loan = b.borrow(dest_ref, BorrowKind::Shared, p_idx, o0, ZERO_SPAN);
+    let dest_ret = b.local(0);
+    b.assign(dest_ret, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+    b.finish().expect("valid from_end uaf flow")
+}
+
+/// Builds write to `arr[0]` while `&mut arr[0]` is live (`WriteWhileBorrowed`).
+pub fn build_write_while_mut_borrowed<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(4, 1, alloc);
+    let p_arr = b.local(1);
+    let p_0 = b.project(p_arr, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+    let o0 = b.origin(false);
+    b.mentions(2, o0);
+
+    let bb0 = b.block();
+    b.start(bb0);
+    let dest_ref = b.local(2);
+    let _loan = b.borrow(dest_ref, BorrowKind::Mut, p_0, o0, ZERO_SPAN);
+    b.assign(p_0, Operand::Const, ZERO_SPAN);
+    let dest_use = b.local(3);
+    b.assign(dest_use, Operand::Copy(dest_ref), ZERO_SPAN);
+    let dest_ret = b.local(0);
+    b.assign(dest_ret, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+    b.finish().expect("valid write-while-mut-borrowed flow")
+}
+
+/// Builds write to `arr[0]` while `&arr[i]` is live (`WriteWhileBorrowed`).
+pub fn build_write_while_index_borrowed<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(4, 1, alloc);
+    let p_arr = b.local(1);
+    let p_0 = b.project(p_arr, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+    let p_i = b.project(p_arr, Proj::Index);
+    let o0 = b.origin(false);
+    b.mentions(2, o0);
+
+    let bb0 = b.block();
+    b.start(bb0);
+    let dest_ref = b.local(2);
+    let _loan = b.borrow(dest_ref, BorrowKind::Shared, p_i, o0, ZERO_SPAN);
+    b.assign(p_0, Operand::Const, ZERO_SPAN);
+    let dest_use = b.local(3);
+    b.assign(dest_use, Operand::Copy(dest_ref), ZERO_SPAN);
+    let dest_ret = b.local(0);
+    b.assign(dest_ret, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+    b.finish().expect("valid write-while-index-borrowed flow")
+}
+
+/// Builds simultaneous `&mut arr[0]` and `&arr[i]` with both kept live (`MutAliasing`).
+pub fn build_simultaneous_mut_and_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(5, 1, alloc);
+    let p_arr = b.local(1);
+    let p_0 = b.project(p_arr, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+    let p_i = b.project(p_arr, Proj::Index);
+    let o0 = b.origin(false);
+    let o1 = b.origin(false);
+    b.mentions(2, o0);
+    b.mentions(3, o1);
+
+    let bb0 = b.block();
+    b.start(bb0);
+    let r_mut = b.local(2);
+    let r_shr = b.local(3);
+    let _l0 = b.borrow(r_mut, BorrowKind::Mut, p_0, o0, ZERO_SPAN);
+    let _l1 = b.borrow(r_shr, BorrowKind::Shared, p_i, o1, ZERO_SPAN);
+    let sink = b.local(4);
+    b.assign(sink, Operand::Copy(r_mut), ZERO_SPAN);
+    b.assign(sink, Operand::Copy(r_shr), ZERO_SPAN);
+    let dest_ret = b.local(0);
+    b.assign(dest_ret, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+    b.finish().expect("valid mut-aliasing flow")
+}
+
+// --------------------------------------------------------------------------- deterministic PRNG
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11ebu64);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u32) -> u32 {
+        if bound <= 1 {
+            return 0;
+        }
+        let rem = self.next_u64() % u64::from(bound);
+        u32::try_from(rem).unwrap_or(0)
+    }
+
+    fn coin(&mut self) -> bool {
+        (self.next_u64() & 1) != 0
+    }
+}
+
+// --------------------------------------------------------------------------- random flow generator
+
+/// Builds a rich pool of projections over `root` (1D array, 2D `2x2` array, or 4-field struct).
+fn build_projection_pool<'a>(
+    b: &mut FlowBuilder<Alloc<'a>>,
+    root: Place,
+    mode: u32,
+    alloc: Alloc<'a>,
+) -> AVec<'a, Place> {
+    let mut pool = AVec::with_capacity_in(8, alloc);
+    match mode {
+        0 => {
+            // 1D array with ConstantIndex (start + end), Subslice (start + end), and Index.
+            let c0 =
+                b.project(root, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+            let c1 =
+                b.project(root, Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false });
+            let e1 =
+                b.project(root, Proj::ConstantIndex { offset: 1, min_length: 2, from_end: true });
+            let sub01 = b.project(root, Proj::Subslice { from: 0, to: 1, from_end: false });
+            let sub12 = b.project(root, Proj::Subslice { from: 1, to: 2, from_end: false });
+            let sub_end = b.project(root, Proj::Subslice { from: 0, to: 1, from_end: true });
+            let idx = b.project(root, Proj::Index);
+            pool.push(c0);
+            pool.push(c1);
+            pool.push(e1);
+            pool.push(sub01);
+            pool.push(sub12);
+            pool.push(sub_end);
+            pool.push(idx);
+        }
+        1 => {
+            // 2D `[[Box<T>; 2]; 2]` layout (Dave Plummer class).
+            let r0 =
+                b.project(root, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+            let r1 =
+                b.project(root, Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false });
+            let r0_c0 =
+                b.project(r0, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+            let r0_c1 =
+                b.project(r0, Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false });
+            let r1_c0 =
+                b.project(r1, Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+            let ri = b.project(root, Proj::Index);
+            let ri_cj = b.project(ri, Proj::Index);
+            pool.push(r0);
+            pool.push(r1);
+            pool.push(r0_c0);
+            pool.push(r0_c1);
+            pool.push(r1_c0);
+            pool.push(ri);
+            pool.push(ri_cj);
+        }
+        _ => {
+            // 4-field struct layout.
+            let f0 = b.project(root, Proj::Field(0));
+            let f1 = b.project(root, Proj::Field(1));
+            let f2 = b.project(root, Proj::Field(2));
+            let f3 = b.project(root, Proj::Field(3));
+            pool.push(f0);
+            pool.push(f1);
+            pool.push(f2);
+            pool.push(f3);
+        }
+    }
+    pool
+}
+
+/// Archetype 0: clean-by-construction multi-block flows (disjoint moves/borrows, NLL dead loans,
+/// properly sequenced two-phase borrows, branch reinitialization), occasionally perturbed to test
+/// boundary sensitivity.
+fn generate_structured_safe_or_boundary_flow<'a>(
+    rng: &mut SplitMix64,
+    alloc: Alloc<'a>,
+) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(8, 2, alloc);
+    let p_data = b.local(1);
+    let p_disc = b.local(2);
+    let r_a = b.local(3);
+    let r_b = b.local(4);
+    let tmp_a = b.local(5);
+    let tmp_b = b.local(6);
+    let sink = b.local(7);
+    let ret_place = b.local(0);
+
+    let o_a = b.origin(false);
+    let o_b = b.origin(false);
+    b.mentions(3, o_a);
+    b.mentions(4, o_b);
+
+    let variant = rng.below(5);
+    let inject_bug = rng.below(5) == 0;
+
+    let bb0 = b.block();
+    let bb1 = b.block();
+    let bb2 = b.block();
+    let bb3 = b.block();
+
+    match variant {
+        0 => {
+            // Disjoint fields (or overlapping if `inject_bug`) with simultaneous `&mut` across Switch.
+            let f0 = b.project(p_data, Proj::Field(0));
+            let f1 = b.project(p_data, Proj::Field(if inject_bug { 0 } else { 1 }));
+            b.start(bb0);
+            b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+            b.start(bb1);
+            let _la = b.borrow(r_a, BorrowKind::Mut, f0, o_a, ZERO_SPAN);
+            let _lb = b.borrow(r_b, BorrowKind::Mut, f1, o_b, ZERO_SPAN);
+            b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            b.assign(sink, Operand::Copy(r_b), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.assign(tmp_a, Operand::Move(f0), ZERO_SPAN);
+            b.assign(f0, Operand::Const, ZERO_SPAN);
+            b.assign(tmp_b, Operand::Copy(f1), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        1 => {
+            // Disjoint ConstantIndex(0) and ConstantIndex(1) with NLL write after last ref use.
+            let c0 = b.project(
+                p_data,
+                Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false },
+            );
+            let c1 = b.project(
+                p_data,
+                Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false },
+            );
+            b.start(bb0);
+            b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+            b.start(bb1);
+            let _la = b.borrow(r_a, BorrowKind::Mut, c0, o_a, ZERO_SPAN);
+            if inject_bug {
+                b.assign(c0, Operand::Const, ZERO_SPAN);
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            } else {
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+                b.assign(c0, Operand::Const, ZERO_SPAN);
+            }
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            let _lb = b.borrow(r_b, BorrowKind::Shared, c1, o_b, ZERO_SPAN);
+            b.assign(tmp_a, Operand::Copy(c0), ZERO_SPAN);
+            b.assign(sink, Operand::Copy(r_b), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        2 => {
+            // Two-phase borrow: shared read while reserved, then activate, then use.
+            let c0 = b.project(
+                p_data,
+                Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false },
+            );
+            b.start(bb0);
+            b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+            b.start(bb1);
+            let l_tp = b.borrow(r_a, BorrowKind::TwoPhase, c0, o_a, ZERO_SPAN);
+            if inject_bug {
+                let _l_shr = b.borrow(r_b, BorrowKind::Shared, c0, o_b, ZERO_SPAN);
+                b.stmt(StmtKind::Activate(l_tp), ZERO_SPAN);
+                b.assign(sink, Operand::Copy(r_b), ZERO_SPAN);
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            } else {
+                b.assign(tmp_a, Operand::Copy(c0), ZERO_SPAN);
+                b.stmt(StmtKind::Activate(l_tp), ZERO_SPAN);
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            }
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.assign(tmp_b, Operand::Copy(c0), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        3 => {
+            // Branch move + reinit on both branches (or missing reinit on bb1 if `inject_bug`).
+            let c0 = b.project(
+                p_data,
+                Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false },
+            );
+            let idx = b.project(p_data, Proj::Index);
+            b.start(bb0);
+            b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+            b.start(bb1);
+            b.assign(tmp_a, Operand::Move(c0), ZERO_SPAN);
+            if !inject_bug {
+                b.assign(c0, Operand::Const, ZERO_SPAN);
+            }
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.assign(tmp_b, Operand::Copy(c0), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            let _la = b.borrow(r_a, BorrowKind::Shared, idx, o_a, ZERO_SPAN);
+            b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        _ => {
+            // Disjoint Subslice(0..1) vs ConstantIndex(1, from_end: false) + Drop of tmp.
+            let sub01 = b.project(p_data, Proj::Subslice { from: 0, to: 1, from_end: false });
+            let c1 = b.project(
+                p_data,
+                Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false },
+            );
+            let c0 = b.project(
+                p_data,
+                Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false },
+            );
+            b.start(bb0);
+            b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+            b.start(bb1);
+            let _la = b.borrow(r_a, BorrowKind::Shared, sub01, o_a, ZERO_SPAN);
+            let target = if inject_bug { c0 } else { c1 };
+            b.assign(target, Operand::Const, ZERO_SPAN);
+            b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.assign(tmp_a, Operand::Const, ZERO_SPAN);
+            b.stmt(StmtKind::Drop(tmp_a), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+    }
+
+    b.finish().expect("valid structured flow")
+}
+
+/// Archetype 1: adversarial pair-interaction multi-block flows pairing arbitrary projections
+/// from `{ConstantIndex(start/end), Subslice(start/end), Index, 2D Index, Field}` with
+/// move/borrow/write/drop/activate across a `Switch` diamond.
+fn generate_adversarial_pair_flow<'a>(
+    rng: &mut SplitMix64,
+    alloc: Alloc<'a>,
+) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(8, 2, alloc);
+    let p_data = b.local(1);
+    let p_disc = b.local(2);
+    let r_a = b.local(3);
+    let r_b = b.local(4);
+    let tmp_a = b.local(5);
+    let sink = b.local(6);
+    let ret_place = b.local(0);
+
+    let o_a = b.origin(false);
+    let o_b = b.origin(false);
+    b.mentions(3, o_a);
+    b.mentions(4, o_b);
+
+    let mode = rng.below(3);
+    let pool = build_projection_pool(&mut b, p_data, mode, alloc);
+    let pool_len = u32::try_from(pool.len()).unwrap_or(1);
+    let pa = pool[usize::try_from(rng.below(pool_len)).unwrap_or(0)];
+    let pb = pool[usize::try_from(rng.below(pool_len)).unwrap_or(0)];
+    let pattern = rng.below(5);
+    let keep_live = rng.coin();
+    let reinit_pa = rng.below(4) == 0;
+
+    let bb0 = b.block();
+    let bb1 = b.block();
+    let bb2 = b.block();
+    let bb3 = b.block();
+
+    b.start(bb0);
+    b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+    match pattern {
+        0 => {
+            // Move `pa` in bb1 (optionally reinit), then borrow/copy `pb` in join bb3.
+            b.start(bb1);
+            b.assign(tmp_a, Operand::Move(pa), ZERO_SPAN);
+            if reinit_pa {
+                b.assign(pa, Operand::Const, ZERO_SPAN);
+            }
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.assign(tmp_a, Operand::Const, ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            if rng.coin() {
+                let bkind = if rng.coin() { BorrowKind::Mut } else { BorrowKind::Shared };
+                let _la = b.borrow(r_a, bkind, pb, o_a, ZERO_SPAN);
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            } else {
+                b.assign(sink, Operand::Copy(pb), ZERO_SPAN);
+            }
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        1 => {
+            // Borrow `pa`, then write or drop `pb`, then optionally use `r_a` (testing NLL vs UB).
+            let bkind = match rng.below(3) {
+                0 => BorrowKind::Shared,
+                1 => BorrowKind::Mut,
+                _ => BorrowKind::TwoPhase,
+            };
+            b.start(bb1);
+            let l0 = b.borrow(r_a, bkind, pa, o_a, ZERO_SPAN);
+            if bkind == BorrowKind::TwoPhase && rng.coin() {
+                b.stmt(StmtKind::Activate(l0), ZERO_SPAN);
+            }
+            if rng.coin() {
+                b.assign(pb, Operand::Const, ZERO_SPAN);
+            } else {
+                b.stmt(StmtKind::Drop(pb), ZERO_SPAN);
+            }
+            if keep_live {
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            }
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.assign(sink, Operand::Copy(pa), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        2 => {
+            // Simultaneous borrows of `pa` and `pb` (at least one `Mut` or `TwoPhase` + `Activate`).
+            let k1 = if rng.coin() { BorrowKind::Mut } else { BorrowKind::TwoPhase };
+            let k2 = if rng.coin() { BorrowKind::Shared } else { BorrowKind::Mut };
+            b.start(bb1);
+            let l0 = b.borrow(r_a, k1, pa, o_a, ZERO_SPAN);
+            let _l1 = b.borrow(r_b, k2, pb, o_b, ZERO_SPAN);
+            if k1 == BorrowKind::TwoPhase {
+                b.stmt(StmtKind::Activate(l0), ZERO_SPAN);
+            }
+            if keep_live {
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+                b.assign(sink, Operand::Copy(r_b), ZERO_SPAN);
+            }
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        3 => {
+            // Move `pa` in bb1, move `pb` in bb3 (potential DoubleMove or disjoint moves).
+            b.start(bb1);
+            b.assign(tmp_a, Operand::Move(pa), ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            b.assign(sink, Operand::Move(pb), ZERO_SPAN);
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+        _ => {
+            // Borrow `pa` in bb0-like branch bb1, pass to join bb3, then mutate `pb` vs read `r_a`.
+            b.start(bb1);
+            let _l0 = b.borrow(r_a, BorrowKind::Mut, pa, o_a, ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb2);
+            let _l1 = b.borrow(r_a, BorrowKind::Mut, pa, o_a, ZERO_SPAN);
+            b.goto(bb3, ZERO_SPAN);
+
+            b.start(bb3);
+            if rng.coin() {
+                b.assign(pb, Operand::Const, ZERO_SPAN);
+            } else {
+                b.assign(tmp_a, Operand::Copy(pb), ZERO_SPAN);
+            }
+            if keep_live {
+                b.assign(sink, Operand::Copy(r_a), ZERO_SPAN);
+            }
+            b.assign(ret_place, Operand::Const, ZERO_SPAN);
+            b.ret(ZERO_SPAN);
+        }
+    }
+
+    b.finish().expect("valid adversarial pair flow")
+}
+
+/// Archetype 2: general free-form multi-block randomized flow mixing all statement kinds
+/// (`Assign`, `Move`, `Copy`, `Borrow(Shared|Mut|TwoPhase)`, `Activate`, `Drop`, `Switch`).
+fn generate_freeform_multiblock_flow<'a>(
+    rng: &mut SplitMix64,
+    alloc: Alloc<'a>,
+) -> Flow<Alloc<'a>> {
+    let mut b = FlowBuilder::new_in(9, 2, alloc);
+    let p_data = b.local(1);
+    let p_disc = b.local(2);
+    let refs = [b.local(3), b.local(4), b.local(5)];
+    let tmps = [b.local(6), b.local(7), b.local(8)];
+    let ret_place = b.local(0);
+
+    let origins = [b.origin(false), b.origin(false), b.origin(false)];
+    b.mentions(3, origins[0]);
+    b.mentions(4, origins[1]);
+    b.mentions(5, origins[2]);
+
+    let mode = rng.below(3);
+    let pool = build_projection_pool(&mut b, p_data, mode, alloc);
+    let pool_len = u32::try_from(pool.len()).unwrap_or(1);
+
+    let bb0 = b.block();
+    let bb1 = b.block();
+    let bb2 = b.block();
+    let bb3 = b.block();
+
+    // Entry block switches into two parallel work blocks that reconverge at `bb3`.
+    b.start(bb0);
+    let entry_steps = 1 + rng.below(2);
+    let mut entry_tp_loans: AVec<'a, Loan> = AVec::new_in(alloc);
+    let mut active_ref_mask = 0u8;
+    for _ in 0..entry_steps {
+        let p = pool[usize::try_from(rng.below(pool_len)).unwrap_or(0)];
+        match rng.below(3) {
+            0 => {
+                let r_idx = usize::try_from(rng.below(3)).unwrap_or(0);
+                let bkind = match rng.below(3) {
+                    0 => BorrowKind::Shared,
+                    1 => BorrowKind::Mut,
+                    _ => BorrowKind::TwoPhase,
+                };
+                let loan = b.borrow(refs[r_idx], bkind, p, origins[r_idx], ZERO_SPAN);
+                active_ref_mask |= 1u8 << r_idx;
+                if bkind == BorrowKind::TwoPhase {
+                    entry_tp_loans.push(loan);
+                }
+            }
+            1 => {
+                let t_idx = usize::try_from(rng.below(3)).unwrap_or(0);
+                b.assign(tmps[t_idx], Operand::Copy(p), ZERO_SPAN);
+            }
+            _ => {
+                let t_idx = usize::try_from(rng.below(3)).unwrap_or(0);
+                b.assign(tmps[t_idx], Operand::Move(p), ZERO_SPAN);
+            }
+        }
+    }
+    b.switch(p_disc, &[bb1, bb2], ZERO_SPAN);
+
+    let work_blocks = [bb1, bb2];
+    for blk in work_blocks {
+        b.start(blk);
+        let mut local_tp_loans: AVec<'a, Loan> = AVec::new_in(alloc);
+        for &l in entry_tp_loans.iter() {
+            local_tp_loans.push(l);
+        }
+        let mut local_ref_mask = active_ref_mask;
+        let stmt_count = 2 + rng.below(3);
+        for _ in 0..stmt_count {
+            let p = pool[usize::try_from(rng.below(pool_len)).unwrap_or(0)];
+            match rng.below(7) {
+                0 => {
+                    let t_idx = usize::try_from(rng.below(3)).unwrap_or(0);
+                    b.assign(tmps[t_idx], Operand::Move(p), ZERO_SPAN);
+                }
+                1 => {
+                    let t_idx = usize::try_from(rng.below(3)).unwrap_or(0);
+                    b.assign(tmps[t_idx], Operand::Copy(p), ZERO_SPAN);
+                }
+                2 => {
+                    b.assign(p, Operand::Const, ZERO_SPAN);
+                }
+                3 => {
+                    let r_idx = usize::try_from(rng.below(3)).unwrap_or(0);
+                    let bkind = match rng.below(3) {
+                        0 => BorrowKind::Shared,
+                        1 => BorrowKind::Mut,
+                        _ => BorrowKind::TwoPhase,
+                    };
+                    let loan = b.borrow(refs[r_idx], bkind, p, origins[r_idx], ZERO_SPAN);
+                    local_ref_mask |= 1u8 << r_idx;
+                    if bkind == BorrowKind::TwoPhase {
+                        local_tp_loans.push(loan);
+                    }
+                }
+                4 => {
+                    if !local_tp_loans.is_empty() {
+                        let pick = usize::try_from(
+                            rng.below(u32::try_from(local_tp_loans.len()).unwrap_or(1)),
+                        )
+                        .unwrap_or(0);
+                        b.stmt(StmtKind::Activate(local_tp_loans[pick]), ZERO_SPAN);
+                    } else {
+                        b.stmt(StmtKind::Drop(p), ZERO_SPAN);
+                    }
+                }
+                5 => {
+                    b.stmt(StmtKind::Drop(p), ZERO_SPAN);
+                }
+                _ => {
+                    // Use an initialized reference local if one exists, keeping its borrow live.
+                    let mut used = false;
+                    for r_idx in 0..3usize {
+                        if (local_ref_mask & (1u8 << r_idx)) != 0 {
+                            b.assign(tmps[0], Operand::Copy(refs[r_idx]), ZERO_SPAN);
+                            used = true;
+                            break;
+                        }
+                    }
+                    if !used {
+                        b.assign(tmps[0], Operand::Copy(p), ZERO_SPAN);
+                    }
+                }
+            }
+        }
+        b.goto(bb3, ZERO_SPAN);
+    }
+
+    b.start(bb3);
+    for r_idx in 0..3usize {
+        if (active_ref_mask & (1u8 << r_idx)) != 0 && rng.coin() {
+            b.assign(tmps[2], Operand::Copy(refs[r_idx]), ZERO_SPAN);
+        }
+    }
+    b.assign(ret_place, Operand::Const, ZERO_SPAN);
+    b.ret(ZERO_SPAN);
+
+    b.finish().expect("valid freeform flow")
+}
+
+/// Runs the full deterministic soundness-hole hunter suite:
+/// 1. Explicit hard regression gallery (Dave Plummer nested-index UAF, `Subslice(0..1)` + `Index`,
+///    `from_end` + `Index`, write-while-borrowed, simultaneous `&mut` + `&` aliasing).
+/// 2. `count` deterministically generated nasty multi-block flows combining `ConstantIndex`,
+///    `Subslice`, `Index`, `Field`, `Move`, `Copy`, `Borrow(Shared|Mut|TwoPhase)`, `Activate`,
+///    `Assign`, `Drop`, and `Switch`.
+pub fn run_soundness_hunter_suite<'a>(
+    seed: u64,
+    count: u32,
+    alloc: Alloc<'a>,
+) -> HunterSummary<'a> {
+    let mut summary = HunterSummary {
+        gallery_checked: 0,
+        gallery_ub_caught_by_both: 0,
+        random_checked: 0,
+        both_accepted_safe: 0,
+        both_rejected_ub: 0,
+        checker_conservative_rejects: 0,
+        soundness_holes: 0,
+        first_hole: None,
+        first_hole_description: None,
+    };
+
+    // 1. Explicit Hard Regression Gallery.
+    let gallery = [
+        ("dave_plummer_nested_index_uaf", build_dave_plummer_nested_index_uaf(alloc)),
+        ("subslice_move_then_index_borrow", build_subslice_move_then_index_borrow(alloc)),
+        ("from_end_move_then_index_borrow", build_from_end_move_then_index_borrow(alloc)),
+        ("write_while_mut_borrowed", build_write_while_mut_borrowed(alloc)),
+        ("write_while_index_borrowed", build_write_while_index_borrowed(alloc)),
+        ("simultaneous_mut_and_index_borrow", build_simultaneous_mut_and_index_borrow(alloc)),
+    ];
+
+    for (name, flow) in gallery.iter() {
+        summary.gallery_checked += 1;
+        let checker_accepted = match record::check(flow, alloc) {
+            Ok(rec) => rec.proof.is_some(),
+            Err(_) => false,
+        };
+        let oracle_ub = explore_concrete_ub(flow, DEFAULT_MAX_STATES, alloc);
+        match oracle_ub {
+            Some(trace) if checker_accepted => {
+                summary.soundness_holes += 1;
+                if summary.first_hole.is_none() {
+                    let formatted = trace.format_trace(alloc);
+                    summary.first_hole_description =
+                        Some(format_in!(alloc, "gallery[{name}]: {formatted}"));
+                    summary.first_hole = Some(trace);
+                }
+            }
+            Some(_) => {
+                summary.gallery_ub_caught_by_both += 1;
+            }
+            None => {}
+        }
+    }
+
+    // 2. Deterministic Randomized Multi-Block Flow Generator.
+    let mut rng = SplitMix64::new(seed);
+    for idx in 0..count {
+        let flow = match idx % 3 {
+            0 => generate_structured_safe_or_boundary_flow(&mut rng, alloc),
+            1 => generate_adversarial_pair_flow(&mut rng, alloc),
+            _ => generate_freeform_multiblock_flow(&mut rng, alloc),
+        };
+        summary.random_checked += 1;
+        let checker_accepted = match record::check(&flow, alloc) {
+            Ok(rec) => rec.proof.is_some(),
+            Err(_) => false,
+        };
+        let oracle_ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
+        match (checker_accepted, oracle_ub) {
+            (true, Some(trace)) => {
+                summary.soundness_holes += 1;
+                if summary.first_hole.is_none() {
+                    let formatted = trace.format_trace(alloc);
+                    let mut printed = AString::new_in(alloc);
+                    let _ = flow.print(&mut printed);
+                    summary.first_hole_description = Some(format_in!(
+                        alloc,
+                        "random[{idx}]: {formatted}\n--- FLOW ---\n{printed}"
+                    ));
+                    summary.first_hole = Some(trace);
+                }
+            }
+            (true, None) => {
+                summary.both_accepted_safe += 1;
+            }
+            (false, Some(_)) => {
+                summary.both_rejected_ub += 1;
+            }
+            (false, None) => {
+                summary.checker_conservative_rejects += 1;
+            }
+        }
+    }
+
+    summary
+}
+
+// --------------------------------------------------------------------------- unit tests
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::Erased;
+    use std::alloc::Global;
+
+    use super::{
+        DEFAULT_MAX_STATES, SoundnessCheckResult, UbKind,
+        build_dave_plummer_nested_index_uaf, build_from_end_move_then_index_borrow,
+        build_simultaneous_mut_and_index_borrow, build_subslice_move_then_index_borrow,
+        build_write_while_index_borrowed, build_write_while_mut_borrowed,
+        check_flow_soundness_against_oracle, explore_concrete_ub, run_soundness_hunter_suite,
+    };
+    use crate::flow::{FlowBuilder, Local, Operand, Span, Stmt};
+    use crate::record::{self, Plant};
+
+    #[test]
+    fn oracle_catches_dave_plummer_uaf_and_verifies_blaze_flow_rejects_it() {
+        let erased = Erased::new(Global);
+        let alloc = erased.handle();
+
+        // 1. Dave Plummer's nested-index UAF: ConstantIndex(0) move + Index/Index borrow -> cell 0.
+        let dave = build_dave_plummer_nested_index_uaf(alloc);
+        let trace = explore_concrete_ub(&dave, DEFAULT_MAX_STATES, alloc)
+            .expect("concrete oracle must detect Dave Plummer nested-index UAF");
+        assert_eq!(
+            trace.kind,
+            UbKind::UseAfterMoveOrUninit { stmt: Stmt(1), local: Local(1), cell: 0 },
+            "expected concrete UseAfterMoveOrUninit at cell 0, got {}",
+            trace.format_trace(alloc),
+        );
+        let rec = record::check(&dave, alloc).expect("record::check should complete");
+        assert!(
+            rec.proof.is_none() && !rec.moves.is_empty(),
+            "blaze_flow::record::check must reject Dave Plummer nested-index UAF",
+        );
+        assert!(check_flow_soundness_against_oracle(&dave, alloc).is_sound());
+
+        // 2. Subslice(0..1) move + Index borrow -> UseAfterMoveOrUninit at cell 0.
+        let sub = build_subslice_move_then_index_borrow(alloc);
+        let sub_ub = explore_concrete_ub(&sub, DEFAULT_MAX_STATES, alloc)
+            .expect("oracle must catch Subslice(0..1) + Index UAF");
+        assert!(matches!(
+            sub_ub.kind,
+            UbKind::UseAfterMoveOrUninit { local: Local(1), cell: 0, .. }
+        ));
+        assert!(record::check(&sub, alloc).expect("check").proof.is_none());
+        assert!(check_flow_soundness_against_oracle(&sub, alloc).is_sound());
+
+        // 3. ConstantIndex(from_end: true) move + Index borrow -> UseAfterMoveOrUninit.
+        let from_end = build_from_end_move_then_index_borrow(alloc);
+        let fe_ub = explore_concrete_ub(&from_end, DEFAULT_MAX_STATES, alloc)
+            .expect("oracle must catch from_end + Index UAF");
+        assert!(matches!(
+            fe_ub.kind,
+            UbKind::UseAfterMoveOrUninit { local: Local(1), .. }
+        ));
+        assert!(record::check(&from_end, alloc).expect("check").proof.is_none());
+        assert!(check_flow_soundness_against_oracle(&from_end, alloc).is_sound());
+
+        // 4. Write to arr[0] while &mut arr[0] or &arr[i] is live -> WriteWhileBorrowed.
+        let w_mut = build_write_while_mut_borrowed(alloc);
+        let wm_ub = explore_concrete_ub(&w_mut, DEFAULT_MAX_STATES, alloc)
+            .expect("oracle must catch write while &mut arr[0] live");
+        assert!(matches!(
+            wm_ub.kind,
+            UbKind::WriteWhileBorrowed { local: Local(1), cell: 0, .. }
+        ));
+        assert!(record::check(&w_mut, alloc).expect("check").proof.is_none());
+
+        let w_idx = build_write_while_index_borrowed(alloc);
+        let wi_ub = explore_concrete_ub(&w_idx, DEFAULT_MAX_STATES, alloc)
+            .expect("oracle must catch write while &arr[i] live");
+        assert!(matches!(
+            wi_ub.kind,
+            UbKind::WriteWhileBorrowed { local: Local(1), cell: 0, .. }
+        ));
+        assert!(record::check(&w_idx, alloc).expect("check").proof.is_none());
+
+        // 5. Simultaneous &mut arr[0] and &arr[i] -> MutAliasing.
+        let alias = build_simultaneous_mut_and_index_borrow(alloc);
+        let al_ub = explore_concrete_ub(&alias, DEFAULT_MAX_STATES, alloc)
+            .expect("oracle must catch simultaneous &mut arr[0] and &arr[i]");
+        assert!(matches!(
+            al_ub.kind,
+            UbKind::MutAliasing { local: Local(1), cell: 0, .. }
+        ));
+        assert!(record::check(&alias, alloc).expect("check").proof.is_none());
+        assert!(check_flow_soundness_against_oracle(&alias, alloc).is_sound());
+    }
+
+    #[test]
+    fn soundness_hunter_250_random_flows_zero_soundness_holes() {
+        let erased = Erased::new(Global);
+        let alloc = erased.handle();
+
+        let summary = run_soundness_hunter_suite(0x50u64.wrapping_mul(0x9e37_79b9_7f4a_7c15), 250, alloc);
+        assert_eq!(
+            summary.gallery_ub_caught_by_both, summary.gallery_checked,
+            "every hard gallery case must be caught by both the concrete oracle and blaze-flow",
+        );
+        assert_eq!(
+            summary.soundness_holes,
+            0,
+            "SOUNDNESS HOLE DETECTED: {:?}",
+            summary.first_hole_description,
+        );
+        assert!(
+            summary.random_checked >= 250,
+            "expected at least 250 random flows checked, got {}",
+            summary.random_checked,
+        );
+        assert!(
+            summary.both_rejected_ub >= 20,
+            "non-vacuous coverage requires >= 20 genuine UBs caught by both, got {}",
+            summary.both_rejected_ub,
+        );
+        assert!(
+            summary.both_accepted_safe >= 20,
+            "non-vacuous coverage requires >= 20 clean safe flows accepted by both, got {}",
+            summary.both_accepted_safe,
+        );
+    }
+
+    #[test]
+    fn planted_bug_control_detects_soundness_hole() {
+        // Control test (rule 43): plant `Plant::OperandsAtEntry` so `(move _1, move _1)` slips past
+        // the planted checker, and verify the concrete oracle flags `DoubleMove` as a soundness hole.
+        let erased = Erased::new(Global);
+        let alloc = erased.handle();
+        let span = Span { lo: 0, hi: 0 };
+
+        let mut b = FlowBuilder::new_in(3, 1, alloc);
+        let p_arg = b.local(1);
+        let p_tmp = b.local(2);
+        let p_ret = b.local(0);
+        let bb0 = b.block();
+        b.start(bb0);
+        b.aggregate(p_tmp, &[Operand::Move(p_arg), Operand::Move(p_arg)], span);
+        b.assign(p_ret, Operand::Const, span);
+        b.ret(span);
+        let flow = b.finish().expect("valid double-move aggregate flow");
+
+        // Real unplanted checker rejects it cleanly.
+        assert!(check_flow_soundness_against_oracle(&flow, alloc).is_sound());
+
+        // Planted buggy checker accepts `(move _1, move _1)`, while our concrete oracle catches
+        // `UbKind::DoubleMove` — proving the soundness check detects real checker bugs.
+        let planted = record::check_planted(&flow, Plant::OperandsAtEntry, alloc).expect("planted");
+        assert!(planted.proof.is_some(), "planted bug should wrongly accept double-move");
+        let trace = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc)
+            .expect("oracle must detect DoubleMove in aggregate operands");
+        assert!(matches!(
+            trace.kind,
+            UbKind::DoubleMove { stmt: Stmt(0), local: Local(1), cell: 0 }
+        ));
+        let verdict = if planted.proof.is_some() {
+            SoundnessCheckResult::SoundnessHoleDetected(trace)
+        } else {
+            SoundnessCheckResult::Sound
+        };
+        assert!(!verdict.is_sound());
+    }
+}

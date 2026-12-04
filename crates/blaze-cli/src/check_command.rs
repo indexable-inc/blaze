@@ -16,6 +16,7 @@
 //! | `--each` | taken (`Shown::each`: each consequence and borrow note drawn) |
 //! | `--status-every S` | taken (engine_status.rs; the engine's alone) |
 //! | `--fix <selector>..` | taken (engine_check.rs `serve`: a quiet check, fix.rs `apply`, a second check, through main.rs `fix_then_check`; the listed findings are in the request's frame, which outlives both checks) |
+//! | `--verify` / `--no-verify` | taken (prove_command.rs `run_verify_after_check`: runs in-process BitVec-LRAT/CIC verification by default after `check` returns `Status::OK`, silent when no specs/proofs exist; `--no-verify` opts out) |
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
 //! | `-p` / `--package` | taken (engine_check.rs `serve`: scoped check of the named workspace package(s)) |
@@ -60,7 +61,21 @@ pub(crate) fn run(
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
     }
-    crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)
+    let status = crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)?;
+    if (!flags.no_verify || flags.verify) && status == Status::OK {
+        return crate::prove_command::run_verify_after_check(
+            cx,
+            fs,
+            flags.dir,
+            flags.view,
+            flags.color,
+            flags.stats,
+            out,
+            err,
+            heap,
+        );
+    }
+    Ok(status)
 }
 
 /// The first flag given that the engine's check does not take, refused by name (rule 3: never

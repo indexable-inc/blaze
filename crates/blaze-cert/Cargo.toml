@@ -22,6 +22,8 @@ blaze-own.workspace = true
 blaze-solve.workspace = true
 # `idx`, `len32`: integer conversions in place of `as`.
 blaze-int.workspace = true
+# BLAKE3 content digests for Proof-Carrying Code envelopes (`pcc`).
+blaze-blake3.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }

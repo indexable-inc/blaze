@@ -1273,11 +1273,55 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     })
 }
 
-/// `q`, a prefix of `q` or a part of `q` may be uninitialized in `uninit`.
+#[inline]
+fn is_index_or_slice_proj(proj: Option<Proj>) -> bool {
+    matches!(proj, Some(Proj::Index | Proj::ConstantIndex { .. } | Proj::Subslice { .. }))
+}
+
+fn has_index_or_slice_proj<A: Allocator>(flow: &Flow<A>, mut q: Place) -> bool {
+    loop {
+        let row = flow.place(q);
+        if is_index_or_slice_proj(row.proj) {
+            return true;
+        }
+        let Some(parent) = row.parent else {
+            return false;
+        };
+        q = parent;
+    }
+}
+
+/// True when `a` and `b` are non-prefix sibling places of the same local whose first diverging
+/// projection is an index/slice projection (`Index` / `ConstantIndex` / `Subslice`) on both sides
+/// and [`crate::loans::overlap`] reports they may overlap (e.g. `ConstantIndex` moved out by
+/// `let [row] = arr;` vs `Index` in `&mut arr[0]`).
+fn index_slice_sibling_overlap<A: Allocator>(flow: &Flow<A>, a: Place, b: Place) -> bool {
+    let (ra, rb) = (flow.place(a), flow.place(b));
+    if ra.local != rb.local {
+        return false;
+    }
+    for d in 1..=ra.depth.min(rb.depth) {
+        let (pa, pb) = (flow.ancestor(a, d), flow.ancestor(b, d));
+        if pa == pb {
+            continue;
+        }
+        return is_index_or_slice_proj(flow.place(pa).proj)
+            && is_index_or_slice_proj(flow.place(pb).proj)
+            && crate::loans::overlap(flow, a, false, b, false);
+    }
+    false
+}
+
+/// `q`, a prefix of `q`, a part of `q`, or an overlapping index/slice sibling of `q`
+/// (e.g., `ConstantIndex` moved out by `let [row] = arr;` vs `Index` in `&mut arr[0]`)
+/// may be uninitialized in `uninit`.
 pub fn maybe_uninit<A: Allocator>(flow: &Flow<A>, uninit: &[u64], q: Place) -> bool {
     (0..flow.places.len()).any(|r| {
         let r = Place(r as u32);
-        bits::test(uninit, r.index()) && (flow.is_prefix(r, q) || flow.is_prefix(q, r))
+        bits::test(uninit, r.index())
+            && (flow.is_prefix(r, q)
+                || flow.is_prefix(q, r)
+                || index_slice_sibling_overlap(flow, r, q))
     })
 }
 
@@ -1303,8 +1347,9 @@ pub fn check_moves<A: Allocator + Copy>(flow: &Flow<A>, alloc: A) -> Result<Vec<
     check_moves_planted(flow, Plant::None, alloc)
 }
 
-/// Whether `p`, a descendant of `p`, or an ancestor of `p` may be uninitialized on entry to
-/// statement `stmt` in reachable block `blk`.
+/// Whether `p`, a descendant of `p`, an ancestor of `p`, or an overlapping index/slice sibling of
+/// `p` (e.g. `ConstantIndex` moved out by `let [row] = arr;` vs `Index` in `&mut arr[0]`) may be
+/// uninitialized on entry to statement `stmt` in reachable block `blk`.
 #[inline]
 fn maybe_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt: Stmt, p: Place) -> bool {
     for &r in st.subtrees.subtree(p) {
@@ -1318,6 +1363,19 @@ fn maybe_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt
             return true;
         }
         cur = parent;
+    }
+    // Guard against overlapping sibling projections (`ConstantIndex` / `Subslice` vs `Index`,
+    // e.g. `let [row] = arr; &mut arr[0][...]`): check all uninitialized places of the same local
+    // using `loans::overlap` so a moved-out array/slice element cannot be accessed via `Index`.
+    if has_index_or_slice_proj(flow, p) {
+        let root = flow.local_place(flow.place(p).local);
+        for &r in st.subtrees.subtree(root) {
+            let rp = Place(r);
+            if st.place_state_at(flow, blk, stmt, rp).1 && index_slice_sibling_overlap(flow, rp, p)
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -1349,9 +1407,11 @@ fn check_stmt<A: Allocator>(
             let moved_earlier = if plant == Plant::OperandsAtEntry {
                 false
             } else if !use_epoch {
-                moved_in_stmt
-                    .iter()
-                    .any(|&mp| st.subtrees.is_prefix(mp, p) || st.subtrees.is_prefix(p, mp))
+                moved_in_stmt.iter().any(|&mp| {
+                    st.subtrees.is_prefix(mp, p)
+                        || st.subtrees.is_prefix(p, mp)
+                        || index_slice_sibling_overlap(flow, mp, p)
+                })
             } else {
                 let ep = *epoch;
                 let mut hit = st.subtrees.subtree(p).iter().any(|&r| moved_epoch[r as usize] == ep);
@@ -1364,6 +1424,13 @@ fn check_stmt<A: Allocator>(
                         }
                         cur = parent;
                     }
+                }
+                if !hit && has_index_or_slice_proj(flow, p) {
+                    let root = flow.local_place(flow.place(p).local);
+                    hit = st.subtrees.subtree(root).iter().any(|&r| {
+                        moved_epoch[r as usize] == ep
+                            && index_slice_sibling_overlap(flow, Place(r), p)
+                    });
                 }
                 hit
             };
@@ -1444,7 +1511,16 @@ fn check_stmt<A: Allocator>(
         while let Some(parent) = flow.place(cur).parent {
             through |= matches!(flow.place(cur).proj, Some(Proj::Deref | Proj::DerefBox));
             cur = parent;
-            if st.place_state_at(flow, blk, stmt, cur).1 {
+            let cur_uninit = st.place_state_at(flow, blk, stmt, cur).1
+                || (through && has_index_or_slice_proj(flow, cur) && {
+                    let root = flow.local_place(flow.place(cur).local);
+                    st.subtrees.subtree(root).iter().any(|&r| {
+                        let rp = Place(r);
+                        st.place_state_at(flow, blk, stmt, rp).1
+                            && index_slice_sibling_overlap(flow, rp, cur)
+                    })
+                });
+            if cur_uninit {
                 if through {
                     found(cur, MoveFindingKind::UseOfMoved);
                 } else {

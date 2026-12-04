@@ -838,3 +838,95 @@ fn settle_operand_with_lifetimes_copies_before_move_and_rejects_move_before_borr
         "CONTROL: (p, borrow(&p)) with lifetimes must reject UseOfMoved: {got_bad:?}",
     );
 }
+
+/// Real end-to-end compiler pipeline regression for Dave Plummer's 2019-2026 Rust UAF:
+/// `fn main(mut arr: [[S; 1]; 1]) { let alias = &mut arr[0][{ let [row] = arr; drop_row(row); 0 }]; use_mut(alias); }`
+/// Exercises the REAL `blaze-typeck` -> `blaze-flow-lower` -> `blaze-flow::record::check` (including
+/// the live independent TCB verifier) seam:
+/// 1. The UAF version MUST be rejected with `move UseOfMoved`.
+/// 2. The clean control (no move of `arr` inside the index block) MUST pass with zero findings.
+#[test]
+fn dave_plummer_nested_index_slice_pattern_uaf_is_caught_end_to_end() {
+    use blaze_typeck::Expr;
+
+    let mut fx = Fx::new();
+    let s = fx.strukt("S", 0, &[]);
+    let st = fx.adt(s, &[]);
+    let row_ty = fx.array(st, 1);
+    let arr_ty = fx.array(row_ty, 1);
+    let mut_s = fx.r(Mutbl::Mut, st);
+    let unit = fx.unit();
+    let drop_row = fx.func("drop_row", 0, &[row_ty], unit, no_clauses());
+    let use_mut = fx.func("use_mut", 0, &[mut_s], unit, no_clauses());
+    let uaf_fn = fx.func("uaf_fn", 0, &[arr_ty], unit, no_clauses());
+    let clean_fn = fx.func("clean_fn", 0, &[arr_ty], unit, no_clauses());
+    fx.finish();
+
+    let mut facts = Pats { enums: [(s, [0, 0]), (s, [0, 0])], decls: Decls::new() };
+    facts.add(&mut fx, drop_row, &[row_ty, unit], &[]);
+    facts.add(&mut fx, use_mut, &[mut_s, unit], &[Region::Param(0)]);
+    facts.add(&mut fx, uaf_fn, &[arr_ty, unit], &[]);
+    facts.add(&mut fx, clean_fn, &[arr_ty, unit], &[]);
+
+    // 1. Dave Plummer's UAF: `let alias = &mut arr[0][{ let [row] = arr; drop_row(row); 0 }]; use_mut(alias);`
+    {
+        let mut b = Bb::new();
+        let arr = b.param("arr");
+        let l_arr_base = b.local(arr);
+        let idx0 = b.int(None);
+        let arr_0 = b.bool();
+        b.exprs[arr_0.ix()] = Expr::Index { base: l_arr_base, index: idx0 };
+
+        // Inner index block: `{ let [row] = arr; drop_row(row); 0 }`
+        let row = b.bind("row");
+        let slice_pat = b.slice_pat(&[row], None);
+        let l_arr_move = b.local(arr);
+        let st_let_row = b.let_(slice_pat, None, l_arr_move);
+        let call_drop = call1(&mut b, "drop_row", row);
+        let st_drop = b.semi(call_drop);
+        let idx_tail = b.int(None);
+        let evil_idx = b.block(&[st_let_row, st_drop], Some(idx_tail));
+
+        let arr_0_evil = b.bool();
+        b.exprs[arr_0_evil.ix()] = Expr::Index { base: arr_0, index: evil_idx };
+        let bor = b.borrow(Mutbl::Mut, arr_0_evil);
+        let alias = b.bind("alias");
+        let st_alias = b.let_(alias, None, bor);
+        let call_use = call1(&mut b, "use_mut", alias);
+        let st_use = b.semi(call_use);
+        let root = b.block(&[st_alias, st_use], None);
+
+        let got = findings(&fx, &b, uaf_fn, root, &facts, &facts.decls, Plant::None);
+        std::println!("dave_plummer E2E UAF findings: {got:?}");
+        assert!(
+            got.as_ref().is_ok_and(|g| g.iter().any(|l| l.starts_with("move UseOfMoved"))),
+            "Dave Plummer nested-index slice-pattern UAF MUST be caught E2E as UseOfMoved, got {got:?}",
+        );
+    }
+
+    // 2. Clean control: `let alias = &mut arr[0][0]; use_mut(alias);`
+    {
+        let mut b = Bb::new();
+        let arr = b.param("arr");
+        let l_arr = b.local(arr);
+        let idx0 = b.int(None);
+        let arr_0 = b.bool();
+        b.exprs[arr_0.ix()] = Expr::Index { base: l_arr, index: idx0 };
+        let idx1 = b.int(None);
+        let arr_0_0 = b.bool();
+        b.exprs[arr_0_0.ix()] = Expr::Index { base: arr_0, index: idx1 };
+        let bor = b.borrow(Mutbl::Mut, arr_0_0);
+        let alias = b.bind("alias");
+        let st_alias = b.let_(alias, None, bor);
+        let call_use = call1(&mut b, "use_mut", alias);
+        let st_use = b.semi(call_use);
+        let root = b.block(&[st_alias, st_use], None);
+
+        let got = findings(&fx, &b, clean_fn, root, &facts, &facts.decls, Plant::None);
+        std::println!("dave_plummer E2E clean control findings: {got:?}");
+        assert!(
+            got.as_ref().is_ok_and(|g| g.is_empty()),
+            "clean nested-index &mut arr[0][0] must pass E2E with zero findings, got {got:?}",
+        );
+    }
+}

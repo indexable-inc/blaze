@@ -22,11 +22,22 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod backend_and_runtime_proofs;
+pub mod bv_lrat;
 pub mod check;
+pub mod cic_ir;
+pub mod cic_prelude;
+pub mod cic_solver;
+pub mod cic_world;
+pub mod coind_cegis;
 pub mod derivation;
 pub mod emit;
+pub mod flow_soundness_proofs;
+pub mod lang_safety;
 pub mod lean_auto;
 pub mod lean_kernel;
+pub mod memory_and_array_proofs;
+pub mod pcc;
 pub mod questions;
 
 #[cfg(test)]
