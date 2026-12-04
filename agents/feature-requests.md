@@ -469,3 +469,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind**: `language` / `tooling`
 - **Friction / Bug**: Calling an `extern "C"` function pointer (`objc_msgSend`) with a `#[repr(C)]` homogeneous floating-point aggregate (`CGRect` / `CGSize`) fails JIT lowering with `a call through an extern "C" fn pointer: a homogeneous float aggregate (the SIMD registers are not built)`, requiring callers to manually flatten HFA arguments to scalar `f64` parameters (`d0..d3`).
 - **Request**: Implement AAPCS64 HFA (`f32`/`f64` aggregates up to 4 elements) argument and return marshaling in `d0..d3` / `s0..s3` for indirect `extern "C"` calls in the ARM64 JIT.
+
+### 2026-12-04 — Incremental `Heads` wave 0 `TwoValues` after editing `tools/bfind` + `tools/bfind/Cargo.lock` drift
+
+- **Area**: `crates/blaze-cli` / `crates/blaze-ladder` (`Heads` wave 0 key `e5771fc7f10481c9`), `tools/bfind/Cargo.lock`
+- **Kind**: `strictness/lint` + `tooling`
+- **Friction / Bug**: (1) After running `blaze test --manifest-path tools/bfind/Cargo.toml` and then adding fields to `QueryTerm`/`PathMatchSummary` and helpers in `tokenize.rs`, incremental `blaze test` failed in `Heads` wave 0 with `TwoValues` under key `e5771fc7f10481c9` (496 B now vs 40 B committed in `.blaze/store/f6s3`, first diff at byte 4), requiring `blaze clean --store`. (2) Updating `crates/gpu/Cargo.toml` on `main` without updating `tools/bfind/Cargo.lock` broke `tools/bfind`'s unit graph silently until the next `tools/bfind` build.
+- **Request**: Ensure `Heads` keys hash all inputs that affect record form (rule 21), and check sub-workspace lockfiles (`tools/bfind/Cargo.lock`) in CI when shared path crates change.

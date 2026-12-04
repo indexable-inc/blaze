@@ -658,14 +658,25 @@ fn main() -> ExitCode {
         ColorMode::Auto => io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
     };
 
-    // Collect positive query terms & literals for bold-red ANSI highlighting in `Pretty` mode.
-    let mut highlight_terms: Vec<&str> = Vec::with_capacity(query.terms.len() + compiled.positive.literals.len());
+    // Collect positive query terms, phrases & literals for bold-red ANSI highlighting in `Pretty` mode.
+    let mut highlight_terms: Vec<&str> =
+        Vec::with_capacity(query.terms.len() + query.phrases.len() + compiled.positive.literals.len());
+    for p in query.phrases.iter() {
+        let s = p.as_str();
+        if !s.is_empty() && !highlight_terms.contains(&s) {
+            highlight_terms.push(s);
+        }
+    }
     let has_non_stop = query.terms.iter().any(|t| !t.is_stopword);
     for t in query.terms.iter() {
         if has_non_stop && t.is_stopword {
             continue;
         }
-        let s = if query.case_sensitive { t.raw.as_str() } else { t.lower.as_str() };
+        let s = if query.case_sensitive || t.is_compound_ident {
+            t.raw.as_str()
+        } else {
+            t.lower.as_str()
+        };
         if !s.is_empty() && !highlight_terms.contains(&s) {
             highlight_terms.push(s);
         }
