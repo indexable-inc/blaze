@@ -228,6 +228,8 @@ mod reserved_tag_tests;
 #[cfg(test)]
 mod root_commit_tests;
 #[cfg(test)]
+mod segment_resurrect_tests;
+#[cfg(test)]
 mod tests;
 
 /// A test's allocator: a frame the test makes at its top and owns, handed down to every helper

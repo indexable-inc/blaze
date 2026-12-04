@@ -1,0 +1,22 @@
+[package]
+name = "bfind-gpu"
+description = "Standalone #![no_std] GPU compute scoring kernels for bfind (64-dim batched cosine similarity, 256-bit trigram Bloom filtering, and batched Okapi BM25F scoring) using crates/gpu with MSL 2.4 + WGSL emission and deterministic gpu::cpu execution"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+authors = ["blaze contributors"]
+
+[lib]
+name = "bfind_gpu"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+blaze-int = { path = "../../../../crates/blaze-int" }
+blaze-memchr = { path = "../../../../crates/blaze-memchr" }
+blaze-own = { path = "../../../../crates/blaze-own" }
+gpu = { path = "../../../../crates/gpu" }
+
+[dev-dependencies]
+blaze-own = { path = "../../../../crates/blaze-own", features = ["testing"] }

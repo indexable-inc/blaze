@@ -1,0 +1,1850 @@
+//! Bridge between `bfind-expr` (`QueryExpr`, `ParsedQuery`, `eval_bool_expr`,
+//! `extract_positive_terms`, `explain_ast`) and `bfind`'s fast BM25F + trigram + multimodal engine.
+//!
+//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit `SharedAlloc`.
+
+use core::fmt::Write as _;
+
+use bfind_expr::{
+    DEFAULT_RRF_K, FieldKind, FileKind, LeafPred, NumRange, ParsedQuery, PositiveTerms,
+    QueryBranch, QueryExpr, QueryHints, RangeFilter, TimeRange, eval_bool_expr, explain_ast,
+    extract_positive_terms, parse_query_json, parse_query_str, parse_query_tab,
+};
+use bfind_extract::{CodeLang, CodeSymbol, ImageMetadata, MediaMetadata, PdfDoc, SymbolKind};
+use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_search::signals::query_signature;
+
+use crate::ignore::FileClass;
+use crate::query::{MAX_TERMS, Query, QueryTerm, TypeFilter};
+use crate::tokenize::{TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, fold_ascii, to_ascii_lowercase_in};
+
+/// Maximum regex matching steps before aborting backtracking cleanly (rule 18: bounded progress).
+const MAX_REGEX_STEPS: usize = 50_000;
+
+/// Maximum words scanned during sloppy proximity phrase matching (`"a b"~5`).
+const MAX_PROX_WORDS: usize = 65_536;
+
+/// Typed compilation error for human string, `--query-tab`, or `--query-json` queries.
+#[derive(Debug)]
+pub struct QueryCompileError<'a> {
+    pub message: OwnString<SharedAlloc<'a>>,
+}
+
+/// One compiled branch of a multi-branch cross-language RRF query.
+#[derive(Debug)]
+pub struct CompiledBranch<'a> {
+    pub terms: OwnString<SharedAlloc<'a>>,
+    pub lang: Option<OwnString<SharedAlloc<'a>>>,
+    pub weight: f32,
+    pub compiled: CompiledQuery<'a>,
+}
+
+/// Unified compiled query combining `bfind-expr`'s AST, extracted positive literals/trigrams,
+/// `bfind::query::Query` for BM25F + trigram + SIMD speed, multi-branch RRF metadata, and fast
+/// pre-filter flags.
+#[derive(Debug)]
+pub struct CompiledQuery<'a> {
+    /// Display/canonical query label for headers and spill files.
+    pub display_query: OwnString<SharedAlloc<'a>>,
+    /// Full `bfind-expr` AST.
+    pub expr: QueryExpr<'a>,
+    /// Boost weights and case-sensitivity hints.
+    pub hints: QueryHints,
+    /// Positive literals, sorted unique trigrams, and bounded DNF clauses.
+    pub positive: PositiveTerms<'a>,
+    /// Bridged `bfind::query::Query` feeding BM25F, trigram lookup, and NEON/SSE2 SIMD scan.
+    pub legacy: Query<'a>,
+    /// Optional weighted cross-language RRF branches decoded from `--query-tab` / `--query-json`.
+    pub branches: OwnVec<CompiledBranch<'a>, SharedAlloc<'a>>,
+    /// Reciprocal Rank Fusion smoothing constant `k` (default `60.0`).
+    pub rrf_k: f32,
+    /// True if every candidate must strictly satisfy `eval_bool_expr(&self.expr, ...)`.
+    /// False for simple Google-style free-text queries that keep graceful multi-clause quorum ranking.
+    pub strict_boolean: bool,
+    /// True if the AST contains code-symbol predicates (`fn:`, `struct:`, `sym:`, `trait:`, etc.).
+    pub needs_code_symbols: bool,
+    /// True if the AST explicitly asks for PDFs (`kind:pdf`, `pages:`, `title:`, `author:`).
+    pub needs_pdf: bool,
+    /// True if the AST asks for video metadata (`kind:video`, `duration:`, `codec:`, `res:`).
+    pub needs_video_meta: bool,
+    /// True if the AST asks for image metadata (`kind:image`, `res:`, `width:`, `height:`, `similar:`).
+    pub needs_image_meta: bool,
+    /// True if the AST asks for subtitle/transcript matching (`transcript:` or `kind:video` + text).
+    pub needs_subtitles: bool,
+    /// Target path for `similar:<path>` perceptual GPU cosine search, if present.
+    pub similar_target: Option<OwnString<SharedAlloc<'a>>>,
+    /// Top-level ANDed `FileKind` bitmask (0 = unrestricted).
+    pub required_kinds_mask: u16,
+    /// Top-level ANDed file-size range filter (enables zero-I/O walk/index pruning).
+    pub size_filter: Option<NumRange<u64>>,
+    /// Top-level ANDed relative modification-age filter (enables zero-I/O walk/index pruning).
+    pub mtime_filter: Option<TimeRange>,
+    /// Top-level ANDed depth range filter.
+    pub depth_filter: Option<NumRange<u32>>,
+    /// Top-level ANDed `lang:` filters (lowercased).
+    pub lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    /// True if the query has any predicate that can match a file purely by metadata/range/kind
+    /// even when `legacy.terms` is empty (e.g. `kind:video duration:10s..2m`, `size:>1mb`, `similar:a.png`).
+    pub allows_termless_match: bool,
+    /// True if at least one boolean branch of `expr` can be satisfied without matching any positive
+    /// literal term (e.g. `foo OR NOT bar`, or filter-only `ext:rs` / `path:src`).
+    pub has_termless_branch: bool,
+}
+
+impl<'a> CompiledQuery<'a> {
+    /// Compiles a human/power-user CLI query string through `bfind_expr::parse_query_str`.
+    pub fn from_cli_str(
+        input: &str,
+        case_sensitive: bool,
+        extra_exts: &[OwnString<SharedAlloc<'a>>],
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, QueryCompileError<'a>> {
+        let expr = parse_query_str(input, alloc).map_err(|err| {
+            let mut message = OwnString::new_in(alloc);
+            let _ = write!(message, "query syntax error: {err}");
+            QueryCompileError { message }
+        })?;
+        let hints = QueryHints { case_sensitive, ..QueryHints::DEFAULT };
+        let strict_from_syntax = raw_uses_strict_boolean_syntax(input);
+        Ok(Self::from_parsed(
+            input,
+            ParsedQuery::single(expr, hints, alloc),
+            case_sensitive,
+            strict_from_syntax,
+            extra_exts,
+            alloc,
+        ))
+    }
+
+    /// Compiles an LLM-first `--query-tab` structured query via `bfind_expr::parse_query_tab`.
+    pub fn from_tab(
+        tab_text: &str,
+        case_sensitive: bool,
+        extra_exts: &[OwnString<SharedAlloc<'a>>],
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, QueryCompileError<'a>> {
+        let parsed = parse_query_tab(tab_text.as_bytes(), alloc).map_err(|err| {
+            let mut message = OwnString::new_in(alloc);
+            let _ = write!(message, "--query-tab error: {err}");
+            QueryCompileError { message }
+        })?;
+        let display = format_parsed_display(&parsed, alloc);
+        let force_strict = parsed.branches.is_empty();
+        Ok(Self::from_parsed(
+            display.as_str(),
+            parsed,
+            case_sensitive,
+            force_strict,
+            extra_exts,
+            alloc,
+        ))
+    }
+
+    /// Compiles an LLM-first `--query-json` structured query via `bfind_expr::parse_query_json`.
+    pub fn from_json(
+        json_text: &str,
+        case_sensitive: bool,
+        extra_exts: &[OwnString<SharedAlloc<'a>>],
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, QueryCompileError<'a>> {
+        let parsed = parse_query_json(json_text.as_bytes(), alloc).map_err(|err| {
+            let mut message = OwnString::new_in(alloc);
+            let _ = write!(message, "--query-json error: {err}");
+            QueryCompileError { message }
+        })?;
+        let display = format_parsed_display(&parsed, alloc);
+        let force_strict = parsed.branches.is_empty();
+        Ok(Self::from_parsed(
+            display.as_str(),
+            parsed,
+            case_sensitive,
+            force_strict,
+            extra_exts,
+            alloc,
+        ))
+    }
+
+    fn from_parsed(
+        display_str: &str,
+        parsed: ParsedQuery<'a>,
+        cli_case_sensitive: bool,
+        force_strict: bool,
+        extra_exts: &[OwnString<SharedAlloc<'a>>],
+        alloc: SharedAlloc<'a>,
+    ) -> Self {
+        let case_sensitive = cli_case_sensitive || parsed.hints.case_sensitive;
+        let hints = QueryHints { case_sensitive, ..parsed.hints };
+        let rrf_k = if parsed.rrf_k.is_finite() && parsed.rrf_k > 0.0 {
+            parsed.rrf_k
+        } else {
+            DEFAULT_RRF_K
+        };
+        let positive = extract_positive_terms(&parsed.expr, alloc);
+
+        let mut display_query = OwnString::new_in(alloc);
+        let _ = display_query.try_push_str(display_str);
+
+        let mut acc = BridgeAcc::new(display_str, case_sensitive, hints, alloc);
+        for ext in extra_exts {
+            let mut s = OwnString::new_in(alloc);
+            let _ = s.try_push_str(ext.as_str());
+            let _ = acc.ext_filters.try_push(s);
+        }
+
+        acc.scan_ast(&parsed.expr, None, false, true);
+
+        // Compile each weighted RRF branch cleanly, inheriting top-level extension & path filters.
+        let mut compiled_branches = OwnVec::new_in(alloc);
+        for QueryBranch { terms, expr, lang, weight } in parsed.branches.into_iter() {
+            let branch_strict = raw_uses_strict_boolean_syntax(terms.as_str());
+            let mut branch_exts = OwnVec::new_in(alloc);
+            for ext in acc.ext_filters.iter() {
+                let mut copy = OwnString::new_in(alloc);
+                let _ = copy.try_push_str(ext.as_str());
+                let _ = branch_exts.try_push(copy);
+            }
+            let mut b_compiled = Self::from_parsed(
+                terms.as_str(),
+                ParsedQuery::single(expr, hints, alloc),
+                case_sensitive,
+                branch_strict,
+                branch_exts.as_slice(),
+                alloc,
+            );
+            // Propagate top-level path/kind/size/mtime/depth filters onto every branch.
+            for pf in acc.path_filters.iter() {
+                let mut copy = OwnString::new_in(alloc);
+                let _ = copy.try_push_str(pf.as_str());
+                let _ = b_compiled.legacy.path_filters.try_push(copy);
+            }
+            if b_compiled.required_kinds_mask == 0 {
+                b_compiled.required_kinds_mask = acc.required_kinds_mask;
+            }
+            if b_compiled.size_filter.is_none() {
+                b_compiled.size_filter = acc.size_filter;
+            }
+            if b_compiled.mtime_filter.is_none() {
+                b_compiled.mtime_filter = acc.mtime_filter;
+            }
+            if b_compiled.depth_filter.is_none() {
+                b_compiled.depth_filter = acc.depth_filter;
+            }
+            let _ = compiled_branches.try_push(CompiledBranch {
+                terms,
+                lang,
+                weight,
+                compiled: b_compiled,
+            });
+        }
+
+        // If ALL terms were stopwords, un-mark them so literal stopword searches work!
+        if !acc.terms.iter().any(|t| !t.is_stopword) {
+            for t in acc.terms.iter_mut() {
+                t.is_stopword = false;
+            }
+        }
+
+        let filter_only = acc.terms.is_empty()
+            && (!acc.ext_filters.is_empty()
+                || !acc.path_filters.is_empty()
+                || acc.type_filter != TypeFilter::Any);
+        let has_termless_branch = expr_satisfiable_without_positive_terms(&parsed.expr);
+        let strict_boolean = force_strict || acc.requires_strict_eval || filter_only;
+        let allows_termless_match = acc.has_metadata_or_range_filter
+            || acc.similar_target.is_some()
+            || filter_only
+            || has_termless_branch;
+
+        let legacy = Query {
+            raw: acc.raw,
+            terms: acc.terms,
+            clause_count: acc.clause_count,
+            phrases: acc.phrases,
+            excludes: acc.excludes,
+            ext_filters: acc.ext_filters,
+            path_filters: acc.path_filters,
+            type_filter: acc.type_filter,
+            inline_max_depth: acc.inline_max_depth,
+            case_sensitive,
+            hints,
+        };
+
+        Self {
+            display_query,
+            expr: parsed.expr,
+            hints,
+            positive,
+            legacy,
+            branches: compiled_branches,
+            rrf_k,
+            strict_boolean,
+            needs_code_symbols: acc.needs_code_symbols,
+            needs_pdf: acc.needs_pdf,
+            needs_video_meta: acc.needs_video_meta,
+            needs_image_meta: acc.needs_image_meta,
+            needs_subtitles: acc.needs_subtitles,
+            similar_target: acc.similar_target,
+            required_kinds_mask: acc.required_kinds_mask,
+            size_filter: acc.size_filter,
+            mtime_filter: acc.mtime_filter,
+            depth_filter: acc.depth_filter,
+            lang_filters: acc.lang_filters,
+            allows_termless_match,
+            has_termless_branch,
+        }
+    }
+
+    /// True if the query has no terms AND no filters/predicates/branches.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.legacy.is_empty()
+            && self.branches.is_empty()
+            && !self.allows_termless_match
+            && !self.strict_boolean
+    }
+
+    /// Collects all unique order-independent Navboost query signatures (main query + any RRF branches).
+    pub fn query_signatures(&self, alloc: SharedAlloc<'a>) -> OwnVec<u64, SharedAlloc<'a>> {
+        let mut sigs = OwnVec::new_in(alloc);
+        let main_sig = query_signature(self.display_query.as_str());
+        if main_sig != 0 {
+            let _ = sigs.try_push(main_sig);
+        }
+        let raw_sig = query_signature(self.legacy.raw.as_str());
+        if raw_sig != 0 && !sigs.as_slice().contains(&raw_sig) {
+            let _ = sigs.try_push(raw_sig);
+        }
+        for b in self.branches.iter() {
+            let bsig = query_signature(b.terms.as_str());
+            if bsig != 0 && !sigs.as_slice().contains(&bsig) {
+                let _ = sigs.try_push(bsig);
+            }
+        }
+        sigs
+    }
+
+    /// Fast zero-I/O metadata precheck (size, mtime, depth, kind, lang) before reading any file!
+    #[inline]
+    pub fn passes_fast_meta(
+        &self,
+        is_dir: bool,
+        rel_path: &str,
+        basename: &str,
+        ext: Option<&str>,
+        depth: u32,
+        file_size: u64,
+        mtime_secs: u64,
+        now_secs: u64,
+        file_class: FileClass,
+    ) -> bool {
+        if let Some(df) = self.depth_filter {
+            if !df.matches(depth) {
+                return false;
+            }
+        }
+        if !is_dir {
+            if let Some(sf) = self.size_filter {
+                if !sf.matches(file_size) {
+                    return false;
+                }
+            }
+            if let Some(mf) = self.mtime_filter {
+                if mtime_secs == 0 || !mf.matches_timestamp(mtime_secs, now_secs) {
+                    return false;
+                }
+            }
+        }
+        if self.required_kinds_mask != 0 {
+            if !matches_any_kind_bit(self.required_kinds_mask, is_dir, ext, file_class) {
+                return false;
+            }
+        }
+        if !self.lang_filters.is_empty() {
+            if is_dir || !self.lang_filters.iter().any(|l| matches_lang(l.as_str(), ext)) {
+                return false;
+            }
+        }
+        if !is_dir && !self.legacy.matches_ext_filter(ext) {
+            return false;
+        }
+        if !self.legacy.matches_path_filters(rel_path) {
+            return false;
+        }
+        let _ = basename;
+        true
+    }
+
+    /// Formats a crisp human- and LLM-readable `--explain` plan for this compiled query.
+    pub fn format_explain(&self, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
+        let mut out = OwnString::new_in(alloc);
+        let ast_str = explain_ast(&self.expr, alloc);
+        let _ = writeln!(out, "AST:        {}", ast_str.as_str());
+        if !self.branches.is_empty() {
+            let _ = writeln!(
+                out,
+                "Mode:       multi-branch-rrf (k={:.0}, {} branches)",
+                self.rrf_k,
+                self.branches.len()
+            );
+            for (bi, b) in self.branches.iter().enumerate() {
+                let lang = b.lang.as_ref().map(|l| l.as_str()).unwrap_or("any");
+                let _ = writeln!(
+                    out,
+                    "Branch #{}:  [lang={} weight={:.2}] {}",
+                    bi + 1,
+                    lang,
+                    b.weight,
+                    b.terms.as_str()
+                );
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "Mode:       {}",
+                if self.strict_boolean { "strict-boolean (eval_bool_expr)" } else { "google-quorum (BM25F)" }
+            );
+        }
+
+        let _ = write!(out, "Literals:   ");
+        if self.positive.literals.is_empty() {
+            let _ = writeln!(out, "(none)");
+        } else {
+            for (i, lit) in self.positive.literals.iter().enumerate() {
+                if i > 0 {
+                    let _ = write!(out, ", ");
+                }
+                if let Some(f) = lit.field {
+                    let _ = write!(out, "{}:", f.as_str());
+                }
+                let _ = write!(out, "{}", lit.lower.as_str());
+                if lit.fuzzy_max_dist > 0 {
+                    let _ = write!(out, "~{}", lit.fuzzy_max_dist);
+                }
+                if (lit.boost - 1.0).abs() > f32::EPSILON {
+                    let _ = write!(out, "^{}", lit.boost);
+                }
+                if lit.required {
+                    let _ = write!(out, " [req]");
+                }
+            }
+            let _ = writeln!(out);
+        }
+
+        let _ = write!(out, "Trigrams:   {} (", self.positive.trigrams.len());
+        let show = self.positive.trigrams.len().min(16);
+        for (i, tri) in self.positive.trigrams.iter().take(show).enumerate() {
+            if i > 0 {
+                let _ = write!(out, ", ");
+            }
+            if let Ok(s) = core::str::from_utf8(tri) {
+                let _ = write!(out, "{s:?}");
+            }
+        }
+        if self.positive.trigrams.len() > show {
+            let _ = write!(out, ", +{} more", self.positive.trigrams.len() - show);
+        }
+        let _ = writeln!(out, ")");
+
+        let _ = write!(out, "Filters:    ");
+        let mut any_f = false;
+        let mut push_f = |label: &str, out: &mut OwnString<SharedAlloc<'a>>| {
+            if any_f {
+                let _ = out.try_push_str(" · ");
+            }
+            let _ = out.try_push_str(label);
+            any_f = true;
+        };
+        if !self.legacy.ext_filters.is_empty() {
+            push_f("ext", &mut out);
+        }
+        if !self.legacy.path_filters.is_empty() {
+            push_f("path", &mut out);
+        }
+        if !self.lang_filters.is_empty() {
+            push_f("lang", &mut out);
+        }
+        if self.required_kinds_mask != 0 {
+            push_f("kind", &mut out);
+        }
+        if !self.legacy.excludes.is_empty() {
+            push_f("exclude", &mut out);
+        }
+        if self.size_filter.is_some() {
+            push_f("size", &mut out);
+        }
+        if self.mtime_filter.is_some() {
+            push_f("mtime", &mut out);
+        }
+        if self.depth_filter.is_some() {
+            push_f("depth", &mut out);
+        }
+        if self.needs_code_symbols {
+            push_f("code-symbols(bfind-extract)", &mut out);
+        }
+        if self.needs_pdf {
+            push_f("pdf(bfind-extract)", &mut out);
+        }
+        if self.needs_video_meta {
+            push_f("video-meta(bfind-extract)", &mut out);
+        }
+        if self.needs_image_meta {
+            push_f("image-meta(bfind-extract)", &mut out);
+        }
+        if self.needs_subtitles {
+            push_f("subtitles(bfind-extract)", &mut out);
+        }
+        if let Some(ref target) = self.similar_target {
+            if any_f {
+                let _ = out.try_push_str(" · ");
+            }
+            let _ = write!(out, "similar:{} (bfind-gpu:cosine_similarity_64)", target.as_str());
+            any_f = true;
+        }
+        if !any_f {
+            let _ = out.try_push_str("(none)");
+        }
+        let _ = writeln!(out);
+        out
+    }
+}
+
+/// Formats a compact human display label for a decoded structured query.
+fn format_parsed_display<'a>(
+    parsed: &ParsedQuery<'_>,
+    alloc: SharedAlloc<'a>,
+) -> OwnString<SharedAlloc<'a>> {
+    if parsed.branches.is_empty() {
+        return explain_ast(&parsed.expr, alloc);
+    }
+    let mut out = OwnString::new_in(alloc);
+    for (i, b) in parsed.branches.iter().enumerate() {
+        if i > 0 {
+            let _ = out.try_push_str(" | ");
+        }
+        if let Some(ref lang) = b.lang {
+            let _ = out.try_push_str(lang.as_str());
+            let _ = out.try_push(':');
+        }
+        let _ = out.try_push_str(b.terms.as_str());
+    }
+    out
+}
+
+/// Detects whether raw human CLI syntax explicitly used boolean/expressive operators.
+fn raw_uses_strict_boolean_syntax(input: &str) -> bool {
+    if input.contains('(') || input.contains(')') || input.contains('!') || input.contains('~') {
+        return true;
+    }
+    for tok in input.split_ascii_whitespace() {
+        if matches!(tok, "AND" | "OR" | "NOT" | "NEAR")
+            || tok.starts_with("NEAR/")
+            || tok.starts_with("near/")
+            || (tok.starts_with('/') && tok.len() >= 3 && (tok.ends_with('/') || tok.ends_with("/i")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct BridgeAcc<'a> {
+    raw: OwnString<SharedAlloc<'a>>,
+    terms: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
+    clause_count: u16,
+    phrases: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    excludes: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
+    ext_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    path_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    type_filter: TypeFilter,
+    inline_max_depth: Option<u32>,
+    requires_strict_eval: bool,
+    needs_code_symbols: bool,
+    needs_pdf: bool,
+    needs_video_meta: bool,
+    needs_image_meta: bool,
+    needs_subtitles: bool,
+    similar_target: Option<OwnString<SharedAlloc<'a>>>,
+    required_kinds_mask: u16,
+    size_filter: Option<NumRange<u64>>,
+    mtime_filter: Option<TimeRange>,
+    depth_filter: Option<NumRange<u32>>,
+    lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    has_metadata_or_range_filter: bool,
+    alloc: SharedAlloc<'a>,
+    _case_sensitive: bool,
+    _hints: QueryHints,
+}
+
+impl<'a> BridgeAcc<'a> {
+    fn new(
+        raw_str: &str,
+        case_sensitive: bool,
+        hints: QueryHints,
+        alloc: SharedAlloc<'a>,
+    ) -> Self {
+        let mut raw = OwnString::new_in(alloc);
+        let _ = raw.try_push_str(raw_str);
+        Self {
+            raw,
+            terms: OwnVec::new_in(alloc),
+            clause_count: 0,
+            phrases: OwnVec::new_in(alloc),
+            excludes: OwnVec::new_in(alloc),
+            ext_filters: OwnVec::new_in(alloc),
+            path_filters: OwnVec::new_in(alloc),
+            type_filter: TypeFilter::Any,
+            inline_max_depth: None,
+            requires_strict_eval: false,
+            needs_code_symbols: false,
+            needs_pdf: false,
+            needs_video_meta: false,
+            needs_image_meta: false,
+            needs_subtitles: false,
+            similar_target: None,
+            required_kinds_mask: 0,
+            size_filter: None,
+            mtime_filter: None,
+            depth_filter: None,
+            lang_filters: OwnVec::new_in(alloc),
+            has_metadata_or_range_filter: false,
+            alloc,
+            _case_sensitive: case_sensitive,
+            _hints: hints,
+        }
+    }
+
+    fn push_term(&mut self, raw: &str, clause_id: u16, boost: f32, fuzzy_max_dist: u8) -> bool {
+        if self.terms.len() >= MAX_TERMS {
+            return false;
+        }
+        if let Some(qt) =
+            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)
+        {
+            let _ = self.terms.try_push(qt);
+            return true;
+        }
+        false
+    }
+
+    fn scan_ast(
+        &mut self,
+        expr: &QueryExpr<'_>,
+        field: Option<FieldKind>,
+        negated: bool,
+        on_top_and: bool,
+    ) {
+        match expr {
+            QueryExpr::And(items) => {
+                if negated {
+                    self.requires_strict_eval = true;
+                }
+                for item in items.iter() {
+                    self.scan_ast(item, field, negated, on_top_and && !negated);
+                }
+            }
+            QueryExpr::Or(items) => {
+                if negated {
+                    self.requires_strict_eval = true;
+                }
+                // Check if this is a field-scoped OR like `kind:(pdf OR video)` or `ext:(rs OR ts)`.
+                if !negated && on_top_and && field == Some(FieldKind::Kind) {
+                    let mut mask = 0u16;
+                    for item in items.iter() {
+                        if let QueryExpr::Term { lower, .. } = item {
+                            if let Some(fk) = FileKind::parse(lower.as_str()) {
+                                mask |= file_kind_bit(fk);
+                                self.mark_kind_needs(fk);
+                            }
+                        }
+                    }
+                    if mask != 0 {
+                        self.merge_required_kinds(mask);
+                        self.has_metadata_or_range_filter = true;
+                        self.requires_strict_eval = true;
+                        return;
+                    }
+                }
+                if !negated && on_top_and && field == Some(FieldKind::Ext) {
+                    for item in items.iter() {
+                        if let QueryExpr::Term { lower, .. } = item {
+                            let ext = lower.as_str().trim_start_matches('.');
+                            if !ext.is_empty() {
+                                let _ = self.ext_filters.try_push(to_ascii_lowercase_in(ext, self.alloc));
+                            }
+                        }
+                    }
+                    return;
+                }
+                if !negated && on_top_and && field == Some(FieldKind::Lang) {
+                    for item in items.iter() {
+                        if let QueryExpr::Term { lower, .. } = item {
+                            let _ = self.lang_filters.try_push(to_ascii_lowercase_in(lower.as_str(), self.alloc));
+                        }
+                    }
+                    self.has_metadata_or_range_filter = true;
+                    self.requires_strict_eval = true;
+                    return;
+                }
+
+                // Regular OR branches share one `clause_id` so BM25F + trigram index take their union!
+                let cid = self.clause_count;
+                let mut added_any = false;
+                for item in items.iter() {
+                    match item {
+                        QueryExpr::Term { raw, boost, fuzzy_max_dist, .. } if !negated => {
+                            if *fuzzy_max_dist > 0 {
+                                self.requires_strict_eval = true;
+                            }
+                            if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist) {
+                                added_any = true;
+                            }
+                        }
+                        other => {
+                            if !matches!(other, QueryExpr::Term { .. }) {
+                                self.requires_strict_eval = true;
+                            }
+                            self.scan_ast(other, field, negated, false);
+                        }
+                    }
+                }
+                if added_any {
+                    self.clause_count = self.clause_count.saturating_add(1);
+                }
+            }
+            QueryExpr::Not(inner) => {
+                if !negated && on_top_and && field.is_none() {
+                    if let QueryExpr::Term { raw, fuzzy_max_dist: 0, .. } = inner.as_ref() {
+                        if let Some(qt) = QueryTerm::new(raw.as_str(), 0, self.alloc) {
+                            let _ = self.excludes.try_push(qt);
+                        }
+                        return;
+                    }
+                }
+                self.requires_strict_eval = true;
+                self.scan_ast(inner, field, !negated, false);
+            }
+            QueryExpr::Field { field: f, inner } => {
+                match f {
+                    FieldKind::Fn
+                    | FieldKind::Struct
+                    | FieldKind::Enum
+                    | FieldKind::Trait
+                    | FieldKind::Impl
+                    | FieldKind::Sym
+                    | FieldKind::Def
+                    | FieldKind::Import => {
+                        self.needs_code_symbols = true;
+                        self.requires_strict_eval = true;
+                        self.has_metadata_or_range_filter = true;
+                    }
+                    FieldKind::Title | FieldKind::Author => {
+                        self.needs_pdf = true;
+                        self.needs_video_meta = true;
+                        self.needs_image_meta = true;
+                        self.requires_strict_eval = true;
+                        self.has_metadata_or_range_filter = true;
+                    }
+                    FieldKind::Codec => {
+                        self.needs_video_meta = true;
+                        self.requires_strict_eval = true;
+                        self.has_metadata_or_range_filter = true;
+                    }
+                    FieldKind::Transcript => {
+                        self.needs_subtitles = true;
+                        self.needs_video_meta = true;
+                        self.requires_strict_eval = true;
+                        self.has_metadata_or_range_filter = true;
+                    }
+                    FieldKind::Lang | FieldKind::Name | FieldKind::Dir => {
+                        self.requires_strict_eval = true;
+                        self.has_metadata_or_range_filter = true;
+                    }
+                    FieldKind::Kind => {
+                        self.has_metadata_or_range_filter = true;
+                    }
+                    FieldKind::Ext | FieldKind::Path => {
+                        self.has_metadata_or_range_filter = true;
+                        if !on_top_and || negated {
+                            self.requires_strict_eval = true;
+                        }
+                    }
+                }
+                self.scan_ast(inner, Some(*f), negated, on_top_and);
+            }
+            QueryExpr::Term { raw, lower, fuzzy_max_dist, boost, .. } => {
+                if negated {
+                    return;
+                }
+                if *fuzzy_max_dist > 0 {
+                    self.requires_strict_eval = true;
+                }
+                match field {
+                    Some(FieldKind::Ext) if on_top_and => {
+                        for part in lower.as_str().split(',') {
+                            let e = part.trim().trim_start_matches('.');
+                            if !e.is_empty() {
+                                let _ = self.ext_filters.try_push(to_ascii_lowercase_in(e, self.alloc));
+                            }
+                        }
+                    }
+                    Some(FieldKind::Path) if on_top_and => {
+                        let p = lower.as_str().trim();
+                        if !p.is_empty() {
+                            let _ = self.path_filters.try_push(to_ascii_lowercase_in(p, self.alloc));
+                        }
+                    }
+                    Some(FieldKind::Dir) if on_top_and => {
+                        let p = lower.as_str().trim();
+                        if !p.is_empty() {
+                            let _ = self.path_filters.try_push(to_ascii_lowercase_in(p, self.alloc));
+                        }
+                    }
+                    Some(FieldKind::Lang) if on_top_and => {
+                        let l = lower.as_str().trim();
+                        if !l.is_empty() {
+                            let _ = self.lang_filters.try_push(to_ascii_lowercase_in(l, self.alloc));
+                        }
+                    }
+                    Some(FieldKind::Kind) if on_top_and => {
+                        if let Some(fk) = FileKind::parse(lower.as_str()) {
+                            self.mark_kind_needs(fk);
+                            match fk {
+                                FileKind::Dir => self.type_filter = TypeFilter::DirsOnly,
+                                FileKind::File => self.type_filter = TypeFilter::FilesOnly,
+                                other => {
+                                    self.type_filter = TypeFilter::FilesOnly;
+                                    self.merge_required_kinds(file_kind_bit(other));
+                                    self.requires_strict_eval = true;
+                                }
+                            }
+                        } else {
+                            self.requires_strict_eval = true;
+                        }
+                    }
+                    Some(FieldKind::Codec) => {
+                        // Codec names (e.g. `h264`, `hevc`, `vp9`) are metadata, not file text terms.
+                        self.requires_strict_eval = true;
+                    }
+                    _ => {
+                        // Positive term (free text, code symbol name, name, title, transcript, etc.)
+                        // goes into `legacy.terms` so trigram lookup & BM25F score & prune at hardware speed!
+                        let cid = self.clause_count;
+                        if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist) {
+                            self.clause_count = self.clause_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
+                if negated {
+                    return;
+                }
+                if *max_slop > 0 {
+                    self.requires_strict_eval = true;
+                } else if !raw_lower.is_empty() {
+                    let mut p = OwnString::new_in(self.alloc);
+                    let _ = p.try_push_str(raw_lower.as_str());
+                    let _ = self.phrases.try_push(p);
+                }
+                for w in words.iter() {
+                    for span in TokenIter::new(w.as_bytes()) {
+                        if let Ok(tok_str) = core::str::from_utf8(span.slice(w.as_bytes())) {
+                            let cid = self.clause_count;
+                            if self.push_term(tok_str, cid, *boost, 0) {
+                                self.clause_count = self.clause_count.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+            QueryExpr::Regex { .. } => {
+                self.requires_strict_eval = true;
+                self.has_metadata_or_range_filter = true;
+            }
+            QueryExpr::Range(rf) => {
+                self.has_metadata_or_range_filter = true;
+                match *rf {
+                    RangeFilter::Depth(r) => {
+                        if on_top_and && !negated {
+                            self.depth_filter = Some(r);
+                            if let Some(max_d) = r.max {
+                                self.inline_max_depth =
+                                    Some(if r.max_inclusive { max_d } else { max_d.saturating_sub(1) });
+                            }
+                            if r.min.is_some() {
+                                self.requires_strict_eval = true;
+                            }
+                        } else {
+                            self.requires_strict_eval = true;
+                        }
+                    }
+                    RangeFilter::Size(r) => {
+                        self.requires_strict_eval = true;
+                        if on_top_and && !negated {
+                            self.size_filter = Some(r);
+                        }
+                    }
+                    RangeFilter::Mtime(t) => {
+                        self.requires_strict_eval = true;
+                        if on_top_and && !negated {
+                            self.mtime_filter = Some(t);
+                        }
+                    }
+                    RangeFilter::Duration(_) => {
+                        self.needs_video_meta = true;
+                        self.requires_strict_eval = true;
+                    }
+                    RangeFilter::Resolution(_) | RangeFilter::Width(_) | RangeFilter::Height(_) => {
+                        self.needs_video_meta = true;
+                        self.needs_image_meta = true;
+                        self.requires_strict_eval = true;
+                    }
+                    RangeFilter::Pages(_) => {
+                        self.needs_pdf = true;
+                        self.requires_strict_eval = true;
+                    }
+                }
+            }
+            QueryExpr::SimilarTo { path } => {
+                self.needs_image_meta = true;
+                self.has_metadata_or_range_filter = true;
+                let mut s = OwnString::new_in(self.alloc);
+                let _ = s.try_push_str(path.as_str());
+                self.similar_target = Some(s);
+            }
+        }
+    }
+
+    fn mark_kind_needs(&mut self, fk: FileKind) {
+        match fk {
+            FileKind::Pdf => self.needs_pdf = true,
+            FileKind::Video => {
+                self.needs_video_meta = true;
+                self.needs_subtitles = true;
+            }
+            FileKind::Image => self.needs_image_meta = true,
+            _ => {}
+        }
+    }
+
+    fn merge_required_kinds(&mut self, mask: u16) {
+        if self.required_kinds_mask == 0 {
+            self.required_kinds_mask = mask;
+        } else {
+            self.required_kinds_mask &= mask;
+        }
+    }
+}
+
+// ============================================================================
+// FileKind & Language Classification Helpers
+// ============================================================================
+
+#[inline]
+pub const fn file_kind_bit(k: FileKind) -> u16 {
+    match k {
+        FileKind::Code => 1 << 0,
+        FileKind::Doc => 1 << 1,
+        FileKind::Pdf => 1 << 2,
+        FileKind::Video => 1 << 3,
+        FileKind::Image => 1 << 4,
+        FileKind::Audio => 1 << 5,
+        FileKind::Config => 1 << 6,
+        FileKind::Dir => 1 << 7,
+        FileKind::File => 1 << 8,
+    }
+}
+
+#[inline]
+pub fn is_pdf_ext(ext: Option<&str>) -> bool {
+    ext.is_some_and(|e| eq_ignore_ascii_case(e.as_bytes(), b"pdf"))
+}
+
+#[inline]
+pub fn is_video_ext(ext: Option<&str>) -> bool {
+    let Some(e) = ext else { return false };
+    let b = e.as_bytes();
+    eq_ignore_ascii_case(b, b"mp4")
+        || eq_ignore_ascii_case(b, b"mov")
+        || eq_ignore_ascii_case(b, b"m4v")
+        || eq_ignore_ascii_case(b, b"webm")
+        || eq_ignore_ascii_case(b, b"mkv")
+        || eq_ignore_ascii_case(b, b"avi")
+}
+
+#[inline]
+pub fn is_image_ext(ext: Option<&str>) -> bool {
+    let Some(e) = ext else { return false };
+    let b = e.as_bytes();
+    eq_ignore_ascii_case(b, b"png")
+        || eq_ignore_ascii_case(b, b"jpg")
+        || eq_ignore_ascii_case(b, b"jpeg")
+        || eq_ignore_ascii_case(b, b"webp")
+        || eq_ignore_ascii_case(b, b"gif")
+        || eq_ignore_ascii_case(b, b"bmp")
+        || eq_ignore_ascii_case(b, b"tif")
+        || eq_ignore_ascii_case(b, b"tiff")
+        || eq_ignore_ascii_case(b, b"heic")
+        || eq_ignore_ascii_case(b, b"avif")
+}
+
+#[inline]
+pub fn is_audio_ext(ext: Option<&str>) -> bool {
+    let Some(e) = ext else { return false };
+    let b = e.as_bytes();
+    eq_ignore_ascii_case(b, b"mp3")
+        || eq_ignore_ascii_case(b, b"wav")
+        || eq_ignore_ascii_case(b, b"flac")
+        || eq_ignore_ascii_case(b, b"m4a")
+        || eq_ignore_ascii_case(b, b"ogg")
+        || eq_ignore_ascii_case(b, b"opus")
+        || eq_ignore_ascii_case(b, b"aac")
+}
+
+#[inline]
+pub fn is_subtitle_ext(ext: Option<&str>) -> bool {
+    let Some(e) = ext else { return false };
+    let b = e.as_bytes();
+    eq_ignore_ascii_case(b, b"srt") || eq_ignore_ascii_case(b, b"vtt")
+}
+
+/// Checks if a filesystem entry matches a single [`FileKind`].
+#[inline]
+pub fn matches_file_kind(kind: FileKind, is_dir: bool, ext: Option<&str>, file_class: FileClass) -> bool {
+    match kind {
+        FileKind::Dir => is_dir,
+        FileKind::File => !is_dir,
+        FileKind::Pdf => !is_dir && is_pdf_ext(ext),
+        FileKind::Video => !is_dir && is_video_ext(ext),
+        FileKind::Image => !is_dir && is_image_ext(ext),
+        FileKind::Audio => !is_dir && is_audio_ext(ext),
+        FileKind::Code => !is_dir && file_class == FileClass::Code,
+        FileKind::Doc => !is_dir && (file_class == FileClass::Doc || is_pdf_ext(ext)),
+        FileKind::Config => !is_dir && file_class == FileClass::Config,
+    }
+}
+
+fn matches_any_kind_bit(mask: u16, is_dir: bool, ext: Option<&str>, file_class: FileClass) -> bool {
+    const ALL: [FileKind; 9] = [
+        FileKind::Code,
+        FileKind::Doc,
+        FileKind::Pdf,
+        FileKind::Video,
+        FileKind::Image,
+        FileKind::Audio,
+        FileKind::Config,
+        FileKind::Dir,
+        FileKind::File,
+    ];
+    for k in ALL {
+        if (mask & file_kind_bit(k)) != 0 && matches_file_kind(k, is_dir, ext, file_class) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches a `lang:` filter name (e.g. `rust`, `ts`, `python`, `go`, `cpp`, `shell`, `md`) against `ext`.
+pub fn matches_lang(lang: &str, ext: Option<&str>) -> bool {
+    let Some(e) = ext else { return false };
+    if eq_ignore_ascii_case(lang.as_bytes(), e.as_bytes()) {
+        return true;
+    }
+    let b = lang.as_bytes();
+    if eq_ignore_ascii_case(b, b"rust") || eq_ignore_ascii_case(b, b"rs") {
+        return CodeLang::from_extension(e) == Some(CodeLang::Rust);
+    }
+    if eq_ignore_ascii_case(b, b"js")
+        || eq_ignore_ascii_case(b, b"javascript")
+        || eq_ignore_ascii_case(b, b"ts")
+        || eq_ignore_ascii_case(b, b"typescript")
+    {
+        return CodeLang::from_extension(e) == Some(CodeLang::JsTs);
+    }
+    if eq_ignore_ascii_case(b, b"py") || eq_ignore_ascii_case(b, b"python") {
+        return CodeLang::from_extension(e) == Some(CodeLang::Python);
+    }
+    if eq_ignore_ascii_case(b, b"go") || eq_ignore_ascii_case(b, b"golang") {
+        return CodeLang::from_extension(e) == Some(CodeLang::Go);
+    }
+    if eq_ignore_ascii_case(b, b"c")
+        || eq_ignore_ascii_case(b, b"cpp")
+        || eq_ignore_ascii_case(b, b"c++")
+        || eq_ignore_ascii_case(b, b"cxx")
+    {
+        return CodeLang::from_extension(e) == Some(CodeLang::Cpp);
+    }
+    if eq_ignore_ascii_case(b, b"sh")
+        || eq_ignore_ascii_case(b, b"shell")
+        || eq_ignore_ascii_case(b, b"bash")
+        || eq_ignore_ascii_case(b, b"zsh")
+    {
+        return CodeLang::from_extension(e) == Some(CodeLang::Shell);
+    }
+    if eq_ignore_ascii_case(b, b"markdown") || eq_ignore_ascii_case(b, b"md") {
+        return eq_ignore_ascii_case(e.as_bytes(), b"md") || eq_ignore_ascii_case(e.as_bytes(), b"mdx");
+    }
+    false
+}
+
+/// Returns true if `expr` contains at least one boolean branch that can be satisfied without
+/// matching any positive text literal term (e.g. `foo OR NOT bar`, `NOT bar`, `ext:rs`, `size:>1mb`).
+fn expr_satisfiable_without_positive_terms(expr: &QueryExpr<'_>) -> bool {
+    match expr {
+        QueryExpr::And(items) => {
+            !items.is_empty() && items.iter().all(expr_satisfiable_without_positive_terms)
+        }
+        QueryExpr::Or(items) => items.iter().any(expr_satisfiable_without_positive_terms),
+        QueryExpr::Not(_) | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => true,
+        QueryExpr::Field { field, inner } => match field {
+            FieldKind::Ext
+            | FieldKind::Path
+            | FieldKind::Dir
+            | FieldKind::Lang
+            | FieldKind::Kind
+            | FieldKind::Codec => true,
+            _ => expr_satisfiable_without_positive_terms(inner),
+        },
+        QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } => false,
+    }
+}
+
+// ============================================================================
+// Exact Sans-IO Boolean + Field + Range + Symbol + Media Evaluator
+// ============================================================================
+
+/// Read-only view of everything known about one candidate entry during exact AST evaluation.
+pub struct DocEvalContext<'d, 'a> {
+    pub is_dir: bool,
+    pub rel_path: &'d str,
+    pub basename: &'d str,
+    pub parent: &'d str,
+    pub ext: Option<&'d str>,
+    pub depth: u32,
+    pub file_size: u64,
+    pub mtime_secs: u64,
+    pub now_secs: u64,
+    pub file_class: FileClass,
+    pub content_bytes: Option<&'d [u8]>,
+    pub code_symbols: Option<&'d [CodeSymbol<'a>]>,
+    pub pdf: Option<&'d PdfDoc<'a>>,
+    pub video: Option<&'d MediaMetadata<'a>>,
+    pub image: Option<&'d ImageMetadata<'a>>,
+    pub subtitle_text: Option<&'d str>,
+    pub case_sensitive: bool,
+}
+
+/// Evaluates `compiled.expr` strictly against `ctx` using `bfind_expr::eval_bool_expr`.
+pub fn eval_query_on_doc(compiled: &CompiledQuery<'_>, ctx: &DocEvalContext<'_, '_>) -> bool {
+    eval_bool_expr(&compiled.expr, |leaf| eval_leaf(leaf, ctx))
+}
+
+fn eval_leaf(leaf: &LeafPred<'_, '_>, ctx: &DocEvalContext<'_, '_>) -> bool {
+    match leaf {
+        LeafPred::Term { field, raw, lower, fuzzy_max_dist, .. } => {
+            eval_term_leaf(*field, raw, lower, *fuzzy_max_dist, ctx)
+        }
+        LeafPred::Phrase { field, words, raw_lower, max_slop, .. } => {
+            eval_phrase_leaf(*field, words, raw_lower, *max_slop, ctx)
+        }
+        LeafPred::Regex { field, pattern, case_insensitive } => {
+            eval_regex_leaf(*field, pattern, *case_insensitive, ctx)
+        }
+        LeafPred::Range(rf) => eval_range_leaf(*rf, ctx),
+        LeafPred::SimilarTo { .. } => !ctx.is_dir,
+    }
+}
+
+fn eval_term_leaf(
+    field: Option<FieldKind>,
+    raw: &str,
+    lower: &str,
+    fuzzy_max_dist: u8,
+    ctx: &DocEvalContext<'_, '_>,
+) -> bool {
+    match field {
+        None => {
+            if match_text_bytes(ctx.rel_path.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive) {
+                return true;
+            }
+            if let Some(bytes) = ctx.content_bytes {
+                if match_text_bytes(bytes, raw, lower, fuzzy_max_dist, ctx.case_sensitive) {
+                    return true;
+                }
+            }
+            if let Some(sub) = ctx.subtitle_text {
+                if match_text_bytes(sub.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive) {
+                    return true;
+                }
+            }
+            if let Some(pdf) = ctx.pdf {
+                if pdf.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || pdf.author.as_ref().is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || match_text_bytes(pdf.text.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+                {
+                    return true;
+                }
+            }
+            if let Some(v) = ctx.video {
+                if v.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || v.description.as_ref().is_some_and(|d| match_text_bytes(d.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || v.comment.as_ref().is_some_and(|c| match_text_bytes(c.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                {
+                    return true;
+                }
+            }
+            if let Some(img) = ctx.image {
+                for ent in img.text_entries.iter() {
+                    if match_text_bytes(ent.text.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Some(FieldKind::Name) => match_text_bytes(ctx.basename.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive),
+        Some(FieldKind::Dir) => {
+            let hay = if ctx.is_dir { ctx.rel_path } else { ctx.parent };
+            match_text_bytes(hay.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+        }
+        Some(FieldKind::Path) => match_text_bytes(ctx.rel_path.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive),
+        Some(FieldKind::Ext) => {
+            let wanted = lower.trim_start_matches('.');
+            ctx.ext.is_some_and(|e| eq_ignore_ascii_case(e.as_bytes(), wanted.as_bytes()))
+        }
+        Some(FieldKind::Lang) => matches_lang(lower, ctx.ext),
+        Some(FieldKind::Kind) => {
+            FileKind::parse(lower).is_some_and(|fk| matches_file_kind(fk, ctx.is_dir, ctx.ext, ctx.file_class))
+        }
+        Some(
+            f @ (FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def),
+        ) => {
+            let Some(syms) = ctx.code_symbols else {
+                return false;
+            };
+            syms.iter().any(|sym| {
+                symbol_matches_field(sym.kind, f)
+                    && match_text_bytes(sym.name.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+            })
+        }
+        Some(FieldKind::Title) => {
+            if let Some(pdf) = ctx.pdf {
+                if pdf.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                    return true;
+                }
+            }
+            if let Some(v) = ctx.video {
+                if v.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                    return true;
+                }
+            }
+            if let Some(img) = ctx.image {
+                if img.text_entries.iter().any(|e| {
+                    contains_ignore_ascii_case(e.keyword.as_bytes(), b"title")
+                        && match_text_bytes(e.text.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+                }) {
+                    return true;
+                }
+            }
+            false
+        }
+        Some(FieldKind::Author) => {
+            if let Some(pdf) = ctx.pdf {
+                if pdf.author.as_ref().is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                    return true;
+                }
+            }
+            if let Some(v) = ctx.video {
+                if v.artist.as_ref().is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                    return true;
+                }
+            }
+            false
+        }
+        Some(FieldKind::Codec) => {
+            let Some(v) = ctx.video else { return false };
+            v.video_codec.is_some_and(|c| contains_ignore_ascii_case(c.as_bytes(), lower.as_bytes()))
+                || v.audio_codec.is_some_and(|c| contains_ignore_ascii_case(c.as_bytes(), lower.as_bytes()))
+        }
+        Some(FieldKind::Transcript) => {
+            ctx.subtitle_text.is_some_and(|sub| {
+                match_text_bytes(sub.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+            })
+        }
+    }
+}
+
+fn eval_phrase_leaf(
+    field: Option<FieldKind>,
+    words: &[OwnString<SharedAlloc<'_>>],
+    raw_lower: &str,
+    max_slop: u16,
+    ctx: &DocEvalContext<'_, '_>,
+) -> bool {
+    let check_hay = |hay: &[u8]| -> bool {
+        if max_slop == 0 {
+            contains_ignore_ascii_case(hay, raw_lower.as_bytes())
+                || phrase_words_within_slop(hay, words, 0)
+        } else {
+            phrase_words_within_slop(hay, words, max_slop as usize)
+        }
+    };
+    match field {
+        Some(FieldKind::Name) => check_hay(ctx.basename.as_bytes()),
+        Some(FieldKind::Path) => check_hay(ctx.rel_path.as_bytes()),
+        Some(FieldKind::Transcript) => ctx.subtitle_text.is_some_and(|s| check_hay(s.as_bytes())),
+        Some(FieldKind::Title) => {
+            ctx.pdf.and_then(|p| p.title.as_ref()).is_some_and(|t| check_hay(t.as_bytes()))
+                || ctx.video.and_then(|v| v.title.as_ref()).is_some_and(|t| check_hay(t.as_bytes()))
+                || ctx.image.is_some_and(|img| {
+                    img.text_entries.iter().any(|e| {
+                        contains_ignore_ascii_case(e.keyword.as_bytes(), b"title")
+                            && check_hay(e.text.as_bytes())
+                    })
+                })
+        }
+        Some(FieldKind::Author) => {
+            ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
+                || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
+        }
+        _ => {
+            if check_hay(ctx.rel_path.as_bytes()) {
+                return true;
+            }
+            if ctx.content_bytes.is_some_and(check_hay) {
+                return true;
+            }
+            if ctx.subtitle_text.is_some_and(|s| check_hay(s.as_bytes())) {
+                return true;
+            }
+            if ctx.pdf.is_some_and(|p| check_hay(p.text.as_bytes())) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn eval_regex_leaf(
+    field: Option<FieldKind>,
+    pattern: &str,
+    case_insensitive: bool,
+    ctx: &DocEvalContext<'_, '_>,
+) -> bool {
+    let check = |hay: &[u8]| -> bool { regex_matches_any_line(pattern, hay, case_insensitive) };
+    match field {
+        Some(FieldKind::Name) => check(ctx.basename.as_bytes()),
+        Some(FieldKind::Path) => check(ctx.rel_path.as_bytes()),
+        Some(FieldKind::Transcript) => ctx.subtitle_text.is_some_and(|s| check(s.as_bytes())),
+        Some(FieldKind::Title) => {
+            ctx.pdf.and_then(|p| p.title.as_ref()).is_some_and(|t| check(t.as_bytes()))
+                || ctx.video.and_then(|v| v.title.as_ref()).is_some_and(|t| check(t.as_bytes()))
+        }
+        Some(FieldKind::Author) => {
+            ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check(a.as_bytes()))
+                || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check(a.as_bytes()))
+        }
+        _ => {
+            check(ctx.rel_path.as_bytes())
+                || ctx.content_bytes.is_some_and(check)
+                || ctx.subtitle_text.is_some_and(|s| check(s.as_bytes()))
+                || ctx.pdf.is_some_and(|p| check(p.text.as_bytes()))
+        }
+    }
+}
+
+fn eval_range_leaf(rf: RangeFilter, ctx: &DocEvalContext<'_, '_>) -> bool {
+    match rf {
+        RangeFilter::Size(r) => !ctx.is_dir && r.matches(ctx.file_size),
+        RangeFilter::Mtime(t) => ctx.mtime_secs > 0 && t.matches_timestamp(ctx.mtime_secs, ctx.now_secs),
+        RangeFilter::Depth(r) => r.matches(ctx.depth),
+        RangeFilter::Duration(r) => {
+            ctx.video
+                .and_then(|v| v.duration_secs)
+                .is_some_and(|secs| r.matches(secs.max(0.0) as u64))
+        }
+        RangeFilter::Resolution(r) => {
+            let h = ctx.video.and_then(|v| v.height).or_else(|| ctx.image.map(|i| i.height));
+            h.is_some_and(|v| r.matches(v))
+        }
+        RangeFilter::Width(r) => {
+            let w = ctx.video.and_then(|v| v.width).or_else(|| ctx.image.map(|i| i.width));
+            w.is_some_and(|v| r.matches(v))
+        }
+        RangeFilter::Height(r) => {
+            let h = ctx.video.and_then(|v| v.height).or_else(|| ctx.image.map(|i| i.height));
+            h.is_some_and(|v| r.matches(v))
+        }
+        RangeFilter::Pages(r) => ctx.pdf.is_some_and(|p| r.matches(p.page_count)),
+    }
+}
+
+/// Checks whether `sym_kind` satisfies a code-symbol [`FieldKind`].
+#[inline]
+pub const fn symbol_matches_field(sym_kind: SymbolKind, field: FieldKind) -> bool {
+    match field {
+        FieldKind::Fn => matches!(sym_kind, SymbolKind::Fn),
+        FieldKind::Struct => matches!(sym_kind, SymbolKind::Struct | SymbolKind::Class),
+        FieldKind::Enum => matches!(sym_kind, SymbolKind::Enum),
+        FieldKind::Trait => matches!(sym_kind, SymbolKind::Trait | SymbolKind::Interface),
+        FieldKind::Impl => matches!(sym_kind, SymbolKind::Impl),
+        FieldKind::Import => matches!(sym_kind, SymbolKind::Import),
+        FieldKind::Def => !matches!(sym_kind, SymbolKind::Import),
+        FieldKind::Sym => true,
+        _ => false,
+    }
+}
+
+/// Finds up to `max_out` matching [`CodeSymbol`] definitions in `symbols` for `compiled.expr`
+/// so callers can emit exact definition line numbers in snippets!
+pub fn find_matching_symbols<'s, 'a>(
+    compiled: &CompiledQuery<'_>,
+    symbols: &'s [CodeSymbol<'a>],
+    max_out: usize,
+    alloc: SharedAlloc<'a>,
+) -> OwnVec<&'s CodeSymbol<'a>, SharedAlloc<'a>> {
+    let mut out = OwnVec::new_in(alloc);
+    if max_out == 0 || symbols.is_empty() {
+        return out;
+    }
+    for lit in compiled.positive.literals.iter() {
+        let Some(f) = lit.field else { continue };
+        if !matches!(
+            f,
+            FieldKind::Sym
+                | FieldKind::Fn
+                | FieldKind::Struct
+                | FieldKind::Enum
+                | FieldKind::Trait
+                | FieldKind::Impl
+                | FieldKind::Import
+                | FieldKind::Def
+        ) {
+            continue;
+        }
+        for sym in symbols.iter() {
+            if out.len() >= max_out {
+                return out;
+            }
+            if symbol_matches_field(sym.kind, f)
+                && match_text_bytes(
+                    sym.name.as_bytes(),
+                    lit.lower.as_str(),
+                    lit.lower.as_str(),
+                    lit.fuzzy_max_dist,
+                    false,
+                )
+            {
+                if !out.iter().any(|existing| existing.line_no == sym.line_no) {
+                    let _ = out.try_push(sym);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the exact 1-based line `line_no` from UTF-8/byte source `bytes`, trimmed to `<= 160` bytes.
+pub fn extract_source_line<'a>(
+    bytes: &[u8],
+    line_no: u32,
+    alloc: SharedAlloc<'a>,
+) -> OwnString<SharedAlloc<'a>> {
+    let mut out = OwnString::new_in(alloc);
+    if line_no == 0 || bytes.is_empty() {
+        return out;
+    }
+    let mut cur_line = 1u32;
+    let mut start = 0usize;
+    if line_no > 1 {
+        let mut found = false;
+        for nl in blaze_memchr::memchr_iter(b'\n', bytes) {
+            cur_line += 1;
+            if cur_line == line_no {
+                start = nl + 1;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return out;
+        }
+    }
+    let rest = bytes.get(start..).unwrap_or(&[]);
+    let end = blaze_memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+    let mut line = &rest[..end];
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    let trimmed = core::str::from_utf8(line).unwrap_or("").trim();
+    let mut taken = 0usize;
+    for ch in trimmed.chars() {
+        if taken + ch.len_utf8() > 160 {
+            let _ = out.try_push_str("...");
+            break;
+        }
+        let _ = out.try_push(ch);
+        taken += ch.len_utf8();
+    }
+    out
+}
+
+// ============================================================================
+// Text, Fuzzy (Levenshtein <= 2), Proximity Phrase, and Bounded Regex Matchers
+// ============================================================================
+
+fn match_text_bytes(
+    haystack: &[u8],
+    raw: &str,
+    lower: &str,
+    fuzzy_max_dist: u8,
+    case_sensitive: bool,
+) -> bool {
+    if lower.is_empty() {
+        return true;
+    }
+    if fuzzy_max_dist == 0 {
+        if case_sensitive {
+            return blaze_memchr::memmem::find(haystack, raw.as_bytes()).is_some();
+        }
+        return contains_ignore_ascii_case(haystack, lower.as_bytes());
+    }
+    // Fuzzy match: first check exact substring fast path, then bounded token Levenshtein!
+    if contains_ignore_ascii_case(haystack, lower.as_bytes()) {
+        return true;
+    }
+    let needle = lower.as_bytes();
+    let max_d = fuzzy_max_dist.min(2) as usize;
+    let mut scanned = 0usize;
+    for span in TokenIter::new(haystack) {
+        scanned += 1;
+        if scanned > MAX_PROX_WORDS {
+            break;
+        }
+        let tok = span.slice(haystack);
+        if tok.len().abs_diff(needle.len()) <= max_d && levenshtein_ascii_ci(tok, needle, max_d) <= max_d {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bounded Myers/Wagner-Fischer Levenshtein distance (case-insensitive ASCII, early-exits > `max_dist`).
+fn levenshtein_ascii_ci(a: &[u8], b: &[u8], max_dist: usize) -> usize {
+    if a.len() > 64 || b.len() > 64 {
+        return max_dist + 1;
+    }
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > max_dist {
+        return max_dist + 1;
+    }
+    let mut prev = [0u8; 65];
+    let mut curr = [0u8; 65];
+    for j in 0..=n {
+        prev[j] = j as u8;
+    }
+    for i in 1..=m {
+        curr[0] = i as u8;
+        let mut row_min = curr[0] as usize;
+        let ca = fold_ascii(a[i - 1]);
+        for j in 1..=n {
+            let cost = u8::from(ca != fold_ascii(b[j - 1]));
+            let del = prev[j].saturating_add(1);
+            let ins = curr[j - 1].saturating_add(1);
+            let sub = prev[j - 1].saturating_add(cost);
+            let v = del.min(ins).min(sub);
+            curr[j] = v;
+            if (v as usize) < row_min {
+                row_min = v as usize;
+            }
+        }
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        prev[..=n].copy_from_slice(&curr[..=n]);
+    }
+    prev[n] as usize
+}
+
+/// Checks if all phrase `words` appear in `haystack` within `max_slop` intervening words (in order).
+fn phrase_words_within_slop(
+    haystack: &[u8],
+    words: &[OwnString<SharedAlloc<'_>>],
+    max_slop: usize,
+) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    if words.len() == 1 {
+        return contains_ignore_ascii_case(haystack, words[0].as_bytes());
+    }
+    // Track the latest token index where prefix `0..=k` was matched cleanly (up to 16 phrase words).
+    let k = words.len().min(16);
+    let mut best_pos = [usize::MAX; 16];
+    let mut tok_idx = 0usize;
+
+    for span in TokenIter::new(haystack) {
+        if tok_idx >= MAX_PROX_WORDS {
+            break;
+        }
+        let tok = span.slice(haystack);
+        // Update backwards so one token doesn't advance two slots at once.
+        let mut wi = k;
+        while wi > 0 {
+            wi -= 1;
+            let wanted = words[wi].as_bytes();
+            let matched = eq_ignore_ascii_case(tok, wanted)
+                || (wanted.len() >= 3 && contains_ignore_ascii_case(tok, wanted));
+            if matched {
+                if wi == 0 {
+                    best_pos[0] = tok_idx;
+                } else {
+                    let prev = best_pos[wi - 1];
+                    if prev != usize::MAX && tok_idx > prev && (tok_idx - prev - 1) <= max_slop {
+                        best_pos[wi] = tok_idx;
+                        if wi == k - 1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        tok_idx += 1;
+    }
+    false
+}
+
+/// Bounded pure `#![no_std]` regex matcher over line-split UTF-8/byte text.
+/// Supports `.`, `*`, `+`, `?`, `^`, `$`, `\d`, `\w`, `\s`, escaped literals, `[abc]`/`[^a-z]`, and `|`.
+pub fn regex_matches_any_line(pattern: &str, haystack: &[u8], case_insensitive: bool) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    // Handle top-level `|` alternation cleanly.
+    let mut start = 0usize;
+    let pbytes = pattern.as_bytes();
+    let mut in_class = false;
+    let mut escaped = false;
+    for (i, &b) in pbytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'[' {
+            in_class = true;
+        } else if b == b']' {
+            in_class = false;
+        } else if b == b'|' && !in_class {
+            if regex_branch_matches_lines(&pbytes[start..i], haystack, case_insensitive) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    regex_branch_matches_lines(&pbytes[start..], haystack, case_insensitive)
+}
+
+fn regex_branch_matches_lines(pat: &[u8], haystack: &[u8], ci: bool) -> bool {
+    let mut steps = 0usize;
+    let mut line_start = 0usize;
+    while line_start <= haystack.len() {
+        let rest = &haystack[line_start..];
+        let nl = blaze_memchr::memchr(b'\n', rest);
+        let line = match nl {
+            Some(pos) => &rest[..pos],
+            None => rest,
+        };
+        if regex_match_line(pat, line, ci, &mut steps) {
+            return true;
+        }
+        if steps >= MAX_REGEX_STEPS {
+            return false;
+        }
+        match nl {
+            Some(pos) => line_start += pos + 1,
+            None => break,
+        }
+    }
+    false
+}
+
+fn regex_match_line(pat: &[u8], line: &[u8], ci: bool, steps: &mut usize) -> bool {
+    if pat.first() == Some(&b'^') {
+        return regex_here(&pat[1..], line, ci, steps);
+    }
+    for i in 0..=line.len() {
+        if *steps >= MAX_REGEX_STEPS {
+            return false;
+        }
+        if regex_here(pat, &line[i..], ci, steps) {
+            return true;
+        }
+    }
+    false
+}
+
+fn regex_here(pat: &[u8], text: &[u8], ci: bool, steps: &mut usize) -> bool {
+    *steps += 1;
+    if *steps >= MAX_REGEX_STEPS {
+        return false;
+    }
+    if pat.is_empty() {
+        return true;
+    }
+    if pat == b"$" {
+        return text.is_empty();
+    }
+    let (atom_len, atom_kind) = parse_regex_atom(pat);
+    let after_atom = &pat[atom_len..];
+    match after_atom.first() {
+        Some(&b'*') => {
+            let rest_pat = &after_atom[1..];
+            // Greedy-with-bounded-backtrack: try matching 0..=max atoms.
+            let mut max_n = 0usize;
+            while max_n < text.len() && atom_matches(atom_kind, pat, text[max_n], ci) {
+                max_n += 1;
+            }
+            let mut n = max_n;
+            loop {
+                if regex_here(rest_pat, &text[n..], ci, steps) {
+                    return true;
+                }
+                if n == 0 || *steps >= MAX_REGEX_STEPS {
+                    return false;
+                }
+                n -= 1;
+            }
+        }
+        Some(&b'+') => {
+            let rest_pat = &after_atom[1..];
+            let mut max_n = 0usize;
+            while max_n < text.len() && atom_matches(atom_kind, pat, text[max_n], ci) {
+                max_n += 1;
+            }
+            let mut n = max_n;
+            while n >= 1 {
+                if regex_here(rest_pat, &text[n..], ci, steps) {
+                    return true;
+                }
+                if *steps >= MAX_REGEX_STEPS {
+                    return false;
+                }
+                n -= 1;
+            }
+            false
+        }
+        Some(&b'?') => {
+            let rest_pat = &after_atom[1..];
+            if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
+                if regex_here(rest_pat, &text[1..], ci, steps) {
+                    return true;
+                }
+            }
+            regex_here(rest_pat, text, ci, steps)
+        }
+        _ => {
+            if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
+                regex_here(after_atom, &text[1..], ci, steps)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AtomKind {
+    Any,
+    Lit(u8),
+    Digit,
+    Word,
+    Space,
+    Class(usize), // closing `]` index in `pat`
+}
+
+fn parse_regex_atom(pat: &[u8]) -> (usize, AtomKind) {
+    match pat[0] {
+        b'.' => (1, AtomKind::Any),
+        b'\\' if pat.len() >= 2 => match pat[1] {
+            b'd' => (2, AtomKind::Digit),
+            b'w' => (2, AtomKind::Word),
+            b's' => (2, AtomKind::Space),
+            other => (2, AtomKind::Lit(other)),
+        },
+        b'[' => {
+            let mut i = 1usize;
+            if i < pat.len() && pat[i] == b'^' {
+                i += 1;
+            }
+            if i < pat.len() && pat[i] == b']' {
+                i += 1;
+            }
+            while i < pat.len() && pat[i] != b']' {
+                i += 1;
+            }
+            if i < pat.len() {
+                (i + 1, AtomKind::Class(i))
+            } else {
+                (1, AtomKind::Lit(b'['))
+            }
+        }
+        other => (1, AtomKind::Lit(other)),
+    }
+}
+
+fn atom_matches(kind: AtomKind, pat: &[u8], ch: u8, ci: bool) -> bool {
+    match kind {
+        AtomKind::Any => ch != b'\n' && ch != b'\r',
+        AtomKind::Lit(b) => {
+            if ci {
+                fold_ascii(ch) == fold_ascii(b)
+            } else {
+                ch == b
+            }
+        }
+        AtomKind::Digit => ch.is_ascii_digit(),
+        AtomKind::Word => ch.is_ascii_alphanumeric() || ch == b'_',
+        AtomKind::Space => ch.is_ascii_whitespace(),
+        AtomKind::Class(end) => {
+            let mut body = &pat[1..end];
+            let neg = if body.first() == Some(&b'^') {
+                body = &body[1..];
+                true
+            } else {
+                false
+            };
+            let target = if ci { fold_ascii(ch) } else { ch };
+            let mut matched = false;
+            let mut i = 0usize;
+            while i < body.len() {
+                if i + 2 < body.len() && body[i + 1] == b'-' {
+                    let lo = if ci { fold_ascii(body[i]) } else { body[i] };
+                    let hi = if ci { fold_ascii(body[i + 2]) } else { body[i + 2] };
+                    if target >= lo && target <= hi {
+                        matched = true;
+                        break;
+                    }
+                    i += 3;
+                } else {
+                    let b = if ci { fold_ascii(body[i]) } else { body[i] };
+                    if target == b {
+                        matched = true;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if neg { !matched } else { matched }
+        }
+    }
+}
