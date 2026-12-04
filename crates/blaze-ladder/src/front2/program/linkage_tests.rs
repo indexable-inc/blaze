@@ -100,12 +100,12 @@ fn a() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-/// `text` solved as a `no_core` crate `linkage` (as ring_in_body_tests.rs `solved` does ring).
-fn solved(text: &str) -> &'static Names<'static> {
+/// `text` solved as a `no_core` crate named `crate_name` (as ring_in_body_tests.rs `solved` does ring).
+fn solved_as(crate_name: &'static str, text: &str) -> &'static Names<'static> {
     let text: &'static str = std::boxed::Box::leak(std::format!("#![no_core]\n{text}").into_boxed_str());
     let facts = EnvFacts {
-        crate_name: "linkage",
-        package: Some(("linkage", "0.1.0")),
+        crate_name,
+        package: Some((crate_name, "0.1.0")),
         bin: None,
         seen: SeenRoot::Package,
         read_folder: "/linkage/",
@@ -117,8 +117,8 @@ fn solved(text: &str) -> &'static Names<'static> {
     };
     let sources = OneCrate { text, env: CrateEnv::of(facts, a()).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
     let input = CrateInput {
-        name: "linkage",
-        key: CrateItemKey(ContentId::of("blaze-ladder linkage test crate", b"linkage")),
+        name: crate_name,
+        key: CrateItemKey(ContentId::of("blaze-ladder linkage test crate", crate_name.as_bytes())),
         edition: Edition::E2021,
         implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
         root: ROOT,
@@ -133,6 +133,11 @@ fn solved(text: &str) -> &'static Names<'static> {
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let names = resolve_crates(&[input], Sysroot::default(), &sources, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     blaze_own::Box::leak_static(blaze_own::Box::new_in(names, a()))
+}
+
+/// `text` solved as a `no_core` crate `linkage` (as ring_in_body_tests.rs `solved` does ring).
+fn solved(text: &str) -> &'static Names<'static> {
+    solved_as("linkage", text)
 }
 
 /// `symbols_of` of the item named `name`, as tabled.rs and lazy/fill.rs ask it of a library fn.
@@ -185,4 +190,23 @@ fn a_fn_s_linkage_is_read_by_symbols_of() {
     let opt = symbols(names, "opt_fn").unwrap_or_else(|e| panic!("opt_fn: {e:?}"));
     assert_eq!(opt.link_name.as_deref(), Some("c_opt_fn"));
     std::println!("linkage: symbols_of refuses weak/linkonce_odr/malformed/unknown by name, reports extern_weak, reads external and link_name");
+}
+
+#[test]
+fn compiler_builtins_weak_linkage_is_accepted_while_other_linkages_still_refuse() {
+    let names = solved_as(
+        "compiler_builtins",
+        "#[unsafe(no_mangle)] #[linkage = \"weak\"] pub extern \"C\" fn __rust_enable_lse() {}\n\
+         #[linkage = \"linkonce_odr\"] pub fn bad_once() {}\n",
+    );
+    let lse = symbols(names, "__rust_enable_lse").unwrap_or_else(|e| panic!("__rust_enable_lse: {e:?}"));
+    assert_eq!(lse.export.as_deref(), Some("__rust_enable_lse"));
+    assert!(!lse.extern_weak);
+    match symbols(names, "bad_once") {
+        Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: Linkage::LinkOnceOdr } }) => {
+            assert_eq!(&*item, "bad_once");
+        }
+        Err(other) => panic!("expected LinkOnceOdr refusal in compiler_builtins, got {other:?}"),
+        Ok(_) => panic!("expected LinkOnceOdr refusal in compiler_builtins, got Ok"),
+    }
 }
