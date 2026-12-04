@@ -1998,3 +1998,135 @@ fn pure_effects_and_coarse_key_item_query_end_to_end() {
         "query_with_item_key should have no diagnostics or lint findings: {v_item:?}"
     );
 }
+
+/// Gate G4: `#[blaze::holds]` parametric linearity propagation (`VecIdx<T, I>`, `Vec<T>`) and
+/// structural `DropWith<C>` for composites containing `Vec<Buf>`, nested `Vec<Vec<Buf>>`, and
+/// `[Buf; 512]` (`ArrayLoop`).
+#[test]
+fn gate_g4_holds_parametric_linearity_and_composite_drop_with() {
+    const G4_SRC: &str = r#"
+use core::marker::PhantomData;
+
+#[blaze::drop_with]
+pub trait DropWith<C>: Sized {
+    #[blaze::consumes]
+    fn drop_with(self, cx: C);
+}
+
+pub struct Cx {
+    pub n: u32,
+}
+
+#[blaze::linear]
+pub struct Txn {
+    pub id: u32,
+}
+
+#[blaze::linear]
+pub struct Buf {
+    pub id: u32,
+}
+
+impl<'a> DropWith<&'a Cx> for Buf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a Cx) {
+        let Buf { id: _ } = self;
+        let _ = cx.n;
+    }
+}
+
+// Parametric `#[blaze::holds]` container (NOT itself `#[blaze::linear]`):
+// - Non-linear `T` (`VecIdx<u32, u32>`) stays normal and drops freely.
+// - Linear `T` without `DropWith` (`VecIdx<Txn, u32>`) is linear and refused when dropped.
+// - Linear `T: DropWith<&Cx>` (`VecIdx<Buf, u32>`) auto-drops when `cx` is live in scope.
+#[blaze::holds]
+pub struct VecIdx<T, I> {
+    ptr: *mut T,
+    len: usize,
+    _idx: PhantomData<I>,
+}
+
+impl<'a, T: DropWith<&'a Cx>, I> DropWith<&'a Cx> for VecIdx<T, I> {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a Cx) {
+        let VecIdx { ptr: _, len: _, _idx: _ } = self;
+        let _ = cx.n;
+    }
+}
+
+// Parametric `#[blaze::linear] #[blaze::holds]` container (`MiniVec<T>`) with concrete `DropWith`.
+#[blaze::linear]
+#[blaze::holds]
+pub struct MiniVec<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<'a, T> DropWith<&'a Cx> for MiniVec<T> {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a Cx) {
+        let MiniVec { ptr: _, len: _ } = self;
+        let _ = cx.n;
+    }
+}
+
+pub struct WrapVecIdxTxn {
+    pub v: VecIdx<Txn, u32>,
+}
+
+pub struct Scene {
+    pub flat: MiniVec<Buf>,
+    pub nested: MiniVec<MiniVec<Buf>>,
+    pub indexed: VecIdx<Buf, u32>,
+    pub big_arr: [Buf; 512],
+}
+
+fn vec_idx_u32_ok(v: VecIdx<u32, u32>) {
+    let _ = v;
+}
+
+fn vec_idx_txn_refused(v: VecIdx<Txn, u32>) {
+    let _ = v;
+}
+
+fn composite_vec_idx_txn_refused(w: WrapVecIdxTxn) {
+    let _ = w;
+}
+
+fn mini_vec_txn_refused(cx: &Cx, v: MiniVec<Txn>) {
+    let _ = (cx.n, v);
+}
+
+fn vec_idx_buf_ok(cx: &Cx, v: VecIdx<Buf, u32>) {
+    let _ = (cx.n, v);
+}
+
+fn vec_idx_buf_missing_cx(v: VecIdx<Buf, u32>) {
+    let _ = v;
+}
+
+fn scene_composite_ok(cx: &Cx, s: Scene) {
+    let _ = (cx.n, s);
+}
+"#;
+
+    let names = [
+        "vec_idx_u32_ok",
+        "vec_idx_txn_refused",
+        "composite_vec_idx_txn_refused",
+        "mini_vec_txn_refused",
+        "vec_idx_buf_ok",
+        "vec_idx_buf_missing_cx",
+        "scene_composite_ok",
+    ];
+    let rows = verdicts_in(G4_SRC, &names, true);
+    let rows: Vec<(String, Verdict)> = rows.into_iter().map(|(n, v, _)| (n, v)).collect();
+
+    accepted(&rows, "vec_idx_u32_ok");
+    refused_by(&rows, "vec_idx_txn_refused", "linear");
+    refused_by(&rows, "composite_vec_idx_txn_refused", "linear");
+    refused_by(&rows, "mini_vec_txn_refused", "linear");
+    accepted(&rows, "vec_idx_buf_ok");
+    refused_by(&rows, "vec_idx_buf_missing_cx", "linear");
+    accepted(&rows, "scene_composite_ok");
+}

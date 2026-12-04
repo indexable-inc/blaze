@@ -1590,6 +1590,187 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// and reads it, moving nothing. Destructuring assignment (`(a, b) = rhs`, `[a, b] = rhs`,
     /// `S { x, y } = rhs`, `S(a, b) = rhs`) evaluates `rhs` into a temporary first, then assigns
     /// each sub-place in left-to-right order.
+    /// Recognizes an `&out` direct-placement target on `lhs`:
+    /// - `*dst` where `dst: &out T` -> `Some((dst_pat, false))` (whole-slot placement)
+    /// - `dst.a`, `(*dst).a`, `dst.0`, `(*dst).0` where `dst: &out T` -> `Some((dst_pat, true))`
+    ///   (piecewise field init, proven strictly first-write by `out_init` so no pre-drop is needed).
+    fn out_ref_assign_target(&self, mut lhs: ExprId) -> Result<Option<(PatId, bool)>, LowerError> {
+        for _ in 0..64 {
+            match self.expr(lhs)? {
+                Expr::Paren(inner) => lhs = inner,
+                _ => break,
+            }
+        }
+        let local_out_pat = |mut e: ExprId| -> Result<Option<PatId>, LowerError> {
+            for _ in 0..64 {
+                match self.expr(e)? {
+                    Expr::Paren(inner) => e = inner,
+                    _ => break,
+                }
+            }
+            let Expr::Local(pat) = self.expr(e)? else {
+                return Ok(None);
+            };
+            let Some(&raw_ty) = self.ck.local_ty.get(pat.ix()) else {
+                return Ok(None);
+            };
+            if matches!(self.node(raw_ty, At::Expr(e))?, PNode::OutRef(_)) {
+                Ok(Some(pat))
+            } else {
+                Ok(None)
+            }
+        };
+        match self.expr(lhs)? {
+            Expr::Unary { op: UnOp::Deref, operand } => {
+                Ok(local_out_pat(operand)?.map(|pat| (pat, false)))
+            }
+            Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
+                if let Some(pat) = local_out_pat(base)? {
+                    return Ok(Some((pat, true)));
+                }
+                let mut inner_base = base;
+                for _ in 0..64 {
+                    match self.expr(inner_base)? {
+                        Expr::Paren(inner) => inner_base = inner,
+                        _ => break,
+                    }
+                }
+                if let Expr::Unary { op: UnOp::Deref, operand } = self.expr(inner_base)? {
+                    return Ok(local_out_pat(operand)?.map(|pat| (pat, true)));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Bounded iterative check of whether expression subtree `root` mentions binding `target_pat`.
+    /// Conservatively returns `true` if the step budget is exceeded.
+    fn expr_mentions_pat(&self, root: ExprId, target_pat: PatId) -> bool {
+        const MAX_SCAN: usize = 4096;
+        let mut stack: Vec<ExprId, A> = Vec::with_capacity_in(16, self.alloc);
+        stack.push(root);
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > MAX_SCAN {
+                return true;
+            }
+            let Some(&node) = self.body.exprs.get(e.ix()) else {
+                continue;
+            };
+            match node {
+                Expr::Local(pat) => {
+                    if pat == target_pat {
+                        return true;
+                    }
+                }
+                Expr::Paren(x)
+                | Expr::Unary { operand: x, .. }
+                | Expr::Ref { operand: x, .. }
+                | Expr::RawRef { operand: x, .. }
+                | Expr::OutRef { operand: x }
+                | Expr::Cast { operand: x, .. }
+                | Expr::Field { base: x, .. }
+                | Expr::TupleField { base: x, .. }
+                | Expr::Loop { body: x }
+                | Expr::Repeat { elem: x, .. }
+                | Expr::Let { init: x, .. }
+                | Expr::Await(x)
+                | Expr::Do(x)
+                | Expr::Defer(x)
+                | Expr::Become { value: x }
+                | Expr::Closure { body: x, .. }
+                | Expr::AsyncBlock { body: x, .. } => stack.push(x),
+                Expr::Return { value: Some(x) } | Expr::Break { value: Some(x), .. } => {
+                    stack.push(x);
+                }
+                Expr::Binary { lhs, rhs, .. }
+                | Expr::Assign { lhs, rhs }
+                | Expr::AssignOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Expr::Index { base, index } => {
+                    stack.push(index);
+                    stack.push(base);
+                }
+                Expr::If { cond, then, else_ } => {
+                    if let Some(el) = else_ {
+                        stack.push(el);
+                    }
+                    stack.push(then);
+                    stack.push(cond);
+                }
+                Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
+                    if let Some(t) = tail {
+                        stack.push(t);
+                    }
+                    if let Some(slist) = self.body.stmt_lists.get(stmts.range()) {
+                        for &sid in slist {
+                            if let Some(&st) = self.body.stmts.get(sid.ix()) {
+                                match st {
+                                    Stmt::Let { init, else_, .. } => {
+                                        if let Some(i) = init {
+                                            stack.push(i);
+                                        }
+                                        if let Some(el) = else_ {
+                                            stack.push(el);
+                                        }
+                                    }
+                                    Stmt::Expr { expr: se, .. } => stack.push(se),
+                                    Stmt::Item => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                Expr::Match { scrutinee, arms } => {
+                    stack.push(scrutinee);
+                    if let Some(alist) = self.body.arms.get(arms.range()) {
+                        for a in alist {
+                            if let Some(g) = a.guard {
+                                stack.push(g);
+                            }
+                            stack.push(a.body);
+                        }
+                    }
+                }
+                Expr::Call { callee, args } => {
+                    stack.push(callee);
+                    if let Some(alist) = self.body.expr_lists.get(args.range()) {
+                        stack.extend_from_slice(alist);
+                    }
+                }
+                Expr::MethodCall { receiver, args, .. } => {
+                    stack.push(receiver);
+                    if let Some(alist) = self.body.expr_lists.get(args.range()) {
+                        stack.extend_from_slice(alist);
+                    }
+                }
+                Expr::Tuple { elems }
+                | Expr::Array { elems }
+                | Expr::FormatArgs { args: elems, .. } => {
+                    if let Some(elist) = self.body.expr_lists.get(elems.range()) {
+                        stack.extend_from_slice(elist);
+                    }
+                }
+                Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                    if let Some(b) = base.expr() {
+                        stack.push(b);
+                    }
+                    if let Some(flist) = self.body.field_inits.get(fields.range()) {
+                        for fi in flist {
+                            stack.push(fi.expr);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn assign_expr(&mut self, e: ExprId, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> {
         let span = self.span(e);
         if let Expr::Underscore = self.expr(lhs)? {
@@ -1601,6 +1782,33 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             let rty = self.adjusted_ty(rhs)?;
             let src = self.place(rhs)?;
             return self.destructure_assign(lhs, src, rty, span);
+        }
+        if let Some((out_pat, is_field_init)) = self.out_ref_assign_target(lhs)? {
+            let (rlo, rhi) = self.adjust_rows(rhs);
+            let direct_rhs = rlo == rhi
+                && !self.is_place_expr(rhs)?
+                && !self.expr_mentions_pat(rhs, out_pat);
+            if direct_rhs {
+                let ty = self.adjusted_ty(lhs)?;
+                let p = self.place(lhs)?;
+                if !is_field_init && self.needs_drop(ty, At::Expr(lhs))? {
+                    let chain = self.unwind_here();
+                    let after = self.unwind_block(chain);
+                    let next = self.b.new_block(BlockKind::Normal);
+                    self.b.terminate(
+                        StmtKind::Drop { place: p, target: next, unwind: Unwind::Cleanup(after) },
+                        span,
+                    );
+                    self.b.start(next);
+                }
+                return self.lower_into(p, rhs);
+            }
+            if is_field_init {
+                let v = self.operand(rhs)?;
+                let p = self.place(lhs)?;
+                self.b.assign(p, Value::Use(v), span);
+                return Ok(());
+            }
         }
         let v = self.operand(rhs)?;
         let ty = self.adjusted_ty(lhs)?;

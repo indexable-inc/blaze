@@ -750,6 +750,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         self.store.adts.get(&adt).is_some_and(|r| r.linear.linear())
     }
 
+    fn adt_is_holds(&self, adt: ItemKey) -> bool {
+        self.store.adts.get(&adt).is_some_and(|r| r.linear.holds())
+    }
+
     fn adt_is_bump_alloc(
         &self,
         i: usize,
