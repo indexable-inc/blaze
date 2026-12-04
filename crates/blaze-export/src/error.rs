@@ -95,7 +95,7 @@ pub enum ExportError {
     /// A synthesized start record could not be decoded back into a [`blaze_code::record::CodeView`].
     StartRecordDecode(DecodeError),
     /// A `bzcode02` record of `symbol` (a start record brought into the form by
-    /// optimized.rs `v1_to_v2`) broke the form's rules (blaze-tier record/form.rs).
+    /// `export::v1_to_v2`) broke the form's rules (blaze-tier record/form.rs).
     Record { symbol: Symbol, error: FormError },
     /// A relocation of a `bzcode02` record could not be completed by blaze-tier's placer rules
     /// (a page offset's instruction or alignment, an x86-64 kind): its error, naming the

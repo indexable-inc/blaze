@@ -26,13 +26,41 @@
 use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
 use blaze_code::unwind::{self, Action, Frame, Row};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
 
 use super::{COMPACT_DWARF, COMPACT_FRAME, EhSections, ROOM_SLACK, TABLES_ALIGN, eh_room, eh_sections};
 use crate::error::ExportError;
-use crate::export::{Panics, export};
+use crate::export::{Panics, export, v1_to_v2};
 use crate::input::{Entry, Function, Panic, Platform, ProgramIn, Tier};
 use crate::layout::{Laid, Member, lay_out};
 use crate::{check, elf, macho};
+
+struct EhTestDeclares;
+impl Declares for EhTestDeclares {
+    fn declared(&self, t: Target) -> Option<Declare<'_>> {
+        match t.space {
+            Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+            Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+            Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+            Space::Outside | Space::WeakOutside => None,
+        }
+    }
+}
+
+fn records_v2() -> [AVec<'static, u8>; 3] {
+    let alloc = blaze_own::testing::heap().alloc();
+    records().map(|v1| {
+        let mut out = Vec::new_in(alloc);
+        v1_to_v2(CodeView::read(&v1).unwrap(), &EhTestDeclares, &mut out, alloc).unwrap();
+        out
+    })
+}
+
+fn members_of<'r>(records: &'r [AVec<'static, u8>; 3]) -> [Member<'r>; 3] {
+    let names = ["main", "thrower", "personality"];
+    [0, 1, 2].map(|k| Member { symbol: sym(names[k]), record: read_v2(&records[k]).unwrap(), tier: Some(Tier::Fast) })
+}
 
 const STP: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
 const MOV_FP: u32 = 0x9100_03FD; // mov x29, sp
@@ -267,9 +295,8 @@ fn read_back(laid: &Laid<'_, '_>, eh: &EhSections<'_>) -> AVec<'static, FdeRead>
 }
 
 fn laid_tables(platform: Platform, check_index: impl Fn(&Laid<'_, '_>, &EhSections<'_>, &[FdeRead])) {
-    let records = records();
-    let functions = functions_of(&records);
-    let members: [Member<'_>; 3] = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    let records = records_v2();
+    let members = members_of(&records);
     let plan = match platform {
         Platform::MacosArm64 => macho::plan(),
         Platform::LinuxArm64 => elf::plan(),
@@ -355,9 +382,8 @@ fn eh_out_elf_tables_describe_every_row() {
 /// take is accepted.
 #[test]
 fn eh_out_the_room_is_the_measure_and_a_byte_short_is_refused_by_type() {
-    let records = records();
-    let functions = functions_of(&records);
-    let members: [Member<'_>; 3] = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    let records = records_v2();
+    let members = members_of(&records);
     let personality = Some(sym("personality"));
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
         let plan = match platform {

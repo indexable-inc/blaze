@@ -13,7 +13,7 @@
 //! | data | writable statics, then zeroed ones (no file bytes) | read, write |
 //!
 //! The order of functions: 16 KB Apple Silicon page-aware 3-tier BOLT / Ext-TSP / C³ layout
-//! ([`bolt_order_members`], shared with `optimized.rs`):
+//! ([`bolt_order_members`]):
 //! 1. **Hot tier** (profile-weighted functions when a [`Profile`] is supplied, or direct-call
 //!    reachable non-trap functions from `entry` when none is supplied), merged into <= 16 KB
 //!    call-affinity chains and ranked by execution density (`weight / bytes`).
@@ -27,28 +27,44 @@
 //! header, ELF's first load), which the loader slides as a whole. The layout's bytes depend on
 //! nothing but its input: no map order, no machine.
 
-use blaze_code::a64::{self, ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
-use blaze_code::record::{CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Space, Symbol, Target, Word};
+use blaze_code::a64::{self, ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, up, write32};
+use blaze_code::image::ImageError;
+use blaze_code::place::PlaceError;
+use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
 use crate::error::ExportError;
 use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, SectionStatic, Tier};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 
-const FOLD_DOMAIN: &str = "blaze-export fold 1";
+const FOLD_DOMAIN: &str = "blaze-export fold bzcode10 1";
+
+/// A poll's `adrp x16`.
+const ADRP_X16_FORM: (u32, u32) = (0x9F00_001F, 0x9000_0010);
+/// A poll's `ldr xzr, [x16, #imm]`.
+const LDR_XZR_X16_FORM: (u32, u32) = (0xFFC0_03FF, 0xF940_021F);
+/// A stub: `adrp x16, word@PAGE; ldr x16, [x16, word@PAGEOFF]; br x16`.
+const STUB_ADRP_X16: u32 = 0x9000_0010;
+const STUB_LDR_X16: u32 = 0xF940_0210;
+/// A stub's bytes, its last word padding to 16.
+const STUB_LEN: u64 = 16;
+/// Sentinel indicating an import needs no direct-branch PLT stub.
+const NO_STUB: u64 = u64::MAX;
 
 /// The image may not reach past 4 GiB: `adrp` reaches ±4 GiB and a chained fixup's target is
 /// 36 bits; one bound for both keeps every encoding exact.
 const IMAGE_LIMIT: u64 = 1 << 32;
 
-/// A function to place: one of the program's, or a start record the export made (`tier: None`).
+/// A function to place: one of the program's `bzcode10` records, or a start record the export
+/// made (`tier: None`).
 #[derive(Clone, Copy)]
 pub struct Member<'r> {
     pub symbol: Symbol,
-    pub record: CodeView<'r>,
+    pub record: RecordView<'r>,
     pub tier: Option<Tier>,
 }
 
@@ -308,99 +324,209 @@ impl Laid<'_, '_> {
     }
 }
 
-/// Common view over `bzcode01` [`Member`] and `bzcode02` [`crate::optimized::Member02`] for
-/// the layout stages shared by [`lay_out`] and [`crate::optimized::lay_out_records`].
-pub(crate) trait LayoutMember {
-    fn symbol(&self) -> Symbol;
-    fn code(&self) -> &[u8];
-    fn relro(&self) -> &[u8];
-    fn words(&self) -> usize;
-    fn word(&self, i: usize) -> Word;
-    fn target(&self, i: usize) -> Target;
-    fn traps(&self) -> usize;
-    fn is_made_start(&self) -> bool;
-    /// Invokes `f` once per direct call/tail-call site targeting an in-program `Space::Func`,
-    /// in code offset order (preserving callsite multiplicity).
-    fn for_each_direct_call(&self, f: impl FnMut(Symbol));
-    /// Invokes `f` once per code-site address load targeting an in-program `Space::Func`,
-    /// in code offset order.
-    fn for_each_code_func_load(&self, f: impl FnMut(Symbol));
-    /// Invokes `f` once per relro word / `Abs64` targeting an in-program `Space::Func`,
-    /// in deterministic record order.
-    fn for_each_relro_func_ref(&self, f: impl FnMut(Symbol));
+/// The target a word or relocation names, if it names one: not the record's own code or relro.
+#[inline]
+fn named(r: &RecordView<'_>, target: u32) -> Option<Target> {
+    match target {
+        OWN_CODE | OWN_RELRO => None,
+        index => usize::try_from(index).ok().filter(|&i| i < r.targets()).map(|i| r.target(i)),
+    }
 }
 
-impl LayoutMember for Member<'_> {
+/// Whether `at` is inside one of `r`'s loop polls (two instructions each). The polls are sorted by
+/// offset (the seal refuses them otherwise): a binary search for the last poll at or before `at`.
+fn in_poll(r: &RecordView<'_>, at: u32) -> bool {
+    let (mut lo, mut hi) = (0usize, r.polls());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if r.poll(mid).at <= at {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo > 0 && at < r.poll(lo - 1).at.saturating_add(8)
+}
+
+/// Whether two `bzcode10` records lay out and unwind identically wherever they are placed.
+fn same(a: &RecordView<'_>, b: &RecordView<'_>) -> bool {
+    a.code() == b.code()
+        && a.relro() == b.relro()
+        && a.targets() == b.targets()
+        && (0..a.targets()).all(|k| a.target(k) == b.target(k))
+        && a.relocs() == b.relocs()
+        && (0..a.relocs()).all(|k| a.reloc(k) == b.reloc(k))
+        && a.words() == b.words()
+        && (0..a.words()).all(|k| a.word(k) == b.word(k))
+        && a.polls() == b.polls()
+        && (0..a.polls()).all(|k| a.poll(k) == b.poll(k))
+        && a.unwind_frame() == b.unwind_frame()
+        && a.unwind_rows() == b.unwind_rows()
+        && (0..a.unwind_rows()).all(|k| a.unwind_row(k) == b.unwind_row(k))
+}
+
+/// Whether the GOT pair whose `adrp` is relocation `k` of `r` is the call triple `adrp xN, word;
+/// ldr xN, [xN, word]; blr xN` (`N` 16 or 17, adjacent, the `ldr` the next relocation, of the same
+/// target). Its `adrp` then becomes a `nop` when relaxed to a direct `bl`.
+fn call_triple(r: &RecordView<'_>, k: usize) -> bool {
+    let code = r.code();
+    let page = r.reloc(k);
+    let Some(off) = (k + 1 < r.relocs()).then(|| r.reloc(k + 1)) else { return false };
+    if off.kind != RelocKind::GotPageOff12 || off.in_relro || off.at != page.at + 4 || off.target != page.target {
+        return false;
+    }
+    let rd = read32(code, u64::from(page.at)) & 0x1F;
+    let ldr = read32(code, u64::from(off.at));
+    ldr & LDR64.0 == LDR64.1 && (ldr >> 5) & 0x1F == rd && ldr & 0x1F == rd && calls(code, off.at)
+}
+
+/// Whether an x86-64 `RelocKind::Pc32` displacement at `at` belongs to `call rel32` (`0xE8`) or
+/// `jmp rel32` (`0xE9`).
+fn x64_is_pc32_branch(code: &[u8], at: u32) -> bool {
+    let Some(prev) = at.checked_sub(1).and_then(|o| usize::try_from(o).ok()) else {
+        return false;
+    };
+    matches!(code.get(prev), Some(0xE8 | 0xE9))
+}
+
+/// Whether an x86-64 `RelocKind::GotPc32` displacement at `at` belongs to `call [rip + disp32]`
+/// (`FF 15`) or `jmp [rip + disp32]` (`FF 25`).
+fn x64_is_got_branch(code: &[u8], at: u32) -> bool {
+    let Some(prev) = at.checked_sub(2).and_then(|o| usize::try_from(o).ok()) else {
+        return false;
+    };
+    matches!(code.get(prev..prev + 2), Some([0xFF, 0x15] | [0xFF, 0x25]))
+}
+
+/// Computes `to + addend - pc` as a signed 32-bit x86-64 PC-relative displacement.
+fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, ExportError> {
+    let delta = i128::from(to) + i128::from(addend) - i128::from(pc);
+    i32::try_from(delta)
+        .map(i32::cast_unsigned)
+        .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "x86-64 pc32 (±2 GiB)" }))
+}
+
+/// `inst`, an AArch64 `b` or `bl` at `pc`, made to reach `to`.
+fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
+    let delta = i128::from(to) - i128::from(pc);
+    if delta % 4 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
+        return Err(ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }));
+    }
+    let shifted = i32::try_from(delta >> 2)
+        .map(i32::cast_unsigned)
+        .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }))?;
+    Ok((inst & 0xFC00_0000) | (shifted & 0x03FF_FFFF))
+}
+
+impl Member<'_> {
+    #[inline]
     fn symbol(&self) -> Symbol {
         self.symbol
     }
+    #[inline]
     fn code(&self) -> &[u8] {
         self.record.code()
     }
+    #[inline]
     fn relro(&self) -> &[u8] {
         self.record.relro()
     }
+    #[inline]
     fn words(&self) -> usize {
         self.record.words()
     }
+    #[inline]
     fn word(&self, i: usize) -> Word {
         self.record.word(i)
     }
+    #[inline]
     fn target(&self, i: usize) -> Target {
         self.record.target(i)
     }
+    #[inline]
     fn traps(&self) -> usize {
         self.record.traps()
     }
+    #[inline]
     fn is_made_start(&self) -> bool {
         self.tier.is_none()
     }
+    /// Invokes `f` once per direct call/tail-call site targeting an in-program `Space::Func`,
+    /// in code offset order (preserving callsite multiplicity).
     fn for_each_direct_call(&self, mut f: impl FnMut(Symbol)) {
-        for s in 0..self.record.sites() {
-            let site = self.record.site(s);
-            if site.kind == SiteKind::Call
-                && site.target != NO_TARGET
-                && let Ok(idx) = usize::try_from(site.target)
+        let r = self.record;
+        let code = r.code();
+        for k in 0..r.relocs() {
+            let reloc = r.reloc(k);
+            if reloc.in_relro || in_poll(&r, reloc.at) {
+                continue;
+            }
+            let is_call = match reloc.kind {
+                RelocKind::Branch26 => true,
+                RelocKind::GotPageOff12 => calls(code, reloc.at),
+                RelocKind::Pc32 => x64_is_pc32_branch(code, reloc.at),
+                RelocKind::GotPc32 => x64_is_got_branch(code, reloc.at),
+                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
+            };
+            if is_call
+                && let Some(t) = named(&r, reloc.target)
+                && t.space == Space::Func
             {
-                let t = self.record.target(idx);
-                if t.space == Space::Func {
-                    f(t.symbol);
-                }
+                f(t.symbol);
             }
         }
     }
+    /// Invokes `f` once per code-site address load targeting an in-program `Space::Func`,
+    /// in code offset order.
     fn for_each_code_func_load(&self, mut f: impl FnMut(Symbol)) {
-        for s in 0..self.record.sites() {
-            let site = self.record.site(s);
-            if site.kind == SiteKind::Load
-                && site.target != NO_TARGET
-                && let Ok(idx) = usize::try_from(site.target)
+        let r = self.record;
+        let code = r.code();
+        for k in 0..r.relocs() {
+            let reloc = r.reloc(k);
+            if reloc.in_relro || in_poll(&r, reloc.at) {
+                continue;
+            }
+            let is_load = match reloc.kind {
+                RelocKind::GotPageOff12 => !calls(code, reloc.at),
+                RelocKind::Page21 => true,
+                RelocKind::Pc32 => !x64_is_pc32_branch(code, reloc.at),
+                RelocKind::GotPc32 => !x64_is_got_branch(code, reloc.at),
+                RelocKind::Branch26 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
+            };
+            if is_load
+                && let Some(t) = named(&r, reloc.target)
+                && t.space == Space::Func
             {
-                let t = self.record.target(idx);
-                if t.space == Space::Func {
-                    f(t.symbol);
-                }
+                f(t.symbol);
             }
         }
     }
+    /// Invokes `f` once per relro word or `Abs64` targeting an in-program `Space::Func`,
+    /// in deterministic record order.
     fn for_each_relro_func_ref(&self, mut f: impl FnMut(Symbol)) {
-        for w in 0..self.record.words() {
-            let word = self.record.word(w);
-            if word.target != OWN_CODE
-                && word.target != OWN_RELRO
-                && let Ok(idx) = usize::try_from(word.target)
+        let r = self.record;
+        for w in 0..r.words() {
+            let word = r.word(w);
+            if let Some(t) = named(&r, word.target)
+                && t.space == Space::Func
             {
-                let t = self.record.target(idx);
-                if t.space == Space::Func {
-                    f(t.symbol);
-                }
+                f(t.symbol);
+            }
+        }
+        for k in 0..r.relocs() {
+            let reloc = r.reloc(k);
+            if reloc.kind == RelocKind::Abs64
+                && let Some(t) = named(&r, reloc.target)
+                && t.space == Space::Func
+            {
+                f(t.symbol);
             }
         }
     }
 }
 
 /// Finds `symbol` in `members` through `by_symbol` (member indices sorted by symbol).
-pub(crate) fn find_member<M: LayoutMember>(members: &[M], by_symbol: &[u32], symbol: Symbol) -> Option<usize> {
+pub(crate) fn find_member(members: &[Member<'_>], by_symbol: &[u32], symbol: Symbol) -> Option<usize> {
     by_symbol.binary_search_by(|&i| members[i as usize].symbol().cmp(&symbol)).ok().map(|k| by_symbol[k] as usize)
 }
 
@@ -453,40 +579,20 @@ impl Default for InitPlan<'_, '_> {
     }
 }
 
-/// Returns the image offset of an in-image function, static, or vtable target (including the
-/// synthesized TLS descriptor static when `tls_desc` names it).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn target_home<M: LayoutMember>(
-    members: &[M],
-    by_symbol: &[u32],
-    home: &[u64],
-    data: &[Data<'_>],
-    by_target: &[u32],
-    data_home: &[u64],
-    tls_desc: Option<(Symbol, u64)>,
-    t: Target,
-) -> Option<u64> {
-    match t.space {
-        Space::Func => find_member(members, by_symbol, t.symbol).map(|i| home[i]),
-        Space::Static | Space::Vtable => {
-            if t.space == Space::Static
-                && let Some((sym, at)) = tls_desc
-                && t.symbol == sym
-            {
-                return Some(at);
-            }
-            find_data(data, by_target, t).map(|d| data_home[d])
-        }
-        Space::Tls | Space::Outside | Space::WeakOutside => None,
-    }
+/// Checks that `target` falls within `[0, end]` and turns it into a [`FixTo::Rebase`].
+fn rebase_target(from: Symbol, at: u64, target: i64, end: u64) -> Result<FixTo, ExportError> {
+    rebase_target_i128(from, at, i128::from(target), end)
 }
 
-/// Checks that `target` falls within `[0, end]` and turns it into a [`FixTo::Rebase`].
-pub(crate) fn rebase_target(from: Symbol, at: u64, target: i64, end: u64) -> Result<FixTo, ExportError> {
+/// Checks that `target` falls within `[0, end]` (in `i128`, avoiding wrap) and turns it into a
+/// [`FixTo::Rebase`].
+fn rebase_target_i128(from: Symbol, at: u64, target: i128, end: u64) -> Result<FixTo, ExportError> {
     // `<=`: a pointer one past a region's last byte (a slice's end) is an address too.
-    match target >= 0 && (target as u64) <= end {
-        true => Ok(FixTo::Rebase { target: target as u64 }),
-        false => Err(ExportError::WordOutside { from, at }),
+    if target >= 0 && target <= i128::from(end) {
+        let target = u64::try_from(target).map_err(|_| ExportError::WordOutside { from, at })?;
+        Ok(FixTo::Rebase { target })
+    } else {
+        Err(ExportError::WordOutside { from, at })
     }
 }
 
@@ -546,8 +652,8 @@ impl ConstAndData<'_, '_> {
 /// TLS `VarRow` table, relro parts, read-only data & TLS templates) and the data region
 /// (writable data, optional TLS `Desc`, then zeroed data), refusing images past [`IMAGE_LIMIT`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lay_out_const_and_data<'a, 'r, M: LayoutMember>(
-    members: &[M],
+fn lay_out_const_and_data<'a, 'r>(
+    members: &[Member<'_>],
     order: &[u32],
     rep: &[u32],
     data: &[Data<'r>],
@@ -1071,8 +1177,8 @@ pub(crate) struct FastIndicesView<'a> {
 }
 
 impl<'a> FastIndices<'a> {
-    fn build<M: LayoutMember>(
-        members: &[M],
+    fn build(
+        members: &[Member<'_>],
         data: &[Data<'_>],
         imports: &[Import<'_>],
         alloc: Alloc<'a>,
@@ -1207,48 +1313,9 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
     /// `VarRow` `init` and `__mod_init_func` fixups into `fixups`, sorts them by offset, and
     /// assembles the final [`Laid`] image.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish<M: LayoutMember>(
+    fn finish_with_indices(
         self,
-        members: &[M],
-        _by_symbol: &[u32],
-        order: &[u32],
-        rep: &[u32],
-        home: &[u64],
-        data: &[Data<'r>],
-        by_target: &[u32],
-        entry_member: usize,
-        plan: Plan,
-        tail: u64,
-        text: AVec<'a, u8>,
-        imports: AVec<'a, Import<'r>>,
-        fixups: AVec<'a, Fixup>,
-        placed: AVec<'a, Placed>,
-    ) -> Result<Laid<'a, 'r>, ExportError> {
-        let alloc = *text.allocator();
-        let indices = FastIndices::build(members, data, &imports, alloc);
-        self.finish_with_indices(
-            members,
-            &indices,
-            order,
-            rep,
-            home,
-            data,
-            by_target,
-            entry_member,
-            plan,
-            tail,
-            text,
-            imports,
-            fixups,
-            placed,
-            alloc,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_with_indices<M: LayoutMember>(
-        self,
-        members: &[M],
+        members: &[Member<'_>],
         indices: &FastIndices<'_>,
         order: &[u32],
         rep: &[u32],
@@ -1617,7 +1684,10 @@ fn align_up_u64(offset: u64, align: u64) -> u64 {
 /// Scans backwards from the end of `code` and short-circuits immediately on the first return or
 /// tail-call instruction: >99% of normal functions end with `ret` in their last 1-2 words, cutting
 /// instruction scanning traffic by >100x on large binaries.
-fn is_trap_stub<M: LayoutMember>(m: &M) -> bool {
+fn is_trap_stub(m: &Member<'_>, is_x86_64: bool) -> bool {
+    if is_x86_64 {
+        return false;
+    }
     let code = m.code();
     if code.len() < 4 || code.len() % 4 != 0 {
         return false;
@@ -1867,20 +1937,20 @@ fn pack_tier_ext_tsp<'a>(
     }
 }
 
-/// 16 KB Apple Silicon BOLT / Ext-TSP / C³ function ordering shared by [`lay_out`] (`bzcode01`)
-/// and [`crate::optimized::lay_out_records`] (`bzcode02`).
+/// 16 KB Apple Silicon BOLT / Ext-TSP / C³ function ordering for unified `bzcode10` [`Member`]s.
 ///
 /// Partitions functions into three tiers — **Hot**, **Warm**, and **Cold tail** — applies
 /// 16 KB-page-aware Ext-TSP / C³ greedy chain merging inside Hot and Warm, and packs cold trap
 /// stubs and indirect/relro/vtable-only targets into the cold tail. Every internal index is in
 /// canonical symbol space (`0..by_symbol.len()`), guaranteeing identical placement regardless of
 /// input `members` permutation (Rule 25).
-pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
-    members: &[M],
+fn bolt_order_members<'a>(
+    members: &[Member<'_>],
     by_symbol: &[u32],
     entry: usize,
     profile: Option<Profile<'_>>,
     page: u64,
+    is_x86_64: bool,
     alloc: Alloc<'a>,
 ) -> AVec<'a, u32> {
     let n = members.len();
@@ -1939,7 +2009,7 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
             if start_flag {
                 set_flag(flags, sym_id, MemberFlags::IS_START);
             }
-            let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m);
+            let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m, is_x86_64);
             if stub_flag {
                 set_flag(flags, sym_id, MemberFlags::TRAP_STUB);
             }
@@ -2332,8 +2402,8 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
     })
 }
 
-/// Lays the program out. `members` holds every function (the program's and the start's), in any
-/// order; `entry` is the one the loader enters.
+/// Lays the program out from unified `bzcode10` [`Member`]s. `members` holds every function
+/// (the program's and the start's), in any order; `entry` is the one the loader enters.
 #[allow(clippy::too_many_arguments)]
 pub fn lay_out<'a, 'r>(
     members: &[Member<'r>],
@@ -2364,13 +2434,17 @@ pub(crate) fn lay_out_with_tls<'a, 'r>(
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
     let mut times = ExportLinkTimes::default();
-    lay_out_with_tls_par(members, data, entry, profile, plan, tail, tls_plan, init_plan, alloc, &SequentialExportRunner, &mut times)
+    let is_x86_64 = plan.page == crate::elf::PAGE_X86_64;
+    lay_out_with_tls_par(members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, alloc, &SequentialExportRunner, &mut times)
 }
 
-/// Parallel [`lay_out_with_tls`]: hashes equal-record fold digests in parallel, pre-sizes `text`,
-/// `konst`, `data`, and `fixups` to exact final bounds, fuses text copying with ARM64 site
-/// relocation patching across disjoint function-aligned partitions via `runner`, and uses O(1)
-/// symbol/data/import hash maps (100% bit-for-bit identical to [`lay_out_with_tls`], Rule 25).
+/// Parallel [`lay_out_with_tls`]: unified `bzcode10` (`RecordView`) layout engine supporting
+/// AArch64 (`Branch26`, `Page21`, `PageOff12`, `GotPage21`, `GotPageOff12`, `Abs64`, GOT
+/// call-triple relaxation, loop poll NOP-ing) and System V AMD64 (`Pc32`, `GotPc32` with
+/// `GOTPCRELX` relaxation, `Abs64`, 16-byte PLT stubs). Hashes equal-record fold digests in
+/// parallel, pre-sizes `text`/`konst`/`data`/`fixups` to exact final bounds, fuses text copying
+/// with relocation + poll patching across disjoint function-aligned partitions via `runner`,
+/// and uses O(1) lookup indices (100% bit-for-bit identical regardless of worker count, Rule 25).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     members: &[Member<'r>],
@@ -2381,6 +2455,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     tail: u64,
     tls_plan: Option<TlsPlan>,
     init_plan: InitPlan<'_, 'r>,
+    is_x86_64: bool,
     alloc: Alloc<'a>,
     runner: &R,
     times: &mut ExportLinkTimes,
@@ -2390,34 +2465,39 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     let page = plan.page;
     let mut by_symbol: AVec<'_, u32> = Vec::with_capacity_in(n, alloc);
     for (i, member) in members.iter().enumerate() {
-        if member.record.positions() != 0 {
-            return Err(blaze_code::image::ImageError::UnresolvedPosition { symbol: member.symbol, row: member.record.position(0) }.into());
+        if member.record.position_slots() != 0 {
+            return Err(ImageError::UnresolvedPosition { symbol: member.symbol, row: member.record.position_slot(0) }.into());
         }
-        by_symbol.push(i as u32);
+        let idx = u32::try_from(i).map_err(|_| ExportError::TooLarge { what: "function count", len: u64::MAX })?;
+        by_symbol.push(idx);
     }
-    by_symbol.sort_unstable_by(|&a, &b| members[a as usize].symbol.cmp(&members[b as usize].symbol));
+    by_symbol.sort_unstable_by(|&a, &b| members[to_idx(a)].symbol.cmp(&members[to_idx(b)].symbol));
     for pair in by_symbol.windows(2) {
-        if members[pair[0] as usize].symbol == members[pair[1] as usize].symbol {
-            return Err(ExportError::TwoRecords { symbol: members[pair[0] as usize].symbol });
+        if members[to_idx(pair[0])].symbol == members[to_idx(pair[1])].symbol {
+            return Err(ExportError::TwoRecords { symbol: members[to_idx(pair[0])].symbol });
         }
     }
     let by_target = check_data(data, tls_plan.map(|t| t.descriptor), page, alloc)?;
     let Some(entry_member) = find_member(members, &by_symbol, entry) else {
         return Err(ExportError::NoEntry { symbol: entry });
     };
-    let order = bolt_order_members(members, &by_symbol, entry_member, profile, page, alloc);
+    let order = bolt_order_members(members, &by_symbol, entry_member, profile, page, is_x86_64, alloc);
     times.order_ns = runner.now_ns().saturating_sub(t_order);
 
-    // Folding: each position's representative is the first position with equal bytes (parallel BLAKE3).
+    // Folding: each position's representative is the first position with an equal `bzcode10`
+    // record (parallel BLAKE3 over `(code, relro)`, verified by `same`).
     let t_fold = runner.now_ns();
     let mut digests: AVec<'_, ([u8; 32], u32)> = Vec::from_elem_in(([0u8; 32], 0u32), n, alloc);
     let order_slice = order.as_slice();
     runner.for_each_chunk_mut(digests.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
-            let i = order_slice[pos] as usize;
-            let bytes = members[i].record.bytes();
-            *slot = (Hasher::new(FOLD_DOMAIN).update(bytes).finish().0, pos as u32);
+            let i = to_idx(order_slice[pos]);
+            let r = members[i].record;
+            let mut h = Hasher::new(FOLD_DOMAIN);
+            h.update(r.code());
+            h.update(r.relro());
+            *slot = (h.finish().0, to_u32(pos));
         }
     });
     digests.sort_unstable();
@@ -2429,60 +2509,58 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
             run = k;
         }
         let first = digests[run].1;
-        let equal = members[order[first as usize] as usize].record.bytes() == members[order[pos as usize] as usize].record.bytes();
-        rep[pos as usize] = if equal { first } else { pos };
+        let equal = same(&members[to_idx(order[to_idx(first)])].record, &members[to_idx(order[to_idx(pos)])].record);
+        rep[to_idx(pos)] = if equal { first } else { pos };
     }
     drop(digests);
     times.fold_ns = runner.now_ns().saturating_sub(t_fold);
 
-    // Pre-compute exact function homes (`home[member]`), `placed`, and exact `total_text_len`
-    // without touching code bytes yet, so `text` allocates once and copying + site relocation
-    // fuse in one parallel L1-hot pass.
+    // Pre-compute exact function homes (`home[member]`), `placed`, and `fns_text_cursor` without
+    // touching code bytes yet, so `text` allocates once and copying + relocation fuse in parallel.
     let t_reloc = runner.now_ns();
     let mut home: AVec<'_, u64> = Vec::from_elem_in(0, n, alloc);
     let mut placed: AVec<'a, Placed> = Vec::with_capacity_in(n, alloc);
     let mut unique_placed: AVec<'_, (u32, usize)> = Vec::with_capacity_in(n, alloc);
     let mut text_cursor = 0u64;
     for (pos, &i) in order.iter().enumerate() {
-        let m = &members[i as usize];
-        let r = rep[pos] as usize;
+        let m = &members[to_idx(i)];
+        let r = to_idx(rep[pos]);
         let folded = r != pos;
-        let code_len = m.record.code().len() as u64;
+        let code_len = u64::try_from(m.record.code().len())
+            .map_err(|_| ExportError::TooLarge { what: "a function's code", len: u64::MAX })?;
         if folded {
-            home[i as usize] = home[order[r] as usize];
+            home[to_idx(i)] = home[to_idx(order[r])];
         } else {
             let aligned = up(plan.text_at + text_cursor, 16) - plan.text_at;
-            home[i as usize] = plan.text_at + aligned;
-            unique_placed.push((i, aligned as usize));
+            let aligned_usize = usize::try_from(aligned)
+                .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
+            home[to_idx(i)] = plan.text_at + aligned;
+            unique_placed.push((i, aligned_usize));
             text_cursor = aligned + code_len;
         }
-        placed.push(Placed { symbol: m.symbol, at: home[i as usize], len: code_len, tier: m.tier, folded });
+        placed.push(Placed { symbol: m.symbol, at: home[to_idx(i)], len: code_len, tier: m.tier, folded });
     }
-    let total_text_len = usize::try_from(text_cursor).map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
-    let text_end = plan.text_at + text_cursor;
+    let fns_text_len = usize::try_from(text_cursor)
+        .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
 
-    // Every target a placed record actually references in its sites or relro words: C names
-    // gathered, thread-locals checked for runtime. Unreferenced targets kept by `CodeRecord::seal`
-    // are ignored (matching `optimized.rs`), so dead strong entries cannot override a used weak
-    // reference to the same symbol.
+    // Every target a placed record actually USES (loop polls are NOP-ed and never bound; dead
+    // strong targets not referenced by any word or reloc are ignored so they cannot override a
+    // used weak reference to the same symbol).
     let mut imports: AVec<'a, Import<'r>> = Vec::new_in(alloc);
     for &(i, _) in unique_placed.iter() {
-        let m = &members[i as usize];
-        let site_targets = (0..m.record.sites())
-            .map(|s| m.record.site(s))
-            .filter(|s| s.kind != SiteKind::Relro)
-            .map(|s| s.target);
-        let word_targets = (0..m.record.words())
-            .map(|w| m.record.word(w).target)
-            .filter(|&target| target != OWN_CODE && target != OWN_RELRO);
-        for target_idx in site_targets.chain(word_targets) {
-            let Ok(k) = usize::try_from(target_idx) else {
+        let m = &members[to_idx(i)];
+        let r = m.record;
+        let word_targets = (0..r.words()).map(|w| r.word(w).target);
+        let reloc_targets = (0..r.relocs())
+            .filter(|&k| {
+                let reloc = r.reloc(k);
+                reloc.in_relro || !in_poll(&r, reloc.at)
+            })
+            .map(|k| r.reloc(k).target);
+        for target_idx in word_targets.chain(reloc_targets) {
+            let Some(t) = named(&r, target_idx) else {
                 continue;
             };
-            if k >= m.record.targets() {
-                continue;
-            }
-            let t = m.record.target(k);
             match t.space {
                 Space::Tls => {
                     if tls_plan.is_none() {
@@ -2493,7 +2571,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
                     }
                 }
                 Space::Outside | Space::WeakOutside => {
-                    let Some(name) = m.record.name(t.symbol) else {
+                    let Some(name) = r.name(t.symbol) else {
                         return Err(ExportError::OutsideNameMissing { from: m.symbol, target: t });
                     };
                     imports.push(Import { symbol: t.symbol, name, weak: t.space == Space::WeakOutside });
@@ -2503,7 +2581,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         }
     }
     for &d in by_target.iter() {
-        let Some(datum) = data.get(usize::try_from(d).unwrap_or(usize::MAX)) else {
+        let Some(datum) = data.get(to_idx(d)) else {
             continue;
         };
         for w in datum.words {
@@ -2516,12 +2594,52 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         }
     }
     dedup_imports(&mut imports);
-
-    let regions = lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), tls_plan, init_plan, text_end, plan, tail, alloc)?;
     let indices = FastIndices::build(members, data, &imports, alloc);
+    let indices_view = indices.view();
 
-    // Single exact allocation for `text`, then fused parallel copy + ARM64 relocation patching
-    // over disjoint function-aligned byte partitions (Rule 25: identical bytes & error selection).
+    // Direct-branch PLT stubs: one 16-byte stub per C import reached by a direct branch
+    // (`Branch26` on arm64, `Pc32` call/jmp on x86-64), placed right after the functions in
+    // import order.
+    let mut stub_at: AVec<'_, u64> = Vec::from_elem_in(NO_STUB, imports.len(), alloc);
+    for &(i, _) in unique_placed.iter() {
+        let r = members[to_idx(i)].record;
+        for k in 0..r.relocs() {
+            let reloc = r.reloc(k);
+            if reloc.in_relro || in_poll(&r, reloc.at) {
+                continue;
+            }
+            let needs_stub = match reloc.kind {
+                RelocKind::Branch26 if !is_x86_64 => true,
+                RelocKind::Pc32 if is_x86_64 && x64_is_pc32_branch(r.code(), reloc.at) => true,
+                _ => false,
+            };
+            if !needs_stub {
+                continue;
+            }
+            if let Some(t) = named(&r, reloc.target)
+                && t.space.is_outside()
+                && let Some(index) = indices_view.import_of(t.symbol)
+            {
+                stub_at[index] = 0;
+            }
+        }
+    }
+    for slot in stub_at.iter_mut() {
+        if *slot == NO_STUB {
+            continue;
+        }
+        let aligned = up(plan.text_at + text_cursor, STUB_LEN) - plan.text_at;
+        *slot = plan.text_at + aligned;
+        text_cursor = aligned + STUB_LEN;
+    }
+    let total_text_len = usize::try_from(text_cursor)
+        .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
+    let text_end = plan.text_at + text_cursor;
+
+    let mut regions = lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), tls_plan, init_plan, text_end, plan, tail, alloc)?;
+
+    // Single exact allocation for `text`, then fused parallel copy + relocation + poll NOP-ing
+    // over disjoint function-aligned byte partitions of `text[..fns_text_len]` (Rule 25).
     let mut text: AVec<'a, u8> = Vec::from_elem_in(0u8, total_text_len, alloc);
     let unique_slice = unique_placed.as_slice();
     let home_slice = home.as_slice();
@@ -2531,7 +2649,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     let tls_indices_at = regions.tls_indices_at;
     let tls_desc = regions.tls_desc;
     let got_at = regions.got_at;
-    let indices_view = indices.view();
+    let stub_at_slice = stub_at.as_slice();
 
     // Partition `unique_placed` into balanced byte-range slices (~2 MiB each, at most 128 parts).
     const TARGET_PART_BYTES: usize = 2 << 20;
@@ -2541,24 +2659,23 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     let mut part_fn_ranges: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
     splits.push(0);
     if !unique_slice.is_empty() {
-        if total_text_len < MIN_PAR_TEXT_BYTES || unique_slice.len() < 64 {
+        if fns_text_len < MIN_PAR_TEXT_BYTES || unique_slice.len() < 64 {
             part_fn_ranges.push((0, unique_slice.len()));
-            splits.push(total_text_len);
+            splits.push(fns_text_len);
         } else {
-            let target_bytes = (total_text_len / MAX_TEXT_PARTS).max(TARGET_PART_BYTES);
+            let target_bytes = (fns_text_len / MAX_TEXT_PARTS).max(TARGET_PART_BYTES);
             let mut fn_start = 0usize;
             let mut part_start_byte = 0usize;
-            for (u_idx, &(member_idx, rel_off)) in unique_slice.iter().enumerate() {
+            for (u_idx, &(_member_idx, rel_off)) in unique_slice.iter().enumerate() {
                 if u_idx > fn_start && rel_off.saturating_sub(part_start_byte) >= target_bytes {
                     part_fn_ranges.push((fn_start, u_idx));
                     splits.push(rel_off);
                     fn_start = u_idx;
                     part_start_byte = rel_off;
                 }
-                let _ = member_idx;
             }
             part_fn_ranges.push((fn_start, unique_slice.len()));
-            splits.push(total_text_len);
+            splits.push(fns_text_len);
         }
     }
 
@@ -2570,102 +2687,386 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     let splits_slice = splits.as_slice();
     let ranges_slice = part_fn_ranges.as_slice();
 
-    runner.map_splits_mut(text.as_mut_slice(), splits_slice, part_results.as_mut_slice(), |part_idx, slice| {
-        let base_rel = splits_slice[part_idx];
-        let (fn_start, fn_end) = ranges_slice[part_idx];
-        for &(i, rel_off) in &unique_slice[fn_start..fn_end] {
-            let m = &members[i as usize];
-            let symbol = m.symbol;
-            let at_home = home_slice[i as usize];
-            let code = m.record.code();
-            let local_start = rel_off - base_rel;
-            slice[local_start..local_start + code.len()].copy_from_slice(code);
+    if let Some(fns_text_mut) = text.get_mut(..fns_text_len) {
+        runner.map_splits_mut(fns_text_mut, splits_slice, part_results.as_mut_slice(), |part_idx, slice| {
+            let base_rel = splits_slice[part_idx];
+            let (fn_start, fn_end) = ranges_slice[part_idx];
+            for &(i, rel_off) in &unique_slice[fn_start..fn_end] {
+                let m = &members[to_idx(i)];
+                let (r, symbol) = (m.record, m.symbol);
+                let at_home = home_slice[to_idx(i)];
+                let own_relro = relro_slice[to_idx(i)];
+                let code = r.code();
+                let local_start = rel_off - base_rel;
+                let local_start_u64 = u64::try_from(local_start)
+                    .map_err(|_| ExportError::TooLarge { what: "partition code offset", len: u64::MAX })?;
+                slice[local_start..local_start + code.len()].copy_from_slice(code);
 
-            for s in 0..m.record.sites() {
-                let site = m.record.site(s);
-                let pc = at_home + u64::from(site.at);
-                let x = (local_start as u64) + u64::from(site.at);
-                if site.kind == SiteKind::Relro {
-                    let to = relro_slice[i as usize] + u64::from(site.addend);
-                    let first = expect(slice, x, ADRP, symbol, "adrp")?;
-                    let second = expect(slice, x + 4, ADD64, symbol, "add")?;
-                    write32(slice, x, adrp(first, pc, to, symbol)?);
-                    write32(slice, x + 4, add_lo12(second, to));
-                    continue;
-                }
-                let t = m.record.target(site.target as usize);
-                let first = expect(slice, x, ADRP, symbol, "adrp")?;
-                let second = expect(slice, x + 4, LDR64, symbol, "ldr")?;
-                if site.kind == SiteKind::Call {
-                    expect(slice, x + 8, BLR, symbol, "blr")?;
-                }
-                match t.space {
-                    Space::Tls => {
-                        if site.kind == SiteKind::Call {
-                            return Err(ExportError::CallOfData { from: symbol, at: site.at });
-                        }
-                        let Some(index) = tls_targets_slice
-                            .binary_search_by_key(&t.symbol, |&(s, _)| s)
-                            .ok()
-                            .and_then(|idx| u32::try_from(idx).ok())
-                        else {
-                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                        };
-                        let word = tls_indices_at + 8 * u64::from(index);
-                        write32(slice, x, adrp(first, pc, word, symbol)?);
-                        write32(slice, x + 4, ldr_lo12(second, word));
+                let word_of = |sym: Symbol| -> u64 {
+                    match indices_view.import_of(sym) {
+                        Some(index) => got_at + 8 * u64::try_from(index).unwrap_or(u64::MAX),
+                        None => unreachable!("every outside target a placed record uses was gathered above"),
                     }
-                    Space::Outside | Space::WeakOutside => {
-                        let Some(index) = indices_view.import_of(t.symbol) else {
-                            unreachable!("every outside target of a placed record was gathered above");
-                        };
-                        let word = got_at + 8 * index as u64;
-                        write32(slice, x, adrp(first, pc, word, symbol)?);
-                        write32(slice, x + 4, ldr_lo12(second, word));
-                    }
-                    Space::Func | Space::Static | Space::Vtable => {
-                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                            return Err(ExportError::OutOfReach { from: symbol, target: t });
-                        };
-                        match site.kind {
-                            SiteKind::Call if t.space != Space::Func => {
-                                return Err(ExportError::CallOfData { from: symbol, at: site.at });
-                            }
-                            SiteKind::Call => {
-                                if let Ok(branch) = bl(pc + 8, to, symbol) {
-                                    write32(slice, x, NOP);
-                                    write32(slice, x + 4, NOP);
-                                    write32(slice, x + 8, branch);
-                                } else {
-                                    // Target is past ARM64 `bl`'s ±128 MiB reach: materialize `to` via
-                                    // `adrp + add` (±4 GiB reach) into the existing `blr` at `x + 8`.
-                                    write32(slice, x, adrp(first, pc, to, symbol)?);
-                                    write32(slice, x + 4, add_lo12(second, to));
+                };
+                let tls_index_of = |sym: Symbol| -> Option<u32> {
+                    tls_targets_slice
+                        .binary_search_by_key(&sym, |&(s, _)| s)
+                        .ok()
+                        .and_then(|idx| u32::try_from(idx).ok())
+                };
+                let address = |reloc: Reloc| -> Result<u64, ExportError> {
+                    let base = match reloc.target {
+                        OWN_CODE => at_home,
+                        OWN_RELRO => own_relro,
+                        index => {
+                            let t = r.target(to_idx(index));
+                            match t.space {
+                                Space::Tls => return Err(ExportError::TlsAddress { from: symbol, at: reloc.at }),
+                                Space::Outside | Space::WeakOutside => {
+                                    return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                                }
+                                Space::Func | Space::Static | Space::Vtable => {
+                                    match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
+                                        Some(to) => to,
+                                        None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                    }
                                 }
                             }
-                            _ => {
-                                write32(slice, x, adrp(first, pc, to, symbol)?);
-                                write32(slice, x + 4, add_lo12(second, to));
+                        }
+                    };
+                    Ok(base.wrapping_add_signed(reloc.addend))
+                };
+
+                for k in 0..r.relocs() {
+                    let reloc = r.reloc(k);
+                    if reloc.kind == RelocKind::Abs64 || in_poll(&r, reloc.at) {
+                        continue;
+                    }
+                    let pc = at_home + u64::from(reloc.at);
+                    let x = local_start_u64 + u64::from(reloc.at);
+                    match reloc.kind {
+                        RelocKind::Branch26
+                        | RelocKind::Page21
+                        | RelocKind::PageOff12 { .. }
+                        | RelocKind::GotPage21
+                        | RelocKind::GotPageOff12
+                            if is_x86_64 =>
+                        {
+                            return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                symbol,
+                                at: u64::from(reloc.at),
+                                want: "x86-64 relocation (Pc32 or GotPc32; arm64 relocations are refused in an x86-64 export)",
+                            })));
+                        }
+                        RelocKind::Branch26 => {
+                            let inst = expect(slice, x, B_OR_BL, symbol, "b or bl")?;
+                            let to = match named(&r, reloc.target) {
+                                None if reloc.target == OWN_RELRO => {
+                                    return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                }
+                                None => address(reloc)?,
+                                Some(t) => match t.space {
+                                    Space::Func => address(reloc)?,
+                                    Space::Outside | Space::WeakOutside => match indices_view.import_of(t.symbol) {
+                                        Some(index) if stub_at_slice[index] != NO_STUB => stub_at_slice[index],
+                                        _ => unreachable!("every outside target a b/bl reaches was given a stub above"),
+                                    },
+                                    Space::Static | Space::Vtable | Space::Tls => {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                },
+                            };
+                            write32(slice, x, branch(inst, pc, to, symbol)?);
+                        }
+                        RelocKind::Page21 => {
+                            let inst = expect(slice, x, ADRP, symbol, "adrp")?;
+                            let to = address(reloc)?;
+                            write32(slice, x, adrp(inst, pc, to, symbol)?);
+                        }
+                        RelocKind::PageOff12 { scale } => {
+                            let inst = read32(slice, x);
+                            let to = address(reloc)?;
+                            write32(slice, x, page_offset(inst, scale, to, u64::from(reloc.at), symbol).map_err(ExportError::Place)?);
+                        }
+                        RelocKind::GotPage21 => {
+                            let inst = expect(slice, x, ADRP, symbol, "adrp")?;
+                            let t = r.target(to_idx(reloc.target));
+                            let triple = call_triple(&r, k);
+                            let to = match t.space {
+                                Space::Outside | Space::WeakOutside => word_of(t.symbol),
+                                Space::Tls => {
+                                    if triple {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                    let Some(index) = tls_index_of(t.symbol) else {
+                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                    };
+                                    tls_indices_at + 8 * u64::from(index)
+                                }
+                                Space::Func if triple => {
+                                    let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                    };
+                                    if bl(pc + 8, to, symbol).is_ok() {
+                                        write32(slice, x, NOP);
+                                    } else {
+                                        write32(slice, x, adrp(inst, pc, to, symbol)?);
+                                    }
+                                    continue;
+                                }
+                                Space::Static | Space::Vtable if triple => {
+                                    return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                }
+                                Space::Func | Space::Static | Space::Vtable => {
+                                    match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
+                                        Some(to) => to,
+                                        None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                    }
+                                }
+                            };
+                            write32(slice, x, adrp(inst, pc, to, symbol)?);
+                        }
+                        RelocKind::GotPageOff12 => {
+                            let inst = expect(slice, x, LDR64, symbol, "ldr")?;
+                            let t = r.target(to_idx(reloc.target));
+                            let call = calls(code, reloc.at);
+                            match t.space {
+                                Space::Outside | Space::WeakOutside => write32(slice, x, ldr_lo12(inst, word_of(t.symbol))),
+                                Space::Tls => {
+                                    if call {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                    let Some(index) = tls_index_of(t.symbol) else {
+                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                    };
+                                    let word = tls_indices_at + 8 * u64::from(index);
+                                    write32(slice, x, ldr_lo12(inst, word));
+                                }
+                                Space::Func | Space::Static | Space::Vtable => {
+                                    let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                    };
+                                    match (call, t.space) {
+                                        (true, Space::Func) => {
+                                            expect(slice, x + 4, BLR, symbol, "blr")?;
+                                            if let Ok(branch_word) = bl(pc + 4, to, symbol) {
+                                                write32(slice, x, NOP);
+                                                write32(slice, x + 4, branch_word);
+                                            } else {
+                                                // Target is past `bl`'s ±128 MiB reach; `GotPage21`
+                                                // kept `adrp`, so convert `ldr` to `add_lo12` and
+                                                // keep `blr`.
+                                                write32(slice, x, add_lo12(inst, to));
+                                            }
+                                        }
+                                        (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
+                                        (false, _) => write32(slice, x, add_lo12(inst, to)),
+                                    }
+                                }
                             }
                         }
+                        RelocKind::Pc32 => {
+                            if !is_x86_64 {
+                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                    symbol,
+                                    at: u64::from(reloc.at),
+                                    want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                                })));
+                            }
+                            let disp = match named(&r, reloc.target) {
+                                Some(t) if t.space.is_outside() => {
+                                    if !x64_is_pc32_branch(code, reloc.at) {
+                                        return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                                    }
+                                    let stub = match indices_view.import_of(t.symbol) {
+                                        Some(index) if stub_at_slice[index] != NO_STUB => stub_at_slice[index],
+                                        _ => unreachable!("every outside target a pc32 branch reaches was given a stub above"),
+                                    };
+                                    x64_disp32(pc, stub, reloc.addend, symbol)?
+                                }
+                                _ => {
+                                    if x64_is_pc32_branch(code, reloc.at)
+                                        && (reloc.target == OWN_RELRO
+                                            || named(&r, reloc.target)
+                                                .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
+                                    {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                    let to = address(reloc)?;
+                                    x64_disp32(pc, to, 0, symbol)?
+                                }
+                            };
+                            write32(slice, x, disp);
+                        }
+                        RelocKind::GotPc32 => {
+                            if !is_x86_64 {
+                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                    symbol,
+                                    at: u64::from(reloc.at),
+                                    want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                                })));
+                            }
+                            let t = r.target(to_idx(reloc.target));
+                            let x_idx = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 text offset", len: x })?;
+                            match t.space {
+                                Space::Outside | Space::WeakOutside => {
+                                    let disp = x64_disp32(pc, word_of(t.symbol), reloc.addend, symbol)?;
+                                    write32(slice, x, disp);
+                                }
+                                Space::Tls => {
+                                    if x64_is_got_branch(code, reloc.at) {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                    let Some(index) = tls_index_of(t.symbol) else {
+                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                    };
+                                    let word = tls_indices_at + 8 * u64::from(index);
+                                    let disp = x64_disp32(pc, word, reloc.addend, symbol)?;
+                                    write32(slice, x, disp);
+                                }
+                                Space::Func | Space::Static | Space::Vtable => {
+                                    let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                    };
+                                    // Relax x86-64 `GOTPCRELX` to direct PC-relative instructions in place:
+                                    // - `call [rip+disp32]` (`FF 15`) -> `nop; call rel32` (`90 E8`)
+                                    // - `jmp  [rip+disp32]` (`FF 25`) -> `nop; jmp  rel32` (`90 E9`)
+                                    // - `mov  r64, [rip+disp32]` (`48/4C 8B modrm`) -> `lea r64, [rip+disp32]` (`48/4C 8D modrm`)
+                                    if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x15][..]) {
+                                        if t.space != Space::Func {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                        slice[x_idx - 2] = 0x90;
+                                        slice[x_idx - 1] = 0xE8;
+                                        let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                        write32(slice, x, disp);
+                                    } else if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x25][..]) {
+                                        if t.space != Space::Func {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                        slice[x_idx - 2] = 0x90;
+                                        slice[x_idx - 1] = 0xE9;
+                                        let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                        write32(slice, x, disp);
+                                    } else if x_idx >= 3
+                                        && slice.get(x_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
+                                        && slice.get(x_idx - 2) == Some(&0x8B)
+                                        && slice.get(x_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
+                                    {
+                                        slice[x_idx - 2] = 0x8D;
+                                        let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                        write32(slice, x, disp);
+                                    } else {
+                                        return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                            symbol,
+                                            at: u64::from(reloc.at),
+                                            want: "x86-64 GOTPCRELX call/jmp/mov [rip + disp32]",
+                                        })));
+                                    }
+                                }
+                            }
+                        }
+                        RelocKind::Abs64 => unreachable!("Abs64 was skipped above"),
                     }
                 }
+                for p in 0..r.polls() {
+                    let px = local_start_u64 + u64::from(r.poll(p).at);
+                    expect(slice, px, ADRP_X16_FORM, symbol, "adrp x16 (a poll's first instruction)")?;
+                    expect(slice, px + 4, LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16] (a poll's second instruction)")?;
+                    write32(slice, px, NOP);
+                    write32(slice, px + 4, NOP);
+                }
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        });
+    }
     for res in part_results {
         if let Some(err_or_ok) = res {
             err_or_ok?;
         }
     }
+
+    // Write direct-branch PLT stubs in the tail of `text`.
+    for k in 0..imports.len() {
+        let at = stub_at[k];
+        if at == NO_STUB {
+            continue;
+        }
+        let word = regions.got_at + 8 * u64::try_from(k).unwrap_or(u64::MAX);
+        let x = at - plan.text_at;
+        let stub = imports[k].symbol;
+        if is_x86_64 {
+            let x_usize = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 stub offset", len: x })?;
+            let stub_bytes: [u8; 16] = [0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+            if let Some(dst) = text.get_mut(x_usize..x_usize + 16) {
+                dst.copy_from_slice(&stub_bytes);
+            }
+            let disp = x64_disp32(at + 6, word, 0, stub)?;
+            write32(&mut text, x + 2, disp);
+        } else {
+            write32(&mut text, x, adrp(STUB_ADRP_X16, at, word, stub)?);
+            write32(&mut text, x + 4, ldr_lo12(STUB_LDR_X16, word));
+            write32(&mut text, x + 8, BR_X16);
+            write32(&mut text, x + 12, NOP);
+        }
+    }
     times.reloc_ns = runner.now_ns().saturating_sub(t_reloc);
 
-    // Every word the loader fixes: the GOT's, the relro parts', the data's.
+    // Every word the loader fixes: the GOT's, `Abs64` relro relocs, `words()`, and data's.
     let t_fixups = runner.now_ns();
     let mut fixups: AVec<'a, Fixup> = Vec::with_capacity_in(imports.len(), alloc);
     for k in 0..imports.len() {
-        fixups.push(Fixup { at: regions.got_at + 8 * k as u64, to: FixTo::Bind { import: k as u32 } });
+        let k_u64 = u64::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: u64::MAX })?;
+        let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: k_u64 })?;
+        fixups.push(Fixup { at: regions.got_at + 8 * k_u64, to: FixTo::Bind { import: k_u32 } });
+    }
+    for &(i, _) in unique_placed.iter() {
+        let m = &members[to_idx(i)];
+        let (r, symbol) = (m.record, m.symbol);
+        let at_home = home[to_idx(i)];
+        let own_relro = regions.relro_at[to_idx(i)];
+        for k in 0..r.relocs() {
+            let reloc = r.reloc(k);
+            if reloc.kind != RelocKind::Abs64 {
+                continue;
+            }
+            let at = own_relro + u64::from(reloc.at);
+            match named(&r, reloc.target) {
+                Some(t) if t.space == Space::Tls => {
+                    let Some(index) = regions.tls_index_of(t.symbol) else {
+                        return Err(ExportError::OutOfReach { from: symbol, target: t });
+                    };
+                    let value = u64::from(index).wrapping_add_signed(reloc.addend);
+                    regions.write_const_word(symbol, at, value)?;
+                }
+                Some(t) if t.space.is_outside() => {
+                    if reloc.addend != 0 {
+                        return Err(ExportError::OutsideAddend { from: symbol, target: t });
+                    }
+                    let import = match indices_view.import_of(t.symbol) {
+                        Some(idx) => u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "bind import index", len: u64::MAX })?,
+                        None => unreachable!("every outside target a placed record uses was gathered above"),
+                    };
+                    fixups.push(Fixup { at, to: FixTo::Bind { import } });
+                }
+                _ => {
+                    let base = match reloc.target {
+                        OWN_CODE => at_home,
+                        OWN_RELRO => own_relro,
+                        index => {
+                            let t = r.target(to_idx(index));
+                            match indices_view.target_home(&home, &regions.data_home, regions.tls_desc, t) {
+                                Some(to) => to,
+                                None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                            }
+                        }
+                    };
+                    let target = i128::from(base) + i128::from(reloc.addend);
+                    let to = rebase_target_i128(symbol, at, target, regions.end)?;
+                    fixups.push(Fixup { at, to });
+                }
+            }
+        }
     }
     let laid = regions.finish_with_indices(
         members,
@@ -2891,24 +3292,27 @@ pub fn hash_raw_record(bytes: &[u8]) -> [u8; 32] {
     h.finish().0
 }
 
-/// Deterministic BLAKE3 digest of a `CodeView`'s unwind metadata (`frame` word and `pad` rows).
-pub(crate) fn hash_record_unwind(record: CodeView<'_>) -> [u8; 32] {
+/// Deterministic BLAKE3 digest of a `bzcode10` [`RecordView`]'s unwind metadata (`unwind_frame`
+/// and `unwind_row` rows).
+pub(crate) fn hash_record_unwind(record: RecordView<'_>) -> [u8; 32] {
     let mut h = Hasher::new(DELTA_UNWIND_DOMAIN);
-    h.update(&record.frame().to_le_bytes());
-    let pads = record.pads();
-    h.update(&u64::try_from(pads).unwrap_or(u64::MAX).to_le_bytes());
-    for i in 0..pads {
-        let p = record.pad(i);
-        h.update(&p.start.to_le_bytes());
-        h.update(&p.len.to_le_bytes());
-        h.update(&p.landing.to_le_bytes());
-        h.update(&p.action.to_le_bytes());
+    let frame_word = record.unwind_frame().and_then(|f| f.word().ok()).unwrap_or(0);
+    h.update(&frame_word.to_le_bytes());
+    let rows = record.unwind_rows();
+    h.update(&u64::try_from(rows).unwrap_or(u64::MAX).to_le_bytes());
+    for i in 0..rows {
+        let r = record.unwind_row(i);
+        h.update(&r.start.to_le_bytes());
+        h.update(&r.len.to_le_bytes());
+        h.update(&r.landing.to_le_bytes());
+        h.update(&r.action.code().to_le_bytes());
     }
     h.finish().0
 }
 
-pub(crate) fn record_has_lsda(record: CodeView<'_>) -> bool {
-    blaze_code::unwind::read(record).map_or(true, |u| u.frame().is_some() && u.lands())
+pub(crate) fn record_has_lsda(record: RecordView<'_>) -> bool {
+    record.unwind_frame().is_some()
+        && (0..record.unwind_rows()).any(|i| record.unwind_row(i).action != blaze_code::unwind::Action::Continue)
 }
 
 fn hash_non_text_laid(laid: &Laid<'_, '_>, aux_digest: [u8; 32]) -> [u8; 32] {
@@ -3059,6 +3463,10 @@ pub(crate) struct SlotExportContext<'a> {
     pub(crate) eh_functions: u32,
     pub(crate) tls_indices_at: u64,
     pub(crate) tls_symbols: &'a [Symbol],
+    /// Optional per-user-function raw record digests (used by the temporary `CodeView` boundary
+    /// adapter so `SlotMeta::record_digest` matches `raw_record_digest(CodeView::bytes())`).
+    /// `None` for direct `RecordView` exports, which hash `member.record.bytes()`.
+    pub(crate) raw_record_digests: Option<&'a [[u8; 32]]>,
 }
 
 impl<'a> SlotTable<'a> {
@@ -3234,8 +3642,12 @@ impl<'a> SlotTable<'a> {
                 shared_slot: count > 1,
                 code_digest: hash_fn_code(code_slice),
             };
+            let record_digest = ctx
+                .raw_record_digests
+                .and_then(|digests| digests.get(member_idx).copied())
+                .unwrap_or_else(|| hash_raw_record(member.record.bytes()));
             let meta = SlotMeta {
-                record_digest: hash_raw_record(member.record.bytes()),
+                record_digest,
                 unwind_digest: hash_record_unwind(member.record),
                 baseline_code_len: p.len,
                 has_lsda: record_has_lsda(member.record),
@@ -3934,10 +4346,10 @@ impl<'a> DeltaPlan<'a> {
         })
     }
 
-    /// Relocates ONLY `changed` [`Member`] records directly into their fixed baseline slots in
-    /// `prev` without re-laying out the rest of the program (`O(|changed|)`), padding any shrunk
-    /// trailing bytes in a slot with ARM64 `NOP` (`0xD503_201F`) and verifying every relocation
-    /// target resolves cleanly against the baseline image.
+    /// Relocates ONLY `changed` `bzcode10` [`Member`] records directly into their fixed baseline
+    /// slots in `prev` without re-laying out the rest of the program (`O(|changed|)`), padding any
+    /// shrunk trailing bytes in a slot with ARM64 `NOP` (`0xD503_201F`) and verifying every
+    /// relocation target resolves cleanly against the baseline image.
     pub fn plan_changed_members(
         prev: &SlotTable<'_>,
         changed: &[Member<'_>],
@@ -3948,13 +4360,12 @@ impl<'a> DeltaPlan<'a> {
     ) -> Result<DeltaPlan<'a>, PatchSkipReason> {
         let mut patches: AVec<'a, PatchedSlot> = Vec::with_capacity_in(changed.len(), alloc);
         let mut patch_bytes: AVec<'a, u8> = Vec::new_in(alloc);
-        let nop_le = NOP.to_le_bytes();
 
         for m in changed.iter() {
             let Some(prev_slot) = prev.slot_of(m.symbol) else {
                 return Err(PatchSkipReason::FunctionSetChanged);
             };
-            if prev_slot.shared_slot || !m.record.relro().is_empty() {
+            if prev_slot.shared_slot || !m.record.relro().is_empty() || m.record.words() != 0 {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             }
             let raw_code = m.record.code();
@@ -3982,106 +4393,20 @@ impl<'a> DeltaPlan<'a> {
             let Ok(write_usize) = usize::try_from(write_len) else {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             };
-            let mut relocated: AVec<'_, u8> = Vec::with_capacity_in(write_usize, alloc);
-            relocated.extend_from_slice(raw_code);
-            let pad_bytes = write_len.saturating_sub(new_len);
-            for _ in 0..(pad_bytes / 4) {
-                relocated.extend_from_slice(&nop_le);
-            }
+            let mut relocated: AVec<'_, u8> = Vec::from_elem_in(0u8, write_usize, alloc);
+            let code_digest = relocate_a64_record_in_slot(
+                m.symbol,
+                m.record,
+                prev_slot.at,
+                relocated.as_mut_slice(),
+                |sym| prev.slot_of(sym).map(|slot| slot.at),
+                &resolve_target,
+                |sym| resolve_got(sym).map(|word| (word, false)),
+                &resolve_tls_index,
+            )
+            .map_err(|_| PatchSkipReason::RelocLayoutChanged)?;
 
-            let slice = relocated.as_mut_slice();
-            let at_home = prev_slot.at;
-            for s in 0..m.record.sites() {
-                let site = m.record.site(s);
-                let x = u64::from(site.at);
-                let pc = at_home.saturating_add(x);
-                if site.kind == SiteKind::Relro {
-                    return Err(PatchSkipReason::RelocLayoutChanged);
-                }
-                let Ok(t_idx) = usize::try_from(site.target) else {
-                    return Err(PatchSkipReason::RelocLayoutChanged);
-                };
-                if t_idx >= m.record.targets() {
-                    return Err(PatchSkipReason::RelocLayoutChanged);
-                }
-                let t = m.record.target(t_idx);
-                let Ok(first) = expect(slice, x, ADRP, m.symbol, "adrp") else {
-                    return Err(PatchSkipReason::RelocLayoutChanged);
-                };
-                let Ok(second) = expect(slice, x.saturating_add(4), LDR64, m.symbol, "ldr") else {
-                    return Err(PatchSkipReason::RelocLayoutChanged);
-                };
-                if site.kind == SiteKind::Call
-                    && expect(slice, x.saturating_add(8), BLR, m.symbol, "blr").is_err()
-                {
-                    return Err(PatchSkipReason::RelocLayoutChanged);
-                }
-                match t.space {
-                    Space::Tls => {
-                        if site.kind == SiteKind::Call {
-                            return Err(PatchSkipReason::RelocLayoutChanged);
-                        }
-                        let Some(word) = resolve_tls_index(t.symbol) else {
-                            return Err(PatchSkipReason::RelocLayoutChanged);
-                        };
-                        let Ok(enc_adrp) = adrp(first, pc, word, m.symbol) else {
-                            return Err(PatchSkipReason::RelocLayoutChanged);
-                        };
-                        write32(slice, x, enc_adrp);
-                        write32(slice, x.saturating_add(4), ldr_lo12(second, word));
-                    }
-                    Space::Outside | Space::WeakOutside => {
-                        let Some(word) = resolve_got(t.symbol) else {
-                            return Err(PatchSkipReason::RelocLayoutChanged);
-                        };
-                        let Ok(enc_adrp) = adrp(first, pc, word, m.symbol) else {
-                            return Err(PatchSkipReason::RelocLayoutChanged);
-                        };
-                        write32(slice, x, enc_adrp);
-                        write32(slice, x.saturating_add(4), ldr_lo12(second, word));
-                    }
-                    Space::Func | Space::Static | Space::Vtable => {
-                        let to = match t.space {
-                            Space::Func => prev.slot_of(t.symbol).map(|slot| slot.at),
-                            Space::Static | Space::Vtable => resolve_target(t),
-                            Space::Tls | Space::Outside | Space::WeakOutside => None,
-                        };
-                        let Some(to) = to else {
-                            return Err(PatchSkipReason::RelocLayoutChanged);
-                        };
-                        match site.kind {
-                            SiteKind::Call if t.space != Space::Func => {
-                                return Err(PatchSkipReason::RelocLayoutChanged);
-                            }
-                            SiteKind::Call => {
-                                if let Ok(branch) = bl(pc.saturating_add(8), to, m.symbol) {
-                                    write32(slice, x, NOP);
-                                    write32(slice, x.saturating_add(4), NOP);
-                                    write32(slice, x.saturating_add(8), branch);
-                                } else {
-                                    let Ok(enc_adrp) = adrp(first, pc, to, m.symbol) else {
-                                        return Err(PatchSkipReason::RelocLayoutChanged);
-                                    };
-                                    write32(slice, x, enc_adrp);
-                                    write32(slice, x.saturating_add(4), add_lo12(second, to));
-                                }
-                            }
-                            SiteKind::Load | SiteKind::Relro => {
-                                let Ok(enc_adrp) = adrp(first, pc, to, m.symbol) else {
-                                    return Err(PatchSkipReason::RelocLayoutChanged);
-                                };
-                                write32(slice, x, enc_adrp);
-                                write32(slice, x.saturating_add(4), add_lo12(second, to));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let Some(active_code) = relocated.get(..raw_code.len()) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
-            if new_len == prev_slot.code_len && hash_fn_code(active_code) == prev_slot.code_digest {
+            if new_len == prev_slot.code_len && code_digest == prev_slot.code_digest {
                 continue;
             }
             let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
@@ -4170,7 +4495,7 @@ impl SlotTableView<'_> {
 }
 
 /// Specific relocation refusal returned by [`relocate_delta_slot_bytes`] so
-/// `export_par_macho_delta` can emit exact [`crate::DeltaRefusal`] variants.
+/// `export_records_par_macho_delta` can emit exact [`crate::DeltaRefusal`] variants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DeltaSlotRelocError {
     RelroSite,
@@ -4181,15 +4506,21 @@ pub(crate) enum DeltaSlotRelocError {
     BadInstructionOrSite,
 }
 
-/// Copies `record.code()` into `dst` (which must have length `write_len >= record.code().len()`,
-/// 4-byte aligned), pads `record.code().len()..write_len` with ARM64 `NOP` (`0xD503_201F`), and
-/// applies every ARM64 relocation site against `prev` (`SlotTableView`) in place.
-pub(crate) fn relocate_delta_slot_bytes(
-    prev: SlotTableView<'_>,
+/// Single home for ARM64 `bzcode10` in-slot delta relocation (shared by
+/// [`DeltaPlan::plan_changed_members`] and [`relocate_delta_slot_bytes`], Rule 30): copies
+/// `record.code()` into `dst`, pads trailing bytes with ARM64 `NOP`, applies all ARM64
+/// relocations (`Branch26`, `Page21`, `PageOff12`, `GotPage21`, `GotPageOff12`) and loop poll
+/// NOP-ing in place, and returns the BLAKE3 digest of the active relocated code slice.
+#[allow(clippy::too_many_arguments)]
+fn relocate_a64_record_in_slot(
     symbol: Symbol,
-    record: CodeView<'_>,
+    record: RecordView<'_>,
     at_home: u64,
     dst: &mut [u8],
+    resolve_fn: impl Fn(Symbol) -> Option<u64>,
+    resolve_data: impl Fn(Target) -> Option<u64>,
+    resolve_got: impl Fn(Symbol) -> Option<(u64, bool)>,
+    resolve_tls_index: impl Fn(Symbol) -> Option<u64>,
 ) -> Result<[u8; 32], DeltaSlotRelocError> {
     let raw_code = record.code();
     let Some(code_dst) = dst.get_mut(..raw_code.len()) else {
@@ -4206,106 +4537,217 @@ pub(crate) fn relocate_delta_slot_bytes(
         }
     }
 
-    for s in 0..record.sites() {
-        let site = record.site(s);
-        let x = u64::from(site.at);
-        let pc = at_home.saturating_add(x);
-        if site.kind == SiteKind::Relro {
+    let resolve_in_image = |t: Target| -> Result<u64, DeltaSlotRelocError> {
+        match t.space {
+            Space::Func => resolve_fn(t.symbol).ok_or(DeltaSlotRelocError::FunctionMissing { symbol: t.symbol }),
+            Space::Static | Space::Vtable => resolve_data(t).ok_or(DeltaSlotRelocError::DataMissing { target: t }),
+            Space::Tls | Space::Outside | Space::WeakOutside => Err(DeltaSlotRelocError::BadInstructionOrSite),
+        }
+    };
+
+    let resolve_address = |reloc: Reloc| -> Result<u64, DeltaSlotRelocError> {
+        let base = match reloc.target {
+            OWN_CODE => at_home,
+            OWN_RELRO => return Err(DeltaSlotRelocError::RelroSite),
+            index => {
+                let Some(t) = named(&record, index) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                resolve_in_image(t)?
+            }
+        };
+        Ok(base.wrapping_add_signed(reloc.addend))
+    };
+
+    for k in 0..record.relocs() {
+        let reloc = record.reloc(k);
+        if reloc.kind == RelocKind::Abs64 || reloc.in_relro {
             return Err(DeltaSlotRelocError::RelroSite);
         }
-        let Ok(t_idx) = usize::try_from(site.target) else {
-            return Err(DeltaSlotRelocError::BadInstructionOrSite);
-        };
-        if t_idx >= record.targets() {
-            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        if in_poll(&record, reloc.at) {
+            continue;
         }
-        let t = record.target(t_idx);
-        let Ok(first) = expect(dst, x, ADRP, symbol, "adrp") else {
-            return Err(DeltaSlotRelocError::BadInstructionOrSite);
-        };
-        let Ok(second) = expect(dst, x.saturating_add(4), LDR64, symbol, "ldr") else {
-            return Err(DeltaSlotRelocError::BadInstructionOrSite);
-        };
-        if site.kind == SiteKind::Call
-            && expect(dst, x.saturating_add(8), BLR, symbol, "blr").is_err()
-        {
-            return Err(DeltaSlotRelocError::BadInstructionOrSite);
-        }
-        match t.space {
-            Space::Tls => {
-                if site.kind == SiteKind::Call {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                }
-                let Some(word) = prev.tls_index_word_of(t.symbol) else {
-                    return Err(DeltaSlotRelocError::TlsMissing { symbol: t.symbol });
-                };
-                let Ok(enc_adrp) = adrp(first, pc, word, symbol) else {
+        let x = u64::from(reloc.at);
+        let pc = at_home.saturating_add(x);
+        match reloc.kind {
+            RelocKind::Branch26 => {
+                let Ok(inst) = expect(dst, x, B_OR_BL, symbol, "b or bl") else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
-                write32(dst, x, enc_adrp);
-                write32(dst, x.saturating_add(4), ldr_lo12(second, word));
+                let to = match named(&record, reloc.target) {
+                    None if reloc.target == OWN_RELRO => return Err(DeltaSlotRelocError::RelroSite),
+                    None => resolve_address(reloc)?,
+                    Some(t) => match t.space {
+                        Space::Func => resolve_address(reloc)?,
+                        Space::Outside | Space::WeakOutside => {
+                            // Direct branch to a C import requires a PLT stub in `__text`.
+                            return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
+                        }
+                        Space::Static | Space::Vtable | Space::Tls => return Err(DeltaSlotRelocError::BadInstructionOrSite),
+                    },
+                };
+                let Ok(patched) = branch(inst, pc, to, symbol) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                write32(dst, x, patched);
             }
-            Space::Outside | Space::WeakOutside => {
-                let Some((word, was_weak)) = prev.got_of(t.symbol) else {
-                    return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
-                };
-                // Upgrading a previously weak import to strong alters Mach-O N_WEAK_REF / bind flags.
-                if was_weak && t.space == Space::Outside {
-                    return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
-                }
-                let Ok(enc_adrp) = adrp(first, pc, word, symbol) else {
+            RelocKind::Page21 => {
+                let Ok(inst) = expect(dst, x, ADRP, symbol, "adrp") else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
-                write32(dst, x, enc_adrp);
-                write32(dst, x.saturating_add(4), ldr_lo12(second, word));
+                let to = resolve_address(reloc)?;
+                let Ok(patched) = adrp(inst, pc, to, symbol) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                write32(dst, x, patched);
             }
-            Space::Func | Space::Static | Space::Vtable => {
+            RelocKind::PageOff12 { scale } => {
+                let inst = read32(dst, x);
+                let to = resolve_address(reloc)?;
+                let Ok(patched) = page_offset(inst, scale, to, u64::from(reloc.at), symbol) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                write32(dst, x, patched);
+            }
+            RelocKind::GotPage21 => {
+                let Ok(inst) = expect(dst, x, ADRP, symbol, "adrp") else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                let Some(t) = named(&record, reloc.target) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                let triple = call_triple(&record, k);
                 let to = match t.space {
-                    Space::Func => match prev.slot_of(t.symbol) {
-                        Some(slot) => slot.at,
-                        None => return Err(DeltaSlotRelocError::FunctionMissing { symbol: t.symbol }),
-                    },
-                    Space::Static | Space::Vtable => match prev.data_home(t) {
-                        Some(at) => at,
-                        None => return Err(DeltaSlotRelocError::DataMissing { target: t }),
-                    },
-                    Space::Tls | Space::Outside | Space::WeakOutside => {
-                        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    Space::Outside | Space::WeakOutside => {
+                        let Some((word, was_weak)) = resolve_got(t.symbol) else {
+                            return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
+                        };
+                        if was_weak && t.space == Space::Outside {
+                            return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
+                        }
+                        word
                     }
-                };
-                match site.kind {
-                    SiteKind::Call if t.space != Space::Func => {
-                        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    Space::Tls => {
+                        if triple {
+                            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                        }
+                        let Some(word) = resolve_tls_index(t.symbol) else {
+                            return Err(DeltaSlotRelocError::TlsMissing { symbol: t.symbol });
+                        };
+                        word
                     }
-                    SiteKind::Call => {
-                        if let Ok(branch) = bl(pc.saturating_add(8), to, symbol) {
+                    Space::Func if triple => {
+                        let to = resolve_in_image(t)?;
+                        if bl(pc.saturating_add(8), to, symbol).is_ok() {
                             write32(dst, x, NOP);
-                            write32(dst, x.saturating_add(4), NOP);
-                            write32(dst, x.saturating_add(8), branch);
                         } else {
-                            let Ok(enc_adrp) = adrp(first, pc, to, symbol) else {
+                            let Ok(enc_adrp) = adrp(inst, pc, to, symbol) else {
                                 return Err(DeltaSlotRelocError::BadInstructionOrSite);
                             };
                             write32(dst, x, enc_adrp);
-                            write32(dst, x.saturating_add(4), add_lo12(second, to));
                         }
+                        continue;
                     }
-                    SiteKind::Load | SiteKind::Relro => {
-                        let Ok(enc_adrp) = adrp(first, pc, to, symbol) else {
-                            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    Space::Static | Space::Vtable if triple => {
+                        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    }
+                    Space::Func | Space::Static | Space::Vtable => resolve_in_image(t)?,
+                };
+                let Ok(enc_adrp) = adrp(inst, pc, to, symbol) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                write32(dst, x, enc_adrp);
+            }
+            RelocKind::GotPageOff12 => {
+                let Ok(inst) = expect(dst, x, LDR64, symbol, "ldr") else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                let Some(t) = named(&record, reloc.target) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                let is_call = calls(raw_code, reloc.at);
+                match t.space {
+                    Space::Outside | Space::WeakOutside => {
+                        let Some((word, was_weak)) = resolve_got(t.symbol) else {
+                            return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
                         };
-                        write32(dst, x, enc_adrp);
-                        write32(dst, x.saturating_add(4), add_lo12(second, to));
+                        if was_weak && t.space == Space::Outside {
+                            return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
+                        }
+                        write32(dst, x, ldr_lo12(inst, word));
+                    }
+                    Space::Tls => {
+                        if is_call {
+                            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                        }
+                        let Some(word) = resolve_tls_index(t.symbol) else {
+                            return Err(DeltaSlotRelocError::TlsMissing { symbol: t.symbol });
+                        };
+                        write32(dst, x, ldr_lo12(inst, word));
+                    }
+                    Space::Func | Space::Static | Space::Vtable => {
+                        let to = resolve_in_image(t)?;
+                        match (is_call, t.space) {
+                            (true, Space::Func) => {
+                                if expect(dst, x.saturating_add(4), BLR, symbol, "blr").is_err() {
+                                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                                }
+                                if let Ok(branch_word) = bl(pc.saturating_add(4), to, symbol) {
+                                    write32(dst, x, NOP);
+                                    write32(dst, x.saturating_add(4), branch_word);
+                                } else {
+                                    write32(dst, x, add_lo12(inst, to));
+                                }
+                            }
+                            (true, _) => return Err(DeltaSlotRelocError::BadInstructionOrSite),
+                            (false, _) => write32(dst, x, add_lo12(inst, to)),
+                        }
                     }
                 }
             }
+            RelocKind::Pc32 | RelocKind::GotPc32 | RelocKind::Abs64 => {
+                return Err(DeltaSlotRelocError::BadInstructionOrSite);
+            }
         }
+    }
+
+    for p in 0..record.polls() {
+        let px = u64::from(record.poll(p).at);
+        if expect(dst, px, ADRP_X16_FORM, symbol, "adrp x16").is_err()
+            || expect(dst, px.saturating_add(4), LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16]").is_err()
+        {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        }
+        write32(dst, px, NOP);
+        write32(dst, px.saturating_add(4), NOP);
     }
 
     let Some(active_code) = dst.get(..raw_code.len()) else {
         return Err(DeltaSlotRelocError::BadInstructionOrSite);
     };
     Ok(hash_fn_code(active_code))
+}
+
+/// Copies `record.code()` into `dst` (which must have length `write_len >= record.code().len()`,
+/// 4-byte aligned), pads `record.code().len()..write_len` with ARM64 `NOP` (`0xD503_201F`), and
+/// applies every ARM64 `bzcode10` relocation and poll NOP-ing against `prev` (`SlotTableView`).
+pub(crate) fn relocate_delta_slot_bytes(
+    prev: SlotTableView<'_>,
+    symbol: Symbol,
+    record: RecordView<'_>,
+    at_home: u64,
+    dst: &mut [u8],
+) -> Result<[u8; 32], DeltaSlotRelocError> {
+    relocate_a64_record_in_slot(
+        symbol,
+        record,
+        at_home,
+        dst,
+        |sym| prev.slot_of(sym).map(|slot| slot.at),
+        |target| prev.data_home(target),
+        |sym| prev.got_of(sym),
+        |sym| prev.tls_index_word_of(sym),
+    )
 }
 
 impl PatchedSlot {
@@ -4328,8 +4770,8 @@ mod bolt_tests {
     use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
 
     use super::{APPLE_PAGE_BYTES, Member, lay_out};
+    use crate::export::v1_to_v2;
     use crate::input::{Profile, Tier};
-    use crate::optimized::{Member02, lay_out_records, v1_to_v2};
     use crate::{elf, macho};
 
     use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, NOP, RET, Reg, STP_FP_LR};
@@ -4417,8 +4859,10 @@ mod bolt_tests {
                 r.words.push(Word { at: u32::try_from(k * 8).unwrap(), target, addend: 0 });
             }
         }
+        let mut v1 = Vec::new_in(alloc);
+        r.seal().unwrap().encode(&mut v1);
         let mut out = Vec::new_in(alloc);
-        r.seal().unwrap().encode(&mut out);
+        v1_to_v2(CodeView::read(&v1).unwrap(), &TestDeclares, &mut out, alloc).unwrap();
         out
     }
 
@@ -4484,7 +4928,7 @@ mod bolt_tests {
         for &i in perm {
             out.push(Member {
                 symbol: sym(graph.names[i]),
-                record: CodeView::read(&graph.records[i]).unwrap(),
+                record: read_v2(&graph.records[i]).unwrap(),
                 tier: Some(Tier::Fast),
             });
         }
@@ -4524,16 +4968,14 @@ mod bolt_tests {
                         }
                     }
                 }
-                for s in (0..r.sites()).rev() {
-                    let site = r.site(s);
-                    if site.target != super::NO_TARGET {
-                        let t = r.target(usize::try_from(site.target).unwrap());
-                        if t.space == Space::Func
-                            && let Some(j) = find(t.symbol)
-                            && !visited[j]
-                        {
-                            stack.push(j);
-                        }
+                for k in (0..r.relocs()).rev() {
+                    let reloc = r.reloc(k);
+                    if let Some(t) = super::named(&r, reloc.target)
+                        && t.space == Space::Func
+                        && let Some(j) = find(t.symbol)
+                        && !visited[j]
+                    {
+                        stack.push(j);
                     }
                 }
             }
@@ -4660,39 +5102,44 @@ mod bolt_tests {
     }
 
     #[test]
-    fn bolt_layout_and_optimized_agree_byte_for_byte() {
+    fn bolt_layout_is_byte_identical_across_serial_and_parallel_runners() {
         let alloc = blaze_own::testing::heap().alloc();
         let graph = synth_20_graph(alloc);
         let perm: [usize; 20] = core::array::from_fn(|i| i);
-        let v1_members = members_of(&graph, &perm, alloc);
-
-        let mut v2_bytes: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(v1_members.len(), alloc);
-        for m in v1_members.iter() {
-            let mut buf = Vec::new_in(alloc);
-            v1_to_v2(m.record, &TestDeclares, &mut buf, alloc).unwrap();
-            v2_bytes.push(buf);
-        }
-        let mut v2_members: AVec<'_, Member02<'_>> = Vec::with_capacity_in(v1_members.len(), alloc);
-        for (k, m) in v1_members.iter().enumerate() {
-            v2_members.push(Member02 { symbol: m.symbol, record: read_v2(&v2_bytes[k]).unwrap(), tier: m.tier });
-        }
+        let members = members_of(&graph, &perm, alloc);
 
         let hot = [sym("hot_loop"), sym("hot_a"), sym("hot_b"), sym("hot_c"), sym("hot_d"), sym("hot_e")];
         let profile = Profile { digest: [0xAB; 32], hot: &hot };
 
         for plan in [macho::plan(), elf::plan()] {
             for prof in [None, Some(profile)] {
-                let laid_v1 = lay_out(&v1_members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();
-                let laid_v2 = lay_out_records(&v2_members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();
-                assert_eq!(laid_v1.placed.as_slice(), laid_v2.placed.as_slice());
-                assert_eq!(laid_v1.text.as_slice(), laid_v2.text.as_slice());
-                assert_eq!(laid_v1.konst.as_slice(), laid_v2.konst.as_slice());
-                assert_eq!(laid_v1.data.as_slice(), laid_v2.data.as_slice());
-                assert_eq!(laid_v1.fixups.as_slice(), laid_v2.fixups.as_slice());
-                assert_eq!(laid_v1.entry, laid_v2.entry);
-                assert_eq!(laid_v1.const_at, laid_v2.const_at);
-                assert_eq!(laid_v1.data_at, laid_v2.data_at);
-                assert_eq!(laid_v1.end, laid_v2.end);
+                let laid_seq = lay_out(&members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();
+                let mut times = crate::par::ExportLinkTimes::default();
+                let runner = crate::tests::ThreadExportRunner::new_forced(4);
+                let laid_par = super::lay_out_with_tls_par(
+                    &members,
+                    &[],
+                    sym("entry"),
+                    prof,
+                    plan,
+                    0,
+                    None,
+                    super::InitPlan::default(),
+                    false,
+                    alloc,
+                    &runner,
+                    &mut times,
+                )
+                .unwrap();
+                assert_eq!(laid_seq.placed.as_slice(), laid_par.placed.as_slice());
+                assert_eq!(laid_seq.text.as_slice(), laid_par.text.as_slice());
+                assert_eq!(laid_seq.konst.as_slice(), laid_par.konst.as_slice());
+                assert_eq!(laid_seq.data.as_slice(), laid_par.data.as_slice());
+                assert_eq!(laid_seq.fixups.as_slice(), laid_par.fixups.as_slice());
+                assert_eq!(laid_seq.entry, laid_par.entry);
+                assert_eq!(laid_seq.const_at, laid_par.const_at);
+                assert_eq!(laid_seq.data_at, laid_par.data_at);
+                assert_eq!(laid_seq.end, laid_par.end);
             }
         }
     }

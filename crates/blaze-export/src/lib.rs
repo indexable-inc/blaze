@@ -39,7 +39,6 @@ pub mod macho;
 pub mod native_dylib;
 pub mod native_so;
 pub mod native_merge;
-pub mod optimized;
 pub mod par;
 pub mod pe;
 mod plant;
@@ -50,17 +49,24 @@ pub use error::ExportError;
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, Panics, export, export_dylib, export_dylib_par,
     export_dylib_par_with_sections, export_dylib_with_sections, export_macho_delta, export_par,
-    export_par_macho_delta, export_par_with_sections, export_par_with_slots,
+    export_par_macho_delta, export_par_with_sections, export_par_with_slots, export_records,
+    export_records_dylib, export_records_dylib_par, export_records_dylib_par_with_sections,
+    export_records_dylib_with_sections, export_records_macho_delta, export_records_par,
+    export_records_par_macho_delta, export_records_par_with_sections,
+    export_records_par_with_slots, export_records_with_sections, export_records_with_slots,
     export_with_sections, export_with_slots, program_delta_inputs_digest, raw_record_digest,
-    read_macho_uuid, read_producer, summarize_macho_delta,
+    read_macho_uuid, read_producer, records_delta_inputs_digest, summarize_macho_delta,
+    summarize_records_macho_delta, v1_to_v2,
 };
 pub use layout::{
     DeltaPlan, GotSlot, PatchOutcome, PatchSkipReason, PatchedSlot, PlacedSection,
     SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, parse_link_section,
 };
 pub use par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
-pub use input::{CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic, Platform, Profile, ProgramIn, SectionStatic, Tier, TlsRuntime};
-pub use optimized::{Function02, ProgramIn02, export_optimized, v1_to_v2};
+pub use input::{
+    CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic,
+    Platform, Profile, ProgramIn, RecordFunction, RecordsProgramIn, SectionStatic, Tier, TlsRuntime,
+};
 
 #[cfg(test)]
 mod tests;

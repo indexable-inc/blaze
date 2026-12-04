@@ -30,7 +30,7 @@ blaze-sha256.workspace = true
 # LEB128 of `.eh_frame`, Mach-O's dyld opcodes and export trie, and wasm: the one home.
 blaze-leb128.workspace = true
 # The `bzcode02` code record (`RecordView`, `read`, `from_v1`) and its placer's two shared rules
-# (`page_offset`, `calls`): export at the optimized tier (optimized.rs).
+# (`page_offset`, `calls`): unified bzcode10 export pipeline.
 blaze-tier.workspace = true
 # The native image (`Image`, its regions and fixups) and the library table: the native library
 # record's dylib (native_dylib.rs, NATIVE.md W4).

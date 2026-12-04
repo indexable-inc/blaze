@@ -85,12 +85,41 @@ fn exported(program: &ProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
     out
 }
 
+struct TestDeclares;
+impl blaze_tier::record::Declares for TestDeclares {
+    fn declared(&self, t: Target) -> Option<blaze_tier::record::Declare<'_>> {
+        use blaze_tier::record::{Declare, DeclaredKind};
+        match t.space {
+            Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+            Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+            Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+            Space::Outside | Space::WeakOutside => None,
+        }
+    }
+}
+
+fn to_v2(v1: &[u8]) -> AVec<'static, u8> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let view = CodeView::read(v1).unwrap();
+    let mut out = Vec::new_in(alloc);
+    crate::v1_to_v2(view, &TestDeclares, &mut out, alloc).unwrap();
+    out
+}
+
+fn read_v2(bytes: &[u8]) -> blaze_tier::record::RecordView<'_> {
+    blaze_tier::record::read(bytes).unwrap()
+}
+
 /// Prints `layout: main calls second by bl, exit through the GOT word at 0x4000, entry = main`.
 #[test]
 fn calls_in_reach_are_direct() {
     let (main, second) = tiny();
-    let fs = functions(&main, &second);
-    let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    let (main_v2, second_v2) = (to_v2(&main), to_v2(&second));
+    let members = [
+        Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(&second_v2), tier: Some(Tier::Fast) },
+    ];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
     let (m, s) = (home("main"), home("second"));
@@ -206,10 +235,11 @@ fn equal_records_are_placed_once() {
         &[(8, SiteKind::Call, func("f")), (20, SiteKind::Call, func("g"))],
         &[],
     );
+    let (main_v2, a_v2) = (to_v2(&main), to_v2(&a));
     let members = [
-        Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) },
-        Member { symbol: sym("f"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
-        Member { symbol: sym("g"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
+        Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) },
+        Member { symbol: sym("f"), record: read_v2(&a_v2), tier: Some(Tier::Fast) },
+        Member { symbol: sym("g"), record: read_v2(&a_v2), tier: Some(Tier::Fast) },
     ];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| *laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap();
@@ -223,7 +253,11 @@ fn equal_records_are_placed_once() {
 fn the_profile_orders_and_is_in_the_identity() {
     let (main, second) = tiny();
     let fs = functions(&main, &second);
-    let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    let (main_v2, second_v2) = (to_v2(&main), to_v2(&second));
+    let members = [
+        Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(&second_v2), tier: Some(Tier::Fast) },
+    ];
     let hot = [sym("second")];
     let profile = Profile { digest: [7; 32], hot: &hot };
     let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
@@ -250,7 +284,8 @@ fn statics_and_vtables_are_placed_and_fixed() {
         Data { target: st, bytes: &answer, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
-    let members = [Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) }];
+    let main_v2 = to_v2(&main);
+    let members = [Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) }];
     let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let m = laid.entry;
     let x = |pc: u64| read32(&laid.text, pc - laid.text_at);
@@ -327,9 +362,10 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
     let tls_rt = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
 
     // Check layout internals on macOS plan directly.
+    let (main_v2, ender_v2) = (to_v2(&main_bytes), to_v2(&ender_bytes));
     let members = [
-        Member { symbol: sym("main"), record: CodeView::read(&main_bytes).unwrap(), tier: Some(Tier::Fast) },
-        Member { symbol: ender_sym, record: CodeView::read(&ender_bytes).unwrap(), tier: Some(Tier::Fast) },
+        Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) },
+        Member { symbol: ender_sym, record: read_v2(&ender_v2), tier: Some(Tier::Fast) },
     ];
     let laid = lay_out_with_tls(
         &members,
@@ -526,7 +562,8 @@ fn macho_const_segment_lands_at_const_at_when_eh_leaves_page_gap() {
     let magic = 0xCAFE_BABE_1234_5678u64.to_le_bytes();
     let ro = Target { space: Space::Static, symbol: sym("RO_MAGIC") };
     let main = rec(&[ADRP_X0, LDR_X0, MOV_W0_42, RET], &[(0, SiteKind::Load, ro)], &[]);
-    let members = [Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) }];
+    let main_v2 = to_v2(&main);
+    let members = [Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) }];
     let data = [Data { target: ro, bytes: &magic, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly }];
     let tail = 0x8000u64;
     let laid = lay_out(&members, &data, sym("main"), None, macho::plan_for(None), tail, alloc).unwrap();
@@ -1126,7 +1163,11 @@ fn macho_emits_local_n_sect_function_symbols() {
     let facts = check::macho(&file).unwrap();
     assert_eq!((facts.binds, facts.rebases), (1, 0));
 
-    let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    let (main_v2, second_v2) = (to_v2(&main), to_v2(&second));
+    let members = [
+        Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(&second_v2), tier: Some(Tier::Fast) },
+    ];
     let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let main_placed = laid.placed.iter().find(|p| p.symbol == main_sym).unwrap();
     let second_placed = laid.placed.iter().find(|p| p.symbol == second_sym).unwrap();
@@ -1234,16 +1275,18 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
     let fn_b = make_load_rec(&["strong_only", "shared"], &[]);
     let Ok(view_a) = CodeView::read(&fn_a) else { panic!("view_a must decode") };
     let Ok(view_b) = CodeView::read(&fn_b) else { panic!("view_b must decode") };
+    let (v2_a, v2_b) = (to_v2(&fn_a), to_v2(&fn_b));
+    let (rv_a, rv_b) = (read_v2(&v2_a), read_v2(&v2_b));
 
-    // Verify strong-overrides-weak in BOTH function orders for `lay_out`.
+    // Verify strong-overrides-weak in BOTH function orders for unified `lay_out`.
     for pair in [
         [
-            Member { symbol: sym("main"), record: view_a, tier: Some(Tier::Fast) },
-            Member { symbol: sym("helper"), record: view_b, tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: rv_a, tier: Some(Tier::Fast) },
+            Member { symbol: sym("helper"), record: rv_b, tier: Some(Tier::Fast) },
         ],
         [
-            Member { symbol: sym("helper"), record: view_b, tier: Some(Tier::Fast) },
-            Member { symbol: sym("main"), record: view_a, tier: Some(Tier::Fast) },
+            Member { symbol: sym("helper"), record: rv_b, tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: rv_a, tier: Some(Tier::Fast) },
         ],
     ] {
         let Ok(laid) = lay_out(&pair, &[], sym("main"), None, elf::plan(), 0, alloc) else {
@@ -1266,7 +1309,8 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
     let data_sym_strong = sym("data_override");
     let data_sym_weak = sym("data_weak_only");
     let fn_c = make_load_rec(&[], &["data_override"]);
-    let Ok(view_c) = CodeView::read(&fn_c) else { panic!("view_c must decode") };
+    let v2_c = to_v2(&fn_c);
+    let rv_c = read_v2(&v2_c);
     let words_strong = [DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: data_sym_strong }), addend: 0 }];
     let outside_strong = [(data_sym_strong, "data_override")];
     let words_weak = [DataWord { at: 0, target: Some(Target { space: Space::WeakOutside, symbol: data_sym_weak }), addend: 0 }];
@@ -1275,47 +1319,13 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
         Data { target: Target { space: Space::Static, symbol: sym("S_STRONG") }, bytes: &zero_word, align: 8, words: &words_strong, outside: &outside_strong, place: DataPlace::ReadOnly },
         Data { target: Target { space: Space::Static, symbol: sym("S_WEAK") }, bytes: &zero_word, align: 8, words: &words_weak, outside: &outside_weak, place: DataPlace::ReadOnly },
     ];
-    let members_c = [Member { symbol: sym("main"), record: view_c, tier: Some(Tier::Fast) }];
+    let members_c = [Member { symbol: sym("main"), record: rv_c, tier: Some(Tier::Fast) }];
     let Ok(laid_data) = lay_out(&members_c, &datums, sym("main"), None, elf::plan(), 0, alloc) else {
         panic!("lay_out with data must succeed");
     };
     let find_weak = |name: &str| laid_data.imports.iter().find(|i| i.name == name).map(|i| i.weak);
     assert_eq!(find_weak("data_override"), Some(false), "strong data ref overrides weak code ref");
     assert_eq!(find_weak("data_weak_only"), Some(true), "weak-only data ref stays weak");
-
-    // Verify `optimized::lay_out_records` (bzcode10) also enforces strong-overrides-weak!
-    {
-        use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
-        struct EmptyDeclares;
-        impl Declares for EmptyDeclares {
-            fn declared(&self, t: Target) -> Option<Declare<'_>> {
-                match t.space {
-                    Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
-                    Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
-                    Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
-                    Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
-                    Space::Outside | Space::WeakOutside => None,
-                }
-            }
-        }
-        let mut v2_a = Vec::new_in(alloc);
-        let mut v2_b = Vec::new_in(alloc);
-        assert!(crate::optimized::v1_to_v2(view_a, &EmptyDeclares, &mut v2_a, alloc).is_ok());
-        assert!(crate::optimized::v1_to_v2(view_b, &EmptyDeclares, &mut v2_b, alloc).is_ok());
-        let Ok(rv_a) = read_v2(&v2_a) else { panic!("v2_a must decode") };
-        let Ok(rv_b) = read_v2(&v2_b) else { panic!("v2_b must decode") };
-        let m02 = [
-            crate::optimized::Member02 { symbol: sym("main"), record: rv_a, tier: Some(Tier::Fast) },
-            crate::optimized::Member02 { symbol: sym("helper"), record: rv_b, tier: Some(Tier::Fast) },
-        ];
-        let Ok(laid02) = crate::optimized::lay_out_records(&m02, &[], sym("main"), None, elf::plan(), 0, alloc) else {
-            panic!("lay_out_records must succeed");
-        };
-        let is_weak02 = |name: &str| laid02.imports.iter().find(|i| i.name == name).map(|i| i.weak);
-        assert_eq!(is_weak02("weak_only"), Some(true));
-        assert_eq!(is_weak02("strong_only"), Some(false));
-        assert_eq!(is_weak02("shared"), Some(false));
-    }
 
     // Export ELF and inspect `.dynsym` `st_info` for each symbol!
     let fs = [
@@ -1500,9 +1510,9 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
         out
     };
 
-    let only_weak_used = make_rec(false);
+    let only_weak_used = to_v2(&make_rec(false));
     let laid_weak = lay_out(
-        &[Member { symbol: sym("main"), record: CodeView::read(&only_weak_used).unwrap(), tier: Some(Tier::Fast) }],
+        &[Member { symbol: sym("main"), record: read_v2(&only_weak_used), tier: Some(Tier::Fast) }],
         &[],
         sym("main"),
         None,
@@ -1519,9 +1529,9 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
     );
 
     // Control: once a site actually references the strong target, strong overrides weak.
-    let both_used = make_rec(true);
+    let both_used = to_v2(&make_rec(true));
     let laid_strong = lay_out(
-        &[Member { symbol: sym("main"), record: CodeView::read(&both_used).unwrap(), tier: Some(Tier::Fast) }],
+        &[Member { symbol: sym("main"), record: read_v2(&both_used), tier: Some(Tier::Fast) }],
         &[],
         sym("main"),
         None,
@@ -1539,9 +1549,10 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
 fn macho_refuses_out_of_range_chained_import_index() {
     let alloc = blaze_own::testing::heap().alloc();
     let (main, second) = tiny();
+    let (main_v2, second_v2) = (to_v2(&main), to_v2(&second));
     let members = [
-        Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) },
-        Member { symbol: sym("second"), record: CodeView::read(&second).unwrap(), tier: Some(Tier::Fast) },
+        Member { symbol: sym("main"), record: read_v2(&main_v2), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(&second_v2), tier: Some(Tier::Fast) },
     ];
     let mut laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0x1000, alloc).unwrap();
     let eh = crate::eh_out::eh_sections(&laid, &members, None, Platform::MacosArm64, alloc).unwrap();
@@ -3193,8 +3204,9 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
         &[(8, "atexit"), (20, "__dso_handle")],
     );
     let main_view = CodeView::read(&main_rec).expect("main view");
+    let main_v2 = to_v2(&main_rec);
     let fs = [Function { symbol: sym("main"), record: main_view, tier: Tier::Fast }];
-    let members = [Member { symbol: fs[0].symbol, record: fs[0].record, tier: Some(fs[0].tier) }];
+    let members = [Member { symbol: fs[0].symbol, record: read_v2(&main_v2), tier: Some(fs[0].tier) }];
     let prog = ProgramIn {
         name: "elf-nonshared-merge",
         functions: &fs,

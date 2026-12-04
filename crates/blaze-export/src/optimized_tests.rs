@@ -10,10 +10,17 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode, read, seal};
 
 use crate::check;
-use crate::export::export;
-use crate::input::{Data, DataPlace, DataWord, Entry, Function, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
+use crate::export::{
+    DeltaResult, export, export_records, export_records_par, export_records_par_macho_delta,
+    export_records_par_with_slots, v1_to_v2,
+};
+use crate::input::{
+    Data, DataPlace, DataWord, Entry, Function, Panic, Platform, Profile, ProgramIn,
+    RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
+};
+use crate::layout::{Member, lay_out};
 use crate::macho;
-use crate::optimized::{Function02, Member02, ProgramIn02, export_optimized, lay_out_records, v1_to_v2};
+use crate::tests::ThreadExportRunner;
 
 const STP: u32 = 0xA9BF_7BFD;
 const MOV_FP: u32 = 0x9100_03FD;
@@ -99,8 +106,35 @@ fn code_of(e: &mut Emitted<'_>, code: &[u32]) {
     }
 }
 
-/// Exports `v1` records both ways: today's `export`, and `export_optimized` over the same records
-/// converted. Returns (today's bytes, the optimized path's bytes).
+fn records_prog<'r>(
+    name: &'r str,
+    functions: &'r [RecordFunction<'r>],
+    data: &'r [Data<'r>],
+    entry: Entry,
+    panic: Panic,
+    tls: Option<TlsRuntime>,
+    profile: Option<Profile<'r>>,
+) -> RecordsProgramIn<'r> {
+    RecordsProgramIn {
+        name,
+        functions,
+        data,
+        entry,
+        panic,
+        personality: None,
+        tls,
+        profile,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    }
+}
+
+/// Exports `v1` records both ways: the legacy `ProgramIn` adapter `export`, and direct
+/// `export_records` over the same records converted to `bzcode10`.
 fn both(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec<'static, u8>, AVec<'static, u8>) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut v1s: AVec<'_, Function<'_>> = Vec::new_in(alloc);
@@ -114,13 +148,13 @@ fn both(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec
     for &(_, bytes) in named {
         converted.push(v2(bytes));
     }
-    let mut v2s: AVec<'_, Function02<'_>> = Vec::new_in(alloc);
+    let mut v2s: AVec<'_, RecordFunction<'_>> = Vec::new_in(alloc);
     for (k, &(name, _)) in named.iter().enumerate() {
-        v2s.push(Function02 { symbol: sym(name), record: read(&converted[k]).unwrap(), tier: Tier::Fast });
+        v2s.push(RecordFunction { symbol: sym(name), record: read(&converted[k]).unwrap(), tier: Tier::Fast });
     }
-    let program = ProgramIn02 { name: "tiny", functions: &v2s, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile: None };
+    let program = records_prog("tiny", &v2s, data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut optimized = Vec::new_in(alloc);
-    export_optimized(&program, platform, &mut optimized, alloc).unwrap();
+    export_records(&program, platform, &mut optimized, alloc).unwrap();
     (today, optimized)
 }
 
@@ -187,10 +221,10 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     code_of(&mut s, &[MOV_W0_42, RET]);
     let second = sealed(s);
     let members = [
-        Member02 { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("second"), record: read(&second).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("second"), record: read(&second).unwrap(), tier: Some(Tier::Optimized) },
     ];
-    let laid = lay_out_records(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
     let (mh, sh) = (home("main"), home("second"));
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
@@ -203,15 +237,22 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     assert_eq!(laid.imports[0].name, "exit");
 
     let fs = [
-        Function02 { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("second"), record: read(&second).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("second"), record: read(&second).unwrap(), tier: Tier::Optimized },
     ];
-    let program = ProgramIn02 { name: "tiny", functions: &fs, data: &[], entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile: None };
+    let program = records_prog("tiny", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut file = Vec::new_in(alloc);
-    let summary = export_optimized(&program, Platform::MacosArm64, &mut file, alloc).unwrap();
+    let summary = export_records(&program, Platform::MacosArm64, &mut file, alloc).unwrap();
     assert_eq!((summary.optimized, summary.fast), (2, 0));
     let facts = check::macho(&file).unwrap();
     assert_eq!(facts.binds, 1);
+
+    // Parallel export matches sequential export byte-for-byte.
+    let mut file_par = Vec::new_in(alloc);
+    let runner = ThreadExportRunner::new_forced(4);
+    export_records_par(&program, Platform::MacosArm64, &mut file_par, alloc, &runner).unwrap();
+    assert_eq!(file.as_slice(), file_par.as_slice());
+
     println!(
         "optimized: main calls second by bl, exit by bl to its stub at {stub:#x}, which reads the GOT word at {:#x}; {} bind",
         laid.got_at, facts.binds
@@ -235,8 +276,8 @@ fn polls_are_removed_and_their_page_is_not_bound() {
     m.text.extend_from_slice(b"blaze_poll_page");
     m.names.push((sym("blaze_poll_page"), 0, 15));
     let main = sealed(m);
-    let members = [Member02 { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) }];
-    let laid = lay_out_records(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    let members = [Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) }];
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
     assert_eq!((at(laid.entry + 4), at(laid.entry + 8)), (NOP, NOP));
     assert_eq!(laid.imports.len(), 0);
@@ -284,8 +325,8 @@ fn optimized_equals_export_with_rust_tls() {
         Function { symbol: ender_sym, record: CodeView::read(&ender_v1).unwrap(), tier: Tier::Fast },
     ];
     let v2_funcs = [
-        Function02 { symbol: sym("main"), record: read(&main_v2).unwrap(), tier: Tier::Fast },
-        Function02 { symbol: ender_sym, record: read(&ender_v2).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read(&main_v2).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read(&ender_v2).unwrap(), tier: Tier::Fast },
     ];
     let prog_v1 = ProgramIn {
         name: "tls-opt",
@@ -303,22 +344,13 @@ fn optimized_equals_export_with_rust_tls() {
         symbol_names: &[],
         producer: None,
     };
-    let prog_v2 = ProgramIn02 {
-        name: "tls-opt",
-        functions: &v2_funcs,
-        data: &data,
-        entry: Entry::CMain { main: sym("main") },
-        panic: Panic::Unwind,
-        personality: None,
-        tls,
-        profile: None,
-    };
+    let prog_v2 = records_prog("tls-opt", &v2_funcs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, tls, None);
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
         let mut a = Vec::new_in(alloc);
         let mut b = Vec::new_in(alloc);
         export(&prog_v1, platform, &mut a, alloc).unwrap();
-        export_optimized(&prog_v2, platform, &mut b, alloc).unwrap();
-        assert_eq!(&a[..], &b[..], "export and export_optimized must match byte-for-byte with Rust TLS on {platform:?}");
+        export_records(&prog_v2, platform, &mut b, alloc).unwrap();
+        assert_eq!(&a[..], &b[..], "export and export_records must match byte-for-byte with Rust TLS on {platform:?}");
         match platform {
             Platform::MacosArm64 => {
                 let facts = check::macho(&b).unwrap();
@@ -374,15 +406,15 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let cold_err = sealed(cold_e);
 
     let members = [
-        Member02 { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let hot = [sym("hot_a"), sym("hot_b"), sym("hot_c")];
     let profile = Profile { digest: [0x5A; 32], hot: &hot };
-    let laid = lay_out_records(&members, &[], sym("main"), Some(profile), macho::plan(), 0, alloc).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), Some(profile), macho::plan(), 0, alloc).unwrap();
     let syms: Vec<Symbol, _> = {
         let mut v = Vec::new_in(alloc);
         for p in laid.placed.iter() {
@@ -407,28 +439,43 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
 
     // Export both Mach-O and ELF images with this PGO profile and check both!
     let fs = [
-        Function02 { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Tier::Optimized },
     ];
-    let program = ProgramIn02 {
-        name: "pgo_c3",
-        functions: &fs,
-        data: &[],
-        entry: Entry::CMain { main: sym("main") },
-        panic: Panic::Abort,
-        personality: None,
-        tls: None,
-        profile: Some(profile),
-    };
+    let program = records_prog("pgo_c3", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, Some(profile));
     let mut macho_out = Vec::new_in(alloc);
-    export_optimized(&program, Platform::MacosArm64, &mut macho_out, alloc).unwrap();
+    export_records(&program, Platform::MacosArm64, &mut macho_out, alloc).unwrap();
     check::macho(&macho_out).unwrap();
     let mut elf_out = Vec::new_in(alloc);
-    export_optimized(&program, Platform::LinuxArm64, &mut elf_out, alloc).unwrap();
+    export_records(&program, Platform::LinuxArm64, &mut elf_out, alloc).unwrap();
     check::elf(&elf_out).unwrap();
+
+    // Verify `export_records_par_with_slots` + `export_records_par_macho_delta` works natively on `Branch26` records!
+    let mut base_out = Vec::new_in(alloc);
+    let runner = ThreadExportRunner::new_forced(2);
+    let (_, _, slots) = export_records_par_with_slots(&program, Platform::MacosArm64, &mut base_out, alloc, &runner).unwrap();
+    let slots = slots.expect("macOS slot table");
+    assert_eq!(base_out.as_slice(), macho_out.as_slice());
+    let mut hot_c_new = Emitted::new_in(alloc);
+    code_of(&mut hot_c_new, &[MOV_W0_42, RET]);
+    let hot_c_new_bytes = sealed(hot_c_new);
+    let delta = export_records_par_macho_delta(
+        base_out.as_slice(),
+        &slots,
+        &[(sym("hot_c"), read(&hot_c_new_bytes).unwrap())],
+        alloc,
+        &runner,
+    )
+    .unwrap();
+    match delta {
+        DeltaResult::Patched { bytes, .. } => {
+            check::macho(&bytes).expect("delta-patched bzcode10 Mach-O must validate");
+        }
+        DeltaResult::RequiresFullLink(why) => panic!("expected bzcode10 delta patch to succeed, got {why}"),
+    }
 }
 
 /// System V AMD64 (`Platform::LinuxX86_64`) ELF64 export via `export_optimized`:
@@ -496,11 +543,11 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ];
 
     let members = [
-        Member02 { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Some(Tier::Optimized) },
-        Member02 { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Some(Tier::Optimized) },
     ];
-    let laid = lay_out_records(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc).unwrap();
+    let laid = lay_out(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
     let (mh, hh, th) = (home("main"), home("helper"), home("tail_fn"));
     let ans_at = laid.data_home(st).unwrap();
@@ -530,31 +577,23 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     let exit_idx = laid.imports.iter().position(|it| it.name == "exit").unwrap();
     assert_eq!(exit_got, laid.got_at + 8 * u64::try_from(exit_idx).unwrap());
 
-    // Full ELF64 export: determinism across repeat + reversed input order.
+    // Full ELF64 export: determinism across repeat + reversed input order + parallel runner.
     let fs = [
-        Function02 { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Tier::Optimized },
     ];
     let fs_rev = [fs[2], fs[1], fs[0]];
-    let prog = ProgramIn02 {
-        name: "tiny_x64",
-        functions: &fs,
-        data: &data,
-        entry: Entry::CMain { main: sym("main") },
-        panic: Panic::Unwind,
-        personality: None,
-        tls: None,
-        profile: None,
-    };
-    let prog_rev = ProgramIn02 { functions: &fs_rev, ..prog };
+    let prog = records_prog("tiny_x64", &fs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
+    let prog_rev = RecordsProgramIn { functions: &fs_rev, ..prog };
     let mut out1 = Vec::new_in(alloc);
     let mut out2 = Vec::new_in(alloc);
     let mut out3 = Vec::new_in(alloc);
-    let summary = export_optimized(&prog, Platform::LinuxX86_64, &mut out1, alloc).unwrap();
-    export_optimized(&prog, Platform::LinuxX86_64, &mut out2, alloc).unwrap();
-    export_optimized(&prog_rev, Platform::LinuxX86_64, &mut out3, alloc).unwrap();
-    assert_eq!(out1.as_slice(), out2.as_slice(), "x86-64 ELF export must be deterministic");
+    let summary = export_records(&prog, Platform::LinuxX86_64, &mut out1, alloc).unwrap();
+    let runner = ThreadExportRunner::new_forced(4);
+    export_records_par(&prog, Platform::LinuxX86_64, &mut out2, alloc, &runner).unwrap();
+    export_records(&prog_rev, Platform::LinuxX86_64, &mut out3, alloc).unwrap();
+    assert_eq!(out1.as_slice(), out2.as_slice(), "x86-64 ELF export must be deterministic across parallel workers");
     assert_eq!(out1.as_slice(), out3.as_slice(), "x86-64 ELF export must be order-independent");
     assert_eq!(summary.platform, Platform::LinuxX86_64);
 
@@ -571,9 +610,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ender.code.extend_from_slice(&[0xC3]);
     let ender_rec = sealed(ender);
     let tls_fs = [
-        Function02 { symbol: sym("main"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("lang_start"), record: read(&ls_rec).unwrap(), tier: Tier::Optimized },
-        Function02 { symbol: sym("tls_ender"), record: read(&ender_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("lang_start"), record: read(&ls_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tls_ender"), record: read(&ender_rec).unwrap(), tier: Tier::Optimized },
     ];
     let tls_data = [Data {
         target: Target { space: Space::Tls, symbol: sym("MY_TLS") },
@@ -589,23 +628,14 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
         Entry::LangStart { lang_start: sym("lang_start"), main: sym("main") },
     ] {
         let mut out = Vec::new_in(alloc);
-        let p = ProgramIn02 {
-            name: "tls_x64",
-            functions: &tls_fs,
-            data: &tls_data,
-            entry,
-            panic: Panic::Abort,
-            personality: None,
-            tls: tls_rt,
-            profile: None,
-        };
-        export_optimized(&p, Platform::LinuxX86_64, &mut out, alloc).unwrap();
+        let p = records_prog("tls_x64", &tls_fs, &tls_data, entry, Panic::Abort, tls_rt, None);
+        export_records(&p, Platform::LinuxX86_64, &mut out, alloc).unwrap();
         let f = check::elf_x86_64(&out).expect("valid x86-64 ELF with TLS");
         assert_eq!(f.tls, Some((0, 8, 16)), "x86-64 PT_TLS must reserve 8-byte ROOT aligned to 16");
     }
 }
 
-/// Planted-bug controls (Rule 53) proving `check::elf_x86_64` and `export_optimized` catch:
+/// Planted-bug controls (Rule 53) proving `check::elf_x86_64` and `export_records` catch:
 /// 1. `Plant::WrongElfMachine` (`EM_AARCH64` stamped into an x86-64 ELF)
 /// 2. `Plant::WrongElfRelocArch` (AArch64 relocations inside an `EM_X86_64` `.rela.dyn`)
 /// 3. Corrupted `PT_INTERP` dynamic linker path
@@ -620,27 +650,18 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     let mut m = Emitted::new_in(alloc);
     m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
     let main_rec = sealed(m);
-    let fs = [Function02 { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized }];
-    let prog = ProgramIn02 {
-        name: "plant_x64",
-        functions: &fs,
-        data: &[],
-        entry: Entry::CMain { main: sym("main") },
-        panic: Panic::Abort,
-        personality: None,
-        tls: None,
-        profile: None,
-    };
+    let fs = [RecordFunction { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized }];
+    let prog = records_prog("plant_x64", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, None);
 
     // Baseline clean x86-64 ELF passes.
     let mut clean = Vec::new_in(alloc);
-    export_optimized(&prog, Platform::LinuxX86_64, &mut clean, alloc).unwrap();
+    export_records(&prog, Platform::LinuxX86_64, &mut clean, alloc).unwrap();
     check::elf_x86_64(&clean).unwrap();
 
     // Control 1: Wrong `e_machine`.
     let mut wrong_machine = Vec::new_in(alloc);
     plant::with(Plant::WrongElfMachine, || {
-        export_optimized(&prog, Platform::LinuxX86_64, &mut wrong_machine, alloc).unwrap();
+        export_records(&prog, Platform::LinuxX86_64, &mut wrong_machine, alloc).unwrap();
     });
     assert!(check::elf_x86_64(&wrong_machine).is_err(), "WrongElfMachine must be caught by elf_x86_64");
     assert!(check::elf(&wrong_machine).is_err(), "WrongElfMachine with x86-64 PT_INTERP/relocs must fail check::elf");
@@ -648,7 +669,7 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     // Control 2: Wrong relocation architecture codes inside EM_X86_64.
     let mut wrong_reloc = Vec::new_in(alloc);
     plant::with(Plant::WrongElfRelocArch, || {
-        export_optimized(&prog, Platform::LinuxX86_64, &mut wrong_reloc, alloc).unwrap();
+        export_records(&prog, Platform::LinuxX86_64, &mut wrong_reloc, alloc).unwrap();
     });
     assert!(
         matches!(check::elf_x86_64(&wrong_reloc), Err(CheckError::Field { what: "a relocation's type", .. })),
@@ -672,10 +693,10 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     arm_fn.targets.push(func("main"));
     arm_fn.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
     let arm_rec = sealed(arm_fn);
-    let bad_fs = [Function02 { symbol: sym("main"), record: read(&arm_rec).unwrap(), tier: Tier::Optimized }];
-    let bad_prog = ProgramIn02 { functions: &bad_fs, ..prog };
+    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(&arm_rec).unwrap(), tier: Tier::Optimized }];
+    let bad_prog = RecordsProgramIn { functions: &bad_fs, ..prog };
     let mut out = Vec::new_in(alloc);
-    assert!(matches!(export_optimized(&bad_prog, Platform::LinuxX86_64, &mut out, alloc), Err(ExportError::Place(_))));
+    assert!(matches!(export_records(&bad_prog, Platform::LinuxX86_64, &mut out, alloc), Err(ExportError::Place(_))));
 }
 
 /// Writes a Linux x86-64 native shared object (`.so`) via `native_so::write`, verifies `EM_X86_64`

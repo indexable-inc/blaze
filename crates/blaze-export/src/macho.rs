@@ -2258,8 +2258,23 @@ mod par_tests {
 
     #[test]
     fn macho_delta_patch_link_matches_full_rebuild_bit_for_bit_and_rejects_every_skip_reason() {
+        use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
         use crate::eh_out::{eh_room, eh_sections};
+        use crate::export::v1_to_v2;
         use crate::layout::{Member, lay_out};
+
+        struct DeltaDeclares;
+        impl Declares for DeltaDeclares {
+            fn declared(&self, t: Target) -> Option<Declare<'_>> {
+                match t.space {
+                    Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+                    Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+                    Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+                    Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+                    Space::Outside | Space::WeakOutside => None,
+                }
+            }
+        }
 
         fn make_fn_record<'a>(imm: u16, extra_nops: usize, call_target: Option<Symbol>, alloc: Alloc<'a>) -> AVec<'a, u8> {
             let mut r = CodeRecord::new_in(alloc);
@@ -2280,8 +2295,10 @@ mod par_tests {
             r.code.extend_from_slice(&0xA8C1_7BFDu32.to_le_bytes()); // ldp fp, lr, [sp], #16
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
             unwind::fill(&mut r, Frame::PLAIN, &[]).unwrap();
+            let mut v1 = Vec::new_in(alloc);
+            r.seal().unwrap().encode(&mut v1);
             let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
+            v1_to_v2(CodeView::read(&v1).unwrap(), &DeltaDeclares, &mut enc, alloc).unwrap();
             enc
         }
 
@@ -2298,7 +2315,7 @@ mod par_tests {
             for (s, b) in syms.iter().zip(recs.iter()) {
                 members.push(Member {
                     symbol: *s,
-                    record: CodeView::read(b.as_slice()).unwrap(),
+                    record: read_v2(b.as_slice()).unwrap(),
                     tier: Some(Tier::Fast),
                 });
             }
@@ -2414,7 +2431,7 @@ mod par_tests {
         let shrunk_rec = make_fn_record(0xCAFE, 20, Some(callee_sym), alloc);
         let shrunk_member = [Member {
             symbol: syms[target_idx],
-            record: CodeView::read(shrunk_rec.as_slice()).unwrap(),
+            record: read_v2(shrunk_rec.as_slice()).unwrap(),
             tier: Some(Tier::Fast),
         }];
         let shrunk_plan = DeltaPlan::plan_changed_members(
@@ -2466,7 +2483,7 @@ mod par_tests {
         let grown_rec = make_fn_record(0xDEAD, 80, Some(callee_sym), alloc);
         let grown_member = [Member {
             symbol: syms[target_idx],
-            record: CodeView::read(grown_rec.as_slice()).unwrap(),
+            record: read_v2(grown_rec.as_slice()).unwrap(),
             tier: Some(Tier::Fast),
         }];
         let grown_err = DeltaPlan::plan_changed_members(&prev_slots, &grown_member, |_| None, |_| None, |_| None, alloc);
@@ -2478,7 +2495,7 @@ mod par_tests {
         // 3d. Unknown function -> FunctionSetChanged
         let unknown_member = [Member {
             symbol: Symbol::of_name("brand_new_fn"),
-            record: CodeView::read(shrunk_rec.as_slice()).unwrap(),
+            record: read_v2(shrunk_rec.as_slice()).unwrap(),
             tier: Some(Tier::Fast),
         }];
         assert_eq!(
