@@ -141,6 +141,7 @@ mod work;
 mod check_command;
 mod ci_command;
 mod inspect_command;
+mod prove_command;
 mod engine_answer;
 mod engine_answer_rows;
 mod engine_check;
@@ -587,6 +588,10 @@ pub(crate) struct Flags<'a> {
     view: Option<View>,
     /// `--fix <selector>...`: the arguments that are its selectors, `start..end` of the list.
     fix: Option<(usize, usize)>,
+    /// `--verify`: explicit verification flag (on by default during `blaze check`).
+    verify: bool,
+    /// `--no-verify`: opt out of automatic proof-carrying verification during `blaze check`.
+    no_verify: bool,
     /// Canonical subcommand parsed from argv (`"check"`, `"build"`, `"run"`, `"test"`, ...).
     pub(crate) subcommand: &'a str,
     /// All `-p <pkg>` values in CLI order (for reconstructing invoked commands in fix hints).
@@ -648,6 +653,8 @@ impl<'a> Flags<'a> {
         Flags {
             view: None,
             fix: None,
+            verify: false,
+            no_verify: false,
             dir: None,
             manifest_path: None,
             color: Choice::Auto,
@@ -959,6 +966,12 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         // indexes into `args` (which includes `argv[0]`).
         flags.fix = Some((start + 1, end + 1));
     }
+    if parsed.flag("verify") {
+        flags.verify = true;
+    }
+    if parsed.flag("no-verify") {
+        flags.no_verify = true;
+    }
     for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
         flags.grants_specs.push(spec);
     }
@@ -1044,7 +1057,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     Ok(flags)
 }
 
-fn choice(word: &str) -> Result<Choice, CliError> {
+pub(crate) fn choice(word: &str) -> Result<Choice, CliError> {
     match word {
         "auto" => Ok(Choice::Auto),
         "always" => Ok(Choice::Always),
@@ -1493,6 +1506,7 @@ fn command(
         "check" => check_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
+        "prove" => prove_command::run(cx, args, fs, out, err, heap),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
         "engine-dry" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Dry),

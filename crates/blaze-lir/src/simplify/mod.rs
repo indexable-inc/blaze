@@ -18,6 +18,8 @@ pub mod alias;
 pub mod amac;
 pub mod bce;
 pub mod bce_hoist;
+pub mod cert_validate;
+pub mod certified_opt;
 pub mod coldsplit;
 pub mod coro_opt;
 pub(crate) mod dce;
@@ -60,6 +62,14 @@ pub use alias::{
 pub use amac::{AmacOpts, AmacOutput, AmacStats, interleave_amac_loops};
 pub use bce::{BceOutput, BceStats, eliminate_redundant_checks};
 pub use bce_hoist::{BceHoistOpts, BceHoistOutput, BceHoistStats, hoist_loop_bounds_checks};
+pub use cert_validate::{
+    BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome,
+    LirProofCert, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
+};
+pub use certified_opt::{
+    CertifiedOptResult, CertifiedOptVerdict, RewriteRuleReport, optimize_and_certify,
+    verify_optimizer_rewrite_suite,
+};
 pub use coldsplit::{ColdSplitOutput, ColdSplitStats, RpoOrderOutput, partition_cold_blocks, reorder_blocks_rpo};
 pub use coro_opt::{
     CoroFramePlan, CoroFrameSlot, CoroFrameStats, CoroFuseOutput, CoroFuseStats, fuse_nested_coroutines,
@@ -97,7 +107,10 @@ pub use prefetch::{
 pub use prop::{Plant, propagate, propagate_planted};
 pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions, estimate_function_cost};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
-pub use semproof::{ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs};
+pub use semproof::{
+    CertifiedParamProof, CertifiedSemProofOutput, ParamProof, SemProofOutput, SemProofStats,
+    apply_certified_semantic_proofs, apply_semantic_proofs,
+};
 pub use simd_idioms::{
     A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC, A64_CRC32CX_INTRINSIC, A64_CRC32X_INTRINSIC, NEON_SDOT_INTRINSIC,
     NEON_TBL16_INTRINSIC, NEON_TBL64_INTRINSIC, NEON_UDOT_INTRINSIC, SimdIdiomOpts, SimdIdiomOutput, SimdIdiomStats,

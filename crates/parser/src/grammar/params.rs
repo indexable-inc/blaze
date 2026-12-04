@@ -138,6 +138,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
             if !variadic_param(p) {
                 if p.at(T![:]) {
                     types::ascription(p);
+                    verify::opt_refinement_clause(p);
                 } else {
                     // test_err missing_fn_param_type
                     // fn f(x y: i32, z, t: i32) {}
@@ -169,6 +170,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
                 if !variadic_param(p) {
                     if p.at(T![:]) {
                         types::ascription(p);
+                        verify::opt_refinement_clause(p);
                     } else {
                         p.error("missing type for function parameter");
                     }
@@ -185,6 +187,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
             patterns::pattern_single(p);
             if p.at(T![:]) && !p.at(T![::]) {
                 types::ascription(p);
+                verify::opt_refinement_clause(p);
             }
         }
     }

@@ -85,7 +85,7 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
 /// whether they can never name the same element. Two indices from the same end are disjoint
 /// when they differ; one from each end, when the shortest value both match keeps them apart;
 /// an index and a subslice, when the index lies outside it. Anything else may overlap.
-fn constant_disjoint(x: Proj, y: Proj) -> bool {
+pub fn constant_disjoint(x: Proj, y: Proj) -> bool {
     use Proj::{ConstantIndex as Ci, Subslice as Sub};
     match (x, y) {
         (Ci { offset: a, from_end: fa, .. }, Ci { offset: b, from_end: fb, .. }) if fa == fb => a != b,
@@ -265,7 +265,13 @@ fn for_each_stmt_use_no_drop<A: Allocator>(flow: &Flow<A>, s: Stmt, mut used: im
                 used(local(dest));
             }
         }
-        StmtKind::Activate(l) => used(local(flow.loan(l).place)),
+        StmtKind::Activate(l) => {
+            let loan = flow.loan(l);
+            used(local(loan.place));
+            if let StmtKind::Assign { dest, .. } = flow.stmt(loan.at).kind {
+                used(local(dest));
+            }
+        }
         StmtKind::Switch { on, .. } => used(local(on)),
         // A mention defines nothing and is an access of nothing (`for_each_access` gives it
         // none); it uses its local only through a `Deref` (`Flow::mention_use`).

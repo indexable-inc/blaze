@@ -14,6 +14,10 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# BLAKE3 digests for symbolic proof-carrying translation validation certificates.
+blaze-blake3.workspace = true
+# In-process Lean 4 CIC kernel, IR, and proof-producing LCF solver for translation validation & certified semproof.
+blaze-cert.workspace = true
 # The record a kept LIR is (`persist`), and `SpanRef`, the position-free span its locations name.
 blaze-format.workspace = true
 # The interning tables of the builder, in the builder's allocator.

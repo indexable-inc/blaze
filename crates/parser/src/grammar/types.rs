@@ -562,12 +562,15 @@ fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     // type A = E is E::A(..) | E::B;
     // type B = SemVer is in VERSIONS;
     if kind == PATH_TYPE && p.bare_pattern_types() && p.at_contextual_kw(T![is]) {
-        // `#![blaze::pattern_types]`'s `T is PAT` and `T is in CONST_EXPR`: the feature gate
-        // refuses it in a crate without the gate, and before the gate `T is` was never a valid type.
+        // `#![blaze::pattern_types]`'s `T is PAT`, `T is in CONST_EXPR`, and `T is where EXPR`:
+        // the feature gate refuses it in a crate without the gate, and before the gate `T is` was
+        // never a valid type.
         let m = path.precede(p);
         p.bump_remap(T![is]);
         if p.eat(T![in]) {
             const_set_arg(p);
+        } else if p.eat(T![where]) {
+            p.in_full(expressions::expr_no_struct);
         } else {
             pat_top(p);
         }
@@ -657,6 +660,8 @@ fn pattern_type<S: Sink>(p: &mut Parser<'_, S>) {
         }
         if p.eat(T![in]) {
             const_set_arg(p);
+        } else if p.eat(T![where]) {
+            p.in_full(expressions::expr_no_struct);
         } else {
             pat_top(p);
         }

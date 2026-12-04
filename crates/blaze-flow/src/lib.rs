@@ -32,10 +32,12 @@ pub(crate) fn test_alloc() -> blaze_own::Alloc<'static> {
 }
 
 pub mod bits;
+pub mod cert;
 pub mod flow;
 pub mod loans;
 pub mod moves;
 pub mod record;
+pub mod soundness_oracle;
 pub mod suspend;
 pub mod view_borrows;
 

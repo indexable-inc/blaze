@@ -1981,7 +1981,13 @@ fn block_grain_facts_equals_statement_level_oracle() {
                     used(local(dest));
                 }
             }
-            StmtKind::Activate(l) => used(local(flow.loan(l).place)),
+            StmtKind::Activate(l) => {
+                let loan = flow.loan(l);
+                used(local(loan.place));
+                if let StmtKind::Assign { dest, .. } = flow.stmt(loan.at).kind {
+                    used(local(dest));
+                }
+            }
             StmtKind::Switch { on, .. } => used(local(on)),
             StmtKind::Mention(p) => {
                 if let Some(l) = flow.mention_use(p) {
@@ -2905,4 +2911,239 @@ fn polonius_proj_fields_disjoint_views_pass_and_overlapping_conflict() {
     // Conflicting: `&self.{a}` (bit 0) + `&mut self.{a, b}` (bits 0|1) -> REJECTED!
     let conflict = build(FieldMask::bit(0).union(FieldMask::bit(1)), BorrowKind::Mut);
     assert_eq!(conflict.borrows.len(), 1, "overlapping shared+mut views must conflict: {:?}", conflict.borrows);
+}
+
+/// Regression for rustc's nested-index / slice-pattern UAF soundness bug:
+/// `let mut arr = [[Box::new(42)]]; let alias = &mut arr[0][{ let [row] = arr; drop(row); 0 }];`
+/// Moving `arr[0 of 1]` (`ConstantIndex`) and then borrowing `arr[_][_]` (`Index`) MUST report
+/// `MoveFindingKind::UseOfMoved`, because `ConstantIndex` and `Index` overlap on `arr`.
+/// Likewise `Subslice` moved out then `Index` borrowed MUST report `UseOfMoved`, while
+/// disjoint `ConstantIndex { offset: 0 }` moved out then `ConstantIndex { offset: 1 }` borrowed
+/// remains valid with zero findings.
+#[test]
+fn constant_index_and_subslice_move_then_index_borrow_is_use_of_moved() {
+    let alloc = crate::test_alloc();
+    let sp = Span { lo: 0, hi: 0 };
+
+    // Case 1: `let [row] = arr; &mut arr[0][0];` (ConstantIndex -> Index overlap)
+    {
+        let mut b = FlowBuilder::new_in(3, 0, alloc);
+        let o0 = b.origin(false);
+        b.mentions(0, o0);
+        let blk = b.block();
+        b.start(blk);
+        let p_arr = Place(1);
+        let p_row = Place(2);
+        let p_alias = Place(0);
+        let p_ci0 = b.project(
+            p_arr,
+            Proj::ConstantIndex { offset: 0, min_length: 1, from_end: false },
+        );
+        let p_idx0 = b.project(p_arr, Proj::Index);
+        let p_idx00 = b.project(p_idx0, Proj::Index);
+
+        b.assign(p_arr, Operand::Const, sp);
+        b.assign(p_row, Operand::Move(p_ci0), sp);
+        let _ = b.borrow(p_alias, BorrowKind::Mut, p_idx00, o0, sp);
+        b.ret(sp);
+
+        let flow = b.finish().expect("valid flow");
+        let rec = crate::record::check(&flow, alloc).expect("check");
+        assert!(
+            rec.moves.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved),
+            "ConstantIndex move followed by Index borrow MUST be rejected as UseOfMoved, got {:?}",
+            rec.moves
+        );
+        assert!(rec.proof.is_none(), "UAF flow must not receive a Checked proof");
+    }
+
+    // Case 2: `let [rest @ ..] = arr; &mut arr[0];` (Subslice -> Index overlap)
+    {
+        let mut b = FlowBuilder::new_in(3, 0, alloc);
+        let o0 = b.origin(false);
+        b.mentions(0, o0);
+        let blk = b.block();
+        b.start(blk);
+        let p_arr = Place(1);
+        let p_rest = Place(2);
+        let p_alias = Place(0);
+        let p_sub = b.project(
+            p_arr,
+            Proj::Subslice { from: 0, to: 1, from_end: false },
+        );
+        let p_idx = b.project(p_arr, Proj::Index);
+
+        b.assign(p_arr, Operand::Const, sp);
+        b.assign(p_rest, Operand::Move(p_sub), sp);
+        let _ = b.borrow(p_alias, BorrowKind::Mut, p_idx, o0, sp);
+        b.ret(sp);
+
+        let flow = b.finish().expect("valid flow");
+        let rec = crate::record::check(&flow, alloc).expect("check");
+        assert!(
+            rec.moves.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved),
+            "Subslice move followed by Index borrow MUST be rejected as UseOfMoved, got {:?}",
+            rec.moves
+        );
+    }
+
+    // Case 3: disjoint `ConstantIndex { offset: 0 }` moved out, then `ConstantIndex { offset: 1 }` borrowed -> CLEAN!
+    {
+        let mut b = FlowBuilder::new_in(3, 0, alloc);
+        let o0 = b.origin(false);
+        b.mentions(0, o0);
+        let blk = b.block();
+        b.start(blk);
+        let p_arr = Place(1);
+        let p_e0 = Place(2);
+        let p_alias = Place(0);
+        let p_ci0 = b.project(
+            p_arr,
+            Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false },
+        );
+        let p_ci1 = b.project(
+            p_arr,
+            Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false },
+        );
+
+        b.assign(p_arr, Operand::Const, sp);
+        b.assign(p_e0, Operand::Move(p_ci0), sp);
+        let _ = b.borrow(p_alias, BorrowKind::Mut, p_ci1, o0, sp);
+        b.ret(sp);
+
+        let flow = b.finish().expect("valid flow");
+        let rec = crate::record::check(&flow, alloc).expect("check");
+        assert!(
+            rec.moves.is_empty(),
+            "disjoint ConstantIndex[0] move and ConstantIndex[1] borrow must remain clean, got {:?}",
+            rec.moves
+        );
+        assert!(rec.proof.is_some());
+        assert!(
+            rec.proof.and_then(|p| p.tcb_proof()).is_some(),
+            "clean flow must carry an independent TCB FlowSafetyProof"
+        );
+    }
+}
+
+/// Zero-drift exhaustive verification of the REAL compiler function `crate::loans::constant_disjoint`
+/// against concrete array cell membership across every array length `len in 1..=6` and every pair
+/// of `(ConstantIndex, Subslice, Index)` projections. Editing a single character of `loans.rs:87-97`
+/// to introduce an unsound disjointness claim immediately fails this test.
+#[test]
+fn zero_drift_exhaustive_constant_disjoint_soundness_over_real_loans_fn() {
+    use core::ops::Range;
+
+    fn cells_of(p: Proj, len: u32) -> Option<Range<u32>> {
+        match p {
+            Proj::ConstantIndex { offset, min_length, from_end: false } => {
+                if len < min_length || offset >= len {
+                    return None;
+                }
+                Some(offset..(offset + 1))
+            }
+            Proj::ConstantIndex { offset, min_length, from_end: true } => {
+                if len < min_length || offset == 0 || offset > len {
+                    return None;
+                }
+                let idx = len - offset;
+                Some(idx..(idx + 1))
+            }
+            Proj::Subslice { from, to, from_end: false } => {
+                if from > to || to > len {
+                    return None;
+                }
+                Some(from..to)
+            }
+            Proj::Subslice { from, to, from_end: true } => {
+                if to > len || from > len - to {
+                    return None;
+                }
+                Some(from..(len - to))
+            }
+            Proj::Index => Some(0..len),
+            _ => None,
+        }
+    }
+
+    let mut projs = std::vec::Vec::new();
+    projs.push(Proj::Index);
+    for min_length in 1u32..=6 {
+        for offset in 0u32..min_length {
+            projs.push(Proj::ConstantIndex { offset, min_length, from_end: false });
+        }
+        for offset in 1u32..=min_length {
+            projs.push(Proj::ConstantIndex { offset, min_length, from_end: true });
+        }
+    }
+    for from in 0u32..=6 {
+        for to in from..=6 {
+            projs.push(Proj::Subslice { from, to, from_end: false });
+        }
+        for to in 0u32..=(6 - from) {
+            projs.push(Proj::Subslice { from, to, from_end: true });
+        }
+    }
+
+    let mut pairs_checked = 0u64;
+    let mut disjoint_pairs = 0u64;
+    for &x in &projs {
+        for &y in &projs {
+            pairs_checked += 1;
+            let says_disjoint = crate::loans::constant_disjoint(x, y);
+            // Symmetry check on the real function.
+            assert_eq!(
+                says_disjoint,
+                crate::loans::constant_disjoint(y, x),
+                "constant_disjoint must be symmetric for {x:?} vs {y:?}"
+            );
+            if says_disjoint {
+                disjoint_pairs += 1;
+                for len in 1u32..=6 {
+                    if let (Some(rx), Some(ry)) = (cells_of(x, len), cells_of(y, len)) {
+                        for cell in 0..len {
+                            assert!(
+                                !(rx.contains(&cell) && ry.contains(&cell)),
+                                "SOUNDNESS BUG IN loans::constant_disjoint: claimed disjoint for {x:?} and {y:?}, \
+                                 but both contain cell {cell} at len={len} (rx={rx:?}, ry={ry:?})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(pairs_checked > 5_000);
+    assert!(disjoint_pairs > 1_000);
+}
+
+/// Proves that even if the untrusted analyzer (`moves.rs`) has a planted soundness bug
+/// (`Plant::OperandsAtEntry`), the independent zero-search TCB verifier `cert::certify_flow`
+/// still catches the unsafe double-move and refuses to certify it.
+#[test]
+fn tcb_verifier_catches_planted_bug_in_untrusted_analyzer() {
+    let alloc = crate::test_alloc();
+    let sp = Span { lo: 0, hi: 0 };
+    let mut b = FlowBuilder::new_in(2, 1, alloc);
+    let blk = b.block();
+    b.start(blk);
+    // Double-move in a single statement: `_0 = (move _1, move _1)`.
+    b.aggregate(Place(0), &[Operand::Move(Place(1)), Operand::Move(Place(1))], sp);
+    b.ret(sp);
+    let flow = b.finish().expect("valid flow");
+
+    // 1. With Plant::OperandsAtEntry, the untrusted analyzer misses the double-move.
+    let planted_rec = crate::record::check_planted(&flow, crate::record::Plant::OperandsAtEntry, alloc).expect("check");
+    assert!(planted_rec.moves.is_empty(), "planted control hides finding in untrusted moves.rs");
+
+    // 2. The independent TCB verifier STILL catches it — proving moves.rs is NOT in the TCB!
+    assert!(
+        crate::cert::certify_flow(&flow, alloc).is_err(),
+        "independent TCB verifier MUST reject double-move regardless of untrusted moves.rs"
+    );
+
+    // 3. Normal `check` rejects it AND never mints `Checked`.
+    let real_rec = crate::record::check(&flow, alloc).expect("check");
+    assert!(!real_rec.moves.is_empty());
+    assert!(real_rec.proof.is_none());
 }

@@ -133,6 +133,16 @@ const DIR_POSITIONAL: &[PositionalSpec<'static>] = &[PositionalSpec {
 // ---------------------------------------------------------------------------
 
 const CHECK_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec {
+        long: "verify",
+        help: "Run in-process CIC formal verification on #[blaze::theorem] and requires/ensures contracts after check",
+        ..
+    },
+    FlagSpec {
+        long: "no-verify",
+        help: "Skip automatic proof-carrying verification during `blaze check` (verification is on by default for files with contracts/refinements/proofs)",
+        ..
+    },
     FlagSpec { long: "each", help: "Report each body individually", .. },
     FlagSpec {
         long: "allow-unsafe",
@@ -802,6 +812,109 @@ const INSPECT_CMD: CommandSpec<'static> = CommandSpec {
     flags: INSPECT_FLAGS,
     opts: INSPECT_OPTS,
     positionals: INSPECT_POSITIONALS,
+    accepts_passthrough: false,
+    ..
+};
+
+const PROVE_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec {
+        long: "validate-lir",
+        help: "Run proof-carrying symbolic LIR translation validation on Blaze's optimizer passes",
+        ..
+    },
+    FlagSpec {
+        long: "validate-worlds",
+        help: "Run self-certifying sans-IO world/state-machine all-runs induction proofs",
+        ..
+    },
+    FlagSpec {
+        long: "synthesize",
+        help: "Synthesize provably-correct implementations from inline specs via Proof-Carrying CEGIS",
+        ..
+    },
+    FlagSpec {
+        long: "verify-language",
+        help: "Verify Blaze's 6 machine-checked language safety metatheorems and 3 planted-soundness-hole controls",
+        ..
+    },
+    FlagSpec {
+        long: "verify-all",
+        help: "Verify Blaze's full stack: language safety, blaze-flow soundness, ARM64/store/scheduler, QF_ABV arrays, self-certifying LIR optimizer, worlds, and CEGIS",
+        ..
+    },
+    FlagSpec {
+        long: "no-round-trip",
+        help: "Skip fresh-kernel .export re-verification (default: round-trip ON)",
+        ..
+    },
+    FlagSpec { long: "stats", help: "Print summary statistics", .. },
+];
+
+const PROVE_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "fuel",
+        value_name: "N",
+        help: "Deterministic LCF proof search step budget (default 8000)",
+        ..
+    },
+    OptSpec {
+        long: "seed",
+        value_name: "S",
+        help: "Deterministic SplitMix64 seed (default 0)",
+        ..
+    },
+    OptSpec {
+        long: "verify-pcc",
+        value_name: "FILE",
+        help: "Audit a BLAZE-PCC-V1 proof-carrying code file through the zero-trust load-time verifier",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "export-certs",
+        value_name: "DIR",
+        help: "Write portable Lean 4 .export proof certificates for every proved obligation",
+        value_hint: ValueHint::DirPath,
+        ..
+    },
+    OptSpec {
+        long: "emit-pcc",
+        value_name: "DIR",
+        help: "Write canonical BLAZE-PCC-V1 proof-carrying code envelopes into DIR and audit each through the load-time verifier",
+        value_hint: ValueHint::DirPath,
+        ..
+    },
+    OptSpec {
+        long: "view",
+        value_name: "MODE",
+        help: "Structured output format",
+        possible_values: VIEW_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "color",
+        value_name: "WHEN",
+        help: "Colorize output",
+        possible_values: COLOR_VALUES,
+        ..
+    },
+];
+
+const PROVE_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "PATH",
+    multiple: true,
+    help: "Source file(s) or directory to verify (defaults to current directory)",
+    value_hint: ValueHint::AnyPath,
+    ..
+}];
+
+const PROVE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "prove",
+    about: "Formally prove #[blaze::theorem], requires/ensures contracts, and LIR passes in-process via Blaze's CIC kernel",
+    usage_args: "[path...] [options]",
+    flags: PROVE_FLAGS,
+    opts: PROVE_OPTS,
+    positionals: PROVE_POSITIONALS,
     accepts_passthrough: false,
     ..
 };
@@ -1545,6 +1658,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "test", about: TEST_CMD.about, spec: &TEST_CMD, .. },
     SubcommandSpec { name: "ci", about: CI_CMD.about, spec: &CI_CMD, .. },
     SubcommandSpec { name: "inspect", about: INSPECT_CMD.about, spec: &INSPECT_CMD, .. },
+    SubcommandSpec { name: "prove", about: PROVE_CMD.about, spec: &PROVE_CMD, .. },
     SubcommandSpec { name: "why", about: WHY_CMD.about, spec: &WHY_CMD, .. },
     SubcommandSpec { name: "explain", about: EXPLAIN_CMD.about, spec: &EXPLAIN_CMD, .. },
     SubcommandSpec { name: "clean", about: CLEAN_CMD.about, spec: &CLEAN_CMD, .. },
@@ -2277,9 +2391,9 @@ mod tests {
             "  │  Did you mean   blaze run -- seize       │\n",
             "  ╰──────────────────────────────────────────╯\n",
             "\n",
-            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer,\n",
-            "            toolchain, warm-toolchain, store, completions, man, prof, top, query,\n",
-            "            codemod, rpc, deploy, version\n",
+            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc,\n",
+            "            peer, toolchain, warm-toolchain, store, completions, man, prof, top,\n",
+            "            query, codemod, rpc, deploy, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2300,7 +2414,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, deploy, version\n",
+            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, deploy, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);

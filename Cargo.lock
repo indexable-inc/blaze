@@ -432,6 +432,7 @@ dependencies = [
 name = "blaze-cert"
 version = "0.0.0"
 dependencies = [
+ "blaze-blake3",
  "blaze-int",
  "blaze-own",
  "blaze-solve",
@@ -468,6 +469,7 @@ dependencies = [
  "blaze-build-script",
  "blaze-cas",
  "blaze-causal",
+ "blaze-cert",
  "blaze-check",
  "blaze-cli-spec",
  "blaze-code",
@@ -1328,6 +1330,8 @@ dependencies = [
 name = "blaze-lir"
 version = "0.0.0"
 dependencies = [
+ "blaze-blake3",
+ "blaze-cert",
  "blaze-format",
  "blaze-hash",
  "blaze-hex",
