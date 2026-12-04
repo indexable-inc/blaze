@@ -540,12 +540,13 @@ pub fn merge_elf<'a, 'i>(
     libraries: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<MergedElf<'a, 'i>, MergeError> {
-    if image.platform != NativePlatform::LinuxArm64 {
+    let platform = if laid.x86_64 { NativePlatform::LinuxX64 } else { NativePlatform::LinuxArm64 };
+    if image.platform != platform {
         return Err(MergeError::Platform);
     }
     check_exports(exports)?;
     let region = |r: Region| image.region(r).ok_or(MergeError::NoRegion { region: r });
-    let blocks = place_blocks(laid, image, elf::PAGE)?;
+    let blocks = place_blocks(laid, image, if laid.x86_64 { elf::X86_64.page } else { elf::AARCH64.page })?;
     let shift = blocks.shift;
     let got_at = blocks.got_at;
     let got_end = got_at + blocks.got_len;
@@ -850,6 +851,7 @@ mod tests {
         let mut imports = Vec::new_in(a);
         imports.push(crate::layout::Import { symbol: Symbol::of_name("exit"), name: "exit", weak: false });
         Laid {
+            x86_64: false,
             page: PAGE,
             text_at: START,
             text: Vec::new_in(a),

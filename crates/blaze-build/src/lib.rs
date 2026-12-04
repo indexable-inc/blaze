@@ -211,6 +211,7 @@
 #![register_tool(blaze)]
 
 pub mod abi;
+pub mod asm_discard;
 pub mod cabi;
 pub mod data;
 pub mod drop_facts;

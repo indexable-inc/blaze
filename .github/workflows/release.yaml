@@ -161,6 +161,8 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          # No x86-64 blaze is released yet to build it with: always the stage-0 hop.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, stage0: true }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
@@ -187,11 +189,12 @@ jobs:
           path: ${{ runner.temp }}/toolchain-shelf
       - uses: ./.github/actions/blaze
         with:
-          warm-toolchain: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
-          cache-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
+          install-pinned: ${{ matrix.stage0 && 'false' || 'true' }}
+          warm-toolchain: ${{ (needs.prepare.outputs.bootstrap_stage0 != 'true' && !matrix.stage0) && 'true' || 'false' }}
+          cache-store: ${{ (needs.prepare.outputs.bootstrap_stage0 != 'true' && !matrix.stage0) && 'true' || 'false' }}
           save-store: "false"
       - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
-        if: needs.prepare.outputs.bootstrap_stage0 == 'true'
+        if: needs.prepare.outputs.bootstrap_stage0 == 'true' || matrix.stage0
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |

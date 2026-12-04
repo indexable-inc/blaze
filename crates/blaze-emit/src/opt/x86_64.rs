@@ -33,6 +33,9 @@ use super::layout::compute_block_layout;
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
 
+/// `asm!` blocks (x86_64/asm.rs).
+mod asm;
+
 const TIER: TierName = TierName::Optimizer;
 
 /// System V AMD64 integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
@@ -238,7 +241,7 @@ fn patch_rel32(code: &mut [u8], disp_at: usize, target_off: usize) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum VecW {
+pub(super) enum VecW {
     W128,
     W256,
     W512,
@@ -469,8 +472,44 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<()
 }
 
 #[inline]
-fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool, VecW)> {
-    if let Some((vsize, vfp)) = is_vec128_ty(ty) {
+/// A 64-bit vector (`<8 x i8>`, `<2 x f32>`, ..): its lane size (log2 bytes) and whether
+/// its lanes are floats. It lives in an `xmm` register's low 8 bytes; memory sees 8 bytes.
+fn is_vec64_ty(ty: Ty) -> Option<(u32, bool)> {
+    if ty.form() != blaze_lir::ty::Form::Vector || ty.elem().bits(64) * ty.lanes() != 64 {
+        return None;
+    }
+    let bits = ty.elem().bits(64);
+    if bits < 8 {
+        return None;
+    }
+    Some(((bits / 8).trailing_zeros(), ty.elem().is_float()))
+}
+
+/// Mask value `v`'s lane width in bits and its register's width: a mask comes only from a
+/// vector `icmp` (`check_x64_subset`), each lane all ones or zero as wide as the compared
+/// vector's lane.
+fn x64_mask_lanes(view: &View<'_>, v: usize, has_avx2: bool, has_avx512: bool) -> Option<(u32, VecW)> {
+    if view.op(v) != Op::Icmp {
+        return None;
+    }
+    let compared = ty_at(view.tys, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, v)) + 1)));
+    let (vsize, _, vw) = is_x64_vec_ty(compared, has_avx2, has_avx512)?;
+    Some((8 << vsize, vw))
+}
+
+/// Whether instruction `inst` makes or takes a 64-bit vector in an op that would read or write
+/// the 8 bytes its register holds past its lanes: only load, store, shuffle, extract and the
+/// integer reduces are built for one (`emit_x64` takes a function with any other to its lanes).
+pub(super) fn x64_vec64_unbuilt(view: &View<'_>, inst: usize) -> bool {
+    let op = view.op(inst);
+    let mut takes = false;
+    view.each_value(inst, |v| takes |= is_vec64_ty(ty_at(view.tys, to_idx(v))).is_some());
+    (is_vec64_ty(ty_at(view.tys, inst)).is_some() && !matches!(op, Op::Load | Op::Shuffle | Op::Uninit | Op::Freeze))
+        || (takes && !matches!(op, Op::Store | Op::Shuffle | Op::Extract | Op::ReduceAdd | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmax))
+}
+
+pub(super) fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool, VecW)> {
+    if let Some((vsize, vfp)) = is_vec128_ty(ty).or(is_vec64_ty(ty)) {
         return Some((vsize, vfp, VecW::W128));
     }
     if has_avx2 {
@@ -515,6 +554,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 cmpxchg of other than an integer or pointer" });
             }
         } else if x64_pair_call(view, inst).is_some() {
+        } else if let Some(checked) = asm::check(view, inst) {
+            checked?;
         } else if op == Op::Project {
             let at = to_idx(at_u32(view.data, inst));
             let src = to_idx(at_u32(view.extra, at));
@@ -524,6 +565,13 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             }
         } else if !is_supported_x64_scalar(ty) && vec_ty.is_none() && mask_ty.is_none() {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 type" });
+        }
+        if x64_vec64_unbuilt(view, inst) {
+            return Err(TierError::Refused {
+                tier: TIER,
+                inst: Some(u32_of(inst)),
+                what: "an x86-64 op on a 64-bit vector other than load, store, shuffle, extract and an integer reduce",
+            });
         }
         let flags = Flags(at_u8(view.flags, inst));
         let honoured = match op {
@@ -592,6 +640,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Ctz
                 | Op::Popcnt
                 | Op::Bswap
+                | Op::Bitrev
                 | Op::Icmp
                 | Op::Fcmp
                 | Op::Select
@@ -629,6 +678,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Unreachable
                 | Op::Splat
                 | Op::Extract
+                | Op::Shuffle
+                | Op::Bitmask
                 | Op::ReduceAdd
                 | Op::ReduceAnd
                 | Op::ReduceOr
@@ -640,9 +691,18 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::TailCall
                 | Op::TailCallIndirect
                 | Op::TargetIntrinsic
+                | Op::Asm
         );
         if !ok {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: op.name() });
+        }
+        // `bitmask` of a compare's mask: `movmsk` of its lanes' width (16-bit lanes packed to
+        // bytes first, in 128 bits).
+        if op == Op::Bitmask
+            && !x64_mask_lanes(view, to_idx(at_u32(view.data, inst)), has_avx2, has_avx512)
+                .is_some_and(|(bits, vw)| matches!(bits, 8 | 32 | 64) || (bits == 16 && vw == VecW::W128))
+        {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 bitmask of other than a compare's mask" });
         }
         if op == Op::Fma && !has_fma {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 FMA requires Machine::FMA" });
@@ -672,6 +732,21 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             } else {
                 match op {
                     Op::Param | Op::Load | Op::Splat | Op::Uninit | Op::Freeze => true,
+                    // A compare's mask holds each lane all ones or zero, as wide as the compared
+                    // vector's lane: sign-extended to an integer vector of that width it is the
+                    // same bits.
+                    // A vector of the same width: the same register bits.
+                    Op::Bitcast => is_x64_vec_ty(ty_at(view.tys, to_idx(at_u32(view.data, inst))), has_avx2, has_avx512)
+                        .is_some_and(|(_, _, from)| from == vw),
+                    Op::Sext => {
+                        let src = to_idx(at_u32(view.data, inst));
+                        !vfp && x64_mask_lanes(view, src, has_avx2, has_avx512).is_some_and(|(bits, _)| bits == ty.elem().bits(64))
+                    }
+                    // Through the red zone: both operands and the result fit its 128 bytes.
+                    Op::Shuffle => {
+                        let a = view.operands(inst).value();
+                        is_x64_vec_ty(ty_at(view.tys, to_idx(a.0)), has_avx2, has_avx512).is_some_and(|(_, _, aw)| aw != VecW::W512)
+                    }
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => !vfp,
                     Op::Mul => !vfp && (vsize == 1 || (has_avx2 && vsize == 2)), // pmullw / vpmulld
                     Op::Smin | Op::Smax | Op::Umin | Op::Umax => !vfp && has_avx2 && vsize <= 2,
@@ -703,7 +778,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             let at = to_idx(at_u32(view.data, inst));
             let name = view.intrinsic_name(IntrinsicId(at_u32(view.extra, at)));
             let argc = to_idx(at_u32(view.extra, at + 1));
-            let tok = if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
+            let tok = if name == b"llvm.x86.sse2.pause" {
+                argc == 0 && ty == Ty::NONE
+            } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
             } else if has_avx2 && name == b"blaze.neon.tbl16" && argc == 2 {
@@ -1426,7 +1503,9 @@ pub(crate) fn emit_opt_x64<'a>(
                         let v = at_u32(view.extra, at);
                         (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed(), ty_at(view.tys, to_idx(v)))
                     };
-                    let bytes = if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
+                    let bytes = if is_vec64_ty(access_ty).is_some() {
+                        8u8
+                    } else if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
                         match vw {
                             VecW::W128 => 16u8,
                             VecW::W256 => 32u8,
@@ -1686,7 +1765,7 @@ pub(crate) fn emit_opt_x64<'a>(
                 let op = view.op(inst);
                 // `tls_addr` calls the thread-local getter: it clobbers what a call does.
                 if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst))
-                    || matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume | Op::TlsAddr)
+                    || matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume | Op::TlsAddr | Op::Asm)
                     || x64_bulk_calls(&view, inst)
                 {
                     call_pos.push(inst);
@@ -1858,6 +1937,11 @@ pub(crate) fn emit_opt_x64<'a>(
                 num_spills += 2;
                 spill_busy.push(end);
                 spill_busy.push(end);
+                continue;
+            }
+            // An `asm!` block's two or more outputs: a slot each.
+            if let Some(at) = asm::member_slots(&view, inst, at_usize(last_use, inst), &mut num_spills, &mut spill_busy) {
+                set_at(loc_of, inst, at);
                 continue;
             }
             let pp = at_u32(phi_partner, inst);
@@ -2224,6 +2308,10 @@ fn emit_x64_body<'a>(
                 inst += 1;
                 continue;
             }
+            if asm::emit(&ctx, &mut code, inst)? {
+                inst += 1;
+                continue;
+            }
             let op = view.op(inst);
             let ty = ty_at(view.tys, inst);
             let fp_ty = is_fp_ty(ty);
@@ -2477,6 +2565,85 @@ fn emit_x64_vec_inst<'a>(
                 return Ok((code, true));
             }
 
+            if op == Op::Bitmask {
+                let src = at_u32(view.data, inst);
+                let (bits, vw) = x64_mask_lanes(&view, to_idx(src), has_avx2, has_avx512)
+                    .ok_or(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 bitmask of other than a compare's mask" })?;
+                let lanes = ty_at(view.tys, to_idx(src)).lanes();
+                let (rd, sp) = dst_gpr(inst)?;
+                let vs = load_vec(&mut code, src, XMM14)?;
+                if bits == 16 {
+                    // Saturating keeps each all-ones or zero lane: its bytes then hold the lanes.
+                    if vs != XMM15 {
+                        x64::movdqa_rr(&mut code, XMM15, vs);
+                    }
+                    x64::packsswb(&mut code, XMM15, XMM15);
+                    x64::movmsk(&mut code, false, 8, rd, XMM15);
+                } else {
+                    x64::movmsk(&mut code, vw == VecW::W256, bits, rd, vs);
+                }
+                // A register wider than the lanes (a 64-bit vector's, or 16-bit lanes doubled).
+                if lanes < 32 {
+                    x64::alu_ri(&mut code, false, 4, rd, i32_of(u64::from((1u32 << lanes) - 1)));
+                }
+                if let Some(s) = sp {
+                    x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                }
+                return Ok((code, true));
+            }
+            if op == Op::Shuffle {
+                // Both operands stored below `rsp` (System V's 128-byte red zone: no signal
+                // handler writes there), the result's lanes copied from them by `r11`, then
+                // loaded. A 128- or 256-bit operand pair and result need at most 96 bytes.
+                let mut o = view.operands(inst);
+                let (a, b, mask) = (o.value(), o.value(), o.mask());
+                let refuse = |what| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what };
+                let (lsize, _, aw) = is_x64_vec_ty(ty_at(view.tys, to_idx(a.0)), has_avx2, has_avx512).ok_or(refuse("non-vector x86-64 shuffle"))?;
+                let (_, _, dw) = is_x64_vec_ty(ty_at(view.tys, inst), has_avx2, has_avx512).ok_or(refuse("non-vector x86-64 shuffle result"))?;
+                let bytes = |w: VecW| -> i32 {
+                    match w {
+                        VecW::W128 => 16,
+                        VecW::W256 => 32,
+                        VecW::W512 => 64,
+                    }
+                };
+                let size = |t: Ty, w: VecW| if is_vec64_ty(t).is_some() { 8 } else { bytes(w) };
+                let (in_bytes, out_bytes) = (size(ty_at(view.tys, to_idx(a.0)), aw), size(ty_at(view.tys, inst), dw));
+                if 2 * in_bytes + out_bytes > 128 {
+                    return Err(refuse("an x86-64 shuffle past the 128-byte red zone"));
+                }
+                let lane = 1i32 << lsize;
+                let n = (in_bytes / lane) as u32;
+                let a_off = -(2 * in_bytes + out_bytes);
+                let b_off = a_off + in_bytes;
+                let out_off = b_off + in_bytes;
+                let vec_store = |buf: &mut Vec<u8, Alloc<'a>>, w: VecW, r: XReg, off: i32| match w {
+                    VecW::W128 => x64::movdqu_store(buf, r, RSP, off),
+                    VecW::W256 => x64::vmovdqu_store(buf, true, r, RSP, off),
+                    VecW::W512 => x64::avx512_vmovdqu64_store(buf, r, RSP, off),
+                };
+                let va = load_vec(&mut code, a.0, XMM15)?;
+                vec_store(&mut code, aw, va, a_off);
+                let vb = load_vec(&mut code, b.0, XMM15)?;
+                vec_store(&mut code, aw, vb, b_off);
+                for (i, &k) in (0i32..).zip(mask) {
+                    let src = match k < n {
+                        true => a_off + k as i32 * lane,
+                        false if k < 2 * n => b_off + (k - n) as i32 * lane,
+                        false => return Err(refuse("an x86-64 shuffle lane past both operands")),
+                    };
+                    x64::load_disp(&mut code, lane as u8, R11, RSP, src);
+                    x64::store_disp(&mut code, lane as u8, R11, RSP, out_off + i * lane);
+                }
+                let (vd, sp) = dst_vec(inst)?;
+                match dw {
+                    VecW::W128 => x64::movdqu_load(&mut code, vd, RSP, out_off),
+                    VecW::W256 => x64::vmovdqu_load(&mut code, true, vd, RSP, out_off),
+                    VecW::W512 => x64::avx512_vmovdqu64_load(&mut code, vd, RSP, out_off),
+                }
+                store_vec_spill(&mut code, vd, sp);
+                return Ok((code, true));
+            }
             // 128-bit SSE2, 256-bit AVX2 (`ymm`), and 512-bit AVX-512 (`zmm`, 256B/iter!) vector fast path!
             if let Some((vsize, vfp, vw)) = vec_ty {
                 let l256 = vw == VecW::W256;
@@ -2494,7 +2661,9 @@ fn emit_x64_vec_inst<'a>(
                         }
                         store_vec_spill(&mut code, vd, sp);
                     }
-                    Op::Freeze => {
+                    // `sext` of a compare's mask, `bitcast` of a vector as wide: the same bits
+                    // (`check_x64_subset`).
+                    Op::Freeze | Op::Sext | Op::Bitcast => {
                         let (vd, sp) = dst_vec(inst)?;
                         let vs = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
                         if vd != vs {
@@ -2564,8 +2733,11 @@ fn emit_x64_vec_inst<'a>(
                     }
                     Op::Load => {
                         let (vd, sp) = dst_vec(inst)?;
+                        let v64 = is_vec64_ty(ty_at(view.tys, inst)).is_some();
                         let emit_vld = |buf: &mut Vec<u8, Alloc<'a>>, base: XReg, off: i32| {
-                            if l512 {
+                            if v64 {
+                                x64::load_fp_disp(buf, true, vd, base, off);
+                            } else if l512 {
                                 x64::avx512_vmovdqu64_load(buf, vd, base, off);
                             } else if has_avx2 {
                                 x64::vmovdqu_load(buf, l256, vd, base, off);
@@ -2889,7 +3061,12 @@ fn emit_x64_vec_inst<'a>(
                 let st_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at)));
                 if let Some((_, _, vw)) = is_x64_vec_ty(st_ty, has_avx2, has_avx512) {
                     let vs = load_vec(&mut code, at_u32(view.extra, at), XMM14)?;
+                    let v64 = is_vec64_ty(st_ty).is_some();
                     let emit_vst = |buf: &mut Vec<u8, Alloc<'a>>, base: XReg, off: i32| {
+                        if v64 {
+                            x64::store_fp_disp(buf, true, vs, base, off);
+                            return;
+                        }
                         match vw {
                             VecW::W512 => x64::avx512_vmovdqu64_store(buf, vs, base, off),
                             VecW::W256 => x64::vmovdqu_store(buf, true, vs, base, off),
@@ -3116,7 +3293,8 @@ fn emit_x64_vec_inst<'a>(
                         }
                     }
                     let elem_bytes = 1u8 << vsize;
-                    let mut step = 8u8;
+                    // A 64-bit vector folds its own 8 bytes: the halving starts at 4.
+                    let mut step = if is_vec64_ty(ty_at(view.tys, to_idx(vec_v))).is_some() { 4u8 } else { 8u8 };
                     while step >= elem_bytes {
                         x64::movdqa_rr(&mut code, XMM15, XMM14);
                         x64::psrldq(&mut code, XMM15, step);
@@ -4434,6 +4612,40 @@ fn emit_x64_alu_mem_inst<'a>(
                         x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }
                 }
+                // No instruction reverses bits: the bytes reversed (`bswap`), then the nibbles, the
+                // bit pairs and the bits of each byte swapped through masks, then the value
+                // shifted down from the top of the 64-bit register.
+                Op::Bitrev => {
+                    let (rd, sp) = dst_gpr(inst)?;
+                    let rs = load_gpr(&mut code, at_u32(view.data, inst), R10)?;
+                    if rd != rs {
+                        x64::mov_rr(&mut code, true, rd, rs);
+                    }
+                    x64::bswap(&mut code, true, rd);
+                    // The mask's register: `r10` unless it is `rd`, else `rax` kept on the stack.
+                    let m = if rd == R10 { x64::RAX } else { R10 };
+                    if m == x64::RAX {
+                        x64::push_r64(&mut code, x64::RAX);
+                    }
+                    for (shift, mask) in [(4u8, 0x0f0f_0f0f_0f0f_0f0fu64), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
+                        x64::mov_imm64(&mut code, m, mask);
+                        x64::mov_rr(&mut code, true, R11, rd);
+                        x64::shift_ri(&mut code, true, 5, R11, shift);
+                        x64::alu_rr(&mut code, true, 0x21, R11, m);
+                        x64::alu_rr(&mut code, true, 0x21, rd, m);
+                        x64::shift_ri(&mut code, true, 4, rd, shift);
+                        x64::alu_rr(&mut code, true, 0x09, rd, R11);
+                    }
+                    if m == x64::RAX {
+                        x64::pop_r64(&mut code, x64::RAX);
+                    }
+                    if bits < 64 {
+                        x64::shift_ri(&mut code, true, 5, rd, u8_of(64 - bits));
+                    }
+                    if let Some(s) = sp {
+                        x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                    }
+                }
                 Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap => {
                     let (rd, sp) = dst_gpr(inst)?;
                     let rs = load_gpr(&mut code, at_u32(view.data, inst), R10)?;
@@ -5191,6 +5403,8 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let ptr_v = at_u32(view.extra, at + 2);
                         let rptr = load_gpr(&mut code, ptr_v, R10)?;
                         x64::prefetcht0(&mut code, rptr, 0);
+                    } else if name == b"llvm.x86.sse2.pause" {
+                        code.extend_from_slice(&[0xF3, 0x90]);
                     } else {
                         return Err(TierError::Refused {
                             tier: TIER,
@@ -5598,7 +5812,7 @@ mod tests {
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
         }
 
-        // Non-inline size (`64 > 32`) refuses cleanly.
+        // Non-inline size (`64 > 32`): a call of the C `memmove`, through its relocation.
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -5610,9 +5824,7 @@ mod tests {
         b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
         b.ret(&[]);
         let func = b.finish_checked().expect("x64 large memmove LIR builds");
-        assert!(
-            emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).is_err(),
-            "x64 memmove > 32B must refuse cleanly"
-        );
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("x64 memmove > 32B calls memmove");
+        assert!(!emitted.relocs.is_empty(), "x64 memmove > 32B calls the C routine through a relocation");
     }
 }

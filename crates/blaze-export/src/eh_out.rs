@@ -1374,7 +1374,8 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let personality_at = personality.map(|_| 0u64);
     let page = match platform {
         Platform::MacosArm64 => NATIVE_PAGE,
-        Platform::LinuxArm64 | Platform::LinuxX64 => crate::elf::PAGE,
+        Platform::LinuxArm64 => crate::elf::AARCH64.page,
+        Platform::LinuxX64 => crate::elf::X86_64.page,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
     let outside = standin.as_ref();

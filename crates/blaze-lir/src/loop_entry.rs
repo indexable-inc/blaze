@@ -683,7 +683,7 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                 return Ok(());
             }
         }
-        each_value(&view, at, |value| self.fetch(value));
+        view.each_value(at, |value| self.fetch(value));
         self.map[at] = self.copy(at)?;
         // An invoke's value is defined in its normal block and stored there.
         if !matches!(op, Op::Invoke | Op::InvokeIndirect) {
@@ -731,28 +731,5 @@ impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, A> {
 
     fn push_words(&mut self, words: &[u32]) {
         self.emit.func.extra.extend_from_slice(words);
-    }
-}
-
-/// Calls `f` with each value instruction `at` uses.
-fn each_value(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) {
-    match view.op(at).info().layout {
-        Layout::None => {}
-        Layout::Data(field) => {
-            if field == Field::Value {
-                f(view.data[at]);
-            }
-        }
-        Layout::Extra(fields) => {
-            let words = &view.extra[view.data[at] as usize..];
-            let mut visit = |word: Word| -> Result<(), Infallible> {
-                if let Word::Value(value) = word {
-                    f(value);
-                }
-                Ok(())
-            };
-            let walked = walk(words, fields, Ty(view.tys[at]), view.tys, &mut visit);
-            debug_assert!(walked.is_ok(), "the operands of a verified function walk");
-        }
     }
 }

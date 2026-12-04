@@ -17,7 +17,7 @@ use super::Optimizer;
 use crate::compose::emit::POLL_PAGE;
 use crate::tests::{FUEL, mask};
 
-const LINUX_X64: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
+const LINUX_X64: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
 
 struct NoNames;
 impl Names for NoNames {
@@ -498,4 +498,393 @@ fn x64_i128_ops_match_evaluator() {
             assert_eq!(call(&exec, [xv, yv, 0, 0]), want, "{what} x={xv:#x} y={yv:#x}");
         }
     }
+}
+
+/// `shuffle` of two 128-bit vectors at each lane width, with identity, broadcast, reversed,
+/// interleaved and both-operand masks, run on x86-64 against LIR's rule: lane `i` of the
+/// result is lane `mask[i]` of `a ++ b`.
+#[test]
+fn x64_shuffle_matches_rule() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    for (elem, lanes) in [(Scalar::I8, 16u32), (Scalar::I16, 8), (Scalar::I32, 4), (Scalar::I64, 2)] {
+        let ty = Ty::vector(elem, lanes).unwrap();
+        let n = lanes;
+        let masks: [std::vec::Vec<u32>; 5] = [
+            (0..n).collect(),
+            std::vec![1; n as usize],
+            (0..n).rev().collect(),
+            (0..n).map(|i| if i % 2 == 0 { i } else { n + i }).collect(),
+            (0..n).map(|i| (i * 3 + 1) % (2 * n)).collect(),
+        ];
+        for mask in &masks {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let pout = b.param(Ty::PTR);
+            let va = b.load(ty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(ty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let s = b.shuffle(ty, va, vb, mask);
+            b.store(Flags::NONE, s, pout, 0, MemAttrs::aligned(0));
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+            let f = b.finish_checked().unwrap();
+            let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+            let exec = place_x64(&emitted).unwrap();
+            let a: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
+            let bb: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+            let mut out = [0u8; 16];
+            call(&exec, [a.as_ptr() as u64, bb.as_ptr() as u64, out.as_mut_ptr() as u64, 0]);
+            let w = 16 / n as usize;
+            let both: std::vec::Vec<u8> = a.iter().chain(bb.iter()).copied().collect();
+            let want: std::vec::Vec<u8> = mask.iter().flat_map(|&k| both[k as usize * w..(k as usize + 1) * w].iter().copied()).collect();
+            assert_eq!(out.as_slice(), want.as_slice(), "{lanes} lanes, mask {mask:?}");
+        }
+    }
+}
+
+/// A `shuffle` of two `<16 x i8>` into an `<8 x i8>` (the low half, as core's `simd_shuffle!`
+/// takes it), stored: the store writes exactly its 8 bytes.
+#[test]
+fn x64_shuffle_to_64_bit_vector_stores_8_bytes() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let v16 = Ty::vector(Scalar::I8, 16).unwrap();
+    let v8 = Ty::vector(Scalar::I8, 8).unwrap();
+    let mask = [0u32, 17, 2, 19, 4, 21, 30, 7];
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let pa = b.param(Ty::PTR);
+    let pb = b.param(Ty::PTR);
+    let pout = b.param(Ty::PTR);
+    let va = b.load(v16, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+    let vb = b.load(v16, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+    let s = b.shuffle(v8, va, vb, &mask);
+    b.store(Flags::NONE, s, pout, 0, MemAttrs::aligned(0));
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    let f = b.finish_checked().unwrap();
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+    let exec = place_x64(&emitted).unwrap();
+    let a: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
+    let bb: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+    let mut out = [0xeeu8; 16];
+    call(&exec, [a.as_ptr() as u64, bb.as_ptr() as u64, out.as_mut_ptr() as u64, 0]);
+    let both: std::vec::Vec<u8> = a.iter().chain(bb.iter()).copied().collect();
+    let want: std::vec::Vec<u8> = mask.iter().map(|&k| both[k as usize]).chain([0xee; 8]).collect();
+    assert_eq!(out.as_slice(), want.as_slice());
+}
+
+/// stdarch's `__cpuid_count` block on x86-64 (`mov {0:r}, rbx; cpuid; xchg {0:r}, rbx`,
+/// `out(reg)`, `inout("eax")`, `inout("ecx")`, `out("edx")`), its four outputs stored, run on
+/// this host against `core::arch::x86_64::__cpuid_count`.
+#[test]
+fn x64_cpuid_asm_matches_core() {
+    use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, RegKind};
+    use blaze_lir::func::{AsmOperandKind, AsmRec};
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let leaf = b.param(Ty::I32);
+    let sub_leaf = b.param(Ty::I32);
+    let out = b.param(Ty::PTR);
+    let op = |kind, reg, reg_kind| AsmOperand { kind, reg, reg_kind, aux: 0 };
+    let id = b.asm_block(
+        &[
+            AsmPiece::Text("mov "),
+            AsmPiece::Operand { index: 0, modifier: Some('r') },
+            AsmPiece::Text(", rbx\ncpuid\nxchg "),
+            AsmPiece::Operand { index: 0, modifier: Some('r') },
+            AsmPiece::Text(", rbx"),
+        ],
+        &[
+            op(AsmOperandKind::Out, "reg", RegKind::Class),
+            op(AsmOperandKind::InOut, "eax", RegKind::Reg),
+            op(AsmOperandKind::InOut, "ecx", RegKind::Reg),
+            op(AsmOperandKind::Out, "edx", RegKind::Reg),
+        ],
+        AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS,
+        "",
+    );
+    let ty = b.compound(&[Ty::I32; 4]);
+    let r = b.asm(id, ty, &[leaf, sub_leaf]);
+    // `CpuidResult`'s order: eax, ebx, ecx, edx; the block's members: ebx, eax, ecx, edx.
+    for (member, at) in [(1u32, 0i32), (0, 4), (2, 8), (3, 12)] {
+        let x = b.project(r, member);
+        b.store(Flags::NONE, x, out, at, MemAttrs::aligned(2));
+    }
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    let f = b.finish_checked().unwrap();
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).expect("emit");
+    let exec = place_x64(&emitted).expect("place");
+    for (leaf, sub_leaf) in [(0u32, 0u32), (1, 0), (7, 0), (0xb, 1)] {
+        let mut got = [0u32; 4];
+        call(&exec, [u64::from(leaf), u64::from(sub_leaf), got.as_mut_ptr() as u64, 0]);
+        let want = core::arch::x86_64::__cpuid_count(leaf, sub_leaf);
+        // Leaf 0xb's edx is the running core's x2APIC id: compare the rest.
+        let want = [want.eax, want.ebx, want.ecx, if leaf == 0xb { got[3] } else { want.edx }];
+        assert_eq!(got, want, "leaf {leaf:#x}.{sub_leaf}");
+    }
+}
+
+/// An `asm!` block of one class operand, an explicit input and an `inout` with a split output
+/// (`mov {0}, rax; xchg {0}, rcx`), with an input live across it and a second block of one
+/// output: the parallel input move, the outputs and the value kept across both.
+#[test]
+fn x64_asm_moves_inputs_and_outputs() {
+    use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind};
+    use blaze_lir::func::{AsmOperandKind, AsmRec};
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let a = b.param(Ty::I64);
+    let c = b.param(Ty::I64);
+    let op = |kind, reg, reg_kind| AsmOperand { kind, reg, reg_kind, aux: 0 };
+    let swap = b.asm_block(
+        &[AsmPiece::Text("mov "), AsmPiece::Operand { index: 0, modifier: None }, AsmPiece::Text(", rax\nxchg "), AsmPiece::Operand { index: 0, modifier: None }, AsmPiece::Text(", rcx")],
+        &[op(AsmOperandKind::Out, "reg", RegKind::Class), op(AsmOperandKind::In, "rax", RegKind::Reg), op(AsmOperandKind::InOut, "rcx", RegKind::Reg)],
+        0,
+        "",
+    );
+    let ty = b.compound(&[Ty::I64, Ty::I64]);
+    // rcx's input is `a`, rax's `c`: the inputs cross the registers they come in.
+    let r = b.asm(swap, ty, &[c, a]);
+    let x = b.project(r, 0);
+    let y = b.project(r, 1);
+    // `mov {0:e}, {1:e}` of one class input and one class output: the low half, zero-extended.
+    let low = b.asm_block(
+        &[AsmPiece::Text("mov "), AsmPiece::Operand { index: 0, modifier: Some('e') }, AsmPiece::Text(", "), AsmPiece::Operand { index: 1, modifier: Some('e') }],
+        &[op(AsmOperandKind::LateOut, "reg", RegKind::Class), op(AsmOperandKind::In, "reg", RegKind::Class)],
+        AsmRec::PURE | AsmRec::NOMEM | AsmRec::NOSTACK,
+        "",
+    );
+    let z = b.asm(low, Ty::I64, &[a]);
+    let eight = b.iconst(Ty::I64, 8);
+    let sixteen = b.iconst(Ty::I64, 16);
+    let xs = b.binary(Op::Shl, Flags::NONE, x, sixteen);
+    let ys = b.binary(Op::Shl, Flags::NONE, y, eight);
+    let s = b.binary(Op::Xor, Flags::NONE, xs, ys);
+    let s = b.binary(Op::Xor, Flags::NONE, s, z);
+    let s = b.binary(Op::Add, Flags::NONE, s, c);
+    b.ret(&[s]);
+    let f = b.finish_checked().unwrap();
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).expect("emit");
+    let exec = place_x64(&emitted).expect("place");
+    for (a, c) in [(1u64, 2u64), (0x1_0000_0003, 5), (u64::MAX, 0x77)] {
+        // {0} = rax = c, then xchg with rcx = a: x = a, y (rcx) = c.
+        let want = ((a << 16) ^ (c << 8) ^ (a & 0xffff_ffff)).wrapping_add(c);
+        assert_eq!(call(&exec, [a, c, 0, 0]), want, "a {a:#x} c {c:#x}");
+    }
+}
+
+/// `bitrev` at 8, 16, 32 and 64 bits against the evaluator, on edge values.
+#[test]
+fn x64_bitrev_matches_evaluator() {
+    for (width, ty) in [(8u32, Ty::I8), (16, Ty::I16), (32, Ty::I32), (64, Ty::I64)] {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(ty);
+        let _y = b.param(ty);
+        let r = b.unary(Op::Bitrev, Flags::NONE, x);
+        let rz = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, r) } else { r };
+        b.ret(&[rz]);
+        let f = b.finish_checked().unwrap();
+        agrees_on(&f, "bitrev", &edge_pairs(width), width);
+    }
+}
+
+/// The integer reduces of a 64-bit vector made by a `shuffle` (so its register's upper 8 bytes
+/// hold other lanes) read only its own lanes.
+#[test]
+fn x64_reduce_of_64_bit_vector_reads_its_lanes() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    for (elem, bits) in [(Scalar::I8, 8u32), (Scalar::I16, 16), (Scalar::I32, 32)] {
+        let full = Ty::vector(elem, 128 / bits).unwrap();
+        let half = Ty::vector(elem, 64 / bits).unwrap();
+        let lane_ty = Ty::int(bits).unwrap();
+        let n = 64 / bits;
+        let mask: std::vec::Vec<u32> = (0..n).map(|i| 2 * i).collect();
+        // `reduce_umax` is built for byte lanes only (`pmaxub`).
+        let umax: &[Op] = if bits == 8 { &[Op::ReduceUmax] } else { &[] };
+        for &op in [Op::ReduceAdd, Op::ReduceAnd, Op::ReduceOr, Op::ReduceXor].iter().chain(umax) {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let va = b.load(full, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(full, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let s = b.shuffle(half, va, vb, &mask);
+            let r = b.convert(op, Flags::NONE, lane_ty, s);
+            let rz = b.convert(Op::Zext, Flags::NONE, Ty::I64, r);
+            b.ret(&[rz]);
+            let f = b.finish_checked().unwrap();
+            let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+            let exec = place_x64(&emitted).unwrap();
+            let a: [u8; 16] = [0x81, 0x7f, 0x13, 0xf0, 0x55, 0xaa, 0x01, 0xfe, 0x33, 0xcc, 0x0f, 0xf1, 0x80, 0x02, 0x44, 0xbb];
+            let bb = [0xffu8; 16];
+            let lanes: std::vec::Vec<u64> = mask
+                .iter()
+                .map(|&k| {
+                    let w = (bits / 8) as usize;
+                    a[k as usize * w..(k as usize + 1) * w].iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x))
+                })
+                .collect();
+            let m = (1u64 << bits) - 1;
+            let want = match op {
+                Op::ReduceAdd => lanes.iter().fold(0u64, |v, &x| v.wrapping_add(x)) & m,
+                Op::ReduceAnd => lanes.iter().fold(m, |v, &x| v & x),
+                Op::ReduceOr => lanes.iter().fold(0, |v, &x| v | x),
+                Op::ReduceXor => lanes.iter().fold(0, |v, &x| v ^ x),
+                _ => lanes.iter().copied().max().unwrap(),
+            };
+            assert_eq!(call(&exec, [a.as_ptr() as u64, bb.as_ptr() as u64, 0, 0]), want, "{} at {bits} bits", op.name());
+        }
+    }
+}
+
+/// A function of 512-bit vectors on a machine without AVX-512 is taken to its lanes before the
+/// selector: `<64 x i8>` loads, an add and a store give the bytes' wrapping sums.
+#[test]
+fn x64_vectors_past_the_machine_are_taken_to_lanes() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let v64 = Ty::vector(Scalar::I8, 64).unwrap();
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let pa = b.param(Ty::PTR);
+    let pb = b.param(Ty::PTR);
+    let pout = b.param(Ty::PTR);
+    let va = b.load(v64, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+    let vb = b.load(v64, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+    let s = b.binary(Op::Add, Flags::NONE, va, vb);
+    b.store(Flags::NONE, s, pout, 0, MemAttrs::aligned(0));
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    let f = b.finish_checked().unwrap();
+    let emitted = super::emit_x64(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+    let exec = place_x64(&emitted).unwrap();
+    let a: [u8; 64] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+    let bb: [u8; 64] = core::array::from_fn(|i| 250usize.wrapping_sub(i * 5) as u8);
+    let mut out = [0u8; 64];
+    call(&exec, [a.as_ptr() as u64, bb.as_ptr() as u64, out.as_mut_ptr() as u64, 0]);
+    let want: [u8; 64] = core::array::from_fn(|i| a[i].wrapping_add(bb[i]));
+    assert_eq!(out, want);
+}
+
+/// `bitmask` of an `eq` compare's mask at each lane width (and 32 byte lanes in AVX2's 256
+/// bits): lane `k`'s bit at bit `k`.
+#[test]
+fn x64_bitmask_of_a_compare_has_each_lanes_bit() {
+    use blaze_lir::builder::MemAttrs;
+    use blaze_lir::{IntCond, Scalar};
+    for (elem, lanes) in [(Scalar::I8, 16u32), (Scalar::I16, 8), (Scalar::I32, 4), (Scalar::I64, 2), (Scalar::I8, 32)] {
+        let ty = Ty::vector(elem, lanes).unwrap();
+        let out = if lanes > 16 { Ty::I32 } else { Ty::int(lanes.max(8).next_power_of_two()).unwrap() };
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let va = b.load(ty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vb = b.load(ty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+        let m = b.icmp(IntCond::Eq, va, vb);
+        let bits = b.convert(Op::Bitmask, Flags::NONE, out, m);
+        let r = b.convert(Op::Zext, Flags::NONE, Ty::I64, bits);
+        b.ret(&[r]);
+        let f = b.finish_checked().unwrap();
+        let emitted = super::emit_x64(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        let w = if lanes == 32 { 1 } else { 16 / lanes as usize };
+        let a: [u8; 32] = core::array::from_fn(|i| i as u8);
+        // Lanes 0, 2, 3 and every fourth from 5 equal; the rest differ in their last byte.
+        let equal = |k: usize| k == 0 || k == 2 || k == 3 || (k >= 5 && k % 4 == 1);
+        let bb: [u8; 32] = core::array::from_fn(|i| if equal(i / w) || i % w != w - 1 { a[i] } else { a[i] ^ 0x40 });
+        let want = (0..lanes as usize).filter(|&k| equal(k)).fold(0u64, |v, k| v | 1 << k);
+        assert_eq!(call(&exec, [a.as_ptr() as u64, bb.as_ptr() as u64, 0, 0]), want, "{lanes} lanes");
+    }
+}
+
+/// An op not built for a 64-bit vector (`add` of two `<8 x i8>`) takes its function to lanes.
+#[test]
+fn x64_64_bit_vector_add_is_taken_to_lanes() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let v8 = Ty::vector(Scalar::I8, 8).unwrap();
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let pa = b.param(Ty::PTR);
+    let pb = b.param(Ty::PTR);
+    let pout = b.param(Ty::PTR);
+    let va = b.load(v8, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+    let vb = b.load(v8, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+    let s = b.binary(Op::Add, Flags::NONE, va, vb);
+    b.store(Flags::NONE, s, pout, 0, MemAttrs::aligned(0));
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    let f = b.finish_checked().unwrap();
+    let emitted = super::emit_x64(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+    let exec = place_x64(&emitted).unwrap();
+    let a: [u8; 8] = [1, 2, 3, 250, 128, 0, 77, 255];
+    let bb: [u8; 8] = [9, 254, 7, 10, 128, 0, 1, 1];
+    let mut out = [0xeeu8; 16];
+    call(&exec, [a.as_ptr() as u64, bb.as_ptr() as u64, out.as_mut_ptr() as u64, 0]);
+    let want: std::vec::Vec<u8> = (0..8).map(|i| a[i].wrapping_add(bb[i])).chain([0xee; 8]).collect();
+    assert_eq!(out.as_slice(), want.as_slice());
+}
+
+/// `bitcast` between vectors as wide is the same bits: `<16 x i8>` loaded, read as `<4 x i32>`
+/// and added lane-wise.
+#[test]
+fn x64_vector_bitcast_keeps_the_bits() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let (v16, v4) = (Ty::vector(Scalar::I8, 16).unwrap(), Ty::vector(Scalar::I32, 4).unwrap());
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let pa = b.param(Ty::PTR);
+    let pout = b.param(Ty::PTR);
+    let va = b.load(v16, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+    let words = b.convert(Op::Bitcast, Flags::NONE, v4, va);
+    let sum = b.binary(Op::Add, Flags::NONE, words, words);
+    b.store(Flags::NONE, sum, pout, 0, MemAttrs::aligned(0));
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    let f = b.finish_checked().unwrap();
+    let emitted = super::emit_x64(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap();
+    let exec = place_x64(&emitted).unwrap();
+    let a: [u8; 16] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+    let mut out = [0u8; 16];
+    call(&exec, [a.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]);
+    let want: std::vec::Vec<u8> = a.chunks(4).flat_map(|c| u32::from_le_bytes(c.try_into().unwrap()).wrapping_mul(2).to_le_bytes()).collect();
+    assert_eq!(out.as_slice(), want.as_slice());
 }

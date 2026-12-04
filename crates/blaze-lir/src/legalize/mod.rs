@@ -50,7 +50,7 @@ mod tests;
 mod wide_tests;
 
 pub use quad::SoftFloat;
-pub use wide::{WideRoutine, WideRoutines, legalize_wide, wide_needed};
+pub use wide::{NoQuad, WideRoutine, WideRoutines, legalize_wide, wide_needed};
 
 /// The version of what [`legalize`] emits: part of the key of every Reference and Fast tier
 /// record made from its output.

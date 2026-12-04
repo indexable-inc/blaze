@@ -324,7 +324,7 @@ fn optimized_equals_export_with_rust_tls() {
                 let facts = check::macho(&b).unwrap();
                 assert!(matches!(facts.mod_init, Some((_, 8))));
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX64 => {
                 let facts = check::elf(&b).unwrap();
                 assert_eq!(facts.tls, Some((0, 8, 16)));
             }

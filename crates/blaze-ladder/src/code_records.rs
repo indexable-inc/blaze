@@ -636,7 +636,7 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
         }
     }
     match isa.arch {
-        Arch::X86_64 => Machine { arch: Arch::X86_64, os, features: 0 },
+        Arch::X86_64 => Machine { arch: Arch::X86_64, os, features: Machine::X64_LEVEL },
         _ => Machine { arch: Arch::Arm64, os, features },
     }
 }

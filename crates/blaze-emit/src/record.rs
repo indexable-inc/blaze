@@ -119,7 +119,7 @@ pub(crate) fn emit_record_sourced<'a>(
             crate::Os::MacOs => blaze_tier::Os::MacOs,
             crate::Os::Linux => blaze_tier::Os::Linux,
         };
-        let machine = blaze_tier::Machine { arch: isa.arch, os, features: 0 };
+        let machine = blaze_tier::Machine { arch: isa.arch, os, features: blaze_tier::Machine::X64_LEVEL };
         let (record, insts) = crate::opt::emit_x64_record(func, names, machine, traps, alloc)?;
         return Ok((record, insts, Called::NONE));
     }

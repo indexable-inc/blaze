@@ -31,8 +31,6 @@ use crate::layout::{FixTo, Laid, Plan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 
-pub const PAGE: u64 = 0x1_0000;
-
 pub(crate) const EHDR: u64 = 64;
 pub(crate) const PHDR: u64 = 56;
 /// Every program header at the most: PHDR, INTERP, NOTE, up to six LOADs (text, const, data,
@@ -53,6 +51,8 @@ pub(crate) struct ElfArch {
     pub(crate) abs64: u64,
     pub(crate) tprel64: u64,
     pub(crate) tlsdesc: u64,
+    /// The segments' alignment: the page the native image of this machine is laid on.
+    pub(crate) page: u64,
 }
 
 /// AArch64 ELF (`EM_AARCH64`, `R_AARCH64_*`).
@@ -64,11 +64,21 @@ pub(crate) const AARCH64: ElfArch = ElfArch {
     abs64: R_AARCH64_ABS64,
     tprel64: R_AARCH64_TLS_TPREL64,
     tlsdesc: R_AARCH64_TLSDESC,
+    page: blaze_native::layout::Layout::LINUX_ARM64.page,
 };
 
 /// x86-64 psABI (`EM_X86_64`, `R_X86_64_{RELATIVE, GLOB_DAT, 64, TPOFF64, TLSDESC}`).
 pub(crate) const X86_64: ElfArch =
-    ElfArch { em: 62, interp: "/lib64/ld-linux-x86-64.so.2", relative: 8, glob_dat: 6, abs64: 1, tprel64: 18, tlsdesc: 36 };
+    ElfArch {
+        em: 62,
+        interp: "/lib64/ld-linux-x86-64.so.2",
+        relative: 8,
+        glob_dat: 6,
+        abs64: 1,
+        tprel64: 18,
+        tlsdesc: 36,
+        page: blaze_native::layout::Layout::LINUX_X64.page,
+    };
 
 const _: () = assert!(AARCH64.interp.len() as u64 + 1 <= INTERP_ROOM && X86_64.interp.len() as u64 + 1 <= INTERP_ROOM);
 /// `Elf64_Nhdr` (namesz, descsz, type), "GNU\0", a 16-byte id.
@@ -206,7 +216,8 @@ pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool, x86_6
     let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
     let init_entries = if has_inits { 2u64 } else { 0u64 };
     let dyn_count = DYN_COUNT + extra_libs + init_entries;
-    Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16, x86_64 }
+    let page = if x86_64 { X86_64.page } else { AARCH64.page };
+    Plan { page, text_at: TEXT_AT, const_head: dyn_count * 16, x86_64 }
 }
 
 /// Computes the `tpidr_el0`-relative byte offset of Rust's 8-byte `ROOT` pointer in the
@@ -445,20 +456,20 @@ fn write_image_par<'a, R: ExportRunner>(
     let has_data = !laid.data.is_empty() || laid.zero_len > 0;
     let konst_len = u64_of(laid.konst.len(), "the const region")?;
     let data_len = u64_of(laid.data.len(), "the data region")?;
-    let const_mem = up(konst_len, PAGE);
+    let const_mem = up(konst_len, arch.page);
     let mut file_end = laid.const_at + const_mem;
     if !laid.data.is_empty() {
-        file_end = laid.data_at + up(data_len, PAGE);
+        file_end = laid.data_at + up(data_len, arch.page);
     }
     let mut vm_end = laid.end;
     let mut native_file = 0u64;
     let mut native_code_len = 0u64;
     let mut native_data_filesz = 0u64;
     if let Some(m) = native {
-        native_file = up(file_end, PAGE);
+        native_file = up(file_end, arch.page);
         native_code_len = m.data_at - m.text_at;
         native_data_filesz = m.file_end.saturating_sub(m.data_at);
-        file_end = up(native_file + native_code_len + native_data_filesz, PAGE);
+        file_end = up(native_file + native_code_len + native_data_filesz, arch.page);
         vm_end = m.end;
     }
     let meta_off = file_end;
@@ -779,18 +790,18 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     phdr(out, PT_NOTE, PF_R, NOTE_AT, NOTE_AT, NOTE_LEN, NOTE_LEN, 4);
     // The executable load holds the code and, after it, the unwind tables (eh_out.rs).
-    phdr(out, PT_LOAD, PF_R | PF_X, 0, 0, eh.end(), eh.end(), PAGE);
-    phdr(out, PT_LOAD, PF_R | PF_W, laid.const_at, laid.const_at, konst_len, const_mem, PAGE);
+    phdr(out, PT_LOAD, PF_R | PF_X, 0, 0, eh.end(), eh.end(), arch.page);
+    phdr(out, PT_LOAD, PF_R | PF_W, laid.const_at, laid.const_at, konst_len, const_mem, arch.page);
     if has_data {
-        phdr(out, PT_LOAD, PF_R | PF_W, laid.data_at, laid.data_at, data_len, laid.end - laid.data_at, PAGE);
+        phdr(out, PT_LOAD, PF_R | PF_W, laid.data_at, laid.data_at, data_len, laid.end - laid.data_at, arch.page);
     }
     if let Some(m) = native {
         if has_native_text {
-            phdr(out, PT_LOAD, PF_R | PF_X, native_file, m.text_at, native_code_len, native_code_len, PAGE);
+            phdr(out, PT_LOAD, PF_R | PF_X, native_file, m.text_at, native_code_len, native_code_len, arch.page);
         }
-        phdr(out, PT_LOAD, PF_R | PF_W, native_file + native_code_len, m.data_at, native_data_filesz, m.end - m.data_at, PAGE);
+        phdr(out, PT_LOAD, PF_R | PF_W, native_file + native_code_len, m.data_at, native_data_filesz, m.end - m.data_at, arch.page);
     }
-    phdr(out, PT_LOAD, PF_R, meta_off, meta_at, meta_len, meta_len, PAGE);
+    phdr(out, PT_LOAD, PF_R, meta_off, meta_at, meta_len, meta_len, arch.page);
     phdr(out, PT_DYNAMIC, PF_R | PF_W, laid.const_at, laid.const_at, dyn_bytes, dyn_bytes, 8);
     if let Some(t) = tls_phdr {
         phdr(out, PT_TLS, PF_R, t.offset, t.vaddr, t.filesz, t.memsz, t.align);

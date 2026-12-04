@@ -1991,17 +1991,40 @@ pub(crate) fn emit_x64<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, RecordEmitError> {
     let view = func.view();
-    if !blaze_lir::legalize::wide_needed(&view) {
+    let lanes = x64_lanes_needed(&view, machine);
+    let wide = blaze_lir::legalize::wide_needed(&view);
+    if !lanes && !wide {
         return <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), func, names, machine, alloc)
             .map_err(|error| selector_refused(Selector::X64, Some(view), error));
     }
     let mut owned = view.to_func_in(alloc);
+    if lanes {
+        blaze_lir::legalize::legalize(&mut owned, &blaze_lir::legalize::NoQuad, alloc).map_err(RecordEmitError::Legalize)?;
+    }
     let rows = WideRows::add(&mut owned).map_err(RecordEmitError::Legalize)?;
-    blaze_lir::legalize::legalize_wide(&mut owned, &rows, alloc).map_err(RecordEmitError::Legalize)?;
+    if wide {
+        blaze_lir::legalize::legalize_wide(&mut owned, &rows, alloc).map_err(RecordEmitError::Legalize)?;
+    }
     let legal = VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?;
     let names = WideNames { names, first: rows.first };
     <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), legal.verified(), &names, machine, alloc)
         .map_err(|error| selector_refused(Selector::X64, Some(legal.view()), error))
+}
+
+/// Whether `view` holds a vector no `machine` register holds (a 512-bit one without AVX-512,
+/// one of other than 64, 128 or 256 bits), or a 64-bit one in an op not built for it: then the
+/// whole function is taken to its lanes (blaze-lir `legalize`) before the selector runs. A
+/// compare's mask is the selector's.
+fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
+    let (avx2, avx512) = (machine.features & Machine::AVX2 != 0, machine.features & Machine::AVX512 != 0);
+    let held = |ty: blaze_lir::Ty| {
+        matches!(ty.form(), blaze_lir::ty::Form::Scalar | blaze_lir::ty::Form::Compound)
+            || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
+            || regalloc::is_vec_mask_ty(ty).is_some()
+    };
+    view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
+        || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))
+        || (0..view.len()).any(|inst| x86_64::x64_vec64_unbuilt(view, inst))
 }
 
 /// The function's reference rows of the `i128` division routines it calls, at places past

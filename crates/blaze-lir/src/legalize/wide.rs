@@ -70,8 +70,9 @@ pub trait WideRoutines {
 /// System V x86-64's integer argument registers.
 const GPRS: u32 = 6;
 
-/// Binds no `f128` routine: [`legalize_wide`] lowers no float.
-struct NoQuad;
+/// Binds no `f128` routine: [`legalize_wide`] lowers no float, and a caller of
+/// [`super::legalize`] with it has any `f128` operation refused by name.
+pub struct NoQuad;
 
 impl QuadRoutines for NoQuad {
     fn routine(&self, _: SoftFloat) -> Option<RefId> {

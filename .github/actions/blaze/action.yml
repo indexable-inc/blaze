@@ -9,6 +9,9 @@
 name: blaze
 description: Install pinned v2 blaze + blaze-launcher (.github/blaze-cli-version), restore split tools/clang/store caches, configure Linux sandbox/memlock, and warm toolchain records
 inputs:
+  install-pinned:
+    description: install the pinned release (false where none is released for this host; a later step puts a stage-0 blaze in ~/.blaze/bin)
+    default: "true"
   warm-toolchain:
     description: run `blaze warm-toolchain` after install (true or false)
     default: "true"
@@ -75,6 +78,7 @@ runs:
       id: install
       shell: bash
       env:
+        INSTALL_PINNED: ${{ inputs.install-pinned }}
         REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
         SAVE_STORE: ${{ inputs.save-store }}
       run: |
@@ -90,6 +94,7 @@ runs:
           pinned_toolchain="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
         fi
 
+        if [ "$INSTALL_PINNED" = "true" ]; then
         have=""
         if [ -x "$bin/blaze" ]; then
           have=$("$bin/blaze" --version 2>/dev/null | awk '$1 == "blaze" { print $2 }' || true)
@@ -118,6 +123,7 @@ runs:
           exit 1
         fi
         blaze --version
+        fi
 
         # Keep cached home store bounded on GitHub-hosted runners without forcing mid-build compaction.
         echo "BLAZE_HOME=$blaze_home" >> "$GITHUB_ENV"
@@ -185,6 +191,39 @@ runs:
             LLVM-23.1.4-Linux-ARM64/bin/llvm-ar \
             LLVM-23.1.4-Linux-ARM64/bin/llvm-nm \
             LLVM-23.1.4-Linux-ARM64/lib/clang
+          rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
+          rm -f "$archive"
+        fi
+
+    # Pinned clang-23 shelf for Linux X64 deferred C tasks and clang probes (pins/clang.json).
+    # Cached under $BLAZE_HOME/toolchain/clang/<sha256> via actions/cache@v6 above.
+    - name: ensure Linux X64 clang shelf (pins/clang.json)
+      if: inputs.need-clang == 'true' && runner.os == 'Linux' && runner.arch == 'X64'
+      shell: bash
+      run: |
+        set -euo pipefail
+        shelf_sha="25d814fda50d5fb0084b42be09605d8b1595d49d5e2e03a3345d7e112ff6f9f3"
+        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/toolchain/clang"
+        shelf_dir="$shelf_root/$shelf_sha"
+        if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
+          mkdir -p "$shelf_root"
+          archive="$shelf_root/$shelf_sha.tar.xz"
+          timeout -k 30 600 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-Linux-X64.tar.xz" \
+            -o "$archive.part"
+          echo "$shelf_sha  $archive.part" | sha256sum -c -
+          mv -f "$archive.part" "$archive"
+          stage="$shelf_dir.stage.$$"
+          rm -rf "$stage" && mkdir -p "$stage"
+          timeout -k 30 300 tar -xJf "$archive" -C "$stage" --strip-components=1 \
+            LLVM-23.1.4-Linux-X64/bin/clang \
+            LLVM-23.1.4-Linux-X64/bin/clang++ \
+            LLVM-23.1.4-Linux-X64/bin/clang-23 \
+            LLVM-23.1.4-Linux-X64/bin/lld \
+            LLVM-23.1.4-Linux-X64/bin/ld.lld \
+            LLVM-23.1.4-Linux-X64/bin/llvm-ar \
+            LLVM-23.1.4-Linux-X64/bin/llvm-nm \
+            LLVM-23.1.4-Linux-X64/lib/clang
           rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
           rm -f "$archive"
         fi

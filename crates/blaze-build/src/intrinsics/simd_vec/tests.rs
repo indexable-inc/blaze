@@ -69,7 +69,7 @@ fn reduce_and_saturate() {
     let max = {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
         let needs_drop = |_: PTy| false;
-        let mut icx = IntrinsicCx { layouts: &mut ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: VaListKind::Ptr };
+        let mut icx = IntrinsicCx { layouts: &mut ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: crate::intrinsics::VaListKind::Ptr };
         // `vqsubq_u8(x, y)`
         let generics = [GenericArg::Ty(u8x16)];
         let args = [Arg::Place(addrs[0]), Arg::Place(addrs[1])];
@@ -149,7 +149,7 @@ fn wide_cast_and_reduce_sum() {
     let sum = {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
         let needs_drop = |_: PTy| false;
-        let mut icx = IntrinsicCx { layouts: &mut ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: VaListKind::Ptr };
+        let mut icx = IntrinsicCx { layouts: &mut ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: crate::intrinsics::VaListKind::Ptr };
         let cast_generics = [GenericArg::Ty(u16x32), GenericArg::Ty(u32x32)];
         let cast_args = [Arg::Place(addr)];
         let cast_call = Call { which: Which::Simd(SimdOp::As), generics: &cast_generics, args: &cast_args, ret: u32x32, site: None };

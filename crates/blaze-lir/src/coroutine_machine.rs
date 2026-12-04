@@ -548,39 +548,6 @@ fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
     }
 }
 
-/// Visits every SSA value operand referenced by instruction `at`.
-fn each_value(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) {
-    match view.op(at).info().layout {
-        Layout::None => {}
-        Layout::Data(field) => {
-            if field == Field::Value
-                && let Some(&word) = view.data.get(at)
-            {
-                f(word);
-            }
-        }
-        Layout::Extra(fields) => {
-            let Some(&start) = view.data.get(at) else {
-                return;
-            };
-            let Some(words) = view.extra.get(idx_u32(start)..) else {
-                return;
-            };
-            let Some(&ty_bits) = view.tys.get(at) else {
-                return;
-            };
-            let mut visit = |word: Word| -> Result<(), ()> {
-                if let Word::Value(value) = word {
-                    f(value);
-                }
-                Ok(())
-            };
-            let walked = walk(words, fields, Ty(ty_bits), view.tys, &mut visit);
-            debug_assert!(walked.is_ok(), "operands of a verified function walk");
-        }
-    }
-}
-
 /// Iterative reachability over `view`'s blocks from `roots`. Bounded to at most `view.blocks()`
 /// worklist pops.
 fn reach<S: Allocator + Copy>(view: &View<'_>, roots: &[u32], cancel_edges: bool, alloc: S) -> Vec<bool, S> {
@@ -873,7 +840,7 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
         }
         let b_u32 = u32::try_from(b).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
         for at in view.block(Block(b_u32)) {
-            each_value(view, at, |val| {
+            view.each_value(at, |val| {
                 let v_idx = idx_u32(val);
                 if view.op(v_idx) == Op::SlotAddr
                     && block_of.get(v_idx).copied() != Some(b_u32)

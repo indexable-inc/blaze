@@ -1015,6 +1015,30 @@ impl<'a> View<'a> {
         Operands::of(*self, inst)
     }
 
+    /// Calls `f` with each value instruction `inst` uses, in operand order.
+    pub fn each_value(&self, inst: usize, mut f: impl FnMut(u32)) {
+        use crate::op::{Field, Layout, Word, walk};
+        match self.op(inst).info().layout {
+            Layout::None => {}
+            Layout::Data(field) => {
+                if field == Field::Value {
+                    f(self.data[inst]);
+                }
+            }
+            Layout::Extra(fields) => {
+                let words = &self.extra[self.data[inst] as usize..];
+                let mut visit = |word: Word| -> Result<(), core::convert::Infallible> {
+                    if let Word::Value(value) = word {
+                        f(value);
+                    }
+                    Ok(())
+                };
+                let walked = walk(words, fields, Ty(self.tys[inst]), self.tys, &mut visit);
+                debug_assert!(walked.is_ok(), "the operands of a verified function walk");
+            }
+        }
+    }
+
     pub fn blocks(&self) -> usize {
         self.block_starts.len()
     }

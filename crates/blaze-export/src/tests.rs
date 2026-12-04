@@ -797,7 +797,7 @@ fn elf_native_merge_full_end_to_end() {
     assert_eq!(loads[3].0, 6); // native data rw-
     assert_eq!(loads[4].0, 4); // meta r--
     let shift = loads[2].2 - 0x1_0000;
-    assert_eq!(shift % elf::PAGE, 0);
+    assert_eq!(shift % elf::AARCH64.page, 0);
     assert_eq!(loads[3].2, 0x2_0000 + shift, "native data PT_LOAD starts at shifted Got");
     assert!(loads[3].4 > loads[3].3, "native data memsz covers ThreadZero + Zero past filesz");
 
@@ -1778,7 +1778,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::MacosArm64 => {
                 check::macho(&seq_out).expect("sequential Mach-O must validate");
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
         }
@@ -2605,7 +2605,7 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
                 check::macho(&def1).expect("Mach-O default producer passes check::macho");
                 check::macho(&cust1).expect("Mach-O custom producer passes check::macho");
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX64 => {
                 check::elf(&def1).expect("ELF default producer passes check::elf");
                 check::elf(&cust1).expect("ELF custom producer passes check::elf");
             }

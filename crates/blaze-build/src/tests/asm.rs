@@ -88,6 +88,58 @@ fn quanta_cntvct() {
     println!("asm \"mrs {{0}}, cntvct_el0\": one out(reg) output of i64, options [nomem nostack], stored to t");
 }
 
+/// x86-64's `asm!` builds as AArch64's does (the walk keeps register and class names as
+/// written; the x86-64 emitter places them): `fn main() -> u64 { let mut t = 0u64;
+/// asm!("mov {0:r}, rbx", out(reg) t, out("edx") _, options(nostack)); t }`. The discarded
+/// `edx` is a whole 64-bit general register (`asm_discard`), so the result is the pair
+/// `{i64, i64}`, member 0 stored to `t`. A wrong fix fails here: a walk that still refuses
+/// x86-64, refuses the discarded `edx`, or drops the `:r` modifier or the explicit register.
+#[test]
+fn x86_64_asm_builds_with_a_discarded_general_register() {
+    use blaze_lir::func::{AsmOperandKind, AsmPieceRec};
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U64);
+    let mut b = BodyBuf::new();
+    // "mov " 0..4, ", rbx" 4..9, "reg" 9..12, "edx" 12..15.
+    b.asm_text = "mov , rbxregedx";
+    b.asm_pieces.extend([
+        TcPiece::Text { first: 0, len: 4 },
+        TcPiece::Operand { index: 0, modifier: Some('r') },
+        TcPiece::Text { first: 4, len: 5 },
+    ]);
+    let t = b.bind("t");
+    let zero = b.int(0, Some(IntSuffix::Uint(UintTy::U64)));
+    let place = b.local(t);
+    let discard = b.e(Expr::Underscore);
+    b.asm_operands.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 9, len: 3 }), expr: place, out_expr: None });
+    b.asm_operands.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Explicit { first: 12, len: 3 }), expr: discard, out_expr: None });
+    let asm = b.e(Expr::Asm {
+        pieces: List { start: 0, len: 3 },
+        operands: List { start: 0, len: 2 },
+        options: blaze_lir::func::AsmRec::NOSTACK as u16,
+        clobber_abis: List::EMPTY,
+        arch: AsmArch::X86_64,
+    });
+    let tail = b.local(t);
+    let root = b.block(&[Stmt::Let { pat: t, ty: None, init: Some(zero), else_: None }, Stmt::Expr { expr: asm, semi: true }], Some(tail));
+    let mut ground = PortableTys::new_in(Alloc::global());
+    let built = build_instance_refusing(&w, &b, MAIN, root, &[], &mut ground, &[Op::Asm]).unwrap_or_else(|e| panic!("{e}"));
+    let view = built.func.view();
+    let text = blaze_lir::print(view);
+    let asm_at = (0..view.ops.len()).find(|&i| view.op(i) == Op::Asm).unwrap_or_else(|| panic!("no `asm`:\n{text}"));
+    let members: Vec<u16, Global> = view.members(view.ty(Value(asm_at as u32))).iter().copied().collect();
+    assert_eq!(members.as_slice(), &[Ty::I64.0, Ty::I64.0], "the result is not `{{i64, i64}}`:\n{text}");
+    let id = view.operands(asm_at).asm();
+    let ops = view.asm_operands_of(id);
+    assert_eq!(ops.len(), 2, "{text}");
+    assert_eq!((ops[0].kind, ops[0].class, view.asm_str(ops[0].reg_first, ops[0].reg_len)), (AsmOperandKind::Out as u8, 1, &b"reg"[..]), "{text}");
+    assert_eq!((ops[1].kind, ops[1].class, view.asm_str(ops[1].reg_first, ops[1].reg_len)), (AsmOperandKind::Out as u8, 0, &b"edx"[..]), "{text}");
+    let pieces = view.asm_pieces_of(id);
+    assert!(pieces.iter().any(|p| p.kind == AsmPieceRec::OPERAND && p.a == 0 && p.b == u32::from('r')), "no `{{0:r}}` placeholder:\n{text}");
+    let projected = (asm_at + 1..view.ops.len()).any(|i| view.op(i) == Op::Project && view.operands(i).value() == Value(asm_at as u32));
+    assert!(projected, "member 0 is not taken from the result:\n{text}");
+}
+
 /// A `#[unsafe(naked)]` function with parameters and `naked_asm!("... bl {0} ...", sym target)`:
 /// - type-checks with ZERO `E0133 RequiresUnsafe` diagnostics without an `unsafe {}` block;
 /// - builds with ZERO parameter `slot_addr`/`store` instructions and ZERO `TrapSource`s;

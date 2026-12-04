@@ -820,6 +820,32 @@ pub(crate) fn vec_fp_bin<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, opc: 
     buf.extend_from_slice(&[0x0f, opc, modrm(3, dst, src)]);
 }
 
+/// A lane's top bit into `dst`'s bit per lane, the rest zero: `pmovmskb` (`66 0F D7`, byte lanes),
+/// `movmskps` (`0F 50`, 32-bit lanes) or `movmskpd` (`66 0F 50`, 64-bit lanes) by `lane_bits`;
+/// the VEX.256 form of each (`vpmovmskb ymm` and kin) when `l256`.
+pub(crate) fn movmsk<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, lane_bits: u32, dst: XReg, src: XReg) {
+    let (prefix66, opc) = match lane_bits {
+        8 => (true, 0xd7),
+        32 => (false, 0x50),
+        _ => (true, 0x50),
+    };
+    if l256 {
+        emit_vex3(buf, false, dst, 0, src, 1, 0, true, u8::from(prefix66));
+        buf.extend_from_slice(&[opc, modrm(3, dst, src)]);
+        return;
+    }
+    if prefix66 {
+        buf.push(0x66);
+    }
+    emit_rex(buf, false, dst, 0, src);
+    buf.extend_from_slice(&[0x0f, opc, modrm(3, dst, src)]);
+}
+
+/// `packsswb dst, src` (`66 [REX] 0F 63 /r`): `dst`'s then `src`'s 16-bit lanes saturated to bytes.
+pub(crate) fn packsswb<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
+    vec_int_bin(buf, 0x63, dst, src);
+}
+
 /// `pshufd dst, src, imm8` (`66 [REX] 0F 70 /r ib`).
 pub(crate) fn pshufd<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg, imm8: u8) {
     buf.push(0x66);
@@ -1300,6 +1326,24 @@ pub(crate) fn avx512_int_bin<A: Allocator>(
 pub(crate) fn avx512_vextracti64x4<A: Allocator>(buf: &mut Vec<u8, A>, dst_ymm: XReg, src_zmm: XReg, imm8: u8) {
     emit_evex512(buf, true, src_zmm, 0, dst_ymm, 3, 0, 1);
     buf.extend_from_slice(&[0x3b, modrm(3, src_zmm, dst_ymm), imm8]);
+}
+
+/// `xchg a, b` of two registers, 64-bit (`w64`) or 32-bit (`87 /r`; the 32-bit form zeroes
+/// both upper halves, unlike the one-byte `90` form, which is `nop` for `eax`).
+pub(crate) fn xchg_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, a: XReg, b: XReg) {
+    emit_rex(buf, w64, b, 0, a);
+    buf.push(0x87);
+    buf.push(modrm(3, b, a));
+}
+
+/// `cpuid`: `eax`/`ecx` in, `eax`/`ebx`/`ecx`/`edx` out.
+pub(crate) fn cpuid<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0xa2]);
+}
+
+/// `syscall`: the Linux system call (`rax` the number and result; `rcx`, `r11` clobbered).
+pub(crate) fn syscall<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0x05]);
 }
 
 #[cfg(test)]
