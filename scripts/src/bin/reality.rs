@@ -381,7 +381,7 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
             inv.astlog += 1;
         } else if dir.starts_with("site/") {
             inv.site += 1;
-        } else if dir == "scripts" {
+        } else if dir == "scripts" || dir == "scripts-release" {
             inv.scripts += 1;
         } else if dir.starts_with("apps/") {
             inv.apps += 1;

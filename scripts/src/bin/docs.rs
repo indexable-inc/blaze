@@ -84,10 +84,10 @@ const FRONT_FIELDS: [&str; 8] =
     ["status", "summary", "date", "superseded_by", "unbuilt", "phase", "built", "switches"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
 /// command, a type or a relative path, not checked.
-const TREE: [&str; 11] =
-    ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "demo", "licenses", "scripts"];
+const TREE: [&str; 12] =
+    ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "demo", "licenses", "scripts", "scripts-release"];
 /// Top-level repo roots checked in a `plan` doc's body and valid in its `unbuilt` list.
-const PLAN_ROOTS: [&str; 6] = ["crates", "scripts", "tools", "pins", "library", "agents"];
+const PLAN_ROOTS: [&str; 7] = ["crates", "scripts", "scripts-release", "tools", "pins", "library", "agents"];
 const PLAN_RATCHET: &str = "tools/ratchets/plan-frontmatter.txt";
 const SWITCHES_FILE: &str = "tools/switches.txt";
 /// Not checked for the docs they name: docs/ itself (its links are), the history, others' code,
