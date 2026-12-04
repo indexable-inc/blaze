@@ -9,7 +9,10 @@ use core::fmt;
 
 use blaze_own::{AVec, Alloc};
 
-use crate::ir::{CirError, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NodeId, ScalarTy, VerifiedGraph};
+use crate::ir::{
+    BoundaryMode, CirError, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NodeId, ScalarTy,
+    VerifiedGraph,
+};
 
 /// Typed error returned by [`eval_f32`] and [`eval_f32_verified`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +176,34 @@ pub fn eval_f32_verified<'a>(
             ),
             ComputeOp::Worklist { initial, .. } => {
                 AVec::from_slice_in(values[initial.index()].as_slice(), alloc)
+            }
+            ComputeOp::Fft2d { input, width, height, inverse } => eval_fft2d(
+                values[input.index()].as_slice(),
+                node.shape,
+                width as usize,
+                height as usize,
+                inverse,
+                alloc,
+            ),
+            ComputeOp::Stencil2d { input, width, height, radius, boundary } => eval_stencil2d(
+                values[input.index()].as_slice(),
+                width as usize,
+                height as usize,
+                radius,
+                boundary,
+                None,
+                alloc,
+            ),
+            ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+                eval_stencil2d(
+                    values[input.index()].as_slice(),
+                    width as usize,
+                    height as usize,
+                    radius,
+                    boundary,
+                    Some((map_op, node.ty)),
+                    alloc,
+                )
             }
         };
 
@@ -558,4 +589,214 @@ pub fn exp_f32(x: f32) -> f32 {
     // `k` lies in [-128, 128], so `k + 1023` is always a normal `f64` exponent.
     let pow2 = f64::from_bits(((i64::from(k) + 1023) as u64) << 52);
     (p * pow2) as f32
+}
+
+/// Pure `#![no_std]` deterministic `(sin(theta), cos(theta))` in `f64` via quadrant reduction
+/// and degree-13/14 Taylor polynomials (`< 1e-12` error across all angles, zero `libm`).
+#[inline]
+fn sin_cos_f64(theta: f64) -> (f64, f64) {
+    const HALF_PI: f64 = 1.570_796_326_794_896_619_231_321_691_639_8;
+    const INV_HALF_PI: f64 = 0.636_619_772_367_581_343_075_535_053_490_06;
+
+    let q_float = theta * INV_HALF_PI;
+    let q_i64 = if q_float >= 0.0 {
+        (q_float + 0.5) as i64
+    } else {
+        (q_float - 0.5) as i64
+    };
+    let r = theta - (q_i64 as f64) * HALF_PI;
+
+    let r2 = r * r;
+    let s = r
+        * (1.0
+            + r2 * (-1.0 / 6.0
+                + r2 * (1.0 / 120.0
+                    + r2 * (-1.0 / 5_040.0
+                        + r2 * (1.0 / 362_880.0
+                            + r2 * (-1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0)))))));
+    let c = 1.0
+        + r2 * (-0.5
+            + r2 * (1.0 / 24.0
+                + r2 * (-1.0 / 720.0
+                    + r2 * (1.0 / 40_320.0
+                        + r2 * (-1.0 / 3_628_800.0 + r2 * (1.0 / 479_001_600.0))))));
+
+    match q_i64.rem_euclid(4) {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+/// In-place Radix-2 Cooley-Tukey 1D FFT in `f64` (power-of-two `re.len() == im.len()`).
+fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
+    let n = re.len();
+    if n <= 1 {
+        return;
+    }
+    let log2_n = n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - log2_n);
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle_step = sign * core::f64::consts::TAU / (len as f64);
+        let mut base = 0usize;
+        while base < n {
+            for k in 0..half {
+                let (ws, wc) = sin_cos_f64(angle_step * (k as f64));
+                let idx0 = base + k;
+                let idx1 = idx0 + half;
+                let u_re = re[idx0];
+                let u_im = im[idx0];
+                let v_re = re[idx1] * wc - im[idx1] * ws;
+                let v_im = re[idx1] * ws + im[idx1] * wc;
+                re[idx0] = u_re + v_re;
+                im[idx0] = u_im + v_im;
+                re[idx1] = u_re - v_re;
+                im[idx1] = u_im - v_im;
+            }
+            base += len;
+        }
+        len <<= 1;
+    }
+
+    if inverse {
+        let inv_n = 1.0_f64 / (n as f64);
+        for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+            *r *= inv_n;
+            *i *= inv_n;
+        }
+    }
+}
+
+/// Deterministic `#![no_std]` 2D Radix-2 FFT reference oracle over `[height, width]` (real) or
+/// `[height, width, 2]` (interleaved complex `(re, im)`).
+fn eval_fft2d<'a>(
+    input: &[f32],
+    shape: crate::ir::Shape,
+    width: usize,
+    height: usize,
+    inverse: bool,
+    alloc: Alloc<'a>,
+) -> AVec<'a, f32> {
+    let is_complex = shape.rank == 3 && shape.dims[2] == 2;
+    let total = width * height;
+    let mut re = AVec::from_elem_in(0.0_f64, total, alloc);
+    let mut im = AVec::from_elem_in(0.0_f64, total, alloc);
+
+    if is_complex {
+        for i in 0..total {
+            re[i] = f64::from(input[i * 2]);
+            im[i] = f64::from(input[i * 2 + 1]);
+        }
+    } else {
+        for i in 0..total {
+            re[i] = f64::from(input[i]);
+        }
+    }
+
+    // Row pass.
+    for y in 0..height {
+        let start = y * width;
+        fft_1d_inplace(&mut re[start..start + width], &mut im[start..start + width], inverse);
+    }
+
+    // Column pass.
+    let mut col_re = AVec::from_elem_in(0.0_f64, height, alloc);
+    let mut col_im = AVec::from_elem_in(0.0_f64, height, alloc);
+    for x in 0..width {
+        for y in 0..height {
+            col_re[y] = re[y * width + x];
+            col_im[y] = im[y * width + x];
+        }
+        fft_1d_inplace(col_re.as_mut_slice(), col_im.as_mut_slice(), inverse);
+        for y in 0..height {
+            re[y * width + x] = col_re[y];
+            im[y * width + x] = col_im[y];
+        }
+    }
+
+    if is_complex {
+        let mut out = AVec::with_capacity_in(total * 2, alloc);
+        for i in 0..total {
+            out.push(re[i] as f32);
+            out.push(im[i] as f32);
+        }
+        out
+    } else {
+        let mut out = AVec::with_capacity_in(total, alloc);
+        for i in 0..total {
+            out.push(re[i] as f32);
+        }
+        out
+    }
+}
+
+#[inline]
+fn apply_unary_elem_f32(x: f32, map_op: ElemOp, row: usize, col: usize, target_ty: ScalarTy) -> f32 {
+    match map_op {
+        ElemOp::Add => x + x,
+        ElemOp::Sub => x - x,
+        ElemOp::Mul => x * x,
+        ElemOp::Scale(bits) => x * f32::from_bits(bits),
+        ElemOp::Exp => exp_f32(x),
+        ElemOp::NegInfMask => {
+            if col > row {
+                f32::NEG_INFINITY
+            } else {
+                x
+            }
+        }
+        ElemOp::Cast => cast_f32(x, target_ty),
+    }
+}
+
+/// Deterministic `#![no_std]` 2D `(2*radius + 1) x (2*radius + 1)` symmetric stencil reference
+/// oracle (optionally fused with an inline single-source [`ElemOp`]).
+fn eval_stencil2d<'a>(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    radius: u8,
+    boundary: BoundaryMode,
+    fused_map: Option<(ElemOp, ScalarTy)>,
+    alloc: Alloc<'a>,
+) -> AVec<'a, f32> {
+    let mut out = AVec::from_elem_in(0.0_f32, width * height, alloc);
+    let r = i32::from(radius);
+    let diam = 2 * usize::from(radius) + 1;
+    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0_f32;
+            let mut dy = -r;
+            while dy <= r {
+                let sy = boundary.resolve_index((y as i32) + dy, height as u32);
+                let mut dx = -r;
+                while dx <= r {
+                    let sx = boundary.resolve_index((x as i32) + dx, width as u32);
+                    let raw = input[sy * width + sx];
+                    let v = match fused_map {
+                        Some((op, ty)) => apply_unary_elem_f32(raw, op, sy, sx, ty),
+                        None => raw,
+                    };
+                    acc += v;
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            out[y * width + x] = acc * inv_area;
+        }
+    }
+    out
 }

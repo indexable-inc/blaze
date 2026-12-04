@@ -38,6 +38,9 @@ pub enum NpuIneligibleReason {
     ExceedsSramBudget { required: u64, available: u64 },
     /// Graph contains a scalar type (such as `f64`) unsupported by Apple Neural Engine hardware.
     UnsupportedScalarTy { node: NodeId, ty: ScalarTy },
+    /// Graph contains a spectral or stencil op (`Fft2d`, `Stencil2d`, `FusedMapStencil`)
+    /// unsupported on static Apple Neural Engine MIL graphs.
+    UnsupportedOp { node: NodeId, op: &'static str },
     /// Graph has no live nodes or no declared outputs.
     EmptyGraph,
     /// Graph failed structural, shape, or numeric-contract verification.
@@ -62,6 +65,10 @@ impl fmt::Display for NpuIneligibleReason {
             Self::UnsupportedScalarTy { node, ty } => write!(
                 f,
                 "NPU ineligible: node {node:?} uses scalar type {ty:?} unsupported on ANE"
+            ),
+            Self::UnsupportedOp { node, op } => write!(
+                f,
+                "NPU ineligible: node {node:?} op `{op}` is unsupported on static ANE graphs"
             ),
             Self::EmptyGraph => f.write_str("NPU ineligible: graph has no live nodes or outputs"),
             Self::UnverifiedGraph => {
@@ -225,6 +232,15 @@ pub fn check_npu_eligible(
                 ..
             } => {
                 return Err(NpuIneligibleReason::UnsupportedDynamicIndexSpace { node: id, space });
+            }
+            ComputeOp::Fft2d { .. } => {
+                return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "Fft2d" });
+            }
+            ComputeOp::Stencil2d { .. } => {
+                return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "Stencil2d" });
+            }
+            ComputeOp::FusedMapStencil { .. } => {
+                return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "FusedMapStencil" });
             }
             ComputeOp::Input { .. }
             | ComputeOp::Map { space: IndexSpace::Dense { .. }, .. }
@@ -627,6 +643,24 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Worklist { .. } => {
             Err(AneEmitError::Ineligible(NpuIneligibleReason::ContainsDynamicWorklist { node: id }))
+        }
+        ComputeOp::Fft2d { .. } => {
+            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp {
+                node: id,
+                op: "Fft2d",
+            }))
+        }
+        ComputeOp::Stencil2d { .. } => {
+            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp {
+                node: id,
+                op: "Stencil2d",
+            }))
+        }
+        ComputeOp::FusedMapStencil { .. } => {
+            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp {
+                node: id,
+                op: "FusedMapStencil",
+            }))
         }
     }
 }

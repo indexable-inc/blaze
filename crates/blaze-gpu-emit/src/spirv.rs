@@ -31,7 +31,10 @@ use crate::{
     bounds::{BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot},
     error::EmitError,
     gpu_fuel::LoopFuelPlan,
-    safe_kernel::{UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel},
+    safe_kernel::{
+        SharedBufferSpec, SharedElemTy, UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel,
+        resolve_safe_shared_buffers,
+    },
     structurize::{Stmt, StmtId, StructuredCfg, structurize},
 };
 
@@ -248,15 +251,25 @@ pub struct SpirvOpts<'a> {
     pub entry_name: &'a str,
     /// Local workgroup size for `GLCompute` (`OpExecutionMode LocalSize`).
     pub workgroup_size: [u32; 3],
+    /// Optional workgroup-shared memory buffers emitted as `OpTypeArray` + `OpTypePointer Workgroup`
+    /// + `OpVariable Workgroup` (defaults to `&[]`; when empty on [`emit_spirv`], inherits any
+    /// buffers verified on [`VerifiedSafeGpuKernel`]).
+    pub shared_buffers: &'a [SharedBufferSpec],
 }
 
 impl<'a> SpirvOpts<'a> {
     pub const fn new(entry_name: &'a str) -> Self {
-        Self { entry_name, workgroup_size: [64, 1, 1] }
+        Self { entry_name, workgroup_size: [64, 1, 1], shared_buffers: &[] }
     }
 
     pub const fn with_workgroup_size(mut self, x: u32, y: u32, z: u32) -> Self {
         self.workgroup_size = [x, y, z];
+        self
+    }
+
+    /// Declares workgroup-shared memory buffers emitted as `Workgroup` array variables.
+    pub const fn with_shared_buffers(mut self, shared_buffers: &'a [SharedBufferSpec]) -> Self {
+        self.shared_buffers = shared_buffers;
         self
     }
 }
@@ -295,12 +308,14 @@ pub fn emit_spirv<'id, A: Allocator>(
     opts: SpirvOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<SpirvModule<'id>, EmitError> {
+    let shared_buffers = resolve_safe_shared_buffers(kernel, opts.shared_buffers)?;
     emit_spirv_inner(
         kernel.view(),
         kernel.conv(),
         kernel.structured(),
         Some(kernel.bounds()),
         Some(kernel.fuel()),
+        shared_buffers,
         opts,
         alloc,
     )
@@ -331,7 +346,7 @@ pub fn emit_spirv_unchecked_opt_out<'id, A: Allocator>(
         return Err(EmitError::UnsupportedConv(conv));
     }
     let structured = LinearGuard::new(structurize(func, alloc)?, |s: StructuredCfg<'id>| s.free(alloc));
-    emit_spirv_inner(view, conv, &structured, None, None, opts, alloc)
+    emit_spirv_inner(view, conv, &structured, None, None, opts.shared_buffers, opts, alloc)
 }
 
 fn emit_spirv_inner<'id, 'c, A: Allocator>(
@@ -340,13 +355,14 @@ fn emit_spirv_inner<'id, 'c, A: Allocator>(
     structured: &StructuredCfg<'c>,
     bounds: Option<&BoundsPlan<'c>>,
     fuel: Option<&LoopFuelPlan<'c>>,
+    shared_buffers: &[SharedBufferSpec],
     opts: SpirvOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<SpirvModule<'id>, EmitError> {
     let sig = view.sig(SigId(view.head.sig));
 
     let mut used_builtins = [false; 9];
-    let mut uses_f16 = false;
+    let mut uses_f16 = shared_buffers.iter().any(|s| s.elem_ty == SharedElemTy::F16);
     let mut uses_i64 = false;
     let mut uses_subgroups = false;
     let mut uses_deriv_fine = false;
@@ -604,6 +620,32 @@ fn emit_spirv_inner<'id, 'c, A: Allocator>(
                 let vid = ctx.fresh_id();
                 emit_inst_words(ctx.sec_func_vars, alloc, OP_VARIABLE, &[ptr_ty, vid, STORAGE_FUNCTION]);
                 ctx.slot_vars[s_idx] = vid;
+            }
+        }
+
+        // 2b. Declared workgroup-shared memory buffers (`OpTypeArray` + `OpTypePointer Workgroup` +
+        //     `OpVariable Workgroup`).
+        for spec in shared_buffers {
+            let elem_ty = match spec.elem_ty {
+                SharedElemTy::F32 => ctx.intern_f32(alloc),
+                SharedElemTy::F16 => ctx.intern_float(16, alloc),
+                SharedElemTy::U32 => ctx.intern_u32(alloc),
+                SharedElemTy::Vec2F32 => {
+                    let f32_ty = ctx.intern_f32(alloc);
+                    ctx.intern_vec(f32_ty, 2, alloc)
+                }
+                SharedElemTy::Vec4F32 => {
+                    let f32_ty = ctx.intern_f32(alloc);
+                    ctx.intern_vec(f32_ty, 4, alloc)
+                }
+            };
+            let c_len = ctx.intern_const_u32(spec.len.max(1), alloc);
+            let arr_ty = ctx.intern_array(elem_ty, c_len, alloc);
+            let ptr_ty = ctx.intern_ptr(STORAGE_WORKGROUP, arr_ty, alloc);
+            let vid = ctx.fresh_id();
+            emit_inst_words(ctx.sec_types, alloc, OP_VARIABLE, &[ptr_ty, vid, STORAGE_WORKGROUP]);
+            if conv != Conv::GpuDevice {
+                ctx.iface_vars.push(alloc, vid);
             }
         }
 
@@ -1364,7 +1406,24 @@ impl<'a, 'v, 'id, 'c> SpvCtx<'a, 'v, 'id, 'c> {
                 self.cur_terminated = false;
             }
             Stmt::Switch { scrutinee, arms, default_body } => {
-                let scr_id = self.load_val(scrutinee, alloc)?;
+                let raw_scr_id = self.load_val(scrutinee, alloc)?;
+                let scr_id = match self.view.ty(scrutinee).elem() {
+                    Scalar::I1 => {
+                        let i32_ty = self.intern_i32(alloc);
+                        let c1 = self.intern_const_i32(1, alloc);
+                        let c0 = self.intern_const_i32(0, alloc);
+                        let sel = self.fresh_id();
+                        emit_inst_words(self.sec_body, alloc, OP_SELECT, &[i32_ty, sel, raw_scr_id, c1, c0]);
+                        sel
+                    }
+                    Scalar::I64 => {
+                        let u32_ty = self.intern_u32(alloc);
+                        let conv = self.fresh_id();
+                        emit_inst_words(self.sec_body, alloc, OP_U_CONVERT, &[u32_ty, conv, raw_scr_id]);
+                        conv
+                    }
+                    _ => raw_scr_id,
+                };
                 let arm_list = self.cfg.arms(arms);
                 let merge_lbl = self.fresh_id();
                 let def_lbl = self.fresh_id();

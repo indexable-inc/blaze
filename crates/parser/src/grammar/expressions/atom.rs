@@ -92,8 +92,8 @@ pub(super) fn atom_expr<S: Sink>(
     if !r.forbid_structs && at_with_expr(p) {
         return Some((with_expr(p), BlockLike::Block));
     }
-    if at_reduction_expr(p) {
-        return Some((reduction_expr(p), BlockLike::NotBlock));
+    if at_compute_binder_expr(p) {
+        return Some(compute_binder_expr(p));
     }
     if paths::is_path_start(p) {
         let (mut cm, blocklike) = path_expr(p, r);
@@ -934,7 +934,7 @@ fn compute_index_binders<S: Sink>(p: &mut Parser<'_, S>) {
     p.expect(T![']']);
 }
 
-fn at_reduction_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
+fn at_compute_binder_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.compute_enabled()
         && p.at(IDENT)
         && p.nth_at(1, T!['['])
@@ -943,26 +943,32 @@ fn at_reduction_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
         && !p.nth_at(3, T![::])
 }
 
-/// Algebraic reduction under `#![blaze::compute]`:
-/// - `sum[k: K](a[i, k] * b[k, j])`
-/// - `max[j: N](scores[j])`
-/// - `min[i: M, j: N](x[i, j])`
-/// - `prod[k: K](v[k])`
-fn reduction_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(at_reduction_expr(p));
-    let call_m = p.start();
+/// Structured compute binder expression under `#![blaze::compute]`:
+/// - Algebraic reductions: `sum[k: K](a[i, k] * b[k, j])`, `max[j: N](scores[j])`,
+///   `min[i: M, j: N](x[i, j])`, `prod[k: K](v[k])`
+/// - Typed autodiff forms: `grad[p: Params](storm_ocean(p, t))`, `vjp[x: T](loss)`,
+///   `jvp[x: T](f(x))`
+/// - Structured stencil / spectral field comprehensions:
+///   `stencil [x: W, z: H] { ... }`
+fn compute_binder_expr<S: Sink>(p: &mut Parser<'_, S>) -> (CompletedMarker, BlockLike) {
+    assert!(at_compute_binder_expr(p));
+    let outer_m = p.start();
     let idx_m = p.start();
     let path_m = p.start();
     paths::expr_path(p);
     path_m.complete(p, PATH_EXPR);
     compute_index_binders(p);
     idx_m.complete(p, INDEX_EXPR);
-    if p.at(T!['(']) {
+    if p.at(T!['{']) {
+        block_expr(p);
+        (outer_m.complete(p, FOR_EXPR), BlockLike::Block)
+    } else if p.at(T!['(']) {
         arg_list(p);
+        (outer_m.complete(p, CALL_EXPR), BlockLike::NotBlock)
     } else {
-        p.expect(T!['(']);
+        p.error("expected `(` or `{`");
+        (outer_m.complete(p, CALL_EXPR), BlockLike::NotBlock)
     }
-    call_m.complete(p, CALL_EXPR)
 }
 
 /// Multi-index tensor access under `#![blaze::compute]` (`a[i, k]`, `q[h, i, d]`); single-index

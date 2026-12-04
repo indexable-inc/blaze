@@ -250,6 +250,14 @@ pub enum IrStmt<'a> {
         cond: IrExpr<'a>,
         body: &'a [IrStmt<'a>],
     },
+    /// Fixed-size workgroup-shared SRAM array:
+    /// - MSL: `threadgroup <elem_ty> <name>[<len>];` inside the kernel body
+    /// - WGSL: hoisted to module-scope `var<workgroup> <name>: array<<elem_ty>, <len>>;`
+    SharedArray {
+        name: &'a str,
+        elem_ty: IrTy,
+        len: u32,
+    },
     WorkgroupBarrier,
     Break,
     Continue,
@@ -571,6 +579,10 @@ fn write_stmt(
     stmt: &IrStmt<'_>,
     depth: usize,
 ) -> fmt::Result {
+    // WGSL hoists `var<workgroup>` declarations to module scope before entry points.
+    if matches!((lang, stmt), (ShaderLang::Wgsl, IrStmt::SharedArray { .. })) {
+        return Ok(());
+    }
     write_indent(out, depth)?;
     match stmt {
         IrStmt::Let { name, ty, mutable, init } => {
@@ -650,6 +662,14 @@ fn write_stmt(
             write_indent(out, depth)?;
             writeln!(out, "}}")
         }
+        IrStmt::SharedArray { name, elem_ty, len } => match lang {
+            ShaderLang::Msl => {
+                write!(out, "threadgroup ")?;
+                write_msl_ty(out, *elem_ty)?;
+                writeln!(out, " {name}[{len}];")
+            }
+            ShaderLang::Wgsl => Ok(()),
+        },
         IrStmt::WorkgroupBarrier => match lang {
             ShaderLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup);"),
             ShaderLang::Wgsl => writeln!(out, "workgroupBarrier();"),
@@ -780,6 +800,15 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
             }
         }
         IrExpr::Call(name, args) => match (*name, *args) {
+            ("select", [cond, then_val, else_val]) => {
+                write!(out, "((")?;
+                write_msl_expr(out, desc, cond)?;
+                write!(out, ") ? (")?;
+                write_msl_expr(out, desc, then_val)?;
+                write!(out, ") : (")?;
+                write_msl_expr(out, desc, else_val)?;
+                write!(out, "))")
+            }
             ("f32tof16", [a]) => {
                 write!(out, "uint(as_type<ushort>(half(")?;
                 write_msl_expr(out, desc, a)?;
@@ -967,7 +996,8 @@ fn stmts_reference_var(stmts: &[IrStmt<'_>], var_name: &str) -> bool {
                         return true;
                     }
                 }
-                IrStmt::WorkgroupBarrier
+                IrStmt::SharedArray { .. }
+                | IrStmt::WorkgroupBarrier
                 | IrStmt::Break
                 | IrStmt::Continue
                 | IrStmt::Discard
@@ -1116,6 +1146,74 @@ fn write_wgsl_binding_decl(
     }
 }
 
+fn emit_wgsl_shared_decls(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
+    let mut emitted_names: [&str; 64] = [""; 64];
+    let mut emitted_len: usize = 0;
+    let mut any_shared = false;
+
+    for entry in module.entries {
+        let mut stack: [&[IrStmt<'_>]; 32] = [&[]; 32];
+        let mut top: usize = 0;
+        if let Some(slot) = stack.get_mut(top) {
+            *slot = entry.body;
+            top += 1;
+        }
+        while top > 0 {
+            top -= 1;
+            let Some(&slice) = stack.get(top) else { break };
+            for stmt in slice {
+                match stmt {
+                    IrStmt::SharedArray { name, elem_ty, len } => {
+                        let mut already = false;
+                        let mut k = 0usize;
+                        while k < emitted_len {
+                            if let Some(prev) = emitted_names.get(k) {
+                                if *prev == *name {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if !already {
+                            if let Some(slot) = emitted_names.get_mut(emitted_len) {
+                                *slot = *name;
+                                emitted_len += 1;
+                            }
+                            any_shared = true;
+                            write!(out, "var<workgroup> {name}: array<")?;
+                            write_wgsl_ty(out, *elem_ty)?;
+                            writeln!(out, ", {len}>;")?;
+                        }
+                    }
+                    IrStmt::If { then_body, else_body, .. } => {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = else_body;
+                            top += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = then_body;
+                            top += 1;
+                        }
+                    }
+                    IrStmt::ForRange { body, .. } | IrStmt::While { body, .. } => {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = body;
+                            top += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if any_shared {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipeline: bool) -> fmt::Result {
     for s in module.structs {
         writeln!(out, "struct {} {{", s.name)?;
@@ -1215,6 +1313,8 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
             }
         }
     }
+
+    emit_wgsl_shared_decls(module, out)?;
 
     for helper in module.helpers {
         write!(out, "fn {}(", helper.name)?;
@@ -1407,6 +1507,15 @@ fn write_wgsl_expr(out: &mut dyn Write, expr: &IrExpr<'_>) -> fmt::Result {
             write!(out, ")")
         }
         IrExpr::Call(name, args) => match (*name, *args) {
+            ("select", [cond, then_val, else_val]) => {
+                write!(out, "select(")?;
+                write_wgsl_expr(out, else_val)?;
+                write!(out, ", ")?;
+                write_wgsl_expr(out, then_val)?;
+                write!(out, ", ")?;
+                write_wgsl_expr(out, cond)?;
+                write!(out, ")")
+            }
             ("f32tof16", [a]) => {
                 write!(out, "(pack2x16float(vec2<f32>(")?;
                 write_wgsl_expr(out, a)?;

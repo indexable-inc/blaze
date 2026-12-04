@@ -7,11 +7,13 @@ use core::fmt;
 use blaze_hw_probe::{
     HardwareProfile, ProblemSpec, SynthError, SynthGoal, SynthesizedSchedule, synthesize_schedule,
 };
-use blaze_own::Alloc;
+use blaze_own::{AVec, Alloc};
 
+use crate::diff::{CotangentSeed, DiffError, differentiate_reverse};
 use crate::egraph::{RewriteStats, optimize_graph};
 use crate::ir::{
-    CirError, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy, ScalarTy, Shape,
+    BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId,
+    NumericPolicy, ScalarTy, Shape,
 };
 use crate::placement::{DeviceCostModel, Placement, PlacementDecision, choose_placement};
 
@@ -54,6 +56,8 @@ pub enum FrontendError {
     EmptyKernel,
     /// Lowered graph failed CIR verification.
     InvalidGraph(CirError),
+    /// Symbolic autodiff lowering (`grad(out, inp)`) failed at `line`.
+    DiffFailed { line: usize, error: DiffError },
 }
 
 impl fmt::Display for FrontendError {
@@ -85,6 +89,9 @@ impl fmt::Display for FrontendError {
             }
             Self::EmptyKernel => f.write_str("compute frontend error: kernel produced no output"),
             Self::InvalidGraph(err) => write!(f, "compute frontend graph verification failed: {err}"),
+            Self::DiffFailed { line, error } => {
+                write!(f, "compute frontend `grad(...)` failed on line {line}: {error}")
+            }
         }
     }
 }
@@ -195,6 +202,24 @@ fn problem_spec_for_node(graph: &ComputeGraph<'_>, id: NodeId) -> Option<Problem
             let m = node.shape.dims[0].max(1);
             let n = if node.shape.rank >= 2 { node.shape.dims[1].max(1) } else { 1 };
             Some(ProblemSpec { m, n, k: 1, elem_bytes, goal: SynthGoal::MaxThroughput })
+        }
+        ComputeOp::Fft2d { width, height, .. } => Some(ProblemSpec {
+            m: height.max(1),
+            n: width.max(1),
+            k: width.max(height).max(1),
+            elem_bytes,
+            goal: SynthGoal::MaxThroughput,
+        }),
+        ComputeOp::Stencil2d { width, height, radius, .. }
+        | ComputeOp::FusedMapStencil { width, height, radius, .. } => {
+            let diam = u32::from(radius) * 2 + 1;
+            Some(ProblemSpec {
+                m: height.max(1),
+                n: width.max(1),
+                k: diam * diam,
+                elem_bytes,
+                goal: SynthGoal::MaxThroughput,
+            })
         }
         ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => None,
     }
@@ -896,8 +921,172 @@ fn parse_builtin_call<'src>(
             p.expect_byte(b')', "`)`")?;
             Ok(ctx.graph.reduce(arg, monoid, axis, policy))
         }
+        "fft2d" | "ifft2d" => {
+            let arg = parse_arg_node(p, ctx)?;
+            p.expect_byte(b')', "`)`")?;
+            Ok(ctx.graph.fft2d(arg, name == "ifft2d", policy))
+        }
+        "stencil2d" => {
+            let arg = parse_arg_node(p, ctx)?;
+            let mut radius: u8 = 1;
+            let mut boundary = BoundaryMode::Neumann;
+            let mut pos_idx = 0u8;
+            while p.eat_byte(b',') {
+                p.skip_ws();
+                if p.peek() == Some(b')') {
+                    break;
+                }
+                if p.eat_kw("radius") {
+                    p.expect_byte(b'=', "`=`")?;
+                    let r = p.parse_u32()?;
+                    radius = r.min(u32::from(u8::MAX)) as u8;
+                } else if p.eat_kw("boundary") {
+                    p.expect_byte(b'=', "`=`")?;
+                    boundary = parse_boundary_mode(p)?;
+                } else if pos_idx == 0 && p.peek_number_start() {
+                    let r = p.parse_u32()?;
+                    radius = r.min(u32::from(u8::MAX)) as u8;
+                } else {
+                    boundary = parse_boundary_mode(p)?;
+                }
+                pos_idx = pos_idx.saturating_add(1);
+            }
+            p.expect_byte(b')', "`)`")?;
+            Ok(ctx.graph.stencil2d(arg, radius, boundary, policy))
+        }
+        "grad" => {
+            let out_id = parse_arg_node(p, ctx)?;
+            p.expect_byte(b',', "`,`")?;
+            let inp_id = parse_arg_node(p, ctx)?;
+            p.expect_byte(b')', "`)`")?;
+            lower_grad_builtin(ctx, out_id, inp_id, line)
+        }
         _ => Err(FrontendError::UnknownIdentifier { line }),
     }
+}
+
+fn parse_boundary_mode(p: &mut Parser<'_>) -> Result<BoundaryMode, FrontendError> {
+    let line = p.line;
+    match p.parse_ident()? {
+        "clamp" => Ok(BoundaryMode::Clamp),
+        "wrap" => Ok(BoundaryMode::Wrap),
+        "neumann" => Ok(BoundaryMode::Neumann),
+        _ => Err(FrontendError::UnexpectedToken { line, expected: "`clamp`, `wrap`, or `neumann`" }),
+    }
+}
+
+fn remap_compute_op(op: ComputeOp, remap: &[NodeId]) -> ComputeOp {
+    let r = |id: NodeId| remap[id.index()];
+    match op {
+        ComputeOp::Input { .. } => op,
+        ComputeOp::Map { inputs: [a, b], arity, kind, space } => ComputeOp::Map {
+            inputs: [r(a), if arity == 2 { r(b) } else { r(a) }],
+            arity,
+            kind,
+            space,
+        },
+        ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
+            ComputeOp::MatMul { lhs: r(lhs), rhs: r(rhs), m, n, k, transpose_rhs }
+        }
+        ComputeOp::Softmax { input, axis, rows, cols } => {
+            ComputeOp::Softmax { input: r(input), axis, rows, cols }
+        }
+        ComputeOp::Reduce { input, op, axis } => ComputeOp::Reduce { input: r(input), op, axis },
+        ComputeOp::FusedFlashAttention {
+            q,
+            k,
+            v,
+            seq_len,
+            head_dim,
+            causal,
+            tile_k,
+            scale_bits,
+        } => ComputeOp::FusedFlashAttention {
+            q: r(q),
+            k: r(k),
+            v: r(v),
+            seq_len,
+            head_dim,
+            causal,
+            tile_k,
+            scale_bits,
+        },
+        ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
+            ComputeOp::FusedMapReduce { input: r(input), map_op, reduce_op, axis }
+        }
+        ComputeOp::Worklist { initial, max_waves, capacity } => {
+            ComputeOp::Worklist { initial: r(initial), max_waves, capacity }
+        }
+        ComputeOp::Fft2d { input, width, height, inverse } => {
+            ComputeOp::Fft2d { input: r(input), width, height, inverse }
+        }
+        ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
+            ComputeOp::Stencil2d { input: r(input), width, height, radius, boundary }
+        }
+        ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+            ComputeOp::FusedMapStencil { input: r(input), map_op, width, height, radius, boundary }
+        }
+    }
+}
+
+fn lower_grad_builtin<'a>(
+    ctx: &mut LowerCtx<'_, 'a, '_>,
+    out_id: NodeId,
+    inp_id: NodeId,
+    line: usize,
+) -> Result<NodeId, FrontendError> {
+    let alloc = ctx.graph.allocator();
+    ctx.graph.set_output(out_id);
+    let rev = differentiate_reverse(ctx.graph, out_id, CotangentSeed::Unit, alloc)
+        .map_err(|error| FrontendError::DiffFailed { line, error })?;
+    let grad_in_rev = rev.grad_of(inp_id).ok_or(FrontendError::DiffFailed {
+        line,
+        error: DiffError::InvalidNode,
+    })?;
+
+    let mut slot_to_existing: AVec<'a, Option<NodeId>> =
+        AVec::from_elem_in(None, usize::from(ctx.next_slot), alloc);
+    for (idx, node) in ctx.graph.nodes().iter().enumerate() {
+        if let ComputeOp::Input { slot, .. } = node.op {
+            let s = usize::from(slot);
+            if s < slot_to_existing.len() {
+                slot_to_existing[s] = Some(NodeId(idx as u32));
+            }
+        }
+    }
+
+    let rev_nodes = rev.graph.nodes();
+    let mut remap: AVec<'a, NodeId> = AVec::from_elem_in(NodeId(0), rev_nodes.len(), alloc);
+    for (idx, node) in rev_nodes.iter().enumerate() {
+        let rev_id = NodeId(idx as u32);
+        if rev.graph.is_dead(rev_id) {
+            continue;
+        }
+        let mapped = match node.op {
+            ComputeOp::Input { slot, shape, ty } => {
+                let s = usize::from(slot);
+                if let Some(&Some(existing)) = slot_to_existing.get(s) {
+                    existing
+                } else {
+                    let new_slot = ctx.next_slot;
+                    ctx.next_slot = ctx.next_slot.saturating_add(1);
+                    ctx.graph.input(new_slot, shape, ty, node.policy)
+                }
+            }
+            op => {
+                let remapped_op = remap_compute_op(op, remap.as_slice());
+                ctx.graph.push_node(ComputeNode {
+                    op: remapped_op,
+                    shape: node.shape,
+                    ty: node.ty,
+                    policy: node.policy,
+                })
+            }
+        };
+        remap[idx] = mapped;
+    }
+
+    Ok(remap[grad_in_rev.index()])
 }
 
 fn parse_arg_node<'src>(

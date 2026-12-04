@@ -27,6 +27,8 @@ pub struct EClassId(pub u32);
 pub struct RewriteStats {
     /// Number of `Map -> Reduce` pairs fused into [`ComputeOp::FusedMapReduce`].
     pub map_reduce_fused: u32,
+    /// Number of `Map -> Stencil2d` pairs fused into [`ComputeOp::FusedMapStencil`].
+    pub map_stencil_fused: u32,
     /// Number of attention chains fused into [`ComputeOp::FusedFlashAttention`].
     pub flash_attention_fused: u32,
     /// Number of candidate online-softmax fusions rejected due to [`crate::ir::NumericPolicy`].
@@ -187,6 +189,27 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
                     let best = egraph.best_for(class);
                     graph.replace_node(id, best);
                     stats.map_reduce_fused += 1;
+                    changed = true;
+                }
+            }
+        }
+
+        // Rule 1b: Map-Stencil Fusion (`Stencil2d(Map(x, op)) -> FusedMapStencil(x, op, ...)`).
+        for idx in 0..n {
+            let id = NodeId(idx as u32);
+            if graph.is_dead(id) {
+                continue;
+            }
+            if let Some((fused, unfused_hbm, fused_hbm)) = match_map_stencil(graph, id) {
+                let class = EClassId(id.0);
+                let root = egraph.find(class);
+                if unfused_hbm > egraph.best_cost[root.0 as usize] {
+                    egraph.best_cost[root.0 as usize] = unfused_hbm;
+                }
+                if egraph.offer_equivalent(class, fused, fused_hbm) {
+                    let best = egraph.best_for(class);
+                    graph.replace_node(id, best);
+                    stats.map_stencil_fused += 1;
                     changed = true;
                 }
             }
@@ -392,6 +415,42 @@ fn match_map_reduce(graph: &ComputeGraph<'_>, red_id: NodeId) -> Option<(Compute
         shape: red_node.shape,
         ty: red_node.ty,
         policy: red_node.policy,
+    };
+    let fused_hbm = graph.node_hbm_bytes(&fused);
+
+    Some((fused, unfused_hbm, fused_hbm))
+}
+
+/// Matches `Stencil2d(Map(x, map_op), w, h, r, bc)` for unary or self-binary maps,
+/// eliminating the intermediate DRAM spill into [`ComputeOp::FusedMapStencil`].
+fn match_map_stencil(graph: &ComputeGraph<'_>, st_id: NodeId) -> Option<(ComputeNode, u64, u64)> {
+    let nodes = graph.nodes();
+    let st_node = nodes[st_id.index()];
+
+    let ComputeOp::Stencil2d { input: map_id, width, height, radius, boundary } = st_node.op else {
+        return None;
+    };
+    let map_node = nodes.get(map_id.index()).copied()?;
+    if map_node.ty != st_node.ty {
+        return None;
+    }
+
+    let ComputeOp::Map { inputs: [x_id, y_id], arity, kind: map_op, .. } = map_node.op else {
+        return None;
+    };
+    let single_source = arity == 1 || (arity == 2 && x_id == y_id);
+    if !single_source {
+        return None;
+    }
+
+    let unfused_hbm = graph
+        .node_hbm_bytes(&map_node)
+        .saturating_add(graph.node_hbm_bytes(&st_node));
+    let fused = ComputeNode {
+        op: ComputeOp::FusedMapStencil { input: x_id, map_op, width, height, radius, boundary },
+        shape: st_node.shape,
+        ty: st_node.ty,
+        policy: st_node.policy,
     };
     let fused_hbm = graph.node_hbm_bytes(&fused);
 

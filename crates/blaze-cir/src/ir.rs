@@ -431,6 +431,49 @@ impl ElemOp {
     }
 }
 
+/// Boundary condition for 2D structured stencil operations ([`ComputeOp::Stencil2d`] and
+/// [`ComputeOp::FusedMapStencil`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum BoundaryMode {
+    /// Clamp out-of-bounds indices to the nearest edge cell (`[0, extent - 1]`).
+    Clamp = 0,
+    /// Periodic wrap-around (`rem_euclid(extent)`), exact for spectral/toroidal domains.
+    Wrap = 1,
+    /// Zero-derivative half-sample reflection across the domain boundary (`-1 -> 0`, `-2 -> 1`,
+    /// `n -> n - 1`), preserving exact symmetric operator adjointness `S^T = S` for all radii.
+    Neumann = 2,
+}
+
+impl BoundaryMode {
+    /// Resolves a signed 1D stencil coordinate `idx` into `[0, extent)` according to `self`.
+    #[inline]
+    pub const fn resolve_index(self, idx: i32, extent: u32) -> usize {
+        let n = extent as i32;
+        if n <= 1 {
+            return 0;
+        }
+        match self {
+            Self::Clamp => {
+                if idx < 0 {
+                    0
+                } else if idx >= n {
+                    (n - 1) as usize
+                } else {
+                    idx as usize
+                }
+            }
+            Self::Wrap => idx.rem_euclid(n) as usize,
+            Self::Neumann => {
+                let period = 2 * n;
+                let m = idx.rem_euclid(period);
+                let reflected = if m < n { m } else { period - 1 - m };
+                reflected as usize
+            }
+        }
+    }
+}
+
 /// Structured high-level compute operations preserved above flat LIR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComputeOp {
@@ -463,6 +506,22 @@ pub enum ComputeOp {
     FusedMapReduce { input: NodeId, map_op: ElemOp, reduce_op: MonoidOp, axis: u8 },
     /// Bounded wave-front / worklist expansion kernel (e.g. sparse BFS / BVH traversal).
     Worklist { initial: NodeId, max_waves: u32, capacity: u32 },
+    /// Power-of-two 2D complex/real spectral transform over `[height, width]` or
+    /// `[height, width, 2]` (`width, height <= 1024`, both powers of two).
+    Fft2d { input: NodeId, width: u32, height: u32, inverse: bool },
+    /// Symmetric 2D `(2*radius + 1) x (2*radius + 1)` structured stencil (`radius in 1..=4`)
+    /// over `[height, width]` with explicit [`BoundaryMode`].
+    Stencil2d { input: NodeId, width: u32, height: u32, radius: u8, boundary: BoundaryMode },
+    /// Fused elementwise map streamed directly into a halo-cached 2D stencil with zero
+    /// intermediate DRAM spill (produced by e-graph rewriting of `Stencil2d(Map(x, op))`).
+    FusedMapStencil {
+        input: NodeId,
+        map_op: ElemOp,
+        width: u32,
+        height: u32,
+        radius: u8,
+        boundary: BoundaryMode,
+    },
 }
 
 impl ComputeOp {
@@ -485,7 +544,10 @@ impl ComputeOp {
             }
             Self::Softmax { input, .. }
             | Self::Reduce { input, .. }
-            | Self::FusedMapReduce { input, .. } => {
+            | Self::FusedMapReduce { input, .. }
+            | Self::Fft2d { input, .. }
+            | Self::Stencil2d { input, .. }
+            | Self::FusedMapStencil { input, .. } => {
                 f(input);
             }
             Self::FusedFlashAttention { q, k, v, .. } => {
@@ -550,6 +612,25 @@ impl ComputeOp {
                     .update(&max_waves.to_le_bytes())
                     .update(&capacity.to_le_bytes());
             }
+            Self::Fft2d { input, width, height, inverse } => {
+                h.update(&[8, u8::from(inverse)])
+                    .update(&input.0.to_le_bytes())
+                    .update(&width.to_le_bytes())
+                    .update(&height.to_le_bytes());
+            }
+            Self::Stencil2d { input, width, height, radius, boundary } => {
+                h.update(&[9, radius, boundary as u8])
+                    .update(&input.0.to_le_bytes())
+                    .update(&width.to_le_bytes())
+                    .update(&height.to_le_bytes());
+            }
+            Self::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+                h.update(&[10, radius, boundary as u8])
+                    .update(&input.0.to_le_bytes())
+                    .update(&width.to_le_bytes())
+                    .update(&height.to_le_bytes());
+                map_op.hash_into(h);
+            }
         }
     }
 }
@@ -613,7 +694,7 @@ impl fmt::Display for CirError {
                 write!(f, "CIR node {node:?} violates its NumericPolicy contract")
             }
             Self::InvalidBound { node } => {
-                write!(f, "CIR node {node:?} has zero tile or worklist bound")
+                write!(f, "CIR node {node:?} has invalid tile, worklist, FFT, or stencil bound")
             }
             Self::EmptyOutputs => f.write_str("CIR graph has no outputs"),
         }
@@ -873,6 +954,39 @@ impl<'a> ComputeGraph<'a> {
         })
     }
 
+    /// Adds a power-of-two 2D complex/real FFT or inverse FFT over `[height, width]` or
+    /// `[height, width, 2]`.
+    pub fn fft2d(&mut self, input: NodeId, inverse: bool, policy: NumericPolicy) -> NodeId {
+        let (shape, ty) = self.node_shape_ty(input);
+        let height = shape.dims[0];
+        let width = shape.dims[1];
+        self.push_node(ComputeNode {
+            op: ComputeOp::Fft2d { input, width, height, inverse },
+            shape,
+            ty,
+            policy,
+        })
+    }
+
+    /// Adds a symmetric 2D structured stencil (`radius in 1..=4`) over `[height, width]`.
+    pub fn stencil2d(
+        &mut self,
+        input: NodeId,
+        radius: u8,
+        boundary: BoundaryMode,
+        policy: NumericPolicy,
+    ) -> NodeId {
+        let (shape, ty) = self.node_shape_ty(input);
+        let height = shape.dims[0];
+        let width = shape.dims[1];
+        self.push_node(ComputeNode {
+            op: ComputeOp::Stencil2d { input, width, height, radius, boundary },
+            shape,
+            ty,
+            policy,
+        })
+    }
+
     /// Internal mutation helper for e-graph passes replacing a node in-place.
     pub(crate) fn replace_node(&mut self, id: NodeId, node: ComputeNode) {
         self.nodes[id.index()] = node;
@@ -1073,6 +1187,50 @@ impl<'a> ComputeGraph<'a> {
                     return Err(CirError::InvalidBound { node: id });
                 }
             }
+            ComputeOp::Fft2d { input, width, height, .. } => {
+                if !width.is_power_of_two()
+                    || !height.is_power_of_two()
+                    || width > 1024
+                    || height > 1024
+                {
+                    return Err(CirError::InvalidBound { node: id });
+                }
+                let ins = self.nodes[input.index()].shape;
+                let valid_in =
+                    ins == Shape::d2(height, width) || ins == Shape::d3(height, width, 2);
+                if !valid_in {
+                    return Err(CirError::ShapeMismatch {
+                        node: id,
+                        expected: Shape::d2(height, width),
+                        actual: ins,
+                    });
+                }
+                if node.shape != ins {
+                    return Err(CirError::ShapeMismatch {
+                        node: id,
+                        expected: ins,
+                        actual: node.shape,
+                    });
+                }
+            }
+            ComputeOp::Stencil2d { input, width, height, radius, .. }
+            | ComputeOp::FusedMapStencil { input, width, height, radius, .. } => {
+                if radius < 1 || radius > 4 || width == 0 || height == 0 {
+                    return Err(CirError::InvalidBound { node: id });
+                }
+                let ins = self.nodes[input.index()].shape;
+                let exp = Shape::d2(height, width);
+                if ins != exp {
+                    return Err(CirError::ShapeMismatch { node: id, expected: exp, actual: ins });
+                }
+                if node.shape != exp {
+                    return Err(CirError::ShapeMismatch {
+                        node: id,
+                        expected: exp,
+                        actual: node.shape,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1147,6 +1305,12 @@ impl<'a> ComputeGraph<'a> {
         total
     }
 
+    /// Estimated `(flops, hbm_bytes)` pair across all live nodes.
+    #[inline]
+    pub fn estimate_flops_and_bytes(&self) -> (u64, u64) {
+        (self.estimated_flops(), self.estimated_hbm_bytes())
+    }
+
     /// Estimated FLOPs for one node.
     pub(crate) fn node_flops(&self, node: &ComputeNode) -> u64 {
         match node.op {
@@ -1189,6 +1353,26 @@ impl<'a> ComputeGraph<'a> {
                 let elems = self.nodes.get(initial.index()).map_or(0, |n| n.shape.elem_count());
                 elems.saturating_mul(max_waves as u64)
             }
+            ComputeOp::Fft2d { width, height, .. } => {
+                // Exact 2D Radix-2 FFT complexity: 5 * N * log2(N) where N = width * height.
+                let n = u64::from(width).saturating_mul(u64::from(height));
+                let log2_n = u64::from(width.trailing_zeros())
+                    .saturating_add(u64::from(height.trailing_zeros()));
+                5u64.saturating_mul(n).saturating_mul(log2_n)
+            }
+            ComputeOp::Stencil2d { width, height, radius, .. } => {
+                let elems = u64::from(width).saturating_mul(u64::from(height));
+                let diam = u64::from(radius).saturating_mul(2).saturating_add(1);
+                let kernel_ops = diam.saturating_mul(diam);
+                elems.saturating_mul(kernel_ops)
+            }
+            ComputeOp::FusedMapStencil { map_op, width, height, radius, .. } => {
+                let elems = u64::from(width).saturating_mul(u64::from(height));
+                let diam = u64::from(radius).saturating_mul(2).saturating_add(1);
+                let kernel_ops = diam.saturating_mul(diam);
+                let map_ops = if matches!(map_op, ElemOp::Exp) { 8 } else { 1 };
+                elems.saturating_mul(kernel_ops.saturating_add(map_ops))
+            }
         }
     }
 
@@ -1213,7 +1397,10 @@ impl<'a> ComputeGraph<'a> {
                 .saturating_add(out_bytes),
             ComputeOp::Softmax { input, .. }
             | ComputeOp::Reduce { input, .. }
-            | ComputeOp::FusedMapReduce { input, .. } => {
+            | ComputeOp::FusedMapReduce { input, .. }
+            | ComputeOp::Fft2d { input, .. }
+            | ComputeOp::Stencil2d { input, .. }
+            | ComputeOp::FusedMapStencil { input, .. } => {
                 self.tensor_bytes(input).saturating_add(out_bytes)
             }
             ComputeOp::FusedFlashAttention { q, k, v, .. } => {

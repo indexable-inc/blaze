@@ -534,3 +534,20 @@ impl<'a, T: Copy, const N: usize> SharedRead<'a, T, N> {
 pub fn workgroup_barrier() {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
+
+/// Declares a fixed-size workgroup-shared on-chip SRAM array inside a `#[gpu::kernel(..., ir)]`.
+///
+/// Use either type-annotated or turbofish form:
+/// ```ignore
+/// let mut s_re: [f32; 128] = workgroup_shared();
+/// let mut tile = workgroup_shared::<Vec4, 64>();
+/// ```
+///
+/// - On **Metal (MSL)**, lowers directly to `threadgroup <T> <name>[N];` inside the kernel.
+/// - On **WGSL**, hoists to module-scope `var<workgroup> <name>: array<T, N>;`.
+/// - On **CPU**, returns a zero-initialized `[T; N]` array so the exact same pure-Rust kernel
+///   compiles and type-checks with zero `unsafe`.
+#[inline]
+pub fn workgroup_shared<T: Copy + Default, const N: usize>() -> [T; N] {
+    [T::default(); N]
+}

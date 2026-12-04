@@ -63,6 +63,7 @@ impl WindowColorMode {
 /// `MTLCommandBuffer`, ensuring Metal's automatic hazard tracking inserts exact GPU memory and
 /// texture barriers between passes (e.g. RT primary/bounce -> SVGF denoise -> XDR output) with
 /// zero CPU round-trips.
+#[derive(Clone, Copy)]
 pub struct RtComputePass<'a> {
     pub kernel: &'a MetalKernel,
     pub buffers: &'a [(usize, &'a MetalBuffer)],
