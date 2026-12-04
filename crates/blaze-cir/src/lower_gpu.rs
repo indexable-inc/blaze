@@ -2,6 +2,9 @@
 //! - **MSL 2.4** ([`emit_cir_msl`]): Aaltonen-style single `const device <Name>Root* root [[buffer(0)]]`
 //!   argument struct, synthesized tile/XOR-swizzle constants, and `threadgroup float` shared-memory
 //!   staging for fused FlashAttention, fused Map-Reduce, and tiled MatMul.
+//! - **MSL 4.1 Neural Accelerators** ([`emit_cir_msl_for_target`]): Apple Silicon Metal 4.1
+//!   `<metal_tensor>` + `mpp::tensor_ops::matmul2d` with L2-cache 2D group swizzling and
+//!   in-register `cooperative_tensor` FlashAttention-3.
 //! - **WGSL** ([`emit_cir_wgsl`]): `@group(0) @binding(0)` uniform/storage bindings, workgroup
 //!   XOR-swizzled shared memory, and `@compute` entry points.
 
@@ -9,7 +12,9 @@ use core::fmt::{self, Write};
 
 use blaze_hw_probe::SynthesizedSchedule;
 
-use crate::ir::{ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy};
+use crate::ir::{
+    ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy, ScalarTy,
+};
 
 /// Zero-alloc PascalCase adapter turning snake_case kernel names (`flash_attn`) into struct
 /// prefixes (`FlashAttn`).
@@ -160,8 +165,117 @@ fn policy_comment(policy: NumericPolicy) -> &'static str {
 }
 
 // ============================================================================
-// MSL 2.4 Emitter (Aaltonen Single-Root-Pointer + Apple Silicon SIMD-Group Kernels)
+// MSL 2.4 & Metal 4.1 Neural Accelerator Emitters (Aaltonen Single-Root-Pointer)
 // ============================================================================
+
+/// Target Metal Shading Language architecture for [`emit_cir_msl_for_target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MslTarget {
+    /// Portable Apple Silicon MSL 2.4 (`simdgroup_float8x8` + `simd_sum`).
+    Msl24Simdgroup,
+    /// Apple Silicon Metal 4.1 Neural Accelerators (`#include <metal_tensor>`,
+    /// `#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>`,
+    /// L2-swizzled `mpp::tensor_ops::matmul2d`, and in-register `cooperative_tensor` FlashAttention-3).
+    Msl41NeuralAccelerator,
+}
+
+/// Element precision / accumulation mode for Metal 4.1 Neural Accelerator emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Msl41ElemMode {
+    /// Honor the CIR graph's `ScalarTy` (`F16 -> half`, `Bf16 -> bfloat`, `F32 -> float`).
+    FromGraph,
+    /// Strict IEEE `float * float -> float` (`64x64, 4sg, sw=8`, ~15.7 TFLOPS on M5 Max).
+    Fp32Strict,
+    /// Relaxed `float * float -> float` on M5 Neural Accelerators (`128x64, 4sg, sw=8`, ~34.8 TFLOPS).
+    Fp32Relaxed,
+    /// `half * half -> half` (`128x64, 4sg, sw=8`, ~64.2 TFLOPS GEMM / ~43.6 TFLOPS FA3).
+    Fp16,
+    /// `bfloat * bfloat -> float` (`128x64, 4sg, sw=8`, ~58+ TFLOPS).
+    Bf16ToFp32,
+    /// `int8_t * int8_t -> int32_t` (`64x64, 4sg, sw=8`, ~106.9 TOPS).
+    Int8ToInt32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedMsl41Mode {
+    Fp32Strict,
+    Fp32Relaxed,
+    Fp16,
+    Bf16ToFp32,
+    Int8ToInt32,
+}
+
+impl ResolvedMsl41Mode {
+    #[inline]
+    const fn resolve(mode: Msl41ElemMode, ty: ScalarTy, policy: NumericPolicy) -> Self {
+        match mode {
+            Msl41ElemMode::FromGraph => match ty {
+                ScalarTy::F16 => Self::Fp16,
+                ScalarTy::Bf16 => Self::Bf16ToFp32,
+                ScalarTy::F32 => {
+                    if policy.allows_relaxed_matmul() {
+                        Self::Fp32Relaxed
+                    } else {
+                        Self::Fp32Strict
+                    }
+                }
+                ScalarTy::I32 => Self::Int8ToInt32,
+                ScalarTy::Fp8 | ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => Self::Fp32Strict,
+            },
+            Msl41ElemMode::Fp32Strict => Self::Fp32Strict,
+            Msl41ElemMode::Fp32Relaxed => Self::Fp32Relaxed,
+            Msl41ElemMode::Fp16 => Self::Fp16,
+            Msl41ElemMode::Bf16ToFp32 => Self::Bf16ToFp32,
+            Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
+        }
+    }
+
+    #[inline]
+    const fn in_msl_type(self) -> &'static str {
+        match self {
+            Self::Fp32Strict | Self::Fp32Relaxed => "float",
+            Self::Fp16 => "half",
+            Self::Bf16ToFp32 => "bfloat",
+            Self::Int8ToInt32 => "int8_t",
+        }
+    }
+
+    #[inline]
+    const fn out_msl_type(self) -> &'static str {
+        match self {
+            Self::Fp32Strict | Self::Fp32Relaxed | Self::Bf16ToFp32 => "float",
+            Self::Fp16 => "half",
+            Self::Int8ToInt32 => "int32_t",
+        }
+    }
+
+    #[inline]
+    const fn mode_label(self) -> &'static str {
+        match self {
+            Self::Fp32Strict => "fp32_strict",
+            Self::Fp32Relaxed => "fp32_relaxed",
+            Self::Fp16 => "fp16",
+            Self::Bf16ToFp32 => "bf16_to_fp32",
+            Self::Int8ToInt32 => "int8_to_int32",
+        }
+    }
+
+    /// Optimal `(bm, bn, nsg, swizzle_m, relaxed)` for `mpp::tensor_ops::matmul2d`.
+    #[inline]
+    const fn matmul_tile(self, m: u32) -> (u32, u32, u32, u32, bool) {
+        match self {
+            Self::Fp16 | Self::Bf16ToFp32 => {
+                let bm = if m < 128 { 64 } else { 128 };
+                (bm, 64, 4, 8, false)
+            }
+            Self::Fp32Relaxed => {
+                let bm = if m < 128 { 64 } else { 128 };
+                (bm, 64, 4, 8, true)
+            }
+            Self::Fp32Strict | Self::Int8ToInt32 => (64, 64, 4, 8, false),
+        }
+    }
+}
 
 /// Returns `true` when a `MatMul` shape `(m, n, k)` qualifies for the Apple Silicon
 /// `simdgroup_float8x8` (`simdgroup_multiply_accumulate`) 32x32-tile kernel.
@@ -177,15 +291,67 @@ pub const fn use_simd_flash_attention(head_dim: u32) -> bool {
     head_dim > 0 && head_dim <= 128 && head_dim % 32 == 0
 }
 
+/// Returns `true` when a `MatMul` shape `(m, n, k)` qualifies for Metal 4.1 Neural Accelerator
+/// `mpp::tensor_ops::matmul2d` emission.
+#[inline]
+pub const fn use_msl41_matmul(m: u32, n: u32, k: u32) -> bool {
+    m > 0 && n > 0 && k > 0
+}
+
+/// Returns `true` when `FusedFlashAttention` qualifies for Metal 4.1 Neural Accelerator
+/// in-register `cooperative_tensor` FlashAttention-3 emission.
+#[inline]
+pub const fn use_msl41_flash_attention(seq_len: u32, head_dim: u32) -> bool {
+    seq_len >= 64 && head_dim >= 32 && head_dim <= 128 && head_dim % 32 == 0
+}
+
 /// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
 /// [`emit_cir_msl`] for `graph` and `schedule`.
 pub fn msl_dispatch_grid(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
 ) -> ([usize; 3], [usize; 3]) {
+    msl_dispatch_grid_for_target(
+        graph,
+        schedule,
+        MslTarget::Msl24Simdgroup,
+        Msl41ElemMode::FromGraph,
+        1,
+    )
+}
+
+/// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
+/// [`emit_cir_msl_for_target`] for `graph`, `schedule`, `target`, `mode`, and multi-head `batch`.
+pub fn msl_dispatch_grid_for_target(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+    target: MslTarget,
+    mode: Msl41ElemMode,
+    batch: usize,
+) -> ([usize; 3], [usize; 3]) {
     let Some(out_node) = primary_output_node(graph) else {
         return ([0, 0, 0], [1, 1, 1]);
     };
+
+    if target == MslTarget::Msl41NeuralAccelerator {
+        let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
+        match out_node.op {
+            ComputeOp::MatMul { m, n, k, .. } if use_msl41_matmul(m, n, k) => {
+                let (bm, bn, _nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m);
+                return (
+                    [(n as usize).div_ceil(bn as usize), (m as usize).div_ceil(bm as usize), 1],
+                    [128, 1, 1],
+                );
+            }
+            ComputeOp::FusedFlashAttention { seq_len, head_dim, .. }
+                if use_msl41_flash_attention(seq_len, head_dim) =>
+            {
+                return ([(seq_len as usize).div_ceil(64), batch.max(1), 1], [128, 1, 1]);
+            }
+            _ => {}
+        }
+    }
+
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
     match out_node.op {
         ComputeOp::MatMul { m, n, k, .. } => {
@@ -229,6 +395,444 @@ pub fn msl_dispatch_grid(
 /// [`ComputeOp::MatMul`], register-resident Q + `simd_sum` cooperative [`ComputeOp::FusedFlashAttention`],
 /// and fused [`ComputeOp::FusedMapReduce`]).
 pub fn emit_cir_msl<W: Write>(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+    name: &str,
+    out: &mut W,
+) -> fmt::Result {
+    emit_cir_msl_for_target(
+        graph,
+        schedule,
+        name,
+        MslTarget::Msl24Simdgroup,
+        Msl41ElemMode::FromGraph,
+        out,
+    )
+}
+
+/// Emits a zero-alloc Metal Shading Language compute shader for `graph` targeting either
+/// portable MSL 2.4 ([`MslTarget::Msl24Simdgroup`]) or Apple Silicon Metal 4.1 Neural Accelerators
+/// ([`MslTarget::Msl41NeuralAccelerator`]).
+pub fn emit_cir_msl_for_target<W: Write>(
+    graph: &ComputeGraph<'_>,
+    schedule: Option<&SynthesizedSchedule>,
+    name: &str,
+    target: MslTarget,
+    mode: Msl41ElemMode,
+    out: &mut W,
+) -> fmt::Result {
+    if target == MslTarget::Msl41NeuralAccelerator
+        && let Some(out_node) = primary_output_node(graph)
+    {
+        let resolved = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy);
+        match out_node.op {
+            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs }
+                if use_msl41_matmul(m, n, k) =>
+            {
+                return emit_cir_msl41_matmul(
+                    graph,
+                    out_node,
+                    name,
+                    resolved,
+                    input_slot_of(graph, lhs),
+                    input_slot_of(graph, rhs),
+                    m,
+                    n,
+                    k,
+                    transpose_rhs,
+                    out,
+                );
+            }
+            ComputeOp::FusedFlashAttention {
+                q,
+                k,
+                v,
+                seq_len,
+                head_dim,
+                causal,
+                scale_bits,
+                ..
+            } if use_msl41_flash_attention(seq_len, head_dim) => {
+                return emit_cir_msl41_flash_attention(
+                    graph,
+                    out_node,
+                    name,
+                    resolved,
+                    input_slot_of(graph, q),
+                    input_slot_of(graph, k),
+                    input_slot_of(graph, v),
+                    seq_len,
+                    head_dim,
+                    causal,
+                    f32::from_bits(scale_bits),
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    emit_cir_msl24(graph, schedule, name, out)
+}
+
+fn emit_cir_msl41_matmul<W: Write>(
+    graph: &ComputeGraph<'_>,
+    out_node: &ComputeNode,
+    name: &str,
+    mode: ResolvedMsl41Mode,
+    lhs_slot: usize,
+    rhs_slot: usize,
+    m: u32,
+    n: u32,
+    k: u32,
+    transpose_rhs: bool,
+    out: &mut W,
+) -> fmt::Result {
+    let num_inputs = count_live_inputs(graph);
+    let root_ty = PascalIdent(name);
+    let in_ty = mode.in_msl_type();
+    let out_ty = mode.out_msl_type();
+    let (bm, bn, nsg, swizzle_m, relaxed) = mode.matmul_tile(m);
+
+    writeln!(
+        out,
+        "// Generated by blaze-cir (MSL 4.1 Neural Accelerator MatMul, policy: {}, mode: {})",
+        policy_comment(out_node.policy),
+        mode.mode_label()
+    )?;
+    writeln!(out, "#include <metal_stdlib>")?;
+    writeln!(out, "#include <metal_tensor>")?;
+    writeln!(out, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>")?;
+    writeln!(out, "using namespace metal;")?;
+    writeln!(out, "using namespace mpp::tensor_ops;")?;
+    writeln!(out)?;
+
+    writeln!(out, "struct {root_ty}Root {{")?;
+    for slot in 0..num_inputs {
+        writeln!(out, "    device {in_ty}* in{slot};")?;
+    }
+    writeln!(out, "    device {out_ty}* out0;")?;
+    writeln!(out, "    uint dim0;")?;
+    writeln!(out, "    uint dim1;")?;
+    writeln!(out, "    uint dim2;")?;
+    writeln!(out, "}};")?;
+    writeln!(out)?;
+
+    writeln!(out, "kernel void {name}(")?;
+    writeln!(out, "    const device {root_ty}Root* root [[buffer(0)]],")?;
+    writeln!(out, "    uint3 tg_id [[threadgroup_position_in_grid]])")?;
+    writeln!(out, "{{")?;
+    writeln!(
+        out,
+        "    // Metal 4.1 Neural Accelerator MatMul (M={m}, N={n}, K={k}, BM={bm}, BN={bn}, NSG={nsg}, sw={swizzle_m}, transpose_rhs={transpose_rhs}, relaxed={relaxed})"
+    )?;
+    writeln!(out, "    constexpr int BM = {bm};")?;
+    writeln!(out, "    constexpr int BN = {bn};")?;
+    writeln!(out, "    constexpr uint SWIZZLE_M = {swizzle_m}u;")?;
+    writeln!(out, "    const uint M = {m}u;")?;
+    writeln!(out, "    const uint N = {n}u;")?;
+    writeln!(out, "    const uint K = {k}u;")?;
+    writeln!(out, "    uint tiles_n = (N + uint(BN) - 1u) / uint(BN);")?;
+    writeln!(out, "    uint tiles_m = (M + uint(BM) - 1u) / uint(BM);")?;
+    writeln!(out, "    uint linear = tg_id.y * tiles_n + tg_id.x;")?;
+    writeln!(out, "    uint group_m = SWIZZLE_M;")?;
+    writeln!(out, "    uint group_size = group_m * tiles_n;")?;
+    writeln!(out, "    uint group_id = linear / group_size;")?;
+    writeln!(out, "    uint first_m = group_id * group_m;")?;
+    writeln!(out, "    uint cur_m = min(tiles_m - first_m, group_m);")?;
+    writeln!(out, "    uint in_group = linear - group_id * group_size;")?;
+    writeln!(out, "    uint gy = first_m + (in_group % cur_m);")?;
+    writeln!(out, "    uint gx = in_group / cur_m;")?;
+    writeln!(out, "    if (gy >= tiles_m || gx >= tiles_n) {{ return; }}")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    tensor<device {in_ty}, dextents<int32_t, 2>, tensor_inline> tA(root->in{lhs_slot}, dextents<int32_t, 2>(int(K), int(M)));"
+    )?;
+    if transpose_rhs {
+        writeln!(
+            out,
+            "    tensor<device {in_ty}, dextents<int32_t, 2>, tensor_inline> tB(root->in{rhs_slot}, dextents<int32_t, 2>(int(K), int(N)));"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    tensor<device {in_ty}, dextents<int32_t, 2>, tensor_inline> tB(root->in{rhs_slot}, dextents<int32_t, 2>(int(N), int(K)));"
+        )?;
+    }
+    writeln!(
+        out,
+        "    tensor<device {out_ty}, dextents<int32_t, 2>, tensor_inline> tC(root->out0, dextents<int32_t, 2>(int(N), int(M)));"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "    auto mA = tA.slice<dynamic_extent, BM>(0, int(gy * uint(BM)));")?;
+    if transpose_rhs {
+        writeln!(out, "    auto mB = tB.slice<dynamic_extent, BN>(0, int(gx * uint(BN)));")?;
+    } else {
+        writeln!(out, "    auto mB = tB.slice<BN, dynamic_extent>(int(gx * uint(BN)), 0);")?;
+    }
+    writeln!(out, "    auto mC = tC.slice<BN, BM>(int(gx * uint(BN)), int(gy * uint(BM)));")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, {transpose_rhs}, {relaxed}, matmul2d_descriptor::mode::multiply);"
+    )?;
+    writeln!(out, "    matmul2d<desc, execution_simdgroups<{nsg}>> op;")?;
+    writeln!(out, "    op.run(mA, mB, mC);")?;
+    writeln!(out, "}}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cir_msl41_flash_attention<W: Write>(
+    graph: &ComputeGraph<'_>,
+    out_node: &ComputeNode,
+    name: &str,
+    mode: ResolvedMsl41Mode,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    seq_len: u32,
+    head_dim: u32,
+    causal: bool,
+    scale: f32,
+    out: &mut W,
+) -> fmt::Result {
+    let num_inputs = count_live_inputs(graph);
+    let root_ty = PascalIdent(name);
+    let use_fp16 = matches!(mode, ResolvedMsl41Mode::Fp16);
+    let elem_ty = if use_fp16 { "half" } else { "float" };
+    let relaxed = matches!(mode, ResolvedMsl41Mode::Fp32Relaxed);
+    let bq: u32 = 64;
+    let bk: u32 = if use_fp16 && seq_len >= 128 { 128 } else { 64 };
+    let use_half4 = use_fp16 && bk % 128 == 0;
+
+    writeln!(
+        out,
+        "// Generated by blaze-cir (MSL 4.1 Neural Accelerator FlashAttention-3, policy: {}, mode: {})",
+        policy_comment(out_node.policy),
+        if use_fp16 { "fp16" } else if relaxed { "fp32_relaxed" } else { "fp32_strict" }
+    )?;
+    writeln!(out, "#include <metal_stdlib>")?;
+    writeln!(out, "#include <metal_tensor>")?;
+    writeln!(out, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>")?;
+    writeln!(out, "using namespace metal;")?;
+    writeln!(out, "using namespace mpp::tensor_ops;")?;
+    writeln!(out)?;
+
+    writeln!(out, "struct {root_ty}Root {{")?;
+    for slot in 0..num_inputs {
+        writeln!(out, "    device {elem_ty}* in{slot};")?;
+    }
+    writeln!(out, "    device {elem_ty}* out0;")?;
+    writeln!(out, "    uint dim0;")?;
+    writeln!(out, "    uint dim1;")?;
+    writeln!(out, "    uint dim2;")?;
+    writeln!(out, "}};")?;
+    writeln!(out)?;
+
+    writeln!(out, "kernel void {name}(")?;
+    writeln!(out, "    const device {root_ty}Root* root [[buffer(0)]],")?;
+    writeln!(out, "    uint3 tg_id [[threadgroup_position_in_grid]],")?;
+    writeln!(out, "    uint3 tid [[thread_position_in_threadgroup]],")?;
+    writeln!(out, "    uint sg_id [[simdgroup_index_in_threadgroup]],")?;
+    writeln!(out, "    uint lane_id [[thread_index_in_simdgroup]])")?;
+    writeln!(out, "{{")?;
+    writeln!(
+        out,
+        "    // Metal 4.1 Neural Accelerator FlashAttention-3 (seq_len={seq_len}, head_dim={head_dim}, BQ={bq}, BK={bk}, NSG=4, causal={causal})"
+    )?;
+    writeln!(out, "    constexpr int BQ = {bq};")?;
+    writeln!(out, "    constexpr int BK = {bk};")?;
+    writeln!(out, "    constexpr int HD = {head_dim};")?;
+    writeln!(out, "    const int SEQ_LEN = {seq_len};")?;
+    writeln!(out, "    const float SCALE = {};", MslF32(scale))?;
+    writeln!(out, "    const float scale_log2e = SCALE * 1.4426950408889634f;")?;
+    writeln!(out, "    const ulong head_off = ulong(tg_id.y) * ulong(SEQ_LEN) * ulong(HD);")?;
+    writeln!(out, "    const int qb = int(tg_id.x) * BQ;")?;
+    writeln!(out, "    if (qb >= SEQ_LEN) {{ return; }}")?;
+    writeln!(out)?;
+    writeln!(out, "    threadgroup {elem_ty} smem_sp[BQ * BK];")?;
+    writeln!(out, "    threadgroup float smem_m[BQ];")?;
+    writeln!(out, "    threadgroup float smem_l[BQ];")?;
+    writeln!(out, "    threadgroup float smem_rescale[BQ];")?;
+    writeln!(out)?;
+    writeln!(out, "    if (tid.x < uint(BQ)) {{")?;
+    writeln!(out, "        smem_m[tid.x] = -3.40282347e+38f;")?;
+    writeln!(out, "        smem_l[tid.x] = 0.0f;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tQ(root->in{q_slot} + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tK(root->in{k_slot} + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tV(root->in{v_slot} + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<device {elem_ty}, dextents<int32_t, 2>, tensor_inline> tO(root->out0 + head_off, dextents<int32_t, 2>(HD, SEQ_LEN));"
+    )?;
+    writeln!(
+        out,
+        "    tensor<threadgroup {elem_ty}, dextents<int32_t, 2>, tensor_inline> tS(smem_sp, dextents<int32_t, 2>(BK, BQ));"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "    auto mQ = tQ.slice<HD, BQ>(0, qb);")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    constexpr auto desc_qk = matmul2d_descriptor(BQ, BK, HD, false, true, {relaxed}, matmul2d_descriptor::mode::multiply);"
+    )?;
+    writeln!(
+        out,
+        "    constexpr auto desc_pv = matmul2d_descriptor(BQ, HD, BK, false, false, {relaxed}, matmul2d_descriptor::mode::multiply_accumulate);"
+    )?;
+    writeln!(out, "    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;")?;
+    writeln!(out, "    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;")?;
+    writeln!(out)?;
+    writeln!(out, "    using MVSlice = decltype(tV.slice<HD, BK>(0, 0));")?;
+    writeln!(
+        out,
+        "    auto oT = op_pv.get_destination_cooperative_tensor<decltype(tS), MVSlice, {elem_ty}>();"
+    )?;
+    writeln!(out, "    #pragma clang loop unroll(full)")?;
+    writeln!(out, "    for (uint i = 0u; i < uint(oT.get_capacity()); ++i) {{")?;
+    writeln!(out, "        if (oT.is_valid_element(i)) {{")?;
+    writeln!(out, "            oT[i] = {elem_ty}(0);")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    if causal {
+        writeln!(out, "    int kb_limit = min(SEQ_LEN, qb + BQ);")?;
+    } else {
+        writeln!(out, "    int kb_limit = SEQ_LEN;")?;
+    }
+    writeln!(out, "    for (int kb = 0; kb < kb_limit; kb += BK) {{")?;
+    writeln!(out, "        auto mK = tK.slice<HD, BK>(0, kb);")?;
+    writeln!(out, "        auto mV = tV.slice<HD, BK>(0, kb);")?;
+    writeln!(out)?;
+    writeln!(out, "        op_qk.run(mQ, mK, tS);")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(out, "        for (uint rr = 0u; rr < 16u; ++rr) {{")?;
+    writeln!(out, "            uint r = sg_id * 16u + rr;")?;
+    if use_half4 {
+        writeln!(out, "            int col0 = int(lane_id) * 4;")?;
+        writeln!(
+            out,
+            "            threadgroup half4* row_ptr = reinterpret_cast<threadgroup half4*>(smem_sp + r * uint(BK));"
+        )?;
+        writeln!(out, "            float4 s4 = float4(row_ptr[lane_id]) * scale_log2e;")?;
+        if causal {
+            writeln!(out, "            if (kb + col0 + 3 > qb + int(r) || kb + col0 + 3 >= SEQ_LEN) {{")?;
+            writeln!(out, "                if (kb + col0 + 0 > qb + int(r) || kb + col0 + 0 >= SEQ_LEN) {{ s4.x = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 1 > qb + int(r) || kb + col0 + 1 >= SEQ_LEN) {{ s4.y = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 2 > qb + int(r) || kb + col0 + 2 >= SEQ_LEN) {{ s4.z = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 3 > qb + int(r) || kb + col0 + 3 >= SEQ_LEN) {{ s4.w = -3.40282347e+38f; }}")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            float lane_max = fmax(fmax(s4.x, s4.y), fmax(s4.z, s4.w));")?;
+            writeln!(out, "            float tile_max = simd_max(lane_max);")?;
+            writeln!(out, "            float m_old = smem_m[r];")?;
+            writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(
+                out,
+                "            float4 p4 = select(float4(0.0f), fast::exp2(s4 - m_new), s4 > float4(-1.0e37f));"
+            )?;
+        } else if seq_len % bk != 0 {
+            writeln!(out, "            if (kb + col0 + 3 >= SEQ_LEN) {{")?;
+            writeln!(out, "                if (kb + col0 + 0 >= SEQ_LEN) {{ s4.x = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 1 >= SEQ_LEN) {{ s4.y = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 2 >= SEQ_LEN) {{ s4.z = -3.40282347e+38f; }}")?;
+            writeln!(out, "                if (kb + col0 + 3 >= SEQ_LEN) {{ s4.w = -3.40282347e+38f; }}")?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "            float lane_max = fmax(fmax(s4.x, s4.y), fmax(s4.z, s4.w));")?;
+            writeln!(out, "            float tile_max = simd_max(lane_max);")?;
+            writeln!(out, "            float m_old = smem_m[r];")?;
+            writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(
+                out,
+                "            float4 p4 = select(float4(0.0f), fast::exp2(s4 - m_new), s4 > float4(-1.0e37f));"
+            )?;
+        } else {
+            writeln!(out, "            float lane_max = fmax(fmax(s4.x, s4.y), fmax(s4.z, s4.w));")?;
+            writeln!(out, "            float tile_max = simd_max(lane_max);")?;
+            writeln!(out, "            float m_old = smem_m[r];")?;
+            writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+            writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+            writeln!(out, "            float4 p4 = fast::exp2(s4 - m_new);")?;
+        }
+        writeln!(out, "            float tile_sum = simd_sum((p4.x + p4.y) + (p4.z + p4.w));")?;
+        writeln!(out, "            row_ptr[lane_id] = half4(p4);")?;
+    } else {
+        writeln!(out, "            int c0 = int(lane_id);")?;
+        writeln!(out, "            int c1 = int(lane_id) + 32;")?;
+        writeln!(out, "            float v0 = float(smem_sp[r * uint(BK) + uint(c0)]) * scale_log2e;")?;
+        writeln!(out, "            float v1 = float(smem_sp[r * uint(BK) + uint(c1)]) * scale_log2e;")?;
+        writeln!(out, "            if (kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}")?;
+        writeln!(out, "            if (kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}")?;
+        if causal {
+            writeln!(out, "            if (kb + c0 > qb + int(r)) {{ v0 = -3.40282347e+38f; }}")?;
+            writeln!(out, "            if (kb + c1 > qb + int(r)) {{ v1 = -3.40282347e+38f; }}")?;
+        }
+        writeln!(out, "            float tile_max = simd_max(fmax(v0, v1));")?;
+        writeln!(out, "            float m_old = smem_m[r];")?;
+        writeln!(out, "            float m_new = fmax(m_old, tile_max);")?;
+        writeln!(out, "            float rescale = (kb == 0) ? 0.0f : fast::exp2(m_old - m_new);")?;
+        writeln!(out, "            float p0 = (v0 > -1.0e37f) ? fast::exp2(v0 - m_new) : 0.0f;")?;
+        writeln!(out, "            float p1 = (v1 > -1.0e37f) ? fast::exp2(v1 - m_new) : 0.0f;")?;
+        writeln!(out, "            float tile_sum = simd_sum(p0 + p1);")?;
+        writeln!(out, "            smem_sp[r * uint(BK) + uint(c0)] = {elem_ty}(p0);")?;
+        writeln!(out, "            smem_sp[r * uint(BK) + uint(c1)] = {elem_ty}(p1);")?;
+    }
+    writeln!(out, "            if (lane_id == 0u) {{")?;
+    writeln!(out, "                smem_m[r] = m_new;")?;
+    writeln!(out, "                smem_l[r] = smem_l[r] * rescale + tile_sum;")?;
+    writeln!(out, "                smem_rescale[r] = rescale;")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(out, "        if (kb > 0) {{")?;
+    writeln!(out, "            #pragma clang loop unroll(full)")?;
+    writeln!(out, "            for (uint i = 0u; i < uint(oT.get_capacity()); ++i) {{")?;
+    writeln!(out, "                if (oT.is_valid_element(i)) {{")?;
+    writeln!(out, "                    auto idx = oT.get_multidimensional_index(i);")?;
+    writeln!(out, "                    oT[i] *= {elem_ty}(smem_rescale[idx[1]]);")?;
+    writeln!(out, "                }}")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out)?;
+    writeln!(out, "        op_pv.run(tS, mV, oT);")?;
+    writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    writeln!(out, "    if (tid.x < uint(BQ)) {{")?;
+    writeln!(out, "        float li = smem_l[tid.x];")?;
+    writeln!(out, "        smem_l[tid.x] = (li > 0.0f) ? (1.0f / li) : 0.0f;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out)?;
+    writeln!(out, "    #pragma clang loop unroll(full)")?;
+    writeln!(out, "    for (uint i = 0u; i < uint(oT.get_capacity()); ++i) {{")?;
+    writeln!(out, "        if (oT.is_valid_element(i)) {{")?;
+    writeln!(out, "            auto idx = oT.get_multidimensional_index(i);")?;
+    writeln!(out, "            oT[i] *= {elem_ty}(smem_l[idx[1]]);")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "    auto mO = tO.slice<HD, BQ>(0, qb);")?;
+    writeln!(out, "    oT.store(mO);")?;
+    writeln!(out, "}}")
+}
+
+fn emit_cir_msl24<W: Write>(
     graph: &ComputeGraph<'_>,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,

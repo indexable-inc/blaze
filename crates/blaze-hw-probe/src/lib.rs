@@ -30,7 +30,10 @@ pub use probe::{
     ProbeMeasurement, ProbeSpec, STANDARD_PROBE_COUNT, calibrate_profile,
     calibrate_profile_with_threshold, standard_probe_plan, standard_probe_spec,
 };
-pub use profile::{HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, ProfileFullError};
+pub use profile::{
+    HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, NeuralAccelerator,
+    ProfileFullError,
+};
 pub use synth::{
     ProblemSpec, SynthError, SynthGoal, SynthProof, SynthesizedSchedule, synthesize_schedule,
     synthesize_top_k_schedules, verify_tile_swizzle,

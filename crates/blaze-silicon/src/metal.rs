@@ -53,6 +53,35 @@ pub struct MetalPipelineCacheStats {
     pub archive_bytes: usize,
 }
 
+/// Metal Shading Language (`MTLLanguageVersion`) target for MSL compilation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalLanguageVersion {
+    /// Let Metal pick the platform default language version.
+    Default,
+    /// Metal 2.4 (`(2 << 16) + 4`).
+    V2_4,
+    /// Metal 3.2 (`(3 << 16) + 2`).
+    V3_2,
+    /// Metal 4.0 (`4 << 16`, macOS 26+ — enables `<metal_tensor>` & `mpp::tensor_ops`).
+    V4_0,
+    /// Metal 4.1 (`(4 << 16) + 1`, macOS 27+ — Apple M5 Neural Accelerators).
+    V4_1,
+}
+
+impl MetalLanguageVersion {
+    /// Returns the `MTLLanguageVersion` raw `NSUInteger` value, or `None` for [`Self::Default`].
+    #[inline]
+    pub const fn raw_value(self) -> Option<usize> {
+        match self {
+            Self::Default => None,
+            Self::V2_4 => Some((2 << 16) + 4),
+            Self::V3_2 => Some((3 << 16) + 2),
+            Self::V4_0 => Some(4 << 16),
+            Self::V4_1 => Some((4 << 16) + 1),
+        }
+    }
+}
+
 /// RAII guard for a (+1) retained Objective-C object so early error returns never leak.
 #[cfg(target_os = "macos")]
 struct OwnedId(Id);
@@ -254,6 +283,7 @@ impl MetalDevice {
         &self,
         msl_source: &str,
         entry_name: &str,
+        version: MetalLanguageVersion,
     ) -> Result<(OwnedId, OwnedId), SiliconError> {
         let src_ns = ns_string_from_str(msl_source);
         if src_ns.is_null() {
@@ -269,6 +299,17 @@ impl MetalDevice {
             // SAFETY: `MTLCompileOptions` responds to `+new` returning an owned (+1) instance.
             OwnedId(unsafe { msg0(opts_cls, sel(c"new")) })
         };
+
+        if let Some(raw_ver) = version.raw_value() {
+            if opts.0.is_null() {
+                return Err(SiliconError::MetalCompileFailed(ErrorMsg::from_str_trunc(
+                    "MTLCompileOptions unavailable to set requested Metal language version",
+                )));
+            }
+            // SAFETY: `opts.0` is a valid `MTLCompileOptions*` and `raw_ver` is a valid
+            // `MTLLanguageVersion` (`NSUInteger`) value for `-setLanguageVersion:`.
+            unsafe { msg1::<usize, ()>(opts.0, sel(c"setLanguageVersion:"), raw_ver) };
+        }
 
         let mut err_obj: Id = core::ptr::null_mut();
         // SAFETY: `self.device` is a valid `id<MTLDevice>`; `src_ns`, `opts.0`, and `&raw mut err_obj`
@@ -309,12 +350,24 @@ impl MetalDevice {
         Ok((library, function))
     }
 
-    /// Compiles Metal Shading Language (`msl_source`) and builds a compute pipeline for `entry_name`.
-    #[cfg(target_os = "macos")]
+    /// Compiles Metal Shading Language (`msl_source`) using [`MetalLanguageVersion::Default`]
+    /// and builds a compute pipeline for `entry_name`.
     pub fn compile_msl(
         &self,
         msl_source: &str,
         entry_name: &str,
+    ) -> Result<MetalKernel, SiliconError> {
+        self.compile_msl_with_version(msl_source, entry_name, MetalLanguageVersion::Default)
+    }
+
+    /// Compiles Metal Shading Language (`msl_source`) with an explicit [`MetalLanguageVersion`]
+    /// and builds a compute pipeline for `entry_name`.
+    #[cfg(target_os = "macos")]
+    pub fn compile_msl_with_version(
+        &self,
+        msl_source: &str,
+        entry_name: &str,
+        version: MetalLanguageVersion,
     ) -> Result<MetalKernel, SiliconError> {
         if msl_source.is_empty() || entry_name.is_empty() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
@@ -322,7 +375,8 @@ impl MetalDevice {
             )));
         }
         let _pool = AutoreleasePool::new();
-        let (library, function) = self.compile_library_and_function(msl_source, entry_name)?;
+        let (library, function) =
+            self.compile_library_and_function(msl_source, entry_name, version)?;
 
         let mut pipe_err: Id = core::ptr::null_mut();
         // SAFETY: `self.device` and `function.0` are valid; `-newComputePipelineStateWithFunction:error:`
@@ -359,24 +413,44 @@ impl MetalDevice {
 
     /// Refuses cleanly on non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
-    pub fn compile_msl(
+    pub fn compile_msl_with_version(
         &self,
         _msl_source: &str,
         _entry_name: &str,
+        _version: MetalLanguageVersion,
     ) -> Result<MetalKernel, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Metal MSL compilation requires macOS",
         )))
     }
 
-    /// Compiles or loads a compute pipeline backed by a persistent `MTLBinaryArchive` at
-    /// `archive_path` so warm launches load precompiled Apple AGX machine code directly from disk.
-    #[cfg(target_os = "macos")]
+    /// Compiles or loads a compute pipeline using [`MetalLanguageVersion::Default`] backed by a
+    /// persistent `MTLBinaryArchive` at `archive_path` so warm launches load precompiled Apple AGX
+    /// machine code directly from disk.
     pub fn compile_msl_cached(
         &self,
         msl_source: &str,
         entry_name: &str,
         archive_path: &str,
+    ) -> Result<(MetalKernel, MetalPipelineCacheStats), SiliconError> {
+        self.compile_msl_cached_with_version(
+            msl_source,
+            entry_name,
+            archive_path,
+            MetalLanguageVersion::Default,
+        )
+    }
+
+    /// Compiles or loads a compute pipeline with an explicit [`MetalLanguageVersion`] backed by a
+    /// persistent `MTLBinaryArchive` at `archive_path` so warm launches load precompiled Apple AGX
+    /// machine code directly from disk.
+    #[cfg(target_os = "macos")]
+    pub fn compile_msl_cached_with_version(
+        &self,
+        msl_source: &str,
+        entry_name: &str,
+        archive_path: &str,
+        version: MetalLanguageVersion,
     ) -> Result<(MetalKernel, MetalPipelineCacheStats), SiliconError> {
         if msl_source.is_empty() || entry_name.is_empty() || archive_path.is_empty() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
@@ -454,7 +528,8 @@ impl MetalDevice {
         }
         let archive = OwnedId(archive_raw);
 
-        let (library, function) = self.compile_library_and_function(msl_source, entry_name)?;
+        let (library, function) =
+            self.compile_library_and_function(msl_source, entry_name, version)?;
 
         let pipe_desc_cls = cls(c"MTLComputePipelineDescriptor");
         if pipe_desc_cls.is_null() {
@@ -578,11 +653,12 @@ impl MetalDevice {
 
     /// Refuses cleanly on non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
-    pub fn compile_msl_cached(
+    pub fn compile_msl_cached_with_version(
         &self,
         _msl_source: &str,
         _entry_name: &str,
         _archive_path: &str,
+        _version: MetalLanguageVersion,
     ) -> Result<(MetalKernel, MetalPipelineCacheStats), SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Metal binary archive pipeline caching requires macOS",

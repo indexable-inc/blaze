@@ -324,6 +324,13 @@ impl NumericPolicy {
         self.reassociate && !self.deterministic && self.accum.is_at_least_f32()
     }
 
+    /// Returns `true` iff this numeric contract permits relaxed-precision matrix multiplication
+    /// (e.g. Metal 4.1 Neural Accelerator FP32 matmul with `relaxed_precision = true`).
+    #[inline]
+    pub const fn allows_relaxed_matmul(self) -> bool {
+        self.reassociate && self.contract_fma && self.fast_exp_ulp >= 2
+    }
+
     /// Encodes boolean flags into a compact bitmask whose bit positions match
     /// `blaze_ty::numeric_contract::NumericFlags` (`REASSOCIATE = 1<<0`, `CONTRACT_FMA = 1<<1`,
     /// `DETERMINISTIC = 1<<7`).

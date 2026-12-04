@@ -23,6 +23,8 @@ pub enum MemKind {
     UnifiedDram,
     /// Dedicated high-bandwidth memory (HBM / GDDR).
     Hbm,
+    /// Dedicated per-core GPU Neural Accelerator metadata slot (excluded from memory-tier iteration).
+    NeuralAccelerator,
 }
 
 impl MemKind {
@@ -76,6 +78,31 @@ impl MatrixUnit {
     }
 }
 
+/// Dedicated per-core GPU Neural Accelerator (e.g. Apple M5 Max Neural Accelerators),
+/// distinct from FP32 matrix units, with high FP16/BF16 and INT8 throughput and preferred
+/// tile geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeuralAccelerator {
+    pub peak_fp16_tflops: u32,
+    pub peak_int8_tops: u32,
+    pub preferred_tile_m: u32,
+    pub preferred_tile_n: u32,
+}
+
+impl NeuralAccelerator {
+    /// Peak FP16/BF16 throughput expressed in GFLOP/s (`peak_fp16_tflops * 1000`).
+    #[inline]
+    pub const fn peak_fp16_gflops(&self) -> u64 {
+        (self.peak_fp16_tflops as u64).saturating_mul(1_000)
+    }
+
+    /// Peak INT8 throughput expressed in GOP/s (`peak_int8_tops * 1000`).
+    #[inline]
+    pub const fn peak_int8_gops(&self) -> u64 {
+        (self.peak_int8_tops as u64).saturating_mul(1_000)
+    }
+}
+
 /// Returned when inserting more than [`MAX_MEM_LEVELS`] levels into a [`HardwareProfile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProfileFullError {
@@ -106,21 +133,73 @@ pub struct HardwareProfile {
 }
 
 impl HardwareProfile {
-    /// Appends a [`MemLevel`] to the hierarchy, failing if [`MAX_MEM_LEVELS`] would be exceeded.
+    /// Appends a [`MemLevel`] to the hierarchy, failing if capacity would be exceeded.
     pub fn push_level(&mut self, level: MemLevel) -> Result<(), ProfileFullError> {
         let idx = usize::from(self.level_count);
-        if idx >= MAX_MEM_LEVELS {
-            return Err(ProfileFullError { max_levels: MAX_MEM_LEVELS });
+        let limit = if self.neural_accelerator().is_some() {
+            MAX_MEM_LEVELS - 1
+        } else {
+            MAX_MEM_LEVELS
+        };
+        if idx >= limit {
+            return Err(ProfileFullError { max_levels: limit });
         }
         self.levels[idx] = Some(level);
         self.level_count += 1;
         Ok(())
     }
 
+    /// Attaches a dedicated per-core GPU [`NeuralAccelerator`] capability to this profile.
+    #[inline]
+    pub fn set_neural_accelerator(&mut self, na: NeuralAccelerator) {
+        if usize::from(self.level_count) >= MAX_MEM_LEVELS {
+            self.level_count = (MAX_MEM_LEVELS - 1) as u8;
+        }
+        self.levels[MAX_MEM_LEVELS - 1] = Some(MemLevel {
+            kind: MemKind::NeuralAccelerator,
+            capacity_bytes: (u64::from(na.preferred_tile_m) << 32) | u64::from(na.preferred_tile_n),
+            bandwidth_gb_s: na.peak_fp16_tflops,
+            latency_ns: na.peak_int8_tops,
+            bank_count: 0,
+            word_bytes: 0,
+            coalescing_bytes: 0,
+        });
+    }
+
+    /// Builder helper returning `self` with `na` attached.
+    #[inline]
+    pub fn with_neural_accelerator(mut self, na: NeuralAccelerator) -> Self {
+        self.set_neural_accelerator(na);
+        self
+    }
+
+    /// Returns the attached per-core GPU [`NeuralAccelerator`], if present.
+    #[inline]
+    pub const fn neural_accelerator(&self) -> Option<NeuralAccelerator> {
+        match self.levels[MAX_MEM_LEVELS - 1] {
+            Some(MemLevel {
+                kind: MemKind::NeuralAccelerator,
+                capacity_bytes,
+                bandwidth_gb_s,
+                latency_ns,
+                ..
+            }) => Some(NeuralAccelerator {
+                peak_fp16_tflops: bandwidth_gb_s,
+                peak_int8_tops: latency_ns,
+                preferred_tile_m: (capacity_bytes >> 32) as u32,
+                preferred_tile_n: capacity_bytes as u32,
+            }),
+            Some(_) | None => None,
+        }
+    }
+
     /// Iterates over populated memory levels in hierarchy order.
     pub fn iter_levels(&self) -> impl Iterator<Item = &MemLevel> {
         let count = usize::from(self.level_count).min(MAX_MEM_LEVELS);
-        self.levels[..count].iter().filter_map(Option::as_ref)
+        self.levels[..count]
+            .iter()
+            .filter_map(Option::as_ref)
+            .filter(|lvl| lvl.kind != MemKind::NeuralAccelerator)
     }
 
     /// Returns the first memory level matching `kind`, if present.
@@ -160,13 +239,19 @@ impl HardwareProfile {
         self.level_of_kind(secondary)
     }
 
-    /// Peak compute throughput in GFLOP/s (matrix unit if present and faster, else scalar).
+    /// Peak compute throughput in GFLOP/s (neural accelerator or matrix unit if present and
+    /// faster, else scalar).
     pub fn peak_compute_gflops(&self) -> u64 {
         let scalar = u64::from(self.scalar_peak_gflops);
-        match self.matrix_unit {
-            Some(mu) => mu.peak_gflops().max(scalar),
-            None => scalar,
-        }
+        let matrix = match self.matrix_unit {
+            Some(mu) => mu.peak_gflops(),
+            None => 0,
+        };
+        let neural = match self.neural_accelerator() {
+            Some(na) => na.peak_fp16_gflops(),
+            None => 0,
+        };
+        scalar.max(matrix).max(neural)
     }
 
     /// Roofline ridge point in FLOPs/byte (`peak_compute_gflops / main_mem_bandwidth_gb_s`,
