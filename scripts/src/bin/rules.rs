@@ -83,6 +83,7 @@ const CORE_RULES: &[&str] = &[
     // Speed and tracing
     "slow-is-p0-traced",
     "sharpen-your-tools",
+    "pipeline-dont-barrier",
     // Evidence and debugging
     "ask-the-profile-first",
     "claims-from-evidence",
@@ -176,7 +177,7 @@ const SKILLS: &[Skill] = &[
     Skill {
         id: "perf-and-tracing",
         title: "Performance and tracing",
-        description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, before tuning you first question whether the underlying architecture/primitives are fundamentally wrong and replace them when a better design hits a lower floor, and a speed PR quotes before and after from the spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, adding tracing, or making a speed claim.",
+        description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, before tuning you first question whether the underlying architecture/primitives are fundamentally wrong and replace them when a better design hits a lower floor, pipeline independent IO/network/CPU stages (`Max`, never `Sum`) without phase-wide barriers, and a speed PR quotes before and after from the spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, scheduling pipelines/IO/caches, adding tracing, or making a speed claim.",
     },
     Skill {
         id: "changing-code",
@@ -245,7 +246,7 @@ blaze owns every layer of a Rust stack: language, comptime reflection, pinned st
 
 ## Core Rules
 
-The 32 rules below apply to every task. All 86 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 99, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
+The 33 rules below apply to every task. All 87 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 100, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
 
 const RULES: &[Rule<'static>] = &[
     Rule {
@@ -1138,6 +1139,15 @@ const RULES: &[Rule<'static>] = &[
         reason: Some(r#"Andrew, 2026-12-03: codify Blaze's 2040 LLM-first, zero-LCD, hardware-floor `bstd` philosophy across Linux, macOS, Windows, and bare metal — zero-cost vs optimal raw syscalls, first-class typed native escape hatches where no lossless abstraction exists, and strict explicit LLM-legible types over terse hidden fallbacks."#),
         link: Some("docs/plan/design/std.md"),
         also_in: &["perf-and-tracing"],
+    },
+    Rule {
+        id: "pipeline-dont-barrier",
+        skill: "perf-and-tracing",
+        line: "Overlap IO/net/CPU (Max, never Sum): stream forward-wake/Kahn & in-flight deltas; no phase barriers.",
+        info: r#"**Overlap independent IO, network, and CPU stages (`Max(stages)`, never `Sum(stages)`):** Never insert a phase-wide or stop-the-world barrier (`for level in levels`, fetch-all-then-run, compile-all-then-link, finish-all-then-upload) when dependencies exist only at item, key, or edge granularity. Apply this across every pipeline domain: (1) **Remote CAS, CI & network caches:** prefetch remote segments while scanning/parsing locally, coalesce concurrent pulls over streaming/range-GET requests, and push produced CAS/index deltas in flight as items finish (under bounded concurrency) instead of uploading only after the whole build or test suite completes. (2) **Compiler, LTO & DAG phases:** schedule multi-item front-end, typeck, codegen, and bottom-up SCC LTO work with Kahn in-degree ready queues and forward-wake notifications (each item wakes its immediate dependents the moment `in_degree == 0`) instead of lock-step topological level barriers where one straggler stalls every worker. (3) **Build scripts, subprocesses & OS IO:** drive independent `build.rs`/macro runs, directory walks, file reads, and `io_uring`/`kqueue`/`IOCP` submissions through non-blocking FIFO work queues and readiness rings so CPUs stay busy while kernel/disk/socket operations are in flight. (4) **Type-level streaming interfaces (mechanism over prose):** expose streaming contracts (`Need` parks, push-only `Sink`/drain-only queue views, per-item callbacks or ready-item channels) rather than stop-the-world batch signatures (`fn phase(all: Vec<A>) -> Vec<B>`) so callers cannot accidentally materialize a phase barrier. Synchronize only on a true semantic dependency (an item's exact inputs, an atomic commit/generation flip, or a user-requested final summary), and confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time instead of stacking sequentially."#,
+        reason: Some(r#"Generalized failure-class rule across remote CAS/CI prefetch+push, Kahn DAG vs level-barrier LTO/compiler scheduling, non-blocking FIFO build-script/OS IO pipelines, and streaming/`Need` vs `Vec<All> -> Vec<All>` batch APIs (2026-12-04)."#),
+        link: None,
+        also_in: &["runtime-code"],
     },
 ];
 

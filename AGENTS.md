@@ -50,10 +50,10 @@ hardware-floor execution.
 
 ## Core Rules
 
-The 32 rules below apply to every task. All 86 rules, in full, are in the skill each heading names
+The 33 rules below apply to every task. All 87 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
-versioning. Rule numbers are stable ids: they run to 99, and each of the 13 merged numbers points at
-the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
+versioning. Rule numbers are stable ids: they run to 100, and each of the 13 merged numbers points
+at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Unified bstd containers (using alloc + region/DropWith); no Frame*/Unmanaged*/A*/<A>/std/leak.
@@ -80,6 +80,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace, challenge wrong arch/primitives first; quote cold vs warm vs inc + cores.
 - **88. sharpen-your-tools**: Shrink the feedback loop first (ms > seconds > minutes) — even via rearchitecture — before grinding.
+- **100. pipeline-dont-barrier**: Overlap IO/net/CPU (Max, never Sum): stream forward-wake/Kahn & in-flight deltas; no phase barriers.
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.
