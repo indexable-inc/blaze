@@ -211,39 +211,42 @@ See [docs/plan/design/deadline-waits.md#macos-private-apis-rule-macos-private-ap
 
 ## type-then-lint-then-rule (rule 73)
 
-When you see suboptimal, WET, drifted, or error-prone code (yours, a lane's, or existing in the
-tree), diagnose **why** it was written that way and apply the highest-leverage fix along this strict
-ladder, then sweep the whole class and land it agentically (PR + smoke + admin-merge). (1)
-**Language/`#[comptime]` or `bstd` primitive -> closed/proof type** so the wrong or duplicated code
-cannot even be written: a missing unified `using alloc` `bstd` container (`Soa`, `Buckets`, `Lists`,
-`BitCol`), `#[comptime]` reflection (`bstd::reflect::Enum`), an allocator parameter with no default,
-a position type that is item-relative, a lock that cannot be made without a name, a key type built
-only from all its inputs, one home for a closed vocabulary, a tool whose only mode is the right one.
-Embrace the newtype: when a number, a string or a `bool` means something (an id, an index into one
-table, a byte offset, a line, a length, a count, a tick, a size in bytes, a percentage, a name of
-one kind), wrap it, even for one use, and when in doubt, wrap; it costs nothing at run time. A key,
-a digest or an id is its own type per kind (a digest per record kind, a dense id per table), never
-raw bytes, a `u64` or a `usize`; a length, an offset or a count has checked arithmetic;
-item-relative and absolute positions are two types (`item-relative-positions`); a state is an enum
-or a typestate, not a flag beside the data; a unit (bytes, pages, nanoseconds) is in the type. A
-value that must be handed over or consumed (a lease, a reservation, a write to commit or abort) is
-linear (`#[blaze::linear]`): dropping it is an error. What was checked is a proof type only its
-checker can make (`verify-once`). At function and capability boundaries, a bare `bool` flag is a
-two-variant enum or a `#[blaze::args]` options struct (`options-struct`), adjacent parameters of one
-primitive type are avoided (`blaze::bool_param`, `blaze::swappable_parameters`,
-`blaze::primitive_meaning`), a result is a named struct, never an anonymous tuple like `(Option<T>,
-bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities narrow monotonically
-(`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
-language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
-once, naming itself. (3) **Compiler lint or ambient ratchet** — a `blaze-lint` with a
-MachineApplicable fix, a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an
-`ambient` ratchet (`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by
-default and sweep the whole tree in the same change. (4) **Instruction/skill/rule last:** only last,
-a line in `scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and
-is the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
-short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
-that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
-that covers it, or say in the change why none does.
+When you see suboptimal, WET, drifted, slow, or error-prone code (yours, a lane's, or existing in
+the tree), diagnose **why** it was written that way and make the old/slow way impossible along this
+strict ladder, deleting old paths in one whole-port (`whole-ports`), then sweep the whole class and
+land it agentically (PR + smoke + admin-merge). (1) **Language/`#[comptime]` or `bstd` primitive ->
+closed/proof type** so the wrong, slow, copying, or duplicated code cannot even be written: `using`
+explicit capabilities, `machine` protocol/state-machine types, `#[blaze::linear]` obligations,
+`#[repr(wire)]` zero-copy wire layouts, `#[repr(soa)]` cache-line-packed layouts, unified `using
+alloc` `bstd` containers (`Soa`, `Buckets`, `Lists`, `BitCol`), `#[comptime]` reflection
+(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
+item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
+one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
+a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
+line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
+for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
+own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
+`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
+are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
+data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
+consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
+dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
+At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
+`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
+avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
+is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
+(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
+`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
+Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
+**Deny-by-default compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix,
+a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an `ambient` ratchet
+(`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by default and sweep
+the whole tree in the same change. (4) **Instruction/skill/rule last:** only last, a line in
+`scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and is the
+weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
+one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
+already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that
+covers it, or say in the change why none does.
 
 ## nothing-ambient (rule 75)
 
@@ -432,25 +435,30 @@ See [docs/plan/design/std.md](../../../docs/plan/design/std.md).
 
 ## pipeline-dont-barrier (rule 100)
 
-**Overlap independent IO, network, and CPU stages (`Max(stages)`, never `Sum(stages)`):** Never
-insert a phase-wide or stop-the-world barrier (`for level in levels`, fetch-all-then-run,
-compile-all-then-link, finish-all-then-upload) when dependencies exist only at item, key, or edge
-granularity. Apply this across every pipeline domain: (1) **Remote CAS, CI & network caches:**
-prefetch remote segments while scanning/parsing locally, coalesce concurrent pulls over
-streaming/range-GET requests, and push produced CAS/index deltas in flight as items finish (under
-bounded concurrency) instead of uploading only after the whole build or test suite completes. (2)
-**Compiler, LTO & DAG phases:** schedule multi-item front-end, typeck, codegen, and bottom-up SCC
-LTO work with Kahn in-degree ready queues and forward-wake notifications (each item wakes its
-immediate dependents the moment `in_degree == 0`) instead of lock-step topological level barriers
-where one straggler stalls every worker. (3) **Build scripts, subprocesses & OS IO:** drive
-independent `build.rs`/macro runs, directory walks, file reads, and `io_uring`/`kqueue`/`IOCP`
-submissions through non-blocking FIFO work queues and readiness rings so CPUs stay busy while
-kernel/disk/socket operations are in flight. (4) **Type-level streaming interfaces (mechanism over
-prose):** expose streaming contracts (`Need` parks, push-only `Sink`/drain-only queue views,
-per-item callbacks or ready-item channels) rather than stop-the-world batch signatures (`fn
-phase(all: Vec<A>) -> Vec<B>`) so callers cannot accidentally materialize a phase barrier.
-Synchronize only on a true semantic dependency (an item's exact inputs, an atomic commit/generation
-flip, or a user-requested final summary), and confirm in `.blaze/profile.txt` spans that IO/network
-waits overlap CPU busy time instead of stacking sequentially.
+**Open your third eye to barriers — speed-of-light streaming (`Max(stages)`, never `Sum(stages)`):**
+Eliminate stop-the-world barriers (`for level in levels`, fetch-all-then-run, compile-all-then-link,
+finish-all-then-upload, sequential probes, multi-RTT handshakes) across network, disk, CPU, build
+phases, and agent coordination so idle cores and blocking RTTs converge to zero whenever
+dependencies exist only at item, key, or edge granularity. Apply this across every pipeline domain:
+(1) **Remote CAS, CI & network protocols (rethink clean-slate):** never settle for legacy cache
+tarballs, sequential probes, or multi-RTT handshakes; use 0-RTT/overlapped prefetch while
+scanning/parsing locally, single-flight framed streams, content-addressed Bloom/batch deltas,
+speculative multi-source racing with proactive cancellation, cooperative BDP work-stealing, and
+in-flight CAS/index delta pushes as items finish (under bounded concurrency) instead of uploading
+only after the whole build or test suite completes. (2) **Compiler, LTO & DAG phases:** schedule
+multi-item front-end, typeck, codegen, and bottom-up SCC LTO work with Kahn in-degree ready queues
+and forward-wake notifications (each item wakes its immediate dependents the moment `in_degree ==
+0`) instead of lock-step topological level barriers where one straggler stalls every worker. (3)
+**Build scripts, subprocesses, OS IO & agent coordination:** drive independent `build.rs`/macro
+runs, directory walks, file reads, `io_uring`/`kqueue`/`IOCP` submissions, and disjoint parallel
+agent task DAGs through non-blocking FIFO queues and readiness rings so CPUs and lanes stay busy
+while kernel/disk/socket/peer operations are in flight. (4) **Type-level streaming interfaces
+(mechanism over prose):** expose streaming contracts (`Need` parks, `machine` state machines,
+`#[repr(wire)]` zero-copy frames, push-only `Sink`/drain-only queue views, per-item callbacks or
+ready-item channels) rather than stop-the-world batch signatures (`fn phase(all: Vec<A>) -> Vec<B>`)
+so callers cannot accidentally materialize a phase barrier. Synchronize only on a true semantic
+dependency (an item's exact inputs, an atomic commit/generation flip, or a user-requested final
+summary), and confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time
+instead of stacking sequentially.
 
 <!-- End of the generated rules. Hand-written notes follow. -->

@@ -158,16 +158,19 @@ See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#whe
 
 ## own-the-language (rule 55)
 
-blaze vertically owns and may freely modify **ANY layer of the stack**: language, type system,
+blaze vertically owns and may freely modify **ANY layer of the stack** — language, type system,
 pinned nightly (`std`/`core`/`alloc`), `bstd`, MIR/LIR, ABI, JIT/opt optimizer, runtime, builder,
-and CLI/REPL/MCP — so the limits of stable Rust, upstream `std`, and rustc's unfinished features are
-NEVER blaze's limits. Never ship band-aid or incremental workarounds when the end-design is cleaner,
-and never default to heavy external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs
-(Wasmtime/Cranelift), child-process IPC, fragile `libc` interposition, or stored allocator fields in
-`#![blaze::sans_io]` ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates
-(`Boot`, `#[blaze::linear]`), contextual teardown (`DropWith<Alloc<'_>>` + `region` + unified `using
-alloc` containers), or capability/effect types (`#[blaze::capability]`, `SyscallSet`,
-`blaze::process_static`) we own can solve it directly in-process at compile time. **Dogfood & grow
+and CLI/REPL/MCP — specifically to **hit the speed-of-light & hardware floor and make the old/slow
+way impossible**: the limits of stable Rust, upstream `std`, legacy protocols, and rustc's
+unfinished features are NEVER blaze's limits. Never ship band-aid or incremental workarounds (and
+NEVER Python, `no-python-dogfood-blaze`) when the end-design is cleaner, and never default to heavy
+external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs (Wasmtime/Cranelift),
+child-process IPC, fragile `libc` interposition, or stored allocator fields in `#![blaze::sans_io]`
+ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates (`Boot`,
+`#[blaze::linear]`), protocol/layout primitives (`machine`, `#[repr(wire)]`, `#[repr(soa)]`),
+contextual teardown (`DropWith<Alloc<'_>>` + `region` + unified `using alloc` containers), or
+capability/effect types (`using`, `#[blaze::capability]`, `SyscallSet`, `blaze::process_static`) we
+own can solve it directly in-process at compile time at the hardware/wire floor. **Dogfood & grow
 `bstd` as a mega standard library (`one-concept-one-home`):** whatever you build — tools, apps,
 demos, compiler passes, harnesses, or PoCs — MUST actively dogfood `bstd`, and whenever you build
 ANY reusable primitive (storage, concurrency, actors, alloc-brand, containers, telemetry, codecs,
@@ -176,21 +179,22 @@ add/graduate it directly into `bstd` rather than siloing it inside one app or cr
 callers in one `whole-ports` sweep (zero backward compatibility; break `bstd` freely whenever a
 cleaner 2040 abstraction emerges). Whenever code gets ugly, janky, slow, or duplicated because Rust,
 `std`, or `bstd` lacks a primitive (compile-time reflection, `inline for`, const-generic arithmetic,
-zero-copy layout/codec generation, SIMD intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks,
-or `std`/`core` internals), DO NOT write a clunky workaround: extend the language, modify pinned
-`std`/`core`/`alloc` or `bstd`, and delete the jank/boilerplate completely (`one-concept-one-home`,
-`whole-ports`). Use opt-in extensions that change no plain Rust program that does not use them
-(`superset-of-rust`), and dogfood them across blaze's own crates (`blaze-uses-its-extensions`). Any
-abstraction paying runtime cost (`dyn`, clone, heap box, lock, duplicate solver/IR) or manual
-boilerplate solely because the language or stdlib cannot express it statically is a bug to fix at
-the language/stdlib layer (`guard-the-cause`). The same holds for the whole tree: a design that says
-"this would use X, but X is not in the tree" is not finished. The missing piece is part of the work:
-specify it, build it in its right home and use it, in the same lane or one started at once, with a
-decision row so it is tracked. An interim form is allowed only while the piece is being built: it is
-marked at the spot (`// when <piece> lands: <what changes>`), listed in the lane's report and its
-decision row, and removed when the piece lands. Never leave the weaker design standing with a note
-that the tree lacked something. If the piece is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope it out.
+`#[repr(wire)]` zero-copy codecs, `#[repr(soa)]` packing, `machine` state machines, SIMD intrinsics,
+`#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core` internals), DO NOT write a clunky
+workaround: extend the language, modify pinned `std`/`core`/`alloc` or `bstd`, and delete the
+jank/boilerplate completely (`one-concept-one-home`, `whole-ports`). Use opt-in extensions that
+change no plain Rust program that does not use them (`superset-of-rust`), and dogfood them across
+blaze's own crates (`blaze-uses-its-extensions`). Any abstraction paying runtime cost (`dyn`, clone,
+heap box, lock, copy hop, duplicate solver/IR) or manual boilerplate solely because the language or
+stdlib cannot express it statically is a bug to fix at the language/stdlib layer
+(`guard-the-cause`). The same holds for the whole tree: a design that says "this would use X, but X
+is not in the tree" is not finished. The missing piece is part of the work: specify it, build it in
+its right home and use it, in the same lane or one started at once, with a decision row so it is
+tracked. An interim form is allowed only while the piece is being built: it is marked at the spot
+(`// when <piece> lands: <what changes>`), listed in the lane's report and its decision row, and
+removed when the piece lands. Never leave the weaker design standing with a note that the tree
+lacked something. If the piece is large, say so (`flag-jank-or-monumentous-in-all-caps`) and start
+it; do not quietly scope it out.
 
 See [docs/plan/design/edition.md](../../../docs/plan/design/edition.md).
 
