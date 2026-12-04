@@ -251,6 +251,7 @@ jobs:
             ~/.blaze/warm-toolchain
             ~/.blaze/c-cache
             ~/.blaze/sdk-answers
+            ~/.blaze/pgo
           key: ${{ steps.blaze-setup.outputs.store-cache-key }}
 
   # Single required status check summarizing every job expected for this tier.

@@ -33,10 +33,12 @@ runs:
     # clang shelf; setting `need-clang: "true"` reuses the shared `blaze-clang-<pins/clang.json>`
     # cache (~3s) instead of letting `blaze` download the 1.8 GB tarball uncached.
     - if: steps.restore.outputs.cache-hit != 'true'
+      id: blaze-setup
       uses: ./.github/actions/blaze
       with:
         need-clang: "true"
-        save-store: "false"
+        save-store: "true"
+        cache-scope: "scripts"
     - if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'
@@ -45,5 +47,21 @@ runs:
       with:
         path: ${{ steps.key.outputs.dir }}
         key: ${{ steps.key.outputs.key }}
+    - name: save incremental blaze store for scripts
+      if: always() && steps.restore.outputs.cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.blaze/store
+          ~/.blaze/sources
+          ~/.blaze/proc-macro
+          ~/.blaze/build-script
+          ~/.blaze/native-code-v1
+          ~/.blaze/native-sysroot-v1
+          ~/.blaze/warm-toolchain
+          ~/.blaze/c-cache
+          ~/.blaze/sdk-answers
+          ~/.blaze/pgo
+        key: ${{ steps.blaze-setup.outputs.store-cache-key }}
     - shell: bash
       run: echo "BLAZE_SCRIPTS=${{ steps.key.outputs.dir }}" >> "$GITHUB_ENV"

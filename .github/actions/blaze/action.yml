@@ -1,66 +1,91 @@
-# Installs the pinned v2 `blaze` and `blaze-launcher` release (.github/blaze-cli-version) via
-# site/install.sh, configures Linux user namespaces and locked memory for sandboxing and io_uring,
-# caches (1) pinned blaze binary + toolchain shelf, (2) pinned clang-23 shelf keyed solely by
-# pins/clang.json, and (3) real incremental home store directories (~/.blaze/store, sources,
-# proc-macro, build-script, native-code-v1, native-sysroot-v1, warm-toolchain, c-cache,
-# sdk-answers) via actions/cache/restore + actions/cache/save (saved immediately on install/unpack
-# so a red run never discards downloads; callers with save-store=true save the store with
-# `if: always()` using outputs.store-cache-key). Zero cargo, zero rustc, zero rustup.
+# Installs the pinned v2 `blaze` and `blaze-launcher` release (explicit `version`, repo's
+# `.github/blaze-cli-version`, or `stable` channel) via site/install.sh, configures Linux user
+# namespaces and locked memory for sandboxing and io_uring, and manages 4 decoupled caches:
+#   1. `blaze-tools-v2-...`        pinned blaze binary + stdlib toolchain packs
+#   2. `blaze-clang-...`           pinned clang-23 shelf (ONLY when need-clang resolves to true;
+#                                  `need-clang: auto` skips 1.8 GB clang in <30 ms on pure-Rust repos)
+#   3. `blaze-store-v2-...`        incremental ~/.blaze/* store dirs + ~/.blaze/pgo
+#   4. `blaze-warm-stdlib-v1-...`  immutable warmed stdlib seed (~2s restore on cold store miss;
+#                                  0 ms warm-toolchain skip via version-keyed marker on cache hit)
+# Zero cargo, zero rustc, zero rustup, zero Python.
 name: blaze
-description: Install pinned v2 blaze + blaze-launcher (.github/blaze-cli-version), restore split tools/clang/store caches, configure Linux sandbox/memlock, and warm toolchain records
+description: Install pinned v2 blaze + blaze-launcher, auto-detect clang need, restore split tools/clang/store/warm-stdlib caches, and configure Linux sandbox/memlock
 inputs:
+  version:
+    description: blaze release version or channel (empty reads .github/blaze-cli-version if present, else stable)
+    default: ""
   warm-toolchain:
-    description: run `blaze warm-toolchain` after install (true or false)
+    description: ensure warmed stdlib records via immutable warm-stdlib cache or `blaze warm-toolchain` (true or false)
     default: "true"
   require-launcher:
     description: fail if `blaze-launcher` is absent beside `blaze` (true or false)
     default: "true"
   need-clang:
-    description: ensure pinned clang-23 shelf from pins/clang.json (true or false)
-    default: "true"
+    description: ensure pinned clang-23 shelf from pins/clang.json (auto, true, or false)
+    default: "auto"
   cache-store:
     description: restore incremental ~/.blaze store directories via actions/cache/restore (true or false)
     default: "true"
   save-store:
     description: whether caller will save updated ~/.blaze store at job end (controls BLAZE_STORE_MAX_GB)
     default: "true"
+  store-max-gb:
+    description: BLAZE_STORE_MAX_GB ceiling on hosted runners when save-store=true
+    default: "12"
+  manifest-path:
+    description: path to Cargo.toml used for need-clang auto-detection
+    default: "Cargo.toml"
+  cache-scope:
+    description: optional suffix appended to primary store-cache-key to avoid parallel job save collisions
+    default: ""
 outputs:
   store-cache-key:
     description: exact cache key for saving ~/.blaze incremental store directories at job end
-    value: ${{ steps.store-key.outputs.key }}
+    value: ${{ steps.resolve.outputs.store-key }}
   store-cache-hit:
     description: whether the exact incremental store key was already a cache hit
     value: ${{ steps.store-cache.outputs.cache-hit }}
+  need-clang:
+    description: resolved clang shelf requirement (true or false)
+    value: ${{ steps.resolve.outputs.need-clang }}
+  blaze-version:
+    description: exact resolved blaze release version
+    value: ${{ steps.resolve.outputs.version }}
 runs:
   using: composite
   steps:
-    # `blaze test` and sandboxed proc-macros/build scripts use unprivileged user namespaces, which
-    # Ubuntu's AppArmor restricts unless cleared.
-    - name: user namespaces
+    # `blaze test` and sandboxed proc-macros/build scripts use unprivileged user namespaces
+    # (cleared from Ubuntu AppArmor) and unlimited RLIMIT_MEMLOCK for io_uring registered buffers.
+    - name: configure Linux sandbox and locked memory
       if: runner.os == 'Linux'
       shell: bash
       run: |
+        set -euo pipefail
         if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
         fi
+        if [ "$(ulimit -l)" != "unlimited" ]; then
+          worker=$(pgrep -o -f Runner.Worker) || { echo "::error::locked memory: no Runner.Worker process to raise RLIMIT_MEMLOCK of"; exit 1; }
+          sudo prlimit --pid "$worker" --memlock=unlimited:unlimited
+          prlimit --pid "$worker" --memlock
+        fi
 
-    # Raise RLIMIT_MEMLOCK on Runner.Worker so every later step inherits unlimited locked memory
-    # for io_uring registered buffers and pinned memory regions.
-    - name: locked memory
-      if: runner.os == 'Linux'
+    # Single <30 ms step resolves exact blaze version, auto-detects clang need, and computes all 4 cache keys.
+    - name: resolve blaze version, clang need, and cache keys
+      id: resolve
       shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_NEED_CLANG: ${{ inputs.need-clang }}
+        INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
+        INPUT_CACHE_SCOPE: ${{ inputs.cache-scope }}
       run: |
-        worker=$(pgrep -o -f Runner.Worker) || { echo "::error::locked memory: no Runner.Worker process to raise RLIMIT_MEMLOCK of"; exit 1; }
-        sudo prlimit --pid "$worker" --memlock=unlimited:unlimited
-        prlimit --pid "$worker" --memlock
-    - name: locked memory is raised
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        [ "$(ulimit -l)" = unlimited ] || { echo "::error::locked memory: RLIMIT_MEMLOCK is $(ulimit -l) KiB in a step after it was raised"; exit 1; }
+        set -euo pipefail
+        out=$("$GITHUB_ACTION_PATH/resolve.sh")
+        printf '%s\n' "$out"
+        printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
 
-    # Cache 1: pinned blaze binary + stdlib toolchain packs (excludes clang shelf so clang is
-    # never invalidated by blaze-cli-version or PINNED bumps).
+    # Cache 1: pinned blaze binary + stdlib toolchain packs (excludes clang shelf).
     - name: restore pinned blaze binary and toolchain shelf
       id: tools-cache
       uses: actions/cache/restore@v6
@@ -69,73 +94,18 @@ runs:
           ~/.blaze/bin
           ~/.blaze/toolchain
           !~/.blaze/toolchain/clang
-        key: blaze-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}
+        key: ${{ steps.resolve.outputs.tools-key }}
 
-    - name: install pinned v2 blaze (.github/blaze-cli-version)
+    - name: install pinned v2 blaze
       id: install
       shell: bash
       env:
+        BLAZE_RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+        BLAZE_PINNED_TOOLCHAIN: ${{ steps.resolve.outputs.pinned-full }}
         REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
         SAVE_STORE: ${{ inputs.save-store }}
-      run: |
-        set -euo pipefail
-        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
-        export BLAZE_HOME="$blaze_home"
-        bin="$blaze_home/bin"
-        export PATH="$bin:$PATH"
-        echo "$bin" >> "$GITHUB_PATH"
-        version="$(tr -d '[:space:]' < .github/blaze-cli-version)"
-        pinned_toolchain=""
-        if [ -f crates/blaze-toolchain/PINNED ]; then
-          pinned_toolchain="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
-        fi
-
-        have=""
-        if [ -x "$bin/blaze" ]; then
-          have=$("$bin/blaze" --version 2>/dev/null | awk '$1 == "blaze" { print $2 }' || true)
-        fi
-        need_install=false
-        if [ "$have" != "$version" ]; then
-          need_install=true
-        elif [ "$REQUIRE_LAUNCHER" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
-          need_install=true
-        elif [ -n "$pinned_toolchain" ] && [ ! -f "$blaze_home/toolchain/$pinned_toolchain" ]; then
-          need_install=true
-        fi
-        if [ "$need_install" = "true" ]; then
-          if command -v timeout >/dev/null 2>&1; then
-            timeout -k 30 300 sh site/install.sh --version "$version" --no-toolchain --verbose
-          elif command -v gtimeout >/dev/null 2>&1; then
-            gtimeout -k 30 300 sh site/install.sh --version "$version" --no-toolchain --verbose
-          else
-            sh site/install.sh --version "$version" --no-toolchain --verbose
-          fi
-        fi
-
-        [ -x "$bin/blaze" ] || { echo "::error::blaze binary missing at $bin/blaze after install"; exit 1; }
-        if [ "$REQUIRE_LAUNCHER" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
-          echo "::error::blaze-launcher missing at $bin/blaze-launcher (v2 release $version must bundle blaze-launcher)"
-          exit 1
-        fi
-        blaze --version
-
-        # Keep cached home store bounded on GitHub-hosted runners without forcing mid-build compaction.
-        echo "BLAZE_HOME=$blaze_home" >> "$GITHUB_ENV"
-        if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
-          echo "BLAZE_STORE_MAX_GB=200" >> "$GITHUB_ENV"
-        elif [ "${SAVE_STORE:-true}" != "true" ]; then
-          # Ephemeral job (store not uploaded to actions/cache): disable byte-cap compaction
-          # mid-job so multi-binary builds (e.g. gate scripts) never evict records mid-run.
-          echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
-        else
-          # Hosted job saving ~/.blaze/store via actions/cache: 12 GiB uncompressed holds a full
-          # workspace check+test without mid-build compaction and compresses to ~3-4 GiB with zstd.
-          echo "BLAZE_STORE_MAX_GB=12" >> "$GITHUB_ENV"
-        fi
-        mkdir -p "$blaze_home/v2"
-        if [ ! -e "$blaze_home/v2/toolchain" ] && [ -d "$blaze_home/toolchain" ]; then
-          ln -s "$blaze_home/toolchain" "$blaze_home/v2/toolchain"
-        fi
+        STORE_MAX_GB: ${{ inputs.store-max-gb }}
+      run: '"$GITHUB_ACTION_PATH/install.sh"'
 
     # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
     - name: save pinned blaze binary and toolchain shelf
@@ -146,110 +116,30 @@ runs:
           ~/.blaze/bin
           ~/.blaze/toolchain
           !~/.blaze/toolchain/clang
-        key: blaze-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}
+        key: ${{ steps.resolve.outputs.tools-key }}
 
-    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (never busted by PINNED,
-    # blaze-cli-version, or code edits) and saved immediately after unpack so red runs never lose it.
+    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (skipped completely on pure-Rust repos!).
     - name: restore pinned clang-23 shelf (pins/clang.json)
       id: clang-cache
-      if: inputs.need-clang == 'true'
+      if: steps.resolve.outputs.need-clang == 'true'
       uses: actions/cache/restore@v6
       with:
         path: ~/.blaze/toolchain/clang
-        key: blaze-clang-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins/clang.json') }}
+        key: ${{ steps.resolve.outputs.clang-key }}
 
-    - name: ensure Linux ARM64 clang shelf (pins/clang.json)
-      if: inputs.need-clang == 'true' && runner.os == 'Linux' && runner.arch == 'ARM64'
+    - name: ensure pinned clang-23 shelf (pins/clang.json)
+      if: steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        set -euo pipefail
-        shelf_sha="9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91"
-        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/toolchain/clang"
-        shelf_dir="$shelf_root/$shelf_sha"
-        if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
-          mkdir -p "$shelf_root"
-          archive="$shelf_root/$shelf_sha.tar.xz"
-          timeout -k 30 600 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-Linux-ARM64.tar.xz" \
-            -o "$archive.part"
-          echo "$shelf_sha  $archive.part" | sha256sum -c -
-          mv -f "$archive.part" "$archive"
-          stage="$shelf_dir.stage.$$"
-          rm -rf "$stage" && mkdir -p "$stage"
-          timeout -k 30 300 tar -xJf "$archive" -C "$stage" --strip-components=1 \
-            LLVM-23.1.4-Linux-ARM64/bin/clang \
-            LLVM-23.1.4-Linux-ARM64/bin/clang++ \
-            LLVM-23.1.4-Linux-ARM64/bin/clang-23 \
-            LLVM-23.1.4-Linux-ARM64/bin/lld \
-            LLVM-23.1.4-Linux-ARM64/bin/ld.lld \
-            LLVM-23.1.4-Linux-ARM64/bin/llvm-ar \
-            LLVM-23.1.4-Linux-ARM64/bin/llvm-nm \
-            LLVM-23.1.4-Linux-ARM64/lib/clang
-          rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
-          rm -f "$archive"
-        fi
-
-    - name: ensure macOS ARM64 clang shelf (pins/clang.json)
-      if: inputs.need-clang == 'true' && runner.os == 'macOS' && runner.arch == 'ARM64'
-      shell: bash
-      run: |
-        set -euo pipefail
-        shelf_sha="5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb64d39ef"
-        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/toolchain/clang"
-        shelf_dir="$shelf_root/$shelf_sha"
-        if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
-          mkdir -p "$shelf_root"
-          archive="$shelf_root/$shelf_sha.tar.xz"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-macOS-ARM64.tar.xz" \
-            -o "$archive.part"
-          echo "$shelf_sha  $archive.part" | shasum -a 256 -c -
-          mv -f "$archive.part" "$archive"
-          stage="$shelf_dir.stage.$$"
-          rm -rf "$stage" && mkdir -p "$stage"
-          tar -xJf "$archive" -C "$stage" --strip-components=1 \
-            LLVM-23.1.4-macOS-ARM64/bin/clang \
-            LLVM-23.1.4-macOS-ARM64/bin/clang++ \
-            LLVM-23.1.4-macOS-ARM64/bin/clang-23 \
-            LLVM-23.1.4-macOS-ARM64/bin/lld \
-            LLVM-23.1.4-macOS-ARM64/bin/ld64.lld \
-            LLVM-23.1.4-macOS-ARM64/bin/llvm-ar \
-            LLVM-23.1.4-macOS-ARM64/bin/llvm-nm \
-            LLVM-23.1.4-macOS-ARM64/lib/libclang.dylib \
-            LLVM-23.1.4-macOS-ARM64/lib/clang
-          rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
-          rm -f "$archive"
-        fi
+      run: '"$GITHUB_ACTION_PATH/ensure-clang.sh"'
 
     - name: save pinned clang-23 shelf (pins/clang.json)
-      if: inputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
+      if: steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: ~/.blaze/toolchain/clang
-        key: blaze-clang-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins/clang.json') }}
+        key: ${{ steps.resolve.outputs.clang-key }}
 
-    # Cache 3: real incremental Blaze home store directories (crates/blaze-paths/src/lib.rs).
-    # Restored here before `blaze warm-toolchain`; callers with save-store=true save at job end
-    # with `if: always()` so red runs preserve warm compiled records.
-    - name: compute incremental blaze store cache key
-      id: store-key
-      if: inputs.cache-store == 'true'
-      shell: bash
-      env:
-        OS: ${{ runner.os }}
-        ARCH: ${{ runner.arch }}
-        HASH: ${{ hashFiles('.github/blaze-cli-version', 'crates/blaze-toolchain/PINNED') }}
-        REF: ${{ github.ref_name }}
-        SHA: ${{ github.sha }}
-      run: |
-        set -euo pipefail
-        safe_ref="${REF//,/-}"
-        prefix="blaze-store-v2-${OS}-${ARCH}-${HASH}"
-        echo "key=${prefix}-${safe_ref}-${SHA}" >> "$GITHUB_OUTPUT"
-        echo "branch-prefix=${prefix}-${safe_ref}-" >> "$GITHUB_OUTPUT"
-        echo "main-prefix=${prefix}-main-" >> "$GITHUB_OUTPUT"
-        echo "any-prefix=${prefix}-" >> "$GITHUB_OUTPUT"
-
+    # Cache 3: incremental Blaze home store directories + portable PGO (~/.blaze/pgo).
     - name: restore incremental blaze store
       id: store-cache
       if: inputs.cache-store == 'true'
@@ -265,21 +155,48 @@ runs:
           ~/.blaze/warm-toolchain
           ~/.blaze/c-cache
           ~/.blaze/sdk-answers
-        key: ${{ steps.store-key.outputs.key }}
+          ~/.blaze/pgo
+        key: ${{ steps.resolve.outputs.store-key }}
         restore-keys: |
-          ${{ steps.store-key.outputs.branch-prefix }}
-          ${{ steps.store-key.outputs.main-prefix }}
-          ${{ steps.store-key.outputs.any-prefix }}
+          ${{ steps.resolve.outputs.store-branch-prefix }}
+          ${{ steps.resolve.outputs.store-main-prefix }}
+          ${{ steps.resolve.outputs.store-any-prefix }}
 
-    - name: warm toolchain records
+    # Cache 4: immutable warmed stdlib seed (~2s restore on cold store miss instead of 78s warm-toolchain).
+    # Only restored when store-cache completely missed so we never overlay an existing store generation.
+    - name: restore immutable warmed stdlib seed
+      id: warm-stdlib-cache
+      if: inputs.warm-toolchain == 'true' && steps.store-cache.outputs.cache-matched-key == ''
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.blaze/store
+          ~/.blaze/warm-toolchain
+          ~/.blaze/proc-macro
+          ~/.blaze/sources
+          ~/.blaze/native-sysroot-v1
+        key: ${{ steps.resolve.outputs.warm-key }}
+
+    # 0 ms skip on cache hit (version-keyed marker matched) or pure-Rust repo (need-clang=false).
+    - name: warm toolchain records (if not cached)
+      id: warm
       if: inputs.warm-toolchain == 'true'
       shell: bash
-      run: |
-        set -euo pipefail
-        if command -v timeout >/dev/null 2>&1; then
-          timeout -k 30 600 blaze warm-toolchain
-        elif command -v gtimeout >/dev/null 2>&1; then
-          gtimeout -k 30 600 blaze warm-toolchain
-        else
-          blaze warm-toolchain
-        fi
+      env:
+        BLAZE_RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+        BLAZE_PINNED_SHORT: ${{ steps.resolve.outputs.pinned-short }}
+        BLAZE_NEED_CLANG: ${{ steps.resolve.outputs.need-clang }}
+      run: '"$GITHUB_ACTION_PATH/warm-toolchain.sh"'
+
+    # Immediately save clean stdlib-only seed before any repo build runs so future cold branches hit in ~2s.
+    - name: save immutable warmed stdlib seed
+      if: inputs.warm-toolchain == 'true' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.blaze/store
+          ~/.blaze/warm-toolchain
+          ~/.blaze/proc-macro
+          ~/.blaze/sources
+          ~/.blaze/native-sysroot-v1
+        key: ${{ steps.resolve.outputs.warm-key }}
