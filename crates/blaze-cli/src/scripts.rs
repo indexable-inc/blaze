@@ -1399,7 +1399,7 @@ fn open_native_run(
     let owned = match blaze_proc_macro::native_setting::host_sysroot(host) {
         Ok(blaze_build_script::toolchain::Sysroot::MacosSdk) => match sdk {
             Err(refused) => {
-                let text = blaze_text::text_in(&scratch, |out| blaze_text::Writes::show(out, &refused));
+                let text = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &refused));
                 return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, text.as_str(), shared));
             }
             Ok(sdk) => {

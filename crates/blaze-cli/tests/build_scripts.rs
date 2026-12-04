@@ -401,10 +401,6 @@ fn build_dep_and_proc_macro_c_scripts_receive_clang_toolchain_and_deterministic_
             r#"[workspace]
 members = ["c-dep", "mid-dep", "pm-with-c", "app"]
 resolver = "2"
-
-[workspace.metadata.blaze.unsafe-scripts]
-app = { reason = "test fixture build.rs links C archive via build-dependency", kind = "build-script" }
-pm-with-c = { reason = "test fixture proc-macro links C archive via dependency", kind = "proc-macro" }
 "#,
         ),
         (

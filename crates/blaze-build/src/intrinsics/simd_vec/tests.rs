@@ -19,7 +19,7 @@ use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_typeck::{PNode, PTy, UintTy};
 
 use super::super::simd::SimdOp;
-use super::super::{Arg, Call, GenericArg, IntrinsicCx, Out, Which, build};
+use super::super::{Arg, Call, GenericArg, IntrinsicCx, Out, VaListKind, Which, build};
 use crate::layout::tests::{F, G, World};
 use crate::layout::{LayoutCx, Layouts, ReprAttrs};
 

@@ -68,7 +68,7 @@ fn native_placement_with_different_sdk_ids_are_two_keys() {
         build: blaze_apple_sdk::Build::parse("26A100").expect("valid build"),
     };
     let no_sdk = scripts::parts([(subject, crate_key, RanAs::Native)].into_iter(), None);
-    let with_sdk = scripts::parts([(subject, crate_key, RanAs::Native)].into_iter(), Some(sdk));
+    let with_sdk = scripts::parts([(subject, crate_key, RanAs::Native)].into_iter(), Some(scripts::NativeSysrootId::Macos(sdk)));
     assert_eq!(no_sdk[0].0, with_sdk[0].0, "the name is the subject's alone (one subject function)");
     assert_ne!(no_sdk[0].1, with_sdk[0].1, "two SDK identities for one subject had one key");
     std::println!("two SDK identities, one name, two keys");
