@@ -42,11 +42,15 @@ use crate::{
 mod half;
 mod quad;
 mod vector;
+mod wide;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wide_tests;
 
 pub use quad::SoftFloat;
+pub use wide::{WideRoutine, WideRoutines, legalize_wide, wide_needed};
 
 /// The version of what [`legalize`] emits: part of the key of every Reference and Fast tier
 /// record made from its output.
@@ -69,6 +73,8 @@ pub struct Legalized {
     pub calls: u32,
     /// The routines called: bit [`SoftFloat::bit`] of each.
     pub routines: u32,
+    /// `i128` values made two `i64` halves ([`legalize_wide`]).
+    pub split: u32,
 }
 
 /// Why [`legalize`] refused a function. Every refusal names the form; the caller names the
@@ -120,7 +126,7 @@ pub fn legalize<'a>(
         if !needs(&view)? {
             return Ok(Legalized::default());
         }
-        let mut out = Out::new(view, routines, alloc);
+        let mut out = Out::new(view, routines, None, alloc);
         out.run()?;
         out.finish()?
     };
@@ -192,6 +198,8 @@ const _: () = {
 pub(super) struct Out<'v, 'r, 'a> {
     view: View<'v>,
     routines: &'r dyn QuadRoutines,
+    /// [`legalize_wide`]'s routines: its mode, splitting `i128` and nothing else.
+    wide: Option<&'r dyn WideRoutines>,
     func: Func<Alloc<'a>>,
     /// Per input instruction: its output value (a scalar) or the row of `lanes` where its
     /// lanes start (a vector); [`NONE`] until made. A scalar may be a [`PENDING`] word (an
@@ -208,7 +216,12 @@ pub(super) struct Out<'v, 'r, 'a> {
 }
 
 impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
-    fn new(view: View<'v>, routines: &'r dyn QuadRoutines, alloc: Alloc<'a>) -> Out<'v, 'r, 'a> {
+    fn new(
+        view: View<'v>,
+        routines: &'r dyn QuadRoutines,
+        wide: Option<&'r dyn WideRoutines>,
+        alloc: Alloc<'a>,
+    ) -> Out<'v, 'r, 'a> {
         let mut func = view.to_func_in(alloc);
         func.ops.clear();
         func.flags.clear();
@@ -226,6 +239,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         Out {
             view,
             routines,
+            wide,
             func,
             map,
             lanes: Vec::new_in(alloc),
@@ -283,9 +297,9 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             if at == NONE {
                 return Err(self.refuse(old as usize, "a use of a value that is never defined"));
             }
-            word = match Ty(self.view.tys[old as usize]).is_vector() {
-                true => self.lanes[at as usize + lane as usize],
-                false => at,
+            word = match self.parts(Ty(self.view.tys[old as usize])) {
+                Some(_) => self.lanes[at as usize + lane as usize],
+                None => at,
             };
         }
         match word {
@@ -313,6 +327,25 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         Ty(self.view.tys[value as usize])
     }
 
+    /// How many output values one input value of `ty` becomes (its lanes or its halves, in
+    /// `lanes`), `None` for one kept whole: vectors are split by [`legalize`], `i128` by
+    /// [`legalize_wide`].
+    pub(super) fn parts(&self, ty: Ty) -> Option<u32> {
+        match self.wide {
+            None => ty.is_vector().then(|| ty.lanes()),
+            Some(_) => (ty == Ty::I128).then_some(2),
+        }
+    }
+
+    /// The refusal of a split value as an operand of an operation that does not split.
+    fn split_operand(&self, inst: usize, args: bool) -> LegalizeError {
+        match (self.wide, args) {
+            (Some(_), _) => self.refuse(inst, "an `i128` operand of an operation the wide legalize does not split"),
+            (None, false) => self.refuse(inst, "a vector operand of an operation legalize does not scalarize"),
+            (None, true) => self.refuse(inst, "a vector argument or result of a call, `return`, `asm!` or target intrinsic (its ABI)"),
+        }
+    }
+
     /// The `k`th operand word of input instruction `inst`, for an operation whose layout is
     /// one `Value` in `data` (`k` = 0) or whose operands start with `k + 1` single words.
     pub(super) fn word(&self, inst: usize, k: usize) -> u32 {
@@ -327,9 +360,9 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
     pub(super) fn get(&mut self, old: u32, lane: u32) -> u32 {
         let at = self.map[old as usize];
         if at != NONE {
-            return match self.ty_of(old).is_vector() {
-                true => self.lanes[at as usize + lane as usize],
-                false => at,
+            return match self.parts(self.ty_of(old)) {
+                Some(_) => self.lanes[at as usize + lane as usize],
+                None => at,
             };
         }
         let id = self.pending.len() as u32;
@@ -469,7 +502,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         if params.len() != args.len() {
             return Err(self.refuse(inst, "a routine called with another number of arguments than it takes"));
         }
-        let sig = self.sig_of(params, ret)?;
+        let sig = self.sig_of(params, &[ret])?;
         let start = self.extra_at();
         self.push_word(callee.0);
         self.push_word(sig.0);
@@ -482,30 +515,29 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         Ok(self.raw(Op::Call, 0, ret, start, 0))
     }
 
-    /// The row of the C signature `(params) -> (ret)`, made once.
-    fn sig_of(&mut self, params: &[Ty], ret: Ty) -> Result<SigId, LegalizeError> {
+    /// The row of the C signature `(params) -> (rets)`, made once.
+    pub(super) fn sig_of(&mut self, params: &[Ty], rets: &[Ty]) -> Result<SigId, LegalizeError> {
         let rec = |ty: Ty| ParamRec { facts: 0, ty: ty.0, ext: Ext::None as u8, kind: ParamKind::Value as u8 };
+        let all = params.len() + rets.len();
         for (row, have) in self.func.sigs.iter().enumerate() {
-            if have.conv != Conv::C as u8 || have.bits != 0 || have.params as usize != params.len() || have.rets != 1 {
+            if have.conv != Conv::C as u8 || have.bits != 0 || have.params as usize != params.len() || have.rets as usize != rets.len() {
                 continue;
             }
-            let recs = &self.func.sig_params[have.first as usize..][..params.len() + 1];
-            let same = params.iter().zip(recs).all(|(&ty, have)| *have == rec(ty)) && recs[params.len()] == rec(ret);
-            if same {
+            let recs = &self.func.sig_params[have.first as usize..][..all];
+            if params.iter().chain(rets).zip(recs).all(|(&ty, have)| *have == rec(ty)) {
                 return Ok(SigId(row as u32));
             }
         }
         let row = u32::try_from(self.func.sigs.len()).map_err(|_| LegalizeError::Full { table: "signatures" })?;
         let first =
             u32::try_from(self.func.sig_params.len()).map_err(|_| LegalizeError::Full { table: "signature parameters" })?;
-        for &ty in params {
+        for &ty in params.iter().chain(rets) {
             self.func.sig_params.push(rec(ty));
         }
-        self.func.sig_params.push(rec(ret));
         self.func.sigs.push(SigRec {
             first,
             params: params.len() as u16,
-            rets: 1,
+            rets: rets.len() as u16,
             conv: Conv::C as u8,
             bits: 0,
             pad: [0; 2],
@@ -544,6 +576,9 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         let view = self.view;
         let op = view.op(inst);
         let ty = Ty(view.tys[inst]);
+        if self.wide.is_some() {
+            return self.wide_inst(inst, op, ty);
+        }
         if let Form::Compound = ty.form() {
             for &member in view.members(ty) {
                 if Ty(member).is_vector() {
@@ -673,7 +708,14 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
 
     /// Copies a scalar instruction with its operands renamed; a vector argument of a block
     /// edge becomes its lanes, any other vector operand is refused.
-    fn copy(&mut self, inst: usize, op: Op, ty: Ty) -> Result<(), LegalizeError> {
+    pub(super) fn copy(&mut self, inst: usize, op: Op, ty: Ty) -> Result<(), LegalizeError> {
+        let value = self.copy_as(inst, op, ty)?;
+        self.set(inst, value);
+        Ok(())
+    }
+
+    /// [`Out::copy`]'s instruction, of result type `ty`: its value.
+    pub(super) fn copy_as(&mut self, inst: usize, op: Op, ty: Ty) -> Result<u32, LegalizeError> {
         let view = self.view;
         let flags = view.flags[inst];
         let attrs = view.attrs[inst];
@@ -681,8 +723,8 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             Layout::None => self.raw(op, flags, ty, 0, attrs),
             Layout::Data(Field::Value) => {
                 let operand = view.data[inst];
-                if self.ty_of(operand).is_vector() {
-                    return Err(self.refuse(inst, "a vector operand of an operation legalize does not scalarize"));
+                if self.parts(self.ty_of(operand)).is_some() {
+                    return Err(self.split_operand(inst, false));
                 }
                 let renamed = self.get(operand, 0);
                 let at = self.func.ops.len() as u32;
@@ -698,23 +740,35 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 self.raw(op, flags, ty, start, attrs)
             }
         };
-        self.set(inst, value);
-        Ok(())
+        Ok(value)
     }
 
     /// Appends the operands `fields` of `inst`, renamed: blocks keep their numbers (the pass
-    /// adds none), a block edge's vector argument becomes its lanes.
-    fn rewrite(&mut self, inst: usize, fields: &[Field]) -> Result<(), LegalizeError> {
+    /// adds none), a block edge's vector argument becomes its lanes; under [`legalize_wide`],
+    /// an `i128` argument of a call, `return` or `suspend` becomes its halves (System V).
+    pub(super) fn rewrite(&mut self, inst: usize, fields: &[Field]) -> Result<(), LegalizeError> {
         let view = self.view;
         let words = view.extra;
         let mut at = view.data[inst] as usize;
         let mut scrutinee = None;
+        let abi_halves = self.wide.is_some()
+            && matches!(
+                view.op(inst),
+                Op::Call
+                    | Op::CallIndirect
+                    | Op::Invoke
+                    | Op::InvokeIndirect
+                    | Op::TailCall
+                    | Op::TailCallIndirect
+                    | Op::Return
+                    | Op::Suspend
+            );
         for &field in fields {
             match field {
                 Field::Value => {
                     let value = words[at];
-                    if self.ty_of(value).is_vector() {
-                        return Err(self.refuse(inst, "a vector operand of an operation legalize does not scalarize"));
+                    if self.parts(self.ty_of(value)).is_some() {
+                        return Err(self.split_operand(inst, false));
                     }
                     scrutinee = Some(value);
                     let renamed = self.get(value, 0);
@@ -742,15 +796,23 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 }
                 Field::Values => {
                     let n = words[at] as usize;
-                    self.push_word(n as u32);
+                    let count_at = self.func.extra.len();
+                    self.push_word(0);
+                    let mut count = 0u32;
                     for k in 0..n {
                         let value = words[at + 1 + k];
-                        if self.ty_of(value).is_vector() {
-                            return Err(self.refuse(inst, "a vector argument or result of a call, `return`, `asm!` or target intrinsic (its ABI)"));
+                        let parts = match self.parts(self.ty_of(value)) {
+                            Some(parts) if abi_halves => parts,
+                            Some(_) => return Err(self.split_operand(inst, true)),
+                            None => 1,
+                        };
+                        for part in 0..parts {
+                            let renamed = self.get(value, part);
+                            self.push_value(renamed);
                         }
-                        let renamed = self.get(value, 0);
-                        self.push_value(renamed);
+                        count += parts;
                     }
+                    self.func.extra[count_at] = count;
                     at += 1 + n;
                 }
                 Field::Blocks | Field::Mask => {
@@ -787,20 +849,19 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         Ok(())
     }
 
-    /// A block edge: the block, the count of its arguments, then each, a vector's lanes in
-    /// place of it (its parameters were split the same way).
-    fn target(&mut self, block: u32, args: &[u32]) -> Result<(), LegalizeError> {
+    /// A block edge: the block, the count of its arguments, then each, a split value's lanes
+    /// (or halves) in place of it (its parameters were split the same way).
+    pub(super) fn target(&mut self, block: u32, args: &[u32]) -> Result<(), LegalizeError> {
         self.push_word(block);
         let count_at = self.func.extra.len();
         self.push_word(0);
         let mut count = 0u32;
         for &value in args {
             let ty = self.ty_of(value);
-            let lanes = match ty.form() {
-                Form::Vector => ty.lanes(),
-                Form::Scalable => return Err(LegalizeError::Scalable),
-                Form::Scalar | Form::Compound => 1,
-            };
+            if self.wide.is_none() && ty.form() == Form::Scalable {
+                return Err(LegalizeError::Scalable);
+            }
+            let lanes = self.parts(ty).unwrap_or(1);
             for lane in 0..lanes {
                 let renamed = self.get(value, lane);
                 self.push_value(renamed);

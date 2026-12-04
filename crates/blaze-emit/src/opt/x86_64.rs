@@ -351,6 +351,30 @@ fn x64_pair_call(view: &View<'_>, inst: usize) -> Option<[Ty; 2]> {
     }
 }
 
+/// How many of a call's arguments go on the stack (System V: past 6 integer and 8 vector
+/// registers, each in an 8-byte slot, in argument order).
+fn x64_stack_args(view: &View<'_>, inst: usize) -> usize {
+    let at = to_idx(at_u32(view.data, inst));
+    let args_at = if matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect) { at + 5 } else { at + 3 };
+    let argc = to_idx(at_u32(view.extra, args_at - 1));
+    let (mut g, mut f, mut s) = (0usize, 0usize, 0usize);
+    for k in 0..argc {
+        let v = to_idx(at_u32(view.extra, args_at + k));
+        if is_fp_ty(ty_at(view.tys, v)).is_some() {
+            if f < SYSV_ARG_FP.len() { f += 1 } else { s += 1 }
+        } else if g < SYSV_ARG_GPR.len() {
+            g += 1;
+        } else {
+            s += 1;
+        }
+    }
+    s
+}
+
+fn u64_of_usize(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 fn is_x64_overflow(op: Op) -> bool {
     matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow)
 }
@@ -418,7 +442,7 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<()
         return Err(TierError::Refused { tier: TIER, inst, what: "variadic x86-64 function" });
     }
     let sig = view.sig(sig_id);
-    let (mut gpr_n, mut fp_n) = (0usize, 0usize);
+    // Past 6 integer and 8 vector registers, parameters are on the stack (`x64_stack_args`).
     for p in sig.params {
         if !matches!(ParamKind::from_byte(p.kind), Some(ParamKind::Value | ParamKind::Sret)) {
             return Err(TierError::Refused { tier: TIER, inst, what: "byval parameter on x86-64" });
@@ -427,14 +451,6 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<()
         if !is_supported_x64_scalar(ty) || ty == Ty::NONE {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 param type" });
         }
-        if is_fp_ty(ty).is_some() {
-            fp_n += 1;
-        } else {
-            gpr_n += 1;
-        }
-    }
-    if gpr_n > SYSV_ARG_GPR.len() || fp_n > SYSV_ARG_FP.len() {
-        return Err(TierError::Refused { tier: TIER, inst, what: "stacked x86-64 params (>6 GPR or >8 XMM)" });
     }
     if sig.rets.len() > 2 {
         return Err(TierError::Refused { tier: TIER, inst, what: "x86-64 return > 2 values" });
@@ -521,6 +537,10 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         let ok = matches!(
             op,
             Op::Param
+                | Op::UaddSat
+                | Op::SaddSat
+                | Op::UsubSat
+                | Op::SsubSat
                 | Op::UaddOverflow
                 | Op::SaddOverflow
                 | Op::UsubOverflow
@@ -1252,8 +1272,15 @@ pub(crate) fn emit_opt_x64<'a>(
     let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, crate::Os::Linux, alloc);
     let block_order = compute_block_layout(&view, alloc).order;
 
-    // 0. Layout local stack slots at `[rsp + 0..spill_base]`.
-    let mut slot_cursor = 0u64;
+    // 0. Layout: the outgoing stack arguments at `[rsp + 0..)` (the most any call passes past
+    //    the registers, stored there so rsp never moves around a call), then the local stack
+    //    slots, up to `spill_base`.
+    let out_args = (0..view.len())
+        .filter(|&i| matches!(view.op(i), Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect))
+        .map(|i| x64_stack_args(&view, i))
+        .max()
+        .unwrap_or(0);
+    let mut slot_cursor = (8 * u64_of_usize(out_args)).next_multiple_of(16);
     let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
     for slot in view.slots {
         let align = 1u64 << slot.align.min(12);
@@ -2035,7 +2062,13 @@ fn emit_x64_body<'a>(
         }
     }
     let raw_frame = u64::try_from(spill_base).unwrap_or(0) + u64::from(num_spills) * 8;
-    let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0;
+    // A function with stack parameters reads them by rbp: it has the frame.
+    let (mut g, mut f) = (0usize, 0usize);
+    for p in entry_params.start..entry_params.end {
+        if is_fp_ty(ty_at(view.tys, p)).is_some() { f += 1 } else { g += 1 }
+    }
+    let stack_params = g > SYSV_ARG_GPR.len() || f > SYSV_ARG_FP.len();
+    let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0 || stack_params;
     // SysV ABI: on entry `rsp % 16 == 8`; `push rbp` makes `rsp % 16 == 0`; ensure total pushes + frame_bytes % 16 == 0!
     let cs_odd = saved_cs.len() % 2 == 1;
     let frame_bytes: i32 = if raw_frame == 0 && !cs_odd {
@@ -2111,6 +2144,41 @@ fn emit_x64_body<'a>(
         }
         emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
         emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
+        // Past the registers, a parameter is in the caller's 8-byte slot at `[rbp + 16 + 8k]`
+        // (above the return address and the saved rbp; such a function always has the frame).
+        let (mut gi, mut fi, mut sk) = (0usize, 0usize, 0i32);
+        for p in entry_params.start..entry_params.end {
+            let fp = is_fp_ty(ty_at(view.tys, p));
+            let in_reg = match fp {
+                Some(_) => {
+                    fi += 1;
+                    fi <= SYSV_ARG_FP.len()
+                }
+                None => {
+                    gi += 1;
+                    gi <= SYSV_ARG_GPR.len()
+                }
+            };
+            if in_reg {
+                continue;
+            }
+            let from = 16 + 8 * sk;
+            sk += 1;
+            match (at_loc(loc_of, p), fp) {
+                (X64Loc::Gpr(r), None) => x64::load_disp(&mut code, 8, r, RBP, from),
+                (X64Loc::GprSpill(s), None) => {
+                    x64::load_disp(&mut code, 8, R10, RBP, from);
+                    x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
+                }
+                (X64Loc::Xmm(r), Some(double)) => x64::load_fp_disp(&mut code, double, r, RBP, from),
+                (X64Loc::XmmSpill(s), Some(double)) => {
+                    x64::load_fp_disp(&mut code, double, XMM14, RBP, from);
+                    x64::store_fp_disp(&mut code, double, XMM14, RSP, spill_off(spill_base, s));
+                }
+                (X64Loc::None, _) => {}
+                _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(p)), what: "x86-64 stack parameter location" }),
+            }
+        }
         for p in entry_params {
             let ty = ty_at(view.tys, p);
             if is_fp_ty(ty).is_some() || ty.bits(64) >= 64 {
@@ -3563,6 +3631,62 @@ fn emit_x64_alu_mem_inst<'a>(
                         x64::mfence(&mut code);
                     }
                 }
+                Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
+                    let at = to_idx(at_u32(view.data, inst));
+                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                    let signed = matches!(op, Op::SaddSat | Op::SsubSat);
+                    let is_add = matches!(op, Op::UaddSat | Op::SaddSat);
+                    let (rd, sp) = dst_gpr(inst)?;
+                    let ra = load_gpr(&mut code, a, R10)?;
+                    X64EmitCtx::extend_x64(&mut code, R10, ra, bits, signed);
+                    let rb = load_gpr(&mut code, b, R11)?;
+                    X64EmitCtx::extend_x64(&mut code, R11, rb, bits, signed);
+                    if bits < 64 {
+                        // Exact in 64 bits, then clamped to the type's range.
+                        x64::alu_rr(&mut code, true, if is_add { 0x01 } else { 0x29 }, R10, R11);
+                        // The exact result is a signed 64-bit value either way (an unsigned
+                        // difference below 0 is negative), so both bounds compare signed.
+                        let m = (1u64 << bits) - 1;
+                        let (lo, hi) = if signed { ((!(m >> 1)), m >> 1) } else { (0, m) };
+                        x64::mov_imm64(&mut code, R11, hi);
+                        x64::alu_rr(&mut code, true, 0x39, R10, R11);
+                        x64::cmovcc(&mut code, true, Cc::G, R10, R11);
+                        x64::mov_imm64(&mut code, R11, lo);
+                        x64::alu_rr(&mut code, true, 0x39, R10, R11);
+                        x64::cmovcc(&mut code, true, Cc::L, R10, R11);
+                        narrow_x64(&mut code, R10, bits);
+                    } else if !signed {
+                        // `sbb r11, r11`: all ones on a carry (add) or a borrow (sub), else 0.
+                        x64::alu_rr(&mut code, true, if is_add { 0x01 } else { 0x29 }, R10, R11);
+                        x64::alu_rr(&mut code, true, 0x19, R11, R11);
+                        if is_add {
+                            x64::alu_rr(&mut code, true, 0x09, R10, R11);
+                        } else {
+                            x64::not_r(&mut code, true, R11);
+                            x64::alu_rr(&mut code, true, 0x21, R10, R11);
+                        }
+                    } else {
+                        // On overflow the result saturates toward b's sign (add) or against it
+                        // (sub): `(b >> 63) ^ MAX`, or its complement's.
+                        x64::alu_rr(&mut code, true, if is_add { 0x01 } else { 0x29 }, R10, R11);
+                        let skip = x64::jcc_rel32(&mut code, Cc::No);
+                        x64::mov_rr(&mut code, true, R10, R11);
+                        x64::shift_ri(&mut code, true, 7, R10, 63);
+                        if !is_add {
+                            x64::not_r(&mut code, true, R10);
+                        }
+                        x64::mov_imm64(&mut code, R11, i64::MAX.cast_unsigned());
+                        x64::alu_rr(&mut code, true, 0x31, R10, R11);
+                        let here = code.len();
+                        patch_rel32(&mut code, skip, here);
+                    }
+                    if rd != R10 {
+                        x64::mov_rr(&mut code, true, rd, R10);
+                    }
+                    if let Some(s) = sp {
+                        x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                    }
+                }
                 Op::Project => {
                     // A member of an overflow op's pair, computed here from its operands
                     // (`is_x64_overflow`: the op itself is never emitted). Member 0 is the
@@ -4715,32 +4839,43 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let cv = at_u32(view.extra, at);
                         gpr_moves.push((X64Loc::Gpr(R11), at_loc(loc_of, to_idx(cv))));
                     }
-                    let (mut gk, mut fk) = (0usize, 0usize);
+                    // Past the registers, an argument goes to its 8-byte slot of the outgoing
+                    // area at `[rsp + 8k]`, stored now, before the moves into the registers can
+                    // overwrite what it is read from.
+                    if is_tail && x64_stack_args(&view, inst) > 0 {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 tail call passing arguments on the stack" });
+                    }
+                    let (mut gk, mut fk, mut sk) = (0usize, 0usize, 0i32);
                     for k in 0..argc {
                         let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
-                        if is_fp_ty(ty_at(view.tys, avi)).is_some() {
-                            let &reg = SYSV_ARG_FP.get(fk).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x64 FP call arg overflow",
-                            })?;
-                            xmm_moves.push((X64Loc::Xmm(reg), at_loc(loc_of, avi)));
-                            fk += 1;
-                        } else {
-                            let &reg = SYSV_ARG_GPR.get(gk).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x64 GPR call arg overflow",
-                            })?;
-                            let dst = X64Loc::Gpr(reg);
+                        if let Some(double) = is_fp_ty(ty_at(view.tys, avi)) {
+                            if let Some(&reg) = SYSV_ARG_FP.get(fk) {
+                                xmm_moves.push((X64Loc::Xmm(reg), at_loc(loc_of, avi)));
+                                fk += 1;
+                            } else {
+                                let rv = load_xmm(&mut code, av, double, XMM14)?;
+                                x64::store_fp_disp(&mut code, double, rv, RSP, 8 * sk);
+                                sk += 1;
+                            }
+                        } else if let Some(&reg) = SYSV_ARG_GPR.get(gk) {
                             gk += 1;
                             let src = at_loc(loc_of, avi);
                             if src == X64Loc::None {
                                 remat.push((reg, av));
                             } else {
-                                gpr_moves.push((dst, src));
+                                gpr_moves.push((X64Loc::Gpr(reg), src));
                             }
+                        } else {
+                            let rv = match at_loc(loc_of, avi) {
+                                X64Loc::None => {
+                                    ctx.remat_gpr(&mut code, av, R10)?;
+                                    R10
+                                }
+                                _ => load_gpr(&mut code, av, R10)?,
+                            };
+                            x64::store_disp(&mut code, 8, rv, RSP, 8 * sk);
+                            sk += 1;
                         }
                     }
                     emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);

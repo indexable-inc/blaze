@@ -1285,7 +1285,7 @@ pub(crate) fn build_image(
     let mut eh_scratch: AVec<'_, u8> = Vec::new_in(alloc);
     for ((view, g), &code_off) in code_views.iter().zip(groups.iter()).zip(group_code_off.iter()) {
         let uw = unwind::read(*view).map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
-        if uw.frame().is_none() {
+        if uw.form().is_none() {
             group_eh_off.push(NONE_U32);
             continue;
         }

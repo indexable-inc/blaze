@@ -117,6 +117,153 @@ fn made<'a>(insts: &[u32], sites: &[(u32, SiteKind, Target)], outside: Option<(u
     Ok(out)
 }
 
+/// x86-64 code `code` with sites `(at, kind, target)` (an `X64*` kind each, `at` its first
+/// byte), and an optional outside call `(at, name)`, sealed and encoded.
+fn made_x64<'a>(code: &[u8], sites: &[(u32, SiteKind, Target)], outside: Option<(u32, &str)>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+    let mut r = CodeRecord::new_in(alloc);
+    r.code.extend_from_slice(code);
+    for &(at, kind, target) in sites {
+        let index = r.target(target);
+        r.sites.push(Site { at, kind, target: index, addend: 0 });
+    }
+    if let Some((at, name)) = outside {
+        let index = r.outside(name);
+        r.sites.push(Site { at, kind: SiteKind::X64Call, target: index, addend: 0 });
+    }
+    let sealed = r.seal().map_err(ExportError::StartRecord)?;
+    let mut out = Vec::new_in(alloc);
+    sealed.encode(&mut out);
+    Ok(out)
+}
+
+/// x86-64 instruction bytes of the start records (System V; each `[rip + 0]` site completed by
+/// the layout).
+mod x64 {
+    pub(super) const PUSH_RBP: &[u8] = &[0x55];
+    pub(super) const MOV_RBP_RSP: &[u8] = &[0x48, 0x89, 0xe5];
+    pub(super) const POP_RBP: &[u8] = &[0x5d];
+    pub(super) const RET: &[u8] = &[0xc3];
+    pub(super) const PUSH_RDI: &[u8] = &[0x57];
+    pub(super) const PUSH_RSI: &[u8] = &[0x56];
+    pub(super) const PUSH_RDX: &[u8] = &[0x52];
+    pub(super) const POP_RDI: &[u8] = &[0x5f];
+    pub(super) const POP_RSI: &[u8] = &[0x5e];
+    pub(super) const POP_RDX: &[u8] = &[0x5a];
+    pub(super) const SUB_RSP_8: &[u8] = &[0x48, 0x83, 0xec, 0x08];
+    pub(super) const ADD_RSP_8: &[u8] = &[0x48, 0x83, 0xc4, 0x08];
+    /// `call [rip + 0]`: an `X64Call` site.
+    pub(super) const CALL: &[u8] = &[0xff, 0x15, 0, 0, 0, 0];
+    /// `mov rdi, [rip + 0]`: an `X64Load` site.
+    pub(super) const LOAD_RDI: &[u8] = &[0x48, 0x8b, 0x3d, 0, 0, 0, 0];
+    /// `mov rsi, [rip + 0]`: an `X64Load` site.
+    pub(super) const LOAD_RSI: &[u8] = &[0x48, 0x8b, 0x35, 0, 0, 0, 0];
+    pub(super) const XOR_EAX_EAX: &[u8] = &[0x31, 0xc0];
+    pub(super) const XOR_ECX_ECX: &[u8] = &[0x31, 0xc9];
+    pub(super) const MOV_RDX_RSI: &[u8] = &[0x48, 0x89, 0xf2];
+    /// `movsxd rsi, edi`: C `int argc` to `isize`.
+    pub(super) const MOVSXD_RSI_EDI: &[u8] = &[0x48, 0x63, 0xf7];
+    pub(super) const TEST_EAX_EAX: &[u8] = &[0x85, 0xc0];
+    /// `jz +2`: past the `ud2` after it.
+    pub(super) const JZ_2: &[u8] = &[0x74, 0x02];
+    pub(super) const UD2: &[u8] = &[0x0f, 0x0b];
+}
+
+/// Code assembled from pieces; each piece marked `Some((kind, target))` is a site at its start.
+struct Asm<'a> {
+    code: AVec<'a, u8>,
+    sites: AVec<'a, (u32, SiteKind, Target)>,
+    outside: Option<(u32, &'static str)>,
+}
+
+impl<'a> Asm<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Asm { code: Vec::new_in(alloc), sites: Vec::new_in(alloc), outside: None }
+    }
+    fn at(&self) -> u32 {
+        u32::try_from(self.code.len()).unwrap_or(u32::MAX)
+    }
+    fn put(&mut self, bytes: &[u8]) -> &mut Self {
+        self.code.extend_from_slice(bytes);
+        self
+    }
+    fn site(&mut self, bytes: &[u8], kind: SiteKind, target: Target) -> &mut Self {
+        let at = self.at();
+        self.sites.push((at, kind, target));
+        self.put(bytes)
+    }
+    fn call_outside(&mut self, name: &'static str) -> &mut Self {
+        self.outside = Some((self.at(), name));
+        self.put(x64::CALL)
+    }
+    fn made(&self, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+        made_x64(&self.code, &self.sites, self.outside, alloc)
+    }
+}
+
+/// x86-64 Linux's `tls_init`: `pthread_key_create(&DESC.key, ender)`, a trap on failure
+/// (`DESC.root` is statically the `PT_TLS` root offset with `ROOT_OWN` set).
+fn tls_init_x64<'a>(tls: TlsRuntime, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+    let mut a = Asm::new(alloc);
+    a.put(x64::PUSH_RBP).put(x64::MOV_RBP_RSP);
+    a.site(x64::LOAD_RDI, SiteKind::X64Load, static_target(tls.descriptor));
+    a.site(x64::LOAD_RSI, SiteKind::X64Load, func(tls.ender));
+    a.call_outside("pthread_key_create");
+    a.put(x64::TEST_EAX_EAX).put(x64::JZ_2).put(x64::UD2).put(x64::POP_RBP).put(x64::RET);
+    a.made(alloc)
+}
+
+/// x86-64's wrapper with the C main signature (`edi` argc, `rsi` argv, `rdx` envp), as
+/// [`wrapper`]: rsp 16-aligned at every call, the arguments kept across `init`.
+fn wrapper_x64<'a>(entry: Entry, init: Option<Symbol>, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ExportError> {
+    let mut a = Asm::new(alloc);
+    a.put(x64::PUSH_RBP).put(x64::MOV_RBP_RSP);
+    match (entry, init) {
+        (Entry::CMain { .. }, None) => return Ok(None),
+        (Entry::Hosted { start }, _) => return Err(ExportError::Hosted { start }),
+        (Entry::CMain { main }, Some(init)) => {
+            a.put(x64::PUSH_RDI).put(x64::PUSH_RSI).put(x64::PUSH_RDX).put(x64::SUB_RSP_8);
+            a.site(x64::CALL, SiteKind::X64Call, func(init));
+            a.put(x64::ADD_RSP_8).put(x64::POP_RDX).put(x64::POP_RSI).put(x64::POP_RDI);
+            a.site(x64::CALL, SiteKind::X64Call, func(main));
+        }
+        (Entry::RustMain { main }, init) => {
+            if let Some(init) = init {
+                a.site(x64::CALL, SiteKind::X64Call, func(init));
+            }
+            a.site(x64::CALL, SiteKind::X64Call, func(main));
+            a.put(x64::XOR_EAX_EAX);
+        }
+        (Entry::LangStart { lang_start, main }, init) => {
+            if let Some(init) = init {
+                a.put(x64::PUSH_RDI).put(x64::PUSH_RSI);
+                a.site(x64::CALL, SiteKind::X64Call, func(init));
+                a.put(x64::POP_RSI).put(x64::POP_RDI);
+            }
+            // lang_start(main, argc as isize, argv, sigpipe = 0)
+            a.put(x64::MOV_RDX_RSI).put(x64::MOVSXD_RSI_EDI);
+            a.site(x64::LOAD_RDI, SiteKind::X64Load, func(main));
+            a.put(x64::XOR_ECX_ECX);
+            a.site(x64::CALL, SiteKind::X64Call, func(lang_start));
+        }
+    }
+    a.put(x64::POP_RBP).put(x64::RET);
+    a.made(alloc).map(Some)
+}
+
+/// x86-64 Linux's `_start` (glibc sysdeps/x86_64/start.S): `__libc_start_main(main, argc,
+/// argv, init = 0, fini = 0, rtld_fini = rdx, stack_end)`, the last on the stack.
+fn start_x64<'a>(c_main: Symbol, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+    let mut a = Asm::new(alloc);
+    // xor ebp, ebp; mov r9, rdx; pop rsi; mov rdx, rsp; and rsp, -16; push rax; push rsp;
+    // xor r8d, r8d; xor ecx, ecx
+    a.put(&[0x31, 0xed, 0x49, 0x89, 0xd1, 0x5e, 0x48, 0x89, 0xe2, 0x48, 0x83, 0xe4, 0xf0, 0x50, 0x54, 0x45, 0x31, 0xc0]);
+    a.put(x64::XOR_ECX_ECX);
+    a.site(x64::LOAD_RDI, SiteKind::X64Load, func(c_main));
+    a.call_outside("__libc_start_main");
+    a.put(&[0xf4]); // hlt: it never returns
+    a.made(alloc)
+}
+
 fn static_target(symbol: Symbol) -> Target {
     Target { space: Space::Static, symbol }
 }
@@ -128,6 +275,7 @@ fn tls_init_record<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) ->
     let desc = static_target(tls.descriptor);
     let ender = func(tls.ender);
     match platform {
+        Platform::LinuxX64 => tls_init_x64(tls, alloc),
         Platform::MacosArm64 => {
             let code = [
                 STP_FP_LR,             // 0
@@ -280,11 +428,15 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
         records.push((init_sym, tls_init_record(tls, platform, alloc)?));
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
-            Platform::LinuxArm64 => wrapper_init = Some(init_sym),
+            Platform::LinuxArm64 | Platform::LinuxX64 => wrapper_init = Some(init_sym),
         }
     }
     let wrapper_symbol = start_symbol("wrapper");
-    let c_main = match wrapper(entry, wrapper_init, alloc)? {
+    let wrapped = match platform {
+        Platform::LinuxX64 => wrapper_x64(entry, wrapper_init, alloc)?,
+        Platform::MacosArm64 | Platform::LinuxArm64 => wrapper(entry, wrapper_init, alloc)?,
+    };
+    let c_main = match wrapped {
         Some(bytes) => {
             records.push((wrapper_symbol, bytes));
             wrapper_symbol
@@ -293,6 +445,11 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
     };
     let entry = match platform {
         Platform::MacosArm64 => c_main,
+        Platform::LinuxX64 => {
+            let symbol = start_symbol("_start");
+            records.push((symbol, start_x64(c_main, alloc)?));
+            symbol
+        }
         Platform::LinuxArm64 => {
             let code = [
                 MOV_X29_0, MOV_X30_0, MOV_X5_X0, LDR_X1_SP, ADD_X2_SP_8, MOV_X6_SP, ADRP_X0, LDR_X0, MOV_X3_0, MOV_X4_0, ADRP_X16,

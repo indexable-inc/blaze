@@ -208,7 +208,7 @@ pub fn place_positions(
 
 /// Completes an x86-64 site at code offset `off` (run address `pc`): checks its opcode bytes,
 /// then writes `to - (disp + 4)` into its last four bytes, refused when past ±2 GiB.
-fn x64_site(code: &mut [u8], off: u64, kind: SiteKind, pc: u64, to: u64, symbol: Symbol) -> Result<(), ImageError> {
+pub fn x64_site(code: &mut [u8], off: u64, kind: SiteKind, pc: u64, to: u64, symbol: Symbol) -> Result<(), ImageError> {
     let at = off as usize;
     let b = &code[at..at + kind.len() as usize];
     let (ok, want) = match kind {

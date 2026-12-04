@@ -59,6 +59,8 @@ pub struct Plan {
     pub page: u64,
     pub text_at: u64,
     pub const_head: u64,
+    /// The code is x86-64's (its sites are the `X64*` kinds); else arm64's.
+    pub x86_64: bool,
 }
 
 /// A function placed: its home, the length of its code, its tier (`None`: made by the export),
@@ -162,6 +164,8 @@ pub(crate) fn dedup_imports(imports: &mut AVec<'_, Import<'_>>) {
 /// The program laid out: each region's bytes at its image offset, and what the loader fixes.
 pub struct Laid<'a, 'r> {
     pub page: u64,
+    /// The plan's [`Plan::x86_64`].
+    pub x86_64: bool,
     /// The code: image offsets `[text_at, text_at + text.len())`.
     pub text_at: u64,
     pub text: AVec<'a, u8>,
@@ -401,6 +405,41 @@ impl LayoutMember for Member<'_> {
 /// Finds `symbol` in `members` through `by_symbol` (member indices sorted by symbol).
 pub(crate) fn find_member<M: LayoutMember>(members: &[M], by_symbol: &[u32], symbol: Symbol) -> Option<usize> {
     by_symbol.binary_search_by(|&i| members[i as usize].symbol().cmp(&symbol)).ok().map(|k| by_symbol[k] as usize)
+}
+
+/// Completes the x86-64 site of `kind` at `x` in `code` (image address `pc`) to reach `to`:
+/// through the word at `to` as written (`direct` false), or relaxed to `to` itself as ld's
+/// `GOTPCRELX` relaxes (`mov r, [rip]` to `lea`, `call [rip]` to `addr32 call rel32`, `jmp
+/// [rip]` to `jmp rel32; nop`). Each displacement checked to reach (blaze-code place.rs).
+fn complete_x64(code: &mut [u8], x: u64, pc: u64, kind: SiteKind, to: u64, direct: bool, symbol: Symbol) -> Result<(), ExportError> {
+    use blaze_code::place::x64_site;
+    let at = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "a site's offset", len: x })?;
+    let rel32 = |from: u64| {
+        i32::try_from(to.wrapping_sub(from) as i64)
+            .map_err(|_| ExportError::Patch(blaze_code::image::ImageError::OutOfReach { symbol, at: x, what: "rel32 (±2 GiB)" }))
+    };
+    match (kind, direct) {
+        (SiteKind::X64Load, true) => {
+            x64_site(code, x, kind, pc, to, symbol).map_err(ExportError::Patch)?;
+            code[at + 1] = 0x8d;
+        }
+        (SiteKind::X64Call, true) => {
+            x64_site(code, x, kind, pc, to, symbol).map_err(ExportError::Patch)?;
+            let r = rel32(pc + 6)?;
+            code[at] = 0x67;
+            code[at + 1] = 0xe8;
+            code[at + 2..at + 6].copy_from_slice(&r.to_le_bytes());
+        }
+        (SiteKind::X64Jump, true) => {
+            x64_site(code, x, kind, pc, to, symbol).map_err(ExportError::Patch)?;
+            let r = rel32(pc + 5)?;
+            code[at] = 0xe9;
+            code[at + 1..at + 5].copy_from_slice(&r.to_le_bytes());
+            code[at + 5] = 0x90;
+        }
+        _ => x64_site(code, x, kind, pc, to, symbol).map_err(ExportError::Patch)?,
+    }
+    Ok(())
 }
 
 fn find_data(data: &[Data<'_>], by_target: &[u32], target: Target) -> Option<usize> {
@@ -1439,6 +1478,7 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
         drop(tls_targets);
         Ok(Laid {
             page: plan.page,
+            x86_64: plan.x86_64,
             text_at: plan.text_at,
             text,
             const_at,
@@ -2469,7 +2509,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         let m = &members[i as usize];
         let site_targets = (0..m.record.sites())
             .map(|s| m.record.site(s))
-            .filter(|s| s.kind != SiteKind::Relro)
+            .filter(|s| !s.kind.is_relro())
             .map(|s| s.target);
         let word_targets = (0..m.record.words())
             .map(|w| m.record.word(w).target)
@@ -2584,6 +2624,47 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
                 let site = m.record.site(s);
                 let pc = at_home + u64::from(site.at);
                 let x = (local_start as u64) + u64::from(site.at);
+                if site.kind.align() == 1 {
+                    // x86-64: through a word (the GOT, a thread-local index), or relaxed to the
+                    // target itself.
+                    let (to, direct) = if site.kind.is_relro() {
+                        (relro_slice[i as usize] + u64::from(site.addend), true)
+                    } else {
+                        let t = m.record.target(site.target as usize);
+                        match t.space {
+                            Space::Tls => {
+                                if site.kind.is_call() {
+                                    return Err(ExportError::CallOfData { from: symbol, at: site.at });
+                                }
+                                let Some(index) = tls_targets_slice
+                                    .binary_search_by_key(&t.symbol, |&(s, _)| s)
+                                    .ok()
+                                    .and_then(|idx| u32::try_from(idx).ok())
+                                else {
+                                    return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                };
+                                (tls_indices_at + 8 * u64::from(index), false)
+                            }
+                            Space::Outside | Space::WeakOutside => {
+                                let Some(index) = indices_view.import_of(t.symbol) else {
+                                    unreachable!("every outside target of a placed record was gathered above");
+                                };
+                                (got_at + 8 * index as u64, false)
+                            }
+                            Space::Func | Space::Static | Space::Vtable => {
+                                if site.kind.is_call() && t.space != Space::Func {
+                                    return Err(ExportError::CallOfData { from: symbol, at: site.at });
+                                }
+                                let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                    return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                };
+                                (to, true)
+                            }
+                        }
+                    };
+                    complete_x64(slice, x, pc, site.kind, to, direct, symbol)?;
+                    continue;
+                }
                 if site.kind == SiteKind::Relro {
                     let to = relro_slice[i as usize] + u64::from(site.addend);
                     let first = expect(slice, x, ADRP, symbol, "adrp")?;
@@ -2847,7 +2928,7 @@ pub struct SlotMeta {
     pub unwind_digest: [u8; 32],
     /// Original full-link code length (the FDE `pc_range` when `has_lsda` is true).
     pub baseline_code_len: u64,
-    /// `true` iff this function has landing pads (`unwind.frame().is_some() && unwind.lands()`).
+    /// `true` iff this function has landing pads (`unwind.form().is_some() && unwind.lands()`).
     pub has_lsda: bool,
     /// `true` iff this slot is a user function (`tier.is_some()`), `false` for export-made start records.
     pub is_user_fn: bool,
@@ -2907,7 +2988,7 @@ pub(crate) fn hash_record_unwind(record: CodeView<'_>) -> [u8; 32] {
 }
 
 pub(crate) fn record_has_lsda(record: CodeView<'_>) -> bool {
-    blaze_code::unwind::read(record).map_or(true, |u| u.frame().is_some() && u.lands())
+    blaze_code::unwind::read(record).map_or(true, |u| u.form().is_some() && u.lands())
 }
 
 fn hash_non_text_laid(laid: &Laid<'_, '_>, aux_digest: [u8; 32]) -> [u8; 32] {

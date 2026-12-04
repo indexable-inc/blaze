@@ -115,15 +115,18 @@ pub enum Platform {
     MacosArm64,
     /// ELF `ET_DYN` (PIE / shared library), AArch64, glibc's dynamic loader.
     LinuxArm64,
+    /// ELF `ET_DYN` (PIE / shared library), x86-64, glibc's dynamic loader.
+    LinuxX64,
 }
 
 impl Platform {
     /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux
-    /// 64 KiB (arm64 max kernel page).
+    /// 64 KiB on arm64 (its largest kernel page), 4 KiB on x86-64.
     pub fn page(self) -> u64 {
         match self {
             Platform::MacosArm64 => 0x4000,
             Platform::LinuxArm64 => 0x1_0000,
+            Platform::LinuxX64 => 0x1000,
         }
     }
 }

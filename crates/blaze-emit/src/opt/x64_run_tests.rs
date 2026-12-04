@@ -242,6 +242,59 @@ fn x64_overflow_ops_match_evaluator() {
     }
 }
 
+/// The saturating ops at each width against the evaluator, on edge values.
+#[test]
+fn x64_saturating_ops_match_evaluator() {
+    for width in [8u32, 16, 32, 64] {
+        let ty = match width {
+            8 => Ty::I8,
+            16 => Ty::I16,
+            32 => Ty::I32,
+            _ => Ty::I64,
+        };
+        for op in [Op::UaddSat, Op::SaddSat, Op::UsubSat, Op::SsubSat] {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(ty);
+            let y = b.param(ty);
+            let r = b.binary(op, Flags::NONE, x, y);
+            let rz = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, r) } else { r };
+            b.ret(&[rz]);
+            let f = b.finish_checked().unwrap();
+            agrees_on(&f, op.name(), &edge_pairs(width), width);
+        }
+    }
+}
+
+/// Nine integer parameters: the last three come from the caller's stack (`[rbp + 16 + 8k]`).
+#[test]
+fn x64_stack_parameters_are_read() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let params = [Param::of(Ty::I64); 9];
+    let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let ps: std::vec::Vec<Value> = (0..9).map(|_| b.param(Ty::I64)).collect();
+    let mut acc = ps[0];
+    for (k, &p) in ps.iter().enumerate().skip(1) {
+        let w = b.iconst(Ty::I64, 1u128 << (4 * k));
+        let t = b.binary(Op::Mul, Flags::NONE, p, w);
+        acc = b.binary(Op::Add, Flags::NONE, acc, t);
+    }
+    b.ret(&[acc]);
+    let f = b.finish_checked().unwrap();
+    let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).expect("emit");
+    let exec = place_x64(&emitted).expect("place");
+    // SAFETY: a System V function of nine integer parameters and one integer result.
+    let g: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
+    let want: u64 = (0..9u64).map(|k| (k + 1) << (4 * k)).sum();
+    assert_eq!(g(1, 2, 3, 4, 5, 6, 7, 8, 9), want);
+}
+
 /// What an `atomic_rmw` of `kind` leaves in memory, of `width` bits, from `old` and `v`.
 fn rmw_model(kind: blaze_lir::AtomicRmw, old: u64, v: u64, width: u32) -> u64 {
     use blaze_lir::AtomicRmw;
@@ -377,4 +430,72 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
 
     std::eprintln!("x86-64 vs eval: {} agreed, {} skipped", compared.get(), skipped.get());
     assert!(compared.get() >= 5);
+}
+
+/// `i128` operations through `emit_x64` (each `i128` split into two `i64`s before the selector)
+/// on hardware against the evaluator on the function as built: `a = x | y << 64`,
+/// `b = y | x << 64` (for a shift, `b = y`, taken modulo 128), the result folded to one
+/// `i64` as `lo ^ hi` (a comparison zero-extended).
+#[test]
+fn x64_i128_ops_match_evaluator() {
+    use blaze_lir::flags::IntCond;
+    enum Kind {
+        Op(Op),
+        Cmp(IntCond),
+    }
+    let kinds = [
+        Kind::Cmp(IntCond::Eq),
+        Kind::Cmp(IntCond::Ne),
+        Kind::Cmp(IntCond::Ult),
+        Kind::Cmp(IntCond::Sge),
+        Kind::Op(Op::Add),
+        Kind::Op(Op::Sub),
+        Kind::Op(Op::Mul),
+        Kind::Op(Op::Shl),
+        Kind::Op(Op::Lshr),
+        Kind::Op(Op::Ashr),
+    ];
+    let mut pairs = edge_pairs(64);
+    pairs.extend([(0, 64), (u64::MAX, 63), (1, 127), (0x8000_0000_0000_0001, 65), (7, 128), (u64::MAX, 200)]);
+    for kind in &kinds {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+        let (wx, wy) = (b.convert(Op::Zext, Flags::NONE, Ty::I128, x), b.convert(Op::Zext, Flags::NONE, Ty::I128, y));
+        let sixty_four = b.iconst(Ty::I128, 64);
+        let (hx, hy) = (b.binary(Op::Shl, Flags::NONE, wx, sixty_four), b.binary(Op::Shl, Flags::NONE, wy, sixty_four));
+        let a = b.binary(Op::Or, Flags::NONE, wx, hy);
+        let c = b.binary(Op::Or, Flags::NONE, wy, hx);
+        let (what, r) = match *kind {
+            Kind::Cmp(cond) => {
+                let hit = b.icmp(cond, a, c);
+                (format!("icmp {cond:?}"), b.convert(Op::Zext, Flags::NONE, Ty::I64, hit))
+            }
+            Kind::Op(op) => {
+                let amount = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) { wy } else { c };
+                let r = b.binary(op, Flags::NONE, a, amount);
+                let hi = b.binary(Op::Lshr, Flags::NONE, r, sixty_four);
+                let (lo, hi) = (b.convert(Op::Trunc, Flags::NONE, Ty::I64, r), b.convert(Op::Trunc, Flags::NONE, Ty::I64, hi));
+                (op.name().to_string(), b.binary(Op::Xor, Flags::NONE, lo, hi))
+            }
+        };
+        b.ret(&[r]);
+        let f = b.finish_checked().unwrap();
+        let emitted = super::emit_x64(verify(f.view()).unwrap(), &NoNames, LINUX_X64, Alloc::global()).unwrap_or_else(|e| panic!("{what}: emit: {e:?}"));
+        let exec = place_x64(&emitted).unwrap_or_else(|| panic!("{what}: place"));
+        for &(xv, yv) in &pairs {
+            let args = [Val::Int(u128::from(xv)), Val::Int(u128::from(yv))];
+            let want = match eval::run_in(f.view(), &args, FUEL, Global) {
+                Ok(Outcome::Returned(vals)) => match vals.as_slice() {
+                    [Val::Int(v)] => *v as u64,
+                    other => panic!("{what}: eval returned {other:?}"),
+                },
+                other => panic!("{what}: eval: {other:?}"),
+            };
+            assert_eq!(call(&exec, [xv, yv, 0, 0]), want, "{what} x={xv:#x} y={yv:#x}");
+        }
+    }
 }

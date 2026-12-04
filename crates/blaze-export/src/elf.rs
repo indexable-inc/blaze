@@ -38,9 +38,39 @@ pub(crate) const PHDR: u64 = 56;
 /// Every program header at the most: PHDR, INTERP, NOTE, up to six LOADs (text, const, data,
 /// native text, native data, meta), DYNAMIC, TLS, GNU_RELRO, GNU_EH_FRAME, GNU_STACK.
 const MAX_PHDRS: u64 = 14;
-const INTERP: &str = "/lib/ld-linux-aarch64.so.1";
 const INTERP_AT: u64 = EHDR + PHDR * MAX_PHDRS;
-const NOTE_AT: u64 = (INTERP_AT + INTERP.len() as u64 + 1 + 3) & !3;
+/// The room for either architecture's interpreter path and its NUL.
+const INTERP_ROOM: u64 = 28;
+const NOTE_AT: u64 = (INTERP_AT + INTERP_ROOM + 3) & !3;
+
+/// An architecture's ELF numbers: the machine, glibc's dynamic loader, and the dynamic
+/// relocations the writers emit.
+pub(crate) struct ElfArch {
+    pub(crate) em: u16,
+    pub(crate) interp: &'static str,
+    pub(crate) relative: u64,
+    pub(crate) glob_dat: u64,
+    pub(crate) abs64: u64,
+    pub(crate) tprel64: u64,
+    pub(crate) tlsdesc: u64,
+}
+
+/// AArch64 ELF (`EM_AARCH64`, `R_AARCH64_*`).
+pub(crate) const AARCH64: ElfArch = ElfArch {
+    em: 183,
+    interp: "/lib/ld-linux-aarch64.so.1",
+    relative: R_AARCH64_RELATIVE,
+    glob_dat: R_AARCH64_GLOB_DAT,
+    abs64: R_AARCH64_ABS64,
+    tprel64: R_AARCH64_TLS_TPREL64,
+    tlsdesc: R_AARCH64_TLSDESC,
+};
+
+/// x86-64 psABI (`EM_X86_64`, `R_X86_64_{RELATIVE, GLOB_DAT, 64, TPOFF64, TLSDESC}`).
+pub(crate) const X86_64: ElfArch =
+    ElfArch { em: 62, interp: "/lib64/ld-linux-x86-64.so.2", relative: 8, glob_dat: 6, abs64: 1, tprel64: 18, tlsdesc: 36 };
+
+const _: () = assert!(AARCH64.interp.len() as u64 + 1 <= INTERP_ROOM && X86_64.interp.len() as u64 + 1 <= INTERP_ROOM);
 /// `Elf64_Nhdr` (namesz, descsz, type), "GNU\0", a 16-byte id.
 const NOTE_LEN: u64 = 12 + 4 + 16;
 pub const TEXT_AT: u64 = (NOTE_AT + NOTE_LEN + 15) & !15;
@@ -94,8 +124,8 @@ const DYN_COUNT: u64 = 16;
 pub(crate) const R_AARCH64_ABS64: u64 = 257;
 pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
 pub(crate) const R_AARCH64_RELATIVE: u64 = 1027;
-const R_AARCH64_TLS_TPREL64: u64 = 1030;
-const R_AARCH64_TLSDESC: u64 = 1031;
+pub(crate) const R_AARCH64_TLS_TPREL64: u64 = 1030;
+pub(crate) const R_AARCH64_TLSDESC: u64 = 1031;
 /// `STB_GLOBAL << 4 | STT_FUNC`.
 const GLOBAL_FUNC: u8 = 0x12;
 const STB_GLOBAL: u8 = 1;
@@ -166,16 +196,17 @@ const ID_DOMAIN: &str = "blaze-export elf build id 1";
 
 /// The layout plan an ELF file with no native image needs: the dynamic section heads the const region.
 pub fn plan() -> Plan {
-    plan_for(None, false)
+    plan_for(None, false, false)
 }
 
 /// The layout plan for an ELF file with an optional merged native image: reserves room at the head
 /// of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`.
-pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
+/// `x86_64`: the code is x86-64's (else arm64's).
+pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool, x86_64: bool) -> Plan {
     let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
     let init_entries = if has_inits { 2u64 } else { 0u64 };
     let dyn_count = DYN_COUNT + extra_libs + init_entries;
-    Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16 }
+    Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16, x86_64 }
 }
 
 /// Computes the `tpidr_el0`-relative byte offset of Rust's 8-byte `ROOT` pointer in the
@@ -210,6 +241,32 @@ pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeE
     }
     let align = (1u64 << log2).max(TLS_ROOT_ALIGN);
     Ok(align + up(c_memsz, 8))
+}
+
+/// x86-64's TLS Variant II: the `PT_TLS` block (the C thread-locals, then `ROOT`) ends at the
+/// thread pointer, so `ROOT` is at `up(c, 8) - up(up(c, 8) + 8, align)`: a negative offset,
+/// which the access sequence reads sign-extended from bit 62 (blaze-emit x86_64.rs `tls_addr`).
+pub(crate) fn tls_root_offset_x64(natives: Option<&Image<'_>>) -> Result<u64, MergeError> {
+    let (c_memsz, align) = match natives {
+        None => (0, TLS_ROOT_ALIGN),
+        Some(image) => {
+            let Some(tdata) = image.region(Region::ThreadData) else {
+                return Err(MergeError::NoRegion { region: Region::ThreadData });
+            };
+            let Some(tbss) = image.region(Region::ThreadZero) else {
+                return Err(MergeError::NoRegion { region: Region::ThreadZero });
+            };
+            let tls_at = if tdata.len > 0 { tdata.at } else { tbss.at };
+            let tls_end = if tbss.len > 0 { tbss.at + tbss.len } else { tdata.at + tdata.len };
+            let log2 = tdata.align_log2.max(tbss.align_log2);
+            if log2 > 16 {
+                return Err(MergeError::TooLarge { what: "a TLS alignment past a 64 KiB page", len: u64::from(log2) });
+            }
+            (tls_end.saturating_sub(tls_at), (1u64 << log2).max(TLS_ROOT_ALIGN))
+        }
+    };
+    let root_in_block = up(c_memsz, 8);
+    Ok(root_in_block.wrapping_sub(up(root_in_block + TLS_ROOT_MEMSZ, align)))
 }
 
 fn up(n: u64, to: u64) -> u64 {
@@ -349,6 +406,7 @@ fn write_image_par<'a, R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
     let t_write = runner.now_ns();
+    let arch = if laid.x86_64 { &X86_64 } else { &AARCH64 };
     if producer.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "producer string" });
     }
@@ -521,14 +579,14 @@ fn write_image_par<'a, R: ExportRunner>(
         match f.to {
             FixTo::Rebase { target } => {
                 bytes::u64(&mut meta, f.at);
-                bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+                bytes::u64(&mut meta, arch.relative);
                 bytes::u64(&mut meta, target);
                 relative += 1;
             }
             FixTo::Bind { import } => {
                 if let Some(target) = direct(import) {
                     bytes::u64(&mut meta, f.at);
-                    bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+                    bytes::u64(&mut meta, arch.relative);
                     bytes::u64(&mut meta, target);
                     relative += 1;
                 }
@@ -538,7 +596,7 @@ fn write_image_par<'a, R: ExportRunner>(
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
             bytes::u64(&mut meta, at);
-            bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+            bytes::u64(&mut meta, arch.relative);
             bytes::u64(&mut meta, target);
             relative += 1;
         }
@@ -548,7 +606,7 @@ fn write_image_par<'a, R: ExportRunner>(
         if let FixTo::Bind { import } = f.to
             && direct(import).is_none()
         {
-            let kind = if f.at >= laid.got_at && f.at < got_end { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+            let kind = if f.at >= laid.got_at && f.at < got_end { arch.glob_dat } else { arch.abs64 };
             let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
             let Some(&row) = row_of.get(idx) else {
                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
@@ -564,17 +622,17 @@ fn write_image_par<'a, R: ExportRunner>(
             bytes::u64(&mut meta, r.at);
             match r.kind {
                 ElfRelaKind::Import { import, addend, got } => {
-                    let kind = if got && addend == 0 { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+                    let kind = if got && addend == 0 { arch.glob_dat } else { arch.abs64 };
                     let sym = native_sym_base + u64::from(import);
                     bytes::u64(&mut meta, (sym << 32) | kind);
                     meta.extend_from_slice(&addend.to_le_bytes());
                 }
                 ElfRelaKind::TlsDesc { offset } => {
-                    bytes::u64(&mut meta, R_AARCH64_TLSDESC);
+                    bytes::u64(&mut meta, arch.tlsdesc);
                     bytes::u64(&mut meta, offset);
                 }
                 ElfRelaKind::TlsTpRel { offset } => {
-                    bytes::u64(&mut meta, R_AARCH64_TLS_TPREL64);
+                    bytes::u64(&mut meta, arch.tprel64);
                     bytes::u64(&mut meta, offset);
                 }
             }
@@ -702,7 +760,7 @@ fn write_image_par<'a, R: ExportRunner>(
     let phnum = MAX_PHDRS - u64::from(is_dylib) - u64::from(!has_data) - u64::from(tls_phdr.is_none()) - native_missing;
     let phnum16 = u16::try_from(phnum).map_err(|_| ExportError::TooLarge { what: "e_phnum", len: phnum })?;
     bytes::u16(out, 3); // ET_DYN
-    bytes::u16(out, 183); // EM_AARCH64
+    bytes::u16(out, arch.em);
     bytes::u32(out, 1); // EV_CURRENT
     bytes::u64(out, if is_dylib { 0 } else { laid.entry });
     bytes::u64(out, EHDR); // e_phoff
@@ -716,7 +774,7 @@ fn write_image_par<'a, R: ExportRunner>(
     bytes::u16(out, 2); // e_shstrndx (.shstrtab)
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
     if !is_dylib {
-        let interp_len = u64_of(INTERP.len(), "PT_INTERP")? + 1;
+        let interp_len = u64_of(arch.interp.len(), "PT_INTERP")? + 1;
         phdr(out, PT_INTERP, PF_R, INTERP_AT, INTERP_AT, interp_len, interp_len, 1);
     }
     phdr(out, PT_NOTE, PF_R, NOTE_AT, NOTE_AT, NOTE_LEN, NOTE_LEN, 4);
@@ -747,7 +805,7 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     if !is_dylib {
         out.resize(usize_of(INTERP_AT, "INTERP_AT")?, 0);
-        out.extend_from_slice(INTERP.as_bytes());
+        out.extend_from_slice(arch.interp.as_bytes());
         out.push(0);
     }
     out.resize(usize_of(NOTE_AT, "NOTE_AT")?, 0);

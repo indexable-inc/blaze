@@ -57,7 +57,7 @@ use blaze_code::eh::{
     CFA_OFFSET, CFA_OFFSET_EXTENDED, CODE_ALIGN, DATA_ALIGN, OMIT,
 };
 use blaze_code::record::Symbol;
-use blaze_code::unwind::{self, Action, Frame, Unwind, reg};
+use blaze_code::unwind::{self, Action, Frame, FrameForm, Unwind, reg, x64_reg};
 use blaze_own::{AVec, Alloc, Vec};
 
 use blaze_native::image::{Image, Region as NativeRegion};
@@ -231,7 +231,8 @@ fn finish(f: &mut AVec<'_, u8>, start: usize) -> Result<(), ExportError> {
 /// Appends a CIE: id 0, version 1, the augmentation (`zPLR` with a personality, else `zR`),
 /// code factor 4, data factor -8, return address `x30`, the augmentation data, and the frame
 /// address `sp + 0` at a function's entry.
-fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>) -> Result<(), ExportError> {
+fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>, platform: Platform) -> Result<(), ExportError> {
+    let x64 = platform == Platform::LinuxX64;
     let start = f.len();
     f.extend_from_slice(&[0; 8]);
     f.push(1);
@@ -239,9 +240,9 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         Some(_) => f.extend_from_slice(b"zPLR\0"),
         None => f.extend_from_slice(b"zR\0"),
     }
-    blaze_leb128::write_u64_in(f, CODE_ALIGN);
+    blaze_leb128::write_u64_in(f, if x64 { 1 } else { CODE_ALIGN });
     blaze_leb128::write_i64_in(f, DATA_ALIGN);
-    blaze_leb128::write_u64_in(f, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(f, u64::from(if x64 { x64_reg::RA } else { reg::LR }));
     match personality {
         Some(routine) => {
             // P: its encoding and the pointer; L: the FDEs' LSDA encoding; R: their pc encoding.
@@ -258,8 +259,16 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         }
     }
     f.push(CFA_DEF_CFA);
-    blaze_leb128::write_u64_in(f, u64::from(reg::SP));
-    blaze_leb128::write_u64_in(f, 0);
+    if x64 {
+        // CFA = rsp + 8 at entry, the return address at CFA - 8.
+        blaze_leb128::write_u64_in(f, u64::from(x64_reg::RSP));
+        blaze_leb128::write_u64_in(f, 8);
+        f.push(CFA_OFFSET | x64_reg::RA as u8);
+        blaze_leb128::write_u64_in(f, 1);
+    } else {
+        blaze_leb128::write_u64_in(f, u64::from(reg::SP));
+        blaze_leb128::write_u64_in(f, 0);
+    }
     finish(f, start)
 }
 
@@ -279,7 +288,7 @@ fn measure_tables(
     let mut except_len = 0u64;
     let mut landing = 0u32;
     for c in covered {
-        let lsda = match c.unwind.frame().is_some() && c.unwind.lands() {
+        let lsda = match c.unwind.form().is_some() && c.unwind.lands() {
             false => None,
             true => {
                 if personality_at.is_none() {
@@ -302,10 +311,10 @@ fn measure_tables(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX64 => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, None, &mut scratch_patches)?;
+            cie(&mut scratch_cie, None, &mut scratch_patches, platform)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -316,7 +325,7 @@ fn measure_tables(
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, Some(routine), &mut scratch_patches)?;
+            cie(&mut scratch_cie, Some(routine), &mut scratch_patches, platform)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -326,7 +335,7 @@ fn measure_tables(
     let mut scratch_prog: AVec<'_, u8> = Vec::with_capacity_in(64, alloc);
     let mut functions = 0u32;
     for (k, c) in covered.iter().enumerate() {
-        let Some(frame) = c.unwind.frame() else {
+        let Some(frame) = c.unwind.form() else {
             continue;
         };
         functions += 1;
@@ -342,7 +351,7 @@ fn measure_tables(
         let start = eh_frame_len;
         let _ = u32_of((start + 4) - cie_at, "an FDE's CIE pointer")?;
         scratch_prog.clear();
-        eh::frame_program(frame, &mut scratch_prog);
+        eh::form_program(frame,&mut scratch_prog);
         let aug_len: u64 = if given[k].lsda.is_some() { 1 + 4 } else { 1 };
         let raw_len = 4 + 4 + 4 + 4 + aug_len + scratch_prog.len() as u64;
         let fde_len = up(raw_len, 8);
@@ -396,7 +405,7 @@ fn measure_tables(
             }
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
-        Platform::LinuxArm64 => 12 + 8 * u64::from(functions),
+        Platform::LinuxArm64 | Platform::LinuxX64 => 12 + 8 * u64::from(functions),
     };
 
     let end = (eh_frame_at + eh_frame_len)
@@ -579,8 +588,14 @@ fn write_cfa_offset(w: &mut SliceWriter<'_>, reg_num: u16, words: u64) {
     w.uleb(words);
 }
 
-/// Exact byte length of `blaze_code::eh::frame_program(frame, ..)` computed in registers.
-fn frame_program_len(frame: Frame) -> usize {
+/// Exact byte length of the frame program `form` has (`blaze_code::eh::frame_program` or
+/// `x64_frame_program`), computed in registers.
+fn frame_program_len(form: FrameForm) -> usize {
+    let frame = match form {
+        FrameForm::Arm64(frame) => frame,
+        // adv, def_cfa_offset 16, offset rbp; adv, def_cfa_register rbp; per push adv, offset.
+        FrameForm::X64(f) => return 8 + 3 * f.pushes().count(),
+    };
     let mut len = 10usize;
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
         let k_u64 = u64::try_from(k).unwrap_or(0);
@@ -590,8 +605,25 @@ fn frame_program_len(frame: Frame) -> usize {
     len
 }
 
-/// Writes `blaze_code::eh::frame_program(frame, ..)` directly into a [`SliceWriter`].
-fn write_frame_program(frame: Frame, w: &mut SliceWriter<'_>) {
+/// Writes the frame program `form` has directly into a [`SliceWriter`].
+fn write_frame_program(form: FrameForm, w: &mut SliceWriter<'_>) {
+    let frame = match form {
+        FrameForm::Arm64(frame) => frame,
+        FrameForm::X64(f) => {
+            w.push(CFA_ADVANCE_LOC | 1);
+            w.push(CFA_DEF_CFA_OFFSET);
+            w.uleb(16);
+            write_cfa_offset(w, x64_reg::RBP, 2);
+            w.push(CFA_ADVANCE_LOC | 3);
+            w.push(CFA_DEF_CFA_REGISTER);
+            w.uleb(u64::from(x64_reg::RBP));
+            for (k, r) in f.pushes().enumerate() {
+                w.push(CFA_ADVANCE_LOC | if r == 3 { 1 } else { 2 });
+                write_cfa_offset(w, r, 3 + u64::try_from(k).unwrap_or(0));
+            }
+            return;
+        }
+    };
     w.push(CFA_ADVANCE_LOC | 1);
     w.push(CFA_DEF_CFA_OFFSET);
     w.uleb(16);
@@ -638,7 +670,7 @@ fn tables_par<'a, R: ExportRunner>(
             let Some(&c) = covered.get(start + i) else {
                 continue;
             };
-            let Some(frame) = c.unwind.frame() else {
+            let Some(frame) = c.unwind.form() else {
                 continue;
             };
             let lands = c.unwind.lands();
@@ -721,9 +753,9 @@ fn tables_par<'a, R: ExportRunner>(
     let mut cie_patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX64 => {
             let offset = cie_bytes.len();
-            cie(&mut cie_bytes, None, &mut cie_patches)?;
+            cie(&mut cie_bytes, None, &mut cie_patches, platform)?;
             Some(offset)
         }
     };
@@ -731,7 +763,7 @@ fn tables_par<'a, R: ExportRunner>(
         (0, _) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = cie_bytes.len();
-            cie(&mut cie_bytes, Some(routine), &mut cie_patches)?;
+            cie(&mut cie_bytes, Some(routine), &mut cie_patches, platform)?;
             Some(offset)
         }
     };
@@ -822,7 +854,7 @@ fn tables_par<'a, R: ExportRunner>(
                     let Some(&c) = covered.get(k) else {
                         return Ok(());
                     };
-                    let Some(frame) = c.unwind.frame() else {
+                    let Some(frame) = c.unwind.form() else {
                         return Ok(());
                     };
                     let slice_len = slice.len();
@@ -895,7 +927,7 @@ fn tables_par<'a, R: ExportRunner>(
     let mut eh_frame_hdr: AVec<'a, u8> = Vec::new_in(alloc);
     match platform {
         Platform::MacosArm64 => write_unwind_info_par(covered, &given, outside, native_at, alloc, &mut unwind_info, runner)?,
-        Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::LinuxArm64 | Platform::LinuxX64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
     }
     Ok(EhSections {
         platform,
@@ -992,7 +1024,7 @@ fn tables<'a>(
     let mut given: AVec<'_, Given> = Vec::with_capacity_in(covered.len(), alloc);
     let mut landing = 0u32;
     for c in covered {
-        let lsda = match c.unwind.frame().is_some() && c.unwind.lands() {
+        let lsda = match c.unwind.form().is_some() && c.unwind.lands() {
             false => None,
             true => {
                 if personality_at.is_none() {
@@ -1017,9 +1049,9 @@ fn tables<'a>(
     let mut patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX64 => {
             let offset = f.len();
-            cie(&mut f, None, &mut patches)?;
+            cie(&mut f, None, &mut patches, platform)?;
             Some(offset)
         }
     };
@@ -1027,13 +1059,13 @@ fn tables<'a>(
         (0, _) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = f.len();
-            cie(&mut f, Some(routine), &mut patches)?;
+            cie(&mut f, Some(routine), &mut patches, platform)?;
             Some(offset)
         }
     };
     let mut functions = 0u32;
     for (k, c) in covered.iter().enumerate() {
-        let Some(frame) = c.unwind.frame() else {
+        let Some(frame) = c.unwind.form() else {
             continue;
         };
         functions += 1;
@@ -1061,7 +1093,7 @@ fn tables<'a>(
             }
             None => blaze_leb128::write_u64_in(&mut f, 0),
         }
-        eh::frame_program(frame, &mut f);
+        eh::form_program(frame,&mut f);
         finish(&mut f, start)?;
         given[k].fde = Some(u32_of(start as u64, "an FDE's offset in eh_frame")?);
     }
@@ -1110,7 +1142,7 @@ fn tables<'a>(
     let mut eh_frame_hdr: AVec<'a, u8> = Vec::new_in(alloc);
     match platform {
         Platform::MacosArm64 => write_unwind_info(covered, &given, outside, native_at, alloc, &mut unwind_info)?,
-        Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::LinuxArm64 | Platform::LinuxX64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
     }
     Ok(EhSections {
         platform,
@@ -1264,7 +1296,7 @@ pub fn eh_room<'a>(functions: &[Member<'_>], personality: Option<Symbol>, platfo
 #[derive(Clone, Copy, Default)]
 struct RoomMemberMeta {
     code_len: u32,
-    frame: Option<Frame>,
+    frame: Option<FrameForm>,
     lands: bool,
     lsda_len: u32,
     fde_len: u32,
@@ -1299,7 +1331,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
             *slot = Some(
                 unwind::read(f.record)
                     .map(|unwind| {
-                        let frame = unwind.frame();
+                        let frame = unwind.form();
                         let lands = frame.is_some() && unwind.lands();
                         let lsda_len = if lands {
                             u32::try_from(lsda_table_len(&unwind)).unwrap_or(u32::MAX)
@@ -1342,7 +1374,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let personality_at = personality.map(|_| 0u64);
     let page = match platform {
         Platform::MacosArm64 => NATIVE_PAGE,
-        Platform::LinuxArm64 => crate::elf::PAGE,
+        Platform::LinuxArm64 | Platform::LinuxX64 => crate::elf::PAGE,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
     let outside = standin.as_ref();
@@ -1368,10 +1400,10 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX64 => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, None, &mut scratch_patches)?;
+            cie(&mut scratch_cie, None, &mut scratch_patches, platform)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -1382,7 +1414,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, Some(routine), &mut scratch_patches)?;
+            cie(&mut scratch_cie, Some(routine), &mut scratch_patches, platform)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -1444,7 +1476,8 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
                     };
                     let enc = match m.frame {
                         None => Ok(0),
-                        Some(frame) if !m.lands => Ok(compact(frame)),
+                        Some(FrameForm::Arm64(frame)) if !m.lands => Ok(compact(frame)),
+                        Some(FrameForm::X64(_)) if !m.lands => Err(ExportError::NotBuilt { what: "Mach-O compact unwind of an x86-64 frame" }),
                         Some(_) => match fde_offs_slice.get(k).copied().flatten() {
                             Some(fde) if fde & !DWARF_OFFSET == 0 => Ok(COMPACT_DWARF | fde),
                             Some(fde) => Err(ExportError::TooLarge {
@@ -1491,7 +1524,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
             }
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
-        Platform::LinuxArm64 => 12 + 8 * u64::from(fn_count),
+        Platform::LinuxArm64 | Platform::LinuxX64 => 12 + 8 * u64::from(fn_count),
     };
 
     let measured_end = (eh_frame_at + eh_frame_len)
@@ -1785,7 +1818,7 @@ mod par_tests {
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
             let plan = match platform {
                 Platform::MacosArm64 => macho::plan(),
-                Platform::LinuxArm64 => elf::plan(),
+                Platform::LinuxArm64 | Platform::LinuxX64 => elf::plan(),
             };
             let room = eh_room(&members, Some(personality_sym), platform, alloc).unwrap();
             let laid = lay_out(&members, &[], main_sym, None, plan, room, alloc).unwrap();

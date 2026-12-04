@@ -77,7 +77,7 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 use crate::bytes;
 use crate::elf::{
     self, DF_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, EHDR, PF_R,
-    PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD, R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_RELATIVE,
+    PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD,
 };
 
 /// Why the image could not be written as a shared object; each names the thing and the rule.
@@ -108,7 +108,6 @@ const RELA: u64 = 24;
 const DYN: u64 = 16;
 
 const ET_DYN: u16 = 3;
-const EM_AARCH64: u16 = 183;
 const EV_CURRENT: u32 = 1;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
@@ -122,32 +121,14 @@ const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
 const DF_STATIC_TLS: u64 = 0x10;
 const DF_1_NOW: u64 = 0x1;
 
-const R_AARCH64_TLS_TPREL64: u64 = 1030;
-const R_AARCH64_TLSDESC: u64 = 1031;
-
-/// The machine-dependent numbers of a Linux shared object.
+/// A Linux shared object's machine: its ELF numbers ([`elf::ElfArch`]) and its page layout.
 struct Machine {
-    em: u16,
+    elf: &'static elf::ElfArch,
     layout: Layout,
-    relative: u64,
-    glob_dat: u64,
-    abs64: u64,
-    tprel64: u64,
-    tlsdesc: u64,
 }
 
-const AARCH64: Machine = Machine {
-    em: EM_AARCH64,
-    layout: Layout::LINUX_ARM64,
-    relative: R_AARCH64_RELATIVE,
-    glob_dat: R_AARCH64_GLOB_DAT,
-    abs64: R_AARCH64_ABS64,
-    tprel64: R_AARCH64_TLS_TPREL64,
-    tlsdesc: R_AARCH64_TLSDESC,
-};
-
-/// x86-64 psABI: `EM_X86_64`, `R_X86_64_{RELATIVE, GLOB_DAT, 64, TPOFF64, TLSDESC}`.
-const X86_64: Machine = Machine { em: 62, layout: Layout::LINUX_X64, relative: 8, glob_dat: 6, abs64: 1, tprel64: 18, tlsdesc: 36 };
+const AARCH64: Machine = Machine { elf: &elf::AARCH64, layout: Layout::LINUX_ARM64 };
+const X86_64: Machine = Machine { elf: &elf::X86_64, layout: Layout::LINUX_X64 };
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
@@ -341,14 +322,14 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
                 // RELATIVE's addend is the whole pointer, its tag included.
                 let target = address.tagged(high8);
                 let addend = i64::try_from(target).map_err(|_| SoError::TooLarge { what: "a rebase target in a 64-bit signed addend", len: target })?;
-                relative.push(Rela { at: f.at, info: m.relative, addend });
+                relative.push(Rela { at: f.at, info: m.elf.relative, addend });
             }
-            FixTo::DsoHandle => relative.push(Rela { at: f.at, info: m.relative, addend: 0 }),
+            FixTo::DsoHandle => relative.push(Rela { at: f.at, info: m.elf.relative, addend: 0 }),
             FixTo::Import { index, addend } => {
                 if index as usize >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));
                 }
-                let kind = if addend == 0 && f.at < got_end { m.glob_dat } else { m.abs64 };
+                let kind = if addend == 0 && f.at < got_end { m.elf.glob_dat } else { m.elf.abs64 };
                 other.push(Rela { at: f.at, info: ((u64::from(index) + 1) << 32) | kind, addend });
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic relocation.
@@ -358,10 +339,10 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     let mut static_tls = false;
     for t in image.tls.iter() {
         let (at, offset, kind, len) = match *t {
-            TlsReloc::Desc { got_at, offset } => (got_at, offset, m.tlsdesc, 16),
+            TlsReloc::Desc { got_at, offset } => (got_at, offset, m.elf.tlsdesc, 16),
             TlsReloc::TpRel { got_at, offset } => {
                 static_tls = true;
-                (got_at, offset, m.tprel64, 8)
+                (got_at, offset, m.elf.tprel64, 8)
             }
         };
         if !at.is_multiple_of(8) || at < got.at || at + len > got_end {
@@ -600,7 +581,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     out.try_reserve(total as usize).map_err(|_| SoError::Alloc)?;
     out.extend_from_slice(&[0x7F, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     bytes::u16(out, ET_DYN);
-    bytes::u16(out, m.em);
+    bytes::u16(out, m.elf.em);
     bytes::u32(out, EV_CURRENT);
     bytes::u64(out, 0); // e_entry: none, a library
     bytes::u64(out, EHDR); // e_phoff
@@ -619,7 +600,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     // cells stay 0 until it writes them.
     for r in relative.iter().chain(other.iter()) {
         bytes::set64(out, r.at as usize, 0);
-        if r.info == m.tlsdesc {
+        if r.info == m.elf.tlsdesc {
             bytes::set64(out, r.at as usize + 8, 0);
         }
     }

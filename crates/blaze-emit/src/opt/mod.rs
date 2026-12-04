@@ -1977,9 +1977,87 @@ pub(crate) fn emit_x64_record<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32), RecordEmitError> {
-    let emitted = <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), func, names, machine, alloc)
-        .map_err(|error| selector_refused(Selector::X64, Some(func.view()), error))?;
+    let emitted = emit_x64(func, names, machine, alloc)?;
     emitted_to_code_record(emitted, traps, alloc).map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector: Selector::X64, why }))
+}
+
+/// The x86-64 selector's output for `func`: on a copy with every `i128` split into two `i64`
+/// halves (blaze-lir `legalize_wide`; the selector has no 128-bit integer) when it holds one,
+/// its `i128` divisions calling compiler_builtins' routines by their C names.
+pub(crate) fn emit_x64<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, RecordEmitError> {
+    let view = func.view();
+    if !blaze_lir::legalize::wide_needed(&view) {
+        return <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), func, names, machine, alloc)
+            .map_err(|error| selector_refused(Selector::X64, Some(view), error));
+    }
+    let mut owned = view.to_func_in(alloc);
+    let rows = WideRows::add(&mut owned).map_err(RecordEmitError::Legalize)?;
+    blaze_lir::legalize::legalize_wide(&mut owned, &rows, alloc).map_err(RecordEmitError::Legalize)?;
+    let legal = VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?;
+    let names = WideNames { names, first: rows.first };
+    <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), legal.verified(), &names, machine, alloc)
+        .map_err(|error| selector_refused(Selector::X64, Some(legal.view()), error))
+}
+
+/// The function's reference rows of the `i128` division routines it calls, at places past
+/// every place it names (so [`WideNames`] answers them and no other).
+struct WideRows {
+    first: u32,
+    rows: [Option<blaze_lir::func::RefId>; 4],
+}
+
+impl WideRows {
+    fn add(func: &mut blaze_lir::Func<Alloc<'_>>) -> Result<WideRows, LegalizeError> {
+        use blaze_lir::legalize::WideRoutine;
+        let full = LegalizeError::Full { table: "references" };
+        let first = func.refs.iter().map(|r| r.place.checked_add(1)).try_fold(0u32, |most, next| next.map(|n| most.max(n))).ok_or(full)?;
+        let mut rows = WideRows { first, rows: [None; 4] };
+        for inst in 0..func.ops.len() {
+            let op = Op::from_byte(func.ops[inst]).unwrap_or(Op::Param);
+            let Some(r) = WideRoutine::of(op).filter(|_| blaze_lir::Ty(func.tys[inst]) == blaze_lir::Ty::I128) else { continue };
+            if rows.rows[r as usize].is_some() {
+                continue;
+            }
+            let row = u32::try_from(func.refs.len()).map_err(|_| full)?;
+            let place = first.checked_add(r as u32).ok_or(full)?;
+            func.refs.push(blaze_lir::func::RefRec { place, kind: blaze_lir::func::RefKind::Func as u32 });
+            rows.rows[r as usize] = Some(blaze_lir::func::RefId(row));
+        }
+        Ok(rows)
+    }
+}
+
+impl blaze_lir::legalize::WideRoutines for WideRows {
+    fn routine(&self, r: blaze_lir::legalize::WideRoutine) -> Option<blaze_lir::func::RefId> {
+        self.rows[r as usize]
+    }
+}
+
+/// `names`, with the places [`WideRows`] took answered by the routines' C names.
+struct WideNames<'n> {
+    names: &'n dyn Names,
+    first: u32,
+}
+
+impl Names for WideNames<'_> {
+    fn name(&self, of: blaze_tier::Outside) -> Option<blaze_tier::Named<'_>> {
+        use blaze_lir::legalize::WideRoutine;
+        match of {
+            blaze_tier::Outside::Func(place) if place >= self.first => WideRoutine::ALL
+                .get((place - self.first) as usize)
+                .map(|r| blaze_tier::Named::C(r.symbol())),
+            other => self.names.name(other),
+        }
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        self.names.routines()
+    }
 }
 
 /// [`emit_opt_record_routed`] with a test's `plant` ([`Plant`]).

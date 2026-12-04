@@ -15,6 +15,8 @@ use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportError {
+    /// A form this export does not make yet, named.
+    NotBuilt { what: &'static str },
     /// A site of a placed function could not be completed (its instruction is not the one its
     /// site says, or its target is past the instruction's reach): blaze-code's own error.
     Patch(ImageError),
@@ -127,6 +129,7 @@ const HOLE: &str = "rule: export never leaves a hole (run.md, \"Export\")";
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            ExportError::NotBuilt { what } => write!(f, "export: {what} is not built"),
             ExportError::Patch(error) => write!(f, "export: {error}"),
             ExportError::TwoRecords { symbol } => write!(f, "export: function {symbol} is given twice"),
             ExportError::TwoData { target } => write!(f, "export: {:?} {} is given twice", target.space, target.symbol),

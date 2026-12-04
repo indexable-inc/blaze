@@ -166,6 +166,14 @@ pub fn x64_frame_program(frame: X64Frame, out: &mut AVec<'_, u8>) {
     }
 }
 
+/// The FDE's instructions for a frame of either form.
+pub fn form_program(form: FrameForm, out: &mut AVec<'_, u8>) {
+    match form {
+        FrameForm::Arm64(f) => frame_program(f, out),
+        FrameForm::X64(f) => x64_frame_program(f, out),
+    }
+}
+
 /// Clears `out` and writes the entry of `unwind`'s record placed as `at` says: a CIE (with a
 /// personality and an LSDA encoding when a row lands), the FDE, a zero length ending the run,
 /// then the LSDA. The same rows and addresses give the same bytes.
@@ -229,10 +237,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
             None
         }
     };
-    match frame {
-        FrameForm::Arm64(f) => frame_program(f, out),
-        FrameForm::X64(f) => x64_frame_program(f, out),
-    }
+    form_program(frame, out);
     finish(out, fde)?;
     out.extend_from_slice(&[0; 4]);
     let lsda = match lsda_word {

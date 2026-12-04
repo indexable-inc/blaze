@@ -147,7 +147,7 @@ pub fn plan_for(native_libraries: Option<&[AString<'_>]>) -> Plan {
 /// [`plan_for`] reserving header room for `extra_const_sections` custom `section_64` headers in
 /// `__DATA_CONST` and `extra_data_sections` in `__DATA`.
 pub fn plan_for_with_sections(native_libraries: Option<&[AString<'_>]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
-    Plan { page: PAGE, text_at: up(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16), const_head: 0 }
+    Plan { page: PAGE, text_at: up(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16), const_head: 0, x86_64: false }
 }
 
 /// The layout plan for a Mach-O `MH_DYLIB` whose `LC_ID_DYLIB` carries `install_name`.
@@ -166,6 +166,7 @@ pub fn plan_for_dylib_with_sections(
         page: PAGE,
         text_at: up(command_room_dylib_with_sections(install_name, native_libraries, extra_const_sections, extra_data_sections), 16),
         const_head: 0,
+        x86_64: false,
     }
 }
 
