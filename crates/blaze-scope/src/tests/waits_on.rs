@@ -125,7 +125,7 @@ fn a_path_behind_a_failed_crate_waits_on_it_and_a_truly_absent_name_stays_an_err
     assert!(without.values().all(Option::is_none), "the cause removed, every error stands: {without:?}");
 }
 
-/// Ripgrep `tests/json.rs` case: `serde_derive` fails (`unsafe-blocked`), so `use serde_derive::Deserialize`
+/// Ripgrep `tests/json.rs` case: `serde_derive` fails to load/compile, so `use serde_derive::Deserialize`
 /// and `#[derive(Deserialize)]` wait on `serde_derive`. Downstream `#[serde(...)]` helper attributes on
 /// that same struct/enum (both item-level `AfterDerive` and variant/field-level helper checks) wait on
 /// `serde_derive` too instead of emitting fake `no serde in this scope` errors, while genuinely unresolved

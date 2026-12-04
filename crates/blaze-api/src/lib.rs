@@ -11,7 +11,7 @@
 //! - **Strict decoding with dotted paths**: built on [`blaze_json`] and [`blaze_data::Cursor`],
 //!   refusing unknown keys (with typo suggestions), missing required fields, duplicate keys, wrong
 //!   JSON types, out-of-range integers, and unknown variant tags with exact dotted paths (e.g.
-//!   `mode`, `mode.kind`, `safety.allow_unsafe_scripts[0]`).
+//!   `mode`, `mode.kind`, `query.limit`).
 //! - **Deterministic canonical encoding**: compact UTF-8 JSON with sorted keys
 //!   ([`blaze_json::WriteOptions::COMPACT`]), shared directly by `blaze repl`, `blaze rpc`, and
 //!   `blaze mcp`, plus LLM-dense [`blaze_tab`] codecs.
@@ -204,35 +204,31 @@ impl CompileMode {
     }
 }
 
-/// Unsafe code and build-script allowlist policy.
+/// Unsafe code policy (for remote checkouts / user crates).
 ///
-/// Default is strict: zero `unsafe` allowed unless explicitly allowlisted.
+/// Default is strict: zero `unsafe` allowed unless explicitly opted in.
 pub struct SafetyPolicy<A: Allocator> {
-    pub allow_unsafe_scripts: Vec<String<A>, A>,
     pub allow_all_unsafe: bool,
+    _alloc: core::marker::PhantomData<A>,
 }
 
 impl<A: Allocator> SafetyPolicy<A> {
     /// Strict default policy: zero `unsafe` allowed.
-    pub fn strict_in(alloc: A) -> Self {
-        Self { allow_unsafe_scripts: Vec::new_in(alloc), allow_all_unsafe: false }
+    pub fn strict_in(_alloc: A) -> Self {
+        Self { allow_all_unsafe: false, _alloc: core::marker::PhantomData }
     }
 
     /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> SafetyPolicy<B> {
-        let mut scripts = Vec::with_capacity_in(self.allow_unsafe_scripts.len(), alloc.clone());
-        for s in self.allow_unsafe_scripts.iter() {
-            scripts.push(String::from_str_in(s.as_str(), alloc.clone()));
-        }
-        SafetyPolicy { allow_unsafe_scripts: scripts, allow_all_unsafe: self.allow_all_unsafe }
+    pub fn clone_in<B: Allocator + Clone>(&self, _alloc: B) -> SafetyPolicy<B> {
+        SafetyPolicy { allow_all_unsafe: self.allow_all_unsafe, _alloc: core::marker::PhantomData }
     }
 }
 
 impl<A: Allocator + Clone> Clone for SafetyPolicy<A> {
     fn clone(&self) -> Self {
         Self {
-            allow_unsafe_scripts: self.allow_unsafe_scripts.clone(),
             allow_all_unsafe: self.allow_all_unsafe,
+            _alloc: core::marker::PhantomData,
         }
     }
 }
@@ -240,7 +236,6 @@ impl<A: Allocator + Clone> Clone for SafetyPolicy<A> {
 impl<A: Allocator, B: Allocator> PartialEq<SafetyPolicy<B>> for SafetyPolicy<A> {
     fn eq(&self, other: &SafetyPolicy<B>) -> bool {
         self.allow_all_unsafe == other.allow_all_unsafe
-            && self.allow_unsafe_scripts == other.allow_unsafe_scripts
     }
 }
 
@@ -249,7 +244,6 @@ impl<A: Allocator> Eq for SafetyPolicy<A> {}
 impl<A: Allocator> fmt::Debug for SafetyPolicy<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SafetyPolicy")
-            .field("allow_unsafe_scripts", &self.allow_unsafe_scripts)
             .field("allow_all_unsafe", &self.allow_all_unsafe)
             .finish()
     }
@@ -767,7 +761,7 @@ pub enum ApiDecodeError<A: Allocator> {
 }
 
 impl<A: Allocator> ApiDecodeError<A> {
-    /// Dotted structural path (e.g. `"mode"`, `"mode.kind"`, `"safety.allow_unsafe_scripts[0]"`)
+    /// Dotted structural path (e.g. `"mode"`, `"mode.kind"`, `"args[0]"`)
     /// when this is a [`ApiDecodeError::Schema`] error (empty string for root-level map errors),
     /// or `None` for syntax errors.
     pub fn path(&self) -> Option<&str> {
@@ -958,9 +952,8 @@ impl<B: Allocator + Clone> ToValue<B> for CompileMode {
 impl<A: Allocator + Clone> FromValue<A> for SafetyPolicy<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
-            let allow_unsafe_scripts = take_vec_or_empty(f, "allow_unsafe_scripts", c.alloc().clone())?;
             let allow_all_unsafe = take_bool_or_false(f, "allow_all_unsafe")?;
-            Ok(SafetyPolicy { allow_unsafe_scripts, allow_all_unsafe })
+            Ok(SafetyPolicy { allow_all_unsafe, _alloc: core::marker::PhantomData })
         })
     }
 }
@@ -968,7 +961,6 @@ impl<A: Allocator + Clone> FromValue<A> for SafetyPolicy<A> {
 impl<A: Allocator, B: Allocator + Clone> ToValue<B> for SafetyPolicy<A> {
     fn to_value(&self, alloc: B) -> Value<B> {
         let mut map = Map::new_in(alloc.clone());
-        put(&mut map, "allow_unsafe_scripts", &self.allow_unsafe_scripts, &alloc);
         put(&mut map, "allow_all_unsafe", &self.allow_all_unsafe, &alloc);
         Value::Map(map)
     }

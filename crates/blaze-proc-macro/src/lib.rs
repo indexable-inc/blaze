@@ -45,6 +45,8 @@ pub mod clang_shelf;
 #[cfg(feature = "runtime")]
 pub mod comptime_script;
 #[cfg(feature = "runtime")]
+pub mod confined_worker;
+#[cfg(feature = "runtime")]
 pub mod fact_pins;
 #[cfg(feature = "runtime")]
 pub mod hook;

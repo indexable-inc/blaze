@@ -1052,16 +1052,13 @@ pub(crate) struct Edge<'f> {
     pub(crate) unsafe_policy: crate::names::UnsafePolicy,
 }
 
-/// Folds [`crate::names::UnsafePolicy`], CLI unsafe-script allowlist flags, and any active
-/// `--manifest-path` into tool identities (Rule 21) so certificates (`certifies_under(&tools)`)
-/// and standing answers never collide across `--allow-unsafe`, `--allow-unsafe-script=...`, or
-/// dual-workspace `--manifest-path` (e.g. `.` vs `apps/Cargo.toml`), while leaving default runs
-/// unchanged.
+/// Folds [`crate::names::UnsafePolicy`] and any active `--manifest-path` into tool identities
+/// (Rule 21) so certificates (`certifies_under(&tools)`) and standing answers never collide across
+/// `--allow-unsafe` or dual-workspace `--manifest-path` (e.g. `.` vs `apps/Cargo.toml`), while
+/// leaving default runs unchanged.
 fn tools_with_request_policy(
     mut tools: blaze_engine::Tools,
     policy: crate::names::UnsafePolicy,
-    unsafe_script_cli: &[&str],
-    allow_all_unsafe_scripts: bool,
     manifest_path: Option<&str>,
 ) -> blaze_engine::Tools {
     let fold = |slot: &mut blaze_drive::Tool, tag: u8, entries: &[&str]| {
@@ -1076,12 +1073,6 @@ fn tools_with_request_policy(
     if policy.forbids_non_blessed() {
         for kind in [Kind::CrateScope, Kind::BodyCheck, Kind::Lint] {
             fold(&mut tools.0[kind.index()], policy.tag(), &[]);
-        }
-    }
-    if allow_all_unsafe_scripts || !unsafe_script_cli.is_empty() {
-        let tag = 0x80 | u8::from(allow_all_unsafe_scripts);
-        for kind in [Kind::MacroModule, Kind::Script] {
-            fold(&mut tools.0[kind.index()], tag, unsafe_script_cli);
         }
     }
     if let Some(mp) = manifest_path {
@@ -1198,10 +1189,6 @@ fn edge_at<'l, R>(
         None
     };
     let mut spec_allow_unsafe = false;
-    let mut unsafe_script_cli_vec: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(frame);
-    for &raw in flags.allow_unsafe_scripts.iter() {
-        unsafe_script_cli_vec.push(frame.alloc_str(raw));
-    }
     if !flags.grants_specs.is_empty() {
         let spec_erased = blaze_own::Erased::new(frame);
         for spec_raw in flags.grants_specs.iter() {
@@ -1210,16 +1197,9 @@ fn edge_at<'l, R>(
             if spec.allow_unsafe {
                 spec_allow_unsafe = true;
             }
-            for entry in spec.allow_unsafe_scripts.iter() {
-                unsafe_script_cli_vec.push(frame.alloc_str(entry.as_str()));
-            }
         }
     }
-    unsafe_script_cli_vec.sort_unstable();
-    unsafe_script_cli_vec.dedup();
-    let unsafe_script_cli: &[&str] = unsafe_script_cli_vec.into_bump_slice();
-    let allow_all_unsafe_scripts = flags.allow_unsafe || spec_allow_unsafe;
-    let unsafe_policy = if is_remote && !allow_all_unsafe_scripts {
+    let unsafe_policy = if is_remote && !(flags.allow_unsafe || spec_allow_unsafe) {
         crate::names::UnsafePolicy::ForbidNonBlessed
     } else {
         crate::names::UnsafePolicy::Allow
@@ -1233,8 +1213,6 @@ fn edge_at<'l, R>(
     let tools = tools_with_request_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
         unsafe_policy,
-        unsafe_script_cli,
-        allow_all_unsafe_scripts,
         crate::units::active_manifest_path(frame),
     );
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
@@ -1382,8 +1360,6 @@ fn edge_at<'l, R>(
         driver: flags.driver,
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: CheckScope::Whole,
-        unsafe_script_cli,
-        allow_all_unsafe_scripts,
     };
     let edge = Edge {
         root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member, is_remote, unsafe_policy,
@@ -4856,10 +4832,6 @@ pub(crate) struct Opts<'f> {
     /// Which workspace units to check (`Whole` for `blaze check` / `blaze ci`, or the selected
     /// target's transitive closure for scoped `blaze test` / `blaze run` / `blaze export`).
     pub(crate) scope: CheckScope<'f>,
-    /// Repeatable `--allow-unsafe-script=<pkg[@ver]>` + `--grants` `allow_unsafe_scripts` entries.
-    pub(crate) unsafe_script_cli: &'f [&'f str],
-    /// Global escape hatch (`--allow-unsafe` or `GrantSpec.allow_unsafe`) for unsafe build scripts/proc macros.
-    pub(crate) allow_all_unsafe_scripts: bool,
 }
 
 /// The most one request's frame takes: its blocks are taken as it is used (blaze-mem
@@ -5506,7 +5478,7 @@ fn checking<'f, 's: 'f>(
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope, unsafe_script_cli, allow_all_unsafe_scripts } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -6910,13 +6882,6 @@ fn checking<'f, 's: 'f>(
                     _ => None,
                 };
                 let names_scoped = preserved_names.as_ref().or(scoped.as_ref());
-                let unsafe_scripts = crate::engine_scripts::resolve_unsafe_script_policy(
-                    laid_here.as_ref().map(|l| &l.unsafe_scripts),
-                    unsafe_script_cli,
-                    allow_all_unsafe_scripts,
-                    frame,
-                )?;
-                scripts.set_unsafe_scripts(unsafe_scripts);
                 planned.extend(scripts.plan(stage, &discovered, tools, &env, names_scoped, planned_dep_probes, alloc, frame)?);
                 let no_reads = Rows::new_in(frame);
                 planned.extend(scripts.plan_reads(followed_kept.as_ref().map_or(&no_reads, |followed: &sweep::Followed<'_>| &followed.now), alloc));
@@ -8224,14 +8189,6 @@ fn lines_of<'a, 'f>(
                         };
                         lines.note(*name, crate::engine_lines::Class::Waited, crate::not_checked::waited::words(on, label, frame).as_bytes());
                     }
-                    Why::Refused { rule, .. } if rule == crate::native_module_compile::UNSAFE_BLOCKED_RULE => {
-                        if let Some(words) = failed.words {
-                            lines.note(*name, crate::engine_lines::Class::UnsafeBlocked, words.as_bytes());
-                        } else {
-                            let words = bstd::mem::format_in!(frame, "{}", failed.failure);
-                            lines.note(*name, crate::engine_lines::Class::Failure, words.as_bytes());
-                        }
-                    }
                     _ => {
                         let words = match failed.words {
                             Some(words) => bstd::mem::format_in!(frame, "{}: {words}", failed.failure),
@@ -8395,11 +8352,8 @@ fn print_answer<'m, 'f, 'a>(
         && shown.behind.items == 0
         && unprinted == 0
         && unreadable.is_none();
-    let folded_behind_unsafe = tally.all_unchecked_behind_unsafe_blocked(shown.behind.items, shown.each);
     if !silent_clean {
-        if !folded_behind_unsafe {
-            print::stage_notes(cx, &not_stages, shown, frame, out)?;
-        }
+        print::stage_notes(cx, &not_stages, shown, frame, out)?;
         // Never print "0 errors" or "no errors in" beside items blaze could not check
         // (`check_unchecked_items.rs`).
         let unchecked_only = (unchecked > 0 || shown.behind.items > 0) && shown.counts.errors == 0 && shown.counts.failures == 0;
@@ -8408,9 +8362,7 @@ fn print_answer<'m, 'f, 'a>(
         }
     }
     // The bodies not checked, under one line beside the closing line, as `check` prints it.
-    if !folded_behind_unsafe
-        && let Some(words) = crate::not_checked::items::summary(unchecked, shown.behind, frame)
-    {
+    if let Some(words) = crate::not_checked::items::summary(unchecked, shown.behind, frame) {
         print::note(cx, words.as_str(), shown, frame, out)?;
     }
     // `--names-oracle` (D158 step 1): its sums, its first disagreements and the crates it did
@@ -8526,19 +8478,14 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         && shown.counts.warnings == 0
         && tally.unchecked == 0
         && shown.behind.items == 0;
-    let folded_behind_unsafe = tally.all_unchecked_behind_unsafe_blocked(shown.behind.items, shown.each);
     if !silent_clean {
-        if !folded_behind_unsafe {
-            print::stage_notes(cx, &not_stages, shown, frame, out)?;
-        }
+        print::stage_notes(cx, &not_stages, shown, frame, out)?;
         let unchecked_only = (tally.unchecked > 0 || shown.behind.items > 0) && shown.counts.errors == 0 && shown.counts.failures == 0;
         if !unchecked_only {
             print::closing(cx, shown, facts.files, phases.in_main(), Some(0), None, coverage, frame, out)?;
         }
     }
-    if !folded_behind_unsafe
-        && let Some(words) = crate::not_checked::items::summary(tally.unchecked, shown.behind, frame)
-    {
+    if let Some(words) = crate::not_checked::items::summary(tally.unchecked, shown.behind, frame) {
         print::note(cx, words.as_str(), shown, frame, out)?;
     }
     phases.mark_cx(cx, "answer printed (the certificate)", frame);
@@ -16284,8 +16231,6 @@ mod r4_tests {
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope,
-            unsafe_script_cli: &[],
-            allow_all_unsafe_scripts: false,
         };
         let mut shown = crate::print::Shown::new(
             blaze_report::frame::Caps::LINES,

@@ -103,10 +103,6 @@ pub(crate) fn build_grant_spec<'a>(
         any_specified = true;
     }
 
-    for &raw in &flags.allow_unsafe_scripts {
-        combined.allow_unsafe_script(raw).map_err(crate::CliError::GrantSpec)?;
-    }
-
     combined.allow_unsafe |= flags.allow_unsafe;
     Ok((combined, any_specified))
 }
