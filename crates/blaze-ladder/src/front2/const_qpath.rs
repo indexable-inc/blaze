@@ -35,7 +35,7 @@
 //! `bool`, `char` or an integer (`QPathType`), a leaf needed while it is being answered
 //! (`QPathCycle`), more than [`MOST_NESTED`] leaves answered inside one another
 //! (`QPathDepth`). A leaf whose type is a generic parameter never reaches here: the builder
-//! refuses the expression first (`anon::mentions`, "a constant expression over a generic
+//! refuses the expression first (`anon::named`, "a constant expression over a generic
 //! parameter").
 //!
 //! OWED: a qualified path INSIDE a constant's body (`const A: usize = <B4 as Spec>::BITS;`)

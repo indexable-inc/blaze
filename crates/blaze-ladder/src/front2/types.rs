@@ -1213,7 +1213,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             segs.push(s);
         }
-        if super::anon::mentions(text, env.params) {
+        if super::anon::named(text, env.params).any() {
             return Err(Why::Unsupported("a constant expression over a generic parameter", r));
         }
         // Each qualified leaf `<T as Trait>::NAME` is answered by selection first
