@@ -30,6 +30,10 @@ path = "examples/genesis_120hz.rs"
 name = "sea_of_blaze"
 path = "examples/sea_of_blaze.rs"
 
+[[bin]]
+name = "storm_vessel_120hz"
+path = "examples/storm_vessel_120hz.rs"
+
 [dependencies]
 blaze-cir.workspace = true
 blaze-hw-probe.workspace = true
