@@ -7614,7 +7614,7 @@ fn checking<'f, 's: 'f>(
             || base != crate::engine_ready_edit::StoredBase::Own
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
-        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, alloc, frame)?;
+        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, alloc, frame)?;
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
         // The closing line's count: every file the request has an outline of (on the ready setup,
@@ -7742,6 +7742,12 @@ fn checking<'f, 's: 'f>(
         // each head listing, sorted, one each (a record the root does not name is collected and made
         // again by the next command: correct, but past the floor).
         let mut merged_beside = heads.listing_keys(heap.alloc());
+        if let Some(names_stage) = names.as_ref() {
+            let scope_bsd1 = names_stage.semantic_deps_keys();
+            if !scope_bsd1.is_empty() {
+                merged_beside.extend(scope_bsd1.iter().copied());
+            }
+        }
         {
             let member_keys = bodies.member_row_keys();
             if !member_keys.is_empty() {
@@ -8100,6 +8106,7 @@ fn lines_of<'a, 'f>(
     laid: Option<&crate::units::Laid<'_>>,
     topology_changed: bool,
     finished: &blaze_engine::Finished<'_>,
+    records: &RecordKeys<'_>,
     last_lines: Option<&crate::engine_lines::Last<'a, '_>>,
     (names, scripts, bodies, heads, lints): LineStages<'_, 'f, '_>,
     // The request's outlines, and the plan notes of the files it did not read back (the ready
@@ -8313,7 +8320,7 @@ fn lines_of<'a, 'f>(
                 skipped_roots.push(path);
             }
         }
-        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, outlined, &skipped_roots, &mut lines, &mut unused_dep_keys, frame)?;
+        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, records, outlined, &skipped_roots, &mut lines, &mut unused_dep_keys, frame)?;
         if !ran {
             carry_standing_unused = true;
         }
@@ -8322,7 +8329,7 @@ fn lines_of<'a, 'f>(
     }
     if carry_standing_unused {
         if let Ok(Some(units_row)) = finished.answer.row_facts(Name::units()) {
-            unused_dep_keys.push(crate::unused_deps::member_deps_key(units_row.out));
+            unused_dep_keys.push(crate::unused_deps::member_deps_key(units_row.key));
         }
         if let Some(last) = last_lines {
             for &(name, block) in last.blocks_of(blaze_drive::Kind::Units) {
@@ -12661,6 +12668,13 @@ fn put_phase<'m>(
             // (run_ids.rs `workspace_of`). Put plain, the record held none, and the walk found no
             // body. The planner reads the layout instead (`units::lay`).
             Stage::Units if name.kind == Kind::Units => discovered.get(name).and_then(|one| one.made.as_ref().ok()).map(crate::engine_store::Listing::of),
+            Stage::Heads => heads.result(name).and_then(|one| one.semantic_deps_part.as_ref()).map(|part| crate::engine_store::Listing {
+                parts: core::slice::from_ref(part),
+                paths: &[],
+                path_bytes: &[],
+                findings: &[],
+                messages: &[],
+            }),
             _ => None,
         };
         let names_record = match phase.stage {
@@ -12702,6 +12716,10 @@ fn put_phase<'m>(
             None => {
                 let key = match phase.stage {
                     Stage::Units | Stage::Outlines => task.key,
+                    Stage::Heads => match listing {
+                        Some(listed) => crate::engine_store::listed_record_key(task.key, out, reads, listed.parts, payload),
+                        None => crate::engine_store::record_key(task.key, out, reads, payload),
+                    },
                     _ => crate::engine_store::record_key(task.key, out, reads, payload),
                 };
                 (key, crate::engine_store::PutHead::Build(listing))
@@ -14833,13 +14851,13 @@ impl<'a> crate::engine_units::StoredUnits<'a> for AnswerUnits<'_, '_, 'a> {
 
 /// Changes to the task payload column. An entered task producing no payload shadows its
 /// previous key just as a replacement payload does.
-struct RecordKeys<'a> {
+pub(crate) struct RecordKeys<'a> {
     base: Option<&'a dyn StoredPages>,
     changes: SMap<'a, Name, Option<blaze_drive::Key>>,
 }
 
 impl RecordKeys<'_> {
-    fn get(&self, name: Name) -> Result<Option<blaze_drive::Key>, CliError> {
+    pub(crate) fn get(&self, name: Name) -> Result<Option<blaze_drive::Key>, CliError> {
         if let Some(key) = self.changes.get(&name) {
             return Ok(*key);
         }

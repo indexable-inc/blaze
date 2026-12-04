@@ -1314,6 +1314,7 @@ impl Recorder<'_> {
         name: &str,
         place: impl FnOnce(TableRead) -> Result<Option<PlacedCell>, E>,
     ) -> Result<(), E> {
+        self.note_semantic_dep(module.crate_prefix());
         if !self.offer() {
             return Ok(());
         }

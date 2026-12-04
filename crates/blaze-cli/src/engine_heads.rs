@@ -175,6 +175,9 @@ pub(crate) struct Made {
     pub(crate) reads: std::vec::Vec<(Name, ContentId), Global>,
     /// The three records, [`framed`].
     pub(crate) payload: std::vec::Vec<u8, Global>,
+    /// For `Kind::Signature` tasks, the listed `BDR4` `Part` carrying this task's content-addressed
+    /// `BSD1` semantic dependency-prefix CAS key (`None` for `Kind::ImplBucket`).
+    pub(crate) semantic_deps_part: Option<blaze_drive::Part>,
 }
 
 /// What a worker hands back for one task.
@@ -1319,7 +1322,7 @@ impl HeadsStage {
                 index.entry(name).or_insert(buffer.done.len());
             }
             buffer.done.push(Done { name, key: task.key, out: one.out, defines, reads, findings: 0, failed: false });
-            self.made.push(Made { name, out: one.out, reads: record_reads, payload: one.payload });
+            self.made.push(Made { name, out: one.out, reads: record_reads, payload: one.payload, semantic_deps_part: None });
         }
         self.made.sort_unstable_by_key(|one| one.name);
         // Any `Signature` task whose `OnceConsts` evaluated through `TableSet::paged` recorded
@@ -5004,8 +5007,6 @@ impl HeadsStage {
                     reads.sort_unstable_by_key(|(id, _)| *id);
                     reads.dedup_by_key(|(id, _)| *id);
                     let out = no_units_out(task.planned.name);
-                    let bsd1_key = crate::unused_deps::semantic_deps_key(task.planned.name, out);
-                    self.semantic_deps_pending.push((bsd1_key, crate::unused_deps::encode_semantic_deps(&[], Global)));
                     buffer.done.push(Done { name: task.planned.name, key: task.key, out, defines: SVec::new_in(alloc), reads, findings: 0, failed: false });
                 }
                 (None, _) => {
@@ -5689,10 +5690,16 @@ impl HeadsStage {
             }
             made.semantic_deps.sort_unstable();
             made.semantic_deps.dedup();
-            let bsd1_key = crate::unused_deps::semantic_deps_key(name, out);
-            self.semantic_deps_pending.push((bsd1_key, crate::unused_deps::encode_semantic_deps(&made.semantic_deps, Global)));
+            let bsd1_bytes = crate::unused_deps::encode_semantic_deps(&made.semantic_deps, Global);
+            let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
+            self.semantic_deps_pending.push((bsd1_key, bsd1_bytes));
+            let semantic_deps_part = Some(blaze_drive::Part {
+                name: crate::unused_deps::semantic_deps_part_name(name),
+                locate: blaze_drive::Locate::Source(bsd1_key.0),
+                place: 0,
+            });
             buffer.done.push(Done { name, key: task.key, out, defines, reads, findings, failed: false });
-            self.made.push(Made { name, out, reads: record_reads, payload });
+            self.made.push(Made { name, out, reads: record_reads, payload, semantic_deps_part });
         }
         counts.units = u32::try_from(units.len()).unwrap_or(u32::MAX);
         for (task_name, file_name, entry_label, ns) in top_slow.into_iter().flatten() {

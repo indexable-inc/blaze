@@ -49,6 +49,35 @@ pub(crate) fn record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], 
     Key(h.finish())
 }
 
+/// Store key for a listed drive record whose `BDR4` header carries `parts` alongside its payload
+/// (e.g. `Stage::Heads` `Signature` records carrying their content-addressed `BSD1` sidecar key).
+/// Covers every `Part` so two records with different sidecar keys never collide under one key (rule 21).
+pub(crate) fn listed_record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], parts: &[Part], payload: &[u8]) -> Key {
+    let mut h = blaze_ids::Hasher::new("blaze-cli engine listed record key 1");
+    h.update(&key.0.0).update(&out.0).update(&(reads.len() as u64).to_le_bytes());
+    for (read, digest) in reads.iter() {
+        h.update(&[read.kind as u8]).update(&read.subject.0).update(&digest.0);
+    }
+    h.update(&(parts.len() as u64).to_le_bytes());
+    for part in parts.iter() {
+        h.update(&[part.name.kind as u8]).update(&part.name.subject.0);
+        match part.locate {
+            blaze_drive::Locate::Source(id) => {
+                h.update(&[0]).update(&id.0);
+            }
+            blaze_drive::Locate::File { edition } => {
+                h.update(&[1, edition]);
+            }
+            blaze_drive::Locate::Key(k) => {
+                h.update(&[2]).update(&k.0.0);
+            }
+        }
+        h.update(&part.place.to_le_bytes());
+    }
+    h.update(&(payload.len() as u64).to_le_bytes()).update(payload);
+    Key(h.finish())
+}
+
 /// One record a task of the merged phase made, to put under its task's key.
 pub(crate) struct Put<'r> {
     pub(crate) key: Key,
