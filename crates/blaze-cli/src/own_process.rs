@@ -369,6 +369,8 @@ pub(crate) struct OwnOverrides<'a> {
     pub(crate) is_remote: bool,
     /// Canonical absolute workspace root for local capability sandbox preset.
     pub(crate) workspace_root: Option<&'a str>,
+    /// Verified `BZST01` streaming bundle `.blzcap` capability manifest digest when launched via stream exec.
+    pub(crate) stream_cap_manifest_digest: Option<[u8; 32]>,
 }
 
 /// Monotonic per-program SOTA CAS scan epoch (Rule 73 newtype).

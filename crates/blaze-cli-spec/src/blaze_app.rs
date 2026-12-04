@@ -224,6 +224,13 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
         long: "driver",
         value_name: "DRIVER",
         help: "Force the check driver; an error if it cannot serve the edit",
@@ -350,6 +357,20 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         value_name: "PATH",
         help: "Portable join-semilattice `.blzpgo` profile to merge into build PGO weights",
         value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "emit-stream-bundle",
+        value_name: "DIR",
+        help: "Emit startup-priority BZST01 chunked streaming bundle and monorepo-index.bzmi into DIR",
+        value_hint: ValueHint::DirPath,
+        ..
+    },
+    OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
@@ -549,6 +570,21 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         help: "Allow spawning comma-separated executable names",
         ..
     },
+    OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
+        long: "peer",
+        value_name: "URL",
+        multiple: true,
+        help: "P2P chunk swarm peer URL for streaming `blaze run` (or set BLAZE_PEERS)",
+        value_hint: ValueHint::Url,
+        ..
+    },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
         long: "color",
@@ -685,6 +721,13 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)",
         completers: GRANT_SHORTHAND_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
@@ -2599,5 +2642,64 @@ mod tests {
         assert!(parse_in(&BLAZE_APP, &["build", "--allow-read=/tmp"], alloc).is_err());
         assert!(parse_in(&BLAZE_APP, &["test", "--allow-net=example.com"], alloc).is_err());
         assert!(parse_in(&BLAZE_APP, &["test", "--pgo-profile", "ci.blzpgo"], alloc).is_err());
+    }
+
+    #[test]
+    fn build_parses_emit_stream_bundle_and_core_commands_parse_remote_cache() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // `--emit-stream-bundle <DIR>` on `blaze build`.
+        let Ok(ParseOutcome::Matched(bld)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "build",
+                "--emit-stream-bundle",
+                "/tmp/stream-out",
+                "--remote-cache",
+                "https://pkg.ix.dev/orgs/acme",
+                "-o",
+                "./out",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for `build --emit-stream-bundle --remote-cache`");
+        };
+        assert_eq!(bld.opt("emit-stream-bundle"), Some("/tmp/stream-out"));
+        assert_eq!(bld.opt("remote-cache"), Some("https://pkg.ix.dev/orgs/acme"));
+        assert_eq!(bld.opt("output"), Some("./out"));
+
+        // `--remote-cache <URL>` accepted on `check`, `run`, and `test`.
+        for sub in ["check", "run", "test"] {
+            let Ok(ParseOutcome::Matched(m)) = parse_in(
+                &BLAZE_APP,
+                &[sub, "--remote-cache=https://cdn.pkg.ix.dev/pub/v1"],
+                alloc,
+            ) else {
+                panic!("expected Matched for `{sub} --remote-cache`");
+            };
+            assert_eq!(m.opt("remote-cache"), Some("https://cdn.pkg.ix.dev/pub/v1"));
+        }
+
+        // `--emit-stream-bundle` is `build`-only; `check`, `run`, `test` must refuse it.
+        assert!(parse_in(&BLAZE_APP, &["check", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["run", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["test", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
+
+        // `--peer <URL>` repeatable on `blaze run`.
+        let Ok(ParseOutcome::Matched(run_peers)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "run",
+                "--peer",
+                "http://10.0.0.5:41729",
+                "--peer=https://peer.example.com",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for `run --peer`");
+        };
+        let peers = run_peers.opt_all("peer", alloc).expect("opt_all peer");
+        assert_eq!(peers.as_slice(), &["http://10.0.0.5:41729", "https://peer.example.com"]);
+        assert!(parse_in(&BLAZE_APP, &["check", "--peer", "http://10.0.0.5:41729"], alloc).is_err());
     }
 }

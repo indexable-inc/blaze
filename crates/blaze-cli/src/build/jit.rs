@@ -699,7 +699,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
 
 /// Summary metrics collected during one default JIT-on-call `blaze build`.
 pub(super) struct JitBuildSummary<'f> {
-    output: &'f str,
+    pub(super) output: &'f str,
     bytes: u64,
     unchanged: bool,
     has_pgo: bool,

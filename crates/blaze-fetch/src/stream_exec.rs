@@ -42,6 +42,11 @@ use core::cmp::Ordering;
 use blaze_own::{BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
 use blaze_text::{DebugForm, Put, Show, Writes};
 
+pub use crate::p2p_swarm::{
+    BanReason, ChunkSource, PeerId, PeerState, PeerStats, SwarmPeerScheduler, SwarmPlant,
+    SwarmStartOutcome,
+};
+
 /// Wire magic identifying a `BZST01` streaming executable header.
 pub const STREAM_MAGIC: [u8; 6] = *b"BZST01";
 
@@ -367,6 +372,18 @@ pub enum StreamAction {
     PriorityRangeFetch { chunk_id: u32, byte_offset: u64, byte_len: u32 },
     /// Wake previously parked lazy slots whose owning chunk is now verified and mapped.
     WakeParkedSlots { chunk_id: u32, parked_count: u32 },
+    /// Fetch one chunk from a speed-ranked P2P peer or origin CDN (`hedged: true` when racing a stall).
+    FetchChunkFrom {
+        source: ChunkSource,
+        chunk_id: u32,
+        byte_offset: u64,
+        byte_len: u32,
+        hedged: bool,
+    },
+    /// Permanently ban an untrusted peer for this run after cryptographic verification failure.
+    BanPeer { peer: PeerId, reason: BanReason },
+    /// Advertise a newly BLAKE3+Merkle-verified chunk for immediate LAN/swarm P2P seeding (Rule 100).
+    AdvertiseLocalChunk { digest: [u8; 32], chunk_id: u32 },
 }
 
 impl Show for StreamAction {
@@ -396,6 +413,23 @@ impl Show for StreamAction {
             }
             StreamAction::WakeParkedSlots { chunk_id, parked_count } => {
                 out.str("WakeParkedSlots(chunk=").int(chunk_id).str(", count=").int(parked_count).str(")");
+            }
+            StreamAction::FetchChunkFrom { source, chunk_id, byte_offset, byte_len, hedged } => {
+                out.str("FetchChunkFrom(src=")
+                    .show(&source)
+                    .str(", chunk=")
+                    .int(chunk_id)
+                    .str(", off=")
+                    .int(byte_offset)
+                    .str(", len=")
+                    .int(byte_len)
+                    .str(if hedged { ", hedged)" } else { ")" });
+            }
+            StreamAction::BanPeer { peer, reason } => {
+                out.str("BanPeer(peer=").show(&peer).str(", reason=").show(&reason).str(")");
+            }
+            StreamAction::AdvertiseLocalChunk { chunk_id, .. } => {
+                out.str("AdvertiseLocalChunk(chunk=").int(chunk_id).str(")");
             }
         }
     }

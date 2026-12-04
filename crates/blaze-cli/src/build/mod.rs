@@ -270,6 +270,9 @@ pub(crate) fn command(
             match mode {
                 BuildMode::JitOnCall => {
                     let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.pgo_profile, phases, watch)?;
+                    if let Some(bundle_dir) = flags.emit_stream_bundle {
+                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, summary.output, flags.quiet, out, frame, heap)?;
+                    }
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -278,6 +281,9 @@ pub(crate) fn command(
                 }
                 BuildMode::StandaloneAot => {
                     let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.pgo_profile, started_ns, phases, bg)?;
+                    if let Some(bundle_dir) = flags.emit_stream_bundle {
+                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, summary.output, flags.quiet, out, frame, heap)?;
+                    }
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -288,6 +294,65 @@ pub(crate) fn command(
         })
     });
     lined.map_err(CliError::RunLine)?
+}
+
+/// Reads the built output executable and emits a canonical `BZST01` streaming bundle +
+/// `monorepo-index.bzmi` into `bundle_dir` (`blaze build --emit-stream-bundle <DIR>`).
+#[expect(clippy::too_many_arguments, reason = "explicit capabilities and build metadata at command edge (rule 75)")]
+fn emit_built_stream_bundle(
+    cx: &Cx,
+    fs: &Fs,
+    bundle_dir: &str,
+    picked: &run_package::Program<'_>,
+    artifact_path: &str,
+    quiet: bool,
+    out: &Out,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError> {
+    let artifact_bytes = link::read_existing_output_file(
+        cx,
+        fs,
+        artifact_path,
+        frame,
+        "built artifact for BZST01 stream bundle",
+        heap,
+    )?
+    .ok_or_else(|| {
+        crate::prebuilt_run::stream_error_to_cli(&crate::prebuilt_run::StreamDriverError::BundleIoFailed)
+    })?;
+    let target_triple = crate::prebuilt_run::host_target_triple();
+    let emitted = crate::prebuilt_run::emit_stream_bundle_to_dir(
+        cx,
+        fs,
+        bundle_dir,
+        picked.package,
+        picked.bin,
+        target_triple,
+        artifact_bytes.as_slice(),
+        &[],
+        frame,
+    )?;
+    if !quiet {
+        let mut msg = blaze_own::fixed::FixedString::<256>::new();
+        use blaze_text::Writes as _;
+        let _ = msg
+            .str("emitted BZST01 stream bundle ")
+            .str(picked.bin)
+            .str("-")
+            .str(target_triple)
+            .str(" (")
+            .int(emitted.chunk_count)
+            .str(" chunks, startup=")
+            .int(emitted.startup_bytes)
+            .str("B, total=")
+            .int(emitted.total_bytes)
+            .str("B) -> ")
+            .str(bundle_dir)
+            .str("\n");
+        out.write_all(cx, msg.as_bytes()).map_err(CliError::Out)?;
+    }
+    Ok(())
 }
 
 /// Wall-clock phase durations (in nanoseconds) recorded across one `blaze build` / `blaze export`.

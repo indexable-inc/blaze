@@ -1160,6 +1160,20 @@ fn edge_at<'l, R>(
     // Declared before `shown`: the request's options and what it prints share one lifetime
     // (`checking` takes `&mut Shown<'f>`), so the origin must outlive the printer's state.
     let origin = crate::store::NamedOrigin::of(cx, fs, net, flags.origin, flags.origin_key, heap)?;
+    // Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`): validate URL
+    // and launch non-blocking 64 KiB `BLZBLM01` Bloom Have-Index boot prefetch in parallel with
+    // workspace `locate` / `Units` scan (Rule 100: zero phase barrier).
+    let _remote_cas_boot = match crate::store::remote_cas_client::resolve_remote_cache_url(flags.remote_cache, env)? {
+        Some(url) => {
+            let endpoint = crate::store::remote_cas_client::RemoteCasEndpoint::parse(url)
+                .map_err(|err| crate::store::remote_cas_client::to_cli_error(&err))?;
+            Some(
+                crate::store::remote_cas_client::BootBloomPrefetch::start(endpoint, flags.offline, heap)
+                    .map_err(|err| crate::store::remote_cas_client::to_cli_error(&err))?,
+            )
+        }
+        None => None,
+    };
     // The open checkout's parts, each a phase (rule 17): its 22 ms on tempo (score-c1725wave42)
     // was one phase until 2026-11-20. Its floor is a few opens: one manifest read and the
     // pointer. `locate` reads one manifest where the start folder's has `[workspace]`, else the

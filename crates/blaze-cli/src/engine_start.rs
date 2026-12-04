@@ -318,6 +318,9 @@ pub(crate) fn command(
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
     }
+    if flags.emit_stream_bundle.is_some() {
+        return Err(CliError::Usage("--emit-stream-bundle is `blaze build`'s"));
+    }
     if flags.jit || flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
@@ -382,6 +385,23 @@ pub(crate) fn command(
     // any tampered attestation aborts loudly with `SecurityRefusal`.
     let mut prebuilt_resolved_early = false;
     if command == Command::Run {
+        // Validate any configured P2P chunk swarm peers (`--peer` / `BLAZE_PEERS`) up front (Rule 3).
+        let env_peers = crate::env_var(env, crate::prebuilt_run::BLAZE_PEERS_VAR)?;
+        if !flags.swarm_peers.is_empty() || env_peers.is_some() {
+            let erased_peers = blaze_own::Erased::new(cx.frame());
+            let peers_alloc = erased_peers.handle();
+            blaze_own::with_brand(|brand| -> Result<(), CliError> {
+                let ba = blaze_own::BrandedAlloc::new(peers_alloc, brand);
+                let parsed = crate::prebuilt_run::collect_configured_peers(
+                    flags.swarm_peers.as_slice(),
+                    env_peers,
+                    &ba,
+                )
+                .map_err(|e| crate::prebuilt_run::stream_error_to_cli(&e))?;
+                parsed.free(&ba);
+                Ok(())
+            })?;
+        }
         let early = crate::prebuilt_run::resolve_for_run(
             cx,
             err,

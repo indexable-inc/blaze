@@ -50,6 +50,7 @@ pub mod local;
 pub mod native;
 pub mod machine;
 pub mod pack;
+pub mod p2p_swarm;
 pub mod peer;
 pub mod plan;
 pub mod remote_cas;

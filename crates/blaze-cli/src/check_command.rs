@@ -93,6 +93,9 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
     }
+    if flags.emit_stream_bundle.is_some() {
+        return Err(CliError::Usage("--emit-stream-bundle is `blaze build`'s"));
+    }
     if flags.jit || flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }

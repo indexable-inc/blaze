@@ -629,6 +629,30 @@ impl<'id> BloomHaveIndex<'id> {
     }
 }
 
+/// Zero-allocation membership probe over a contiguous slice of 256-bit split [`BloomBlock`]s
+/// (reused by CSR multi-peer Bloom tables in `p2p_swarm.rs`, Rule 30).
+///
+/// Returns `false` only when `key` is **guaranteed absent** (0% false negatives).
+#[inline]
+pub fn bloom_blocks_might_have(blocks: &[BloomBlock], key: &[u8; 32]) -> bool {
+    let count = blocks.len();
+    if count == 0 {
+        return false;
+    }
+    let (block_idx, masks) = split_block_probe(key, count);
+    let Some(block) = blocks.get(block_idx) else {
+        return false;
+    };
+    let mut lane = 0usize;
+    while lane < BLOOM_BLOCK_WORDS {
+        if (block.0[lane] & masks[lane]) != masks[lane] {
+            return false;
+        }
+        lane += 1;
+    }
+    true
+}
+
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BloomHaveIndex<'id> {
     #[inline]
     #[blaze::consumes]
