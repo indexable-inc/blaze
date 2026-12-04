@@ -440,8 +440,11 @@ Eliminate stop-the-world barriers (`for level in levels`, fetch-all-then-run, co
 finish-all-then-upload, sequential probes, multi-RTT handshakes) across network, disk, CPU, build
 phases, and agent coordination so idle cores and blocking RTTs converge to zero whenever
 dependencies exist only at item, key, or edge granularity. Apply this across every pipeline domain:
-(1) **Remote CAS, CI & network protocols (rethink clean-slate):** never settle for legacy cache
-tarballs, sequential probes, or multi-RTT handshakes; use 0-RTT/overlapped prefetch while
+(1) **Remote CAS, CI & network protocols (rethink clean-slate to the silicon & speed-of-light
+floor):** never default to generic TCP/HTTP, legacy cache tarballs, sequential probes, or multi-RTT
+handshakes when the hardware can do better; exploit kernel-bypass NIC rings (`io_uring`
+`SEND_ZC`/GSO, `AF_XDP`, Mellanox `mlx5` Direct Verbs / `BlueFlame` MMIO / 1-sided RDMA on lossy
+switches), custom 0-RTT UDP + FEC, pre-registered zero-copy DMA/NVMe, overlapped prefetch while
 scanning/parsing locally, single-flight framed streams, content-addressed Bloom/batch deltas,
 speculative multi-source racing with proactive cancellation, cooperative BDP work-stealing, and
 in-flight CAS/index delta pushes as items finish (under bounded concurrency) instead of uploading
