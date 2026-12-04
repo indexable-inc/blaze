@@ -18,8 +18,8 @@ use crate::query::{MAX_TERMS, Query};
 use crate::signals::doc_id_for_rel_path;
 use crate::simd_scan::{ContentScan, Snippet};
 use crate::tokenize::{
-    MatchKind, TokenMatch, basename_stem, canonical_stem_into, default_project_bucket,
-    match_name_term_cased, split_path,
+    MatchKind, TokenMatch, basename_stem, canonical_stem_into, contains_ignore_ascii_case,
+    default_project_bucket, find_token_sequence_span, match_name_term_cased, split_path,
 };
 
 /// Maximum candidate nodes included in `EntityGraph` PageRank (bounds authority compute to < 0.2 ms).
@@ -61,6 +61,8 @@ pub struct PathMatchSummary {
     pub distinct_basename_terms: u16,
     /// Number of distinct positive terms matched anywhere in the path.
     pub distinct_path_terms: u16,
+    /// Number of quoted phrases matched on the path (literal or identifier-style token sequence).
+    pub phrase_hits: u32,
     /// True if an excluded `-term` matched the path.
     pub excluded: bool,
 }
@@ -79,32 +81,21 @@ impl PathMatchSummary {
             non_exact_term_mask: 0,
             distinct_basename_terms: 0,
             distinct_path_terms: 0,
+            phrase_hits: 0,
             excluded: false,
         }
     }
 
     #[inline(always)]
     pub const fn any_hit(self) -> bool {
-        self.distinct_path_terms > 0 && !self.excluded
+        (self.distinct_path_terms > 0 || self.phrase_hits > 0) && !self.excluded
     }
 }
 
 /// Evaluates `rel_path` (with `basename` and `parent`) against `query` with zero heap allocation.
 /// Uses a fast NEON/SSE2 `memchr2` rarest-byte pre-check to reject 90%+ of non-matching paths in ~2 ns!
 pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: bool) -> PathMatchSummary {
-    let mut summary = PathMatchSummary {
-        best_basename_kind: MatchKind::None,
-        best_path_kind: MatchKind::None,
-        basename_weight: 0.0,
-        parent_weight: 0.0,
-        basename_clause_mask: 0,
-        path_clause_mask: 0,
-        exact_term_mask: 0,
-        non_exact_term_mask: 0,
-        distinct_basename_terms: 0,
-        distinct_path_terms: 0,
-        excluded: false,
-    };
+    let mut summary = PathMatchSummary::empty();
 
     let rel_bytes = rel_path.as_bytes();
     let term_count = query.terms.len().min(MAX_TERMS);
@@ -148,7 +139,11 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
     // Check `-excluded` terms against path.
     for ex in query.excludes.iter() {
         if has_term_in_path_simd(rel_bytes, ex, case_sensitive) {
-            let ex_bytes = if case_sensitive { ex.bytes_raw() } else { ex.bytes_lower() };
+            let ex_bytes = if case_sensitive || ex.is_compound_ident {
+                ex.bytes_raw()
+            } else {
+                ex.bytes_lower()
+            };
             let m = match_name_term_cased(rel_path, ex_bytes, case_sensitive, false);
             if m.kind >= MatchKind::ExactToken {
                 summary.excluded = true;
@@ -164,7 +159,11 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
             continue;
         }
         let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
-        let term_bytes = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
+        let term_bytes = if case_sensitive || term.is_compound_ident {
+            term.bytes_raw()
+        } else {
+            term.bytes_lower()
+        };
         let bm = match_name_term_cased(basename, term_bytes, case_sensitive, allow_fuzzy);
 
         let mut best_parent = TokenMatch::NONE;
@@ -216,7 +215,27 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
         }
     }
 
+    // Check quoted phrases on path / basename (literal or identifier-style token sequence such as
+    // `"this is cool"` matching `ThisIsCool.rs`, `this_is_cool.rs`, `THIS_IS_COOL.rs`, `this-is-cool.rs`).
+    for phrase in query.phrases.iter() {
+        if path_matches_phrase(rel_bytes, phrase.as_bytes(), case_sensitive) {
+            summary.phrase_hits += 1;
+        }
+    }
+
     summary
+}
+
+#[inline]
+fn path_matches_phrase(path_bytes: &[u8], phrase: &[u8], case_sensitive: bool) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    if case_sensitive {
+        return blaze_memchr::memmem::find(path_bytes, phrase).is_some();
+    }
+    contains_ignore_ascii_case(path_bytes, phrase)
+        || find_token_sequence_span(path_bytes, phrase).is_some()
 }
 
 /// Zero-allocation cross-script path matcher using `blaze_search::normalize::for_each_token`.
@@ -256,14 +275,20 @@ fn score_path_cross_script(rel_path: &str, query: &Query<'_>, term_count: usize)
         let is_cjk = matches!(term.script, ScriptKind::Han | ScriptKind::Kana | ScriptKind::Hangul);
         let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
 
-        let bm = match_segment_cross_script(basename, stem, needle, is_cjk);
+        let mut bm = match_segment_cross_script(basename, stem, needle, is_cjk);
+        if !bm.is_hit() && !term.is_non_ascii && term.is_compound_ident {
+            bm = match_name_term_cased(basename, term.bytes_raw(), false, false);
+        }
         let mut best_parent = TokenMatch::NONE;
         if !parent.is_empty() {
             for seg in parent.split('/') {
                 if seg.is_empty() {
                     continue;
                 }
-                let sm = match_segment_cross_script(seg, seg, needle, is_cjk);
+                let mut sm = match_segment_cross_script(seg, seg, needle, is_cjk);
+                if !sm.is_hit() && !term.is_non_ascii && term.is_compound_ident {
+                    sm = match_name_term_cased(seg, term.bytes_raw(), false, false);
+                }
                 if sm.kind > best_parent.kind
                     || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage)
                 {
@@ -302,6 +327,12 @@ fn score_path_cross_script(rel_path: &str, query: &Query<'_>, term_count: usize)
             } else {
                 summary.non_exact_term_mask |= 1u64 << ti;
             }
+        }
+    }
+
+    for phrase in query.phrases.iter() {
+        if path_matches_phrase(rel_path.as_bytes(), phrase.as_bytes(), query.case_sensitive) {
+            summary.phrase_hits += 1;
         }
     }
 
@@ -354,6 +385,9 @@ fn has_term_in_path_simd(
     term: &crate::query::QueryTerm<'_>,
     case_sensitive: bool,
 ) -> bool {
+    if !case_sensitive && term.is_compound_ident && find_token_sequence_span(haystack, term.bytes_raw()).is_some() {
+        return true;
+    }
     let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
     let nlen = needle.len();
     if nlen == 0 || haystack.len() < nlen {
@@ -1255,6 +1289,11 @@ fn score_one(
             // Files at shallower depth get a gentle tie-breaking boost.
             let depth_factor = 1.0 / (1.0 + 0.08 * (cand.depth.saturating_sub(1) as f32));
             path_score *= depth_factor;
+        }
+
+        if pm.phrase_hits > 0 {
+            tags.has_phrase = true;
+            path_score += 25.0 * (pm.phrase_hits as f32) * bh.phrase;
         }
     }
 

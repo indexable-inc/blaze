@@ -16,7 +16,7 @@ use bfind_expr::QueryHints;
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::normalize::{ScriptKind, dominant_script, fold_text_in};
 
-use crate::tokenize::{TokenIter, pick_rarest_byte_index, to_ascii_lowercase_in};
+use crate::tokenize::{TokenIter, is_compound_identifier, pick_rarest_byte_index, to_ascii_lowercase_in};
 
 /// Maximum positive terms tracked in bitmasks (`u64`) for O(1) multi-term coverage tracking.
 pub const MAX_TERMS: usize = 64;
@@ -49,6 +49,9 @@ pub struct QueryTerm<'a> {
     pub script: ScriptKind,
     /// Maximum Levenshtein edit distance (`0` = exact, `1..=2` = fuzzy `term~N`).
     pub fuzzy_max_dist: u8,
+    /// True if `raw` is a multi-token ASCII compound identifier (`ThisIsCool`, `this_is_cool`,
+    /// `THIS_IS_COOL`, `this-is-cool`, `HTTPServer`) eligible for cross-style matching.
+    pub is_compound_ident: bool,
 }
 
 impl<'a> QueryTerm<'a> {
@@ -98,6 +101,7 @@ impl<'a> QueryTerm<'a> {
         let is_non_ascii = !lower.is_ascii();
         let script = dominant_script(raw_str);
         let is_stopword = !is_non_ascii && is_english_stopword(lower.as_str());
+        let is_compound_ident = !is_non_ascii && is_compound_identifier(raw_str.as_bytes());
         Some(Self {
             raw,
             lower,
@@ -110,6 +114,7 @@ impl<'a> QueryTerm<'a> {
             is_non_ascii,
             script,
             fuzzy_max_dist,
+            is_compound_ident,
         })
     }
 

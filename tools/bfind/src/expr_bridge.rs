@@ -16,7 +16,10 @@ use blaze_search::signals::query_signature;
 
 use crate::ignore::FileClass;
 use crate::query::{MAX_TERMS, Query, QueryTerm, TypeFilter};
-use crate::tokenize::{TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, fold_ascii, to_ascii_lowercase_in};
+use crate::tokenize::{
+    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_token_sequence_span,
+    fold_ascii, is_compound_identifier, to_ascii_lowercase_in,
+};
 
 /// Maximum regex matching steps before aborting backtracking cleanly (rule 18: bounded progress).
 const MAX_REGEX_STEPS: usize = 50_000;
@@ -1291,7 +1294,9 @@ fn eval_phrase_leaf(
     let check_hay = |hay: &[u8]| -> bool {
         if max_slop == 0 {
             contains_ignore_ascii_case(hay, raw_lower.as_bytes())
-                || phrase_words_within_slop(hay, words, 0)
+                || (!ctx.case_sensitive
+                    && (find_token_sequence_span(hay, raw_lower.as_bytes()).is_some()
+                        || phrase_words_within_slop(hay, words, 0)))
         } else {
             phrase_words_within_slop(hay, words, max_slop as usize)
         }
@@ -1414,41 +1419,78 @@ pub fn find_matching_symbols<'s, 'a>(
     if max_out == 0 || symbols.is_empty() {
         return out;
     }
-    for lit in compiled.positive.literals.iter() {
-        let Some(f) = lit.field else { continue };
-        if !matches!(
-            f,
-            FieldKind::Sym
-                | FieldKind::Fn
-                | FieldKind::Struct
-                | FieldKind::Enum
-                | FieldKind::Trait
-                | FieldKind::Impl
-                | FieldKind::Import
-                | FieldKind::Def
-        ) {
-            continue;
-        }
-        for sym in symbols.iter() {
-            if out.len() >= max_out {
-                return out;
+    collect_matching_symbols_from_expr(
+        &compiled.expr,
+        None,
+        false,
+        compiled.legacy.case_sensitive,
+        symbols,
+        max_out,
+        &mut out,
+    );
+    out
+}
+
+fn collect_matching_symbols_from_expr<'s, 'a>(
+    expr: &QueryExpr<'_>,
+    field: Option<FieldKind>,
+    negated: bool,
+    case_sensitive: bool,
+    symbols: &'s [CodeSymbol<'a>],
+    max_out: usize,
+    out: &mut OwnVec<&'s CodeSymbol<'a>, SharedAlloc<'a>>,
+) {
+    if out.len() >= max_out {
+        return;
+    }
+    match expr {
+        QueryExpr::And(items) | QueryExpr::Or(items) => {
+            for item in items.iter() {
+                collect_matching_symbols_from_expr(item, field, negated, case_sensitive, symbols, max_out, out);
             }
-            if symbol_matches_field(sym.kind, f)
-                && match_text_bytes(
-                    sym.name.as_bytes(),
-                    lit.lower.as_str(),
-                    lit.lower.as_str(),
-                    lit.fuzzy_max_dist,
-                    false,
-                )
-            {
-                if !out.iter().any(|existing| existing.line_no == sym.line_no) {
-                    let _ = out.try_push(sym);
+        }
+        QueryExpr::Not(inner) => {
+            collect_matching_symbols_from_expr(inner, field, !negated, case_sensitive, symbols, max_out, out);
+        }
+        QueryExpr::Field { field: f, inner } => {
+            collect_matching_symbols_from_expr(inner, Some(*f), negated, case_sensitive, symbols, max_out, out);
+        }
+        QueryExpr::Term { raw, lower, fuzzy_max_dist, .. } if !negated => {
+            let Some(f) = field else { return };
+            if !matches!(
+                f,
+                FieldKind::Sym
+                    | FieldKind::Fn
+                    | FieldKind::Struct
+                    | FieldKind::Enum
+                    | FieldKind::Trait
+                    | FieldKind::Impl
+                    | FieldKind::Import
+                    | FieldKind::Def
+            ) {
+                return;
+            }
+            for sym in symbols.iter() {
+                if out.len() >= max_out {
+                    return;
+                }
+                if symbol_matches_field(sym.kind, f)
+                    && match_text_bytes(
+                        sym.name.as_bytes(),
+                        raw.as_str(),
+                        lower.as_str(),
+                        *fuzzy_max_dist,
+                        case_sensitive,
+                    )
+                {
+                    if !out.iter().any(|existing| existing.line_no == sym.line_no) {
+                        let _ = out.try_push(sym);
+                    }
                 }
             }
         }
+        _ => {}
     }
-    out
 }
 
 /// Extracts the exact 1-based line `line_no` from UTF-8/byte source `bytes`, trimmed to `<= 160` bytes.
@@ -1514,7 +1556,15 @@ fn match_text_bytes(
         if case_sensitive {
             return blaze_memchr::memmem::find(haystack, raw.as_bytes()).is_some();
         }
-        return contains_ignore_ascii_case(haystack, lower.as_bytes());
+        if contains_ignore_ascii_case(haystack, lower.as_bytes()) {
+            return true;
+        }
+        if is_compound_identifier(raw.as_bytes())
+            && find_token_sequence_span(haystack, raw.as_bytes()).is_some()
+        {
+            return true;
+        }
+        return false;
     }
     // Fuzzy match: first check exact substring fast path, then bounded token Levenshtein!
     if contains_ignore_ascii_case(haystack, lower.as_bytes()) {
@@ -1580,14 +1630,31 @@ fn phrase_words_within_slop(
     words: &[OwnString<SharedAlloc<'_>>],
     max_slop: usize,
 ) -> bool {
-    if words.is_empty() {
+    let mut flat: [&[u8]; 16] = [&[]; 16];
+    let mut k = 0usize;
+    for w in words.iter() {
+        let wb = w.as_bytes();
+        let mut pushed_any = false;
+        for sp in TokenIter::new(wb) {
+            if k >= flat.len() {
+                break;
+            }
+            flat[k] = sp.slice(wb);
+            k += 1;
+            pushed_any = true;
+        }
+        if !pushed_any && !wb.is_empty() && k < flat.len() {
+            flat[k] = wb;
+            k += 1;
+        }
+    }
+    if k == 0 {
         return true;
     }
-    if words.len() == 1 {
-        return contains_ignore_ascii_case(haystack, words[0].as_bytes());
+    if k == 1 {
+        return contains_ignore_ascii_case(haystack, flat[0]);
     }
-    // Track the latest token index where prefix `0..=k` was matched cleanly (up to 16 phrase words).
-    let k = words.len().min(16);
+    // Track the latest token index where prefix `0..=k` was matched cleanly (up to 16 phrase tokens).
     let mut best_pos = [usize::MAX; 16];
     let mut tok_idx = 0usize;
 
@@ -1600,7 +1667,7 @@ fn phrase_words_within_slop(
         let mut wi = k;
         while wi > 0 {
             wi -= 1;
-            let wanted = words[wi].as_bytes();
+            let wanted = flat[wi];
             let matched = eq_ignore_ascii_case(tok, wanted)
                 || (wanted.len() >= 3 && contains_ignore_ascii_case(tok, wanted));
             if matched {

@@ -17,7 +17,10 @@ use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 
 use crate::query::{MAX_TERMS, Query, QueryTerm};
-use crate::tokenize::is_word_byte;
+use crate::tokenize::{
+    find_token_sequence_span, find_token_sequence_span_from, is_token_end_boundary,
+    is_token_start_boundary,
+};
 
 /// Maximum bytes inspected for NUL-byte binary detection.
 const BINARY_SNIFF_LEN: usize = 512;
@@ -571,6 +574,73 @@ fn scan_cross_script_utf8(
 
         base_off = next_off;
     }
+
+    // Cross-style compound identifier pass (e.g. `ThisIsCool` <-> `this_is_cool` <-> `THIS_IS_COOL`
+    // in UTF-8 files that also contain non-ASCII chars like emojis or em-dashes).
+    for (ti, term) in query.terms.iter().take(term_count).enumerate() {
+        if term.is_non_ascii || !term.is_compound_ident || stack_hits[ti].total() > 0 {
+            continue;
+        }
+        let mut hits = TermContentHits {
+            exact_word: 0,
+            prefix_word: 0,
+            substring: 0,
+            first_offset: u32::MAX,
+        };
+        scan_compound_term_simd(bytes, term, &mut hits, candidates, cand_len);
+        if hits.total() > 0 {
+            *any_hit = true;
+            if (term.clause_id as usize) < 64 {
+                *matched_clause_mask |= 1u64 << term.clause_id;
+            }
+            stack_hits[ti] = hits;
+        }
+    }
+}
+
+/// Scans `bytes` for all identifier-style occurrences of a compound identifier `term`
+/// (`ThisIsCool`, `this_is_cool`, `THIS_IS_COOL`, `this-is-cool`, `this is cool`).
+fn scan_compound_term_simd(
+    bytes: &[u8],
+    term: &QueryTerm<'_>,
+    out: &mut TermContentHits,
+    candidates: &mut [CandidatePos; 32],
+    cand_len: &mut usize,
+) {
+    let raw = term.bytes_raw();
+    let mut pos = 0usize;
+    let mut recorded_for_term = 0usize;
+    while let Some(span) = find_token_sequence_span_from(bytes, pos, raw) {
+        if out.first_offset == u32::MAX {
+            out.first_offset = span.start.min(u32::MAX as usize) as u32;
+        }
+        // Prefer exact literal spelling (`ThisIsCool` -> `ThisIsCool`, `this_is_cool` -> `this_is_cool`)
+        // over case-folded same-separator spelling (`THIS_IS_COOL`) over cross-style matches (`this-is-cool`),
+        // while keeping ALL identifier styles as full exact-word hits!
+        let matched_slice = &bytes[span.start..span.end];
+        let bonus = if matched_slice == raw {
+            3
+        } else if matched_slice.eq_ignore_ascii_case(raw) {
+            2
+        } else {
+            1
+        };
+        out.exact_word = out.exact_word.saturating_add(bonus);
+        if *cand_len < candidates.len() && recorded_for_term < 5 {
+            candidates[*cand_len] = CandidatePos {
+                offset: span.start,
+                clause_id: term.clause_id,
+                is_exact: true,
+                is_phrase: false,
+            };
+            *cand_len += 1;
+            recorded_for_term += 1;
+        }
+        if out.total() >= MAX_HITS_PER_TERM {
+            break;
+        }
+        pos = span.end.max(pos + 1);
+    }
 }
 
 /// Scans `bytes` for one `QueryTerm` using NEON/SSE2 `memchr` / `memchr2` on its rarest byte!
@@ -583,6 +653,13 @@ fn scan_term_simd(
     candidates: &mut [CandidatePos; 32],
     cand_len: &mut usize,
 ) {
+    if !case_sensitive && term.is_compound_ident {
+        scan_compound_term_simd(bytes, term, out, candidates, cand_len);
+        if out.total() > 0 {
+            return;
+        }
+    }
+
     let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
     let nlen = needle.len();
     if nlen == 0 || bytes.len() < nlen {
@@ -613,8 +690,8 @@ fn scan_term_simd(
 
         if matches_at(bytes, start, needle, case_sensitive) {
             let end = start + nlen;
-            let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-            let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+            let left_ok = is_token_start_boundary(bytes, start);
+            let right_ok = is_token_end_boundary(bytes, end);
 
             if out.first_offset == u32::MAX {
                 out.first_offset = start.min(u32::MAX as usize) as u32;
@@ -653,6 +730,9 @@ fn scan_term_simd(
 /// Fast boolean SIMD check: does `term` occur anywhere in `bytes`?
 #[inline]
 pub fn has_term_simd(bytes: &[u8], term: &QueryTerm<'_>, case_sensitive: bool) -> bool {
+    if !case_sensitive && term.is_compound_ident && find_token_sequence_span(bytes, term.bytes_raw()).is_some() {
+        return true;
+    }
     let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
     let nlen = needle.len();
     if nlen == 0 || bytes.len() < nlen {
@@ -685,8 +765,20 @@ pub fn has_term_simd(bytes: &[u8], term: &QueryTerm<'_>, case_sensitive: bool) -
     false
 }
 
-/// Fast SIMD search for a quoted phrase.
+/// Fast SIMD search for a quoted phrase (literal match first, then identifier-style token
+/// sequence when `!case_sensitive`, so `"this is cool"` matches `ThisIsCool`, `this_is_cool`,
+/// `THIS_IS_COOL`, `this-is-cool`, and `this is cool`).
 fn find_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> Option<usize> {
+    if let Some(off) = find_literal_phrase_simd(bytes, phrase_lower, case_sensitive) {
+        return Some(off);
+    }
+    if !case_sensitive {
+        return find_token_sequence_span(bytes, phrase_lower).map(|sp| sp.start);
+    }
+    None
+}
+
+fn find_literal_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> Option<usize> {
     let nlen = phrase_lower.len();
     if nlen == 0 || bytes.len() < nlen {
         return None;
