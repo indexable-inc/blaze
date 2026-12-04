@@ -29,6 +29,76 @@ pub enum Pass {
     /// C: a composite of `size` (1 to 16) bytes in `size.div_ceil(8)` `i64` registers, the
     /// last read at a width inside the size.
     Words { size: u32 },
+    /// C (AAPCS64 5.9.5.1 / 6.8 C.2 / 6.9): a homogeneous floating-point aggregate of
+    /// `count` (1 to 4) contiguous, naturally aligned floats of scalar type `ty` (`f16`, `f32`,
+    /// `f64`, or `f128`), passed in `v[NSRN..NSRN+count]` and returned in `v0..v[count-1]`.
+    Hfa { ty: Ty, count: u8 },
+}
+
+impl Pass {
+    /// Maps an AAPCS64 HFA float member byte size (`2`, `4`, `8`, `16`) to its LIR scalar type.
+    #[inline]
+    pub const fn hfa_ty(size: u8) -> Option<Ty> {
+        match size {
+            2 => Some(Ty::F16),
+            4 => Some(Ty::F32),
+            8 => Some(Ty::F64),
+            16 => Some(Ty::F128),
+            _ => None,
+        }
+    }
+
+    /// Byte size of one element of a [`Pass::Hfa`] of scalar float type `ty`.
+    #[inline]
+    pub const fn hfa_elem_bytes(ty: Ty) -> u32 {
+        match ty {
+            Ty::F16 => 2,
+            Ty::F32 => 4,
+            Ty::F64 => 8,
+            Ty::F128 => 16,
+            _ => 8,
+        }
+    }
+
+    /// Log2 byte alignment of one element of a [`Pass::Hfa`] of scalar float type `ty`.
+    #[inline]
+    pub const fn hfa_elem_align(ty: Ty) -> u8 {
+        match ty {
+            Ty::F16 => 1,
+            Ty::F32 => 2,
+            Ty::F64 => 3,
+            Ty::F128 => 4,
+            _ => 3,
+        }
+    }
+}
+
+/// Verifies that every [`Pass::Hfa`] argument in `inputs` has an exact scalar-expanded AAPCS64
+/// placement: either it fits whole in `v[NSRN..NSRN+count]` (`NSRN + count <= 8`, AAPCS64 C.2),
+/// or `v0..v7` are already full (`NSRN == 8`) and its elements are at least 8 bytes wide (`f64`
+/// or `f128`, whose stack packing matches scalar float stacking on both Apple arm64 and Linux
+/// AAPCS64). Refuses by name an HFA argument that straddles `v7` (AAPCS64 C.3) or stacks
+/// sub-8-byte floats past `v7`, rather than silently emitting wrong registers or stack offsets.
+pub fn check_c_hfa_args(inputs: &[Pass]) -> Result<(), &'static str> {
+    let mut nsrn = 0u8;
+    for &p in inputs {
+        match p {
+            Pass::Scalar { ty, .. } if matches!(ty, Ty::F16 | Ty::F32 | Ty::F64 | Ty::F128) => {
+                nsrn = nsrn.saturating_add(1).min(8);
+            }
+            Pass::Hfa { ty, count } => {
+                if nsrn.saturating_add(count) <= 8 {
+                    nsrn += count;
+                } else if nsrn == 8 && Pass::hfa_elem_bytes(ty) >= 8 {
+                    // `v0..v7` already full and element size >= 8: scalar stacking matches HFA.
+                } else {
+                    return Err("a homogeneous float aggregate argument straddling `v7` or packed on the stack past `v7` (AAPCS64 C.3)");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Pushes the lowered signature of passes `inputs` (with optional [`blaze_lir::func::ParamFactsRec`]
@@ -55,6 +125,11 @@ fn fill_sig(
         Pass::Words { size } => {
             for _ in 0..size.div_ceil(8) {
                 push_ret(Param::of(Ty::I64));
+            }
+        }
+        Pass::Hfa { ty, count } => {
+            for _ in 0..count {
+                push_ret(Param::of(ty));
             }
         }
     }
@@ -90,6 +165,11 @@ fn fill_sig(
                     push_param(Param::of(Ty::I64));
                 }
             }
+            Pass::Hfa { ty, count } => {
+                for _ in 0..count {
+                    push_param(Param::of(ty));
+                }
+            }
         }
     }
 }
@@ -98,7 +178,7 @@ fn fill_sig(
 /// pointer, C's `sret`), then each input's registers; both lists in `alloc`.
 pub fn sig_of_in<A: Allocator + Copy>(inputs: &[Pass], ret: Pass, alloc: A) -> (Vec<Param, A>, Vec<Param, A>) {
     let mut params = Vec::with_capacity_in(inputs.len() + 1, alloc);
-    let mut rets = Vec::with_capacity_in(2, alloc);
+    let mut rets = Vec::with_capacity_in(4, alloc);
     fill_sig(inputs, &[], ret, |p| params.push(p), |r| rets.push(r));
     (params, rets)
 }
@@ -113,7 +193,7 @@ pub fn sig_of_with_ptr_facts_in<A: Allocator + Copy>(
     alloc: A,
 ) -> (blaze_own::Vec<Param, A>, blaze_own::Vec<Param, A>) {
     let mut params = blaze_own::Vec::with_capacity_in(inputs.len() * 2 + 1, alloc);
-    let mut rets = blaze_own::Vec::with_capacity_in(2, alloc);
+    let mut rets = blaze_own::Vec::with_capacity_in(4, alloc);
     fill_sig(inputs, ptr_facts, ret, |p| params.push(p), |r| rets.push(r));
     (params, rets)
 }
@@ -176,5 +256,29 @@ mod tests {
         let (empty_params, empty_rets) = sig_of_with_ptr_facts_in(&inputs, &[], Pass::Ignore, alloc);
         assert_eq!(plain_params.as_slice(), empty_params.as_slice());
         assert_eq!(plain_rets.as_slice(), empty_rets.as_slice());
+    }
+
+    #[test]
+    fn hfa_sig_expands_lanes_and_guards_v7_straddle() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let rect = Pass::Hfa { ty: Ty::F64, count: 4 };
+        let v3 = Pass::Hfa { ty: Ty::F32, count: 3 };
+        let d = Pass::Scalar { ty: Ty::F64, ext: Ext::None, agg: false };
+        let ptr = Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false };
+
+        let (params, rets) = sig_of_in(&[ptr, ptr, rect], rect, alloc);
+        assert_eq!(
+            params.as_slice(),
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64)],
+        );
+        assert_eq!(rets.as_slice(), &[Param::of(Ty::F64); 4]);
+
+        // Two CGRects fit in v0..v7; a third CGRect starts at NSRN == 8 with 8-byte lanes (exact).
+        assert!(super::check_c_hfa_args(&[rect, rect]).is_ok());
+        assert!(super::check_c_hfa_args(&[rect, rect, rect]).is_ok());
+        // 6 f64s + CGRect straddles v7 (NSRN=6, 6+4>8): refused by name (AAPCS64 C.3).
+        assert!(super::check_c_hfa_args(&[d, d, d, d, d, d, rect]).is_err());
+        // 8 f64s + 3-f32 HFA stacked: refused by name (Linux stacks f32 HFA contiguously, not 8B/lane).
+        assert!(super::check_c_hfa_args(&[d, d, d, d, d, d, d, d, v3]).is_err());
     }
 }

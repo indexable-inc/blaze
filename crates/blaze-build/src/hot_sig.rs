@@ -160,6 +160,7 @@ pub enum ParamAbiClass {
     Ref,
     Memory { size: u32, align: u8 },
     Words { size: u32 },
+    Hfa { ty: LirTy, count: u8 },
 }
 
 impl From<Pass> for ParamAbiClass {
@@ -172,6 +173,7 @@ impl From<Pass> for ParamAbiClass {
             Pass::Ref => ParamAbiClass::Ref,
             Pass::Memory { size, align } => ParamAbiClass::Memory { size, align },
             Pass::Words { size } => ParamAbiClass::Words { size },
+            Pass::Hfa { ty, count } => ParamAbiClass::Hfa { ty, count },
         }
     }
 }
@@ -362,6 +364,7 @@ const PASS_WIDE: u8 = 0x02;
 const PASS_REF: u8 = 0x03;
 const PASS_MEMORY: u8 = 0x04;
 const PASS_WORDS: u8 = 0x05;
+const PASS_HFA: u8 = 0x06;
 
 const ABI_TY_SCHEMA: u8 = 0x01;
 const ABI_TY_REF: u8 = 0x02;
@@ -510,6 +513,11 @@ fn hash_pass(h: &mut Hasher, pass: ParamAbiClass) {
         ParamAbiClass::Words { size } => {
             h.update(&[PASS_WORDS]);
             h.update(&size.to_le_bytes());
+        }
+        ParamAbiClass::Hfa { ty, count } => {
+            h.update(&[PASS_HFA]);
+            h.update(&ty.0.to_le_bytes());
+            h.update(&[count]);
         }
     }
 }

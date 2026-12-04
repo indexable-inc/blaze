@@ -63,6 +63,8 @@ enum ResultTo {
     Memory { dest: Place, lay: LayoutId, temp: Option<Value> },
     /// C composite result of 1..=16 bytes returned in 1 or 2 `i64` registers.
     Words { dest: Place, lay: LayoutId, size: u32 },
+    /// C AAPCS64 HFA result of 1..=4 homogeneous floats returned in `v0..v[count-1]`.
+    Hfa { dest: Place, lay: LayoutId, ty: Ty, count: u8 },
 }
 
 impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
@@ -209,6 +211,11 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     pending.push(self.b.uninit(Ty::I64));
                 }
             }
+            Pass::Hfa { ty, count } => {
+                for _ in 0..count {
+                    pending.push(self.b.uninit(ty));
+                }
+            }
         }
         self.b.suspend(point, resume_bridge, cancel_bridge, &pending);
 
@@ -288,6 +295,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 } else {
                     self.b.ret(&[w0]);
                 }
+            }
+            Pass::Hfa { ty, count } => {
+                let place = self.v.local_place(blaze_body::Local(0));
+                let (x, _) = self.operand(Operand::Move(place))?;
+                let lay = *self.lays.first().ok_or(self.malformed("a body without its return local"))?;
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                let mut vals: Vec<Value, A> = Vec::with_capacity_in(usize::from(count), self.alloc);
+                for k in 0..i32::from(count) {
+                    vals.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+                self.b.ret(&vals);
             }
         }
         Ok(())
@@ -430,6 +450,14 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 if size > 8 {
                     let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
                     out.push(w1);
+                }
+            }
+            Pass::Hfa { ty, count } => {
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    out.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
                 }
             }
         }
@@ -823,6 +851,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         ResultTo::Memory { dest, lay, temp }
                     }
                     Pass::Words { size } => ResultTo::Words { dest, lay, size },
+                    Pass::Hfa { ty, count } => ResultTo::Hfa { dest, lay, ty, count },
                 };
                 (rpass, result)
             }
@@ -897,6 +926,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 .ok_or(self.malformed("a C-variadic call with fewer arguments than declared parameters"))?,
             None => &passes,
         };
+        abi::check_c_hfa_args(named).map_err(|why| BuildError::CAbi { stmt: self.stmt, why })?;
         let (params, rets) = abi::sig_of_in(named, rpass, self.alloc);
         let sig = self.b.sig(Conv::C, variadic, &params, &rets);
         let landing = self.landing(unwind, may_unwind);
@@ -1062,6 +1092,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
 
         // A diverging caller tail-calls a diverging callee: nothing is returned either way.
         let rpass = if diverges { Pass::Ignore } else { self.pass_of_abi(ret_ty, call_abi)? };
+        abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { stmt: self.stmt, why })?;
         let (params, rets) = abi::sig_of_in(&passes, rpass, self.alloc);
 
         // The ABI reasons a callee cannot reuse this frame, in blaze-build walk/tail_call.rs
@@ -1211,6 +1242,31 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 if is_temp {
                     let x = self.load_at(ptr, 0, lay)?;
                     self.write(dest, x, lay)?;
+                }
+            }
+            ResultTo::Hfa { dest, lay, ty, count } => {
+                let (ptr, temp_slot) = match self.dest_memory(dest)? {
+                    Some(ptr) => (ptr, None),
+                    None => {
+                        let slot = self.new_slot(lay, SlotKind::Temp)?;
+                        (self.b.slot_addr(slot), Some(slot))
+                    }
+                };
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                if count == 1 {
+                    self.b.store(Flags::NONE, r, ptr, 0, MemAttrs::aligned(elem_align));
+                } else {
+                    for k in 0..u32::from(count) {
+                        let lane = self.b.project(r, k);
+                        let off = i32::try_from(k).unwrap_or(0) * elem_bytes;
+                        self.b.store(Flags::NONE, lane, ptr, off, MemAttrs::aligned(elem_align));
+                    }
+                }
+                if let Some(slot) = temp_slot {
+                    let x = self.load_at(ptr, 0, lay)?;
+                    self.write(dest, x, lay)?;
+                    self.b.slot_dead(slot);
                 }
             }
         }

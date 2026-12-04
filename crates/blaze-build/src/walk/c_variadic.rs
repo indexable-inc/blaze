@@ -78,6 +78,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Some(_) => return Err(malformed("a C-variadic call with fewer arguments than declared parameters (the checker's E0061)")),
             None => passes,
         };
+        crate::abi::check_c_hfa_args(named).map_err(|why| BuildError::CAbi { item: None, why })?;
         let (params, rets) = self.sig_of(named, rpass);
         let mut values = Vec::with_capacity_in(params.len(), self.alloc);
         // The result's slot, the callee's to write.

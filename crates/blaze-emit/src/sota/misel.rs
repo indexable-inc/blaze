@@ -15719,6 +15719,136 @@ mod tests {
     }
 
     #[test]
+    fn misel_hfa_4_f64_and_4_f32_call_indirect_executes() {
+        let alloc = test_alloc();
+        let ret4_f64 = [Param::of(Ty::F64); 4];
+        let ret4_f32 = [Param::of(Ty::F32); 4];
+
+        // 1. Callee taking 4 `f64`s (`d0..d3`) and returning transformed 4-`f64` HFA (`d0..d3`).
+        let mut cb = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let callee_sig = cb.sig(Conv::C, Variadic::No, &ret4_f64, &ret4_f64);
+        cb.set_signature(callee_sig);
+        let ce = cb.create_block(BlockKind::Normal);
+        cb.begin(ce);
+        let p0 = cb.param(Ty::F64);
+        let p1 = cb.param(Ty::F64);
+        let p2 = cb.param(Ty::F64);
+        let p3 = cb.param(Ty::F64);
+        let c1 = cb.fconst(Ty::F64, u128::from(10.0f64.to_bits()));
+        let c2 = cb.fconst(Ty::F64, u128::from(20.0f64.to_bits()));
+        let c3 = cb.fconst(Ty::F64, u128::from(2.0f64.to_bits()));
+        let c4 = cb.fconst(Ty::F64, u128::from(3.0f64.to_bits()));
+        let r0 = cb.binary(Op::Fadd, Flags::NONE, p0, c1);
+        let r1 = cb.binary(Op::Fadd, Flags::NONE, p1, c2);
+        let r2 = cb.binary(Op::Fmul, Flags::NONE, p2, c3);
+        let r3 = cb.binary(Op::Fmul, Flags::NONE, p3, c4);
+        cb.ret(&[r0, r1, r2, r3]);
+        let callee_func = cb.finish_checked().expect("misel 4-f64 HFA callee LIR builds");
+        let callee_verified = verify(callee_func.view()).expect("misel 4-f64 HFA callee verifies");
+        let (callee_emitted, _, _) =
+            emit_mfunc_ssa_a64(callee_verified, &NoNames, default_opts(), alloc)
+                .expect("misel must emit 4-f64 HFA callee cleanly");
+
+        // 2. Caller calling callee via `Op::CallIndirect`, projecting all 4 `f64`s, storing to `out`.
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let caller_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        let call_sig = b.sig(Conv::C, Variadic::No, &ret4_f64, &ret4_f64);
+        b.set_signature(caller_sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let fp = b.param(Ty::PTR);
+        let src_ptr = b.param(Ty::PTR);
+        let dst_ptr = b.param(Ty::PTR);
+        let a0 = b.load(Ty::F64, Flags::NONE, src_ptr, 0, MemAttrs::aligned(3));
+        let a1 = b.load(Ty::F64, Flags::NONE, src_ptr, 8, MemAttrs::aligned(3));
+        let a2 = b.load(Ty::F64, Flags::NONE, src_ptr, 16, MemAttrs::aligned(3));
+        let a3 = b.load(Ty::F64, Flags::NONE, src_ptr, 24, MemAttrs::aligned(3));
+        let rect = b.call_indirect(Flags::NONE, fp, call_sig, &[a0, a1, a2, a3]);
+        for k in 0..4u32 {
+            let lane = b.project(rect, k);
+            b.store(Flags::NONE, lane, dst_ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+        }
+        b.ret(&[]);
+        let caller_func = b.finish_checked().expect("misel 4-f64 HFA caller LIR builds");
+        let caller_verified = verify(caller_func.view()).expect("misel 4-f64 HFA caller verifies");
+        let (caller_emitted, _, _) =
+            emit_mfunc_ssa_a64(caller_verified, &NoNames, default_opts(), alloc)
+                .expect("misel must emit 4-f64 HFA call_indirect caller cleanly");
+
+        // 3. 4-`f32` HFA callee + indirect caller.
+        let mut cb32 = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let c32_sig = cb32.sig(Conv::C, Variadic::No, &ret4_f32, &ret4_f32);
+        cb32.set_signature(c32_sig);
+        let ce32 = cb32.create_block(BlockKind::Normal);
+        cb32.begin(ce32);
+        let q0 = cb32.param(Ty::F32);
+        let q1 = cb32.param(Ty::F32);
+        let q2 = cb32.param(Ty::F32);
+        let q3 = cb32.param(Ty::F32);
+        let scale = cb32.fconst(Ty::F32, u128::from(2.5f32.to_bits()));
+        let o0 = cb32.binary(Op::Fmul, Flags::NONE, q0, scale);
+        let o1 = cb32.binary(Op::Fmul, Flags::NONE, q1, scale);
+        let o2 = cb32.binary(Op::Fmul, Flags::NONE, q2, scale);
+        let o3 = cb32.binary(Op::Fmul, Flags::NONE, q3, scale);
+        cb32.ret(&[o0, o1, o2, o3]);
+        let c32_func = cb32.finish_checked().expect("misel 4-f32 HFA callee LIR builds");
+        let c32_verified = verify(c32_func.view()).expect("misel 4-f32 HFA callee verifies");
+        let (c32_emitted, _, _) =
+            emit_mfunc_ssa_a64(c32_verified, &NoNames, default_opts(), alloc)
+                .expect("misel must emit 4-f32 HFA callee cleanly");
+
+        let mut b32 = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let caller32_sig = b32.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        let call32_sig = b32.sig(Conv::C, Variadic::No, &ret4_f32, &ret4_f32);
+        b32.set_signature(caller32_sig);
+        let e32 = b32.create_block(BlockKind::Normal);
+        b32.begin(e32);
+        let fp32 = b32.param(Ty::PTR);
+        let src32 = b32.param(Ty::PTR);
+        let dst32 = b32.param(Ty::PTR);
+        let x0 = b32.load(Ty::F32, Flags::NONE, src32, 0, MemAttrs::aligned(2));
+        let x1 = b32.load(Ty::F32, Flags::NONE, src32, 4, MemAttrs::aligned(2));
+        let x2 = b32.load(Ty::F32, Flags::NONE, src32, 8, MemAttrs::aligned(2));
+        let x3 = b32.load(Ty::F32, Flags::NONE, src32, 12, MemAttrs::aligned(2));
+        let tup32 = b32.call_indirect(Flags::NONE, fp32, call32_sig, &[x0, x1, x2, x3]);
+        for k in 0..4u32 {
+            let lane = b32.project(tup32, k);
+            b32.store(Flags::NONE, lane, dst32, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+        }
+        b32.ret(&[]);
+        let caller32_func = b32.finish_checked().expect("misel 4-f32 HFA caller LIR builds");
+        let caller32_verified = verify(caller32_func.view()).expect("misel 4-f32 HFA caller verifies");
+        let (caller32_emitted, _, _) =
+            emit_mfunc_ssa_a64(caller32_verified, &NoNames, default_opts(), alloc)
+                .expect("misel must emit 4-f32 HFA call_indirect caller cleanly");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let callee_exec = blaze_inproc::exec::Executable::new(&callee_emitted.code, 0)
+                .expect("4-f64 callee exec maps");
+            let caller_exec = blaze_inproc::exec::Executable::new(&caller_emitted.code, 0)
+                .expect("4-f64 caller exec maps");
+            // SAFETY: Valid AAPCS64 indirect caller invoking valid AAPCS64 4-f64 HFA callee.
+            let run_f64: extern "C" fn(usize, *const f64, *mut f64) = unsafe { caller_exec.as_fn() };
+            let src = [1.0f64, 2.0, 3.0, 4.0];
+            let mut dst = [0.0f64; 4];
+            run_f64(callee_exec.code_address() as usize, src.as_ptr(), dst.as_mut_ptr());
+            assert_eq!(dst, [11.0, 22.0, 6.0, 12.0], "misel 4-f64 HFA call_indirect mismatch");
+
+            let c32_exec = blaze_inproc::exec::Executable::new(&c32_emitted.code, 0)
+                .expect("4-f32 callee exec maps");
+            let caller32_exec = blaze_inproc::exec::Executable::new(&caller32_emitted.code, 0)
+                .expect("4-f32 caller exec maps");
+            // SAFETY: Valid AAPCS64 indirect caller invoking valid AAPCS64 4-f32 HFA callee.
+            let run_f32: extern "C" fn(usize, *const f32, *mut f32) = unsafe { caller32_exec.as_fn() };
+            let src32 = [1.0f32, 2.0, 3.0, 4.0];
+            let mut dst32 = [0.0f32; 4];
+            run_f32(c32_exec.code_address() as usize, src32.as_ptr(), dst32.as_mut_ptr());
+            assert_eq!(dst32, [2.5, 5.0, 7.5, 10.0], "misel 4-f32 HFA call_indirect mismatch");
+        }
+    }
+
+    #[test]
     fn misel_invoke_cleanup_resume_emits_valid_unwind_table() {
         let alloc = test_alloc();
         struct UnwindNames;

@@ -585,6 +585,343 @@ bb1:
     assert_eq!(returned(out24), [Val::Int(42)]);
 }
 
+/// Issue #1259: `extern "C"` functions, direct calls, `extern "C"` fn pointers (`call_indirect`),
+/// and `FnOnce` shims lower AAPCS64 HFAs (`1..=4` `f32`/`f64`, including nested `CGRect { origin:
+/// CGPoint, size: CGSize }` and `Held::Two` 2-`f64` `CGPoint`) into `v0..v3` float registers,
+/// and refuse HFA arguments straddling `v7` by name.
+#[test]
+fn c_abi_hfa_fn_ptr_and_direct_calls_execute() {
+    use blaze_typeck::{AdtKind, CtorKind, Field, FloatTy, FnPtrHeader, List, Name, Variant};
+
+    const CG_POINT: ItemKey = ItemKey(501);
+    const CG_SIZE: ItemKey = ItemKey(502);
+    const CG_RECT: ItemKey = ItemKey(503);
+
+    let mut adt_tys = PortableTys::new_in(heap());
+    let a_f64 = adt_tys.intern(PNode::Float(FloatTy::F64)).unwrap();
+    let a_empty = adt_tys.intern_list(&[]).unwrap();
+    let a_point = adt_tys.intern(PNode::Adt(CG_POINT, a_empty)).unwrap();
+    let a_size = adt_tys.intern(PNode::Adt(CG_SIZE, a_empty)).unwrap();
+
+    struct HfaWorld {
+        adt_tys: PortableTys<'static>,
+        point_fields: [Field; 2],
+        size_fields: [Field; 2],
+        rect_fields: [Field; 2],
+        point_var: [Variant; 1],
+        size_var: [Variant; 1],
+        rect_var: [Variant; 1],
+        abi: Abi,
+        callee_abi: Abi,
+    }
+    impl HfaWorld {
+        fn new(adt_tys: PortableTys<'static>, a_f64: PTy, a_point: PTy, a_size: PTy) -> Self {
+            Self {
+                adt_tys,
+                point_fields: [
+                    Field { name: Name(0), ty: a_f64 },
+                    Field { name: Name(1), ty: a_f64 },
+                ],
+                size_fields: [
+                    Field { name: Name(2), ty: a_f64 },
+                    Field { name: Name(3), ty: a_f64 },
+                ],
+                rect_fields: [
+                    Field { name: Name(4), ty: a_point },
+                    Field { name: Name(5), ty: a_size },
+                ],
+                point_var: [Variant { key: CG_POINT, name: Name(0), fields: List { start: 0, len: 2 }, ctor: CtorKind::Braces }],
+                size_var: [Variant { key: CG_SIZE, name: Name(0), fields: List { start: 0, len: 2 }, ctor: CtorKind::Braces }],
+                rect_var: [Variant { key: CG_RECT, name: Name(0), fields: List { start: 0, len: 2 }, ctor: CtorKind::Braces }],
+                abi: Abi::C,
+                callee_abi: Abi::C,
+            }
+        }
+        fn get_adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            match key {
+                CG_POINT => Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.point_var,
+                    fields: &self.point_fields,
+                    types: self.adt_tys.view(),
+                }),
+                CG_SIZE => Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.size_var,
+                    fields: &self.size_fields,
+                    types: self.adt_tys.view(),
+                }),
+                CG_RECT => Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.rect_var,
+                    fields: &self.rect_fields,
+                    types: self.adt_tys.view(),
+                }),
+                _ => None,
+            }
+        }
+    }
+    impl LayoutFacts for HfaWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.get_adt(key)
+        }
+        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+            match key {
+                CG_POINT | CG_SIZE | CG_RECT => Ok(ReprAttrs { c: true, ..ReprAttrs::RUST }),
+                _ => Ok(ReprAttrs::RUST),
+            }
+        }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange::default())
+        }
+    }
+    impl Adts for HfaWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.get_adt(key)
+        }
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+        fn panic(&self) -> Panic {
+            Panic::Abort
+        }
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+        fn ub_checks(&self) -> blaze_build::UbChecks {
+            blaze_build::UbChecks::Off
+        }
+        fn abi(&self, item: ItemKey) -> Option<Abi> {
+            Some(if item == CALLEE { self.callee_abi } else { self.abi })
+        }
+    }
+
+    let c_header = FnPtrHeader { abi: blaze_typeck::Abi::C, ..FnPtrHeader::RUST };
+    let mut t = PortableTys::new_in(heap());
+    let f64_ = t.intern(PNode::Float(FloatTy::F64)).unwrap(); // t0: f64
+    let f32_ = t.intern(PNode::Float(FloatTy::F32)).unwrap(); // t1: f32
+    let empty = t.intern_list(&[]).unwrap();
+    let pt_ty = t.intern(PNode::Adt(CG_POINT, empty)).unwrap(); // t2: CGPoint (2 f64, Held::Two)
+    let sz_ty = t.intern(PNode::Adt(CG_SIZE, empty)).unwrap(); // t3: CGSize (2 f64, Held::Two)
+    let rect_ty = t.intern(PNode::Adt(CG_RECT, empty)).unwrap(); // t4: CGRect (4 f64 nested HFA)
+    let fp_rect_list = t.intern_list(&[f64_, rect_ty]).unwrap();
+    let _fp_rect = t.intern(PNode::FnPtr(fp_rect_list, c_header)).unwrap(); // t5: extern "C" fn(f64) -> CGRect
+    let l_v3 = t.intern_list(&[f32_, f32_, f32_]).unwrap();
+    let _v3_ty = t.intern(PNode::Tuple(l_v3)).unwrap(); // t6: (f32, f32, f32) (3-f32 HFA)
+    let fp_pt_list = t.intern_list(&[pt_ty, pt_ty]).unwrap();
+    let _fp_pt = t.intern(PNode::FnPtr(fp_pt_list, c_header)).unwrap(); // t7: extern "C" fn(CGPoint) -> CGPoint
+    let usize_ty = t.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).unwrap();
+    let arr1_n = t.intern(PNode::ConstValue { ty: usize_ty, bits: 1 }).unwrap();
+    let _arr1 = t.intern(PNode::Array(f64_, arr1_n)).unwrap(); // t10: [f64; 1] (1-f64 HFA)
+
+    let w = HfaWorld::new(adt_tys, a_f64, a_point, a_size);
+    let build_one = |text: &str, item: ItemKey| {
+        let body = blaze_body::text::parse(text, heap()).unwrap();
+        let verified = blaze_body::verify(&body).unwrap();
+        let mut ground = PortableTys::new_in(heap());
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+        build(verified, t.view(), item, &mut subst, &w, heap())
+    };
+
+    // 1. Direct & indirect `extern "C" fn(f64) -> CGRect` (Issue #1259 exact shape).
+    let make_rect_body = "\
+local _0: t4 return
+local _1: t0 arg 0
+local _2: t2 temp e0 value
+local _3: t3 temp e1 value
+local _4: t0 temp e2 value
+local _5: t0 temp e3 value
+local _6: t0 temp e4 value
+const c0 = scalar 0x3ff0000000000000: t0
+const c1 = scalar 0x4000000000000000: t0
+const c2 = scalar 0x4008000000000000: t0
+bb0:
+  _4 = add(copy _1, const c0)
+  _5 = add(copy _1, const c1)
+  _6 = add(copy _1, const c2)
+  _2 = adt t2 #0(copy _1, copy _4)
+  _3 = adt t3 #0(copy _5, copy _6)
+  _0 = adt t4 #0(move _2, move _3)
+  return
+";
+    let callee = build_one(make_rect_body, CALLEE).expect("extern C fn returning CGRect builds");
+    let callee_lir = printed(&callee);
+    assert!(
+        callee_lir.contains("-> (f64, f64, f64, f64)"),
+        "CGRect return must lower to 4 f64 HFA returns:\n{callee_lir}"
+    );
+
+    // Caller calling `make_rect` through an `extern "C" fn(f64) -> CGRect` fn pointer (`call_indirect`)!
+    let caller_indirect_body = "\
+local _0: t0 return
+local _1: t5 arg 0
+local _2: t0 arg 1
+local _3: t4 temp e0 value
+local _4: t0 temp e1 value
+local _5: t0 temp e2 value
+bb0:
+  call value copy _1(copy _2) -> _3 then bb1 unwind continue
+bb1:
+  _4 = add(copy _3.0:t2.0:t0, copy _3.0:t2.1:t0)
+  _5 = add(copy _3.1:t3.0:t0, copy _3.1:t3.1:t0)
+  _0 = add(copy _4, copy _5)
+  return
+";
+    let caller_ind = build_one(caller_indirect_body, ITEM).expect("call through extern C fn ptr returning CGRect builds");
+    let caller_ind_lir = printed(&caller_ind);
+    assert!(caller_ind_lir.contains("call_indirect"), "{caller_ind_lir}");
+    assert!(caller_ind_lir.contains("-> (f64, f64, f64, f64)"), "{caller_ind_lir}");
+
+    // 2. Direct call of `make_rect` + execute via LIR evaluator!
+    let caller_direct_body = "\
+local _0: t0 return
+local _1: t0 arg 0
+local _2: t4 temp e0 value
+local _3: t0 temp e1 value
+local _4: t0 temp e2 value
+bb0:
+  call fn k7<0,0>(copy _1) -> _2 then bb1 unwind continue
+bb1:
+  _3 = add(copy _2.0:t2.0:t0, copy _2.0:t2.1:t0)
+  _4 = add(copy _2.1:t3.0:t0, copy _2.1:t3.1:t0)
+  _0 = add(copy _3, copy _4)
+  return
+";
+    let caller_dir = build_one(caller_direct_body, ITEM).expect("direct extern C call returning CGRect builds");
+    let bodies = One { callee: callee.func.view() };
+    let out = run_calls_in(
+        caller_dir.func.view(),
+        BodyId([0; 32]),
+        &[Val::Int(u128::from(10.0f64.to_bits()))],
+        1000,
+        &bodies,
+        heap(),
+    )
+    .unwrap();
+    // 10 + 11 + 12 + 13 = 46.0
+    assert_eq!(returned(out), [Val::Int(u128::from(46.0f64.to_bits()))]);
+
+    // 3. 2-`f64` HFA (`CGPoint`, `Held::Two`) as BOTH argument and return via `extern "C"` fn ptr.
+    let pt_callee_body = "\
+local _0: t2 return
+local _1: t2 arg 0
+local _2: t0 temp e0 value
+local _3: t0 temp e1 value
+const c0 = scalar 0x3ff0000000000000: t0
+bb0:
+  _2 = add(copy _1.0:t0, const c0)
+  _3 = add(copy _1.1:t0, const c0)
+  _0 = adt t2 #0(copy _2, copy _3)
+  return
+";
+    let pt_callee = build_one(pt_callee_body, CALLEE).expect("extern C CGPoint(CGPoint) builds");
+    let pt_lir = printed(&pt_callee);
+    assert!(pt_lir.contains("(f64, f64) -> (f64, f64)"), "CGPoint must lower to (f64, f64) -> (f64, f64):\n{pt_lir}");
+    let pt_caller_body = "\
+local _0: t0 return
+local _1: t2 arg 0
+local _2: t2 temp e0 value
+bb0:
+  call fn k7<0,0>(move _1) -> _2 then bb1 unwind continue
+bb1:
+  _0 = add(copy _2.0:t0, copy _2.1:t0)
+  return
+";
+    let pt_caller = build_one(pt_caller_body, ITEM).expect("CGPoint direct caller builds");
+    let pt_bodies = One { callee: pt_callee.func.view() };
+    let pt_out = run_calls_in(
+        pt_caller.func.view(),
+        BodyId([0; 32]),
+        &[Val::Int(u128::from(3.5f64.to_bits())), Val::Int(u128::from(4.5f64.to_bits()))],
+        1000,
+        &pt_bodies,
+        heap(),
+    )
+    .unwrap();
+    assert_eq!(returned(pt_out), [Val::Int(u128::from(10.0f64.to_bits()))]);
+
+    // 4. 3-`f32` HFA (`(f32, f32, f32)`) as argument and return, plus 1-`f64` HFA (`[f64; 1]`).
+    let v3_callee_body = "\
+local _0: t6 return
+local _1: t6 arg 0
+local _2: t1 temp e0 value
+const c0 = scalar 0x3f800000: t1
+bb0:
+  _2 = add(copy _1.0:t1, const c0)
+  _0 = tuple t6(copy _2, copy _1.1:t1, copy _1.2:t1)
+  return
+";
+    let v3_callee = build_one(v3_callee_body, CALLEE).expect("3-f32 HFA callee builds");
+    assert!(printed(&v3_callee).contains("(f32, f32, f32) -> (f32, f32, f32)"));
+    let v3_caller_body = "\
+local _0: t1 return
+local _1: t6 arg 0
+local _2: t6 temp e0 value
+local _3: t1 temp e1 value
+bb0:
+  call fn k7<0,0>(move _1) -> _2 then bb1 unwind continue
+bb1:
+  _3 = add(copy _2.0:t1, copy _2.1:t1)
+  _0 = add(copy _3, copy _2.2:t1)
+  return
+";
+    let v3_caller = build_one(v3_caller_body, ITEM).expect("3-f32 HFA caller builds");
+    let v3_bodies = One { callee: v3_callee.func.view() };
+    let v3_out = run_calls_in(
+        v3_caller.func.view(),
+        BodyId([0; 32]),
+        &[
+            Val::Int(u128::from(1.0f32.to_bits())),
+            Val::Int(u128::from(2.0f32.to_bits())),
+            Val::Int(u128::from(3.0f32.to_bits())),
+        ],
+        1000,
+        &v3_bodies,
+        heap(),
+    )
+    .unwrap();
+    assert_eq!(returned(v3_out), [Val::Int(u128::from(7.0f32.to_bits()))]);
+
+    // 5. `FnOnce` shim calling an `extern "C" fn(f64) -> CGRect` fn pointer!
+    let mut sg = PortableTys::new_in(heap());
+    let s_f64 = sg.intern(PNode::Float(FloatTy::F64)).unwrap();
+    let s_empty = sg.intern_list(&[]).unwrap();
+    let s_rect = sg.intern(PNode::Adt(CG_RECT, s_empty)).unwrap();
+    let s_fp_list = sg.intern_list(&[s_f64, s_rect]).unwrap();
+    let s_fp = sg.intern(PNode::FnPtr(s_fp_list, c_header)).unwrap();
+    let s_tup_list = sg.intern_list(&[s_f64]).unwrap();
+    let s_tup = sg.intern(PNode::Tuple(s_tup_list)).unwrap();
+    let mut s_subst = Subst { args: &[], ground: &mut sg, scratch: heap() };
+    let shim = crate::build_fn_shim(s_fp, s_tup, blaze_build::FnTrait::FnOnce, None, &mut s_subst, &w, heap())
+        .expect("FnOnce shim for extern C fn ptr returning CGRect builds");
+    let shim_lir = printed(&shim);
+    assert!(shim_lir.contains("call_indirect"), "{shim_lir}");
+    assert!(shim_lir.contains("-> (f64, f64, f64, f64)"), "{shim_lir}");
+
+    // 6. HFA argument straddling `v7` (6 f64s + CGRect -> NSRN=6, 6+4>8) is refused loudly by name.
+    let straddle_body = "\
+local _0: t0 return
+local _1: t0 arg 0
+local _2: t0 arg 1
+local _3: t0 arg 2
+local _4: t0 arg 3
+local _5: t0 arg 4
+local _6: t0 arg 5
+local _7: t4 arg 6
+bb0:
+  _0 = copy _1
+  return
+";
+    let err = build_one(straddle_body, ITEM).err().expect("HFA straddling v7 must be refused by name");
+    assert!(matches!(err, BuildError::CAbi { .. }), "expected BuildError::CAbi, got {err:?}");
+}
+
 /// `extern "rust-call"` spreads the trailing tuple argument across individual Rust ABI parameters
 /// on both caller and callee sides.
 #[test]

@@ -238,7 +238,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 let s = l.scalar.ok_or(self.malformed("a C float class of a type with no scalar"))?;
                 Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false }
             }
-            Class::Hfa { .. } => return Err(refuse("a homogeneous float aggregate (the SIMD registers are not built)")),
+            Class::Hfa { count, size } => {
+                let ty = Pass::hfa_ty(size).ok_or(self.malformed("a C HFA with an unknown float element size"))?;
+                Pass::Hfa { ty, count }
+            }
             Class::Composite { size, align } if size > 16 => {
                 let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
                 Pass::Memory { size, align }
@@ -428,6 +431,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
             }
         };
+        abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { stmt: self.stmt, why })?;
         let (params, rets) = abi::sig_of_in(&passes, self.ret, self.alloc);
         let variadic = if c_variadic { Variadic::Yes } else { Variadic::No };
         let sig = self.b.sig(Conv::C, variadic, &params, &rets);
@@ -454,6 +458,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
         let mut given: Vec<(Local, V), A> = Vec::with_capacity_in(args.len(), self.alloc);
         let mut given_words: Vec<(Local, u32, [Option<Value>; 2]), A> = Vec::new_in(self.alloc);
+        let mut given_hfa: Vec<(Local, Ty, u8, [Option<Value>; 4]), A> = Vec::new_in(self.alloc);
         for (a, &pass) in args.iter().take(regular_count).zip(passes.iter()) {
             let a = a.ok_or(self.malformed("an argument without its local"))?;
             match pass {
@@ -490,6 +495,13 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     };
                     given_words.push((a, size, [Some(w0), w1]));
                 }
+                Pass::Hfa { ty, count } => {
+                    let mut lanes = [None; 4];
+                    for slot in lanes.iter_mut().take(usize::from(count)) {
+                        *slot = Some(next.next().ok_or(self.malformed("a C HFA parameter without its float register"))?);
+                    }
+                    given_hfa.push((a, ty, count, lanes));
+                }
             }
         }
         // Unpack `Abi::RustCall` spread tuple fields from the remaining entry parameters.
@@ -509,7 +521,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         let ptr = next.next().ok_or(self.malformed("a spread indirect parameter without its pointer"))?;
                         self.load_at(ptr, 0, flay)?
                     }
-                    Pass::Memory { .. } | Pass::Words { .. } => return Err(self.malformed("a C pass in a \"rust-call\" tuple")),
+                    Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
+                        return Err(self.malformed("a C pass in a \"rust-call\" tuple"));
+                    }
                 };
                 fvals.push((idx, v, flay));
             }
@@ -563,6 +577,30 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             if is_temp {
                 let v = self.load_at(ptr, 0, lay)?;
                 self.put(a, v, lay)?;
+            }
+        }
+        for &(a, ty, count, lanes) in given_hfa.iter() {
+            let lay = *self.lays.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
+            let held = *self.held.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
+            let (ptr, temp_slot) = match held {
+                Held::Slot(_) | Held::At(_) | Held::AtOff(..) => (self.base(a)?, None),
+                _ => {
+                    let slot = self.new_slot(lay, SlotKind::Temp)?;
+                    (self.b.slot_addr(slot), Some(slot))
+                }
+            };
+            let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+            let elem_align = Pass::hfa_elem_align(ty);
+            for (k, lane) in lanes.iter().take(usize::from(count)).enumerate() {
+                if let Some(v) = *lane {
+                    let off = i32::try_from(k).unwrap_or(0) * elem_bytes;
+                    self.b.store(Flags::NONE, v, ptr, off, MemAttrs::aligned(elem_align));
+                }
+            }
+            if let Some(slot) = temp_slot {
+                let v = self.load_at(ptr, 0, lay)?;
+                self.put(a, v, lay)?;
+                self.b.slot_dead(slot);
             }
         }
         if let Some((last, fvals)) = spread_values {

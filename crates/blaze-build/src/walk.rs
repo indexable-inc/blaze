@@ -3942,6 +3942,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             passes.push(track_caller::PASS);
             ptr_facts.push(0);
         }
+        crate::abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { item: Some(owner), why })?;
         let (params, rets) = self.sig_of_with_ptr_facts(&passes, &ptr_facts, self.ret_pass);
         let variadic = if c_variadic { Variadic::Yes } else { Variadic::No };
         let own = self.b.sig(Conv::C, variadic, &params, &rets);
@@ -4275,7 +4276,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     Pass::Scalar { ty, ext: Ext::None, agg: false }
                 }
             },
-            Class::Hfa { .. } => return Err(refuse("a homogeneous float aggregate (the SIMD registers are not built)")),
+            Class::Hfa { count, size } => {
+                let ty = Pass::hfa_ty(size).ok_or(malformed("a C HFA with an unknown float element size"))?;
+                Pass::Hfa { ty, count }
+            }
             Class::Composite { size, align } if size > 16 => {
                 let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
                 Pass::Memory { size, align }
@@ -4400,6 +4404,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     push(self.read_word(at, k * 8, (size - k * 8).min(8), align)?);
                 }
             }
+            Pass::Hfa { ty, count } => {
+                let at = self.place(v, repr)?;
+                if fresh(v) {
+                    made = self.whole_slot(at);
+                }
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    push(self.b.load(ty, Flags::NONE, at.0, at.1 + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+            }
         }
         Ok(made)
     }
@@ -4440,6 +4455,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 }
                 V::Place(at.0, at.1)
             }
+            Pass::Hfa { ty, count } => {
+                let at = self.temp(repr);
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    let lane = one()?;
+                    self.b.store(Flags::NONE, lane, at.0, at.1 + k * elem_bytes, MemAttrs::aligned(elem_align));
+                }
+                V::Place(at.0, at.1)
+            }
         })
     }
 
@@ -4463,7 +4488,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return self.do_machine_return(v);
         }
         let ret = self.ret;
-        let mut xs = Vec::with_capacity_in(2, self.alloc);
+        let mut xs = Vec::with_capacity_in(4, self.alloc);
         match self.ret_pass {
             Pass::Ref | Pass::Memory { .. } => {
                 let to = self.sret.ok_or(malformed("an aggregate result without its pointer"))?;

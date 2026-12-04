@@ -100,6 +100,10 @@ enum CellClass {
     W16 = 2,
     /// Three 64-bit words for a wide `{i128, iN}` pair (32-byte stride, 16-aligned).
     W24 = 3,
+    /// Up to four 64-bit words (32 bytes, 16-aligned): 3..=4 `f16`/`f32`/`f64` or 2 `f128` HFA returns.
+    W32 = 4,
+    /// Up to eight 64-bit words (64 bytes, 16-aligned): 3..=4 `f128` HFA returns.
+    W64 = 5,
 }
 
 /// Compact cell layout produced by [`layout_cells`] for `pass.rs`.
@@ -162,6 +166,48 @@ fn is_pair(view: View<'_>, ty: Ty) -> bool {
                     Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::Ptr
                 )
         })
+}
+
+/// If `ty` is a compound of 2..=4 scalar floats (an AAPCS64 HFA return in `v0..v3`), returns the
+/// total cell bytes needed to hold all members consecutively (8 bytes per `f16`/`f32`/`f64` lane,
+/// 16 bytes per `f128` lane).
+pub(crate) fn float_compound_bytes(view: View<'_>, ty: Ty) -> Option<u32> {
+    if ty.compound_row().is_none() {
+        return None;
+    }
+    let members = view.members(ty);
+    if !(2..=4).contains(&members.len()) {
+        return None;
+    }
+    let mut bytes = 0u32;
+    for &it in members {
+        let w = FloatWidth::of(Ty(it))?;
+        bytes += 8 * w.words();
+    }
+    Some(bytes)
+}
+
+/// If `ty` is a compound of 2..=4 scalar floats and `k` is a valid member index, returns
+/// `(byte_offset_in_cell, width)` for member `k`.
+pub(crate) fn float_compound_member(view: View<'_>, ty: Ty, k: u32) -> Option<(u32, FloatWidth)> {
+    if ty.compound_row().is_none() {
+        return None;
+    }
+    let members = view.members(ty);
+    let k_idx = idx(k);
+    if !(2..=4).contains(&members.len()) || k_idx >= members.len() {
+        return None;
+    }
+    let mut off = 0u32;
+    let mut target = None;
+    for (i, &it) in members.iter().enumerate() {
+        let w = FloatWidth::of(Ty(it))?;
+        if i == k_idx {
+            target = Some((off, w));
+        }
+        off += 8 * w.words();
+    }
+    target
 }
 
 /// Computes merged connected components of all layout back-edges `(from -> to)` with `to <= from`.
@@ -318,6 +364,14 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
             CellClass::None
         } else if wide::is_wide_pair(view, ty) {
             CellClass::W24
+        } else if let Some(bytes) = float_compound_bytes(view, ty) {
+            if bytes <= 16 {
+                CellClass::W16
+            } else if bytes <= 32 {
+                CellClass::W32
+            } else {
+                CellClass::W64
+            }
         } else if ty == Ty::I128
             || FloatWidth::of(ty) == Some(FloatWidth::Quad)
             || is_pair(view, ty)
@@ -469,9 +523,13 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     let mut free_w8: Vec<u32, A> = Vec::new_in(alloc);
     let mut free_w16: Vec<u32, A> = Vec::new_in(alloc);
     let mut free_w24: Vec<u32, A> = Vec::new_in(alloc);
+    let mut free_w32: Vec<u32, A> = Vec::new_in(alloc);
+    let mut free_w64: Vec<u32, A> = Vec::new_in(alloc);
     let mut count_w8: u32 = 0;
     let mut count_w16: u32 = 0;
     let mut count_w24: u32 = 0;
+    let mut count_w32: u32 = 0;
+    let mut count_w64: u32 = 0;
 
     for pos in 0..n {
         let pos_u32 = u32_of(pos);
@@ -485,6 +543,8 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                 CellClass::W8 => free_w8.push(done.slot),
                 CellClass::W16 => free_w16.push(done.slot),
                 CellClass::W24 => free_w24.push(done.slot),
+                CellClass::W32 => free_w32.push(done.slot),
+                CellClass::W64 => free_w64.push(done.slot),
                 CellClass::None => {}
             }
         }
@@ -510,6 +570,16 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                     count_w24 += 1;
                     s
                 }),
+                CellClass::W32 => free_w32.pop().unwrap_or_else(|| {
+                    let s = count_w32;
+                    count_w32 += 1;
+                    s
+                }),
+                CellClass::W64 => free_w64.pop().unwrap_or_else(|| {
+                    let s = count_w64;
+                    count_w64 += 1;
+                    s
+                }),
                 CellClass::None => continue,
             };
             set_u32(&mut assigned, v, slot);
@@ -518,10 +588,12 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     }
 
     // 6. Map per-class indices to exact aligned byte offsets:
-    //    [W16 (16-aligned)] [W24 (16-aligned, 32B stride)] [W8 (8-aligned)].
+    //    [W16 (16B)] [W24 (32B)] [W32 (32B)] [W64 (64B)] [W8 (8B)] — all multi-word classes 16-aligned.
     let base_w16: u64 = 0;
     let base_w24: u64 = base_w16 + u64::from(count_w16) * 16;
-    let base_w8: u64 = base_w24 + u64::from(count_w24) * 32;
+    let base_w32: u64 = base_w24 + u64::from(count_w24) * 32;
+    let base_w64: u64 = base_w32 + u64::from(count_w32) * 32;
+    let base_w8: u64 = base_w64 + u64::from(count_w64) * 64;
     let end: u64 = base_w8 + u64::from(count_w8) * 8;
     if end >= FRAME_LIMIT {
         return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
@@ -541,6 +613,12 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                 let off = u32_of_u64(base_w24 + u64::from(slot) * 32);
                 set_u32(&mut cell_at, v, off);
                 set_u32(&mut wide_pair_at, v, off + 16);
+            }
+            CellClass::W32 => {
+                set_u32(&mut cell_at, v, u32_of_u64(base_w32 + u64::from(slot) * 32));
+            }
+            CellClass::W64 => {
+                set_u32(&mut cell_at, v, u32_of_u64(base_w64 + u64::from(slot) * 64));
             }
         }
     }

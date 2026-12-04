@@ -136,13 +136,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// An entry parameter or a call's return in vector register `v`, of width `w`, to
     /// `inst`'s cell.
     pub(super) fn v_in(&mut self, v: u32, inst: usize, w: FloatWidth) {
+        self.v_in_at(v, self.cell_of(inst), w);
+    }
+
+    /// Stores vector register `v`, of width `w`, to the cell offset `sp + off` (8-aligned for
+    /// `f16`/`f32`/`f64`, 16-aligned for `f128`).
+    pub(super) fn v_in_at(&mut self, v: u32, off: u32, w: FloatWidth) {
         match w {
-            FloatWidth::Single | FloatWidth::Double => self.float_in(v, inst, w == FloatWidth::Double),
+            FloatWidth::Single | FloatWidth::Double => self.float_in_at(v, off, w == FloatWidth::Double),
             FloatWidth::Half => {
                 self.put(enc::umov_h0(X9, v));
-                self.st(X9, inst);
+                self.st_sp(X9, off);
             }
-            FloatWidth::Quad => self.q_cell(false, v, self.cell_of(inst)),
+            FloatWidth::Quad => self.q_cell(false, v, off),
         }
     }
 
