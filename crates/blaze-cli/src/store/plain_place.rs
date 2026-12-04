@@ -1079,8 +1079,10 @@ mod qos_tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let cfg1 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(1), nonce: 8801 }, alloc);
-        let lent1 = super::open_par_at(Sim::new(9, Faults::default()), Some(&store_root), cfg1, alloc, &blaze_cas::plain::Serial)
-            .expect("first open_par_at");
+        let lent1 = match super::open_par_at(Sim::new(9, Faults::default()), Some(&store_root), cfg1, alloc, &blaze_cas::plain::Serial) {
+            Ok(lent) => lent,
+            Err(why) => panic!("first open_par_at failed: {why}"),
+        };
         let marker = store_root.join(".metadata_never_index");
         let marker_meta1 = std::fs::symlink_metadata(&marker).expect("Spotlight marker created");
         assert!(marker_meta1.is_file() && marker_meta1.len() == 0);
@@ -1089,8 +1091,10 @@ mod qos_tests {
         let sim = lent1.into_store().into_driver();
 
         let cfg2 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(1), nonce: 8802 }, alloc);
-        let _lent2 = super::open_par_at(sim, Some(&store_root), cfg2, alloc, &blaze_cas::plain::Serial)
-            .expect("second open_par_at is idempotent");
+        let _lent2 = match super::open_par_at(sim, Some(&store_root), cfg2, alloc, &blaze_cas::plain::Serial) {
+            Ok(lent) => lent,
+            Err(why) => panic!("second open_par_at failed: {why}"),
+        };
         let marker_meta2 = std::fs::symlink_metadata(&marker).expect("Spotlight marker preserved");
         assert_eq!(marker_meta2.ino(), marker_meta1.ino(), "second open must not recreate .metadata_never_index");
         let dir_meta2 = std::fs::symlink_metadata(&store_root).expect("dir stat 2");

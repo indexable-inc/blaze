@@ -2381,7 +2381,10 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some("/h")) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let put = |rel: &str, bytes: &[u8]| {
             home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
         };
@@ -2484,7 +2487,10 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some("/h")) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let dir = super::ELF_INODE_RECORDS_DIR;
         let put = |name: &str, bytes: &[u8]| {
             let rel = std::format!("{dir}/{name}");
@@ -2524,7 +2530,10 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some("/h")) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let put = |rel: &str, bytes: &[u8]| {
             home.dir()
                 .publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No)
@@ -2558,9 +2567,8 @@ mod unified_gc_tests {
             meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "test runs meta")),
             listed: core::cell::RefCell::new(None),
         };
-        let listed = match runs.files(cx.frame()) {
-            Seen::Got(files) => files,
-            other => panic!("expected Seen::Got, got {other:?}"),
+        let Seen::Got(listed) = runs.files(cx.frame()) else {
+            panic!("expected Seen::Got from RunsOnDisk::files");
         };
         assert_eq!(listed.len(), 2);
         for name in ["r1.telem", "r1.meta"] {
@@ -2577,7 +2585,14 @@ mod unified_gc_tests {
         }
 
         // `forms::list` uses `Entries::look` for folder & head mtimes and ignores `.metadata_never_index`.
-        let other_forms = forms::list(&cx, home.dir(), &forms::root().expect("root")).expect("forms::list");
+        let forms_root = match forms::root() {
+            Ok(root) => root,
+            Err(why) => panic!("forms::root failed: {why}"),
+        };
+        let other_forms = match forms::list(&cx, home.dir(), &forms_root) {
+            Ok(forms) => forms,
+            Err(why) => panic!("forms::list failed: {why}"),
+        };
         assert_eq!(other_forms.len(), 1, ".metadata_never_index must not appear as a legacy store");
         let f5s2 = other_forms.iter().next().expect("f5s2 form");
         let dir_st = home.dir().stat(&cx, &Path::new("store/f5s2").expect("p")).expect("stat").expect("dir");
