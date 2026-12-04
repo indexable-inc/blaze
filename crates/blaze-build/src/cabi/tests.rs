@@ -169,3 +169,35 @@ fn apple_extends_small_integers_and_stacks_variadic_arguments() {
     // AAPCS64 passes variadic arguments as any other.
     assert_eq!(locs(&args, Some(1), Platform::Aapcs), [gpr(0, 1), gpr(1, 1), gpr(2, 1), fpr(0, 1)]);
 }
+
+/// AAPCS64 5.9.5.1: nested homogeneous structs (like `CGRect { origin: CGPoint, size: CGSize }`),
+/// ZST fields inside an HFA, and rejection of padded/over-aligned or packed float structs.
+#[test]
+fn nested_hfa_and_padding_boundaries() {
+    let mut w = World::default();
+    let cg_point = w.strukt(0, &[F::Leaf(F64), F::Leaf(F64)], ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let cg_size = w.strukt(0, &[F::Leaf(F64), F::Leaf(F64)], ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let cg_rect = w.strukt(0, &[F::Adt0(cg_point), F::Adt0(cg_size)], ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let unit = w.strukt(0, &[], ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let with_zst = w.strukt(0, &[F::Leaf(F64), F::Adt0(unit), F::Leaf(F64)], ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let over_aligned = w.strukt(0, &[F::Leaf(F32), F::Leaf(F32)], ReprAttrs { c: true, align: Some(4), ..ReprAttrs::RUST });
+    let packed = w.strukt(0, &[F::Leaf(F64), F::Leaf(F64)], ReprAttrs { c: true, packed: Some(0), ..ReprAttrs::RUST });
+
+    let mut g = G::new();
+    let f64_ = g.n(F64);
+    let arr1 = g.array(f64_, 1);
+    let pt_ty = g.adt(cg_point, &[]);
+    let rect_ty = g.adt(cg_rect, &[]);
+    let zst_ty = g.adt(with_zst, &[]);
+    let over_ty = g.adt(over_aligned, &[]);
+    let packed_ty = g.adt(packed, &[]);
+
+    assert_eq!(class(&w, &mut g, pt_ty).unwrap(), Class::Hfa { count: 2, size: 8 });
+    assert_eq!(class(&w, &mut g, rect_ty).unwrap(), Class::Hfa { count: 4, size: 8 });
+    assert_eq!(class(&w, &mut g, zst_ty).unwrap(), Class::Hfa { count: 2, size: 8 });
+    assert_eq!(class(&w, &mut g, arr1).unwrap(), Class::Hfa { count: 1, size: 8 });
+    // Over-aligned (`align(16)` on two `f32`s -> size 16 != 8) has trailing padding -> NOT HFA.
+    assert_eq!(class(&w, &mut g, over_ty).unwrap(), Class::Composite { size: 16, align: 4 });
+    // Packed (`packed(1)` on two `f64`s -> align 1 < 8) is not naturally aligned -> NOT HFA.
+    assert_eq!(class(&w, &mut g, packed_ty).unwrap(), Class::Composite { size: 16, align: 0 });
+}

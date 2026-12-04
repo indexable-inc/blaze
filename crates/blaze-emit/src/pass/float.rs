@@ -63,7 +63,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// An entry parameter or a call's return in vector register `v`, to `inst`'s cell.
     pub(super) fn float_in(&mut self, v: u32, inst: usize, double: bool) {
-        self.fst(v, inst, double);
+        self.float_in_at(v, self.cell_of(inst), double);
+    }
+
+    /// Stores float register `v` to the 8-byte cell slot at `sp + off`, its bits zero-extended.
+    pub(super) fn float_in_at(&mut self, v: u32, off: u32, double: bool) {
+        self.put(if double { enc::fmov_from_d(X9, v) } else { enc::fmov_from_s(X9, v) });
+        self.st_sp(X9, off);
     }
 
     /// `value` into vector register `v`, as an argument or a return.

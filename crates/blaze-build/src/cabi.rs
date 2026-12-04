@@ -185,10 +185,21 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
         }
     }
     // A scalar layout is the scalar's class, as C passes a one-member struct's member.
+    // AAPCS64 5.9.5.1: an HFA has 1..=4 homogeneous float members, natural alignment, and no
+    // internal or trailing padding (`l.size == members * size`).
     match (l.scalar, float, homogeneous) {
         (Some(_), Some(size), _) => Ok(Class::Float { size }),
-        (Some(s), None, _) => Ok(Class::Int { size: l.size as u8, signed: matches!(s.prim, Prim::Int { signed: true, .. }) }),
-        (None, Some(size), true) if (1..=4).contains(&members) => Ok(Class::Hfa { count: members as u8, size }),
+        (Some(s), None, _) => Ok(Class::Int {
+            size: u8::try_from(l.size).unwrap_or(u8::MAX),
+            signed: matches!(s.prim, Prim::Int { signed: true, .. }),
+        }),
+        (None, Some(size), true)
+            if (1..=4).contains(&members)
+                && l.size == members * u64::from(size)
+                && u32::from(l.align) >= size.trailing_zeros() =>
+        {
+            Ok(Class::Hfa { count: u8::try_from(members).unwrap_or(4), size })
+        }
         (None, ..) => Ok(Class::Composite { size: l.size, align: l.align }),
     }
 }

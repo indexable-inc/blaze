@@ -62,9 +62,12 @@
 //!   bytes is two `i64` returns (`project` 0 and 1) stored at offsets 0 and 8.
 //! - A composite past 16 bytes is passed by the address of a copy (`byval`) and returned
 //!   through `sret`.
-//! - Refused by name ([`BuildError::CAbi`]): a float, a homogeneous float aggregate (the SIMD
-//!   registers), a 16-byte-aligned composite (its even register pair), a 128-bit integer, and
-//!   what [`cabi`] refuses (a union, an enum with fields).
+//! - A scalar float (`f16`, `f32`, `f64`, `f128`) or a homogeneous floating-point aggregate of
+//!   1..=4 floats (e.g. `CGRect` / `NSRect`) is passed in consecutive `v` registers
+//!   (`v[NSRN..NSRN+count]`) and returned in `v0..v[count-1]`.
+//! - Refused by name ([`BuildError::CAbi`]): an HFA straddling `v7` onto the stack (AAPCS64 C.3),
+//!   a 16-byte-aligned composite (its even register pair), a 128-bit integer, and what [`cabi`]
+//!   refuses (a union, an enum with fields).
 //!
 //! # Fn pointers
 //!
