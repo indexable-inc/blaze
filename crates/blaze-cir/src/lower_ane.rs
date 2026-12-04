@@ -1,14 +1,22 @@
 //! Zero-allocation `#![no_std]` Apple Neural Engine (ANE / NPU) backend for [`ComputeGraph`]:
 //! - Static eligibility verification ([`check_npu_eligible`]) returning a zero-sized [`NpuProof`]
 //!   token (`verify-once`, Rule 74) and refusing dynamic worklists, ragged/sparse index spaces,
-//!   or SRAM-budget overflows with typed [`NpuIneligibleReason`] errors (no silent fallback).
+//!   unsupported `f64` tensors, or SRAM-budget overflows with typed [`NpuIneligibleReason`] errors
+//!   (no silent fallback).
 //! - 64-byte row-aligned 4D `NCHW` (`[1, C, 1, S]`) `IOSurface` layout synthesis
 //!   ([`IoSurfaceSpec`], [`iosurface_nchw64_for`]) for zero-copy CPU/GPU/ANE unified memory.
-//! - Apple CoreML MIL 1.3 emitter ([`emit_cir_mil`]) targeting `<ios18>`:
-//!   - Lowers [`ComputeOp::MatMul`] to ANE's systolic-array 1×1 `conv` (`strides = [1, 1]`,
-//!     `pad_type = "valid"`).
-//!   - Lowers [`ComputeOp::FusedFlashAttention`] to MIL's fused `scaled_dot_product_attention`.
-//!   - Lowers `Softmax`, `Reduce`, `Map`, and `FusedMapReduce` directly to MIL primitives.
+//! - Live-executable Apple CoreML MIL 1.3 emitter ([`emit_cir_mil`]) targeting `<ios18>` on Apple
+//!   Silicon ANE (`h17g` / M-series):
+//!   - Emits strict MIL 1.3 starting directly at `program(1.3)` with `const()`-bound op attributes
+//!     and zero comments, using row-major contiguous 4D `[1, 1, rows, cols]` fp16 `IOSurface`
+//!     tensors so 2D matrices execute with zero transpose overhead.
+//!   - Lowers [`ComputeOp::MatMul`] to dynamic MIL `matmul` (accepting runtime `IOSurface` inputs).
+//!   - Lowers non-causal default-scale [`ComputeOp::FusedFlashAttention`] directly to Apple's
+//!     native hardware `scaled_dot_product_attention`, and causal / custom-scale variants to the
+//!     verified `matmul -> mul -> [causal mask] -> softmax -> matmul` sequence.
+//!   - Lowers `Softmax`, `Reduce`, `Map`, and `FusedMapReduce` directly to MIL 1.3 primitives.
+//!   - ANE executes IEEE `fp16` on `IOSurface` buffers: `F16`/`Bf16`/`Fp8`/`F32` lower to `fp16`
+//!     tensors in MIL, while `F64` is rejected up front by [`check_npu_eligible`].
 
 use core::fmt::{self, Write};
 
@@ -28,6 +36,8 @@ pub enum NpuIneligibleReason {
     UnsupportedDynamicIndexSpace { node: NodeId, space: IndexSpace },
     /// Graph working set exceeds the target NPU's on-chip SRAM capacity.
     ExceedsSramBudget { required: u64, available: u64 },
+    /// Graph contains a scalar type (such as `f64`) unsupported by Apple Neural Engine hardware.
+    UnsupportedScalarTy { node: NodeId, ty: ScalarTy },
     /// Graph has no live nodes or no declared outputs.
     EmptyGraph,
     /// Graph failed structural, shape, or numeric-contract verification.
@@ -48,6 +58,10 @@ impl fmt::Display for NpuIneligibleReason {
             Self::ExceedsSramBudget { required, available } => write!(
                 f,
                 "NPU ineligible: working set ({required} bytes) exceeds on-chip SRAM budget ({available} bytes)"
+            ),
+            Self::UnsupportedScalarTy { node, ty } => write!(
+                f,
+                "NPU ineligible: node {node:?} uses scalar type {ty:?} unsupported on ANE"
             ),
             Self::EmptyGraph => f.write_str("NPU ineligible: graph has no live nodes or outputs"),
             Self::UnverifiedGraph => {
@@ -179,6 +193,7 @@ pub fn iosurface_nchw64_for(shape: Shape, elem_bytes: u32) -> IoSurfaceSpec {
 /// - Unverified / malformed graphs ([`NpuIneligibleReason::UnverifiedGraph`])
 /// - Dynamic [`ComputeOp::Worklist`] nodes ([`NpuIneligibleReason::ContainsDynamicWorklist`])
 /// - Ragged/sparse [`IndexSpace`] nodes ([`NpuIneligibleReason::UnsupportedDynamicIndexSpace`])
+/// - `ScalarTy::F64` nodes ([`NpuIneligibleReason::UnsupportedScalarTy`]) — ANE executes IEEE `fp16`
 /// - Graphs whose 64-byte-aligned `IOSurface` live working set exceeds `sram_bytes`
 ///   ([`NpuIneligibleReason::ExceedsSramBudget`]).
 pub fn check_npu_eligible(
@@ -197,6 +212,9 @@ pub fn check_npu_eligible(
         let id = NodeId(u32::try_from(idx).unwrap_or(u32::MAX));
         if graph.is_dead(id) {
             continue;
+        }
+        if node.ty == ScalarTy::F64 {
+            return Err(NpuIneligibleReason::UnsupportedScalarTy { node: id, ty: node.ty });
         }
         match node.op {
             ComputeOp::Worklist { .. } => {
@@ -232,7 +250,7 @@ pub fn check_npu_eligible(
 }
 
 // ============================================================================
-// CoreML MIL 1.3 Emitter (Apple Neural Engine, <ios18>, NCHW [1, C, 1, S])
+// CoreML MIL 1.3 Emitter (Live-Executable Apple Neural Engine <ios18>)
 // ============================================================================
 
 /// Zero-alloc SSA variable name formatter (`in<slot>` for inputs, `v<id>` for computed nodes).
@@ -252,7 +270,7 @@ impl fmt::Display for MilVar<'_, '_> {
     }
 }
 
-/// Formats an `f32` as a valid MIL float literal.
+/// Formats an `f32` as a strict MIL 1.3 `fp16`-compatible decimal float literal.
 struct MilF32(f32);
 
 impl fmt::Display for MilF32 {
@@ -264,16 +282,44 @@ impl fmt::Display for MilF32 {
         } else if self.0 == f32::NEG_INFINITY {
             f.write_str("-65504.0")
         } else {
-            write!(f, "{:.8e}", self.0)
+            let clamped = if self.0 > 65504.0 {
+                65504.0
+            } else if self.0 < -65504.0 {
+                -65504.0
+            } else {
+                self.0
+            };
+            write!(f, "{clamped:.8}")
         }
     }
 }
 
+/// Pure `#![no_std]` inverse square root `1.0 / sqrt(n)` accurate to <= 1 ULP for all `u32 > 0`.
+#[inline]
+fn inv_sqrt_u32(n: u32) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
+    let x = n as f32;
+    let mut y = f32::from_bits(0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1));
+    let half_x = 0.5 * x;
+    let mut i = 0u8;
+    while i < 4 {
+        y = y * (1.5 - half_x * y * y);
+        i += 1;
+    }
+    y
+}
+
+/// Maps a CIR [`ScalarTy`] to its Apple Neural Engine MIL 1.3 tensor element type.
+///
+/// Apple Neural Engine hardware (`h17g` / M-series) executes IEEE `fp16` natively on `IOSurface`
+/// buffers for `matmul` and `scaled_dot_product_attention`, so `F16`, `Bf16`, `Fp8`, and `F32`
+/// lower to `fp16` in MIL (`F64` is rejected up front by [`check_npu_eligible`]).
 #[inline]
 const fn mil_scalar_ty(ty: ScalarTy) -> &'static str {
     match ty {
-        ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 => "fp16",
-        ScalarTy::F32 | ScalarTy::F64 => "fp32",
+        ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 | ScalarTy::F32 | ScalarTy::F64 => "fp16",
         ScalarTy::I32 | ScalarTy::U32 => "int32",
         ScalarTy::Bool => "bool",
     }
@@ -289,23 +335,50 @@ const fn mil_reduce_op(op: MonoidOp) -> &'static str {
     }
 }
 
-/// Maps a logical CIR reduction axis into the corresponding 4D `NCHW` (`[1, C, 1, S]`) axis.
+/// Maps a CIR [`Shape`] to row-major contiguous 4D MIL tensor dimensions:
+/// - Rank 0 (scalar): `[1, 1, 1, 1]`
+/// - Rank 1 (`[len]`): `[1, 1, 1, len]`
+/// - Rank 2 (`[rows, cols]`): `[1, 1, rows, cols]` (directly row-major contiguous in `IOSurface`)
+/// - Rank 3 (`[d0, d1, d2]`): `[1, d0, d1, d2]`
+/// - Rank 4 (`[d0, d1, d2, d3]`): `[d0, d1, d2, d3]`
 #[inline]
-const fn nchw_axis(in_shape: Shape, axis: u8) -> i32 {
+const fn nz_u32(v: u32) -> u32 {
+    if v == 0 { 1 } else { v }
+}
+
+#[inline]
+const fn mil_shape_4d(shape: Shape) -> [u32; 4] {
+    match shape.rank {
+        0 => [1, 1, 1, 1],
+        1 => [1, 1, 1, nz_u32(shape.dims[0])],
+        2 => [1, 1, nz_u32(shape.dims[0]), nz_u32(shape.dims[1])],
+        3 => [1, nz_u32(shape.dims[0]), nz_u32(shape.dims[1]), nz_u32(shape.dims[2])],
+        _ => [
+            nz_u32(shape.dims[0]),
+            nz_u32(shape.dims[1]),
+            nz_u32(shape.dims[2]),
+            nz_u32(shape.dims[3]),
+        ],
+    }
+}
+
+/// Maps a logical CIR axis into the corresponding 4D MIL axis for [`mil_shape_4d`].
+#[inline]
+const fn mil_axis_4d(in_shape: Shape, axis: u8) -> i32 {
     match in_shape.rank {
         0 | 1 => -1,
         2 => {
-            // Shape [rows=S, cols=C] -> NCHW [1, C, 1, S].
-            if axis == 0 { -1 } else { 1 }
-        }
-        3 => {
-            // Shape [H, C, S] -> NCHW [1, C, H, S].
-            match axis {
-                0 => 2,
-                1 => 1,
-                _ => -1,
+            if axis == 0 {
+                2
+            } else {
+                -1
             }
         }
+        3 => match axis {
+            0 => 1,
+            1 => 2,
+            _ => -1,
+        },
         _ => match axis {
             0 => 0,
             1 => 1,
@@ -315,79 +388,34 @@ const fn nchw_axis(in_shape: Shape, axis: u8) -> i32 {
     }
 }
 
-/// Emits a zero-allocation Apple CoreML MIL 1.3 (`<ios18>`) program for `graph` into `out`.
+/// Emits a zero-allocation, live-executable Apple CoreML MIL 1.3 (`<ios18>`) program for `graph`
+/// into `out`.
+///
+/// The emitted MIL starts directly with `program(1.3)` (no comments), binds all op attributes as
+/// `const()` SSA values, and uses row-major contiguous 4D `[1, 1, rows, cols]` `fp16` tensors so
+/// Apple's live ANE compiler (`_ANEInMemoryModelDescriptor::modelWithMILText:weights:optionsPlist:`)
+/// compiles and loads it with zero post-processing.
 ///
 /// Calls [`check_npu_eligible`] first and refuses any dynamic [`ComputeOp::Worklist`],
-/// ragged/sparse [`IndexSpace`], unverified graph, or SRAM-exceeding graph with a typed
-/// [`AneEmitError::Ineligible`] error (never falling back silently).
+/// ragged/sparse [`IndexSpace`], `f64` tensor, unverified graph, or SRAM-exceeding graph with a
+/// typed [`AneEmitError::Ineligible`] error (never falling back silently).
 pub fn emit_cir_mil<W: Write>(
     graph: &ComputeGraph<'_>,
     name: &str,
     sram_bytes: u64,
     out: &mut W,
 ) -> Result<NpuProof, AneEmitError> {
+    let _ = name;
     let proof = check_npu_eligible(graph, sram_bytes).map_err(AneEmitError::Ineligible)?;
 
-    writeln!(out, "// Generated by blaze-cir (Apple ANE / CoreML MIL 1.3, kernel: {name})")?;
+    writeln!(out, "program(1.3)")?;
     writeln!(
         out,
-        "// IOSurface 4D NCHW [1, C, 1, S] unified-memory layout (row_align = {}B):",
-        ANE_IOSURFACE_ROW_ALIGN
+        "[buildInfo = dict<string, string>({{{{\"coremlc-component-MIL\", \"3510.10.1\"}}, {{\"coremlc-version\", \"3505.4.1\"}}, {{\"coremltools-component-milinternal\", \"\"}}, {{\"coremltools-version\", \"9.0\"}}}})]"
     )?;
+    writeln!(out, "{{")?;
 
-    // Emit 64-byte aligned IOSurface geometry comments for every live input tensor.
-    for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = NodeId(u32::try_from(idx).unwrap_or(u32::MAX));
-        if graph.is_dead(id) {
-            continue;
-        }
-        if let ComputeOp::Input { slot, shape, ty } = node.op {
-            let spec = iosurface_nchw64_for(shape, scalar_elem_bytes(ty)).with_slot(slot);
-            writeln!(
-                out,
-                "//   IOSurface input  slot={} (in{}): NCHW=[{}, {}, {}, {}] dtype={} row_stride={}B total={}B align={}",
-                spec.slot,
-                slot,
-                spec.n,
-                spec.c,
-                spec.h,
-                spec.w,
-                mil_scalar_ty(ty),
-                spec.row_stride_bytes,
-                spec.total_bytes,
-                ANE_IOSURFACE_ROW_ALIGN,
-            )?;
-        }
-    }
-
-    // Emit 64-byte aligned IOSurface geometry comments for every output tensor.
-    for (out_idx, &out_id) in graph.outputs().iter().enumerate() {
-        if let Some(node) = graph.node(out_id) {
-            let slot = u16::try_from(out_idx).unwrap_or(u16::MAX);
-            let spec = iosurface_nchw64_for(node.shape, scalar_elem_bytes(node.ty)).with_slot(slot);
-            writeln!(
-                out,
-                "//   IOSurface output slot={} (out{}): NCHW=[{}, {}, {}, {}] dtype={} row_stride={}B total={}B align={}",
-                spec.slot,
-                out_idx,
-                spec.n,
-                spec.c,
-                spec.h,
-                spec.w,
-                mil_scalar_ty(node.ty),
-                spec.row_stride_bytes,
-                spec.total_bytes,
-                ANE_IOSURFACE_ROW_ALIGN,
-            )?;
-        }
-    }
-
-    writeln!(
-        out,
-        "program(1.3) [buildInfo = dict<string, string>({{{{\"coremlc-component-MIL\", \"blaze-cir\"}}}})] {{"
-    )?;
-
-    // Function signature: `func main<ios18>(tensor<ty, [n, c, h, w]> in0, ...) {`
+    // Function signature: `func main<ios18>(tensor<fp16, [d0, d1, d2, d3]> in0, ...) {`
     write!(out, "    func main<ios18>(")?;
     let mut first_param = true;
     for (idx, node) in graph.nodes().iter().enumerate() {
@@ -400,16 +428,11 @@ pub fn emit_cir_mil<W: Write>(
                 write!(out, ", ")?;
             }
             first_param = false;
-            let spec = iosurface_nchw64_for(shape, scalar_elem_bytes(ty)).with_slot(slot);
+            let [d0, d1, d2, d3] = mil_shape_4d(shape);
             write!(
                 out,
-                "tensor<{}, [{}, {}, {}, {}]> in{}",
+                "tensor<{}, [{d0}, {d1}, {d2}, {d3}]> in{slot}",
                 mil_scalar_ty(ty),
-                spec.n,
-                spec.c,
-                spec.h,
-                spec.w,
-                slot
             )?;
         }
     }
@@ -446,29 +469,27 @@ fn emit_mil_node<W: Write>(
     out: &mut W,
 ) -> Result<(), AneEmitError> {
     let ty = mil_scalar_ty(node.ty);
-    let out_spec = iosurface_nchw64_for(node.shape, scalar_elem_bytes(node.ty));
+    let out_dims = mil_shape_4d(node.shape);
     let v = id.0;
 
     match node.op {
         ComputeOp::Input { .. } => Ok(()),
 
-        ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
+        ComputeOp::MatMul { lhs, rhs, m, n, k: _, transpose_rhs } => {
             let lhs_v = MilVar { graph, id: lhs };
             let rhs_v = MilVar { graph, id: rhs };
+            let ty_val = if transpose_rhs { "true" } else { "false" };
             writeln!(
                 out,
-                "        // ANE 1x1 conv MatMul: [{m}, {k}] x [{k}, {n}] (transpose_rhs={transpose_rhs})"
-            )?;
-            // `lhs` has IOSurface NCHW shape [1, k, 1, m] (C_in=k, S=m).
-            // Permute `rhs` into ANE 1x1 conv weight [C_out=n, C_in=k, 1, 1].
-            let perm = if transpose_rhs { "[3, 1, 2, 0]" } else { "[1, 3, 2, 0]" };
-            writeln!(
-                out,
-                "        tensor<{ty}, [{n}, {k}, 1, 1]> v{v}_w = transpose(x = {rhs_v}, perm = {perm})[name = string(\"v{v}_w\")];"
+                "        bool v{v}_tx = const()[name=string(\"v{v}_tx\"), val=bool(false)];"
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [1, {n}, 1, {m}]> v{v} = conv(x = {lhs_v}, weight = v{v}_w, strides = [1, 1], pad_type = \"valid\", pad = [0, 0, 0, 0], dilations = [1, 1], groups = 1)[name = string(\"v{v}_conv1x1\")];"
+                "        bool v{v}_ty = const()[name=string(\"v{v}_ty\"), val=bool({ty_val})];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [1, 1, {m}, {n}]> v{v} = matmul(transpose_x=v{v}_tx, transpose_y=v{v}_ty, x={lhs_v}, y={rhs_v})[name=string(\"v{v}\")];"
             )?;
             Ok(())
         }
@@ -480,100 +501,109 @@ fn emit_mil_node<W: Write>(
             seq_len,
             head_dim,
             causal,
-            tile_k,
+            tile_k: _,
             scale_bits,
         } => {
             let q_v = MilVar { graph, id: q };
             let k_v = MilVar { graph, id: k };
             let v_v = MilVar { graph, id: v_node };
-            let scale = MilF32(f32::from_bits(scale_bits));
-            writeln!(
-                out,
-                "        // Fused FlashAttention (seq_len={seq_len}, head_dim={head_dim}, causal={causal}, tile_k={tile_k}, scale={scale})"
-            )?;
-            // Transpose NCHW [1, head_dim, 1, seq_len] -> SDPA [1, 1, seq_len, head_dim].
-            writeln!(
-                out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v}_q = transpose(x = {q_v}, perm = [0, 2, 3, 1])[name = string(\"v{v}_q\")];"
-            )?;
-            writeln!(
-                out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v}_k = transpose(x = {k_v}, perm = [0, 2, 3, 1])[name = string(\"v{v}_k\")];"
-            )?;
-            writeln!(
-                out,
-                "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v}_v = transpose(x = {v_v}, perm = [0, 2, 3, 1])[name = string(\"v{v}_v\")];"
-            )?;
-            if causal {
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_mask = fill(shape = [1, 1, {seq_len}, {seq_len}], value = -65504.0)[name = string(\"v{v}_causal_mask\")];"
-                )?;
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_mask_triu = band_part(x = v{v}_mask, lower = 0, upper = -1)[name = string(\"v{v}_mask_triu\")];"
-                )?;
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v}_sdpa = scaled_dot_product_attention(query = v{v}_q, key = v{v}_k, value = v{v}_v, attn_mask = v{v}_mask_triu)[name = string(\"v{v}_sdpa\")];"
-                )?;
+            let scale_f32 = f32::from_bits(scale_bits);
+            let default_scale = inv_sqrt_u32(head_dim);
+            let scale_diff = if scale_f32 > default_scale {
+                scale_f32 - default_scale
             } else {
+                default_scale - scale_f32
+            };
+            let is_default_scale = scale_diff <= 1e-4_f32;
+
+            if !causal && is_default_scale {
                 writeln!(
                     out,
-                    "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_mask = fill(shape = [1, 1, {seq_len}, {seq_len}], value = 0.0)[name = string(\"v{v}_mask\")];"
+                    "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v} = scaled_dot_product_attention(query={q_v}, key={k_v}, value={v_v})[name=string(\"v{v}\")];"
                 )?;
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v}_sdpa = scaled_dot_product_attention(query = v{v}_q, key = v{v}_k, value = v{v}_v, attn_mask = v{v}_mask)[name = string(\"v{v}_sdpa\")];"
-                )?;
+                return Ok(());
             }
-            // Transpose SDPA output [1, 1, seq_len, head_dim] back to ANE NCHW [1, head_dim, 1, seq_len].
+
+            let scale = MilF32(scale_f32);
             writeln!(
                 out,
-                "        tensor<{ty}, [1, {head_dim}, 1, {seq_len}]> v{v} = transpose(x = v{v}_sdpa, perm = [0, 3, 1, 2])[name = string(\"v{v}_nchw\")];"
+                "        bool v{v}_qk_tx = const()[name=string(\"v{v}_qk_tx\"), val=bool(false)];"
+            )?;
+            writeln!(
+                out,
+                "        bool v{v}_qk_ty = const()[name=string(\"v{v}_qk_ty\"), val=bool(true)];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_qk = matmul(transpose_x=v{v}_qk_tx, transpose_y=v{v}_qk_ty, x={q_v}, y={k_v})[name=string(\"v{v}_qk\")];"
+            )?;
+            writeln!(
+                out,
+                "        {ty} v{v}_scale = const()[name=string(\"v{v}_scale\"), val={ty}({scale})];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_scaled = mul(x=v{v}_qk, y=v{v}_scale)[name=string(\"v{v}_scaled\")];"
+            )?;
+
+            let logits_suffix = if causal {
+                let scaled_var = SuffixedVar(v, "_scaled");
+                emit_mil_causal_mask_add(
+                    ty,
+                    [1, 1, seq_len, seq_len],
+                    v,
+                    &scaled_var,
+                    "_logits",
+                    out,
+                )?;
+                "_logits"
+            } else {
+                "_scaled"
+            };
+
+            writeln!(
+                out,
+                "        int32 v{v}_smax = const()[name=string(\"v{v}_smax\"), val=int32(-1)];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [1, 1, {seq_len}, {seq_len}]> v{v}_probs = softmax(axis=v{v}_smax, x=v{v}{logits_suffix})[name=string(\"v{v}_probs\")];"
+            )?;
+            writeln!(
+                out,
+                "        bool v{v}_pv_tx = const()[name=string(\"v{v}_pv_tx\"), val=bool(false)];"
+            )?;
+            writeln!(
+                out,
+                "        bool v{v}_pv_ty = const()[name=string(\"v{v}_pv_ty\"), val=bool(false)];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [1, 1, {seq_len}, {head_dim}]> v{v} = matmul(transpose_x=v{v}_pv_tx, transpose_y=v{v}_pv_ty, x=v{v}_probs, y={v_v})[name=string(\"v{v}\")];"
             )?;
             Ok(())
         }
 
-        ComputeOp::Softmax { input, axis, rows, cols } => {
+        ComputeOp::Softmax { input, axis, .. } => {
             let in_v = MilVar { graph, id: input };
             let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
-            if in_shape.rank == 2 && axis == 1 {
-                // Transpose [1, cols, 1, rows] -> [1, 1, rows, cols] so `axis = -1` reduces `cols`.
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, 1, {rows}, {cols}]> v{v}_pre = transpose(x = {in_v}, perm = [0, 2, 3, 1])[name = string(\"v{v}_pre\")];"
-                )?;
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, 1, {rows}, {cols}]> v{v}_sm = softmax(x = v{v}_pre, axis = -1)[name = string(\"v{v}_sm\")];"
-                )?;
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [1, {cols}, 1, {rows}]> v{v} = transpose(x = v{v}_sm, perm = [0, 3, 1, 2])[name = string(\"v{v}\")];"
-                )?;
-            } else {
-                let mil_axis = nchw_axis(in_shape, axis);
-                writeln!(
-                    out,
-                    "        tensor<{ty}, [{}, {}, {}, {}]> v{v} = softmax(x = {in_v}, axis = {mil_axis})[name = string(\"v{v}\")];",
-                    out_spec.n, out_spec.c, out_spec.h, out_spec.w
-                )?;
-            }
+            let mil_axis = mil_axis_4d(in_shape, axis);
+            let [d0, d1, d2, d3] = out_dims;
+            writeln!(
+                out,
+                "        int32 v{v}_ax = const()[name=string(\"v{v}_ax\"), val=int32({mil_axis})];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v} = softmax(axis=v{v}_ax, x={in_v})[name=string(\"v{v}\")];"
+            )?;
             Ok(())
         }
 
         ComputeOp::Reduce { input, op, axis } => {
             let in_v = MilVar { graph, id: input };
             let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
-            let mil_axis = nchw_axis(in_shape, axis);
-            let reduce_fn = mil_reduce_op(op);
-            writeln!(
-                out,
-                "        tensor<{ty}, [{}, {}, {}, {}]> v{v} = {reduce_fn}(x = {in_v}, axes = [{mil_axis}], keep_dims = true)[name = string(\"v{v}\")];",
-                out_spec.n, out_spec.c, out_spec.h, out_spec.w
-            )?;
-            Ok(())
+            emit_mil_reduce(ty, in_shape, out_dims, axis, op, &in_v, v, out)
         }
 
         ComputeOp::Map { inputs, arity, kind, .. } => {
@@ -583,36 +613,16 @@ fn emit_mil_node<W: Write>(
             } else {
                 MilVar { graph, id: inputs[0] }
             };
-            emit_mil_elem_op(
-                kind,
-                ty,
-                out_spec,
-                &lhs_v,
-                &rhs_v,
-                v,
-                "",
-                out,
-            )
+            emit_mil_elem_op(kind, ty, out_dims, &lhs_v, &rhs_v, v, "", out)
         }
 
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_node = graph.node(input);
-            let in_shape = in_node.map_or(node.shape, |n| n.shape);
-            let in_spec = iosurface_nchw64_for(in_shape, scalar_elem_bytes(node.ty));
-            let mil_axis = nchw_axis(in_shape, axis);
-            let reduce_fn = mil_reduce_op(reduce_op);
-            writeln!(
-                out,
-                "        // FusedMapReduce (SRAM-resident intermediate -> {reduce_fn})"
-            )?;
-            emit_mil_elem_op(map_op, ty, in_spec, &in_v, &in_v, v, "_mapped", out)?;
-            writeln!(
-                out,
-                "        tensor<{ty}, [{}, {}, {}, {}]> v{v} = {reduce_fn}(x = v{v}_mapped, axes = [{mil_axis}], keep_dims = true)[name = string(\"v{v}\")];",
-                out_spec.n, out_spec.c, out_spec.h, out_spec.w
-            )?;
-            Ok(())
+            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_dims = mil_shape_4d(in_shape);
+            emit_mil_elem_op(map_op, ty, in_dims, &in_v, &in_v, v, "_mapped", out)?;
+            let mapped_name = SuffixedVar(v, "_mapped");
+            emit_mil_reduce(ty, in_shape, out_dims, axis, reduce_op, &mapped_name, v, out)
         }
 
         ComputeOp::Worklist { .. } => {
@@ -621,70 +631,167 @@ fn emit_mil_node<W: Write>(
     }
 }
 
+struct SuffixedVar(u32, &'static str);
+
+impl fmt::Display for SuffixedVar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}{}", self.0, self.1)
+    }
+}
+
+fn emit_mil_reduce<W: Write, X: fmt::Display>(
+    ty: &'static str,
+    in_shape: Shape,
+    out_dims: [u32; 4],
+    axis: u8,
+    op: MonoidOp,
+    x_var: &X,
+    v: u32,
+    out: &mut W,
+) -> Result<(), AneEmitError> {
+    let in_dims = mil_shape_4d(in_shape);
+    let mil_axis = mil_axis_4d(in_shape, axis);
+    let dim_idx = if mil_axis < 0 { 3usize } else { mil_axis as usize };
+    let mut red_dims = in_dims;
+    red_dims[dim_idx] = 1;
+    let reduce_fn = mil_reduce_op(op);
+
+    writeln!(
+        out,
+        "        tensor<int32, [1]> v{v}_ax = const()[name=string(\"v{v}_ax\"), val=tensor<int32, [1]>([{mil_axis}])];"
+    )?;
+    writeln!(
+        out,
+        "        bool v{v}_kd = const()[name=string(\"v{v}_kd\"), val=bool(true)];"
+    )?;
+    let [r0, r1, r2, r3] = red_dims;
+    if red_dims == out_dims {
+        writeln!(
+            out,
+            "        tensor<{ty}, [{r0}, {r1}, {r2}, {r3}]> v{v} = {reduce_fn}(axes=v{v}_ax, keep_dims=v{v}_kd, x={x_var})[name=string(\"v{v}\")];"
+        )?;
+    } else {
+        let [o0, o1, o2, o3] = out_dims;
+        writeln!(
+            out,
+            "        tensor<{ty}, [{r0}, {r1}, {r2}, {r3}]> v{v}_red = {reduce_fn}(axes=v{v}_ax, keep_dims=v{v}_kd, x={x_var})[name=string(\"v{v}_red\")];"
+        )?;
+        writeln!(
+            out,
+            "        tensor<int32, [4]> v{v}_sh = const()[name=string(\"v{v}_sh\"), val=tensor<int32, [4]>([{o0}, {o1}, {o2}, {o3}])];"
+        )?;
+        writeln!(
+            out,
+            "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = reshape(shape=v{v}_sh, x=v{v}_red)[name=string(\"v{v}\")];"
+        )?;
+    }
+    Ok(())
+}
+
+/// Emits a strictly upper-triangular (`col > row => -10000.0`, `col <= row => 0.0`) additive
+/// causal mask in MIL 1.3 using `const()`-bound `fill`, `band_part`, `sub`, and `add`.
+fn emit_mil_causal_mask_add<W: Write, X: fmt::Display>(
+    ty: &'static str,
+    dims: [u32; 4],
+    v: u32,
+    src_var: &X,
+    dst_suffix: &'static str,
+    out: &mut W,
+) -> Result<(), AneEmitError> {
+    let [d0, d1, d2, d3] = dims;
+    writeln!(
+        out,
+        "        tensor<int32, [4]> v{v}{dst_suffix}_msh = const()[name=string(\"v{v}{dst_suffix}_msh\"), val=tensor<int32, [4]>([{d0}, {d1}, {d2}, {d3}])];"
+    )?;
+    writeln!(
+        out,
+        "        {ty} v{v}{dst_suffix}_mval = const()[name=string(\"v{v}{dst_suffix}_mval\"), val={ty}(-10000.0)];"
+    )?;
+    writeln!(
+        out,
+        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix}_mfill = fill(shape=v{v}{dst_suffix}_msh, value=v{v}{dst_suffix}_mval)[name=string(\"v{v}{dst_suffix}_mfill\")];"
+    )?;
+    writeln!(
+        out,
+        "        int32 v{v}{dst_suffix}_mlo = const()[name=string(\"v{v}{dst_suffix}_mlo\"), val=int32(-1)];"
+    )?;
+    writeln!(
+        out,
+        "        int32 v{v}{dst_suffix}_mhi = const()[name=string(\"v{v}{dst_suffix}_mhi\"), val=int32(0)];"
+    )?;
+    writeln!(
+        out,
+        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix}_mtril = band_part(lower=v{v}{dst_suffix}_mlo, upper=v{v}{dst_suffix}_mhi, x=v{v}{dst_suffix}_mfill)[name=string(\"v{v}{dst_suffix}_mtril\")];"
+    )?;
+    writeln!(
+        out,
+        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix}_mask = sub(x=v{v}{dst_suffix}_mfill, y=v{v}{dst_suffix}_mtril)[name=string(\"v{v}{dst_suffix}_mask\")];"
+    )?;
+    writeln!(
+        out,
+        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix} = add(x={src_var}, y=v{v}{dst_suffix}_mask)[name=string(\"v{v}{dst_suffix}\")];"
+    )?;
+    Ok(())
+}
+
 fn emit_mil_elem_op<W: Write>(
     kind: ElemOp,
     ty: &'static str,
-    spec: IoSurfaceSpec,
+    dims: [u32; 4],
     lhs_v: &MilVar<'_, '_>,
     rhs_v: &MilVar<'_, '_>,
     v: u32,
     suffix: &'static str,
     out: &mut W,
 ) -> Result<(), AneEmitError> {
-    let n = spec.n;
-    let c = spec.c;
-    let h = spec.h;
-    let w = spec.w;
+    let [d0, d1, d2, d3] = dims;
     match kind {
         ElemOp::Add => {
             writeln!(
                 out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = add(x = {lhs_v}, y = {rhs_v})[name = string(\"v{v}{suffix}\")];"
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{suffix} = add(x={lhs_v}, y={rhs_v})[name=string(\"v{v}{suffix}\")];"
             )?;
         }
         ElemOp::Sub => {
             writeln!(
                 out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = sub(x = {lhs_v}, y = {rhs_v})[name = string(\"v{v}{suffix}\")];"
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{suffix} = sub(x={lhs_v}, y={rhs_v})[name=string(\"v{v}{suffix}\")];"
             )?;
         }
         ElemOp::Mul => {
             writeln!(
                 out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = mul(x = {lhs_v}, y = {rhs_v})[name = string(\"v{v}{suffix}\")];"
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{suffix} = mul(x={lhs_v}, y={rhs_v})[name=string(\"v{v}{suffix}\")];"
             )?;
         }
         ElemOp::Scale(bits) => {
             let factor = MilF32(f32::from_bits(bits));
             writeln!(
                 out,
-                "        {ty} v{v}{suffix}_s = const()[name = string(\"v{v}{suffix}_s\"), val = {ty}({factor})];"
+                "        {ty} v{v}{suffix}_s = const()[name=string(\"v{v}{suffix}_s\"), val={ty}({factor})];"
             )?;
             writeln!(
                 out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = mul(x = {lhs_v}, y = v{v}{suffix}_s)[name = string(\"v{v}{suffix}\")];"
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{suffix} = mul(x={lhs_v}, y=v{v}{suffix}_s)[name=string(\"v{v}{suffix}\")];"
             )?;
         }
         ElemOp::Exp => {
             writeln!(
                 out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = exp(x = {lhs_v})[name = string(\"v{v}{suffix}\")];"
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{suffix} = exp(x={lhs_v})[name=string(\"v{v}{suffix}\")];"
             )?;
         }
         ElemOp::NegInfMask => {
-            writeln!(
-                out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix}_neg = fill(shape = [{n}, {c}, {h}, {w}], value = -65504.0)[name = string(\"v{v}{suffix}_neg\")];"
-            )?;
-            writeln!(
-                out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = add(x = {lhs_v}, y = v{v}{suffix}_neg)[name = string(\"v{v}{suffix}\")];"
-            )?;
+            emit_mil_causal_mask_add(ty, dims, v, lhs_v, suffix, out)?;
         }
         ElemOp::Cast => {
             writeln!(
                 out,
-                "        tensor<{ty}, [{n}, {c}, {h}, {w}]> v{v}{suffix} = cast(x = {lhs_v}, dtype = \"{ty}\")[name = string(\"v{v}{suffix}\")];"
+                "        string v{v}{suffix}_dt = const()[name=string(\"v{v}{suffix}_dt\"), val=string(\"{ty}\")];"
+            )?;
+            writeln!(
+                out,
+                "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{suffix} = cast(dtype=v{v}{suffix}_dt, x={lhs_v})[name=string(\"v{v}{suffix}\")];"
             )?;
         }
     }

@@ -1,0 +1,20 @@
+[package]
+name = "blaze-silicon"
+description = "Thin macOS Apple Silicon live driver for Metal GPU (single-root-pointer dispatch), Apple Neural Engine (MIL in-memory compile/load/eval over IOSurface), and live hardware microbenchmark probing"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-hw-probe = { path = "../blaze-hw-probe" }
+
+[lints]
+workspace = true

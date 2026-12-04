@@ -1,0 +1,419 @@
+//! Live Apple Silicon Metal GPU microbenchmark suite feeding real measured hardware metrics
+//! into `blaze_hw_probe::calibrate_profile`.
+//!
+//! Runs four live MSL 2.4 kernels directly on the Metal GPU:
+//! 1. Dispatch overhead (median of 64 no-op dispatches).
+//! 2. Streaming `float4` triad memory bandwidth across `64 KiB`, `1 MiB`, `16 MiB`, and `64 MiB`.
+//! 3. Dense 8-way independent FP32 `fma` compute throughput (4096 FLOPs/thread × 262,144 threads).
+//! 4. Threadgroup SRAM vs cache vs device-memory dependent pointer-chase latency.
+
+use blaze_hw_probe::{
+    DeviceMeta, HardwareProfile, MatrixUnit, ProbeKind, ProbeMeasurement, calibrate_profile,
+};
+
+use crate::error::SiliconError;
+use crate::metal::{MetalDevice, MetalDeviceInfo, MetalDispatchTiming};
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * 1024;
+
+/// 64-entry dispatch overhead sample count.
+const DISPATCH_ITERS: usize = 64;
+
+/// Streaming bandwidth sweep working sets (bytes per array; triad moves `3 * ws` bytes).
+const BW_WORKING_SETS: [usize; 4] = [64 * KIB, MIB, 16 * MIB, 64 * MIB];
+
+/// FP32 compute roofline parameters: 256 iterations × 8 independent FMA chains × 2 FLOPs = 4096 FLOPs/thread.
+const FP32_THREADS: usize = 262_144;
+const FP32_FLOPS_PER_THREAD: u64 = 256 * 8 * 2;
+const FP32_RUNS: usize = 5;
+
+/// Dependent pointer-chase step counts (chosen to exceed GPU timer granularity while staying fast).
+const SRAM_PERM_LEN: usize = 1024;
+const SRAM_CHASE_STEPS: u64 = 65_536;
+const L2_WORKING_SET: usize = 256 * KIB;
+const L2_CHASE_STEPS: u64 = 16_384;
+const DRAM_WORKING_SET: usize = 16 * MIB;
+const DRAM_CHASE_STEPS: u64 = 8_192;
+/// 128-byte Apple Silicon cache-line stride in `u32` elements (`128 / 4 = 32`).
+const CACHE_LINE_U32_STRIDE: usize = 32;
+
+const MSL_NOOP: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bench_noop(
+    device uint* out [[buffer(0)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid == 0u) {
+        out[0] = 1u;
+    }
+}
+"#;
+
+const MSL_TRIAD: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bench_triad(
+    device const float4* a [[buffer(0)]],
+    device const float4* b [[buffer(1)]],
+    device float4* c [[buffer(2)]],
+    device const uint* params [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint n = params[0];
+    uint stride = params[1];
+    for (uint i = gid; i < n; i += stride) {
+        c[i] = a[i] + 2.0f * b[i];
+    }
+}
+"#;
+
+const MSL_FP32_FMA: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bench_fp32_fma(
+    device const float* inp [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint idx = gid & 1023u;
+    float x = inp[idx];
+    float m = inp[idx + 1024u];
+    float c = inp[idx + 2048u];
+    float a0 = x + 0.1f;
+    float a1 = x + 0.2f;
+    float a2 = x + 0.3f;
+    float a3 = x + 0.4f;
+    float a4 = x + 0.5f;
+    float a5 = x + 0.6f;
+    float a6 = x + 0.7f;
+    float a7 = x + 0.8f;
+    for (uint i = 0u; i < 256u; ++i) {
+        a0 = fma(a0, m, c);
+        a1 = fma(a1, m, c);
+        a2 = fma(a2, m, c);
+        a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c);
+        a5 = fma(a5, m, c);
+        a6 = fma(a6, m, c);
+        a7 = fma(a7, m, c);
+    }
+    out[gid] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}
+"#;
+
+const MSL_SRAM_CHASE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bench_sram_chase(
+    device const uint* init_perm [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    device const uint* params [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint table[1024];
+    if (tid == 0u) {
+        for (uint i = 0u; i < 1024u; ++i) {
+            table[i] = init_perm[i];
+        }
+        uint steps = params[0];
+        uint idx = 0u;
+        for (uint s = 0u; s < steps; ++s) {
+            idx = table[idx];
+        }
+        out[0] = idx;
+    }
+}
+"#;
+
+const MSL_DRAM_CHASE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bench_dram_chase(
+    device const uint* chain [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    device const uint* params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid == 0u) {
+        uint steps = params[0];
+        uint idx = 0u;
+        for (uint s = 0u; s < steps; ++s) {
+            idx = chain[idx];
+        }
+        out[0] = idx;
+    }
+}
+"#;
+
+/// Measured live Metal GPU capabilities, raw benchmark summary, and calibrated
+/// `blaze-hw-probe` [`HardwareProfile`].
+#[derive(Clone, Copy, Debug)]
+pub struct LiveMetalProbeReport {
+    pub device: MetalDeviceInfo,
+    pub profile: HardwareProfile,
+    pub peak_bandwidth_gbps: f64,
+    pub peak_fp32_tflops: f64,
+    pub dispatch_overhead_ns: u64,
+    pub dram_latency_ns: f64,
+    pub sram_latency_ns: f64,
+}
+
+#[inline]
+fn effective_elapsed_ns(timing: MetalDispatchTiming) -> u64 {
+    if timing.gpu_elapsed_ns > 0 { timing.gpu_elapsed_ns } else { timing.host_elapsed_ns.max(1) }
+}
+
+/// Populates a single full-period cyclic permutation over `slot_count` (must be a power of 2)
+/// spaced by `stride_u32` elements using a Hull-Dobell LCG (`a % 4 == 1`, odd `c`).
+fn fill_full_period_cycle(buf: &mut [u32], slot_count: usize, stride_u32: usize) {
+    debug_assert!(slot_count.is_power_of_two());
+    let mask = (slot_count - 1) as u32;
+    let stride = stride_u32 as u32;
+    for k in 0..slot_count {
+        let next_k = (k as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223) & mask;
+        buf[k * stride_u32] = next_k * stride;
+    }
+}
+
+/// Runs all four live MSL 2.4 microbenchmarks on `device` and calibrates a real
+/// [`HardwareProfile`] via `blaze_hw_probe::calibrate_profile`.
+pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, SiliconError> {
+    let device_info = device.info();
+
+    let mut measurements = [ProbeMeasurement {
+        kind: ProbeKind::LaunchOverhead,
+        elapsed_ns: 1,
+        bytes_moved: 0,
+        flops_done: 0,
+    }; 16];
+    let mut meas_len: usize = 0;
+
+    // 1. Dispatch overhead: median of 64 no-op kernel dispatches.
+    let noop_kernel = device.compile_msl(MSL_NOOP, "bench_noop")?;
+    let noop_out = device.new_buffer_shared(16)?;
+    let noop_bufs = [&noop_out];
+    for _ in 0..4 {
+        let _ = device.dispatch_buffers(&noop_kernel, &noop_bufs, [1, 1, 1], [1, 1, 1])?;
+    }
+    let mut dispatch_samples = [0u64; DISPATCH_ITERS];
+    for slot in &mut dispatch_samples {
+        let t = device.dispatch_buffers(&noop_kernel, &noop_bufs, [1, 1, 1], [1, 1, 1])?;
+        *slot = effective_elapsed_ns(t);
+    }
+    dispatch_samples.sort_unstable();
+    let dispatch_overhead_ns = dispatch_samples[DISPATCH_ITERS / 2].max(1);
+    measurements[meas_len] = ProbeMeasurement {
+        kind: ProbeKind::LaunchOverhead,
+        elapsed_ns: dispatch_overhead_ns,
+        bytes_moved: 0,
+        flops_done: 0,
+    };
+    meas_len += 1;
+
+    // 2. Streaming float4 triad memory bandwidth across 64 KiB, 1 MiB, 16 MiB, 64 MiB.
+    let triad_kernel = device.compile_msl(MSL_TRIAD, "bench_triad")?;
+    let max_ws = BW_WORKING_SETS[BW_WORKING_SETS.len() - 1];
+    let mut buf_a = device.new_buffer_shared(max_ws)?;
+    let mut buf_b = device.new_buffer_shared(max_ws)?;
+    let buf_c = device.new_buffer_shared(max_ws)?;
+    let mut triad_params = device.new_buffer_shared(16)?;
+
+    buf_a.as_mut_slice::<f32>().fill(1.0f32);
+    buf_b.as_mut_slice::<f32>().fill(0.5f32);
+
+    let triad_tg = 256usize.min(triad_kernel.max_total_threads_per_threadgroup().max(1));
+    let mut peak_bandwidth_gbps: f64 = 0.0;
+
+    for &ws in &BW_WORKING_SETS {
+        let n_float4 = ws / 16;
+        let groups = (n_float4 / triad_tg).clamp(1, 16_384);
+        let total_threads = groups * triad_tg;
+        {
+            let p = triad_params.as_mut_slice::<u32>();
+            p[0] = n_float4 as u32;
+            p[1] = total_threads as u32;
+            p[2] = 0;
+            p[3] = 0;
+        }
+        let bufs = [&buf_a, &buf_b, &buf_c, &triad_params];
+        // Warmup run.
+        let _ = device.dispatch_buffers(&triad_kernel, &bufs, [groups, 1, 1], [triad_tg, 1, 1])?;
+
+        let mut best_ns = u64::MAX;
+        for _ in 0..3 {
+            let t =
+                device.dispatch_buffers(&triad_kernel, &bufs, [groups, 1, 1], [triad_tg, 1, 1])?;
+            best_ns = best_ns.min(effective_elapsed_ns(t));
+        }
+        let best_ns = best_ns.max(1);
+        let bytes_moved = (ws as u64).saturating_mul(3);
+        let gbps = (bytes_moved as f64) / (best_ns as f64);
+        if gbps > peak_bandwidth_gbps {
+            peak_bandwidth_gbps = gbps;
+        }
+        measurements[meas_len] = ProbeMeasurement {
+            kind: ProbeKind::BandwidthSweep { working_set_bytes: ws as u64, stride_bytes: 16 },
+            elapsed_ns: best_ns,
+            bytes_moved,
+            flops_done: ((ws / 4) as u64).saturating_mul(2),
+        };
+        meas_len += 1;
+    }
+
+    // Release large triad buffers before allocating pointer-chase working sets.
+    drop(buf_a);
+    drop(buf_b);
+    drop(buf_c);
+
+    // 3. FP32 compute throughput: 8-way independent FMA loop across 262,144 threads.
+    let fp32_kernel = device.compile_msl(MSL_FP32_FMA, "bench_fp32_fma")?;
+    let mut fp32_in = device.new_buffer_shared(3072 * 4)?;
+    let fp32_out = device.new_buffer_shared(FP32_THREADS * 4)?;
+    {
+        let inp = fp32_in.as_mut_slice::<f32>();
+        for (i, slot) in inp[..1024].iter_mut().enumerate() {
+            *slot = 0.5 + (i as f32) * 0.0001;
+        }
+        inp[1024..2048].fill(1.000_001f32);
+        inp[2048..3072].fill(0.000_001f32);
+    }
+
+    let fp32_tg = 256usize.min(fp32_kernel.max_total_threads_per_threadgroup().max(1));
+    let fp32_groups = (FP32_THREADS / fp32_tg).max(1);
+    let fp32_actual_threads = (fp32_groups * fp32_tg) as u64;
+    let fp32_bufs = [&fp32_in, &fp32_out];
+
+    // Warmup run.
+    let _ = device.dispatch_buffers(&fp32_kernel, &fp32_bufs, [fp32_groups, 1, 1], [fp32_tg, 1, 1])?;
+
+    let mut fp32_total_ns: u64 = 0;
+    for _ in 0..FP32_RUNS {
+        let t =
+            device.dispatch_buffers(&fp32_kernel, &fp32_bufs, [fp32_groups, 1, 1], [fp32_tg, 1, 1])?;
+        fp32_total_ns = fp32_total_ns.saturating_add(effective_elapsed_ns(t));
+    }
+    let fp32_avg_ns = (fp32_total_ns / (FP32_RUNS as u64)).max(1);
+    let fp32_total_flops = fp32_actual_threads.saturating_mul(FP32_FLOPS_PER_THREAD);
+    let peak_fp32_tflops = (fp32_total_flops as f64) / ((fp32_avg_ns as f64) * 1_000.0);
+
+    measurements[meas_len] = ProbeMeasurement {
+        kind: ProbeKind::ComputeRoofline { flops_per_elem: FP32_FLOPS_PER_THREAD as u32 },
+        elapsed_ns: fp32_avg_ns,
+        bytes_moved: fp32_actual_threads.saturating_mul(4),
+        flops_done: fp32_total_flops,
+    };
+    meas_len += 1;
+
+    let warp_lanes = fp32_kernel.thread_execution_width().clamp(1, usize::from(u16::MAX)) as u16;
+    drop(fp32_in);
+    drop(fp32_out);
+
+    // 4a. Threadgroup SRAM pointer-chase latency (1024-entry cyclic permutation in `threadgroup uint`).
+    let sram_kernel = device.compile_msl(MSL_SRAM_CHASE, "bench_sram_chase")?;
+    let mut sram_perm = device.new_buffer_shared(SRAM_PERM_LEN * 4)?;
+    let chase_out = device.new_buffer_shared(16)?;
+    let mut chase_params = device.new_buffer_shared(16)?;
+    fill_full_period_cycle(sram_perm.as_mut_slice::<u32>(), SRAM_PERM_LEN, 1);
+    chase_params.as_mut_slice::<u32>()[0] = SRAM_CHASE_STEPS as u32;
+
+    let sram_bufs = [&sram_perm, &chase_out, &chase_params];
+    let _ = device.dispatch_buffers(&sram_kernel, &sram_bufs, [1, 1, 1], [1, 1, 1])?;
+    let mut sram_best_ns = u64::MAX;
+    for _ in 0..3 {
+        let t = device.dispatch_buffers(&sram_kernel, &sram_bufs, [1, 1, 1], [1, 1, 1])?;
+        sram_best_ns = sram_best_ns.min(effective_elapsed_ns(t));
+    }
+    let sram_best_ns = sram_best_ns.max(1);
+    let sram_latency_ns = (sram_best_ns as f64) / (SRAM_CHASE_STEPS as f64);
+    measurements[meas_len] = ProbeMeasurement {
+        kind: ProbeKind::LatencyLadder { working_set_bytes: (SRAM_PERM_LEN * 4) as u64 },
+        elapsed_ns: sram_best_ns,
+        bytes_moved: SRAM_CHASE_STEPS.saturating_mul(8),
+        flops_done: 0,
+    };
+    meas_len += 1;
+
+    // 4b. Cache-tier (256 KiB) and DRAM-tier (16 MiB) device-memory pointer-chase latency.
+    let dram_kernel = device.compile_msl(MSL_DRAM_CHASE, "bench_dram_chase")?;
+
+    let mut l2_chain = device.new_buffer_shared(L2_WORKING_SET)?;
+    let l2_slots = L2_WORKING_SET / (CACHE_LINE_U32_STRIDE * 4);
+    fill_full_period_cycle(l2_chain.as_mut_slice::<u32>(), l2_slots, CACHE_LINE_U32_STRIDE);
+    chase_params.as_mut_slice::<u32>()[0] = L2_CHASE_STEPS as u32;
+    let l2_bufs = [&l2_chain, &chase_out, &chase_params];
+    let _ = device.dispatch_buffers(&dram_kernel, &l2_bufs, [1, 1, 1], [1, 1, 1])?;
+    let mut l2_best_ns = u64::MAX;
+    for _ in 0..3 {
+        let t = device.dispatch_buffers(&dram_kernel, &l2_bufs, [1, 1, 1], [1, 1, 1])?;
+        l2_best_ns = l2_best_ns.min(effective_elapsed_ns(t));
+    }
+    let l2_best_ns = l2_best_ns.max(1);
+    measurements[meas_len] = ProbeMeasurement {
+        kind: ProbeKind::LatencyLadder { working_set_bytes: L2_WORKING_SET as u64 },
+        elapsed_ns: l2_best_ns,
+        bytes_moved: L2_CHASE_STEPS.saturating_mul(8),
+        flops_done: 0,
+    };
+    meas_len += 1;
+    drop(l2_chain);
+
+    let mut dram_chain = device.new_buffer_shared(DRAM_WORKING_SET)?;
+    let dram_slots = DRAM_WORKING_SET / (CACHE_LINE_U32_STRIDE * 4);
+    fill_full_period_cycle(dram_chain.as_mut_slice::<u32>(), dram_slots, CACHE_LINE_U32_STRIDE);
+    chase_params.as_mut_slice::<u32>()[0] = DRAM_CHASE_STEPS as u32;
+    let dram_bufs = [&dram_chain, &chase_out, &chase_params];
+    let _ = device.dispatch_buffers(&dram_kernel, &dram_bufs, [1, 1, 1], [1, 1, 1])?;
+    let mut dram_best_ns = u64::MAX;
+    for _ in 0..3 {
+        let t = device.dispatch_buffers(&dram_kernel, &dram_bufs, [1, 1, 1], [1, 1, 1])?;
+        dram_best_ns = dram_best_ns.min(effective_elapsed_ns(t));
+    }
+    let dram_best_ns = dram_best_ns.max(1);
+    let dram_latency_ns = (dram_best_ns as f64) / (DRAM_CHASE_STEPS as f64);
+    measurements[meas_len] = ProbeMeasurement {
+        kind: ProbeKind::LatencyLadder { working_set_bytes: DRAM_WORKING_SET as u64 },
+        elapsed_ns: dram_best_ns,
+        bytes_moved: DRAM_CHASE_STEPS.saturating_mul(8),
+        flops_done: 0,
+    };
+    meas_len += 1;
+
+    let max_threads_per_group =
+        device_info.max_threads_per_threadgroup.clamp(1, u64::from(u16::MAX)) as u16;
+    let meta = DeviceMeta {
+        warp_lanes,
+        max_threads_per_group,
+        max_regs_per_thread: 128,
+        has_async_dma: false,
+        has_warp_spec: false,
+        unified_memory: device_info.has_unified_memory,
+        has_explicit_sram: device_info.max_threadgroup_memory_bytes > 0,
+        sram_word_bytes: 4,
+        coalescing_bytes: 128,
+        main_mem_bytes: if device_info.recommended_max_working_set_bytes > 0 {
+            Some(device_info.recommended_max_working_set_bytes)
+        } else {
+            None
+        },
+        matrix_unit: Some(MatrixUnit { tile_m: 8, tile_n: 8, tile_k: 8, peak_tflops: 0 }),
+    };
+
+    let profile = calibrate_profile(&measurements[..meas_len], meta)?;
+
+    Ok(LiveMetalProbeReport {
+        device: device_info,
+        profile,
+        peak_bandwidth_gbps,
+        peak_fp32_tflops,
+        dispatch_overhead_ns,
+        dram_latency_ns,
+        sram_latency_ns,
+    })
+}
