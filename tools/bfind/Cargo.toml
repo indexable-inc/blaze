@@ -1,0 +1,42 @@
+[workspace]
+members = [".", "crates/bfind-expr", "crates/bfind-extract", "crates/bfind-gpu"]
+
+[package]
+name = "bfind"
+description = "Fast Google-style unified filesystem and content search CLI: parallel getattrlistbulk/getdents64 traversal, NEON/SSE2 SIMD prefiltering, identifier-aware BM25F + path/directory/proximity/recency/frecency/Navboost/graph-authority ranking over blaze-search, cross-script normalization, multi-branch RRF, MMR/stem/project diversification, and automatic overflow spill files"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+authors = ["blaze contributors"]
+
+[lib]
+name = "bfind"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "bfind"
+path = "src/main.rs"
+
+[dependencies]
+bfind-expr = { path = "crates/bfind-expr" }
+bfind-extract = { path = "crates/bfind-extract" }
+bfind-gpu = { path = "crates/bfind-gpu" }
+blaze-blake3 = { path = "../../crates/blaze-blake3" }
+blaze-data = { path = "../../crates/blaze-data" }
+blaze-deflate = { path = "../../crates/blaze-deflate" }
+blaze-glob = { path = "../../crates/blaze-glob" }
+blaze-hash = { path = "../../crates/blaze-hash" }
+blaze-json = { path = "../../crates/blaze-json" }
+blaze-memchr = { path = "../../crates/blaze-memchr" }
+blaze-own = { path = "../../crates/blaze-own", features = ["std"] }
+blaze-search = { path = "../../crates/blaze-search" }
+blaze-sys = { path = "../../crates/blaze-sys" }
+blaze-tab = { path = "../../crates/blaze-tab" }
+gpu = { path = "../../crates/gpu" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

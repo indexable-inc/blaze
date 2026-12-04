@@ -1,0 +1,26 @@
+[package]
+name = "bfind-expr"
+description = "SOTA expressive dual-mode query language & AST for humans and LLMs: recursive-descent boolean/proximity/regex/field/range parser, strict blaze-tab & blaze-json schema decoder, multi-branch cross-language RRF support, AST explainer, sans-IO boolean evaluator, and bounded DNF/trigram prefilter extractor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+authors = ["blaze contributors"]
+
+[lib]
+name = "bfind_expr"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+blaze-blake3 = { path = "../../../../crates/blaze-blake3" }
+blaze-data = { path = "../../../../crates/blaze-data" }
+blaze-hash = { path = "../../../../crates/blaze-hash" }
+blaze-json = { path = "../../../../crates/blaze-json" }
+blaze-memchr = { path = "../../../../crates/blaze-memchr" }
+blaze-own = { path = "../../../../crates/blaze-own" }
+blaze-search = { path = "../../../../crates/blaze-search" }
+blaze-tab = { path = "../../../../crates/blaze-tab" }
+
+[dev-dependencies]
+blaze-own = { path = "../../../../crates/blaze-own", features = ["std", "testing"] }
