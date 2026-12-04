@@ -20,7 +20,8 @@ use std::time::Instant;
 use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, SignalArgs, VoteArgs, parse_args};
 use bfind::expr_bridge::CompiledQuery;
 use bfind::format::{
-    IndexFreshness, OutputFormat, RenderMeta, render_output, render_spill_file, spill_filename,
+    ColorSupport, IndexFreshness, OutputFormat, RenderMeta, render_output, render_spill_file,
+    spill_filename,
 };
 use bfind::gpu_search::{emit_all_msl_text, format_gpu_info};
 use bfind::index::{IndexError, IndexView, hash_root_path, index_filename_for_hash};
@@ -633,7 +634,7 @@ fn main() -> ExitCode {
             query: query_label,
             root_display: &root_display,
             elapsed_ms,
-            use_color: false,
+            color: ColorSupport::None,
             spill_path: None,
             highlight_terms: &[],
             case_sensitive: query.case_sensitive,
@@ -652,13 +653,9 @@ fn main() -> ExitCode {
         }
     }
 
-    let use_color = match cli.color {
-        ColorMode::Always => true,
-        ColorMode::Never => false,
-        ColorMode::Auto => io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
-    };
+    let color = resolve_color_support(cli.color);
 
-    // Collect positive query terms, phrases & literals for bold-red ANSI highlighting in `Pretty` mode.
+    // Collect positive query terms, phrases & literals for heat-graded crimson highlighting in `Pretty` mode.
     let mut highlight_terms: Vec<&str> =
         Vec::with_capacity(query.terms.len() + query.phrases.len() + compiled.positive.literals.len());
     for p in query.phrases.iter() {
@@ -692,7 +689,7 @@ fn main() -> ExitCode {
         query: query_label,
         root_display: &root_display,
         elapsed_ms,
-        use_color,
+        color,
         spill_path: spill_path_str.as_deref(),
         highlight_terms: highlight_terms.as_slice(),
         case_sensitive: query.case_sensitive,
@@ -1167,11 +1164,7 @@ fn run_multi_branch_search(
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let root_display = root_path.display().to_string();
     let query_label = compiled.display_query.as_str();
-    let use_color = match cli.color {
-        ColorMode::Always => true,
-        ColorMode::Never => false,
-        ColorMode::Auto => io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
-    };
+    let color = resolve_color_support(cli.color);
 
     let mut highlight_terms: Vec<&str> = Vec::new();
     for b in compiled.branches.iter() {
@@ -1191,7 +1184,7 @@ fn run_multi_branch_search(
         query: query_label,
         root_display: &root_display,
         elapsed_ms,
-        use_color,
+        color,
         spill_path: None,
         highlight_terms: highlight_terms.as_slice(),
         case_sensitive: compiled.legacy.case_sensitive,
@@ -1213,4 +1206,36 @@ fn run_multi_branch_search(
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Resolves terminal color capability (`TrueColor` vs `Ansi16` vs `None`) from CLI mode + env.
+fn resolve_color_support(mode: ColorMode) -> ColorSupport {
+    let colorterm = env::var("COLORTERM").ok();
+    let term_program = env::var("TERM_PROGRAM").ok();
+    let term = env::var("TERM").ok();
+    let has_truecolor_hint = env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || env::var_os("KITTY_WINDOW_ID").is_some()
+        || env::var_os("WT_SESSION").is_some()
+        || env::var_os("ITERM_SESSION_ID").is_some()
+        || env::var_os("WEZTERM_EXECUTABLE").is_some();
+    match mode {
+        ColorMode::Never => ColorSupport::None,
+        ColorMode::Always => {
+            if colorterm.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("ansi16"))
+                || term_program.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("apple_terminal"))
+            {
+                ColorSupport::Ansi16
+            } else {
+                ColorSupport::TrueColor
+            }
+        }
+        ColorMode::Auto => ColorSupport::detect(
+            io::stdout().is_terminal(),
+            env::var_os("NO_COLOR").is_some(),
+            colorterm.as_deref(),
+            term_program.as_deref(),
+            term.as_deref(),
+            has_truecolor_hint,
+        ),
+    }
 }
