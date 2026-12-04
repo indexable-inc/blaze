@@ -19,7 +19,7 @@ use core::ops::Range;
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 use blaze_tier::{Os, RelocKind};
 
-use crate::enc::{self, Cond, Ftype, Size};
+use crate::enc::{self, Cond, Ftype, Lse, Size};
 
 /// Sentinel `vflag_def` / `vflag_use` value meaning "no virtual flag".
 pub const NO_VFLAG: u32 = u32::MAX;
@@ -375,6 +375,8 @@ pub enum AddrMode {
     BaseOff { base: MReg, off: i32 },
     /// `[base, idx{, lsl #shift}]` (`shift` is `0` or `size.scale_shift()`).
     ScaledIdx { base: MReg, idx: MReg, shift: u8 },
+    /// `[base, w_idx, uxtw{ #shift}]` (zero-extended 32-bit index; `shift` is `0` or `size.scale_shift()`).
+    UxtwIdx { base: MReg, idx: MReg, shift: u8 },
     /// `[base], #off` (post-index writeback, `off` in `-256..=255`).
     PostIdx { base: MReg, off: i16 },
     /// `[base, #off]!` (pre-index writeback, `off` in `-256..=255`).
@@ -490,6 +492,46 @@ pub enum ShiftKind {
     Ror,
 }
 
+/// Typed wrapper over [`crate::enc::Lse`] for [`MOp::LseRmw`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MLseOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
+}
+
+impl MLseOp {
+    #[inline]
+    pub(crate) const fn to_enc(self) -> Lse {
+        match self {
+            Self::Add => Lse::Add,
+            Self::Clr => Lse::Clr,
+            Self::Eor => Lse::Eor,
+            Self::Set => Lse::Set,
+            Self::Smax => Lse::Smax,
+            Self::Smin => Lse::Smin,
+            Self::Umax => Lse::Umax,
+            Self::Umin => Lse::Umin,
+            Self::Swp => Lse::Swp,
+        }
+    }
+}
+
+/// Local PC-relative micro-kernel stub appended once at the end of [`mencode`] for [`MNoteKind::LocalStub`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LocalStubKind {
+    Sme2GemmF32,
+    Sme2GemmF64,
+    Sme2GemmI8I32,
+    Sme2GemmU8U32,
+}
+
 /// Scalar floating-point operation selector for [`MOp::FpAlu`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FpAluOp {
@@ -497,6 +539,10 @@ pub enum FpAluOp {
     Sub,
     Mul,
     Div,
+    FminNm,
+    FmaxNm,
+    Fmin,
+    Fmax,
     Madd,
     Msub,
     Mov,
@@ -608,6 +654,40 @@ pub enum VecAluOp {
     Rev16,
     /// `rev64 vd.T, vn.T` (`elem_size`: `0=16b, 1=8h, 2=4s`).
     Rev64,
+    /// `ins vd.Ts[lane], rn` (`dst` is RMW vector, `rn` is GPR; `elem_size`: `0=b, 1=h, 2=s, 3=d`).
+    InsGpr { lane: u8 },
+    /// `ins vd.Ts[lane], vn.Ts[0]` (`dst` is RMW vector, `rn` is FP scalar/vector; `elem_size`: `2=s, 3=d`).
+    InsElem0 { lane: u8 },
+    /// `sdot vd.4s, vn.16b, vm.16b` (`dst` is RMW vector).
+    Sdot,
+    /// `udot vd.4s, vn.16b, vm.16b` (`dst` is RMW vector).
+    Udot,
+    /// `fcvtl vd.4s, vn.4h`.
+    Fcvtl4h,
+    /// `fcvtl2 vd.4s, vn.8h`.
+    Fcvtl2_8h,
+    /// `fcvtn vd.4h, vn.4s`.
+    Fcvtn4s,
+    /// `bfcvtn vd.4h, vn.4s`.
+    Bfcvtn4s,
+    /// `shll vd.4s, vn.4h, #16`.
+    Shll4h16,
+    /// `shll2 vd.4s, vn.8h, #16`.
+    Shll2_8h16,
+    /// `movi vd.16b, #imm8` (zero-operand rematerializable constant vector).
+    MoviImm { imm8: u8 },
+    /// `cnt vd.16b, vn.16b` (per-byte population count).
+    Cnt16b,
+    /// `uaddlp vd.T, vn.T` (`elem_size`: `0=16b->8h, 1=8h->4s, 2=4s->2d`).
+    Uaddlp,
+    /// `xtn vd.2s, vn.2d`.
+    Xtn2s,
+    /// `umull vd.2d, vn.2s, vm.2s`.
+    Umull2d,
+    /// `umull2 vd.2d, vn.4s, vm.4s`.
+    Umull2_2d,
+    /// `uzp2 vd.4s, vn.4s, vm.4s`.
+    Uzp2_4s,
 }
 
 /// Typed AArch64 machine instruction enum.
@@ -668,6 +748,8 @@ pub enum MOp {
     AddLo12 { dst: MReg, rn: MReg },
     AdrTable { dst: MReg, table_id: u32 },
     Bl,
+    /// External `b <imm26>` tail-call branch (patched via `RelocKind::Branch26` under `CallMode::DirectBl`).
+    BExt,
     Blr { target: MReg },
     Br { target: MReg },
     B { target: MBlock },
@@ -679,6 +761,20 @@ pub enum MOp {
     Ret,
     Brk { imm: u16 },
     Prfm { base: MReg, imm12: u16 },
+    /// Hardware CRC32 / CRC32C (`crc32b`/`crc32x`/`crc32cb`/`crc32cx`).
+    Crc32 { dst: MReg, rn: MReg, rm: MReg, castagnoli: bool, wide: bool },
+    /// Load-acquire (`ldarb`/`ldarh`/`ldar`).
+    Ldar { dst: MReg, base: MReg, size: MemSize },
+    /// Store-release (`stlrb`/`stlrh`/`stlr`).
+    Stlr { src: MReg, base: MReg, size: MemSize },
+    /// FEAT_LSE atomic RMW (`ldadd`/`ldclr`/`ldeor`/`ldset`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`/`swp`).
+    LseRmw { op: MLseOp, dst: MReg, val: MReg, base: MReg, size: MemSize, acq: bool, rel: bool },
+    /// FEAT_LSE compare-and-swap (`cas`/`casa`/`casl`/`casal`): `dst_expected` is read AND overwritten with old memory value.
+    LseCas { dst_expected: MReg, new_val: MReg, base: MReg, size: MemSize, acq: bool, rel: bool },
+    /// Load-exclusive (`ldxr`/`ldaxr`) for LL/SC fallback atomics.
+    Ldxr { dst: MReg, base: MReg, size: MemSize, acq: bool },
+    /// Store-exclusive (`stxr`/`stlxr`) for LL/SC fallback atomics (`status` is early-clobber, distinct from `src`/`base`).
+    Stxr { status: MReg, src: MReg, base: MReg, size: MemSize, rel: bool },
     Udf,
     Nop,
     /// SSA-only parallel register copy referencing `MFunc::copy_pairs[start..start + len]`.
@@ -719,6 +815,7 @@ impl MOp {
             | Self::CcmpReg { .. }
             | Self::FpCmp { .. }
             | Self::Bl
+            | Self::BExt
             | Self::Blr { .. } => true,
             Self::RawWord { writes_flags, .. } => writes_flags,
             Self::Mov { .. }
@@ -768,6 +865,13 @@ impl MOp {
             | Self::Ret
             | Self::Brk { .. }
             | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
             | Self::Udf
             | Self::Nop
             | Self::ParallelCopy { .. } => false,
@@ -834,6 +938,7 @@ impl MOp {
             | Self::AddLo12 { .. }
             | Self::AdrTable { .. }
             | Self::Bl
+            | Self::BExt
             | Self::Blr { .. }
             | Self::Br { .. }
             | Self::B { .. }
@@ -844,6 +949,13 @@ impl MOp {
             | Self::Ret
             | Self::Brk { .. }
             | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
             | Self::Udf
             | Self::Nop
             | Self::ParallelCopy { .. } => false,
@@ -854,7 +966,7 @@ impl MOp {
     #[inline]
     pub const fn is_unconditional_terminator(&self) -> bool {
         match *self {
-            Self::B { .. } | Self::Br { .. } | Self::Ret | Self::Brk { .. } | Self::Udf => true,
+            Self::B { .. } | Self::BExt | Self::Br { .. } | Self::Ret | Self::Brk { .. } | Self::Udf => true,
             Self::BCond { cond, .. } => matches!(cond, MCond::Al | MCond::Nv),
             Self::RawWord { word, .. } => enc::is_unconditional_terminator(word),
             Self::Mov { .. }
@@ -917,6 +1029,13 @@ impl MOp {
             | Self::Tbz { .. }
             | Self::Tbnz { .. }
             | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
             | Self::Nop
             | Self::ParallelCopy { .. } => false,
         }
@@ -1001,6 +1120,8 @@ pub enum MNoteKind {
     /// to each `Bl` / `Blr` instruction so `mopt` block relocations/pruning and `msched`
     /// instruction reordering can never desynchronize call-site clobbers.
     CallClobbers { mask: u64 },
+    /// Local PC-relative micro-kernel stub call site (`MOp::Bl` patched in [`mencode`]).
+    LocalStub { kind: LocalStubKind },
 }
 
 /// Linked-list node in [`MFunc::notes`] allowing multiple notes per instruction with zero extra arrays.
@@ -1674,7 +1795,7 @@ fn verify_addr_mode(
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
         }
-        AddrMode::ScaledIdx { base, idx, shift } => {
+        AddrMode::ScaledIdx { base, idx, shift } | AddrMode::UxtwIdx { base, idx, shift } => {
             verify_reg(func, inst, base, OperandRole::GprOrSp)?;
             verify_reg(func, inst, idx, OperandRole::GprOrZr)?;
             if shift != 0 && shift != size.scale_shift() {
@@ -1953,7 +2074,53 @@ fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
         }
-        MOp::Bl | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret | MOp::Brk { .. } | MOp::Udf | MOp::Nop => {}
+        MOp::Crc32 { dst, rn, rm, .. } => {
+            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
+        }
+        MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
+            if size.is_fp_or_vec() {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+        }
+        MOp::Stlr { src, base, size } => {
+            if size.is_fp_or_vec() {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, src, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+        }
+        MOp::LseRmw { dst, val, base, size, .. } => {
+            if size.is_fp_or_vec() {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, val, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+        }
+        MOp::LseCas { dst_expected, new_val, base, size, .. } => {
+            if size.is_fp_or_vec() {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst_expected, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, new_val, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+        }
+        MOp::Stxr { status, src, base, size, .. } => {
+            if size.is_fp_or_vec() {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, status, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, src, OperandRole::GprOrZr)?;
+            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+            if !func.is_ssa && (status == src || status == base) {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+        }
+        MOp::Bl | MOp::BExt | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret | MOp::Brk { .. } | MOp::Udf | MOp::Nop => {}
     }
     Ok(())
 }
@@ -2008,7 +2175,14 @@ fn verify_fp_alu(
 ) -> Result<(), MVerifyError> {
     let fp_role = if double { OperandRole::Fp64 } else { OperandRole::Fp32 };
     match fp_op {
-        FpAluOp::Add | FpAluOp::Sub | FpAluOp::Mul | FpAluOp::Div => {
+        FpAluOp::Add
+        | FpAluOp::Sub
+        | FpAluOp::Mul
+        | FpAluOp::Div
+        | FpAluOp::FminNm
+        | FpAluOp::FmaxNm
+        | FpAluOp::Fmin
+        | FpAluOp::Fmax => {
             verify_reg(func, inst, dst, fp_role)?;
             verify_reg(func, inst, rn, fp_role)?;
             let Some(m) = rm else {
@@ -2246,6 +2420,49 @@ fn verify_vec_alu(
             }
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
+        }
+        VecAluOp::InsGpr { lane } => {
+            if elem_size > 3 || u32::from(lane) >= (16u32 >> u32::from(elem_size)) {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
+        }
+        VecAluOp::InsElem0 { lane } => {
+            if (elem_size != 2 && elem_size != 3) || u32::from(lane) >= (16u32 >> u32::from(elem_size)) {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
+        }
+        VecAluOp::Sdot | VecAluOp::Udot | VecAluOp::Umull2d | VecAluOp::Umull2_2d | VecAluOp::Uzp2_4s => {
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
+            let Some(m) = rm else {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            };
+            verify_reg(func, inst, m, OperandRole::Vec128)?;
+        }
+        VecAluOp::Fcvtl4h
+        | VecAluOp::Fcvtl2_8h
+        | VecAluOp::Fcvtn4s
+        | VecAluOp::Bfcvtn4s
+        | VecAluOp::Shll4h16
+        | VecAluOp::Shll2_8h16
+        | VecAluOp::Cnt16b
+        | VecAluOp::Xtn2s => {
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
+        }
+        VecAluOp::Uaddlp => {
+            if elem_size > 2 {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
+        }
+        VecAluOp::MoviImm { .. } => {
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
         }
     }
     Ok(())
@@ -2535,6 +2752,7 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
     let mut trap_byte_offs: Vec<TrapAt, Alloc<'a>> = Vec::new_in(alloc);
     let mut unwind_byte_offs: Vec<UnwindAt, Alloc<'a>> = Vec::new_in(alloc);
     let mut table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>> = Vec::new_in(alloc);
+    let mut local_stub_sites: Vec<(LocalStubKind, u32), Alloc<'a>> = Vec::new_in(alloc);
     let mut relaxed_branches: u32 = 0;
 
     // Final 1-pass emission: every block offset & displacement is exact!
@@ -2590,6 +2808,9 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
                             table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
                         }
                     }
+                    MNoteKind::LocalStub { kind } => {
+                        local_stub_sites.push((kind, word_idx));
+                    }
                     MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
                 }
                 cur_note = note.next;
@@ -2600,6 +2821,40 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
                 relaxed_branches = relaxed_branches.saturating_add(1);
             }
             encode_inst(op, inst, word_idx, is_relaxed, &block_word_off, &mut words)?;
+        }
+    }
+
+    // Append any referenced local PC-relative SME2 micro-kernel stubs once per kind and patch their `bl` call sites.
+    if !local_stub_sites.is_empty() {
+        for kind in [
+            LocalStubKind::Sme2GemmF32,
+            LocalStubKind::Sme2GemmF64,
+            LocalStubKind::Sme2GemmI8I32,
+            LocalStubKind::Sme2GemmU8U32,
+        ] {
+            if !local_stub_sites.iter().any(|&(k, _)| k == kind) {
+                continue;
+            }
+            while words.len() % 4 != 0 {
+                words.push(enc::nop());
+            }
+            let stub_w = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
+            let stub_words = match kind {
+                LocalStubKind::Sme2GemmF32 => super::sme2::emit_sme2_gemm_f32_words(alloc),
+                LocalStubKind::Sme2GemmF64 => super::sme2::emit_sme2_gemm_f64_words(alloc),
+                LocalStubKind::Sme2GemmI8I32 => super::sme2::emit_sme2_gemm_i8_i32_words(alloc),
+                LocalStubKind::Sme2GemmU8U32 => super::sme2::emit_sme2_gemm_u8_u32_words(alloc),
+            };
+            words.extend_from_slice(&stub_words);
+            for &(site_kind, bl_w) in local_stub_sites.iter() {
+                if site_kind == kind {
+                    let delta64 = i64::from(stub_w) - i64::from(bl_w);
+                    let delta = i32::try_from(delta64).map_err(|_| MEncodeError::CodeTooLarge)?;
+                    if let Some(slot) = words.get_mut(to_idx(bl_w)) {
+                        *slot = enc::bl(delta);
+                    }
+                }
+            }
         }
     }
 
@@ -2901,6 +3156,38 @@ fn encode_mem_single(
             }
             Ok(word)
         }
+        AddrMode::UxtwIdx { base, idx, shift } => {
+            let rn = req_gpr_or_sp(inst, base)?;
+            let rm = req_gpr_or_zr(inst, idx)?;
+            let scaled = shift != 0 && shift == size.scale_shift();
+            if size == MemSize::Q128 {
+                let w = if is_load {
+                    enc::ldr_q_reg(rt, rn, rm, scaled)
+                } else {
+                    enc::str_q_reg(rt, rn, rm, scaled)
+                };
+                // Change `option = 011` (LSL) to `option = 010` (UXTW) by clearing bit 13.
+                return Ok(w & !(1u32 << 13));
+            }
+            let enc_sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let mut word = if is_load {
+                if scaled {
+                    enc::ldr_reg_uxtw_scaled(enc_sz, rt, rn, rm)
+                } else {
+                    enc::ldr_reg_uxtw(enc_sz, rt, rn, rm)
+                }
+            } else if scaled {
+                enc::str_reg_uxtw_scaled(enc_sz, rt, rn, rm)
+            } else {
+                enc::str_reg_uxtw(enc_sz, rt, rn, rm)
+            };
+            if size.is_fp_or_vec() {
+                word = enc::fp_access(word);
+            } else if is_load {
+                word = apply_signed(word);
+            }
+            Ok(word)
+        }
         AddrMode::PostIdx { base, off } | AddrMode::PreIdx { base, off } => {
             let rn = req_gpr_or_sp(inst, base)?;
             let simm9 = i32::from(off);
@@ -3031,6 +3318,30 @@ fn encode_fp_alu(
             let n = req_vec(inst, rn)?;
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
             Ok(enc::fbin(0b0001, double, rd, n, m))
+        }
+        FpAluOp::Fmax => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::fbin(0b0100, double, rd, n, m))
+        }
+        FpAluOp::Fmin => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::fbin(0b0101, double, rd, n, m))
+        }
+        FpAluOp::FmaxNm => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::fbin(0b0110, double, rd, n, m))
+        }
+        FpAluOp::FminNm => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::fbin(0b0111, double, rd, n, m))
         }
         FpAluOp::Madd => {
             let rd = req_vec(inst, dst)?;
@@ -3261,6 +3572,56 @@ fn encode_vec_alu(
         VecAluOp::Rev32 => Ok(enc::rev32_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?)),
         VecAluOp::Rev16 => Ok(enc::rev16_v(req_vec(inst, dst)?, req_vec(inst, rn)?)),
         VecAluOp::Rev64 => Ok(enc::rev64_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::InsGpr { lane } => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_gpr_or_zr(inst, rn)?;
+            let imm5 = (u8_to_u32(lane) << (sz + 1)) | (1u32 << sz);
+            Ok(0x4e00_1c00 | ((imm5 & 0x1f) << 16) | (n << 5) | rd)
+        }
+        VecAluOp::InsElem0 { lane } => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let imm5 = (u8_to_u32(lane) << (sz + 1)) | (1u32 << sz);
+            Ok(0x6e00_0400 | ((imm5 & 0x1f) << 16) | (n << 5) | rd)
+        }
+        VecAluOp::Sdot => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(super::sme2::sdot_4s(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
+        VecAluOp::Udot => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(super::sme2::udot_4s(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
+        VecAluOp::Fcvtl4h => Ok(super::sme2::fcvtl_4s_4h(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Fcvtl2_8h => Ok(super::sme2::fcvtl2_4s_8h(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Fcvtn4s => Ok(super::sme2::fcvtn_4h_4s(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Bfcvtn4s => Ok(super::sme2::bfcvtn_4h_4s(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Shll4h16 => Ok(super::sme2::shll_4s_4h_16(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Shll2_8h16 => Ok(super::sme2::shll2_4s_8h_16(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::MoviImm { imm8 } => Ok(super::sme2::movi_16b_imm(req_vec(inst, dst)?, imm8)),
+        VecAluOp::Cnt16b => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            Ok(0x4e20_5800 | (n << 5) | rd)
+        }
+        VecAluOp::Uaddlp => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            Ok(0x6e20_2800 | (sz << 22) | (n << 5) | rd)
+        }
+        VecAluOp::Xtn2s => Ok(enc::xtn_2s(req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Umull2d => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::umull_2d(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
+        VecAluOp::Umull2_2d => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::umull2_2d(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
+        VecAluOp::Uzp2_4s => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::uzp2_4s(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
     }
 }
 
@@ -3650,6 +4011,9 @@ fn encode_inst(
         MOp::Bl => {
             out.push(enc::bl(0));
         }
+        MOp::BExt => {
+            out.push(enc::b(0));
+        }
         MOp::Blr { target } => {
             out.push(enc::blr(req_gpr_or_zr(inst, target)?));
         }
@@ -3732,6 +4096,51 @@ fn encode_inst(
         MOp::Prfm { base, imm12 } => {
             let b = req_gpr_or_sp(inst, base)?;
             out.push(enc::prfm_pldl1keep(b, u16_to_u32(imm12)));
+        }
+        MOp::Crc32 { dst, rn, rm, castagnoli, wide } => {
+            let rd = req_gpr_or_zr(inst, dst)?;
+            let n = req_gpr_or_zr(inst, rn)?;
+            let m = req_gpr_or_zr(inst, rm)?;
+            out.push(enc::crc32(castagnoli, if wide { 3 } else { 0 }, rd, n, m));
+        }
+        MOp::Ldar { dst, base, size } => {
+            let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let rd = req_gpr_or_zr(inst, dst)?;
+            let b = req_gpr_or_sp(inst, base)?;
+            out.push(enc::ldar(sz, rd, b));
+        }
+        MOp::Stlr { src, base, size } => {
+            let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let rt = req_gpr_or_zr(inst, src)?;
+            let b = req_gpr_or_sp(inst, base)?;
+            out.push(enc::stlr(sz, rt, b));
+        }
+        MOp::LseRmw { op, dst, val, base, size, acq, rel } => {
+            let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let rd = req_gpr_or_zr(inst, dst)?;
+            let rs = req_gpr_or_zr(inst, val)?;
+            let b = req_gpr_or_sp(inst, base)?;
+            out.push(enc::lse(op.to_enc(), sz, acq, rel, rs, rd, b));
+        }
+        MOp::LseCas { dst_expected, new_val, base, size, acq, rel } => {
+            let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let rs = req_gpr_or_zr(inst, dst_expected)?;
+            let rt = req_gpr_or_zr(inst, new_val)?;
+            let b = req_gpr_or_sp(inst, base)?;
+            out.push(enc::cas(sz, acq, rel, rs, rt, b));
+        }
+        MOp::Ldxr { dst, base, size, acq } => {
+            let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let rd = req_gpr_or_zr(inst, dst)?;
+            let b = req_gpr_or_sp(inst, base)?;
+            out.push(enc::ldxr(sz, acq, rd, b));
+        }
+        MOp::Stxr { status, src, base, size, rel } => {
+            let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
+            let rs = req_gpr_or_zr(inst, status)?;
+            let rt = req_gpr_or_zr(inst, src)?;
+            let b = req_gpr_or_sp(inst, base)?;
+            out.push(enc::stxr(sz, rel, rs, rt, b));
         }
         MOp::Udf => out.push(0),
         MOp::Nop => out.push(enc::nop()),

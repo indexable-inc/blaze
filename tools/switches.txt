@@ -16,8 +16,6 @@ crates/blaze-cli/src/engine_check.rs	crates/blaze-engine/src/kinds.rs	D157 (end-
 crates/blaze-consteval/src/machine	crates/blaze-body-eval	D119 rule 7 (backend-next.md "One lowering", P5, P7)	P7: constants evaluated over the body by blaze-body-eval; the machine's own compiler deleted (its memory stays)
 crates/blaze-consteval/src/machine.rs	crates/blaze-query	D225 (query-answers.md)	the machine's own `Answer<T>{Done, Need}` and `Stop::Need` are blaze_query::Answer and Needed; `ConstWorld`'s 6 Option and 1 bool facts answer Answer; the trait marked #[blaze::query]
 crates/blaze-drive/src/answers.rs	crates/blaze-answer	D157 (end-state.md)	the answer table read and written through blaze-answer; answers.rs deleted
-crates/blaze-emit/src/opt/isel.rs	crates/blaze-emit/src/opt/misel.rs	docs/plan/design/opt-a64-architecture.md (V3)	the Optimizer tier selects through MFunc (misel); V2's isel.rs deleted
-crates/blaze-emit/src/opt/regalloc.rs	crates/blaze-emit/src/opt/mra.rs	docs/plan/design/opt-a64-architecture.md (V3)	the Optimizer tier allocates on MFunc (mra); V2's regalloc.rs deleted
 crates/blaze-engine/src/pages.rs	crates/blaze-answer	D157 (end-state.md)	the engine's stored answer written through blaze-answer; pages.rs deleted
 crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One lowering", P7)	P7: the borrow check reads blaze-body-flow's projection of the body; blaze-flow-lower, its oracle until then, deleted
 crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted

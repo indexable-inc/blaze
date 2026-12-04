@@ -833,13 +833,8 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     }
 
     static TEST_STATIC_VAL: u64 = 0x1122_3344_5566_7788;
-    // Import words holding the addresses of `TEST_STATIC_VAL` and `add_triple` (8-byte aligned!).
-    static mut STATIC_GOT_WORD: u64 = 0;
-    static mut FUNC_GOT_WORD: u64 = 0;
-    unsafe {
-        STATIC_GOT_WORD = core::ptr::addr_of!(TEST_STATIC_VAL) as u64;
-        FUNC_GOT_WORD = add_triple as *const () as u64;
-    }
+    let static_val_addr = u64::try_from(core::ptr::addr_of!(TEST_STATIC_VAL).addr()).unwrap_or(0);
+    let func_target_addr = u64::try_from((add_triple as *const ()).addr()).unwrap_or(0);
 
     struct ExtNames;
     impl Names for ExtNames {
@@ -856,13 +851,16 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
         }
     }
 
-    struct ExtWords;
+    struct ExtWords {
+        static_got: u64,
+        func_got: u64,
+    }
     impl Words for ExtWords {
         fn word(&mut self, target: Target, call: bool) -> Result<u64, ImageError> {
             if target == (Target { space: Space::Static, symbol: Symbol::of_name("test_static") }) && !call {
-                Ok(core::ptr::addr_of!(STATIC_GOT_WORD) as u64)
+                Ok(self.static_got)
             } else if target == (Target { space: Space::Func, symbol: Symbol::of_name("test_func") }) {
-                Ok(core::ptr::addr_of!(FUNC_GOT_WORD) as u64)
+                Ok(self.func_got)
             } else {
                 Err(ImageError::Unbound { target })
             }
@@ -934,14 +932,23 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     // 2. Place and execute the sealed `CodeRecord` on live Apple Silicon hardware!
     let code_bytes = rec_view.code().len();
     let relro_len = rec_view.relro().len();
-    let align = 1usize << rec_view.relro_align();
+    let align = (1usize << rec_view.relro_align()).max(8);
     let sym = Symbol::of_name("blaze-emit opt ext test");
     let mut done: Result<(), PlaceError> = Ok(());
-    let exec = Executable::written(code_bytes, relro_len + align, |code, data| {
-        let skip = (align - data.as_ptr() as usize % align) % align;
+    let exec = Executable::written(code_bytes, relro_len + align + 24, |code, data| {
+        let skip = (align - data.as_ptr().addr() % align) % align;
+        let got_off = (skip + relro_len + 7) & !7;
+        data[got_off..got_off + 8].copy_from_slice(&static_val_addr.to_le_bytes());
+        data[got_off + 8..got_off + 16].copy_from_slice(&func_target_addr.to_le_bytes());
+        let data_base = u64::try_from(data.as_ptr().addr()).unwrap_or(0);
+        let static_got = data_base + u64::try_from(got_off).unwrap_or(0);
+        let func_got = static_got + 8;
         let relro = &mut data[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
-        let mut words = ExtWords;
+        let at = At {
+            code: u64::try_from(code.as_ptr().addr()).unwrap_or(0),
+            relro: u64::try_from(relro.as_ptr().addr()).unwrap_or(0),
+        };
+        let mut words = ExtWords { static_got, func_got };
         done = blaze_code::place::place(&rec_view, sym, at, &mut words, code, relro);
     })
     .expect("W^X exec mapping must succeed");
@@ -949,7 +956,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
 
     let run_fn: extern "C" fn(u64, extern "C" fn(u64, u64) -> u64) -> u64 =
         unsafe { exec.as_fn() };
-    let fn_addr = add_triple as *const () as u64;
+    let fn_addr = func_target_addr;
     for &xv in &[0u64, 7, 42, 9999] {
         let d = add_triple(xv, 100);
         let ind = add_triple(d, 100);
@@ -971,13 +978,16 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
             RoutinePlaces::NONE
         }
     }
-    struct ExtCWords;
+    struct ExtCWords {
+        static_got: u64,
+        func_got: u64,
+    }
     impl Words for ExtCWords {
         fn word(&mut self, target: Target, call: bool) -> Result<u64, ImageError> {
             if target == (Target { space: Space::Outside, symbol: Symbol::of_name("test_static_c") }) && !call {
-                Ok(core::ptr::addr_of!(STATIC_GOT_WORD) as u64)
+                Ok(self.static_got)
             } else if target == (Target { space: Space::Outside, symbol: Symbol::of_name("test_func_c") }) {
-                Ok(core::ptr::addr_of!(FUNC_GOT_WORD) as u64)
+                Ok(self.func_got)
             } else {
                 Err(ImageError::Unbound { target })
             }
@@ -992,12 +1002,21 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     encode(&sealed_c, &mut bytes_c);
     let view_c = read(&bytes_c).expect("encoded bzcode08 must read back");
     let mut done_c: Result<(), PlaceError> = Ok(());
-    let align_c = 1usize << view_c.relro_align();
-    let exec_c = Executable::written(view_c.code().len(), view_c.relro().len() + align_c, |code, data| {
-        let skip = (align_c - data.as_ptr() as usize % align_c) % align_c;
+    let align_c = (1usize << view_c.relro_align()).max(8);
+    let exec_c = Executable::written(view_c.code().len(), view_c.relro().len() + align_c + 24, |code, data| {
+        let skip = (align_c - data.as_ptr().addr() % align_c) % align_c;
+        let got_off = (skip + view_c.relro().len() + 7) & !7;
+        data[got_off..got_off + 8].copy_from_slice(&static_val_addr.to_le_bytes());
+        data[got_off + 8..got_off + 16].copy_from_slice(&func_target_addr.to_le_bytes());
+        let data_base = u64::try_from(data.as_ptr().addr()).unwrap_or(0);
+        let static_got = data_base + u64::try_from(got_off).unwrap_or(0);
+        let func_got = static_got + 8;
         let relro = &mut data[skip..skip + view_c.relro().len()];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
-        let mut words = ExtCWords;
+        let at = At {
+            code: u64::try_from(code.as_ptr().addr()).unwrap_or(0),
+            relro: u64::try_from(relro.as_ptr().addr()).unwrap_or(0),
+        };
+        let mut words = ExtCWords { static_got, func_got };
         done_c = place(&view_c, sym, at, &mut words, code, relro);
     })
     .expect("W^X exec mapping must succeed");
@@ -2460,12 +2479,21 @@ mod std_readiness_tests {
             alloc,
         )
         .expect("every mid-end pass takes the loop");
-        let emitted = crate::opt::isel::emit_opt_a64(
-            late.view(),
+        let misel_opts = crate::opt::misel::MIseOpts {
+            machine: MAC_ARM64,
+            call_mode: crate::opt::CallMode::GotSlot,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: &[],
+            internal_fast: false,
+            internal_fast_calls: &[],
+            fast_mode: false,
+            sfi: None,
+        };
+        let (emitted, _, _) = crate::opt::misel::emit_mfunc_ssa_a64(
+            late.verified(),
             &NoNames,
-            crate::opt::CallMode::GotSlot,
-            MAC_ARM64.features,
-            true,
+            misel_opts,
             alloc,
         )
         .unwrap();
@@ -2474,7 +2502,7 @@ mod std_readiness_tests {
         assert_eq!(f_ptr(), 3);
 
         // 2. Direct non-RPO SSA LIR (latch block 1 before dominating header block 2) emitted
-        //    directly via `emit_opt_a64` without mid-end passes.
+        //    directly via `emit_mfunc_ssa_a64` without mid-end passes.
         let non_rpo_src = "\
 func ptr64 sig s0 attrs [] features \"\"
 type t0 = {i64, i1}
@@ -2503,12 +2531,10 @@ block4 normal:
             blaze_lir::coldsplit::reorder_blocks_rpo(non_rpo.view(), alloc).unwrap().is_some(),
             "test input must genuinely be non-RPO"
         );
-        let emitted2 = crate::opt::isel::emit_opt_a64(
-            non_rpo.view(),
+        let (emitted2, _, _) = crate::opt::misel::emit_mfunc_ssa_a64(
+            verify(non_rpo.view()).unwrap(),
             &NoNames,
-            crate::opt::CallMode::GotSlot,
-            MAC_ARM64.features,
-            true,
+            misel_opts,
             alloc,
         )
         .unwrap();

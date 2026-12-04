@@ -45,8 +45,7 @@ use super::{
     CallMode, Optimizer,
     abi::{AbiFnInput, CallConvKind, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     bolt::{BoltCallEdge, BoltFn, BoltLayoutStats, BoltOpts, PlacedFn, pack_module_pages},
-    MidendError, MidendPass, Plant, Staged, isel, optimize_opt_midend,
-    regalloc::ScratchOrder,
+    MidendError, MidendPass, Plant, Staged, misel, optimize_opt_midend,
 };
 
 /// One input function in a whole-program / crate optimizing compilation batch.
@@ -614,7 +613,6 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
         compiled.push(None);
         known_clobbers.push(None);
     }
-    let is_macos = opts.machine.os == blaze_tier::Os::MacOs;
     let mut ipra_calls_narrowed = 0usize;
 
     for scc_idx in 0..emit_sccs.len() {
@@ -646,34 +644,37 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
                 known_clobbers.get(cidx).and_then(|c| *c)
             };
             let mut narrowed_here = 0usize;
+            let mut misel_call_clobs: Vec<(u32, CallClobbers), Alloc<'a>> = Vec::new_in(alloc);
             for inst in 0..view.len() {
-                if let Some(clob) = lookup_clobbers(inst)
-                    && (CallClobbers::C_ABI_ARM64.clobbered.0 & !clob.clobbered.0) != 0
-                {
-                    narrowed_here += 1;
+                if let Some(clob) = lookup_clobbers(inst) {
+                    if let Ok(inst_u32) = u32::try_from(inst) {
+                        misel_call_clobs.push((inst_u32, clob));
+                    }
+                    if (CallClobbers::C_ABI_ARM64.clobbered.0 & !clob.clobbered.0) != 0 {
+                        narrowed_here += 1;
+                    }
                 }
             }
 
             let fn_plan = abi_plan.plans.get(idx);
-            let scratch_order = fn_plan.map(|p| ScratchOrder {
-                gpr: p.scratch_gpr_order,
-                fp: p.scratch_fp_order,
-            });
+            let scratch_gpr_order = fn_plan.map(|p| p.scratch_gpr_order);
             let preserve_all_cold = fn_plan.is_some_and(|p| p.conv == CallConvKind::ColdPreserveAll);
 
-            let emit_res = isel::emit_opt_a64_with_abi(
-                view,
-                &names,
-                opts.call_mode,
-                opts.machine.features,
-                is_macos,
-                |inst| lookup_clobbers(inst).unwrap_or(CallClobbers::C_ABI_ARM64),
-                scratch_order.as_ref(),
+            let misel_opts = misel::MIseOpts {
+                machine: opts.machine,
+                call_mode: opts.call_mode,
+                scratch_gpr_order,
                 preserve_all_cold,
-                alloc,
-            );
+                call_clobbers: misel_call_clobs.as_slice(),
+                internal_fast: false,
+                internal_fast_calls: &[],
+                fast_mode: false,
+                sfi: None,
+            };
+            let emit_res = misel::emit_mfunc_ssa_a64(verified, &names, misel_opts, alloc)
+                .map(|(emitted, clobbers, _stats)| (emitted, clobbers));
 
-            // `isel` is the module path's one selector: its refusal is the module's error.
+            // `misel` is the module path's one selector: its refusal is the module's error.
             let (emitted, mut clobbers) = emit_res?;
             ipra_calls_narrowed += narrowed_here;
 
