@@ -112,6 +112,8 @@ pub mod parse;
 pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
+/// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
+pub mod portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
 pub mod pre;
 pub mod print;
