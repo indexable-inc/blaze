@@ -2042,11 +2042,13 @@ dependencies = [
 name = "gpu"
 version = "0.0.0"
 dependencies = [
+ "blaze-cad-field",
  "blaze-cir",
  "blaze-hw-probe",
  "blaze-own",
  "blaze-silicon",
  "blaze-sim",
+ "blaze-units",
  "gpu-macros",
 ]
 
