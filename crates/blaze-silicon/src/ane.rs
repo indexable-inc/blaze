@@ -412,49 +412,40 @@ impl Drop for IoSurfaceBuf {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn stage_mil_file(hex_id: &str, mil_source: &str) -> Result<(), SiliconError> {
-    // SAFETY: `NSTemporaryDirectory` returns an autoreleased `NSString*` in the active pool.
-    let tmp_ns: Id = unsafe { objc::NSTemporaryDirectory() };
-    let mut tmp_dir = ErrorMsg::new();
-    // SAFETY: `tmp_ns` is null or a valid `NSString*`.
-    unsafe { copy_ns_string(tmp_ns, &mut tmp_dir) };
-    if tmp_dir.is_empty() {
-        return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
-            "NSTemporaryDirectory returned empty path",
+/// Size in bytes of the CoreML `BLOBFILE` header preceding raw FP16 weight payload bytes.
+pub const ANE_WEIGHT_BLOB_HEADER_BYTES: usize = 128;
+
+/// Builds the 128-byte CoreML `BLOBFILE` header for a single contiguous IEEE-754 FP16 weight
+/// payload of `data_bytes` bytes (offset `64` in MIL `BLOBFILE(..., offset=uint64(64))`).
+pub fn build_fp16_weight_blob_header(data_bytes: usize) -> Result<[u8; ANE_WEIGHT_BLOB_HEADER_BYTES], SiliconError> {
+    if data_bytes == 0 || !data_bytes.is_multiple_of(2) || data_bytes > u32::MAX as usize {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "ANE FP16 weight blob payload must be non-empty, even-sized, and <= u32::MAX bytes",
         )));
     }
+    let mut hdr = [0u8; ANE_WEIGHT_BLOB_HEADER_BYTES];
+    // CoreML BLOBFILE storage header (bytes 0..64): count = 1, version = 2.
+    hdr[0] = 1;
+    hdr[4] = 2;
+    // Chunk header (bytes 64..128): magic = 0xDEADBEEF, data_type = 2 (FP16), size, offset = 128.
+    hdr[64..68].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    hdr[68..72].copy_from_slice(&2u32.to_le_bytes());
+    hdr[72..76].copy_from_slice(&(data_bytes as u32).to_le_bytes());
+    hdr[80..84].copy_from_slice(&(ANE_WEIGHT_BLOB_HEADER_BYTES as u32).to_le_bytes());
+    Ok(hdr)
+}
 
-    let mut path = PathBuf1024::new();
-    path.push_bytes(tmp_dir.as_str().as_bytes())?;
-    if !path.ends_with_slash() {
-        path.push_bytes(b"/")?;
-    }
-    path.push_bytes(hex_id.as_bytes())?;
-
-    // SAFETY: `path.as_c_ptr()` is a valid NUL-terminated directory path.
-    let mk_rc = unsafe { objc::mkdir(path.as_c_ptr(), 0o755) };
-    if mk_rc < 0 {
-        let err = last_errno();
-        if err != EEXIST {
-            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
-                "mkdir for ANE MIL staging dir failed (errno={err})"
-            ))));
-        }
-    }
-
-    path.push_bytes(b"/model.mil")?;
-
+#[cfg(target_os = "macos")]
+fn write_all_posix_file(path: &PathBuf1024, bytes: &[u8], label: &str) -> Result<(), SiliconError> {
     // SAFETY: `path.as_c_ptr()` is a valid NUL-terminated file path.
     let fd = unsafe { posix_open_create_trunc(path.as_c_ptr()) };
     if fd < 0 {
         let err = last_errno();
         return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
-            "open(model.mil) failed (errno={err})"
+            "open({label}) failed (errno={err})"
         ))));
     }
 
-    let bytes = mil_source.as_bytes();
     let mut written = 0usize;
     while written < bytes.len() {
         let rem = &bytes[written..];
@@ -468,15 +459,15 @@ fn stage_mil_file(hex_id: &str, mil_source: &str) -> Result<(), SiliconError> {
             // SAFETY: `fd` is open and must be closed before returning error.
             let _ = unsafe { objc::close(fd) };
             return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
-                "write(model.mil) failed (errno={err})"
+                "write({label}) failed (errno={err})"
             ))));
         }
         if n == 0 {
             // SAFETY: `fd` is open and must be closed before returning error.
             let _ = unsafe { objc::close(fd) };
-            return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
-                "write(model.mil) returned 0 bytes written",
-            )));
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                "write({label}) returned 0 bytes written"
+            ))));
         }
         written += n as usize;
     }
@@ -486,17 +477,101 @@ fn stage_mil_file(hex_id: &str, mil_source: &str) -> Result<(), SiliconError> {
     if close_rc < 0 {
         let err = last_errno();
         return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
-            "close(model.mil) failed (errno={err})"
+            "close({label}) failed (errno={err})"
         ))));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stage_mil_files(
+    hex_id: &str,
+    mil_source: &str,
+    weight_blob: Option<&[u8]>,
+) -> Result<(), SiliconError> {
+    // SAFETY: `NSTemporaryDirectory` returns an autoreleased `NSString*` in the active pool.
+    let tmp_ns: Id = unsafe { objc::NSTemporaryDirectory() };
+    let mut tmp_dir = ErrorMsg::new();
+    // SAFETY: `tmp_ns` is null or a valid `NSString*`.
+    unsafe { copy_ns_string(tmp_ns, &mut tmp_dir) };
+    if tmp_dir.is_empty() {
+        return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+            "NSTemporaryDirectory returned empty path",
+        )));
+    }
+
+    let mut base_dir = PathBuf1024::new();
+    base_dir.push_bytes(tmp_dir.as_str().as_bytes())?;
+    if !base_dir.ends_with_slash() {
+        base_dir.push_bytes(b"/")?;
+    }
+    base_dir.push_bytes(hex_id.as_bytes())?;
+
+    // SAFETY: `base_dir.as_c_ptr()` is a valid NUL-terminated directory path.
+    let mk_rc = unsafe { objc::mkdir(base_dir.as_c_ptr(), 0o755) };
+    if mk_rc < 0 {
+        let err = last_errno();
+        if err != EEXIST {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                "mkdir for ANE MIL staging dir failed (errno={err})"
+            ))));
+        }
+    }
+
+    let mut mil_path = PathBuf1024::new();
+    mil_path.push_bytes(&base_dir.buf[..base_dir.len])?;
+    mil_path.push_bytes(b"/model.mil")?;
+    write_all_posix_file(&mil_path, mil_source.as_bytes(), "model.mil")?;
+
+    if let Some(blob) = weight_blob {
+        let mut weights_dir = PathBuf1024::new();
+        weights_dir.push_bytes(&base_dir.buf[..base_dir.len])?;
+        weights_dir.push_bytes(b"/weights")?;
+        // SAFETY: `weights_dir.as_c_ptr()` is a valid NUL-terminated directory path.
+        let mk_w_rc = unsafe { objc::mkdir(weights_dir.as_c_ptr(), 0o755) };
+        if mk_w_rc < 0 {
+            let err = last_errno();
+            if err != EEXIST {
+                return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                    "mkdir for ANE weights dir failed (errno={err})"
+                ))));
+            }
+        }
+        weights_dir.push_bytes(b"/weight.bin")?;
+        write_all_posix_file(&weights_dir, blob, "weights/weight.bin")?;
     }
 
     Ok(())
 }
 
 impl AneProgram {
-    /// Compiles and loads a MIL text graph onto the live Apple Neural Engine.
+    /// Compiles and loads a weightless MIL text graph onto the live Apple Neural Engine.
     #[cfg(target_os = "macos")]
     pub fn compile_mil(mil_source: &str) -> Result<Self, SiliconError> {
+        Self::compile_mil_inner(mil_source, None)
+    }
+
+    /// Compiles and loads a MIL text graph referencing `@model_path/weights/weight.bin` (with
+    /// a 128-byte CoreML `BLOBFILE` header from [`build_fp16_weight_blob_header`]) onto the live
+    /// Apple Neural Engine.
+    #[cfg(target_os = "macos")]
+    pub fn compile_mil_with_weights(
+        mil_source: &str,
+        weight_blob: &[u8],
+    ) -> Result<Self, SiliconError> {
+        if weight_blob.len() <= ANE_WEIGHT_BLOB_HEADER_BYTES {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "AneProgram::compile_mil_with_weights requires weight_blob larger than 128-byte header",
+            )));
+        }
+        Self::compile_mil_inner(mil_source, Some(weight_blob))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn compile_mil_inner(
+        mil_source: &str,
+        weight_blob: Option<&[u8]>,
+    ) -> Result<Self, SiliconError> {
         if mil_source.is_empty() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "AneProgram::compile_mil requires non-empty MIL source",
@@ -520,7 +595,29 @@ impl AneProgram {
         }
 
         let mil_data = ns_data_from_bytes(mil_source.as_bytes());
-        let weights = ns_empty_dict();
+        let weights = if let Some(blob) = weight_blob {
+            let blob_data = ns_data_from_bytes(blob);
+            let entry = ns_mutable_dict();
+            let outer = ns_mutable_dict();
+            if blob_data.is_null() || entry.is_null() || outer.is_null() {
+                return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
+                    "failed to construct weights NSDictionary for ANE MIL descriptor",
+                )));
+            }
+            let k_offset = ns_string_from_str("offset");
+            let k_data = ns_string_from_str("data");
+            let k_path = ns_string_from_str("@model_path/weights/weight.bin");
+            let v_zero = ns_number_i32(0);
+            // SAFETY: `entry` and `outer` are valid `NSMutableDictionary` objects with Foundation keys/values.
+            unsafe { dict_set_object(entry, k_offset, v_zero) };
+            // SAFETY: `entry` is a valid `NSMutableDictionary`.
+            unsafe { dict_set_object(entry, k_data, blob_data) };
+            // SAFETY: `outer` is a valid `NSMutableDictionary`.
+            unsafe { dict_set_object(outer, k_path, entry) };
+            outer
+        } else {
+            ns_empty_dict()
+        };
         if mil_data.is_null() || weights.is_null() {
             return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
                 "failed to construct NSData / NSDictionary for MIL descriptor",
@@ -564,7 +661,7 @@ impl AneProgram {
             )));
         }
 
-        stage_mil_file(hex_id.as_str(), mil_source)?;
+        stage_mil_files(hex_id.as_str(), mil_source, weight_blob)?;
 
         let empty_opts = ns_empty_dict();
         let mut err_obj: Id = core::ptr::null_mut();
@@ -607,6 +704,17 @@ impl AneProgram {
     /// Refuses cleanly on non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
     pub fn compile_mil(_mil_source: &str) -> Result<Self, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Apple Neural Engine compilation requires macOS",
+        )))
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn compile_mil_with_weights(
+        _mil_source: &str,
+        _weight_blob: &[u8],
+    ) -> Result<Self, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Apple Neural Engine compilation requires macOS",
         )))
