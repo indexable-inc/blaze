@@ -380,3 +380,230 @@ dependencies = [\"cc\"]
     }
     println!("the native path saw NUM_JOBS=16 and all 15 FIFO tokens, and the dropped jobserver was caught");
 }
+
+/// Issue #2988 + Rule-54 sibling sweep:
+/// 1. Direct `[build-dependencies]` crate (`c-dep`) with a C `build.rs` receives the pinned clang
+///    `CC`/`AR` toolchain and Step-A deterministic env (`LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
+///    `TZ=UTC0`, `ZERO_AR_DATE=1`), compiles and archives `libmath2988.a`, and links into the
+///    parent crate's `build.rs`.
+/// 2. Transitive `[build-dependencies]` -> `[dependencies]` (`app` -> `mid-dep` -> `c-dep`).
+/// 3. Proc-macro crate whose `[dependencies]` includes a C build-script crate (`pm-with-c` -> `c-dep`).
+#[cfg(all(feature = "sandbox", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn build_dep_and_proc_macro_c_scripts_receive_clang_toolchain_and_deterministic_env() {
+    let base = fresh_home("issue_2988_build_dep_c_toolchain", true);
+    let home = base.join("home").canonicalize().expect("canonical temp home");
+    let ws = base.join("ws");
+
+    let files: [(&str, &str); 13] = [
+        (
+            "Cargo.toml",
+            r#"[workspace]
+members = ["c-dep", "mid-dep", "pm-with-c", "app"]
+resolver = "2"
+
+[workspace.metadata.blaze.unsafe-scripts]
+app = { reason = "test fixture build.rs links C archive via build-dependency", kind = "build-script" }
+pm-with-c = { reason = "test fixture proc-macro links C archive via dependency", kind = "proc-macro" }
+"#,
+        ),
+        (
+            "Cargo.lock",
+            r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "mid-dep",
+ "pm-with-c",
+]
+
+[[package]]
+name = "c-dep"
+version = "0.1.0"
+
+[[package]]
+name = "mid-dep"
+version = "0.1.0"
+dependencies = [
+ "c-dep",
+]
+
+[[package]]
+name = "pm-with-c"
+version = "0.1.0"
+dependencies = [
+ "c-dep",
+]
+"#,
+        ),
+        (
+            "c-dep/Cargo.toml",
+            r#"[package]
+name = "c-dep"
+version = "0.1.0"
+edition = "2024"
+"#,
+        ),
+        (
+            "c-dep/src/math.c",
+            "int blaze_issue_2988_add(int a, int b) { return a + b + 42; }\n",
+        ),
+        (
+            "c-dep/build.rs",
+            r#"use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    // Verify Step-A build-script determinism env inside a dependency build script.
+    for (k, want) in [
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("TZ", "UTC0"),
+        ("ZERO_AR_DATE", "1"),
+    ] {
+        let got = env::var(k).unwrap_or_else(|_| panic!("missing deterministic env {k}"));
+        assert_eq!(got, want, "unexpected {k}={got}");
+    }
+
+    let cc = env::var("CC").expect("CC must point to pinned clang shelf");
+    let ar = env::var("AR").expect("AR must point to pinned llvm-ar shelf");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let src = manifest_dir.join("src/math.c");
+    let obj = out_dir.join("math.o");
+    let lib = out_dir.join("libmath2988.a");
+
+    let mut cc_cmd = Command::new(&cc);
+    if let Ok(cflags) = env::var("CFLAGS") {
+        for flag in cflags.split_whitespace() {
+            cc_cmd.arg(flag);
+        }
+    }
+    let status = cc_cmd
+        .args(["-c", src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status()
+        .expect("spawn pinned CC");
+    assert!(status.success(), "pinned CC failed: {status}");
+
+    let status = Command::new(&ar)
+        .args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()])
+        .status()
+        .expect("spawn pinned AR");
+    assert!(status.success(), "pinned AR failed: {status}");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=math2988");
+}
+"#,
+        ),
+        (
+            "c-dep/src/lib.rs",
+            r#"unsafe extern "C" {
+    fn blaze_issue_2988_add(a: i32, b: i32) -> i32;
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    unsafe { blaze_issue_2988_add(a, b) }
+}
+"#,
+        ),
+        (
+            "mid-dep/Cargo.toml",
+            r#"[package]
+name = "mid-dep"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+c-dep = { path = "../c-dep" }
+"#,
+        ),
+        (
+            "mid-dep/src/lib.rs",
+            "pub fn compute(x: i32) -> i32 { c_dep::add(x, 100) }\n",
+        ),
+        (
+            "pm-with-c/Cargo.toml",
+            r#"[package]
+name = "pm-with-c"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+c-dep = { path = "../c-dep" }
+"#,
+        ),
+        (
+            "pm-with-c/src/lib.rs",
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn c_sum(_input: TokenStream) -> TokenStream {
+    let val = c_dep::add(7, 8);
+    val.to_string().parse().expect("valid integer token")
+}
+"#,
+        ),
+        (
+            "app/Cargo.toml",
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+mid-dep = { path = "../mid-dep" }
+
+[dependencies]
+pm-with-c = { path = "../pm-with-c" }
+"#,
+        ),
+        (
+            "app/build.rs",
+            r#"fn main() {
+    for (k, want) in [
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("TZ", "UTC0"),
+        ("ZERO_AR_DATE", "1"),
+    ] {
+        let got = std::env::var(k).unwrap_or_else(|_| panic!("missing deterministic env {k}"));
+        assert_eq!(got, want, "unexpected {k}={got}");
+    }
+    let val = mid_dep::compute(5);
+    println!("cargo:rustc-env=FROM_C_BUILD_DEP={val}");
+}
+"#,
+        ),
+        (
+            "app/src/lib.rs",
+            r#"#[test]
+fn build_dep_and_proc_macro_link_c_dep_with_deterministic_env() {
+    assert_eq!(env!("FROM_C_BUILD_DEP"), "147");
+    assert_eq!(pm_with_c::c_sum!(), 57);
+}
+"#,
+        ),
+    ];
+    for (path, text) in files {
+        let at = ws.join(path);
+        std::fs::create_dir_all(at.parent().expect("parent dir")).expect("create parent");
+        std::fs::write(&at, text).expect("write fixture file");
+    }
+
+    let (_, ok, said) = run_with_args(&ws, &home, "test", &["-p", "app", "--lib", "--workers", "2"]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        ok && said.contains("1 passed, 0 failed"),
+        "expected build-dep + proc-macro C archive test to pass:\n{said}"
+    );
+}
