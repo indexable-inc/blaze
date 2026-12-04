@@ -475,6 +475,10 @@ pub enum Rule {
     /// 1 distinct `.field`) where `bstd::soa` / `bstd::rows` columnar storage improves cache density
     /// and GPU coalescing: `blaze::aos_hot_traversal`, rules/aos_hot_traversal.rs.
     AosHotTraversal = 85,
+    /// `unsafe { ... }` block, `unsafe fn` body, or `unsafe impl` body without an explicit
+    /// proof certificate (`#[blaze::proved(..)]`) or trust boundary (`#[blaze::trusted_axiom(..)]`):
+    /// `blaze::unproven_unsafe`, rules/unproven_unsafe.rs.
+    UnprovenUnsafe = 86,
 }
 
 impl Rule {
@@ -1032,6 +1036,7 @@ pub enum Template {
     BranchDivergentInnerLoop = 1083,
     DynDispatchInHotLoop = 1084,
     AosHotTraversal = 1085,
+    UnprovenUnsafe = 1086,
 }
 
 impl Template {
@@ -1874,11 +1879,11 @@ pub enum Step {
 }
 
 impl Step {
-    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
-    /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
-    /// `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`, `collect-then-iter`) are defect
-    /// classes in any Rust.
-    pub const SUGGEST: [Rule; 14] = [
+    /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, `unproven-unsafe`, and
+    /// the high-performance lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`,
+    /// `clone-in-loop`, `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`,
+    /// `collect-then-iter`) are defect classes in any Rust.
+    pub const SUGGEST: [Rule; 15] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1893,9 +1898,10 @@ impl Step {
         Rule::CompileInLoop,
         Rule::CollectThenIter,
         Rule::PreferBstdBattery,
+        Rule::UnprovenUnsafe,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 23] = [
+    pub const EDITION: [Rule; 24] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1910,6 +1916,7 @@ impl Step {
         Rule::CompileInLoop,
         Rule::CollectThenIter,
         Rule::PreferBstdBattery,
+        Rule::UnprovenUnsafe,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1958,7 +1965,8 @@ impl Step {
                 .with(Rule::ZipTruncating)
                 .with(Rule::CompileInLoop)
                 .with(Rule::CollectThenIter)
-                .with(Rule::PreferBstdBattery),
+                .with(Rule::PreferBstdBattery)
+                .with(Rule::UnprovenUnsafe),
         }
     }
 

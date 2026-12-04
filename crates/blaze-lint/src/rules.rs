@@ -58,6 +58,7 @@ pub(crate) mod sequential_float_accum;
 pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
 pub(crate) mod thread_bound_cache;
+pub(crate) mod unproven_unsafe;
 pub(crate) mod zip_truncating;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
@@ -95,6 +96,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &branch_divergent_inner_loop::RULE,
     &dyn_dispatch_in_hot_loop::RULE,
     &aos_hot_traversal::RULE,
+    &unproven_unsafe::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
