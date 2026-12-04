@@ -50,6 +50,12 @@ inputs:
   threshold-pct:
     description: Promote scoped PR runs to full workspace when more than this percentage of members are affected
     default: "50"
+  remote-cache-url:
+    description: Optional zero-tarball streaming Remote CAS URL (`https://pkg.ix.dev/orgs/<org>` or `https://cdn.pkg.ix.dev/pub/v1`)
+    default: ""
+  remote-cache-seed-branch:
+    description: Base branch name for checkout-overlapped GET /v1/cas/seed/{owner}/{repo}/{branch} prefetch (defaults to PR base ref or default branch)
+    default: ""
 outputs:
   mode:
     description: Execution mode (skipped, scoped, or full)
@@ -145,6 +151,63 @@ runs:
         printf 'display-mode=%s\n' "$display_mode" >> "$GITHUB_OUTPUT"
         printf 'ci-start-ms=%s\n' "$ci_start_ms" >> "$GITHUB_OUTPUT"
         printf 'setup-start-ms=%s\n' "$setup_start_ms" >> "$GITHUB_OUTPUT"
+
+    # Step 1b: Overlap branch working-set Remote CAS seed prefetch (`GET /v1/cas/seed/{owner}/{repo}/{branch}`)
+    # concurrently with Linux sandbox / toolchain / clang / store bootstrap (Rule 100: 0 blocking RTTs!).
+    - name: start checkout-overlapped remote CAS branch seed prefetch
+      id: remote-seed-start
+      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url != ''
+      shell: bash
+      env:
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+        SEED_BRANCH_INPUT: ${{ inputs.remote-cache-seed-branch }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        set -euo pipefail
+        base_url="${REMOTE_CACHE_URL%/}"
+        case "$base_url" in
+          https://*) ;;
+          *)
+            echo "::error::remote-cache-url must use https:// (got '${REMOTE_CACHE_URL}')"
+            exit 1
+            ;;
+        esac
+        # Extract origin (https://host[:port]) so seed path resolves to `<origin>/v1/cas/seed/{owner}/{repo}/{branch}`.
+        origin="$(printf '%s\n' "$base_url" | awk -F/ '{print $1 "//" $3}')"
+        seed_branch="${SEED_BRANCH_INPUT:-${PR_BASE_REF:-${DEFAULT_BRANCH:-main}}}"
+        seed_url="${origin}/v1/cas/seed/${GITHUB_REPOSITORY}/${seed_branch}"
+        seed_file="${RUNNER_TEMP}/blaze-branch-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.blzbat01"
+        pid_file="${RUNNER_TEMP}/blaze-branch-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.pid"
+
+        auth_hdr=()
+        if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${origin}"
+          oidc_json="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 10 \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "$oidc_url" 2>/dev/null || true)"
+          oidc_jwt="$(printf '%s' "$oidc_json" | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+          if [ -n "$oidc_jwt" ]; then
+            auth_hdr=(-H "Authorization: Bearer ${oidc_jwt}")
+          fi
+        fi
+
+        # Launch non-blocking background seed stream overlapping 100% with toolchain/store setup!
+        (
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 45 \
+            "${auth_hdr[@]}" \
+            -o "$seed_file" \
+            "$seed_url" 2>/dev/null || rm -f "$seed_file"
+        ) >/dev/null 2>&1 &
+        seed_pid=$!
+        printf '%s\n' "$seed_pid" > "$pid_file"
+        {
+          printf 'seed-file=%s\n' "$seed_file"
+          printf 'seed-pid-file=%s\n' "$pid_file"
+          printf 'seed-branch=%s\n' "$seed_branch"
+          printf 'origin=%s\n' "$origin"
+        } >> "$GITHUB_OUTPUT"
+        echo "Started background branch seed prefetch (${seed_url}, pid=${seed_pid})"
 
     # Step 2: Linux user namespaces + RLIMIT_MEMLOCK for sandboxing and io_uring.
     - name: configure Linux sandbox and locked memory
@@ -296,6 +359,33 @@ runs:
           ~/.blaze/native-sysroot-v1
         key: ${{ steps.resolve.outputs.warm-key }}
 
+    # Step 6b: Join background branch seed prefetch before `blaze check`/`test` (typically already finished in 0 ms!).
+    - name: join checkout-overlapped remote CAS branch seed prefetch
+      id: remote-seed-join
+      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url != ''
+      shell: bash
+      env:
+        SEED_FILE: ${{ steps.remote-seed-start.outputs.seed-file }}
+        SEED_PID_FILE: ${{ steps.remote-seed-start.outputs.seed-pid-file }}
+      run: |
+        set -euo pipefail
+        if [ -f "$SEED_PID_FILE" ]; then
+          seed_pid="$(cat "$SEED_PID_FILE")"
+          if [ -n "$seed_pid" ]; then
+            wait "$seed_pid" 2>/dev/null || true
+          fi
+          rm -f "$SEED_PID_FILE"
+        fi
+        if [ -s "$SEED_FILE" ]; then
+          mkdir -p ~/.blaze/store
+          cp -f "$SEED_FILE" ~/.blaze/store/branch-seed.blzbat01
+          bytes="$(wc -c < "$SEED_FILE" | tr -d ' ')"
+          echo "BLAZE_BRANCH_SEED_PACK=${HOME}/.blaze/store/branch-seed.blzbat01" >> "$GITHUB_ENV"
+          echo "Joined checkout-overlapped branch seed pack (${bytes} bytes ready in 0 blocking RTTs)"
+        else
+          echo "No pre-existing remote branch seed pack (404 / first run on branch)"
+        fi
+
     # Step 7: Incremental `blaze check` (scoped strictly to affected crates or full workspace).
     - name: blaze check
       id: check
@@ -306,6 +396,7 @@ runs:
         SCOPE_ARGS: ${{ steps.scope.outputs.args }}
         MANIFEST_PATH: ${{ inputs.manifest-path }}
         EXTRA_ARGS: ${{ inputs.extra-check-args }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
       run: |
         set -euo pipefail
         now_ms() {
@@ -338,6 +429,9 @@ runs:
         elif [ "$manifest" = "Cargo.toml" ]; then
           cmd+=(.)
         fi
+        if [ -n "$REMOTE_CACHE_URL" ]; then
+          cmd+=(--remote-cache "$REMOTE_CACHE_URL")
+        fi
         cmd+=(--stats)
         if [ -n "$EXTRA_ARGS" ]; then
           read -r -a extra <<< "$EXTRA_ARGS"
@@ -363,6 +457,7 @@ runs:
         SCOPE_ARGS: ${{ steps.scope.outputs.args }}
         MANIFEST_PATH: ${{ inputs.manifest-path }}
         EXTRA_ARGS: ${{ inputs.extra-test-args }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
       run: |
         set -euo pipefail
         now_ms() {
@@ -395,6 +490,9 @@ runs:
         elif [ "$manifest" = "Cargo.toml" ]; then
           cmd+=(.)
         fi
+        if [ -n "$REMOTE_CACHE_URL" ]; then
+          cmd+=(--remote-cache "$REMOTE_CACHE_URL")
+        fi
         cmd+=(--stats)
         if [ -n "$EXTRA_ARGS" ]; then
           read -r -a extra <<< "$EXTRA_ARGS"
@@ -409,6 +507,44 @@ runs:
         echo "seconds=$secs" >> "$GITHUB_OUTPUT"
         echo "blaze test finished in ${secs}s (exit $status)"
         exit "$status"
+
+    # Step 8b: On green push to default/main branch, publish updated branch working-set seed pack
+    # via keyless GitHub Actions OIDC (`PUT /v1/cas/seed/{owner}/{repo}/{branch}`).
+    - name: push updated remote CAS branch seed pack via keyless OIDC
+      if: success() && steps.scope.outputs.mode != 'none' && inputs.remote-cache-url != '' && github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == github.event.repository.default_branch)
+      shell: bash
+      env:
+        REMOTE_CACHE_ORIGIN: ${{ steps.remote-seed-start.outputs.origin }}
+        SEED_BRANCH: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        seed_pack="${HOME}/.blaze/store/branch-seed.blzbat01"
+        if [ ! -s "$seed_pack" ]; then
+          echo "No updated branch seed pack produced to upload"
+          exit 0
+        fi
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "Keyless GitHub OIDC endpoint unavailable (grant 'permissions: id-token: write' to publish branch seed pack)"
+          exit 0
+        fi
+        oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${REMOTE_CACHE_ORIGIN}"
+        oidc_json="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 20 \
+          -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "$oidc_url")"
+        oidc_jwt="$(printf '%s' "$oidc_json" | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+        if [ -z "$oidc_jwt" ]; then
+          echo "::error::GitHub Actions OIDC response missing JWT value"
+          exit 1
+        fi
+        upload_url="${REMOTE_CACHE_ORIGIN}/v1/cas/seed/${GITHUB_REPOSITORY}/${SEED_BRANCH}"
+        curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
+          -X PUT \
+          -H "Authorization: Bearer ${oidc_jwt}" \
+          -H "Content-Type: application/octet-stream" \
+          -H "X-Blaze-Commit-Sha: ${GITHUB_SHA}" \
+          --data-binary "@${seed_pack}" \
+          "$upload_url"
+        echo "Uploaded updated branch working-set seed pack to ${upload_url}"
 
     # Step 9: Always save updated ~/.blaze/* store + PGO caches so red runs never lose warm caches.
     - name: save incremental blaze store

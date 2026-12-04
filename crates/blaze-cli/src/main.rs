@@ -70,6 +70,8 @@ mod par_split;
 mod peer;
 mod pgo_store;
 mod phases;
+mod prebuilt_run;
+mod cap_sandbox;
 mod print;
 mod producers;
 mod prof;
@@ -302,6 +304,16 @@ pub enum CliError {
     /// Capability grant specification (`--grants` / `--grant`) failed to classify, load, parse,
     /// validate, or encode (grant_spec.rs).
     GrantSpec(grant_spec::GrantSpecError),
+    /// Attested prebuilt resolution refused execution (`SecurityRefusal`, `--require-attested`, or
+    /// transport error; `prebuilt_run.rs`).
+    Prebuilt(blaze_own::fixed::FixedString<256>),
+    /// Compiler-enforced capability sandbox (`--allow-read`/`--allow-write`/`--allow-net`/
+    /// `--allow-env`/`--allow-run`, `.blzcap` manifest; `cap_sandbox.rs`) refused configuration.
+    CapSandbox(blaze_own::fixed::FixedString<256>),
+    /// Portable `.blzpgo` profile (`--pgo-profile`) failed to load, verify, or merge (`pgo_store.rs`).
+    PgoProfile(blaze_own::fixed::FixedString<256>),
+    /// Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`) refused configuration or transport (`store/remote_cas_client.rs`).
+    RemoteCas(blaze_own::fixed::FixedString<256>),
     /// Remote GitHub repository checkout preparation failed (remote_checkout.rs). Boxed in the
     /// process heap (`CliError`'s size cap).
     RemoteCheckout(blaze_own::Box<remote_checkout::RemoteCheckoutError, blaze_own::Alloc<'static>>),
@@ -453,6 +465,10 @@ impl fmt::Display for CliError {
             CliError::RunPackage(why) => write!(f, "{why}"),
             CliError::HostGrant(error) => write!(f, "{error}"),
             CliError::GrantSpec(error) => write!(f, "{error}"),
+            CliError::Prebuilt(msg) => f.write_str(msg.as_str()),
+            CliError::CapSandbox(msg) => f.write_str(msg.as_str()),
+            CliError::PgoProfile(msg) => f.write_str(msg.as_str()),
+            CliError::RemoteCas(msg) => f.write_str(msg.as_str()),
             CliError::RemoteCheckout(error) => write!(f, "{error}"),
             CliError::Remote(error) => write!(f, "{error}"),
             CliError::Store(failure) => write!(f, "{failure}"),
@@ -631,6 +647,28 @@ pub(crate) struct Flags<'a> {
     pub(crate) compile_all: bool,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
+    /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
+    pub(crate) prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy,
+    /// `--pgo-profile <path.blzpgo>`: external portable `.blzpgo` profile to lattice-merge (`pgo_store.rs`).
+    pub(crate) pgo_profile: Option<&'a str>,
+    /// `--emit-stream-bundle <dir>`: emit startup-priority `BZST01` chunks + `monorepo-index.bzmi` (`build/mod.rs`).
+    pub(crate) emit_stream_bundle: Option<&'a str>,
+    /// `--remote-cache <url>`: zero-tarball streaming Remote CAS endpoint (`store/remote_cas_client.rs`).
+    pub(crate) remote_cache: Option<&'a str>,
+    /// `--peer <url>`: P2P cryptographic chunk swarm peer URLs (`prebuilt_run.rs`).
+    pub(crate) swarm_peers: std::vec::Vec<&'a str>,
+    /// `--allow-read=<paths>`: capability sandbox read-path allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_read: std::vec::Vec<&'a str>,
+    /// `--allow-write=<paths>`: capability sandbox write-path allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_write: std::vec::Vec<&'a str>,
+    /// `--allow-net=<hosts>`: capability sandbox network allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_net: std::vec::Vec<&'a str>,
+    /// `--allow-env=<vars>`: capability sandbox environment allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_env: std::vec::Vec<&'a str>,
+    /// `--allow-run=<exes>`: capability sandbox subprocess allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_run: std::vec::Vec<&'a str>,
+    /// `--allow-all`: disable capability sandbox restrictions (`cap_sandbox.rs`).
+    pub(crate) cap_allow_all: bool,
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
@@ -687,6 +725,17 @@ impl<'a> Flags<'a> {
             opt_all: false,
             compile_all: false,
             allow_unsafe: false,
+            prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
+            pgo_profile: None,
+            emit_stream_bundle: None,
+            remote_cache: None,
+            swarm_peers: std::vec::Vec::new(),
+            cap_allow_read: std::vec::Vec::new(),
+            cap_allow_write: std::vec::Vec::new(),
+            cap_allow_net: std::vec::Vec::new(),
+            cap_allow_env: std::vec::Vec::new(),
+            cap_allow_run: std::vec::Vec::new(),
+            cap_allow_all: false,
             names_oracle: engine_names::NamesOracle::Off,
             driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
@@ -708,6 +757,8 @@ impl<'a> Flags<'a> {
             || self.select.bin.is_some()
             || self.output.is_some()
             || self.target.is_some()
+            || self.emit_stream_bundle.is_some()
+            || self.remote_cache.is_some()
             || self.jit
             || self.aot_experimental
             || self.opt_all
@@ -763,6 +814,14 @@ impl<'a> Flags<'a> {
         if let Some(target) = self.target {
             out.push_str(" --target");
             push_shell_arg(&mut out, target);
+        }
+        if let Some(dir) = self.emit_stream_bundle {
+            out.push_str(" --emit-stream-bundle");
+            push_shell_arg(&mut out, dir);
+        }
+        if let Some(url) = self.remote_cache {
+            out.push_str(" --remote-cache");
+            push_shell_arg(&mut out, url);
         }
         if self.jit {
             out.push_str(" --jit");
@@ -1010,6 +1069,44 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
+    }
+    match (parsed.flag("from-source"), parsed.flag("require-attested")) {
+        (true, true) => {
+            return Err(CliError::Usage("`blaze run` takes `--from-source` or `--require-attested`, not both"));
+        }
+        (true, false) => flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::FromSource,
+        (false, true) => flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt,
+        (false, false) => {}
+    }
+    if let Some(path) = parsed.opt("pgo-profile") {
+        flags.pgo_profile = Some(path);
+    }
+    if let Some(dir) = parsed.opt("emit-stream-bundle") {
+        flags.emit_stream_bundle = Some(dir);
+    }
+    if let Some(url) = parsed.opt("remote-cache") {
+        flags.remote_cache = Some(url);
+    }
+    for peer in parsed.opt_all("peer", frame).map_err(|_| CliError::Text { what: "cannot allocate --peer list" })? {
+        flags.swarm_peers.push(peer);
+    }
+    for paths in parsed.opt_all("allow-read", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-read list" })? {
+        flags.cap_allow_read.push(paths);
+    }
+    for paths in parsed.opt_all("allow-write", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-write list" })? {
+        flags.cap_allow_write.push(paths);
+    }
+    for hosts in parsed.opt_all("allow-net", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-net list" })? {
+        flags.cap_allow_net.push(hosts);
+    }
+    for vars in parsed.opt_all("allow-env", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-env list" })? {
+        flags.cap_allow_env.push(vars);
+    }
+    for exes in parsed.opt_all("allow-run", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-run list" })? {
+        flags.cap_allow_run.push(exes);
+    }
+    if parsed.flag("allow-all") {
+        flags.cap_allow_all = true;
     }
     if parsed.flag("names-oracle") {
         flags.names_oracle = engine_names::NamesOracle::On;

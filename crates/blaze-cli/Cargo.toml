@@ -116,6 +116,8 @@ blaze-h1.workspace = true
 blaze-report.workspace = true
 # `blaze run`'s live status line: the run's events (`Step`, `Watch`) and the line's sans-IO core.
 blaze-screen.workspace = true
+# Compiler-enforced capability sandbox (`CapabilityPolicy`, `.blzcap` manifest, Seatbelt/Landlock).
+blaze-cap.workspace = true
 # The workspace's layout (`layout::Layout`), sans-IO: members, targets, dependencies, each on its
 # line. Without `cargo`: no serde, on blaze's own crates only.
 blaze-manifest = { workspace = true, default-features = false }

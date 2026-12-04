@@ -54,8 +54,12 @@ inputs:
     description: Maximum allowed uncompressed bundle size in bytes (default 128 MiB)
     required: false
     default: "134217728"
+  stream-bundle:
+    description: Emit startup-priority BZST01 chunked streaming bundle and monorepo-index.bzmi via `blaze build --emit-stream-bundle` (true or false)
+    required: false
+    default: "true"
   pgo-profile:
-    description: Optional path to a BLZPGO01 .blzpgo profile file to verify and pack strictly as profile.blzpgo inside the minimal attested bundle
+    description: Optional path to a BLZPGO01 .blzpgo profile file to verify, merge into build, and pack strictly as profile.blzpgo inside the minimal attested bundle
     required: false
     default: ""
 outputs:
@@ -71,6 +75,18 @@ outputs:
   manifest-path:
     description: Absolute path to the generated AttestedBuildManifest JSON file
     value: ${{ steps.pack.outputs.manifest-path }}
+  stream-header-path:
+    description: Absolute path to the emitted BZST01 header file (when stream-bundle == 'true')
+    value: ${{ steps.pack.outputs.stream-header-path }}
+  stream-payload-path:
+    description: Absolute path to the emitted BZST01 chunked payload file (when stream-bundle == 'true')
+    value: ${{ steps.pack.outputs.stream-payload-path }}
+  stream-boot-path:
+    description: Absolute path to the emitted BZBT01 single-flight framed boot stream file (when stream-bundle == 'true')
+    value: ${{ steps.pack.outputs.stream-boot-path }}
+  monorepo-index-path:
+    description: Absolute path to the emitted BZMI01 monorepo-index.bzmi file (when stream-bundle == 'true')
+    value: ${{ steps.pack.outputs.monorepo-index-path }}
   attestation-id:
     description: GitHub Attestation ID returned by actions/attest-build-provenance@v2
     value: ${{ steps.attest.outputs.attestation-id }}
@@ -89,6 +105,7 @@ runs:
         INPUT_PUBLISH_IX: ${{ inputs.publish-ix-registry }}
         INPUT_IX_URL: ${{ inputs.ix-registry-url }}
         INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+        INPUT_STREAM_BUNDLE: ${{ inputs.stream-bundle }}
         INPUT_PGO_PROFILE: ${{ inputs.pgo-profile }}
       run: |
         set -euo pipefail
@@ -125,6 +142,18 @@ runs:
           true|false) ;;
           *) echo "::error::publish-ix-registry must be 'true' or 'false'"; exit 1 ;;
         esac
+
+        case "$INPUT_STREAM_BUNDLE" in
+          true|false) ;;
+          *) echo "::error::stream-bundle must be 'true' or 'false'"; exit 1 ;;
+        esac
+
+        if [ -n "$INPUT_PGO_PROFILE" ]; then
+          if [[ "$INPUT_PGO_PROFILE" == *".."* ]] || [ -L "$INPUT_PGO_PROFILE" ] || [ ! -f "$INPUT_PGO_PROFILE" ]; then
+            echo "::error::pgo-profile '${INPUT_PGO_PROFILE}' must be a regular non-symlink file without '..'"
+            exit 1
+          fi
+        fi
 
         if [ "$INPUT_PUBLISH_IX" = "true" ]; then
           if [[ "$INPUT_IX_URL" != https://* ]]; then
@@ -203,6 +232,7 @@ runs:
         INPUT_TARGET: ${{ inputs.target }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+        INPUT_STREAM_BUNDLE: ${{ inputs.stream-bundle }}
         INPUT_PGO_PROFILE: ${{ inputs.pgo-profile }}
       run: |
         set -euo pipefail
@@ -223,12 +253,27 @@ runs:
         stage_dir="${stage_root}/bundle"
         work_dir="${stage_root}/work"
         out_dir="${stage_root}/out"
+        stream_dir="${stage_root}/stream"
+        pgo_dir="${stage_root}/pgo"
         rm -rf "$stage_root"
-        mkdir -p "$stage_dir" "$work_dir" "$out_dir"
+        mkdir -p "$stage_dir" "$work_dir" "$out_dir" "$stream_dir" "$pgo_dir"
 
         pkg_args=()
         if [ -n "$INPUT_PACKAGE" ]; then
           pkg_args=(-p "$INPUT_PACKAGE")
+        fi
+
+        stream_args=()
+        if [ "$INPUT_STREAM_BUNDLE" = "true" ]; then
+          stream_args=(--emit-stream-bundle "$stream_dir")
+        fi
+
+        pgo_args=()
+        pgo_staged=""
+        if [ -n "$INPUT_PGO_PROFILE" ]; then
+          pgo_args=(--pgo-profile "$INPUT_PGO_PROFILE")
+          cp -p "$INPUT_PGO_PROFILE" "${pgo_dir}/profile.blzpgo"
+          pgo_staged="${pgo_dir}/profile.blzpgo"
         fi
 
         if [ "$INPUT_MODE" = "aot" ]; then
@@ -236,6 +281,8 @@ runs:
           run_with_timeout 900 blaze build \
             --aot-experimental \
             "${pkg_args[@]}" \
+            "${pgo_args[@]}" \
+            "${stream_args[@]}" \
             --bin "$INPUT_BIN" \
             --target "$INPUT_TARGET" \
             -o "${stage_dir}/bin/${INPUT_BIN}"
@@ -250,6 +297,8 @@ runs:
             --jit \
             --compile-all \
             "${pkg_args[@]}" \
+            "${pgo_args[@]}" \
+            "${stream_args[@]}" \
             --bin "$INPUT_BIN" \
             --target "$INPUT_TARGET" \
             -o "${work_dir}/${INPUT_BIN}"
@@ -287,6 +336,8 @@ runs:
 
         echo "stage_dir=${stage_dir}" >> "$GITHUB_OUTPUT"
         echo "out_dir=${out_dir}" >> "$GITHUB_OUTPUT"
+        echo "stream_dir=${stream_dir}" >> "$GITHUB_OUTPUT"
+        echo "pgo_staged=${pgo_staged}" >> "$GITHUB_OUTPUT"
 
     - name: Enforce minimal-bundle guard, write manifest.json & SHA256SUMS, and pack deterministic bundle
       id: pack
@@ -294,6 +345,8 @@ runs:
       env:
         STAGE_DIR: ${{ steps.build.outputs.stage_dir }}
         OUT_DIR: ${{ steps.build.outputs.out_dir }}
+        STREAM_DIR: ${{ steps.build.outputs.stream_dir }}
+        PGO_STAGED: ${{ steps.build.outputs.pgo_staged }}
         BLAZE_VERSION: ${{ steps.validate.outputs.blaze_version }}
         INPUT_PACKAGE: ${{ inputs.package }}
         INPUT_BIN: ${{ inputs.bin }}
@@ -301,6 +354,7 @@ runs:
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
         INPUT_PGO_PROFILE: ${{ inputs.pgo-profile }}
+        INPUT_STREAM_BUNDLE: ${{ inputs.stream-bundle }}
       run: |
         set -euo pipefail
 
@@ -593,6 +647,114 @@ runs:
             repo, commit_sha, workflow_ref, target, artifact_kind, bundle_blake3_raw
         ).hex()
 
+        # Audit optional BZST01 stream bundle & monorepo-index.bzmi against strict whitelist (zero stray files).
+        stream_bundle_enabled = os.environ.get("INPUT_STREAM_BUNDLE", "true") == "true"
+        stream_dir = os.environ.get("STREAM_DIR", "")
+        pgo_staged = os.environ.get("PGO_STAGED", "")
+        stream_hdr_out = ""
+        stream_bin_out = ""
+        stream_boot_out = ""
+        monorepo_idx_out = ""
+        pgo_out_path = ""
+        attest_subjects = [archive_path]
+        extra_sum_lines = []
+
+        if stream_bundle_enabled:
+            import shutil
+            expected_hdr = f"{bin_name}-{target}.bzst01.hdr"
+            expected_bin = f"{bin_name}-{target}.bzst01.bin"
+            expected_boot = f"{bin_name}-{target}.bzst01.boot"
+            chunk_re = re.compile(r"^chunks/[0-9a-f]{64}\.blzchk$")
+            found_stream = set()
+            stream_total = 0
+            for root, dirs, files in os.walk(stream_dir, followlinks=False):
+                dirs.sort()
+                files.sort()
+                for d in dirs:
+                    dp = os.path.join(root, d)
+                    if os.path.islink(dp):
+                        sys.exit(f"::error::stream-bundle guard refused symlink directory: {dp}")
+                for f in files:
+                    fp = os.path.join(root, f)
+                    st = os.lstat(fp)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        sys.exit(f"::error::stream-bundle guard refused non-regular file: {fp}")
+                    rel = os.path.relpath(fp, stream_dir).replace(os.sep, "/")
+                    if rel in (expected_hdr, expected_bin, expected_boot, "monorepo-index.bzmi") or chunk_re.match(rel):
+                        stream_total += st.st_size
+                        if stream_total > max_bytes * 3:
+                            sys.exit(f"::error::stream-bundle guard refused oversized stream bundle ({stream_total})")
+                        found_stream.add(rel)
+                    else:
+                        sys.exit(f"::error::stream-bundle guard refused stray/unwhitelisted file: {rel}")
+
+            for req_name in (expected_hdr, expected_bin, expected_boot, "monorepo-index.bzmi"):
+                if req_name not in found_stream:
+                    sys.exit(f"::error::stream-bundle missing required file '{req_name}' in {stream_dir}")
+
+            with open(os.path.join(stream_dir, expected_hdr), "rb") as fh:
+                hdr_bytes = fh.read()
+            if not hdr_bytes.startswith(b"BZST01"):
+                sys.exit("::error::stream-bundle header does not start with BZST01 magic")
+            with open(os.path.join(stream_dir, expected_boot), "rb") as fh:
+                boot_bytes = fh.read()
+            if not boot_bytes.startswith(b"BZBT01"):
+                sys.exit("::error::stream-bundle boot stream does not start with BZBT01 magic")
+            with open(os.path.join(stream_dir, "monorepo-index.bzmi"), "rb") as fh:
+                idx_bytes = fh.read()
+            if not idx_bytes.startswith(b"BZMI01"):
+                sys.exit("::error::monorepo-index.bzmi does not start with BZMI01 magic")
+            with open(os.path.join(stream_dir, expected_bin), "rb") as fh:
+                bin_bytes = fh.read()
+
+            stream_hdr_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.bzst01.hdr")
+            stream_bin_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.bzst01.bin")
+            stream_boot_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.bzst01.boot")
+            monorepo_idx_out = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.monorepo-index.bzmi")
+            shutil.copy2(os.path.join(stream_dir, expected_hdr), stream_hdr_out)
+            shutil.copy2(os.path.join(stream_dir, expected_bin), stream_bin_out)
+            shutil.copy2(os.path.join(stream_dir, expected_boot), stream_boot_out)
+            shutil.copy2(os.path.join(stream_dir, "monorepo-index.bzmi"), monorepo_idx_out)
+
+            manifest_obj["stream_bundle"] = {
+                "header_file": os.path.basename(stream_hdr_out),
+                "header_sha256": hashlib.sha256(hdr_bytes).hexdigest(),
+                "header_blake3": blake3_bytes(hdr_bytes).hex(),
+                "payload_file": os.path.basename(stream_bin_out),
+                "payload_sha256": hashlib.sha256(bin_bytes).hexdigest(),
+                "payload_blake3": blake3_bytes(bin_bytes).hex(),
+                "boot_stream_file": os.path.basename(stream_boot_out),
+                "boot_stream_sha256": hashlib.sha256(boot_bytes).hexdigest(),
+                "boot_stream_blake3": blake3_bytes(boot_bytes).hex(),
+                "monorepo_index_file": os.path.basename(monorepo_idx_out),
+                "monorepo_index_sha256": hashlib.sha256(idx_bytes).hexdigest(),
+                "monorepo_index_blake3": blake3_bytes(idx_bytes).hex(),
+            }
+            extra_sum_lines.append(f"{hashlib.sha256(hdr_bytes).hexdigest()}  {os.path.basename(stream_hdr_out)}\n")
+            extra_sum_lines.append(f"{hashlib.sha256(bin_bytes).hexdigest()}  {os.path.basename(stream_bin_out)}\n")
+            extra_sum_lines.append(f"{hashlib.sha256(boot_bytes).hexdigest()}  {os.path.basename(stream_boot_out)}\n")
+            extra_sum_lines.append(f"{hashlib.sha256(idx_bytes).hexdigest()}  {os.path.basename(monorepo_idx_out)}\n")
+            attest_subjects.extend([stream_hdr_out, stream_bin_out, stream_boot_out, monorepo_idx_out])
+
+        if pgo_staged:
+            import shutil
+            st_pgo = os.lstat(pgo_staged)
+            if stat.S_ISLNK(st_pgo.st_mode) or not stat.S_ISREG(st_pgo.st_mode):
+                sys.exit(f"::error::refusing non-regular profile.blzpgo: {pgo_staged}")
+            with open(pgo_staged, "rb") as fh:
+                pgo_bytes = fh.read()
+            if not pgo_bytes.startswith(b"BLZPGO01"):
+                sys.exit("::error::pgo-profile does not start with BLZPGO01 magic")
+            pgo_out_path = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.profile.blzpgo")
+            shutil.copy2(pgo_staged, pgo_out_path)
+            manifest_obj["pgo_profile"] = {
+                "file": os.path.basename(pgo_out_path),
+                "sha256": hashlib.sha256(pgo_bytes).hexdigest(),
+                "blake3": blake3_bytes(pgo_bytes).hex(),
+            }
+            extra_sum_lines.append(f"{hashlib.sha256(pgo_bytes).hexdigest()}  {os.path.basename(pgo_out_path)}\n")
+            attest_subjects.append(pgo_out_path)
+
         # Also write final attested-manifest sidecar carrying exact bundle digests + SLSA predicate digest.
         sidecar_manifest = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.manifest.json")
         manifest_obj["bundle_sha256"] = bundle_sha256
@@ -605,6 +767,8 @@ runs:
         out_sums = os.path.join(out_dir, f"{bin_name}-{target}-{short_sha}.SHA256SUMS")
         with open(out_sums, "wb") as fh:
             fh.write(f"{bundle_sha256}  {archive_name}\n".encode("utf-8"))
+            for line in extra_sum_lines:
+                fh.write(line.encode("utf-8"))
             fh.write(sums_bytes)
 
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -615,6 +779,15 @@ runs:
             out.write(f"slsa-predicate-digest={slsa_predicate_digest}\n")
             out.write(f"manifest-path={sidecar_manifest}\n")
             out.write(f"sums-path={out_sums}\n")
+            out.write(f"stream-header-path={stream_hdr_out}\n")
+            out.write(f"stream-payload-path={stream_bin_out}\n")
+            out.write(f"stream-boot-path={stream_boot_out}\n")
+            out.write(f"monorepo-index-path={monorepo_idx_out}\n")
+            out.write(f"pgo-out-path={pgo_out_path}\n")
+            out.write("attest-subjects<<EOF_ATTEST_SUBJECTS\n")
+            for subj in attest_subjects:
+                out.write(f"{subj}\n")
+            out.write("EOF_ATTEST_SUBJECTS\n")
         print(f"Packed minimal bundle {archive_name} ({len(archive_bytes)} bytes, sha256={bundle_sha256}, blake3={bundle_blake3})")
         PY
 
@@ -622,7 +795,7 @@ runs:
       id: attest
       uses: actions/attest-build-provenance@v2
       with:
-        subject-path: ${{ steps.pack.outputs.bundle-path }}
+        subject-path: ${{ steps.pack.outputs.attest-subjects }}
 
     - name: Publish attested minimal bundle to GitHub Releases
       if: inputs.publish-github-release == 'true'
@@ -633,6 +806,11 @@ runs:
         BUNDLE_PATH: ${{ steps.pack.outputs.bundle-path }}
         MANIFEST_PATH: ${{ steps.pack.outputs.manifest-path }}
         SUMS_PATH: ${{ steps.pack.outputs.sums-path }}
+        STREAM_HEADER_PATH: ${{ steps.pack.outputs.stream-header-path }}
+        STREAM_PAYLOAD_PATH: ${{ steps.pack.outputs.stream-payload-path }}
+        STREAM_BOOT_PATH: ${{ steps.pack.outputs.stream-boot-path }}
+        MONOREPO_INDEX_PATH: ${{ steps.pack.outputs.monorepo-index-path }}
+        PGO_OUT_PATH: ${{ steps.pack.outputs.pgo-out-path }}
       run: |
         set -euo pipefail
         tag="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
@@ -661,10 +839,16 @@ runs:
             --notes "Attested minimal blaze build artifacts for ${GITHUB_REPOSITORY}@${GITHUB_SHA}."
         fi
 
+        upload_files=("$BUNDLE_PATH" "$MANIFEST_PATH" "$SUMS_PATH")
+        if [ -n "${STREAM_HEADER_PATH:-}" ]; then
+          upload_files+=("$STREAM_HEADER_PATH" "$STREAM_PAYLOAD_PATH" "$STREAM_BOOT_PATH" "$MONOREPO_INDEX_PATH")
+        fi
+        if [ -n "${PGO_OUT_PATH:-}" ]; then
+          upload_files+=("$PGO_OUT_PATH")
+        fi
+
         run_with_timeout 300 gh release upload "$tag" \
-          "$BUNDLE_PATH" \
-          "$MANIFEST_PATH" \
-          "$SUMS_PATH" \
+          "${upload_files[@]}" \
           --repo "$GITHUB_REPOSITORY" \
           --clobber
 
@@ -677,6 +861,11 @@ runs:
         INPUT_TARGET: ${{ inputs.target }}
         BUNDLE_PATH: ${{ steps.pack.outputs.bundle-path }}
         MANIFEST_PATH: ${{ steps.pack.outputs.manifest-path }}
+        STREAM_HEADER_PATH: ${{ steps.pack.outputs.stream-header-path }}
+        STREAM_PAYLOAD_PATH: ${{ steps.pack.outputs.stream-payload-path }}
+        STREAM_BOOT_PATH: ${{ steps.pack.outputs.stream-boot-path }}
+        MONOREPO_INDEX_PATH: ${{ steps.pack.outputs.monorepo-index-path }}
+        PGO_OUT_PATH: ${{ steps.pack.outputs.pgo-out-path }}
         BUNDLE_SHA256: ${{ steps.pack.outputs.bundle-sha256 }}
         BUNDLE_BLAKE3: ${{ steps.pack.outputs.bundle-blake3 }}
         ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
@@ -713,3 +902,47 @@ runs:
           -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
           --data-binary "@${MANIFEST_PATH}" \
           "${upload_base}/manifest.json"
+
+        if [ -n "${STREAM_HEADER_PATH:-}" ]; then
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
+            -X PUT \
+            -H "Authorization: Bearer ${oidc_jwt}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+            --data-binary "@${STREAM_HEADER_PATH}" \
+            "${upload_base}/stream.bzst01.hdr"
+
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 300 \
+            -X PUT \
+            -H "Authorization: Bearer ${oidc_jwt}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+            --data-binary "@${STREAM_PAYLOAD_PATH}" \
+            "${upload_base}/stream.bzst01.bin"
+
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 300 \
+            -X PUT \
+            -H "Authorization: Bearer ${oidc_jwt}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+            --data-binary "@${STREAM_BOOT_PATH}" \
+            "${upload_base}/stream.bzst01.boot"
+
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
+            -X PUT \
+            -H "Authorization: Bearer ${oidc_jwt}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+            --data-binary "@${MONOREPO_INDEX_PATH}" \
+            "${upload_base}/monorepo-index.bzmi"
+        fi
+
+        if [ -n "${PGO_OUT_PATH:-}" ]; then
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
+            -X PUT \
+            -H "Authorization: Bearer ${oidc_jwt}" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Blaze-Attestation-Id: ${ATTESTATION_ID}" \
+            --data-binary "@${PGO_OUT_PATH}" \
+            "${upload_base}/profile.blzpgo"
+        fi

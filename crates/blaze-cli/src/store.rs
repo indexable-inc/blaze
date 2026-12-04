@@ -79,6 +79,9 @@ pub(crate) mod publish_command;
 /// store digests against offline rainbow-table guessing (issue #1623).
 pub(crate) mod env_secret;
 
+/// Zero-tarball streaming Remote CAS (`BLZBLM01` + 1-RTT `BLZBAT01` + keyless OIDC delta push).
+pub(crate) mod remote_cas_client;
+
 /// Whether this blaze is a trusted builder's (CI's: blaze-cli's `publish` feature, D136): its
 /// store is opened as a trusted writer's, so a record every name of which is public (the
 /// toolchain's, [`Sharing`]) is put `PUBLIC`, which `blaze store publish` lays out. A
