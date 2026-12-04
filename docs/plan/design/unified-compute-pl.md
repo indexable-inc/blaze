@@ -14,7 +14,7 @@ One Rust-superset language compiles pure, index-typed compute functions to hardw
 ### 1. Unified Surface Syntax, Edition 2027 & Type System
 - **Parser (`crates/parser/src/parser.rs`, `crates/parser/src/grammar/expressions/atom.rs`, `crates/parser/src/input.rs`, `crates/parser/src/tests/compute.rs`)**:
   - 7-bit extension mask in parser token words.
-  - Strictly opt-in syntax gated on `Extensions::{COMPUTE, NUMERIC, SCHEDULE, BLAZE_2027}`: pure parallel comprehensions `for [i: M, j: N] { ... }`, algebraic reductions `sum[k: K](...)` / `max` / `min` / `prod`, multi-index tensor access `q[h, i, d]`, and lexical numeric contracts `with numeric(acc = f32, reassociate, fast_exp = ulp(2)) { ... }` (plain Rust remains tree-identical).
+  - Strictly opt-in syntax gated on `Extensions::{COMPUTE, NUMERIC, SCHEDULE, BLAZE_2027}`: pure parallel comprehensions `for [i: M, j: N] { ... }`, algebraic reductions `sum[k: K] (expr)` / `max` / `min` / `prod`, multi-index tensor access `q[h, i, d]`, and lexical numeric contracts `with numeric(acc = f32, reassociate, fast_exp = ulp(2)) { ... }` (plain Rust remains tree-identical).
 - **Edition & File Outlines (`crates/edition/src/lib.rs`, `crates/blaze-file-items/src/lib.rs`)**:
   - `BlazeEdition::Blaze2027` (`closed_effects_by_default() == true`, `default_extensions() == Extensions::BLAZE_2027`), auto-detected in `detect_blaze_extensions` and keyed into `Outline::surface()`.
 - **Type System, Contracts & LIR Bridge (`crates/blaze-ty/src/numeric_contract.rs`, `crates/blaze-ty/src/effect_ty.rs`, `crates/blaze-typeck/src/rules/compute_contracts.rs`, `crates/blaze-lir/src/numeric.rs`)**:

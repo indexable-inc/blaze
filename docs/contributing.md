@@ -424,23 +424,10 @@ Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile
 
 ## LLVM
 
-No crate of the workspace links LLVM (`llvm-sys` is an unused patch in `Cargo.lock`): native
-code comes from blaze's own back end (`crates/blaze-emit`). `pins/llvm.json` pins one LLVM,
-23.1.4 with our fixes, by its commit, version and per-target sha256, and
-`vendor/llvm-sys/pin.rs` checks a prefix against that pin.
-
-The archives are built by the `llvm` workflow (`.github/workflows/llvm.yaml`, recipe
-`.github/scripts/llvm.py build`): our fork `indexable-inc/llvm` at the `ix/23.x` commit
-wasm-host's ix-aot pins (LLVM 23.1.4 and our fixes, so both run one LLVM), the X86 and AArch64 targets,
-no zlib, zstd, libxml2 or terminfo, on the release's runners (Ubuntu 22.04 for an old glibc,
-macOS 13 as the deployment target, the static CRT on Windows). For a target `llvm.json` has no
-archive for, run the workflow for it and add the `targets` entry its summary prints. To move the pin, change
-`ref`, `commit` and `version` in `llvm.json`, run the workflow, and write the `targets` its
-summary prints (`llvm.py` with `{"command": "pin", "root": DIR}`), then write the new LLVM's CPU aliases (`apple-m1` of `apple-a14`, which
-`-C target-cpu` takes and `rustc --print target-cpus` leaves out) with
-`uv run --frozen python tools/cpus.py '{"write": true, "fetch_llvm": true}'`, which writes
-crates/target-features/llvm_cpus.json and the CPU table (`target_features::cpus`) from it. LLVM's own release archives do not do: the macOS ones hold
-bitcode, and the Linux ones need zlib, zstd and libxml2.
+No crate of the workspace links LLVM (the legacy LLVM tier and vendored `llvm-sys` crate were deleted):
+native code comes from blaze's own back end (`crates/blaze-emit`). `pins/llvm.json` pins the
+reference LLVM/Clang version (23.1.4) used for CPU-alias metadata (`crates/target-features/llvm_cpus.json`)
+and pinned clang tooling.
 
 ## Credit
 
