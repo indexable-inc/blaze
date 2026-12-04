@@ -88,6 +88,9 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("macos.rs"),
     include_bytes!("macos_kernel.rs"),
     include_bytes!("macos_proc.rs"),
+    include_bytes!("windows.rs"),
+    include_bytes!("windows/confine.rs"),
+    include_bytes!("win_pure.rs"),
 ];
 
 mod errno;
@@ -101,6 +104,7 @@ pub mod per_core;
 pub mod proc_telemetry;
 pub mod tty;
 mod types;
+pub mod win_pure;
 
 pub use cpu::{CpuError, CpuFeatures};
 pub use errno::Errno;
@@ -187,7 +191,7 @@ impl core::error::Error for Unbuilt {}
 
 /// The operations of sys.md's table that a target with no layer yet refuses, each as a
 /// function named for it.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 macro_rules! unbuilt {
     ($target:literal: $($operation:ident),* $(,)?) => {
         /// Every operation this target refuses, by name.
@@ -203,7 +207,7 @@ macro_rules! unbuilt {
         )*
     };
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 pub(crate) use unbuilt;
 
 /// Sets the calling process's OS-visible name so system monitors (macOS Activity Monitor,

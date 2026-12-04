@@ -73,6 +73,11 @@ pub const STARTF_USESTDHANDLES: STARTUPINFOW_FLAGS = 256u32;
 ///
 /// replaces windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST
 pub const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u32 = 131074u32;
+/// `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (`0x20009`): binds an AppContainer
+/// [`super::confine::SECURITY_CAPABILITIES`] record to a spawned child process.
+///
+/// replaces windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
+pub const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 /// `WT_EXECUTEONLYONCE` (8): the wait's callback runs once.
 ///
 /// replaces windows_sys::Win32::System::Threading::WT_EXECUTEONLYONCE
@@ -494,6 +499,24 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Threading::OpenProcess
     pub fn OpenProcess(dwdesiredaccess: PROCESS_ACCESS_RIGHTS, binherithandle: Bool, dwprocessid: u32) -> Handle;
+    /// `GetProcessTimes` (processthreadsapi.h): creation, exit, kernel, and user times in 100 ns ticks.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetProcessTimes
+    pub fn GetProcessTimes(
+        hprocess: Handle,
+        lpcreationtime: *mut super::foundation::FILETIME,
+        lpexittime: *mut super::foundation::FILETIME,
+        lpkerneltime: *mut super::foundation::FILETIME,
+        lpusertime: *mut super::foundation::FILETIME,
+    ) -> Bool;
+    /// `GetSystemTimes` (processthreadsapi.h): aggregate system idle, kernel (includes idle), and user times.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetSystemTimes
+    pub fn GetSystemTimes(
+        lpidletime: *mut super::foundation::FILETIME,
+        lpkerneltime: *mut super::foundation::FILETIME,
+        lpusertime: *mut super::foundation::FILETIME,
+    ) -> Bool;
 }
 
 // windows-sys links these through the API set the Win32 reference names (kernelbase's exports).
@@ -509,6 +532,10 @@ unsafe extern "system" {
         addresssize: usize,
         dwmilliseconds: u32,
     ) -> Bool;
+    /// `WakeByAddressSingle` (synchapi.h): wakes one thread waiting in `WaitOnAddress` on `address`.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::WakeByAddressSingle
+    pub fn WakeByAddressSingle(address: *const c_void);
     /// `WakeByAddressAll` (synchapi.h): wakes every thread in `WaitOnAddress` on `address`.
     ///
     /// replaces windows_sys::Win32::System::Threading::WakeByAddressAll
@@ -641,4 +668,68 @@ pub fn numa_highest_node() -> Result<u32, WinError> {
     // SAFETY: `highest` is a live `u32` the call writes; it keeps no pointer.
     unsafe { GetNumaHighestNodeNumber(&raw mut highest) }.ok()?;
     Ok(highest)
+}
+
+/// Cumulative CPU times of a process in 100-nanosecond ticks (`GetProcessTimes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProcessTimes {
+    pub creation_100ns: u64,
+    pub exit_100ns: u64,
+    pub kernel_100ns: u64,
+    pub user_100ns: u64,
+}
+
+/// Cumulative aggregate CPU times of the system in 100-nanosecond ticks (`GetSystemTimes`).
+/// Note: Win32 `kernel_100ns` INCLUDES `idle_100ns`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SystemTimes {
+    pub idle_100ns: u64,
+    pub kernel_100ns: u64,
+    pub user_100ns: u64,
+}
+
+/// `GetProcessTimes`: queries creation, exit, kernel, and user times for `process`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_process_times(process: Handle) -> Result<ProcessTimes, WinError> {
+    let zero = super::foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut creation = zero;
+    let mut exit = zero;
+    let mut kernel = zero;
+    let mut user = zero;
+    // SAFETY: all four `FILETIME` pointers are live stack outputs written by `GetProcessTimes`.
+    super::foundation::check_bool(unsafe {
+        GetProcessTimes(
+            process,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    })?;
+    Ok(ProcessTimes {
+        creation_100ns: crate::win_pure::filetime_to_u64(creation.dwLowDateTime, creation.dwHighDateTime),
+        exit_100ns: crate::win_pure::filetime_to_u64(exit.dwLowDateTime, exit.dwHighDateTime),
+        kernel_100ns: crate::win_pure::filetime_to_u64(kernel.dwLowDateTime, kernel.dwHighDateTime),
+        user_100ns: crate::win_pure::filetime_to_u64(user.dwLowDateTime, user.dwHighDateTime),
+    })
+}
+
+/// `GetSystemTimes`: queries aggregate system idle, kernel (including idle), and user times.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_system_times() -> Result<SystemTimes, WinError> {
+    let zero = super::foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut idle = zero;
+    let mut kernel = zero;
+    let mut user = zero;
+    // SAFETY: all three `FILETIME` pointers are live stack outputs written by `GetSystemTimes`.
+    super::foundation::check_bool(unsafe {
+        GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user)
+    })?;
+    Ok(SystemTimes {
+        idle_100ns: crate::win_pure::filetime_to_u64(idle.dwLowDateTime, idle.dwHighDateTime),
+        kernel_100ns: crate::win_pure::filetime_to_u64(kernel.dwLowDateTime, kernel.dwHighDateTime),
+        user_100ns: crate::win_pure::filetime_to_u64(user.dwLowDateTime, user.dwHighDateTime),
+    })
 }

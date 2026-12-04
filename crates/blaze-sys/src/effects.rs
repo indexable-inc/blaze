@@ -244,6 +244,74 @@ pub fn synthesize_seatbelt_sbpl_with(
     Ok(())
 }
 
+/// Synthesized Windows confinement policy derived from a [`DomainMask`] for Job Object +
+/// AppContainer enforcement (Wave 4 seam).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WindowsConfinementPolicy {
+    /// Run inside an AppContainer token (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`).
+    pub app_container: bool,
+    /// Terminate all processes when the owning Job Object handle closes.
+    pub kill_on_job_close: bool,
+    /// Block desktop, clipboard, and window-station interactions (`JOB_OBJECT_UILIMIT_ALL`).
+    pub restrict_ui: bool,
+    /// Grant network capability SIDs (`DomainMask::NET`).
+    pub allow_network: bool,
+    /// Permit writable filesystem ACL grants (`DomainMask::FS`).
+    pub allow_fs: bool,
+    /// Permit spawning child processes (`DomainMask::PROC`).
+    pub allow_child_processes: bool,
+    /// `ActiveProcessLimit` for `JOBOBJECT_BASIC_LIMIT_INFORMATION` (`1` when `PROC` is absent).
+    pub active_process_limit: u32,
+}
+
+impl WindowsConfinementPolicy {
+    /// Converts this confinement policy into Windows [`crate::windows::confine::JobLimits`]
+    /// capped at `job_memory_bytes`.
+    #[cfg(target_os = "windows")]
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn job_limits(self, job_memory_bytes: usize) -> crate::windows::confine::JobLimits {
+        crate::windows::confine::JobLimits {
+            kill_on_close: self.kill_on_job_close,
+            die_on_unhandled_exception: true,
+            active_process_limit: Some(self.active_process_limit),
+            job_memory_limit: Some(job_memory_bytes),
+            process_memory_limit: None,
+            job_time_limit_100ns: None,
+            restrict_ui: self.restrict_ui,
+        }
+    }
+}
+
+/// Synthesizes a minimal Windows Job Object + AppContainer confinement policy permitting only
+/// the kernel domains in `allowed`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn synthesize_windows_policy(allowed: DomainMask) -> WindowsConfinementPolicy {
+    synthesize_windows_policy_with(allowed, PolicyPlant::None)
+}
+
+/// Synthesizes a Windows confinement policy with an explicit [`PolicyPlant`] for planted-bug
+/// oracle testing.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn synthesize_windows_policy_with(
+    allowed: DomainMask,
+    plant: PolicyPlant,
+) -> WindowsConfinementPolicy {
+    let eff = apply_plant(allowed, plant);
+    let allow_child_processes = eff.contains(DomainMask::PROC);
+    WindowsConfinementPolicy {
+        app_container: true,
+        kill_on_job_close: true,
+        restrict_ui: true,
+        allow_network: eff.contains(DomainMask::NET),
+        allow_fs: eff.contains(DomainMask::FS),
+        allow_child_processes,
+        active_process_limit: if allow_child_processes { 64 } else { 1 },
+    }
+}
+
 /// One classified Linux syscall with its owning [`DomainMask`] and architecture-exact numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinuxSyscallSpec {
@@ -846,6 +914,24 @@ mod tests {
         }
         if text.contains("(allow file-map-executable)") != allowed.contains(DomainMask::VM) {
             return Err("sbpl file-map-executable disagrees with DomainMask::VM");
+        }
+
+        let win = synthesize_windows_policy_with(allowed, plant);
+        if !win.app_container || !win.kill_on_job_close || !win.restrict_ui {
+            return Err("windows confinement policy missing baseline isolation");
+        }
+        if win.allow_network != allowed.contains(DomainMask::NET) {
+            return Err("windows allow_network disagrees with DomainMask::NET");
+        }
+        if win.allow_fs != allowed.contains(DomainMask::FS) {
+            return Err("windows allow_fs disagrees with DomainMask::FS");
+        }
+        if win.allow_child_processes != allowed.contains(DomainMask::PROC) {
+            return Err("windows allow_child_processes disagrees with DomainMask::PROC");
+        }
+        let expect_proc_limit = if allowed.contains(DomainMask::PROC) { 64 } else { 1 };
+        if win.active_process_limit != expect_proc_limit {
+            return Err("windows active_process_limit disagrees with DomainMask::PROC");
         }
 
         for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {

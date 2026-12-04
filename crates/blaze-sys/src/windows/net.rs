@@ -70,10 +70,26 @@ pub const AF_INET6: ADDRESS_FAMILY = 23u16;
 ///
 /// replaces windows_sys::Win32::Networking::WinSock::IPPROTO_TCP
 pub const IPPROTO_TCP: IPPROTO = 6i32;
+/// `IPPROTO_UDP` (17).
+///
+/// replaces windows_sys::Win32::Networking::WinSock::IPPROTO_UDP
+pub const IPPROTO_UDP: IPPROTO = 17i32;
 /// `SOCK_STREAM` (1).
 ///
 /// replaces windows_sys::Win32::Networking::WinSock::SOCK_STREAM
 pub const SOCK_STREAM: WINSOCK_SOCKET_TYPE = 1i32;
+/// `SOCK_DGRAM` (2).
+///
+/// replaces windows_sys::Win32::Networking::WinSock::SOCK_DGRAM
+pub const SOCK_DGRAM: WINSOCK_SOCKET_TYPE = 2i32;
+/// `SD_RECEIVE` (0): shut receive direction.
+///
+/// replaces windows_sys::Win32::Networking::WinSock::SD_RECEIVE
+pub const SD_RECEIVE: WINSOCK_SHUTDOWN_HOW = 0i32;
+/// `SD_SEND` (1): shut send direction.
+///
+/// replaces windows_sys::Win32::Networking::WinSock::SD_SEND
+pub const SD_SEND: WINSOCK_SHUTDOWN_HOW = 1i32;
 /// `SD_BOTH` (2): shut both directions.
 ///
 /// replaces windows_sys::Win32::Networking::WinSock::SD_BOTH
@@ -511,6 +527,22 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::Networking::WinSock::shutdown
     pub fn shutdown(s: Socket, how: WINSOCK_SHUTDOWN_HOW) -> i32;
+    /// `closesocket` (winsock2.h): closes a socket handle; returns 0 on success.
+    ///
+    /// replaces windows_sys::Win32::Networking::WinSock::closesocket
+    pub fn closesocket(s: Socket) -> i32;
+    /// `accept` (winsock2.h): accepts a pending connection; returns [`Socket::INVALID`] on error.
+    ///
+    /// replaces windows_sys::Win32::Networking::WinSock::accept
+    pub fn accept(s: Socket, addr: *mut SOCKADDR, addrlen: *mut i32) -> Socket;
+    /// `send` (winsock2.h): sends up to `len` bytes; returns bytes sent or `-1` (`SOCKET_ERROR`).
+    ///
+    /// replaces windows_sys::Win32::Networking::WinSock::send
+    pub fn send(s: Socket, buf: PCSTR, len: i32, flags: SEND_RECV_FLAGS) -> i32;
+    /// `recv` (winsock2.h): receives up to `len` bytes; returns bytes read, `0` on EOF, or `-1`.
+    ///
+    /// replaces windows_sys::Win32::Networking::WinSock::recv
+    pub fn recv(s: Socket, buf: super::PSTR, len: i32, flags: SEND_RECV_FLAGS) -> i32;
 }
 
 #[link(name = "mswsock", kind = "raw-dylib")]
