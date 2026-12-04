@@ -18,6 +18,10 @@
 //!   `deps`, `impls_of`, `call_paths`, `blast_radius`, `search_by_signature`, `context_slice`).
 //! - [`refactor`]: Atomic two-phase [`execute_refactor`] (`DryRun` / `CommitIfClean`) with all 8
 //!   structural refactoring operations and structured [`UnresolvedHole`] reporting.
+//! - [`semantic_id`]: Alpha-equivalent De Bruijn canonical [`SemanticItemId`] and zero-invalidation
+//!   [`RenamePreservationIndex`].
+//! - [`nbe`]: Pure `#![no_std]`, zero-unsafe bounded-fuel Normalization-by-Evaluation ([`NbeEngine`])
+//!   canonicalizer for `#[comptime]` values and type-level constants.
 //! - [`plant`]: Typed [`CodeDbPlant`] controls for `blaze-sim` DST negative controls.
 
 #![no_std]
@@ -33,13 +37,17 @@
 pub mod datalog;
 pub mod format;
 pub mod ingest;
+pub mod nbe;
 pub mod plant;
 pub mod query;
 pub mod refactor;
+pub mod semantic_id;
 pub mod store;
 pub mod sync;
 pub mod world_tree;
 
+#[cfg(test)]
+mod semantic_nbe_tests;
 #[cfg(test)]
 mod sim_tests;
 
@@ -68,6 +76,11 @@ pub use ingest::{
     derive_item_key, export_snapshot_to_git_pack, format_commit_trailers, import_git_pack_into_tx,
     import_rust_file, import_workspace, parse_commit_trailers, render_module_source,
 };
+pub use nbe::{
+    DOMAIN_NBE_NORMAL_TERM, DOMAIN_NBE_TYPE, EnvId, FieldTag, NbeArena, NbeEngine, NbeError,
+    NbeLimits, NbeTerm, NbeTermField, NbeType, NbeTypeField, NbeTypeId, Neu, NeuId, NormalField,
+    NormalId, NormalTerm, TermId, Val, ValField, ValId,
+};
 pub use plant::CodeDbPlant;
 pub use query::{
     AttestationDelta, AttestationSummary, BlastRadius, CallPathsResult, ContextSlice, GraphEdge,
@@ -77,6 +90,14 @@ pub use query::{
 pub use refactor::{
     DbRefactorOutcome, ParamFillStrategy, RefactorMode, RefactorOp, TypedBinding, UnresolvedHole,
     execute_refactor, execute_refactor_planted, extract_in_scope_bindings,
+};
+pub use semantic_id::{
+    AlphaDuplicateGroup, AlphaDuplicates, BinOp, BlzPgoKey, DOMAIN_SEMANTIC_EXPR,
+    DOMAIN_SEMANTIC_ITEM_ID, DOMAIN_SEMANTIC_REFINEMENT, DOMAIN_SEMANTIC_TYPE, EffectAtom, ExprId,
+    ExprNode, IntKind, ItemId, MAX_SEMANTIC_DEPTH, NameId, Param, ProofCertDigest, RecordExprField,
+    RecordTyField, RefactorProofReport, RefinementClause, RenamePreservationIndex, SemExpr,
+    SemType, SemanticArena, SemanticBindingView, SemanticError, SemanticItemDesc, SemanticItemId,
+    SemanticItemKind, SourceOrigin, Span, TyId, UnOp, WarmCodeKey,
 };
 pub use store::{
     CodeDb, CodeDbConfig, CodeDbTx, StagedAsset, StagedItemOp, StagedRecord, StoredRef,

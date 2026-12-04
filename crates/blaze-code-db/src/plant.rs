@@ -26,6 +26,16 @@ pub enum CodeDbPlant {
     /// Skip Ed25519 signature verification when receiving a `SignedPeerRef` during decentralized
     /// Merkle sync: a forged peer ref passes verification instead of being rejected.
     SkipPeerRefVerify,
+    /// Hash raw bound variable / parameter / type-parameter identifier strings instead of De Bruijn
+    /// `(depth, slot)` indices when computing [`crate::semantic_id::SemanticItemId`]: breaks
+    /// alpha-equivalence under local/parameter/type-variable renaming.
+    HashRawIdentifiers,
+    /// Hash source spans, file paths, module paths, and human item names into
+    /// [`crate::semantic_id::SemanticItemId`]: breaks move-invariance and rename-invariance.
+    HashSourceSpans,
+    /// Omit canonical sorted effect rows when computing [`crate::semantic_id::SemanticItemId`]:
+    /// breaks semantic sensitivity to effect-row changes.
+    SkipEffectRowHash,
 }
 
 impl Plants for CodeDbPlant {}
