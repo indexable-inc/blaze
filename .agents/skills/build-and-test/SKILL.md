@@ -276,6 +276,26 @@ make Blaze better for every user.
 
 See [docs/plan/design/scripts.md](../../../docs/plan/design/scripts.md).
 
+## failing-e2e-first (rule 102)
+
+**Prevent disconnected-layer / unit-only false completion (red-to-green vertical E2E gate):** Across
+every multi-layer domain — (1) language/compiler features (`parser -> body-build/typeck -> lower ->
+IR -> backend`), (2) caching/incremental/remote-CAS/protocol changes wired into real commands
+(`check`/`build`/`run`/`test`), and (3) `bstd`/runtime/UI/GPU primitives wired into real apps/tools
+— building isolated endpoints whose crate-local unit tests pass while the middle seam stays unwired
+(or routing a demo through a legacy macro/path to get green output) is a **false completion**.
+Before writing implementation code or fanning out parallel lanes on any user-facing or cross-layer
+feature/fix: (1) **Trace the live caller chain first** — grep/inspect from the real entry point down
+to the backend to verify every middle seam that must be wired (never assume a backend crate is
+already called). (2) **Write one minimal failing E2E acceptance test FIRST** — exercise the exact
+requested capability through the real entry point with zero legacy/macro shortcuts, run it, and
+observe it failing on the missing seam before implementing. (3) **Crate-local unit tests are
+inner-loop diagnostics, not completion** — parallel worker lanes still run fast crate-local unit
+tests while building their slices (`agents-are-a-cost`), but the task is NEVER done (and you NEVER
+stop after a partial "Wave 1" PR) while the E2E acceptance test is still red, skipped, or bypassed
+via an old path. Done means the E2E test passes end-to-end through the real new path and any
+replaced legacy path is deleted (`whole-ports`).
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## How a lane runs

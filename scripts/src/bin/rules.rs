@@ -80,6 +80,7 @@ const CORE_RULES: &[&str] = &[
     // Testing and proof
     "test-the-cause",
     "dst-not-review",
+    "failing-e2e-first",
     // Speed and tracing
     "slow-is-p0-traced",
     "sharpen-your-tools",
@@ -193,7 +194,7 @@ const SKILLS: &[Skill] = &[
     Skill {
         id: "testing",
         title: "Testing blaze",
-        description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct.",
+        description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; one failing end-to-end acceptance test written FIRST before fanning out cross-layer work (`failing-e2e-first`) so disconnected middle seams or bypassed legacy paths can never pass as done; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before starting any cross-layer feature, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct.",
     },
     Skill {
         id: "docs-and-scripts",
@@ -245,7 +246,7 @@ blaze owns every layer of a 2040 Rust stack (language, comptime reflection, pinn
 
 ## Core Rules
 
-The 34 rules below apply to every task. All 88 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 101, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
+The 35 rules below apply to every task. All 89 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 102, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
 
 const RULES: &[Rule<'static>] = &[
     Rule {
@@ -1156,6 +1157,15 @@ const RULES: &[Rule<'static>] = &[
         reason: Some(r#"Andrew, 2026-12-04, after PR #3054 added `tools/tasks.py` in Python because `scripts` cold-build felt slow: everything must be written in Blaze (Rust/`bstd`), NEVER Python (`tools/python-allowed.txt` is frozen legacy — zero new `.py` files); whenever tempted to write Python because Blaze feels slow or lacks a library/CLI feature, dogfood Blaze, log the gap in `agents/feature-requests.md`, and fix Blaze instead."#),
         link: Some("docs/plan/design/scripts.md"),
         also_in: &["build-and-test"],
+    },
+    Rule {
+        id: "failing-e2e-first",
+        skill: "testing",
+        line: "Before cross-layer work, trace live callers & write a failing E2E test; not done until it passes.",
+        info: r#"**Prevent disconnected-layer / unit-only false completion (red-to-green vertical E2E gate):** Across every multi-layer domain — (1) language/compiler features (`parser -> body-build/typeck -> lower -> IR -> backend`), (2) caching/incremental/remote-CAS/protocol changes wired into real commands (`check`/`build`/`run`/`test`), and (3) `bstd`/runtime/UI/GPU primitives wired into real apps/tools — building isolated endpoints whose crate-local unit tests pass while the middle seam stays unwired (or routing a demo through a legacy macro/path to get green output) is a **false completion**. Before writing implementation code or fanning out parallel lanes on any user-facing or cross-layer feature/fix: (1) **Trace the live caller chain first** — grep/inspect from the real entry point down to the backend to verify every middle seam that must be wired (never assume a backend crate is already called). (2) **Write one minimal failing E2E acceptance test FIRST** — exercise the exact requested capability through the real entry point with zero legacy/macro shortcuts, run it, and observe it failing on the missing seam before implementing. (3) **Crate-local unit tests are inner-loop diagnostics, not completion** — parallel worker lanes still run fast crate-local unit tests while building their slices (`agents-are-a-cost`), but the task is NEVER done (and you NEVER stop after a partial "Wave 1" PR) while the E2E acceptance test is still red, skipped, or bypassed via an old path. Done means the E2E test passes end-to-end through the real new path and any replaced legacy path is deleted (`whole-ports`)."#,
+        reason: Some(r#"Andrew, 2026-12-04, after PR #3053 built parser syntax (`stencil`/`grad`), `blaze-cir` ops/lowerings, and `blaze-gpu-emit` checks with all crate-local unit tests green and upgraded NORTH SEA v4 via `gpu-macros` without wiring `blaze-body-build -> blaze-typeck -> blaze-body-lower`: "is there a general agents.md thing that would fix this, like having an end to end that fails and then you try to do things to make it pass or something? ... improve agents.md and admin merge." Generalized across compiler pipelines, caching/protocol wiring, and `bstd`/runtime/app integration."#),
+        link: None,
+        also_in: &["changing-code", "build-and-test"],
     },
 ];
 
