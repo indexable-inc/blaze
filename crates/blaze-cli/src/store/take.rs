@@ -78,6 +78,7 @@ use bstd::cx::Cx;
 use bstd::mem::TASK_FRAME;
 use bstd::out::Out;
 use bstd::par::{self, Grain};
+use bstd::sync::chan;
 
 use super::plain_place::{PlaceError, PlainPlace, StoreAlloc};
 use super::published::{self, PublishedError};
@@ -94,6 +95,9 @@ enum Ignore {
     AfterFirstPutError,
     /// Probing the on-disk head generation before a singleflight reload failed; singleflight keeps the prior generation.
     HeadGenProbe,
+    /// A secondary task or scope error observed while tearing down the overlapped verify pipeline
+    /// after an earlier `TakeError` was already recorded and will be returned.
+    PipelineTeardown,
 }
 
 impl bstd::error::Why for Ignore {
@@ -102,6 +106,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SubRecordDecodeError => "sub-record-decode-error: reading a BER7 directory sub-record during workspace-base verification failed; WorkspaceBaseInvalid is returned for the root",
             Ignore::AfterFirstPutError => "after-first-put-error: put_err already holds the first store refusal from this pack-fetch callback, which is returned; this later one was met on the way out",
             Ignore::HeadGenProbe => "head-gen-probe: probing head_generation_on_disk before singleflight reload failed; keeping last_seen_gen and letting singleflight proceed",
+            Ignore::PipelineTeardown => "pipeline-teardown: secondary task/scope failure while draining overlapped verify pipeline after an earlier TakeError was recorded",
         }
     }
 }
@@ -133,6 +138,15 @@ pub(crate) const FRESH_NS: u64 = 10 * 60 * 1_000_000_000;
 pub(crate) const READ_CHUNK: usize = 8 << 20;
 /// Bounded concurrent `BZS1` segment downloads & parallel decodes per wave (rule 18; matches `ORIGIN_IN_FLIGHT`).
 pub(crate) const SEGMENT_IN_FLIGHT: usize = 16;
+/// Bounded concurrent `BZPK` v1 pack index fetches per batch (rule 18; matches `ORIGIN_IN_FLIGHT`).
+const PACK_INDEX_IN_FLIGHT: usize = SEGMENT_IN_FLIGHT;
+/// Initial ranged read size per `BZPK` v1 pack index in a parallel batch (`16 * 256 KiB = 4 MiB` peak).
+/// Covers typical pack indices in one batched RTT; larger pack indices finish in one batched continuation read.
+const PACK_INDEX_INITIAL_READ: usize = 256 << 10;
+/// Maximum continuation batch rounds for pack indices larger than [`PACK_INDEX_INITIAL_READ`] (rule 18).
+const PACK_INDEX_CONT_ROUNDS_MOST: usize = 4;
+/// Bounded in-flight waves between fetch, BLAKE3 verify, and store put in [`take_counted`] (rule 18).
+const PIPELINE_IN_FLIGHT: usize = 2;
 /// Bounded UDP discovery window for LAN `blaze peer` `HAVE_SEGZ` probes (rule 18).
 const LAN_SEGZ_PROBE_WAIT: Duration = Duration::from_millis(20);
 /// Maximum concurrent keep-alive TCP workers fetching `BZS1` segments from one LAN peer (rule 18).
@@ -1043,7 +1057,22 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
             return Ok(taken);
         }
         let mut counted = Counted { origin, heads: 0, reads: 0 };
-        let result = take_counted(cx, &mut counted, keys, ledger, set, lent, target, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
+        let result = take_counted(
+            cx,
+            &mut counted,
+            keys,
+            ledger,
+            set,
+            lent,
+            target,
+            clock,
+            lan_peer,
+            plant,
+            #[cfg(test)]
+            None,
+            (seen.generation, wall, rooted),
+            &mut taken,
+        );
         taken.head_reads = counted.heads;
         taken.reads = counted.reads;
         taken.take_ns = now_ns(clock).saturating_sub(began);
@@ -1188,16 +1217,10 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
             None
         };
 
-        // 1. Fetch & verify every `BZPK` v1 pack index ONCE (Rule 74), registering into `PackFetchMachine`.
+        // 1. Fetch & verify every `BZPK` v1 pack index ONCE in bounded parallel batches (Rules 18, 74),
+        //    registering into `PackFetchMachine` in deterministic `pack_digests` order.
         let mut machine = PackFetchMachine::new(limits, alloc);
-        let mut pack_buf: std::vec::Vec<u8, StoreAlloc> = std::vec::Vec::new_in(alloc);
-        for &pack_digest in pack_digests {
-            pack_buf.clear();
-            read_to_end(&mut counted, Object::PackIndex(pack_digest), PACK_INDEX_MOST, &mut pack_buf, clock)?;
-            let verified = VerifiedPackIndex::verify(pack_buf.as_slice(), pack_digest, Namespace::PUBLIC)
-                .map_err(|why| TakeError::Read(Unfetched::Refused(why)))?;
-            machine.add_pack(verified, effective_need).map_err(TakeError::Pack)?;
-        }
+        fetch_and_register_pack_indices(cx, &mut counted, pack_digests, effective_need, &mut machine, clock, alloc)?;
 
         // 2. Plan deduped segments, density strategy, and wire budget BEFORE any payload IO.
         let plan = machine.plan(lan_peer.is_some()).map_err(TakeError::Pack)?;
@@ -1564,6 +1587,786 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
     Ok(taken)
 }
 
+/// Fetches `pack_digests` in bounded parallel batches ([`PACK_INDEX_IN_FLIGHT`]) via
+/// [`Origin::read_batch`], verifies each `BZPK` v1 pack index ONCE ([`VerifiedPackIndex::verify`],
+/// parallelized across `cx` workers when >1 pack is in the batch, Rule 74), and registers them
+/// into `machine` in deterministic `pack_digests` order with immediate loud error propagation.
+#[expect(clippy::too_many_arguments, reason = "bounded parallel BZPK v1 pack index fetch and verification helper")]
+fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
+    cx: Option<&Cx>,
+    counted: &mut Counted<'_, O>,
+    pack_digests: &[ContentId],
+    effective_need: Option<&[ContentId]>,
+    machine: &mut PackFetchMachine<'_>,
+    clock: &Clock,
+    alloc: StoreAlloc,
+) -> Result<(), TakeError> {
+    let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+    let batch_cap = pack_digests.len().min(PACK_INDEX_IN_FLIGHT);
+    let mut pack_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> =
+        blaze_own::Vec::with_capacity_in(batch_cap, alloc);
+    for _ in 0..batch_cap {
+        pack_bufs.push(blaze_own::Vec::new_in(kept_alloc));
+    }
+    let bound = usize::try_from(PACK_INDEX_MOST)
+        .unwrap_or(usize::MAX - 1)
+        .saturating_add(1);
+    let initial_want = PACK_INDEX_INITIAL_READ.min(bound);
+
+    let mut batch_start = 0usize;
+    while batch_start < pack_digests.len() {
+        let batch_end = (batch_start + PACK_INDEX_IN_FLIGHT).min(pack_digests.len());
+        let Some(batch) = pack_digests.get(batch_start..batch_end) else { break };
+        let batch_len = batch.len();
+
+        // Round 0: parallel initial ranged GET of all pack indices in this batch.
+        let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
+        let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        if let Some(active_bufs) = pack_bufs.as_mut_slice().get_mut(..batch_len) {
+            for (i, (&pack_digest, buf)) in batch.iter().zip(active_bufs.iter_mut()).enumerate() {
+                buf.clear();
+                buf.resize(initial_want, 0);
+                reads.push(BatchRead {
+                    id: u32::try_from(i).unwrap_or(0),
+                    object: Object::PackIndex(pack_digest),
+                    at: 0,
+                    into: buf.as_mut_slice(),
+                    deadline_ns: deadline,
+                });
+            }
+        }
+        let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        outcomes.resize(batch_len, BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+        let mut now_fn = || now_ns(clock);
+        counted.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
+        drop(reads);
+
+        // Inspect round-0 outcomes in deterministic `pack_digests` order.
+        let mut unfinished = [false; PACK_INDEX_IN_FLIGHT];
+        let mut any_unfinished = false;
+        for (i, &pack_digest) in batch.iter().enumerate() {
+            let object = Object::PackIndex(pack_digest);
+            let outcome = outcomes
+                .as_slice()
+                .get(i)
+                .copied()
+                .unwrap_or(BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+            let got = outcome
+                .result
+                .map_err(|error| TakeError::Read(Unfetched::Origin { object, error }))?
+                .min(initial_want);
+            if let Some(buf) = pack_bufs.as_mut_slice().get_mut(i) {
+                buf.truncate(got);
+            }
+            if got == initial_want {
+                if got >= bound {
+                    return Err(TakeError::TooLarge {
+                        what: "the pack index's length",
+                        len: u64::try_from(got).unwrap_or(u64::MAX),
+                        most: PACK_INDEX_MOST,
+                    });
+                }
+                if let Some(flag) = unfinished.get_mut(i) {
+                    *flag = true;
+                }
+                any_unfinished = true;
+            }
+        }
+
+        // Bounded continuation batch rounds for pack indices larger than `PACK_INDEX_INITIAL_READ`.
+        let mut cont_round = 0usize;
+        while any_unfinished {
+            cont_round += 1;
+            if cont_round > PACK_INDEX_CONT_ROUNDS_MOST {
+                return Err(TakeError::TooLarge {
+                    what: "the pack index's length",
+                    len: PACK_INDEX_MOST.saturating_add(1),
+                    most: PACK_INDEX_MOST,
+                });
+            }
+            let mut old_lens = [0usize; PACK_INDEX_IN_FLIGHT];
+            let mut wants = [0usize; PACK_INDEX_IN_FLIGHT];
+            let mut active_indices: blaze_own::Vec<usize, StoreAlloc> = blaze_own::Vec::with_capacity_in(batch_len, alloc);
+            for i in 0..batch_len {
+                if !unfinished.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let at = pack_bufs.as_slice().get(i).map_or(0, blaze_own::Vec::len);
+                let want = READ_CHUNK.min(bound.saturating_sub(at));
+                if want == 0 {
+                    return Err(TakeError::TooLarge {
+                        what: "the pack index's length",
+                        len: u64::try_from(at).unwrap_or(u64::MAX),
+                        most: PACK_INDEX_MOST,
+                    });
+                }
+                if let Some(slot) = old_lens.get_mut(i) {
+                    *slot = at;
+                }
+                if let Some(slot) = wants.get_mut(i) {
+                    *slot = want;
+                }
+                if let Some(buf) = pack_bufs.as_mut_slice().get_mut(i) {
+                    buf.resize(at + want, 0);
+                }
+                active_indices.push(i);
+            }
+            let cont_deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
+            let mut cont_reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> =
+                blaze_own::Vec::with_capacity_in(active_indices.len(), alloc);
+            if let Some(active_bufs) = pack_bufs.as_mut_slice().get_mut(..batch_len) {
+                for (i, (&pack_digest, buf)) in batch.iter().zip(active_bufs.iter_mut()).enumerate() {
+                    if !unfinished.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let at = old_lens.get(i).copied().unwrap_or(0);
+                    let want = wants.get(i).copied().unwrap_or(0);
+                    if let Some(tail) = buf.as_mut_slice().get_mut(at..at + want) {
+                        cont_reads.push(BatchRead {
+                            id: u32::try_from(i).unwrap_or(0),
+                            object: Object::PackIndex(pack_digest),
+                            at: u64::try_from(at).unwrap_or(u64::MAX),
+                            into: tail,
+                            deadline_ns: cont_deadline,
+                        });
+                    }
+                }
+            }
+            let mut cont_outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> =
+                blaze_own::Vec::with_capacity_in(cont_reads.len(), alloc);
+            cont_outcomes.resize(cont_reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+            let mut cont_now = || now_ns(clock);
+            counted.read_batch(cont_reads.as_mut_slice(), &mut cont_now, cont_outcomes.as_mut_slice());
+            drop(cont_reads);
+
+            any_unfinished = false;
+            for (&idx, outcome) in active_indices.as_slice().iter().zip(cont_outcomes.as_slice().iter()) {
+                let Some(&pack_digest) = batch.get(idx) else { continue };
+                let object = Object::PackIndex(pack_digest);
+                let at = old_lens.get(idx).copied().unwrap_or(0);
+                let want = wants.get(idx).copied().unwrap_or(0);
+                let got = outcome
+                    .result
+                    .map_err(|error| TakeError::Read(Unfetched::Origin { object, error }))?
+                    .min(want);
+                let new_len = at + got;
+                if let Some(buf) = pack_bufs.as_mut_slice().get_mut(idx) {
+                    buf.truncate(new_len);
+                }
+                if got < want {
+                    if let Some(flag) = unfinished.get_mut(idx) {
+                        *flag = false;
+                    }
+                } else if new_len >= bound {
+                    return Err(TakeError::TooLarge {
+                        what: "the pack index's length",
+                        len: u64::try_from(new_len).unwrap_or(u64::MAX),
+                        most: PACK_INDEX_MOST,
+                    });
+                } else {
+                    any_unfinished = true;
+                }
+            }
+        }
+
+        // Verify all fetched pack indices in this batch ONCE (parallelized across `cx` workers
+        // when >1 pack is present, Rule 74), then register in deterministic `pack_digests` order.
+        let mut verify_inputs: blaze_own::Vec<(ContentId, &[u8]), StoreAlloc> =
+            blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        for (i, &pack_digest) in batch.iter().enumerate() {
+            let bytes = pack_bufs.as_slice().get(i).map_or(&[][..], blaze_own::Vec::as_slice);
+            verify_inputs.push((pack_digest, bytes));
+        }
+        let mut verified_slots: blaze_own::Vec<Option<Result<VerifiedPackIndex<'_>, Refused>>, StoreAlloc> =
+            blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        for _ in 0..batch_len {
+            verified_slots.push(None);
+        }
+        if let Some(cx) = cx
+            && batch_len > 1
+        {
+            let scope = cx.scope();
+            let grain = Grain::new(NonZeroUsize::MIN, TASK_FRAME);
+            let mapped = par::map_into(
+                cx,
+                &scope,
+                verify_inputs.as_slice(),
+                verified_slots.as_mut_slice(),
+                grain,
+                |&(digest, bytes)| Some(VerifiedPackIndex::verify(bytes, digest, Namespace::PUBLIC)),
+            );
+            let joined = scope.join(cx);
+            if mapped.is_err() || joined.is_err() {
+                let object = batch.first().map_or(Object::Prefix, |&d| Object::PackIndex(d));
+                return Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Unreadable }));
+            }
+        } else {
+            for (&(digest, bytes), slot) in verify_inputs.as_slice().iter().zip(verified_slots.as_mut_slice().iter_mut()) {
+                *slot = Some(VerifiedPackIndex::verify(bytes, digest, Namespace::PUBLIC));
+            }
+        }
+
+        for (i, slot) in verified_slots.as_mut_slice().iter_mut().enumerate() {
+            let Some(&pack_digest) = batch.get(i) else { continue };
+            match slot.take() {
+                Some(Ok(verified)) => machine.add_pack(verified, effective_need).map_err(TakeError::Pack)?,
+                Some(Err(why)) => return Err(TakeError::Read(Unfetched::Refused(why))),
+                None => {
+                    return Err(TakeError::Read(Unfetched::Origin {
+                        object: Object::PackIndex(pack_digest),
+                        error: OriginError::Unreadable,
+                    }));
+                }
+            }
+        }
+
+        batch_start = batch_end;
+    }
+    Ok(())
+}
+
+/// One verified record's slice inside [`OwnedVerifiedSegment::payloads`].
+#[derive(Clone, Copy)]
+struct VerifiedRecordRange {
+    key: ContentId,
+    tag: blaze_cas::plain::Tag,
+    start: usize,
+    len: usize,
+}
+
+/// Proof-carrying owned verified segment (Rule 74): can ONLY be constructed from a
+/// [`VerifiedWireSegment`] whose streaming `BLPS` BLAKE3 digest and manifest row metadata have
+/// already passed verification. Carries no borrowed wire slice so it crosses the bounded
+/// `bstd::sync::chan::OwnedChan` safely with zero `unsafe` while releasing compressed wire buffers
+/// immediately on the verifier worker.
+struct OwnedVerifiedSegment {
+    payloads: blaze_own::Vec<u8, blaze_mem::Kept>,
+    records: blaze_own::Vec<VerifiedRecordRange, blaze_mem::Kept>,
+}
+
+impl OwnedVerifiedSegment {
+    fn from_verified(verified: &VerifiedWireSegment<'_, blaze_mem::Kept>, kept_alloc: blaze_mem::Kept) -> OwnedVerifiedSegment {
+        let mut total_bytes = 0usize;
+        for (_, _, payload) in verified.iter() {
+            total_bytes = total_bytes.saturating_add(payload.len());
+        }
+        let mut payloads: blaze_own::Vec<u8, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(total_bytes, kept_alloc);
+        let mut records: blaze_own::Vec<VerifiedRecordRange, blaze_mem::Kept> =
+            blaze_own::Vec::with_capacity_in(verified.len(), kept_alloc);
+        for (key, tag, payload) in verified.iter() {
+            let start = payloads.len();
+            payloads.extend_from_slice(payload);
+            records.push(VerifiedRecordRange { key, tag, start, len: payload.len() });
+        }
+        OwnedVerifiedSegment { payloads, records }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (ContentId, blaze_cas::plain::Tag, &[u8])> + '_ {
+        self.records.as_slice().iter().filter_map(|rec| {
+            let end = rec.start.checked_add(rec.len)?;
+            let payload = self.payloads.as_slice().get(rec.start..end)?;
+            Some((rec.key, rec.tag, payload))
+        })
+    }
+}
+
+/// Message delivered from one wave's verifier task through the bounded `store.take.verified` channel.
+struct VerifiedWaveMsg {
+    wave_idx: usize,
+    wave_end: usize,
+    verify_ns: u64,
+    outcome: Result<blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)>,
+}
+
+/// Linear handle for one in-flight wave verifier task.
+struct PendingWave<'s> {
+    wave_idx: usize,
+    first_obj: Object,
+    task: bstd::task::Task<'s, ()>,
+}
+
+/// Deterministic test-only overlap probe verifying that wave `k+1` fetch runs concurrently while
+/// wave `k` BLAKE3 verification executes on a worker thread.
+#[cfg(test)]
+struct OverlapProbe {
+    verify_in_flight: core::sync::atomic::AtomicUsize,
+    verify_waves_entered: core::sync::atomic::AtomicUsize,
+    hold_wave0_verify: core::sync::atomic::AtomicBool,
+    fetch_wave1_started: core::sync::atomic::AtomicBool,
+    overlap_observed: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+struct VerifyProbeGuard<'a>(&'a OverlapProbe);
+
+#[cfg(test)]
+impl Drop for VerifyProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.verify_in_flight.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+impl OverlapProbe {
+    fn new(hold_wave0_verify: bool) -> OverlapProbe {
+        OverlapProbe {
+            verify_in_flight: core::sync::atomic::AtomicUsize::new(0),
+            verify_waves_entered: core::sync::atomic::AtomicUsize::new(0),
+            hold_wave0_verify: core::sync::atomic::AtomicBool::new(hold_wave0_verify),
+            fetch_wave1_started: core::sync::atomic::AtomicBool::new(false),
+            overlap_observed: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn enter_verify(&self, wave_idx: usize, clock: &Clock) -> VerifyProbeGuard<'_> {
+        self.verify_in_flight.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        self.verify_waves_entered.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        if wave_idx == 0 && self.hold_wave0_verify.load(core::sync::atomic::Ordering::Acquire) {
+            // Bounded wait (2 s max) so a broken wave-barrier regression fails fast instead of hanging (Rule 18).
+            let deadline = now_ns(clock).saturating_add(2_000_000_000);
+            let mut spins = 0u32;
+            while !self.fetch_wave1_started.load(core::sync::atomic::Ordering::Acquire) {
+                spins = spins.saturating_add(1);
+                if spins > 2_000_000 || now_ns(clock) >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+        VerifyProbeGuard(self)
+    }
+}
+
+/// Validates declared row lengths, optionally fetches advertised segments from a verified LAN
+/// `blaze peer`, and downloads all remaining wave segments via [`Origin::read_batch`].
+#[expect(clippy::too_many_arguments, reason = "wave fetch helper with explicit origin, peer, clock, and allocators")]
+fn fetch_wave_bytes<O: Origin + ?Sized>(
+    origin: &mut Counted<'_, O>,
+    set: &ContentId,
+    generation: u64,
+    wave_start: usize,
+    wave_rows: &[blaze_remote::read::form::Row],
+    clock: &Clock,
+    lan: Option<(&Cx, LanSegzPeer<'_>)>,
+    taken: &mut Taken,
+    kept_alloc: blaze_mem::Kept,
+    alloc: StoreAlloc,
+) -> Result<
+    (
+        blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
+        blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
+    ),
+    TakeError,
+> {
+    let wave_len = wave_rows.len();
+
+    // Validate every row's declared lengths BEFORE allocating or fetching any bytes.
+    let mut wire_lens: blaze_own::Vec<usize, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
+    for row in wave_rows {
+        if row.len > SEGMENT_TAKEN_MOST {
+            return Err(TakeError::TooLarge { what: "a segment's length", len: row.len, most: SEGMENT_TAKEN_MOST });
+        }
+        if row.wire_len > SEGMENT_TAKEN_MOST {
+            return Err(TakeError::TooLarge { what: "a wire segment's length", len: row.wire_len, most: SEGMENT_TAKEN_MOST });
+        }
+        let wire_len = usize::try_from(row.wire_len)
+            .map_err(|_| TakeError::TooLarge { what: "a wire segment's length", len: row.wire_len, most: SEGMENT_TAKEN_MOST })?;
+        wire_lens.push(wire_len);
+    }
+
+    // Optional LAN `blaze peer` P2P `BZS1` acceleration (zero-trust: full canonical BLPS BLAKE3
+    // digest + `Namespace::PUBLIC` + row metadata verified BEFORE acceptance).
+    let mut lan_owned: blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept> =
+        blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    for _ in 0..wave_len {
+        lan_owned.push(None);
+    }
+    let mut lan_hit_mask = 0u32;
+    if let Some((cx, lan_cfg)) = lan
+        && taken.peer.asks()
+        && !wave_rows.is_empty()
+    {
+        let mut digests: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
+        for row in wave_rows {
+            digests.push(row.segment);
+        }
+        let (nonce, port_seed) = lan_probe_seeds(set, generation, wave_start, now_ns(clock));
+        let probed = crate::peer::probe_lan_segz(cx, lan_cfg.net, clock, nonce, port_seed, lan_cfg.targets, digests.as_slice(), lan_cfg.wait);
+        if let Some((peer_addr, peer_mask)) = taken.peer.after_probe(probed, lan_cfg.wait) {
+            let mut lan_wire_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> =
+                blaze_own::Vec::with_capacity_in(wave_len, alloc);
+            for _ in 0..wave_len {
+                lan_wire_bufs.push(blaze_own::Vec::new_in(kept_alloc));
+            }
+            let mut lan_decoded: blaze_own::Vec<Option<VerifiedWireSegment<'_, blaze_mem::Kept>>, StoreAlloc> =
+                blaze_own::Vec::with_capacity_in(wave_len, alloc);
+            for _ in 0..wave_len {
+                lan_decoded.push(None);
+            }
+            let verifying_lan = now_ns(clock);
+            let wave = fetch_wave_from_lan_peer(
+                cx,
+                lan_cfg.net,
+                clock,
+                peer_addr,
+                peer_mask,
+                wave_rows,
+                lan_wire_bufs.as_mut_slice(),
+                lan_decoded.as_mut_slice(),
+                &mut lan_hit_mask,
+                kept_alloc,
+                alloc,
+            );
+            for (slot_out, decoded_opt) in lan_owned.as_mut_slice().iter_mut().zip(lan_decoded.as_slice().iter()) {
+                if let Some(verified) = decoded_opt {
+                    *slot_out = Some(OwnedVerifiedSegment::from_verified(verified, kept_alloc));
+                }
+            }
+            taken.verify_ns = taken.verify_ns.saturating_add(now_ns(clock).saturating_sub(verifying_lan));
+            taken.peer.served(wave);
+        }
+    }
+
+    // Parallel wave download of remaining `segz-<digest>` wire segments via `Origin::read_batch`.
+    let mut origin_items: blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept> =
+        blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    for (i, row) in wave_rows.iter().enumerate() {
+        let lan_hit = u32::try_from(i)
+            .ok()
+            .is_some_and(|bit| bit < 32 && (lan_hit_mask & (1u32 << bit)) != 0);
+        if lan_hit {
+            continue;
+        }
+        let wire_len = wire_lens.as_slice().get(i).copied().unwrap_or(0);
+        let mut buf: blaze_own::Vec<u8, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(wire_len, kept_alloc);
+        buf.resize(wire_len, 0);
+        origin_items.push((i, *row, buf));
+    }
+
+    if !origin_items.is_empty() {
+        let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
+        let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(origin_items.len(), alloc);
+        for (i, row, buf) in origin_items.as_mut_slice().iter_mut() {
+            reads.push(BatchRead {
+                id: u32::try_from(*i).unwrap_or(0),
+                object: Object::SegmentWire(row.segment),
+                at: 0,
+                into: buf.as_mut_slice(),
+                deadline_ns: deadline,
+            });
+        }
+        let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
+        outcomes.resize(reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+        let mut now_fn = || now_ns(clock);
+        origin.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
+        drop(reads);
+
+        // Check outcomes in row order; finish any partial read cleanly or fail by name.
+        for ((_, row, buf), outcome) in origin_items.as_mut_slice().iter_mut().zip(outcomes.as_slice().iter()) {
+            let object = Object::SegmentWire(row.segment);
+            let wire_len = buf.len();
+            let mut got = outcome
+                .result
+                .map_err(|error| TakeError::Read(Unfetched::Origin { object, error }))?
+                .min(wire_len);
+            if got == 0 && wire_len > 0 {
+                return Err(TakeError::Read(Unfetched::Short { object, got: 0, wanted: row.wire_len }));
+            }
+            while got < wire_len {
+                let Some(tail) = buf.as_mut_slice().get_mut(got..wire_len) else { break };
+                let at_u64 = u64::try_from(got).unwrap_or(u64::MAX);
+                let n = read_at(origin, object, at_u64, tail, clock)?;
+                if n == 0 {
+                    return Err(TakeError::Read(Unfetched::Short { object, got: at_u64, wanted: row.wire_len }));
+                }
+                got += n;
+            }
+        }
+    }
+
+    Ok((lan_owned, origin_items))
+}
+
+/// Verifies every origin-fetched segment in one wave via streaming BLAKE3 (`verify_wave_segment`,
+/// fanned out across `cx` workers when >1 segment is present), wraps verified outputs into
+/// proof-carrying [`OwnedVerifiedSegment`]s, merges with already-verified LAN hits in exact
+/// manifest row order, and drops all raw compressed wire buffers before returning.
+fn verify_wave_owned(
+    cx: &Cx,
+    wave_len: usize,
+    mut lan_owned: blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
+    origin_items: blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
+    kept_alloc: blaze_mem::Kept,
+) -> Result<blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)> {
+    if !origin_items.is_empty() {
+        let mut origin_results: blaze_own::Vec<Option<Result<OwnedVerifiedSegment, SegmentWhy>>, blaze_mem::Kept> =
+            blaze_own::Vec::with_capacity_in(origin_items.len(), kept_alloc);
+        for _ in 0..origin_items.len() {
+            origin_results.push(None);
+        }
+        if origin_items.len() > 1 {
+            let scope = cx.scope();
+            let grain = Grain::new(NonZeroUsize::MIN, TASK_FRAME);
+            let mapped = par::map_into(
+                cx,
+                &scope,
+                origin_items.as_slice(),
+                origin_results.as_mut_slice(),
+                grain,
+                |(_, row, wire)| {
+                    Some(
+                        verify_wave_segment(row, wire.as_slice(), kept_alloc)
+                            .map(|verified| OwnedVerifiedSegment::from_verified(&verified, kept_alloc)),
+                    )
+                },
+            );
+            let joined = scope.join(cx);
+            if mapped.is_err() || joined.is_err() {
+                let object = origin_items
+                    .as_slice()
+                    .first()
+                    .map_or(Object::Prefix, |(_, row, _)| Object::SegmentWire(row.segment));
+                return Err((object, SegmentWhy::NotItsRow));
+            }
+        } else if let (Some((_, row, wire)), Some(slot)) = (origin_items.as_slice().first(), origin_results.as_mut_slice().first_mut()) {
+            *slot = Some(
+                verify_wave_segment(row, wire.as_slice(), kept_alloc)
+                    .map(|verified| OwnedVerifiedSegment::from_verified(&verified, kept_alloc)),
+            );
+        }
+
+        for ((idx, row, _), slot) in origin_items.as_slice().iter().zip(origin_results.as_mut_slice().iter_mut()) {
+            let object = Object::SegmentWire(row.segment);
+            match slot.take() {
+                Some(Ok(owned)) => {
+                    if let Some(target) = lan_owned.as_mut_slice().get_mut(*idx) {
+                        *target = Some(owned);
+                    }
+                }
+                Some(Err(why)) => return Err((object, why)),
+                None => return Err((object, SegmentWhy::NotItsRow)),
+            }
+        }
+    }
+
+    let mut out: blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    for slot in lan_owned.as_mut_slice().iter_mut() {
+        let Some(owned) = slot.take() else {
+            return Err((Object::Prefix, SegmentWhy::NotItsRow));
+        };
+        out.push(owned);
+    }
+    Ok(out)
+}
+
+/// Single-threaded twin of [`verify_wave_owned`] used when `take_counted` has no `Cx`.
+fn verify_wave_owned_serial(
+    wave_len: usize,
+    mut lan_owned: blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
+    origin_items: blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
+    kept_alloc: blaze_mem::Kept,
+) -> Result<blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)> {
+    for (idx, row, wire) in origin_items.as_slice() {
+        let object = Object::SegmentWire(row.segment);
+        let verified = verify_wave_segment(row, wire.as_slice(), kept_alloc).map_err(|why| (object, why))?;
+        let owned = OwnedVerifiedSegment::from_verified(&verified, kept_alloc);
+        if let Some(target) = lan_owned.as_mut_slice().get_mut(*idx) {
+            *target = Some(owned);
+        }
+    }
+    let mut out: blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    for slot in lan_owned.as_mut_slice().iter_mut() {
+        let Some(owned) = slot.take() else {
+            return Err((Object::Prefix, SegmentWhy::NotItsRow));
+        };
+        out.push(owned);
+    }
+    Ok(out)
+}
+
+/// Puts every verified record of one wave into `place` in exact manifest row order (enforcing
+/// `SuiteReceipt` pre-put checks before any bytes reach `place.put_record`), coalescing at most
+/// one commit per intermediate wave.
+#[expect(clippy::too_many_arguments, reason = "verified wave store-put stage with explicit place, target, and tally")]
+fn put_verified_wave<D: Driver>(
+    verified_segs: &[OwnedVerifiedSegment],
+    wave_end: usize,
+    total_rows: usize,
+    target: TakeTarget<'_>,
+    lent: &Lent<D, StoreAlloc>,
+    place: &mut PlainPlace<'_, D>,
+    kept: &mut blaze_own::Vec<CasKey, StoreAlloc>,
+    receipt_verify: &mut ReceiptVerifyState,
+    taken: &mut Taken,
+    plant: TakePlant,
+    alloc: StoreAlloc,
+) -> Result<(), TakeError> {
+    let _ = (lent, plant, alloc);
+    for verified in verified_segs {
+        if let TakeTarget::TestReceipt { expected_suite_cert, .. } = target {
+            for (key, tag, payload) in verified.iter() {
+                verify_test_receipt_record(key, tag, payload, &expected_suite_cert, receipt_verify)?;
+            }
+        }
+        for (key, tag, payload) in verified.iter() {
+            #[cfg(test)]
+            if plant.stop_after == Some(taken.records + taken.already) {
+                return Err(TakeError::Stopped);
+            }
+            match place.put_record(Key(key), false, tag, payload).map_err(TakeError::Place)? {
+                Put::Same => taken.already += 1,
+                Put::Written => {
+                    taken.records += 1;
+                    taken.bytes += u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                }
+                Put::Other => return Err(TakeError::TwoValues { key }),
+            }
+            kept.push(CasKey(key));
+        }
+        #[cfg(test)]
+        if plant.root_each_segment {
+            place.commit().map_err(TakeError::Place)?;
+            let mut so_far: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(kept.len(), alloc);
+            so_far.extend_from_slice(kept);
+            so_far.sort_unstable();
+            so_far.dedup();
+            if let TakeTarget::Toolchain(toolchain) = target {
+                roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+            }
+            place.commit().map_err(TakeError::Place)?;
+        }
+    }
+    // Coalesce commits: at most ONE commit per intermediate wave (no root names them yet),
+    // letting the final wave ride step 3's single atomic commit with the root & floor.
+    if wave_end < total_rows {
+        place.commit().map_err(TakeError::Place)?;
+    }
+    Ok(())
+}
+
+/// Joins one in-flight wave verifier task (Rule 20: fails immediately on worker panic without
+/// blocking on the channel), retrieves its [`VerifiedWaveMsg`] in strict FIFO wave order
+/// (stashing at most one out-of-order next wave), and puts its verified records into `place`.
+#[expect(clippy::too_many_arguments, reason = "bounded FIFO pipeline wave drain stage")]
+fn drain_wave<D: Driver>(
+    cx: &Cx,
+    pending: PendingWave<'_>,
+    stashed_next: &mut Option<VerifiedWaveMsg>,
+    verified_chan: &chan::OwnedChan<VerifiedWaveMsg, blaze_mem::Kept>,
+    total_rows: usize,
+    target: TakeTarget<'_>,
+    lent: &Lent<D, StoreAlloc>,
+    place: &mut PlainPlace<'_, D>,
+    kept: &mut blaze_own::Vec<CasKey, StoreAlloc>,
+    receipt_verify: &mut ReceiptVerifyState,
+    taken: &mut Taken,
+    plant: TakePlant,
+    alloc: StoreAlloc,
+) -> Result<(), TakeError> {
+    let PendingWave { wave_idx: expected_idx, first_obj, task } = pending;
+    if task.join(cx).is_err() {
+        return Err(TakeError::Segment { object: first_obj, why: SegmentWhy::NotItsRow });
+    }
+
+    let mut matched: Option<VerifiedWaveMsg> = None;
+    if let Some(stashed) = stashed_next.take() {
+        if stashed.wave_idx == expected_idx {
+            matched = Some(stashed);
+        } else {
+            *stashed_next = Some(stashed);
+        }
+    }
+    if matched.is_none() {
+        // Bounded to `PIPELINE_IN_FLIGHT` receives: at most one next wave can overtake `expected_idx`.
+        for _ in 0..PIPELINE_IN_FLIGHT {
+            let Ok(msg) = verified_chan.recv(cx) else {
+                return Err(TakeError::Segment { object: first_obj, why: SegmentWhy::NotItsRow });
+            };
+            if msg.wave_idx == expected_idx {
+                matched = Some(msg);
+                break;
+            }
+            *stashed_next = Some(msg);
+        }
+    }
+
+    let Some(msg) = matched else {
+        return Err(TakeError::Segment { object: first_obj, why: SegmentWhy::NotItsRow });
+    };
+    taken.verify_ns = taken.verify_ns.saturating_add(msg.verify_ns);
+    let verified_segs = msg.outcome.map_err(|(object, why)| TakeError::Segment { object, why })?;
+    put_verified_wave(
+        verified_segs.as_slice(),
+        msg.wave_end,
+        total_rows,
+        target,
+        lent,
+        place,
+        kept,
+        receipt_verify,
+        taken,
+        plant,
+        alloc,
+    )
+}
+
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "test-only entry point exposing Cx and OverlapProbe for pipeline overlap tests")]
+fn take_from_observed<D: Driver, O: Origin + ?Sized>(
+    cx: Option<&Cx>,
+    origin: &mut O,
+    keys: &[PublicKey],
+    set: ContentId,
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    clock: &Clock,
+    plant: TakePlant,
+    probe: Option<&OverlapProbe>,
+) -> Result<Taken, TakeError> {
+    let ledger = Ledger::new(*lent.alloc());
+    let began = now_ns(clock);
+    let wall = clock.wall().as_ns();
+    let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
+    let rooted = lent.root_named(RootName::toolchain(toolchain).as_str()).is_some();
+    let mut taken = Taken {
+        set,
+        generation: seen.generation,
+        how: How::Current,
+        records: 0,
+        bytes: 0,
+        already: 0,
+        take_ns: 0,
+        verify_ns: 0,
+        head_reads: 0,
+        reads: 0,
+        peer: PeerUse::NotTried,
+    };
+    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+        taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
+        return Ok(taken);
+    }
+    let mut counted = Counted { origin, heads: 0, reads: 0 };
+    let result = take_counted(
+        cx,
+        &mut counted,
+        keys,
+        &ledger,
+        set,
+        lent,
+        TakeTarget::Toolchain(toolchain),
+        clock,
+        None,
+        plant,
+        probe,
+        (seen.generation, wall, rooted),
+        &mut taken,
+    );
+    taken.head_reads = counted.heads;
+    taken.reads = counted.reads;
+    taken.take_ns = now_ns(clock).saturating_sub(began);
+    result.map(|()| taken)
+}
+
 #[expect(clippy::too_many_arguments, reason = "the take's edge, its counted origin, optional LAN peer, and its tally")]
 fn take_counted<D: Driver, O: Origin + ?Sized>(
     cx: Option<&Cx>,
@@ -1576,6 +2379,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     clock: &Clock,
     lan_peer: Option<LanSegzPeer<'_>>,
     plant: TakePlant,
+    #[cfg(test)] probe: Option<&OverlapProbe>,
     (floor, wall, rooted): (u64, u64, bool),
     taken: &mut Taken,
 ) -> Result<(), TakeError> {
@@ -1645,20 +2449,16 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         return Err(TakeError::TooLarge { what: "the set's segments' bytes", len: bytes_named, most: BYTES_TAKEN_MOST });
     }
     drop(bytes);
-    // 2. Segments fetched in bounded parallel waves (`SEGMENT_IN_FLIGHT = 16`), optionally served
-    //    first by a verified LAN `blaze peer` (`BZS1` over keep-alive TCP) and remaining segments
-    //    via `Origin::read_batch`, decoded and verified ONCE via streaming BLAKE3, then put in
-    //    deterministic row order with commits coalesced to at most one per intermediate wave.
+    // 2. Segments fetched in bounded parallel waves (`SEGMENT_IN_FLIGHT = 16`) through a bounded
+    //    overlapped pipeline (`PIPELINE_IN_FLIGHT = 2`, `bstd::sync::chan::owned` +
+    //    `scope.may_overlap`, Rules 18, 20, 74): wave `k+1` downloads via `Origin::read_batch`
+    //    concurrently while worker threads BLAKE3-verify wave `k`, and verified wave `k` puts into
+    //    `place` concurrently while wave `k+1` verifies. ZERO unverified bytes can ever reach
+    //    `place.put_record` (enforced by the proof type `OwnedVerifiedSegment`).
     let records_cap = usize::try_from(records_named).unwrap_or(0);
     let mut kept: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(records_cap, alloc);
     let mut receipt_verify = ReceiptVerifyState::default();
     let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
-    let mut lan_wire_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> = blaze_own::Vec::with_capacity_in(SEGMENT_IN_FLIGHT, alloc);
-    let mut wire_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> = blaze_own::Vec::with_capacity_in(SEGMENT_IN_FLIGHT, alloc);
-    for _ in 0..SEGMENT_IN_FLIGHT {
-        lan_wire_bufs.push(blaze_own::Vec::new_in(kept_alloc));
-        wire_bufs.push(blaze_own::Vec::new_in(kept_alloc));
-    }
 
     // The peer's route, stated before the first wave ([`PeerUse`]).
     #[cfg(test)]
@@ -1681,141 +2481,27 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     if plant.map_after_prefix && !rows.is_empty() {
         map_existing(&place)?;
     }
-    let mut wave_start = 0usize;
-    while wave_start < rows.len() {
-        let wave_end = (wave_start + SEGMENT_IN_FLIGHT).min(rows.len());
-        let Some(wave_rows) = rows.get(wave_start..wave_end) else { break };
-        let wave_len = wave_rows.len();
 
-        // Validate every row's declared lengths BEFORE allocating or fetching any bytes.
-        let mut wire_lens: blaze_own::Vec<usize, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
-        for row in wave_rows {
-            if row.len > SEGMENT_TAKEN_MOST {
-                return Err(TakeError::TooLarge { what: "a segment's length", len: row.len, most: SEGMENT_TAKEN_MOST });
-            }
-            if row.wire_len > SEGMENT_TAKEN_MOST {
-                return Err(TakeError::TooLarge { what: "a wire segment's length", len: row.wire_len, most: SEGMENT_TAKEN_MOST });
-            }
-            let wire_len = usize::try_from(row.wire_len).map_err(|_| TakeError::TooLarge { what: "a wire segment's length", len: row.wire_len, most: SEGMENT_TAKEN_MOST })?;
-            wire_lens.push(wire_len);
-        }
-
-        // 2a. Optional LAN `blaze peer` P2P `BZS1` acceleration (zero-trust: full canonical BLPS
-        //     BLAKE3 digest + `Namespace::PUBLIC` + row metadata verified BEFORE acceptance).
-        let mut lan_decoded: blaze_own::Vec<Option<VerifiedWireSegment<'_, blaze_mem::Kept>>, StoreAlloc> =
-            blaze_own::Vec::with_capacity_in(wave_len, alloc);
-        for _ in 0..wave_len {
-            lan_decoded.push(None);
-        }
-        let mut lan_hit_mask = 0u32;
-        if let Some((cx, lan)) = lan
-            && taken.peer.asks()
-            && !wave_rows.is_empty()
-        {
-            let mut digests: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
-            for row in wave_rows {
-                digests.push(row.segment);
-            }
-            let (nonce, port_seed) = lan_probe_seeds(&set, head.generation, wave_start, now_ns(clock));
-            let probed = crate::peer::probe_lan_segz(cx, lan.net, clock, nonce, port_seed, lan.targets, digests.as_slice(), lan.wait);
-            if let Some((peer_addr, peer_mask)) = taken.peer.after_probe(probed, lan.wait)
-                && let Some(active_lan_bufs) = lan_wire_bufs.as_mut_slice().get_mut(..wave_len)
-            {
-                let verifying_lan = now_ns(clock);
-                let wave = fetch_wave_from_lan_peer(
-                    cx,
-                    lan.net,
-                    clock,
-                    peer_addr,
-                    peer_mask,
-                    wave_rows,
-                    active_lan_bufs,
-                    lan_decoded.as_mut_slice(),
-                    &mut lan_hit_mask,
-                    kept_alloc,
-                    alloc,
-                );
-                taken.verify_ns += now_ns(clock).saturating_sub(verifying_lan);
-                taken.peer.served(wave);
-            }
-        }
-
-        // 2b. Parallel wave download of remaining `segz-<digest>` wire segments via `Origin::read_batch`.
-        let mut missing_indices: blaze_own::Vec<usize, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
-        for i in 0..wave_len {
-            let lan_hit = u32::try_from(i)
-                .ok()
-                .is_some_and(|bit| bit < 32 && (lan_hit_mask & (1u32 << bit)) != 0);
-            if !lan_hit {
-                missing_indices.push(i);
-            }
-        }
-        if !missing_indices.is_empty()
-            && let Some(active_bufs) = wire_bufs.as_mut_slice().get_mut(..wave_len)
-        {
-            let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
-            let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(missing_indices.len(), alloc);
-            for (i, (row, buf)) in wave_rows.iter().zip(active_bufs.iter_mut()).enumerate() {
-                let lan_hit = u32::try_from(i)
-                    .ok()
-                    .is_some_and(|bit| bit < 32 && (lan_hit_mask & (1u32 << bit)) != 0);
-                if lan_hit {
-                    continue;
-                }
-                let wire_len = wire_lens.as_slice().get(i).copied().unwrap_or(0);
-                buf.clear();
-                buf.resize(wire_len, 0);
-                reads.push(BatchRead {
-                    id: u32::try_from(i).unwrap_or(0),
-                    object: Object::SegmentWire(row.segment),
-                    at: 0,
-                    into: buf.as_mut_slice(),
-                    deadline_ns: deadline,
-                });
-            }
-            let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
-            outcomes.resize(reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
-            let mut now_fn = || now_ns(clock);
-            origin.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
-            drop(reads);
-
-            // Check outcomes in row order; finish any partial read cleanly or fail by name.
-            for (&i, outcome) in missing_indices.as_slice().iter().zip(outcomes.as_slice().iter()) {
-                let Some(row) = wave_rows.get(i) else { continue };
+    // Planted-bug test path: unverified decode without BLAKE3 digest verification.
+    #[cfg(test)]
+    let ran_unverified = if plant.unverified {
+        let _ = probe;
+        let mut wave_start = 0usize;
+        let mut segment: blaze_own::Vec<u8, StoreAlloc> = blaze_own::Vec::new_in(alloc);
+        while wave_start < rows.len() {
+            let wave_end = (wave_start + SEGMENT_IN_FLIGHT).min(rows.len());
+            let Some(wave_rows) = rows.get(wave_start..wave_end) else { break };
+            let (_, origin_items) = fetch_wave_bytes(origin, &set, head.generation, wave_start, wave_rows, clock, None, taken, kept_alloc, alloc)?;
+            for (_, row, wire_buf) in origin_items.as_slice() {
                 let object = Object::SegmentWire(row.segment);
-                let wire_len = wire_lens.as_slice().get(i).copied().unwrap_or(0);
-                let mut got = outcome.result.map_err(|error| TakeError::Read(Unfetched::Origin { object, error }))?.min(wire_len);
-                if got == 0 && wire_len > 0 {
-                    return Err(TakeError::Read(Unfetched::Short { object, got: 0, wanted: row.wire_len }));
-                }
-                while got < wire_len {
-                    let Some(buf) = active_bufs.get_mut(i) else { break };
-                    let Some(tail) = buf.as_mut_slice().get_mut(got..wire_len) else { break };
-                    let at_u64 = u64::try_from(got).unwrap_or(u64::MAX);
-                    let n = read_at(origin, object, at_u64, tail, clock)?;
-                    if n == 0 {
-                        return Err(TakeError::Read(Unfetched::Short { object, got: at_u64, wanted: row.wire_len }));
-                    }
-                    got += n;
-                }
-            }
-        }
-
-        // Planted-bug test path: unverified decode without BLAKE3 digest verification.
-        #[cfg(test)]
-        if plant.unverified {
-            let mut segment: blaze_own::Vec<u8, StoreAlloc> = blaze_own::Vec::new_in(alloc);
-            for (i, row) in wave_rows.iter().enumerate() {
-                let object = Object::SegmentWire(row.segment);
-                let wire = wire_bufs.as_slice().get(i).map_or(&[][..], |b| b.as_slice());
-                decode_wire_segment(wire, row.len, &mut segment, alloc).map_err(|why| TakeError::Segment { object, why: SegmentWhy::Wire(why) })?;
+                decode_wire_segment(wire_buf.as_slice(), row.len, &mut segment, alloc).map_err(|why| TakeError::Segment { object, why: SegmentWhy::Wire(why) })?;
                 let len = segment.len();
                 let verifying = now_ns(clock);
                 let described = (len >= HEADER + blaze_cas::plain::FOOTER)
                     .then(|| blaze_cas::plain::describe(&segment[..HEADER], &segment[len - blaze_cas::plain::FOOTER..], u64::try_from(len).unwrap_or(u64::MAX)))
                     .flatten()
                     .ok_or(TakeError::Segment { object, why: SegmentWhy::NotItsRow })?;
-                taken.verify_ns += now_ns(clock).saturating_sub(verifying);
+                taken.verify_ns = taken.verify_ns.saturating_add(now_ns(clock).saturating_sub(verifying));
                 if described.digest != row.segment || described.count != row.count || described.index_at != row.index_at || described.namespace != Namespace::PUBLIC {
                     return Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow });
                 }
@@ -1858,111 +2544,188 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                 place.commit().map_err(TakeError::Place)?;
             }
             wave_start = wave_end;
-            continue;
         }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(test))]
+    let ran_unverified = false;
 
-        // 2c. Verified zero-BLPS-copy decode + streaming BLAKE3 verification for origin-fetched
-        //     segments (LAN segments are already verified ONCE in `lan_decoded`, rule 74).
-        let mut r2_decoded: blaze_own::Vec<Option<Result<VerifiedWireSegment<'_, blaze_mem::Kept>, SegmentWhy>>, StoreAlloc> =
-            blaze_own::Vec::with_capacity_in(missing_indices.len(), alloc);
-        for _ in 0..missing_indices.len() {
-            r2_decoded.push(None);
-        }
-        if !missing_indices.is_empty() {
-            let mut inputs: blaze_own::Vec<(&blaze_remote::read::form::Row, &[u8]), StoreAlloc> =
-                blaze_own::Vec::with_capacity_in(missing_indices.len(), alloc);
-            for &i in missing_indices.as_slice() {
-                if let Some(row) = wave_rows.get(i) {
-                    let wire = wire_bufs.as_slice().get(i).map_or(&[][..], |b| b.as_slice());
-                    inputs.push((row, wire));
-                }
-            }
-
-            let verifying = now_ns(clock);
-            if let Some(cx) = cx
-                && inputs.len() > 1
-            {
-                let scope = cx.scope();
-                let grain = Grain::new(NonZeroUsize::MIN, TASK_FRAME);
-                let mapped = par::map_into(cx, &scope, inputs.as_slice(), r2_decoded.as_mut_slice(), grain, |&(row, wire)| {
-                    Some(verify_wave_segment(row, wire, kept_alloc))
-                });
-                let joined = scope.join(cx);
-                if mapped.is_err() || joined.is_err() {
-                    // Any worker panic/cancellation stops cleanly with a typed segment check failure.
-                    let object = missing_indices
-                        .as_slice()
-                        .first()
-                        .and_then(|&i| wave_rows.get(i))
-                        .map_or(Object::Prefix, |r| Object::SegmentWire(r.segment));
-                    return Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow });
-                }
-            } else {
-                for (&(row, wire), slot) in inputs.as_slice().iter().zip(r2_decoded.as_mut_slice().iter_mut()) {
-                    *slot = Some(verify_wave_segment(row, wire, kept_alloc));
-                }
-            }
-            taken.verify_ns += now_ns(clock).saturating_sub(verifying);
-        }
-
-        // 2d. Put verified records in deterministic manifest row order (LAN hits + origin fetches).
-        //     For `SuiteReceipt`, validate every record in the segment BEFORE putting any record
-        //     into the local store so forged `Slot::Fail` / mismatched `suite_cert` bytes never
-        //     enter local storage (rule 74).
-        let mut r2_cursor = 0usize;
-        for (i, row) in wave_rows.iter().enumerate() {
-            let object = Object::SegmentWire(row.segment);
-            let verified = if let Some(v) = lan_decoded.as_mut_slice().get_mut(i).and_then(Option::take) {
-                v
-            } else {
-                let slot = r2_decoded.as_mut_slice().get_mut(r2_cursor);
-                r2_cursor += 1;
-                match slot.and_then(Option::take) {
-                    Some(Ok(v)) => v,
-                    Some(Err(why)) => return Err(TakeError::Segment { object, why }),
-                    None => return Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow }),
-                }
+    if !ran_unverified && !rows.is_empty() {
+        if let Some(cx) = cx {
+            let Some(cap) = NonZeroUsize::new(PIPELINE_IN_FLIGHT) else {
+                return Err(TakeError::TooLarge { what: "pipeline capacity", len: 0, most: 1 });
             };
-            if let TakeTarget::TestReceipt { expected_suite_cert, .. } = target {
-                for (key, tag, payload) in verified.iter() {
-                    verify_test_receipt_record(key, tag, payload, &expected_suite_cert, &mut receipt_verify)?;
-                }
-            }
-            for (key, tag, payload) in verified.iter() {
-                #[cfg(test)]
-                if plant.stop_after == Some(taken.records + taken.already) {
-                    return Err(TakeError::Stopped);
-                }
-                match place.put_record(Key(key), false, tag, payload).map_err(TakeError::Place)? {
-                    Put::Same => taken.already += 1,
-                    Put::Written => {
-                        taken.records += 1;
-                        taken.bytes += u64::try_from(payload.len()).unwrap_or(u64::MAX);
-                    }
-                    Put::Other => return Err(TakeError::TwoValues { key }),
-                }
-                kept.push(CasKey(key));
-            }
-            #[cfg(test)]
-            if plant.root_each_segment {
-                place.commit().map_err(TakeError::Place)?;
-                let mut so_far: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(kept.len(), alloc);
-                so_far.extend_from_slice(&kept);
-                so_far.sort_unstable();
-                so_far.dedup();
-                if let TakeTarget::Toolchain(toolchain) = target {
-                    roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
-                }
-                place.commit().map_err(TakeError::Place)?;
-            }
-        }
-        // Coalesce commits: at most ONE commit per intermediate wave (no root names them yet),
-        // letting the final wave ride step 3's single atomic commit with the root & floor.
-        if wave_end < rows.len() {
-            place.commit().map_err(TakeError::Place)?;
-        }
+            let verified_chan: chan::OwnedChan<VerifiedWaveMsg, blaze_mem::Kept> =
+                chan::owned("store.take.verified", cap, kept_alloc);
+            let verified_chan_ref = &verified_chan;
+            let scope = cx.scope();
+            let mut in_flight: Option<PendingWave<'_>> = None;
+            let mut stashed_next: Option<VerifiedWaveMsg> = None;
+            let mut pipeline_res: Result<(), TakeError> = Ok(());
 
-        wave_start = wave_end;
+            let mut wave_start = 0usize;
+            let mut wave_idx = 0usize;
+            while wave_start < rows.len() {
+                let wave_end = (wave_start + SEGMENT_IN_FLIGHT).min(rows.len());
+                let Some(wave_rows) = rows.get(wave_start..wave_end) else { break };
+                let wave_len = wave_rows.len();
+
+                // Stage 1 (Fetch wave `wave_idx`): runs concurrently on main thread while worker
+                // threads BLAKE3-verify wave `wave_idx - 1` (`in_flight`).
+                let (lan_owned, origin_items) = match fetch_wave_bytes(
+                    origin,
+                    &set,
+                    head.generation,
+                    wave_start,
+                    wave_rows,
+                    clock,
+                    lan,
+                    taken,
+                    kept_alloc,
+                    alloc,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        pipeline_res = Err(err);
+                        break;
+                    }
+                };
+
+                // Stage 2 (Verify wave `wave_idx`): spawned immediately onto `scope.may_overlap`
+                // while bounded channel (`PIPELINE_IN_FLIGHT = 2`) has guaranteed room.
+                let first_obj = wave_rows.first().map_or(Object::Prefix, |r| Object::SegmentWire(r.segment));
+                let cur_wave_idx = wave_idx;
+                let task = scope.may_overlap("take-verify-wave", TASK_FRAME, move |wcx| -> Result<(), &'static str> {
+                    #[cfg(test)]
+                    let _probe_guard = probe.map(|p| p.enter_verify(cur_wave_idx, clock));
+                    let verifying = now_ns(clock);
+                    let outcome = verify_wave_owned(wcx, wave_len, lan_owned, origin_items, kept_alloc);
+                    let elapsed_ns = now_ns(clock).saturating_sub(verifying);
+                    let msg = VerifiedWaveMsg {
+                        wave_idx: cur_wave_idx,
+                        wave_end,
+                        verify_ns: elapsed_ns,
+                        outcome,
+                    };
+                    verified_chan_ref
+                        .send(wcx, msg)
+                        .map_err(|_| "store.take.verified channel closed or stopped")
+                });
+                let new_pending = PendingWave { wave_idx: cur_wave_idx, first_obj, task };
+
+                // Stage 3 (Drain & Put wave `wave_idx - 1`): runs concurrently while worker
+                // threads BLAKE3-verify `new_pending` (wave `wave_idx`). Move `in_flight` directly
+                // (never `.take()`) so MIR emits zero drop glue on the linear `Task`.
+                let old = in_flight;
+                in_flight = Some(new_pending);
+                if let Some(old) = old {
+                    if let Err(err) = drain_wave(
+                        cx,
+                        old,
+                        &mut stashed_next,
+                        verified_chan_ref,
+                        rows.len(),
+                        target,
+                        lent,
+                        &mut place,
+                        &mut kept,
+                        &mut receipt_verify,
+                        taken,
+                        plant,
+                        alloc,
+                    ) {
+                        pipeline_res = Err(err);
+                        break;
+                    }
+                }
+
+                wave_start = wave_end;
+                wave_idx += 1;
+            }
+
+            let leftover = if pipeline_res.is_ok() {
+                if let Some(last) = in_flight {
+                    if let Err(err) = drain_wave(
+                        cx,
+                        last,
+                        &mut stashed_next,
+                        verified_chan_ref,
+                        rows.len(),
+                        target,
+                        lent,
+                        &mut place,
+                        &mut kept,
+                        &mut receipt_verify,
+                        taken,
+                        plant,
+                        alloc,
+                    ) {
+                        pipeline_res = Err(err);
+                    }
+                }
+                None
+            } else {
+                in_flight
+            };
+
+            // Unconditional linear teardown: close channel, join any leftover verifier task, and
+            // join `scope` before returning `pipeline_res` (Rule 20).
+            verified_chan.close();
+            if let Some(leftover) = leftover {
+                if let Err(err) = leftover.task.join(cx) {
+                    bstd::error::ignored(err, Ignore::PipelineTeardown);
+                }
+            }
+            drop(stashed_next);
+            if let Err(err) = scope.join(cx) {
+                if pipeline_res.is_ok() {
+                    let object = rows.first().map_or(Object::Prefix, |r| Object::SegmentWire(r.segment));
+                    pipeline_res = Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow });
+                }
+                bstd::error::ignored(err, Ignore::PipelineTeardown);
+            }
+            pipeline_res?;
+        } else {
+            #[cfg(test)]
+            let _ = probe;
+            let mut wave_start = 0usize;
+            while wave_start < rows.len() {
+                let wave_end = (wave_start + SEGMENT_IN_FLIGHT).min(rows.len());
+                let Some(wave_rows) = rows.get(wave_start..wave_end) else { break };
+                let (lan_owned, origin_items) = fetch_wave_bytes(
+                    origin,
+                    &set,
+                    head.generation,
+                    wave_start,
+                    wave_rows,
+                    clock,
+                    None,
+                    taken,
+                    kept_alloc,
+                    alloc,
+                )?;
+                let verifying = now_ns(clock);
+                let verified_segs = verify_wave_owned_serial(wave_rows.len(), lan_owned, origin_items, kept_alloc)
+                    .map_err(|(object, why)| TakeError::Segment { object, why })?;
+                taken.verify_ns = taken.verify_ns.saturating_add(now_ns(clock).saturating_sub(verifying));
+                put_verified_wave(
+                    verified_segs.as_slice(),
+                    wave_end,
+                    rows.len(),
+                    target,
+                    lent,
+                    &mut place,
+                    &mut kept,
+                    &mut receipt_verify,
+                    taken,
+                    plant,
+                    alloc,
+                )?;
+                wave_start = wave_end;
+            }
+        }
     }
     // 3. Pre-adoption semantic check (when applicable), root LAST, then the floor, then the single
     //    atomic commit that makes everything durable.
@@ -2879,6 +3642,513 @@ mod pipeline_tests {
         assert!(matches!(err_fail, Err(TakeError::ReceiptInvalid { .. })));
         assert_eq!(forged_lent.pointed(TestIndex::TAG, &dev_ptr).expect("no ptr on fail"), None);
         assert!(forged_lent.get(&fail_key).expect("no fail put").is_none());
+    }
+
+    #[test]
+    fn parallel_take_packs_from_batches_pack_indices_matches_sequential_and_rejects_tamper_or_missing() {
+        use blaze_cas::Key as CasKey;
+        use blaze_ids::ContentId;
+        use blaze_remote::pack::PackFetchLimits;
+        use blaze_remote::read::{BatchOutcome, BatchRead, Object, Origin, OriginError, Refused, Unfetched};
+        use bstd::fs::Content;
+        use bstd::io::{Io, Limits, SimWorld};
+
+        use super::super::published::{self, folder::{self, Order}};
+        use super::super::published_e2e_tests::{N, SEED, TOOLCHAIN, developer_home, path, plant, planted, set_name};
+        use super::super::singleflight::SingleflightConfig;
+        use super::tests::SMALL_SEGMENTS;
+        use super::{PACK_INDEX_IN_FLIGHT, TakeError, take_packs_from};
+
+        struct BatchRecordingOrigin<'a> {
+            inner: FolderOrigin<'a>,
+            pack_batch_sizes: std::vec::Vec<usize>,
+        }
+
+        impl Origin for BatchRecordingOrigin<'_> {
+            fn read(&mut self, object: &Object, at: u64, into: &mut [u8], deadline_ns: u64) -> Result<usize, OriginError> {
+                self.inner.read(object, at, into, deadline_ns)
+            }
+
+            fn read_batch(
+                &mut self,
+                reads: &mut [BatchRead<'_>],
+                clock: &mut dyn FnMut() -> u64,
+                outcomes: &mut [BatchOutcome],
+            ) {
+                let pack_reads = reads
+                    .iter()
+                    .filter(|r| matches!(r.object, Object::PackIndex(_)))
+                    .count();
+                if pack_reads > 0 {
+                    self.pack_batch_sizes.push(pack_reads);
+                }
+                self.inner.read_batch(reads, clock, outcomes);
+            }
+        }
+
+        let io = Io::simulated(SimWorld::new(103, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let clock = io.need_clock().expect("clock");
+        let fs = io.need_fs().expect("fs");
+        let heap = blaze_own::testing::heap();
+
+        let records = planted(0..N, 4);
+        let (_a, lent_a) = plant(&io, &cx, "/a", &records, false);
+        let root = fs.root().make_dir_synced(&cx, &path("o-packs")).expect("origin root");
+        let mut walked = std::vec::Vec::new_in(*lent_a.alloc());
+        published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked).expect("walk_toolchain");
+        let hex = TOOLCHAIN.hex();
+        let set = set_name(&hex);
+        let dir = folder::set_dir(&cx, &root, &set).expect("set dir");
+
+        let closure0 = ContentId::of("parallel pack test", &[0u8]);
+        let (plan, pack0) = folder::plan_with_pack(
+            &cx,
+            &dir,
+            &set,
+            &walked,
+            &Signer::from_seed(&SEED),
+            SMALL_SEGMENTS,
+            closure0,
+            heap.alloc(),
+        )
+        .expect("plan_with_pack");
+        folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX).expect("write plan");
+
+        // Emit 20 distinct BZPK v1 pack indices over the sealed segments (16 in batch 0 + 4 in batch 1).
+        let total_packs = PACK_INDEX_IN_FLIGHT + 4;
+        let mut pack_digests = std::vec::Vec::with_capacity(total_packs);
+        let mut pack_objects = std::vec::Vec::with_capacity(total_packs);
+        pack_digests.push(pack0);
+        let pack0_sealed = plan
+            .objects
+            .iter()
+            .find(|o| o.object == Object::PackIndex(pack0))
+            .expect("pack0 object");
+        pack_objects.push((pack0_sealed.object, pack0_sealed.bytes.to_vec()));
+        for idx in 1..total_packs {
+            let tag_bytes = u64::try_from(idx).unwrap_or(0).to_le_bytes();
+            let closure = ContentId::of("parallel pack test", &tag_bytes);
+            let sealed = folder::seal_pack_index(closure, &plan, heap.alloc()).expect("seal pack");
+            let Object::PackIndex(id) = sealed.object else {
+                panic!("expected PackIndex object");
+            };
+            let name = sealed.object.name();
+            dir.publish_synced(&cx, &path(name.as_str()), Content::bytes(&sealed.bytes))
+                .expect("write extra pack");
+            pack_digests.push(id);
+            pack_objects.push((sealed.object, sealed.bytes.to_vec()));
+        }
+
+        // 1. Sequential baseline (1 pack at a time, cx = None).
+        let (_h_seq, lent_seq) = developer_home(&io, &cx, "/dev-seq", 401);
+        let seq = take_packs_from(
+            None,
+            &mut FolderOrigin { cx: &cx, folder: &dir },
+            &[pack0],
+            None,
+            PackFetchLimits::DEFAULT,
+            &lent_seq,
+            &clock,
+            None,
+            None,
+            SingleflightConfig::USUAL,
+        )
+        .expect("sequential baseline pack fetch");
+
+        // 2. Parallel batched fetch across all 20 packs with batch-size recording.
+        let (_h_par, lent_par) = developer_home(&io, &cx, "/dev-par", 402);
+        let mut recorder = BatchRecordingOrigin {
+            inner: FolderOrigin { cx: &cx, folder: &dir },
+            pack_batch_sizes: std::vec::Vec::new(),
+        };
+        let par_taken = take_packs_from(
+            Some(&cx),
+            &mut recorder,
+            &pack_digests,
+            None,
+            PackFetchLimits::DEFAULT,
+            &lent_par,
+            &clock,
+            None,
+            None,
+            SingleflightConfig::USUAL,
+        )
+        .expect("parallel batched pack fetch");
+
+        assert_eq!(
+            recorder.pack_batch_sizes.as_slice(),
+            &[PACK_INDEX_IN_FLIGHT, 4],
+            "pack indices must be fetched in bounded parallel batches of {PACK_INDEX_IN_FLIGHT} + 4 instead of serially"
+        );
+        assert_eq!(par_taken.records, seq.records);
+        assert_eq!(par_taken.bytes, seq.bytes);
+        assert_eq!(par_taken.plan.unique_segments, seq.plan.unique_segments);
+        assert_eq!(par_taken.plan.unique_records, seq.plan.unique_records);
+        for (key, expected) in &records.public {
+            let got_seq = lent_seq.get(&CasKey(*key)).expect("seq get").expect("seq present");
+            let got_par = lent_par.get(&CasKey(*key)).expect("par get").expect("par present");
+            assert_eq!(got_par.bytes, got_seq.bytes);
+            assert_eq!(got_par.bytes, expected.as_slice());
+            assert_eq!(got_par.tag, got_seq.tag);
+        }
+
+        // 3. Tamper control: corrupt 1 byte of pack #17 (middle of batch 2) -> Refused::Digest, 0 puts.
+        let (tamper_obj, tamper_orig) = &pack_objects[PACK_INDEX_IN_FLIGHT + 1];
+        let mut bad_bytes = tamper_orig.clone();
+        let last = bad_bytes.len().saturating_sub(1);
+        bad_bytes[last] ^= 0x80;
+        let tamper_name = tamper_obj.name();
+        dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(&bad_bytes))
+            .expect("write tampered pack");
+        let (_h_bad, lent_bad) = developer_home(&io, &cx, "/dev-bad", 403);
+        let tampered = take_packs_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &dir },
+            &pack_digests,
+            None,
+            PackFetchLimits::DEFAULT,
+            &lent_bad,
+            &clock,
+            None,
+            None,
+            SingleflightConfig::USUAL,
+        );
+        assert!(
+            matches!(tampered, Err(TakeError::Read(Unfetched::Refused(Refused::Digest { object }))) if object == *tamper_obj),
+            "tampered pack in batch 2 must fail loudly with Refused::Digest naming that pack, got {tampered:?}"
+        );
+        for (key, _) in &records.public {
+            assert!(lent_bad.get(&CasKey(*key)).expect("get").is_none(), "tampered pack batch must put 0 records");
+        }
+        // Restore pack #17.
+        dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(tamper_orig))
+            .expect("restore pack");
+
+        // 4. Missing control: omit pack #5 (middle of batch 1) -> OriginError::Missing, 0 puts.
+        let missing_id = ContentId::of("missing pack index", b"absent");
+        let mut with_missing = pack_digests.clone();
+        with_missing[5] = missing_id;
+        let (_h_miss, lent_miss) = developer_home(&io, &cx, "/dev-miss", 404);
+        let missing = take_packs_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &dir },
+            &with_missing,
+            None,
+            PackFetchLimits::DEFAULT,
+            &lent_miss,
+            &clock,
+            None,
+            None,
+            SingleflightConfig::USUAL,
+        );
+        assert!(
+            matches!(
+                missing,
+                Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Missing }))
+                    if object == Object::PackIndex(missing_id)
+            ),
+            "missing pack index must fail loudly with OriginError::Missing, got {missing:?}"
+        );
+        for (key, _) in &records.public {
+            assert!(lent_miss.get(&CasKey(*key)).expect("get").is_none(), "missing pack batch must put 0 records");
+        }
+    }
+
+    #[test]
+    fn overlapped_take_counted_matches_sequential_overlaps_waves_and_refuses_tamper() {
+        use core::num::NonZeroU32;
+        use core::sync::atomic::Ordering;
+
+        use blaze_cas::Key as CasKey;
+        use blaze_remote::read::{BatchOutcome, BatchRead, Object, Origin, OriginError};
+        use bstd::io::{Io, Limits, SimWorld};
+
+        use super::super::published_e2e_tests::{SEED, TOOLCHAIN, developer_home, plant, planted};
+        use super::tests::{named_by_root, publish_sized, rooted, set_id};
+        use super::{How, OverlapProbe, SEGMENT_IN_FLIGHT, SegmentWhy, TakeError, TakePlant, now_ns, take_from_observed};
+
+        struct MemOverlapOrigin<'a> {
+            objects: &'a [(std::string::String, std::vec::Vec<u8>)],
+            probe: Option<&'a OverlapProbe>,
+            clock: &'a bstd::clock::Clock,
+            wave_batch_sizes: std::vec::Vec<usize>,
+            wave_calls: usize,
+        }
+
+        impl MemOverlapOrigin<'_> {
+            fn lookup(&self, object: &Object) -> Result<&[u8], OriginError> {
+                let name = object.name();
+                let wanted = name.as_str();
+                self.objects
+                    .iter()
+                    .find(|(n, _)| n == wanted)
+                    .map(|(_, b)| b.as_slice())
+                    .ok_or(OriginError::Missing)
+            }
+        }
+
+        impl Origin for MemOverlapOrigin<'_> {
+            fn read(&mut self, object: &Object, at: u64, into: &mut [u8], _deadline_ns: u64) -> Result<usize, OriginError> {
+                let bytes = self.lookup(object)?;
+                let start = usize::try_from(at).unwrap_or(usize::MAX);
+                if start >= bytes.len() {
+                    return Ok(0);
+                }
+                let avail = &bytes[start..];
+                let n = avail.len().min(into.len());
+                into[..n].copy_from_slice(&avail[..n]);
+                Ok(n)
+            }
+
+            fn read_batch(
+                &mut self,
+                reads: &mut [BatchRead<'_>],
+                clock: &mut dyn FnMut() -> u64,
+                outcomes: &mut [BatchOutcome],
+            ) {
+                let wave_idx = self.wave_calls;
+                self.wave_calls += 1;
+                self.wave_batch_sizes.push(reads.len());
+
+                // On wave 1 fetch, verify that wave 0's BLAKE3 verification is concurrently active
+                // on a worker thread, then release wave 0's verifier!
+                if wave_idx == 1
+                    && let Some(probe) = self.probe
+                {
+                    let deadline = now_ns(self.clock).saturating_add(2_000_000_000);
+                    let mut spins = 0u32;
+                    while probe.verify_in_flight.load(Ordering::Acquire) == 0 {
+                        spins = spins.saturating_add(1);
+                        if spins > 2_000_000 || now_ns(self.clock) >= deadline {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    if probe.verify_in_flight.load(Ordering::Acquire) > 0 {
+                        probe.overlap_observed.store(true, Ordering::Release);
+                    }
+                    probe.fetch_wave1_started.store(true, Ordering::Release);
+                }
+
+                for (req, out) in reads.iter_mut().zip(outcomes.iter_mut()) {
+                    let result = self.read(&req.object, req.at, req.into, req.deadline_ns);
+                    *out = BatchOutcome { result, at_ns: clock() };
+                }
+            }
+        }
+
+        // 1. Publish a 3-wave set (40 segments = 16 + 16 + 8) in a simulated world.
+        let total_records: u32 = u32::try_from(SEGMENT_IN_FLIGHT * 2 + 8).unwrap_or(40);
+        let sim_io = Io::simulated(SimWorld::new(107, Limits::USUAL));
+        let sim_cx = sim_io.cx(BUDGET, TASK_FRAME).expect("sim cx");
+        let records = planted(0..total_records, 2);
+        let objects = {
+            let (_a, lent_a) = plant(&sim_io, &sim_cx, "/a", &records, false);
+            publish_sized(&sim_io, &sim_cx, &lent_a, "o", 1)
+        };
+        let wire_seg_count = objects.iter().filter(|(n, _)| n.starts_with("segz-")).count();
+        assert_eq!(
+            wire_seg_count,
+            usize::try_from(total_records).unwrap_or(40),
+            "expected {total_records} segments across 3 waves, got {wire_seg_count}"
+        );
+        let pub_key = Signer::from_seed(&SEED).public();
+        let sim_clock = sim_io.need_clock().expect("sim clock");
+
+        // 2. Sequential baseline (`cx = None`).
+        let (_h_seq, lent_seq) = developer_home(&sim_io, &sim_cx, "/dev-seq", 501);
+        let mut seq_origin = MemOverlapOrigin {
+            objects: &objects,
+            probe: None,
+            clock: &sim_clock,
+            wave_batch_sizes: std::vec::Vec::new(),
+            wave_calls: 0,
+        };
+        let seq_taken = take_from_observed(
+            None,
+            &mut seq_origin,
+            &[pub_key],
+            set_id(),
+            &lent_seq,
+            TOOLCHAIN,
+            &sim_clock,
+            TakePlant::NONE,
+            None,
+        )
+        .expect("sequential 3-wave take");
+        assert_eq!(seq_taken.how, How::Took);
+        assert_eq!(seq_taken.records, total_records);
+
+        // 3. Overlapped pipeline on a real multi-worker pool (`with_test_workers(4)`), proving wave 1
+        //    fetch executes concurrently while wave 0 BLAKE3 verification is running!
+        let temp_root = std::env::temp_dir();
+        let native_io: Io = bstd::test::native(&temp_root).expect("native world for multi-worker pool");
+        let native_clock = native_io.need_clock().expect("native clock");
+        let workers = NonZeroU32::new(4).expect("four workers");
+
+        native_io.with_test_workers(workers, |native_cx| {
+            let (_h_pipe, lent_pipe) = developer_home(&sim_io, &sim_cx, "/dev-pipe", 502);
+            let probe = OverlapProbe::new(true);
+            let mut pipe_origin = MemOverlapOrigin {
+                objects: &objects,
+                probe: Some(&probe),
+                clock: &native_clock,
+                wave_batch_sizes: std::vec::Vec::new(),
+                wave_calls: 0,
+            };
+            let pipe_taken = take_from_observed(
+                Some(native_cx),
+                &mut pipe_origin,
+                &[pub_key],
+                set_id(),
+                &lent_pipe,
+                TOOLCHAIN,
+                &native_clock,
+                TakePlant::NONE,
+                Some(&probe),
+            )
+            .expect("overlapped 3-wave take");
+
+            assert!(
+                probe.overlap_observed.load(Ordering::Acquire),
+                "wave 1 Origin::read_batch MUST overlap concurrently with wave 0 BLAKE3 verify worker"
+            );
+            assert_eq!(
+                probe.verify_waves_entered.load(Ordering::Acquire),
+                3,
+                "all 3 waves must enter overlapped verifier"
+            );
+            assert_eq!(pipe_origin.wave_batch_sizes.as_slice(), &[SEGMENT_IN_FLIGHT, SEGMENT_IN_FLIGHT, 8]);
+            assert_eq!(pipe_taken.how, seq_taken.how);
+            assert_eq!(pipe_taken.generation, seq_taken.generation);
+            assert_eq!(pipe_taken.records, seq_taken.records);
+            assert_eq!(pipe_taken.bytes, seq_taken.bytes);
+            assert_eq!(pipe_taken.already, seq_taken.already);
+            assert_eq!(pipe_taken.reads, seq_taken.reads);
+            assert_eq!(pipe_taken.head_reads, seq_taken.head_reads);
+            assert_eq!(
+                named_by_root(&lent_pipe, &records),
+                Ok(Some(usize::try_from(total_records).unwrap_or(40)))
+            );
+            for (key, expected) in &records.public {
+                let a = lent_seq.get(&CasKey(*key)).expect("seq get").expect("seq held");
+                let b = lent_pipe.get(&CasKey(*key)).expect("pipe get").expect("pipe held");
+                assert_eq!((b.bytes, b.tag, b.namespace), (a.bytes, a.tag, a.namespace));
+                assert_eq!(b.bytes, expected.as_slice());
+            }
+
+            // 4. Multi-wave BLAKE3 tamper refusal + planted-bug control: forge a syntactically valid
+            //    BZS1 wire segment in wave 1 with a flipped payload byte and original digest header.
+            let target_record_idx = SEGMENT_IN_FLIGHT + 2;
+            let (target_key, target_val) = &records.public[target_record_idx];
+            let (raw_seg_name, raw_seg_bytes) = objects
+                .iter()
+                .find(|(n, b)| n.starts_with("seg-") && super::super::published_e2e_tests::contains(b, target_val))
+                .expect("raw segment holding target record");
+            let mut wire_seg_name = std::string::String::from("segz-");
+            wire_seg_name.push_str(raw_seg_name.strip_prefix("seg-").expect("seg- prefix"));
+            let orig_wire = &objects
+                .iter()
+                .find(|(n, _)| *n == wire_seg_name)
+                .expect("wire segment")
+                .1;
+
+            let alloc = blaze_own::testing::heap().alloc();
+            let orig_desc = blaze_cas::plain::check_segment(raw_seg_bytes).expect("check original segment");
+            let entry_off = usize::try_from(orig_desc.index_at).expect("index_at");
+            let entry = blaze_cas::plain::Entry::decode(&raw_seg_bytes[entry_off..entry_off + blaze_cas::plain::ENTRY])
+                .expect("decode entry");
+            let p_start = usize::try_from(entry.at).expect("entry at");
+            let p_len = usize::try_from(entry.len).expect("entry len");
+            let mut flipped_payload = raw_seg_bytes[p_start..p_start + p_len].to_vec();
+            flipped_payload[0] ^= 0x40;
+            let mut forged_raw = std::vec::Vec::new();
+            blaze_cas::plain::seal_segment(
+                orig_desc.namespace,
+                &[(blaze_keyed::exec::RecordRef { key: entry.key, tag: entry.tag }, flipped_payload.as_slice())],
+                &mut forged_raw,
+            )
+            .expect("reseal forged segment");
+            let mut forged_wire: blaze_own::Vec<u8, super::StoreAlloc> = blaze_own::Vec::new_in(alloc);
+            blaze_remote::wire_segment::encode_wire_segment(&forged_raw, &mut forged_wire, alloc)
+                .expect("encode forged wire");
+            forged_wire.as_mut_slice()[32..64].copy_from_slice(&orig_desc.digest.0);
+
+            let mut tampered_objects = objects.clone();
+            let forged_vec = if forged_wire.len() == orig_wire.len() {
+                forged_wire.as_slice().to_vec()
+            } else {
+                let mut raw_flip = orig_wire.clone();
+                let last = raw_flip.len().saturating_sub(1);
+                raw_flip[last] ^= 0x40;
+                raw_flip
+            };
+            let exact_forged = forged_wire.len() == orig_wire.len();
+            for (n, b) in &mut tampered_objects {
+                if *n == wire_seg_name {
+                    *b = forged_vec.clone();
+                }
+            }
+
+            // Overlapped verified pipeline MUST refuse tampered wave-1 segment, leave NO root, and NEVER
+            // put the tampered record into the store!
+            let (_h_tamp, lent_tamp) = developer_home(&sim_io, &sim_cx, "/dev-tamp", 503);
+            let mut tamp_origin = MemOverlapOrigin {
+                objects: &tampered_objects,
+                probe: None,
+                clock: &native_clock,
+                wave_batch_sizes: std::vec::Vec::new(),
+                wave_calls: 0,
+            };
+            let tamp_res = take_from_observed(
+                Some(native_cx),
+                &mut tamp_origin,
+                &[pub_key],
+                set_id(),
+                &lent_tamp,
+                TOOLCHAIN,
+                &native_clock,
+                TakePlant::NONE,
+                None,
+            );
+            assert!(
+                matches!(tamp_res, Err(TakeError::Segment { why: SegmentWhy::Check(_) | SegmentWhy::Wire(_), .. })),
+                "overlapped pipeline MUST refuse tampered wave-1 segment by BLAKE3 check, got {tamp_res:?}"
+            );
+            assert!(!rooted(&lent_tamp), "refused overlapped take must leave no root");
+            assert!(
+                lent_tamp.get(&CasKey(*target_key)).expect("get").is_none(),
+                "ZERO unverified bytes from tampered segment may ever reach place.put_record"
+            );
+
+            // Planted-bug control: when forged_wire matched exact wire_len, skipping BLAKE3 verification
+            // (`TakePlant::unverified = true`) accepts the forged payload, proving the check is load-bearing.
+            if exact_forged {
+                let (_h_ctrl, lent_ctrl) = developer_home(&sim_io, &sim_cx, "/dev-ctrl", 504);
+                let mut ctrl_origin = MemOverlapOrigin {
+                    objects: &tampered_objects,
+                    probe: None,
+                    clock: &native_clock,
+                    wave_batch_sizes: std::vec::Vec::new(),
+                    wave_calls: 0,
+                };
+                let ctrl_res = take_from_observed(
+                    Some(native_cx),
+                    &mut ctrl_origin,
+                    &[pub_key],
+                    set_id(),
+                    &lent_ctrl,
+                    TOOLCHAIN,
+                    &native_clock,
+                    TakePlant { unverified: true, ..TakePlant::NONE },
+                    None,
+                );
+                assert!(ctrl_res.is_ok(), "planted unverified control should accept forged payload");
+                let corrupted = lent_ctrl.get(&CasKey(*target_key)).expect("get").expect("present");
+                assert_ne!(corrupted.bytes, target_val.as_slice(), "planted unverified control must contain flipped bytes");
+            }
+        });
     }
 }
 
