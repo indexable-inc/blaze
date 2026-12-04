@@ -1210,7 +1210,7 @@ pub(crate) fn layout_native_module_crates<'s>(
     for table in tables.iter() {
         for init in table.inits.iter() {
             let matches_platform = match platform {
-                Platform::LinuxArm64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
+                Platform::LinuxArm64 | Platform::LinuxX86_64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
                 Platform::MacosArm64 => {
                     init.section == "__DATA,__mod_init_func"
                         || init.section == "__DATA_CONST,__mod_init_func"
