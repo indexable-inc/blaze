@@ -23,7 +23,7 @@ use blaze_lir::{
     Block, Op, Ty, Verified, View,
     func::{Conv, SigId},
 };
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
 use crate::{
     bounds::{BoundsPlan, analyze_gpu_bounds_planted},
@@ -32,6 +32,95 @@ use crate::{
     structurize::{StructuredCfg, StructurizeError, structurize},
     uniformity::{Uniformity, UniformityReport, verify_uniformity_planted},
 };
+
+/// Default hardware workgroup-shared SRAM budget in bytes (32 KiB for Apple Silicon / WGSL).
+pub const DEFAULT_MAX_SHARED_BYTES: u32 = 32_768;
+
+/// Element type of a declared workgroup-shared memory buffer (`threadgroup` / `var<workgroup>`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum SharedElemTy {
+    F32 = 0,
+    F16 = 1,
+    U32 = 2,
+    Vec2F32 = 3,
+    Vec4F32 = 4,
+}
+
+impl SharedElemTy {
+    /// Exact byte size of one element in GPU workgroup-shared SRAM.
+    #[inline]
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+            Self::U32 => 4,
+            Self::Vec2F32 => 8,
+            Self::Vec4F32 => 16,
+        }
+    }
+
+    /// Natural alignment in bytes of one element in GPU workgroup-shared SRAM.
+    #[inline]
+    pub const fn align_bytes(self) -> u32 {
+        self.byte_size()
+    }
+
+    /// Metal 4 / MSL 4.1 element type name.
+    #[inline]
+    pub const fn msl_name(self) -> &'static str {
+        match self {
+            Self::F32 => "float",
+            Self::F16 => "half",
+            Self::U32 => "uint",
+            Self::Vec2F32 => "float2",
+            Self::Vec4F32 => "float4",
+        }
+    }
+
+    /// WebGPU Shading Language (WGSL) element type name.
+    #[inline]
+    pub const fn wgsl_name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::U32 => "u32",
+            Self::Vec2F32 => "vec2<f32>",
+            Self::Vec4F32 => "vec4<f32>",
+        }
+    }
+}
+
+/// Specification of one workgroup-shared memory array (`threadgroup` in MSL, `var<workgroup>` in
+/// WGSL, `OpTypeArray` + `OpTypePointer Workgroup` + `OpVariable Workgroup` in SPIR-V 1.6).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SharedBufferSpec {
+    /// Valid GPU identifier emitted for this workgroup-shared array (e.g. `"fft_sram"`).
+    pub name: &'static str,
+    /// `Pod` element type of each entry in the shared array.
+    pub elem_ty: SharedElemTy,
+    /// Number of elements in the array (must be `> 0`).
+    pub len: u32,
+}
+
+impl SharedBufferSpec {
+    #[inline]
+    pub const fn new(name: &'static str, elem_ty: SharedElemTy, len: u32) -> Self {
+        Self { name, elem_ty, len }
+    }
+
+    /// Total byte footprint of this shared buffer (`None` on `u32` overflow).
+    #[inline]
+    pub const fn total_bytes(self) -> Option<u32> {
+        self.len.checked_mul(self.elem_ty.byte_size())
+    }
+
+    /// Whether `len` is a power of two (bounds / butterfly-FFT metadata hashed into `GpuSafetyCert`).
+    #[inline]
+    pub const fn is_power_of_two_len(self) -> bool {
+        self.len.is_power_of_two()
+    }
+}
 
 /// Known buffer length metadata for a single kernel/shader entry parameter.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -52,6 +141,10 @@ pub struct GpuSafetyPolicy<'a> {
     pub dynamic_loop_fuel: u32,
     /// Optional compile-time buffer lengths for entry buffer parameters.
     pub buffer_specs: &'a [BufferSpec],
+    /// Declared workgroup-shared memory buffers verified against [`Self::max_shared_bytes`].
+    pub shared_buffers: &'a [SharedBufferSpec],
+    /// Maximum hardware workgroup-shared SRAM budget in bytes (default: `32_768` bytes).
+    pub max_shared_bytes: u32,
     /// Whether opaque `Op::Call` instructions are conservatively treated as convergent
     /// (requiring uniform control flow, per WGSL/SPIR-V soundness). Default: `true`.
     pub treat_calls_as_convergent: bool,
@@ -64,11 +157,14 @@ impl<'a> GpuSafetyPolicy<'a> {
     /// Default strict safe-GPU policy:
     /// - Static loop proof elision up to `65_536` iterations (0% overhead)
     /// - `1_000_000` thread-local loop-fuel steps for dynamic/unproven/ray-query loops
+    /// - `32_768` bytes (32 KiB) workgroup-shared SRAM budget (Apple Silicon / WGSL default)
     /// - All opaque `Op::Call` sites conservatively treated as convergent
     pub const DEFAULT: Self = Self {
         max_static_iters: 65_536,
         dynamic_loop_fuel: 1_000_000,
         buffer_specs: &[],
+        shared_buffers: &[],
+        max_shared_bytes: DEFAULT_MAX_SHARED_BYTES,
         treat_calls_as_convergent: true,
         convergent_callees: &[],
     };
@@ -88,6 +184,18 @@ impl<'a> GpuSafetyPolicy<'a> {
     #[inline]
     pub const fn with_buffer_specs(mut self, buffer_specs: &'a [BufferSpec]) -> Self {
         self.buffer_specs = buffer_specs;
+        self
+    }
+
+    #[inline]
+    pub const fn with_shared_buffers(mut self, shared_buffers: &'a [SharedBufferSpec]) -> Self {
+        self.shared_buffers = shared_buffers;
+        self
+    }
+
+    #[inline]
+    pub const fn with_max_shared_bytes(mut self, max_shared_bytes: u32) -> Self {
+        self.max_shared_bytes = max_shared_bytes;
         self
     }
 
@@ -167,6 +275,11 @@ pub enum GpuSafetyError {
         static_iters: u64,
         max_static_iters: u64,
     },
+    /// Total workgroup-shared SRAM bytes exceed the hardware/policy threadgroup budget.
+    SharedMemoryBudgetExceeded {
+        required: u32,
+        max: u32,
+    },
     /// Policy configuration itself is invalid for this kernel.
     InvalidPolicy {
         what: &'static str,
@@ -210,6 +323,10 @@ impl fmt::Display for GpuSafetyError {
                 f,
                 "GPU loop at {header} exceeds max_static_iters ({static_iters} > {max_static_iters}) with zero dynamic fuel"
             ),
+            Self::SharedMemoryBudgetExceeded { required, max } => write!(
+                f,
+                "GPU workgroup shared memory budget exceeded: required {required} bytes > max {max} bytes"
+            ),
             Self::InvalidPolicy { what } => write!(f, "invalid GPU safety policy: {what}"),
             Self::AnalysisLimitExceeded { what } => write!(f, "GPU safety analysis limit exceeded: {what}"),
         }
@@ -238,6 +355,11 @@ pub struct GpuSafetyCert {
     pub fuel_instrumented_loops: u32,
     /// Instrumented loops containing `Op::RayQuery` (degenerate-BVH hang protection).
     pub ray_query_loops: u32,
+    /// Total verified workgroup-shared SRAM bytes across LIR `WorkgroupShared` slots and
+    /// declared [`SharedBufferSpec`] arrays.
+    pub shared_memory_bytes: u32,
+    /// Number of declared [`SharedBufferSpec`] workgroup-shared arrays verified.
+    pub shared_buffer_count: u32,
 }
 
 /// Rule-74 Unforgeable Proof Token proving a GPU LIR function has passed ALL 3 safety passes
@@ -253,6 +375,8 @@ pub struct VerifiedSafeGpuKernel<'v, 'id> {
     uniformity: UniformityReport<'id>,
     bounds: BoundsPlan<'id>,
     fuel: LoopFuelPlan<'id>,
+    shared_buffers: UnmanagedVec<'id, SharedBufferSpec>,
+    max_shared_bytes: u32,
 }
 
 impl<'v, 'id> VerifiedSafeGpuKernel<'v, 'id> {
@@ -296,6 +420,16 @@ impl<'v, 'id> VerifiedSafeGpuKernel<'v, 'id> {
         &self.fuel
     }
 
+    #[inline]
+    pub fn shared_buffers(&self) -> &[SharedBufferSpec] {
+        self.shared_buffers.as_slice()
+    }
+
+    #[inline]
+    pub fn max_shared_bytes(&self) -> u32 {
+        self.max_shared_bytes
+    }
+
     /// Releases every flat proof and structured-CFG buffer back into `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
@@ -303,6 +437,36 @@ impl<'v, 'id> VerifiedSafeGpuKernel<'v, 'id> {
         self.uniformity.free(alloc);
         self.bounds.free(alloc);
         self.fuel.free(alloc);
+        self.shared_buffers.free(alloc);
+    }
+}
+
+/// Resolves the shared-buffer slice for a verified safe emitter call, preserving Rule-74 safety:
+/// - If `opts_shared` is empty, emits the already-verified `kernel.shared_buffers()`.
+/// - If `opts_shared == kernel.shared_buffers()`, emits it directly without re-verifying.
+/// - If `kernel.shared_buffers()` is empty and `opts_shared` is non-empty, verifies `opts_shared`
+///   against `kernel.max_shared_bytes()` before emitting.
+/// - If both are non-empty and differ, refuses loudly with [`GpuSafetyError::InvalidPolicy`].
+pub(crate) fn resolve_safe_shared_buffers<'a>(
+    kernel: &'a VerifiedSafeGpuKernel<'_, '_>,
+    opts_shared: &'a [SharedBufferSpec],
+) -> Result<&'a [SharedBufferSpec], GpuSafetyError> {
+    let verified = kernel.shared_buffers();
+    if opts_shared.is_empty() {
+        Ok(verified)
+    } else if opts_shared == verified {
+        Ok(opts_shared)
+    } else if verified.is_empty() {
+        let _ = crate::bounds::verify_shared_buffers(
+            kernel.view(),
+            opts_shared,
+            kernel.max_shared_bytes(),
+        )?;
+        Ok(opts_shared)
+    } else {
+        Err(GpuSafetyError::InvalidPolicy {
+            what: "emitter shared_buffers differ from verified kernel shared_buffers",
+        })
     }
 }
 
@@ -370,7 +534,14 @@ pub fn verify_and_harden_gpu_kernel_planted<'v, 'id, A: Allocator, P: Planted<Sa
         |b: BoundsPlan<'id>| b.free(alloc),
     );
 
-    // 5. Compute deterministic BLAKE3-256 certificate digest over all inputs & proof outcomes.
+    // 5. Retain verified shared-buffer specs on the proof token (zero stored allocator).
+    let mut shared_buffers =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SharedBufferSpec>| v.free(alloc));
+    if !policy.shared_buffers.is_empty() {
+        shared_buffers.extend_from_slice(alloc, policy.shared_buffers);
+    }
+
+    // 6. Compute deterministic BLAKE3-256 certificate digest over all inputs & proof outcomes.
     let digest = compute_safety_cert_digest(view, policy, &uniformity, &bounds, &fuel);
     let cert = GpuSafetyCert {
         digest,
@@ -382,6 +553,8 @@ pub fn verify_and_harden_gpu_kernel_planted<'v, 'id, A: Allocator, P: Planted<Sa
         statically_bounded_loops: fuel.statically_bounded_loops,
         fuel_instrumented_loops: fuel.instrumented_loops,
         ray_query_loops: fuel.ray_query_loops,
+        shared_memory_bytes: bounds.shared_memory_bytes,
+        shared_buffer_count: policy.shared_buffers.len() as u32,
     };
 
     Ok(VerifiedSafeGpuKernel {
@@ -392,6 +565,8 @@ pub fn verify_and_harden_gpu_kernel_planted<'v, 'id, A: Allocator, P: Planted<Sa
         uniformity: LinearGuard::dismiss(uniformity),
         bounds: LinearGuard::dismiss(bounds),
         fuel: LinearGuard::dismiss(fuel),
+        shared_buffers: LinearGuard::dismiss(shared_buffers),
+        max_shared_bytes: policy.max_shared_bytes,
     })
 }
 
@@ -462,6 +637,16 @@ fn compute_safety_cert_digest(
     for &callee in policy.convergent_callees {
         h.update(&callee.to_le_bytes());
     }
+    h.update(&policy.max_shared_bytes.to_le_bytes());
+    h.update(&(policy.shared_buffers.len() as u32).to_le_bytes());
+    for spec in policy.shared_buffers {
+        h.update(&(spec.name.len() as u32).to_le_bytes());
+        h.update(spec.name.as_bytes());
+        h.update(&[spec.elem_ty as u8, u8::from(spec.is_power_of_two_len())]);
+        h.update(&spec.len.to_le_bytes());
+        h.update(&spec.elem_ty.byte_size().to_le_bytes());
+        h.update(&spec.elem_ty.align_bytes().to_le_bytes());
+    }
 
     // 3. Proof outcomes.
     h.update(&uniformity.uniform_barriers.to_le_bytes());
@@ -469,6 +654,7 @@ fn compute_safety_cert_digest(
     h.update(&bounds.proven_in_bounds.to_le_bytes());
     h.update(&bounds.clamped_static.to_le_bytes());
     h.update(&bounds.clamped_dynamic.to_le_bytes());
+    h.update(&bounds.shared_memory_bytes.to_le_bytes());
     h.update(&fuel.statically_bounded_loops.to_le_bytes());
     h.update(&fuel.instrumented_loops.to_le_bytes());
     h.update(&fuel.ray_query_loops.to_le_bytes());

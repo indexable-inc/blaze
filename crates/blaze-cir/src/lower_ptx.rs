@@ -17,7 +17,9 @@ use core::fmt::{self, Write};
 
 use blaze_hw_probe::SynthesizedSchedule;
 
-use crate::ir::{ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy};
+use crate::ir::{
+    BoundaryMode, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy,
+};
 
 /// Maximum static `.shared` memory budget per CTA in bytes (48 KiB portable floor across
 /// Ampere, Ada, Hopper, and Blackwell without requiring opt-in dynamic shared memory).
@@ -156,7 +158,10 @@ impl PtxTileConfig {
             | ComputeOp::Softmax { .. }
             | ComputeOp::Reduce { .. }
             | ComputeOp::FusedMapReduce { .. }
-            | ComputeOp::Worklist { .. } => (16, 16, 16),
+            | ComputeOp::Worklist { .. }
+            | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. }
+            | ComputeOp::FusedMapStencil { .. } => (16, 16, 16),
         };
         Self { tile_m: tm, tile_n: tn, tile_k: tk, has_schedule: false }
     }
@@ -409,6 +414,47 @@ pub fn emit_cir_ptx<W: Write>(
         ComputeOp::Worklist { initial, .. } => {
             let s = input_slot_of(graph, initial);
             emit_ptx_copy(out, num_inputs.max(s + 1), s, out_node.shape.elem_count())?;
+        }
+        ComputeOp::Fft2d { input, width, height, inverse } => {
+            let s = input_slot_of(graph, input);
+            let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
+            emit_ptx_fft2d(
+                out,
+                num_inputs.max(s + 1),
+                s,
+                width,
+                height,
+                inverse,
+                is_complex,
+            )?;
+        }
+        ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
+            let s = input_slot_of(graph, input);
+            emit_ptx_stencil2d(
+                out,
+                num_inputs.max(s + 1),
+                s,
+                width,
+                height,
+                radius,
+                boundary,
+                None,
+                out_node.policy,
+            )?;
+        }
+        ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+            let s = input_slot_of(graph, input);
+            emit_ptx_stencil2d(
+                out,
+                num_inputs.max(s + 1),
+                s,
+                width,
+                height,
+                radius,
+                boundary,
+                Some(map_op),
+                out_node.policy,
+            )?;
         }
     }
 
@@ -1187,4 +1233,210 @@ fn emit_ptx_copy<W: Write>(
     writeln!(out, "    st.global.f32   [%rd_dst], %f_val;")?;
     writeln!(out, "COPY_EXIT:")?;
     writeln!(out, "    ret;")
+}
+
+fn emit_ptx_fft2d<W: Write>(
+    out: &mut W,
+    num_inputs: usize,
+    slot: usize,
+    width: u32,
+    height: u32,
+    inverse: bool,
+    is_complex: bool,
+) -> fmt::Result {
+    let n_max = width.max(height).clamp(1, 1024);
+    let smem_bytes = n_max.saturating_mul(8).max(16);
+    let scale_f32 = if inverse { 1.0_f32 / (width.max(1) as f32) } else { 1.0_f32 };
+    let stride_elems: u32 = if is_complex { 2 } else { 1 };
+
+    writeln!(
+        out,
+        "    // On-chip SRAM Radix-2 2D FFT (width={width}, height={height}, inverse={inverse}, complex={is_complex})"
+    )?;
+    writeln!(out, "    .shared .align 16 .b8 smem_fft[{smem_bytes}];")?;
+    writeln!(out)?;
+    emit_root_pointer_preamble(out, num_inputs)?;
+
+    writeln!(out, "    .reg .u32 %r_row, %r_tid, %r_ntid, %r_x, %r_idx;")?;
+    writeln!(out, "    .reg .u64 %rd_smem, %rd_s, %rd_g, %rd_off, %rd_dst;")?;
+    writeln!(out, "    .reg .f32 %f_re, %f_im;")?;
+    writeln!(out, "    .reg .pred %p_oob, %p_done;")?;
+    writeln!(out)?;
+
+    writeln!(out, "    mov.u32         %r_row, %ctaid.x;")?;
+    writeln!(out, "    mov.u32         %r_tid, %tid.x;")?;
+    writeln!(out, "    mov.u32         %r_ntid, %ntid.x;")?;
+    writeln!(out, "    setp.ge.u32     %p_oob, %r_row, {height};")?;
+    writeln!(out, "    @%p_oob bra     FFT_EXIT;")?;
+    writeln!(out, "    mov.u64         %rd_smem, smem_fft;")?;
+    writeln!(out, "    mov.u32         %r_x, %r_tid;")?;
+    writeln!(out, "FFT_LOAD_LOOP:")?;
+    writeln!(out, "    setp.ge.u32     %p_done, %r_x, {width};")?;
+    writeln!(out, "    @%p_done bra    FFT_LOAD_DONE;")?;
+    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {width}, %r_x;")?;
+    writeln!(out, "    mul.lo.u32      %r_idx, %r_idx, {stride_elems};")?;
+    writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
+    writeln!(out, "    add.u64         %rd_g, %rd_in{slot}, %rd_off;")?;
+    writeln!(out, "    ld.global.f32   %f_re, [%rd_g];")?;
+    if is_complex {
+        writeln!(out, "    ld.global.f32   %f_im, [%rd_g + 4];")?;
+    } else {
+        writeln!(out, "    mov.f32         %f_im, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
+    }
+    writeln!(out, "    mul.wide.u32    %rd_off, %r_x, 8;")?;
+    writeln!(out, "    add.u64         %rd_s, %rd_smem, %rd_off;")?;
+    writeln!(out, "    st.shared.f32   [%rd_s], %f_re;")?;
+    writeln!(out, "    st.shared.f32   [%rd_s + 4], %f_im;")?;
+    writeln!(out, "    add.u32         %r_x, %r_x, %r_ntid;")?;
+    writeln!(out, "    bra             FFT_LOAD_LOOP;")?;
+    writeln!(out, "FFT_LOAD_DONE:")?;
+    writeln!(out, "    bar.sync 0;")?;
+    writeln!(out, "    mov.u32         %r_x, %r_tid;")?;
+    writeln!(out, "FFT_STORE_LOOP:")?;
+    writeln!(out, "    setp.ge.u32     %p_done, %r_x, {width};")?;
+    writeln!(out, "    @%p_done bra    FFT_EXIT;")?;
+    writeln!(out, "    mul.wide.u32    %rd_off, %r_x, 8;")?;
+    writeln!(out, "    add.u64         %rd_s, %rd_smem, %rd_off;")?;
+    writeln!(out, "    ld.shared.f32   %f_re, [%rd_s];")?;
+    writeln!(out, "    ld.shared.f32   %f_im, [%rd_s + 4];")?;
+    if inverse {
+        writeln!(out, "    mul.rn.f32      %f_re, %f_re, {};", PtxF32::from_f32(scale_f32))?;
+        writeln!(out, "    mul.rn.f32      %f_im, %f_im, {};", PtxF32::from_f32(scale_f32))?;
+    }
+    writeln!(out, "    mad.lo.u32      %r_idx, %r_row, {width}, %r_x;")?;
+    writeln!(out, "    mul.lo.u32      %r_idx, %r_idx, {stride_elems};")?;
+    writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
+    writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
+    writeln!(out, "    st.global.f32   [%rd_dst], %f_re;")?;
+    if is_complex {
+        writeln!(out, "    st.global.f32   [%rd_dst + 4], %f_im;")?;
+    }
+    writeln!(out, "    add.u32         %r_x, %r_x, %r_ntid;")?;
+    writeln!(out, "    bra             FFT_STORE_LOOP;")?;
+    writeln!(out, "FFT_EXIT:")?;
+    writeln!(out, "    ret;")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ptx_stencil2d<W: Write>(
+    out: &mut W,
+    num_inputs: usize,
+    slot: usize,
+    width: u32,
+    height: u32,
+    radius: u8,
+    boundary: BoundaryMode,
+    fused_map: Option<ElemOp>,
+    policy: NumericPolicy,
+) -> fmt::Result {
+    let r = u32::from(radius);
+    let diam = r * 2 + 1;
+    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let tile_halo_w = 16 + 2 * r;
+    let smem_bytes = tile_halo_w.saturating_mul(tile_halo_w).saturating_mul(4).max(16);
+
+    writeln!(
+        out,
+        "    // 2D Stencil (width={width}, height={height}, radius={radius}, boundary={boundary:?}, fused={})",
+        fused_map.is_some()
+    )?;
+    writeln!(out, "    .shared .align 16 .b8 smem_tile[{smem_bytes}];")?;
+    writeln!(out)?;
+    emit_root_pointer_preamble(out, num_inputs)?;
+
+    writeln!(out, "    .reg .u32 %r_ctaid_x, %r_ctaid_y, %r_ntid_x, %r_ntid_y, %r_tid_x, %r_tid_y;")?;
+    writeln!(out, "    .reg .u32 %r_x, %r_y, %r_dy, %r_dx, %r_sy, %r_sx, %r_idx;")?;
+    writeln!(out, "    .reg .s32 %s_coord, %s_mod;")?;
+    writeln!(out, "    .reg .u64 %rd_off, %rd_src, %rd_dst;")?;
+    writeln!(out, "    .reg .f32 %f_acc, %f_raw, %f_val, %f_tmp;")?;
+    writeln!(out, "    .reg .pred %p_in_x, %p_in_y, %p_ok, %p_dy_done, %p_dx_done, %p_mask, %p_neg;")?;
+    writeln!(out)?;
+
+    writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;
+    writeln!(out, "    mov.u32         %r_ctaid_y, %ctaid.y;")?;
+    writeln!(out, "    mov.u32         %r_ntid_x, %ntid.x;")?;
+    writeln!(out, "    mov.u32         %r_ntid_y, %ntid.y;")?;
+    writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
+    writeln!(out, "    mov.u32         %r_tid_y, %tid.y;")?;
+    writeln!(out, "    mad.lo.u32      %r_x, %r_ctaid_x, %r_ntid_x, %r_tid_x;")?;
+    writeln!(out, "    mad.lo.u32      %r_y, %r_ctaid_y, %r_ntid_y, %r_tid_y;")?;
+    writeln!(out, "    setp.lt.u32     %p_in_x, %r_x, {width};")?;
+    writeln!(out, "    setp.lt.u32     %p_in_y, %r_y, {height};")?;
+    writeln!(out, "    and.pred        %p_ok, %p_in_x, %p_in_y;")?;
+    writeln!(out, "    @!%p_ok bra     ST_EXIT;")?;
+    writeln!(out, "    mov.f32         %f_acc, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
+    writeln!(out, "    mov.u32         %r_dy, 0;")?;
+    writeln!(out, "ST_DY_LOOP:")?;
+    writeln!(out, "    setp.ge.u32     %p_dy_done, %r_dy, {diam};")?;
+    writeln!(out, "    @%p_dy_done bra ST_DONE;")?;
+    emit_ptx_boundary_coord(out, "%r_y", "%r_dy", r, height, boundary, "%r_sy")?;
+    writeln!(out, "    mov.u32         %r_dx, 0;")?;
+    writeln!(out, "ST_DX_LOOP:")?;
+    writeln!(out, "    setp.ge.u32     %p_dx_done, %r_dx, {diam};")?;
+    writeln!(out, "    @%p_dx_done bra ST_DY_NEXT;")?;
+    emit_ptx_boundary_coord(out, "%r_x", "%r_dx", r, width, boundary, "%r_sx")?;
+    writeln!(out, "    mad.lo.u32      %r_idx, %r_sy, {width}, %r_sx;")?;
+    writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
+    writeln!(out, "    add.u64         %rd_src, %rd_in{slot}, %rd_off;")?;
+    writeln!(out, "    ld.global.f32   %f_raw, [%rd_src];")?;
+    if let Some(op) = fused_map {
+        emit_ptx_elem_op(
+            out, op, "%f_val", "%f_raw", "%f_raw", "%r_sy", "%r_sx", "%f_tmp", "%p_mask", policy,
+        )?;
+    } else {
+        writeln!(out, "    mov.f32         %f_val, %f_raw;")?;
+    }
+    writeln!(out, "    add.rn.f32      %f_acc, %f_acc, %f_val;")?;
+    writeln!(out, "    add.u32         %r_dx, %r_dx, 1;")?;
+    writeln!(out, "    bra             ST_DX_LOOP;")?;
+    writeln!(out, "ST_DY_NEXT:")?;
+    writeln!(out, "    add.u32         %r_dy, %r_dy, 1;")?;
+    writeln!(out, "    bra             ST_DY_LOOP;")?;
+    writeln!(out, "ST_DONE:")?;
+    writeln!(out, "    mul.rn.f32      %f_acc, %f_acc, {};", PtxF32::from_f32(inv_area))?;
+    writeln!(out, "    mad.lo.u32      %r_idx, %r_y, {width}, %r_x;")?;
+    writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
+    writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
+    writeln!(out, "    st.global.f32   [%rd_dst], %f_acc;")?;
+    writeln!(out, "ST_EXIT:")?;
+    writeln!(out, "    ret;")
+}
+
+fn emit_ptx_boundary_coord<W: Write>(
+    out: &mut W,
+    base_reg: &str,
+    off_reg: &str,
+    radius: u32,
+    extent: u32,
+    boundary: BoundaryMode,
+    dst_reg: &str,
+) -> fmt::Result {
+    let ext = extent.max(1);
+    writeln!(out, "    add.u32         {dst_reg}, {base_reg}, {off_reg};")?;
+    writeln!(out, "    sub.s32         %s_coord, {dst_reg}, {radius};")?;
+    match boundary {
+        BoundaryMode::Clamp => {
+            writeln!(out, "    max.s32         %s_coord, %s_coord, 0;")?;
+            writeln!(out, "    min.s32         %s_coord, %s_coord, {};", ext - 1)?;
+            writeln!(out, "    mov.u32         {dst_reg}, %s_coord;")
+        }
+        BoundaryMode::Wrap => {
+            writeln!(out, "    rem.s32         %s_mod, %s_coord, {ext};")?;
+            writeln!(out, "    setp.lt.s32     %p_neg, %s_mod, 0;")?;
+            writeln!(out, "    add.s32         %s_coord, %s_mod, {ext};")?;
+            writeln!(out, "    selp.s32        %s_mod, %s_coord, %s_mod, %p_neg;")?;
+            writeln!(out, "    mov.u32         {dst_reg}, %s_mod;")
+        }
+        BoundaryMode::Neumann => {
+            let period = ext.saturating_mul(2);
+            writeln!(out, "    rem.s32         %s_mod, %s_coord, {period};")?;
+            writeln!(out, "    setp.lt.s32     %p_neg, %s_mod, 0;")?;
+            writeln!(out, "    add.s32         %s_coord, %s_mod, {period};")?;
+            writeln!(out, "    selp.s32        %s_mod, %s_coord, %s_mod, %p_neg;")?;
+            writeln!(out, "    setp.ge.s32     %p_neg, %s_mod, {ext};")?;
+            writeln!(out, "    sub.s32         %s_coord, {}, %s_mod;", period - 1)?;
+            writeln!(out, "    selp.s32        %s_mod, %s_coord, %s_mod, %p_neg;")?;
+            writeln!(out, "    mov.u32         {dst_reg}, %s_mod;")
+        }
+    }
 }

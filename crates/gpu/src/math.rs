@@ -115,6 +115,17 @@ where
     lerp(a, b, t)
 }
 
+/// Branchless conditional selection: returns `when_true` when `cond` is `true`, otherwise
+/// `when_false`.
+///
+/// Supports `f32`, `Vec2`, `Vec3`, `Vec4`, `u32`, `i32`, `UVec2..4`, `IVec2..4`, and any `Copy`
+/// shader value. Lowers to `((cond) ? (when_true) : (when_false))` in MSL and
+/// `select(when_false, when_true, cond)` in WGSL (matching WGSL's `(f, t, cond)` operand order).
+#[inline]
+pub const fn select<T: Copy>(cond: bool, when_true: T, when_false: T) -> T {
+    if cond { when_true } else { when_false }
+}
+
 /// Bounds-checked `u32` storage-buffer read (lowers to `slice[index]` in WGSL/MSL, zero stops on CPU).
 #[inline]
 pub fn at<T: Copy + Default>(slice: &[T], index: u32) -> T {

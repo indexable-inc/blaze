@@ -2237,6 +2237,9 @@ fn emit_stmts<'a>(
                     DiffLang::Wgsl => writeln!(out, "workgroupBarrier();")?,
                 }
             }
+            IrStmt::SharedArray { .. } => {
+                return Err(DiffError::UnsupportedExpr("workgroup shared array"));
+            }
             IrStmt::Discard => {
                 write_indent(out, depth)?;
                 match lang {

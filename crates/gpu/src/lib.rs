@@ -50,6 +50,7 @@ pub mod diff;
 pub mod emit;
 pub mod emit_abi;
 pub mod entry;
+pub mod fft;
 pub mod intrinsic;
 pub mod layout;
 pub mod mat;
@@ -58,6 +59,7 @@ pub mod ray;
 pub mod schedule;
 pub mod slug;
 pub mod vec;
+pub mod vessel_blueprint;
 pub mod worklist;
 
 pub use abi::{
@@ -69,6 +71,7 @@ pub use abi::{
 pub use compute::{
     Chunks, Grid, LaunchError, LaunchProof, SharedMem, SharedRead, SharedWrite, Tiles, check_launch,
     check_launch_covered, check_launch_entry_covered, check_launch_grid, workgroup_barrier,
+    workgroup_shared,
 };
 pub use emit_abi::{
     RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
@@ -97,7 +100,9 @@ pub use worklist::{
 
 /// What a shader module starts with: `use gpu::prelude::*;`.
 pub mod prelude {
-    pub use crate::compute::{Chunks, Grid, SharedMem, SharedRead, SharedWrite, Tiles};
+    pub use crate::compute::{
+        Chunks, Grid, SharedMem, SharedRead, SharedWrite, Tiles, workgroup_barrier, workgroup_shared,
+    };
     pub use crate::entry::{
         AddressMode, Filter, Flat, InstanceIndex, Linear, Position, RawOut, Sampler, Texture2d,
         Texture2dWrite, Thread, VertexIndex,
@@ -111,7 +116,7 @@ pub mod prelude {
     pub use crate::math::{
         abs, asfloat, asint, asuint, at, atan2, ceil, cos, cross, distance, dot, exp, exp2, f16tof32, f32tof16,
         faceforward, floor, fma, frac, fract, length, lerp, ln, log2, mix, normalize, pow, reflect, refract, round,
-        rsqrt, saturate, sign, sin, smoothstep, sqrt, step, tan, to_f32, to_u32, trunc,
+        rsqrt, saturate, select, sign, sin, smoothstep, sqrt, step, tan, to_f32, to_u32, trunc,
     };
     pub use crate::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
     pub use crate::schedule::{OptGoal, Schedule, TargetModel, Vendor, VerifiedSchedule};

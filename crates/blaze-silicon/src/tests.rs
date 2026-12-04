@@ -14,8 +14,20 @@ use blaze_hw_probe::{
 
 use crate::error::{ERROR_MSG_CAP, ErrorMsg, SiliconError};
 use crate::fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
-use crate::metal::{MetalDeviceInfo, MetalLanguageVersion, MetalPipelineCacheStats};
+use crate::graph::{
+    PassGraph, R32F, ReadbackRing, Rg16F, Rgba8Unorm, Rgba16F, Rgba32F, TexFormatMarker,
+};
+#[cfg(target_os = "macos")]
+use crate::graph::PingPongTex2d;
+use crate::metal::{
+    MetalDeviceInfo, MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats,
+    MetalTexFormat, PIPELINE_CACHE_DIR_CAP,
+};
+#[cfg(target_os = "macos")]
+use crate::metal::MetalDevice;
 use crate::probe_live::LiveMetalProbeReport;
+#[cfg(target_os = "macos")]
+use crate::window::RtComputePass;
 
 #[test]
 fn fp16_exact_normals_and_zeros() {
@@ -393,4 +405,397 @@ fn window_color_mode_and_frame_ring_len() {
     assert_ne!(crate::WindowColorMode::SdrBgra8, crate::WindowColorMode::HdrRgba16FloatEdr);
     let copied = crate::WindowColorMode::HdrRgba16FloatEdr;
     assert_eq!(copied, crate::WindowColorMode::HdrRgba16FloatEdr);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+struct Vec4Pod {
+    xyzw: [f32; 4],
+}
+
+#[test]
+fn pipeline_cache_content_hash_determinism_and_input_sensitivity() {
+    let base_src = "kernel void k(device float* a [[buffer(0)]]) { a[0] = 1.0f; }";
+    let base_entry = "k";
+    let base_ver = MetalLanguageVersion::V3_2;
+    let base_dev = "Apple M4 Max";
+
+    let h1 = MetalPipelineCache::content_hash_hex(base_src, base_entry, base_ver, base_dev);
+    let h2 = MetalPipelineCache::content_hash_hex(base_src, base_entry, base_ver, base_dev);
+    assert_eq!(h1, h2, "content_hash_hex must be deterministic");
+    for &b in &h1 {
+        assert!(
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            "hash byte 0x{b:02X} must be lowercase ASCII hex"
+        );
+    }
+
+    // Sensitivity to MSL source text.
+    let diff_src = MetalPipelineCache::content_hash_hex(
+        "kernel void k(device float* a [[buffer(0)]]) { a[0] = 2.0f; }",
+        base_entry,
+        base_ver,
+        base_dev,
+    );
+    assert_ne!(h1, diff_src, "source change must change content hash");
+
+    // Sensitivity to entry function name.
+    let diff_entry =
+        MetalPipelineCache::content_hash_hex(base_src, "k_alt", base_ver, base_dev);
+    assert_ne!(h1, diff_entry, "entry_name change must change content hash");
+
+    // Sensitivity to every MetalLanguageVersion variant.
+    let versions = [
+        MetalLanguageVersion::Default,
+        MetalLanguageVersion::V2_4,
+        MetalLanguageVersion::V3_2,
+        MetalLanguageVersion::V4_0,
+        MetalLanguageVersion::V4_1,
+    ];
+    let mut ver_hashes = [[0u8; 32]; 5];
+    for (idx, &ver) in versions.iter().enumerate() {
+        ver_hashes[idx] = MetalPipelineCache::content_hash_hex(base_src, base_entry, ver, base_dev);
+    }
+    for i in 0..ver_hashes.len() {
+        for j in (i + 1)..ver_hashes.len() {
+            assert_ne!(
+                ver_hashes[i], ver_hashes[j],
+                "language versions {:?} and {:?} must hash distinctly",
+                versions[i], versions[j]
+            );
+        }
+    }
+
+    // Sensitivity to GPU device name.
+    let diff_dev =
+        MetalPipelineCache::content_hash_hex(base_src, base_entry, base_ver, "Apple M5 Max");
+    assert_ne!(h1, diff_dev, "device_name change must change content hash");
+
+    // Field-boundary separation: ("ab", "c") != ("a", "bc").
+    let shift_a = MetalPipelineCache::content_hash_hex("ab", "c", base_ver, base_dev);
+    let shift_b = MetalPipelineCache::content_hash_hex("a", "bc", base_ver, base_dev);
+    assert_ne!(shift_a, shift_b, "length-prefixed fields must not collide across boundaries");
+
+    // Cache directory validation and archive path formatting.
+    assert!(matches!(
+        MetalPipelineCache::new("", base_ver),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        MetalPipelineCache::new("/tmp/bad\0dir", base_ver),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    let long_bytes = [b'a'; PIPELINE_CACHE_DIR_CAP + 1];
+    let long_dir = core::str::from_utf8(&long_bytes).expect("ASCII bytes are valid UTF-8");
+    assert!(matches!(
+        MetalPipelineCache::new(long_dir, base_ver),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    let cache = MetalPipelineCache::new("/tmp/blaze_agx_cache///", base_ver)
+        .expect("valid cache directory");
+    assert_eq!(cache.cache_dir(), "/tmp/blaze_agx_cache");
+    assert_eq!(cache.language_version(), base_ver);
+
+    let archive = cache
+        .archive_path(base_src, "trace/primary", base_dev)
+        .expect("archive_path must format into stack buffer");
+    let expected_hex = MetalPipelineCache::content_hash_hex(
+        base_src,
+        "trace/primary",
+        base_ver,
+        base_dev,
+    );
+    let expected_hex_str = core::str::from_utf8(&expected_hex).expect("ASCII hex");
+    assert!(archive.as_str().starts_with("/tmp/blaze_agx_cache/agx_trace_primary_"));
+    assert!(archive.as_str().contains(expected_hex_str));
+    assert!(archive.as_str().ends_with(".metallib"));
+}
+
+#[test]
+fn graph_format_markers_and_readback_ring_slot_math() {
+    assert_eq!(Rgba32F::FORMAT, MetalTexFormat::Rgba32Float);
+    assert_eq!(Rgba16F::FORMAT, MetalTexFormat::Rgba16Float);
+    assert_eq!(Rgba8Unorm::FORMAT, MetalTexFormat::Rgba8Unorm);
+    assert_eq!(R32F::FORMAT, MetalTexFormat::R32Float);
+    assert_eq!(Rg16F::FORMAT, MetalTexFormat::Rg16Float);
+
+    let empty_graph: PassGraph<'_, 4> = PassGraph::new();
+    assert_eq!(empty_graph.len(), 0);
+    assert!(empty_graph.is_empty());
+    assert_eq!(empty_graph.capacity(), 4);
+    assert!(empty_graph.as_slice().is_empty());
+
+    // Live triple-buffered slot progression with N = 4 and in_flight_depth = 3.
+    for frame_idx in 0u64..32 {
+        let w = ReadbackRing::<Vec4Pod, 4>::write_slot_index(frame_idx);
+        assert_eq!(w, (frame_idx % 4) as usize);
+        let r = ReadbackRing::<Vec4Pod, 4>::read_slot_index(frame_idx, 3);
+        if frame_idx < 3 {
+            assert_eq!(r, None, "warmup frame {frame_idx} must not expose unread slot");
+        } else {
+            let r_slot = r.expect("frame >= in_flight_depth must yield completed slot");
+            assert_eq!(r_slot, ((frame_idx - 3) % 4) as usize);
+            assert_ne!(r_slot, w, "read slot must never alias in-flight write slot");
+        }
+    }
+    // Refuses in_flight_depth >= N which would alias the active write slot.
+    assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 4), None);
+    assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 5), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_ping_pong_and_readback_ring_progression() {
+    let Ok(metal) = MetalDevice::system_default() else {
+        // Under blaze's default macOS test sandbox, Metal device discovery is blocked; live GPU
+        // execution is exercised with `--no-sandbox` and in live binaries.
+        return;
+    };
+
+    // Compile-time format-typed texture handle.
+    let typed_rgba32 = metal
+        .new_typed_texture_2d::<Rgba32F>(16, 8)
+        .expect("Rgba32F TypedTex2d allocation");
+    assert_eq!(typed_rgba32.width(), 16);
+    assert_eq!(typed_rgba32.height(), 8);
+    assert_eq!(typed_rgba32.format(), MetalTexFormat::Rgba32Float);
+    assert_eq!(typed_rgba32.raw().format(), MetalTexFormat::Rgba32Float);
+
+    // Ping-pong parity & initialization transitions + mismatch rejection.
+    let mut pp = PingPongTex2d::<Rgba16F>::new(&metal, 16, 16)
+        .expect("PingPongTex2d<Rgba16F> allocation");
+    assert!(!pp.is_initialized());
+    assert_eq!(pp.parity(), 0);
+    assert_eq!(pp.width(), 16);
+    assert_eq!(pp.height(), 16);
+    assert_eq!(pp.format(), MetalTexFormat::Rgba16Float);
+
+    let r0 = core::ptr::from_ref(pp.read());
+    let w0 = core::ptr::from_ref(pp.write());
+    assert_ne!(r0, w0, "ping-pong read and write textures must never alias");
+
+    pp.swap();
+    assert!(pp.is_initialized());
+    assert_eq!(pp.parity(), 1);
+    assert_eq!(core::ptr::from_ref(pp.read()), w0);
+    assert_eq!(core::ptr::from_ref(pp.write()), r0);
+
+    pp.swap();
+    assert!(pp.is_initialized());
+    assert_eq!(pp.parity(), 0);
+    assert_eq!(core::ptr::from_ref(pp.read()), r0);
+    assert_eq!(core::ptr::from_ref(pp.write()), w0);
+
+    pp.reset();
+    assert!(!pp.is_initialized());
+    assert_eq!(pp.parity(), 0);
+
+    let mismatched_a = metal.new_typed_texture_2d::<Rgba16F>(8, 8).expect("8x8 tex");
+    let mismatched_b = metal.new_typed_texture_2d::<Rgba16F>(16, 8).expect("16x8 tex");
+    assert!(matches!(
+        PingPongTex2d::from_pair(mismatched_a, mismatched_b),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // ReadbackRing<Vec4Pod, 4> slot bounds + live in_flight_depth = 3 + headless sync progression.
+    assert!(matches!(
+        ReadbackRing::<Vec4Pod, 3>::new(&metal, 4),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ReadbackRing::<Vec4Pod, 4>::new(&metal, 0),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    let mut ring =
+        ReadbackRing::<Vec4Pod, 4>::new(&metal, 2).expect("ReadbackRing<Vec4Pod, 4> allocation");
+    assert_eq!(ring.slot_count(), 4);
+    assert_eq!(ring.elems_per_slot(), 2);
+    for slot_idx in 0u64..4 {
+        assert_eq!(ring.read_latest_sync(slot_idx), &[Vec4Pod::default(), Vec4Pod::default()]);
+    }
+
+    for frame_idx in 0u64..8 {
+        let marker = Vec4Pod {
+            xyzw: [(frame_idx + 1) as f32, (frame_idx * 2) as f32, 3.0, 4.0],
+        };
+        ring.write_buf_typed_mut(frame_idx).as_mut_slice()[0] = marker;
+
+        // Headless synchronous readback sees the current frame's slot immediately.
+        assert_eq!(ring.read_latest_sync(frame_idx)[0], marker);
+
+        // Live triple-buffered readback (in_flight_depth = 3) returns None during warmup,
+        // then yields frame_idx - 3 without aliasing frame_idx's active write slot.
+        match ring.read_completed(frame_idx, 3) {
+            None => assert!(frame_idx < 3, "frame {frame_idx} should have completed readback"),
+            Some(completed) => {
+                assert!(frame_idx >= 3);
+                let expected = Vec4Pod {
+                    xyzw: [((frame_idx - 3) + 1) as f32, ((frame_idx - 3) * 2) as f32, 3.0, 4.0],
+                };
+                assert_eq!(completed[0], expected);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_pass_graph_capacity_and_headless_execution() {
+    let Ok(metal) = MetalDevice::system_default() else {
+        // Under blaze's default macOS test sandbox, Metal device discovery is blocked; live GPU
+        // execution is exercised with `--no-sandbox` and in live binaries.
+        return;
+    };
+
+    const MSL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void write_tex_pair(
+    texture2d<float, access::write> out_rgba32 [[texture(0)]],
+    texture2d<float, access::write> out_rgba16 [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= out_rgba32.get_width() || gid.y >= out_rgba32.get_height()) {
+        return;
+    }
+    float x = float(gid.x);
+    float y = float(gid.y);
+    out_rgba32.write(float4(x + 1.0f, y + 2.0f, 10.0f, 1.0f), gid);
+    out_rgba16.write(float4(x + 3.0f, y + 4.0f, 20.0f, 1.0f), gid);
+}
+
+kernel void sum_tex_pair_to_u32(
+    texture2d<float, access::read> in_rgba32 [[texture(0)]],
+    texture2d<float, access::read> in_rgba16 [[texture(1)]],
+    device uint* out_sums [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = in_rgba32.get_width();
+    uint h = in_rgba32.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float4 a = in_rgba32.read(gid);
+    float4 b = in_rgba16.read(gid);
+    uint sum = uint(a.x + a.y + a.z + b.x + b.y + b.z);
+    out_sums[gid.y * w + gid.x] = sum;
+}
+"#;
+
+    let write_kernel = metal
+        .compile_msl(MSL_SRC, "write_tex_pair")
+        .expect("compile write_tex_pair MSL kernel");
+    let sum_kernel = metal
+        .compile_msl(MSL_SRC, "sum_tex_pair_to_u32")
+        .expect("compile sum_tex_pair_to_u32 MSL kernel");
+
+    let tex_rgba32 = metal
+        .new_typed_texture_2d::<Rgba32F>(4, 4)
+        .expect("allocate 4x4 Rgba32F texture");
+    let mut pp_rgba16 =
+        PingPongTex2d::<Rgba16F>::new(&metal, 4, 4).expect("allocate 4x4 PingPongTex2d<Rgba16F>");
+    let readback =
+        ReadbackRing::<u32, 4>::new(&metal, 16).expect("allocate ReadbackRing<u32, 4>");
+
+    // Empty graph is rejected cleanly.
+    let empty: PassGraph<'_, 2> = PassGraph::new();
+    assert!(matches!(
+        empty.execute_headless(&metal, &[], None),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // Headless execution rejects drawable-bound passes cleanly (Rule 3: no silent skip).
+    let mut bad_graph: PassGraph<'_, 2> = PassGraph::new();
+    bad_graph
+        .push(RtComputePass {
+            kernel: &write_kernel,
+            buffers: &[],
+            read_textures: &[],
+            write_textures: &[],
+            bind_drawable_slot: Some(0),
+            tlas: None,
+            threadgroups: [1, 1, 1],
+            threads_per_tg: [4, 4, 1],
+        })
+        .expect("push into capacity-2 graph");
+    assert!(matches!(
+        bad_graph.execute_headless(&metal, &[], None),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+
+    // Build 2-pass graph exercising TypedTex2d<Rgba32F> + PingPongTex2d<Rgba16F> + ReadbackRing<u32, 4>.
+    {
+        let write_bindings = [(0usize, tex_rgba32.raw()), (1usize, pp_rgba16.write())];
+        let read_bindings = [(0usize, tex_rgba32.raw()), (1usize, pp_rgba16.write())];
+        let out_buf_bindings = [(0usize, readback.write_buf(0))];
+
+        let mut graph: PassGraph<'_, 2> = PassGraph::new();
+        graph
+            .push(RtComputePass {
+                kernel: &write_kernel,
+                buffers: &[],
+                read_textures: &[],
+                write_textures: &write_bindings,
+                bind_drawable_slot: None,
+                tlas: None,
+                threadgroups: [1, 1, 1],
+                threads_per_tg: [4, 4, 1],
+            })
+            .expect("push pass 0");
+        graph
+            .push(RtComputePass {
+                kernel: &sum_kernel,
+                buffers: &out_buf_bindings,
+                read_textures: &read_bindings,
+                write_textures: &[],
+                bind_drawable_slot: None,
+                tlas: None,
+                threadgroups: [1, 1, 1],
+                threads_per_tg: [4, 4, 1],
+            })
+            .expect("push pass 1");
+
+        assert_eq!(graph.len(), 2);
+        assert!(!graph.is_empty());
+        assert_eq!(graph.as_slice().len(), 2);
+
+        // 3rd push must overflow capacity with SiliconError::InvalidArgument.
+        let overflow = graph.push(RtComputePass {
+            kernel: &sum_kernel,
+            buffers: &out_buf_bindings,
+            read_textures: &read_bindings,
+            write_textures: &[],
+            bind_drawable_slot: None,
+            tlas: None,
+            threadgroups: [1, 1, 1],
+            threads_per_tg: [4, 4, 1],
+        });
+        assert!(matches!(overflow, Err(SiliconError::InvalidArgument(_))));
+        assert_eq!(graph.len(), 2);
+
+        // Execute both passes in one Metal command buffer headless and verify exact GPU readback.
+        let gpu_ns = graph
+            .execute_headless(&metal, &[], None)
+            .expect("headless 2-pass Metal compute graph must succeed");
+        assert!(gpu_ns < 60_000_000_000, "unexpected GPU timestamp delta: {gpu_ns} ns");
+    }
+
+    pp_rgba16.swap();
+    assert!(pp_rgba16.is_initialized());
+
+    let out = readback.read_latest_sync(0);
+    assert_eq!(out.len(), 16);
+    for y in 0u32..4 {
+        for x in 0u32..4 {
+            let expected = 2 * x + 2 * y + 40;
+            assert_eq!(
+                out[(y * 4 + x) as usize],
+                expected,
+                "GPU sum mismatch at pixel ({x}, {y})"
+            );
+        }
+    }
 }

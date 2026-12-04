@@ -27,6 +27,7 @@
 pub mod ane;
 pub mod error;
 pub mod fp16;
+pub mod graph;
 pub mod metal;
 #[cfg(target_os = "macos")]
 mod objc;
@@ -43,9 +44,14 @@ pub use ane::{
 };
 pub use error::{ERROR_MSG_CAP, ErrorMsg, FixedMsg, SiliconError};
 pub use fp16::{f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, f32_to_f16};
+pub use graph::{
+    PassGraph, PingPongTex2d, R32F, ReadbackRing, Rg16F, Rgba8Unorm, Rgba16F, Rgba32F,
+    TexFormatMarker, TlasRebuild, TypedTex2d,
+};
 pub use metal::{
     MetalBuf, MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel,
-    MetalLanguageVersion, MetalPipelineCacheStats, MetalTexFormat, MetalTexture2d,
+    MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats, MetalTexFormat,
+    MetalTexture2d, PIPELINE_CACHE_DIR_CAP,
 };
 #[cfg(target_os = "macos")]
 pub use objc::{AutoreleasePool, monotonic_ns};

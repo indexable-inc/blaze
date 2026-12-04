@@ -33,11 +33,13 @@ use blaze_own::{
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
-    BufferSpec, EmitError, GpuSafetyError, GpuSafetyPolicy, MslOpts, SPIRV_MAGIC,
-    SPIRV_VERSION_1_6, SafetyPlant, SpirvOpts, SpirvValidationError, Stmt, StmtId,
-    StructurizeError, StructurizePlant, StructuredCfg, Uniformity, UnsafeUncheckedGpuOptOut,
-    WgslOpts, emit_msl, emit_msl_safe, emit_msl_unchecked_opt_out, emit_spirv, emit_spirv_safe,
-    emit_wgsl, emit_wgsl_safe, structurize, structurize_planted, validate_spirv,
+    BufferSpec, DEFAULT_MAX_SHARED_BYTES, EmitError, GpuSafetyError, GpuSafetyPolicy, MslOpts,
+    SPIRV_MAGIC, SPIRV_VERSION_1_6, SafetyPlant, ShaderBlobOpts, ShaderTarget, SharedBufferSpec,
+    SharedElemTy, SpirvOpts, SpirvValidationError, Stmt, StmtId, StructurizeError,
+    StructurizePlant, StructuredCfg, UniformSchemaHash, Uniformity, UnsafeUncheckedGpuOptOut,
+    WgslOpts, binary_archive_key, compile_shader_blob, emit_msl, emit_msl_safe,
+    emit_msl_unchecked_opt_out, emit_spirv, emit_spirv_safe, emit_wgsl, emit_wgsl_safe,
+    spirv::STORAGE_WORKGROUP, structurize, structurize_planted, validate_spirv,
     verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted, verify_uniformity,
 };
 
@@ -2167,6 +2169,556 @@ fn emit_wgsl_safe_writable_texture_and_binding_helpers_zero_leaks() {
         wgsl_decl.free(&alloc);
 
         safe.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+// =================================================================================================
+// 5. Wave-1 GPU Language Features: Workgroup-Shared SRAM, Material Enum Switch, Binary Archive Key
+// =================================================================================================
+
+#[test]
+fn safe_gpu_shared_memory_budget_cert_and_msl_wgsl_spirv_emission_zero_leaks() {
+    assert_eq!(DEFAULT_MAX_SHARED_BYTES, 32_768);
+
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+    b.set_signature(sig);
+    let b0 = b.create_block(BlockKind::Normal);
+    b.begin(b0);
+    let out_buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let gid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId);
+    b.store(Flags::NONE, gid, out_buf, 0, MemAttrs::default());
+    b.ret(&[]);
+    let func = b.finish().expect("build shared-SRAM compute kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify shared-SRAM compute kernel");
+
+    let exact_32k = [SharedBufferSpec::new("sram_32k", SharedElemTy::F32, 8_192)];
+    assert_eq!(exact_32k[0].total_bytes(), Some(32_768));
+    assert!(exact_32k[0].is_power_of_two_len());
+
+    let over_64k = [SharedBufferSpec::new("sram_64k", SharedElemTy::F32, 16_384)];
+    assert_eq!(over_64k[0].total_bytes(), Some(65_536));
+
+    let fft_buffers = [
+        SharedBufferSpec::new("fft_complex", SharedElemTy::Vec2F32, 128),
+        SharedBufferSpec::new("fft_real", SharedElemTy::F32, 128),
+        SharedBufferSpec::new("fft_half", SharedElemTy::F16, 64),
+        SharedBufferSpec::new("fft_idx", SharedElemTy::U32, 128),
+        SharedBufferSpec::new("fft_quad", SharedElemTy::Vec4F32, 32),
+    ];
+    let fft_alt_len = [SharedBufferSpec::new("fft_complex", SharedElemTy::Vec2F32, 256)];
+    let fft_alt_name = [SharedBufferSpec::new("fft_other", SharedElemTy::Vec2F32, 128)];
+    let zero_len = [SharedBufferSpec::new("bad_zero", SharedElemTy::F32, 0)];
+    let empty_name = [SharedBufferSpec::new("", SharedElemTy::F32, 16)];
+    let dup_names = [
+        SharedBufferSpec::new("dup_buf", SharedElemTy::F32, 16),
+        SharedBufferSpec::new("dup_buf", SharedElemTy::U32, 16),
+    ];
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+
+        // 1. Exact 32 KiB SRAM passes under the default Apple Silicon / WGSL budget!
+        let ok_32k = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&exact_32k),
+            &alloc,
+        )
+        .expect("32 KiB shared buffer must fit default budget");
+        assert_eq!(ok_32k.cert().shared_memory_bytes, 32_768);
+        assert_eq!(ok_32k.cert().shared_buffer_count, 1);
+        ok_32k.free(&alloc);
+
+        // 2. 64 KiB SRAM is rejected with typed `SharedMemoryBudgetExceeded`!
+        let err_64k = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&over_64k),
+            &alloc,
+        );
+        assert!(
+            matches!(
+                err_64k,
+                Err(GpuSafetyError::SharedMemoryBudgetExceeded { required: 65_536, max: 32_768 })
+            ),
+            "expected SharedMemoryBudgetExceeded for 64 KiB, got {err_64k:?}"
+        );
+        if let Ok(k) = err_64k {
+            k.free(&alloc);
+        }
+
+        // 2b. Planted-bug control: `SkipBoundsAndPodCheck` misses the 64 KiB overflow (Rule 43).
+        let planted_64k = verify_and_harden_gpu_kernel_planted(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&over_64k),
+            Plant(SafetyPlant::SkipBoundsAndPodCheck),
+            &alloc,
+        )
+        .expect("planted SkipBoundsAndPodCheck bypasses shared memory budget check");
+        planted_64k.free(&alloc);
+
+        // 3. Raising `max_shared_bytes` to 65_536 allows 64 KiB cleanly.
+        let ok_64k = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT
+                .with_shared_buffers(&over_64k)
+                .with_max_shared_bytes(65_536),
+            &alloc,
+        )
+        .expect("64 KiB shared buffer passes with 64 KiB policy");
+        assert_eq!(ok_64k.cert().shared_memory_bytes, 65_536);
+        ok_64k.free(&alloc);
+
+        // 4. Invalid specs (`len == 0`, empty name, duplicate names) fail loudly.
+        for bad in [&zero_len[..], &empty_name[..], &dup_names[..]] {
+            let res = verify_and_harden_gpu_kernel(
+                verified,
+                GpuSafetyPolicy::DEFAULT.with_shared_buffers(bad),
+                &alloc,
+            );
+            assert!(
+                matches!(res, Err(GpuSafetyError::InvalidPolicy { .. })),
+                "expected InvalidPolicy, got {res:?}"
+            );
+            if let Ok(k) = res {
+                k.free(&alloc);
+            }
+        }
+
+        // 5. Rule-74 guard: passing > 32 KiB via emit opts on a default-policy kernel is rejected!
+        let default_kernel = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify default kernel");
+        let emit_over_err = emit_msl_safe(
+            &default_kernel,
+            MslOpts::new("over_sram").with_shared_buffers(&over_64k),
+            &alloc,
+        );
+        assert!(
+            matches!(
+                emit_over_err,
+                Err(EmitError::Safety(GpuSafetyError::SharedMemoryBudgetExceeded {
+                    required: 65_536,
+                    max: 32_768
+                }))
+            ),
+            "expected EmitError::Safety(SharedMemoryBudgetExceeded), got {emit_over_err:?}"
+        );
+        if let Ok(s) = emit_over_err {
+            s.free(&alloc);
+        }
+
+        // 6. Cert digest determinism & sensitivity to shared buffer name, len, and budget.
+        let k_fft_1 = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&fft_buffers[..1]),
+            &alloc,
+        )
+        .expect("verify fft_1");
+        let k_fft_2 = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&fft_buffers[..1]),
+            &alloc,
+        )
+        .expect("verify fft_2");
+        let k_fft_len = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&fft_alt_len),
+            &alloc,
+        )
+        .expect("verify fft_alt_len");
+        let k_fft_name = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&fft_alt_name),
+            &alloc,
+        )
+        .expect("verify fft_alt_name");
+        assert_eq!(k_fft_1.cert(), k_fft_2.cert(), "cert must be deterministic");
+        assert_ne!(k_fft_1.cert().digest, default_kernel.cert().digest);
+        assert_ne!(k_fft_1.cert().digest, k_fft_len.cert().digest);
+        assert_ne!(k_fft_1.cert().digest, k_fft_name.cert().digest);
+        k_fft_1.free(&alloc);
+        k_fft_2.free(&alloc);
+        k_fft_len.free(&alloc);
+        k_fft_name.free(&alloc);
+        default_kernel.free(&alloc);
+
+        // 7. Full MSL 4.1 + WGSL + validated SPIR-V 1.6 emission for 128-element FFT SRAM buffers!
+        let fft_safe = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_shared_buffers(&fft_buffers),
+            &alloc,
+        )
+        .expect("verify FFT SRAM kernel");
+        assert_eq!(fft_safe.cert().shared_memory_bytes, 2_688);
+        assert_eq!(fft_safe.cert().shared_buffer_count, 5);
+
+        let msl = emit_msl_safe(
+            &fft_safe,
+            MslOpts::new("fft_radix2").with_shared_buffers(&fft_buffers),
+            &alloc,
+        )
+        .expect("emit FFT MSL");
+        let msl_src = msl.as_str();
+        assert!(msl_src.contains("threadgroup float2 fft_complex[128];"), "{msl_src}");
+        assert!(msl_src.contains("threadgroup float fft_real[128];"), "{msl_src}");
+        assert!(msl_src.contains("threadgroup half fft_half[64];"), "{msl_src}");
+        assert!(msl_src.contains("threadgroup uint fft_idx[128];"), "{msl_src}");
+        assert!(msl_src.contains("threadgroup float4 fft_quad[32];"), "{msl_src}");
+        maybe_metal_syntax_check(msl_src, "fft_shared_sram");
+        msl.free(&alloc);
+
+        // Passing default `WgslOpts::new(...)` inherits verified `fft_safe.shared_buffers()` cleanly.
+        let wgsl = emit_wgsl_safe(&fft_safe, WgslOpts::new("fft_radix2"), &alloc)
+            .expect("emit FFT WGSL");
+        let wgsl_src = wgsl.as_str();
+        assert!(wgsl_src.contains("enable f16;"), "{wgsl_src}");
+        assert!(wgsl_src.contains("var<workgroup> fft_complex: array<vec2<f32>, 128>;"), "{wgsl_src}");
+        assert!(wgsl_src.contains("var<workgroup> fft_real: array<f32, 128>;"), "{wgsl_src}");
+        assert!(wgsl_src.contains("var<workgroup> fft_half: array<f16, 64>;"), "{wgsl_src}");
+        assert!(wgsl_src.contains("var<workgroup> fft_idx: array<u32, 128>;"), "{wgsl_src}");
+        assert!(wgsl_src.contains("var<workgroup> fft_quad: array<vec4<f32>, 32>;"), "{wgsl_src}");
+        wgsl.free(&alloc);
+
+        let spv = emit_spirv_safe(
+            &fft_safe,
+            SpirvOpts::new("fft_radix2").with_shared_buffers(&fft_buffers),
+            &alloc,
+        )
+        .expect("emit FFT SPIR-V");
+        let _stats = validate_spirv(spv.as_words(), &alloc).expect("FFT SPIR-V validates");
+        let mut type_arrays = 0u32;
+        let mut wg_ptrs = 0u32;
+        let mut wg_vars = 0u32;
+        let words = spv.as_words();
+        let mut pc = 5usize;
+        while pc < words.len() {
+            let wc = (words[pc] >> 16) as usize;
+            let op = (words[pc] & 0xffff) as u16;
+            match op {
+                28 => type_arrays += 1, // OpTypeArray
+                32 if wc >= 4 && words[pc + 2] == STORAGE_WORKGROUP => wg_ptrs += 1, // OpTypePointer Workgroup
+                59 if wc >= 4 && words[pc + 3] == STORAGE_WORKGROUP => wg_vars += 1, // OpVariable Workgroup
+                _ => {}
+            }
+            pc += wc;
+        }
+        assert!(type_arrays >= 5, "expected >= 5 OpTypeArray instructions, got {type_arrays}");
+        assert!(wg_ptrs >= 5, "expected >= 5 OpTypePointer Workgroup instructions, got {wg_ptrs}");
+        assert!(wg_vars >= 5, "expected >= 5 OpVariable Workgroup instructions, got {wg_vars}");
+        spv.free(&alloc);
+
+        fft_safe.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn material_enum_nine_arm_switch_dense_and_sparse_msl_wgsl_spirv_and_uniformity_zero_leaks() {
+    #[derive(Clone, Copy)]
+    enum TagSource {
+        UniformConst,
+        VaryingGlobalId,
+        VaryingMutableLoad,
+    }
+
+    fn try_build_material_switch_kernel(
+        discriminants: &[u128],
+        tag_src: TagSource,
+        barrier_arm: Option<usize>,
+    ) -> Result<Func<TestHeap>, blaze_lir::BuildError> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::GpuKernel,
+            Variadic::No,
+            &[
+                Param::of(Ty::ptr_in(AddrSpace::Constant)),
+                Param::of(Ty::ptr_in(AddrSpace::Global)),
+            ],
+            &[],
+        );
+        b.set_signature(sig);
+
+        let b_entry = b.create_block(BlockKind::Normal);
+        let mut arm_blocks = StdVec::with_capacity(discriminants.len());
+        for _ in discriminants {
+            arm_blocks.push(b.create_block(BlockKind::Normal));
+        }
+        let b_def = b.create_block(BlockKind::Normal);
+        let b_merge = b.create_block(BlockKind::Normal);
+
+        b.begin(b_entry);
+        let const_buf = b.param(Ty::ptr_in(AddrSpace::Constant));
+        let global_buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let tag = match tag_src {
+            TagSource::UniformConst => b.load(Ty::I32, Flags::NONE, const_buf, 0, MemAttrs::default()),
+            TagSource::VaryingGlobalId => b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId),
+            TagSource::VaryingMutableLoad => {
+                b.load(Ty::I32, Flags::NONE, global_buf, 0, MemAttrs::default())
+            }
+        };
+        let empty_args: &[blaze_lir::Value] = &[];
+        let mut cases = StdVec::with_capacity(discriminants.len());
+        for (&disc, &blk) in discriminants.iter().zip(arm_blocks.iter()) {
+            cases.push((disc, (blk, empty_args)));
+        }
+        b.switch(tag, (b_def, empty_args), &cases);
+
+        for (i, &blk) in arm_blocks.iter().enumerate() {
+            b.begin(blk);
+            if barrier_arm == Some(i) {
+                b.gpu_barrier(
+                    Flags::NONE.with_ordering(Ordering::AcqRel),
+                    gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+                );
+            }
+            let shaded = b.iconst(Ty::I32, ((i as u128) + 1) * 100);
+            b.jump((b_merge, &[shaded]));
+        }
+
+        b.begin(b_def);
+        let fallback = b.iconst(Ty::I32, 999);
+        b.jump((b_merge, &[fallback]));
+
+        b.begin(b_merge);
+        let out_val = b.param(Ty::I32);
+        b.store(Flags::NONE, out_val, global_buf, 0, MemAttrs::default());
+        b.ret(&[]);
+
+        b.finish()
+    }
+
+    fn build_material_switch_kernel(
+        discriminants: &[u128],
+        tag_src: TagSource,
+        barrier_arm: Option<usize>,
+    ) -> Func<TestHeap> {
+        try_build_material_switch_kernel(discriminants, tag_src, barrier_arm)
+            .expect("build material switch kernel")
+    }
+
+    // 1. Dense 9-arm `Material` enum (`Hull = 0` .. `WetGlass = 8`) across MSL, WGSL, and SPIR-V 1.6!
+    let dense_materials: [u128; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let dense_func = build_material_switch_kernel(&dense_materials, TagSource::VaryingGlobalId, None);
+    let dense_verified = verify_in(dense_func.view(), TestHeap).expect("verify dense material switch");
+
+    // 2. Sparse enum discriminants (`0, 17, 256, 4096`) across MSL, WGSL, and SPIR-V 1.6!
+    let sparse_materials: [u128; 4] = [0, 17, 256, 4096];
+    let sparse_func =
+        build_material_switch_kernel(&sparse_materials, TagSource::VaryingGlobalId, None);
+    let sparse_verified =
+        verify_in(sparse_func.view(), TestHeap).expect("verify sparse material switch");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+
+        // Dense 9-arm check.
+        let dense_safe = verify_and_harden_gpu_kernel(dense_verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe dense 9-arm material switch");
+
+        let msl = emit_msl_safe(&dense_safe, MslOpts::new("shade_material"), &alloc)
+            .expect("emit 9-arm Material MSL");
+        let msl_src = msl.as_str();
+        assert!(msl_src.contains("switch (uint(v"), "expected structured MSL switch:\n{msl_src}");
+        for arm in 0..9u32 {
+            let needle = std::format!("case {arm}u: {{");
+            assert!(msl_src.contains(&needle), "missing `{needle}` in MSL:\n{msl_src}");
+        }
+        assert!(msl_src.contains("default: {"), "missing default arm in MSL:\n{msl_src}");
+        assert!(msl_src.contains("break;"), "missing break in MSL switch:\n{msl_src}");
+        maybe_metal_syntax_check(msl_src, "material_enum_9_arm_switch");
+        msl.free(&alloc);
+
+        let wgsl = emit_wgsl_safe(&dense_safe, WgslOpts::new("shade_material"), &alloc)
+            .expect("emit 9-arm Material WGSL");
+        let wgsl_src = wgsl.as_str();
+        assert!(wgsl_src.contains("switch (u32(v"), "expected structured WGSL switch:\n{wgsl_src}");
+        for arm in 0..9u32 {
+            let needle = std::format!("case {arm}u: {{");
+            assert!(wgsl_src.contains(&needle), "missing `{needle}` in WGSL:\n{wgsl_src}");
+        }
+        assert!(wgsl_src.contains("default: {"), "missing default arm in WGSL:\n{wgsl_src}");
+        assert!(wgsl_src.contains("break;"), "missing break in WGSL switch:\n{wgsl_src}");
+        wgsl.free(&alloc);
+
+        let spv = emit_spirv_safe(&dense_safe, SpirvOpts::new("shade_material"), &alloc)
+            .expect("emit 9-arm Material SPIR-V");
+        let _stats = validate_spirv(spv.as_words(), &alloc).expect("9-arm Material SPIR-V validates");
+        let words = spv.as_words();
+        let mut found_switch_9 = false;
+        let mut pc = 5usize;
+        while pc < words.len() {
+            let wc = (words[pc] >> 16) as usize;
+            let op = (words[pc] & 0xffff) as u16;
+            if op == 251 /* OpSwitch */ && wc == 1 + 1 + 1 + 9 * 2 {
+                found_switch_9 = true;
+            }
+            pc += wc;
+        }
+        assert!(found_switch_9, "expected SPIR-V OpSwitch with 9 material arms");
+        spv.free(&alloc);
+        dense_safe.free(&alloc);
+
+        // Sparse discriminant check.
+        let sparse_safe =
+            verify_and_harden_gpu_kernel(sparse_verified, GpuSafetyPolicy::DEFAULT, &alloc)
+                .expect("verify safe sparse switch");
+        let smsl = emit_msl_safe(&sparse_safe, MslOpts::new("shade_sparse"), &alloc)
+            .expect("emit sparse MSL");
+        assert!(smsl.as_str().contains("case 17u: {"), "{}", smsl.as_str());
+        assert!(smsl.as_str().contains("case 4096u: {"), "{}", smsl.as_str());
+        maybe_metal_syntax_check(smsl.as_str(), "material_enum_sparse_switch");
+        smsl.free(&alloc);
+
+        let swgsl = emit_wgsl_safe(&sparse_safe, WgslOpts::new("shade_sparse"), &alloc)
+            .expect("emit sparse WGSL");
+        assert!(swgsl.as_str().contains("case 17u: {"), "{}", swgsl.as_str());
+        assert!(swgsl.as_str().contains("case 4096u: {"), "{}", swgsl.as_str());
+        swgsl.free(&alloc);
+
+        let sspv = emit_spirv_safe(&sparse_safe, SpirvOpts::new("shade_sparse"), &alloc)
+            .expect("emit sparse SPIR-V");
+        let _sstats = validate_spirv(sspv.as_words(), &alloc).expect("sparse SPIR-V validates");
+        sspv.free(&alloc);
+        sparse_safe.free(&alloc);
+
+        // 3. Uniformity verification on 9-arm `Material` switch:
+        //    3a. Thread-varying `GlobalId` tag + `workgroup_barrier` inside `Material::Brass` (arm 5)
+        //        is already refused by LIR's built-in GPU verifier!
+        let div_gid_res =
+            try_build_material_switch_kernel(&dense_materials, TagSource::VaryingGlobalId, Some(5));
+        assert!(
+            div_gid_res.is_err(),
+            "expected LIR verifier to refuse divergent GlobalId barrier in Material switch arm"
+        );
+
+        //    3b. Thread-varying mutable-buffer `Material` tag + `workgroup_barrier` -> REJECTED by
+        //        full `verify_and_harden_gpu_kernel`, AND missed by planted `SkipUniformityCheck`!
+        let div_load_func =
+            build_material_switch_kernel(&dense_materials, TagSource::VaryingMutableLoad, Some(5));
+        let div_load_verified = verify_in(div_load_func.view(), TestHeap)
+            .expect("blaze_lir::verify_in accepts mutable load");
+        let div_load_err =
+            verify_and_harden_gpu_kernel(div_load_verified, GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                div_load_err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on mutable-load Material switch, got {div_load_err:?}"
+        );
+        if let Ok(k) = div_load_err {
+            k.free(&alloc);
+        }
+        let planted_skip = verify_and_harden_gpu_kernel_planted(
+            div_load_verified,
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipUniformityCheck),
+            &alloc,
+        )
+        .expect("planted SkipUniformityCheck misses divergent Material switch barrier");
+        planted_skip.free(&alloc);
+
+        //    3c. Workgroup-uniform `Constant` tag + `workgroup_barrier` inside `Material::Brass` -> ACCEPTED!
+        let unif_func =
+            build_material_switch_kernel(&dense_materials, TagSource::UniformConst, Some(5));
+        let unif_verified = verify_in(unif_func.view(), TestHeap).expect("verify uniform switch");
+        let unif_safe = verify_and_harden_gpu_kernel(unif_verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("uniform Material switch arm with workgroup_barrier must be accepted");
+        assert_eq!(unif_safe.cert().uniform_barriers, 1);
+        let unif_msl = emit_msl_safe(&unif_safe, MslOpts::new("uniform_material"), &alloc)
+            .expect("emit uniform Material MSL");
+        assert!(unif_msl.as_str().contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
+        maybe_metal_syntax_check(unif_msl.as_str(), "uniform_material_switch_barrier");
+        unif_msl.free(&alloc);
+        unif_safe.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leaks() {
+    fn make_kernel(k: u128) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+        b.set_signature(sig);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let val = b.iconst(Ty::I32, k);
+        b.store(Flags::NONE, val, buf, 0, MemAttrs::default());
+        b.ret(&[]);
+        b.finish().expect("build archive key kernel")
+    }
+
+    let f1 = make_kernel(42);
+    let f2 = make_kernel(99);
+    let v1 = verify_in(f1.view(), TestHeap).expect("verify f1");
+    let v2 = verify_in(f2.view(), TestHeap).expect("verify f2");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let msl_v1 = compile_shader_blob(
+            v1,
+            ShaderBlobOpts {
+                canonical_path: "boat::water_fft_cs",
+                target: ShaderTarget::Msl,
+                entry_point: "water_fft",
+                workgroup_size: [64, 1, 1],
+                uniform_schema_hash: UniformSchemaHash::NONE,
+                uniform_layout: None,
+            },
+            &alloc,
+        )
+        .expect("compile msl_v1");
+        let msl_v2 = compile_shader_blob(
+            v2,
+            ShaderBlobOpts {
+                canonical_path: "boat::water_fft_cs",
+                target: ShaderTarget::Msl,
+                entry_point: "water_fft",
+                workgroup_size: [64, 1, 1],
+                uniform_schema_hash: UniformSchemaHash::NONE,
+                uniform_layout: None,
+            },
+            &alloc,
+        )
+        .expect("compile msl_v2");
+        let wgsl_v1 = compile_shader_blob(
+            v1,
+            ShaderBlobOpts {
+                canonical_path: "boat::water_fft_cs",
+                target: ShaderTarget::Wgsl,
+                entry_point: "water_fft",
+                workgroup_size: [64, 1, 1],
+                uniform_schema_hash: UniformSchemaHash::NONE,
+                uniform_layout: None,
+            },
+            &alloc,
+        )
+        .expect("compile wgsl_v1");
+
+        let k_m4_a = binary_archive_key(&msl_v1, "Apple M4 Max");
+        let k_m4_b = binary_archive_key(&msl_v1, "Apple M4 Max");
+        let k_m3 = binary_archive_key(&msl_v1, "Apple M3 Pro");
+        let k_edited = binary_archive_key(&msl_v2, "Apple M4 Max");
+        let k_wgsl = binary_archive_key(&wgsl_v1, "Apple M4 Max");
+
+        assert_eq!(k_m4_a, k_m4_b, "binary_archive_key must be deterministic");
+        assert_ne!(k_m4_a, k_m3, "binary_archive_key must be device-name sensitive");
+        assert_ne!(k_m4_a, k_edited, "binary_archive_key must be shader-content sensitive");
+        assert_ne!(k_m4_a, k_wgsl, "binary_archive_key must be target sensitive");
+
+        msl_v1.free(&alloc);
+        msl_v2.free(&alloc);
+        wgsl_v1.free(&alloc);
     });
     counting.assert_empty();
 }

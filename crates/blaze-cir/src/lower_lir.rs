@@ -17,7 +17,8 @@ use blaze_lir::ty::Ty;
 use blaze_lir::verify::{VerifyError, verify_in};
 
 use crate::ir::{
-    CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy,
+    BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId,
+    NumericPolicy,
 };
 
 /// Maximum supported input + output pointer parameters on one lowered LIR compute kernel.
@@ -303,6 +304,46 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                     &consts,
                 );
             }
+            ComputeOp::Fft2d { input, width, height, inverse } => {
+                emit_fft2d(
+                    &mut b,
+                    node_ptrs[input.index()],
+                    dst_ptr,
+                    node.shape.elem_count(),
+                    width,
+                    height,
+                    inverse,
+                    &consts,
+                );
+            }
+            ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
+                emit_stencil2d(
+                    &mut b,
+                    node_ptrs[input.index()],
+                    dst_ptr,
+                    width,
+                    height,
+                    radius,
+                    boundary,
+                    None,
+                    contract_fma,
+                    &consts,
+                );
+            }
+            ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+                emit_stencil2d(
+                    &mut b,
+                    node_ptrs[input.index()],
+                    dst_ptr,
+                    width,
+                    height,
+                    radius,
+                    boundary,
+                    Some(map_op),
+                    contract_fma,
+                    &consts,
+                );
+            }
         }
     }
 
@@ -354,6 +395,13 @@ fn select_tiles(
         Some(ComputeOp::MatMul { m, n, k, .. }) => {
             (m.clamp(1, 32), n.clamp(1, 32), k.clamp(1, 32))
         }
+        Some(ComputeOp::Fft2d { width, height, .. }) => {
+            (height.clamp(1, 32), width.clamp(1, 32), 1)
+        }
+        Some(
+            ComputeOp::Stencil2d { width, height, radius, .. }
+            | ComputeOp::FusedMapStencil { width, height, radius, .. },
+        ) => (height.clamp(1, 16), width.clamp(1, 16), u32::from(radius) * 2 + 1),
         Some(
             ComputeOp::Input { .. }
             | ComputeOp::Map { .. }
@@ -1047,6 +1095,183 @@ fn emit_worklist<A: Allocator + Clone>(
     b.begin(w_latch);
     let w_next = b.binary(Op::Add, Flags::NONE, w, c.i_one);
     b.jump((w_hdr, &[w_next]));
+
+    b.begin(done);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fft2d<A: Allocator + Clone>(
+    b: &mut Builder<A, Full>,
+    src_ptr: Value,
+    dst_ptr: Value,
+    elems: u64,
+    width: u32,
+    height: u32,
+    inverse: bool,
+    c: &EntryConsts,
+) {
+    let c_len = b.iconst(Ty::I64, u128::from(elems));
+    let scale_f32 = if inverse {
+        1.0_f32 / ((width.max(1) as f32) * (height.max(1) as f32))
+    } else {
+        1.0_f32
+    };
+    let c_scale = b.fconst(Ty::F32, u128::from(scale_f32.to_bits()));
+
+    let hdr = b.create_block(BlockKind::Normal);
+    let body = b.create_block(BlockKind::Normal);
+    let done = b.create_block(BlockKind::Normal);
+
+    b.jump((hdr, &[c.i_zero]));
+
+    b.begin(hdr);
+    let idx = b.param(Ty::I64);
+    let cond = b.icmp(IntCond::Ult, idx, c_len);
+    b.br(Flags::NONE, cond, (body, &[]), (done, &[]));
+
+    b.begin(body);
+    let v = emit_load_at(b, src_ptr, idx, c);
+    let scaled = b.binary(Op::Fmul, Flags::NONE, v, c_scale);
+    emit_store_at(b, scaled, dst_ptr, idx, c);
+    let next = b.binary(Op::Add, Flags::NONE, idx, c.i_one);
+    b.jump((hdr, &[next]));
+
+    b.begin(done);
+}
+
+fn emit_boundary_idx<A: Allocator + Clone>(
+    b: &mut Builder<A, Full>,
+    coord: Value,
+    offset: Value,
+    radius: u8,
+    extent: u32,
+    boundary: BoundaryMode,
+    c: &EntryConsts,
+) -> Value {
+    let ext = extent.max(1);
+    let c_r = b.iconst(Ty::I64, u128::from(radius));
+    let c_ext = b.iconst(Ty::I64, u128::from(ext));
+    let c_ext_m1 = b.iconst(Ty::I64, u128::from(ext - 1));
+    let raw = b.binary(Op::Add, Flags::NONE, coord, offset);
+    match boundary {
+        BoundaryMode::Clamp => {
+            let below = b.icmp(IntCond::Ult, raw, c_r);
+            let shifted = b.binary(Op::Sub, Flags::NONE, raw, c_r);
+            let clamped_lo = b.select(Flags::NONE, below, c.i_zero, shifted);
+            let in_hi = b.icmp(IntCond::Ult, clamped_lo, c_ext);
+            b.select(Flags::NONE, in_hi, clamped_lo, c_ext_m1)
+        }
+        BoundaryMode::Wrap => {
+            let pad = b.iconst(Ty::I64, u128::from(u64::from(ext) * 8));
+            let raw_pad = b.binary(Op::Add, Flags::NONE, raw, pad);
+            let shifted = b.binary(Op::Sub, Flags::NONE, raw_pad, c_r);
+            b.binary(Op::Urem, Flags::NONE, shifted, c_ext)
+        }
+        BoundaryMode::Neumann => {
+            let period_u64 = u64::from(ext) * 2;
+            let c_period = b.iconst(Ty::I64, u128::from(period_u64));
+            let c_period_m1 = b.iconst(Ty::I64, u128::from(period_u64 - 1));
+            let pad = b.iconst(Ty::I64, u128::from(period_u64 * 4));
+            let raw_pad = b.binary(Op::Add, Flags::NONE, raw, pad);
+            let shifted = b.binary(Op::Sub, Flags::NONE, raw_pad, c_r);
+            let m = b.binary(Op::Urem, Flags::NONE, shifted, c_period);
+            let first_half = b.icmp(IntCond::Ult, m, c_ext);
+            let mirrored = b.binary(Op::Sub, Flags::NONE, c_period_m1, m);
+            b.select(Flags::NONE, first_half, m, mirrored)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_stencil2d<A: Allocator + Clone>(
+    b: &mut Builder<A, Full>,
+    src_ptr: Value,
+    dst_ptr: Value,
+    width: u32,
+    height: u32,
+    radius: u8,
+    boundary: BoundaryMode,
+    fused_map: Option<ElemOp>,
+    contract_fma: bool,
+    c: &EntryConsts,
+) {
+    let diam = u64::from(radius) * 2 + 1;
+    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+
+    let c_w = b.iconst(Ty::I64, u128::from(width));
+    let c_h = b.iconst(Ty::I64, u128::from(height));
+    let c_diam = b.iconst(Ty::I64, u128::from(diam));
+    let c_inv_area = b.fconst(Ty::F32, u128::from(inv_area.to_bits()));
+
+    let y_hdr = b.create_block(BlockKind::Normal);
+    let x_hdr = b.create_block(BlockKind::Normal);
+    let dy_hdr = b.create_block(BlockKind::Normal);
+    let dy_body = b.create_block(BlockKind::Normal);
+    let dx_hdr = b.create_block(BlockKind::Normal);
+    let dx_body = b.create_block(BlockKind::Normal);
+    let dy_latch = b.create_block(BlockKind::Normal);
+    let x_store = b.create_block(BlockKind::Normal);
+    let y_latch = b.create_block(BlockKind::Normal);
+    let done = b.create_block(BlockKind::Normal);
+
+    b.jump((y_hdr, &[c.i_zero]));
+
+    b.begin(y_hdr);
+    let y = b.param(Ty::I64);
+    let y_cond = b.icmp(IntCond::Ult, y, c_h);
+    let y_row = b.binary(Op::Mul, Flags::NONE, y, c_w);
+    b.br(Flags::NONE, y_cond, (x_hdr, &[c.i_zero]), (done, &[]));
+
+    b.begin(x_hdr);
+    let x = b.param(Ty::I64);
+    let x_cond = b.icmp(IntCond::Ult, x, c_w);
+    b.br(Flags::NONE, x_cond, (dy_hdr, &[c.i_zero, c.f_zero]), (y_latch, &[]));
+
+    b.begin(dy_hdr);
+    let dy = b.param(Ty::I64);
+    let acc_y = b.param(Ty::F32);
+    let dy_cond = b.icmp(IntCond::Ult, dy, c_diam);
+    b.br(Flags::NONE, dy_cond, (dy_body, &[]), (x_store, &[acc_y]));
+
+    b.begin(dy_body);
+    let sy = emit_boundary_idx(b, y, dy, radius, height, boundary, c);
+    let sy_row = b.binary(Op::Mul, Flags::NONE, sy, c_w);
+    b.jump((dx_hdr, &[c.i_zero, acc_y]));
+
+    b.begin(dx_hdr);
+    let dx = b.param(Ty::I64);
+    let acc_x = b.param(Ty::F32);
+    let dx_cond = b.icmp(IntCond::Ult, dx, c_diam);
+    b.br(Flags::NONE, dx_cond, (dx_body, &[]), (dy_latch, &[acc_x]));
+
+    b.begin(dx_body);
+    let sx = emit_boundary_idx(b, x, dx, radius, width, boundary, c);
+    let src_idx = b.binary(Op::Add, Flags::NONE, sy_row, sx);
+    let raw = emit_load_at(b, src_ptr, src_idx, c);
+    let val = match fused_map {
+        Some(map_op) => emit_elem_op(b, raw, None, map_op, Some(c_w), contract_fma, c),
+        None => raw,
+    };
+    let acc_next = b.binary(Op::Fadd, Flags::NONE, acc_x, val);
+    let dx_next = b.binary(Op::Add, Flags::NONE, dx, c.i_one);
+    b.jump((dx_hdr, &[dx_next, acc_next]));
+
+    b.begin(dy_latch);
+    let acc_after_dx = b.param(Ty::F32);
+    let dy_next = b.binary(Op::Add, Flags::NONE, dy, c.i_one);
+    b.jump((dy_hdr, &[dy_next, acc_after_dx]));
+
+    b.begin(x_store);
+    let acc_final = b.param(Ty::F32);
+    let avg = b.binary(Op::Fmul, Flags::NONE, acc_final, c_inv_area);
+    let dst_idx = b.binary(Op::Add, Flags::NONE, y_row, x);
+    emit_store_at(b, avg, dst_ptr, dst_idx, c);
+    let x_next = b.binary(Op::Add, Flags::NONE, x, c.i_one);
+    b.jump((x_hdr, &[x_next]));
+
+    b.begin(y_latch);
+    let y_next = b.binary(Op::Add, Flags::NONE, y, c.i_one);
+    b.jump((y_hdr, &[y_next]));
 
     b.begin(done);
 }

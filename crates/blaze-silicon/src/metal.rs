@@ -90,6 +90,240 @@ impl MetalLanguageVersion {
     }
 }
 
+/// Maximum byte capacity of the cache directory path stored inline in [`MetalPipelineCache`].
+pub const PIPELINE_CACHE_DIR_CAP: usize = 256;
+
+/// Deterministic `#![no_std]` 128-bit content mixer (dual keyed 64-bit lanes + SplitMix64
+/// cross-lane avalanche) for content-addressed `MTLBinaryArchive` keys.
+struct PipelineKeyHasher {
+    lo: u64,
+    hi: u64,
+}
+
+impl PipelineKeyHasher {
+    #[inline]
+    const fn new() -> Self {
+        Self { lo: 0xCBF2_9CE4_8422_2325, hi: 0xAF63_DC4C_8601_EC8C }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        const PRIME_LO: u64 = 0x0000_0100_0000_01B3;
+        const PRIME_HI: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &b in bytes {
+            self.lo ^= u64::from(b);
+            self.lo = self.lo.wrapping_mul(PRIME_LO);
+            self.hi ^= u64::from(b).wrapping_add(0x9E);
+            self.hi = self.hi.rotate_left(13).wrapping_mul(PRIME_HI);
+            self.lo ^= self.hi >> 31;
+        }
+    }
+
+    #[inline]
+    fn write_tagged_str(&mut self, tag: u8, s: &str) {
+        self.write_bytes(&[tag]);
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    #[inline]
+    fn finish_hex(self) -> [u8; 32] {
+        let mut a = self.lo ^ self.hi.rotate_left(29);
+        a = (a ^ (a >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        a = (a ^ (a >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        a ^= a >> 31;
+
+        let mut b = self.hi ^ a.rotate_left(17);
+        b = (b ^ (b >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        b = (b ^ (b >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        b ^= b >> 31;
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes_a = a.to_be_bytes();
+        let bytes_b = b.to_be_bytes();
+        let mut out = [0u8; 32];
+        for (i, &byte) in bytes_a.iter().enumerate() {
+            out[i * 2] = HEX[(byte >> 4) as usize];
+            out[i * 2 + 1] = HEX[(byte & 0x0F) as usize];
+        }
+        for (i, &byte) in bytes_b.iter().enumerate() {
+            out[16 + i * 2] = HEX[(byte >> 4) as usize];
+            out[16 + i * 2 + 1] = HEX[(byte & 0x0F) as usize];
+        }
+        out
+    }
+}
+
+/// Zero-allocation `#![no_std]` content-addressed `MTLBinaryArchive` pipeline cache.
+///
+/// Keys every compiled Metal compute pipeline by a deterministic 128-bit digest over
+/// `(msl_source, entry_name, language_version, gpu_device_name)` (Rule 21) and stores
+/// precompiled Apple AGX machine code at `<cache_dir>/agx_<entry>_<hex>.metallib`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalPipelineCache {
+    dir_buf: [u8; PIPELINE_CACHE_DIR_CAP],
+    dir_len: u16,
+    version: MetalLanguageVersion,
+}
+
+impl MetalPipelineCache {
+    /// Creates a content-addressed pipeline cache rooted at `cache_dir` for `version`.
+    ///
+    /// Rejects empty paths, interior NUL bytes, or paths exceeding [`PIPELINE_CACHE_DIR_CAP`].
+    pub fn new(cache_dir: &str, version: MetalLanguageVersion) -> Result<Self, SiliconError> {
+        let trimmed = cache_dir.trim_end_matches('/');
+        let normalized = if !trimmed.is_empty() {
+            trimmed
+        } else if cache_dir.starts_with('/') {
+            "/"
+        } else {
+            ""
+        };
+        if normalized.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "MetalPipelineCache::new requires a non-empty cache_dir",
+            )));
+        }
+        if normalized.as_bytes().contains(&0) {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "MetalPipelineCache::new cache_dir must not contain NUL bytes",
+            )));
+        }
+        if normalized.len() > PIPELINE_CACHE_DIR_CAP {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "MetalPipelineCache::new cache_dir length {} exceeds max {PIPELINE_CACHE_DIR_CAP}",
+                normalized.len()
+            ))));
+        }
+        let mut dir_buf = [0u8; PIPELINE_CACHE_DIR_CAP];
+        dir_buf[..normalized.len()].copy_from_slice(normalized.as_bytes());
+        Ok(Self { dir_buf, dir_len: normalized.len() as u16, version })
+    }
+
+    /// Returns the normalized cache directory path stored in this cache handle.
+    #[inline]
+    pub fn cache_dir(&self) -> &str {
+        let len = usize::from(self.dir_len).min(PIPELINE_CACHE_DIR_CAP);
+        core::str::from_utf8(&self.dir_buf[..len]).unwrap_or("")
+    }
+
+    /// Returns the [`MetalLanguageVersion`] configured for this pipeline cache.
+    #[inline]
+    pub const fn language_version(&self) -> MetalLanguageVersion {
+        self.version
+    }
+
+    /// Computes a deterministic 128-bit lowercase hexadecimal content key covering every input
+    /// that affects compiled AGX pipeline code: MSL source text, entry function name, Metal
+    /// language version, and GPU device name.
+    pub fn content_hash_hex(
+        msl_source: &str,
+        entry_name: &str,
+        version: MetalLanguageVersion,
+        device_name: &str,
+    ) -> [u8; 32] {
+        let mut hasher = PipelineKeyHasher::new();
+        hasher.write_bytes(b"blaze.silicon.agx.v1");
+        hasher.write_tagged_str(1, msl_source);
+        hasher.write_tagged_str(2, entry_name);
+        let (ver_tag, ver_raw): (u8, u64) = match version {
+            MetalLanguageVersion::Default => (0, 0),
+            MetalLanguageVersion::V2_4 => (1, version.raw_value().unwrap_or(0) as u64),
+            MetalLanguageVersion::V3_2 => (2, version.raw_value().unwrap_or(0) as u64),
+            MetalLanguageVersion::V4_0 => (3, version.raw_value().unwrap_or(0) as u64),
+            MetalLanguageVersion::V4_1 => (4, version.raw_value().unwrap_or(0) as u64),
+        };
+        hasher.write_bytes(&[3, ver_tag]);
+        hasher.write_u64(ver_raw);
+        hasher.write_tagged_str(4, device_name);
+        hasher.finish_hex()
+    }
+
+    /// Formats `<cache_dir>/agx_<entry>_<hex>.metallib` into a fixed stack [`ErrorMsg`] buffer.
+    pub fn archive_path(
+        &self,
+        msl_source: &str,
+        entry_name: &str,
+        device_name: &str,
+    ) -> Result<ErrorMsg, SiliconError> {
+        if msl_source.is_empty() || entry_name.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "MetalPipelineCache::archive_path requires non-empty msl_source and entry_name",
+            )));
+        }
+        let hash_hex = Self::content_hash_hex(msl_source, entry_name, self.version, device_name);
+        let mut path = ErrorMsg::new();
+        let dir = self.cache_dir();
+        path.push_str(dir);
+        if !dir.ends_with('/') {
+            path.push_str("/");
+        }
+        path.push_str("agx_");
+        let mut sanitized = [0u8; 64];
+        let mut sanitized_len = 0usize;
+        for &b in entry_name.as_bytes() {
+            if sanitized_len >= sanitized.len() {
+                break;
+            }
+            sanitized[sanitized_len] =
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' { b } else { b'_' };
+            sanitized_len += 1;
+        }
+        if let Ok(entry_str) = core::str::from_utf8(&sanitized[..sanitized_len]) {
+            path.push_str(entry_str);
+        }
+        path.push_str("_");
+        if let Ok(hex_str) = core::str::from_utf8(&hash_hex) {
+            path.push_str(hex_str);
+        }
+        path.push_str(".metallib");
+        Ok(path)
+    }
+
+    /// Compiles or loads `entry_name` from `msl_source` using its content-addressed
+    /// `MTLBinaryArchive` path, returning both the compiled [`MetalKernel`] and cache telemetry.
+    pub fn compile_with_stats(
+        &self,
+        metal: &MetalDevice,
+        msl_source: &str,
+        entry_name: &str,
+    ) -> Result<(MetalKernel, MetalPipelineCacheStats), SiliconError> {
+        if msl_source.is_empty() || entry_name.is_empty() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "MetalPipelineCache::compile requires non-empty msl_source and entry_name",
+            )));
+        }
+        let info = metal.info();
+        let archive_path = self.archive_path(msl_source, entry_name, info.name.as_str())?;
+        #[cfg(target_os = "macos")]
+        {
+            objc::posix_ensure_dir(self.cache_dir()).map_err(SiliconError::MetalCompileFailed)?;
+        }
+        metal.compile_msl_cached_with_version(
+            msl_source,
+            entry_name,
+            archive_path.as_str(),
+            self.version,
+        )
+    }
+
+    /// Compiles or loads `entry_name` from `msl_source` via the content-addressed
+    /// `MTLBinaryArchive` cache for `metal`.
+    pub fn compile(
+        &self,
+        metal: &MetalDevice,
+        msl_source: &str,
+        entry_name: &str,
+    ) -> Result<MetalKernel, SiliconError> {
+        self.compile_with_stats(metal, msl_source, entry_name).map(|(kernel, _)| kernel)
+    }
+}
+
 /// RAII guard for a (+1) retained Objective-C object so early error returns never leak.
 #[cfg(target_os = "macos")]
 struct OwnedId(Id);

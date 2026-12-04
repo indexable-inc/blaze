@@ -17,8 +17,8 @@ use blaze_own::{AVec, Alloc};
 
 use crate::eval::{EvalError, EvalOutputs, eval_f32_verified};
 use crate::ir::{
-    CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId, NumericPolicy,
-    ScalarTy, Shape, VerifiedGraph,
+    BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, ElemOp, MonoidOp, NodeId,
+    NumericPolicy, ScalarTy, Shape, VerifiedGraph,
 };
 
 /// Symbolic differentiation direction on [`ComputeGraph`].
@@ -809,6 +809,43 @@ fn clone_primal_node(
             let mi = remap(initial)?;
             Ok((builder.graph.worklist(mi, max_waves, capacity, node.policy), None))
         }
+        ComputeOp::Fft2d { input, width, height, inverse } => {
+            let mi = remap(input)?;
+            let id = builder.graph.push_node(ComputeNode {
+                op: ComputeOp::Fft2d { input: mi, width, height, inverse },
+                shape: node.shape,
+                ty: node.ty,
+                policy: node.policy,
+            });
+            Ok((id, None))
+        }
+        ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
+            let mi = remap(input)?;
+            let id = builder.graph.push_node(ComputeNode {
+                op: ComputeOp::Stencil2d { input: mi, width, height, radius, boundary },
+                shape: node.shape,
+                ty: node.ty,
+                policy: node.policy,
+            });
+            Ok((id, None))
+        }
+        ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
+            let mi = remap(input)?;
+            let id = builder.graph.push_node(ComputeNode {
+                op: ComputeOp::FusedMapStencil {
+                    input: mi,
+                    map_op,
+                    width,
+                    height,
+                    radius,
+                    boundary,
+                },
+                shape: node.shape,
+                ty: node.ty,
+                policy: node.policy,
+            });
+            Ok((id, None))
+        }
     }
 }
 
@@ -1193,6 +1230,75 @@ pub fn differentiate_reverse<'a>(
             ComputeOp::Worklist { .. } => {
                 return Err(DiffError::NonDifferentiableOp);
             }
+            ComputeOp::Fft2d { input, width, height, inverse } => {
+                // Exact real-inner-product adjoint of the 2D DFT:
+                //   F^T(dy) = (W * H) * F^{-1}(dy)
+                //   (F^{-1})^T(dy) = (1 / (W * H)) * F(dy)
+                let ndy = builder.materialize(dy, cloned_y);
+                let adj_fft = builder.graph.fft2d(ndy, !inverse, policy);
+                let n_elems = (width as f32) * (height as f32);
+                let scale = if inverse { 1.0_f32 / n_elems } else { n_elems };
+                let contrib = builder.scale(SymVal::Node(adj_fft), scale, policy);
+                adjoints[input.index()] = builder.add(adjoints[input.index()], contrib, policy);
+            }
+            ComputeOp::Stencil2d { input, radius, boundary, .. } => {
+                // Symmetric linear stencil operator: adjoint S^T = S.
+                let contrib = match dy {
+                    SymVal::Uniform { .. }
+                        if matches!(boundary, BoundaryMode::Wrap | BoundaryMode::Neumann)
+                            || radius == 1 =>
+                    {
+                        builder.simplifications += 1;
+                        dy
+                    }
+                    _ => {
+                        let ndy = builder.materialize(dy, cloned_y);
+                        SymVal::Node(builder.graph.stencil2d(ndy, radius, boundary, policy))
+                    }
+                };
+                adjoints[input.index()] = builder.add(adjoints[input.index()], contrib, policy);
+            }
+            ComputeOp::FusedMapStencil { input, map_op, radius, boundary, .. } => {
+                let in_node = graph.nodes()[input.index()];
+                let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
+                let d_mapped = match dy {
+                    SymVal::Uniform { .. }
+                        if matches!(boundary, BoundaryMode::Wrap | BoundaryMode::Neumann)
+                            || radius == 1 =>
+                    {
+                        builder.simplifications += 1;
+                        dy
+                    }
+                    _ => {
+                        let ndy = builder.materialize(dy, cloned_y);
+                        SymVal::Node(builder.graph.stencil2d(ndy, radius, boundary, policy))
+                    }
+                };
+                let contrib = match map_op {
+                    ElemOp::Add => builder.scale(d_mapped, 2.0, policy),
+                    ElemOp::Sub => SymVal::zero(in_node.shape, in_node.ty, policy),
+                    ElemOp::Mul => {
+                        let x_dm = builder.mul(SymVal::Node(px), d_mapped, policy);
+                        builder.scale(x_dm, 2.0, policy)
+                    }
+                    ElemOp::Scale(bits) => builder.scale(d_mapped, f32::from_bits(bits), policy),
+                    ElemOp::Exp => {
+                        let ex = builder.graph.exp(px, policy);
+                        builder.mul(SymVal::Node(ex), d_mapped, policy)
+                    }
+                    ElemOp::NegInfMask => {
+                        let mask = builder.lower_tri_mask(px, policy);
+                        builder.mul(d_mapped, SymVal::Node(mask), policy)
+                    }
+                    ElemOp::Cast => {
+                        if !node.ty.is_float() || !in_node.ty.is_float() {
+                            return Err(DiffError::NonDifferentiableOp);
+                        }
+                        d_mapped
+                    }
+                };
+                adjoints[input.index()] = builder.add(adjoints[input.index()], contrib, policy);
+            }
         }
     }
 
@@ -1480,6 +1586,78 @@ pub fn differentiate_forward<'a>(
             }
             ComputeOp::Worklist { .. } => {
                 return Err(DiffError::NonDifferentiableOp);
+            }
+            ComputeOp::Fft2d { input, inverse, .. } => {
+                // Linear spectral operator: JVP(F(x)) = F(dx).
+                let dx = tangents[input.index()];
+                let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
+                if dx.is_zero() {
+                    builder.simplifications += 1;
+                    SymVal::zero(node.shape, node.ty, policy)
+                } else {
+                    let ndx = builder.materialize(dx, px);
+                    SymVal::Node(builder.graph.fft2d(ndx, inverse, policy))
+                }
+            }
+            ComputeOp::Stencil2d { input, radius, boundary, .. } => {
+                // Linear stencil operator: JVP(S(x)) = S(dx), and S(c * 1) = c * 1.
+                let dx = tangents[input.index()];
+                let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
+                match dx {
+                    SymVal::Zero { .. } => {
+                        builder.simplifications += 1;
+                        SymVal::zero(node.shape, node.ty, policy)
+                    }
+                    SymVal::Uniform { .. } => {
+                        builder.simplifications += 1;
+                        dx
+                    }
+                    SymVal::Node(_) => {
+                        let ndx = builder.materialize(dx, px);
+                        SymVal::Node(builder.graph.stencil2d(ndx, radius, boundary, policy))
+                    }
+                }
+            }
+            ComputeOp::FusedMapStencil { input, map_op, radius, boundary, .. } => {
+                let dx = tangents[input.index()];
+                let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
+                let mapped_tangent = match map_op {
+                    ElemOp::Add => builder.scale(dx, 2.0, policy),
+                    ElemOp::Sub => SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy),
+                    ElemOp::Mul => {
+                        let x_dx = builder.mul(SymVal::Node(px), dx, policy);
+                        builder.scale(x_dx, 2.0, policy)
+                    }
+                    ElemOp::Scale(bits) => builder.scale(dx, f32::from_bits(bits), policy),
+                    ElemOp::Exp => {
+                        let ex = builder.graph.exp(px, policy);
+                        builder.mul(SymVal::Node(ex), dx, policy)
+                    }
+                    ElemOp::NegInfMask => {
+                        let mask = builder.lower_tri_mask(px, policy);
+                        builder.mul(dx, SymVal::Node(mask), policy)
+                    }
+                    ElemOp::Cast => {
+                        if !node.ty.is_float() || !graph.nodes()[input.index()].ty.is_float() {
+                            return Err(DiffError::NonDifferentiableOp);
+                        }
+                        dx
+                    }
+                };
+                match mapped_tangent {
+                    SymVal::Zero { .. } => {
+                        builder.simplifications += 1;
+                        SymVal::zero(node.shape, node.ty, policy)
+                    }
+                    SymVal::Uniform { .. } => {
+                        builder.simplifications += 1;
+                        mapped_tangent
+                    }
+                    SymVal::Node(_) => {
+                        let nmt = builder.materialize(mapped_tangent, px);
+                        SymVal::Node(builder.graph.stencil2d(nmt, radius, boundary, policy))
+                    }
+                }
             }
         };
 

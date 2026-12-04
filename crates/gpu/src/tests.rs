@@ -1913,3 +1913,370 @@ fn pure_rust_hardware_rt_and_texture_write_kernel_cpu_and_msl() {
     assert!(wgsl.as_str().contains("texture_storage_2d<rgba8unorm, write>"));
     assert!(wgsl.as_str().contains("textureStore(out_tex,"));
 }
+
+// ---------------------------------------------------------------------------
+// Wave 1 Lane C Tests: atan2, select, lossless splat, threadgroup SRAM FFT128,
+// and Single-Source-of-Truth Vessel CAD/Physics Blueprint
+// ---------------------------------------------------------------------------
+
+#[crate::helper]
+fn atan2_select_splat_helper(y: f32, x: f32, flag: bool) -> Vec3 {
+    let ang: f32 = atan2(y, x);
+    let chosen: f32 = select(flag, ang + 1.0, ang - 2.0);
+    let big: Vec3 = Vec3::splat((chosen * 0.5 + sin(ang) * cos(ang)) / (1.0 + abs(x) + abs(y)));
+    big
+}
+
+#[test]
+fn atan2_and_select_cpu_msl_and_wgsl_argument_order() {
+    use crate::emit::{ShaderModule, StackWriter, emit_msl, emit_wgsl};
+
+    // 1. CPU `atan2` across all 4 quadrants.
+    assert!((atan2(1.0, 1.0) - core::f32::consts::FRAC_PI_4).abs() < 1e-6);
+    assert!((atan2(1.0, -1.0) - 3.0 * core::f32::consts::FRAC_PI_4).abs() < 1e-6);
+    assert!((atan2(-1.0, -1.0) + 3.0 * core::f32::consts::FRAC_PI_4).abs() < 1e-6);
+    assert!((atan2(-1.0, 1.0) + core::f32::consts::FRAC_PI_4).abs() < 1e-6);
+
+    // 2. CPU `select(cond, when_true, when_false)` for f32, Vec2, Vec3, Vec4, u32, i32.
+    assert_eq!(select(true, 10.0_f32, -5.0_f32), 10.0);
+    assert_eq!(select(false, 10.0_f32, -5.0_f32), -5.0);
+    assert_eq!(select(true, vec2(1.0, 2.0), vec2(3.0, 4.0)), vec2(1.0, 2.0));
+    assert_eq!(select(false, vec2(1.0, 2.0), vec2(3.0, 4.0)), vec2(3.0, 4.0));
+    assert_eq!(select(true, vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0)), vec3(1.0, 2.0, 3.0));
+    assert_eq!(select(false, vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0)), vec3(4.0, 5.0, 6.0));
+    assert_eq!(select(true, vec4(1.0, 2.0, 3.0, 4.0), Vec4::splat(9.0)), vec4(1.0, 2.0, 3.0, 4.0));
+    assert_eq!(select(false, vec4(1.0, 2.0, 3.0, 4.0), Vec4::splat(9.0)), Vec4::splat(9.0));
+    assert_eq!(select(true, 42u32, 99u32), 42u32);
+    assert_eq!(select(false, 42u32, 99u32), 99u32);
+    assert_eq!(select(true, -7i32, 13i32), -7i32);
+    assert_eq!(select(false, -7i32, 13i32), 13i32);
+
+    // 3. CPU execution of the `#[gpu::helper]` matches direct computation.
+    let v_true = atan2_select_splat_helper(1.0, 1.0, true);
+    let v_false = atan2_select_splat_helper(1.0, 1.0, false);
+    assert!(v_true.x > v_false.x);
+    assert_eq!(v_true.x, v_true.y);
+    assert_eq!(v_true.y, v_true.z);
+
+    // 4. Emit MSL & WGSL and verify exact `atan2(y, x)`, exact `select` operand order,
+    //    and non-truncated `Vec3::splat` of a complex expression!
+    let module = ShaderModule {
+        structs: &[],
+        helpers: &[atan2_select_splat_helper::IR],
+        entries: &[],
+    };
+
+    let mut msl = StackWriter::<4096>::new();
+    emit_msl(&module, &mut msl).expect("MSL fits");
+    let msl_src = msl.as_str();
+    assert!(msl_src.contains("atan2(y, x)"), "MSL missing atan2(y, x): {msl_src}");
+    assert!(
+        msl_src.contains("((flag) ? ((ang + 1.0)) : ((ang - 2.0)))"),
+        "MSL select branch order wrong: {msl_src}"
+    );
+    assert_eq!(
+        msl_src.matches("abs(y)").count(),
+        3,
+        "MSL Vec3::splat(complex_expr) truncated: {msl_src}"
+    );
+
+    let mut wgsl = StackWriter::<4096>::new();
+    emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
+    let wgsl_src = wgsl.as_str();
+    assert!(wgsl_src.contains("atan2(y, x)"), "WGSL missing atan2(y, x): {wgsl_src}");
+    // WGSL `select(false_val, true_val, cond)` MUST place `(ang - 2.0)` first and `(ang + 1.0)` second!
+    assert!(
+        wgsl_src.contains("select((ang - 2.0), (ang + 1.0), flag)"),
+        "WGSL select(false, true, cond) operand order wrong: {wgsl_src}"
+    );
+    assert_eq!(
+        wgsl_src.matches("abs(y)").count(),
+        3,
+        "WGSL Vec3::splat(complex_expr) truncated: {wgsl_src}"
+    );
+}
+
+#[crate::kernel(threads = (128, 1), ir)]
+fn fft128_sram_ir_cs(
+    t: Thread,
+    src_re: &[f32],
+    src_im: &[f32],
+    dst_re: &RawOut<f32>,
+    dst_im: &RawOut<f32>,
+) {
+    let mut s_re: [f32; 128] = workgroup_shared();
+    let mut s_im: [f32; 128] = workgroup_shared();
+    let tid: u32 = t.local().x;
+    let rev: u32 = crate::fft::bit_reverse_7(tid);
+    s_re[tid as usize] = at(src_re, rev);
+    s_im[tid as usize] = at(src_im, rev);
+    workgroup_barrier();
+
+    for stage in 0u32..7u32 {
+        let half: u32 = 1u32 << stage;
+        let is_upper: bool = (tid & half) == 0u32;
+        let partner: u32 = tid ^ half;
+        let even_idx: u32 = select(is_upper, tid, partner);
+        let odd_idx: u32 = select(is_upper, partner, tid);
+        let j: u32 = tid & (half - 1u32);
+        let ang: f32 = 3.14159265 * (to_f32(j) / to_f32(half));
+        let c: f32 = cos(ang);
+        let s: f32 = sin(ang);
+        let u_re: f32 = s_re[even_idx as usize];
+        let u_im: f32 = s_im[even_idx as usize];
+        let v_re: f32 = s_re[odd_idx as usize];
+        let v_im: f32 = s_im[odd_idx as usize];
+        let t_re: f32 = v_re * c - v_im * s;
+        let t_im: f32 = v_re * s + v_im * c;
+        let out_re: f32 = select(is_upper, u_re + t_re, u_re - t_re);
+        let out_im: f32 = select(is_upper, u_im + t_im, u_im - t_im);
+        workgroup_barrier();
+        s_re[tid as usize] = out_re;
+        s_im[tid as usize] = out_im;
+        workgroup_barrier();
+    }
+
+    unsafe {
+        dst_re.write(tid as usize, s_re[tid as usize]);
+        dst_im.write(tid as usize, s_im[tid as usize]);
+    }
+}
+
+#[crate::kernel(threads = (32, 1), ir)]
+fn turbofish_shared_ir_cs(t: Thread, out: &RawOut<Vec4>) {
+    let mut tile = workgroup_shared::<Vec4, 32>();
+    let tid: u32 = t.local().x;
+    tile[tid as usize] = vec4(to_f32(tid), 1.0, 2.0, 3.0);
+    workgroup_barrier();
+    let v: Vec4 = tile[(tid ^ 1u32) as usize];
+    unsafe {
+        out.write(tid as usize, v);
+    }
+}
+
+#[test]
+fn threadgroup_shared_memory_and_radix2_fft128_cpu_and_gpu_ir() {
+    use crate::emit::{IrEntry, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+    use crate::fft::{bit_reverse_7, dft128_reference_cpu, fft128_radix2_cpu};
+
+    // 1. Verify `bit_reverse_7` is an exact involution & bijection on 0..128.
+    assert_eq!(bit_reverse_7(0), 0);
+    assert_eq!(bit_reverse_7(1), 64);
+    assert_eq!(bit_reverse_7(64), 1);
+    assert_eq!(bit_reverse_7(3), 96);
+    assert_eq!(bit_reverse_7(127), 127);
+    let mut seen = [false; 128];
+    for i in 0u32..128u32 {
+        let r = bit_reverse_7(i);
+        assert!(r < 128);
+        assert_eq!(bit_reverse_7(r), i, "bit_reverse_7 must be an involution at {i}");
+        assert!(!seen[r as usize], "bit_reverse_7 collision at {i} -> {r}");
+        seen[r as usize] = true;
+    }
+
+    // 2. Verify `fft128_radix2_cpu` matches `dft128_reference_cpu` to `< 1e-4` for BOTH
+    //    forward (`inverse = false`) and inverse (`inverse = true`), plus exact round-trip!
+    let mut in_re = [0.0f32; 128];
+    let mut in_im = [0.0f32; 128];
+    for i in 0..128usize {
+        let x = i as f32;
+        in_re[i] = sin(x * 0.37) * 1.2 + cos(x * 1.13) * 0.65 + ((i * 19 + 7) % 11) as f32 * 0.08 - 0.4;
+        in_im[i] = cos(x * 0.53) * 0.9 - sin(x * 1.71) * 0.45 + ((i * 23 + 3) % 9) as f32 * 0.06 - 0.25;
+    }
+
+    for inverse in [false, true] {
+        let (ref_re, ref_im) = dft128_reference_cpu(&in_re, &in_im, inverse);
+        let mut fft_re = in_re;
+        let mut fft_im = in_im;
+        fft128_radix2_cpu(&mut fft_re, &mut fft_im, inverse);
+        for k in 0..128usize {
+            let err_re = (fft_re[k] - ref_re[k]).abs();
+            let err_im = (fft_im[k] - ref_im[k]).abs();
+            assert!(
+                err_re < 1e-4 && err_im < 1e-4,
+                "FFT128 vs DFT128 mismatch (inverse={inverse}, k={k}): \
+                 got ({}, {}), want ({}, {}), err=({err_re}, {err_im})",
+                fft_re[k],
+                fft_im[k],
+                ref_re[k],
+                ref_im[k]
+            );
+        }
+    }
+
+    // Round-trip: IFFT(FFT(x)) / 128.0 == x.
+    let mut rt_re = in_re;
+    let mut rt_im = in_im;
+    fft128_radix2_cpu(&mut rt_re, &mut rt_im, false);
+    fft128_radix2_cpu(&mut rt_re, &mut rt_im, true);
+    for k in 0..128usize {
+        assert!((rt_re[k] / 128.0 - in_re[k]).abs() < 1e-4, "roundtrip re mismatch at {k}");
+        assert!((rt_im[k] / 128.0 - in_im[k]).abs() < 1e-4, "roundtrip im mismatch at {k}");
+    }
+
+    // 3. Emit Metal 3.2 MSL & WGSL for the live 128-point on-chip `threadgroup` SRAM FFT kernel
+    //    AND the turbofish `workgroup_shared::<Vec4, 32>()` kernel!
+    let module = ShaderModule {
+        structs: &[],
+        helpers: &[bit_reverse_7::IR],
+        entries: &[
+            IrEntry {
+                desc: &fft128_sram_ir_cs::ENTRY,
+                param_types: &[IrTy::Void, IrTy::F32, IrTy::F32, IrTy::F32, IrTy::F32],
+                body: fft128_sram_ir_cs::IR_BODY,
+            },
+            IrEntry {
+                desc: &turbofish_shared_ir_cs::ENTRY,
+                param_types: &[IrTy::Void, IrTy::Vec4],
+                body: turbofish_shared_ir_cs::IR_BODY,
+            },
+        ],
+    };
+
+    let mut msl = StackWriter::<8192>::new();
+    emit_msl(&module, &mut msl).expect("MSL fits");
+    let msl_src = msl.as_str();
+    assert!(msl_src.contains("uint bit_reverse_7(uint x)"), "MSL missing bit_reverse_7: {msl_src}");
+    assert!(msl_src.contains("threadgroup float s_re[128];"), "MSL missing threadgroup s_re: {msl_src}");
+    assert!(msl_src.contains("threadgroup float s_im[128];"), "MSL missing threadgroup s_im: {msl_src}");
+    assert!(msl_src.contains("threadgroup float4 tile[32];"), "MSL missing threadgroup tile: {msl_src}");
+    assert!(
+        msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"),
+        "MSL missing threadgroup_barrier: {msl_src}"
+    );
+    assert!(msl_src.contains("((is_upper) ? ((u_re + t_re)) : ((u_re - t_re)))"), "MSL missing select: {msl_src}");
+
+    let mut wgsl = StackWriter::<8192>::new();
+    emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
+    let wgsl_src = wgsl.as_str();
+    assert!(wgsl_src.contains("var<workgroup> s_re: array<f32, 128>;"), "WGSL missing s_re: {wgsl_src}");
+    assert!(wgsl_src.contains("var<workgroup> s_im: array<f32, 128>;"), "WGSL missing s_im: {wgsl_src}");
+    assert!(wgsl_src.contains("var<workgroup> tile: array<vec4<f32>, 32>;"), "WGSL missing tile: {wgsl_src}");
+    assert!(wgsl_src.contains("workgroupBarrier();"), "WGSL missing workgroupBarrier: {wgsl_src}");
+    assert!(wgsl_src.contains("@compute @workgroup_size(128, 1, 1)"), "WGSL missing workgroup_size: {wgsl_src}");
+    assert!(
+        wgsl_src.contains("select((u_re - t_re), (u_re + t_re), is_upper)"),
+        "WGSL missing select(false, true, cond): {wgsl_src}"
+    );
+    // Verify `var<workgroup>` is hoisted to module scope (before `fn fft128_sram_ir_cs`).
+    let wg_pos = wgsl_src.find("var<workgroup> s_re").expect("s_re decl");
+    let fn_pos = wgsl_src.find("fn fft128_sram_ir_cs").expect("fft entry");
+    assert!(wg_pos < fn_pos, "WGSL var<workgroup> must be hoisted to module scope");
+}
+
+#[test]
+fn vessel_blueprint_invariants_cpu_and_shader_ir() {
+    use crate::emit::{ShaderModule, StackWriter, emit_msl, emit_wgsl};
+    use crate::vessel_blueprint::{
+        LOWER_DECK_CEILING_Y, VESSEL_BLUEPRINT_IR, bridge_stair_y, bulwark_top_y,
+        companionway_stair_y, hull_half_beam, hull_waterline_sdf, is_deck_swe_obstacle,
+        is_in_porthole_pocket, is_inside_rain_shelter, is_inside_watertight_hull, main_deck_y,
+        weather_deck_y,
+    };
+
+    // 1. Hull half-beam matches North Atlantic Brigantine max beam (4.04 m half-beam at midship)
+    //    and tapers to 0 at the bow stem (-10.6 m).
+    assert!((hull_half_beam(0.0) - 4.04).abs() < 1e-5);
+    assert_eq!(hull_half_beam(-10.6), 0.0);
+    assert!(hull_half_beam(8.8) > 3.0 && hull_half_beam(8.8) < 4.04);
+
+    // 2. Porthole pockets open at |x| = 2.84 for both forward (-1.60) and aft (4.20) portholes
+    //    so exterior ocean presses right up against the glass.
+    for side in [-1.0_f32, 1.0] {
+        for pz in [-1.60_f32, 4.20] {
+            let px = side * 2.84;
+            assert!(is_in_porthole_pocket(px, -0.05, pz), "porthole pocket must open at ({px}, -0.05, {pz})");
+            assert!(
+                !is_inside_watertight_hull(px, -0.05, pz),
+                "watertight hull must carve porthole pocket at ({px}, -0.05, {pz})"
+            );
+        }
+    }
+
+    // 3. Interior Lower-Deck cabin (|x| < 2.60) is strictly watertight AND rain-sheltered!
+    for &(x, y, z) in &[
+        (0.0_f32, -0.50_f32, 0.0_f32),
+        (2.50, -0.05, -1.60),
+        (-2.50, -0.05, 4.20),
+        (0.0, -1.20, 6.0),
+    ] {
+        assert!(!is_in_porthole_pocket(x, y, z), "interior ({x}, {y}, {z}) must not be in porthole pocket");
+        assert!(is_inside_watertight_hull(x, y, z), "interior ({x}, {y}, {z}) must be watertight");
+        assert!(is_inside_rain_shelter(x, y, z), "interior ({x}, {y}, {z}) must be rain-sheltered");
+    }
+    // Wheelhouse Bridge interior is also watertight & rain-sheltered, while open deck is exposed to rain.
+    assert!(is_inside_watertight_hull(0.0, 2.8, 5.5));
+    assert!(is_inside_rain_shelter(0.0, 2.8, 5.5));
+    assert!(!is_inside_rain_shelter(1.6, 1.5, -2.0));
+    assert!(!is_inside_watertight_hull(6.0, 0.0, 0.0));
+
+    // 4. Weather deck sits strictly above cabin ceiling (0.58 m) and strictly below bulwark rail!
+    for step in 0..=40 {
+        let z = -10.2 + (step as f32) * (18.8 / 40.0);
+        let deck_center = weather_deck_y(0.0, z);
+        let deck_edge = weather_deck_y(hull_half_beam(z) - 0.2, z);
+        let rail = bulwark_top_y(z);
+        assert!(deck_center >= main_deck_y(z), "deck crown >= base deck at z={z}");
+        assert!(deck_center > LOWER_DECK_CEILING_Y, "weather deck above cabin ceiling at z={z}");
+        assert!(deck_edge > LOWER_DECK_CEILING_Y, "weather deck edge above cabin ceiling at z={z}");
+        assert!(deck_center < rail, "weather deck below bulwark top at z={z}");
+    }
+
+    // 5. Staircase endpoints match Floor 0 (-1.55), Floor 1 (0.72), Floor 2 (1.85).
+    assert!((companionway_stair_y(-1.00) - 0.72).abs() < 1e-5);
+    assert!((companionway_stair_y(2.00) - (-1.55)).abs() < 1e-5);
+    assert!(companionway_stair_y(0.50) < 0.72 && companionway_stair_y(0.50) > -1.55);
+    assert!((bridge_stair_y(1.40) - 0.72).abs() < 1e-5);
+    assert!((bridge_stair_y(3.45) - 1.85).abs() < 1e-5);
+
+    // 6. Companionway hatch coaming blocks deck SWE while open starboard walkway flows freely!
+    assert!(is_deck_swe_obstacle(-0.60, 0.50), "companionway coaming must block deck SWE");
+    assert!(is_deck_swe_obstacle(0.0, 3.40), "wheelhouse bulkhead must block deck SWE");
+    assert!(!is_deck_swe_obstacle(1.80, 0.0), "open starboard deck walkway must allow SWE flow");
+    assert!(!is_deck_swe_obstacle(-1.20, -5.0), "open foredeck must allow SWE flow");
+
+    // 7. Hull waterline SDF is negative inside hull, positive outside hull.
+    assert!(hull_waterline_sdf(0.0, 0.0) < -4.0);
+    assert!(hull_waterline_sdf(6.0, 0.0) > 1.5);
+
+    // 8. All 11 single-source-of-truth IR helpers emit clean MSL and WGSL.
+    assert_eq!(VESSEL_BLUEPRINT_IR.len(), 11);
+    let module = ShaderModule {
+        structs: &[],
+        helpers: VESSEL_BLUEPRINT_IR,
+        entries: &[],
+    };
+    let mut msl = StackWriter::<16384>::new();
+    emit_msl(&module, &mut msl).expect("vessel blueprint MSL fits");
+    let msl_src = msl.as_str();
+    for sym in [
+        "float hull_half_beam(float z)",
+        "float main_deck_y(float z)",
+        "float weather_deck_y(float x, float z)",
+        "float bulwark_top_y(float z)",
+        "float companionway_stair_y(float z)",
+        "float bridge_stair_y(float z)",
+        "bool is_in_porthole_pocket(float x, float y, float z)",
+        "bool is_inside_watertight_hull(float x, float y, float z)",
+        "bool is_inside_rain_shelter(float x, float y, float z)",
+        "bool is_deck_swe_obstacle(float x, float z)",
+        "float hull_waterline_sdf(float x, float z)",
+    ] {
+        assert!(msl_src.contains(sym), "vessel blueprint MSL missing `{sym}`");
+    }
+
+    let mut wgsl = StackWriter::<16384>::new();
+    emit_wgsl(&module, &mut wgsl).expect("vessel blueprint WGSL fits");
+    let wgsl_src = wgsl.as_str();
+    for sym in [
+        "fn hull_half_beam(z: f32) -> f32",
+        "fn weather_deck_y(x: f32, z: f32) -> f32",
+        "fn is_in_porthole_pocket(x: f32, y: f32, z: f32) -> bool",
+        "fn is_inside_watertight_hull(x: f32, y: f32, z: f32) -> bool",
+        "fn is_inside_rain_shelter(x: f32, y: f32, z: f32) -> bool",
+        "fn is_deck_swe_obstacle(x: f32, z: f32) -> bool",
+        "fn hull_waterline_sdf(x: f32, z: f32) -> f32",
+    ] {
+        assert!(wgsl_src.contains(sym), "vessel blueprint WGSL missing `{sym}`");
+    }
+}
