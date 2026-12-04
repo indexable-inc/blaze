@@ -26,15 +26,12 @@ pub struct FastKeyIn {
     pub table: [u8; 32],
 }
 
-/// The inputs of an Optimized record's key: a fast key's, and the pipeline, LLVM and the offer
-/// set.
+/// The inputs of an Optimized record's key: a fast key's, and the pipeline and the offer set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OptimizedKeyIn {
     pub fast: FastKeyIn,
     /// The named custom pipeline (D100 point 7 (a)).
     pub pipeline: &'static str,
-    /// LLVM's version (major, minor, patch).
-    pub llvm: (u32, u32, u32),
     /// The offer set's digest in its total order (D100 point 8).
     pub offer: [u8; 32],
     /// Whether the offer set came from an observed profile: such a record stays in the private

@@ -1,7 +1,7 @@
 //! The one seam every tier passes through (D97 point 1, rule 78): the Reference tier (today's
-//! cell emitter, the oracle), the Fast tier (the composer over the template table) and the
-//! Optimized tier (LLVM on one instance and its offer set). Every tier gives the same observable
-//! result; the tier equality harness runs each against LIR's evaluator.
+//! cell emitter, the oracle), the Fast tier (the composer over the template table), and the
+//! native Sota optimizing tier. Every tier gives the same observable result; the tier equality
+//! harness runs each against LIR's evaluator.
 //!
 //! What a tier needs beyond the function (the Fast tier's `&dyn Table`, the Optimized tier's
 //! offer set and profile) is in the implementer's own state, behind `&self`.

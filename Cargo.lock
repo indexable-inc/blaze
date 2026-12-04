@@ -1337,20 +1337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-llvm"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-code",
- "blaze-lir",
- "blaze-native",
- "blaze-own",
- "blaze-run",
- "blaze-std",
- "blaze-tier",
-]
-
-[[package]]
 name = "blaze-lower"
 version = "0.0.0"
 dependencies = [
