@@ -1,8 +1,9 @@
-# Builds a minimal, attested blaze artifact (standalone AOT binary or signed JIT `.blzrec` bundle),
-# enforces the minimal-bundle whitelist (explicitly rejecting `.rs` sources, `.env`/secrets, `.git`,
-# symlinks, path traversal, and any unrelated files), attaches a keyless GitHub OIDC SLSA v1 build
-# provenance attestation via `actions/attest-build-provenance@v2`, and publishes to GitHub Releases
-# and optionally `pkg.ix.dev` (R2 edge registry) via GitHub OIDC token exchange.
+# Builds a minimal, attested blaze artifact (standalone AOT binary or signed JIT `.blzrec` bundle,
+# plus an optional verified `BLZPGO01` `profile.blzpgo` profile), enforces the minimal-bundle
+# whitelist (explicitly rejecting `.rs` sources, `.env`/secrets, `.git`, symlinks, path traversal,
+# and any unrelated files), attaches a keyless GitHub OIDC SLSA v1 build provenance attestation via
+# `actions/attest-build-provenance@v2`, and publishes to GitHub Releases and optionally `pkg.ix.dev`
+# (R2 edge registry) via GitHub OIDC token exchange.
 #
 # Calling workflow permissions required:
 #   permissions:
@@ -53,6 +54,10 @@ inputs:
     description: Maximum allowed uncompressed bundle size in bytes (default 128 MiB)
     required: false
     default: "134217728"
+  pgo-profile:
+    description: Optional path to a BLZPGO01 .blzpgo profile file to verify and pack strictly as profile.blzpgo inside the minimal attested bundle
+    required: false
+    default: ""
 outputs:
   bundle-path:
     description: Absolute path to the packed minimal `.tar.gz` artifact bundle
@@ -84,6 +89,7 @@ runs:
         INPUT_PUBLISH_IX: ${{ inputs.publish-ix-registry }}
         INPUT_IX_URL: ${{ inputs.ix-registry-url }}
         INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+        INPUT_PGO_PROFILE: ${{ inputs.pgo-profile }}
       run: |
         set -euo pipefail
 
@@ -132,6 +138,36 @@ runs:
           exit 1
         fi
 
+        if [ -n "$INPUT_PGO_PROFILE" ]; then
+          python3 - "$INPUT_PGO_PROFILE" "$INPUT_MAX_BYTES" <<'PY'
+        import os
+        import stat
+        import sys
+
+        pgo_path = sys.argv[1]
+        max_bundle = int(sys.argv[2])
+        min_pgo_bytes = 64  # BLZPGO01 32-byte header + 32-byte BLAKE3 trailer
+        max_pgo_bytes = min(max_bundle, 256 * 1024 * 1024)
+
+        try:
+            st = os.lstat(pgo_path)
+        except OSError as exc:
+            sys.exit(f"::error::pgo-profile '{pgo_path}' could not be stat'd: {exc}")
+        if stat.S_ISLNK(st.st_mode):
+            sys.exit(f"::error::refusing symlink pgo-profile: '{pgo_path}'")
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(f"::error::refusing non-regular pgo-profile: '{pgo_path}'")
+        if st.st_size < min_pgo_bytes or st.st_size > max_pgo_bytes:
+            sys.exit(
+                f"::error::pgo-profile '{pgo_path}' size {st.st_size} bytes outside bounds [{min_pgo_bytes}, {max_pgo_bytes}]"
+            )
+        with open(pgo_path, "rb") as fh:
+            magic = fh.read(8)
+        if magic != b"BLZPGO01":
+            sys.exit(f"::error::pgo-profile '{pgo_path}' missing BLZPGO01 magic header (got {magic!r})")
+        PY
+        fi
+
         # Enforce GitHub Actions-only workflow_ref under `<repo>/.github/workflows/<file>.yml|yaml@refs/...`.
         wf_ref="${GITHUB_WORKFLOW_REF:-}"
         repo="${GITHUB_REPOSITORY:-}"
@@ -166,6 +202,8 @@ runs:
         INPUT_BIN: ${{ inputs.bin }}
         INPUT_TARGET: ${{ inputs.target }}
         INPUT_MODE: ${{ inputs.mode }}
+        INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+        INPUT_PGO_PROFILE: ${{ inputs.pgo-profile }}
       run: |
         set -euo pipefail
 
@@ -238,6 +276,15 @@ runs:
           fi
         fi
 
+        if [ -n "$INPUT_PGO_PROFILE" ]; then
+          if [ -L "$INPUT_PGO_PROFILE" ] || [ ! -f "$INPUT_PGO_PROFILE" ]; then
+            echo "::error::refusing symlink or non-regular pgo-profile: ${INPUT_PGO_PROFILE}"
+            exit 1
+          fi
+          cp "$INPUT_PGO_PROFILE" "${stage_dir}/profile.blzpgo"
+          chmod 0644 "${stage_dir}/profile.blzpgo"
+        fi
+
         echo "stage_dir=${stage_dir}" >> "$GITHUB_OUTPUT"
         echo "out_dir=${out_dir}" >> "$GITHUB_OUTPUT"
 
@@ -253,6 +300,7 @@ runs:
         INPUT_TARGET: ${{ inputs.target }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_MAX_BYTES: ${{ inputs.max-bundle-bytes }}
+        INPUT_PGO_PROFILE: ${{ inputs.pgo-profile }}
       run: |
         set -euo pipefail
 
@@ -388,7 +436,11 @@ runs:
         mode = os.environ["INPUT_MODE"]
         blaze_version = os.environ["BLAZE_VERSION"]
         max_bytes = int(os.environ["INPUT_MAX_BYTES"])
+        pgo_profile_input = os.environ.get("INPUT_PGO_PROFILE", "")
         artifact_kind = "StandaloneAot" if mode == "aot" else "SignedJitRecords"
+        pgo_profile_rel = "profile.blzpgo"
+        min_pgo_bytes = 64  # BLZPGO01 32-byte header + 32-byte BLAKE3 trailer
+        max_pgo_bytes = min(max_bytes, 256 * 1024 * 1024)
 
         rec_re = re.compile(r"^records/[0-9a-f]{16,64}\.blzrec$")
         secret_seg_re = re.compile(r"^(\.env(\..+)?|\.git|\.ssh|\.aws|\.gnupg|\.npmrc|\.netrc|id_.*|credentials.*|secrets.*)$", re.IGNORECASE)
@@ -407,6 +459,10 @@ runs:
                 sys.exit(f"::error::minimal-bundle guard refused source/secret file: {rel}")
             if allow_meta and rel in ("manifest.json", "SHA256SUMS"):
                 return
+            if rel == pgo_profile_rel:
+                if not pgo_profile_input:
+                    sys.exit(f"::error::minimal-bundle guard refused unexpected {pgo_profile_rel} without inputs.pgo-profile")
+                return
             if mode == "aot" and rel == f"bin/{bin_name}":
                 return
             if mode == "jit-records" and rec_re.match(rel):
@@ -415,6 +471,7 @@ runs:
 
         # Walk staged payload before writing manifest.json / SHA256SUMS.
         payload_entries = []
+        primary_payload_count = 0
         total_bytes = 0
         for root, dirs, files in os.walk(stage_dir, followlinks=False):
             dirs.sort()
@@ -434,6 +491,19 @@ runs:
                 assert_minimal_path(rel, allow_meta=False)
                 with open(fp, "rb") as fh:
                     raw = fh.read()
+                if rel == pgo_profile_rel:
+                    if st.st_mode & 0o111:
+                        sys.exit(f"::error::minimal-bundle guard refused executable {pgo_profile_rel}")
+                    if len(raw) < min_pgo_bytes or len(raw) > max_pgo_bytes:
+                        sys.exit(
+                            f"::error::minimal-bundle guard refused {pgo_profile_rel} size {len(raw)} outside [{min_pgo_bytes}, {max_pgo_bytes}]"
+                        )
+                    if raw[:8] != b"BLZPGO01":
+                        sys.exit(
+                            f"::error::minimal-bundle guard refused {pgo_profile_rel} without BLZPGO01 magic header"
+                        )
+                else:
+                    primary_payload_count += 1
                 total_bytes += len(raw)
                 if total_bytes > max_bytes:
                     sys.exit(f"::error::minimal-bundle guard refused oversized bundle ({total_bytes} > {max_bytes})")
@@ -445,7 +515,7 @@ runs:
                     "sha256": hashlib.sha256(raw).hexdigest(),
                 })
 
-        if not payload_entries:
+        if primary_payload_count == 0:
             sys.exit("::error::minimal-bundle guard refused empty artifact bundle")
         payload_entries.sort(key=lambda e: e["path"])
 
