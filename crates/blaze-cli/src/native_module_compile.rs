@@ -2139,8 +2139,8 @@ fn host_platform() -> Result<Platform, SelfCompileError> {
 
 fn host_isa() -> Result<Isa, SelfCompileError> {
     match host_platform()? {
-        Platform::MacosArm64 => Ok(Isa { lse: true, os: Os::MacOs }),
-        Platform::LinuxArm64 => Ok(Isa { lse: true, os: Os::Linux }),
+        Platform::MacosArm64 => Ok(Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }),
+        Platform::LinuxArm64 => Ok(Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux }),
     }
 }
 
@@ -6158,7 +6158,7 @@ mod tests {
         let producers = crate::producers::table(b"test-partition-isolation");
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
         let builder = Builder {
-            isa: Isa { lse: true, os: Os::MacOs },
+            isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
             tier: TierName::Reference,
             settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
             toolchain: blaze_toolchain::PINNED,
@@ -6303,7 +6303,7 @@ mod tests {
         let producers = crate::producers::table(b"test-cache-isolation");
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
         let builder = Builder {
-            isa: Isa { lse: true, os: Os::MacOs },
+            isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
             tier: TierName::Reference,
             settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
             toolchain: blaze_toolchain::PINNED,

@@ -44,7 +44,7 @@
 //! Some byte sequences are adapted from makepad/relax (MIT): the counting and entry-mark
 //! stubs of `libs/relax/backend/src/arm64.rs` and `.../x64.rs`.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::arch::OutOfReach;
 
 /// One entry of the counter table, 16 bytes, little-endian and deterministic; the table is in
@@ -161,6 +161,49 @@ pub const fn body_offset(kind: Kind) -> usize {
         Kind::Mark => 40,
         Kind::Hook | Kind::Span | Kind::Alloc => 16,
     }
+}
+
+/// The bytes of a count stub (x86-64), including its trailing body-word `.quad`.
+#[cfg(target_arch = "x86_64")]
+pub const COUNT_STUB: usize = 48;
+
+/// The byte offset of the body-word `.quad` in a stub of each kind: x86-64 makes count stubs
+/// only.
+#[cfg(target_arch = "x86_64")]
+pub const fn body_offset(kind: Kind) -> usize {
+    match kind {
+        Kind::Count => 40,
+        Kind::Mark | Kind::Hook | Kind::Span | Kind::Alloc => panic!("x86-64 makes count stubs only"),
+    }
+}
+
+/// A count stub at `at` (x86-64), counting down the 16-byte [`Counter`] at `counter`. `body`
+/// is the initial body, also stored at the body word ([`body_offset`]`(Kind::Count)`). Writes
+/// r11 and the flags only: r11 is no argument register, and the lazy stub a body word may
+/// name sets it itself.
+#[cfg(target_arch = "x86_64")]
+pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOfReach> {
+    if counter % 16 != 0 {
+        return Err(OutOfReach { what: "a count stub's counter is not 16-aligned", from: at, to: counter });
+    }
+    let mut bytes = [0xcc; COUNT_STUB];
+    //  0: mov r11, counter
+    bytes[0..2].copy_from_slice(&[0x49, 0xbb]);
+    bytes[2..10].copy_from_slice(&counter.to_le_bytes());
+    // 10: cmp dword ptr [r11], 0
+    bytes[10..14].copy_from_slice(&[0x41, 0x83, 0x3b, 0x00]);
+    // 14: je 25
+    bytes[14..16].copy_from_slice(&[0x74, 0x09]);
+    // 16: dec dword ptr [r11]
+    bytes[16..19].copy_from_slice(&[0x41, 0xff, 0x0b]);
+    // 19: jmp qword ptr [rip + 15]  ; the body word at 40
+    bytes[19..25].copy_from_slice(&[0xff, 0x25, 15, 0, 0, 0]);
+    // 25: mov dword ptr [r11 + 8], 1  ; queued
+    bytes[25..33].copy_from_slice(&[0x41, 0xc7, 0x43, QUEUED as u8, 1, 0, 0, 0]);
+    // 33: jmp qword ptr [rip + 1]  ; the body word at 40
+    bytes[33..39].copy_from_slice(&[0xff, 0x25, 1, 0, 0, 0]);
+    bytes[40..48].copy_from_slice(&body.to_le_bytes());
+    Ok(bytes)
 }
 
 #[cfg(target_arch = "aarch64")]

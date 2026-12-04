@@ -1721,10 +1721,7 @@ mod tests {
 
         let shared = heap().shared();
         let alloc = heap().alloc();
-        let machine = crate::own_process::portable_opt_machine(blaze_emit::Isa {
-            os: blaze_emit::Os::MacOs,
-            lse: true,
-        });
+        let machine = crate::own_process::portable_opt_machine(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true });
 
         let sym_caller = CodeSymbol(blaze_blake3::hash(b"tier1_opt_test::caller"));
         let sym_helper = CodeSymbol(blaze_blake3::hash(b"tier1_opt_test::helper"));

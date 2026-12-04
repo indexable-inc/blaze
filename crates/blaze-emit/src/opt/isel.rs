@@ -3774,7 +3774,7 @@ fn resolve_outside<'a>(
 }
 
 /// Resolves a C runtime routine (e.g. `"memcpy"`, `"_Unwind_Resume"`, `"__udivti3"`) into `out.targets`.
-fn resolve_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
+pub(super) fn resolve_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
     let sym = Symbol::of_name(name);
     for (idx, t) in out.targets.iter().enumerate() {
         if t.space == Space::Outside && t.symbol == sym {

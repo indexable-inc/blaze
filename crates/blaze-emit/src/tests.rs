@@ -20,7 +20,7 @@ use crate::{
 pub(crate) const HOST_OS: Os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
 
 /// What the tests emit for: this host (Armv8.1+ with FEAT_LSE).
-pub(crate) const ISA: Isa = Isa { lse: true, os: HOST_OS };
+pub(crate) const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: HOST_OS };
 
 /// The forms, each against the word `clang -c -arch arm64` assembles for it (the text in the
 /// comment), and the patched fields against the assembler's PC-relative words.

@@ -195,11 +195,12 @@ impl Builder {
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
+/// The target triple of the code `isa` describes.
 pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+    match (isa.arch, isa.os) {
+        (blaze_emit::Arch::X86_64, _) => "x86_64-unknown-linux-gnu",
+        (_, Os::MacOs) => "aarch64-apple-darwin",
+        (_, Os::Linux) => "aarch64-unknown-linux-gnu",
     }
 }
 
@@ -906,7 +907,7 @@ impl<'b> EntryView<'b> {
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
         let record = CodeView::read(c.take(len, "record")?).map_err(EntryError::Record)?;
-        if insts as usize > record.code().len() || insts % 4 != 0 {
+        if insts as usize > record.code().len() {
             return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
         }
         let (declared, count) = c.declared_block()?;

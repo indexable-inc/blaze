@@ -331,7 +331,7 @@ fn the_callee_loads_its_slots_by_the_os() {
     const LDUR_X9_FP_40: u32 = 0xf842_83a9;
     let func = callee();
     let words = |os: Os| -> Vec<u32> {
-        let code = emitted_for(func.view(), &[], Isa { lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
+        let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
         code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
     let (mac, linux) = (words(Os::MacOs), words(Os::Linux));
@@ -365,7 +365,7 @@ fn a_signed_stacked_byte_fills_its_linux_slot() {
     b.ret(&[]);
     let func = b.finish_checked().expect("builds");
     let words = |os: Os| -> Vec<u32> {
-        let code = emitted_for(func.view(), &[Via::Address], Isa { lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
+        let code = emitted_for(func.view(), &[Via::Address], Isa { arch: crate::Arch::Arm64, lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
         code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
     let (mac, linux) = (words(Os::MacOs), words(Os::Linux));

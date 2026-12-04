@@ -4049,6 +4049,9 @@ impl<'a> DeltaPlan<'a> {
                             return Err(PatchSkipReason::RelocLayoutChanged);
                         };
                         match site.kind {
+                            SiteKind::X64Load | SiteKind::X64Call | SiteKind::X64Jump | SiteKind::X64Relro => {
+                                return Err(PatchSkipReason::RelocLayoutChanged);
+                            }
                             SiteKind::Call if t.space != Space::Func => {
                                 return Err(PatchSkipReason::RelocLayoutChanged);
                             }
@@ -4273,6 +4276,9 @@ pub(crate) fn relocate_delta_slot_bytes(
                     }
                 };
                 match site.kind {
+                    SiteKind::X64Load | SiteKind::X64Call | SiteKind::X64Jump | SiteKind::X64Relro => {
+                        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    }
                     SiteKind::Call if t.space != Space::Func => {
                         return Err(DeltaSlotRelocError::BadInstructionOrSite);
                     }

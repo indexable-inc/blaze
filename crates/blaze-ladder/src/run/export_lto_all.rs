@@ -223,9 +223,9 @@ pub fn extract_direct_calls(
     for i in 0..view.sites() {
         let site = view.site(i);
         let is_direct_call = match site.kind {
-            SiteKind::Call => true,
+            SiteKind::Call | SiteKind::X64Call | SiteKind::X64Jump => true,
             SiteKind::Load => arch != Arch::Arm64 || is_arm64_br_x16(code, site.at.saturating_add(8)),
-            SiteKind::Relro => false,
+            SiteKind::X64Load | SiteKind::Relro | SiteKind::X64Relro => false,
         };
         if !is_direct_call {
             continue;
@@ -5457,7 +5457,7 @@ mod tests {
             }
             tbl
         };
-        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         base_opts.machine = arm64_machine();
         let prod = Some([0x77; 32]);
 
@@ -5695,7 +5695,7 @@ mod tests {
             gets: Cell::new(0),
             shared,
         };
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
         // Exercise full cross-crate ThinLTO inlining on straight-line bodies without persisted PGO.
         opts.tier_policy = AotTierPolicy::OptAll;
@@ -5959,7 +5959,7 @@ mod tests {
             store: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None })),
             shared,
         };
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
         let mut builder = TwoBuilder { build_ws: &build_ws_lir, build_cold: &build_cold_lir };
 
@@ -6224,7 +6224,7 @@ mod tests {
             }
         }
 
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
         let mut b_seq = ChainBuilder { add_counts, build_chain: &build_chain_func };
         let mut b_rev = ChainBuilder { add_counts, build_chain: &build_chain_func };
@@ -6315,7 +6315,7 @@ mod tests {
         }
         let prod = Some([0x33; 32]);
         let mut opts_pgo_gated =
-            ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+            ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts_pgo_gated.machine = arm64_machine();
         assert_eq!(opts_pgo_gated.tier_policy, AotTierPolicy::pgo_gated_default());
 
@@ -6627,7 +6627,7 @@ mod tests {
         // Case A: Partial PGO (`hot_caller` weight = 100; all others unprofiled).
         let pgo_table = PgoSiteTable::new_in(&[], &[BodyWeight { body: BodyId(sym_hot.0), weight: 100 }], 1, shared);
         let pgo_bytes = pgo_table.encode(shared);
-        let mut opts_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts_pgo.machine = arm64_machine();
         opts_pgo.pgo_bytes = Some(pgo_bytes.as_slice());
 
@@ -6677,7 +6677,7 @@ mod tests {
         );
 
         // Case B: Zero-PGO (`pgo_bytes: None`).
-        let mut opts_no_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts_no_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts_no_pgo.machine = arm64_machine();
         let mut builder_b = TierBuilder {
             sym_small,
@@ -6791,7 +6791,7 @@ mod tests {
             }
         }
 
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
         let cache = UnkeyedOnlyCache { row0_lir: encoded_r0.as_slice() };
 

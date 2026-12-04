@@ -91,7 +91,7 @@ fn isa(machine: Machine) -> Isa {
         blaze_tier::Os::Linux => Os::Linux,
         blaze_tier::Os::Device => panic!("Reference tier ISA test does not support Os::Device"),
     };
-    Isa { lse: machine.features & Machine::LSE != 0, os }
+    Isa { arch: crate::Arch::Arm64, lse: machine.features & Machine::LSE != 0, os }
 }
 
 /// `e` sealed and encoded: the bytes two records are compared by.

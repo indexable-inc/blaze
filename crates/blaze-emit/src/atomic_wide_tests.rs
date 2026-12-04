@@ -19,7 +19,7 @@ use crate::{
 };
 
 fn isa(lse: bool) -> Isa {
-    Isa { lse, os: crate::tests::HOST_OS }
+    Isa { arch: crate::Arch::Arm64, lse, os: crate::tests::HOST_OS }
 }
 
 /// 16-byte aligned, as `AtomicU128` is (an exclusive pair access faults otherwise).

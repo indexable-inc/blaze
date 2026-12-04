@@ -4442,10 +4442,7 @@ mod tests {
     fn test_builder_for_cache() -> Builder {
         let producer = blaze_ids::producer::Producers::for_tests(b"test_cache v2")
             .get::<blaze_ids::producer::CodeBuilder>();
-        let isa = blaze_emit::Isa {
-            os: blaze_emit::Os::MacOs,
-            lse: true,
-        };
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true };
         let Ok(builder) = crate::run_parent::builder_for(
             "2024",
             blaze_ladder::run::OverflowChecks::On,

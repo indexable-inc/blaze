@@ -4761,7 +4761,7 @@ mod kept_body_tests {
                 via.push(blaze_emit::Via::Slot);
             }
             let mut code = blaze_emit::Code::new_in(out_alloc);
-            let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs };
+            let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
             blaze_emit::emit(built.func.verified(), &via, isa, &mut code).map_err(|e| {
                 let mut s = AString::new_in(out_alloc);
                 let _ = write!(s, "emit `{}`: {e:?}", program.function(i).path);

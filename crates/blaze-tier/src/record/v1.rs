@@ -58,6 +58,14 @@ pub fn from_v1<'a>(record: CodeRecord<'a>, alloc: Alloc<'a>) -> Result<Emitted<'
         let (page, off, target, addend) = match site.kind {
             SiteKind::Load | SiteKind::Call => (RelocKind::GotPage21, RelocKind::GotPageOff12, site.target, 0i64),
             SiteKind::Relro => (RelocKind::Page21, RelocKind::PageOff12 { scale: 0 }, OWN_RELRO, i64::from(site.addend)),
+            SiteKind::X64Load | SiteKind::X64Call | SiteKind::X64Jump => {
+                e.relocs.push(Reloc { at: site.at + site.kind.len() - 4, in_relro: false, kind: RelocKind::GotPc32, target: site.target, addend: -4 });
+                continue;
+            }
+            SiteKind::X64Relro => {
+                e.relocs.push(Reloc { at: site.at + site.kind.len() - 4, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: i64::from(site.addend) - 4 });
+                continue;
+            }
         };
         e.relocs.push(Reloc { at: site.at, in_relro: false, kind: page, target, addend });
         e.relocs.push(Reloc { at: site.at + 4, in_relro: false, kind: off, target, addend });

@@ -135,10 +135,21 @@ pub enum SiteKind {
     /// `adrp xN, r@PAGE` at `at`, `add xN, xN, r@PAGEOFF` at `at + 4`: the address of byte
     /// `addend` of this record's relro part. Its target is [`NO_TARGET`].
     Relro = 2,
+    /// x86-64 `mov r64, [rip + disp32]` (REX.W `8B` ModRM `00 r 101`): the target's import
+    /// word's value in the register. The `disp32` is the site's last 4 bytes.
+    X64Load = 3,
+    /// x86-64 `call [rip + disp32]` (`FF 15`): a call of a function through its slot word.
+    X64Call = 4,
+    /// x86-64 `jmp [rip + disp32]` (`FF 25`): a tail call of a function through its slot word.
+    X64Jump = 5,
+    /// x86-64 `lea r64, [rip + disp32]` (REX.W `8D` ModRM `00 r 101`): the address of byte
+    /// `addend` of this record's relro part. Its target is [`NO_TARGET`].
+    X64Relro = 6,
 }
 
 impl SiteKind {
-    const ALL: [SiteKind; 3] = [SiteKind::Load, SiteKind::Call, SiteKind::Relro];
+    const ALL: [SiteKind; 7] =
+        [SiteKind::Load, SiteKind::Call, SiteKind::Relro, SiteKind::X64Load, SiteKind::X64Call, SiteKind::X64Jump, SiteKind::X64Relro];
 
     fn from_byte(byte: u8) -> Option<SiteKind> {
         SiteKind::ALL.get(usize::from(byte)).copied()
@@ -149,7 +160,27 @@ impl SiteKind {
         match self {
             SiteKind::Load | SiteKind::Relro => 8,
             SiteKind::Call => 12,
+            SiteKind::X64Load | SiteKind::X64Relro => 7,
+            SiteKind::X64Call | SiteKind::X64Jump => 6,
         }
+    }
+
+    /// The alignment of the site's first byte: an arm64 instruction's, or none on x86-64.
+    pub fn align(self) -> u32 {
+        match self {
+            SiteKind::Load | SiteKind::Call | SiteKind::Relro => 4,
+            SiteKind::X64Load | SiteKind::X64Call | SiteKind::X64Jump | SiteKind::X64Relro => 1,
+        }
+    }
+
+    /// The site addresses this record's own relro part, naming no target.
+    pub fn is_relro(self) -> bool {
+        matches!(self, SiteKind::Relro | SiteKind::X64Relro)
+    }
+
+    /// The site loads a function's slot word to call or jump through it.
+    pub fn is_call(self) -> bool {
+        matches!(self, SiteKind::Call | SiteKind::X64Call | SiteKind::X64Jump)
     }
 }
 
@@ -600,25 +631,24 @@ impl<'a> CodeRecord<'a> {
         let code_len = code.len() as u32;
         let relro_len = relro.len() as u32;
         for site in sites.iter_mut() {
-            match site.kind {
-                SiteKind::Relro => {
-                    if site.target != NO_TARGET {
-                        return Err(RecordError::NoSuchTarget { at: site.at, target: site.target });
-                    }
-                    if u64::from(site.addend) >= u64::from(relro_len) {
-                        return Err(RecordError::RelroOutside { at: site.at, addend: site.addend, relro: relro_len });
-                    }
+            if site.kind.is_relro() {
+                if site.target != NO_TARGET {
+                    return Err(RecordError::NoSuchTarget { at: site.at, target: site.target });
                 }
-                SiteKind::Load | SiteKind::Call => match renumber.get(site.target as usize) {
+                if u64::from(site.addend) >= u64::from(relro_len) {
+                    return Err(RecordError::RelroOutside { at: site.at, addend: site.addend, relro: relro_len });
+                }
+            } else {
+                match renumber.get(site.target as usize) {
                     Some(&new) => site.target = new,
                     None => return Err(RecordError::NoSuchTarget { at: site.at, target: site.target }),
-                },
+                }
             }
         }
         sites.sort_unstable_by_key(|s| s.at);
         let mut end = 0u64;
         for site in sites.iter() {
-            if site.at % 4 != 0 {
+            if site.at % site.kind.align() != 0 {
                 return Err(RecordError::SiteMisaligned { at: site.at });
             }
             if u64::from(site.at) < end {

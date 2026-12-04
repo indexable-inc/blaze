@@ -1399,7 +1399,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let isa = crate::Isa { os: crate::Os::MacOs, lse: true };
+        let isa = crate::Isa { arch: crate::Arch::Arm64, os: crate::Os::MacOs, lse: true };
         let (rec, _insts, _called) = crate::emit_opt_record_measured(
             verify(func.view()).unwrap(),
             &TlsStaticNames,
@@ -1465,7 +1465,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let isa = crate::Isa { os: crate::Os::MacOs, lse: true };
+        let isa = crate::Isa { arch: crate::Arch::Arm64, os: crate::Os::MacOs, lse: true };
         let (rec, _insts, _called) = crate::emit_opt_record_measured(
             verify(func.view()).unwrap(),
             &UnwNames,
@@ -3227,7 +3227,7 @@ block4 normal:
         let want_text: &[u8] = b"1 2 ab 4 2.5 6 7 ab\0";
 
         // The baseline emitter's code (pass/variadic.rs `place_varargs`).
-        let code = crate::tests::emitted_for(view, &[crate::Via::Address], crate::Isa { lse: true, os: crate::Os::MacOs })
+        let code = crate::tests::emitted_for(view, &[crate::Via::Address], crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::MacOs })
             .expect("the baseline emits the variadic call");
         let base_exec = crate::tests::run::place_all(
             &code,

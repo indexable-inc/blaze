@@ -160,7 +160,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
         }
     }
     let heap = blaze_own::testing::heap();
-    let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
+    let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let (record, _called) = emit_record(
         built.func.verified(),
         &OneTarget,

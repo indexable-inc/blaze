@@ -215,7 +215,7 @@ mod scratch_tests;
 pub mod opt;
 pub mod table_gen;
 mod tier;
-pub use blaze_tier::Machine;
+pub use blaze_tier::{Arch, Machine};
 pub use opt::{
     CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered, RecordFault,
     RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer, OptModuleOpts, OptModuleOut,
@@ -355,6 +355,7 @@ pub const MOVE_INLINE_MOST: u64 = 64;
 /// What the target core has, as far as the code this tier makes depends on it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Isa {
+    pub arch: Arch,
     /// FEAT_LSE (Armv8.1): the atomic memory operations and `cas`.
     pub lse: bool,
     pub os: Os,

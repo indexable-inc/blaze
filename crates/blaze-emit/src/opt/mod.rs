@@ -464,6 +464,8 @@ pub enum Selector {
     Misel,
     /// The ISLE-style fused AArch64 emitter (`isel`).
     Isel,
+    /// The System V x86-64 emitter (opt/x86_64.rs).
+    X64,
 }
 
 impl Selector {
@@ -471,6 +473,7 @@ impl Selector {
         match self {
             Selector::Misel => "misel",
             Selector::Isel => "isel",
+            Selector::X64 => "x86_64",
         }
     }
 }
@@ -1275,6 +1278,29 @@ fn emitted_to_code_record<'a>(
         {
             rec.sites.push(Site { at: r.at, kind: SiteKind::Relro, target: NO_TARGET, addend: addend_u32 });
             i += 2;
+        } else if !r.in_relro && matches!(r.kind, RelocKind::GotPc32 | RelocKind::Pc32) && r_at >= 3 && r_at + 4 <= rec.code.len() {
+            // x86-64: the relocated field is a `disp32` closing its instruction.
+            let b = &rec.code[r_at - 3..r_at];
+            let rip_modrm = b[0] & 0xFB == 0x48 && b[2] & 0xC7 == 0x05;
+            let (kind, start) = match (r.kind, b[1], b[2]) {
+                (RelocKind::GotPc32, 0xFF, 0x15) => (SiteKind::X64Call, r.at - 2),
+                (RelocKind::GotPc32, 0xFF, 0x25) => (SiteKind::X64Jump, r.at - 2),
+                (RelocKind::GotPc32, 0x8B, _) if rip_modrm => (SiteKind::X64Load, r.at - 3),
+                (RelocKind::Pc32, 0x8D, _) if rip_modrm && r.target == OWN_RELRO => (SiteKind::X64Relro, r.at - 3),
+                _ => return Err(unpaired),
+            };
+            if r.addend != -4 && kind != SiteKind::X64Relro {
+                return Err(unpaired);
+            }
+            let site = if kind == SiteKind::X64Relro {
+                let addend = u32::try_from(r.addend + 4).map_err(|_| unpaired)?;
+                Site { at: start, kind, target: NO_TARGET, addend }
+            } else {
+                let target = *target_remap.get(usize::try_from(r.target).map_err(|_| unpaired)?).ok_or(unpaired)?;
+                Site { at: start, kind, target, addend: 0 }
+            };
+            rec.sites.push(site);
+            i += 1;
         } else {
             return Err(unpaired);
         }
@@ -1655,6 +1681,8 @@ pub enum SelectorChoice {
     /// not need `misel`, and `isel`'s subset check (`isel::check_subset`) accepted it: `isel`
     /// selects it.
     Isel { misel_refused: TierError },
+    /// The machine is x86-64: its one selector.
+    X64,
 }
 
 impl SelectorChoice {
@@ -1662,6 +1690,7 @@ impl SelectorChoice {
         match self {
             SelectorChoice::Misel => Selector::Misel,
             SelectorChoice::Isel { .. } => Selector::Isel,
+            SelectorChoice::X64 => Selector::X64,
         }
     }
 }
@@ -1884,6 +1913,8 @@ fn try_emit_opt_a64_core<'a>(
             alloc,
         )
         .map_err(|error| selector_refused(Selector::Isel, None, error))?,
+        // `a64_covers` chooses between the AArch64 selectors only.
+        SelectorChoice::X64 => return Err(selector_refused(Selector::X64, None, TierError::Machine { tier: TierName::Optimizer, machine })),
     };
     let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
         .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;
@@ -1948,13 +1979,17 @@ pub(crate) fn emit_opt_record_planted<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
-    let isa = Isa {
-        lse: (machine.features & Machine::LSE) != 0,
-        os: match machine.os {
-            blaze_tier::Os::MacOs => crate::Os::MacOs,
-            blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
-        },
-    };
+    if machine.arch == Arch::X86_64 {
+        let emitted = <Optimizer as blaze_tier::Tier>::emit(&Optimizer::standalone(), func, names, machine, alloc)
+            .map_err(|error| selector_refused(Selector::X64, Some(func.view()), error))?;
+        let (record, insts) = emitted_to_code_record(emitted, traps, alloc)
+            .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector: Selector::X64, why }))?;
+        return Ok(OptRecordMade { record, insts, called: Called::NONE, clobbers: CallClobbers::C_ABI_X64, tier: RecordTier::Opt(SelectorChoice::X64) });
+    }
+    let isa = Isa { arch: crate::Arch::Arm64, lse: (machine.features & Machine::LSE) != 0, os: match machine.os {
+        blaze_tier::Os::MacOs => crate::Os::MacOs,
+        blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
+    } };
     let has_fast_abi_req = opts.internal_fast
         || !collect_misel_fast_calls(func.view(), opts.internal_fast_callees, alloc).is_empty();
 
@@ -2075,12 +2110,14 @@ pub fn emit_opt_record_measured_routed<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
-    let features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+    let features = match isa.arch {
+        Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 }) | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 }),
+        _ => 0,
+    };
     let os = match isa.os {
         crate::Os::MacOs => blaze_tier::Os::MacOs,
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
-    let machine = Machine { arch: Arch::Arm64, os, features };
+    let machine = Machine { arch: isa.arch, os, features };
     emit_opt_record_routed(func, names, routines, OptRecordAbiOpts::for_machine_fast(machine), traps, alloc)
 }

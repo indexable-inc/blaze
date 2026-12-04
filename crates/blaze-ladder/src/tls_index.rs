@@ -25,7 +25,7 @@
 //! places every body before the entry runs, so no thread-local is numbered after the image is
 //! written. The lazily placing run (D2's control thread) reserves `tls::index::CAP` rows instead.
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use core::cell::Cell;
 use std::alloc::Global;
 
@@ -197,7 +197,7 @@ fn template_of(key: ItemKey, record: &DataRecord<Global>) -> Result<DataRecord<G
 /// Linux's root: this launcher's own thread-local, at the same offset from `tpidr_el0` on every
 /// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
 /// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[thread_local]
 static ROOT: Cell<*mut u8> = Cell::new(core::ptr::null_mut());
 
@@ -227,8 +227,24 @@ fn root_word(_key: u64) -> Result<u64, PlaceError> {
     Ok(offset | index::ROOT_OWN)
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux only.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
+/// The descriptor's `root` word: x86-64 Linux `&ROOT - fs:[0]` (negative: the static TLS block
+/// is below the thread pointer), with `ROOT_OWN` set; the access sequence reads the offset
+/// sign-extended from bit 62, so it must be what bits 0..=62 say.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn root_word(_key: u64) -> Result<u64, PlaceError> {
+    let tp: u64;
+    // SAFETY: `fs:[0]` holds the thread control block's own address on x86-64 Linux (the
+    // psABI's TLS layout): a read with no effect.
+    unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
+    let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp);
+    if (((offset << 1) as i64) >> 1) as u64 != offset {
+        return Err(PlaceError::TlsRoot { offset });
+    }
+    Ok(offset | index::ROOT_OWN)
+}
+
+/// Any other system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
 fn root_word(_key: u64) -> Result<u64, PlaceError> {
     Err(PlaceError::NotThisMachine)
 }

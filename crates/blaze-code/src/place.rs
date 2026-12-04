@@ -153,6 +153,19 @@ pub fn place_positions(
         let site = record.site(s);
         let off = u64::from(site.at);
         let pc = at.code + off;
+        if site.kind.align() == 1 {
+            let to = if site.kind.is_relro() {
+                at.relro + u64::from(site.addend)
+            } else {
+                let word = words.word(record.target(site.target as usize), site.kind.is_call())?;
+                if word % 8 != 0 {
+                    return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
+                }
+                word
+            };
+            x64_site(code, off, site.kind, pc, to, symbol)?;
+            continue;
+        }
         let first = expect(code, off, ADRP, symbol, "adrp")?;
         if site.kind == SiteKind::Relro {
             let second = expect(code, off + 4, ADD64, symbol, "add")?;
@@ -190,6 +203,28 @@ pub fn place_positions(
         let start = word.at as usize;
         relro[start..start + 8].copy_from_slice(&filled.to_le_bytes());
     }
+    Ok(())
+}
+
+/// Completes an x86-64 site at code offset `off` (run address `pc`): checks its opcode bytes,
+/// then writes `to - (disp + 4)` into its last four bytes, refused when past ±2 GiB.
+fn x64_site(code: &mut [u8], off: u64, kind: SiteKind, pc: u64, to: u64, symbol: Symbol) -> Result<(), ImageError> {
+    let at = off as usize;
+    let b = &code[at..at + kind.len() as usize];
+    let (ok, want) = match kind {
+        SiteKind::X64Load => (b[0] & 0xFB == 0x48 && b[1] == 0x8B && b[2] & 0xC7 == 0x05, "mov r64, [rip + disp32]"),
+        SiteKind::X64Relro => (b[0] & 0xFB == 0x48 && b[1] == 0x8D && b[2] & 0xC7 == 0x05, "lea r64, [rip + disp32]"),
+        SiteKind::X64Call => (b[0] == 0xFF && b[1] == 0x15, "call [rip + disp32]"),
+        SiteKind::X64Jump => (b[0] == 0xFF && b[1] == 0x25, "jmp [rip + disp32]"),
+        SiteKind::Load | SiteKind::Call | SiteKind::Relro => (false, "an x86-64 site"),
+    };
+    if !ok {
+        return Err(ImageError::NotInstruction { symbol, at: off, want });
+    }
+    let disp_at = at + kind.len() as usize - 4;
+    let next = pc + u64::from(kind.len());
+    let disp = i32::try_from(to.wrapping_sub(next) as i64).map_err(|_| ImageError::OutOfReach { symbol, at: off, what: "rip-relative disp32 (±2 GiB)" })?;
+    code[disp_at..disp_at + 4].copy_from_slice(&disp.to_le_bytes());
     Ok(())
 }
 

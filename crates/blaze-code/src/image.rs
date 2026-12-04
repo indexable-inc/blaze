@@ -214,7 +214,7 @@ pub fn lay_out_positions<'a>(
         }
         for s in 0..m.record.sites() {
             let site = m.record.site(s);
-            if site.kind == SiteKind::Relro {
+            if site.kind.is_relro() {
                 continue;
             }
             let t = m.record.target(site.target as usize);

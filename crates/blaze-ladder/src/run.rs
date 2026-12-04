@@ -1409,13 +1409,11 @@ impl Built {
 /// The machine the code is emitted for. Every Apple M-series core implements FEAT_LSE
 /// (Armv8.1); the code runs in this process, so its system is this one's.
 fn isa() -> Isa {
-    Isa {
-        lse: true,
-        os: match cfg!(target_os = "macos") {
-            true => Os::MacOs,
-            false => Os::Linux,
-        },
-    }
+    let arch = if cfg!(target_arch = "x86_64") { blaze_emit::Arch::X86_64 } else { blaze_emit::Arch::Arm64 };
+    Isa { arch, lse: arch == blaze_emit::Arch::Arm64, os: match cfg!(target_os = "macos") {
+        true => Os::MacOs,
+        false => Os::Linux,
+    } }
 }
 
 /// The thread-locals' descriptor static: not an item of the program, so a key of its own,

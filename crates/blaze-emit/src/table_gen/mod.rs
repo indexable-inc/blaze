@@ -630,10 +630,15 @@ const fn site_byte(kind: SiteKind) -> u8 {
         SiteKind::Load => 0,
         SiteKind::Call => 1,
         SiteKind::Relro => 2,
+        SiteKind::X64Load => 3,
+        SiteKind::X64Call => 4,
+        SiteKind::X64Jump => 5,
+        SiteKind::X64Relro => 6,
     }
 }
 
-const SITE_KINDS: [SiteKind; 3] = [SiteKind::Load, SiteKind::Call, SiteKind::Relro];
+const SITE_KINDS: [SiteKind; 7] =
+    [SiteKind::Load, SiteKind::Call, SiteKind::Relro, SiteKind::X64Load, SiteKind::X64Call, SiteKind::X64Jump, SiteKind::X64Relro];
 
 /// Every immediate class by its byte (table.rs's discriminants).
 const IMM_CLASSES: [ImmClass; 16] = [

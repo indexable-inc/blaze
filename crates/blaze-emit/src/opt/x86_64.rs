@@ -334,6 +334,19 @@ fn mem_bytes_of(ty: Ty) -> Option<(u8, bool)> {
 }
 
 #[inline]
+/// The bulk operation at `inst` is a call of its C routine: every `memcpy`, `memset`, `memcmp`,
+/// and a `memmove` whose length is not a constant within [`OPT_X64_MEMMOVE_INLINE_MOST`].
+fn x64_bulk_calls(view: &View<'_>, inst: usize) -> bool {
+    match view.op(inst) {
+        Op::Memcpy | Op::Memset | Op::Memcmp => true,
+        Op::Memmove => {
+            let len_v = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 2));
+            !extract_const_u64(view, len_v).is_some_and(|n| n <= OPT_X64_MEMMOVE_INLINE_MOST)
+        }
+        _ => false,
+    }
+}
+
 fn extract_const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     let op = view.op(inst);
     let ty = ty_at(view.tys, inst);
@@ -447,6 +460,10 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         let ok = matches!(
             op,
             Op::Param
+                | Op::TlsAddr
+                | Op::Memcpy
+                | Op::Memset
+                | Op::Memcmp
                 | Op::Iconst
                 | Op::IconstWide
                 | Op::Fconst
@@ -646,14 +663,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 extract lane/type" });
             }
         }
-        if op == Op::Memmove {
-            let at = to_idx(at_u32(view.data, inst));
-            let len_v = to_idx(at_u32(view.extra, at + 2));
-            if flags.contains(Flags::VOLATILE)
-                || !extract_const_u64(view, len_v).is_some_and(|n| n <= OPT_X64_MEMMOVE_INLINE_MOST)
-            {
-                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-inline x86-64 memmove" });
-            }
+        if matches!(op, Op::Memmove | Op::Memcpy | Op::Memset | Op::Memcmp) && flags.contains(Flags::VOLATILE) {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "volatile x86-64 bulk memory operation" });
         }
         if matches!(op, Op::AtomicRmw) {
             let at = to_idx(at_u32(view.data, inst));
@@ -1549,7 +1560,8 @@ pub(crate) fn emit_opt_x64<'a>(
             let bw = 1u32 << (at_u32(block_depth, b).min(4) * 3);
             for inst in view.block(Block(u32_of(b))) {
                 let op = view.op(inst);
-                if matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst) {
+                // `tls_addr` calls the thread-local getter: it clobbers what a call does.
+                if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst)) || op == Op::TlsAddr || x64_bulk_calls(&view, inst) {
                     call_pos.push(inst);
                 }
                 if let Some(slot) = use_weight.get_mut(inst) {
@@ -2028,6 +2040,8 @@ fn emit_x64_body<'a>(
                         | Op::Load
                         | Op::Store
                         | Op::Memmove
+                        | Op::Memcpy
+                        | Op::Memset
                         | Op::AtomicLoad
                         | Op::AtomicStore
                         | Op::AtomicRmw
@@ -3137,7 +3151,7 @@ fn emit_x64_alu_mem_inst<'a>(
                         }
                     }
                 }
-                Op::Memmove => {
+                Op::Memmove if !x64_bulk_calls(&view, inst) => {
                     // Overlap-safe inline `memmove` for constant `len <= 32 B`: load ALL source bytes
                     // first (into `XMM14`/`XMM15` or `R11`), then store ALL bytes to `dst` second!
                     let at = to_idx(at_u32(view.data, inst));
@@ -3305,6 +3319,77 @@ fn emit_x64_alu_mem_inst<'a>(
                         && Flags(at_u8(view.flags, inst)).ordering() == Some(Ordering::SeqCst)
                     {
                         x64::mfence(&mut code);
+                    }
+                }
+                Op::Memcpy | Op::Memset | Op::Memcmp | Op::Memmove if x64_bulk_calls(&view, inst) => {
+                    // The C routine: `memcpy`/`memmove(dst, src, len)`, `memset(dst, byte, len)`,
+                    // `memcmp(a, b, len) -> int`. A call position (`x64_bulk_calls`).
+                    let at = to_idx(at_u32(view.data, inst));
+                    let mut gpr_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::new_in(alloc);
+                    let mut const_writes: Vec<(X64Loc, u64), Alloc<'a>> = Vec::new_in(alloc);
+                    for (k, reg) in [RDI, RSI, RDX].into_iter().enumerate() {
+                        let v = to_idx(at_u32(view.extra, at + k));
+                        let src = at_loc(loc_of, v);
+                        if src == X64Loc::None {
+                            const_writes.push((X64Loc::Gpr(reg), at_opt(const_u64, v).unwrap_or(0)));
+                        } else {
+                            gpr_moves.push((X64Loc::Gpr(reg), src));
+                        }
+                    }
+                    emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
+                    for &(dst, val) in const_writes.iter() {
+                        if let X64Loc::Gpr(r) = dst {
+                            x64::mov_imm64(&mut code, r, val);
+                        }
+                    }
+                    let name = match op {
+                        Op::Memcpy => "memcpy",
+                        Op::Memmove => "memmove",
+                        Op::Memset => "memset",
+                        _ => "memcmp",
+                    };
+                    let target = super::isel::resolve_c_routine(name, out);
+                    let disp_at = u32_of(x64::call_rip_got(&mut code));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                    if op == Op::Memcmp {
+                        let (rd, sp) = dst_gpr(inst)?;
+                        x64::mov_rr(&mut code, false, rd, RAX);
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
+                    }
+                }
+                Op::TlsAddr => {
+                    // The thread-local getter (blaze-build `tls::index::getter`) called with the
+                    // descriptor, the index and the root's address (`fs:[0]`, the thread pointer,
+                    // plus the descriptor's root: its offset, negative below the thread pointer,
+                    // sign-extended from bit 62 over the flag bit 63); it returns this thread's
+                    // copy. A call position: nothing caller-saved is live across it.
+                    let rec = view.reference(RefId(at_u32(view.data, inst)));
+                    if RefKind::from_word(rec.kind) != Some(RefKind::Tls) {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 tls_addr of other than a thread-local" });
+                    }
+                    let (rd, sp) = dst_gpr(inst)?;
+                    let desc_t = resolve_x64_outside(names, Outside::TlsDesc, Space::Static, false, out, inst)?;
+                    let idx_t = resolve_x64_outside(names, Outside::Tls(rec.place), Space::Tls, false, out, inst)?;
+                    let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, false, out, inst)?;
+                    let disp_at = u32_of(x64::mov_rip_got(&mut code, RDI));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 });
+                    x64::load_disp(&mut code, 8, RDX, RDI, blaze_code::tls::DESC_ROOT);
+                    x64::shift_ri(&mut code, true, 4, RDX, 1);
+                    x64::shift_ri(&mut code, true, 7, RDX, 1);
+                    // mov rax, qword ptr fs:[0]
+                    code.extend_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+                    x64::alu_rr(&mut code, true, 0x01, RDX, RAX);
+                    let disp_at = u32_of(x64::mov_rip_got(&mut code, RSI));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 });
+                    let disp_at = u32_of(x64::call_rip_got(&mut code));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target: getter_t, addend: -4 });
+                    if rd != RAX {
+                        x64::mov_rr(&mut code, true, rd, RAX);
+                    }
+                    if let Some(s) = sp {
+                        x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }
                 }
                 Op::DataAddr => {

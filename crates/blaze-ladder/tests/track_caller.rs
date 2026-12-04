@@ -184,7 +184,7 @@ fn walk_lazy_twice(text: &str) {
     let lang_crates: [usize; 1] = [0];
     let producer: ProducerId<CodeBuilder> = Producers::for_tests(b"track caller reify").get::<CodeBuilder>();
     let builder = Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
         tier: TierName::Reference,
         settings: Settings::baseline(blaze_build::OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),

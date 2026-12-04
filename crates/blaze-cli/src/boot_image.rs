@@ -2874,7 +2874,7 @@ mod tests {
             personality: None,
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
-        let isa = Isa { lse: true, os: blaze_emit::Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
         let start_list_bytes = b"sample-start-list-bytes";
         let closed_digest = [0x33u8; 32];
         let a = [0xaau8; 32];

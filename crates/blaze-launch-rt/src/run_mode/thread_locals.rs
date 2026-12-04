@@ -191,7 +191,7 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
 /// Linux's root: this launcher's own thread-local, at one offset from `tpidr_el0` on every
 /// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
 /// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[thread_local]
 static ROOT: core::cell::Cell<*mut u8> = core::cell::Cell::new(core::ptr::null_mut());
 
@@ -221,8 +221,25 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
     Ok(offset | blaze_code::tls::ROOT_OWN)
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux only.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
+/// The descriptor's `root` word on x86-64 Linux: `&ROOT - fs:[0]` (the thread pointer; the
+/// static TLS block is below it, so the offset is negative), with `ROOT_OWN` set. The access
+/// sequence reads the offset back sign-extended from bit 62 (`shl 1; sar 1`), so the offset
+/// must be what bits 0..=62 say.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn root_word(_key: u64) -> Result<u64, RunModeError> {
+    let tp: u64;
+    // SAFETY: `fs:[0]` holds the thread control block's own address on x86-64 Linux (the TCB's
+    // first word, as the psABI's TLS layout requires): a read with no effect.
+    unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
+    let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp);
+    if (((offset << 1) as i64) >> 1) as u64 != offset {
+        return Err(RunModeError::TlsRoot { offset });
+    }
+    Ok(offset | blaze_code::tls::ROOT_OWN)
+}
+
+/// Any other system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
     Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS and Linux" })
 }

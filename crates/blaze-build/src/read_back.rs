@@ -249,7 +249,7 @@ pub fn read_back<A: Allocator + Clone>(
     let func = b.finish_verified().map_err(ReadBackError::Build)?;
     let mut code = Code::new_in(alloc.clone());
     // Every Apple M-series core implements FEAT_LSE; the function has no atomics anyway.
-    emit(func.verified(), &[], Isa { lse: true, os: Os::MacOs }, &mut code).map_err(ReadBackError::Emit)?;
+    emit(func.verified(), &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code).map_err(ReadBackError::Emit)?;
     if !code.fixups.is_empty() || !code.relocs.is_empty() {
         return Err(ReadBackError::Record { why: "a read-back function with words to place (it calls nothing)" });
     }

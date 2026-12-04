@@ -67,7 +67,7 @@ fn back(lent: Lent<Sim, StoreAlloc>) -> Sim {
 /// What the lazy parent builds for (run_parent.rs `builder_for`), with a fixed toolchain id.
 fn builder() -> Builder {
     Builder {
-        isa: Isa { os: Os::MacOs, lse: true },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true },
         tier: TierName::Reference,
         settings: Settings { overflow_checks: OverflowChecks::On, debug_assertions: false, panic: PanicStrategy::Unwind },
         toolchain: ToolchainId([7; 32]),
