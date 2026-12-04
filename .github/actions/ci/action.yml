@@ -9,11 +9,15 @@
 #   2. Auto-detects C/native build scripts (`need-clang: auto`, <30 ms) so pure-Rust repos skip the
 #      1.8 GB clang-23 shelf completely (0 ms).
 #   3. Restores prebuilt AOT blaze + incremental ~/.blaze/* store + PGO + immutable warmed-stdlib
-#      seed (~2s on cold store miss, 0 ms warm-toolchain skip on warm cache hit).
-#   4. Runs `blaze check` and `blaze test` scoped strictly to affected crates (with Blaze's persistent
-#      TestCache skipping unchanged tests in 0.0s).
-#   5. Saves updated ~/.blaze/* store + PGO with `if: always()` so red runs never lose warm caches,
-#      and writes a crisp wall-clock timing breakdown to $GITHUB_STEP_SUMMARY.
+#      seed (~2s on cold store miss, 0 ms warm-toolchain skip on warm cache hit), overlapping
+#      `install.sh` + streaming `ensure-clang.sh` concurrently on cache miss, or skips store
+#      tarball save/restore completely when `remote-cache-url` is set.
+#   4. Runs `blaze test` in a single pass when both `check` and `test` are enabled without custom
+#      `extra-check-args` (zero double workspace startup; `blaze test` checks all selected targets
+#      and fails non-zero on any compile error), or runs `blaze check` separately when `test=false`
+#      or custom `extra-check-args` are passed (Blaze's persistent TestCache skips unchanged tests in 0.0s).
+#   5. Saves updated ~/.blaze/* store + PGO with `if: always()` (unless `remote-cache-url` is set)
+#      so red runs never lose warm caches, and writes a crisp wall-clock timing breakdown to $GITHUB_STEP_SUMMARY.
 name: Blaze Rust CI
 description: Single-digit-second incremental Rust check and test CI powered by Blaze (zero cargo, zero rustc, zero Python)
 inputs:
@@ -50,6 +54,9 @@ inputs:
   threshold-pct:
     description: Promote scoped PR runs to full workspace when more than this percentage of members are affected
     default: "50"
+  remote-cache-url:
+    description: Optional streaming remote CAS URL (e.g. https://pkg.ix.dev); forwards BLAZE_REMOTE_CACHE / --remote-cache and skips actions/cache store tarball save/restore
+    default: ""
 outputs:
   mode:
     description: Execution mode (skipped, scoped, or full)
@@ -67,10 +74,10 @@ outputs:
     description: Measured Blaze setup and cache restore wall-clock seconds
     value: ${{ steps.summary.outputs.setup-seconds }}
   check-seconds:
-    description: Measured `blaze check` wall-clock seconds
+    description: Measured standalone `blaze check` wall-clock seconds (empty in check + test single-pass mode)
     value: ${{ steps.check.outputs.seconds }}
   test-seconds:
-    description: Measured `blaze test` wall-clock seconds
+    description: Measured `blaze test` wall-clock seconds (includes check in single-pass mode)
     value: ${{ steps.test.outputs.seconds }}
 runs:
   using: composite
@@ -176,7 +183,8 @@ runs:
         printf '%s\n' "$out"
         printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
 
-    # Step 4: Restore/install/save prebuilt AOT blaze binary + stdlib toolchain packs.
+    # Step 4: Restore prebuilt AOT blaze binary + stdlib toolchain packs and (when needed) clang-23 shelf
+    # before installing so a dual cache miss overlaps `install.sh` + streaming `ensure-clang.sh` concurrently.
     - name: restore pinned blaze binary and toolchain shelf
       id: tools-cache
       if: steps.scope.outputs.mode != 'none'
@@ -188,7 +196,16 @@ runs:
           !~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.tools-key }}
 
-    - name: install pinned v2 blaze
+    - name: restore pinned clang-23 shelf
+      id: clang-cache
+      if: steps.scope.outputs.mode != 'none' && steps.resolve.outputs.need-clang == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.blaze/toolchain/clang
+        key: ${{ steps.resolve.outputs.clang-key }}
+
+    # Step 5: Install blaze (and stream clang-23 shelf concurrently on miss: Max instead of Sum).
+    - name: install pinned v2 blaze (and clang-23 shelf concurrently on miss)
       id: install
       if: steps.scope.outputs.mode != 'none'
       shell: bash
@@ -196,9 +213,40 @@ runs:
         BLAZE_RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
         BLAZE_PINNED_TOOLCHAIN: ${{ steps.resolve.outputs.pinned-full }}
         REQUIRE_LAUNCHER: "true"
-        SAVE_STORE: ${{ inputs.save-store }}
+        SAVE_STORE: ${{ inputs.remote-cache-url == '' && inputs.save-store || 'false' }}
         STORE_MAX_GB: ${{ inputs.store-max-gb }}
-      run: '"$GITHUB_ACTION_PATH/../blaze/install.sh"'
+        NEED_CLANG: ${{ steps.resolve.outputs.need-clang }}
+        CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+      run: |
+        set -euo pipefail
+        if [ -n "$REMOTE_CACHE_URL" ]; then
+          remote_url="${REMOTE_CACHE_URL%/}"
+          case "$remote_url" in
+            https://*) ;;
+            *) echo "::error::invalid remote-cache-url='$REMOTE_CACHE_URL' (must start with https://)" >&2; exit 1 ;;
+          esac
+          if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "BLAZE_REMOTE_CACHE=$remote_url" >> "$GITHUB_ENV"
+          fi
+        fi
+
+        if [ "$NEED_CLANG" = "true" ] && [ "$CLANG_CACHE_HIT" != "true" ]; then
+          "$GITHUB_ACTION_PATH/../blaze/install.sh" &
+          pid_install=$!
+          "$GITHUB_ACTION_PATH/../blaze/ensure-clang.sh" &
+          pid_clang=$!
+          rc_install=0
+          rc_clang=0
+          wait "$pid_install" || rc_install=$?
+          wait "$pid_clang" || rc_clang=$?
+          if [ "$rc_install" -ne 0 ] || [ "$rc_clang" -ne 0 ]; then
+            echo "::error::concurrent blaze bootstrap failed (install.sh exit=$rc_install, ensure-clang.sh exit=$rc_clang)" >&2
+            exit 1
+          fi
+        else
+          "$GITHUB_ACTION_PATH/../blaze/install.sh"
+        fi
 
     - name: save pinned blaze binary and toolchain shelf
       if: steps.scope.outputs.mode != 'none' && steps.tools-cache.outputs.cache-hit != 'true'
@@ -210,20 +258,6 @@ runs:
           !~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.tools-key }}
 
-    # Step 5: Restore/fetch/save pinned clang-23 shelf ONLY when need-clang resolves to true (0 ms on pure-Rust repos!).
-    - name: restore pinned clang-23 shelf
-      id: clang-cache
-      if: steps.scope.outputs.mode != 'none' && steps.resolve.outputs.need-clang == 'true'
-      uses: actions/cache/restore@v6
-      with:
-        path: ~/.blaze/toolchain/clang
-        key: ${{ steps.resolve.outputs.clang-key }}
-
-    - name: ensure pinned clang-23 shelf
-      if: steps.scope.outputs.mode != 'none' && steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/../blaze/ensure-clang.sh"'
-
     - name: save pinned clang-23 shelf
       if: steps.scope.outputs.mode != 'none' && steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
@@ -232,9 +266,10 @@ runs:
         key: ${{ steps.resolve.outputs.clang-key }}
 
     # Step 6: Restore incremental ~/.blaze/* store + PGO (and immutable warmed-stdlib seed on cold store miss).
+    # Skipped completely when `remote-cache-url` is configured (zero-tarball streaming CAS).
     - name: restore incremental blaze store
       id: store-cache
-      if: steps.scope.outputs.mode != 'none'
+      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == ''
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -256,7 +291,7 @@ runs:
 
     - name: restore immutable warmed stdlib seed
       id: warm-stdlib-cache
-      if: steps.scope.outputs.mode != 'none' && steps.store-cache.outputs.cache-matched-key == ''
+      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == '' && steps.store-cache.outputs.cache-matched-key == ''
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -285,7 +320,7 @@ runs:
         echo "setup-end-ms=$ms" >> "$GITHUB_OUTPUT"
 
     - name: save immutable warmed stdlib seed
-      if: steps.scope.outputs.mode != 'none' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
+      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == '' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
       uses: actions/cache/save@v6
       with:
         path: |
@@ -296,16 +331,20 @@ runs:
           ~/.blaze/native-sysroot-v1
         key: ${{ steps.resolve.outputs.warm-key }}
 
-    # Step 7: Incremental `blaze check` (scoped strictly to affected crates or full workspace).
+    # Step 7: Incremental `blaze check` — runs standalone ONLY when `test=false` or custom
+    # `extra-check-args` are passed. When `check=true && test=true && extra-check-args == ''`,
+    # Step 8 (`blaze test`) checks all selected targets and fails non-zero on any compile error
+    # in a single pass with zero double workspace startup overhead.
     - name: blaze check
       id: check
-      if: steps.scope.outputs.mode != 'none' && inputs.check == 'true'
+      if: steps.scope.outputs.mode != 'none' && inputs.check == 'true' && (inputs.test != 'true' || inputs.extra-check-args != '')
       shell: bash
       env:
         SCOPE_MODE: ${{ steps.scope.outputs.mode }}
         SCOPE_ARGS: ${{ steps.scope.outputs.args }}
         MANIFEST_PATH: ${{ inputs.manifest-path }}
         EXTRA_ARGS: ${{ inputs.extra-check-args }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
       run: |
         set -euo pipefail
         now_ms() {
@@ -339,6 +378,13 @@ runs:
           cmd+=(.)
         fi
         cmd+=(--stats)
+        if [ -n "$REMOTE_CACHE_URL" ]; then
+          remote_url="${REMOTE_CACHE_URL%/}"
+          export BLAZE_REMOTE_CACHE="$remote_url"
+          if blaze check --help 2>/dev/null | grep -q -- '--remote-cache'; then
+            cmd+=(--remote-cache "$remote_url")
+          fi
+        fi
         if [ -n "$EXTRA_ARGS" ]; then
           read -r -a extra <<< "$EXTRA_ARGS"
           cmd+=("${extra[@]}")
@@ -353,7 +399,8 @@ runs:
         echo "blaze check finished in ${secs}s (exit $status)"
         exit "$status"
 
-    # Step 8: Incremental `blaze test` (slot-based JIT + persistent TestCache skips unchanged tests in 0.0s).
+    # Step 8: Incremental `blaze test` (single-pass check + test when check=true and no extra-check-args;
+    # slot-based JIT + persistent TestCache skips unchanged tests in 0.0s).
     - name: blaze test
       id: test
       if: steps.scope.outputs.mode != 'none' && inputs.test == 'true'
@@ -363,6 +410,9 @@ runs:
         SCOPE_ARGS: ${{ steps.scope.outputs.args }}
         MANIFEST_PATH: ${{ inputs.manifest-path }}
         EXTRA_ARGS: ${{ inputs.extra-test-args }}
+        RUN_CHECK: ${{ inputs.check }}
+        EXTRA_CHECK_ARGS: ${{ inputs.extra-check-args }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
       run: |
         set -euo pipefail
         now_ms() {
@@ -396,6 +446,13 @@ runs:
           cmd+=(.)
         fi
         cmd+=(--stats)
+        if [ -n "$REMOTE_CACHE_URL" ]; then
+          remote_url="${REMOTE_CACHE_URL%/}"
+          export BLAZE_REMOTE_CACHE="$remote_url"
+          if blaze test --help 2>/dev/null | grep -q -- '--remote-cache'; then
+            cmd+=(--remote-cache "$remote_url")
+          fi
+        fi
         if [ -n "$EXTRA_ARGS" ]; then
           read -r -a extra <<< "$EXTRA_ARGS"
           cmd+=("${extra[@]}")
@@ -407,12 +464,17 @@ runs:
         t1=$(now_ms)
         secs=$(awk -v d="$((t1 - t0))" 'BEGIN { printf "%.2f", d / 1000.0 }')
         echo "seconds=$secs" >> "$GITHUB_OUTPUT"
-        echo "blaze test finished in ${secs}s (exit $status)"
+        if [ "$RUN_CHECK" = "true" ] && [ -z "$EXTRA_CHECK_ARGS" ]; then
+          echo "blaze test (check + test single pass) finished in ${secs}s (exit $status)"
+        else
+          echo "blaze test finished in ${secs}s (exit $status)"
+        fi
         exit "$status"
 
-    # Step 9: Always save updated ~/.blaze/* store + PGO caches so red runs never lose warm caches.
+    # Step 9: Always save updated ~/.blaze/* store + PGO caches so red runs never lose warm caches
+    # (skipped when `remote-cache-url` is configured).
     - name: save incremental blaze store
-      if: always() && steps.scope.outputs.mode != 'none' && inputs.save-store == 'true' && steps.store-cache.outputs.cache-hit != 'true' && steps.resolve.outputs.store-key != ''
+      if: always() && steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == '' && inputs.save-store == 'true' && steps.store-cache.outputs.cache-hit != 'true' && steps.resolve.outputs.store-key != ''
       uses: actions/cache/save@v6
       with:
         path: |
@@ -449,6 +511,8 @@ runs:
         TEST_SECS: ${{ steps.test.outputs.seconds }}
         RUN_CHECK: ${{ inputs.check }}
         RUN_TEST: ${{ inputs.test }}
+        EXTRA_CHECK_ARGS: ${{ inputs.extra-check-args }}
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
       run: |
         set -euo pipefail
         now_ms=$(date +%s%3N 2>/dev/null || true)
@@ -468,6 +532,11 @@ runs:
         fi
 
         echo "setup-seconds=$setup_secs" >> "$GITHUB_OUTPUT"
+
+        single_pass=false
+        if [ "$DISPLAY_MODE" != "skipped" ] && [ "$RUN_CHECK" = "true" ] && [ "$RUN_TEST" = "true" ] && [ -z "$EXTRA_CHECK_ARGS" ]; then
+          single_pass=true
+        fi
 
         check_label="\`${check_secs}s\`"
         if [ "$DISPLAY_MODE" = "skipped" ] || [ "$RUN_CHECK" != "true" ]; then
@@ -499,9 +568,16 @@ runs:
               echo "| **Blaze** | \`${BLAZE_VERSION}\` |"
             fi
             echo "| **Clang shelf** | ${clang_label} |"
+            if [ -n "$REMOTE_CACHE_URL" ]; then
+              echo "| **Remote cache** | \`${REMOTE_CACHE_URL%/}\` (streaming CAS; actions/cache store skipped) |"
+            fi
             echo "| **Setup** | \`${setup_secs}s\` |"
-            echo "| **Check** | ${check_label} |"
-            echo "| **Test** | ${test_label} |"
+            if [ "$single_pass" = "true" ]; then
+              echo "| **Check + Test** | \`${test_secs}s\` — check + test (single pass) |"
+            else
+              echo "| **Check** | ${check_label} |"
+              echo "| **Test** | ${test_label} |"
+            fi
             echo "| **Total** | \`${total_secs}s\` |"
             if [ "$DISPLAY_MODE" = "scoped" ] && [ -n "$PACKAGES" ]; then
               echo ""

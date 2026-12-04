@@ -96,7 +96,18 @@ runs:
           !~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.tools-key }}
 
-    - name: install pinned v2 blaze
+    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (skipped completely on pure-Rust repos!).
+    # Restored before install so a dual tools+clang cache miss overlaps both downloads concurrently.
+    - name: restore pinned clang-23 shelf (pins/clang.json)
+      id: clang-cache
+      if: steps.resolve.outputs.need-clang == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.blaze/toolchain/clang
+        key: ${{ steps.resolve.outputs.clang-key }}
+
+    # Overlap `install.sh` and streaming `ensure-clang.sh` concurrently whenever clang missed (Max instead of Sum).
+    - name: install pinned v2 blaze (and clang-23 shelf concurrently on miss)
       id: install
       shell: bash
       env:
@@ -105,7 +116,26 @@ runs:
         REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
         SAVE_STORE: ${{ inputs.save-store }}
         STORE_MAX_GB: ${{ inputs.store-max-gb }}
-      run: '"$GITHUB_ACTION_PATH/install.sh"'
+        NEED_CLANG: ${{ steps.resolve.outputs.need-clang }}
+        CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        if [ "$NEED_CLANG" = "true" ] && [ "$CLANG_CACHE_HIT" != "true" ]; then
+          "$GITHUB_ACTION_PATH/install.sh" &
+          pid_install=$!
+          "$GITHUB_ACTION_PATH/ensure-clang.sh" &
+          pid_clang=$!
+          rc_install=0
+          rc_clang=0
+          wait "$pid_install" || rc_install=$?
+          wait "$pid_clang" || rc_clang=$?
+          if [ "$rc_install" -ne 0 ] || [ "$rc_clang" -ne 0 ]; then
+            echo "::error::concurrent blaze bootstrap failed (install.sh exit=$rc_install, ensure-clang.sh exit=$rc_clang)" >&2
+            exit 1
+          fi
+        else
+          "$GITHUB_ACTION_PATH/install.sh"
+        fi
 
     # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
     - name: save pinned blaze binary and toolchain shelf
@@ -117,20 +147,6 @@ runs:
           ~/.blaze/toolchain
           !~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.tools-key }}
-
-    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (skipped completely on pure-Rust repos!).
-    - name: restore pinned clang-23 shelf (pins/clang.json)
-      id: clang-cache
-      if: steps.resolve.outputs.need-clang == 'true'
-      uses: actions/cache/restore@v6
-      with:
-        path: ~/.blaze/toolchain/clang
-        key: ${{ steps.resolve.outputs.clang-key }}
-
-    - name: ensure pinned clang-23 shelf (pins/clang.json)
-      if: steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/ensure-clang.sh"'
 
     - name: save pinned clang-23 shelf (pins/clang.json)
       if: steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
