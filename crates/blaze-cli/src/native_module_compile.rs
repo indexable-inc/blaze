@@ -4207,6 +4207,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
         } else {
             None
         };
+    // In the frame, as `records` is: the records borrow it for `'a`.
+    let native_export: Option<&'a crate::engine_native::ExportNative<'a>> = native_export.map(|n| &*frame.alloc(n));
 
     let bytes = emit_native_from_records(
         cx,
@@ -4227,7 +4229,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         shim_idx,
         module_name,
         pm_crate_key,
-        native_export.as_ref(),
+        native_export,
         worker_budget,
         dep_probes.wave,
         live_slot,
