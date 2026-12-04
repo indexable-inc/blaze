@@ -406,7 +406,6 @@ crates/blaze-std/src/block/wal.rs	WAL_MAGIC	none
 crates/blaze-std/src/cli/cache.rs	CACHE_MAGIC	none
 crates/blaze-std/src/telemetry/rpc.rs	RPC_VERSION	not persisted: live telemetry RPC wire protocol version
 crates/blaze-std/src/telemetry/rpc.rs	SNAPSHOT_VERSION	not persisted: live telemetry snapshot wire protocol version
-crates/blaze-build-script/src/safety.rs	REFUSAL_MAGIC	none
 crates/blaze-build/src/schema_hash.rs	SCHEMA_DOMAIN	none
 crates/blaze-bzip2/src/decode.rs	BLOCK_MAGIC	not persisted: standard bzip2 stream block header magic
 crates/blaze-bzip2/src/decode.rs	END_MAGIC	not persisted: standard bzip2 stream end-of-stream magic
@@ -472,3 +471,39 @@ crates/blaze-screen/src/live_slot.rs	LIVE_SLOT_MAGIC	none
 crates/blaze-screen/src/live_slot.rs	LIVE_SLOT_VERSION	none
 crates/blaze-search/src/signals.rs	BSG1_MAGIC	none
 crates/blaze-search/src/signals.rs	BSG1_VERSION	none
+crates/blaze-cad-out/src/threemf.rs	ZIP_VERSION_20	not persisted: 3MF PKZIP archive header version constant
+crates/blaze-cad-print/src/lib.rs	MAGIC_SIGNED_BIAS	not persisted: IEEE-754 float-to-int rounding constant
+crates/blaze-cad-print/src/lib.rs	MAGIC_TWO_52	not persisted: IEEE-754 float-to-int rounding constant
+crates/blaze-cap/src/manifest.rs	BLZCAP_MAGIC	none
+crates/blaze-cap/src/manifest.rs	BLZCAP_VERSION	none
+crates/blaze-cap/src/os_profile.rs	LANDLOCK_ABI_VERSION	not persisted: Linux Landlock kernel ABI version constant
+crates/blaze-cert/src/pcc.rs	PCC_FORMAT_VERSION	none
+crates/blaze-cert/src/pcc.rs	WIRE_MAGIC	none
+crates/blaze-export/src/pe.rs	DOS_MAGIC	not persisted: PE/COFF MZ DOS header standard magic
+crates/blaze-export/src/pe.rs	PE32_PLUS_MAGIC	not persisted: PE32+ optional header standard magic
+crates/blaze-lir/src/portable_pgo.rs	PORTABLE_PGO_MAGIC	none
+crates/blaze-lir/src/portable_pgo.rs	PORTABLE_PGO_VERSION	none
+crates/blaze-native/src/coff.rs	AR_MAGIC	not persisted: standard COFF/ar archive file magic
+crates/blaze-native/src/coff.rs	IMPORT_OBJECT_VERSION	not persisted: standard PE/COFF import object header version
+crates/blaze-silicon/src/rt.rs	MTL_ATTRIBUTE_FORMAT_FLOAT3	not persisted: Apple Metal vertex attribute format enum constant
+crates/blaze-spawn/src/sentry.rs	GUEST_UNAME_VERSION	not persisted: deterministic guest uname release constant
+crates/blaze-spawn/src/sentry.rs	RPC_PROTOCOL_VERSION	not persisted: hypervisor guest-host RPC wire protocol version
+crates/blaze-spawn/src/sentry.rs	RPC_WIRE_MAGIC	not persisted: hypervisor guest-host RPC wire magic
+crates/blaze-std/src/fs/opts.rs	ALL_MAGICS	not persisted: OS statfs filesystem magic table
+crates/blaze-std/src/fs/opts.rs	MAGIC_APFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_APFS_LE	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_APFS_LOWER	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_APFS_LOWER_LE	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_BTRFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_EXT4	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_NTFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_NTFS3	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_NTFS_BE	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_REFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_REFS_LE	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_REFS_LOWER	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_REFS_UPPER	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_TMPFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_XFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-std/src/fs/opts.rs	MAGIC_ZFS	not persisted: OS statfs filesystem magic constant
+crates/blaze-verify/src/proof_db.rs	PROOF_DB_MAGIC	none

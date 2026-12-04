@@ -1900,8 +1900,8 @@ mod tests {
     fn stage_linux_clang_cfg_supports_whitespace_in_work_and_cleans_up_on_drop() {
         let alloc = blaze_own::testing::heap().alloc();
         let base = std::env::temp_dir().join(format!("blaze home with spaces {}", std::process::id()));
-        let work = base.join(".blaze/native-work/check");
-        let shelf = base.join(".blaze/toolchain/clang/deadbeef");
+        let work = base.join(blaze_paths::home::NATIVE_WORK).join("check");
+        let shelf = base.join(blaze_paths::home::TOOLCHAIN).join("clang/deadbeef");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&work).expect("work with spaces");
         std::fs::create_dir_all(shelf.join("bin")).expect("shelf bin");

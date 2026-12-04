@@ -2,60 +2,57 @@
 # blaze
 
 blaze owns every layer of a Rust stack: language, comptime reflection, pinned std, bstd, MIR/LIR,
-ABI, slot-based JIT/PGO, builder, linter, runtime & unikernel VMs. One code path on 128-core servers
-& Apple Silicon Macs meets two goals: shortest edit-to-result time and hardware-floor execution.
+ABI, slot-based JIT/PGO, builder, linter, runtime & unikernel VMs. One code path on 128-core Linux
+servers, Apple Silicon Macs, Windows & bare metal meets two goals: shortest edit-to-result time &
+hardware-floor execution.
 
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P cache
   (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache/allocate/invalidate per crate.
-  Target 128-core servers & Apple Silicon Macs with cross-worktree sharing.
-- **Everything is LLM-first (~95%; never CLI-only):** Bash is limited — expose typed callable APIs
-  in **`blaze-repl`** (`blaze repl`) & **`blaze-shell`/`blaze-sh`** for rich stateful workflows +
-  maximal high-bandwidth structured APIs (strict ADTs, multi-hypothesis/relational/batch queries,
-  `blaze-tab`/Parquet, `mcp`/`rpc`; 0 SDKs), even if **alien to human tools**. **Dual front ends
-  over 1 typed core:** **non-terminal** (structured REPL/`blaze-tab`/CBOR/RPC, 0 PTY/ANSI for
-  LLMs/IDEs/apps) + **terminal/`blaze-shell`** (`cd`/`ls`/pipes/TUIs on same typed APIs) — great for
-  humans, never nerf LLM power. Use `blaze query`/`inspect`/`codemod`/`prof`.
+  Target 128-core servers, Apple Silicon Macs, Windows & bare metal with cross-worktree sharing.
+- **LLM-first (~95%; never CLI-only):** Expose typed APIs in **`blaze-repl`** & **`blaze-shell`** +
+  maximal high-bandwidth structured APIs (strict ADTs, relational/batch queries,
+  `blaze-tab`/Parquet, `mcp`/`rpc`; 0 SDKs), even when alien to human tools. **Dual front ends over
+  1 typed core:** non-terminal (REPL/`blaze-tab`/CBOR/RPC) + terminal (`cd`/`ls`/pipes/TUIs); never
+  nerf LLM power. Use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
-  graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
-  parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels,
-  Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
-  ALL crates `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
-  `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
+  graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager,
+  no link), `--aot-experimental` (Mach-O/ELF/PE); opt-in `std`; no migration.
+- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); macOS (arm64), Linux (arm64/x86_64),
+  Windows (x86_64/arm64), bare-metal/unikernels; `check`/`build`/`run`/`test`. End state: ALL crates
+  `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` (0 `Unmanaged*`/`Frame*`/`A*`/`<A>`
+  dupes). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
 - **Autonomy (2040 SOTA; zero backcompat):** Design EVERY arch, primitive & UX for **2040** (no 2026
-  patches). **Zero backcompat:** lang, `bstd`, APIs, CLI, formats & wire break anytime — LLMs
-  rewrite callers trivially; delete old shims/aliases in 1 port. **Dogfood & grow `bstd` as mega
-  stdlib:** graduate reusable primitives into `bstd`. Never pause: note tradeoffs, parallel
-  subagents do ALL SOTA fixes, verify & admin-merge (stop only on irreversible/security/billing).
-  Suboptimal/WET/drifted code: 5-Whys -> highest rung (**lang/`#[comptime]`/`bstd` -> proof type ->
-  lint -> skill/rule**) & sweep class. Show `Effort`/`Impact` bars.
-- **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
-  HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
-  `var(--*)`, no CDN / `path` / `height`).
-- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message` (no read/edit/search/shell).
-  **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in
-  `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md),
-  [README](docs/README.md), `.agents/skills/` (`authoring-prompts`, `releasing`).
+  patches); break APIs/formats/CLI anytime & delete old shims in 1 port; graduate PoCs to `bstd`.
+  Never pause: note tradeoffs, parallel subagents do ALL SOTA fixes, verify & admin-merge (stop only
+  on irreversible/security/billing). Bad/WET code: 5-Whys -> highest rung (**lang/`inline
+  for`/`bstd` -> proof type -> lint -> rule**) & sweep class. Show `Effort`/`Impact` bars.
+- **Responses:** Lead with the answer; concise prose + true-to-scale HTML bars via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS + `var(--*)`, no
+  CDN/`path`/`height`).
+- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message`. **Subagents:** read
+  `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; record
+  lasting owner philosophy in [docs/philosophy.md](docs/philosophy.md); ask if sandbox-blocked.
+  Docs: [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`.
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds;
-  `blaze` compiles all else (never `rustc`/`cargo`). Tier 0: `#[comptime]`. Safe Rust (0 `unsafe`)
-  runs natively (`native_module_compile.rs`, `blaze-comptime-sys`) with `RunCapabilities` + OS box;
-  `unsafe`/C/FFI refused unless opt-in + kernel sandbox. 🚀
+  `blaze` builds all else (0 `rustc`/`cargo`). Tier 0: `#[blaze::reflect]` + `inline for` +
+  `#[blaze::soa]`. Tier 1: pure-Rust macros/`build.rs` in Lean-4 AArch64 SFI (`blaze-sfi-verify`, 0
+  `SVC`, `TenantMemorySlice`). Tier 2: `Command::new` `build.rs` in hypervisor (`hvbox`/KVM/WHPX ->
+  `DeterministicSentry`). 🚀
 - **Verification (3-tier):** 99% Blaze types (`Soa`, `region`, `using`, Views, `&out`, `Pod`,
   `GhostCell`, `Neon`, `Gpu`); 1% `requires`/`ensures` + `blaze-verify` (`Op::Assume`); 0.01% Lean 4
-  ONLY for 0-TCB checkers (`BinaryVerifier`) & Lean->Rust tables (no pass mirrors; `blaze-sim`).
-- **Direct-style actors (`bstd::actors`):** 3 orthogonal primitives — (1) straight-line `.do` in
-  parameterless `fn main() using ...` (free typestate; exclusive relocatable `TenantMemorySlice` &
-  `BlockVolume` flat slabs), (2) `actors.spawn` + `tcp.rebind` (share-nothing; zero TOML/OS
-  threads/`Arc<Mutex>`/shared global `BTreeMap` hot caches), (3) `Inbox<M>` + passive non-cancelling
-  `wait_any` (NEVER destructive `select!`) & `#[blaze::hot_loop]` safepoints; reserve
-  `par_map`/`GpuDispatch` for rare un-splittable hotspots.
+  ONLY for 0-TCB checkers (`BinaryVerifier`/`blaze-sfi-verify`) & tables (`blaze-sim`).
+- **SFI & direct-style actors (`bstd::actors`):** Plain Rust `std` on base-relative AArch64 SFI
+  (`x26` base + shadow stack + `x23` `pal::ix`) is sandboxed, deterministic & live-migratable at
+  native speed. `bstd` `.do` actors add 0-disconnect V1->V2 hot-reload & `using` caps: `.do`
+  (`TenantMemorySlice`/`BlockVolume`), `actors.spawn`+`tcp.rebind` (0 `Arc<Mutex>`),
+  `Inbox<M>`+passive `wait_any` (NO `select!`)+`#[blaze::hot_loop]`.
 
 ## Core Rules
 
-The 31 rules below apply to every task. All 85 rules, in full, are in the skill each heading names
+The 32 rules below apply to every task. All 86 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
-versioning. Rule numbers are stable ids: they run to 98, and each of the 13 merged numbers points at
+versioning. Rule numbers are stable ids: they run to 99, and each of the 13 merged numbers points at
 the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -74,6 +71,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 - **14. sans-io-cores**: Functional-first #![blaze::sans_io] cores (Soa/transforms, using {}); mut only at stateful seams.
 - **75. nothing-ambient**: Pass in and name the allocator, clock, environment, randomness, hash seed and IO; no hidden default.
 - **98. direct-style-actors**: 3 primitives: .do + actors.spawn + Inbox/passive wait_any (NO select!) + hot_loop; zero Arc<Mutex>.
+- **99. hardware-floor-bstd**: Zero-LCD bstd: 0-cost optimal OS/bare-metal ops, typed native escape hatches, explicit LLM types.
 
 ### Testing and proof (skill `testing`)
 - **23. test-the-cause**: Test causal & cache claims directly (assert fast-path hits > 0, never just output equality).
@@ -97,7 +95,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
-- **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
+- **34. work-on-the-mac**: Agent builds/tests/smokes/benches run on Mac; Linux/Windows-only work runs in CI; no VM, no AWS.
 - **48. agents-are-a-cost**: Root: ONLY subagents; workers run crate tests only; ONE merge-train builds/smokes/merges the batch.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
@@ -129,9 +127,10 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   deleting code (atomics, locks, a sync, the generation flip, compaction) without a DST that
   crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`);
   reasoning is a lead, not a substitute.
-- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox
-  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths): there
-  is no opt-out, and a native library or tool comes in only as a pinned native input.
+- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside Tier-1
+  Lean-4 SFI (`blaze-sfi-verify`, zero `SVC`) or Tier-2 deterministic hypervisor (`hvbox`/KVM/WHPX
+  `DeterministicSentry`), or a wider sandbox (writes outside `OUT_DIR`, network, new
+  syscalls/paths): native tools/libs enter only as pinned native inputs.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement,
   digest and size limits are checked; a shared namespace written by anything but a trusted builder
   (CI, the remote workers); private code, read lists or names leaving their namespace; a path

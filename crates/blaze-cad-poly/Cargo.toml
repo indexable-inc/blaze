@@ -1,24 +1,29 @@
-[workspace]
-
 [package]
 name = "blaze-cad-poly"
+workspace = "../../apps"
 description = "Direct polyhedral B-Rep kernel (f64 n-gon PolyMesh with persistent topological lineage, composable semantic FaceSelector/EdgeSelector algebra, extrude/inset/bevel/Catmull-Clark subsurf/bisect/lattice-FFD ops, and BVH-localized mesh-arrangement CSG booleans); no_std, forbid(unsafe_code), sans_io, zero external deps"
 publish = false
-version = "0.0.0"
-edition = "2024"
-rust-version = "1.101"
-license = "MIT OR Apache-2.0"
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [lib]
 doctest = false
 
 [dependencies]
-blaze-blake3 = { path = "../blaze-blake3" }
-blaze-cad-mesh = { path = "../blaze-cad-mesh" }
-blaze-int = { path = "../blaze-int" }
-blaze-math = { path = "../blaze-math" }
-blaze-own = { path = "../blaze-own" }
-blaze-units = { path = "../blaze-units" }
+blaze-blake3.workspace = true
+blaze-cad-mesh.workspace = true
+blaze-int.workspace = true
+blaze-math.workspace = true
+blaze-own.workspace = true
+blaze-units.workspace = true
 
 [dev-dependencies]
-blaze-own = { path = "../blaze-own", features = ["testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

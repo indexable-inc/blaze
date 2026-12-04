@@ -8,6 +8,7 @@ members = [
     "../crates/blaze-cad-mesh",
     "../crates/blaze-cad-out",
     "../crates/blaze-cad-picture",
+    "../crates/blaze-cad-poly",
     "../crates/blaze-cad-print",
     "../crates/blaze-ctx",
     "../crates/blaze-diag-parse",
@@ -189,6 +190,7 @@ blaze-std.opt-level = 2
 blaze-manifest.opt-level = 2
 blaze-cad-mesh.opt-level = 2
 blaze-cad-field.opt-level = 2
+blaze-cad-poly.opt-level = 2
 blaze-cad-print.opt-level = 2
 blaze-math.opt-level = 2
 blaze-sim.opt-level = 2
@@ -283,6 +285,7 @@ blaze-cad-field = { path = "../crates/blaze-cad-field" }
 blaze-cad-mesh = { path = "../crates/blaze-cad-mesh" }
 blaze-cad-out = { path = "../crates/blaze-cad-out" }
 blaze-cad-picture = { path = "../crates/blaze-cad-picture" }
+blaze-cad-poly = { path = "../crates/blaze-cad-poly" }
 blaze-cad-print = { path = "../crates/blaze-cad-print" }
 blaze-cbor = { path = "../crates/blaze-cbor" }
 blaze-check = { path = "../crates/blaze-check" }

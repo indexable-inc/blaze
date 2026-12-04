@@ -15,6 +15,7 @@ exclude = [
     "crates/blaze-cad-mesh",
     "crates/blaze-cad-out",
     "crates/blaze-cad-picture",
+    "crates/blaze-cad-poly",
     "crates/blaze-cad-print",
     "crates/blaze-ctx",
     "crates/blaze-diag-parse",
@@ -384,6 +385,7 @@ blaze-cad-field = { path = "crates/blaze-cad-field" }
 blaze-cad-mesh = { path = "crates/blaze-cad-mesh" }
 blaze-cad-out = { path = "crates/blaze-cad-out" }
 blaze-cad-picture = { path = "crates/blaze-cad-picture" }
+blaze-cad-poly = { path = "crates/blaze-cad-poly" }
 blaze-cad-print = { path = "crates/blaze-cad-print" }
 blaze-cap = { path = "crates/blaze-cap" }
 blaze-cas = { path = "crates/blaze-cas" }

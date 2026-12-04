@@ -365,6 +365,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cad-poly"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cad-mesh",
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-units",
+]
+
+[[package]]
 name = "blaze-cad-print"
 version = "0.0.0"
 dependencies = [

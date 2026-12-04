@@ -7,7 +7,7 @@ date: 2026-12-03
 
 ## What and why
 
-Earlier plans ([formal-verification.md](formal-verification.md), [proofs-for-sans-io.md](proofs-for-sans-io.md))
+Earlier plans ([formal-verification.md](../../../plan/design/formal-verification.md), [proofs-for-sans-io.md](../../../plan/design/proofs-for-sans-io.md))
 emitted textual `.lean` files and spawned an external `lean`/`lake` toolchain beside `src/`. That
 architecture carries a large, fragile seam: two source trees, an external prover binary, a trusted
 text emitter, and optimizer passes that remain uncertified or only sampled.

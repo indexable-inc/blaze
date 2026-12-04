@@ -160,14 +160,14 @@ fn bindgen_is_told_the_shelf_resource_dir() {
 #[test]
 fn c_env_linux_omits_macos_flags_and_sets_ccc_override_options() {
     let alloc = blaze_own::testing::heap().alloc();
-    let shelf = "/h/.blaze/toolchain/clang/9b27cf26";
-    let cfg = "/h/.blaze/native-work/blaze/cfg/k/clang.cfg";
+    let shelf = std::format!("/h/{}/clang/9b27cf26", blaze_paths::home::TOOLCHAIN);
+    let cfg = std::format!("/h/{}/blaze/cfg/k/clang.cfg", blaze_paths::home::NATIVE_WORK);
     let c = CInputs {
-        shelf: Shelf { dir: shelf, clang_major: "23" },
+        shelf: Shelf { dir: &shelf, clang_major: "23" },
         sysroot_kind: Sysroot::LinuxHost,
         sysroot: "/nix/store/abc-glibc-dev",
         sysroot_extra_reads: &["/nix/store/def-linux-headers"],
-        linux_clang_cfg: Some(cfg),
+        linux_clang_cfg: Some(&cfg),
         out_dir: "/h/work/out/k",
         package: "/h/work/pkg/k",
         seen: blaze_expand::seen::SeenRoot::Package,
@@ -179,14 +179,14 @@ fn c_env_linux_omits_macos_flags_and_sets_ccc_override_options() {
     let get = |name: &str| env.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.as_str());
     assert_eq!(get("SDKROOT"), None, "Linux c_env must not emit macOS SDKROOT");
     assert_eq!(get("MACOSX_DEPLOYMENT_TARGET"), None, "Linux c_env must not emit MACOSX_DEPLOYMENT_TARGET");
-    assert_eq!(
-        get("CCC_OVERRIDE_OPTIONS"),
-        Some("#^--config=/h/.blaze/native-work/blaze/cfg/k/clang.cfg s/^-isysroot$/--sysroot/ s/^-isysroot(.+)/--sysroot=\\1/")
+    let expected_override = std::format!(
+        "#^--config={cfg} s/^-isysroot$/--sysroot/ s/^-isysroot(.+)/--sysroot=\\1/"
     );
-    assert_eq!(
-        get("BINDGEN_EXTRA_CLANG_ARGS"),
-        Some("--sysroot=/nix/store/abc-glibc-dev -resource-dir /h/.blaze/toolchain/clang/9b27cf26/lib/clang/23")
+    assert_eq!(get("CCC_OVERRIDE_OPTIONS"), Some(expected_override.as_str()));
+    let expected_bindgen = std::format!(
+        "--sysroot=/nix/store/abc-glibc-dev -resource-dir {shelf}/lib/clang/23"
     );
+    assert_eq!(get("BINDGEN_EXTRA_CLANG_ARGS"), Some(expected_bindgen.as_str()));
     let cflags = get("CFLAGS").expect("CFLAGS");
     assert!(!cflags.contains("-isysroot"), "Linux CFLAGS must not contain -isysroot: {cflags}");
     assert!(!cflags.contains("/nix/store"), "Linux CFLAGS must be host-path-free: {cflags}");
@@ -198,10 +198,8 @@ fn c_env_linux_omits_macos_flags_and_sets_ccc_override_options() {
     let fhs_env = c_env(&fhs, alloc);
     let fhs_get = |name: &str| fhs_env.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.as_str());
     assert_eq!(fhs_get("CCC_OVERRIDE_OPTIONS"), None);
-    assert_eq!(
-        fhs_get("BINDGEN_EXTRA_CLANG_ARGS"),
-        Some("--sysroot=/ -resource-dir /h/.blaze/toolchain/clang/9b27cf26/lib/clang/23")
-    );
+    let expected_fhs_bindgen = std::format!("--sysroot=/ -resource-dir {shelf}/lib/clang/23");
+    assert_eq!(fhs_get("BINDGEN_EXTRA_CLANG_ARGS"), Some(expected_fhs_bindgen.as_str()));
 
     // Control: `Sysroot::MacosSdk` preserves macOS flags and `SDKROOT`/`MACOSX_DEPLOYMENT_TARGET`.
     let mac = CInputs { sysroot_kind: Sysroot::MacosSdk, sysroot: "/sdk", linux_clang_cfg: None, ..c };
@@ -233,8 +231,9 @@ fn c_env_includes_step_a_determinism_vars_sorted() {
             ("ZERO_AR_DATE", "1"),
         ]
     );
+    let shelf = std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN);
     let c = CInputs {
-        shelf: Shelf { dir: "/h/.blaze/toolchain/clang/5d3179db", clang_major: "23" },
+        shelf: Shelf { dir: &shelf, clang_major: "23" },
         sysroot_kind: Sysroot::MacosSdk,
         sysroot: "/sdk",
         sysroot_extra_reads: &[],
@@ -250,9 +249,12 @@ fn c_env_includes_step_a_determinism_vars_sorted() {
         "c_env must be strictly sorted with unique keys"
     );
     let get = |k: &str| env.iter().find(|(name, _)| name.as_str() == k).map(|(_, v)| v.as_str());
-    assert_eq!(get("CC"), Some("/h/.blaze/toolchain/clang/5d3179db/bin/clang"));
-    assert_eq!(get("CXX"), Some("/h/.blaze/toolchain/clang/5d3179db/bin/clang++"));
-    assert_eq!(get("AR"), Some("/h/.blaze/toolchain/clang/5d3179db/bin/llvm-ar"));
+    let expected_cc = std::format!("{shelf}/bin/clang");
+    let expected_cxx = std::format!("{shelf}/bin/clang++");
+    let expected_ar = std::format!("{shelf}/bin/llvm-ar");
+    assert_eq!(get("CC"), Some(expected_cc.as_str()));
+    assert_eq!(get("CXX"), Some(expected_cxx.as_str()));
+    assert_eq!(get("AR"), Some(expected_ar.as_str()));
     for (k, v) in DETERMINISTIC_SCRIPT_ENV {
         assert_eq!(get(k), Some(v), "c_env missing deterministic var {k}={v}");
     }
