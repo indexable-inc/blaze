@@ -12730,6 +12730,7 @@ fn put_phase<'m>(
     // The head listings this phase made (engine_heads.rs `Listings`), put with its records.
     put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, phase.stage)?;
     if phase.stage == Stage::Names && let Some(stage) = rq.names.as_mut() {
+        put_now += stage.put_semantic_deps(cx, &mut *store)?;
         stage.put_finished();
     }
     // The closed dependency heads frozen this phase, put under their keys (lane H9).

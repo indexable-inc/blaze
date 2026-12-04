@@ -361,6 +361,10 @@ pub(crate) struct NamesStage<'f> {
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
     /// dependency `InterfaceCell::ModExports` cells, sorted and unioned on [`NamesStage::reader_blooms`].
     reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), &'f Frame>,
+    /// Pending `BSD1` semantic dependency-prefix CAS puts for entered member `CrateScope` tasks,
+    /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
+    /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
+    semantic_deps_pending: Vec<(Key, Vec<u8, std::alloc::Global>), &'f Frame>,
 }
 
 /// The phase-independent handles a names phase reads.
@@ -584,7 +588,7 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame) }
     }
 
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
@@ -1079,12 +1083,15 @@ impl<'f> NamesStage<'f> {
         let name = task.planned.name;
         self.admissions.finish(name)?;
         let (made, key, header) = match answer.result {
-            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, reader_blooms, .. }) => {
+            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, reader_blooms, semantic_deps, .. }) => {
                 if !cell_masks.is_empty() {
                     buffer.cell_masks.extend_from_slice(&cell_masks);
                 }
                 if !reader_blooms.is_empty() {
                     self.reader_blooms.extend_from_slice(&reader_blooms);
+                }
+                if let Some(entry) = semantic_deps {
+                    self.semantic_deps_pending.push(entry);
                 }
                 let at = self.found.partition_point(|one| one.unit < found.unit);
                 if self.found.get(at).is_some_and(|one| one.unit == found.unit) {
@@ -1123,6 +1130,16 @@ impl<'f> NamesStage<'f> {
         let index = self.heads.binary_search_by_key(&name, |entry| entry.0).map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::WaveHeads, key: name })?;
         let (_, key, bytes) = &self.heads[index];
         Ok((*key, bytes.as_slice()))
+    }
+
+    pub(crate) fn put_semantic_deps(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>) -> Result<u32, CliError> {
+        let mut count = 0u32;
+        for (key, bytes) in self.semantic_deps_pending.iter() {
+            store.put(cx, *key, bytes.as_slice())?;
+            count = count.saturating_add(1);
+        }
+        self.semantic_deps_pending.clear();
+        Ok(count)
     }
 
     pub(crate) fn put_finished(&mut self) {
@@ -2549,6 +2566,10 @@ struct Finished<R> {
     /// `MacroEffect`-enriched `ItemsRecord`) merged into `made.extras.records` so `engine_store`
     /// persists and `index_beside`-pins them atomically alongside `CrateScope`.
     d189_extras: Vec<(ContentId, Vec<u8, std::alloc::Global>), std::alloc::Global>,
+    /// Member `CrateScope` `BSD1` semantic dependency-prefix record, written via `store.put` in
+    /// [`NamesStage::put_semantic_deps`] (kept out of `d189_extras` so `CrateScope`'s
+    /// `index_beside` remains a pure function of the record's bytes).
+    semantic_deps: Option<(Key, Vec<u8, std::alloc::Global>)>,
     /// Non-structural 128-bit Bloom masks for moved `ModNames`/`ModExports` cells (fed into
     /// `Buffer::cell_masks` in `NamesStage::file`).
     cell_masks: SVec<'static, (CellId, u128)>,
@@ -2565,7 +2586,7 @@ struct Completion<'a, 'f> {
 impl<'a> WorkerAnswer<'a> {
     fn into_completion<'f>(self, frame: &'f Frame) -> Result<Completion<'a, 'f>, CliError> {
         let result = match self.result {
-            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, cell_masks, reader_blooms }) => {
+            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks, reader_blooms }) => {
                 // Only the small record columns cross into the coordinator's frame. The
                 // payload and expansion buffers keep their worker allocation through the put.
                 let mut made = header.clone_in(frame).map_err(|_| EngineCheckError::Grow { what: work::HELD_REFUSED, had: header.reads.len() })?;
@@ -2578,7 +2599,7 @@ impl<'a> WorkerAnswer<'a> {
                     made.extras.records.sort_unstable_by_key(|(id, _)| *id);
                     made.extras.records.dedup_by_key(|(id, _)| *id);
                 }
-                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), cell_masks, reader_blooms })
+                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks, reader_blooms })
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
@@ -3187,11 +3208,11 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
         d189_extras.push((sidecar.tree_record_key, sidecar.tree_record_bytes));
         d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
     }
-    if let Some(prefixes) = resolved.used_dep_prefixes() {
+    let semantic_deps = resolved.used_dep_prefixes().map(|prefixes| {
         let bsd1_key = crate::unused_deps::semantic_deps_key(name, record.out);
         let bsd1_bytes = crate::unused_deps::encode_semantic_deps(prefixes, std::alloc::Global);
-        d189_extras.push((bsd1_key.0, bsd1_bytes));
-    }
+        (bsd1_key, bsd1_bytes)
+    });
     let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
     let header = if has_d189 {
         let listed = blaze_drive::record::Listed { parts: &record.parts, paths: &[], findings: &[] };
@@ -3211,7 +3232,7 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
         crate::engine_store::record_key(task.key, record.out, &record.reads, payload)
     };
     let head = SVec::from_slice_in(&header, heap);
-    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, cell_masks, reader_blooms }), scope_bytes: crate::names::metered::ScopeBytes::default() })
+    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks, reader_blooms }), scope_bytes: crate::names::metered::ScopeBytes::default() })
 }
 
 /// Computes non-structural 128-bit Bloom wake masks for `ModNames` and `ModExports` cells when a
