@@ -5,16 +5,16 @@ blaze owns every layer of a 2040 Rust stack (language, comptime reflection, pinn
 MIR/LIR, ABI, JIT/PGO, builder, linter, runtime & unikernels): one code path across 128-core Linux,
 Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hardware-floor speed.
 
-- **Open your third eye (speed-of-light & hardware floor):** Before designing or tuning, compute the
-  physical floor: **speed-of-light** (min RTTs, 0-RTT/overlapped prefetch, single-flight streaming,
-  wire bytes) AND **hardware floor** (IPC, L1/L2 cache lines, SIMD, RAM/NVMe IOPS, zero-copy, 0
-  stray syscalls/allocs). Aim <=10% of oracle floor; replace flawed primitives outright.
+- **Open your third eye (silicon & speed-of-light floor):** On any hardware, write the fastest code
+  physically possible — NEVER default to generic TCP/HTTP/tarballs/kernel copies/scalar loops. Hit
+  **speed-of-light** (0-RTT UDP+FEC, min RTTs, single-flight) & **silicon** (NIC bypass: `io_uring`
+  `SEND_ZC`/GSO, `AF_XDP`, `mlx5`/BlueFlame/RDMA, 0-copy DMA/NVMe, SIMD/SME2/crypto, L1/SoA; <=10%
+  floor). Call out when custom/niche HW wins (ConnectX/DPU, NVMe-oF/ZNS, CXL, SME2/GPU/FPGA).
 - **Rethink protocols & eliminate barriers (`Max`, never `Sum`):** NEVER treat legacy protocols,
-  cache tarballs, sequential probes, multi-RTT handshakes, or phase barriers as fixed. Replace them
-  clean-slate — single-flight framed streams, content-addressed Bloom/batch deltas, speculative
-  multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs,
-  zero-copy wire layouts — even when alien to existing systems. Overlap net, disk, CPU, build phases
-  & agent waves so idle cores and blocking RTTs converge to zero.
+  tarballs, sequential probes, multi-RTT handshakes, or phase barriers as fixed. Replace clean-slate
+  — single-flight streams, Bloom/batch deltas, speculative multi-source racing + cancel, BDP
+  work-stealing, Kahn forward-wake DAGs, zero-copy wire layouts — even if alien. Overlap net, disk,
+  CPU, build phases & agent waves so idle cores & blocking RTTs -> 0.
 - **Make the old way impossible (2040 SOTA; zero backcompat):** Dogfood Blaze everywhere (0 Python),
   break APIs/formats/CLI anytime, graduate PoCs to `bstd`, and lock the optimal path in types
   (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens) + deny
