@@ -35,7 +35,7 @@
 
 use std::alloc::Global;
 
-use blaze_code::record::SiteKind;
+use blaze_tier::RelocKind;
 use blaze_lir::{
     Builder, Flags, Full, Ty,
     builder::{MemAttrs, Param, Variadic},
@@ -170,7 +170,12 @@ fn variadic_stores_precede_the_record_call_site() {
         let (record, _) = emit_record(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &ByC, &crate::RoutinePlaces::NONE, isa, heap.alloc()).unwrap_or_else(|why| panic!("{isa:?}: {why}"));
         let code: Vec<u32, Global> =
             record.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-        let calls: Vec<u32, Global> = record.sites.iter().filter(|s| s.kind == SiteKind::Call).map(|s| s.at / 4).collect();
+        let calls: Vec<u32, Global> = record
+            .relocs
+            .iter()
+            .filter(|r| r.kind == RelocKind::GotPage21 && blaze_tier::record::calls(&record.code, r.at + 4))
+            .map(|r| r.at / 4)
+            .collect();
         assert_eq!(calls.len(), 1, "{isa:?}: one call site");
         let at = calls[0] as usize;
         assert_eq!(code[at], enc::adrp(X16, 0), "{isa:?}: the site starts with `adrp x16, 0`");

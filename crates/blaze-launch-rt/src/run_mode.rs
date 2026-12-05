@@ -78,7 +78,8 @@ use blaze_code::datum::{self, DatumError, DatumView, FillError, Place as DatumPl
 use blaze_code::eh::{self, EhError, Entry, Placed};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
-use blaze_code::record::{CodeView, DecodeError, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+use blaze_tier::record::{FormError, RecordView, place_resolved, read as read_record};
 use blaze_code::unwind::UnwindError;
 use blaze_launch::observe::{Kind as ObserveKind, Observe, ObserveWrite, Slotword};
 use blaze_launch::wire::run::{
@@ -467,7 +468,7 @@ pub enum RunModeError {
     /// The store's folder path with a record's name is longer than a path holds.
     StorePath { len: usize },
     /// The bytes are not a code record.
-    Decode { record: RecordId, why: DecodeError },
+    Decode { record: RecordId, why: FormError },
     /// The record's unwind rows are refused.
     Unwind { record: RecordId, why: UnwindError },
     /// The record's unwind entry could not be made.
@@ -1815,8 +1816,8 @@ impl<'a> RunMode<'a> {
             },
             Region::Area => self.received.bytes_of(record, source, &mut scratch)?,
         };
-        let view = CodeView::read(bytes).map_err(|why| RunModeError::Decode { record, why })?;
-        let unwind = blaze_code::unwind::read(view).map_err(|why| RunModeError::Unwind { record, why })?;
+        let view = read_record(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = match region {
             // The record states its own alignments (blaze-code record.rs, form `bzcode06`: a
             // datum aligned past 16 raises the code part's; log2 in the head).
@@ -1837,7 +1838,7 @@ impl<'a> RunMode<'a> {
                 record,
                 refused: None,
             };
-            let placed = blaze_code::place::place_resolved(&view, symbol, At { code: code_at, relro: relro_at }, &mut binder, &mut code, &mut relro, &values);
+            let placed = place_resolved(&view, symbol, At { code: code_at, relro: relro_at }, &mut binder, &mut code, &mut relro, &values);
             if let Some(why) = binder.refused {
                 return Err(why);
             }
@@ -1979,14 +1980,14 @@ impl<'a> RunMode<'a> {
                     }
                 },
             };
-            let Ok(view) = CodeView::read(raw) else {
+            let Ok(view) = read_record(raw) else {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
                     reason: HotPatchRefuse::RecordInvalid,
                 });
             };
-            if blaze_code::unwind::read(view).is_err() {
+            if view.unwind().is_err() {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
@@ -2027,14 +2028,14 @@ impl<'a> RunMode<'a> {
                     }
                 },
             };
-            let Ok(view) = CodeView::read(raw) else {
+            let Ok(view) = read_record(raw) else {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
                     reason: HotPatchRefuse::RecordInvalid,
                 });
             };
-            let Ok(unwind) = blaze_code::unwind::read(view) else {
+            let Ok(unwind) = view.unwind() else {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
@@ -2076,7 +2077,7 @@ impl<'a> RunMode<'a> {
                     record: bind.record,
                     refused: None,
                 };
-                let ok = blaze_code::place::place_resolved(
+                let ok = place_resolved(
                     &view,
                     symbol,
                     At { code: code_at, relro: relro_at },
@@ -2264,7 +2265,7 @@ struct Binder<'s, 'a, M: Memory> {
 /// Where a placement finds a C name's text: the record being placed keeps it.
 #[derive(Clone, Copy)]
 enum Names<'s> {
-    Code(CodeView<'s>),
+    Code(RecordView<'s>),
     Datum(DatumView<'s>),
 }
 
@@ -4275,8 +4276,9 @@ mod tests;
 #[cfg(test)]
 mod position_tests {
     use super::*;
-    use blaze_code::record::{CodeRecord, PositionField, PositionPart, PositionRow};
+    use blaze_code::record::{PositionField, PositionPart, PositionRow};
     use blaze_launch::wire::List;
+    use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, seal};
 
     struct Source<'a> {
         record: RecordId,
@@ -4326,12 +4328,13 @@ mod position_tests {
     #[test]
     fn coalesced_positioned_publications_follow_their_placements() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut code = CodeRecord::new_in(alloc);
+        let mut code = Emitted::new_in(alloc);
         code.code.extend_from_slice(&0xd65f03c0u32.to_le_bytes());
         code.relro.extend_from_slice(&[0; 4]);
-        code.positions.push(PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line });
+        code.position_slots.push(PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line });
+        declare(&mut code, &BasicDeclares).unwrap();
         let mut encoded = Vec::new_in(alloc);
-        code.seal().unwrap().encode(&mut encoded);
+        encode(&seal(code).unwrap(), &mut encoded);
         let record = RecordId(blaze_blake3::hash(&encoded));
         let source = Source { record, bytes: &encoded };
 
@@ -4593,9 +4596,10 @@ mod weak_outside_tests {
     use core::ffi::CStr;
 
     use blaze_code::place::Words;
-    use blaze_code::record::{CodeRecord, CodeView, Space, Symbol as CodeSymbol, Target};
+    use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
     use blaze_launch::wire::RecordId;
     use blaze_own::Vec;
+    use blaze_tier::record::{Emitted, encode, read as read_record, seal};
 
     use super::bind::{Bind, BindError};
     use super::{Binder, Memory, Names, NativeMemory, RunMode, RunModeError};
@@ -4669,16 +4673,16 @@ mod weak_outside_tests {
             "strong missing symbol must be refused: {strong_missing:?}"
         );
 
-        // 5. Through `Binder` (Words::word and Words::value) over a sealed `CodeView`.
-        let mut rec = CodeRecord::new_in(alloc);
+        // 5. Through `Binder` (Words::word and Words::value) over a sealed `RecordView`.
+        let mut rec = Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         rec.weak_outside("missing_weak_sym");
         rec.weak_outside("present_sym");
         rec.outside("missing_strong_sym");
         let mut bytes = Vec::new_in(alloc);
-        let Ok(sealed) = rec.seal() else { panic!("record seals") };
-        sealed.encode(&mut bytes);
-        let Ok(view) = CodeView::read(&bytes) else { panic!("view reads") };
+        let Ok(sealed) = seal(rec) else { panic!("record seals") };
+        encode(&sealed, &mut bytes);
+        let Ok(view) = read_record(&bytes) else { panic!("view reads") };
         let mut mode = RunMode::new(alloc);
         let mut binder = Binder {
             record,
@@ -6265,9 +6269,9 @@ mod boot_image_native_tests {
 #[cfg(test)]
 mod tier_up_tests {
     use super::*;
-    use blaze_code::record::CodeRecord;
     use blaze_launch::wire::List;
     use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame};
+    use blaze_tier::record::{Emitted, encode, seal};
 
     struct EmptySource;
 
@@ -6354,11 +6358,11 @@ mod tier_up_tests {
     }
 
     fn ret_record(alloc: Alloc<'static>, tag_inst: u32) -> (RecordId, AVec<'static, u8>) {
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = Emitted::new_in(alloc);
         rec.code.extend_from_slice(&tag_inst.to_le_bytes());
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
         let mut out = Vec::new_in(alloc);
-        rec.seal().expect("seal").encode(&mut out);
+        encode(&seal(rec).expect("seal"), &mut out);
         let id = RecordId(blaze_blake3::hash(&out));
         (id, out)
     }

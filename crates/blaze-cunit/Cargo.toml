@@ -25,6 +25,7 @@ blaze-ids.workspace = true
 blaze-native.workspace = true
 # The code record and the datum the atoms are lowered to: the form Rust bodies are made in.
 blaze-code.workspace = true
+blaze-tier.workspace = true
 # A unit key's short digits through `{}`.
 blaze-hex.workspace = true
 

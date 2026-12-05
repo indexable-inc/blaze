@@ -19,7 +19,8 @@ use blaze_body_build::BuildError as BodyBuildError;
 use blaze_body_eval::{Bodied, BodyWorld, BzcvError, DropGlue, EvalError};
 use blaze_build::Adts;
 use blaze_build::layout::{LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
-use blaze_code::record::{CodeRecord, Symbol};
+use blaze_code::record::Symbol;
+use blaze_tier::record::{BasicDeclares, Emitted, FormError, declare, encode, seal};
 use blaze_consteval::{Answer, ConstRecord, ConstWorld, FnKind as ConstFnKind, Limits, Need, RecordKey, Refusal, Typed};
 use blaze_emit::{Isa, Named, Names, Outside, RecordEmitError, RoutinePlaces};
 use blaze_ids::{ContentId, Hasher};
@@ -40,8 +41,8 @@ pub enum MonoWorkerError {
     Build(BodyBuildError),
     /// `blaze_emit::emit_record` refused the LIR function.
     Emit(RecordEmitError),
-    /// `CodeRecord::seal` or encoding failed.
-    Record(blaze_code::record::RecordError),
+    /// `bzcode10` seal or encoding failed.
+    Record(FormError),
     /// `blaze_body_eval::eval_unified` faulted.
     Eval { item: ItemKey, message: &'static str },
     /// `blaze_body_eval::eval_unified` stopped needing an external item not in the catalog.
@@ -328,12 +329,13 @@ impl<'m, 'f, C: Allocator> MonoWorker<'m, 'f, C> {
             vtable_syms: vtable_syms.as_slice(),
             tls_syms: tls_syms.as_slice(),
         };
-        let (record, _called): (CodeRecord<'_>, _) =
+        let (mut record, _called): (Emitted<'_>, _) =
             blaze_emit::emit_record(built.func.verified(), &names, &RoutinePlaces::NONE, isa, frame_alloc)
                 .map_err(MonoWorkerError::Emit)?;
-        let sealed = record.seal().map_err(MonoWorkerError::Record)?;
+        declare(&mut record, &BasicDeclares).map_err(MonoWorkerError::Record)?;
+        let sealed = seal(record).map_err(MonoWorkerError::Record)?;
         let mut frame_buf: AVec<'_, u8> = AVec::new_in(frame_alloc);
-        sealed.encode(&mut frame_buf);
+        encode(&sealed, &mut frame_buf);
         let mut encoded = Vec::with_capacity_in(frame_buf.len(), out_alloc);
         encoded.extend_from_slice(frame_buf.as_slice());
         self.built_count = self.built_count.saturating_add(1);
@@ -611,7 +613,7 @@ mod tests {
         let code_bytes = worker
             .build_mono_code_record(K_ADD_ONE, &[], Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, alloc)
             .unwrap_or_else(|e| panic!("emit code record: {e}"));
-        assert!(blaze_code::record::CodeView::read(code_bytes.as_slice()).is_ok(), "sealed CodeRecord must open");
+        assert!(blaze_tier::record::read(code_bytes.as_slice()).is_ok(), "sealed bzcode10 record must open");
 
         // 4. Evaluate `const ANSWER: u32 = 42` directly from `BZIR01` -> canonical `BZCV01` record.
         let cv = worker

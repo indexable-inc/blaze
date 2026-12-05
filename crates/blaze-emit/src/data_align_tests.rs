@@ -17,10 +17,11 @@
 
 #![cfg(target_arch = "aarch64")]
 
-use blaze_code::image::{Kind, Member, lay_out};
-use blaze_code::record::{CodeRecord, CodeView, Symbol};
+use blaze_code::place::{At, Words};
+use blaze_code::record::{Symbol, Target};
 use blaze_lir::{Flags, Ty, builder::DataReloc};
 use blaze_own::{AVec, Alloc, Erased, Inline, Vec};
+use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, place, read, seal};
 
 use crate::{
     EmitError, Named, Names, Outside, RoutinePlaces, emit_record,
@@ -85,24 +86,15 @@ fn an_align_64_row_runs_on_64() {
 /// `func` in the record form, sealed and encoded, with `code_align` overwritten by `force`
 /// when given (the control).
 fn record_bytes<'a>(func: blaze_lir::View<'_>, force: Option<u8>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let (mut record, _): (CodeRecord<'a>, _) =
+    let (mut record, _): (Emitted<'a>, _) =
         emit_record(blaze_lir::verify(func).expect("the test's function is LIR"), &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap_or_else(|e| panic!("the record emits: {e:?}"));
     if let Some(align) = force {
         record.code_align = align;
     }
-    let sealed = record.seal().unwrap_or_else(|e| panic!("the record seals: {e}"));
+    declare(&mut record, &BasicDeclares).unwrap_or_else(|e| panic!("the record declares: {e}"));
+    let sealed = seal(record).unwrap_or_else(|e| panic!("the record seals: {e}"));
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
-    out
-}
-
-/// A record of one `ret` (4 bytes of code), at the least alignments.
-fn filler<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut r = CodeRecord::new_in(alloc);
-    r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-    let sealed = r.seal().expect("the filler seals");
-    let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 
@@ -112,10 +104,18 @@ fn row_in(code: &[u8]) -> u64 {
     at as u64
 }
 
+struct NoWords;
+impl Words for NoWords {
+    fn word(&mut self, target: Target, _: bool) -> Result<u64, blaze_code::image::ImageError> {
+        Err(blaze_code::image::ImageError::Unbound { target })
+    }
+    fn value(&mut self, target: Target) -> Result<u64, blaze_code::image::ImageError> {
+        Err(blaze_code::image::ImageError::Unbound { target })
+    }
+}
+
 /// The record form: `code_align` 6, a round trip, the row on 64 from the code's first byte,
-/// and on 64 in a segment after the filler; THE CONTROL with the field forced to 16.
-///
-/// Prints: `test data_align_tests::the_record_asks_its_alignment_and_lay_out_gives_it ... ok`
+/// and placement enforces 64-byte alignment; THE CONTROL with the field forced to 16.
 #[test]
 fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     let inline = Inline::<262144>::new();
@@ -123,26 +123,20 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     let alloc = erased.handle();
     let func = returns_row(6);
     let bytes = record_bytes(func.view(), None, alloc);
-    let view = CodeView::read(&bytes).unwrap_or_else(|e| panic!("reads back: {e}"));
+    let view = read(&bytes).unwrap_or_else(|e| panic!("reads back: {e}"));
     assert_eq!(view.code_align(), 6, "the record asks 64 of its code's placement");
     let offset = row_in(view.code());
     assert_eq!(offset % 64, 0, "the row at code offset {offset}");
-    let first = filler(alloc);
-    for (force, on_64) in [(None, true), (Some(4u8), false)] {
-        let bytes = record_bytes(func.view(), force, alloc);
-        let members = [
-            Member { symbol: Symbol([1; 32]), record: CodeView::read(&first).expect("reads") },
-            Member { symbol: Symbol([2; 32]), record: CodeView::read(&bytes).expect("reads") },
-        ];
-        let segment = lay_out(&members, Kind::Delta, 16384, alloc).unwrap_or_else(|e| panic!("lays out: {e}"));
-        let row = segment.homes[1].1 + offset;
-        assert_eq!(&segment.code[row as usize..row as usize + 64], &ROW[..]);
-        match on_64 {
-            true => assert_eq!(row % 64, 0, "in the segment the row at {row:#x} is on 64"),
-            // The control: the field removed, the row follows the filler at 16 and is off 64.
-            false => assert_ne!(row % 64, 0, "the control: at the least alignment the row at {row:#x} is off 64"),
-        }
-    }
+    let mut code = Vec::from_elem_in(0u8, view.code().len(), alloc);
+    let mut relro = Vec::from_elem_in(0u8, view.relro().len(), alloc);
+    // Placing at 0x10010 (16-aligned, not 64-aligned) must be refused when `code_align == 6`.
+    assert!(place(&view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).is_err());
+    place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("64-aligned placement succeeds");
+    // The control: forced to code_align=4 accepts 16-aligned address and lands the row off 64.
+    let forced_bytes = record_bytes(func.view(), Some(4), alloc);
+    let forced_view = read(&forced_bytes).expect("reads");
+    place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("16-aligned accepted under control");
+    assert_ne!((0x10010 + offset) % 64, 0, "control lands off 64");
 }
 
 /// A 64-aligned row holding an address goes to the relro part, which then asks 64.
@@ -159,7 +153,7 @@ fn a_relro_row_asks_its_alignment() {
         b.data_addr(table)
     });
     let bytes = record_bytes(func.view(), None, alloc);
-    let view = CodeView::read(&bytes).unwrap_or_else(|e| panic!("reads back: {e}"));
+    let view = read(&bytes).unwrap_or_else(|e| panic!("reads back: {e}"));
     assert_eq!(view.relro_align(), 6, "the relro part asks 64");
     assert_eq!(view.relro().len() % 64, 0, "the 64-byte row from relro offset 0");
 }

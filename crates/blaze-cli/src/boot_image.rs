@@ -33,7 +33,8 @@ use blaze_code::datum::{self, DatumError, DatumView, OWN_DATUM, Place as DatumPl
 use blaze_code::eh::{self, EhError, Placed};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
-use blaze_code::record::{CodeView, DecodeError, OWN_CODE, OWN_RELRO, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol as CodeSymbol, Target};
+use blaze_tier::record::{FormError, RecordView, place_resolved, read as read_record};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_BYTES as TLS_DESC_BYTES, ROW_BYTES as TLS_ROW_BYTES};
 use blaze_code::unwind::{self, UnwindError};
 use blaze_core::Driver;
@@ -562,7 +563,7 @@ pub(crate) enum BootImageError {
     MissingOutsideName { symbol: [u8; 32] },
     DuplicateSlot { symbol: [u8; 32] },
     DuplicateStatic { symbol: [u8; 32] },
-    DecodeCode { symbol: [u8; 32], why: DecodeError },
+    DecodeCode { symbol: [u8; 32], why: FormError },
     DecodeDatum { symbol: [u8; 32], why: DatumError },
     Place { symbol: [u8; 32], why: PlaceError },
     Fill { symbol: [u8; 32], why: datum::FillError },
@@ -1113,13 +1114,13 @@ pub(crate) fn build_image(
     let tls_ender_sym = blaze_ladder::tls_index::tls_ender_symbol().0;
 
     // 1. Decode all code views & datum views upfront so every later step works on validated views.
-    let mut code_views: AVec<'_, CodeView<'_>> = Vec::with_capacity_in(groups.len(), alloc);
+    let mut code_views: AVec<'_, RecordView<'_>> = Vec::with_capacity_in(groups.len(), alloc);
     let mut all_datums: AVec<'_, (usize, [u8; 32], DatumView<'_>)> = Vec::new_in(alloc);
     let mut datum_seen: ByHash<[u8; 32], usize, Alloc<'_>> = ByHash::new_in(alloc);
     let mut has_tls = false;
 
     for (gi, g) in groups.iter().enumerate() {
-        let view = CodeView::read(g.code_bytes).map_err(|why| BootImageError::DecodeCode { symbol: g.symbol, why })?;
+        let view = read_record(g.code_bytes).map_err(|why| BootImageError::DecodeCode { symbol: g.symbol, why })?;
         if g.names_tls_desc {
             has_tls = true;
         }
@@ -1283,7 +1284,7 @@ pub(crate) fn build_image(
     let mut group_eh_off: AVec<'_, u32> = Vec::with_capacity_in(groups.len(), alloc);
     let mut eh_scratch: AVec<'_, u8> = Vec::new_in(alloc);
     for ((view, g), &code_off) in code_views.iter().zip(groups.iter()).zip(group_code_off.iter()) {
-        let uw = unwind::read(*view).map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
+        let uw = view.unwind().map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
         if uw.frame().is_none() {
             group_eh_off.push(NONE_U32);
             continue;
@@ -1488,7 +1489,7 @@ pub(crate) fn build_image(
                 .get_mut(rel_start..rel_end).ok_or_else(|| BootImageError::BadSection { what: "relro slice out of range" })?
         };
 
-        let placed = blaze_code::place::place_resolved(
+        let placed = place_resolved(
             &view,
             CodeSymbol(g.symbol),
             At { code: code_at, relro: relro_at },
@@ -1533,7 +1534,7 @@ pub(crate) fn build_image(
         // Build `.eh_frame` + LSDA entry and verify & record its 1–3 ABSPTR CodeBase fixes.
         let eh_off = *group_eh_off.get(gi).ok_or_else(|| BootImageError::BadSection { what: "group_eh_off index out of range" })?;
         if eh_off != NONE_U32 {
-            let uw = unwind::read(view).map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
+            let uw = view.unwind().map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
             let entry_at = u64::from(geometry.area_start) + u64::from(eh_off);
             let parts = eh::entry(&uw, Placed { entry_at, code_at, personality: personality_thunk }, &mut eh_scratch)
                 .map_err(|why| BootImageError::Eh { symbol: g.symbol, why })?;
@@ -1757,7 +1758,7 @@ fn push_fix(fixes: &mut AVec<'_, FixEntry>, fix: FixEntry) -> Result<(), BootIma
 
 #[derive(Clone, Copy)]
 enum BuildNames<'a> {
-    Code(CodeView<'a>),
+    Code(RecordView<'a>),
     Datum(DatumView<'a>),
 }
 
@@ -2446,9 +2447,10 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 mod tests {
     use super::*;
     use blaze_code::datum::{Datum as CodeDatum, OWN_DATUM, Place as DatumPlace};
-    use blaze_code::record::{CodeRecord, Pad, PositionField, PositionPart, PositionRow, Site, SiteKind, Word};
-    use blaze_code::unwind::{Action, Frame as UnwindFrame};
+    use blaze_code::record::{PositionField, PositionPart, PositionRow, Word};
+    use blaze_code::unwind::{Action, Frame as UnwindFrame, Row as UnwindRow};
     use blaze_ladder::run::special::EntryLine;
+    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 
     fn make_test_code_record<'a>(
         alloc: Alloc<'a>,
@@ -2458,7 +2460,7 @@ mod tests {
         with_unwind: bool,
         with_position: bool,
     ) -> AVec<'a, u8> {
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = Emitted::new_in(alloc);
         // Standard AArch64 prologue (0..8) followed by call/load/relro sites:
         // 0..8:   stp x29, x30, [sp, #-16]!; mov x29, sp
         // 8..20:  adrp x16, #0; ldr x16, [x16, #0]; blr x16   (Call callee)
@@ -2490,23 +2492,27 @@ mod tests {
         let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee_sym) });
         let t_static = rec.target(Target { space: Space::Static, symbol: CodeSymbol(static_sym) });
         let t_outside = rec.outside(outside_name);
-        rec.sites.push(Site { at: 8, kind: SiteKind::Call, target: t_callee, addend: 0 });
-        rec.sites.push(Site { at: 20, kind: SiteKind::Load, target: t_static, addend: 0 });
-        rec.sites.push(Site { at: 28, kind: SiteKind::Relro, target: blaze_code::record::NO_TARGET, addend: 0 });
+        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
+        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
+        rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_static, addend: 0 });
+        rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_static, addend: 0 });
+        rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
+        rec.relocs.push(Reloc { at: 32, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
         rec.words.push(Word { at: 0, target: OWN_CODE, addend: 4 });
         rec.words.push(Word { at: 8, target: t_callee, addend: 0 });
         rec.words.push(Word { at: 16, target: t_static, addend: 8 });
         rec.words.push(Word { at: 24, target: t_outside, addend: 0 });
         if with_position {
-            rec.positions.push(PositionRow { part: PositionPart::Relro, at: 32, item: 7, site: 1, field: PositionField::Line });
-            rec.positions.push(PositionRow { part: PositionPart::Relro, at: 36, item: 7, site: 1, field: PositionField::Col });
+            rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 32, item: 7, site: 1, field: PositionField::Line });
+            rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 36, item: 7, site: 1, field: PositionField::Col });
         }
         if with_unwind {
-            rec.frame = UnwindFrame::PLAIN.word().expect("valid frame");
-            rec.pads.push(Pad { start: 8, len: 12, landing: 36, action: Action::Cleanup.code() });
+            rec.unwind_frame = Some(UnwindFrame::PLAIN);
+            rec.unwind.push(UnwindRow { start: 8, len: 12, landing: 36, action: Action::Cleanup });
         }
+        declare(&mut rec, &BasicDeclares).expect("declared code record");
         let mut out = Vec::new_in(alloc);
-        rec.seal().expect("sealed code record").encode(&mut out);
+        encode(&seal(rec).expect("sealed code record"), &mut out);
         out
     }
 
@@ -2672,7 +2678,7 @@ mod tests {
 
         let entry_sym = [0x12u8; 32];
         let tls_sym = [0x34u8; 32];
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = Emitted::new_in(alloc);
         let insts: [u32; 5] = [
             0xa9bf_7bfd,
             0x9100_03fd,
@@ -2684,9 +2690,11 @@ mod tests {
             rec.code.extend_from_slice(&inst.to_le_bytes());
         }
         let t_tls = rec.target(Target { space: Space::Tls, symbol: CodeSymbol(tls_sym) });
-        rec.sites.push(Site { at: 8, kind: SiteKind::Load, target: t_tls, addend: 0 });
+        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_tls, addend: 0 });
+        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_tls, addend: 0 });
+        declare(&mut rec, &BasicDeclares).expect("declared");
         let mut code_bytes = Vec::new_in(alloc);
-        rec.seal().expect("sealed").encode(&mut code_bytes);
+        encode(&seal(rec).expect("sealed"), &mut code_bytes);
 
         let mut tpl = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
         tpl.bytes.extend_from_slice(&42u64.to_le_bytes());
@@ -2788,25 +2796,25 @@ mod tests {
         let hot_sym = [0x11u8; 32];
         let cold_sym = [0x22u8; 32];
 
-        let mut o0_hot = CodeRecord::new_in(alloc);
+        let mut o0_hot = Emitted::new_in(alloc);
         o0_hot.code.extend_from_slice(&0xd280_0000u32.to_le_bytes()); // mov x0, #0
         o0_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         let mut o0_hot_bytes = Vec::new_in(alloc);
-        o0_hot.seal().expect("o0 hot").encode(&mut o0_hot_bytes);
+        encode(&seal(o0_hot).expect("o0 hot"), &mut o0_hot_bytes);
         let o0_hot_id = blaze_blake3::hash(&o0_hot_bytes);
 
-        let mut opt_hot = CodeRecord::new_in(alloc);
+        let mut opt_hot = Emitted::new_in(alloc);
         opt_hot.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         opt_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         let mut opt_hot_bytes = Vec::new_in(alloc);
-        opt_hot.seal().expect("opt hot").encode(&mut opt_hot_bytes);
+        encode(&seal(opt_hot).expect("opt hot"), &mut opt_hot_bytes);
         let opt_hot_id = blaze_blake3::hash(&opt_hot_bytes);
 
-        let mut o0_cold = CodeRecord::new_in(alloc);
+        let mut o0_cold = Emitted::new_in(alloc);
         o0_cold.code.extend_from_slice(&0xd280_0020u32.to_le_bytes()); // mov x0, #1
         o0_cold.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         let mut o0_cold_bytes = Vec::new_in(alloc);
-        o0_cold.seal().expect("o0 cold").encode(&mut o0_cold_bytes);
+        encode(&seal(o0_cold).expect("o0 cold"), &mut o0_cold_bytes);
         let o0_cold_id = blaze_blake3::hash(&o0_cold_bytes);
 
         let mut store = MemoryStore::new_in(alloc);

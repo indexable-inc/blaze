@@ -4,8 +4,7 @@ use core::fmt;
 
 use blaze_code::datum::{Datum, DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{
-    CodeRecord, CodeView, PositionField, PositionPart, PositionRow, Space, Symbol as CodeSymbol,
-    Target,
+    PositionField, PositionPart, PositionRow, Space, Symbol as CodeSymbol, Target,
 };
 use blaze_export::{
     DataPlace, DataWord, Entry, ExportLinkTimes, Panic, Platform, RecordDeclare,
@@ -219,28 +218,28 @@ fn materialize_positionless_patches_line_and_column_slots() {
     let alloc = bump.alloc();
     let heap = blaze_own::testing::heap();
 
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = TierEmitted::new_in(alloc);
     rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
     rec.relro.extend_from_slice(&[0u8; 8]);
-    rec.positions.push(PositionRow {
+    rec.position_slots.push(PositionRow {
         part: PositionPart::Relro,
         at: 0,
         field: PositionField::Line,
         item: 0x1234,
         site: 10,
     });
-    rec.positions.push(PositionRow {
+    rec.position_slots.push(PositionRow {
         part: PositionPart::Relro,
         at: 4,
         field: PositionField::Col,
         item: 0x1234,
         site: 10,
     });
-    let sealed = rec.seal().expect("seal");
+    let sealed = seal_record(rec).expect("seal");
     let mut encoded = Vec::new_in(alloc);
-    sealed.encode(&mut encoded);
-    let raw_view = CodeView::read(encoded.as_slice()).expect("read");
-    assert_eq!(raw_view.positions(), 2);
+    encode_record(&sealed, &mut encoded);
+    let raw_view = read_record(encoded.as_slice()).expect("read");
+    assert_eq!(raw_view.position_slots(), 2);
 
     let mut calls = 0usize;
     let sym = CodeSymbol::of_name("test_pos");
@@ -669,17 +668,17 @@ fn parallel_assemble_helpers_match_serial_materialize_and_datum_bit_identically(
     let shared = heap.shared();
 
     // 1. `materialize_positionless_shared` matches `materialize_positionless` byte-for-byte.
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = TierEmitted::new_in(alloc);
     rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
     rec.relro.extend_from_slice(&[0u8; 8]);
-    rec.positions.push(PositionRow {
+    rec.position_slots.push(PositionRow {
         part: PositionPart::Relro,
         at: 0,
         field: PositionField::Line,
         item: 0x4567,
         site: 22,
     });
-    rec.positions.push(PositionRow {
+    rec.position_slots.push(PositionRow {
         part: PositionPart::Relro,
         at: 4,
         field: PositionField::Col,
@@ -687,7 +686,7 @@ fn parallel_assemble_helpers_match_serial_materialize_and_datum_bit_identically(
         site: 22,
     });
     let mut encoded = Vec::new_in(alloc);
-    rec.seal().expect("seal").encode(&mut encoded);
+    encode_record(&seal_record(rec).expect("seal"), &mut encoded);
     let sym = CodeSymbol::of_name("par_assemble_pos");
 
     let serial_view = materialize_positionless(
@@ -2535,8 +2534,8 @@ fn make_unbuilt_stub_record_resets_row_scratch_and_returns_decodable_shared_reco
             Ok(bytes) => bytes,
             Err(e) => panic!("stub record: {e}"),
         };
-        let view = CodeView::read(bytes.as_slice()).expect("decode stub CodeView");
-        assert_eq!(view.positions(), 0);
+        let view = read_record(bytes.as_slice()).expect("decode stub RecordView");
+        assert_eq!(view.position_slots(), 0);
         assert_eq!(view.code().len(), 14 * 4);
         let reason = crate::unbuilt_stub::reason(bytes.as_slice());
         let expected = bstd::mem::format_in!(&row_scratch, "blaze build: called unbuilt function #{i}");

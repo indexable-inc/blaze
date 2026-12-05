@@ -205,7 +205,8 @@ fn barrier_returns_input_unchanged() {
 /// in record form.
 #[test]
 fn naked_fn_emits_bare_instructions_and_sym_call_site() {
-    use blaze_code::record::{SiteKind, Symbol};
+    use blaze_code::record::Symbol;
+    use blaze_tier::RelocKind;
     use blaze_lir::{
         Builder, Full,
         builder::Variadic,
@@ -252,9 +253,11 @@ fn naked_fn_emits_bare_instructions_and_sym_call_site() {
         .expect("naked fn emits record");
     // 2 words before bl + 3 words for bl site (adrp+ldr+blr) + 4 words after = 9 words = 36 bytes.
     assert_eq!(record.code.len(), 36, "bare naked instructions only (no prologue/epilogue/brk)");
-    assert_eq!(record.sites.len(), 1, "one call site for `bl {{sym}}`");
-    assert_eq!(record.sites[0].at, 8, "call site starts right after `stp` + `mov`");
-    assert_eq!(record.sites[0].kind, SiteKind::Call);
+    assert_eq!(record.relocs.len(), 2, "one GOT reloc pair for `bl {{sym}}`");
+    assert_eq!(record.relocs[0].at, 8, "call site starts right after `stp` + `mov`");
+    assert_eq!(record.relocs[0].kind, RelocKind::GotPage21);
+    assert_eq!(record.relocs[1].at, 12);
+    assert_eq!(record.relocs[1].kind, RelocKind::GotPageOff12);
     assert_eq!(record.frame, 0, "naked fn has no unwind frame word");
     // Verify `cbz x0, 2f` at offset 20 jumps forward 8 bytes (+2 words, over `str` to `ldp`).
     let cbz = u32::from_le_bytes(record.code[20..24].try_into().unwrap());

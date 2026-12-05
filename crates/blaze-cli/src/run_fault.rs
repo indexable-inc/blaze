@@ -29,9 +29,10 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeView, Held, Subject};
-use blaze_code::trap::{self, Reason, TrapAt};
+use blaze_code::record::{Held, Subject};
+use blaze_code::trap::{Reason, TrapAt};
 use blaze_launch::wire::fault::{Callers, Fault, NAMED_CALLERS, Placed, Regs, Spot};
+use blaze_tier::record::{FormError, read as read_record, trap_at};
 use blaze_typeck::ItemKey;
 
 use crate::run_parent::ParentError;
@@ -68,7 +69,7 @@ pub(crate) enum Unread {
     /// The record's file could not be read.
     File(ParentError),
     /// Its bytes are no code record.
-    Decode(blaze_code::record::DecodeError),
+    Decode(FormError),
 }
 
 /// The line, made while the walk is alive and said once the program has ended.
@@ -116,8 +117,8 @@ pub(crate) fn report(fault: Fault, places: &mut dyn Places, record: Option<Resul
     let mut trap = None;
     let mut unread = None;
     match (record, fault.at) {
-        (Some(Ok(bytes)), Some(spot)) => match CodeView::read(bytes) {
-            Ok(view) => trap = trap::at(&view, spot.offset),
+        (Some(Ok(bytes)), Some(spot)) => match read_record(bytes) {
+            Ok(view) => trap = trap_at(&view, spot.offset),
             Err(why) => unread = Some(Unread::Decode(why)),
         },
         (Some(Err(why)), _) => unread = Some(Unread::File(why)),

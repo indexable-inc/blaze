@@ -15,7 +15,7 @@
 //! codes (`RESUMED_TRAP`, `TAG_TRAP`) are held equal to [`ASYNC_RESUMED`] and [`NO_STATE`] by
 //! blaze-emit's trap_codes_tests.rs (blaze-lir depends on no crate that could hold them).
 
-use crate::record::{CodeView, SiteKind, Space, Symbol, TrapRow};
+use crate::record::{Symbol, TrapRow};
 
 /// `core::intrinsics::abort` (and `abort_immediate`), and a zero-sized `offset_from`.
 pub const ABORT: u32 = 0xfe00;
@@ -119,6 +119,11 @@ pub fn is_blr(word: u32) -> bool {
     word & 0xffff_fc1f == 0xd63f_0000
 }
 
+/// Whether `bytes` starts with an x86-64 `ud2` trap instruction (`0x0f 0x0b`).
+pub fn is_ud2(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x0f, 0x0b, ..])
+}
+
 /// A trap found at an offset of a record's code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TrapAt {
@@ -127,43 +132,16 @@ pub struct TrapAt {
     /// is a trap (the callee's type says it never returns, or the call is an abort's). `None`
     /// when the instruction before the trap is not one of the record's call sites.
     pub after_call: Option<Symbol>,
-    /// The record's trap row for the `brk` (WHICH construct it ends), when it has one.
+    /// The record's trap row for the trap instruction (WHICH construct it ends), when it has one.
     pub construct: Option<TrapRow>,
-}
-
-/// What the instruction at `offset` of `view`'s code is, when it is a trap: `None` when the
-/// offset is not inside the code, not 4-aligned, or not a `brk`.
-pub fn at(view: &CodeView<'_>, offset: u64) -> Option<TrapAt> {
-    let code = view.code();
-    let at = usize::try_from(offset).ok()?;
-    if at % 4 != 0 {
-        return None;
-    }
-    let word = u32::from_le_bytes(*code.get(at..)?.first_chunk::<4>()?);
-    let reason = Reason::of(brk(word)?);
-    // A call site is `adrp`, `ldr`, `blr x16`: it ends 12 bytes after its start.
-    let mut after_call = None;
-    for i in 0..view.sites() {
-        let site = view.site(i);
-        if site.kind == SiteKind::Call && u64::from(site.at) + u64::from(SiteKind::Call.len()) == offset {
-            let target = view.target(site.target as usize);
-            if target.space == Space::Func || target.space.is_outside() {
-                after_call = Some(target.symbol);
-            }
-            break;
-        }
-    }
-    // `at` is inside the code, whose length a u32 counts (record.rs `seal`).
-    let construct = u32::try_from(at).ok().and_then(|at| view.trap_at(at));
-    Some(TrapAt { reason, after_call, construct })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `brk #imm` and `blr xN` are told from other words; each named code reads back as itself
-    /// and an unnamed one as `Other`.
+    /// `brk #imm`, `blr xN`, and `ud2` are told from other encodings; each named code reads back
+    /// as itself and an unnamed one as `Other`.
     #[test]
     fn trap_codes_read_back_from_their_instructions() {
         for code in [ABORT, NO_MEMORY, SET_FAILED, BAD_ROW, KEY_CREATE_FAILED, ASYNC_RESUMED, NO_STATE, DIV_ZERO, DIV_OVERFLOW, UNREACHABLE, 7] {
@@ -178,35 +156,7 @@ mod tests {
         assert_eq!(brk(0xd503_201f), None);
         assert!(is_blr(0xd63f_0200), "blr x16");
         assert!(!is_blr(0xd65f_03c0), "ret is no call");
-    }
-
-    /// The shape the coordinator's std-hello run stopped on (2026-11-17 21:42): a call of a fn
-    /// that never returns, then the `unreachable` after it. A trap right after a call site
-    /// names the callee; a trap elsewhere names none; a word that is no `brk` is no trap.
-    #[test]
-    fn a_trap_after_a_call_names_the_call_it_ends() {
-        use crate::record::{CodeRecord, Site, Target};
-        use blaze_own::{Erased, Inline, Vec};
-
-        let inline = Inline::<16384>::new();
-        let erased = Erased::new(&inline);
-        let alloc = erased.handle();
-        let callee = Symbol([0x5a; 32]);
-        let mut record = CodeRecord::new_in(alloc);
-        // adrp x16; ldr x16, [x16]; blr x16; brk #0xff02; nop; brk #0xfe00
-        for word in [0x9000_0010u32, 0xf940_0210, 0xd63f_0200, 0xd420_0000 | (UNREACHABLE << 5), 0xd503_201f, 0xd420_0000 | (ABORT << 5)] {
-            record.code.extend_from_slice(&word.to_le_bytes());
-        }
-        let target = record.target(Target { space: Space::Func, symbol: callee });
-        record.sites.push(Site { at: 0, kind: SiteKind::Call, target, addend: 0 });
-        let sealed = record.seal().expect("the record seals");
-        let mut bytes = Vec::new_in(alloc);
-        sealed.encode(&mut bytes);
-        let view = CodeView::read(&bytes).expect("the record reads back");
-        assert_eq!(at(&view, 12), Some(TrapAt { reason: Reason::Unreachable, after_call: Some(callee), construct: None }));
-        assert_eq!(at(&view, 20), Some(TrapAt { reason: Reason::Abort, after_call: None, construct: None }));
-        assert_eq!(at(&view, 16), None, "a nop is no trap");
-        assert_eq!(at(&view, 14), None, "an offset inside an instruction");
-        assert_eq!(at(&view, 24), None, "past the code");
+        assert!(is_ud2(&[0x0f, 0x0b, 0x90]), "ud2");
+        assert!(!is_ud2(&[0x90, 0xc3]), "nop; ret is no ud2");
     }
 }

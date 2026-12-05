@@ -144,10 +144,11 @@ fn hello_world_runs_from_first_calls() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory() {
-    use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
+    use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
     use blaze_code::unwind::Frame;
     use blaze_launch::wire::run::HookKind;
     use blaze_launch_rt::telemetry::{AllocOp, EventKind, MappedRing};
+    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 
     const ADRP_X16: u32 = 0x9000_0010;
     const LDR_X16: u32 = 0xF940_0210;
@@ -166,17 +167,17 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let free_sym = CodeSymbol::of_name("free");
 
     // `work`: `mov w0, #42; ret`
-    let mut work_rec = CodeRecord::new_in(alloc);
+    let mut work_rec = Emitted::new_in(alloc);
     for inst in [MOVZ_W0_42, RET] {
         work_rec.code.extend_from_slice(&inst.to_le_bytes());
     }
-    work_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    work_rec.unwind_frame = Some(Frame::PLAIN);
     let mut work_bytes = blaze_own::Vec::new_in(alloc);
-    work_rec.seal().expect("work seals").encode(&mut work_bytes);
+    encode(&seal(work_rec).expect("work seals"), &mut work_bytes);
     let work_id = blaze_blake3::hash(&work_bytes);
 
     // `main`: calls `work()` twice, then `malloc(256)` and `free(ptr)`
-    let mut main_rec = CodeRecord::new_in(alloc);
+    let mut main_rec = Emitted::new_in(alloc);
     let insts: [u32; 17] = [
         STP_FP_LR_PRE32, // 0
         MOV_FP_SP,       // 4
@@ -204,13 +205,14 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let t_free = main_rec.outside("free");
     assert_eq!(malloc_sym, CodeSymbol::of_name("malloc"));
     assert_eq!(free_sym, CodeSymbol::of_name("free"));
-    main_rec.sites.push(Site { at: 8, kind: SiteKind::Call, target: t_work, addend: 0 });
-    main_rec.sites.push(Site { at: 20, kind: SiteKind::Call, target: t_work, addend: 0 });
-    main_rec.sites.push(Site { at: 36, kind: SiteKind::Call, target: t_malloc, addend: 0 });
-    main_rec.sites.push(Site { at: 48, kind: SiteKind::Call, target: t_free, addend: 0 });
-    main_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    for (at, target) in [(8u32, t_work), (20, t_work), (36, t_malloc), (48, t_free)] {
+        main_rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        main_rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    }
+    main_rec.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut main_rec, &BasicDeclares).expect("main declares");
     let mut main_bytes = blaze_own::Vec::new_in(alloc);
-    main_rec.seal().expect("main seals").encode(&mut main_bytes);
+    encode(&seal(main_rec).expect("main seals"), &mut main_bytes);
     let main_id = blaze_blake3::hash(&main_bytes);
 
     let tmp = std::env::temp_dir().join(format!("blaze-launcher-telem-{}", std::process::id()));
@@ -317,8 +319,9 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn real_launcher_resolves_linux_libm_math_symbols() {
-    use blaze_code::record::{CodeRecord, Site, SiteKind, Symbol as CodeSymbol};
+    use blaze_code::record::Symbol as CodeSymbol;
     use blaze_code::unwind::Frame;
+    use blaze_tier::record::{Emitted, Reloc, RelocKind, encode, seal};
 
     // 1. Verify the built `blaze-launcher` ELF binary itself has `DT_NEEDED libm.so.6`.
     let launcher_bytes = std::fs::read(env!("CARGO_BIN_EXE_blaze-launcher")).expect("read blaze-launcher binary");
@@ -391,10 +394,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     const CMP_W0_W1: u32 = 0x6B01_001F;
     const B_EQ_PLUS16: u32 = 0x5400_0080;
 
-    let emit = |rec: &mut CodeRecord<'_>, inst: u32| {
+    let emit = |rec: &mut Emitted<'_>, inst: u32| {
         rec.code.extend_from_slice(&inst.to_le_bytes());
     };
-    let emit_u64 = |rec: &mut CodeRecord<'_>, reg: u32, bits: u64| {
+    let emit_u64 = |rec: &mut Emitted<'_>, reg: u32, bits: u64| {
         let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
         let imm1 = u32::try_from((bits >> 16) & 0xFFFF).expect("u16");
         let imm2 = u32::try_from((bits >> 32) & 0xFFFF).expect("u16");
@@ -404,12 +407,12 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, 0xF2C0_0000 | (imm2 << 5) | reg);
         emit(rec, 0xF2E0_0000 | (imm3 << 5) | reg);
     };
-    let emit_f64_arg = |rec: &mut CodeRecord<'_>, reg: u32, val: f64| {
+    let emit_f64_arg = |rec: &mut Emitted<'_>, reg: u32, val: f64| {
         emit_u64(rec, reg, val.to_bits());
         // FMOV D<reg>, X<reg>
         emit(rec, 0x9E67_0000 | (reg << 5) | reg);
     };
-    let emit_check_f64 = |rec: &mut CodeRecord<'_>, name: &str, args: &[f64], want: f64, fail_code: u32| {
+    let emit_check_f64 = |rec: &mut Emitted<'_>, name: &str, args: &[f64], want: f64, fail_code: u32| {
         for (i, &arg) in args.iter().enumerate() {
             let reg = u32::try_from(i).expect("arg reg");
             emit_f64_arg(rec, reg, arg);
@@ -419,7 +422,8 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, ADRP_X16);
         emit(rec, LDR_X16);
         emit(rec, BLR_X16);
-        rec.sites.push(Site { at: call_at, kind: SiteKind::Call, target, addend: 0 });
+        rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         // FMOV X0, D0; load want into X1; CMP X0, X1; B.EQ +16; MOVZ W0, #fail_code; LDP; RET
         emit(rec, 0x9E66_0000);
         emit_u64(rec, 1, want.to_bits());
@@ -432,7 +436,7 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
 
     let alloc = blaze_own::SharedAlloc::global().local();
     let main_sym = CodeSymbol([0x44; 32]);
-    let mut main_rec = CodeRecord::new_in(alloc);
+    let mut main_rec = Emitted::new_in(alloc);
     emit(&mut main_rec, STP_FP_LR_PRE16);
     emit(&mut main_rec, MOV_FP_SP);
 
@@ -456,7 +460,8 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     emit(&mut main_rec, ADRP_X16);
     emit(&mut main_rec, LDR_X16);
     emit(&mut main_rec, BLR_X16);
-    main_rec.sites.push(Site { at: call_at, kind: SiteKind::Call, target: t_log2f, addend: 0 });
+    main_rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_log2f, addend: 0 });
+    main_rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_log2f, addend: 0 });
     emit(&mut main_rec, 0x1E26_0000); // FMOV W0, S0
     emit_u64(&mut main_rec, 1, u64::from(3.0f32.to_bits()));
     emit(&mut main_rec, CMP_W0_W1);
@@ -470,9 +475,9 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     emit(&mut main_rec, LDP_FP_LR_POST16);
     emit(&mut main_rec, RET);
 
-    main_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    main_rec.unwind_frame = Some(Frame::PLAIN);
     let mut main_bytes = blaze_own::Vec::new_in(alloc);
-    main_rec.seal().expect("main seals").encode(&mut main_bytes);
+    encode(&seal(main_rec).expect("main seals"), &mut main_bytes);
     let main_id = blaze_blake3::hash(&main_bytes);
 
     let tmp = std::env::temp_dir().join(format!("blaze-launcher-libm-{}", std::process::id()));

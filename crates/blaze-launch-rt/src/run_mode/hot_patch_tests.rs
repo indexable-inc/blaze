@@ -21,7 +21,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use blaze_code::a64::{BLR_X16, RET};
-use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 use blaze_launch::wire::run::{
     Declared, Down, FnSigHash, HotPatchRefuse, HotPatchUp, PatchBind, SlotSig,
     Symbol as WireSymbol, Up, is_hot_patch_frame,
@@ -51,20 +52,20 @@ const CALLEE2_SYM: CodeSymbol = CodeSymbol([0xC3; 32]);
 const CHECKPOINT_NAME: &str = "blaze_test_hot_checkpoint";
 
 fn encode_const_fn(val: u16, alloc: Alloc<'static>) -> (RecordId, std::vec::Vec<u8>) {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [movz_w0(val), RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
-    let sealed = r.seal().expect("seal const fn");
+    let sealed = seal(r).expect("seal const fn");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     let bytes = out.as_slice().to_vec();
     let id = RecordId(blaze_blake3::hash(&bytes));
     (id, bytes)
 }
 
 fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, std::vec::Vec<u8>) {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     let callee_target = r.target(Target { space: Space::Func, symbol: CALLEE_SYM });
     let cp_target = r.outside(CHECKPOINT_NAME);
 
@@ -79,32 +80,25 @@ fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, std::vec::Vec<u8>) {
         push_inst(&mut r.code, ADRP_X16);
         push_inst(&mut r.code, LDR_X16_X16);
         push_inst(&mut r.code, BLR_X16);
-        r.sites.push(Site {
-            at: call_callee_at,
-            kind: SiteKind::Call,
-            target: callee_target,
-            addend: 0,
-        });
+        r.relocs.push(Reloc { at: call_callee_at, in_relro: false, kind: RelocKind::GotPage21, target: callee_target, addend: 0 });
+        r.relocs.push(Reloc { at: call_callee_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 });
         push_inst(&mut r.code, MOV_W1_W0);
         push_inst(&mut r.code, movz_w0(stage));
         let call_cp_at = r.code.len() as u32;
         push_inst(&mut r.code, ADRP_X16);
         push_inst(&mut r.code, LDR_X16_X16);
         push_inst(&mut r.code, BLR_X16);
-        r.sites.push(Site {
-            at: call_cp_at,
-            kind: SiteKind::Call,
-            target: cp_target,
-            addend: 0,
-        });
+        r.relocs.push(Reloc { at: call_cp_at, in_relro: false, kind: RelocKind::GotPage21, target: cp_target, addend: 0 });
+        r.relocs.push(Reloc { at: call_cp_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: cp_target, addend: 0 });
     }
 
     push_inst(&mut r.code, LDP_FP_LR_POST);
     push_inst(&mut r.code, RET);
 
-    let sealed = r.seal().expect("seal entry fn");
+    declare(&mut r, &BasicDeclares).expect("declare entry fn");
+    let sealed = seal(r).expect("seal entry fn");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     let bytes = out.as_slice().to_vec();
     let id = RecordId(blaze_blake3::hash(&bytes));
     (id, bytes)

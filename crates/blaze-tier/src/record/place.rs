@@ -333,3 +333,67 @@ fn import_word(view: &RecordView<'_>, words: &mut dyn Words, i: usize, symbol: S
     }
     Ok(word)
 }
+
+/// What the instruction at `offset` of `view`'s code is, when it is a trap (`brk #imm16` on
+/// AArch64, `ud2` on x86-64): `None` when the offset is outside the code, misaligned on AArch64,
+/// or not a trap instruction. Also reports the callee if the trap immediately follows a call site.
+pub fn trap_at(view: &RecordView<'_>, offset: u64) -> Option<blaze_code::trap::TrapAt> {
+    use blaze_code::trap::{Reason, TrapAt, brk, is_ud2};
+
+    let code = view.code();
+    let at = usize::try_from(offset).ok()?;
+    let (reason, after_call) = if view.is_x86_64() {
+        if !is_ud2(code.get(at..)?) {
+            return None;
+        }
+        let mut after = None;
+        for i in 0..view.relocs() {
+            let r = view.reloc(i);
+            if r.in_relro || u64::from(r.at) + 4 != offset {
+                continue;
+            }
+            let r_at = r.at as usize;
+            let is_call = match r.kind {
+                RelocKind::Pc32 => r_at >= 1 && code.get(r_at - 1) == Some(&0xE8),
+                RelocKind::GotPc32 => r_at >= 2 && code.get(r_at - 2..r_at) == Some(&[0xFF, 0x15]),
+                _ => false,
+            };
+            if is_call && r.target != OWN_CODE && r.target != OWN_RELRO {
+                let target = view.target(r.target as usize);
+                if target.space == Space::Func || target.space.is_outside() {
+                    after = Some(target.symbol);
+                }
+                break;
+            }
+        }
+        (Reason::Unreachable, after)
+    } else {
+        if at % 4 != 0 {
+            return None;
+        }
+        let word = u32::from_le_bytes(*code.get(at..)?.first_chunk::<4>()?);
+        let reason = Reason::of(brk(word)?);
+        let mut after = None;
+        for i in 0..view.relocs() {
+            let r = view.reloc(i);
+            if r.in_relro {
+                continue;
+            }
+            let ended_here = match r.kind {
+                RelocKind::GotPageOff12 => u64::from(r.at) + 8 == offset && calls(code, r.at),
+                RelocKind::Branch26 => u64::from(r.at) + 4 == offset,
+                _ => false,
+            };
+            if ended_here && r.target != OWN_CODE && r.target != OWN_RELRO {
+                let target = view.target(r.target as usize);
+                if target.space == Space::Func || target.space.is_outside() {
+                    after = Some(target.symbol);
+                }
+                break;
+            }
+        }
+        (reason, after)
+    };
+    let construct = u32::try_from(at).ok().and_then(|at| view.trap_at(at));
+    Some(TrapAt { reason, after_call, construct })
+}

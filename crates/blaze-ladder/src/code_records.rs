@@ -50,18 +50,16 @@ use core::fmt;
 use std::boxed::Box;
 
 use blaze_build::tls;
-use blaze_code::record::{CodeView, DecodeError, MAGIC, RecordError, Space, Symbol, Target, TrapSource};
-use blaze_emit::{AddressWord, EmitError, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
+use blaze_code::record::{Space, Symbol, Target, TrapSource};
+use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Verified;
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_tier::TierName;
-use blaze_tier::Tier as _;
 use blaze_tier::record::{
-    Declare as TierDeclare, DeclaredKind as TierDeclaredKind, Declares as TierDeclares,
-    FormError as TierFormError, MAGIC as BZCODE10_MAGIC, RecordView as TierRecordView,
-    declare as declare_bzcode10, encode as encode_bzcode10, read as read_bzcode10, seal_x86_64,
+    Declare, DeclaredKind, Declares, FormError, MAGIC, RecordView, declare, encode,
+    read as read_record, seal,
 };
 use blaze_toolchain::ToolchainId;
 use edition::PackageEdition;
@@ -94,7 +92,8 @@ pub mod statics;
 /// 9: a static's entry carries the datum of each vtable its datum names (`statics`).
 /// 10: call targets and vtable entries canonicalize polymorphizable generic instances via
 /// `front2::poly_canon`, guarded by `ReadKind::PolyBodyText`.
-pub const ENTRY_FORM: u32 = 10;
+/// 11: unified `bzcode10` (`blaze-tier::RecordView`) code records across all architectures.
+pub const ENTRY_FORM: u32 = 11;
 
 /// One vtable a code record names, as the entry carries it (run.md, "Statics in the run": a
 /// vtable is data the child places before the record, as a static's datum is): its symbol
@@ -456,7 +455,7 @@ pub enum CodeRecordError {
     /// The emitter refused it.
     Emit(RecordEmitError),
     /// The record did not seal.
-    Seal(RecordError),
+    Seal(FormError),
     /// A reference has no symbol.
     Symbol(SymbolError),
     /// The store refused it.
@@ -548,74 +547,59 @@ pub fn make_entry_reading<'a, 'd>(
     make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], isa, alloc)
 }
 
-struct MakeEntryDeclares<'a, 'd> {
+/// Target declarer for sealing `bzcode10` code records emitted by `make_entry_with_vtables`
+/// and `emit_code_record_for_machine_with_abi`.
+struct EntryDeclares<'a, 'd> {
     declared: &'a [Declared<'d>],
-    statics: &'a [ItemKey],
-    tls: &'a [ItemKey],
+    names: &'a InstanceNames<'a>,
     tls_getter: Symbol,
     tls_desc: Symbol,
 }
 
-impl TierDeclares for MakeEntryDeclares<'_, '_> {
-    fn declared(&self, t: Target) -> Option<TierDeclare<'_>> {
+impl Declares for EntryDeclares<'_, '_> {
+    fn declared(&self, t: Target) -> Option<Declare<'_>> {
         match t.space {
             Space::Func => {
                 if t.symbol == self.tls_getter {
-                    Some(TierDeclare { kind: TierDeclaredKind::TlsGetter, item: 0, name: &[] })
-                } else if let Some(d) = self.declared.iter().find(|d| !d.name.is_empty() && fn_symbol_of_name(d.name) == t.symbol) {
-                    Some(TierDeclare { kind: TierDeclaredKind::Instance, item: d.tabled.0, name: d.name })
+                    Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] })
+                } else if let Some(d) = self.declared.iter().find(|d| {
+                    !d.name.is_empty() && fn_symbol_of_name(d.name) == t.symbol
+                }) {
+                    Some(Declare { kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name })
                 } else {
-                    Some(TierDeclare { kind: TierDeclaredKind::Instance, item: 0, name: b"fn" })
+                    Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"fn" })
                 }
             }
             Space::Static => {
                 if t.symbol == self.tls_desc {
-                    Some(TierDeclare { kind: TierDeclaredKind::TlsDescriptor, item: 0, name: &[] })
-                } else if let Some(&item) = self.statics.iter().find(|&&item| static_symbol(item) == t.symbol) {
-                    Some(TierDeclare { kind: TierDeclaredKind::Static, item: item.0, name: &[] })
+                    Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] })
                 } else {
-                    Some(TierDeclare { kind: TierDeclaredKind::Static, item: 0, name: &[] })
+                    let item = self
+                        .names
+                        .statics
+                        .iter()
+                        .copied()
+                        .find(|&s| static_symbol(s) == t.symbol)
+                        .map_or(0, |k| k.0);
+                    Some(Declare { kind: DeclaredKind::Static, item, name: &[] })
                 }
             }
-            Space::Vtable => Some(TierDeclare { kind: TierDeclaredKind::Vtable, item: 0, name: b"vt" }),
+            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"vt" }),
             Space::Tls => {
-                let item = self.tls.iter().find(|&&item| tls_symbol(item) == t.symbol).map_or(0, |k| k.0);
-                Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item, name: &[] })
+                let item = self
+                    .names
+                    .tls
+                    .iter()
+                    .copied()
+                    .find(|&s| tls_symbol(s) == t.symbol)
+                    .map_or(0, |k| k.0);
+                Some(Declare { kind: DeclaredKind::ThreadLocal, item, name: &[] })
             }
             Space::Outside | Space::WeakOutside => None,
         }
     }
 }
 
-fn tier_err_to_record_emit(err: blaze_tier::TierError) -> RecordEmitError {
-    match err {
-        blaze_tier::TierError::NoName { of, .. } => RecordEmitError::NoSymbol { of },
-        blaze_tier::TierError::TooLarge { what, .. } => RecordEmitError::Emit(EmitError::TooLarge { what }),
-        blaze_tier::TierError::Refused { what, .. } => RecordEmitError::Emit(EmitError::Record { why: what }),
-        blaze_tier::TierError::Machine { .. } => RecordEmitError::Emit(EmitError::Record {
-            why: "target machine not supported by optimizer tier",
-        }),
-        blaze_tier::TierError::Table { .. } => RecordEmitError::Emit(EmitError::Record {
-            why: "optimizer tier table error",
-        }),
-        blaze_tier::TierError::Record { .. } => RecordEmitError::Emit(EmitError::Record {
-            why: "optimizer tier produced invalid bzcode10 record",
-        }),
-        blaze_tier::TierError::Pass { .. } => RecordEmitError::Emit(EmitError::Record {
-            why: "optimizer mid-end pass failed",
-        }),
-        blaze_tier::TierError::PassBrokeVerify { .. } => RecordEmitError::Emit(EmitError::Record {
-            why: "optimizer mid-end pass broke LIR verification",
-        }),
-    }
-}
-
-/// [`make_entry_reading`] carrying `vtables`, the datum of each vtable the record names (form 6:
-/// after the thread-locals, their count (4), then each: its symbol (32), its datum's length (4)
-/// and bytes, ascending by symbol and each once). The run's parent sends each before the
-/// record (blaze-cli run_parent.rs `Lazy::resolve`). `traps` is the build's trap table
-/// (blaze-build `Built::traps`): the record's trap rows, what a fault's report names the
-/// construct an `unreachable` ends by.
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
 pub fn make_entry_with_vtables<'a, 'd>(
     func: Verified<'_>,
@@ -628,74 +612,31 @@ pub fn make_entry_with_vtables<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    let mut code: AVec<'_, u8> = Vec::new_in(alloc);
-    let insts: u32 = if isa.arch == blaze_emit::Arch::X86_64 {
-        let os = match isa.os {
-            Os::MacOs => blaze_tier::Os::MacOs,
-            Os::Linux => blaze_tier::Os::Linux,
-        };
-        let machine = blaze_tier::Machine {
-            arch: blaze_tier::Arch::X86_64,
-            os,
-            features: blaze_tier::Machine::X64_LEVEL,
-        };
-        let tier = blaze_emit::opt::Optimizer::fast();
-        let routed = Routed { names, routines: *routines.places() };
-        let mut emitted = tier
-            .emit(func, &routed, machine, alloc)
-            .map_err(|why| routines.refusal(tier_err_to_record_emit(why)))?;
-        for r in blaze_lir::legalize::SoftFloat::ALL {
-            if let Some(place) = routines.places().place(r)
-                && let Ok(p) = usize::try_from(place)
-                && let Some(&Callee::Symbol(rsym)) = names.funcs.get(p)
-                && emitted.targets.iter().any(|t| t.space == Space::Func && t.symbol == rsym)
-            {
-                declared.push(routines.declared(r)?);
-            }
-        }
-        declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
-        declared.dedup();
-        let entry_declares = MakeEntryDeclares {
-            declared: declared.as_slice(),
-            statics: names.statics,
-            tls: names.tls,
-            tls_getter: tls_getter_symbol(),
-            tls_desc: tls_desc_symbol(),
-        };
-        declare_bzcode10(&mut emitted, &entry_declares).map_err(|_| {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "x86-64 bzcode10 entry record failed declare",
-            }))
-        })?;
-        let insts_len = u32::try_from(emitted.code.len())
-            .map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what: "x86-64 entry's instructions" }))?;
-        let sealed = seal_x86_64(emitted).map_err(|_| {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "x86-64 bzcode10 entry record failed seal",
-            }))
-        })?;
-        encode_bzcode10(&sealed, &mut code);
-        insts_len
-    } else {
-        let (record, insts, called) =
-            emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
-        // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
-        // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
-        for r in called.iter() {
-            declared.push(routines.declared(r)?);
-        }
-        // The record form carries landing pads and the unwind word (blaze-emit pass/unwind.rs).
-        let sealed = record.seal().map_err(CodeRecordError::Seal)?;
-        sealed.encode(&mut code);
-        declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
-        declared.dedup();
-        insts
+    let (mut record, insts, called) =
+        emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
+    // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
+    // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
+    for r in called.iter() {
+        declared.push(routines.declared(r)?);
+    }
+    declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
+    declared.dedup();
+    // Seal into canonical `bzcode10` (carries landing pads, unwind frame/rows, traps, positions).
+    let entry_declares = EntryDeclares {
+        declared: declared.as_slice(),
+        names,
+        tls_getter: tls_getter_symbol(),
+        tls_desc: tls_desc_symbol(),
     };
+    declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
+    let sealed = seal(record).map_err(CodeRecordError::Seal)?;
+    let mut code: AVec<'_, u8> = Vec::new_in(alloc);
+    encode(&sealed, &mut code);
     let mut out: AVec<'a, u8> = Vec::new_in(alloc);
     out.extend_from_slice(&ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
     out.extend_from_slice(&insts.to_le_bytes());
-    let len = |n: usize, what: &'static str| u32::try_from(n).map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what }));
+    let len = |n: usize, what: &'static str| u32::try_from(n).map_err(|_| CodeRecordError::Seal(FormError::TooLarge { what }));
     out.extend_from_slice(&len(code.len(), "entry's record")?.to_le_bytes());
     out.extend_from_slice(&code);
     out.extend_from_slice(&len(declared.len(), "entry's declared instances")?.to_le_bytes());
@@ -707,10 +648,10 @@ pub fn make_entry_with_vtables<'a, 'd>(
     // A foreign static has no entry to send (its place is its C symbol): not declared.
     let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(names.statics.len(), alloc);
     own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
-    put_statics(&own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    put_statics(&own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 5: the thread-locals, in the same keys form (each one's template is sent before the
     // record, as a static is).
-    put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 6: the vtables' data, ascending by symbol, each once (one vtable named at two sites
     // is one datum: its symbol is its whole identity).
     vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
@@ -804,7 +745,7 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
-    let (record, _insts, called, clobbers) =
+    let (mut record, _insts, called, clobbers) =
         blaze_emit::emit_opt_record_for_machine_with_abi(
             func,
             names,
@@ -818,9 +759,16 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     for r in called.iter() {
         extra_declared.push(routines.declared(r)?);
     }
-    let sealed = record.seal().map_err(CodeRecordError::Seal)?;
+    let entry_declares = EntryDeclares {
+        declared: extra_declared.as_slice(),
+        names,
+        tls_getter: tls_getter_symbol(),
+        tls_desc: tls_desc_symbol(),
+    };
+    declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
+    let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut code: AVec<'a, u8> = Vec::new_in(alloc);
-    sealed.encode(&mut code);
+    encode(&sealed, &mut code);
     Ok((code, extra_declared, clobbers))
 }
 
@@ -885,9 +833,7 @@ pub enum EntryError {
     /// Read-list rows not sorted by question, or one question twice.
     ReadsOrder,
     /// The record inside does not read.
-    Record(DecodeError),
-    /// The `bzcode10` record inside does not read.
-    TierRecord(TierFormError),
+    Record(FormError),
     /// The instructions' length is past the record's code.
     Instructions(AddressWord),
     /// The declared statics are not ascending, or one comes twice.
@@ -910,7 +856,6 @@ impl fmt::Display for EntryError {
             EntryError::Trailing => write!(f, "{rule} has bytes after its last read-list row"),
             EntryError::ReadsOrder => write!(f, "{rule}'s read list is not sorted by question, each once"),
             EntryError::Record(why) => write!(f, "{rule}'s record does not read: {why}"),
-            EntryError::TierRecord(why) => write!(f, "{rule}'s bzcode10 record does not read: {why}"),
             EntryError::Instructions(why) => write!(f, "{rule}: {why}"),
             EntryError::StaticsOrder => write!(f, "{rule}'s declared statics are not ascending by item key, each once"),
             EntryError::Datum(why) => write!(f, "a static's entry (code_records.rs `statics::make_static_entry`) holds a datum that does not read: {why}"),
@@ -922,84 +867,11 @@ impl fmt::Display for EntryError {
 
 impl core::error::Error for EntryError {}
 
-/// The sealed machine-code record inside an [`EntryView`]: either legacy AArch64 `CodeView`
-/// (`bzcode09`) or target-neutral `blaze_tier::record::RecordView` (`bzcode10`, used on x86-64).
-#[derive(Clone, Copy)]
-pub enum EntryRecord<'b> {
-    V1(CodeView<'b>),
-    V2(TierRecordView<'b>),
-}
-
-impl<'b> EntryRecord<'b> {
-    pub fn bytes(&self) -> &'b [u8] {
-        match *self {
-            EntryRecord::V1(v) => v.bytes(),
-            EntryRecord::V2(v) => v.bytes(),
-        }
-    }
-
-    pub fn code(&self) -> &'b [u8] {
-        match *self {
-            EntryRecord::V1(v) => v.code(),
-            EntryRecord::V2(v) => v.code(),
-        }
-    }
-
-    pub fn targets(&self) -> usize {
-        match *self {
-            EntryRecord::V1(v) => v.targets(),
-            EntryRecord::V2(v) => v.targets(),
-        }
-    }
-
-    pub fn target(&self, i: usize) -> Target {
-        match *self {
-            EntryRecord::V1(v) => v.target(i),
-            EntryRecord::V2(v) => v.target(i),
-        }
-    }
-
-    pub fn name(&self, symbol: Symbol) -> Option<&'b str> {
-        match *self {
-            EntryRecord::V1(v) => v.name(symbol),
-            EntryRecord::V2(v) => v.name(symbol),
-        }
-    }
-
-    pub fn positions(&self) -> usize {
-        match *self {
-            EntryRecord::V1(v) => v.positions(),
-            EntryRecord::V2(v) => v.position_slots(),
-        }
-    }
-
-    pub fn position(&self, i: usize) -> blaze_code::record::PositionRow {
-        match *self {
-            EntryRecord::V1(v) => v.position(i),
-            EntryRecord::V2(v) => v.position_slot(i),
-        }
-    }
-
-    pub fn as_code_view(&self) -> Option<CodeView<'b>> {
-        match *self {
-            EntryRecord::V1(v) => Some(v),
-            EntryRecord::V2(_) => None,
-        }
-    }
-
-    pub fn as_tier_view(&self) -> Option<TierRecordView<'b>> {
-        match *self {
-            EntryRecord::V1(_) => None,
-            EntryRecord::V2(v) => Some(v),
-        }
-    }
-}
-
 /// An entry read in place.
 #[derive(Clone, Copy)]
 pub struct EntryView<'b> {
     pub insts: u32,
-    pub record: EntryRecord<'b>,
+    pub record: RecordView<'b>,
     /// The declared instances' bytes (checked whole by [`EntryView::read`]).
     declared: &'b [u8],
     count: u32,
@@ -1106,12 +978,7 @@ impl<'b> EntryView<'b> {
         }
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
-        let raw_record = c.take(len, "record")?;
-        let record = if raw_record.starts_with(&BZCODE10_MAGIC) {
-            EntryRecord::V2(read_bzcode10(raw_record).map_err(EntryError::TierRecord)?)
-        } else {
-            EntryRecord::V1(CodeView::read(raw_record).map_err(EntryError::Record)?)
-        };
+        let record = read_record(c.take(len, "record")?).map_err(EntryError::Record)?;
         if usize::try_from(insts).unwrap_or(usize::MAX) > record.code().len() {
             return Err(EntryError::Instructions(AddressWord::Instructions {
                 insts,
@@ -1196,10 +1063,7 @@ impl<'b> EntryView<'b> {
     /// The record's instructions checked to hold no address word (blaze-emit
     /// `no_address_word`); the count of its sites.
     pub fn no_address_word(&self) -> Result<usize, AddressWord> {
-        match self.record {
-            EntryRecord::V1(cv) => no_address_word(&cv, self.insts),
-            EntryRecord::V2(rv) => Ok(rv.relocs()),
-        }
+        no_address_word(&self.record, self.insts)
     }
 }
 
@@ -1386,7 +1250,7 @@ pub fn instance_declares(
     routines: &crate::front2::builtins_shim::Routines<'_>,
     alloc: Alloc<'static>,
 ) -> Result<crate::declared_names::DeclaredNames<'static>, CodeRecordError> {
-    let large = |_| CodeRecordError::Seal(RecordError::TooLarge { what: "an instance's declared names" });
+    let large = |_| CodeRecordError::Seal(FormError::TooLarge { what: "an instance's declared names" });
     let mut d = crate::declared_names::DeclaredNames::new_in(alloc);
     for row in reached {
         d.instance(row.tabled, row.name).map_err(large)?;
@@ -1508,7 +1372,7 @@ impl<'s> RecordRun<'s> {
 
 #[cfg(test)]
 mod x86_64_entry_tests {
-    use super::{BZCODE10_MAGIC, EntryRecord, EntryView, make_getter_entry, statics};
+    use super::{EntryView, make_getter_entry, statics};
     use crate::tls_index::make_ender_entry;
     use blaze_emit::{Arch, Isa, Os};
 
@@ -1520,21 +1384,15 @@ mod x86_64_entry_tests {
 
         let getter = make_getter_entry(x64_isa, alloc).expect("x86-64 TLS getter entry must emit");
         let getter_view = EntryView::read(getter.as_slice()).expect("x86-64 TLS getter entry must decode");
-        assert!(getter_view.record.bytes().starts_with(&BZCODE10_MAGIC), "x86-64 entry must embed bzcode10");
-        let EntryRecord::V2(getter_rv) = getter_view.record else {
-            panic!("x86-64 EntryView must decode as EntryRecord::V2");
-        };
-        assert!(getter_rv.is_x86_64(), "x86-64 bzcode10 record must set FLAG_X86_64");
-        assert!(!getter_rv.code().is_empty());
-        assert_eq!(statics::entry_record(getter.as_slice()).expect("entry_record"), getter_rv.bytes());
+        assert!(getter_view.record.bytes().starts_with(b"bzcode10"), "x86-64 entry must embed bzcode10");
+        assert!(getter_view.record.is_x86_64(), "x86-64 bzcode10 record must set FLAG_X86_64");
+        assert!(!getter_view.record.code().is_empty());
+        assert_eq!(statics::entry_record(getter.as_slice()).expect("entry_record"), getter_view.record.bytes());
 
         let ender = make_ender_entry(x64_isa, alloc).expect("x86-64 TLS ender entry must emit");
         let ender_view = EntryView::read(ender.as_slice()).expect("x86-64 TLS ender entry must decode");
-        let EntryRecord::V2(ender_rv) = ender_view.record else {
-            panic!("x86-64 ender EntryView must decode as EntryRecord::V2");
-        };
-        assert!(ender_rv.is_x86_64(), "x86-64 ender bzcode10 record must set FLAG_X86_64");
-        assert!(!ender_rv.code().is_empty());
+        assert!(ender_view.record.is_x86_64(), "x86-64 ender bzcode10 record must set FLAG_X86_64");
+        assert!(!ender_view.record.code().is_empty());
         assert!(ender_view.no_address_word().is_ok());
     }
 }

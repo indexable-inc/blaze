@@ -47,6 +47,7 @@ blaze-sys.workspace = true
 [dev-dependencies]
 blaze-blake3.workspace = true
 blaze-code.workspace = true
+blaze-tier.workspace = true
 
 [lints]
 workspace = true

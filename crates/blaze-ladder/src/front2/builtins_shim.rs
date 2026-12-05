@@ -29,7 +29,8 @@
 
 use core::fmt;
 
-use blaze_code::record::{RecordError, Symbol};
+use blaze_code::record::Symbol;
+use blaze_tier::record::FormError;
 use blaze_emit::{RecordEmitError, RoutinePlaces};
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lower::head;
@@ -318,7 +319,7 @@ impl<'a> BoundRef<'a> {
             let place = u32::try_from(funcs.len())
                 .ok()
                 .filter(|&p| p != u32::MAX)
-                .ok_or(CodeRecordError::Seal(RecordError::TooLarge { what: "an instance's function references" }))?;
+                .ok_or(CodeRecordError::Seal(FormError::TooLarge { what: "an instance's function references" }))?;
             places.bind(r, place);
             funcs.push(Callee::Symbol(symbol));
         }

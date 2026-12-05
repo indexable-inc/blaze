@@ -3,12 +3,13 @@
 //! arm"; the same row with a site nothing places names the item and byte; a row with no site
 //! names the construct alone; a `brk` with no row says only the reason.
 
-use blaze_code::record::{CodeRecord, Held, TrapKind, TrapRow};
+use blaze_code::record::{Held, TrapKind, TrapRow};
 use blaze_code::trap;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{Fault, Placed, Signal, Spot};
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Erased, Inline, Vec};
+use blaze_tier::record::{Emitted, encode, seal};
 use blaze_typeck::ItemKey;
 
 use super::{Named, Places, SiteShown, report};
@@ -41,16 +42,16 @@ impl Places for World {
 /// The record: `nop`, then `brk #0xff02` at 4, 8 and 12; trap rows at 4 (a `match`, sited) and
 /// 8 (a `let`-`else`, no site); none at 12.
 fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = Emitted::new_in(alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
     for word in [0xd503_201fu32, brk, brk, brk] {
         record.code.extend_from_slice(&word.to_le_bytes());
     }
     record.traps.push(TrapRow { at: 8, kind: TrapKind::LetElse, site: None, held: Held::Unknown, subject: None });
     record.traps.push(TrapRow { at: 4, kind: TrapKind::MatchNoArm, site: Some((OWNER, 7)), held: Held::Unknown, subject: None });
-    let sealed = record.seal().expect("the record seals");
+    let sealed = seal(record).expect("the record seals");
     let mut bytes = Vec::new_in(alloc);
-    sealed.encode(&mut bytes);
+    encode(&sealed, &mut bytes);
     bytes
 }
 

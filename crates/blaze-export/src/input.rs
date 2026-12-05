@@ -3,7 +3,7 @@
 //! runs left. Everything here is borrowed: the caller holds the records (read in place from the
 //! store) and the export keeps nothing.
 
-use blaze_code::record::{CodeView, Symbol, Target};
+use blaze_code::record::{Symbol, Target};
 use blaze_native::image::Image;
 use blaze_tier::record::RecordView;
 
@@ -24,17 +24,6 @@ pub enum Tier {
 pub struct RecordFunction<'r> {
     pub symbol: Symbol,
     pub record: RecordView<'r>,
-    pub tier: Tier,
-}
-
-/// One reached function instance: its symbol (blaze-program's, by item and type arguments), its
-/// sealed record read in place, and the tier that record was made at.
-///
-/// Temporary `CodeView` boundary type kept until PR 2 cuts `blaze-cli` over to [`RecordFunction`].
-#[derive(Clone, Copy)]
-pub struct Function<'r> {
-    pub symbol: Symbol,
-    pub record: CodeView<'r>,
     pub tier: Tier,
 }
 
@@ -207,55 +196,6 @@ pub struct TlsRuntime {
 /// (`.comment`) images when [`ProgramIn::producer`] is `None`. Contains no host paths or
 /// timestamps so output bytes stay bit-for-bit deterministic across machines.
 pub const DEFAULT_PRODUCER: &str = "blaze 0.0.0";
-
-/// One export's whole input.
-#[derive(Clone, Copy)]
-pub struct ProgramIn<'r> {
-    /// The program's name: the code signature's identifier on macOS. Text from the manifest,
-    /// never a path, so the bytes do not depend on where the project is.
-    pub name: &'r str,
-    /// Every function the program reaches, each once, in any order.
-    pub functions: &'r [Function<'r>],
-    /// Every static, vtable, and thread-local template a record or a datum names, each once, in
-    /// any order.
-    pub data: &'r [Data<'r>],
-    pub entry: Entry,
-    pub panic: Panic,
-    /// The program's personality routine (its `eh_personality` lang item: std's
-    /// `rust_eh_personality`), one of `functions`: named by the unwind tables' CIE when a row
-    /// lands. `None` refuses any landing row by name (`ExportError::NoPersonality`).
-    pub personality: Option<Symbol>,
-    /// The program's thread-local runtime (`descriptor` and `ender`), when any function or datum
-    /// names a Rust thread-local (`Space::Tls`). `None` refuses any `Space::Tls` target or datum
-    /// by name (`ExportError::NoTlsRuntime`).
-    pub tls: Option<TlsRuntime>,
-    pub profile: Option<Profile<'r>>,
-    /// The program's native library image (blaze-native `layout::lay`: the archive members its
-    /// `#[link]` libraries and build scripts pull), merged into the file (native_merge.rs);
-    /// `None`: the program links no C.
-    pub natives: Option<&'r Image<'r>>,
-    /// Every C name the program exports, sorted by name, each once (two exporters of one name
-    /// are refused by name). The front end gives it; only `natives`' words read it.
-    pub exports: &'r [CExport<'r>],
-    /// Rust statics placed in `.init_array` / `.init_array.<prio>` (ELF) or
-    /// `__DATA,__mod_init_func` (Mach-O), each naming a `Space::Static` datum in `data`.
-    pub inits: &'r [InitStatic],
-    /// Optional exporter-reserved bootstrap initializer function among `functions`, placed in
-    /// ELF `DT_INIT_ARRAY` / Mach-O `__DATA_CONST,__mod_init_func` strictly ahead of EVERY user
-    /// `InitStatic` (including `.init_array.00000` regardless of symbol ordering) and ahead of all
-    /// native C archive initializers (running immediately after `blaze-export`'s synthesized macOS
-    /// TLS setup when `tls` is `Some`). User code cannot express or tie this slot via
-    /// `#[link_section]`.
-    pub bootstrap_init: Option<Symbol>,
-    /// Optional human-readable names for reached functions (emitted as local Mach-O `N_SECT`
-    /// symbols so `nm`, `lldb`, `sample`, `xctrace`, and `otool`/`llvm-objdump` resolve addresses
-    /// to Rust function names). Any order; empty leaves the symbol table with imports only.
-    pub symbol_names: &'r [(Symbol, &'r str)],
-    /// Optional compiler provenance stamp (e.g. `"blaze 0.0.0 (nightly-2026-10-27) tier=optimized"`),
-    /// embedded in `__TEXT,__blaze_ver` (Mach-O) and `.comment` (ELF). Must contain no host paths,
-    /// timestamps, or NUL bytes; `None` embeds [`DEFAULT_PRODUCER`].
-    pub producer: Option<&'r str>,
-}
 
 /// One export's whole input over unified `bzcode10` ([`RecordView`]) records: supports both
 /// ARM64 (macOS Mach-O / Linux ELF) and x86-64 (Linux ELF), direct `Branch26` / `Pc32` calls,

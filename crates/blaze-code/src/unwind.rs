@@ -63,7 +63,7 @@
 
 use core::fmt;
 
-use crate::record::{CodeRecord, CodeView, Pad};
+use crate::record::Pad;
 
 /// The form of the frame word: arm64's standard frame record.
 pub const FORM_FRAME: u32 = 1;
@@ -134,10 +134,16 @@ impl Frame {
         x.chain(d)
     }
 
-    /// The prologue's bytes: the frame record's two instructions and one `stp` a saved pair.
+    /// The prologue's bytes on AArch64: the frame record's two instructions and one `stp` a saved pair.
     /// No call is before this offset.
     pub fn prologue(self) -> u32 {
         INST * (2 + self.x_pairs.count_ones() + self.d_pairs.count_ones())
+    }
+
+    /// The prologue's bytes on System V AMD64 (`x86_64`): `push rbp; mov rbp, rsp` (4 bytes) plus
+    /// 1 byte for `push rbx` (`x_pairs` bit 0) and 2 bytes per `push r12..r15` (`x_pairs` bits 1..5).
+    pub fn x64_prologue(self) -> u32 {
+        4 + u32::from(self.x_pairs & 1) + 2 * (self.x_pairs >> 1).count_ones()
     }
 }
 
@@ -250,65 +256,70 @@ impl fmt::Display for UnwindError {
 
 impl core::error::Error for UnwindError {}
 
-/// Writes `frame` and `rows` into `record`: the frame word and one pad a row. The rows are
-/// checked when the record is read ([`read`]); `CodeRecord::seal` sorts them.
-pub fn fill(record: &mut CodeRecord<'_>, frame: Frame, rows: &[Row]) -> Result<(), UnwindError> {
-    record.frame = frame.word()?;
-    for row in rows {
-        record.pads.push(row.pad());
-    }
-    Ok(())
-}
-
-/// A record's unwind rows, read in place from its encoded form ([`read`]) or taken from rows in
-/// memory ([`of_rows`]: blaze-tier's record), and checked whole either way.
+/// A record's unwind rows, read in place from a `bzcode10` section ([`from_raw_rows`]) or taken
+/// from rows in memory ([`of_rows`] / [`of_rows_x86_64`]), and checked whole either way.
 #[derive(Clone, Copy)]
 pub struct Unwind<'b> {
     frame: Option<Frame>,
+    is_x86_64: bool,
     rows: RowsIn<'b>,
 }
 
 /// Where an [`Unwind`]'s rows are.
 #[derive(Clone, Copy)]
 enum RowsIn<'b> {
-    /// A code record's pads (record.rs, `bzcode04`).
-    View(CodeView<'b>),
+    /// Raw 16-byte LE rows (`start`, `len`, `landing`, `action: u32`) from a `bzcode10` record.
+    Raw { bytes: &'b [u8], count: usize, code_len: u32 },
     /// Rows in memory, for `code_len` bytes of code.
     Rows { rows: &'b [Row], code_len: u32 },
 }
 
-/// Reads `view`'s unwind rows, checking every one: the frame word's form and bits; each pad's
-/// action, its shape, that it lies past the prologue and inside the code, that the pads are
-/// sorted and disjoint, and that each landing is where its action says.
-pub fn read(view: CodeView<'_>) -> Result<Unwind<'_>, UnwindError> {
-    let frame = Frame::of_word(view.frame())?;
-    check(frame, view.pads(), view.code().len() as u64, |i| view.pad(i))?;
-    Ok(Unwind { frame, rows: RowsIn::View(view) })
+fn raw_pad(bytes: &[u8], i: usize) -> Pad {
+    let at = i * 16;
+    let w = |off: usize| u32::from_le_bytes([bytes[at + off], bytes[at + off + 1], bytes[at + off + 2], bytes[at + off + 3]]);
+    Pad { start: w(0), len: w(4), landing: w(8), action: w(12) }
 }
 
-/// The same [`Unwind`] as [`read`] gives, from a frame and rows in memory for `code_len` bytes
-/// of code (blaze-tier's `Emitted::unwind_frame` and `Emitted::unwind`), checked by the same
-/// rules: a record made by any tier is unwound through by the one entry writer
-/// ([`crate::eh::entry`]).
+/// Reads raw 16-byte LE unwind rows (`start`, `len`, `landing`, `action: u32`) from a `bzcode10`
+/// record, checking every rule for AArch64 (`!is_x86_64`) or x86-64 (`is_x86_64`).
+pub fn from_raw_rows<'b>(
+    frame: Option<Frame>,
+    bytes: &'b [u8],
+    code_len: u32,
+    is_x86_64: bool,
+) -> Result<Unwind<'b>, UnwindError> {
+    let count = bytes.len() / 16;
+    check(frame, count, u64::from(code_len), is_x86_64, |i| raw_pad(bytes, i))?;
+    Ok(Unwind { frame, is_x86_64, rows: RowsIn::Raw { bytes, count, code_len } })
+}
+
+/// Constructs an AArch64 [`Unwind`] from a frame and rows in memory for `code_len` bytes of code,
+/// checked by the same rules so any tier is unwound through by [`crate::eh::entry`].
 pub fn of_rows(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
-    check(frame, rows.len(), u64::from(code_len), |i| rows[i].pad())?;
-    Ok(Unwind { frame, rows: RowsIn::Rows { rows, code_len } })
+    check(frame, rows.len(), u64::from(code_len), false, |i| rows[i].pad())?;
+    Ok(Unwind { frame, is_x86_64: false, rows: RowsIn::Rows { rows, code_len } })
 }
 
-/// [`read`]'s rules over `pads` pads of `code` bytes of code, pad `i` given by `pad(i)`.
-fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
+/// Like [`of_rows`], for variable-length System V AMD64 (`x86_64`) code.
+pub fn of_rows_x86_64(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
+    check(frame, rows.len(), u64::from(code_len), true, |i| rows[i].pad())?;
+    Ok(Unwind { frame, is_x86_64: true, rows: RowsIn::Rows { rows, code_len } })
+}
+
+/// Unwind row validation over `pads` pads of `code` bytes of code, pad `i` given by `pad(i)`.
+fn check(frame: Option<Frame>, pads: usize, code: u64, is_x86_64: bool, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
     let Some(frame) = frame else {
         return match pads {
             0 => Ok(()),
             n => Err(UnwindError::PadsWithoutFrame { pads: n as u32 }),
         };
     };
-    let prologue = frame.prologue();
+    let prologue = if is_x86_64 { frame.x64_prologue() } else { frame.prologue() };
     let mut end = 0u64;
     for i in 0..pads {
         let pad = pad(i);
         let action = Action::of_code(pad.action).ok_or(UnwindError::PadAction { start: pad.start, action: pad.action })?;
-        if pad.len == 0 || pad.start % INST != 0 || pad.len % INST != 0 {
+        if pad.len == 0 || (!is_x86_64 && (pad.start % INST != 0 || pad.len % INST != 0)) {
             return Err(UnwindError::PadShape { start: pad.start, len: pad.len });
         }
         if pad.start < prologue {
@@ -325,7 +336,7 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pa
         let lands = action != Action::Continue;
         let landing_ok = match lands {
             false => pad.landing == 0,
-            true => pad.landing >= prologue && pad.landing % INST == 0 && u64::from(pad.landing) < code,
+            true => pad.landing >= prologue && (is_x86_64 || pad.landing % INST == 0) && u64::from(pad.landing) < code,
         };
         if !landing_ok {
             return Err(UnwindError::PadLanding { start: pad.start, landing: pad.landing, action });
@@ -340,30 +351,34 @@ impl<'b> Unwind<'b> {
         self.frame
     }
 
+    /// Whether this unwind description is for System V AMD64 (`x86_64`) code.
+    pub fn is_x86_64(&self) -> bool {
+        self.is_x86_64
+    }
+
     /// The code's bytes: the range the unwind entry covers.
     pub fn code_len(&self) -> u32 {
         match self.rows {
-            RowsIn::View(view) => view.code().len() as u32,
-            RowsIn::Rows { code_len, .. } => code_len,
+            RowsIn::Raw { code_len, .. } | RowsIn::Rows { code_len, .. } => code_len,
         }
     }
 
     pub fn rows(&self) -> usize {
         match self.rows {
-            RowsIn::View(view) => view.pads(),
+            RowsIn::Raw { count, .. } => count,
             RowsIn::Rows { rows, .. } => rows.len(),
         }
     }
 
-    /// Row `i`, already checked by [`read`] or [`of_rows`].
+    /// Row `i`, already checked by [`from_raw_rows`], [`of_rows`], or [`of_rows_x86_64`].
     pub fn row(&self, i: usize) -> Row {
         let pad = match self.rows {
-            RowsIn::View(view) => view.pad(i),
+            RowsIn::Raw { bytes, .. } => raw_pad(bytes, i),
             RowsIn::Rows { rows, .. } => return rows[i],
         };
         let action = match Action::of_code(pad.action) {
             Some(action) => action,
-            None => unreachable!("`read` refused an unknown action"),
+            None => unreachable!("`from_raw_rows` refused an unknown action"),
         };
         Row { start: pad.start, len: pad.len, landing: pad.landing, action }
     }

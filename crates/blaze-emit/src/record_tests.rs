@@ -15,13 +15,14 @@
 //! tracked call: equal record bytes, caller placed at 2:5 then 5:5
 //! ```
 
-use blaze_code::record::{CodeView, OWN_CODE, PositionField, PositionPart, PositionRow, Sealed, SiteKind, Space, Symbol, Target};
+use blaze_code::record::{OWN_CODE, PositionField, PositionPart, PositionRow, Space, Symbol, Target};
 use blaze_lir::{
     Flags, Op, Ty, View,
     builder::{DataPosition, DataReloc, MemAttrs, Param, Variadic},
     func::{Conv, DataId, RefKind},
 };
 use blaze_own::{AVec, Alloc};
+use blaze_tier::record::{BasicDeclares, RelocKind, Sealed, declare, encode as encode_bzcode10, read as read_record, seal};
 
 use crate::{
     BULK_INLINE_MOST, EmitError, Isa, Named, Names, Outside, RecordEmitError,
@@ -78,14 +79,15 @@ impl Names for AllC {
 
 /// `func` in the record form, sealed, and its bytes of instructions.
 fn sealed_of(func: View<'_>, names: &dyn Names, isa: Isa) -> Result<(Sealed<'static>, u32), RecordEmitError> {
-    let (record, insts, _) = emit_record_up_to(blaze_lir::verify(func).expect("the test's function is LIR"), names, &crate::RoutinePlaces::NONE, isa, BULK_INLINE_MOST, Alloc::global())?;
-    let sealed = record.seal().unwrap_or_else(|why| panic!("the emitted record does not seal: {why}\n{}", blaze_lir::print(func)));
+    let (mut record, insts, _) = emit_record_up_to(blaze_lir::verify(func).expect("the test's function is LIR"), names, &crate::RoutinePlaces::NONE, isa, BULK_INLINE_MOST, Alloc::global())?;
+    declare(&mut record, &BasicDeclares).unwrap_or_else(|why| panic!("declare failed: {why}"));
+    let sealed = seal(record).unwrap_or_else(|why| panic!("the emitted record does not seal: {why}\n{}", blaze_lir::print(func)));
     Ok((sealed, insts))
 }
 
 fn encode(sealed: &Sealed<'static>) -> AVec<'static, u8> {
     let mut out = AVec::new_in(blaze_own::testing::heap().alloc());
-    sealed.encode(&mut out);
+    encode_bzcode10(sealed, &mut out);
     out
 }
 
@@ -116,51 +118,10 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
         Err(why) => panic!("the record form refuses what the literal-word form emits: {why}\n{}", text()),
     };
     let bytes = encode(&sealed);
-    let view = CodeView::read(&bytes).unwrap_or_else(|why| panic!("the record's bytes do not read: {why}\n{}", text()));
+    let view = read_record(&bytes).unwrap_or_else(|why| panic!("the record's bytes do not read: {why}\n{}", text()));
+    let sites = crate::no_address_word(&view, insts).unwrap_or_else(|why| panic!("no_address_word failed: {why}\n{}", text()));
     let code = view.code();
     let insts = insts as usize;
-    assert!(insts % 4 == 0 && insts <= code.len(), "{insts} bytes of instructions in {} of code", code.len());
-
-    let (mut at, mut site) = (0, 0);
-    while at < insts {
-        let word = inst(code, at);
-        assert_ne!(word & 0x3b00_0000, 0x1800_0000, "a load of a literal word at {at}\n{}", text());
-        if word & 0x9f00_0000 == 0x1000_0000 {
-            // A near `adr`, or the far own-data form's sum (pass/reach.rs).
-            let to = crate::record_check::adr_reaches(code, insts, at, word);
-            assert!(
-                to >= insts as i64 && to <= code.len() as i64,
-                "the `adr` at {at} reaches {to}, not the data after the {insts} bytes of instructions\n{}",
-                text()
-            );
-        }
-        if word & 0x9f00_0000 != 0x9000_0000 {
-            at += 4;
-            continue;
-        }
-        assert!(site < view.sites() && view.site(site).at as usize == at, "an `adrp` at {at} that no site row names\n{}", text());
-        let row = view.site(site);
-        let rd = word & 31;
-        assert_eq!(word, 0x9000_0000 | rd, "the `adrp` at {at} is emitted with a zero page");
-        let second = inst(code, at + 4);
-        match row.kind {
-            SiteKind::Relro => {
-                assert_eq!(second, 0x9100_0000 | (rd << 5) | rd, "`add x{rd}, x{rd}, #0` after the `adrp` at {at}");
-                assert!((row.addend as usize) < view.relro().len(), "the relro site at {at} addresses a byte of the relro part");
-            }
-            SiteKind::Load | SiteKind::Call => {
-                assert_eq!(second, 0xf940_0000 | (rd << 5) | rd, "`ldr x{rd}, [x{rd}]` after the `adrp` at {at}");
-                assert!((row.target as usize) < view.targets(), "the site at {at} names a target row");
-            }
-        }
-        if row.kind == SiteKind::Call {
-            assert_eq!(rd, 16, "a call site loads x16");
-            assert_eq!(inst(code, at + 8), 0xd63f_0200, "`blr x16` ends the call site at {at}");
-        }
-        site += 1;
-        at += row.kind.len() as usize;
-    }
-    assert_eq!(site, view.sites(), "a site row with no `adrp` in the instructions\n{}", text());
 
     let mut most = 0;
     for row in 0..func.datas.len() as u32 {
@@ -183,16 +144,16 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     assert_eq!(view.targets(), record.targets.len());
     assert!((0..view.targets()).all(|i| view.target(i) == record.targets[i]), "the targets round-trip");
     assert!(record.targets.windows(2).all(|pair| pair[0] < pair[1]), "the targets are sorted by (space, symbol), each once");
-    assert_eq!(view.sites(), record.sites.len());
-    assert!((0..view.sites()).all(|i| view.site(i) == record.sites[i]), "the sites round-trip");
+    assert_eq!(view.relocs(), record.relocs.len());
+    assert!((0..view.relocs()).all(|i| view.reloc(i) == record.relocs[i]), "the relocs round-trip");
     assert_eq!(view.words(), record.words.len());
     assert!((0..view.words()).all(|i| view.word(i) == record.words[i]), "the words round-trip");
-    assert_eq!(view.positions(), record.positions.len());
-    assert!((0..view.positions()).all(|i| view.position(i) == record.positions[i]), "the source position fields round-trip");
+    assert_eq!(view.position_slots(), record.position_slots.len());
+    assert!((0..view.position_slots()).all(|i| view.position_slot(i) == record.position_slots[i]), "the source position fields round-trip");
 
     let (again, _) = sealed_of(func, &ByPlace, isa).expect("the second build emits as the first did");
     assert_eq!(&bytes[..], &encode(&again)[..], "two builds give equal bytes\n{}", text());
-    Some((view.sites(), view.words()))
+    Some((sites, view.words()))
 }
 
 /// At the emitter boundary the hidden last argument of a tracked call is a pointer to a
@@ -202,7 +163,7 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
 fn moving_the_untracked_caller_preserves_the_record() {
     use blaze_code::{
         image::ImageError,
-        place::{At, Words, place_positions},
+        place::{At, Words},
     };
 
     const ITEM: u128 = 0x1234_5678_9abc_def0_ffe0_ddc0_bba0_9988;
@@ -241,11 +202,11 @@ fn moving_the_untracked_caller_preserves_the_record() {
     let moved = format!("\n\n\n{CALLER}");
     let bytes = build(CALLER);
     assert_eq!(&bytes[..], &build(&moved)[..], "adding three lines above the caller preserves every stored byte");
-    let view = CodeView::read(&bytes).expect("the stored caller reads");
+    let view = read_record(&bytes).expect("the stored caller reads");
     let site = CALLER.find("tracked()").unwrap() as u32;
-    assert_eq!(view.positions(), 2);
-    assert_eq!(view.position(0), PositionRow { part: PositionPart::Relro, at: 16, item: ITEM, site, field: PositionField::Line });
-    assert_eq!(view.position(1), PositionRow { part: PositionPart::Relro, at: 20, item: ITEM, site, field: PositionField::Col });
+    assert_eq!(view.position_slots(), 2);
+    assert_eq!(view.position_slot(0), PositionRow { part: PositionPart::Relro, at: 16, item: ITEM, site, field: PositionField::Line });
+    assert_eq!(view.position_slot(1), PositionRow { part: PositionPart::Relro, at: 20, item: ITEM, site, field: PositionField::Col });
     assert_eq!(&view.relro()[16..24], &[0; 8], "the record excludes the planted coordinates");
 
     struct Tracked;
@@ -264,12 +225,16 @@ fn moving_the_untracked_caller_preserves_the_record() {
         code.resize(view.code().len(), 0);
         let mut relro = AVec::new_in(blaze_own::testing::heap().alloc());
         relro.resize(view.relro().len(), 0);
-        let at = At { code: 0x1000, relro: 0x2000 };
-        place_positions(&view, Symbol::of_name("caller"), at, &mut Tracked, &mut code, &mut relro, |_, row| {
+        let mut values = AVec::new_in(blaze_own::testing::heap().alloc());
+        for i in 0..view.position_slots() {
+            let row = view.position_slot(i);
             assert_eq!(row.item, ITEM);
             let call = source.find("fn caller").unwrap() + row.site as usize;
-            Ok(row.field.value(coordinates(source, call)))
-        }).expect("the caller places against the current text");
+            values.extend_from_slice(&row.field.value(coordinates(source, call)).to_le_bytes());
+        }
+        let at = At { code: 0x1000, relro: 0x2000 };
+        blaze_tier::record::place_resolved(&view, Symbol::of_name("caller"), at, &mut Tracked, &mut code, &mut relro, &values)
+            .expect("the caller places against the current text");
         (inst(&relro, 16), inst(&relro, 20))
     };
     assert_eq!(placed(CALLER), (2, 5));
@@ -319,16 +284,17 @@ fn no_literal_word_is_left_in_a_record() {
     assert!(text_at >= insts as usize, "the text row follows the instructions");
     assert_eq!(&record.code[text_at..text_at + 3], b"hi!", "the word names the text row plus 1");
     assert_eq!(record.targets[..], [Target { space: Space::Static, symbol: symbol(Outside::Static(0)) }]);
-    let kinds = [record.sites[0].kind, record.sites[1].kind];
-    assert_eq!(kinds, [SiteKind::Load, SiteKind::Relro], "the static's load, then the table's address");
+    let kinds = [record.relocs[0].kind, record.relocs[2].kind];
+    assert_eq!(kinds, [RelocKind::GotPage21, RelocKind::Page21], "the static's load, then the table's address");
 
     // A routine is named by its C name, kept for `dlsym`.
     let (sealed, _) = sealed_of(bulk(Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
     let bytes = encode(&sealed);
-    let view = CodeView::read(&bytes).expect("reads");
+    let view = read_record(&bytes).expect("reads");
     assert_eq!(view.target(0).space, Space::Outside);
     assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
-    assert_eq!(view.site(0).kind, SiteKind::Call);
+    assert_eq!(view.reloc(0).kind, RelocKind::GotPage21);
+    assert!(blaze_tier::record::calls(view.code(), view.reloc(1).at));
 
     println!(
         "record form: {} functions, {sites} sites, {words} relro word, 0 literal words; each round-trips and builds to equal bytes twice",
@@ -363,7 +329,7 @@ fn the_record_form_refuses_by_name() {
     // A function with a C name is an outside target whose name the record keeps.
     let (sealed, _) = sealed_of(caller.view(), &AllC, ISA).expect("emits");
     let bytes = encode(&sealed);
-    let view = CodeView::read(&bytes).expect("reads");
+    let view = read_record(&bytes).expect("reads");
     assert_eq!(view.targets(), 1);
     assert_eq!(view.target(0), Target { space: Space::Outside, symbol: Symbol::of_name("callee_c") });
     assert_eq!(view.name(view.target(0).symbol), Some("callee_c"));
@@ -374,11 +340,14 @@ fn the_record_form_refuses_by_name() {
 mod runs {
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    use blaze_code::record::{CodeView, OWN_CODE, OWN_RELRO, SiteKind, Space, Target};
+    use blaze_code::image::ImageError;
+    use blaze_code::place::{At, Words};
+    use blaze_code::record::{Space, Symbol, Target};
     use blaze_launch_rt::exec::Executable;
     use blaze_lir::{Op, Ty, View, func::RefKind};
+    use blaze_tier::record::{BasicDeclares, declare, encode as encode_bzcode10, place, read as read_record, seal};
 
-    use super::{ByPlace, encode, inst, sealed_of, symbol};
+    use super::{ByPlace, encode, sealed_of, symbol};
     use crate::{
         Outside, RelocTo, Routine, Via,
         bulk_tests::bulk,
@@ -390,63 +359,43 @@ mod runs {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     }
 
-    /// The tests' binder: `func` in the record form, mapped with an import word per target of
-    /// the record (target `i`'s at data byte `8 * i`) and the relro part after them (16-aligned),
-    /// each import word and relro word filled from `home` (a target and, for a C name, its text:
-    /// the same map the literal-word form's words are filled from), and each site's `adrp` and
-    /// `ldr`/`add` completed to reach its word, the `adrp`'s 4 GiB reach checked.
     fn bound(func: View<'_>, home: &dyn Fn(Target, Option<&str>) -> u64) -> Executable {
         let (sealed, _) = sealed_of(func, &ByPlace, ISA).expect("the record form emits");
         let bytes = encode(&sealed);
-        let view = CodeView::read(&bytes).expect("the record reads");
-        assert_eq!(view.positions(), 0, "this test binder has no source-position resolver");
+        let view = read_record(&bytes).expect("the record reads");
+        assert_eq!(view.position_slots(), 0, "this test binder has no source-position resolver");
         let targets = view.targets();
         let relro_at = (8 * targets).next_multiple_of(16);
         Executable::written(view.code().len(), relro_at + view.relro().len(), |code, data| {
             let (code_at, data_at) = (code.as_ptr() as u64, data.as_ptr() as u64);
             assert!(data.is_empty() || data_at % 16 == 0, "the data is 16-aligned");
-            code.copy_from_slice(view.code());
-            let value = |i: usize| {
-                let target = view.target(i);
-                home(target, view.name(target.symbol))
-            };
             for i in 0..targets {
-                data[8 * i..8 * i + 8].copy_from_slice(&value(i).to_le_bytes());
+                let target = view.target(i);
+                let val = home(target, view.name(target.symbol));
+                data[8 * i..8 * i + 8].copy_from_slice(&val.to_le_bytes());
             }
-            data[relro_at..].copy_from_slice(view.relro());
-            for i in 0..view.words() {
-                let word = view.word(i);
-                let to = match word.target {
-                    OWN_CODE => code_at,
-                    OWN_RELRO => data_at + relro_at as u64,
-                    target => value(target as usize),
-                };
-                let at = relro_at + word.at as usize;
-                data[at..at + 8].copy_from_slice(&to.wrapping_add_signed(word.addend).to_le_bytes());
+            struct TestWords<'a> {
+                view: &'a blaze_tier::record::RecordView<'a>,
+                data_at: u64,
+                home: &'a dyn Fn(Target, Option<&str>) -> u64,
             }
-            for i in 0..view.sites() {
-                let site = view.site(i);
-                let at = site.at as usize;
-                let pc = code_at + u64::from(site.at);
-                let to = match site.kind {
-                    SiteKind::Relro => data_at + relro_at as u64 + u64::from(site.addend),
-                    SiteKind::Load | SiteKind::Call => data_at + 8 * u64::from(site.target),
-                };
-                let pages = (to >> 12) as i64 - (pc >> 12) as i64;
-                assert!((-(1i64 << 20)..1i64 << 20).contains(&pages), "the site at {at} is past `adrp`'s 4 GiB");
-                let imm = pages as u32;
-                let first = inst(code, at) | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5);
-                let low = (to & 0xfff) as u32;
-                let second = match site.kind {
-                    SiteKind::Relro => inst(code, at + 4) | (low << 10),
-                    SiteKind::Load | SiteKind::Call => {
-                        assert_eq!(low % 8, 0, "an import word is 8-aligned");
-                        inst(code, at + 4) | ((low >> 3) << 10)
+            impl Words for TestWords<'_> {
+                fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
+                    for i in 0..self.view.targets() {
+                        if self.view.target(i) == target {
+                            return Ok(self.data_at + 8 * i as u64);
+                        }
                     }
-                };
-                code[at..at + 4].copy_from_slice(&first.to_le_bytes());
-                code[at + 4..at + 8].copy_from_slice(&second.to_le_bytes());
+                    Err(ImageError::Unbound { target })
+                }
+                fn value(&mut self, target: Target) -> Result<u64, ImageError> {
+                    Ok((self.home)(target, self.view.name(target.symbol)))
+                }
             }
+            let mut words = TestWords { view: &view, data_at, home };
+            let at = At { code: code_at, relro: data_at + relro_at as u64 };
+            place(&view, Symbol::of_name("test"), at, &mut words, code, &mut data[relro_at..])
+                .expect("bzcode10 record places");
         })
         .expect("the code maps")
     }
@@ -533,7 +482,6 @@ mod runs {
 
     #[test]
     fn weak_c_static_emits_weak_outside_target() {
-        use blaze_code::record::{CodeView, Symbol, Target};
         use blaze_own::{AVec, Alloc};
         use crate::{Named, Names, Outside, emit_record};
 
@@ -559,13 +507,14 @@ mod runs {
         });
         let alloc = Alloc::global();
         let Ok(verified) = blaze_lir::verify(func.view()) else { panic!("func verifies") };
-        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::Linux }, alloc) else {
+        let Ok((mut rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::Linux }, alloc) else {
             panic!("emit_record must accept Named::WeakC and Named::C");
         };
-        let Ok(sealed) = rec.seal() else { panic!("record must seal") };
+        declare(&mut rec, &BasicDeclares).expect("declare");
+        let Ok(sealed) = seal(rec) else { panic!("record must seal") };
         let mut bytes: AVec<'_, u8> = blaze_own::Vec::new_in(alloc);
-        sealed.encode(&mut bytes);
-        let Ok(view) = CodeView::read(&bytes) else { panic!("record must decode") };
+        encode_bzcode10(&sealed, &mut bytes);
+        let Ok(view) = read_record(&bytes) else { panic!("record must decode") };
         let weak_sym = Symbol::of_name("weak_sym");
         let strong_sym = Symbol::of_name("strong_sym");
         assert_eq!(view.targets(), 2);

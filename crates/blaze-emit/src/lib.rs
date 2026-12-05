@@ -212,7 +212,7 @@ mod tier;
 pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
 pub use blaze_tier::{Arch, Machine};
 pub use opt::{
-    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered, RecordFault,
+    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered,
     RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer, OptModuleOpts, OptModuleOut,
     OptRecordAbiOpts, OptRecordMade,
     choose_a64_route,
@@ -578,9 +578,6 @@ pub enum EmitError {
     /// the selector's own, at instruction `inst` (`op`) where known. After its subset check
     /// covered the function, a bug of that check; no other selector, and no other tier, was run.
     Selector { selector: Selector, inst: Option<u32>, op: Option<Op>, error: blaze_tier::TierError },
-    /// The machine code `selector` made does not convert into a code record: `why` names the
-    /// part (a bug of the selector's output).
-    SelectorRecord { selector: Selector, why: RecordFault },
 }
 
 impl fmt::Display for EmitError {
@@ -613,9 +610,6 @@ impl fmt::Display for EmitError {
                     (None, None) => {}
                 }
                 write!(f, ": {error}")
-            }
-            EmitError::SelectorRecord { selector, why } => {
-                write!(f, "the opt tier's selector `{}` made code that is not a code record: {why}", selector.as_str())
             }
         }
     }

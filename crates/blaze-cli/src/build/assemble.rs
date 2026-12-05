@@ -3,7 +3,7 @@
 //! emission, and parallel/serial row assembly into `RecordsProgramIn` slices.
 
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
-use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_export::{
     Data, DataPlace, DataWord, MaterializeRecordError, MaterializedRecord, RECORD_MAGIC,
     RecordFunction, RecordView, Tier, TlsRuntime, materialize_record_bytes, read_record,
@@ -186,12 +186,7 @@ pub(super) fn materialize_positionless<'a, E: core::fmt::Display>(
         scratch,
     )
     .map_err(|err| match err {
-        MaterializeRecordError::DecodeV1(why) => ExportCliError::Decode {
-            symbol: symbol.0,
-            what,
-            shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-        },
-        MaterializeRecordError::DecodeV2(why) => ExportCliError::Decode {
+        MaterializeRecordError::Decode(why) => ExportCliError::Decode {
             symbol: symbol.0,
             what,
             shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
@@ -470,12 +465,7 @@ pub(super) fn materialize_positionless_shared<'a, E: core::fmt::Display>(
         scratch,
     )
     .map_err(|err| match err {
-        MaterializeRecordError::DecodeV1(why) => AssembleWorkerError::Decode {
-            symbol: symbol.0,
-            what,
-            shown: export_err_string(format_args!("{why}"), shared),
-        },
-        MaterializeRecordError::DecodeV2(why) => AssembleWorkerError::Decode {
+        MaterializeRecordError::Decode(why) => AssembleWorkerError::Decode {
             symbol: symbol.0,
             what,
             shown: export_err_string(format_args!("{why}"), shared),
@@ -688,8 +678,7 @@ pub(super) fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descri
     false
 }
 
-/// Checks whether raw stored code record bytes (native `bzcode10`, or temporary `bzcode09` store
-/// bridge) reference any Rust thread-local symbol.
+/// Checks whether raw stored `bzcode10` code record bytes reference any Rust thread-local symbol.
 fn code_bytes_touches_tls(
     rec_bytes: &[u8],
     symbol: CodeSymbol,
@@ -698,23 +687,9 @@ fn code_bytes_touches_tls(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<bool, CliError> {
-    if rec_bytes.starts_with(&RECORD_MAGIC) {
-        let view = read_record(rec_bytes)
-            .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-        return Ok(code_touches_tls(&view, getter, descriptor));
-    }
-    let view = CodeView::read(rec_bytes)
+    let view = read_record(rec_bytes)
         .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-    for i in 0..view.targets() {
-        let t = view.target(i);
-        match t.space {
-            Space::Tls => return Ok(true),
-            Space::Func if t.symbol == getter => return Ok(true),
-            Space::Static if t.symbol == descriptor => return Ok(true),
-            _ => {}
-        }
-    }
-    Ok(false)
+    Ok(code_touches_tls(&view, getter, descriptor))
 }
 
 /// Assembled `RecordsProgramIn` slices produced by [`assemble_export_rows`].

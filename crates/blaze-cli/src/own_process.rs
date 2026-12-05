@@ -45,14 +45,17 @@ use core::time::Duration;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
-use blaze_code::record::{CodeView, Symbol as CodeSymbol};
+use blaze_code::record::Symbol as CodeSymbol;
+use blaze_tier::record::read as read_record;
 use blaze_core::Driver;
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::body_ids::{BodyIds, Form};
-use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryError, TierName, export_machine};
+#[cfg(test)]
+use blaze_ladder::code_records::CodeStore;
+use blaze_ladder::code_records::{Builder, CodeKey, EntryError, TierName, export_machine};
 use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
 use blaze_ladder::run::special::EntryForm;
 use blaze_launch::Slot;
@@ -2968,7 +2971,7 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
             self.isa,
             self.machine.features,
         ) {
-            Ok(Some((ptr, rec, opt_bytes))) if CodeView::read(opt_bytes).is_ok() => {
+            Ok(Some((ptr, rec, opt_bytes))) if read_record(opt_bytes).is_ok() => {
                 let rec_id = blaze_blake3::hash(opt_bytes);
                 self.loaded_opt_records.borrow_mut().insert(rec_id, opt_bytes);
                 self.loaded_opt_keys.borrow_mut().push((ptr, rec));
@@ -3042,11 +3045,11 @@ fn resolve_opt_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
     opt_bytes: &[u8],
     out: &mut AVec<'_, u8>,
 ) -> bool {
-    let Ok(view) = CodeView::read(opt_bytes) else {
+    let Ok(view) = read_record(opt_bytes) else {
         return false;
     };
     out.clear();
-    let count = view.positions();
+    let count = view.position_slots();
     if count == 0 {
         return true;
     }
@@ -3743,7 +3746,7 @@ pub(crate) fn load_opt_cas<'m, D: Driver>(
     let tag = ReservedTag::Code.tag();
     match lent.get(&ptr) {
         Ok(Some(held)) => {
-            if held.tag == tag && CodeView::read(held.bytes).is_ok() {
+            if held.tag == tag && read_record(held.bytes).is_ok() {
                 return Ok(Some((ptr, ptr, held.bytes)));
             }
             return Ok(None);
@@ -3760,7 +3763,7 @@ pub(crate) fn load_opt_cas<'m, D: Driver>(
     let Some(held) = lent.get(&rec)? else {
         return Ok(None);
     };
-    if CodeView::read(held.bytes).is_err() {
+    if read_record(held.bytes).is_err() {
         return Ok(None);
     }
     Ok(Some((ptr, rec, held.bytes)))
@@ -6641,9 +6644,9 @@ mod tests {
     #[test]
     fn opt_cas_round_trip_persists_and_verifies_code_record() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
-        use blaze_code::record::CodeRecord;
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
+        use blaze_tier::record::{Emitted, encode, seal};
         use crate::store::plain_place::{Facts, config, open};
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -6659,11 +6662,11 @@ mod tests {
         let ptr = opt_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, 0x01);
         assert!(load_opt_cas(&lent, ptr).expect("miss").is_none());
 
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         let mut code_bytes = Vec::new_in(alloc);
-        rec.seal().expect("seal").encode(&mut code_bytes);
+        encode(&seal(rec).expect("seal"), &mut code_bytes);
 
         let (saved_ptr, saved_rec) = save_opt_cas(&lent, ptr, code_bytes.as_slice()).expect("save");
         assert_eq!(saved_ptr, ptr);
@@ -6815,8 +6818,8 @@ mod tests {
             compile_blzlir_to_opt_in(blzlir_bytes, machine, &mut worker_frame, &worker_out)
                 .expect("opt compilation of arena BLZLIR02 must succeed");
         assert_eq!(blaze_blake3::hash(code_bytes), record_id);
-        let view = CodeView::read(code_bytes).expect("sealed opt CodeRecord");
-        assert_eq!(view.positions(), 0);
+        let view = read_record(code_bytes).expect("sealed opt bzcode10 record");
+        assert_eq!(view.position_slots(), 0);
         assert!(!view.code().is_empty());
 
         let sim = Sim::new(11, Faults::default());
@@ -9119,9 +9122,9 @@ mod tests {
     #[test]
     fn opt_inlined_cas_key_and_bzs1_manifest_invalidate_when_callee_changes() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
-        use blaze_code::record::CodeRecord;
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
+        use blaze_tier::record::{Emitted, encode, seal};
         use crate::store::plain_place::{Facts, config, open};
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -9159,10 +9162,10 @@ mod tests {
 
         // Build two distinct valid minimal `CodeRecord` payloads representing v1 and v2.
         let make_rec = |ret_word: u32| -> AVec<'_, u8> {
-            let mut rec = CodeRecord::new_in(alloc);
+            let mut rec = Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret_word.to_le_bytes());
             let mut out = Vec::new_in(alloc);
-            rec.seal().expect("seal").encode(&mut out);
+            encode(&seal(rec).expect("seal"), &mut out);
             out
         };
         let code_v1 = make_rec(0xd65f_03c0);

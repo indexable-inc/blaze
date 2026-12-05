@@ -4,23 +4,20 @@
 
 use core::fmt;
 
-use blaze_code::image::ImageError;
-use blaze_code::record::{CodeView, DecodeError, OWN_RELRO, PositionPart, PositionRow, SiteKind, Space, Symbol, Target};
-use blaze_code::unwind;
+use blaze_code::record::{PositionPart, PositionRow, Space, Symbol, Target};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_tier::record::{
-    Declare, DeclaredKind, Declares, Emitted, FormError, MAGIC as RECORD_MAGIC, RecordView, Reloc,
-    RelocKind, declare, encode, read as read_record, seal, seal_x86_64,
+    FormError, RecordView, encode, read as read_record, seal, seal_x86_64,
 };
 
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
 use crate::input::{
-    DEFAULT_PRODUCER, Data, DataPlace, Entry, InitStatic, Panic, Platform, Profile, ProgramIn, RecordFunction,
+    DEFAULT_PRODUCER, Data, DataPlace, Entry, InitStatic, Panic, Platform, Profile, RecordFunction,
     RecordsProgramIn, SectionStatic, Tier,
 };
 use crate::layout::{
@@ -106,79 +103,11 @@ impl Exported {
     }
 }
 
-fn v1_to_emitted<'a>(view: CodeView<'_>, copy_positions: bool, alloc: Alloc<'a>) -> Result<Emitted<'a>, FormError> {
-    let rows = unwind::read(view).map_err(FormError::Unwind)?;
-    let mut e = Emitted::new_in(alloc);
-    e.code.extend_from_slice(view.code());
-    e.relro.extend_from_slice(view.relro());
-    e.code_align = view.code_align();
-    e.relro_align = view.relro_align();
-    for i in 0..view.traps() {
-        e.traps.push(view.trap(i));
-    }
-    if copy_positions {
-        for i in 0..view.positions() {
-            e.position_slots.push(view.position(i));
-        }
-    }
-    for i in 0..view.targets() {
-        e.targets.push(view.target(i));
-    }
-    for i in 0..view.sites() {
-        let site = view.site(i);
-        let (page, off, target, addend) = match site.kind {
-            SiteKind::Load | SiteKind::Call => (RelocKind::GotPage21, RelocKind::GotPageOff12, site.target, 0i64),
-            SiteKind::Relro => (RelocKind::Page21, RelocKind::PageOff12 { scale: 0 }, OWN_RELRO, i64::from(site.addend)),
-        };
-        e.relocs.push(Reloc { at: site.at, in_relro: false, kind: page, target, addend });
-        e.relocs.push(Reloc { at: site.at + 4, in_relro: false, kind: off, target, addend });
-    }
-    for i in 0..view.words() {
-        e.words.push(view.word(i));
-    }
-    for i in 0..view.pads() {
-        e.pads.push(view.pad(i));
-    }
-    e.unwind_frame = rows.frame();
-    for i in 0..rows.rows() {
-        e.unwind.push(rows.row(i));
-    }
-    for i in 0..view.targets() {
-        let target = view.target(i);
-        if !target.space.is_outside() {
-            continue;
-        }
-        if e.names.iter().any(|&(s, _, _)| s == target.symbol) {
-            continue;
-        }
-        let Some(name) = view.name(target.symbol) else {
-            return Err(FormError::NameMissing { symbol: target.symbol });
-        };
-        let at = u32::try_from(e.text.len()).map_err(|_| FormError::TooLarge { what: "names' text" })?;
-        let len = u32::try_from(name.len()).map_err(|_| FormError::TooLarge { what: "names' text" })?;
-        e.text.extend_from_slice(name.as_bytes());
-        e.names.push((target.symbol, at, len));
-    }
-    Ok(e)
-}
-
-/// Converts a sealed `bzcode09` [`CodeView`] into the unified `bzcode10` form, declared by `by`
-/// and encoded into `out`. Temporary bridge kept until PR 2B deletes `CodeView` completely.
-pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), FormError> {
-    view.require_positionless("export").map_err(FormError::V1Record)?;
-    let mut e = v1_to_emitted(view, true, alloc)?;
-    declare(&mut e, by)?;
-    let sealed = seal(e)?;
-    encode(&sealed, out);
-    Ok(())
-}
-
-/// Error from [`materialize_record_bytes`] when decoding or materializing a code record into a
-/// canonical position-free `bzcode10` [`RecordView`].
+/// Error from [`materialize_record_bytes`] when decoding or materializing a `bzcode10` record into
+/// a canonical position-free [`RecordView`].
 #[derive(Debug)]
 pub enum MaterializeRecordError<E> {
-    DecodeV1(DecodeError),
-    DecodeV2(FormError),
+    Decode(FormError),
     Source { row: PositionRow, error: E },
     ZeroPosition { row: PositionRow },
     PositionOutOfBounds { at: u32 },
@@ -235,127 +164,37 @@ fn patch_position_rows<E>(
     Ok(())
 }
 
-/// Decodes `bytes` (native `bzcode10`, or temporary `bzcode09` store bridge until PR 2B) into a
-/// canonical position-free `bzcode10` record.
+/// Decodes `bytes` (`bzcode10`) into a canonical position-free `bzcode10` record.
 ///
-/// - Native `bzcode10` with zero position slots returns [`MaterializedRecord::Borrowed`] with zero
+/// - When `bytes` has zero position slots, returns [`MaterializedRecord::Borrowed`] with zero
 ///   copies and zero allocations.
-/// - Native `bzcode10` with position slots resolves every slot via `source`, re-seals preserving
-///   `FLAG_X86_64`, and encodes canonical `bzcode10` bytes into `out`.
-/// - Legacy `bzcode09` resolves any position slots inline and encodes canonical `bzcode10` bytes
-///   into `out` in a single pass.
+/// - Otherwise resolves every slot via `source`, re-seals preserving `FLAG_X86_64`, and encodes
+///   canonical `bzcode10` bytes into `out`.
 pub fn materialize_record_bytes<'a, E>(
     bytes: &'a [u8],
     mut source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
     out: &mut AVec<'_, u8>,
     scratch: Alloc<'_>,
 ) -> Result<MaterializedRecord<'a>, MaterializeRecordError<E>> {
-    if bytes.starts_with(&RECORD_MAGIC) {
-        let view = read_record(bytes).map_err(MaterializeRecordError::DecodeV2)?;
-        let pos_count = view.position_slots();
-        if pos_count == 0 {
-            return Ok(MaterializedRecord::Borrowed(view));
-        }
-        let mut e = view.to_emitted(scratch);
-        patch_position_rows(
-            pos_count,
-            |i| view.position_slot(i),
-            e.code.as_mut_slice(),
-            e.relro.as_mut_slice(),
-            &mut source,
-        )?;
-        e.position_slots.clear();
-        let sealed = if view.is_x86_64() { seal_x86_64(e) } else { seal(e) }
-            .map_err(MaterializeRecordError::Seal)?;
-        out.clear();
-        encode(&sealed, out);
-        return Ok(MaterializedRecord::Encoded);
+    let view = read_record(bytes).map_err(MaterializeRecordError::Decode)?;
+    let pos_count = view.position_slots();
+    if pos_count == 0 {
+        return Ok(MaterializedRecord::Borrowed(view));
     }
-    let view = CodeView::read(bytes).map_err(MaterializeRecordError::DecodeV1)?;
-    let mut e = v1_to_emitted(view, false, scratch).map_err(MaterializeRecordError::Seal)?;
-    let pos_count = view.positions();
-    if pos_count > 0 {
-        patch_position_rows(
-            pos_count,
-            |i| view.position(i),
-            e.code.as_mut_slice(),
-            e.relro.as_mut_slice(),
-            &mut source,
-        )?;
-    }
-    declare(&mut e, &BoundaryDeclares).map_err(MaterializeRecordError::Seal)?;
-    let sealed = seal(e).map_err(MaterializeRecordError::Seal)?;
+    let mut e = view.to_emitted(scratch);
+    patch_position_rows(
+        pos_count,
+        |i| view.position_slot(i),
+        e.code.as_mut_slice(),
+        e.relro.as_mut_slice(),
+        &mut source,
+    )?;
+    e.position_slots.clear();
+    let sealed = if view.is_x86_64() { seal_x86_64(e) } else { seal(e) }
+        .map_err(MaterializeRecordError::Seal)?;
     out.clear();
     encode(&sealed, out);
     Ok(MaterializedRecord::Encoded)
-}
-
-/// Default declarer used by the temporary [`ProgramIn`] (`CodeView`) boundary adapter.
-struct BoundaryDeclares;
-
-impl Declares for BoundaryDeclares {
-    fn declared(&self, t: Target) -> Option<Declare<'_>> {
-        match t.space {
-            Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"fn" }),
-            Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 0, name: &[] }),
-            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"vt" }),
-            Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 0, name: &[] }),
-            Space::Outside | Space::WeakOutside => None,
-        }
-    }
-}
-
-fn convert_v1_record<'a>(symbol: Symbol, view: CodeView<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
-    if view.positions() != 0 {
-        return Err(ImageError::UnresolvedPosition { symbol, row: view.position(0) }.into());
-    }
-    let mut out = Vec::new_in(alloc);
-    v1_to_v2(view, &BoundaryDeclares, &mut out, alloc).map_err(|error| match error {
-        FormError::Unwind(error) => ExportError::UnwindRows { symbol, error },
-        other => ExportError::Record { symbol, error: other },
-    })?;
-    Ok(out)
-}
-
-/// Converts every legacy [`ProgramIn`] function from `CodeView` to `bzcode10` bytes, also
-/// capturing the original `CodeView` raw digests when `capture_raw_digests` is true so `SlotTable`
-/// stays compatible with `blaze-cli`'s `raw_record_digest(f.record.bytes())` check.
-fn convert_program_functions<'a>(
-    program: &ProgramIn<'_>,
-    capture_raw_digests: bool,
-    alloc: Alloc<'a>,
-) -> Result<(AVec<'a, AVec<'a, u8>>, AVec<'a, [u8; 32]>), ExportError> {
-    let mut encoded: AVec<'a, AVec<'a, u8>> = Vec::with_capacity_in(program.functions.len(), alloc);
-    let mut raw_digests: AVec<'a, [u8; 32]> = Vec::with_capacity_in(if capture_raw_digests { program.functions.len() } else { 0 }, alloc);
-    for f in program.functions {
-        if capture_raw_digests {
-            raw_digests.push(hash_raw_record(f.record.bytes()));
-        }
-        encoded.push(convert_v1_record(f.symbol, f.record, alloc)?);
-    }
-    Ok((encoded, raw_digests))
-}
-
-fn records_program_from_converted<'r>(
-    program: &'r ProgramIn<'r>,
-    functions: &'r [RecordFunction<'r>],
-) -> RecordsProgramIn<'r> {
-    RecordsProgramIn {
-        name: program.name,
-        functions,
-        data: program.data,
-        entry: program.entry,
-        panic: program.panic,
-        personality: program.personality,
-        tls: program.tls,
-        profile: program.profile,
-        natives: program.natives,
-        exports: program.exports,
-        inits: program.inits,
-        bootstrap_init: program.bootstrap_init,
-        symbol_names: program.symbol_names,
-        producer: program.producer,
-    }
 }
 
 /// What a panic does in the file, with the count of functions given unwind entries.
@@ -516,113 +355,6 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
     export_records_par_inner(program, &[], platform, out, true, None, alloc, runner)
-}
-
-/// Exports `program` for `platform`: the file's bytes replace `out`'s contents.
-/// Temporary `CodeView` boundary adapter routing into [`export_records_par`] until PR 2.
-pub fn export<'a>(program: &ProgramIn<'_>, platform: Platform, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<Exported, ExportError> {
-    export_par(program, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
-}
-
-/// Exports `program` for `platform` with custom `#[link_section]` statics (`sections`) laid out
-/// contiguously and bracketed by ELF `__start_`/`__stop_` or Mach-O `section$start$`/`section$end$`.
-pub fn export_with_sections<'a>(
-    program: &ProgramIn<'_>,
-    sections: &[SectionStatic<'_>],
-    platform: Platform,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<Exported, ExportError> {
-    export_par_with_sections(program, sections, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
-}
-
-/// Exports `program` for `platform` sequentially and returns a Mach-O [`SlotTable`] when
-/// `platform == Platform::MacosArm64` (`None` on Linux) for subsequent incremental delta patching.
-pub fn export_with_slots<'a>(
-    program: &ProgramIn<'_>,
-    platform: Platform,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<(Exported, Option<SlotTable<'a>>), ExportError> {
-    export_par_with_slots(program, platform, out, alloc, &SequentialExportRunner)
-        .map(|(exported, _, slots)| (exported, slots))
-}
-
-/// Exports `program` as a native shared library (`MH_DYLIB` on macOS arm64, ad-hoc signed;
-/// `ET_DYN` `.so` on Linux arm64) exporting `exported_symbols` (each `(c_name, Symbol)`).
-pub fn export_dylib<'a>(
-    program: &ProgramIn<'_>,
-    platform: Platform,
-    exported_symbols: &[(&str, Symbol)],
-    install_name: &str,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<Exported, ExportError> {
-    export_dylib_par(program, platform, exported_symbols, install_name, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
-}
-
-/// [`export_dylib`] with custom `#[link_section]` statics (`sections`).
-pub fn export_dylib_with_sections<'a>(
-    program: &ProgramIn<'_>,
-    sections: &[SectionStatic<'_>],
-    platform: Platform,
-    exported_symbols: &[(&str, Symbol)],
-    install_name: &str,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<Exported, ExportError> {
-    export_dylib_par_with_sections(program, sections, platform, exported_symbols, install_name, out, alloc, &SequentialExportRunner)
-        .map(|(exported, _)| exported)
-}
-
-/// Parallel [`export`] routing legacy `CodeView` inputs through the unified `bzcode10` pipeline.
-pub fn export_par<'a, R: ExportRunner>(
-    program: &ProgramIn<'_>,
-    platform: Platform,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-    runner: &R,
-) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    export_par_with_sections(program, &[], platform, out, alloc, runner)
-}
-
-/// Parallel [`export_with_sections`].
-pub fn export_par_with_sections<'a, R: ExportRunner>(
-    program: &ProgramIn<'_>,
-    sections: &[SectionStatic<'_>],
-    platform: Platform,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-    runner: &R,
-) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    let (encoded, _) = convert_program_functions(program, false, alloc)?;
-    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(encoded.len(), alloc);
-    for (f, bytes) in program.functions.iter().zip(encoded.iter()) {
-        let record = read_record(bytes.as_slice()).map_err(|error| ExportError::Record { symbol: f.symbol, error })?;
-        funcs.push(RecordFunction { symbol: f.symbol, record, tier: f.tier });
-    }
-    let rec_prog = records_program_from_converted(program, funcs.as_slice());
-    export_records_par_inner(&rec_prog, sections, platform, out, false, None, alloc, runner).map(|(exported, times, _)| (exported, times))
-}
-
-/// Parallel [`export_par`] that also captures a canonical Mach-O [`SlotTable`] when
-/// `platform == Platform::MacosArm64` (`None` on Linux) so subsequent incremental rebuilds can
-/// invoke [`export_par_macho_delta`].
-pub fn export_par_with_slots<'a, R: ExportRunner>(
-    program: &ProgramIn<'_>,
-    platform: Platform,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-    runner: &R,
-) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
-    let (encoded, raw_digests) = convert_program_functions(program, true, alloc)?;
-    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(encoded.len(), alloc);
-    for (f, bytes) in program.functions.iter().zip(encoded.iter()) {
-        let record = read_record(bytes.as_slice()).map_err(|error| ExportError::Record { symbol: f.symbol, error })?;
-        funcs.push(RecordFunction { symbol: f.symbol, record, tier: f.tier });
-    }
-    let rec_prog = records_program_from_converted(program, funcs.as_slice());
-    export_records_par_inner(&rec_prog, &[], platform, out, true, Some(raw_digests.as_slice()), alloc, runner)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -854,42 +586,6 @@ pub fn export_records_dylib_par<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     export_records_dylib_par_with_sections(program, &[], platform, exported_symbols, install_name, out, alloc, runner)
-}
-
-/// Exports `program` as a native shared library (temporary `CodeView` boundary adapter routing
-/// into [`export_records_dylib_par`] until PR 2).
-pub fn export_dylib_par<'a, R: ExportRunner>(
-    program: &ProgramIn<'_>,
-    platform: Platform,
-    exported_symbols: &[(&str, Symbol)],
-    install_name: &str,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-    runner: &R,
-) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    export_dylib_par_with_sections(program, &[], platform, exported_symbols, install_name, out, alloc, runner)
-}
-
-/// Parallel [`export_dylib_with_sections`] (temporary `CodeView` boundary adapter).
-#[allow(clippy::too_many_arguments)]
-pub fn export_dylib_par_with_sections<'a, R: ExportRunner>(
-    program: &ProgramIn<'_>,
-    sections: &[SectionStatic<'_>],
-    platform: Platform,
-    exported_symbols: &[(&str, Symbol)],
-    install_name: &str,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-    runner: &R,
-) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    let (encoded, _) = convert_program_functions(program, false, alloc)?;
-    let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(encoded.len(), alloc);
-    for (f, bytes) in program.functions.iter().zip(encoded.iter()) {
-        let record = read_record(bytes.as_slice()).map_err(|error| ExportError::Record { symbol: f.symbol, error })?;
-        funcs.push(RecordFunction { symbol: f.symbol, record, tier: f.tier });
-    }
-    let rec_prog = records_program_from_converted(program, funcs.as_slice());
-    export_records_dylib_par_with_sections(&rec_prog, sections, platform, exported_symbols, install_name, out, alloc, runner)
 }
 
 /// Parallel [`export_records_dylib_with_sections`].
@@ -1361,19 +1057,10 @@ fn native_region_tag(region: NativeRegion) -> u8 {
     }
 }
 
-/// Deterministic BLAKE3 digest of a raw `CodeView::bytes()` record for `O(1)` delta diffing
+/// Deterministic BLAKE3 digest of a raw `RecordView::bytes()` record for `O(1)` delta diffing
 /// against a persisted [`SlotTable`].
 pub fn raw_record_digest(bytes: &[u8]) -> [u8; 32] {
     hash_raw_record(bytes)
-}
-
-/// Computes a deterministic, order-independent BLAKE3 digest over every non-function-body input of
-/// `program` (name, producer, entry, panic, personality, TLS runtime, profile, native image, C
-/// exports, init statics, symbol names, and all statics/vtables/TLS templates). Any mismatch
-/// against [`SlotTable::inputs_digest`] requires a full link.
-pub fn program_delta_inputs_digest(program: &ProgramIn<'_>, alloc: Alloc<'_>) -> [u8; 32] {
-    let rec_prog = records_program_from_converted(program, &[]);
-    records_delta_inputs_digest(&rec_prog, alloc)
 }
 
 /// Computes the deterministic non-function-body inputs digest for a unified [`RecordsProgramIn`].
@@ -1800,45 +1487,6 @@ pub fn export_records_macho_delta<'a>(
     export_records_par_macho_delta(prev_binary, prev_slots, changed, alloc, &SequentialExportRunner)
 }
 
-/// Incremental Mach-O delta patch-link (temporary `CodeView` boundary adapter routing into
-/// [`export_records_par_macho_delta`] until PR 2 deletes `CodeView`).
-pub fn export_par_macho_delta<'a, R: ExportRunner>(
-    prev_binary: &[u8],
-    prev_slots: &SlotTable<'_>,
-    changed: &[(Symbol, CodeView<'_>)],
-    alloc: Alloc<'a>,
-    runner: &R,
-) -> Result<DeltaResult<'a>, ExportError> {
-    let mut encoded: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(changed.len(), alloc);
-    let mut raw_digests: AVec<'_, [u8; 32]> = Vec::with_capacity_in(changed.len(), alloc);
-    for &(symbol, view) in changed {
-        if view.positions() != 0 {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnresolvedPosition { symbol }));
-        }
-        raw_digests.push(hash_raw_record(view.bytes()));
-        let mut out = Vec::new_in(alloc);
-        if v1_to_v2(view, &BoundaryDeclares, &mut out, alloc).is_err() {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
-        }
-        encoded.push(out);
-    }
-    let mut converted: AVec<'_, (Symbol, RecordView<'_>)> = Vec::with_capacity_in(changed.len(), alloc);
-    for (&(symbol, _), bytes) in changed.iter().zip(encoded.iter()) {
-        let Ok(record) = read_record(bytes.as_slice()) else {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
-        };
-        converted.push((symbol, record));
-    }
-    export_records_par_macho_delta_inner(
-        prev_binary,
-        prev_slots,
-        converted.as_slice(),
-        Some(raw_digests.as_slice()),
-        alloc,
-        runner,
-    )
-}
-
 fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
     prev_binary: &[u8],
     prev_slots: &SlotTable<'_>,
@@ -2067,16 +1715,6 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
     }
 }
 
-/// Sequential convenience wrapper around [`export_par_macho_delta`].
-pub fn export_macho_delta<'a>(
-    prev_binary: &[u8],
-    prev_slots: &SlotTable<'_>,
-    changed: &[(Symbol, CodeView<'_>)],
-    alloc: Alloc<'a>,
-) -> Result<DeltaResult<'a>, ExportError> {
-    export_par_macho_delta(prev_binary, prev_slots, changed, alloc, &SequentialExportRunner)
-}
-
 fn summarize_macho_delta_common(
     tiers: impl ExactSizeIterator<Item = Tier>,
     panic: Panic,
@@ -2126,22 +1764,6 @@ fn summarize_macho_delta_common(
 /// [`export_records_par_macho_delta`], matching [`export_records_par`]'s report fields 1:1.
 pub fn summarize_records_macho_delta(
     program: &RecordsProgramIn<'_>,
-    slots: &SlotTable<'_>,
-    patched_bytes: &[u8],
-) -> Result<Exported, ExportError> {
-    summarize_macho_delta_common(
-        program.functions.iter().map(|f| f.tier),
-        program.panic,
-        program.profile,
-        slots,
-        patched_bytes,
-    )
-}
-
-/// Constructs an exact [`Exported`] summary for a Mach-O executable produced by
-/// [`export_par_macho_delta`], matching [`export_par`]'s report fields 1:1.
-pub fn summarize_macho_delta(
-    program: &ProgramIn<'_>,
     slots: &SlotTable<'_>,
     patched_bytes: &[u8],
 ) -> Result<Exported, ExportError> {

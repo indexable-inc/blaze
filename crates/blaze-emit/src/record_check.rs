@@ -10,9 +10,10 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeRecord, CodeView, SiteKind, TrapSource};
+use blaze_code::record::TrapSource;
 use blaze_lir::Verified;
 use blaze_own::Alloc;
+use blaze_tier::record::{Emitted, RecordView, RelocKind};
 
 use crate::{BULK_INLINE_MOST, Called, Isa, Names, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
 
@@ -26,7 +27,7 @@ pub fn emit_record_measured<'a>(
     isa: Isa,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
     emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)
 }
 
@@ -94,13 +95,39 @@ pub(crate) fn adr_reaches(code: &[u8], end: usize, at: usize, word: u32) -> i64 
 /// `ldr xD, [xN]` (a load site, `Rn = xN`, zero offset, `Rt = xD`), `ldr x16, [x16]; blr x16`
 /// (a call site), or `add xD, xN, #0` (a relro site, `Rn = xN`, zero offset, `Rd = xD`); and no
 /// site row is left over. The number of sites on success.
-pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+pub fn no_address_word(view: &RecordView<'_>, insts: u32) -> Result<usize, AddressWord> {
     let code = view.code();
     let end = insts as usize;
+    if view.is_x86_64() {
+        if end > code.len() {
+            return Err(AddressWord::Instructions { insts, code: code.len() as u32 });
+        }
+        let mut sites = 0usize;
+        for i in 0..view.relocs() {
+            let r = view.reloc(i);
+            if r.in_relro {
+                continue;
+            }
+            if !matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32) || (r.at as usize) + 4 > end {
+                return Err(AddressWord::SiteForm { at: r.at, what: "x86-64 Pc32 or GotPc32 inside code" });
+            }
+            sites += 1;
+        }
+        return Ok(sites);
+    }
     if end % 4 != 0 || end > code.len() {
         return Err(AddressWord::Instructions { insts, code: code.len() as u32 });
     }
-    let (mut at, mut site) = (0usize, 0usize);
+    let next_code_reloc = |mut idx: usize| -> Option<usize> {
+        while idx < view.relocs() {
+            if !view.reloc(idx).in_relro {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    };
+    let (mut at, mut reloc_idx, mut sites) = (0usize, next_code_reloc(0), 0usize);
     while at < end {
         let word = inst(code, at);
         let here = at as u32;
@@ -113,43 +140,61 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
                 return Err(AddressWord::AdrOutside { at: here, to });
             }
         }
+        if let Some(ri) = reloc_idx
+            && view.reloc(ri).at == here
+            && view.reloc(ri).kind == RelocKind::Branch26
+        {
+            sites += 1;
+            reloc_idx = next_code_reloc(ri + 1);
+            at += 4;
+            continue;
+        }
         if word & 0x9f00_0000 != 0x9000_0000 {
             at += 4;
             continue;
         }
-        if site >= view.sites() || view.site(site).at != here {
+        let Some(ri) = reloc_idx else {
+            return Err(AddressWord::UnnamedPage { at: here });
+        };
+        let row = view.reloc(ri);
+        if row.at != here {
             return Err(AddressWord::UnnamedPage { at: here });
         }
-        let row = view.site(site);
         let rd = word & 31;
         if word != 0x9000_0000 | rd {
             return Err(AddressWord::SiteForm { at: here, what: "adrp xN, 0" });
         }
-        if at + row.kind.len() as usize > end {
+        let Some(ri2) = next_code_reloc(ri + 1) else {
+            return Err(AddressWord::SiteForm { at: here, what: "low-12 relocation after adrp" });
+        };
+        let row2 = view.reloc(ri2);
+        if at + 8 > end || row2.at != here + 4 {
             return Err(AddressWord::SiteForm { at: here, what: "a whole site inside the instructions" });
         }
         let second = inst(code, at + 4);
-        match row.kind {
-            SiteKind::Relro if (second & !0x1f) != (0x9100_0000 | (rd << 5)) || (second & 0x1f) == 31 => {
-                return Err(AddressWord::SiteForm { at: here, what: "add xD, xN, #0" });
+        match (row.kind, row2.kind) {
+            (RelocKind::Page21, RelocKind::PageOff12 { scale: 0 }) => {
+                if (second & !0x1f) != (0x9100_0000 | (rd << 5)) || (second & 0x1f) == 31 {
+                    return Err(AddressWord::SiteForm { at: here, what: "add xD, xN, #0" });
+                }
+                at += 8;
             }
-            SiteKind::Load if (second & !0x1f) != (0xf940_0000 | (rd << 5)) || (second & 0x1f) == 31 => {
-                return Err(AddressWord::SiteForm { at: here, what: "ldr xD, [xN]" });
+            (RelocKind::GotPage21, RelocKind::GotPageOff12) => {
+                if (second & !0x1f) != (0xf940_0000 | (rd << 5)) || (second & 0x1f) == 31 {
+                    return Err(AddressWord::SiteForm { at: here, what: "ldr xD, [xN]" });
+                }
+                let is_call = rd == 16 && (second & 0x1f) == 16 && at + 12 <= end && inst(code, at + 8) == blaze_code::a64::BLR_X16;
+                at += if is_call { 12 } else { 8 };
             }
-            SiteKind::Call if second != 0xf940_0000 | (rd << 5) | rd => {
-                return Err(AddressWord::SiteForm { at: here, what: "ldr xN, [xN]" });
+            _ => {
+                return Err(AddressWord::SiteForm { at: here, what: "Page21+PageOff12 or GotPage21+GotPageOff12" });
             }
-            _ => {}
         }
-        if row.kind == SiteKind::Call && (rd != 16 || inst(code, at + 8) != blaze_code::a64::BLR_X16) {
-            return Err(AddressWord::SiteForm { at: here, what: "a load into x16, then blr x16" });
-        }
-        site += 1;
-        at += row.kind.len() as usize;
+        sites += 1;
+        reloc_idx = next_code_reloc(ri2 + 1);
     }
-    if site != view.sites() {
-        let at = if site < view.sites() { view.site(site).at } else { insts };
-        return Err(AddressWord::UnnamedPage { at });
+    if let Some(ri) = reloc_idx {
+        return Err(AddressWord::UnnamedPage { at: view.reloc(ri).at });
     }
-    Ok(site)
+    Ok(sites)
 }

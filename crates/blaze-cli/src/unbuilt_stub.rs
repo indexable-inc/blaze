@@ -11,26 +11,24 @@
 
 use core::fmt::{self, Write as _};
 
-use blaze_code::record::{CodeRecord, CodeView, NO_TARGET, OWN_RELRO, RecordError, Site, SiteKind, Space, Symbol, Target};
+use blaze_code::record::OWN_RELRO;
 use blaze_emit::Arch;
-use blaze_export::{FormError, TierEmitted, TierReloc, TierRelocKind, encode_record, read_record, seal_x86_64_record};
 use blaze_own::{AVec, Alloc, FixedString};
+use blaze_tier::record::{Emitted, FormError, Reloc, RelocKind, encode as encode_record, read as read_record, seal, seal_x86_64};
 
 use crate::program;
 
 /// Sealing error returned by [`encode`].
 #[derive(Debug)]
 pub(crate) enum StubError {
-    Arm64(RecordError),
-    X86_64(FormError),
+    Form(FormError),
     UnsupportedArch(Arch),
 }
 
 impl fmt::Display for StubError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Arm64(why) => write!(f, "{why}"),
-            Self::X86_64(why) => write!(f, "{why}"),
+            Self::Form(why) => write!(f, "{why}"),
             Self::UnsupportedArch(arch) => write!(f, "unbuilt stub is unsupported for target arch {arch:?}"),
         }
     }
@@ -49,7 +47,7 @@ const _: () = assert!(MOST_MESSAGE + CUT_NOTE_ROOM + 1 <= u16::MAX as usize, "an
 /// What [`reason`] says of bytes that are not a stub with a UTF-8 message.
 pub(crate) const UNREADABLE: &str = "<unreadable unbuilt stub>";
 
-/// Encodes into `out` the sealed stub record (`bzcode09` on AArch64, `bzcode10` on x86-64) for an
+/// Encodes into `out` the sealed `bzcode10` stub record (AArch64 or SysV AMD64) for an
 /// unbuilt function whose call prints `message` (kept whole up to [`MOST_MESSAGE`] bytes, see the
 /// module docs) and exits [`program::NOT_RUN`]. Transient record building uses `alloc`.
 pub(crate) fn encode(arch: Arch, message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), StubError> {
@@ -61,10 +59,10 @@ pub(crate) fn encode(arch: Arch, message: &str, alloc: Alloc<'_>, out: &mut AVec
 }
 
 fn encode_arm64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), StubError> {
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = Emitted::new_in(alloc);
     push_message(&mut rec.relro, message);
     let len = u16::try_from(rec.relro.len())
-        .map_err(|_| StubError::Arm64(RecordError::TooLarge { what: "unbuilt stub message" }))?;
+        .map_err(|_| StubError::Form(FormError::TooLarge { what: "unbuilt stub message" }))?;
     let mov_w2_len = 0x5280_0002u32 | (u32::from(len) << 5);
     let mov_w0_exit = 0x5280_0000u32 | (u32::from(program::NOT_RUN) << 5);
     let insts: [u32; 14] = [
@@ -88,29 +86,24 @@ fn encode_arm64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Resu
     }
     let write_idx = rec.outside("write");
     let exit_idx = rec.outside("_exit");
-    rec.sites.push(Site { at: 12, kind: SiteKind::Relro, target: NO_TARGET, addend: 0 });
-    rec.sites.push(Site { at: 24, kind: SiteKind::Call, target: write_idx, addend: 0 });
-    rec.sites.push(Site { at: 40, kind: SiteKind::Call, target: exit_idx, addend: 0 });
-    rec.seal().map_err(StubError::Arm64)?.encode(out);
+    rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
+    rec.relocs.push(Reloc { at: 16, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
+    rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPage21, target: write_idx, addend: 0 });
+    rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::GotPageOff12, target: write_idx, addend: 0 });
+    rec.relocs.push(Reloc { at: 40, in_relro: false, kind: RelocKind::GotPage21, target: exit_idx, addend: 0 });
+    rec.relocs.push(Reloc { at: 44, in_relro: false, kind: RelocKind::GotPageOff12, target: exit_idx, addend: 0 });
+    encode_record(&seal(rec).map_err(StubError::Form)?, out);
     Ok(())
 }
 
 fn encode_x86_64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), StubError> {
-    let mut e = TierEmitted::new_in(alloc);
+    let mut e = Emitted::new_in(alloc);
+    e.is_x86_64 = true;
     push_message(&mut e.relro, message);
     let len_u32 = u32::try_from(e.relro.len())
-        .map_err(|_| StubError::Arm64(RecordError::TooLarge { what: "unbuilt stub message" }))?;
-    let push_outside = |e: &mut TierEmitted<'_>, name: &str| -> u32 {
-        let sym = Symbol::of_name(name);
-        let start = u32::try_from(e.text.len()).unwrap_or(0);
-        e.text.extend_from_slice(name.as_bytes());
-        e.names.push((sym, start, u32::try_from(name.len()).unwrap_or(0)));
-        let idx = u32::try_from(e.targets.len()).unwrap_or(0);
-        e.targets.push(Target { space: Space::Outside, symbol: sym });
-        idx
-    };
-    let write_idx = push_outside(&mut e, "write");
-    let exit_idx = push_outside(&mut e, "_exit");
+        .map_err(|_| StubError::Form(FormError::TooLarge { what: "unbuilt stub message" }))?;
+    let write_idx = e.outside("write");
+    let exit_idx = e.outside("_exit");
     // SysV AMD64: push rbp; mov rbp, rsp (16-byte stack align before call);
     // mov edi, 2; lea rsi, [rip + relro]; mov edx, len;
     // call [rip + write@GOTPCREL]; mov edi, NOT_RUN; call [rip + _exit@GOTPCREL]; ud2
@@ -130,26 +123,19 @@ fn encode_x86_64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Res
     let exit_disp_at = u32::try_from(e.code.len()).unwrap_or(0);
     e.code.extend_from_slice(&0u32.to_le_bytes());
     e.code.extend_from_slice(&[0x0F, 0x0B]);
-    e.relocs.push(TierReloc { at: relro_disp_at, in_relro: false, kind: TierRelocKind::Pc32, target: OWN_RELRO, addend: -4 });
-    e.relocs.push(TierReloc { at: write_disp_at, in_relro: false, kind: TierRelocKind::GotPc32, target: write_idx, addend: -4 });
-    e.relocs.push(TierReloc { at: exit_disp_at, in_relro: false, kind: TierRelocKind::GotPc32, target: exit_idx, addend: -4 });
-    let sealed = seal_x86_64_record(e).map_err(StubError::X86_64)?;
+    e.relocs.push(Reloc { at: relro_disp_at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: -4 });
+    e.relocs.push(Reloc { at: write_disp_at, in_relro: false, kind: RelocKind::GotPc32, target: write_idx, addend: -4 });
+    e.relocs.push(Reloc { at: exit_disp_at, in_relro: false, kind: RelocKind::GotPc32, target: exit_idx, addend: -4 });
+    let sealed = seal_x86_64(e).map_err(StubError::Form)?;
     encode_record(&sealed, out);
     Ok(())
 }
 
-/// The trimmed message a stub's bytes carry (supporting both AArch64 `bzcode09` and x86-64
-/// `bzcode10` records), or [`UNREADABLE`].
+/// The trimmed message a stub's `bzcode10` bytes carry, or [`UNREADABLE`].
 pub(crate) fn reason(bytes: &[u8]) -> &str {
-    let relro = if let Ok(v) = CodeView::read(bytes) {
-        v.relro()
-    } else if let Ok(v) = read_record(bytes) {
-        v.relro()
-    } else {
-        return UNREADABLE;
-    };
-    core::str::from_utf8(relro)
+    read_record(bytes)
         .ok()
+        .and_then(|v| core::str::from_utf8(v.relro()).ok())
         .map(str::trim_end)
         .filter(|s| !s.is_empty())
         .unwrap_or(UNREADABLE)
@@ -183,13 +169,13 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let mut out = blaze_own::Vec::new_in(heap.alloc());
         encode(arch, message, heap.alloc(), &mut out).expect("stub record");
+        let view = read_record(out.as_slice()).expect("decode stub RecordView");
         match arch {
             Arch::Arm64 => {
-                let view = CodeView::read(out.as_slice()).expect("decode AArch64 stub CodeView");
+                assert!(!view.is_x86_64());
                 assert_eq!(view.code().len(), 14 * 4);
             }
             Arch::X86_64 => {
-                let view = read_record(out.as_slice()).expect("decode x86-64 stub RecordView");
                 assert!(view.is_x86_64(), "x86-64 stub must carry FLAG_X86_64");
                 assert!(!view.code().is_empty());
             }

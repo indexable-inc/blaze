@@ -24,7 +24,8 @@ use core::alloc::Allocator;
 use core::cell::RefCell;
 
 use blaze_code::datum::DatumView;
-use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol};
+use blaze_code::record::{Space, Symbol as CodeSymbol};
+use blaze_tier::record::read as read_record;
 use blaze_engine::SVec;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{
@@ -1610,7 +1611,7 @@ impl<'h> SuiteCache<'h> {
             if entry.lands && head.personality.is_none() {
                 continue;
             }
-            let code_view = CodeView::read(entry.bytes.as_slice())
+            let code_view = read_record(entry.bytes.as_slice())
                 .map_err(|why| crate::boot_image::BootImageError::DecodeCode { symbol: sym, why })?;
 
             let mut names_tls_desc = false;
