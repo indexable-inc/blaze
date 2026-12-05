@@ -456,7 +456,14 @@ fn torn_folds(plant: FoldPlant, folds: u32) -> (u64, u64) {
     while !stop.load(Ordering::Acquire) && wrote.is_ok() {
         assert!(Instant::now() < until, "the folds did not end within 30 s");
         let writers = cx.scope();
-        let [t0, t1, t2, t3, t4, t5, t6, t7] = [(); 8].map(|()| writers.may_overlap("write", 64 << 10, write));
+        let t0 = writers.may_overlap("write", 64 << 10, write);
+        let t1 = writers.may_overlap("write", 64 << 10, write);
+        let t2 = writers.may_overlap("write", 64 << 10, write);
+        let t3 = writers.may_overlap("write", 64 << 10, write);
+        let t4 = writers.may_overlap("write", 64 << 10, write);
+        let t5 = writers.may_overlap("write", 64 << 10, write);
+        let t6 = writers.may_overlap("write", 64 << 10, write);
+        let t7 = writers.may_overlap("write", 64 << 10, write);
         wrote = wrote.and(t0.join(&cx).map_err(|error| error.to_string()));
         wrote = wrote.and(t1.join(&cx).map_err(|error| error.to_string()));
         wrote = wrote.and(t2.join(&cx).map_err(|error| error.to_string()));
@@ -1009,7 +1016,7 @@ fn outside_burst_after_wave_wakes_all_workers_without_starvation() {
         let arrived_ref = &arrived;
         let deadline = Deadline::after(pool.clock().now(), Duration::from_millis(500));
         let scope = cx.scope();
-        let [t0, t1, t2, t3] = [0usize, 1, 2, 3].map(|idx| {
+        let spawn = |idx: usize| {
             scope.may_overlap(NAMES[idx], TASK_FRAME, move |_wcx| -> Result<usize, &'static str> {
                 arrived_ref.fetch_add(1, Ordering::SeqCst);
                 while arrived_ref.load(Ordering::SeqCst) < 4 {
@@ -1020,7 +1027,11 @@ fn outside_burst_after_wave_wakes_all_workers_without_starvation() {
                 }
                 Ok(idx)
             })
-        });
+        };
+        let t0 = spawn(0);
+        let t1 = spawn(1);
+        let t2 = spawn(2);
+        let t3 = spawn(3);
         // Wait for all 4 workers to enter the barrier without this thread helping inline.
         while arrived.load(Ordering::SeqCst) < 4 {
             assert!(

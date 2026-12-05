@@ -2579,9 +2579,10 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
             let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame2);
             let args = io.args();
             let net = io.net();
-            engine_check::check(&cx2, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, hole_opts, &mut shown, &mut phases, &out, &err)
-                .err()
-                .unwrap_or_else(|| panic!("a hole in the stored answer must stop the check (driver {driver:?})"))
+            match engine_check::check(&cx2, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, hole_opts, &mut shown, &mut phases, &out, &err) {
+                Err(e) => e,
+                Ok(_) => panic!("a hole in the stored answer must stop the check (driver {driver:?})"),
+            }
         };
         let hole_msg = hole_err.to_string();
         assert!(hole_msg.contains(answer_root.as_str()), "the error names the root: {hole_msg}");

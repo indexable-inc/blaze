@@ -16416,8 +16416,8 @@ mod r4_tests {
             TestTargetFilter { lib: false, doc: false, tests: &["nonexistent"], bins: &[] },
             &frame,
         )) {
-            CliError::Usage(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
-            CliError::UsageText(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
+            crate::CliError::Usage(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
+            crate::CliError::UsageText(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
             other => panic!("expected Usage/UsageText containing nonexistent, got {other}"),
         }
 
@@ -16429,8 +16429,8 @@ mod r4_tests {
             TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
         )) {
-            CliError::Usage(msg) => assert!(msg.contains("--lib"), "{msg}"),
-            CliError::UsageText(msg) => assert!(msg.contains("--lib"), "{msg}"),
+            crate::CliError::Usage(msg) => assert!(msg.contains("--lib"), "{msg}"),
+            crate::CliError::UsageText(msg) => assert!(msg.contains("--lib"), "{msg}"),
             other => panic!("expected Usage/UsageText containing --lib, got {other}"),
         }
 

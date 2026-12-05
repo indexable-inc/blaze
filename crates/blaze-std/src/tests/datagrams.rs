@@ -292,7 +292,7 @@ fn run(plan: &Plan, plant: Plant) -> Outcome {
         _ => Err("harness: a bind failed".to_owned()),
     };
     let mut closed = Ok(());
-    let mut close_one = |socket: Result<_, String>| match socket {
+    let mut close_one = |socket: Result<Datagrams, String>| match socket {
         Ok(socket) => {
             if let Err(error) = socket.close(&cx) {
                 closed = Err(format!("harness: close: {error}"));
