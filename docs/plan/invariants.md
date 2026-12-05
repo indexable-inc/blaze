@@ -192,7 +192,6 @@ By level: 230 tested, 87 simulated, 1 model-checked, 15 proved.
 
 ### blaze-emit
 
-- **`homes_never_share_a_register_where_both_are_live`** *tested* (`crates/blaze-emit/src/compose/analysis_tests.rs`): no two values live at one point share a register across loops, back edges, and irreducibility. No two values live at one point share a register; the loop maps, back edges, irreducibility and classes hold (the module's list), on 512 drawn functions. Expected: passes.
   Controls: `a_missing_loop_extension`.
 
 ### blaze-engine
@@ -967,7 +966,6 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-graph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | blaze-hash | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| blaze-inproc | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
 | blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
@@ -988,7 +986,6 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
 | blaze-std | 0 | 70 | 19 | 1616 | 0 | 0 | 0 | 0 |
-| blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sys | 0 | 359 | 90 | 1849 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |

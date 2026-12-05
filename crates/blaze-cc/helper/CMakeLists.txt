@@ -1,6 +1,5 @@
 # blaze-cfront: the C toolchain helper (D174, docs/plan/design/c.md "The toolchain side").
-# Built by .github/scripts/llvm.py (`"cfront": true`) against the blaze LLVM prefix it just
-# installed, with the clang libraries, headers and CMake exports that build adds
+# Built against the pinned blaze LLVM prefix with the clang libraries, headers and CMake exports
 # (CFRONT_COMPONENTS); installed as <prefix>/bin/blaze-cfront and pinned in pins/cfront.json.
 #
 # The helper is blaze's one piece of non-Rust code (c.md decision 2): the file-system adapter,
@@ -14,7 +13,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# llvm.py passes CMAKE_PREFIX_PATH=<prefix>; nothing else is searched.
+# Caller passes CMAKE_PREFIX_PATH=<prefix>; nothing else is searched.
 find_package(LLVM REQUIRED CONFIG NO_DEFAULT_PATH PATHS "${CMAKE_PREFIX_PATH}/lib/cmake/llvm")
 find_package(Clang REQUIRED CONFIG NO_DEFAULT_PATH PATHS "${CMAKE_PREFIX_PATH}/lib/cmake/clang")
 

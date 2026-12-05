@@ -229,7 +229,7 @@ pub(crate) const fn mask(bits: u32) -> u64 {
 pub(crate) mod run {
     use std::alloc::Global;
 
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
 
     use crate::{Code, Fixup, RelocTo};
 

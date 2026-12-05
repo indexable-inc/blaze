@@ -12,13 +12,13 @@
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, place, read, seal};
-use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces, Table, TierName};
+use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces, TierName};
 
-use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, fast, reference, table};
-use crate::compose::emit::POLL_PAGE;
+use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, host_arm64, reference};
+use crate::POLL_PAGE;
 use crate::tls_index_tests::bump;
 use crate::tls_index_tests::run::{Desc, GETTER_CALLS, getter, pthread_getspecific};
 
@@ -124,8 +124,8 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &'static Desc) -> Execu
 #[test]
 fn both_tiers_give_each_thread_its_own_copy() {
     let func = bump();
-    let machine = table().head().machine;
-    let tiers: [(TierName, TierFn); 2] = [(TierName::Reference, reference), (TierName::Fast, fast)];
+    let machine = host_arm64();
+    let tiers: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
     for (name, emit) in tiers {
         let tier = name.as_str();
         let emitted = emit(func.view(), &ThreadLocals, machine, Alloc::global()).unwrap_or_else(|error| panic!("the {tier} tier refused `bump`: {error}"));

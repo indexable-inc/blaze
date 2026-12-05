@@ -294,7 +294,7 @@ dependencies = [
  "blaze-flow-lower",
  "blaze-format-core",
  "blaze-ids",
- "blaze-inproc",
+ "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
@@ -580,7 +580,6 @@ dependencies = [
  "blaze-cas",
  "blaze-causal",
  "blaze-cert",
- "blaze-check",
  "blaze-cli-spec",
  "blaze-code",
  "blaze-codemod",
@@ -874,12 +873,11 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-code",
- "blaze-inproc",
+ "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
  "blaze-sfi-verify",
  "blaze-sim",
- "blaze-std",
  "blaze-tier",
 ]
 
@@ -1221,30 +1219,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-inproc"
-version = "0.0.0"
-dependencies = [
- "blaze-code",
- "blaze-core",
- "blaze-ids",
- "blaze-inproc-rt",
- "blaze-mem",
- "blaze-spin",
- "blaze-sys",
-]
-
-[[package]]
-name = "blaze-inproc-rt"
-version = "0.0.0"
-dependencies = [
- "blaze-ids",
- "blaze-own",
- "blaze-radix",
- "blaze-spin",
- "blaze-sys",
-]
-
-[[package]]
 name = "blaze-int"
 version = "0.0.0"
 
@@ -1335,7 +1309,6 @@ dependencies = [
  "blaze-id",
  "blaze-ids",
  "blaze-impls",
- "blaze-inproc",
  "blaze-ladder",
  "blaze-launch",
  "blaze-launch-rt",
@@ -1516,17 +1489,6 @@ dependencies = [
  "blaze-fixed",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-macro-run"
-version = "0.0.0"
-dependencies = [
- "blaze-comptime",
- "blaze-expand",
- "blaze-id",
- "blaze-own",
- "blaze-roots",
 ]
 
 [[package]]
@@ -1920,30 +1882,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-rung-tiers"
-version = "0.0.0"
-dependencies = [
- "blaze-build",
- "blaze-code",
- "blaze-emit",
- "blaze-ids",
- "blaze-inproc",
- "blaze-ladder",
- "blaze-lir",
- "blaze-own",
- "blaze-rungs",
- "blaze-sys",
- "blaze-tier",
- "blaze-toolchain",
- "blaze-typeck",
- "edition",
-]
-
-[[package]]
-name = "blaze-rungs"
-version = "0.0.0"
-
-[[package]]
 name = "blaze-scope"
 version = "0.0.0"
 dependencies = [
@@ -2188,19 +2126,6 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
-]
-
-[[package]]
-name = "blaze-store-check"
-version = "0.0.0"
-dependencies = [
- "blaze-data",
- "blaze-ids",
- "blaze-json",
- "blaze-own",
- "blaze-sim",
- "blaze-sys",
- "blaze-text",
 ]
 
 [[package]]

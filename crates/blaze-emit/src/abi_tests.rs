@@ -85,7 +85,7 @@ fn sig(b: &mut Builder<Global, Full>, params: &[Param], rets: &[Param]) -> SigId
     b.sig(Conv::C, Variadic::No, params, rets)
 }
 
-fn placed(func: &Func<Global>, callee: u64) -> blaze_inproc::exec::Executable {
+fn placed(func: &Func<Global>, callee: u64) -> blaze_launch_rt::exec::Executable {
     let code = emitted(func.view(), &[Via::Address]).unwrap_or_else(|why| panic!("{why}"));
     run::place_all(
         &code,
@@ -338,7 +338,7 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
 
 /// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const f64) -> CGRect` in `d0..d3`):
 /// loads 4 `f64`s from `[x0 + 0..32]` directly into hardware registers `d0, d1, d2, d3` and `ret`s.
-fn stub_return_4_f64() -> blaze_inproc::exec::Executable {
+fn stub_return_4_f64() -> blaze_launch_rt::exec::Executable {
     let words: [u32; 5] = [
         0xfd40_0000, // ldr d0, [x0, #0]
         0xfd40_0401, // ldr d1, [x0, #8]
@@ -350,12 +350,12 @@ fn stub_return_4_f64() -> blaze_inproc::exec::Executable {
     for (i, w) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_return_4_f64 maps")
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_return_4_f64 maps")
 }
 
 /// Raw AArch64 `extern "C"` oracle stub (`fn(out: *mut f64, d0..d3)`):
 /// stores hardware registers `d0, d1, d2, d3` to `[x0 + 0..32]` and `ret`s.
-fn stub_capture_4_f64() -> blaze_inproc::exec::Executable {
+fn stub_capture_4_f64() -> blaze_launch_rt::exec::Executable {
     let words: [u32; 5] = [
         0xfd00_0000, // str d0, [x0, #0]
         0xfd00_0401, // str d1, [x0, #8]
@@ -367,12 +367,12 @@ fn stub_capture_4_f64() -> blaze_inproc::exec::Executable {
     for (i, w) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f64 maps")
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f64 maps")
 }
 
 /// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const f32) -> [f32; 3]` in `s0..s2`):
 /// loads 3 `f32`s from `[x0 + 0..12]` directly into hardware registers `s0, s1, s2` and `ret`s.
-fn stub_return_3_f32() -> blaze_inproc::exec::Executable {
+fn stub_return_3_f32() -> blaze_launch_rt::exec::Executable {
     let words: [u32; 4] = [
         0xbd40_0000, // ldr s0, [x0, #0]
         0xbd40_0401, // ldr s1, [x0, #4]
@@ -383,12 +383,12 @@ fn stub_return_3_f32() -> blaze_inproc::exec::Executable {
     for (i, w) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_return_3_f32 maps")
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_return_3_f32 maps")
 }
 
 /// Raw AArch64 `extern "C"` oracle stub (`fn(out: *mut f32, s0..s3)`):
 /// stores hardware registers `s0, s1, s2, s3` to `[x0 + 0..16]` and `ret`s.
-fn stub_capture_4_f32() -> blaze_inproc::exec::Executable {
+fn stub_capture_4_f32() -> blaze_launch_rt::exec::Executable {
     let words: [u32; 5] = [
         0xbd00_0000, // str s0, [x0, #0]
         0xbd00_0401, // str s1, [x0, #4]
@@ -400,12 +400,12 @@ fn stub_capture_4_f32() -> blaze_inproc::exec::Executable {
     for (i, w) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f32 maps")
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f32 maps")
 }
 
 /// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const u128) -> [f128; 4]` in `q0..q3`):
 /// loads 4 128-bit quads from `[x0 + 0..64]` directly into hardware registers `q0..q3` and `ret`s.
-fn stub_return_4_f128() -> blaze_inproc::exec::Executable {
+fn stub_return_4_f128() -> blaze_launch_rt::exec::Executable {
     let words: [u32; 5] = [
         crate::enc::ldr_q(0, 0, 0),
         crate::enc::ldr_q(1, 0, 1),
@@ -417,7 +417,7 @@ fn stub_return_4_f128() -> blaze_inproc::exec::Executable {
     for (i, w) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    blaze_inproc::exec::Executable::new(&bytes, 0).expect("stub_return_4_f128 maps")
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_return_4_f128 maps")
 }
 
 /// AAPCS64 HFA returns and arguments (`d0..d3` for 4-`f64` `CGRect`, `s0..s2`/`s0..s3` for

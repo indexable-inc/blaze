@@ -23,25 +23,19 @@ blaze-code.workspace = true
 blaze-own.workspace = true
 # The template table's form, `Pattern`, and the register descriptions (piece 0).
 blaze-tier.workspace = true
-# The template table's digest (`TableHead::digest`): BLAKE3 of its bytes.
-blaze-blake3.workspace = true
-
-[build-dependencies]
-# build.rs: the committed table's BLAKE3, against table/arm64.json.
+# `opt/bolt.rs`: BOLT basic-block hashers.
 blaze-blake3.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()`, the handle the record tests hand `emit_record`.
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# `examples/gen_table.rs`: the files it writes, through bstd's effect layer.
-blaze-std.workspace = true
 # The reference evaluator every emitted function is compared with, and the one generator of
 # the random functions (`random::flat` with `random::BASELINE`).
 blaze-lir = { workspace = true, features = ["eval", "random"] }
 # `check`: random LIR functions run as machine code and in the evaluator.
 blaze-sim.workspace = true
 # `Executable`: emitted code made executable in the test process and called.
-blaze-inproc.workspace = true
+blaze-launch-rt.workspace = true
 # Lean-4-verified AArch64 SFI binary checker for end-to-end SFI emission tests.
 blaze-sfi-verify.workspace = true
 

@@ -36,7 +36,6 @@ blaze-gpu-emit	0	0	4	0
 blaze-hash	0	0	6	1
 blaze-http	0	0	0	12
 blaze-ids	21	0	0	2
-blaze-inproc	1	0	0	3
 blaze-keyed	0	0	8	11
 blaze-kit	0	0	0	2
 blaze-ladder	0	0	439	205

@@ -6,7 +6,7 @@ date: 2026-11-02
 # Contracts: checked, generated, proved, used
 
 **One spec form (Andrew, 2026-11-02).** blaze's contracts are Verus's syntax made native
-grammar, gated per crate, parsed and lowered to clause groups ([verus.md](verus.md)):
+grammar, gated per crate, parsed and lowered to clause groups (formerly recorded in `verus.md`):
 
 ```text
 fn f(x: u32) -> (r: u32) requires x < 10 ensures r > x { .. }
@@ -306,7 +306,7 @@ How they are made:
 The proof tier is [formal-verification.md](formal-verification.md): blaze translates a
 function's MIR to a Lean model, states its clauses over the model, and the pinned Lean checks
 the proof the crate keeps in its `lean/`. Until 2026-11-10 a fork of Verus (VIR, AIR, Z3)
-proved arithmetic clauses with no proof written ([verus.md](verus.md) records it and what it
+proved arithmetic clauses with no proof written (historically recorded in `verus.md`, along with what it
 did that nothing does now).
 
 The interface between the two is one fact each way.

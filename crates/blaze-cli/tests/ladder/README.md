@@ -272,7 +272,7 @@ become real `core`'s at rung 8), 12 (instances as records), and unwinding.
   and out, calls of program functions through the launcher's slot words, outside symbols through
   a literal word. Un-parking blaze-stencil was not taken: it is built on blaze-codegen's
   `CompiledFunction` and `InstanceKey`, and blaze-codegen on blaze-api, blaze-query (deleted)
-  and blaze-items (docs/plan/parked.md, and the manifests), so bringing it back starts with
+  and blaze-items (deleted 2026-11-20), so bringing it back starts with
   a repair of crates unrelated to LIR. blaze-emit does not replace the stencil backend: it is the first thing
   that runs, the tier the stencils stand in for once they read LIR (backend-next.md).
 - **(d) Placing and running.** blaze-launch-rt's `Driver`: one slot a function with a body, all
