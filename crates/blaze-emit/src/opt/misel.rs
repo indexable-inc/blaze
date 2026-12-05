@@ -5752,8 +5752,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                             _ => false,
                         }
                     };
+                    let both_fit_u32 = fits_u32(a) && fits_u32(b);
                     let dst = self.alloc_res_vreg(inst, res_ty);
-                    if fits_u32(a) && fits_u32(b) {
+                    if both_fit_u32 {
                         let na = self.mfunc.alloc_vreg(VRegClass::Vec128);
                         let nb = self.mfunc.alloc_vreg(VRegClass::Vec128);
                         self.push_op(

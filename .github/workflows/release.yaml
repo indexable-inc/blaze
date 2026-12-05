@@ -47,7 +47,7 @@ env:
 jobs:
   prepare:
     name: prepare release
-    runs-on: ["self-hosted", "arm64", "ix", "ix-cpu-32"]
+    runs-on: [self-hosted, arm64, ix, ix-cpu-32]
     timeout-minutes: 45
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -172,8 +172,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: aarch64-unknown-linux-gnu, os: ["self-hosted", "arm64", "ix", "ix-cpu-32"] }
+          - { target: aarch64-apple-darwin, os: [macos-15] }
+          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32] }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
@@ -204,8 +204,8 @@ jobs:
         with:
           version: ${{ needs.prepare.outputs.blaze_version }}
           warm-toolchain: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
-          cache-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && runner.environment != 'self-hosted' && 'true' || 'false' }}
-          save-store: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && runner.environment != 'self-hosted' && 'true' || 'false' }}
+          cache-store: ${{ runner.environment != 'self-hosted' && needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
+          save-store: ${{ runner.environment != 'self-hosted' && needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
       - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
         if: needs.prepare.outputs.bootstrap_stage0 == 'true'
         env:
