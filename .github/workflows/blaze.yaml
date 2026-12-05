@@ -50,12 +50,12 @@ jobs:
             exit 0
           fi
           files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename' 2>/dev/null || echo "__code__")
-          if printf '%s\n' "$files" | grep -qE '^(__code__|crates/|apps/|vendor/|library/|pins/|scripts/|scripts-release/|tools/astlog/|\.cargo/|\.github/|Cargo\.toml$|Cargo\.lock$|\.rustfmt\.toml$)'; then
+          if printf '%s\n' "$files" | grep -qE '^(__code__|crates/|apps/|vendor/|library/|pins/|scripts/|tools/astlog/|\.cargo/|\.github/|Cargo\.toml$|Cargo\.lock$|\.rustfmt\.toml$)'; then
             echo "tier=$EVENT_TIER" >> "$GITHUB_OUTPUT"
           else
             echo "tier=none" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$files" | grep -qE '^(__code__|lean/|crates/.*/lean/|scripts/src/bin/lean_gate\.rs$|\.github/actions/script/)'; then
+          if printf '%s\n' "$files" | grep -qE '^(__code__|lean/|crates/.*/lean/|scripts/src/bin/lean_gate\.rs$)'; then
             echo "lean=true" >> "$GITHUB_OUTPUT"
           else
             echo "lean=false" >> "$GITHUB_OUTPUT"
@@ -71,7 +71,7 @@ jobs:
   scripts:
     name: gate
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/script
@@ -176,11 +176,10 @@ jobs:
 
   # Single-pass incremental workspace check + parallel sandboxed unit tests via prebuilt AOT blaze
   # (zero cargo/rustc, non-LLVM opt/JIT path; reverse-dependency scoped on PRs).
+  # Starts immediately at t=0 (no serial `needs: changes` VM barrier; docs-only PRs exit 0 in <2s).
   # Same-repo pushes/PRs run on our 32-core ARM64 ix runners; forked PRs stay on GitHub-hosted.
   blaze:
     name: check and test, linux arm64
-    needs: changes
-    if: needs.changes.outputs.tier != 'none'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 75
     steps:
@@ -274,7 +273,7 @@ jobs:
     name: ci
     needs: [changes, scripts, workflows, lean, blaze]
     if: always()
-    runs-on: ubuntu-26.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04' }}
     timeout-minutes: 5
     steps:
       - env:
@@ -295,8 +294,7 @@ jobs:
             "$R_LEAN" lean \
             "$R_BLAZE" blaze
           case "$TIER" in
-            none) expected="changes scripts" ;;
-            gate|warm) expected="changes scripts blaze" ;;
+            none|gate|warm) expected="changes scripts blaze" ;;
             *) echo "::error::unexpected tier '$TIER'"; exit 1 ;;
           esac
           case "$RUN_WORKFLOWS" in

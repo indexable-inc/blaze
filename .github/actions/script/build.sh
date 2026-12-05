@@ -26,34 +26,12 @@ run_bounded() {
   fi
 }
 
-# Newer blaze releases (post-v0.20261127.1) use `--aot-experimental` for standalone AOT executables
-# (replacing the removed `--standalone` flag).
-if blaze build --help 2>&1 | grep -q -- '--aot-experimental'; then
-  aot_flag="--aot-experimental"
-else
-  aot_flag="--standalone"
-fi
-
-# Temporary one-time pure-blaze bootstrap hop: blaze 0.20261202.1 predates #3036 (confined
-# proc-macros + removal of `[workspace.metadata.blaze.unsafe-scripts]` from Cargo.toml). Pass the
-# exact pre-#3036 allowlist ONLY when building with 0.20261202.1; remove once v0.20261203.0 ships.
-extra_flags=()
-case "$(blaze --version 2>/dev/null || true)" in
-  "blaze 0.20261202.1 "*|"blaze 0.20261202.1")
-    extra_flags=(
-      --allow-unsafe-script=asn1-rs-derive
-      --allow-unsafe-script=asn1-rs-impl
-      --allow-unsafe-script=blake3
-      --allow-unsafe-script=blaze-cli
-      --allow-unsafe-script=blaze-emit
-      --allow-unsafe-script=displaydoc
-      --allow-unsafe-script=ring
-      --allow-unsafe-script=serde_derive
-      --allow-unsafe-script=thiserror-impl
-    )
-    ;;
-esac
-
+# Build scripts as standalone AOT executables (`--aot-experimental`, zero cargo, zero rustc).
+# On Linux ARM64 `0.20261203.1`, slot-JIT binaries hit `thread_locals.rs:219` (`TlsRoot` bit-63),
+# whereas standalone AOT binaries run natively.
+# Each parallel worker gets its own isolated `BLAZE_HOME` (`store/` private per worker; read-only
+# `bin`/`toolchain`/`warm-toolchain`/`c-cache`/`native-sysroot-v1`/`sources` symlinked from the
+# primary home) so concurrent `blaze build` processes never race on `checkpoint_export_roots`.
 pkg=$("$here/bins.sh" --package "$job")
 bins_arr=()
 while IFS= read -r name; do
@@ -63,10 +41,9 @@ done <<< "$("$here/bins.sh" "$job")"
 
 [ "${#bins_arr[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
 
-# Determine bounded parallel build jobs for Stage 2 (after Stage 1 warms shared `scripts` deps once).
 cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-default_jobs=$(( cores / 2 ))
-if [ "$default_jobs" -lt 2 ]; then default_jobs=2; fi
+default_jobs=$(( cores / 8 ))
+if [ "$default_jobs" -lt 1 ]; then default_jobs=1; fi
 if [ "$default_jobs" -gt 4 ]; then default_jobs=4; fi
 max_jobs="${BLAZE_SCRIPT_BUILD_JOBS:-$default_jobs}"
 if [ "$max_jobs" -lt 1 ]; then max_jobs=1; fi
@@ -78,83 +55,104 @@ if [ "$max_jobs" -gt 1 ] && blaze build --help 2>&1 | grep -q -- '--workers'; th
   workers_flag=(--workers "$per_job_workers")
 fi
 
+real_home="$HOME"
+base_home="${BLAZE_HOME:-$real_home/.blaze}"
+export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
 fresh="$dir.new"
 log_dir="$dir.logs"
-rm -rf "$fresh" "$log_dir"
-mkdir -p "$fresh" "$log_dir"
-trap 'rm -rf "$log_dir"' EXIT
+work_homes="$dir.homes"
+rm -rf "$fresh" "$log_dir" "$work_homes"
+mkdir -p "$fresh" "$log_dir" "$work_homes"
+trap 'rm -rf "$log_dir" "$work_homes" 2>/dev/null || true' EXIT
+
+prepare_worker_home() {
+  local slot=$1
+  local wh="$work_homes/slot-$slot"
+  local wb="$wh/.blaze"
+  mkdir -p "$wb"
+  chmod 700 "$wb"
+  local d
+  for d in bin toolchain warm-toolchain c-cache native-sysroot-v1 sources; do
+    if [ -e "$base_home/$d" ]; then
+      ln -s "$base_home/$d" "$wb/$d"
+    fi
+  done
+  for d in store proc-macro build-script sdk-answers env-secret; do
+    if [ -e "$base_home/$d" ]; then
+      cp -a "$base_home/$d" "$wb/$d"
+    fi
+  done
+  printf '%s\n' "$wh"
+}
 
 build_one() {
   local name=$1
   local use_worker_cap=$2
+  local worker_home=$3
+  local worker_blaze="$worker_home/.blaze"
   local t0 t1
   local wargs=()
   if [ "$use_worker_cap" = "true" ] && [ "${#workers_flag[@]}" -gt 0 ]; then
     wargs=("${workers_flag[@]}")
   fi
   t0=$(date +%s)
-  if ! run_bounded 1800 blaze build "$aot_flag" ${wargs[@]+"${wargs[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
-    echo "build.sh: blaze build $aot_flag -p $pkg --bin $name failed" >&2
+  if ! HOME="$worker_home" BLAZE_HOME="$worker_blaze" run_bounded 1800 blaze build --aot-experimental ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
+    echo "build.sh: blaze build --aot-experimental -p $pkg --bin $name failed" >&2
     return 1
   fi
   if [ ! -x "$fresh/$name" ]; then
-    echo "build.sh: blaze build $aot_flag produced no executable at $fresh/$name" >&2
+    echo "build.sh: blaze build produced no executable at $fresh/$name" >&2
     return 1
   fi
   t1=$(date +%s)
-  echo "build.sh: built $pkg::$name in $((t1 - t0))s"
+  echo "build.sh: built ${pkg}::$name in $((t1 - t0))s"
 }
 
 total_start=$(date +%s)
 
-# Stage 1: build the first script serially so shared `$pkg` dependencies warm ~/.blaze/store once.
+# Stage 1: build the first script serially on the primary HOME so shared toolchain/store/C/proc-macro
+# caches are warmed once before cloning isolated per-worker HOME/.blaze directories.
 first_bin="${bins_arr[0]}"
-build_one "$first_bin" "false" || die "blaze build $aot_flag -p $pkg --bin $first_bin failed"
+build_one "$first_bin" "false" "$real_home" || die "blaze build --aot-experimental -p $pkg --bin $first_bin failed"
 
-# Stage 2: fan out remaining scripts with bounded parallel jobs against the warmed store.
+# Stage 2: build remaining scripts across persistent workers (no batch barriers, isolated HOME/.blaze/store per slot).
 if [ "${#bins_arr[@]}" -gt 1 ]; then
-  if [ "$max_jobs" -le 1 ]; then
+  remaining=$(( ${#bins_arr[@]} - 1 ))
+  if [ "$max_jobs" -le 1 ] || [ "$remaining" -eq 1 ]; then
     for ((i = 1; i < ${#bins_arr[@]}; i++)); do
       name="${bins_arr[$i]}"
-      build_one "$name" "false" || die "blaze build $aot_flag -p $pkg --bin $name failed"
+      build_one "$name" "false" "$real_home" || die "blaze build --aot-experimental -p $pkg --bin $name failed"
     done
   else
-    echo "build.sh: building remaining $(( ${#bins_arr[@]} - 1 )) script(s) with max_jobs=${max_jobs} (cores=${cores})"
+    active_jobs="$max_jobs"
+    if [ "$active_jobs" -gt "$remaining" ]; then active_jobs="$remaining"; fi
+    echo "build.sh: building remaining ${remaining} script(s) across ${active_jobs} isolated worker(s) (cores=${cores}, ${workers_flag[*]:-all})"
     pids=()
-    names=()
-    failed_bin=""
-    reap_batch() {
-      local idx pid bname
-      for ((idx = 0; idx < ${#pids[@]}; idx++)); do
-        pid="${pids[$idx]}"
-        bname="${names[$idx]}"
-        if ! wait "$pid"; then
-          failed_bin="$bname"
-        fi
-        cat "$log_dir/$bname.log" 2>/dev/null || true
-      done
-      pids=()
-      names=()
-      if [ -n "$failed_bin" ]; then
-        die "blaze build $aot_flag -p $pkg --bin $failed_bin failed"
-      fi
-    }
-    for ((i = 1; i < ${#bins_arr[@]}; i++)); do
-      name="${bins_arr[$i]}"
+    for ((slot = 0; slot < active_jobs; slot++)); do
+      wh=$(prepare_worker_home "$slot")
       (
-        build_one "$name" "true"
-      ) > "$log_dir/$name.log" 2>&1 &
+        set -euo pipefail
+        for ((i = 1 + slot; i < ${#bins_arr[@]}; i += active_jobs)); do
+          bname="${bins_arr[$i]}"
+          build_one "$bname" "true" "$wh"
+        done
+      ) > "$log_dir/slot-$slot.log" 2>&1 &
       pids+=("$!")
-      names+=("$name")
-      if [ "${#pids[@]}" -ge "$max_jobs" ]; then
-        reap_batch
-      fi
     done
-    if [ "${#pids[@]}" -gt 0 ]; then
-      reap_batch
+    failed_slot=""
+    for ((slot = 0; slot < active_jobs; slot++)); do
+      if ! wait "${pids[$slot]}"; then
+        failed_slot="$slot"
+      fi
+      echo "=== worker slot-$slot ==="
+      cat "$log_dir/slot-$slot.log" 2>/dev/null || true
+    done
+    if [ -n "$failed_slot" ]; then
+      die "worker slot-$failed_slot failed building ${pkg} scripts"
     fi
   fi
 fi
+
 total_end=$(date +%s)
 echo "$key" > "$fresh/KEY"
 rm -rf "$dir"

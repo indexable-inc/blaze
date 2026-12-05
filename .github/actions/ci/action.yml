@@ -55,8 +55,8 @@ inputs:
     description: Promote scoped PR runs to full workspace when more than this percentage of members are affected
     default: "50"
   remote-cache-url:
-    description: Optional zero-tarball streaming Remote CAS URL (`https://pkg.ix.dev/orgs/<org>` or `https://cdn.pkg.ix.dev/pub/v1`); forwards BLAZE_REMOTE_CACHE / --remote-cache and skips actions/cache store tarball save/restore
-    default: ""
+    description: Zero-tarball streaming Remote CAS URL (`https://pkg.ix.dev`, `https://pkg.ix.dev/orgs/<org>`, or `https://cdn.pkg.ix.dev/pub/v1`); set empty to disable and fall back to actions/cache store tarballs
+    default: "https://pkg.ix.dev"
   remote-cache-seed-branch:
     description: Base branch name for checkout-overlapped GET /v1/cas/seed/{owner}/{repo}/{branch} prefetch (defaults to PR base ref or default branch)
     default: ""

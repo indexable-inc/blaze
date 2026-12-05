@@ -42,11 +42,12 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   SFI `x26`/`x23` `pal::ix` — live-migratable + `bstd::actors` `.do` V1->V2; Tier 2 `hvbox`/KVM/WHPX
   `DeterministicSentry`). **FV:** 99% types; 1% `requires`/`ensures` (`blaze-verify`/`Op::Assume`);
   0.01% Lean 4 checkers/tables.
-- **Before work & responses:** **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
-  --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
-  gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
-  `.agents/skills/`. **>2m loop pre-mortem** (CI/release/build/deploy/bench): audit seams before &
-  while waiting (callers, wire/auth/flag/version, pins, cache/timeouts). **Responses:** answer
+- **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main` & ff/branch off
+  latest; never read/work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via
+  `scripts --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` &
+  `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs:
+  `docs/README.md`, `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit
+  seams before/during (callers, wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer
   first; HTML bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline
   CSS/`var(--*)`, no CDN/`path`/`height`).
 

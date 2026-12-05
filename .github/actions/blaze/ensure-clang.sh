@@ -49,19 +49,28 @@ fi
 
 triple=""
 linker_member=""
+libclang_member=""
 extra_members=()
+tar_extra_flags=()
 case "$os:$arch" in
   Linux:ARM64|Linux:aarch64|Linux:arm64)
     triple="aarch64-unknown-linux-gnu"
     linker_member="bin/ld.lld"
+    libclang_member="lib/libclang.so"
+    extra_members=("lib/libclang.so*")
+    tar_extra_flags=(--wildcards)
     ;;
   Linux:X64|Linux:x86_64|Linux:amd64)
     triple="x86_64-unknown-linux-gnu"
     linker_member="bin/ld.lld"
+    libclang_member="lib/libclang.so"
+    extra_members=("lib/libclang.so*")
+    tar_extra_flags=(--wildcards)
     ;;
   macOS:ARM64|Darwin:arm64|Darwin:aarch64)
     triple="aarch64-apple-darwin"
     linker_member="bin/ld64.lld"
+    libclang_member="lib/libclang.dylib"
     extra_members=("lib/libclang.dylib")
     ;;
   *)
@@ -104,7 +113,7 @@ top_dir="${archive_name%.tar.xz}"
 shelf_root="${BLAZE_HOME:-$HOME/.blaze}/toolchain/clang"
 shelf_dir="$shelf_root/$shelf_sha"
 
-if [ -x "$shelf_dir/bin/clang-$clang_major" ] && [ -d "$shelf_dir/lib/clang/$clang_major" ]; then
+if [ -x "$shelf_dir/bin/clang-$clang_major" ] && [ -d "$shelf_dir/lib/clang/$clang_major" ] && [ -r "$shelf_dir/$libclang_member" ]; then
   echo "clang shelf ($triple) already present at $shelf_dir"
   exit 0
 fi
@@ -158,7 +167,7 @@ run_bounded 600 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 "
   | tee "$hash_fifo" \
   | {
       tar_rc=0
-      run_bounded 600 tar -xJf - -C "$TMP_STAGE" --strip-components=1 "${members[@]}" || tar_rc=$?
+      run_bounded 600 tar -xJf - -C "$TMP_STAGE" --strip-components=1 ${tar_extra_flags[@]+"${tar_extra_flags[@]}"} "${members[@]}" || tar_rc=$?
       if [ "$tar_rc" -eq 0 ]; then
         # Drain any trailing archive bytes after all requested members are extracted so `tee`
         # feeds 100% of the downloaded archive to sha256 without hitting SIGPIPE.
@@ -189,9 +198,9 @@ if [ -z "$actual_sha" ] || [ "$actual_sha" != "$shelf_sha" ]; then
   die "SHA-256 mismatch for $archive_name: expected $shelf_sha, got ${actual_sha:-<empty>} (staging dir deleted)"
 fi
 
-if [ ! -x "$TMP_STAGE/bin/clang-$clang_major" ] || [ ! -d "$TMP_STAGE/lib/clang/$clang_major" ]; then
+if [ ! -x "$TMP_STAGE/bin/clang-$clang_major" ] || [ ! -d "$TMP_STAGE/lib/clang/$clang_major" ] || [ ! -r "$TMP_STAGE/$libclang_member" ]; then
   rm -rf "$TMP_STAGE"
-  die "verified archive $archive_name missing expected clang-$clang_major layout in staging dir"
+  die "verified archive $archive_name missing expected clang-$clang_major layout ($libclang_member) in staging dir"
 fi
 
 rm -rf "$shelf_dir" && mv "$TMP_STAGE" "$shelf_dir"
