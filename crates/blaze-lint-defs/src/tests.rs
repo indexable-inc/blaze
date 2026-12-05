@@ -74,8 +74,10 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `blaze::suspend_in_sans_io`, `blaze::linear_in_loop`,
     // `blaze::coarse_key_in_item_query`, `blaze::unsafe_disallowed`, and `blaze::unused_dependency`.)
     // Then blaze-lint's 30 module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`),
-    // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced.
-    assert_eq!(blaze_lints().len(), 303);
+    // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced, plus
+    // the 6 functional-style lints (`blaze::manual_any_all_find` ..
+    // `blaze::manual_option_result_combinator`).
+    assert_eq!(blaze_lints().len(), 309);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.

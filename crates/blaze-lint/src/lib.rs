@@ -501,6 +501,30 @@ pub enum Rule {
     /// Raw transfer/stream/connection handle structs declared without `#[blaze::linear]`
     /// (deny-by-default): `blaze::non_linear_transfer`, rules/non_linear_transfer.rs.
     NonLinearTransfer = 91,
+    /// Imperative search/predicate flag loops (`let mut found = false; for ... { if ... { found = true; break; } }`
+    /// or `let mut res = None; ...`) where `.iter().any(...)` / `.all(...)` / `.find(...)` belongs:
+    /// `blaze::manual_any_all_find`, rules/manual_any_all_find.rs.
+    ManualAnyAllFind = 92,
+    /// Imperative map/filter-push loops (`let mut out = Vec/AVec/FrameVec::new...; for x in xs { ... out.push(...); }`)
+    /// where `.iter().filter(...).map(...).collect_in(...)` belongs:
+    /// `blaze::manual_map_filter_push`, rules/manual_map_filter_push.rs.
+    ManualMapFilterPush = 93,
+    /// Imperative scalar/monoid accumulator loops (excluding floats handled by `sequential_float_accum`)
+    /// where `.iter().fold(...)` / `.sum()` / associative `reduce` belongs:
+    /// `blaze::manual_fold_reduce`, rules/manual_fold_reduce.rs.
+    ManualFoldReduce = 94,
+    /// Temporary `Vec`/`AVec`/`FrameVec` populated in one `for` loop and immediately consumed linearly
+    /// in the next `for` loop without later use, where fusing into a lazy iterator pipeline avoids
+    /// intermediate allocation: `blaze::temp_vec_between_loops`, rules/temp_vec_between_loops.rs.
+    TempVecBetweenLoops = 95,
+    /// Closure inside a functional combinator (`.map`, `.filter`, `.filter_map`, `.any`, `.all`,
+    /// `.find`) mutating an outer `let mut` local, breaking purity, fusion, and vectorization:
+    /// `blaze::impure_combinator_capture`, rules/impure_combinator_capture.rs.
+    ImpureCombinatorCapture = 96,
+    /// Trivial 2-arm `match` on `Option` or `Result` re-wrapping `Some`/`None` or `Ok`/`Err`
+    /// with single-expression bodies and no early exits, where `.map(...)` / `.and_then(...)` belongs:
+    /// `blaze::manual_option_result_combinator`, rules/manual_option_result_combinator.rs.
+    ManualOptionResultCombinator = 97,
 }
 
 impl Rule {
@@ -1069,6 +1093,12 @@ pub enum Template {
     ManualStateMachine = 1089,
     ManualCapThreading = 1090,
     NonLinearTransfer = 1091,
+    ManualAnyAllFind = 1092,
+    ManualMapFilterPush = 1093,
+    ManualFoldReduce = 1094,
+    TempVecBetweenLoops = 1095,
+    ImpureCombinatorCapture = 1096,
+    ManualOptionResultCombinator = 1097,
 }
 
 impl Template {
@@ -1923,7 +1953,7 @@ impl Step {
     /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
     /// `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`, `collect-then-iter`) are defect
     /// classes in any Rust.
-    pub const SUGGEST: [Rule; 14] = [
+    pub const SUGGEST: [Rule; 20] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1938,9 +1968,15 @@ impl Step {
         Rule::CompileInLoop,
         Rule::CollectThenIter,
         Rule::PreferBstdBattery,
+        Rule::ManualAnyAllFind,
+        Rule::ManualMapFilterPush,
+        Rule::ManualFoldReduce,
+        Rule::TempVecBetweenLoops,
+        Rule::ImpureCombinatorCapture,
+        Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 29] = [
+    pub const EDITION: [Rule; 35] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1955,6 +1991,12 @@ impl Step {
         Rule::CompileInLoop,
         Rule::CollectThenIter,
         Rule::PreferBstdBattery,
+        Rule::ManualAnyAllFind,
+        Rule::ManualMapFilterPush,
+        Rule::ManualFoldReduce,
+        Rule::TempVecBetweenLoops,
+        Rule::ImpureCombinatorCapture,
+        Rule::ManualOptionResultCombinator,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -2014,7 +2056,13 @@ impl Step {
                 .with(Rule::ManualWireCodec)
                 .with(Rule::ManualStateMachine)
                 .with(Rule::ManualCapThreading)
-                .with(Rule::NonLinearTransfer),
+                .with(Rule::NonLinearTransfer)
+                .with(Rule::ManualAnyAllFind)
+                .with(Rule::ManualMapFilterPush)
+                .with(Rule::ManualFoldReduce)
+                .with(Rule::TempVecBetweenLoops)
+                .with(Rule::ImpureCombinatorCapture)
+                .with(Rule::ManualOptionResultCombinator),
         }
     }
 
