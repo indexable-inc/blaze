@@ -2216,13 +2216,25 @@ pub(crate) trait RemoteCasHandle {
     ) -> Result<(), CliError>;
 }
 
-struct LiveRemoteCas<'id, F: FnOnce(RemoteCasSession<'id>)> {
-    heap: &'static blaze_own::Heap,
-    brand: Brand<'id>,
-    inner: RefCell<LinearGuard<RemoteCasSession<'id>, F>>,
+fn free_remote_cas_session<'id>(
+    (session, heap, brand): (RemoteCasSession<'id>, &'static blaze_own::Heap, Brand<'id>),
+) {
+    let alloc = BrandedAlloc::new(heap.alloc(), brand);
+    session.free(&alloc);
 }
 
-impl<'id, F: FnOnce(RemoteCasSession<'id>)> RemoteCasHandle for LiveRemoteCas<'id, F> {
+type SessionGuard<'id> = LinearGuard<
+    (RemoteCasSession<'id>, &'static blaze_own::Heap, Brand<'id>),
+    fn((RemoteCasSession<'id>, &'static blaze_own::Heap, Brand<'id>)),
+>;
+
+struct LiveRemoteCas<'id> {
+    heap: &'static blaze_own::Heap,
+    brand: Brand<'id>,
+    inner: RefCell<SessionGuard<'id>>,
+}
+
+impl<'id> RemoteCasHandle for LiveRemoteCas<'id> {
     fn before_plan(
         &self,
         cx: &bstd::cx::Cx,
@@ -2231,7 +2243,7 @@ impl<'id, F: FnOnce(RemoteCasSession<'id>)> RemoteCasHandle for LiveRemoteCas<'i
         frame: &bstd::mem::Frame,
     ) -> Result<(), CliError> {
         let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().before_plan(cx, fs, lent, frame, &alloc)
+        self.inner.borrow_mut().0.before_plan(cx, fs, lent, frame, &alloc)
     }
 
     fn pull_miss(
@@ -2244,6 +2256,7 @@ impl<'id, F: FnOnce(RemoteCasSession<'id>)> RemoteCasHandle for LiveRemoteCas<'i
         let mut adapter = DynSinkAdapter(sink);
         self.inner
             .borrow_mut()
+            .0
             .pull_miss(key, &mut adapter, now_ms, &alloc)
             .map_err(|err| to_cli_error(&err))
     }
@@ -2258,13 +2271,14 @@ impl<'id, F: FnOnce(RemoteCasSession<'id>)> RemoteCasHandle for LiveRemoteCas<'i
         let mut adapter = DynSinkAdapter(sink);
         self.inner
             .borrow_mut()
+            .0
             .pull_misses(keys, &mut adapter, now_ms, &alloc)
             .map_err(|err| to_cli_error(&err))
     }
 
     fn note_produced(&self, key: [u8; 32], byte_len: u64) {
         let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().note_produced(key, byte_len, &alloc);
+        self.inner.borrow_mut().0.note_produced(key, byte_len, &alloc);
     }
 
     fn finish_green(
@@ -2277,6 +2291,7 @@ impl<'id, F: FnOnce(RemoteCasSession<'id>)> RemoteCasHandle for LiveRemoteCas<'i
         let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
         self.inner
             .borrow_mut()
+            .0
             .finish_green(cx, home_dir, lent, now_ms, &alloc)
     }
 }
@@ -2327,7 +2342,8 @@ pub(crate) fn with_remote_cas_session<R>(
             &alloc,
         )
         .map_err(|err| to_cli_error(&err))?;
-        let guard = LinearGuard::new(session, move |s| s.free(&alloc));
+        let guard: SessionGuard<'_> =
+            LinearGuard::new((session, heap, brand), free_remote_cas_session);
         let live = LiveRemoteCas { heap, brand, inner: RefCell::new(guard) };
         f(Some(&live))
     })
