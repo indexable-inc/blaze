@@ -742,7 +742,7 @@ pub(crate) fn warm_toolchain(
     let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None };
     edge_at(cx, fs, env, net, host, out, err, phases, heap, &flags, None, Some(located), &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, frame, lazy_sdk, unsafe_policy, .. } = edge;
-        shown.quiet = true;
+        shown.quiet_when_clean = true;
         let mut check_opts = opts();
         check_opts.fresh = fresh;
         let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
@@ -6500,10 +6500,11 @@ fn checking<'f, 's: 'f>(
                 let has_scoped_macro_or_script = {
                     use blaze_world::crate_list::CrateGraph as _;
                     let list = names.list();
-                    (0..list.len()).any(|at| {
-                        scoped.as_ref().is_none_or(|s| s.allows(at))
-                            && (list.proc_macro(at) || names.script_of(at).is_some())
-                    })
+                    (scoped.is_none() && list.macros().next().is_some())
+                        || (0..list.len()).any(|at| {
+                            scoped.as_ref().is_none_or(|s| s.allows(at))
+                                && (list.proc_macro(at) || names.script_of(at).is_some())
+                        })
                 };
                 if has_scoped_macro_or_script {
                     env.sdk = lazy.resolve_in_home(cx, Some(opened.home.dir()), phases);
@@ -6907,10 +6908,11 @@ fn checking<'f, 's: 'f>(
                     let has_scoped_macro_or_script = {
                         use blaze_world::crate_list::CrateGraph as _;
                         let list = world.list();
-                        (0..list.len()).any(|at| {
-                            scoped.as_ref().is_none_or(|s| s.allows(at))
-                                && (list.proc_macro(at) || world.script_of(at).is_some())
-                        })
+                        (scoped.is_none() && list.macros().next().is_some())
+                            || (0..list.len()).any(|at| {
+                                scoped.as_ref().is_none_or(|s| s.allows(at))
+                                    && (list.proc_macro(at) || world.script_of(at).is_some())
+                            })
                     };
                     if has_scoped_macro_or_script {
                         env.sdk = lazy.resolve_in_home(cx, home_dir, phases);

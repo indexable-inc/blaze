@@ -69,6 +69,8 @@ jobs:
           echo "PINNED_TC=$tc" >> "$GITHUB_ENV"
       - name: run x86-64 hardware execution oracle, eh_out, asm, launch-rt, and consteval tests
         timeout-minutes: 35
+        env:
+          RUSTFLAGS: "--cfg blaze_stage0_rustc"
         run: |
           set -euo pipefail
           timeout -k 30 900 cargo +"$PINNED_TC" test --locked -p blaze-emit --lib opt::x64_run_tests
