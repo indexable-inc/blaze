@@ -150,7 +150,12 @@ fn differences(whole: &Front2Program<'_>, wi: usize, lazy: &LazyProgram<'_>, li:
 
 /// The program's names, solved once, and its files, for both programs.
 fn with_program(each: impl FnOnce(&blaze_scope::resolve::Names<'_>, &[SourceFile<'_>])) {
-    let files = [SourceFile { path: "src/main.rs", text: PROGRAM }];
+    with_text(PROGRAM, each);
+}
+
+/// [`with_program`] over the program `text`.
+fn with_text(text: &str, each: impl FnOnce(&blaze_scope::resolve::Names<'_>, &[SourceFile<'_>])) {
+    let files = [SourceFile { path: "src/main.rs", text }];
     let tc = Toolchain::none(blaze_own::Alloc::global());
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
     let texts = blaze_ladder::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).unwrap_or_else(|e| panic!("the program's texts: {e}"));
@@ -211,6 +216,75 @@ fn lazy_answers_as_the_whole_program() {
         assert!(diffs.is_empty(), "the lazy program answered otherwise:\n{}", diffs.join("\n"));
         println!("planted (answers of another item): caught, {planted} differences");
         assert!(bodies > 1 && planted > 0, "the planted difference was not seen: {planted}");
+    });
+}
+
+/// A body that reads the head of a struct whose field names a struct whose head is refused:
+/// the body's check stops on that head (`CheckFail::Head`), as variadics_please's
+/// `parse_all_tuples` did on `AllTuplesParsed` (issue #3043). `DV`'s default `{ N + 1 }`
+/// truly computes over its parameter `N`: Rust refuses it too (the Reference, "Generic
+/// parameters", const generics: a const parameter may appear in a const argument only as a
+/// standalone argument; rustc's "generic parameters may not be used in const operations"),
+/// and blaze refuses it as "a constant expression over a generic parameter" (types.rs
+/// `const_value_bits_owned_typed`), so the head stays refused under any fix of that check's
+/// false positives (`{ usize::MAX }` naming a parameter `MAX`).
+const REFUSED_HEAD: &str = "#![feature(no_core, lang_items)]
+#![no_core]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+pub struct DV<T, const N: usize = 0, const M: usize = { N + 1 }>(T);
+
+pub struct Parsed {
+    v: DV<u8>,
+}
+
+fn parse() -> u8 {
+    let p = Parsed { v: DV(1) };
+    let _ = p;
+    0
+}
+
+fn main() {
+    let _ = parse();
+}
+";
+
+/// A body whose check stopped on a head says so by path, as a person reads it (rule 19,
+/// issue #3043): the refusal the unbuilt-function stub prints names the body and the item
+/// whose head failed, and no raw key (`ItemKey(..)`, a `CheckFail`'s `Debug`).
+#[test]
+fn a_check_stopped_on_a_head_says_it_by_path() {
+    with_text(REFUSED_HEAD, |names, files| {
+        let lazy_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame");
+        // By path through the names: the whole program refuses to be made over this program.
+        let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &["parse"] };
+        let found = blaze_scope::names::path(names, names.root(0), blaze_surface::Namespace::Values, written, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("`parse` by path: {e:?}"));
+        let parse = blaze_ladder::front2::keys::checker_of(found.whole(1).expect("`parse` resolves whole").key);
+        let mut lazy = LazyProgram::new(names, &lazy_frame, files, None, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
+        use blaze_ladder::front2::check::CheckFail;
+        use blaze_ladder::front2::program::Front2Refusal;
+        use blaze_ladder::front2::program::lazy::LazyRefusal;
+        use blaze_ladder::run::RunError;
+        let refused = match lazy.check_one(parse) {
+            Ok(_) => panic!("`parse` checked clean: its struct's field names a struct whose head is refused"),
+            Err(e) => e,
+        };
+        let said = refused.to_string();
+        println!("refused: {said}");
+        // The case under test: a check that stopped on a head, not a diagnostic or a gap.
+        assert!(
+            matches!(&refused, RunError::Front2(Front2Refusal::Lazy(LazyRefusal::Check { error: CheckFail::Head { .. }, .. }))),
+            "a lazy check refusal of kind Head: {said}"
+        );
+        assert!(said.contains("did not check clean"), "a check refusal: {said}");
+        assert!(!said.contains("ItemKey("), "the refusal names items by path, never by a raw key: {said}");
+        // The body by its path, and the item whose head failed (`DV`) by its path.
+        assert!(said.contains("checking `ladder::parse`") && said.contains("item ladder::DV "), "the refusal names the body and the item whose head failed: {said}");
     });
 }
 

@@ -67,8 +67,10 @@ pub enum LazyRefusal {
     Lower { function: Box<str>, error: BodyError },
     /// The body's names could not be spelled.
     Spell { function: Box<str> },
-    /// The body's check found a diagnostic, a gap or a refusal: never built.
-    Check { function: Box<str>, error: CheckFail },
+    /// The body's check found a diagnostic, a gap or a refusal: never built. `shown`: what
+    /// the refusal says, made where the names are at hand (check.rs `check_fail_shown`, rule
+    /// 19); `error` stays whole for its scope and its class.
+    Check { function: Box<str>, error: CheckFail, shown: Box<str> },
     /// The body's check met an item declared in a body whose form this front end does not
     /// make (a [`LocalGap`](crate::front2::locals::LocalGap)), printed as a user reads it
     /// (rule 19): the enclosing item's whole path, the local item's head as written and its
@@ -124,10 +126,10 @@ impl core::fmt::Display for LazyRefusal {
             LazyRefusal::AskedTwice { key } => write!(f, "front2 (lazy): the body of the item with key {:032x} was asked for twice in one run", key.0),
             LazyRefusal::Lower { function, error } => write!(f, "front2 (lazy): `{function}`'s body did not lower: {error:?}"),
             LazyRefusal::Spell { function } => write!(f, "front2 (lazy): `{function}`'s names could not be spelled"),
-            // Past the round limit: as said by path (check.rs `rounds_fail`), never the holes'
-            // `Debug` (rt-loop a1750: 289 KB of keys on one line, no item named).
-            LazyRefusal::Check { function, error: error @ CheckFail::Rounds { .. } } => write!(f, "front2 (lazy): `{function}` did not check clean: {error}"),
-            LazyRefusal::Check { function, error } => write!(f, "front2 (lazy): `{function}` did not check clean: {error:?}"),
+            // As said by path (check.rs `check_fail_shown`), never the holes' or the keys'
+            // `Debug` (rt-loop a1750: 289 KB of keys on one line, no item named; #3043: a head
+            // error as two raw `ItemKey`s).
+            LazyRefusal::Check { function, shown, .. } => write!(f, "front2 (lazy): `{function}` did not check clean: {shown}"),
             LazyRefusal::LocalNotBuilt { function, enclosing, form, head, at, others } => {
                 write!(f, "front2 (lazy): `{function}` did not check: in {enclosing}: `{head}` ({at}), {form}, is not built yet")?;
                 match others {
