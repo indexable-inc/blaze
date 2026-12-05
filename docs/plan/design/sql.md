@@ -208,7 +208,7 @@ class is known only when read, so each value read costs one compare.
 - **blaze-pg**: a DST on `blaze_core::sim::Sim`: split and coalesced reads, a peer that closes
   mid-message, errors mid-pipeline. The invariant: every query ends in exactly one outcome, and
   after an error the next query's rows are its own. Control: a planted missing `Sync`.
-- **Real use**: `harness/apps/websvc` moved off sqlx, its tests passing under blaze.
+- **Real use**: a web service moved off sqlx (since deleted with the parked apps), its tests passing under blaze.
 
 ## Not decided here
 

@@ -19,12 +19,12 @@ Docker's default seccomp profile blocks two syscall families that blaze relies o
   macros without root privileges or user namespaces.
 
 Rather than disabling seccomp completely (`--security-opt seccomp=unconfined`) or running
-`--privileged`, pass the minimal profile at `examples/docker/seccomp-blaze.json`. It starts from
+`--privileged`, pass the minimal profile at `docs/docker/seccomp-blaze.json`. It starts from
 Docker's default allowlist for Linux x86-64 and ARM64 and adds only those six syscalls:
 
 ```sh
 docker run --rm \
-  --security-opt seccomp=examples/docker/seccomp-blaze.json \
+  --security-opt seccomp=docs/docker/seccomp-blaze.json \
   -v blaze-home:/root/.blaze \
   -v "$PWD:/src" \
   -w /src \
@@ -37,7 +37,7 @@ In a GitHub Actions `container:` job, pass the same profile path in `options:`:
 ```yaml
 container:
   image: debian:bookworm-slim
-  options: --security-opt seccomp=examples/docker/seccomp-blaze.json
+  options: --security-opt seccomp=docs/docker/seccomp-blaze.json
 ```
 
 If your Docker daemon or BuildKit worker does not permit a custom per-build seccomp profile, you can
@@ -47,7 +47,7 @@ fall back to `--security-opt seccomp=unconfined` where a managed runner requires
 
 ## Multi-stage BuildKit build
 
-`examples/docker/Dockerfile` shows a reproducible multi-stage build:
+`docs/docker/Dockerfile` shows a reproducible multi-stage build:
 
 1. **Builder stage (`debian:bookworm-slim`)** — Debian 12 provides glibc 2.36 (above blaze's
    glibc 2.34 floor), `ca-certificates` for fetching crates, and `gcc` + `libc6-dev` for linking.
@@ -71,7 +71,7 @@ fall back to `--security-opt seccomp=unconfined` where a managed runner requires
 
 ```sh
 docker buildx build \
-  -f examples/docker/Dockerfile \
+  -f docs/docker/Dockerfile \
   --build-arg BLAZE_VERSION=0.2 \
   --build-arg APP_PACKAGE=server \
   --build-arg APP_BIN=server \

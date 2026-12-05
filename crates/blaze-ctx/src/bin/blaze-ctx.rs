@@ -493,10 +493,10 @@ impl Run<'_> {
         // edges).
         let docs = self.collect_files(frame, &bstd::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
 
-        // Read native KB JSONL stores if present (replacing legacy `agents/howto/` & `agents/annoyances/`).
-        let kb_facts = self.read_optional_file(frame, bstd::path!("agents/kb/facts.jsonl"))?;
-        let kb_dead_ends = self.read_optional_file(frame, bstd::path!("agents/kb/dead_ends.jsonl"))?;
-        let kb_baselines = self.read_optional_file(frame, bstd::path!("agents/kb/baselines.jsonl"))?;
+        // Read native KB JSONL stores if present.
+        let kb_facts = self.read_optional_file(frame, bstd::path!(".agents/kb/facts.jsonl"))?;
+        let kb_dead_ends = self.read_optional_file(frame, bstd::path!(".agents/kb/dead_ends.jsonl"))?;
+        let kb_baselines = self.read_optional_file(frame, bstd::path!(".agents/kb/baselines.jsonl"))?;
 
         // Scan anchored paths from `path_hashes` in `facts.jsonl` and `dead_ends.jsonl`, hashing
         // each unique existing file with SHA-256 for anchor freshness verification.

@@ -1,4 +1,4 @@
-# The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts-release/src/bin/<name>.rs`
+# The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts/release/src/bin/<name>.rs`
 # for release), job-scoped and built standalone with pinned v2 `blaze` (.github/blaze-cli-version)
 # and cached as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. Cache hits
 # cost only key hashing and restore; misses build `blaze-scripts` once for `scripts` (with symlinks

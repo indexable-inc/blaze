@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts-release/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix."
+summary: "How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts/release/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix."
 ---
 # The toolchain as records
 
@@ -30,7 +30,7 @@ from is this page; what they are given to is blaze-unit-graph's.
   id**. Two cuts of one tree write equal bytes (rule 25).
 - **Made by a tool** with one typed JSON input (scripts.md, tier 0's input form):
   `toolchain_cut {"tree": .., "targets": [..], "registry": .., "shelf": .., "write_pin": true}`
-  (scripts-release/src/bin/toolchain_cut.rs)
+  (scripts/release/src/bin/toolchain_cut.rs)
   cuts the packs, writes the manifest, places them on the shelf, and writes the id as 64 hex
   digits to `crates/blaze-toolchain/PINNED` (data, not Rust). `"check"` instead recomputes the
   id and fails when `PINNED` differs: the gate's row.

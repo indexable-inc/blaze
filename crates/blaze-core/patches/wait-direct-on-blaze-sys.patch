@@ -3,7 +3,7 @@ The direct wait driver (crates/blaze-core/src/wait/direct.rs, added on branch al
 calls and calls no libc function. Written against all-1110's file; this branch (bstd-s1-1109)
 does not have the file, so the move is kept here as a patch. Apply it once the branches meet
 (`git apply crates/blaze-core/patches/wait-direct-on-blaze-sys.patch`), then delete this file
-and take `wait/direct.rs` off the ban list in harness/nostd.json.
+and take `wait/direct.rs` off the ban list in tools/nostd.json.
 Design: docs/plan/design/sys.md, "Migration". Not built or run.
 
 --- a/crates/blaze-core/src/wait/direct.rs	2026-11-10 16:29:47

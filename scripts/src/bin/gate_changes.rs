@@ -56,14 +56,13 @@ const CODE: &[&str] = &[
     // The pinned release .github/actions/blaze installs for CI jobs.
     ".github/blaze-cli-version",
     // The packages of the repository's scripts (`scripts/src/bin/<name>.rs` and release-only
-    // `scripts-release/src/bin/<name>.rs`), workspace members; their library is crates/blaze-script,
+    // `scripts/release/src/bin/<name>.rs`), workspace members; their library is crates/blaze-script,
     // under crates/ above.
     "scripts/",
-    "scripts-release/",
 ];
 /// What the warm tier (a push to main) reads besides: the std cases of the smoke corpus, run
 /// against the blaze that build built.
-const WARM: &[&str] = &["harness/smoke/"];
+const WARM: &[&str] = &["tests/smoke/"];
 /// GitHub's comparison lists at most this many files; a longer one is cut short.
 const MOST_FILES: usize = 300;
 

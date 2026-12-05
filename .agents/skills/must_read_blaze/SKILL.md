@@ -1,20 +1,20 @@
 ---
 name: must_read_blaze
-description: "Mandatory orientation guide for blaze. Load BEFORE doing anything wrt Rust or Cargo in this repo: what blaze is, bstd (crates/blaze-std) and its batteries, persistence/evolving schemas & VT snapshots, blaze's Rust language extensions & pattern types, LIR/Optimizer non-LLVM optimizer and slot-based execution, the Rust GPU/UI/PBR/CAD stack, simulation/linting/C-import/blaze-ctx tooling, and logging missing features or strictness wins in agents/feature-requests.md."
+description: "Mandatory orientation guide for blaze. Load BEFORE doing anything wrt Rust or Cargo in this repo: what blaze is, bstd (crates/blaze-std) and its batteries, persistence/evolving schemas & VT snapshots, blaze's Rust language extensions & pattern types, LIR/Optimizer non-LLVM optimizer and slot-based execution, the Rust GPU/UI/PBR/CAD stack, simulation/linting/C-import/blaze-ctx tooling, and logging missing features or strictness wins in .agents/feature-requests.md."
 ---
 
 # Must-Read Orientation: `blaze`
 
-Read this before touching Rust, Cargo, or tooling in this repo. Also check [`agents/howto/`](../../../agents/howto/) and [`agents/kb/`](../../../agents/kb/) for your area (rule 63).
+Read this before touching Rust, Cargo, or tooling in this repo. Also check [`.agents/kb/`](../../kb/) for your area (rule 63).
 
-> **Live Reality ledger:** Read [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) for live generated ground truth on tiers, CLI commands, pins, and workspace counts; regenerate with `blaze run -q -p scripts --bin reality -- '{"command": "write"}'`.
+> **Live Reality ledger:** Read [`.agents/LIVE_REALITY.md`](../../LIVE_REALITY.md) for live generated ground truth on tiers, CLI commands, pins, and workspace counts; regenerate with `blaze run -q -p scripts --bin reality -- '{"command": "write"}'`.
 
-> **Feature requests & strictness rule:** If anything in blaze (language, strictness/lints, `bstd`, compiler diagnostics, tooling) would have prevented a bug, confusion, or workaround — especially where stricter checking would have caught your mistake — append a concise entry to [`agents/feature-requests.md`](../../../agents/feature-requests.md).
+> **Feature requests & strictness rule:** If anything in blaze (language, strictness/lints, `bstd`, compiler diagnostics, tooling) would have prevented a bug, confusion, or workaround — especially where stricter checking would have caught your mistake — append a concise entry to [`.agents/feature-requests.md`](../../feature-requests.md).
 
 ## 1. What `blaze` is
 
 - Vertically integrated Rust stack owning every layer: language, `bstd`, MIR/LIR, ABI, JIT/PGO/AOT, exporter, linter, runtime, and bare-metal/unikernel VMs (kernel too). Design in full: [`docs/plan/design/bottom.md`](../../../docs/plan/design/bottom.md).
-- **Workflow:** Pinned nightly `rustc` (`cargo +$(cat pins/toolchain)`) builds/tests the core compiler in seconds; `blaze` compiles everything else (`blaze check`, `blaze build`/`--jit`, `blaze run`, `blaze test`, and Stage-1 dogfooding are 100% JIT-first with persisted `CodeRecord`s + PGO; `--aot-experimental` is opt-in only; full live subcommand & flag list in [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md)).
+- **Workflow:** Pinned nightly `rustc` (`cargo +$(cat pins/toolchain)`) builds/tests the core compiler in seconds; `blaze` compiles everything else (`blaze check`, `blaze build`/`--jit`, `blaze run`, `blaze test`, and Stage-1 dogfooding are 100% JIT-first with persisted `CodeRecord`s + PGO; `--aot-experimental` is opt-in only; full live subcommand & flag list in [`.agents/LIVE_REALITY.md`](../../LIVE_REALITY.md)).
 - **Storage & incrementality**: Item-grain records keyed from text before work (rule 65), written once, read in place via kernel page cache only; no in-memory dependency graph; restarts re-index nothing. A new checkout is served by the machine's own content-deduplicated store; fetching published records (`--origin`, `blaze store publish`) is built, off unless chosen.
 
 ## 2. `bstd` (`crates/blaze-std`) & Batteries
@@ -72,7 +72,7 @@ Unified single-value refinement surface in [`crates/blaze-ty/src/pat_ty.rs`](../
 ## 4. Codegen Tiers, LIR & Execution
 
 - **LIR ([`crates/blaze-lir`](../../../crates/blaze-lir))**: Columnar SSA LIR (`Func`/`View`), bottom-up Tarjan SCC ThinLTO (`lto.rs`), coroutine splitting (`coroutine.rs`), decayed cross-run PGO `BPG1` (`pgo.rs`, rule 86), and simplify/e-graph/loop/SLP passes (`crates/blaze-lir/src/simplify/`). **Pass invariant**: earlier passes reorder blocks out of dominator order, so any pass copying blocks in index order must defer forward operands with `dce::ValFixup` (`copy_remapped_with_fixups`), never assume `val_map[v]` is populated. Iterate on Optimizer (`opt`) passes in seconds via `blaze test -p blaze-lir -- sound_tests`.
-- **Tiers & backends ([`crates/blaze-emit`](../../../crates/blaze-emit), [`crates/blaze-tier`](../../../crates/blaze-tier), [`docs/plan/design/backend-next.md`](../../../docs/plan/design/backend-next.md))**: See [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) for the live `TierName` × `impl Tier` × CLI-Wired table. Optimizer (`opt`, [`crates/blaze-emit/src/opt/`](../../../crates/blaze-emit/src/opt/), [`opt-a64-architecture.md`](../../../docs/plan/design/opt-a64-architecture.md)) is blaze's custom non-LLVM optimizer (`aegraph`, `mach_egraph`, `if_convert`, `slp`, ISLE DAG ISEL, Chordal-SSA regalloc for AArch64 & x86-64); any future LLVM tier is strictly one-way `LIR → LLVM IR → sealed CodeRecord` (never lifted back to LIR).
+- **Tiers & backends ([`crates/blaze-emit`](../../../crates/blaze-emit), [`crates/blaze-tier`](../../../crates/blaze-tier), [`docs/plan/design/backend-next.md`](../../../docs/plan/design/backend-next.md))**: See [`.agents/LIVE_REALITY.md`](../../LIVE_REALITY.md) for the live `TierName` × `impl Tier` × CLI-Wired table. Optimizer (`opt`, [`crates/blaze-emit/src/opt/`](../../../crates/blaze-emit/src/opt/), [`opt-a64-architecture.md`](../../../docs/plan/design/opt-a64-architecture.md)) is blaze's custom non-LLVM optimizer (`aegraph`, `mach_egraph`, `if_convert`, `slp`, ISLE DAG ISEL, Chordal-SSA regalloc for AArch64 & x86-64); any future LLVM tier is strictly one-way `LIR → LLVM IR → sealed CodeRecord` (never lifted back to LIR).
 - **Slot-based execution ([`crates/blaze-run`](../../../crates/blaze-run), [`crates/blaze-launch`](../../../crates/blaze-launch))**: Position-independent code records placed into slot words in the program's own process, compiled on first call, epoch-retired on edit or background tier-up — no link step ([`docs/plan/design/run.md`](../../../docs/plan/design/run.md), [`docs/plan/design/launcher.md`](../../../docs/plan/design/launcher.md)).
 
 ## 5. GPU, UI, PBR & CAD Stack

@@ -154,7 +154,7 @@ editing, building, checking, testing, and PR landing to subagents so the root co
 stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
 delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
 owned paths, contracts, and checks, and never start an idle fleet just to summarise). **DAG Task
-Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
+Queue (`.agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
 task coordinator):** Record EVERY user request and multi-step work item in the acyclic task DAG
 (`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add",
 ...}'` (or the live Git-attested task coordinator once deployed) and admin-merge queue updates
@@ -194,30 +194,30 @@ Every command an agent runs, and every step of a script or a job, has a timeout 
 expected time on that machine, never none and never hours by default: a no-op or a check of one
 crate, under a minute; a hello-world cold build, a few minutes; a release build of blaze, its last
 time plus half. Set it where the command runs: the Bash tool's `timeout`, `timeout --kill-after=10s
-<seconds> <command>` in a shell (coreutils), `subprocess.run(..., timeout=...)` in Python, the
-`timeout` of `harness/v2/ran.py`'s `Command` in a harness, and a deadline on each step of a job, not
-one for the whole job. On expiry, before the kill, take the status: a stack sample of the process
-still running (`sample <pid>` on macOS, `gdb -p <pid> -batch -ex 'thread apply all bt'` on Linux)
-and the profile path the watchdog names (`bounded-progress`); the report quotes that line. A timeout
-is a finding: a hang in blaze is a bug to report with that line and file (an `agents/kb/` entry via
-`scripts/src/bin/kb.rs` at least), and the fix is in blaze. Never wait a hang out, never rerun with
-a longer limit hoping it passes (`no-fallback`), and never let a script sleep and poll with no
-bound. A wait of more than a minute (a build, a long job, a pull request's checks) runs in the
-background with a notification when it ends; the root coordinator delegates builds and long jobs to
-subagents (`agents-are-a-cost`) and never sits in a foreground wait while the user or lanes need it.
-**Skeptical pre-mortem on every slow loop (`>2 min` — CI workflows, releases, full builds, deploys,
-long benchmarks):** Whenever you are about to launch OR are waiting on any feedback loop longer than
-2 minutes, never sit passively assuming it will go green — actively run a skeptical pre-mortem
-auditing every seam end-to-end both **before launching** AND **while waiting**: (1) **unwired
-callers & live entry points** (verify the exact binary, workflow job, release asset, or deploy
-entrypoint invokes the new path rather than a stale or legacy branch; `failing-e2e-first`); (2)
-**wire, auth, flag, env, and version parity** (verify every protocol header, token/OIDC audience,
-CLI flag, env var, config schema, and target triple matches between producer and consumer across
-OSes); (3) **stale pins & inputs** (toolchain pins, locked digests, runner/container images,
-prebuilt URLs, and checked-in manifests); and (4) **cache & timeout cliffs** (cold-cache fallback
-cost, artifact size/TTL limits, and per-step deadlines). Killing a P0 seam mismatch in seconds —
-cancelling and re-launching immediately rather than waiting out a doomed 30-minute run — beats
-discovering it at the end of the loop every time (`claims-from-evidence`, `sharpen-your-tools`).
+<seconds> <command>` in a shell (coreutils), `subprocess.run(..., timeout=...)` in Python, and a
+deadline on each step of a job, not one for the whole job. On expiry, before the kill, take the
+status: a stack sample of the process still running (`sample <pid>` on macOS, `gdb -p <pid> -batch
+-ex 'thread apply all bt'` on Linux) and the profile path the watchdog names (`bounded-progress`);
+the report quotes that line. A timeout is a finding: a hang in blaze is a bug to report with that
+line and file (an `.agents/kb/` entry via `scripts/src/bin/kb.rs` at least), and the fix is in
+blaze. Never wait a hang out, never rerun with a longer limit hoping it passes (`no-fallback`), and
+never let a script sleep and poll with no bound. A wait of more than a minute (a build, a long job,
+a pull request's checks) runs in the background with a notification when it ends; the root
+coordinator delegates builds and long jobs to subagents (`agents-are-a-cost`) and never sits in a
+foreground wait while the user or lanes need it. **Skeptical pre-mortem on every slow loop (`>2 min`
+— CI workflows, releases, full builds, deploys, long benchmarks):** Whenever you are about to launch
+OR are waiting on any feedback loop longer than 2 minutes, never sit passively assuming it will go
+green — actively run a skeptical pre-mortem auditing every seam end-to-end both **before launching**
+AND **while waiting**: (1) **unwired callers & live entry points** (verify the exact binary,
+workflow job, release asset, or deploy entrypoint invokes the new path rather than a stale or legacy
+branch; `failing-e2e-first`); (2) **wire, auth, flag, env, and version parity** (verify every
+protocol header, token/OIDC audience, CLI flag, env var, config schema, and target triple matches
+between producer and consumer across OSes); (3) **stale pins & inputs** (toolchain pins, locked
+digests, runner/container images, prebuilt URLs, and checked-in manifests); and (4) **cache &
+timeout cliffs** (cold-cache fallback cost, artifact size/TTL limits, and per-step deadlines).
+Killing a P0 seam mismatch in seconds — cancelling and re-launching immediately rather than waiting
+out a doomed 30-minute run — beats discovering it at the end of the loop every time
+(`claims-from-evidence`, `sharpen-your-tools`).
 
 ## act-on-snapshots (rule 80)
 
@@ -288,7 +288,7 @@ reflex (treat temptation as a P0 Blaze bug):** if you ever feel tempted to reach
 `blaze run` startup/cold-build feels slow, or because `bstd`/CLI/tooling lacks a library or
 ergonomic feature, **STOP immediately** — DO NOT bypass Blaze with Python. Instead: (1) write the
 tool in pure Blaze (`scripts/src/bin/*.rs` or `bstd`), (2) log the exact friction, latency, or
-missing library primitive in `agents/feature-requests.md`, and (3) fix the root cause in Blaze or
+missing library primitive in `.agents/feature-requests.md`, and (3) fix the root cause in Blaze or
 graduate the missing primitive into `bstd` (`own-the-language`, `guard-the-cause`,
 `sharpen-your-tools`). Every tool we dogfood in Blaze exposes real latency and ergonomics bugs that
 make Blaze better for every user.
@@ -328,7 +328,7 @@ test passes end-to-end through the real new path and any replaced legacy path is
 
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
 
-- Prefer all lanes writing in one directory (how-to `agents/howto/H12.json`), with no worktree per
+- Prefer all lanes writing in one directory (how-to `.agents/howto/H12.json`), with no worktree per
   lane (at most one temporary parallel worktree when the primary checkout is locked by an active
   integration/smoke/merge pass, removed immediately on merge), in new files or one area's files,
   with the edit tools or `ast-grep` only; a lane writes and commits and runs nothing else, and the

@@ -30,7 +30,7 @@ pub(super) const REACH_DOC: &str = r#"
                             third-party until tools/ratchets/vendored.txt names it with why. A
                             pair not in the file is refused with D180's row for the name; a
                             count over the file's is refused; one under it, or a pair gone, asks
-                            for `reach-write` (`just lint-write`). Test-only names (named in a
+                            for `reach-write`. Test-only names (named in a
                             member's dev-dependencies and by no reached crate's normal ones) are
                             held the same way in tools/ratchets/thirdparty-tests.txt, a line
                             `<name><TAB><crate><TAB><why>`, which only a person adds to. The
@@ -447,7 +447,7 @@ const HELD_HEADER: &str = "# The third-party packages the `blaze` binary reaches
                            # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev\n\
                            # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours\n\
                            # names directly (a package under vendor/ is third-party unless tools/ratchets/vendored.txt\n\
-                           # names it). Only falls: `just lint-write` lowers it; a new pair or a higher count is refused.\n\
+                           # names it). Only falls: `thirdparty` `reach-write` lowers it; a new pair or a higher count is refused.\n\
                            # Empty or absent, the gate refuses every third-party package outright. Checked by\n\
                            # scripts/src/bin/thirdparty.rs (`reach-check`), a row of tools/gate.txt.\n";
 
@@ -512,13 +512,13 @@ impl fmt::Display for Finding {
                 write!(f, "`{krate}` names the third-party package `{name}`, a pair {RATCHET} does not hold; D180 for `{name}`: {} ({RULE})", how_of(name))
             }
             Finding::Rose { what, now, held } => write!(f, "{what} is {now}, over the {held} {RATCHET} holds ({RULE})"),
-            Finding::Fell { what, now, held } => write!(f, "{what} is {now}, under the {held} {RATCHET} holds: lower it (`just lint-write`); it only falls"),
-            Finding::PairGone { krate, name } => write!(f, "`{krate}` no longer names `{name}`: remove the pair from {RATCHET} (`just lint-write`)"),
+            Finding::Fell { what, now, held } => write!(f, "{what} is {now}, under the {held} {RATCHET} holds: lower it (`thirdparty` `reach-write`); it only falls"),
+            Finding::PairGone { krate, name } => write!(f, "`{krate}` no longer names `{name}`: remove the pair from {RATCHET} (`thirdparty` `reach-write`)"),
             Finding::NewTest { name, krate } => write!(
                 f,
                 "`{krate}`'s dev-dependencies name the third-party package `{name}`, which {TESTS} does not hold: a test-only package is added by a person, with why it is there ({RULE})"
             ),
-            Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`just lint-write`)"),
+            Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`thirdparty` `reach-write`)"),
             Finding::VendoredGone { name } => write!(f, "{VENDORED} names `{name}`, which is no package under vendor/ in the graph: remove its line"),
             Finding::ThirdParty { name, version, from, by } => {
                 let by = if by.is_empty() { "named by no crate of ours: reached through another package".to_owned() } else { format!("named by {}", by.join(", ")) };
@@ -700,10 +700,10 @@ pub(super) fn run(tree: &dyn Tree, root: &std::path::Path, what: &str, metadata:
         _ => {
             let mut wrong: Vec<String> = verdict.findings.iter().map(|f| format!("thirdparty: {f}")).collect();
             if wrong.is_empty() && !verdict.end_state && verdict.held_text.as_deref() != Some(render_held(&verdict.now).as_str()) {
-                wrong.push(format!("thirdparty: {RATCHET} is not as `reach-write` writes it (its header, the two counts, the pairs sorted): run `just lint-write`"));
+                wrong.push(format!("thirdparty: {RATCHET} is not as `reach-write` writes it (its header, the two counts, the pairs sorted): run `thirdparty` `reach-write`"));
             }
             if wrong.is_empty() && verdict.tests_text.as_deref().unwrap_or(TESTS_HEADER) != render_tests(&verdict.now, &verdict.tests_why) {
-                wrong.push(format!("thirdparty: {TESTS} is not as `reach-write` writes it (its header, the lines sorted): run `just lint-write`"));
+                wrong.push(format!("thirdparty: {TESTS} is not as `reach-write` writes it (its header, the lines sorted): run `thirdparty` `reach-write`"));
             }
             if !wrong.is_empty() {
                 return Err(format!("{}\nthirdparty: {} third-party findings", wrong.join("\n"), wrong.len()));

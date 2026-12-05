@@ -84,12 +84,9 @@ job of the gate runs on Linux AArch64 on an ix runner ([ix runners](#ix-runners)
 
 | Workflow | Event | What runs |
 |---|---|---|
-| `blaze.yaml` (`changes`) | pull request, merge-queue entry, push to main | a path filter in the job's shell: whether the change touches a file the `blaze` job reads (below) |
-| `blaze.yaml` (`scripts`) | every change | `scripts/src/bin/gate.rs` over every row of `tools/gate.txt` (as `just lint`), no Python: the agent rules, the docs, `rustcsites`, `changed`, the invariants, the Lean sources, the lint table, the hash domains, and the ratchets of `tools/ratchets` and of persisted layouts |
-| `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
-| `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
-| `blaze.yaml` (`blaze`) | a change of code | on a 64-vCPU ix runner, with pinned v2 `blaze` (`.github/blaze-cli-version`, `.github/actions/blaze`, persistent `$HOME/.blaze`): `blaze check . --stats` and `blaze test . --stats` |
-| `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
+| `blaze.yaml` (`ci`) | pull request, push to main | one job on a 32-core ix runner: the affected-crates filter (`.github/scripts/affected-crates.sh`), then `scripts/src/bin/gate.rs` over every row of `tools/gate.txt` (no Python) and a reverse-dependency-scoped `blaze test`, run side by side with the pinned blaze (`.github/blaze-cli-version`, `.github/actions/blaze`); the one check the branch rules require |
+| `lean.yaml` | a change under `lean/` | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [plan/proofs.md](plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
+| `dedup-audit.yaml` | daily, by hand | the duplicate and cleanup audit over the cached scripts, kept as one `dedup-audit` issue |
 | `release.yaml` | a `v0.*` tag, by hand | `blaze`, `blaze-launcher`, `blaze-fact-shim`, and the pinned v2 toolchain shelf built per AArch64 target with `blaze build --release` and published to R2 (`blaze-releases`) and GitHub Releases |
 | `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
 
@@ -113,9 +110,9 @@ A change reaches main through a **pull request** alone
 ([contributing.md](contributing.md#landing-a-change)), merged once `ci` passes on it: a change
 that does not type-check, breaks a unit test or fails a script's check does not merge.
 
-No check refuses a pull request for its formatting: `fmt.yaml` formats main after each push and
-commits the result as `fmt`. Run `blaze fmt --all` before pushing all the same, so that the
-diff of a pull request is its change.
+No workflow formats main any more (`fmt.yaml` was removed); the gate's `fmt` ratchet holds each
+crate to its count. Run `blaze fmt --all` before pushing so that the diff of a pull request is its
+change.
 
 `scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
 starts rustc, rustdoc or cargo ([no-rustc.md](no-rustc.md)).
@@ -181,14 +178,5 @@ The repository ruleset `main` (Settings, Rules) is active and holds the default 
 rules: a change needs `ci` to have passed on its commit (not strict: the branch need not be up to
 date with main), the branch can't be deleted, and it can't be force-pushed. There is no merge
 queue (removed 2026-10-27). Repository admins bypass the
-rules (`bypass_actors`), for repairs; work lands through pull requests. `gh api repos/indexable-inc/blaze/rulesets/25516056`
+rules (`bypass_actors`), for repairs; work lands through pull requests. No workflow commits to main. `gh api repos/indexable-inc/blaze/rulesets/25516056`
 shows the rules, and Insights, Rule insights what they refused.
-
-What is known to be wrong is written down, says why, and does not fail the run. Once it comes
-out right, it fails the run until it is taken off the list:
-
-- `harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
-  each with a one-line cause (legacy Python runners `failures.py` and `unittests.py` were removed;
-  tests run directly with `blaze test`).
-
-A failure joins the list only with an owner and a cause, in the change that explains it.

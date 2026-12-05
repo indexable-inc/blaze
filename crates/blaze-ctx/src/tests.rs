@@ -148,7 +148,7 @@ Superseded refinement serialization notes.
     ];
 
     let kb_facts = FileSnapshot {
-        path: "agents/kb/facts.jsonl",
+        path: ".agents/kb/facts.jsonl",
         bytes: br#"{"id":"ty-serial-gotcha","kind":"gotcha","summary":"Forgetting deterministic key ordering in blaze-ty broke CBOR round-trip.","detail":"Always route through blaze-data and blaze-cbor when persisting RefinedType.","crates":["blaze-ty"],"symbols":["RefinedType"],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"},"verified_date":"2026-11-24"}
 {"id":"ty-test-howto","kind":"howto","summary":"Run targeted blaze-ty refinement tests fast with blaze test -p blaze-ty.","detail":"Avoids cold rebuilds when checking PredicateKind.","crates":["blaze-ty"],"symbols":["PredicateKind"],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"},"verified_date":"2026-11-25"}
 {"id":"ty-stale-gotcha","kind":"gotcha","summary":"Planted stale quantum-flux warning for blaze-ty that must stay hidden by default.","detail":"Stale anchor hash mismatch should suppress quantum-flux note unless --include-stale.","crates":["blaze-ty"],"symbols":["QuantumFluxStale"],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"},"verified_date":"2026-11-10"}
@@ -157,13 +157,13 @@ Superseded refinement serialization notes.
     };
 
     let kb_dead_ends = FileSnapshot {
-        path: "agents/kb/dead_ends.jsonl",
+        path: ".agents/kb/dead_ends.jsonl",
         bytes: br#"{"id":"ty-hashmap-dead-end","crates":["blaze-ty"],"paths":["crates/blaze-ty/src/lib.rs"],"symbols":["RefinedType"],"tried":"Using randomized hash ordering for serialized refinement predicates.","root_cause":"Non-deterministic CBOR output breaks BLAKE3 content identity.","measured_effect":"Cache misses on every run.","date":"2026-11-25"}
 "#,
     };
 
     let kb_baselines = FileSnapshot {
-        path: "agents/kb/baselines.jsonl",
+        path: ".agents/kb/baselines.jsonl",
         bytes: br#"{"id":"m5max-noop-check","workload":"noop_startup_check","wall_ms":4.69,"rss_mb":7.9,"machine":"Apple M5 Max","cores":18,"floor_note":"Within 2.9 ms of /usr/bin/true OS spawn floor","date":"2026-11-26"}
 "#,
     };
@@ -409,7 +409,7 @@ fn token_budget_truncation_and_blaze_tab_round_trip() {
     );
     let map_tab = render_value(&map_val, OutputFormat::Tab, a).unwrap();
     let map_json = render_value(&map_val, OutputFormat::Json, a).unwrap();
-    assert!(map_tab.as_str().contains("agents/LIVE_REALITY.md"));
+    assert!(map_tab.as_str().contains(".agents/LIVE_REALITY.md"));
     assert!(map_tab.as_str().contains("kb_fresh"));
     // `blaze-tab` must be strictly more compact than JSON!
     assert!(
@@ -467,7 +467,7 @@ fn incremental_blake3_reuse_and_cbor_round_trip() {
         .unwrap();
     assert!(!loaded_stale.fresh);
     assert_eq!(loaded_stale.line, 3);
-    assert_eq!(loaded_stale.ptr(a).as_str(), "agents/kb/facts.jsonl#L3-L3");
+    assert_eq!(loaded_stale.ptr(a).as_str(), ".agents/kb/facts.jsonl#L3-L3");
     let cbor2 = loaded.to_cbor();
     assert_eq!(cbor1.as_slice(), cbor2.as_slice(), "CBOR encoding must be bit-for-bit deterministic");
 
@@ -531,19 +531,19 @@ fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
     assert_eq!(kb_sum.baselines, 1);
 
     // `area blaze-ty` surfaces fresh KB entries in priority order: DeadEnd > Gotcha > Invariant > Howto,
-    // with exact Level-2 `agents/kb/<file>.jsonl#L<line>-L<line>` pointers and within budget.
+    // with exact Level-2 `.agents/kb/<file>.jsonl#L<line>-L<line>` pointers and within budget.
     let area = area_report(&index, "blaze-ty", AreaOpts::default(), a);
     assert_eq!(area.kb_stale_omitted, 1, "planted stale fact must increment kb_stale_omitted");
     assert_eq!(area.kb.len(), 3);
     assert_eq!(area.kb[0].kind.as_str(), "dead_end");
     assert_eq!(area.kb[0].note_id.as_str(), "ty-hashmap-dead-end");
-    assert_eq!(area.kb[0].ptr.as_str(), "agents/kb/dead_ends.jsonl#L1-L1");
+    assert_eq!(area.kb[0].ptr.as_str(), ".agents/kb/dead_ends.jsonl#L1-L1");
     assert_eq!(area.kb[1].kind.as_str(), "gotcha");
     assert_eq!(area.kb[1].note_id.as_str(), "ty-serial-gotcha");
-    assert_eq!(area.kb[1].ptr.as_str(), "agents/kb/facts.jsonl#L1-L1");
+    assert_eq!(area.kb[1].ptr.as_str(), ".agents/kb/facts.jsonl#L1-L1");
     assert_eq!(area.kb[2].kind.as_str(), "howto");
     assert_eq!(area.kb[2].note_id.as_str(), "ty-test-howto");
-    assert_eq!(area.kb[2].ptr.as_str(), "agents/kb/facts.jsonl#L2-L2");
+    assert_eq!(area.kb[2].ptr.as_str(), ".agents/kb/facts.jsonl#L2-L2");
     assert!(area.kb.len() <= AREA_KB_MAX_ENTRIES);
 
     // Verify `area` design_docs render `plan:partial` for refined-values.md.
@@ -639,12 +639,12 @@ fn planted_stale_kb_fact_excluded_by_default_and_surfaced_with_include_stale() {
         .expect("planted stale fact must surface in query when include_stale=true");
     assert_eq!(stale_hit.kind, NodeKind::Gotcha);
     assert_eq!(stale_hit.status.as_str(), "stale");
-    assert_eq!(stale_hit.ptr.as_str(), "agents/kb/facts.jsonl#L3-L3");
+    assert_eq!(stale_hit.ptr.as_str(), ".agents/kb/facts.jsonl#L3-L3");
 
     // 5. Changing an anchor SHA-256 while `facts.jsonl` bytes stay unchanged invalidates KB reuse
     //    and flips freshness cleanly (Rule 21).
     let facts_only = FileSnapshot {
-        path: "agents/kb/facts.jsonl",
+        path: ".agents/kb/facts.jsonl",
         bytes: br#"{"id":"flip-check","kind":"invariant","summary":"Anchored invariant.","detail":"Detail.","crates":["blaze-ty"],"symbols":[],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"}}"#,
     };
     let snap_fresh = RepoSnapshot {
@@ -665,7 +665,7 @@ fn planted_stale_kb_fact_excluded_by_default_and_surfaced_with_include_stale() {
         excluded_paths: &[],
         crates: &[],
         docs: &[],
-        kb_facts: Some(FileSnapshot { path: "agents/kb/facts.jsonl", bytes: snap_fresh.kb_facts.as_ref().unwrap().bytes }),
+        kb_facts: Some(FileSnapshot { path: ".agents/kb/facts.jsonl", bytes: snap_fresh.kb_facts.as_ref().unwrap().bytes }),
         kb_dead_ends: None,
         kb_baselines: None,
         anchor_sha256: &[("crates/blaze-ty/src/lib.rs", [0xee; 32])],
