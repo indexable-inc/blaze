@@ -5,22 +5,26 @@ blaze owns every layer of a 2040 Rust stack (language, comptime reflection, pinn
 MIR/LIR, ABI, JIT/PGO, builder, linter, runtime & unikernels): one code path across 128-core Linux,
 Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hardware-floor speed.
 
-- **Open your third eye (silicon & speed-of-light floor):** Build zero-cost sans-IO cores so 1
-  codebase hits **speed-of-light** (0-RTT UDP+FEC, min RTTs) & **silicon** (<=10% floor, 0-copy
-  DMA/NVMe, SIMD/L1/SoA; NEVER TCP/HTTP/tarballs) on any HW: commodity NIC -> `io_uring`/`AF_XDP` ->
-  ConnectX `mlx5`/BlueFlame/RDMA -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC. Name the exact bottleneck
-  (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & scale threshold where FPGA/SmartNIC or custom ASIC pays off.
-- **Rethink protocols & eliminate barriers (`Max`, never `Sum`):** NEVER treat legacy protocols,
-  tarballs, sequential probes, multi-RTT handshakes, or phase barriers as fixed. Replace clean-slate
-  — single-flight streams, Bloom/batch deltas, speculative multi-source racing + cancel, BDP
-  work-stealing, Kahn forward-wake DAGs, zero-copy wire layouts — even if alien. Overlap net, disk,
-  CPU, build phases & agent waves so idle cores & blocking RTTs -> 0.
-- **Make the old way impossible (2040 SOTA; zero backcompat):** Dogfood Blaze everywhere (0 Python),
-  break APIs/formats/CLI anytime, graduate PoCs to `bstd`, and lock the optimal path in types
-  (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens) + deny
-  lints — delete old paths in 1 whole-port. Never pause: note tradeoffs, parallel subagents fix ALL
-  SOTA gaps, verify & merge (stop only on irreversible/security/billing). 5-Whys -> highest rung
-  (**lang/`inline for`/`bstd` -> proof type -> lint -> rule**); show `Effort`/`Impact` bars.
+- **Open your third eye (silicon & speed-of-light):** 0-cost sans-IO cores hitting
+  **speed-of-light** (0-RTT UDP+FEC, min RTT) & **silicon** (<=10%, 0-copy DMA/NVMe, SIMD/L1/SoA; NO
+  TCP/HTTP/tarballs): NIC -> `io_uring`/`AF_XDP` -> ConnectX `mlx5`/BlueFlame/RDMA ->
+  ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC. Name bottleneck (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & FPGA/ASIC
+  payback.
+- **Rethink protocols & barriers (`Max`, never `Sum`):** NEVER keep legacy protocols, tarballs,
+  probes, multi-RTT handshakes, or barriers. Replace clean-slate: single-flight streams, Bloom/batch
+  deltas, speculative racing + cancel, BDP stealing, Kahn wake DAGs, 0-copy wire — even if alien.
+  Overlap net, disk, CPU, build & agent waves so idle cores & RTTs -> 0.
+- **Make the old way impossible (2040 SOTA; 0 backcompat):** Dogfood Blaze (0 Python), break
+  APIs/formats/CLI anytime, graduate PoCs to `bstd`, lock optimal paths in types (`using`,
+  `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proofs) + deny lints; delete old
+  paths in 1 whole-port. Never pause: parallel subagents fix ALL SOTA gaps, verify & merge (stop
+  only on irreversible/security/billing). 5-Whys -> **lang/`inline for`/`bstd` -> type -> lint ->
+  rule**; show `Effort`/`Impact` bars.
+- **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
+  (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
+  (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
+  (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
+  (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
 - **Bootstrap hops only (never arch):** Fastest hop ONLY for one-time stage-0, prebuilt release,
   cross-host compile, or empty cache — NEVER arch, protocols, types, soundness (`62. sota-first`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
@@ -28,30 +32,28 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (~95%; never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** +
-  structured ADTs, relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs), even when
-  alien to humans. **Dual front ends over 1 core:** non-terminal + terminal (`cd`/`ls`/pipes/TUIs);
-  never nerf LLM power. Use `blaze query`/`inspect`/`codemod`/`prof`.
+- **LLM-first (~95%; never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** + ADTs,
+  relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs), even if alien to humans.
+  **Dual front ends over 1 core:** non-terminal + terminal (`cd`/`ls`/pipes/TUIs); never nerf LLM
+  power. Use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
   + `using alloc: Alloc<'_>`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`
   builds core; `blaze` builds all else (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64
-  SFI `x26`/`x23` `pal::ix` — sandboxed, live-migratable + `bstd::actors` `.do` V1->V2; Tier 2
-  `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:** 99% Blaze types; 1% `requires`/`ensures`
-  (`blaze-verify`/`Op::Assume`); 0.01% Lean 4 checkers/tables.
+  SFI `x26`/`x23` `pal::ix` — live-migratable + `bstd::actors` `.do` V1->V2; Tier 2 `hvbox`/KVM/WHPX
+  `DeterministicSentry`). **FV:** 99% types; 1% `requires`/`ensures` (`blaze-verify`/`Op::Assume`);
+  0.01% Lean 4 checkers/tables.
 - **Before work & responses:** **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
   --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
   gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
-  `.agents/skills/`. **Skeptical pre-mortem on slow loops (`>2 min` — CI, releases, full builds,
-  deploys, benches):** before launching AND while waiting, audit every seam end-to-end (unwired
-  callers, wire/auth/flag/version parity, stale pins, cache/timeout cliffs) to kill P0 mismatches in
-  seconds, not after 30m. **Responses:** answer first; concise + HTML bars via `generative_ui`
-  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+  `.agents/skills/`. **>2m loop pre-mortem** (CI/release/build/deploy/bench): audit seams before &
+  while waiting (callers, wire/auth/flag/version, pins, cache/timeouts). **Responses:** answer
+  first; HTML bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline
+  CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
-The 35 rules below apply to every task; all 89 rules live in `.agents/skills/<skill>/SKILL.md` (plus
-`releasing/SKILL.md`). Stable ids run to 102 (13 merged point to their absorber). Edit
-`scripts/src/bin/rules.rs` and run `write` to change rules.
+The 36 rules below apply to every task; all 90 live in `.agents/skills/<skill>/SKILL.md` (+
+`releasing`). Stable ids run to 103 (13 merged). Edit `scripts/src/bin/rules.rs` & run `write`.
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Unified bstd containers (using alloc + region/DropWith); no Frame*/Unmanaged*/A*/<A>/std/leak.
@@ -63,6 +65,7 @@ The 35 rules below apply to every task; all 89 rules live in `.agents/skills/<sk
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
 - **55. own-the-language**: Own every layer for HW/wire floor: extend lang/bstd (using/machine/wire/soa) & graduate to bstd.
 - **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
+- **103. author-lints-vs-optimizer**: Author+lints own layout/effects/algos; functional style -> 0-cost erasure; optimizer owns silicon.
 
 ### Runtime code (skill `runtime-code`)
 - **3. no-fallback**: No fallback, legacy module, retry, or stub: always refuse unbuilt stubs; error naming what/where.
@@ -74,7 +77,7 @@ The 35 rules below apply to every task; all 89 rules live in `.agents/skills/<sk
 ### Testing and proof (skill `testing`)
 - **23. test-the-cause**: Test causal & cache claims directly (assert fast-path hits > 0, never just output equality).
 - **43. dst-not-review**: Concurrent, durable, recovering, billing and deleting code is proven by a DST, never by review.
-- **102. failing-e2e-first**: Before cross-layer work, trace live callers & write a failing E2E test; not done until it passes.
+- **102. failing-e2e-first**: No unit-tested islands: live caller (blaze::test_only), no dropped sessions/stubs; red->green E2E.
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
@@ -112,26 +115,22 @@ The 35 rules below apply to every task; all 89 rules live in `.agents/skills/<sk
 
 For Codex code review on pull requests. They add to the harnesses and a maintainer's approval.
 
-- **Correctness.** Flag a change that can make a program run incorrectly by Rust's semantics, or
-  stop one the pinned nightly accepts from building (layout, ABI, drop order, overflow, const eval,
-  trait resolution, MIR passes, borrowck, linking), unless rustc is wrong there, the change says so
-  and a test shows it. Refusing a rustc soundness hole by name is correct; an opt-in extension
-  changes no program that does not use it.
-- **Fallbacks.** Flag any fallback, stub, compat shim/alias, or retry: a quiet alternative when
-  blaze can't do something (rustc/cargo, trap stub, compat wrapper, full rebuild for refused patch,
-  slower backend, older record, second try). Safe path: an error naming what and where.
-- **Keys.** Flag a key that misses an input of its value (the text, what a name resolves to, cfg,
-  features, target, toolchain, a type's layout, a late input such as `env!`) or holds anything of
-  the machine (a path, a host name, a time, an address).
+- **Correctness.** Flag changes breaking Rust semantics or pinned-nightly builds (layout, ABI, drop
+  order, overflow, const eval, traits, MIR, borrowck, linking), unless rustc is wrong there with
+  rationale + test. Refusing a rustc soundness hole by name is right; opt-in extensions leave unused
+  code unchanged.
+- **Fallbacks.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested islands
+  (`blaze::test_only`), discarded decisions/sessions, compat shims, or retries (rustc/cargo, trap
+  stub, full rebuild, slower backend, old record). Safe path: loud error naming what/where.
+- **Keys.** Flag keys missing any input (text, name resolutions, cfg, features, target, toolchain,
+  layout, late `env!`) or holding machine state (path, host, time, address).
 - **Unsafe.** Flag unsafe code (loader, patcher, launcher) whose assumption no comment states.
-- **Durability and concurrency.** Flag a change to concurrent, durable, crash-recovering, billing or
-  deleting code (atomics, locks, a sync, the generation flip, compaction) without a DST that
-  crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`);
-  reasoning is a lead, not a substitute.
-- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside Tier-1
-  Lean-4 SFI (`blaze-sfi-verify`, zero `SVC`) or Tier-2 deterministic hypervisor (`hvbox`/KVM/WHPX
-  `DeterministicSentry`), or a wider sandbox (writes outside `OUT_DIR`, network, new
-  syscalls/paths): native tools/libs enter only as pinned native inputs.
+- **Durability and concurrency.** Flag changes to concurrent, durable, recovering, billing, or
+  deleting code (atomics, locks, syncs, generation flips, compaction) without a
+  crash/sync-fail/interleaving DST + oracle + planted bug (`dst-not-review`).
+- **Sandbox.** Flag user code (`build.rs`, proc macros, sandboxed tests) outside Tier-1 Lean-4 SFI
+  (`blaze-sfi-verify`, 0 `SVC`) or Tier-2 hypervisor (`hvbox`/KVM/WHPX `DeterministicSentry`), or
+  wider sandbox (outside `OUT_DIR`, net, new syscalls): native inputs must be pinned.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement,
   digest and size limits are checked; a shared namespace written by anything but a trusted builder
   (CI, the remote workers); private code, read lists or names leaving their namespace; a path
