@@ -40,9 +40,9 @@ use std::time::{Duration, Instant};
 
 use blaze_build_script::toolchain::clang_pin;
 use blaze_pins::CLANG_JSON as PIN;
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Symbol, Target};
-use blaze_code::unwind::{self, Action, Frame, Row};
-use blaze_export::{CExport, Entry, Function, Panic, Platform, ProgramIn, Tier, export};
+use blaze_code::record::{Symbol, Target};
+use blaze_code::unwind::{Action, Frame, Row};
+use blaze_export::{CExport, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
 use blaze_hash::FixedState;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Image, Region};
@@ -50,6 +50,7 @@ use blaze_native::layout::{Layout, lay};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
 use blaze_native::resolve::{Input, InputKind, Origin, Wanted, plan};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal};
 
 const STP: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
 const MOV_FP: u32 = 0x9100_03FD; // mov x29, sp
@@ -109,25 +110,31 @@ fn sym(name: &str) -> Symbol {
     Symbol::of_name(name)
 }
 
-fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
     let a = alloc();
-    let mut r = CodeRecord::new_in(a);
+    let mut r = Emitted::new_in(a);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
-    for &(at, kind, target) in sites {
+    for &(at, target) in sites {
         let index = r.target(target);
-        r.sites.push(Site { at, kind, target: index, addend: 0 });
+        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     for &(at, name) in outside {
         let index = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: index, addend: 0 });
+        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     if let Some(frame) = frame {
-        unwind::fill(&mut r, frame, rows).unwrap();
+        r.unwind_frame = Some(frame);
+        for row in rows {
+            r.unwind.push(*row);
+        }
     }
+    declare(&mut r, &BasicDeclares).unwrap();
     let mut out = Vec::new_in(a);
-    r.seal().unwrap().encode(&mut out);
+    encode(&seal(r).unwrap(), &mut out);
     out
 }
 
@@ -195,10 +202,10 @@ fn native<'a>(object: &'a [u8], file: &'a str, wanted: Wanted<'a>) -> Image<'a> 
 }
 
 /// `program` exported for this Mac, written to `dir`, marked executable and run: its status.
-fn export_and_run(program: &ProgramIn<'_>, dir: &Path) -> ExitStatus {
+fn export_and_run(program: &RecordsProgramIn<'_>, dir: &Path) -> ExitStatus {
     let a = alloc();
     let mut file = Vec::new_in(a);
-    export(program, Platform::MacosArm64, &mut file, a).unwrap_or_else(|e| panic!("export {}: {e}", program.name));
+    export_records(program, Platform::MacosArm64, &mut file, a).unwrap_or_else(|e| panic!("export {}: {e}", program.name));
     let path = dir.join(program.name);
     std::fs::write(&path, &file[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -226,8 +233,8 @@ fn cxx_throw_is_caught_inside_the_native_code() {
         Some(Frame::PLAIN),
         &[],
     );
-    let functions = [Function { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Tier::Fast }];
-    let program = ProgramIn {
+    let functions = [RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Fast }];
+    let program = RecordsProgramIn {
         name: "native-throw-catch",
         functions: &functions,
         data: &[],
@@ -338,9 +345,9 @@ fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
     }
     let records = records();
     let names = ["main", "rust_panics", "personality"];
-    let functions: [Function<'_>; 3] = [0, 1, 2].map(|k| Function { symbol: sym(names[k]), record: CodeView::read(&records[k]).unwrap(), tier: Tier::Fast });
+    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(&records[k]).unwrap(), tier: Tier::Fast });
     let exports = [CExport { name: b"rust_panics", symbol: sym("rust_panics") }];
-    let program = ProgramIn {
+    let program = RecordsProgramIn {
         name,
         functions: &functions,
         data: &[],

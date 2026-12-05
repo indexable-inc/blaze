@@ -70,7 +70,8 @@
 use core::fmt;
 
 use blaze_code::datum::DatumView;
-use blaze_code::record::{MAGIC, RecordError, Symbol};
+use blaze_code::record::Symbol;
+use blaze_tier::record::{FormError, MAGIC};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
@@ -121,7 +122,7 @@ pub fn make_lir_stub_entry<'a, 'd>(
     vtables.dedup_by(|a, b| a.symbol == b.symbol);
 
     let len32 = |n: usize, what: &'static str| {
-        u32::try_from(n).map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what }))
+        u32::try_from(n).map_err(|_| CodeRecordError::Seal(FormError::TooLarge { what }))
     };
 
     let mut out: AVec<'a, u8> = Vec::new_in(alloc);
@@ -136,9 +137,9 @@ pub fn make_lir_stub_entry<'a, 'd>(
     }
 
     crate::code_records::put_statics(statics, &mut out, alloc)
-        .map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+        .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     crate::code_records::put_statics(tls, &mut out, alloc)
-        .map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+        .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
 
     out.extend_from_slice(&len32(direct_calls.len(), "LIR stub's direct calls")?.to_le_bytes());
     for sym in direct_calls.iter() {

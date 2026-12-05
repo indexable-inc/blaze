@@ -4344,8 +4344,9 @@ mod dst_tests {
         callee: [u8; 32],
         load_static: Option<[u8; 32]>,
     ) -> AVec<'a, u8> {
-        use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
-        let mut rec = CodeRecord::new_in(alloc);
+        use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+        use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+        let mut rec = Emitted::new_in(alloc);
         let insts: [u32; 8] = [
             0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
             0x9100_03fd, // mov x29, sp
@@ -4360,13 +4361,16 @@ mod dst_tests {
             rec.code.extend_from_slice(&inst.to_le_bytes());
         }
         let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee) });
-        rec.sites.push(Site { at: 8, kind: SiteKind::Call, target: t_callee, addend: 0 });
+        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
+        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
         if let Some(st) = load_static {
             let t_st = rec.target(Target { space: Space::Static, symbol: CodeSymbol(st) });
-            rec.sites.push(Site { at: 20, kind: SiteKind::Load, target: t_st, addend: 0 });
+            rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_st, addend: 0 });
+            rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_st, addend: 0 });
         }
+        bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
         let mut out = Vec::new_in(alloc);
-        bstd::test::expect_ok(rec.seal()).encode(&mut out);
+        encode(&bstd::test::expect_ok(seal(rec)), &mut out);
         out
     }
 

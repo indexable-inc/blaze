@@ -2198,10 +2198,10 @@ mod tests {
 
         assert!(cold_decl.is_empty());
         assert!(hot_decl.is_empty());
-        let cold_view = blaze_code::record::CodeView::read(cold_bytes.as_slice())
-            .expect("cold-fast record must decode as valid sealed CodeRecord");
-        let hot_view = blaze_code::record::CodeView::read(hot_bytes.as_slice())
-            .expect("hot record must decode as valid sealed CodeRecord");
+        let cold_view = blaze_tier::record::read(cold_bytes.as_slice())
+            .expect("cold-fast record must decode as valid sealed bzcode10 record");
+        let hot_view = blaze_tier::record::read(hot_bytes.as_slice())
+            .expect("hot record must decode as valid sealed bzcode10 record");
         assert!(!cold_view.code().is_empty());
         assert!(!hot_view.code().is_empty());
 
@@ -2228,8 +2228,8 @@ mod tests {
             alloc,
         )
         .expect("ColdPreserveAll cold leaf emission must succeed");
-        let preserve_view = blaze_code::record::CodeView::read(preserve_bytes.as_slice())
-            .expect("ColdPreserveAll record must decode as valid sealed CodeRecord");
+        let preserve_view = blaze_tier::record::read(preserve_bytes.as_slice())
+            .expect("ColdPreserveAll record must decode as valid sealed bzcode10 record");
         assert!(!preserve_view.code().is_empty());
         assert_ne!(
             CallClobbers::C_ABI_ARM64.clobbered.0 & !preserve_clobbers.clobbered.0,

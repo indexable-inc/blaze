@@ -6,14 +6,14 @@
 
 use std::alloc::Global;
 
-use blaze_code::record::CodeView;
-use blaze_code::unwind::{self, Action, Frame};
+use blaze_code::unwind::{Action, Frame};
 use blaze_lir::{
     Builder, Flags, Full, Ty,
     builder::{Param, Variadic},
     func::{BlockKind, Conv, Func, RefKind},
 };
 use blaze_own::{Alloc, Vec, alloc_ref::Erased, testing::TestHeap};
+use blaze_tier::record::{BasicDeclares, declare, encode, read, seal};
 
 use crate::{Named, Names, Outside, record::emit_record, tests::{ISA, emitted}};
 
@@ -67,14 +67,15 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     static TEST_HEAP: Erased<TestHeap> = Erased::new(TestHeap);
     let alloc = Alloc::of(&TEST_HEAP);
     let func = with_cleanup();
-    let (record, _) = emit_record(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &ByPlace, &crate::RoutinePlaces::NONE, ISA, alloc).expect("emits");
-    let sealed = record.seal().expect("seals");
+    let (mut record, _) = emit_record(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &ByPlace, &crate::RoutinePlaces::NONE, ISA, alloc).expect("emits");
+    declare(&mut record, &BasicDeclares).expect("declares");
+    let sealed = seal(record).expect("seals");
     let mut bytes = Vec::new_in(alloc);
-    sealed.encode(&mut bytes);
-    let view = CodeView::read(&bytes).unwrap();
+    encode(&sealed, &mut bytes);
+    let view = read(&bytes).unwrap();
     let resume = blaze_code::record::Symbol::of_name("_Unwind_Resume");
     assert_eq!(view.name(resume), Some("_Unwind_Resume"), "resume calls `_Unwind_Resume`");
-    let rows = unwind::read(view).expect("the rows are well formed");
+    let rows = view.unwind().expect("the rows are well formed");
     assert_eq!(rows.frame(), Some(Frame::PLAIN));
     let code = view.code();
     let blrs = (0..code.len() as u32 / 4).filter(|&i| inst(code, 4 * i) == BLR_X16).count();

@@ -77,6 +77,7 @@ blaze-meter.workspace = true
 # `blaze run`'s program after its check: the walking skeleton's straight line, lower to call
 # (tests/ladder/README.md).
 blaze-ladder.workspace = true
+blaze-tier.workspace = true
 # Persisted cross-run `BPG1` PGO profiles (`pgo_store.rs`, shared by primary JIT runs/builds and `--aot-experimental`).
 blaze-lir.workspace = true
 # In-process Lean 4 CIC formal verification kernel, LCF solver, and world induction proofs (`blaze prove`, `blaze check --verify`).

@@ -22,7 +22,7 @@
 //!    `InlineBody`s once their callers complete (with a 128 MiB cap and lazy reload from mmap).
 
 use blaze_code::datum::{DatumView, OWN_DATUM};
-use blaze_code::record::{CodeView, SiteKind, Space, Symbol, Target as CodeTarget};
+use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
     AbiFnInput, CallConvKind, CallMode, EmitError, InternalFastRole, Named, Names,
     OptRecordAbiOpts, Optimizer, Outside, RecordEmitError, RoutinePlaces, ScratchOrder,
@@ -327,8 +327,8 @@ fn is_x64_call_or_jmp_rip_got(code: &[u8], disp_at: u32) -> bool {
     matches!(code.get(op_at..at), Some([0xff, 0x15] | [0xff, 0x25]))
 }
 
-/// Extracts sorted, deduplicated direct-call target node indices from a sealed `bzcode10` or
-/// `CodeRecord` slice without decoding `BuiltLir` or introducing false vtable/`FuncAddr` cycles.
+/// Extracts sorted, deduplicated direct-call target node indices from a sealed `bzcode10`
+/// slice without decoding `BuiltLir` or introducing false vtable/`FuncAddr` cycles.
 pub fn extract_direct_calls(
     code_record_bytes: &[u8],
     arch: Arch,
@@ -336,67 +336,31 @@ pub fn extract_direct_calls(
     out: &mut AVec<'_, u32>,
 ) {
     out.clear();
-    if code_record_bytes.starts_with(&BZCODE10_MAGIC) {
-        let Ok(view) = read_bzcode10(code_record_bytes) else {
-            return;
-        };
-        let code = view.code();
-        let targets_len = view.targets();
-        for i in 0..view.relocs() {
-            let reloc = view.reloc(i);
-            if reloc.in_relro {
-                continue;
-            }
-            let is_direct_call = match reloc.kind {
-                RelocKind::Branch26 => true,
-                RelocKind::GotPage21 => {
-                    arch != Arch::Arm64
-                        || is_arm64_blr_x16(code, reloc.at.saturating_add(8))
-                        || is_arm64_br_x16(code, reloc.at.saturating_add(8))
-                }
-                RelocKind::Pc32 => is_x64_call_or_jmp_rel32(code, reloc.at),
-                RelocKind::GotPc32 => is_x64_call_or_jmp_rip_got(code, reloc.at),
-                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPageOff12 | RelocKind::Abs64 => false,
-            };
-            if !is_direct_call {
-                continue;
-            }
-            let Ok(t_idx) = usize::try_from(reloc.target) else {
-                continue;
-            };
-            if t_idx >= targets_len {
-                continue;
-            }
-            let target = view.target(t_idx);
-            if target.space != Space::Func {
-                continue;
-            }
-            if let Some(&node_idx) = node_by_sym.get(&target.symbol.0)
-                && let Ok(node_u32) = u32::try_from(node_idx)
-            {
-                out.push(node_u32);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        return;
-    }
-    let Ok(view) = CodeView::read(code_record_bytes) else {
+    let Ok(view) = read_bzcode10(code_record_bytes) else {
         return;
     };
     let code = view.code();
     let targets_len = view.targets();
-    for i in 0..view.sites() {
-        let site = view.site(i);
-        let is_direct_call = match site.kind {
-            SiteKind::Call => true,
-            SiteKind::Load => arch != Arch::Arm64 || is_arm64_br_x16(code, site.at.saturating_add(8)),
-            SiteKind::Relro => false,
+    for i in 0..view.relocs() {
+        let reloc = view.reloc(i);
+        if reloc.in_relro {
+            continue;
+        }
+        let is_direct_call = match reloc.kind {
+            RelocKind::Branch26 => true,
+            RelocKind::GotPage21 => {
+                arch != Arch::Arm64
+                    || is_arm64_blr_x16(code, reloc.at.saturating_add(8))
+                    || is_arm64_br_x16(code, reloc.at.saturating_add(8))
+            }
+            RelocKind::Pc32 => is_x64_call_or_jmp_rel32(code, reloc.at),
+            RelocKind::GotPc32 => is_x64_call_or_jmp_rip_got(code, reloc.at),
+            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPageOff12 | RelocKind::Abs64 => false,
         };
         if !is_direct_call {
             continue;
         }
-        let Ok(t_idx) = usize::try_from(site.target) else {
+        let Ok(t_idx) = usize::try_from(reloc.target) else {
             continue;
         };
         if t_idx >= targets_len {
@@ -5478,15 +5442,9 @@ where
                         }
                     };
 
-                    if record.as_slice().starts_with(&BZCODE10_MAGIC) {
-                        if let Ok(rv) = read_bzcode10(record.as_slice()) {
-                            for ti in 0..rv.targets() {
-                                record_target(rv.target(ti));
-                            }
-                        }
-                    } else if let Ok(cv) = CodeView::read(record.as_slice()) {
-                        for ti in 0..cv.targets() {
-                            record_target(cv.target(ti));
+                    if let Ok(rv) = read_bzcode10(record.as_slice()) {
+                        for ti in 0..rv.targets() {
+                            record_target(rv.target(ti));
                         }
                     }
                     for (_, vt_bytes) in vtable_data.iter() {
@@ -5784,18 +5742,10 @@ where
                         Space::Vtable | Space::Outside | Space::WeakOutside => Ok(()),
                     }
                 };
-                if item.record.as_slice().starts_with(&BZCODE10_MAGIC) {
-                    let rv = read_bzcode10(item.record.as_slice())
-                        .map_err(|_| ExportLtoError::DecodeRecord { symbol: item.symbol.0, what: "bzcode10 code record" })?;
-                    for ti in 0..rv.targets() {
-                        verify_target(rv.target(ti))?;
-                    }
-                } else {
-                    let cv = CodeView::read(item.record.as_slice())
-                        .map_err(|_| ExportLtoError::DecodeRecord { symbol: item.symbol.0, what: "code record" })?;
-                    for ti in 0..cv.targets() {
-                        verify_target(cv.target(ti))?;
-                    }
+                let rv = read_bzcode10(item.record.as_slice())
+                    .map_err(|_| ExportLtoError::DecodeRecord { symbol: item.symbol.0, what: "bzcode10 code record" })?;
+                for ti in 0..rv.targets() {
+                    verify_target(rv.target(ti))?;
                 }
                 for (_, vt_bytes) in item.vtable_data.iter() {
                     let dv = DatumView::read(vt_bytes.as_slice())
@@ -6005,7 +5955,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_code::record::{CodeRecord, Site};
+    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, declare, encode, seal};
     use blaze_lir::{
         Builder, Full,
         builder::{Param, Variadic},
@@ -6151,7 +6101,7 @@ mod tests {
         let r_tail = walk.root::<()>( (ItemKey(2), b"callee_tail"), 16 ).unwrap();
         let r_addr = walk.root::<()>( (ItemKey(3), b"callee_fnptr"), 16 ).unwrap();
 
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = Emitted::new_in(alloc);
         let t_call = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_call) });
         let t_tail = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_tail) });
         let t_addr = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_addr) });
@@ -6167,12 +6117,14 @@ mod tests {
         rec.code.extend_from_slice(&0x9000_0000u32.to_le_bytes());
         rec.code.extend_from_slice(&0xF940_0000u32.to_le_bytes());
         rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-        rec.sites.push(Site { at: 0, kind: SiteKind::Call, target: t_call, addend: 0 });
-        rec.sites.push(Site { at: 12, kind: SiteKind::Load, target: t_tail, addend: 0 });
-        rec.sites.push(Site { at: 24, kind: SiteKind::Load, target: t_addr, addend: 0 });
-        let sealed = rec.seal().expect("seal");
+        for (at, target) in [(0u32, t_call), (12, t_tail), (24, t_addr)] {
+            rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
+        declare(&mut rec, &BasicDeclares).expect("declare");
+        let sealed = seal(rec).expect("seal");
         let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
-        sealed.encode(&mut bytes);
+        encode(&sealed, &mut bytes);
 
         let shared = blaze_own::testing::heap().shared();
         let mut node_by_sym: Map<[u8; 32], usize, FixedState, SharedAlloc<'static>> =
@@ -6313,18 +6265,20 @@ mod tests {
         let sym_leaf = walk.symbol(r_leaf);
 
         let make_code_rec = |callee: Option<Symbol>| -> Vec<u8, SharedAlloc<'static>> {
-            let mut rec = CodeRecord::new_in(alloc);
+            let mut rec = Emitted::new_in(alloc);
             if let Some(c) = callee {
                 let t = rec.target(CodeTarget { space: Space::Func, symbol: c });
                 rec.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
                 rec.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
                 rec.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());
-                rec.sites.push(Site { at: 0, kind: SiteKind::Call, target: t, addend: 0 });
+                rec.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
+                rec.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
             }
             rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            let sealed = rec.seal().expect("seal");
+            declare(&mut rec, &BasicDeclares).expect("declare");
+            let sealed = seal(rec).expect("seal");
             let mut tmp = Vec::new_in(alloc);
-            sealed.encode(&mut tmp);
+            encode(&sealed, &mut tmp);
             let mut bytes = Vec::with_capacity_in(tmp.len(), shared);
             bytes.extend_from_slice(tmp.as_slice());
             bytes

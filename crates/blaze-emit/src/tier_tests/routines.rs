@@ -23,7 +23,7 @@ use blaze_launch_rt::exec::Executable;
 use blaze_lir::legalize::SoftFloat;
 use blaze_lir::{Flags, Op, Ty};
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{encode, from_v1, place, read, seal};
+use blaze_tier::record::{encode, place, read, seal};
 use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces, TierError, TierName};
 
 use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, host_arm64, reference};
@@ -187,8 +187,7 @@ fn the_seam_hands_reference_the_routine_table() {
     let (record, called) = emit_record(verified, &names, &names.routines, isa(machine), Alloc::global())
         .unwrap_or_else(|error| panic!("emit_record refused the f128 add with every routine bound: {error:?}"));
     assert_eq!(called.iter().collect::<std::vec::Vec<_>>(), [SoftFloat::AddTf3], "the add calls __addtf3 only: {called:?}");
-    let direct = from_v1(record, Alloc::global()).unwrap_or_else(|error| panic!("from_v1 refused emit_record's record: {error:?}"));
-    let direct = bytes(direct, "emit_record directly");
+    let direct = bytes(record, "emit_record directly");
     assert!(seam == direct, "the seam's record ({} bytes) differs from emit_record's ({} bytes)", seam.len(), direct.len());
     let read_back = read(&seam).unwrap_or_else(|error| panic!("the seam's record does not read back: {error}"));
     let names_addtf3 = (0..read_back.targets()).any(|i| is_c(read_back.target(i), SoftFloat::AddTf3.symbol()));

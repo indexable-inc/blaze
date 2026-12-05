@@ -631,6 +631,7 @@ dependencies = [
  "blaze-surface",
  "blaze-sys",
  "blaze-tar",
+ "blaze-tier",
  "blaze-text",
  "blaze-toml",
  "blaze-toolchain",
@@ -796,6 +797,7 @@ dependencies = [
  "blaze-native",
  "blaze-own",
  "blaze-sim",
+ "blaze-tier",
 ]
 
 [[package]]
@@ -1392,6 +1394,7 @@ dependencies = [
  "blaze-own",
  "blaze-std",
  "blaze-sys",
+ "blaze-tier",
 ]
 
 [[package]]

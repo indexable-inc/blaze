@@ -3014,6 +3014,7 @@ fn emit_x64_body<'a>(
     let mut patches: Vec<Rel32Patch, Alloc<'a>> = Vec::new_in(alloc);
     let mut jt_patches: Vec<JumpTablePatch, Alloc<'a>> = Vec::new_in(alloc);
     let mut out = Emitted::new_in(alloc);
+    out.is_x86_64 = true;
 
     let mut saved_cs: Vec<XReg, Alloc<'a>> = Vec::with_capacity_in(7, alloc);
     for &r in func_abi.callee_saved_gprs() {

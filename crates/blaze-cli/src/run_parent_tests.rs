@@ -526,8 +526,8 @@ impl Publication for ToyFront<'_> {
         if !no_personality {
             return Ok(false);
         }
-        let view = blaze_code::record::CodeView::read(record).map_err(|why| ParentError::Decode { symbol, why })?;
-        Ok(blaze_code::unwind::read(view).map_err(|why| ParentError::Unwind { symbol, why })?.lands())
+        let view = blaze_tier::record::read(record).map_err(|why| ParentError::Decode { symbol, why })?;
+        Ok(view.unwind().map_err(|why| ParentError::Unwind { symbol, why })?.lands())
     }
 }
 
@@ -2904,7 +2904,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
     impl Publication for OptFront<'_> {
         fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
             if let Some(vals) = self.opt_values.get(&symbol)
-                && blaze_code::record::CodeView::read(record).is_ok_and(|v| v.positions() != 0)
+                && blaze_tier::record::read(record).is_ok_and(|v| v.position_slots() != 0)
             {
                 values.extend_from_slice(vals.as_slice());
                 return Ok(false);
@@ -2991,11 +2991,11 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
     // 2. Provide real sealed opt `CodeRecord`s for BOTH position-free `MAIN` AND positioned `B`
     //    (with a `Position` row resolved via `for_publication`); leave `A` without opt.
     let opt_main_bytes = {
-        let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+        let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         let mut out = Vec::new_in(alloc);
-        rec.seal().expect("seal main opt").encode(&mut out);
+        blaze_tier::record::encode(&blaze_tier::record::seal(rec).expect("seal main opt"), &mut out);
         out.as_slice().to_vec()
     };
     let opt_main_id = RecordId(blaze_blake3::hash(&opt_main_bytes));
@@ -3003,11 +3003,11 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
 
     let opt_b_values = [99u32.to_le_bytes()].concat();
     let opt_b_bytes = {
-        let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+        let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0100u32.to_le_bytes()); // mov x0, #8
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
         rec.relro.extend_from_slice(&0u32.to_le_bytes());
-        rec.positions.push(blaze_code::record::PositionRow {
+        rec.position_slots.push(blaze_code::record::PositionRow {
             part: blaze_code::record::PositionPart::Relro,
             at: 0,
             item: 7,
@@ -3015,7 +3015,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
             field: blaze_code::record::PositionField::Line,
         });
         let mut out = Vec::new_in(alloc);
-        rec.seal().expect("seal positioned b opt").encode(&mut out);
+        blaze_tier::record::encode(&blaze_tier::record::seal(rec).expect("seal positioned b opt"), &mut out);
         out.as_slice().to_vec()
     };
     let opt_b_id = RecordId(blaze_blake3::hash(&opt_b_bytes));

@@ -63,7 +63,7 @@ mod tests;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod x64_run_tests;
 
-use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, TrapRow, TrapSource, Word};
+use blaze_code::record::{TrapRow, TrapSource};
 use blaze_lir::{
     Block, BlockKind, Op, Verified,
     amac::{AmacOpts, interleave_amac_loops},
@@ -1367,144 +1367,39 @@ impl Tier for Optimizer {
     }
 }
 
-/// Converts an `Optimizer`-emitted AArch64 [`Emitted`] record into `blaze-code`'s [`CodeRecord`] (`bzcode07`)
-/// for direct use by `blaze-ladder` (`blaze run` / `blaze test`) on AArch64, wiring `TrapSource`
-/// rows to the exact emitted `brk #BRK_UNREACHABLE` offsets.
-fn emitted_to_code_record<'a>(
-    emitted: Emitted<'a>,
-    traps: &[TrapSource],
-    alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32), RecordFault> {
-    blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
-
-    let mut rec = CodeRecord::new_in(alloc);
-    let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;
-    rec.code = emitted.code;
-    rec.relro = emitted.relro;
-    rec.frame = emitted.frame;
-    rec.pads = emitted.pads;
-    rec.code_align = emitted.code_align;
-    rec.relro_align = emitted.relro_align;
-    rec.positions = emitted.position_slots;
-
-    for source in traps {
-        for row in emitted.traps.iter().filter(|t| t.site == Some((0, source.ordinal))) {
-            rec.traps.push(TrapRow {
-                at: row.at,
-                kind: source.kind,
-                site: source.site,
-                held: row.held,
-                subject: source.subject,
-            });
+/// Wires `TrapSource` metadata onto placeholder `TrapRow`s (`site == Some((0, ordinal))`) emitted
+/// by `misel`, preserving any already-resolved trap rows (such as x86-64 div-zero/overflow `ud2`s).
+fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) {
+    if emitted.traps.is_empty() {
+        return;
+    }
+    let old = core::mem::replace(&mut emitted.traps, blaze_own::Vec::new_in(alloc));
+    for row in old.iter() {
+        if let Some((0, ordinal)) = row.site {
+            if let Some(source) = traps.iter().find(|s| s.ordinal == ordinal) {
+                emitted.traps.push(TrapRow {
+                    at: row.at,
+                    kind: source.kind,
+                    site: source.site,
+                    held: row.held,
+                    subject: source.subject,
+                });
+            }
+        } else {
+            emitted.traps.push(*row);
         }
     }
-
-    let mut target_remap: blaze_own::Vec<u32, Alloc<'a>> =
-        blaze_own::Vec::with_capacity_in(emitted.targets.len(), alloc);
-    for (at, t) in emitted.targets.iter().enumerate() {
-        let target = u32::try_from(at).map_err(|_| RecordFault::Length { what: "targets" })?;
-        if t.space.is_outside() {
-            let no_name = RecordFault::OutsideName { target };
-            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol).ok_or(no_name)?;
-            let start_idx = usize::try_from(start).map_err(|_| no_name)?;
-            let end_idx = usize::try_from(start.checked_add(len).ok_or(no_name)?).map_err(|_| no_name)?;
-            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx).ok_or(no_name)?).map_err(|_| no_name)?;
-            let idx = if t.space == Space::WeakOutside { rec.weak_outside(s) } else { rec.outside(s) };
-            target_remap.push(idx);
-        } else {
-            let idx = u32::try_from(rec.targets.len()).map_err(|_| RecordFault::Length { what: "targets" })?;
-            rec.targets.push(*t);
-            target_remap.push(idx);
-        }
-    }
-
-    for w in emitted.words.iter() {
-        let target = if w.target == OWN_CODE || w.target == OWN_RELRO {
-            w.target
-        } else {
-            let past = RecordFault::WordTarget { at: w.at, target: w.target };
-            *target_remap.get(usize::try_from(w.target).map_err(|_| past)?).ok_or(past)?
-        };
-        rec.words.push(Word { at: w.at, target, addend: w.addend });
-    }
-
-    let mut i = 0;
-    while let Some(&r) = emitted.relocs.get(i) {
-        let next = emitted.relocs.get(i + 1).copied();
-        let unpaired = RecordFault::Reloc { at: r.at };
-        let r_at = usize::try_from(r.at).map_err(|_| unpaired)?;
-        if !r.in_relro
-            && r.kind == RelocKind::GotPage21
-            && r.addend == 0
-            && let Some(n) = next
-            && !n.in_relro
-            && n.kind == RelocKind::GotPageOff12
-            && n.at == r.at + 4
-            && n.target == r.target
-            && n.addend == 0
-            && r_at + 8 <= rec.code.len()
-        {
-            let target = *target_remap
-                .get(usize::try_from(r.target).map_err(|_| unpaired)?)
-                .ok_or(unpaired)?;
-            let ldr_at = r_at + 4;
-            let ldr_bytes = rec.code.get(ldr_at..ldr_at + 4).ok_or(unpaired)?;
-            let ldr_word = u32::from_le_bytes(ldr_bytes.try_into().map_err(|_| unpaired)?);
-            let ldr_rt = ldr_word & 0x1f;
-            let is_call = ldr_rt == 16 && blaze_tier::record::calls(&rec.code, r.at + 4);
-            let kind = if is_call { SiteKind::Call } else { SiteKind::Load };
-            rec.sites.push(Site { at: r.at, kind, target, addend: 0 });
-            i += 2;
-        } else if !r.in_relro
-            && r.kind == RelocKind::Page21
-            && r.target == OWN_RELRO
-            && let Ok(addend_u32) = u32::try_from(r.addend)
-            && let Ok(addend_usize) = usize::try_from(addend_u32)
-            && let Some(n) = next
-            && !n.in_relro
-            && n.kind == (RelocKind::PageOff12 { scale: 0 })
-            && n.at == r.at + 4
-            && n.target == OWN_RELRO
-            && n.addend == r.addend
-            && r_at + 8 <= rec.code.len()
-            && addend_usize < rec.relro.len()
-        {
-            rec.sites.push(Site { at: r.at, kind: SiteKind::Relro, target: NO_TARGET, addend: addend_u32 });
-            i += 2;
-        } else {
-            return Err(unpaired);
-        }
-    }
-    Ok((rec, insts))
 }
 
-/// Why a selector's machine code did not convert into a code record ([`emitted_to_code_record`]):
-/// a bug of the selector's output, named by the part of it the record has no form for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RecordFault {
-    /// The frame word does not decode (`blaze_code::unwind::Frame::of_word`).
-    Frame,
-    /// The `what` column is longer than a record's `u32` counts.
-    Length { what: &'static str },
-    /// Outside target `target` has no name row in the emitted text, or its row is not UTF-8.
-    OutsideName { target: u32 },
-    /// The relocated word at `at` names target `target`, past the emitted targets.
-    WordTarget { at: u32, target: u32 },
-    /// The relocation at code offset `at` is not one of the two instruction pairs a record site
-    /// takes (`GotPage21 + GotPageOff12`, `Page21 + PageOff12` of own relro).
-    Reloc { at: u32 },
-}
-
-impl core::fmt::Display for RecordFault {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            RecordFault::Frame => f.write_str("its frame word does not decode"),
-            RecordFault::Length { what } => write!(f, "its {what} column is past a record's u32 count"),
-            RecordFault::OutsideName { target } => write!(f, "outside target {target} has no name in the emitted text"),
-            RecordFault::WordTarget { at, target } => write!(f, "the word at {at} names target {target}, past the targets"),
-            RecordFault::Reloc { at } => write!(f, "the relocation at {at:#x} is not a pair a record site takes"),
-        }
-    }
+fn has_f16_or_f128(view: &blaze_lir::View<'_>) -> bool {
+    let is_soft = |bits: u16| {
+        let ty = blaze_lir::Ty(bits);
+        ty.form() == blaze_lir::ty::Form::Scalar
+            && matches!(ty.elem(), blaze_lir::Scalar::F16 | blaze_lir::Scalar::F128)
+    };
+    view.tys.iter().any(|&b| is_soft(b))
+        || view.compound_tys.iter().any(|&b| is_soft(b))
+        || view.sig_params.iter().any(|p| is_soft(p.ty))
 }
 
 /// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).
@@ -1791,10 +1686,10 @@ pub enum RecordTier {
     Reference(ReferenceRoute),
 }
 
-/// One function's AArch64 record from [`emit_opt_record_routed`]: the record, its instruction
-/// count, the soft-float routines it calls, its clobbers, and which tier made it and why.
+/// One function's `bzcode10` record from [`emit_opt_record_routed`]: the record, its instruction
+/// byte count, the soft-float routines it calls, its clobbers, and which tier made it and why.
 pub struct OptRecordMade<'a> {
-    pub record: CodeRecord<'a>,
+    pub record: Emitted<'a>,
     pub insts: u32,
     pub called: Called,
     pub clobbers: CallClobbers,
@@ -1934,7 +1829,7 @@ fn needs_pre_opt_legalize(view: &blaze_lir::View<'_>) -> bool {
 /// What [`try_emit_opt_a64_core`] made: the record by the selector [`a64_covers`] chose, or,
 /// when neither selector covers the function, that answer (no selector ran).
 enum CoreOut<'a> {
-    Made { record: CodeRecord<'a>, insts: u32, clobbers: CallClobbers, choice: SelectorChoice },
+    Made { record: Emitted<'a>, insts: u32, clobbers: CallClobbers, choice: SelectorChoice },
     NotCovered(NotCovered),
 }
 
@@ -2019,7 +1914,7 @@ fn try_emit_opt_a64_core<'a>(
     if plant == Plant::SelectorFails(selector) {
         return Err(selector_refused(selector, None, PLANTED_SELECTOR));
     }
-    let (emitted, mut clobbers) = match choice {
+    let (mut emitted, mut clobbers) = match choice {
         SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
             .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
             .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
@@ -2028,8 +1923,9 @@ fn try_emit_opt_a64_core<'a>(
             return Err(selector_refused(Selector::X64, None, TierError::Machine { tier: TierName::Optimizer, machine }));
         }
     };
-    let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
-        .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;
+    apply_trap_sources(&mut emitted, traps, alloc);
+    let insts = u32::try_from(emitted.code.len())
+        .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
     // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
     // (which `regalloc` excludes from `call_positions` since they do not clobber locals).
     // `effective_preserve_all_cold` disables TCO and saves/restores modified scratch regs.
@@ -2047,13 +1943,13 @@ fn try_emit_opt_a64_core<'a>(
             }
         }
     }
-    Ok(CoreOut::Made { record: rec, insts, clobbers, choice })
+    Ok(CoreOut::Made { record: emitted, insts, clobbers, choice })
 }
 
 /// - Under [`EmitProfile::Opt`] (`opts.is_hot` below the mega-function bound): runs the full
-///   opt LIR mid-end + full `misel` / `isel` backend (`mopt`, `msched`, coalescing `mra`).
+///   opt LIR mid-end + full `misel` / `x86_64` backend (`mopt`, `msched`, coalescing `mra`).
 ///
-/// Both profiles preserve 100% identical runtime semantics, AAPCS64 / `InternalFast` /
+/// Both profiles preserve 100% identical runtime semantics, AAPCS64 / SysV64 / `InternalFast` /
 /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, import sites, and trap rows.
 pub fn emit_opt_record_for_machine_with_abi<'a>(
     func: Verified<'_>,
@@ -2062,7 +1958,7 @@ pub fn emit_opt_record_for_machine_with_abi<'a>(
     opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+) -> Result<(Emitted<'a>, u32, Called, CallClobbers), RecordEmitError> {
     let made = emit_opt_record_routed(func, names, routines, opts, traps, alloc)?;
     Ok((made.record, made.insts, made.called, made.clobbers))
 }
@@ -2092,11 +1988,48 @@ pub(crate) fn emit_opt_record_planted<'a>(
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     if machine.arch == Arch::X86_64 {
-        return Err(selector_refused(
-            Selector::X64,
-            Some(func.view()),
-            TierError::Machine { tier: TierName::Optimizer, machine },
-        ));
+        let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { opts.emit_profile() };
+        let fast_mode = effective_profile == EmitProfile::Fast;
+        let (legal_owned, called) = if x64_lanes_needed(&func.view(), machine) || has_f16_or_f128(&func.view()) {
+            crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
+        } else {
+            (None, Called::NONE)
+        };
+        let legal_v = match legal_owned {
+            Some(owned) => Some(
+                VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?,
+            ),
+            None => None,
+        };
+        let input = legal_v.as_ref().map_or(func, VerifiedFunc::verified);
+        let mut st = if fast_mode {
+            Staged::new(input, plant)
+        } else {
+            optimize_opt_midend(input, Some(names), machine, 3, true, None, plant, alloc)
+                .map_err(MidendError::into_record)?
+        };
+        if (0..st.view().len()).any(|i| st.view().op(i) == Op::Assume) {
+            let f = st
+                .ran(MidendPass::DeadStripAssumes, dead_strip_assumes(st.view(), alloc))
+                .map_err(MidendError::into_record)?;
+            st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
+        }
+        let emit_v = st.verified();
+        if plant == Plant::SelectorFails(Selector::X64) {
+            return Err(selector_refused(Selector::X64, None, PLANTED_SELECTOR));
+        }
+        let mut emitted = x86_64::emit_opt_x64(emit_v.view(), names, CallMode::GotSlot, machine.features, alloc)
+            .map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
+        apply_trap_sources(&mut emitted, traps, alloc);
+        let insts = u32::try_from(emitted.code.len())
+            .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
+        return Ok(OptRecordMade {
+            record: emitted,
+            insts,
+            called,
+            clobbers: CallClobbers::C_ABI_X64,
+            tier: RecordTier::Opt(SelectorChoice::X64),
+        });
     }
     let isa = Isa {
         arch: crate::Arch::Arm64,
@@ -2162,7 +2095,7 @@ pub(crate) fn emit_opt_record_planted<'a>(
     }
 }
 
-/// Explicit-`Machine` + explicit-[`EmitProfile`] AArch64 code record emitter.
+/// Explicit-`Machine` + explicit-[`EmitProfile`] `bzcode10` code record emitter.
 pub fn emit_opt_record_with_profile<'a>(
     func: Verified<'_>,
     names: &dyn Names,
@@ -2171,7 +2104,7 @@ pub fn emit_opt_record_with_profile<'a>(
     profile: EmitProfile,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
     let opts = match profile {
         EmitProfile::Fast => OptRecordAbiOpts::for_machine_fast(machine),
         EmitProfile::Opt => OptRecordAbiOpts::for_machine(machine),
@@ -2187,7 +2120,7 @@ pub fn emit_opt_record_with_profile<'a>(
     Ok((rec, insts, called))
 }
 
-/// Explicit-`Machine` AArch64 optimizing record emitter for `blaze export`: delegates to
+/// Explicit-`Machine` optimizing `bzcode10` record emitter for `blaze export`: delegates to
 /// [`emit_opt_record_with_profile`] with [`EmitProfile::Opt`].
 pub fn emit_opt_record_for_machine<'a>(
     func: Verified<'_>,
@@ -2196,11 +2129,11 @@ pub fn emit_opt_record_for_machine<'a>(
     machine: Machine,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
     emit_opt_record_with_profile(func, names, routines, machine, EmitProfile::Opt, traps, alloc)
 }
 
-/// Default AArch64 cold/unprofiled record emitter for `blaze-ladder` (`blaze build` / `blaze run` /
+/// Default cold/unprofiled `bzcode10` record emitter for `blaze-ladder` (`blaze build` / `blaze run` /
 /// `blaze test`): derives the target [`Machine`] from `isa` and emits via [`EmitProfile::Fast`]
 /// (per `docs/plan/design/bottom.md`, "Tiers": first code is fast-tier; PGO-hot and release
 /// export functions explicitly opt into [`EmitProfile::Opt`]).
@@ -2211,7 +2144,7 @@ pub fn emit_opt_record_measured<'a>(
     isa: Isa,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
     let made = emit_opt_record_measured_routed(func, names, routines, isa, traps, alloc)?;
     Ok((made.record, made.insts, made.called))
 }

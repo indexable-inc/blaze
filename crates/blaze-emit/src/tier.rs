@@ -8,7 +8,7 @@ use blaze_lir::Verified;
 use blaze_own::Alloc;
 use blaze_tier::{Arch, Emitted, Machine, Names, Tier, TierError, TierName};
 
-use crate::{EmitError, Isa, Os, RecordEmitError, Selector, emit_record};
+use crate::{EmitError, Isa, Os, RecordEmitError, emit_record};
 
 /// The Reference tier: every value in its stack cell, arm64 only.
 pub struct Reference;
@@ -35,7 +35,7 @@ impl Tier for Reference {
         // Its source-position slots, part alignments and trap rows go into the form's own
         // columns (`bzcode08`), whole.
         let (record, _called) = emit_record(func, names, &names.routines(), isa, alloc).map_err(refused)?;
-        blaze_tier::record::from_v1(record, alloc).map_err(|error| TierError::Record { tier: Self::NAME, error })
+        Ok(record)
     }
 }
 
@@ -72,16 +72,6 @@ fn refused(error: RecordEmitError) -> TierError {
         // The selector's own refusal, which names its tier and instruction; the selector and op
         // stay in `EmitError::Selector`, which the seam's error has no field for.
         RecordEmitError::Emit(EmitError::Selector { selector: _, inst: _, op: _, error }) => error,
-        // The seam has no field for a `RecordFault`: the selector is kept by its own reason.
-        RecordEmitError::Emit(EmitError::SelectorRecord { selector, why: _ }) => TierError::Refused {
-            tier: TierName::Optimizer,
-            inst: None,
-            what: match selector {
-                Selector::Misel => "misel's machine code does not convert into a code record (a bug of misel)",
-                Selector::Isel => "isel's machine code does not convert into a code record (a bug of isel)",
-                Selector::X64 => "the x86-64 emitter's machine code does not convert into a code record (a bug of opt/x86_64.rs)",
-            },
-        },
         RecordEmitError::NoSymbol { of } => TierError::NoName { tier: TIER, of },
         RecordEmitError::CName { of: _ } => {
             TierError::Refused { tier: TIER, inst: None, what: "a C name given for a reference other than a function or a static" }

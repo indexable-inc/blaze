@@ -128,8 +128,20 @@ fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
     blaze_leb128::write_u64_in(out, words);
 }
 
-/// The FDE's instructions for `frame` (unwind.rs, "The frame word"): after instruction 0 the
-/// frame address is `sp + 16` with `x29`, `x30` saved below it; after instruction 1 it is
+/// System V AMD64 DWARF register numbers (`rbp`, `rsp`, `rip`) and callee-saved GPRs in prologue
+/// push order (`rbx`, `r12`..`r15`), matching `Frame::x_pairs` bits `0..5`.
+pub const X64_DWARF_RBP: u16 = 6;
+pub const X64_DWARF_RSP: u16 = 7;
+pub const X64_DWARF_RIP: u16 = 16;
+pub const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
+
+/// Callee-saved System V AMD64 DWARF register numbers pushed by `frame` in prologue order.
+pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
+    (0..5u8).filter(move |&k| frame.x_pairs & (1u8 << k) != 0).map(|k| X64_SAVED[usize::from(k)])
+}
+
+/// The FDE's instructions for `frame` on AArch64 (unwind.rs, "The frame word"): after instruction 0
+/// the frame address is `sp + 16` with `x29`, `x30` saved below it; after instruction 1 it is
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
 /// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19.
 pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
@@ -149,24 +161,45 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
     }
 }
 
+/// The FDE's instructions for `frame` on System V AMD64 (`x86_64`): after `push rbp` (1 byte)
+/// CFA is `rsp + 16` with `rbp` at `CFA - 16`; after `mov rbp, rsp` (3 bytes) CFA is `rbp + 16`;
+/// after the `k`th callee-saved push (1 byte for `rbx` = reg 3, 2 bytes for `r12`..`r15`), that
+/// register is at `CFA - 24 - 8k`.
+pub fn x64_frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
+    out.push(CFA_ADVANCE_LOC | 1);
+    out.push(CFA_DEF_CFA_OFFSET);
+    blaze_leb128::write_u64_in(out, 16);
+    offset(out, X64_DWARF_RBP, 2);
+    out.push(CFA_ADVANCE_LOC | 3);
+    out.push(CFA_DEF_CFA_REGISTER);
+    blaze_leb128::write_u64_in(out, u64::from(X64_DWARF_RBP));
+    for (k, reg_num) in x64_pushes(frame).enumerate() {
+        out.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
+        offset(out, reg_num, 3 + k as u64);
+    }
+}
+
 /// Clears `out` and writes the entry of `unwind`'s record placed as `at` says: a CIE (with a
 /// personality and an LSDA encoding when a row lands), the FDE, a zero length ending the run,
-/// then the LSDA. The same rows and addresses give the same bytes.
+/// then the LSDA. Supports both AArch64 (`!unwind.is_x86_64()`) and System V AMD64
+/// (`unwind.is_x86_64()`). The same rows and addresses give the same bytes.
 pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<Entry, EhError> {
     let frame = unwind.frame().ok_or(EhError::NoFrame)?;
     let personality = match unwind.lands() {
         true => Some(at.personality.ok_or(EhError::NoPersonality)?),
         false => None,
     };
+    let is_x64 = unwind.is_x86_64();
     out.clear();
     // The CIE: its length (by `finish`), id 0, version 1, the augmentation, the factors, the
-    // return address register (x30), the augmentation data, then CFA = sp + 0 at entry.
+    // return address register (`x30` on AArch64; `rip` = 16 on x86-64), the augmentation data,
+    // then the initial CFA rule (`sp + 0` on AArch64; `rsp + 8`, `rip` at `CFA - 8` on x86-64).
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    blaze_leb128::write_u64_in(out, CODE_ALIGN);
+    blaze_leb128::write_u64_in(out, if is_x64 { 1 } else { CODE_ALIGN });
     blaze_leb128::write_i64_in(out, DATA_ALIGN);
-    blaze_leb128::write_u64_in(out, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(out, u64::from(if is_x64 { X64_DWARF_RIP } else { reg::LR }));
     match personality {
         Some(routine) => {
             blaze_leb128::write_u64_in(out, 1 + 8 + 1 + 1);
@@ -181,8 +214,14 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
         }
     }
     out.push(CFA_DEF_CFA);
-    blaze_leb128::write_u64_in(out, u64::from(reg::SP));
-    blaze_leb128::write_u64_in(out, 0);
+    if is_x64 {
+        blaze_leb128::write_u64_in(out, u64::from(X64_DWARF_RSP));
+        blaze_leb128::write_u64_in(out, 8);
+        offset(out, X64_DWARF_RIP, 1);
+    } else {
+        blaze_leb128::write_u64_in(out, u64::from(reg::SP));
+        blaze_leb128::write_u64_in(out, 0);
+    }
     finish(out, 0)?;
     // The FDE: its length, then how far back its CIE begins, counted from this field.
     let fde = out.len();
@@ -203,7 +242,11 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
             None
         }
     };
-    frame_program(frame, out);
+    if is_x64 {
+        x64_frame_program(frame, out);
+    } else {
+        frame_program(frame, out);
+    }
     finish(out, fde)?;
     out.extend_from_slice(&[0; 4]);
     let lsda = match lsda_word {

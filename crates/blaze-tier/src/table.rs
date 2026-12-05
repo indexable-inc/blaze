@@ -22,10 +22,9 @@
 
 use core::fmt;
 
-use blaze_code::record::SiteKind;
 use blaze_lir::Op;
 
-use crate::{Machine, RegClass, RegSet};
+use crate::{Machine, RegClass, RegSet, RelocKind};
 
 pub const TABLE_MAGIC: [u8; 8] = *b"bzttab01";
 pub const ROW_BYTES: usize = 3 + 2 + 8 + 4 + 4 + 2 + 4 + 2 + 8;
@@ -78,8 +77,8 @@ pub enum Form {
     None,
     Reg(RegClass),
     Imm(ImmClass),
-    /// An outside reference through an import site of this kind.
-    Site(SiteKind),
+    /// An outside reference through a relocation of this kind.
+    Site(RelocKind),
     /// A block of the function (a branch target).
     Block,
     /// A stack slot or a cell, by its offset from `sp`.
@@ -120,9 +119,8 @@ pub enum FieldKind {
     Reg,
     /// An immediate, already in its class's encoding.
     Imm,
-    /// An import site of this kind: the site's own fields are completed by the segment's layout
-    /// (blaze-code), the composer records the site at the template's offset.
-    Site(SiteKind),
+    /// A relocation of this kind, completed at placement/link time.
+    Site(RelocKind),
     /// A branch to a block: the displacement in units of `1 << scale` bytes from the template's
     /// byte `from` (arm64: scale 2, from the branch word).
     Branch { scale: u8, from: u8 },

@@ -3306,13 +3306,12 @@ fn build_reads_only_entry<'f>(
     fn_alloc: Alloc<'f>,
     out: &mut AVec<'f, u8>,
 ) -> Result<(), CodeRecordError> {
-    let empty_rec = blaze_code::record::CodeRecord::new_in(fn_alloc)
-        .seal()
+    let empty_rec = blaze_tier::record::seal(blaze_tier::record::Emitted::new_in(fn_alloc))
         .map_err(CodeRecordError::Seal)?;
     let mut rec_bytes: AVec<'f, u8> = blaze_own::Vec::new_in(fn_alloc);
-    empty_rec.encode(&mut rec_bytes);
+    blaze_tier::record::encode(&empty_rec, &mut rec_bytes);
     let rec_len = u32::try_from(rec_bytes.len())
-        .map_err(|_| CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "reads-only entry record" }))?;
+        .map_err(|_| CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "reads-only entry record" }))?;
     out.clear();
     out.extend_from_slice(&crate::code_records::ENTRY_MAGIC);
     out.extend_from_slice(&crate::code_records::ENTRY_FORM.to_le_bytes());
@@ -4034,11 +4033,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         let mut push_c = |s: &str| -> Result<(u32, u32), RunError> {
             let start = u32::try_from(c_text.len()).map_err(|_| RunError::CodeRecord {
                 function: name(),
-                error: CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "LTO C symbol table" }),
+                error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "LTO C symbol table" }),
             })?;
             let len = u32::try_from(s.len()).map_err(|_| RunError::CodeRecord {
                 function: name(),
-                error: CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "LTO C symbol name" }),
+                error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "LTO C symbol name" }),
             })?;
             c_text.extend_from_slice(s.as_bytes());
             Ok((start, len))
@@ -4097,11 +4096,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             let mut push_c = |s: &str| -> Result<(u32, u32), RunError> {
                 let start = u32::try_from(c_text.len()).map_err(|_| RunError::CodeRecord {
                     function: name(),
-                    error: CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "LTO C symbol table" }),
+                    error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "LTO C symbol table" }),
                 })?;
                 let len = u32::try_from(s.len()).map_err(|_| RunError::CodeRecord {
                     function: name(),
-                    error: CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "LTO C symbol name" }),
+                    error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "LTO C symbol name" }),
                 })?;
                 c_text.extend_from_slice(s.as_bytes());
                 Ok((start, len))
@@ -4184,7 +4183,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                             if cap.out.is_none() {
                                 return Err(RunError::CodeRecord {
                                     function: name(),
-                                    error: CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge {
+                                    error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge {
                                         what: "LIR-only BLZLIR02 capture",
                                     }),
                                 });
@@ -5759,12 +5758,12 @@ fn write_merged_read_trailer<'a, 'f>(
         b_idx += 1;
     }
     let count_u32 = u32::try_from(merged.len()).map_err(|_| {
-        CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "merged entry read list" })
+        CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "merged entry read list" })
     })?;
     out.extend_from_slice(&count_u32.to_le_bytes());
     for (q, ans) in merged.iter() {
         let q_len = u32::try_from(q.len()).map_err(|_| {
-            CodeRecordError::Seal(blaze_code::record::RecordError::TooLarge { what: "merged read-list question" })
+            CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "merged read-list question" })
         })?;
         out.extend_from_slice(&q_len.to_le_bytes());
         out.extend_from_slice(q);

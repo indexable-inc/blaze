@@ -10,8 +10,9 @@ use std::{format, string::String as StdString, vec, vec::Vec as SVec};
 use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
 use blaze_code::datum::{DatumView, Place as DatumPlace};
 use blaze_code::image::ImageError;
-use blaze_code::place::{At, Words, place};
-use blaze_code::record::{CodeView, SiteKind, Space, Symbol, Target};
+use blaze_code::place::{At, Words};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_tier::record::{RelocKind, Sealed, encode as encode_record, place, read as read_record};
 use blaze_native::Platform;
 use blaze_own::planted::NoPlant;
 use blaze_own::{AVec, Alloc, Vec};
@@ -412,7 +413,7 @@ fn find(split: &Split<'_>, name: &[u8]) -> usize {
         .unwrap_or_else(|| panic!("no atom named {:?}", StdString::from_utf8_lossy(name)))
 }
 
-fn code_of<'r, 'a>(lowered: &'r Lowered<'a>) -> (Symbol, &'r blaze_code::record::Sealed<'a>) {
+fn code_of<'r, 'a>(lowered: &'r Lowered<'a>) -> (Symbol, &'r Sealed<'a>) {
     match lowered {
         Lowered::Code { symbol, record } => (*symbol, record),
         Lowered::Data { .. } => panic!("a datum where a code record was wanted"),
@@ -450,10 +451,10 @@ impl Words for Table {
 }
 
 /// Encodes, reads back and places a sealed record at [`CODE_AT`]; the placed code and the table.
-fn placed(symbol: Symbol, record: &blaze_code::record::Sealed<'_>) -> (SVec<u8>, Table) {
+fn placed(symbol: Symbol, record: &Sealed<'_>) -> (SVec<u8>, Table) {
     let mut bytes: AVec<'_, u8> = Vec::new_in(heap());
-    record.encode(&mut bytes);
-    let view = CodeView::read(&bytes).unwrap_or_else(|why| panic!("the encoded record does not read: {why:?}"));
+    encode_record(record, &mut bytes);
+    let view = read_record(&bytes).unwrap_or_else(|why| panic!("the encoded record does not read: {why:?}"));
     let mut table = Table { seen: SVec::new() };
     let mut code = vec![0u8; view.code().len()];
     let mut relro = vec![0u8; view.relro().len()];
@@ -493,8 +494,8 @@ fn a_call_is_a_branch_to_a_veneer_that_loads_the_callee_by_name() {
     assert_eq!(symbol, Symbol::of_name("f"));
     let r = record.record();
     assert_eq!(r.code.len(), 12 + 2 * 12, "two veneers after the 12 bytes of code");
-    assert_eq!(r.sites.len(), 2);
-    assert!(r.sites.iter().all(|s| s.kind == SiteKind::Load));
+    assert_eq!(r.relocs.len(), 4);
+    assert!(r.relocs.iter().all(|rel| matches!(rel.kind, RelocKind::GotPage21 | RelocKind::GotPageOff12)));
     let mut targets: SVec<Target> = r.targets.iter().copied().collect();
     targets.sort();
     let mut want = vec![outside("g"), outside("ext")];
@@ -521,8 +522,9 @@ fn a_got_pair_is_a_load_site() {
     let (symbol, record) = code_of(&lowered);
     let r = record.record();
     assert_eq!(r.code.len(), 12, "no veneer");
-    assert_eq!(r.sites.len(), 1);
-    assert_eq!((r.sites[0].at, r.sites[0].kind), (0, SiteKind::Load));
+    assert_eq!(r.relocs.len(), 2);
+    assert_eq!((r.relocs[0].at, r.relocs[0].kind), (0, RelocKind::GotPage21));
+    assert_eq!((r.relocs[1].at, r.relocs[1].kind), (4, RelocKind::GotPageOff12));
     let (placed, mut table) = placed(symbol, record);
     assert_eq!(adrp_ldr_target(read32(&placed, 0), read32(&placed, 4), CODE_AT), Some(table.word_of(outside("ext"))));
 }
@@ -607,7 +609,7 @@ fn a_branch_within_its_own_atom_is_completed_in_place() {
     let lowered = lower(&split, UNIT, 0, heap()).unwrap_or_else(|why| panic!("{why}"));
     let (_, record) = code_of(&lowered);
     let r = record.record();
-    assert!(r.sites.is_empty());
+    assert!(r.relocs.is_empty());
     assert_eq!(bl_target(read32(&r.code, 4), 4), Some(0));
 }
 

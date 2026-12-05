@@ -71,10 +71,10 @@
 use core::fmt;
 
 use blaze_code::record::{
-    DecodeError, Held, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, MOST_PART_ALIGN, OWN_CODE, OWN_RELRO, Pad, PositionField, PositionPart,
-    PositionRow, RecordError, SUBJECT_SHOWN, Space, Subject, Symbol, Target, TrapKind, TrapRow, Word,
+    Held, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, MOST_PART_ALIGN, OWN_CODE, OWN_RELRO, Pad, PositionField, PositionPart,
+    PositionRow, SUBJECT_SHOWN, Space, Subject, Symbol, Target, TrapKind, TrapRow, Word,
 };
-use blaze_code::unwind::{Action, Frame, INST, Row, UnwindError};
+use blaze_code::unwind::{Action, Frame, INST, Row, Unwind, UnwindError, from_raw_rows};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::InstanceKey;
@@ -305,10 +305,6 @@ pub enum FormError {
     SlotsUnsorted { part: PositionPart, at: u32 },
     /// The `part`'s source-position slot at `at` shares a byte with a relocation or relro word.
     SlotOverlapsReference { part: PositionPart, at: u32 },
-    /// [`super::from_v1`]: the `bzcode01` record did not seal.
-    V1Record(RecordError),
-    /// [`super::from_v1`]: the sealed `bzcode01` record did not read back.
-    V1Decode(DecodeError),
 }
 
 impl fmt::Display for FormError {
@@ -422,8 +418,6 @@ impl fmt::Display for FormError {
             FormError::SlotOverlapsReference { part, at } => {
                 write!(f, "a code record's {part:?} source-position slot at {at} shares a byte with a relocation or relro word {rule}")
             }
-            FormError::V1Record(error) => write!(f, "{error} (turning a bzcode07 record into this form)"),
-            FormError::V1Decode(error) => write!(f, "{error} (turning a bzcode07 record into this form)"),
         }
     }
 }
@@ -462,8 +456,8 @@ impl<'a> Sealed<'a> {
 /// [`FLAG_X86_64`] so variable-length instruction offsets are accepted for loops, polls, unwind
 /// rows, and traps; ARM64 records keep strict 4-byte alignment verification.
 pub fn seal<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
-    let has_x64_reloc = e.relocs.iter().any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32));
-    seal_with_flags(e, if has_x64_reloc { FLAG_X86_64 } else { 0 })
+    let is_x64 = e.is_x86_64 || e.relocs.iter().any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32));
+    seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 })
 }
 
 /// Like [`seal`], explicitly marking a record as variable-length x86-64 ([`FLAG_X86_64`]) even
@@ -1299,10 +1293,16 @@ impl<'b> RecordView<'b> {
         slot_of_bytes(self.row_of(SLOTS, i))
     }
 
+    /// Zero-copy [`Unwind`] view over this record's unwind frame and rows (AArch64 or x86-64).
+    pub fn unwind(&self) -> Result<Unwind<'b>, UnwindError> {
+        from_raw_rows(self.unwind_frame, self.parts[ROWS], self.parts[CODE].len() as u32, self.is_x86_64())
+    }
+
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
     /// these bytes.
     pub fn to_emitted<'a>(&self, alloc: Alloc<'a>) -> Emitted<'a> {
         let mut e = Emitted::new_in(alloc);
+        e.is_x86_64 = self.is_x86_64();
         e.code.extend_from_slice(self.code());
         e.relro.extend_from_slice(self.relro());
         e.frame = self.frame;
@@ -1891,11 +1891,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
             n => Err(FormError::Unwind(UnwindError::PadsWithoutFrame { pads: n as u32 })),
         };
     };
-    let prologue = if is_x64 {
-        4 + u32::from(frame.x_pairs & 1) + 2 * (frame.x_pairs >> 1).count_ones()
-    } else {
-        frame.prologue()
-    };
+    let prologue = if is_x64 { frame.x64_prologue() } else { frame.prologue() };
     let mut end = 0u64;
     for i in 0..rows {
         let row = r.unwind_row(i);

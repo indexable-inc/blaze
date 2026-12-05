@@ -2,13 +2,14 @@
 //! records what a reader of the slot word would see after every step, and two threads firing
 //! one stub. Each test prints the line its doc comment names.
 
-use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol, Target};
+use blaze_code::record::{OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::unwind::Frame;
 use blaze_launch::wire::run::{Declared, Down, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Thread, Tier};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::{Nanos, SlotId};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 
 use super::{Act, Event, Memory, Outside, Placing, Plant, RecordSource, RunMode, RunModeError, ThreadKey};
 use crate::code_unwind::Step;
@@ -29,16 +30,18 @@ const G: Symbol = Symbol([2; 32]);
 
 /// `f`: `call g; ret`, with a standard frame, so it has an unwind entry to register.
 fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let g = r.target(Target { space: Space::Func, symbol: G });
-    r.sites.push(Site { at: 0, kind: SiteKind::Call, target: g, addend: 0 });
-    r.frame = Frame::PLAIN.word().expect("the plain frame has a word");
-    let sealed = r.seal().expect("the record seals");
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: g, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: g, addend: 0 });
+    r.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut r, &BasicDeclares).expect("the record declares");
+    let sealed = seal(r).expect("the record seals");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 
@@ -266,4 +269,145 @@ fn one_need_one_placement_and_the_order_holds() {
     let planted = scenario(Plant::StoreBeforeRegister);
     assert_eq!(planted.unwalkable, 1, "the plant is caught");
     println!("run_mode: one need, one placement; plant StoreBeforeRegister caught");
+}
+
+/// End-to-end `RunMode` placement of a `bzcode10` x86-64 record exercising every JIT relocation
+/// kind (`GotPc32` call `FF 15`, `GotPc32` load `48 8B 05`, `Pc32` RIP-relative `OWN_RELRO` `lea`,
+/// `Abs64` relro pointer, and System V AMD64 `eh_frame` entry generation) plus loud `OutOfReach`
+/// refusal when the code area exceeds ±2 GiB from the slot word table.
+#[test]
+fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_overflow() {
+    use blaze_code::image::ImageError;
+    use blaze_code::place::PlaceError;
+
+    #[derive(Debug)]
+    struct CaptureMem {
+        next: u64,
+        code: std::vec::Vec<u8>,
+        code_at: u64,
+        relro: std::vec::Vec<u8>,
+        relro_at: u64,
+        eh: std::vec::Vec<u8>,
+    }
+
+    impl CaptureMem {
+        fn new(base: u64) -> Self {
+            Self { next: base, code: std::vec::Vec::new(), code_at: 0, relro: std::vec::Vec::new(), relro_at: 0, eh: std::vec::Vec::new() }
+        }
+    }
+
+    impl Memory for CaptureMem {
+        fn stub(&mut self, _: SlotId) -> Result<(), RunModeError> { Ok(()) }
+        fn word(&self, slot: SlotId) -> u64 { WORDS + u64::from(slot.0) * 8 }
+        fn address_word(&self, slot: SlotId) -> u64 { ADDRESS_WORDS + u64::from(slot.0) * 8 }
+        fn thunk(&self, slot: SlotId) -> u64 { THUNKS + u64::from(slot.0) * 16 }
+        fn outside(&mut self, _: RecordId, _: Symbol, _: &str, _: bool) -> Result<Outside, RunModeError> { unreachable!() }
+        fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
+            let at = self.next.next_multiple_of(align as u64);
+            self.next = at + len as u64;
+            Ok(at)
+        }
+        fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> { self.reserve(len, align) }
+        fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
+            if step == Step::Copy {
+                self.code = placing.code.to_vec();
+                self.code_at = placing.code_at;
+                self.relro = placing.relro.to_vec();
+                self.relro_at = placing.relro_at;
+                if let Some((_, bytes, _)) = placing.entry {
+                    self.eh = bytes.to_vec();
+                }
+            }
+            Ok(())
+        }
+        fn reserve_data(&mut self, _: usize, _: usize) -> Result<u64, RunModeError> { unreachable!() }
+        fn static_word(&self, _: u32) -> u64 { unreachable!() }
+        fn publish_static(&mut self, _: u32, _: u64, _: &[u8], _: super::Room) -> Result<(), RunModeError> { unreachable!() }
+        fn thread_key(&mut self, _: u64) -> Result<ThreadKey, RunModeError> { unreachable!() }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RunModeError> { unreachable!() }
+    }
+
+    let alloc = Alloc::global();
+    // x86-64 function body:
+    //   0: 55                      push rbp
+    //   1: 48 89 E5                mov rbp, rsp
+    //   4: FF 15 00 00 00 00       call [rip + G_slot_word]     (GotPc32 @ 6, addend -4)
+    //  10: 48 8B 05 00 00 00 00    mov rax, [rip + G_addr_word] (GotPc32 @ 13, addend -4)
+    //  17: 48 8D 0D 00 00 00 00    lea rcx, [rip + OWN_RELRO]   (Pc32 @ 20, addend -4)
+    //  24: 5D                      pop rbp
+    //  25: C3                      ret
+    // relro (8 bytes): Abs64 pointing to G's entry thunk.
+    let mut e = Emitted::new_in(alloc);
+    e.is_x86_64 = true;
+    e.code.extend_from_slice(&[
+        0x55, 0x48, 0x89, 0xE5,
+        0xFF, 0x15, 0, 0, 0, 0,
+        0x48, 0x8B, 0x05, 0, 0, 0, 0,
+        0x48, 0x8D, 0x0D, 0, 0, 0, 0,
+        0x5D, 0xC3,
+    ]);
+    e.relro.resize(8, 0);
+    let g = e.target(Target { space: Space::Func, symbol: G });
+    e.relocs.push(Reloc { at: 6, in_relro: false, kind: RelocKind::GotPc32, target: g, addend: -4 });
+    e.relocs.push(Reloc { at: 13, in_relro: false, kind: RelocKind::GotPc32, target: g, addend: -4 });
+    e.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: -4 });
+    e.words.push(Word { at: 0, target: g, addend: 0 });
+    e.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut e, &BasicDeclares).expect("declare x86_64 record");
+    let mut bytes = Vec::new_in(alloc);
+    encode(&seal(e).expect("seal x86_64 record"), &mut bytes);
+    let id = RecordId(blaze_blake3::hash(&bytes));
+    let source = One { id, bytes };
+
+    let place_at = |base: u64| -> Result<CaptureMem, RunModeError> {
+        let mut mode = RunMode::new(alloc);
+        let mut acts = Vec::new_in(alloc);
+        let mut mem = CaptureMem::new(base);
+        let entry = mode.start(F, &mut acts)?;
+        for &act in &acts[..] {
+            if let Act::Stub { slot } = act { mem.stub(slot)?; }
+        }
+        acts.clear();
+        mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts)?;
+        acts.clear();
+        let mut down = std::vec::Vec::new();
+        let pairs = [Declared { symbol: WireSymbol(F.0), slot: Slot(7) }];
+        Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare");
+        Down::Publish { slot: Slot(7), tier: Tier::Zero, record: id }.encode(2, &mut down).expect("Publish");
+        mode.on(Event::Frame(&down), &mut acts)?;
+        let mut next = 0;
+        while next < acts.len() {
+            let act = acts[next];
+            next += 1;
+            if let Act::Place { slot, record } = act {
+                mode.place(slot, record, &source, &mut mem, Plant::None, &mut acts)?;
+            }
+        }
+        Ok(mem)
+    };
+
+    // 1. In-range placement (AREA = WORDS + 1 GiB): every relocation patches exact target.
+    let mem = place_at(AREA).expect("in-range x86-64 placement succeeds");
+    let g_slot = SlotId(1);
+    let disp_at = |off: usize| i32::from_le_bytes(mem.code[off..off + 4].try_into().unwrap());
+    let call_target = (mem.code_at + 10).wrapping_add_signed(i64::from(disp_at(6)));
+    let load_target = (mem.code_at + 17).wrapping_add_signed(i64::from(disp_at(13)));
+    let relro_target = (mem.code_at + 24).wrapping_add_signed(i64::from(disp_at(20)));
+    assert_eq!(call_target, mem.word(g_slot), "GotPc32 FF 15 call must target G's slot word");
+    assert_eq!(load_target, mem.address_word(g_slot), "GotPc32 48 8B 05 load must target G's address word");
+    assert_eq!(relro_target, mem.relro_at, "Pc32 OWN_RELRO lea must target relro base");
+    let relro_word = u64::from_le_bytes(mem.relro[0..8].try_into().unwrap());
+    assert_eq!(relro_word, mem.thunk(g_slot), "relro word must hold G's entry thunk");
+    assert!(!mem.eh.is_empty(), "System V AMD64 eh_frame entry must be emitted");
+    // CIE layout: 0..4 id (0), 4 version (1), 5..8 "zR\0", 8 code_align (1), 9 data_align (-8), 10 ret_reg (RIP=16).
+    let cie_len = u32::from_le_bytes(mem.eh[0..4].try_into().unwrap()) as usize;
+    let cie = &mem.eh[4..4 + cie_len];
+    assert_eq!(cie[10], 16, "x86-64 CIE return-address register must be DWARF RIP (16)");
+
+    // 2. Out-of-range placement (code > 2 GiB past WORDS): refused loudly with OutOfReach!
+    let far = place_at(WORDS + 0x1_0000_0000);
+    assert!(
+        matches!(far, Err(RunModeError::Place { why: PlaceError::Site(ImageError::OutOfReach { .. }), .. })),
+        "x86-64 displacement > 2 GiB must be refused loudly with OutOfReach, got {far:?}"
+    );
 }

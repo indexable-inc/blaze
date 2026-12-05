@@ -16411,7 +16411,7 @@ fn build_emitted<'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_code::record::{OWN_RELRO, SiteKind, Symbol};
+    use blaze_code::record::{OWN_RELRO, Symbol};
     use blaze_lir::{
         Flags, FloatCond, IntCond, Op, Ordering, Ty,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -17257,13 +17257,12 @@ mod tests {
             let verified = verify(func.view()).expect("sret caller LIR verifies");
             let mut opts = default_opts();
             opts.call_mode = CallMode::GotSlot;
-            let (emitted, _clobbers, _stats) =
+            let (mut emitted, _clobbers, _stats) =
                 emit_mfunc_ssa_a64(verified, &OneFuncNames, opts, alloc)
                     .expect("misel must emit outgoing sret call cleanly");
             assert!(!emitted.code.is_empty());
-            let (rec, _) = super::super::emitted_to_code_record(emitted, &[], alloc)
-                .expect("sret caller must convert cleanly to CodeRecord");
-            rec.seal().expect("sret caller CodeRecord must seal");
+            blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares).expect("declare");
+            blaze_tier::record::seal(emitted).expect("sret caller bzcode10 must seal");
         }
     }
 
@@ -17616,13 +17615,9 @@ mod tests {
         assert_eq!(emitted.relocs[5].kind, RelocKind::GotPageOff12);
         assert_eq!(emitted.relocs[5].at, emitted.relocs[4].at + 4);
 
-        let (rec, _) = super::super::emitted_to_code_record(emitted, &[], alloc)
-            .expect("data_addr/func_addr Emitted must convert to CodeRecord");
-        assert_eq!(rec.sites.len(), 3);
-        assert_eq!(rec.sites[0].kind, SiteKind::Relro);
-        assert_eq!(rec.sites[1].kind, SiteKind::Load);
-        assert_eq!(rec.sites[2].kind, SiteKind::Load);
-        assert!(rec.seal().is_ok(), "CodeRecord with Relro + Load sites must seal");
+        let mut emitted = emitted;
+        blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares).expect("declare");
+        assert!(blaze_tier::record::seal(emitted).is_ok(), "bzcode10 with Relro + GotPage relocs must seal");
     }
 
     #[test]
@@ -19577,10 +19572,10 @@ mod tests {
         blaze_code::unwind::of_rows(emitted.unwind_frame, &emitted.unwind, code_len_u32)
             .expect("blaze_code::unwind::of_rows must validate emitted unwind table");
 
-        let (rec, _) = super::super::emitted_to_code_record(emitted, &[], alloc)
-            .expect("unwind Emitted must convert cleanly to CodeRecord");
-        let sealed = rec.seal().expect("CodeRecord with unwind pads must seal cleanly");
-        assert_eq!(sealed.record().pads.len(), 3, "sealed CodeRecord must preserve all 3 unwind pads");
+        let mut emitted = emitted;
+        blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares).expect("declare");
+        let sealed = blaze_tier::record::seal(emitted).expect("bzcode10 with unwind rows must seal cleanly");
+        assert_eq!(sealed.record().unwind.len(), 3, "sealed bzcode10 must preserve all 3 unwind rows");
     }
 
     #[test]

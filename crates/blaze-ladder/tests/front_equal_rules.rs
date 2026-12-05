@@ -1784,7 +1784,7 @@ pub extern "C" fn __rust_enable_lse() {}
 
         let main_sym = walk.symbol(main_row);
         let init_sym = walk.symbol(init_row);
-        let mut exported_fns: blaze_own::AVec<'_, blaze_export::Function<'_>> = blaze_own::Vec::new_in(a);
+        let mut exported_fns: blaze_own::AVec<'_, blaze_export::RecordFunction<'_>> = blaze_own::Vec::new_in(a);
         let mut exported_data: blaze_own::AVec<'_, blaze_export::Data<'_>> = blaze_own::Vec::new_in(a);
         for r in 0..walk.len() {
             let key = walk.key(r).unwrap_or_else(|| panic!("row {r} missing code key"));
@@ -1793,7 +1793,7 @@ pub extern "C" fn __rust_enable_lse() {}
             match walk.kind(r) {
                 blaze_ladder::body_ids::RowKind::Instance => {
                     let view = blaze_ladder::code_records::EntryView::read(entry_bytes).expect("entry view");
-                    exported_fns.push(blaze_export::Function { symbol: sym, record: view.record.as_code_view().expect("v1 code record"), tier: blaze_export::Tier::Fast });
+                    exported_fns.push(blaze_export::RecordFunction { symbol: sym, record: view.record, tier: blaze_export::Tier::Fast });
                 }
                 blaze_ladder::body_ids::RowKind::Static => {
                     let se = blaze_ladder::code_records::statics::StaticEntryView::read(entry_bytes).expect("static entry");
@@ -1829,7 +1829,7 @@ pub extern "C" fn __rust_enable_lse() {}
             }
         }
         let inits = [blaze_export::InitStatic { symbol: init_sym, priority: Some(90) }];
-        let program_in = blaze_export::ProgramIn {
+        let program_in = blaze_export::RecordsProgramIn {
             name: "linux-lse-test",
             functions: exported_fns.as_slice(),
             data: exported_data.as_slice(),
@@ -1846,7 +1846,7 @@ pub extern "C" fn __rust_enable_lse() {}
             producer: None,
         };
         let mut elf_bytes = blaze_own::Vec::new_in(a);
-        blaze_export::export(&program_in, blaze_export::Platform::LinuxArm64, &mut elf_bytes, a).expect("Linux AArch64 ELF export");
+        blaze_export::export_records(&program_in, blaze_export::Platform::LinuxArm64, &mut elf_bytes, a).expect("Linux AArch64 ELF export");
         let elf_facts = blaze_export::check::elf(&elf_bytes).expect("exported Linux AArch64 ELF must validate");
         assert!(elf_facts.init_array.is_some_and(|(_, sz)| sz == 8), "DT_INIT_ARRAY must contain RUST_LSE_INIT (8 bytes): {:?}", elf_facts.init_array);
 

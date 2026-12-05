@@ -2,7 +2,8 @@
 //! (`blaze build --aot-experimental`), including parallel LTO work-stealing runner, live progress
 //! reporting, local content-addressed LTO cache, and post-LTO extra walk.
 
-use blaze_code::record::{CodeView, Symbol as CodeSymbol};
+use blaze_code::record::Symbol as CodeSymbol;
+use blaze_tier::record::read as read_record;
 use blaze_ladder::body_ids::{BodyIds as _, LIR_STUB_MAGIC, LirStubView, RowKind, Scratch, Walk};
 use blaze_ladder::code_records::{entry_of, statics};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
@@ -1373,7 +1374,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     })?;
                     if let Some(held) = held
                         && let Some(hdr) = decode_lto_scc_header(held.bytes)
-                        && CodeView::read(hdr.record).is_ok_and(|v| v.positions() == 0)
+                        && read_record(hdr.record).is_ok_and(|v| v.position_slots() == 0)
                     {
                         let opt_key = crate::own_process::opt_ptr_key(
                             walk.symbol(row).0,
@@ -1400,7 +1401,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                 if crate::store::TRUSTED_BUILDER
                     && ids.grain(walk.tabled(body.row)) == Some(crate::run_ids::Grain::Toolchain)
                     && let Some(base_key) = walk.key(body.row)
-                    && CodeView::read(body.record.as_slice()).is_ok_and(|v| v.positions() == 0)
+                    && read_record(body.record.as_slice()).is_ok_and(|v| v.position_slots() == 0)
                 {
                     let opt_key = crate::own_process::opt_ptr_key(
                         walk.symbol(body.row).0,

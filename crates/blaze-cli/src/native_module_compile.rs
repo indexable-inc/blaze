@@ -24,10 +24,11 @@ use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_core::lock::Lock as BlazeLock;
 use blaze_emit::{Isa, Os};
 use blaze_export::{
-    Data, DataPlace, DataWord, Entry, ExportRunner, MaterializedRecord, Panic as ExportPanic,
-    Platform, RecordFunction, RecordView, RecordsProgramIn, SequentialExportRunner, Tier,
-    TlsRuntime, materialize_record_bytes, read_record,
+    Data, DataPlace, DataWord, Entry, ExportRunner, MaterializeRecordError, MaterializedRecord,
+    Panic as ExportPanic, Platform, RecordFunction, RecordsProgramIn, SequentialExportRunner, Tier,
+    TlsRuntime, materialize_record_bytes,
 };
+use blaze_tier::record::{RecordView, read as read_record};
 use blaze_fetch::{FileBytes, PackView};
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
@@ -4964,24 +4965,30 @@ fn datum_to_export<'a>(
 }
 
 fn materialize_positionless<'a>(
-    raw_bytes: &'a [u8],
+    bytes: &'a [u8],
     mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
     bump: Bump<'a>,
 ) -> Result<RecordView<'a>, SelfCompileError> {
     let alloc = bump.alloc();
     let mut encoded: AVec<'a, u8> = OwnVec::new_in(alloc);
     let out = materialize_record_bytes(
-        raw_bytes,
+        bytes,
         |item, site| source(ItemKey(item), site),
         &mut encoded,
         alloc,
     )
-    .map_err(|why| SelfCompileError::Failed(std::format!("materialize code record: {why:?}")))?;
+    .map_err(|err| match err {
+        MaterializeRecordError::Decode(why) => SelfCompileError::Failed(std::format!("decode code record: {why}")),
+        MaterializeRecordError::Source { row, error } => SelfCompileError::Failed(std::format!("position {row:?}: {error}")),
+        MaterializeRecordError::ZeroPosition { row } => SelfCompileError::Failed(std::format!("position {row:?} resolved to 0")),
+        MaterializeRecordError::PositionOutOfBounds { at } => SelfCompileError::Failed(std::format!("position offset {at} out of bounds")),
+        MaterializeRecordError::Seal(why) => SelfCompileError::Failed(std::format!("materialize code record seal: {why}")),
+    })?;
     match out {
         MaterializedRecord::Borrowed(view) => Ok(view),
         MaterializedRecord::Encoded => {
-            let bytes: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
-            read_record(bytes)
+            let copied: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
+            read_record(copied)
                 .map_err(|why| SelfCompileError::Failed(std::format!("materialize code record read back: {why}")))
         }
     }
@@ -5642,11 +5649,8 @@ fn emit_native_from_records<'a, 'p>(
         let copied_entry: &'a [u8] = match res {
             WalkRowResult::Stub(stub_bytes) => {
                 let copied: &'a [u8] = bump.alloc_slice_copy(stub_bytes.as_slice());
-                let view = materialize_positionless(
-                    copied,
-                    |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered),
-                    bump,
-                )?;
+                let view = read_record(copied)
+                    .map_err(|why| SelfCompileError::Failed(std::format!("decode stub code record: {why}")))?;
                 functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
                 continue;
             }
@@ -5747,11 +5751,8 @@ fn emit_native_from_records<'a, 'p>(
         let getter_copied: &'a [u8] = bump.alloc_slice_copy(getter_entry.as_slice());
         let getter_rec = statics::entry_record(getter_copied)
             .map_err(|why| SelfCompileError::Failed(std::format!("decode TLS getter entry: {why}")))?;
-        let getter_view = materialize_positionless(
-            getter_rec,
-            |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered),
-            bump,
-        )?;
+        let getter_view = read_record(getter_rec)
+            .map_err(|why| SelfCompileError::Failed(std::format!("decode TLS getter record: {why}")))?;
         functions.push(RecordFunction { symbol: tls_getter_sym, record: getter_view, tier: Tier::Fast });
 
         let ender_entry = make_ender_entry(builder.isa, alloc)
@@ -5759,11 +5760,8 @@ fn emit_native_from_records<'a, 'p>(
         let ender_copied: &'a [u8] = bump.alloc_slice_copy(ender_entry.as_slice());
         let ender_rec = statics::entry_record(ender_copied)
             .map_err(|why| SelfCompileError::Failed(std::format!("decode TLS ender entry: {why}")))?;
-        let ender_view = materialize_positionless(
-            ender_rec,
-            |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered),
-            bump,
-        )?;
+        let ender_view = read_record(ender_rec)
+            .map_err(|why| SelfCompileError::Failed(std::format!("decode TLS ender record: {why}")))?;
         functions.push(RecordFunction { symbol: tls_ender_sym, record: ender_view, tier: Tier::Fast });
 
         Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
@@ -5997,7 +5995,7 @@ mod tests {
         is_overridable_outside_symbol, is_pure_wave_toolchain_entry,
         verify_untrusted_code_no_outside,
     };
-    use blaze_code::record::{CodeRecord, Site, SiteKind};
+    use blaze_tier::record::{Emitted, Reloc, RelocKind, encode as encode_record, read as read_record, seal};
     use blaze_emit::{Isa, Os};
     use blaze_id::{ContentId, CrateItemKey};
     use blaze_ladder::body_ids::BodyIds;
@@ -6011,7 +6009,7 @@ mod tests {
     use blaze_typeck::ItemKey;
 
     fn make_outside_code_record<'a>(sym: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = Emitted::new_in(alloc);
         let insts: [u32; 4] = [
             0x9000_0010, // adrp x16, sym
             0xF940_0210, // ldr x16, [x16, #0]
@@ -6022,10 +6020,11 @@ mod tests {
             rec.code.extend_from_slice(&inst.to_le_bytes());
         }
         let target = rec.outside(sym);
-        rec.sites.push(Site { at: 0, kind: SiteKind::Call, target, addend: 0 });
-        let sealed = rec.seal().expect("valid outside call record");
+        rec.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        rec.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        let sealed = seal(rec).expect("valid outside call record");
         let mut out = OwnVec::new_in(alloc);
-        sealed.encode(&mut out);
+        encode_record(&sealed, &mut out);
         out
     }
 
@@ -6358,9 +6357,7 @@ mod tests {
 
         for forbidden in ["open", "stat", "getenv", "custom_c_ffi"] {
             let rec = make_outside_code_record(forbidden, alloc);
-            let rec_copy = bump.alloc_slice_copy(rec.as_slice());
-            let view = super::materialize_positionless(rec_copy, |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered), bump)
-                .expect("materialize");
+            let view = read_record(rec.as_slice()).expect("decode");
             let err = verify_untrusted_code_no_outside("evil_dep", "my_build", &view)
                 .expect_err("Layer-3 check must refuse direct outside C symbol in untrusted crate");
             let msg = std::format!("{err}");
@@ -6370,9 +6367,7 @@ mod tests {
         for allowed in ["blaze_poll_page", "memcpy", "memmove", "memset", "_Unwind_Resume", "__udivti3"] {
             assert!(is_compiler_emitted_outside_symbol(allowed));
             let rec = make_outside_code_record(allowed, alloc);
-            let rec_copy = bump.alloc_slice_copy(rec.as_slice());
-            let view = super::materialize_positionless(rec_copy, |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered), bump)
-                .expect("materialize");
+            let view = read_record(rec.as_slice()).expect("decode");
             verify_untrusted_code_no_outside("safe_dep", "my_build", &view)
                 .expect("compiler-emitted routine must pass Layer-3 check");
         }

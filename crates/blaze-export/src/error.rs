@@ -6,7 +6,7 @@ use core::fmt;
 use blaze_code::eh::EhError;
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
-use blaze_code::record::{DecodeError, RecordError, Symbol, Target};
+use blaze_code::record::{Symbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
 use blaze_native::unwind::UnwindInfoError;
@@ -90,12 +90,7 @@ pub enum ExportError {
     /// `what`'s header and load commands need `need` bytes and the layout kept `room` before the
     /// code (macho.rs `command_room`, computed from the same commands): refused in every build.
     HeaderRoom { what: &'static str, need: u64, room: u64 },
-    /// A start record this crate makes broke the record's form: a bug here, named.
-    StartRecord(RecordError),
-    /// A synthesized start record could not be decoded back into a [`blaze_code::record::CodeView`].
-    StartRecordDecode(DecodeError),
-    /// A `bzcode02` record of `symbol` (a start record brought into the form by
-    /// `export::v1_to_v2`) broke the form's rules (blaze-tier record/form.rs).
+    /// A `bzcode10` record of `symbol` broke the form's rules (blaze-tier record/form.rs).
     Record { symbol: Symbol, error: FormError },
     /// A relocation of a `bzcode02` record could not be completed by blaze-tier's placer rules
     /// (a page offset's instruction or alignment, an x86-64 kind): its error, naming the
@@ -232,10 +227,8 @@ impl fmt::Display for ExportError {
                 f,
                 "export: {what}'s header and load commands need {need} bytes and the layout kept {room} before the code (blaze-export macho.rs `command_room`)"
             ),
-            ExportError::StartRecord(error) => write!(f, "export: the start record blaze-export made is not a record: {error}"),
-            ExportError::StartRecordDecode(error) => write!(f, "export: the start record blaze-export made could not be decoded: {error}"),
             ExportError::Record { symbol, error } => {
-                write!(f, "export: function {symbol}: its bzcode02 record breaks the form (blaze-tier record/form.rs): {error}")
+                write!(f, "export: function {symbol}: its bzcode10 record breaks the form (blaze-tier record/form.rs): {error}")
             }
             ExportError::Place(error) => write!(f, "export: {error}"),
             ExportError::AddressOfOutside { from, target, at } => write!(

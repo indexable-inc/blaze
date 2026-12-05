@@ -906,22 +906,24 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let v = verify(func.view()).unwrap();
     let emitted = Optimizer::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
 
-    // 1. Verify `emitted_to_code_record` converts Load (Static + FuncAddr), Relro, and Call sites and seals cleanly!
-    let emitted_copy = Optimizer::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
-    let (code_rec, _insts) = super::emitted_to_code_record(emitted_copy, &[], Alloc::global())
-        .expect("DataAddr (Static + Relro), FuncAddr, and Call must convert to CodeRecord cleanly");
-    assert_eq!(code_rec.sites.len(), 4, "expected 2 Load sites + 1 Relro site + 1 Call site");
-    let has_load = code_rec.sites.iter().any(|s| s.kind == blaze_code::record::SiteKind::Load);
-    let has_relro = code_rec.sites.iter().any(|s| s.kind == blaze_code::record::SiteKind::Relro);
-    let has_call = code_rec.sites.iter().any(|s| s.kind == blaze_code::record::SiteKind::Call);
-    assert!(has_load && has_relro && has_call, "expected Load, Relro, and Call sites in CodeRecord");
-    let sealed_rec = code_rec.seal().expect("Optimizer CodeRecord must seal without error");
+    // 1. Verify `Emitted` (`bzcode10`) has GotPage21/GotPageOff12 (Static + FuncAddr + Call) and Page21/PageOff12 (Relro) and seals cleanly!
+    let mut emitted_copy = Optimizer::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
+    assert_eq!(emitted_copy.relocs.len(), 8, "expected 4 reloc pairs (2 Load + 1 Relro + 1 Call)");
+    let has_got = emitted_copy.relocs.iter().any(|r| r.kind == blaze_tier::RelocKind::GotPage21);
+    let has_relro = emitted_copy.relocs.iter().any(|r| r.kind == blaze_tier::RelocKind::Page21);
+    let has_call = emitted_copy
+        .relocs
+        .iter()
+        .any(|r| r.kind == blaze_tier::RelocKind::GotPageOff12 && blaze_tier::record::calls(&emitted_copy.code, r.at));
+    assert!(has_got && has_relro && has_call, "expected GOT, Relro, and Call relocs in Emitted");
+    blaze_tier::record::declare(&mut emitted_copy, &blaze_tier::record::BasicDeclares).unwrap();
+    let sealed_rec = blaze_tier::record::seal(emitted_copy).expect("Optimizer bzcode10 must seal without error");
     let mut rec_bytes: AVec<'static, u8> = AVec::new_in(test_alloc());
-    sealed_rec.encode(&mut rec_bytes);
-    let rec_view = blaze_code::record::CodeView::read(&rec_bytes).expect("encoded CodeRecord must read back");
-    blaze_code::unwind::read(rec_view).expect("Optimizer CodeRecord unwind info must validate cleanly");
+    blaze_tier::record::encode(&sealed_rec, &mut rec_bytes);
+    let rec_view = blaze_tier::record::read(&rec_bytes).expect("encoded bzcode10 must read back");
+    rec_view.unwind().expect("Optimizer bzcode10 unwind info must validate cleanly");
 
-    // 2. Place and execute the sealed `CodeRecord` on live Apple Silicon hardware!
+    // 2. Place and execute the sealed `bzcode10` record on live Apple Silicon hardware!
     let code_bytes = rec_view.code().len();
     let relro_len = rec_view.relro().len();
     let align = (1usize << rec_view.relro_align()).max(8);
@@ -941,7 +943,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
             relro: u64::try_from(relro.as_ptr().addr()).unwrap_or(0),
         };
         let mut words = ExtWords { static_got, func_got };
-        done = blaze_code::place::place(&rec_view, sym, at, &mut words, code, relro);
+        done = blaze_tier::record::place(&rec_view, sym, at, &mut words, code, relro);
     })
     .expect("W^X exec mapping must succeed");
     done.expect("place must succeed");
@@ -1023,8 +1025,9 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod std_readiness_tests {
     use super::*;
-    use blaze_code::record::{CodeView, PositionField, PositionPart};
-    use blaze_code::unwind::{self, Action};
+    use blaze_code::record::{PositionField, PositionPart};
+    use blaze_code::unwind::Action;
+    use blaze_tier::record::{BasicDeclares, declare, encode, read, seal};
     use blaze_lir::builder::{DataPosition, DataReloc, Facts};
     use blaze_lir::func::ParamKind;
 
@@ -1411,7 +1414,7 @@ mod std_readiness_tests {
         };
 
         let isa = crate::Isa { arch: crate::Arch::Arm64, os: crate::Os::MacOs, lse: true };
-        let (rec, _insts, _called) = crate::emit_opt_record_measured(
+        let (mut rec, _insts, _called) = crate::emit_opt_record_measured(
             verify(func.view()).unwrap(),
             &TlsStaticNames,
             &RoutinePlaces::NONE,
@@ -1422,16 +1425,17 @@ mod std_readiness_tests {
         .expect("Optimizer must emit DataAddr relocs + PositionRow + TlsAddr cleanly");
         assert_eq!(rec.words.len(), 1, "expected 1 relro Word relocation");
         assert_eq!(rec.words[0].addend, 8);
-        assert_eq!(rec.positions.len(), 1, "expected 1 PositionRow slot");
-        assert_eq!(rec.positions[0].part, PositionPart::Relro);
-        assert_eq!(rec.positions[0].field, PositionField::Line);
-        assert_eq!(rec.positions[0].site, 42);
-        let sealed = rec.seal().expect("Optimizer CodeRecord with words+positions+TLS must seal cleanly");
+        assert_eq!(rec.position_slots.len(), 1, "expected 1 PositionRow slot");
+        assert_eq!(rec.position_slots[0].part, PositionPart::Relro);
+        assert_eq!(rec.position_slots[0].field, PositionField::Line);
+        assert_eq!(rec.position_slots[0].site, 42);
+        declare(&mut rec, &BasicDeclares).expect("declare");
+        let sealed = seal(rec).expect("Optimizer bzcode10 with words+positions+TLS must seal cleanly");
         let mut enc_bytes: AVec<'static, u8> = AVec::new_in(alloc);
-        sealed.encode(&mut enc_bytes);
-        let view = CodeView::read(&enc_bytes).expect("encoded CodeRecord must read back");
+        encode(&sealed, &mut enc_bytes);
+        let view = read(&enc_bytes).expect("encoded bzcode10 must read back");
         assert_eq!(view.words(), 1);
-        assert_eq!(view.positions(), 1);
+        assert_eq!(view.position_slots(), 1);
     }
 
     #[test]
@@ -1477,7 +1481,7 @@ mod std_readiness_tests {
         };
 
         let isa = crate::Isa { arch: crate::Arch::Arm64, os: crate::Os::MacOs, lse: true };
-        let (rec, _insts, _called) = crate::emit_opt_record_measured(
+        let (mut rec, _insts, _called) = crate::emit_opt_record_measured(
             verify(func.view()).unwrap(),
             &UnwNames,
             &RoutinePlaces::NONE,
@@ -1486,12 +1490,13 @@ mod std_readiness_tests {
             alloc,
         )
         .expect("Optimizer must emit Invoke/Resume/Cleanup cleanly");
-        let sealed = rec.seal().expect("Optimizer unwind CodeRecord must seal cleanly");
+        declare(&mut rec, &BasicDeclares).expect("declare");
+        let sealed = seal(rec).expect("Optimizer unwind bzcode10 must seal cleanly");
         let mut bytes: AVec<'static, u8> = AVec::new_in(alloc);
-        sealed.encode(&mut bytes);
-        let view = CodeView::read(&bytes).expect("read back");
+        encode(&sealed, &mut bytes);
+        let view = read(&bytes).expect("read back");
         assert_eq!(view.name(Symbol::of_name("_Unwind_Resume")), Some("_Unwind_Resume"));
-        let rows = unwind::read(view).expect("Optimizer unwind rows must be well formed");
+        let rows = view.unwind().expect("Optimizer unwind rows must be well formed");
         assert_eq!(rows.rows(), 3, "plain(Continue), may_panic(Cleanup), _Unwind_Resume(Continue); dropper inside cleanup has NONE!");
         assert_eq!(rows.row(0).action, Action::Continue);
         assert_eq!(rows.row(0).landing, 0);
@@ -1499,6 +1504,89 @@ mod std_readiness_tests {
         assert!(rows.row(1).landing > 0 && rows.row(1).landing < view.code().len() as u32);
         assert_eq!(rows.row(2).action, Action::Continue);
         assert_eq!(rows.row(2).landing, 0);
+    }
+
+    /// End-to-end `Arch::X86_64` `emit_opt_record_routed` -> `declare` -> `seal` -> `encode` ->
+    /// `read` -> `place_resolved` proving x86-64 emits valid `bzcode10` with `FLAG_X86_64`,
+    /// `GotPc32`/`Pc32` relocations, unwind rows, and JIT placement with zero errors.
+    #[test]
+    fn x86_64_emit_opt_record_seals_reads_and_relocates() {
+        let alloc = test_alloc();
+        struct X64Names;
+        impl Names for X64Names {
+            fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
+                match of {
+                    Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("x64_callee"))),
+                    Outside::Static(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("x64_static"))),
+                    _ => None,
+                }
+            }
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
+        }
+        let func = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let callee_ref = b.reference(RefKind::Func, 0);
+            let static_ref = b.reference(RefKind::Static, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let s_ptr = b.data_addr(static_ref);
+            let s_val = b.load(Ty::I64, Flags::NONE, s_ptr, 8, MemAttrs::default());
+            let sum = b.binary(Op::Add, Flags::NONE, x, s_val);
+            let res = b.call(Flags::NONE, callee_ref, callee_sig, &[sum]);
+            b.ret(&[res]);
+            b.finish_checked().unwrap()
+        };
+        let x64_isa = crate::Isa { arch: crate::Arch::X86_64, os: crate::Os::Linux, lse: false };
+        let made = crate::emit_opt_record_measured_routed(
+            verify(func.view()).unwrap(),
+            &X64Names,
+            &RoutinePlaces::NONE,
+            x64_isa,
+            &[],
+            alloc,
+        )
+        .expect("emit_opt_record_measured_routed must succeed on Arch::X86_64");
+        assert!(made.record.is_x86_64, "x86-64 Emitted must set is_x86_64");
+        assert_eq!(made.tier, crate::opt::RecordTier::Opt(crate::opt::SelectorChoice::X64));
+        let mut emitted = made.record;
+        declare(&mut emitted, &BasicDeclares).expect("declare x64");
+        let sealed = seal(emitted).expect("seal x64 bzcode10");
+        assert!(sealed.is_x86_64(), "sealed x64 bzcode10 must set FLAG_X86_64");
+        let mut bytes: AVec<'static, u8> = AVec::new_in(alloc);
+        encode(&sealed, &mut bytes);
+        let view = read(&bytes).expect("read x64 bzcode10");
+        assert!(view.is_x86_64());
+        assert!(view.unwind().is_ok(), "x64 unwind table must validate");
+
+        struct X64Words;
+        impl Words for X64Words {
+            fn word(&mut self, target: Target, call: bool) -> Result<u64, ImageError> {
+                Ok(match (target.space, call) {
+                    (Space::Func, true) => 0x1_0000_0000,
+                    (Space::Func, false) => 0x1_0000_0008,
+                    (Space::Static, false) => 0x1_0000_0010,
+                    _ => return Err(ImageError::Unbound { target }),
+                })
+            }
+            fn value(&mut self, target: Target) -> Result<u64, ImageError> {
+                Ok(match target.space {
+                    Space::Func => 0x1_0001_0000,
+                    Space::Static => 0x1_0002_0000,
+                    _ => return Err(ImageError::Unbound { target }),
+                })
+            }
+        }
+        let mut code = AVec::from_elem_in(0u8, view.code().len(), alloc);
+        let mut relro = AVec::from_elem_in(0u8, view.relro().len(), alloc);
+        let at = At { code: 0x1_0010_0000, relro: 0x1_0020_0000 };
+        blaze_tier::record::place_resolved(&view, Symbol::of_name("x64_fn"), at, &mut X64Words, &mut code, &mut relro, &[])
+            .expect("x86-64 bzcode10 must relocate cleanly via place_resolved");
     }
 
     /// Regression test for the `block_buffer::BlockBuffer::len128_padding_be` SIGSEGV on macOS:
@@ -3052,8 +3140,8 @@ block4 normal:
             alloc,
         )
         .expect("EmitProfile::Opt record emit must succeed");
-        assert!(rec_fast.seal().is_ok());
-        assert!(rec_opt.seal().is_ok());
+        assert!(blaze_tier::record::seal(rec_fast).is_ok());
+        assert!(blaze_tier::record::seal(rec_opt).is_ok());
     }
 
     #[test]
@@ -3102,8 +3190,8 @@ block4 normal:
                     rec_opt.code.len(),
                     rec_fast.code.len(),
                 );
-                assert!(rec_fast.seal().is_ok());
-                assert!(rec_opt.seal().is_ok());
+                assert!(blaze_tier::record::seal(rec_fast).is_ok());
+                assert!(blaze_tier::record::seal(rec_opt).is_ok());
             } else {
                 // Mega-function past `OPT_MIDEND_MAX_INSTS` (65_536) / `OPT_MIDEND_MAX_BLOCKS`
                 // (4_096): both profiles route through fast-tier emit cleanly in linear time.
@@ -3123,7 +3211,7 @@ block4 normal:
                     "[bench:record:{label}] insts={inst_count} blocks={block_count} fast={fast_us}us code_fast={}B",
                     rec_fast.code.len(),
                 );
-                assert!(rec_fast.seal().is_ok());
+                assert!(blaze_tier::record::seal(rec_fast).is_ok());
             }
 
             // Measure backend-only `misel` (full vs fast_mode) AND verify identical native ARM64 execution.
