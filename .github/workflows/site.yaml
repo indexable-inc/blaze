@@ -54,7 +54,7 @@ jobs:
           targets: wasm32-unknown-unknown wasm32-wasip2
       # The renderer builds with cargo, and no cache, until blaze builds the renderer: what ships
       # is its own Rust release's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
-      # still many times rustc's size (docs/platforms.md, "wasm32").
+      # still many times rustc's size.
       # STILL CARGO, a known gap (rule no-rustc): build.py runs `cargo build --manifest-path ../../apps/Cargo.toml --locked --profile wasm -p site-wasm`
       # (and -p site-snapshot) in site/renderer, whose crates are members of Workspace 2 (`apps/Cargo.toml`), so
       # that cargo loads `apps/Cargo.toml` and `apps/Cargo.lock` and takes its `[profile.wasm]`. Unverified.

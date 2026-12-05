@@ -3697,7 +3697,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X13`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
 

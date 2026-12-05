@@ -64,6 +64,7 @@ pub mod arch;
 pub mod code_unwind;
 pub mod control;
 pub mod drive;
+pub mod exec;
 pub mod fault;
 pub mod hot_blob;
 pub(crate) mod libc_interpose;

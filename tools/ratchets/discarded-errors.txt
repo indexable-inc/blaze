@@ -78,7 +78,6 @@ blaze-hash	6
 blaze-html	27
 blaze-http	60
 blaze-ids	1
-blaze-inproc	1
 blaze-int	3
 blaze-item-merkle	5
 blaze-keyed	13
@@ -93,7 +92,6 @@ blaze-lint	24
 blaze-lir	412
 blaze-lower	54
 blaze-machine	8
-blaze-macro-run	17
 blaze-manifest	9
 blaze-mem	82
 blaze-native	20
@@ -116,7 +114,6 @@ blaze-repl	3
 blaze-report	26
 blaze-roots	8
 blaze-run	9
-blaze-rungs	1
 blaze-scope	358
 blaze-screen	76
 blaze-script	31

@@ -39,14 +39,13 @@ pub const RULES: &[Rule] = &[
     Rule {
         id: "llvm:pin",
         title: "blaze links only the LLVM pins/llvm.json pins",
-        text: "blaze links exactly one LLVM: the version and commit pins/llvm.json pins, built \
-               by `.github/scripts/llvm.py build`, which writes `blaze-llvm.json` into the prefix it makes. \
+        text: "blaze links exactly one LLVM: the version and commit pins/llvm.json pins, with \
+               `blaze-llvm.json` written into its prefix. \
                llvm-sys's build script finds it only through LLVM_SYS_231_PREFIX: no other variable, no PATH, \
                no Homebrew. A stock LLVM, or a build at another commit, is refused, since code generated against \
                another LLVM is not the code blaze's tests and caches are of.\n\n\
-               Ways out: unpack the release for your target with `python3 .github/scripts/llvm.py '{\"command\": \"fetch\", \
-               \"target\": \"<triple>\", \"dir\": \"<dir>\"}'` and set LLVM_SYS_231_PREFIX to <dir>; for a target \
-               llvm.json has no release for, build one with the `llvm` workflow (.github/workflows/llvm.yaml).",
+               Ways out: unpack the pinned release for your target and set LLVM_SYS_231_PREFIX to <dir>; \
+               for a target llvm.json has no release for, build one with the `llvm` workflow (.github/workflows/llvm.yaml).",
     },
     Rule {
         id: "sandbox:link-arg",

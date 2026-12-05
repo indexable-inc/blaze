@@ -1,10 +1,10 @@
 //! Hardware execution oracle for the x86-64 optimizing emitter (`opt/x86_64.rs`) on x86-64 Linux.
 //! Compiles LIR functions with `Optimizer::standalone()`, places them into executable memory via
-//! `blaze_inproc::exec::Executable`, executes them on native x86-64 hardware, and compares
+//! `blaze_launch_rt::exec::Executable`, executes them on native x86-64 hardware, and compares
 //! results against `blaze_lir::eval` and architecture models.
 
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::{
     Block, Flags, Op, Ty, Value,
     builder::{Builder, Full, Param, Variadic},
@@ -17,7 +17,7 @@ use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::{Arch, Emitted, Machine, Names, Os, Outside, RelocKind, RoutinePlaces, Tier};
 
 use super::Optimizer;
-use crate::compose::emit::POLL_PAGE;
+use crate::POLL_PAGE;
 use crate::tests::{FUEL, mask};
 
 const LINUX_X64: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };

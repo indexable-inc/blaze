@@ -16,8 +16,8 @@ doctest = false
 [package.metadata.blaze.producer-exclude]
 # `blaze-consteval` and `blaze-ladder`'s front2 body checking only call `blaze-build`'s
 # `layout`, `instance`, `data`, and `FnTrait` modules; they never invoke `blaze-emit`,
-# `blaze-inproc` (testing-only optional deps), `blaze-lir`, or `blaze-code`.
-body-checker = ["blaze-emit", "blaze-inproc", "blaze-lir", "blaze-code", "blaze-state"]
+# `blaze-launch-rt` (testing-only optional deps), `blaze-lir`, or `blaze-code`.
+body-checker = ["blaze-emit", "blaze-launch-rt", "blaze-lir", "blaze-code", "blaze-state"]
 
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
@@ -40,10 +40,10 @@ blaze-code.workspace = true
 # `testing`: `read_back`, a value's record read through emitted code (blaze-consteval's
 # layout-drift test).
 blaze-emit = { workspace = true, optional = true }
-blaze-inproc = { workspace = true, optional = true }
+blaze-launch-rt = { workspace = true, optional = true }
 
 [features]
-testing = ["dep:blaze-emit", "dep:blaze-inproc"]
+testing = ["dep:blaze-emit", "dep:blaze-launch-rt"]
 
 [dev-dependencies]
 # `InferCtx`: the bodies of the tests are checked before they are built. `testing`: the
@@ -55,7 +55,7 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-sim.workspace = true
 # Thread-locals' two-thread test: the getter emitted and run for real.
 blaze-emit.workspace = true
-blaze-inproc.workspace = true
+blaze-launch-rt.workspace = true
 # `Tier`, `Arch`, `Os`, `TierError`: the x86-64 emit test's tier seam (src/tests/become_refusals.rs).
 blaze-tier.workspace = true
 

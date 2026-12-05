@@ -58,7 +58,7 @@ fn relocations_name_the_static_and_the_inner_data() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn a_placed_function_reads_and_writes_a_static_and_follows_data_addresses() {
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
 
     let func = reader();
     let mut code = Code::new_in(Global);

@@ -7,7 +7,7 @@ use std::time::Instant;
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::{
     Flags, FloatCond, IntCond, Op, Ty,
     builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -22,11 +22,8 @@ use blaze_tier::{
 };
 
 use super::Optimizer;
-use crate::compose::emit::POLL_PAGE;
-use crate::table_gen::EncodedTable;
-use crate::{Fast, Reference};
-
-const TABLE: &[u8] = include_bytes!("../../table/arm64.bztab");
+use crate::POLL_PAGE;
+use crate::Reference;
 
 struct NoNames;
 impl Names for NoNames {
@@ -266,32 +263,28 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     let v = verify(func.view()).unwrap();
     let alloc = Alloc::global();
 
-    let table = EncodedTable::read(TABLE, alloc).unwrap();
-    let machine = table.head().machine;
+    let machine = Machine {
+        arch: Arch::Arm64,
+        os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux },
+        features: 0,
+    };
 
-    // Compile with all 3 tiers: Reference, Fast (stencils), and Optimizer (non-LLVM optimizing)!
+    // Compile with Reference and Optimizer (non-LLVM optimizing)!
     let t0 = Instant::now();
     let ref_em = Reference.emit(v, &NoNames, machine, alloc).unwrap();
     let ref_compile_us = t0.elapsed().as_micros();
-
-    let fast_tier = Fast { table: &table, regs: &ARM64 };
-    let t1 = Instant::now();
-    let fast_em = fast_tier.emit(v, &NoNames, machine, alloc).unwrap();
-    let fast_compile_us = t1.elapsed().as_micros();
 
     let t2 = Instant::now();
     let opt_em = Optimizer::standalone().emit(v, &NoNames, machine, alloc).unwrap();
     let opt_compile_us = t2.elapsed().as_micros();
 
     let (ref_exec, ref_bytes) = load_exec(ref_em);
-    let (fast_exec, fast_bytes) = load_exec(fast_em);
     let (opt_exec, opt_bytes) = load_exec(opt_em);
 
     let f_ref: extern "C" fn(u64, u64, u64) -> u64 = unsafe { ref_exec.as_fn() };
-    let f_fast: extern "C" fn(u64, u64, u64) -> u64 = unsafe { fast_exec.as_fn() };
     let f_opt: extern "C" fn(u64, u64, u64) -> u64 = unsafe { opt_exec.as_fn() };
 
-    // Correctness check across all 3 tiers + LIR evaluator!
+    // Correctness check across tiers + LIR evaluator!
     let eval_out = match eval::run_in(func.view(), &[Val::Int(50), Val::Int(7), Val::Int(3)], 200_000, Global).unwrap() {
         Outcome::Returned(vals) => match vals[0] {
             Val::Int(x) => x as u64,
@@ -300,7 +293,6 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(f_ref(50, 7, 3), eval_out);
-    assert_eq!(f_fast(50, 7, 3), eval_out);
     assert_eq!(f_opt(50, 7, 3), eval_out);
 
     // Hardware timing on 1,000,000 iterations!
@@ -309,33 +301,24 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     let r_ref = std::hint::black_box(f_ref(N, 7, 3));
     let ref_ns = t_ref.elapsed().as_nanos();
 
-    let t_fast = Instant::now();
-    let r_fast = std::hint::black_box(f_fast(N, 7, 3));
-    let fast_ns = t_fast.elapsed().as_nanos();
-
     let t_opt = Instant::now();
     let r_opt = std::hint::black_box(f_opt(N, 7, 3));
     let opt_ns = t_opt.elapsed().as_nanos();
 
     assert_eq!(r_ref, r_opt);
-    assert_eq!(r_fast, r_opt);
 
     std::eprintln!(
-        "Optimizer vs Fast vs Reference (1M-iter hot loop on Apple Silicon, 1 core):\n\
+        "Optimizer vs Reference (1M-iter hot loop on Apple Silicon, 1 core):\n\
          - Reference: {ref_bytes:4} B | compile {ref_compile_us:4} us | exec {:.2} ns/iter\n\
-         - Fast:      {fast_bytes:4} B | compile {fast_compile_us:4} us | exec {:.2} ns/iter\n\
-         - Opt:       {opt_bytes:4} B | compile {opt_compile_us:4} us | exec {:.2} ns/iter (speedup vs Ref: {:.1}x, vs Fast: {:.1}x)",
+         - Opt:       {opt_bytes:4} B | compile {opt_compile_us:4} us | exec {:.2} ns/iter (speedup vs Ref: {:.1}x)",
         ref_ns as f64 / N as f64,
-        fast_ns as f64 / N as f64,
         opt_ns as f64 / N as f64,
         ref_ns as f64 / (opt_ns.max(1) as f64),
-        fast_ns as f64 / (opt_ns.max(1) as f64),
     );
 
-    // Optimizer unrolls/vectorizes the hot loop while staying smaller than Reference and beating both Reference & Fast on hardware!
+    // Optimizer unrolls/vectorizes the hot loop while staying smaller than Reference and beating Reference on hardware!
     assert!(opt_bytes <= ref_bytes, "expected Opt ({opt_bytes} B) <= Reference ({ref_bytes} B)");
     assert!(opt_ns < ref_ns, "expected Opt ({opt_ns} ns) faster than Reference ({ref_ns} ns)");
-    assert!(opt_ns < fast_ns, "expected Opt ({opt_ns} ns) faster than Fast ({fast_ns} ns)");
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

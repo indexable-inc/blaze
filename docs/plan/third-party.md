@@ -9,8 +9,7 @@ Andrew, 2026-11-15: "we should have 0 third party". `docs/plan/design/bottom.md`
 on 2026-11-15") makes it a rule: every crate the `blaze` binary links depends only on crates of
 this workspace, a gate ratchet holds the count per crate and lets it only fall, and a new crate
 starts at zero. The ratchet is `scripts/src/bin/thirdparty.rs`, with its lists
-`tools/ratchets/third-party.txt` (per crate), `tools/ratchets/thirdparty.txt` (what the binary
-reaches) and `tools/ratchets/vendored.txt`, and runs in the `scripts` CI job. The counts and the
+`tools/ratchets/third-party.txt` (per crate) and `tools/ratchets/vendored.txt`, and runs in the `scripts` CI job. The counts and the
 order of work are those lists and [end-state.md](design/end-state.md) (D180). This page says what
 replaces each package.
 
@@ -43,7 +42,7 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 | libc | cas, check, core, graph, inproc, inproc-rt, ladder, launch-rt, launcher, mem, proc-macro, stdx, sys | syscalls | ours: blaze-sys, the one home of kernel calls (D170) |
 | foldhash | hash | hashing | write: blaze-hash's own hasher |
 | blake3 | ids; dev in blake3 | content hashes | ours: blaze-blake3 |
-| rustc-stable-hash | none (2026-11-27) | SipHasher128 | done: deleted with blaze-source when the cargo layer was parked (D172, 2544cddab3; [parked.md](parked.md)) |
+| rustc-stable-hash | none (2026-11-27) | SipHasher128 | done: deleted with blaze-source when the cargo layer was parked (D172, 2544cddab3) |
 | url | none (2026-11-27) | URLs | done: deleted with the cargo layer, blaze-resolve and blaze-source (D172, 2544cddab3) |
 | imbl | none (2026-11-27) | persistent maps | done: deleted with blaze-resolve (D172, 2544cddab3) |
 | stacker | stdx | stack growth | delete: stdx goes (D172); deep recursion is a frame with a stated bound |

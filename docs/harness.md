@@ -90,7 +90,6 @@ job of the gate runs on Linux AArch64 on an ix runner ([ix runners](#ix-runners)
 | `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
 | `blaze.yaml` (`blaze`) | a change of code | on a 64-vCPU ix runner, with pinned v2 `blaze` (`.github/blaze-cli-version`, `.github/actions/blaze`, persistent `$HOME/.blaze`): `blaze check . --stats` and `blaze test . --stats` |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
-| `fmt.yaml` | push to main | `blaze fmt --all` with the release `.github/blaze-version` names, and a commit `fmt` when it changed a file |
 | `release.yaml` | a `v0.*` tag, by hand | `blaze`, `blaze-launcher`, `blaze-fact-shim`, and the pinned v2 toolchain shelf built per AArch64 target with `blaze build --release` and published to R2 (`blaze-releases`) and GitHub Releases |
 | `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
 
@@ -120,11 +119,6 @@ diff of a pull request is its change.
 
 `scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
 starts rustc, rustdoc or cargo ([no-rustc.md](no-rustc.md)).
-
-actionlint (the release binary, pinned by its sha256 in `blaze.yaml`'s `workflows` job) checks
-every workflow, and each local action where a workflow uses it, on every pull request: a workflow
-whose YAML does not parse fails on push with no jobs and no error anywhere (#1691). Its shellcheck
-and pyflakes passes are off; `.github/actionlint.yaml` lists what it ignores, each with why.
 
 The gate runs no Python (`tools/gate.txt` runs pure Rust binaries from `scripts/src/bin/`). The
 few remaining helper scripts (listed in `tools/python-allowed.txt`, such as `.github/scripts/`
@@ -187,11 +181,7 @@ The repository ruleset `main` (Settings, Rules) is active and holds the default 
 rules: a change needs `ci` to have passed on its commit (not strict: the branch need not be up to
 date with main), the branch can't be deleted, and it can't be force-pushed. There is no merge
 queue (removed 2026-10-27). Repository admins bypass the
-rules (`bypass_actors`), for repairs; work lands through pull requests. A ruleset can't exempt the
-token a workflow runs with, so the workflow that commits to main (`fmt.yaml`) checks out with
-the secret `BLAZE_BOT_TOKEN`, a fine-grained token of a repository admin (Contents read and
-write on this repository alone) that the admin bypass lets past; without it its push is
-refused. `gh api repos/indexable-inc/blaze/rulesets/25516056`
+rules (`bypass_actors`), for repairs; work lands through pull requests. `gh api repos/indexable-inc/blaze/rulesets/25516056`
 shows the rules, and Insights, Rule insights what they refused.
 
 What is known to be wrong is written down, says why, and does not fail the run. Once it comes

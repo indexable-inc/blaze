@@ -195,7 +195,6 @@ use blaze_lir::{Op, Verified};
 /// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
 pub mod aarch64_spectre;
 mod asm;
-mod compose;
 mod enc;
 mod enc_probe;
 mod enc_tls;
@@ -205,16 +204,12 @@ mod record_check;
 /// The soft-float routine table a record's caller hands in, and the routines it calls
 /// (INTRINSICS.md 3.5, P5b).
 mod routines;
-/// Scratch registers as taken and given-back tokens (D193 point 6), for both passes: the Fast
-/// tier's composer today; the Reference tier's cell emitter is ported onto it (T3).
-pub(crate) mod scratch;
-#[cfg(test)]
-mod scratch_tests;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
-pub mod table_gen;
 mod tier;
+#[cfg(test)]
+pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
 pub use blaze_tier::{Arch, Machine};
 pub use opt::{
     CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered, RecordFault,
@@ -231,7 +226,6 @@ pub use asm::AsmToken;
 
 pub use record::{Named, Names, Outside, RecordEmitError, emit_record};
 pub use routines::{Called, RoutinePlaces};
-pub use compose::Fast;
 pub use record_check::{AddressWord, emit_record_measured, no_address_word};
 
 #[cfg(test)]

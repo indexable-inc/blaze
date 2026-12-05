@@ -15,7 +15,7 @@ not built on the new layer ("v0 as built" below); the later phases are plan. Oth
 parts this one builds on, and it links to them rather than repeating them:
 
 - **The spec form**: the native clause grammar (`requires`, `ensures`, `invariant`,
-  `decreases`, a named return) and `VerifyRefused`, which [verus.md](verus.md) records.
+  `decreases`, a named return) and `VerifyRefused` (historically recorded in `verus.md`).
 - **Checked, generated, used contracts**: [contracts.md](contracts.md).
 - **Purity and effects**: [effects.md](effects.md).
 - **How unsafe code is checked today**: [unsafe.md](unsafe.md), with the shared-memory rules in
@@ -110,7 +110,7 @@ proves every clause it proved: two provers are two trust bases and two lowerings
 
 - **Deleted:** hir-ty-verus (the VIR lowering and the Z3 driver), `vendor/verus`,
   tools/v2/verus_strip.py, the pinned Z3 and `BLAZE_Z3`. `.clippy.toml` bans the removed
-  names with their replacements. [verus.md](verus.md) is the record.
+  names with their replacements (historically recorded in `verus.md`).
 - **One home for specs.** The clauses are in the Rust source; the front end lowers them to
   clause groups; the translator states them in Lean and owns `proved(..)`, `Clause` and
   `ProofKey`; the optimizer reads the groups for the facts it may use (facts.md) and asks

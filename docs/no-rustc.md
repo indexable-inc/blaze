@@ -82,7 +82,7 @@ Outside `crates/`, which the counter does not read, cargo or rustc still run in:
 | Place | What runs | What removes it |
 |---|---|---|
 | `.github/scripts/land.py`'s smoke line | the scripts' build with cargo and the pinned nightly | the pinned blaze building the scripts there, as CI does (a gap) |
-| `site.yaml`'s renderer job | the site's renderer built with cargo and its own Rust release | blaze's wasm32 modules near rustc's size ([platforms.md](platforms.md), "wasm32") |
+| `site.yaml`'s renderer job | the site's renderer built with cargo and its own Rust release | blaze's wasm32 modules near rustc's size |
 
 The long form of this page (the measurements of October 2026, each step's design and the lanes
 that did them) is in git: `git show 9112d5e40e:docs/no-rustc.md`.

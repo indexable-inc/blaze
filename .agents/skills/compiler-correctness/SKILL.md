@@ -150,9 +150,9 @@ possible (nightly's API where one exists, otherwise an opt-in blaze extension), 
 primitives small. The compiler proves and exposes facts (purity, code identity, layout, reflection);
 policy (caching, storage, hash formats, how code is executed) lives in libraries anyone can read or
 replace. Example, a design and not yet code (docs/plan/design/comptime.md; the first `blaze-cache`
-crates were deleted on 2026-10-30, docs/fn-cache.md): a `Canonical` trait is library code over
-`type_info`, and `#[blaze::cache]` lowers to a call on a library `Executor`; the compiler generates
-neither the hashing nor the caching.
+crates were deleted on 2026-10-30): a `Canonical` trait is library code over `type_info`, and
+`#[blaze::cache]` lowers to a call on a library `Executor`; the compiler generates neither the
+hashing nor the caching.
 
 See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#where-new-code-goes).
 

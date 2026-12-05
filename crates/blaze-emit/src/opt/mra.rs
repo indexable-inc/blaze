@@ -5485,7 +5485,7 @@ mod tests {
         func: &MFunc<'static>,
         out: &MRaOut,
         alloc: Alloc<'static>,
-    ) -> blaze_inproc::exec::Executable {
+    ) -> blaze_launch_rt::exec::Executable {
         let wrapped = wrap_with_aapcs64_frame(func, out, alloc);
         assert_eq!(mverify(&wrapped), Ok(()), "framed post-RA MFunc must verify");
         let enc = mencode(&wrapped, alloc).expect("mencode must succeed");
@@ -5495,7 +5495,7 @@ mod tests {
                 bytes.push(b);
             }
         }
-        blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed")
+        blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed")
     }
 
     #[test]
@@ -8713,7 +8713,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X mapping");
+            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X mapping");
             // SAFETY: `exec` is a valid AAPCS64 `extern "C" fn(*const u64) -> u64` preserving callee-saved regs.
             let f: extern "C" fn(*const u64) -> u64 = unsafe { exec.as_fn() };
             let pair: [u64; 2] = [0x1122_3344_5566_7788, 0x0000_0000_0000_000a];
@@ -9001,7 +9001,7 @@ mod tests {
     /// A callee that writes junk into every caller-saved GPR it may (`x0..=x17`; `x18` is the
     /// platform's on macOS) and returns: a value the caller kept in one of them is lost.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn junk_callee(alloc: Alloc<'static>) -> blaze_inproc::exec::Executable {
+    fn junk_callee(alloc: Alloc<'static>) -> blaze_launch_rt::exec::Executable {
         let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: false, ret_live_gprs: DEFAULT_RET_LIVE_GPRS, alloc });
         let b0 = f.new_block(false);
         f.begin_block(b0);
@@ -9024,7 +9024,7 @@ mod tests {
     /// Runs an allocated [`chain_fn`] function on hardware against [`chain_expected`], with
     /// `callee` as its callee; the frame also saves `x30`, which its `blr`s overwrite.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn run_chain(chain: &Chain, out: &MRaOut, n_blocks: usize, keep: usize, callee: &blaze_inproc::exec::Executable, alloc: Alloc<'static>) {
+    fn run_chain(chain: &Chain, out: &MRaOut, n_blocks: usize, keep: usize, callee: &blaze_launch_rt::exec::Executable, alloc: Alloc<'static>) {
         let framed = MRaOut { used_callee_saved_gprs: out.used_callee_saved_gprs | (1u32 << 30), ..*out };
         let exec = compile_executable(&chain.func, &framed, alloc);
         // SAFETY: an AAPCS64 function of `(base: u64, callee: u64) -> u64` whose frame saves every

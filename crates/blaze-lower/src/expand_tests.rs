@@ -1811,7 +1811,7 @@ fn fill_holes_file_and_module_path_are_single_quoted_string_literals() {
 /// `semicolon_in_expressions_from_non_local_macros`, as used in `cfg_aliases` 0.1.1 / 0.2.1's
 /// recursive `@parser_clause` arms and `anyhow::bail!`), while:
 /// - local macros (same crate or body-local `macro_rules!`) STILL fail with `DiagKind::Syntax`
-///   (preserving rustc's deny-by-default `semicolon_in_expressions_from_macros`, docs/support.md),
+///   (preserving rustc's deny-by-default `semicolon_in_expressions_from_macros`),
 /// - external macros emitting multiple trailing semicolons, lone semicolons, `let` statements,
 ///   incomplete expressions, or item declarations STILL fail with `DiagKind::Syntax`.
 #[test]

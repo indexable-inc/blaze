@@ -8,7 +8,6 @@ are left out here; each names what replaced it. docs/upstream/ holds others' tex
 
 How blaze is now. Kept true: CI checks their links, paths and settings against the tree.
 
-- [compiletest.md](compiletest.md): rustc's own test suites under blaze: which suites matter and why, and what of a test is held; the runner was deleted on 2026-11-15.
 - [contributing.md](contributing.md): How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing.
 - [docker.md](docker.md): Running blaze in Docker: minimal seccomp profile for io_uring and Landlock, multi-stage BuildKit Dockerfile, and persistent cache layout.
 - [gc.md](gc.md): What `blaze gc` does: the store's byte budget and its two settings, compaction and root eviction in the plain store, removal of other-form stores and stale side files, and the background run a command starts after its answer.
@@ -176,13 +175,7 @@ Designs not (fully) built, newest first.
 
 Research, reports and measurements, true on their date and not brought up to date. Newest first.
 
-- [plan/parked.md](plan/parked.md) (2026-11-20): The twenty crates that were parked (kept on disk, out of the build) from 2026-11-15 and deleted on 2026-11-20: where each is in git history.
 - [plan/design/tempo.md](plan/design/tempo.md) (2026-11-16): How far each of blaze's stages gets on tempo (tempoxyz/tempo at 1200580) and what stops it, from crates/blaze-real's `stages` example and the real `blaze check`; regenerated as stages move.
 - [language.md](language.md) (2026-11-12): Each language change of Rust 1.80 to 1.100 checked against blaze's front end on 2026-11-12, with the test that holds it and what was fixed or is still missing.
-- [plan/design/verus.md](plan/design/verus.md) (2026-11-10): The spec form blaze kept from lane verus (Verus's clause syntax as native grammar, gated by `#![feature(blaze_verify)]`, lowered to clause groups in hir-def), and the record of the Z3 tier that proved it until 2026-11-10, when it was retired for Lean.
-- [support.md](support.md) (2026-10-30): What blaze v1 supported, cell by cell, each pointing at the report or harness run behind it. v2 has none of these measurements yet.
-- [platforms.md](platforms.md) (2026-10-30): The state of each platform under blaze v1 (rustc's link line, the splice, `blaze-engine weaken`), from v1's last CI run that covered them all. v2 has not been run on any platform yet.
-- [fn-cache.md](fn-cache.md) (2026-10-30): #[blaze::cache]: results of pure functions kept across runs, keyed by the code they reach. Its library crates were deleted on 2026-10-30.
-- [rename.md](rename.md) (2026-10-28): The rename from ra-jit and cargo blaze to blaze (#270), and what its script, tools/rename.py (deleted 2026-11-11), changed.
 - [results.md](results.md) (2026-10-27): Results: every number with the harness, commit and report it came from.
 - [flat-syntax.md](flat-syntax.md) (2026-10-22): Flat syntax trees for files nobody edits (#42): the design and its memory and time, measured.

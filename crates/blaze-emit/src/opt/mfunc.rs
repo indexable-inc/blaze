@@ -4631,7 +4631,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 99, "even input (bit 0 == 0) must take relaxed >32KB branch to b_far");
@@ -4765,7 +4765,7 @@ mod tests {
                 bytes.push(b);
             }
         }
-        let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+        let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
         // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X4`.
         let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
 

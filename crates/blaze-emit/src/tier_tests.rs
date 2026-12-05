@@ -25,44 +25,34 @@ use core::cell::RefCell;
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::eval::{self, Outcome, Val};
-use blaze_lir::{Block, Op, Value, View};
+use blaze_lir::{Block, Value, View};
 use blaze_own::{ABTreeMap, AString, AVec, Alloc, BTreeMap, Vec, format_in};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::record::{encode, place, read, seal};
 use blaze_tier::{
-    ARM64, Arch, Emitted, Field, FieldKind, Form, Machine, Named, Names, Os, Outside, Pattern, Table, TableHead, Template, Tier, TierError,
+    Arch, Emitted, Machine, Named, Names, Os, Outside, Tier, TierError,
     TierName,
 };
 
-use crate::compose::emit::POLL_PAGE;
-use crate::table_gen::EncodedTable;
+use crate::POLL_PAGE;
 use crate::tests::{FUEL, mask, run, sum_func};
-use crate::{Fast, Reference};
-
-/// Register pressure and the 1-bit templates in the Fast tier (fast-evict-1).
-mod pressure;
-
-/// The Fast tier's directed cases (D195 item 4): far frames, a loop's back edge, a call with
-/// live caller-saved registers, a flag across stores, and the scratch pool's control.
-mod directed;
+use crate::Reference;
 
 /// The routine table as the seam's input (D197 root 6, piece (a)): Reference's record through
 /// the seam equals `emit_record`'s, an `f128` add runs through `__addtf3`, and the control.
 mod routines;
 
-/// The function's own data in the record form's columns by both tiers, run: a row aligned past
+/// The function's own data in the record form's columns, run: a row aligned past
 /// 8 bytes placed where its record asks, a source position left to the placer, and the controls.
 mod own_data;
 
-/// `tls_addr` through the seam by both tiers, run on two threads (the table's root form is
-/// macOS's: `tpidrro_el0`).
+/// `tls_addr` through the seam, run on two threads (macOS: `tpidrro_el0`).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod thread_locals;
 
-/// One tier as the harness calls it: piece 0's `Tier::emit` as a plain function, so the list can
-/// hold tiers whose state (a table) the function makes itself.
+/// One tier as the harness calls it: piece 0's `Tier::emit` as a plain function.
 type TierFn = for<'a> fn(View<'_>, &dyn Names, Machine, Alloc<'a>) -> Result<Emitted<'a>, TierError>;
 
 /// One row of the tier list.
@@ -74,177 +64,21 @@ struct Row {
     covers_the_generator: bool,
 }
 
-/// Every tier the harness runs, the oracle tier first.
-const TIERS: [Row; 2] = [
+/// Every tier the harness runs.
+const TIERS: [Row; 1] = [
     Row { name: TierName::Reference, emit: reference, covers_the_generator: true },
-    Row { name: TierName::Fast, emit: fast, covers_the_generator: false },
 ];
 
-/// [`TIERS`] with the Fast tier over the planted table.
-const PLANTED: [Row; 2] = [
-    Row { name: TierName::Reference, emit: reference, covers_the_generator: true },
-    Row { name: TierName::Fast, emit: fast_planted, covers_the_generator: false },
-];
-
-/// [`TIERS`] with the Fast tier over the table with one field renumbered.
-const PLANTED_FIELD: [Row; 2] = [
-    Row { name: TierName::Reference, emit: reference, covers_the_generator: true },
-    Row { name: TierName::Fast, emit: fast_planted_field, covers_the_generator: false },
-];
-
-/// The control's plants.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Plant {
-    None,
-    /// The Fast tier's `add` templates with bit 30 of their bytes set ([`WrongTemplate`]).
-    WrongTemplate,
-    /// The Fast tier's register-register `add` templates with the field of their second input
-    /// naming the first: one patched field off by one operand ([`WrongField`]).
-    WrongField,
-}
-
-fn tiers(plant: Plant) -> &'static [Row; 2] {
-    match plant {
-        Plant::None => &TIERS,
-        Plant::WrongTemplate => &PLANTED,
-        Plant::WrongField => &PLANTED_FIELD,
-    }
-}
-
-/// The table T1 commits (crates/blaze-emit/table/arm64.bztab).
-const TABLE: &[u8] = include_bytes!("../table/arm64.bztab");
-
-/// The committed table, read; the tests read it once up front and stop if it does not read, so a
-/// tier function's own read cannot fail unseen.
-fn table() -> EncodedTable<'static> {
-    match EncodedTable::read(TABLE, Alloc::global()) {
-        Ok(table) => table,
-        Err(error) => panic!("the committed table does not read: {error}"),
+fn host_arm64() -> Machine {
+    Machine {
+        arch: Arch::Arm64,
+        os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux },
+        features: 0,
     }
 }
 
 fn reference<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
     Reference.emit(blaze_lir::verify(func).expect("the harness's function is LIR"), names, machine, alloc)
-}
-
-fn fast<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
-    let table = EncodedTable::read(TABLE, Alloc::global()).map_err(|error| TierError::Table { tier: TierName::Fast, error })?;
-    Fast { table: &table, regs: &ARM64 }.emit(blaze_lir::verify(func).expect("the harness's function is LIR"), names, machine, alloc)
-}
-
-fn fast_planted<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
-    let table = EncodedTable::read(TABLE, Alloc::global()).map_err(|error| TierError::Table { tier: TierName::Fast, error })?;
-    let planted = WrongTemplate::over(&table);
-    Fast { table: &planted, regs: &ARM64 }.emit(blaze_lir::verify(func).expect("the harness's function is LIR"), names, machine, alloc)
-}
-
-fn fast_planted_field<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
-    let table = EncodedTable::read(TABLE, Alloc::global()).map_err(|error| TierError::Table { tier: TierName::Fast, error })?;
-    let planted = WrongField::over(&table);
-    Fast { table: &planted, regs: &ARM64 }.emit(blaze_lir::verify(func).expect("the harness's function is LIR"), names, machine, alloc)
-}
-
-/// The planted wrong field: every `add` template of `inner` whose second operand is a register,
-/// with that operand's register field renumbered to operand 0 (the bytes unchanged), so the
-/// composer fills `add d, a, a` for `add d, a, b`. A field holds an operand's bits, so "one
-/// register off" in the field's own data is its operand number off by one; a register number
-/// plus one is no field edit (piece 0's `Field` copies bits, it adds nothing). Every other
-/// pattern is served by `inner` unchanged.
-struct WrongField<'t> {
-    inner: &'t EncodedTable<'static>,
-    /// `(pattern, first field in fields, count)`, sorted by pattern (the table's order).
-    adds: AVec<'static, (Pattern, u32, u32)>,
-    fields: AVec<'static, Field>,
-}
-
-impl<'t> WrongField<'t> {
-    fn over(inner: &'t EncodedTable<'static>) -> WrongField<'t> {
-        let mut adds: AVec<'static, (Pattern, u32, u32)> = Vec::new_in(Alloc::global());
-        let mut fields: AVec<'static, Field> = Vec::new_in(Alloc::global());
-        for pattern in inner.patterns() {
-            if pattern.op != Op::Add || !matches!(pattern.operands[1], Form::Reg(_)) || pattern.inner.is_some() {
-                continue;
-            }
-            let Some(template) = inner.find(pattern) else {
-                panic!("the table lists `add` at width {} and has no template for it", pattern.width);
-            };
-            let at = fields.len();
-            let mut renumbered = 0;
-            for field in template.fields {
-                let mut field = *field;
-                if field.operand == 1 && matches!(field.kind, FieldKind::Reg) {
-                    field.operand = 0;
-                    renumbered += 1;
-                }
-                fields.push(field);
-            }
-            assert!(renumbered > 0, "an `add` at width {} has no register field for its second input", pattern.width);
-            adds.push((*pattern, at as u32, template.fields.len() as u32));
-        }
-        assert!(!adds.is_empty(), "the committed table has no register `add` template: the plant would plant nothing");
-        WrongField { inner, adds, fields }
-    }
-}
-
-impl Table for WrongField<'_> {
-    fn head(&self) -> TableHead {
-        self.inner.head()
-    }
-
-    fn find(&self, pattern: &Pattern) -> Option<Template<'_>> {
-        let template = self.inner.find(pattern)?;
-        let Ok(i) = self.adds.binary_search_by(|row| row.0.cmp(pattern)) else { return Some(template) };
-        let (_, at, len) = self.adds[i];
-        Some(Template { fields: &self.fields[at as usize..(at + len) as usize], ..template })
-    }
-}
-
-/// The planted wrong template: every `add` template of `inner` with its bytes' bit 30 set (in the
-/// table's bit numbering, byte 3's bit 6: an arm64 `add`'s `op` bit, so `add` becomes `sub`).
-/// Every other pattern is served by `inner` unchanged.
-struct WrongTemplate<'t> {
-    inner: &'t EncodedTable<'static>,
-    /// `(pattern, first byte in bytes, length)`, sorted by pattern (the table's order).
-    adds: AVec<'static, (Pattern, u32, u32)>,
-    bytes: AVec<'static, u8>,
-}
-
-impl<'t> WrongTemplate<'t> {
-    fn over(inner: &'t EncodedTable<'static>) -> WrongTemplate<'t> {
-        let mut adds: AVec<'static, (Pattern, u32, u32)> = Vec::new_in(Alloc::global());
-        let mut bytes: AVec<'static, u8> = Vec::new_in(Alloc::global());
-        for pattern in inner.patterns() {
-            if pattern.op != Op::Add {
-                continue;
-            }
-            let Some(template) = inner.find(pattern) else {
-                panic!("the table lists `add` at width {} and has no template for it", pattern.width);
-            };
-            assert!(template.bytes.len() >= 4, "an arm64 template is whole words");
-            let at = bytes.len();
-            bytes.extend_from_slice(template.bytes);
-            bytes[at + 3] |= 0x40;
-            adds.push((*pattern, at as u32, template.bytes.len() as u32));
-        }
-        assert!(!adds.is_empty(), "the committed table has no `add` template: the plant would plant nothing");
-        WrongTemplate { inner, adds, bytes }
-    }
-}
-
-impl Table for WrongTemplate<'_> {
-    fn head(&self) -> TableHead {
-        self.inner.head()
-    }
-
-    fn find(&self, pattern: &Pattern) -> Option<Template<'_>> {
-        let template = self.inner.find(pattern)?;
-        if pattern.op != Op::Add {
-            return Some(template);
-        }
-        let i = self.adds.binary_search_by(|row| row.0.cmp(pattern)).ok()?;
-        let (_, at, len) = self.adds[i];
-        Some(Template { bytes: &self.bytes[at as usize..(at + len) as usize], ..template })
-    }
 }
 
 /// Generated programs name nothing outside themselves: a tier that asks for a name has made a
@@ -299,7 +133,7 @@ fn carve_poll_page(data: &mut [u8]) -> (u64, &mut [u8]) {
 fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     let name = tier.as_str();
     let sealed = seal(e).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not seal: {error}")))?;
-    let mut bytes: AVec<'static, u8> = Vec::new_in(Alloc::global());
+    let mut bytes: blaze_own::AVec<'static, u8> = blaze_own::Vec::new_in(Alloc::global());
     encode(&sealed, &mut bytes);
     let view = read(&bytes).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not read back: {error}")))?;
     let relro_len = view.relro().len();
@@ -390,10 +224,10 @@ fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, AString<'static>> {
     }
 }
 
-/// One generated program run by every tier of `plant`'s list as machine code and by the
+/// One generated program run by every tier as machine code and by the
 /// evaluator: equal returns, or the case is broken. What it could not compare goes to `tally`.
 #[cfg(target_arch = "aarch64")]
-fn tiers_agree(tape: &Tape, plant: Plant, machine: Machine, tally: &RefCell<Tally>) -> Result<(), Broke> {
+fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<Tally>) -> Result<(), Broke> {
     let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, std::alloc::Global).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
     let view = func.view();
     blaze_lir::verify(view).map_err(|why| Broke::Harness(format!("a generated program does not verify: {why}")))?;
@@ -412,7 +246,7 @@ fn tiers_agree(tape: &Tape, plant: Plant, machine: Machine, tally: &RefCell<Tall
         let width = view.ty(Value(inst as u32)).bits(64);
         regs[at] = bits as u64 | (garbage & !mask(width));
     }
-    for row in tiers(plant) {
+    for row in TIERS.iter() {
         let name = row.name.as_str();
         let emitted = match (row.emit)(view, &Nameless, machine, Alloc::global()) {
             Ok(emitted) => emitted,
@@ -448,9 +282,9 @@ fn tiers_agree(tape: &Tape, plant: Plant, machine: Machine, tally: &RefCell<Tall
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn every_tier_agrees_with_the_evaluator() {
-    let machine = table().head().machine;
+    let machine = host_arm64();
     let tally = RefCell::new(Tally::new());
-    blaze_sim::check(Config::cases(512), |tape: &Tape| tiers_agree(tape, Plant::None, machine, &tally));
+    blaze_sim::check(Config::cases(512), |tape: &Tape| tiers_agree(tape, machine, &tally));
     let tally = tally.into_inner();
     tally.print("tiers against the evaluator");
     let unanswered = tally.not_of(EVALUATOR);
@@ -468,45 +302,14 @@ fn every_tier_agrees_with_the_evaluator() {
     }
 }
 
-/// The control (rule 8): the Fast tier over a table whose `add` templates are `sub` is caught by
-/// the run, and the same harness with the true table passes.
-/// Expected: passes; blaze-sim prints "plant WrongTemplate: caught at case k of 512" on standard
-/// error, and the tally prints "the control, clean and planted runs together: N programs".
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn plant_wrong_template_is_caught() {
-    let machine = table().head().machine;
-    let tally = RefCell::new(Tally::new());
-    blaze_sim::control(Config::cases(512), Plant::None, Plant::WrongTemplate, "differs from the evaluator", |tape: &Tape, plant: Plant| {
-        tiers_agree(tape, plant, machine, &tally)
-    });
-    tally.into_inner().print("the control, clean and planted runs together");
-}
-
-/// The control for one wrong FIELD (D195 item 4): the Fast tier over a table whose register
-/// `add` templates fill their second input's field from the first operand is caught by the run
-/// (any generated `add` of two different values differs), and the clean run passes.
-/// Expected: passes; blaze-sim prints "plant WrongField: caught at case k of 512" on standard
-/// error.
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn plant_wrong_field_is_caught() {
-    let machine = table().head().machine;
-    let tally = RefCell::new(Tally::new());
-    blaze_sim::control(Config::cases(512), Plant::None, Plant::WrongField, "differs from the evaluator", |tape: &Tape, plant: Plant| {
-        tiers_agree(tape, plant, machine, &tally)
-    });
-    tally.into_inner().print("the field control, clean and planted runs together");
-}
-
 /// `sum(n)` (tests.rs `sum_func`: a loop, block parameters) through every tier, against the
-/// evaluator: the one fixed program both tiers must compare, so the harness's own path (seal,
-/// encode, read, place, call) is seen to run for each tier.
+/// evaluator: the one fixed program the tier must compare, so the harness's own path (seal,
+/// encode, read, place, call) is seen to run.
 /// Expected: passes, printing "sum: every tier agrees with the evaluator on 6 arguments".
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn sum_agrees_in_every_tier() {
-    let machine = table().head().machine;
+    let machine = host_arm64();
     let func = sum_func();
     let view = func.view();
     let ns = [0u64, 1, 2, 10, 1000, 65_537];

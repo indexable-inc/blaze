@@ -178,7 +178,7 @@ fn caller() -> Func<Global> {
     b.finish_checked().expect("builds")
 }
 
-fn placed(func: &Func<Global>, callee: u64) -> blaze_inproc::exec::Executable {
+fn placed(func: &Func<Global>, callee: u64) -> blaze_launch_rt::exec::Executable {
     let code = emitted(func.view(), &[Via::Address]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     run::place(&code, |_: Fixup| callee)
 }

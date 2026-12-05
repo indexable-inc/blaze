@@ -9,7 +9,7 @@ use blaze_lir::{FloatCond, Flags, IntCond, Op, Ty};
 
 use crate::tests::{emitted, one, run};
 
-fn place(func: &blaze_lir::Func<std::alloc::Global>) -> blaze_inproc::exec::Executable {
+fn place(func: &blaze_lir::Func<std::alloc::Global>) -> blaze_launch_rt::exec::Executable {
     let code = emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     run::place(&code, |_| unreachable!("no literal words"))
 }

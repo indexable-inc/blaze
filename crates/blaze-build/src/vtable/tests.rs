@@ -433,7 +433,7 @@ fn place_table(f: &Fixture, t: ItemKey, concrete: blaze_typeck::PTy, size: u64, 
 #[cfg(target_arch = "aarch64")]
 fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     use blaze_emit::{Code, Isa, Os, RelocTo, emit};
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
     use blaze_lir::builder::{Param, Variadic};
     use blaze_lir::func::{BlockKind, Conv, RefKind};
     use blaze_lir::{Builder, Full, Ty};

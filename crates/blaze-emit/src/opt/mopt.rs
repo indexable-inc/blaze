@@ -7995,7 +7995,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`/`X1`.
             let f_pos: extern "C" fn(u64) -> u64 = unsafe { pos_exec.as_fn() };
             for &x in &[0u64, 7, 8, 9, 100] {
@@ -8005,7 +8005,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
             let neg_exec =
-                blaze_inproc::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_neg: extern "C" fn(u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(10), 0, "x0=10: (10-8)=2 < 8 -> must return 0");
@@ -8187,7 +8187,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading/writing valid 2-element `*mut u64` buffers.
             let f: extern "C" fn(*mut u64, *mut u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -8389,7 +8389,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X5`.
             let f: extern "C" fn(*const u64, *mut u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -8486,7 +8486,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 107);
@@ -8609,7 +8609,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X5`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             let k: u64 = 0x0012_3456_789a;
@@ -8908,7 +8908,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading a valid `*const u32` and caller-saved regs.
             let f_pos: extern "C" fn(u64, *const u32) -> u64 = unsafe { pos_exec.as_fn() };
             let mem_u32: u32 = 10;
@@ -8916,7 +8916,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
             let neg_exec =
-                blaze_inproc::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading a valid `*const i32` and caller-saved regs.
             let f_neg: extern "C" fn(u64, *const i32) -> u64 = unsafe { neg_exec.as_fn() };
             let mem_i32: i32 = -1;
@@ -9132,7 +9132,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_pos: extern "C" fn(u64, u64, *mut u32) -> u64 = unsafe { pos_exec.as_fn() };
             let mut slot: u32 = 0;
@@ -9144,13 +9144,13 @@ mod tests {
 
             let wide_bytes = words_to_bytes(&neg_wide_enc.words, alloc);
             let wide_exec =
-                blaze_inproc::exec::Executable::new(&wide_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&wide_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X1, X9`.
             let f_wide: extern "C" fn(u64, u64) -> u64 = unsafe { wide_exec.as_fn() };
             assert_eq!(f_wide(0x0000_0001_0000_0005u64, 10), 15);
 
             let redef_bytes = words_to_bytes(&neg_redef_enc.words, alloc);
-            let redef_exec = blaze_inproc::exec::Executable::new(&redef_bytes, 0)
+            let redef_exec = blaze_launch_rt::exec::Executable::new(&redef_bytes, 0)
                 .expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9`.
             let f_redef: extern "C" fn(u64) -> u64 = unsafe { redef_exec.as_fn() };
@@ -9507,13 +9507,13 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(640, 10), 60);
 
             let multi_bytes = words_to_bytes(&neg_multi_enc.words, alloc);
-            let multi_exec = blaze_inproc::exec::Executable::new(&multi_bytes, 0)
+            let multi_exec = blaze_launch_rt::exec::Executable::new(&multi_bytes, 0)
                 .expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9`.
             let f_multi: extern "C" fn(u64, u64) -> u64 = unsafe { multi_exec.as_fn() };
@@ -9521,14 +9521,14 @@ mod tests {
 
             let nc_bytes = words_to_bytes(&neg_noncomm_enc.words, alloc);
             let nc_exec =
-                blaze_inproc::exec::Executable::new(&nc_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&nc_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_nc: extern "C" fn(u64, u64) -> u64 = unsafe { nc_exec.as_fn() };
             assert_eq!(f_nc(640, 3), 80);
 
             let rd_bytes = words_to_bytes(&neg_redef_enc.words, alloc);
             let rd_exec =
-                blaze_inproc::exec::Executable::new(&rd_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&rd_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9`.
             let f_rd: extern "C" fn(u64) -> u64 = unsafe { rd_exec.as_fn() };
             assert_eq!(f_rd(640), 714);
@@ -9685,7 +9685,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&post_enc.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(5, 0), 5);
@@ -10314,7 +10314,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X3, X5, X9`.
             let f_pos: extern "C" fn(u64, u64, u64, *mut u32) -> u64 = unsafe { pos_exec.as_fn() };
             let mut out: u32 = 0;
@@ -10323,7 +10323,7 @@ mod tests {
 
             let n64_bytes = words_to_bytes(&neg64_enc.words, alloc);
             let n64_exec =
-                blaze_inproc::exec::Executable::new(&n64_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&n64_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X5`.
             let f_n64: extern "C" fn(u64, u64, u64) -> u64 = unsafe { n64_exec.as_fn() };
             assert_eq!(f_n64(0x0000_0001_0000_0050u64, 0, 1), 0x51);
@@ -10534,7 +10534,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function with balanced 64-byte SP frame touching only
             // caller-saved `X0..X4, X9..X11, X16, X17`.
             let f: extern "C" fn(u64, u64, u64, u64, *mut u64) -> u64 = unsafe { exec.as_fn() };
@@ -10742,7 +10742,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&e_enc.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`, `X1`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0, 5), 6);
@@ -11232,7 +11232,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X1, X9, X10`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             let a = 0x5a00_0000_0000_0001u64;
@@ -11241,7 +11241,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
             let neg_exec =
-                blaze_inproc::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9, X10`.
             let f_neg: extern "C" fn(u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(a), u64::MAX);
@@ -11440,7 +11440,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0, 0), 0);
@@ -11874,7 +11874,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_pos: extern "C" fn(u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0), 49);
@@ -11882,7 +11882,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(&neg_ft_enc.words, alloc);
             let neg_exec =
-                blaze_inproc::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_neg: extern "C" fn(u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(0), 20);
@@ -12133,7 +12133,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_pos: extern "C" fn(u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0), 107);
@@ -12142,7 +12142,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
             let neg_exec =
-                blaze_inproc::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0` and `X1`.
             let f_neg: extern "C" fn(u64, u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(0, 0), 20);
@@ -12366,7 +12366,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0, 100), 112);
@@ -12627,7 +12627,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X7`.
             let f_pos: extern "C" fn(u64, u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0, 10, 2), 60);
@@ -12750,7 +12750,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X13, X14`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 0);
@@ -13045,7 +13045,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X14, V16`.
             let f_pos: extern "C" fn(*mut u64, *const u64, u64) -> *mut u64 =
                 unsafe { pos_exec.as_fn() };
@@ -13380,7 +13380,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
             let pos_exec =
-                blaze_inproc::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X7`.
             let f_pos: extern "C" fn(u64, u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0, 5, 7), 72);
@@ -13389,7 +13389,7 @@ mod tests {
 
             let dist_bytes = words_to_bytes(&dist_enc.words, alloc);
             let dist_exec =
-                blaze_inproc::exec::Executable::new(&dist_bytes, 0).expect("exec map must succeed");
+                blaze_launch_rt::exec::Executable::new(&dist_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X9`.
             let f_dist: extern "C" fn(u64, u64, u64) -> u64 = unsafe { dist_exec.as_fn() };
             assert_eq!(f_dist(0, 10, 20), 45);
@@ -13483,7 +13483,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(&enc.words, alloc);
-            let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map");
+            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X2.
             let func: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(func(42, 42), 100);
@@ -13789,7 +13789,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(&g_enc.words, alloc);
-            let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map");
+            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X2.
             let gf: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(gf(0, 100, 7), 17);
@@ -13852,7 +13852,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(&enc.words, alloc);
-            let exec = blaze_inproc::exec::Executable::new(&bytes, 0).expect("exec map");
+            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X1.
             let ff: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(ff(1000, 0x1234_5678_9abc_de05), 1005);

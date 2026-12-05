@@ -111,7 +111,7 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("unwrap_binder", UNWRAP_BINDER_KW, None),
     ("wrap_binder", WRAP_BINDER_KW, None),
     ("yeet", YEET_KW, None),
-    // blaze_verify's specification clauses (docs/plan/design/verus.md).
+    // blaze_verify's specification clauses (docs/plan/design/contracts.md).
     ("decreases", DECREASES_KW, None),
     ("ensures", ENSURES_KW, None),
     ("invariant", INVARIANT_KW, None),

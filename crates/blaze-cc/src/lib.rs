@@ -16,8 +16,7 @@
 //!
 //! The helper's C++ is helper/ beside this crate: blaze's one piece of non-Rust code (c.md
 //! decision 2), the file-system adapter, the argument hand-off and the declaration dump, with
-//! nothing that decides. .github/scripts/llvm.py builds it against the pinned LLVM with
-//! `"cfront": true`.
+//! nothing that decides. It is built against the pinned LLVM/Clang prefix (`pins/cfront.json`).
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
