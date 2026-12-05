@@ -542,22 +542,55 @@ order.
 
 ## failing-e2e-first (rule 102)
 
-**Prevent disconnected-layer / unit-only false completion (red-to-green vertical E2E gate):** Across
-every multi-layer domain — (1) language/compiler features (`parser -> body-build/typeck -> lower ->
-IR -> backend`), (2) caching/incremental/remote-CAS/protocol changes wired into real commands
-(`check`/`build`/`run`/`test`), and (3) `bstd`/runtime/UI/GPU primitives wired into real apps/tools
-— building isolated endpoints whose crate-local unit tests pass while the middle seam stays unwired
-(or routing a demo through a legacy macro/path to get green output) is a **false completion**.
-Before writing implementation code or fanning out parallel lanes on any user-facing or cross-layer
-feature/fix: (1) **Trace the live caller chain first** — grep/inspect from the real entry point down
-to the backend to verify every middle seam that must be wired (never assume a backend crate is
-already called). (2) **Write one minimal failing E2E acceptance test FIRST** — exercise the exact
-requested capability through the real entry point with zero legacy/macro shortcuts, run it, and
-observe it failing on the missing seam before implementing. (3) **Crate-local unit tests are
-inner-loop diagnostics, not completion** — parallel worker lanes still run fast crate-local unit
-tests while building their slices (`agents-are-a-cost`), but the task is NEVER done (and you NEVER
-stop after a partial "Wave 1" PR) while the E2E acceptance test is still red, skipped, or bypassed
-via an old path. Done means the E2E test passes end-to-end through the real new path and any
-replaced legacy path is deleted (`whole-ports`).
+**No Unit-Tested Islands & Red-to-Green Vertical E2E Gate (all domains — compiler passes, runtime
+subsystems, transports, CLI, UI):** Building isolated passes, drivers, handlers, or endpoints whose
+crate-local unit tests pass while the live production seam stays unwired (or routing a demo through
+a legacy macro/path to get green output) is a **false completion**. Enforce four structural
+invariants across every domain — (1) language/compiler passes (`parser -> body-build/typeck -> lower
+-> IR -> backend`), (2) runtime subsystems, transports, caching/incremental/remote-CAS/protocol
+handlers, and (3) `bstd`/CLI/UI/GPU drivers and apps: (a) **Live non-test caller required
+(`blaze::test_only`):** every new production pass, driver, or handler MUST have a live non-test
+caller wired into its real production entry point — never leave production code reachable only from
+`#[cfg(test)]` (enforce via `blaze::test_only`); (b) **Never silently discard decision/session
+values (`#[blaze::linear]` / `#[must_use]`):** decision structs, session guards, handles, and plan
+outputs returned by cores or builders must be linear/must-use and actually consumed by the caller —
+never dropped unread or replaced with no-op placeholders; (c) **Zero hardcoded stub callbacks
+(`no-fallback`):** never ship production wiring backed by stub closures or placeholder probes (such
+as always-`NotFound` lookups, empty fetchers, or constant-`false` gates) that make tests compile
+while bypassing real behavior; (d) **Trace live callers & write a failing E2E acceptance test
+FIRST:** before writing implementation code or fanning out parallel lanes on any user-facing or
+cross-layer feature/fix, grep/inspect from the real production entry point down to the backend to
+verify every middle seam, write one minimal failing E2E acceptance test exercising the exact
+capability through the real production entry point with zero legacy/macro shortcuts, and observe it
+failing on the missing seam before implementing. Crate-local unit tests are inner-loop diagnostics,
+not completion — a task is NEVER done (and you NEVER stop after a partial "Wave 1" PR) until the E2E
+test passes end-to-end through the real new path and any replaced legacy path is deleted
+(`whole-ports`).
+
+## author-lints-vs-optimizer (rule 103)
+
+**3-Layer "Author/Lints vs Optimizer" Contract:** Keep strict ownership boundaries between source
+authoring/checking, deterministic abstraction erasure, and silicon lowering: (1) **Author +
+types/lints own layout, effects, and algorithms:** express data layout (`#[repr(soa)]`, `Soa<C>`,
+`Buckets`, `Lists`, `BitCol`), purity and effects (`#[blaze::pure]`, explicit `using` capabilities,
+`#![blaze::sans_io]`), explicit allocation (`using alloc: Alloc<'_>`, `region`), and algorithmic
+complexity directly in source and types. Never ask the optimizer to guess data layout or rescue bad
+imperative code — enforce layout, effect, allocation, and algorithmic discipline at check time via
+types and deny-by-default lints (`type-then-lint-then-rule`), and surface hot optimization blockers
+via PGO-guided diagnostics (`blaze-lint::pgo`, `pgo-by-default`) instead of adding slow, brittle
+heuristic heroics to the optimizer. (2) **Write high-level functional composition; the optimizer
+guarantees zero cost:** prefer pure, high-level expressions (`.iter().map`/`.filter`/`.fold`,
+`zip_exact`, associative `reduce`, `machine`, `#[repr(wire)]`, `Soa`+`Idx` transforms;
+`sans-io-cores`) whose abstraction the optimizer deterministically erases — `defunc`, inlining,
+SROA, `PURE` hoisting, `stream_fusion`, `bce_hoist`, and TCO — down to the same tight IR as
+hand-lowered scalar code. When high-level functional code fails to erase cleanly, fix the
+deterministic erasure pass in the optimizer rather than regressing first-party code to brittle
+hand-unrolled imperative loops (`own-the-language`). (3) **Optimizer alone owns silicon lowering:**
+register allocation, SIMD/GPU vector width (`NEON`/`SVE`/`SME2`/`AVX`), loop unrolling, and
+instruction scheduling belong in the compiler (`blaze-lir` / `blaze-emit`), not hand-tuned in user
+code (outside isolated hardware-floor `bstd`/driver escape hatches where no portable abstraction
+exists, `hardware-floor-bstd`). Keep automatic layout/allocation rescue passes (auto-SoA,
+heap-to-stack) cheap and bounded strictly as a safety net for third-party `crates.io` code — never
+as a crutch for first-party code.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
