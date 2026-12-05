@@ -135,17 +135,14 @@ pub(super) fn keep_export_roots<D: blaze_core::Driver>(
 }
 
 /// Selects the target [`ExportLtoMachine`] shared identically by `export_walk` (for `BLZLIR02`
-/// preparation and keying) and `run_export_lto_phase` (for `BLZLIR02` lookup and opt emission)
-/// so trusted builders never suffer a host-vs-portable `BLZLIR02` key mismatch (Rule 21, Rule 30).
+/// preparation and keying) and `run_export_lto_phase` (for `BLZLIR02` lookup and opt emission).
+///
+/// Always emits portable baseline features for standalone AOT exports (`blaze build
+/// --aot-experimental`) so binaries built on newer Apple Silicon (e.g. M4/M5 with
+/// `FEAT_CSSC`/`FEAT_SME2`) never crash with SIGILL on M1/M2/M3 Macs (Rule 21, Rule 25).
 #[inline]
 pub(super) fn export_lto_machine(isa: blaze_emit::Isa) -> ExportLtoMachine {
-    if crate::store::TRUSTED_BUILDER {
-        // Trusted builders emit portable opt features so R2-published `std` + `bstd` opt
-        // records run on every arm64 Mac/Linux machine without SIGILL.
-        crate::own_process::portable_opt_machine(isa)
-    } else {
-        blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa).machine
-    }
+    crate::own_process::portable_opt_machine(isa)
 }
 
 /// Flushes buffered parallel-worker `WorkerTypedBatch`es into `lent` in a single post-walk batch,
