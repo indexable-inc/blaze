@@ -1,0 +1,173 @@
+//! Linux `AF_XDP` zero-copy packet socket syscalls (`linux/if_xdp.h`).
+//!
+//! Typed raw Linux syscall wrappers over [`crate::linux_net_abi`]'s `AF_XDP` ABI types:
+//! [`socket_xdp`], [`setsockopt_xdp`], [`getsockopt_xdp_mmap_offsets`], [`bind_xdp`],
+//! [`mmap_xdp_ring`], and [`probe_af_xdp_supported`]. Zero libc, `#![no_std]`, zero heap
+//! allocations, zero panics.
+
+use core::mem::size_of;
+use core::ptr::NonNull;
+
+use super::{
+    fs::{OwnedFd, arg, owned},
+    mem::{MapFlags, Prot, mmap},
+    net::SockFlags,
+    nr, raw,
+};
+use crate::{Errno, Fd};
+
+pub use crate::linux_net_abi::{
+    AF_XDP, SOCK_RAW, SOL_XDP, SockaddrXdp, XDP_COPY, XDP_MMAP_OFFSETS, XDP_PGOFF_RX_RING,
+    XDP_PGOFF_TX_RING, XDP_PKT_CONTD, XDP_RING_NEED_WAKEUP, XDP_RX_RING, XDP_SHARED_UMEM,
+    XDP_STATISTICS, XDP_TX_METADATA, XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING,
+    XDP_UMEM_PGOFF_COMPLETION_RING, XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG,
+    XDP_UMEM_TX_METADATA_LEN, XDP_UMEM_TX_SW_CSUM, XDP_UMEM_UNALIGNED_CHUNK_FLAG,
+    XDP_USE_NEED_WAKEUP, XDP_USE_SG, XDP_ZEROCOPY, XDP_OPTIONS, XdpDesc, XdpMmapOffsets,
+    XdpRingOffset, XdpUmemReg,
+};
+
+/// Typed `SOL_XDP` socket option passed to [`setsockopt_xdp`].
+#[derive(Clone, Copy, Debug)]
+pub enum XdpSockOpt<'a> {
+    /// `XDP_RX_RING`: set the RX descriptor ring entry count (power of two).
+    RxRing(u32),
+    /// `XDP_TX_RING`: set the TX descriptor ring entry count (power of two).
+    TxRing(u32),
+    /// `XDP_UMEM_REG`: register a user-space UMEM slab ([`XdpUmemReg`]).
+    UmemReg(&'a XdpUmemReg),
+    /// `XDP_UMEM_FILL_RING`: set the UMEM Fill ring entry count (power of two).
+    UmemFillRing(u32),
+    /// `XDP_UMEM_COMPLETION_RING`: set the UMEM Completion ring entry count (power of two).
+    UmemCompletionRing(u32),
+}
+
+/// `socket(AF_XDP, SOCK_RAW | flags, 0)`: opens a new Linux `AF_XDP` socket descriptor.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
+    let sock_type = (SOCK_RAW as u32) | flags.bits();
+    // SAFETY: `socket` takes integer domain/type/protocol arguments and dereferences no user memory.
+    owned(unsafe { raw::syscall3(nr::SOCKET, AF_XDP as usize, sock_type as usize, 0) })
+}
+
+/// `setsockopt(socket, SOL_XDP, ...)`: configures an `AF_XDP` socket option or registers UMEM.
+///
+/// # Safety
+///
+/// For [`XdpSockOpt::UmemReg`], `reg.addr..reg.addr + reg.len` must name a live, page-aligned
+/// readable/writable mapping that remains valid until the `AF_XDP` socket is closed and all
+/// associated rings are unmapped.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errno> {
+    let count_word: u32;
+    let (name, ptr, len): (i32, usize, usize) = match opt {
+        XdpSockOpt::RxRing(n) => {
+            count_word = n;
+            (XDP_RX_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+        }
+        XdpSockOpt::TxRing(n) => {
+            count_word = n;
+            (XDP_TX_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+        }
+        XdpSockOpt::UmemReg(reg) => {
+            (XDP_UMEM_REG, core::ptr::from_ref(reg) as usize, size_of::<XdpUmemReg>())
+        }
+        XdpSockOpt::UmemFillRing(n) => {
+            count_word = n;
+            (XDP_UMEM_FILL_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+        }
+        XdpSockOpt::UmemCompletionRing(n) => {
+            count_word = n;
+            (
+                XDP_UMEM_COMPLETION_RING,
+                core::ptr::from_ref(&count_word) as usize,
+                size_of::<u32>(),
+            )
+        }
+    };
+    // SAFETY: `ptr` points to `len` live initialized bytes (`u32` or `XdpUmemReg`) for the
+    // duration of the syscall; for `UmemReg`, the caller guarantees the registered UMEM slab
+    // stays mapped while the socket owns it.
+    raw::check(unsafe {
+        raw::syscall5(nr::SETSOCKOPT, arg(socket), SOL_XDP as usize, name as usize, ptr, len)
+    })
+    .map(|_| ())
+}
+
+/// `getsockopt(socket, SOL_XDP, XDP_MMAP_OFFSETS, ...)`: reads the kernel's ring offsets for
+/// `mmap`ing the RX, TX, Fill, and Completion rings.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> {
+    let mut offsets = XdpMmapOffsets::default();
+    let mut len = size_of::<XdpMmapOffsets>() as u32;
+    // SAFETY: `offsets` is a live writable `XdpMmapOffsets` of `len` bytes and `len` is a live
+    // writable `socklen_t` (`u32`); the kernel writes at most `len` bytes and retains neither pointer.
+    raw::check(unsafe {
+        raw::syscall5(
+            nr::GETSOCKOPT,
+            arg(socket),
+            SOL_XDP as usize,
+            XDP_MMAP_OFFSETS as usize,
+            core::ptr::from_mut(&mut offsets) as usize,
+            core::ptr::from_mut(&mut len) as usize,
+        )
+    })?;
+    Ok(offsets)
+}
+
+/// `bind(socket, sockaddr_xdp, sizeof(sockaddr_xdp))`: binds an `AF_XDP` socket to an interface
+/// and hardware NIC queue.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
+    // SAFETY: `addr` points to `size_of::<SockaddrXdp>()` live initialized bytes read by the kernel.
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::BIND,
+            arg(socket),
+            core::ptr::from_ref(addr) as usize,
+            size_of::<SockaddrXdp>(),
+        )
+    })
+    .map(|_| ())
+}
+
+/// `mmap`s an `AF_XDP` ring (`XDP_PGOFF_RX_RING`, `XDP_PGOFF_TX_RING`,
+/// `XDP_UMEM_PGOFF_FILL_RING`, or `XDP_UMEM_PGOFF_COMPLETION_RING`) into the process's address
+/// space with `PROT_READ | PROT_WRITE` and `MAP_SHARED | MAP_POPULATE`.
+///
+/// # Safety
+///
+/// `socket` must be a valid `AF_XDP` descriptor with the corresponding ring configured via
+/// [`setsockopt_xdp`]. The returned mapping is shared with the kernel and must only be accessed
+/// using the SPSC atomic producer/consumer protocol at offsets reported by
+/// [`getsockopt_xdp_mmap_offsets`], and must be unmapped with `munmap` before releasing ownership.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn mmap_xdp_ring(socket: Fd, len: usize, pgoff: u64) -> Result<NonNull<u8>, Errno> {
+    if len == 0 {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: `hint` is `None` so the kernel chooses a fresh non-overlapping mapping of `socket`
+    // at ring offset `pgoff`; the caller upholds shared-ring atomic synchronization and `munmap`.
+    unsafe {
+        mmap(
+            None,
+            len,
+            Prot::READ | Prot::WRITE,
+            MapFlags::SHARED | MapFlags::POPULATE,
+            Some(socket),
+            pgoff,
+        )
+    }
+}
+
+/// Runtime kernel probe: returns `true` if `socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0)` succeeds
+/// (meaning `CONFIG_XDP_SOCKETS` is enabled and permitted for this process).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn probe_af_xdp_supported() -> bool {
+    socket_xdp(SockFlags::CLOSE_ON_EXEC).is_ok()
+}

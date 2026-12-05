@@ -54,6 +54,10 @@ pub mod task;
 /// The socket calls `posix::net` needs beyond `net`'s: whole message headers, batches,
 /// option bytes.
 pub mod sock;
+/// Linux `AF_XDP` zero-copy packet sockets (`linux/if_xdp.h`): UMEM, Fill/Comp/RX/TX rings.
+pub mod xdp;
+/// Linux RDMA (`ibverbs`/`uverbs`) sysfs capability probe and `mlx5` BlueFlame MMIO doorbell.
+pub mod rdma;
 mod uring;
 mod wait;
 
@@ -102,6 +106,11 @@ pub use uring::{BufReg, FileIndexRange, RSRC_REGISTER_SPARSE, RsrcRegister, Rsrc
 pub use uring::{
     MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER, MemRegionReg, REG_WAIT_TS, RegWait, RegionDesc,
     io_uring_enter_reg_wait,
+};
+pub use uring::{
+    IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, IORING_ZCRX_AREA_DMABUF,
+    OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, SOL_UDP, UDP_GRO, UDP_SEGMENT,
+    ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg, ZcrxOffsets, ZcrxRqe,
 };
 pub use wait::{
     ClockId, FUTEX_ANY, PollEvents, PollFd, SigSet, clock_gettime, clock_gettime_vdso,

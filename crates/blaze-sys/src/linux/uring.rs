@@ -8,6 +8,12 @@ use super::{
 };
 use crate::{Errno, Fd, Timespec};
 
+pub use crate::linux_net_abi::{
+    IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, IORING_ZCRX_AREA_DMABUF,
+    OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, SOL_UDP, UDP_GRO, UDP_SEGMENT,
+    ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg, ZcrxOffsets, ZcrxRqe,
+};
+
 flag_set! {
     /// `io_uring_setup`'s flags.
     SetupFlags: u32 {
@@ -208,7 +214,7 @@ pub unsafe fn io_uring_enter(
 pub const ETIME: Errno = Errno::Unlisted(62);
 
 /// One typed `io_uring_register`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum Register<'a> {
     /// `IORING_REGISTER_BUFFERS`: fixed buffers, pinned for the ring's life. Each is an
     /// `iovec`: an address and a length.
@@ -246,6 +252,10 @@ pub enum Register<'a> {
     /// [`io_uring_enter_reg_wait`] names by offset.
     /// replaces libc::syscall(libc::SYS_io_uring_register) with IORING_REGISTER_MEM_REGION (as blaze_sys::linux::io_uring_register(ring, Register::MemRegion(&MemRegionReg)))
     MemRegion(&'a MemRegionReg),
+    /// `IORING_REGISTER_ZCRX_IFQ` (6.15+): registers a NIC receive queue and refill ring for
+    /// hardware zero-copy receive ([`IORING_OP_RECV_ZC`]), `nr_args` 1. The kernel writes back
+    /// `offsets` and `zcrx_id` into `ZcrxIfqReg` on success.
+    ZcrxIfq(&'a mut ZcrxIfqReg),
 }
 
 /// `IORING_MEM_REGION_TYPE_USER`: [`RegionDesc::flags`]'s bit for memory the caller mapped
@@ -510,8 +520,10 @@ const _: () = {
 /// memory that stays mapped while the group is registered. For [`Register::MemRegion`],
 /// `region_uptr` names a live descriptor the caller holds exclusively (the kernel writes it
 /// back), and its `user_addr` is `size` bytes, a whole number of pages and page-aligned, that
-/// stay mapped until the ring is closed.
-/// replaces libc::syscall(libc::SYS_io_uring_register) (as blaze_sys::linux::io_uring_register(ring: Fd, Register::...); opcodes 0..=3 (buffers, files), ENABLE_RINGS (12), FILES2 (13), FILES_UPDATE2 (14), PBUF_RING (22), UNREGISTER_PBUF_RING (23), FILE_ALLOC_RANGE (25), MEM_REGION (34); returns Result<(), Errno>)
+/// stay mapped until the ring is closed. For [`Register::ZcrxIfq`], `area_ptr` names a live
+/// [`ZcrxAreaReg`], `region_ptr` names a live [`RegionDesc`], and both the packet buffer area
+/// and refill ring memory stay mapped until the ring is closed.
+/// replaces libc::syscall(libc::SYS_io_uring_register) (as blaze_sys::linux::io_uring_register(ring: Fd, Register::...); opcodes 0..=3 (buffers, files), ENABLE_RINGS (12), FILES2 (13), FILES_UPDATE2 (14), PBUF_RING (22), UNREGISTER_PBUF_RING (23), FILE_ALLOC_RANGE (25), ZCRX_IFQ (32), MEM_REGION (34); returns Result<(), Errno>)
 /// replaces libc::SYS_io_uring_register
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -532,6 +544,9 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
         Register::FileAllocRange(range) => (25, core::ptr::from_ref(range) as usize, 0),
         Register::EnableRings => (12, 0, 0),
         Register::MemRegion(reg) => (34, core::ptr::from_ref(reg) as usize, 1),
+        Register::ZcrxIfq(reg) => {
+            (IORING_REGISTER_ZCRX_IFQ as usize, core::ptr::from_mut(reg) as usize, 1)
+        }
     };
     // SAFETY: the argument (null for none) is `count` live entries, or the one live struct
     // the opcode reads, which the kernel reads during the call and does not keep; the caller

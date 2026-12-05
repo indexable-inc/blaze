@@ -1,0 +1,181 @@
+//! Linux RDMA (`ibverbs`/`uverbs`) sysfs capability probe and `mlx5` BlueFlame MMIO doorbell
+//! write helper — zero external C libraries (`libibverbs`/`libmlx5` not required), `#![no_std]`.
+//!
+//! Probes `/sys/class/infiniband/` and `/dev/infiniband/uverbs*` via raw Linux syscalls
+//! (`openat`, `getdents64`, `read`) to classify bare-metal ConnectX (`mlx5`), AWS EFA, and
+//! Azure `mlx5` SR-IOV VFs without spawning processes or allocating heap memory.
+
+use core::sync::atomic::{Ordering, fence};
+
+use super::fs::{CWD, OpenFlags, getdents64, openat, read};
+use crate::{Errno, Path};
+
+pub use crate::linux_net_abi::{
+    MLX5_BF_ALIGNMENT, MLX5_BF_MAX_INLINE_BYTES, PCI_VENDOR_AMAZON, PCI_VENDOR_MELLANOX,
+    PCI_VENDOR_MICROSOFT, RdmaDeviceCap, RdmaDeviceKind, classify_infiniband_device,
+    default_cap_for_kind, parse_hex_u16,
+};
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn read_sysfs_file(dir_fd: crate::Fd, rel_path: Path<'_>, buf: &mut [u8]) -> usize {
+    let Ok(fd) = openat(dir_fd, rel_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0) else {
+        return 0;
+    };
+    read(fd.fd(), buf).unwrap_or(0)
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn probe_uverbs_present() -> bool {
+    let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
+    let Ok(dir) = openat(CWD, Path::new(c"/dev/infiniband"), flags, 0) else {
+        return false;
+    };
+    let mut dirent_buf = [0u8; 512];
+    let Ok(entries) = getdents64(dir.fd(), &mut dirent_buf) else {
+        return false;
+    };
+    for entry in entries {
+        if entry.name.len() >= 6 && entry.name.get(..6) == Some(b"uverbs") {
+            return true;
+        }
+    }
+    false
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn probe_hyperv_vmbus() -> bool {
+    let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
+    openat(CWD, Path::new(c"/sys/bus/vmbus"), flags, 0).is_ok()
+}
+
+/// Probes `/sys/class/infiniband/` and `/dev/infiniband/uverbs*` using raw Linux syscalls and
+/// returns the highest-floor [`RdmaDeviceCap`] detected on this host (`MellanoxConnectX` >
+/// `AwsEfa` > `AzureMlx5Sriov` > `Unknown`), or `None` if no InfiniBand/RDMA adapter is present.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
+    let dir_flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
+    let ib_dir = openat(CWD, Path::new(c"/sys/class/infiniband"), dir_flags, 0).ok()?;
+
+    let uverbs_present = probe_uverbs_present();
+    let is_hyperv = probe_hyperv_vmbus();
+
+    let mut dirent_buf = [0u8; 1024];
+    let mut best: Option<RdmaDeviceCap> = None;
+
+    // Bounded reads so a hostile or huge sysfs directory can never loop unboundedly (Rule 18).
+    let mut rounds = 0u32;
+    while rounds < 16 {
+        rounds = rounds.wrapping_add(1);
+        let Ok(entries) = getdents64(ib_dir.fd(), &mut dirent_buf) else {
+            break;
+        };
+        let mut saw_any = false;
+        for entry in entries {
+            saw_any = true;
+            if entry.name == b"." || entry.name == b".." || entry.name.is_empty() {
+                continue;
+            }
+            let mut path_buf = [0u8; 64];
+            let Ok(dev_rel) = Path::in_buffer(entry.name, &mut path_buf) else {
+                continue;
+            };
+            let Ok(dev_dir) = openat(ib_dir.fd(), dev_rel, dir_flags, 0) else {
+                continue;
+            };
+
+            let mut board_buf = [0u8; 64];
+            let board_len = read_sysfs_file(dev_dir.fd(), Path::new(c"board_id"), &mut board_buf);
+            let board = board_buf.get(..board_len).unwrap_or(&[]);
+
+            let mut vendor_buf = [0u8; 32];
+            let vendor_len =
+                read_sysfs_file(dev_dir.fd(), Path::new(c"device/vendor"), &mut vendor_buf);
+            let vendor = vendor_buf.get(..vendor_len).unwrap_or(&[]);
+
+            let kind = classify_infiniband_device(entry.name, board, vendor, is_hyperv);
+            let mut cap = default_cap_for_kind(kind, uverbs_present);
+            let copy_len = entry.name.len().min(cap.name.len());
+            let mut i = 0usize;
+            while i < copy_len {
+                if let (Some(&b), Some(dst)) = (entry.name.get(i), cap.name.get_mut(i)) {
+                    *dst = b;
+                }
+                i = i.wrapping_add(1);
+            }
+            cap.name_len = copy_len as u8;
+
+            let replace = match best {
+                None => true,
+                Some(prev) => cap.priority_rank() > prev.priority_rank(),
+            };
+            if replace {
+                best = Some(cap);
+            }
+        }
+        if !saw_any {
+            break;
+        }
+    }
+
+    best
+}
+
+/// Writes an `mlx5` BlueFlame inline WQE/doorbell burst directly into a write-combining PCIe
+/// MMIO BlueFlame register (`bf_reg`) in 64-bit little-endian words.
+///
+/// Validates before touching MMIO:
+/// - `bf_reg` is non-null and 64-byte cache-line aligned ([`MLX5_BF_ALIGNMENT`]).
+/// - `wqe_bytes` is non-empty, `<= MLX5_BF_MAX_INLINE_BYTES` (256 B), and a multiple of 8 bytes.
+///
+/// # Safety
+///
+/// `bf_reg` must point to a valid, exclusively-owned write-combining MMIO BlueFlame register
+/// mapped for the target `mlx5` UAR page with at least `wqe_bytes.len()` writable bytes, and
+/// `wqe_bytes` must encode a valid `mlx5` WQE control + data segment for the active QP.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn write_blueflame_doorbell(bf_reg: *mut u8, wqe_bytes: &[u8]) -> Result<(), Errno> {
+    if bf_reg.is_null()
+        || (bf_reg as usize) & (MLX5_BF_ALIGNMENT - 1) != 0
+        || wqe_bytes.is_empty()
+        || wqe_bytes.len() > MLX5_BF_MAX_INLINE_BYTES
+        || (wqe_bytes.len() & 7) != 0
+    {
+        return Err(Errno::Inval);
+    }
+
+    // Ensure all prior host-memory WQE / SGE stores are globally visible to the ConnectX HCA
+    // before ringing the PCIe MMIO BlueFlame doorbell.
+    fence(Ordering::Release);
+
+    let words = wqe_bytes.len() >> 3;
+    let mut i = 0usize;
+    while i < words {
+        let base = i << 3;
+        let b0 = wqe_bytes.get(base).copied().unwrap_or(0);
+        let b1 = wqe_bytes.get(base.wrapping_add(1)).copied().unwrap_or(0);
+        let b2 = wqe_bytes.get(base.wrapping_add(2)).copied().unwrap_or(0);
+        let b3 = wqe_bytes.get(base.wrapping_add(3)).copied().unwrap_or(0);
+        let b4 = wqe_bytes.get(base.wrapping_add(4)).copied().unwrap_or(0);
+        let b5 = wqe_bytes.get(base.wrapping_add(5)).copied().unwrap_or(0);
+        let b6 = wqe_bytes.get(base.wrapping_add(6)).copied().unwrap_or(0);
+        let b7 = wqe_bytes.get(base.wrapping_add(7)).copied().unwrap_or(0);
+        let word = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        // SAFETY: `bf_reg` is non-null, 64-byte aligned (hence 8-byte aligned), and the caller
+        // guarantees `bf_reg..bf_reg + wqe_bytes.len()` is a valid exclusive write-combining MMIO
+        // BlueFlame register; `i < words` keeps `dst` strictly within bounds.
+        unsafe {
+            let dst = bf_reg.cast::<u64>().add(i);
+            core::ptr::write_volatile(dst, word);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    // Drain write-combining store buffer in program order before returning to caller.
+    fence(Ordering::SeqCst);
+    Ok(())
+}
