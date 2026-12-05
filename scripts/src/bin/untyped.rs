@@ -1137,10 +1137,9 @@ fn selftest(tests: &Tests) {
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let tests = Tests::new(SCRIPT);
-    match args.as_slice() {
+    match args {
         [one] if one == "selftest" => selftest(&tests),
         [one] => main_with(&tests, &input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -1148,6 +1147,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

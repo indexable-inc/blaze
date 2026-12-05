@@ -516,8 +516,8 @@ pub const DUP_MAGIC: [u8; 4] = *b"CUST";
     println!("{SCRIPT}: selftest ok");
 }
 
-fn main() {
-    let first = std::env::args().nth(1).unwrap_or_default();
+pub(crate) fn run_cli(args: &[String]) {
+    let first = args.first().map(String::as_str).unwrap_or_default();
     if first == "selftest" {
         selftest();
         return;
@@ -529,7 +529,7 @@ fn main() {
         }
         return;
     }
-    let args = input::parse::<Args>(&first, SCRIPT);
+    let args = input::parse::<Args>(first, SCRIPT);
     let _ = args.command.as_str();
     let root: PathBuf = fs::canonicalize(&args.root)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&args.root));
@@ -544,4 +544,10 @@ fn main() {
         std::process::exit(1);
     }
     println!("{SCRIPT}: {count} unique magic headers, 0 cross-file duplicates");
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }

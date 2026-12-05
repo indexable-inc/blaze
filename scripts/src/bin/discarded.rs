@@ -214,12 +214,11 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let tests = Tests::new(SCRIPT);
     // A plain `fn main`'s one heap, handed down (proc_macro_modules does the same).
     let heap = blaze_own::Heap::process();
-    match args.as_slice() {
+    match args {
         [one] if one == "selftest" => selftest(&tests, heap.alloc()),
         [one] => main_with(&tests, &input::parse::<Args>(one, SCRIPT), heap.alloc()),
         _ => {
@@ -227,6 +226,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

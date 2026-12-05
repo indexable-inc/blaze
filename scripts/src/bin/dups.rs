@@ -6824,8 +6824,8 @@ pub fn profile_path(v: u32) -> (&'static str, String) {
     assert!(hits1.get("alpha").map_or(0, Vec::len) > hits0.get("alpha").map_or(0, Vec::len));
 }
 
-fn main() {
-    let mut argv = std::env::args().skip(1);
+pub(crate) fn run_cli(args: &[String]) {
+    let mut argv = args.iter();
     let Some(first) = argv.next() else {
         eprintln!("{DOC}");
         fail(SCRIPT, "expected one JSON argument or `selftest`");
@@ -6842,6 +6842,12 @@ fn main() {
         println!("{DOC}");
         return;
     }
-    let args: Args = input::parse(&first, SCRIPT);
+    let args: Args = input::parse(first, SCRIPT);
     cmd_main(args);
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
