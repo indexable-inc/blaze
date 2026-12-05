@@ -826,7 +826,7 @@ impl Cx {
     /// Executes one typed [`blaze_machine::Request`] through `handler` under a child
     /// [`Cx::span`], checking this context's cancellation and deadline before dispatching and
     /// delivering the request's (possibly borrowed) answer to `deliver`.
-    pub fn run_with<#[blaze::linear] R, H, #[blaze::linear] Out>(
+    pub fn run_with<R, H, Out>(
         &self,
         span_name: &'static str,
         #[blaze::consumes] handler: &mut H,
@@ -857,7 +857,7 @@ impl Cx {
     /// under a child [`Cx::span`], checking this context's cancellation and deadline before
     /// dispatching. For requests whose answer borrows handler scratch bytes (such as
     /// `blaze_core::request::Read`), use [`Cx::run_with`].
-    pub fn run<#[blaze::linear] R, H, #[blaze::linear] A>(
+    pub fn run<R, H, A>(
         &self,
         span_name: &'static str,
         #[blaze::consumes] handler: &mut H,

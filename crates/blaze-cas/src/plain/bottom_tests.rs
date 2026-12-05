@@ -67,7 +67,7 @@ impl fmt::Display for Bottomed {
     }
 }
 
-fn broke<#[blaze::linear] E: fmt::Display>(what: &'static str, #[blaze::consumes] why: E) -> Broken<Bottomed> {
+fn broke<E: fmt::Display>(what: &'static str, #[blaze::consumes] why: E) -> Broken<Bottomed> {
     Broken::Oracle(Bottomed::Broke { what, why: why.to_string() })
 }
 

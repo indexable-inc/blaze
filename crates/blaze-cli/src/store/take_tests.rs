@@ -222,13 +222,13 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
     assert!(world.records.public.iter().all(|(key, _)| lent.get(&CasKey(*key)).expect("a get").is_none()), "a refused set's record was put");
 }
 
-fn harness<#[blaze::linear] E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> Broke {
+fn harness<E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> Broke {
     Broke::Harness(said(what, error))
 }
 
 /// `what: error` as text, the error taken by value and ended with it: the words a harness
 /// failure is told in, where it is kept before it can be returned (an `Origin`'s `fault_err`).
-fn said<#[blaze::linear] E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> std::string::String {
+fn said<E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> std::string::String {
     format!("{what}: {error}")
 }
 

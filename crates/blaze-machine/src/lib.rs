@@ -395,7 +395,7 @@ pub struct Batch<R, const CAP: usize> {
     items: FixedVec<R, CAP>,
 }
 
-impl<#[blaze::linear] R, const CAP: usize> Batch<R, CAP> {
+impl<R, const CAP: usize> Batch<R, CAP> {
     /// Creates an empty batch with compile-time capacity `CAP`.
     #[inline]
     pub const fn new() -> Self {
@@ -404,7 +404,7 @@ impl<#[blaze::linear] R, const CAP: usize> Batch<R, CAP> {
 
     /// Appends one request to the batch; refuses cleanly with the request returned if full.
     #[inline]
-    pub fn try_push(&mut self, #[blaze::consumes] req: R) -> Result<usize, R> {
+    pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] req: R) -> Result<usize, R> {
         let idx = self.items.len();
         self.items.push(req).map(|()| idx).map_err(|full| full.value)
     }

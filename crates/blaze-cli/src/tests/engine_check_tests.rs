@@ -2783,7 +2783,7 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
 /// names `Driven::map_all`): it reaches `engine_check::check` through more than one wrapping (a
 /// pool task's first `put`, a `Store::map_all` past the certificate), so it is read by what it
 /// says rather than matched by one nesting of variants.
-fn words_of<#[blaze::linear] E: core::fmt::Display>(#[blaze::consumes] error: E) -> std::string::String {
+fn words_of<E: core::fmt::Display>(#[blaze::consumes] error: E) -> std::string::String {
     error.to_string()
 }
 
