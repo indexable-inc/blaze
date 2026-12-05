@@ -55,7 +55,9 @@ if [ "$max_jobs" -gt 1 ] && blaze build --help 2>&1 | grep -q -- '--workers'; th
   workers_flag=(--workers "$per_job_workers")
 fi
 
-base_home="${BLAZE_HOME:-$HOME/.blaze}"
+real_home="$HOME"
+base_home="${BLAZE_HOME:-$real_home/.blaze}"
+export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
 fresh="$dir.new"
 log_dir="$dir.logs"
 work_homes="$dir.homes"
@@ -66,16 +68,18 @@ trap 'rm -rf "$log_dir" "$work_homes"' EXIT
 prepare_worker_home() {
   local slot=$1
   local wh="$work_homes/slot-$slot"
-  mkdir -p "$wh"
+  local wb="$wh/.blaze"
+  mkdir -p "$wb"
+  chmod 700 "$wb"
   local d
   for d in bin toolchain warm-toolchain c-cache native-sysroot-v1 sources; do
     if [ -e "$base_home/$d" ]; then
-      ln -s "$base_home/$d" "$wh/$d"
+      ln -s "$base_home/$d" "$wb/$d"
     fi
   done
-  for d in proc-macro build-script sdk-answers; do
-    if [ -d "$base_home/$d" ]; then
-      cp -a "$base_home/$d" "$wh/$d"
+  for d in store proc-macro build-script sdk-answers env-secret; do
+    if [ -e "$base_home/$d" ]; then
+      cp -a "$base_home/$d" "$wb/$d"
     fi
   done
   printf '%s\n' "$wh"
@@ -85,13 +89,14 @@ build_one() {
   local name=$1
   local use_worker_cap=$2
   local worker_home=$3
+  local worker_blaze="$worker_home/.blaze"
   local t0 t1
   local wargs=()
   if [ "$use_worker_cap" = "true" ] && [ "${#workers_flag[@]}" -gt 0 ]; then
     wargs=("${workers_flag[@]}")
   fi
   t0=$(date +%s)
-  if ! BLAZE_HOME="$worker_home" run_bounded 1800 blaze build --aot-experimental ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
+  if ! HOME="$worker_home" BLAZE_HOME="$worker_blaze" run_bounded 1800 blaze build --aot-experimental ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
     echo "build.sh: blaze build --aot-experimental -p $pkg --bin $name failed" >&2
     return 1
   fi
@@ -105,18 +110,18 @@ build_one() {
 
 total_start=$(date +%s)
 
-# Stage 1: build the first script serially on the primary BLAZE_HOME so shared toolchain/C/proc-macro
-# caches are warmed once before spawning isolated parallel workers.
+# Stage 1: build the first script serially on the primary HOME so shared toolchain/store/C/proc-macro
+# caches are warmed once before cloning isolated per-worker HOME/.blaze directories.
 first_bin="${bins_arr[0]}"
-build_one "$first_bin" "false" "$base_home" || die "blaze build --aot-experimental -p $pkg --bin $first_bin failed"
+build_one "$first_bin" "false" "$real_home" || die "blaze build --aot-experimental -p $pkg --bin $first_bin failed"
 
-# Stage 2: build remaining scripts across persistent workers (no batch barriers, isolated store/ per slot).
+# Stage 2: build remaining scripts across persistent workers (no batch barriers, isolated HOME/.blaze/store per slot).
 if [ "${#bins_arr[@]}" -gt 1 ]; then
   remaining=$(( ${#bins_arr[@]} - 1 ))
   if [ "$max_jobs" -le 1 ] || [ "$remaining" -eq 1 ]; then
     for ((i = 1; i < ${#bins_arr[@]}; i++)); do
       name="${bins_arr[$i]}"
-      build_one "$name" "false" "$base_home" || die "blaze build --aot-experimental -p $pkg --bin $name failed"
+      build_one "$name" "false" "$real_home" || die "blaze build --aot-experimental -p $pkg --bin $name failed"
     done
   else
     active_jobs="$max_jobs"
