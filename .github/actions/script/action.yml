@@ -1,8 +1,9 @@
 # The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts-release/src/bin/<name>.rs`
 # for release), job-scoped and built standalone with pinned v2 `blaze` (.github/blaze-cli-version)
 # and cached as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. Cache hits
-# cost only key hashing and restore; misses build only the binaries `bins.sh <job>` needs with
-# `blaze build --aot-experimental` (zero cargo, zero rustc, zero rustup) and cache the outputs.
+# cost only key hashing and restore; misses build `blaze-scripts` once for `scripts` (with symlinks
+# for all 28 gate scripts) or the job's binaries with `blaze build --aot-experimental` (zero cargo,
+# zero rustc, zero rustup) and cache the outputs.
 name: script
 description: the repository's job-scoped built scripts, from the Actions cache or built with pinned v2 blaze
 inputs:
