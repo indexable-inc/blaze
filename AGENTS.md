@@ -32,26 +32,26 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   structured ADTs, relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs), even when
   alien to humans. **Dual front ends over 1 core:** non-terminal + terminal (`cd`/`ls`/pipes/TUIs);
   never nerf LLM power. Use `blaze query`/`inspect`/`codemod`/`prof`.
-- **Scope, stack & verification:** Workspaces (`reth`, `tempo`, `blaze`);
-  `check`/`build`/`run`/`test`; end state `#![no_std]` sans-IO `bstd` + `using alloc: Alloc<'_>`;
-  **not now:** `blaze watch`, Buck/Bazel, remote runs. Pinned nightly (`pins/toolchain`) builds
-  core; `blaze` builds all else (Tier 0 `#[blaze::reflect]`/`inline for`/`#[blaze::soa]`; Tier 1
-  Lean-4 AArch64 SFI `x26`/`x23` `pal::ix` — sandboxed, live-migratable + `bstd::actors` `.do`
-  V1->V2 hot-reload; Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:** 99% Blaze types; 1%
-  `requires`/`ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean 4 checkers/tables.
-- **Before work & responses:** **Root:** ONLY `invoke_subagent`/`send_message`; queue via pure-Blaze
-  `scripts --bin tasks` (or live coordinator). **Subagents:** read `must_read_blaze` &
-  `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`) &
-  [philosophy](docs/philosophy.md). Docs: [README](docs/README.md), `.agents/skills/`.
-  **Responses:** lead with the answer; concise prose + scaled HTML bars via `generative_ui`
+- **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
+  + `using alloc: Alloc<'_>`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`
+  builds core; `blaze` builds all else (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64
+  SFI `x26`/`x23` `pal::ix` — sandboxed, live-migratable + `bstd::actors` `.do` V1->V2; Tier 2
+  `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:** 99% Blaze types; 1% `requires`/`ensures`
+  (`blaze-verify`/`Op::Assume`); 0.01% Lean 4 checkers/tables.
+- **Before work & responses:** **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
+  --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
+  gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
+  `.agents/skills/`. **Skeptical pre-mortem on slow loops (`>2 min` — CI, releases, full builds,
+  deploys, benches):** before launching AND while waiting, audit every seam end-to-end (unwired
+  callers, wire/auth/flag/version parity, stale pins, cache/timeout cliffs) to kill P0 mismatches in
+  seconds, not after 30m. **Responses:** answer first; concise + HTML bars via `generative_ui`
   (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
-The 35 rules below apply to every task. All 89 rules, in full, are in the skill each heading names
-(`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
-versioning. Rule numbers are stable ids: they run to 102, and each of the 13 merged numbers points
-at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
+The 35 rules below apply to every task; all 89 rules live in `.agents/skills/<skill>/SKILL.md` (plus
+`releasing/SKILL.md`). Stable ids run to 102 (13 merged point to their absorber). Edit
+`scripts/src/bin/rules.rs` and run `write` to change rules.
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Unified bstd containers (using alloc + region/DropWith); no Frame*/Unmanaged*/A*/<A>/std/leak.
@@ -97,7 +97,7 @@ at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` 
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
 - **34. work-on-the-mac**: Agent builds/tests/smokes/benches run on Mac; Linux/Windows-only work runs in CI; no VM, no AWS.
 - **48. agents-are-a-cost**: Root: ONLY subagents; queue in agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
-- **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
+- **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.

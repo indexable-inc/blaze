@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), all agent work on the Mac (no VM, no AWS host; Linux/Windows-only work in CI), a timeout on every command, preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), all agent work on the Mac (no VM, no AWS host; Linux/Windows-only work in CI), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -204,6 +204,19 @@ a longer limit hoping it passes (`no-fallback`), and never let a script sleep an
 bound. A wait of more than a minute (a build, a long job, a pull request's checks) runs in the
 background with a notification when it ends; the root coordinator delegates builds and long jobs to
 subagents (`agents-are-a-cost`) and never sits in a foreground wait while the user or lanes need it.
+**Skeptical pre-mortem on every slow loop (`>2 min` — CI workflows, releases, full builds, deploys,
+long benchmarks):** Whenever you are about to launch OR are waiting on any feedback loop longer than
+2 minutes, never sit passively assuming it will go green — actively run a skeptical pre-mortem
+auditing every seam end-to-end both **before launching** AND **while waiting**: (1) **unwired
+callers & live entry points** (verify the exact binary, workflow job, release asset, or deploy
+entrypoint invokes the new path rather than a stale or legacy branch; `failing-e2e-first`); (2)
+**wire, auth, flag, env, and version parity** (verify every protocol header, token/OIDC audience,
+CLI flag, env var, config schema, and target triple matches between producer and consumer across
+OSes); (3) **stale pins & inputs** (toolchain pins, locked digests, runner/container images,
+prebuilt URLs, and checked-in manifests); and (4) **cache & timeout cliffs** (cold-cache fallback
+cost, artifact size/TTL limits, and per-step deadlines). Killing a P0 seam mismatch in seconds —
+cancelling and re-launching immediately rather than waiting out a doomed 30-minute run — beats
+discovering it at the end of the loop every time (`claims-from-evidence`, `sharpen-your-tools`).
 
 ## act-on-snapshots (rule 80)
 
