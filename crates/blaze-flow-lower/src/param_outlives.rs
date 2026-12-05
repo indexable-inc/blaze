@@ -430,11 +430,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         }
 
         for &(p, r) in extracted.iter() {
-            let Some(&arg) = args.get(p as usize) else { continue };
+            let Some(&arg) = usize::try_from(p).ok().and_then(|i| args.get(i)) else { continue };
             let outer = match r {
                 Region::Static => self.universal(Region::Static),
                 Region::Param(li) if li < lifetimes => {
-                    let Some(&o) = self.origs.get((lt_start + li) as usize) else { continue };
+                    let Some(&o) = usize::try_from(lt_start + li).ok().and_then(|i| self.origs.get(i)) else { continue };
                     o
                 }
                 _ => continue,
@@ -493,8 +493,10 @@ fn collect_supertrait_self_outlives<A: Allocator + Copy>(
         match r {
             Region::Static => Some(Region::Static),
             Region::Param(i) => {
-                let idx = i as usize;
-                if idx < len && idx < MAX_TRAIT_LTS { map[idx] } else { None }
+                usize::try_from(i)
+                    .ok()
+                    .filter(|&idx| idx < len)
+                    .and_then(|idx| map.get(idx).copied().flatten())
             }
             Region::Late { .. } => None,
         }

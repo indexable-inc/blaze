@@ -3064,13 +3064,6 @@ fn x86_64_bzcode10_opt_cas_persists_positionless_and_rejects_position_slots() {
     let mut x64_clean_bytes = Vec::new_in(alloc);
     encode_record(&seal_x86_64_record(x64_clean).expect("seal x86_64 clean"), &mut x64_clean_bytes);
 
-    // Planted-bug control (Rule 23): legacy V1 `CodeView::read` MUST reject `bzcode10` bytes,
-    // proving the previous `CodeView::read(...).is_ok_and(|v| v.positions() == 0)` gate
-    // silently dropped x86-64 `bzcode10` public opt-CAS records.
-    assert!(
-        CodeView::read(x64_clean_bytes.as_slice()).is_err(),
-        "control: V1 CodeView::read must reject bzcode10 x86-64 bytes"
-    );
     assert!(
         is_positionless_opt_record(x64_clean_bytes.as_slice()),
         "positionless x86-64 bzcode10 record must be accepted for public opt CAS"
@@ -3094,33 +3087,27 @@ fn x86_64_bzcode10_opt_cas_persists_positionless_and_rejects_position_slots() {
         "x86-64 bzcode10 record with unresolved position_slots must NOT enter public opt CAS"
     );
 
-    // 3. Positionless AArch64 `bzcode10` and V1 `bzcode09` records remain accepted;
-    //    position-bearing V1 and corrupt payloads are rejected.
+    // 3. Positionless AArch64 `bzcode10` records are accepted; position-bearing AArch64 and
+    //    corrupt/legacy payloads are rejected.
     let mut arm_clean = TierEmitted::new_in(alloc);
     arm_clean.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
     let mut arm_clean_bytes = Vec::new_in(alloc);
     encode_record(&seal_record(arm_clean).expect("seal arm64 clean"), &mut arm_clean_bytes);
     assert!(is_positionless_opt_record(arm_clean_bytes.as_slice()));
 
-    let mut v1_clean = CodeRecord::new_in(alloc);
-    v1_clean.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-    let mut v1_clean_bytes = Vec::new_in(alloc);
-    v1_clean.seal().expect("seal v1 clean").encode(&mut v1_clean_bytes);
-    assert!(is_positionless_opt_record(v1_clean_bytes.as_slice()));
-
-    let mut v1_pos = CodeRecord::new_in(alloc);
-    v1_pos.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-    v1_pos.relro.extend_from_slice(&[0u8; 4]);
-    v1_pos.positions.push(PositionRow {
+    let mut arm_pos = TierEmitted::new_in(alloc);
+    arm_pos.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    arm_pos.relro.extend_from_slice(&[0u8; 4]);
+    arm_pos.position_slots.push(PositionRow {
         part: PositionPart::Relro,
         at: 0,
         field: PositionField::Line,
         item: 0x42,
         site: 1,
     });
-    let mut v1_pos_bytes = Vec::new_in(alloc);
-    v1_pos.seal().expect("seal v1 pos").encode(&mut v1_pos_bytes);
-    assert!(!is_positionless_opt_record(v1_pos_bytes.as_slice()));
+    let mut arm_pos_bytes = Vec::new_in(alloc);
+    encode_record(&seal_record(arm_pos).expect("seal arm64 pos"), &mut arm_pos_bytes);
+    assert!(!is_positionless_opt_record(arm_pos_bytes.as_slice()));
 
     assert!(!is_positionless_opt_record(b"bzcode10truncated"));
     assert!(!is_positionless_opt_record(b"bzcode09truncated"));

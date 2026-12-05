@@ -383,6 +383,8 @@ fn hash_isa(h: &mut Hasher, isa: Isa) {
     let arch_byte: u8 = match isa.arch {
         blaze_emit::Arch::Arm64 => 0,
         blaze_emit::Arch::X86_64 => 1,
+        blaze_emit::Arch::Nvptx64 => 2,
+        blaze_emit::Arch::Amdgpu => 3,
     };
     let os_byte: u8 = match isa.os {
         blaze_emit::Os::MacOs => 0,
