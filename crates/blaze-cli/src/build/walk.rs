@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeRecord, CodeView, NO_TARGET, Site, SiteKind, Symbol as CodeSymbol};
+use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{Entry, InitStatic};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ladder::body_ids::{self, BodyIds as _, LIR_STUB_MAGIC, RowKind, Scratch, Stepped, Walk};
@@ -29,7 +29,7 @@ use crate::code_pool::{
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
 use crate::phases::Phases;
-use crate::{CliError, program, run_names};
+use crate::{CliError, run_names};
 
 use super::assemble::{build_crate_name_map, crate_of_item, format_symbol_name_fast};
 use super::error::*;
@@ -44,16 +44,6 @@ pub(super) const EXPORT_PAR_MIN_MISSES: usize = 4;
 /// `walk_remaining_parallel` before committing `Lent` so mid-walk cancellation, deadline, or
 /// panic never discards minutes of freshly compiled records (Rule 18).
 pub(super) const EXPORT_PUT_FLUSH_BATCH: usize = 4096;
-
-/// Extracts the trimmed UTF-8 diagnostic reason embedded in an unbuilt stub's `CodeRecord` relro.
-pub(super) fn unbuilt_stub_reason(bytes: &[u8]) -> &str {
-    CodeView::read(bytes)
-        .ok()
-        .and_then(|v| core::str::from_utf8(v.relro()).ok())
-        .map(str::trim_end)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("<unreadable unbuilt stub>")
-}
 
 /// Immediately reports every [`RowOutcome::UnbuiltStub`] in `outcomes[start..]` on `err`,
 /// naming its walk row, formatted Rust symbol name, and exact stub reason from its relro payload.
@@ -99,7 +89,7 @@ where
             continue;
         };
         let row = start + offset;
-        let reason = unbuilt_stub_reason(bytes.as_slice());
+        let reason = crate::unbuilt_stub::reason(bytes.as_slice());
         let name = format_symbol_name_fast(
             walk.symbol(row),
             walk.tabled(row),
@@ -118,14 +108,10 @@ where
     Ok(())
 }
 
-/// Maximum message length embedded in an unbuilt-function trap stub (fits in AArch64 `movz w2`).
-const MAX_STUB_MSG: usize = 512;
-
-/// Builds a canonical position-free `CodeRecord` for an unbuilt cold callee that writes `message`
-/// to stderr (fd 2) and terminates with exit status 125 (`program::NOT_RUN`). All transient
-/// formatting and `CodeRecord` construction live in `row_scratch` (reset before use) and the
-/// exact encoded stub bytes are returned in `SharedAlloc`, touching neither `standing.frame` nor
-/// `export_frame`.
+/// Builds the unbuilt-function trap stub ([`crate::unbuilt_stub`]) for `symbol` printing
+/// `message`. All transient formatting and `CodeRecord` construction live in `row_scratch`
+/// (reset before use) and the exact encoded stub bytes are returned in `SharedAlloc`, touching
+/// neither `standing.frame` nor `export_frame`.
 pub(super) fn make_unbuilt_stub_record(
     symbol: CodeSymbol,
     message: fmt::Arguments<'_>,
@@ -135,53 +121,13 @@ pub(super) fn make_unbuilt_stub_record(
     reset_row_scratch(row_scratch);
     let scratch_ref: &Frame = &*row_scratch;
     let formatted = bstd::mem::format_in!(scratch_ref, "{message}");
-    let msg = formatted.as_str();
-    let mut msg_len = msg.len().min(MAX_STUB_MSG);
-    while msg_len > 0 && !msg.is_char_boundary(msg_len) {
-        msg_len -= 1;
-    }
-    let slice = msg.get(..msg_len).unwrap_or("");
     let scratch_erased = Erased::new(scratch_ref);
     let scratch_alloc = scratch_erased.handle();
-    let mut rec = CodeRecord::new_in(scratch_alloc);
-    rec.relro.extend_from_slice(slice.as_bytes());
-    if !slice.ends_with('\n') {
-        rec.relro.push(b'\n');
-    }
-    let len_u32 = u32::try_from(rec.relro.len()).unwrap_or(0);
-    let mov_w2_len = 0x5280_0002u32 | ((len_u32 & 0xffff) << 5);
-    let exit_imm = u32::from(program::NOT_RUN);
-    let mov_w0_exit = 0x5280_0000u32 | ((exit_imm & 0xffff) << 5);
-    let insts: [u32; 14] = [
-        0xA9BF_7BFD, // 0:  stp x29, x30, [sp, #-16]!
-        0x9100_03FD, // 4:  mov x29, sp
-        0x5280_0040, // 8:  mov w0, #2 (stderr)
-        0x9000_0001, // 12: adrp x1, relro
-        0x9100_0021, // 16: add x1, x1, #0
-        mov_w2_len,  // 20: movz w2, #len
-        0x9000_0010, // 24: adrp x16, write
-        0xF940_0210, // 28: ldr x16, [x16, #0]
-        0xD63F_0200, // 32: blr x16
-        mov_w0_exit, // 36: mov w0, #125 (NOT_RUN)
-        0x9000_0010, // 40: adrp x16, _exit
-        0xF940_0210, // 44: ldr x16, [x16, #0]
-        0xD63F_0200, // 48: blr x16
-        0xD420_0000, // 52: brk #0
-    ];
-    for inst in insts {
-        rec.code.extend_from_slice(&inst.to_le_bytes());
-    }
-    let write_idx = rec.outside("write");
-    let exit_idx = rec.outside("_exit");
-    rec.sites.push(Site { at: 12, kind: SiteKind::Relro, target: NO_TARGET, addend: 0 });
-    rec.sites.push(Site { at: 24, kind: SiteKind::Call, target: write_idx, addend: 0 });
-    rec.sites.push(Site { at: 40, kind: SiteKind::Call, target: exit_idx, addend: 0 });
-    let sealed = rec.seal().map_err(|why| ExportCliError::Materialize {
+    let mut tmp = Vec::new_in(scratch_alloc);
+    crate::unbuilt_stub::encode(formatted.as_str(), scratch_alloc, &mut tmp).map_err(|why| ExportCliError::Materialize {
         symbol: symbol.0,
         shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), scratch_ref, heap.alloc()),
     })?;
-    let mut tmp = Vec::new_in(scratch_alloc);
-    sealed.encode(&mut tmp);
     let mut out = Vec::with_capacity_in(tmp.len(), heap.shared());
     out.extend_from_slice(tmp.as_slice());
     Ok(out)

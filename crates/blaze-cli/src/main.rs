@@ -134,6 +134,7 @@ mod test_loop;
 mod test_run;
 mod toolchain;
 mod top_command;
+mod unbuilt_stub;
 mod units;
 mod unused_deps;
 mod native_module_compile;
