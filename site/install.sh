@@ -165,7 +165,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
 if [ -n "$ARCHIVE" ]; then
-    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a release's archive, such as blaze-v0.2-$target.tar.gz."
+    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a release's archive, such as blaze-v0.2-$target.tar.xz."
     asset=$(basename "$ARCHIVE")
     tag=""
     say "Installing blaze from $asset for $machine..."
@@ -201,18 +201,29 @@ $releases/channels/$CHANNEL"
 $releases/$tag/SHA256SUMS"
     fi
 
-    # The .tar.xz, a third of the size, where the release has one and this tar reads xz (bsdtar
-    # does itself, GNU tar through xz); else the .tar.gz every release has.
-    asset="blaze-$tag-$target.tar.gz"
-    if awk -v n="blaze-$tag-$target.tar.xz" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then
+    # Releases ship .tar.xz (multi-threaded xz, ~3x smaller than gzip); fall back to .tar.gz only
+    # for historical releases that did not publish .tar.xz.
+    xz_asset="blaze-$tag-$target.tar.xz"
+    gz_asset="blaze-$tag-$target.tar.gz"
+    has_xz=0
+    has_gz=0
+    if awk -v n="$xz_asset" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then has_xz=1; fi
+    if awk -v n="$gz_asset" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then has_gz=1; fi
+    if [ "$has_xz" -eq 1 ]; then
         if command -v xz >/dev/null 2>&1 || tar --version 2>/dev/null | grep -q bsdtar; then
-            asset="blaze-$tag-$target.tar.xz"
-        else
+            asset="$xz_asset"
+        elif [ "$has_gz" -eq 1 ]; then
             step "no xz here: downloading the larger .tar.gz"
+            asset="$gz_asset"
+        else
+            fail "unpacking $xz_asset needs xz (or bsdtar), and neither is installed." \
+                "Install xz-utils (Debian/Ubuntu) or xz (Fedora/Alpine) and run this again."
         fi
-    fi
-    awk -v n="$asset" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS" ||
+    elif [ "$has_gz" -eq 1 ]; then
+        asset="$gz_asset"
+    else
         fail "blaze release $tag has no build for $machine." "Its files: https://github.com/$REPO/releases/tag/$tag"
+    fi
     want=$(awk -v n="$asset" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
 
     shown="blaze ${tag#v}"
@@ -238,12 +249,12 @@ tar -xof "$tmp/$asset" -C "$tmp/unpacked" 2>"$tmp/error" ||
 set -- "$tmp/unpacked"/*/
 if [ $# -ne 1 ] || [ ! -d "$1" ]; then
     fail "$asset is not a blaze release's archive: it does not hold one folder of programs." \
-        "Download blaze-<version>-$target.tar.gz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
+        "Download blaze-<version>-$target.tar.xz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
 fi
 unpacked="${1%/}"
 [ -x "$unpacked/blaze" ] ||
     fail "$asset is not a blaze release's archive: it has no blaze in $(basename "$unpacked")." \
-        "Download blaze-<version>-$target.tar.gz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
+        "Download blaze-<version>-$target.tar.xz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
 
 # ---------------------------------------------------------------------------------------------
 # Installing

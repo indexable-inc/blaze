@@ -102,32 +102,59 @@ jobs:
         with:
           job: release
           version: ${{ steps.meta.outputs.blaze_version }}
-      - name: Archive standard library tree
+      - name: Archive standard library tree and cut pinned v2 toolchain shelf (parallel)
         run: |
           set -euo pipefail
-          timeout -k 30 300 "$BLAZE_SCRIPTS/library_archive" "{\"command\": \"archive\", \"out\": \"$RUNNER_TEMP/library\"}"
+          lib_log="$RUNNER_TEMP/library_archive.log"
+          tc_log="$RUNNER_TEMP/toolchain_cut.log"
+
+          (
+            timeout -k 30 300 "$BLAZE_SCRIPTS/library_archive" "{\"command\": \"archive\", \"out\": \"$RUNNER_TEMP/library\"}"
+          ) >"$lib_log" 2>&1 &
+          pid_lib=$!
+
+          (
+            pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+            shelf="$RUNNER_TEMP/toolchain-shelf"
+            mkdir -p "$shelf" "$RUNNER_TEMP/crate-cache"
+            sources=""
+            if [ -d "$HOME/.blaze/sources" ]; then
+              sources="$HOME/.blaze/sources"
+            fi
+            timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
+            if [ ! -f "$shelf/$pinned" ]; then
+              echo "::error::crates/blaze-toolchain/PINNED ($pinned) does not match toolchain_cut output in $shelf" >&2
+              exit 1
+            fi
+            ls -lh "$shelf/$pinned"
+            du -sh "$shelf"
+          ) >"$tc_log" 2>&1 &
+          pid_tc=$!
+
+          rc_lib=0
+          rc_tc=0
+          wait "$pid_lib" || rc_lib=$?
+          wait "$pid_tc" || rc_tc=$?
+
+          echo "::group::library_archive [exit=$rc_lib]"
+          cat "$lib_log"
+          echo "::endgroup::"
+          echo "::group::toolchain_cut [exit=$rc_tc]"
+          cat "$tc_log"
+          echo "::endgroup::"
+
+          if [ "$rc_lib" -ne 0 ]; then
+            echo "::error::library_archive failed with exit $rc_lib" >&2
+          fi
+          if [ "$rc_tc" -ne 0 ]; then
+            echo "::error::toolchain_cut failed with exit $rc_tc" >&2
+          fi
+          [ "$rc_lib" -eq 0 ] && [ "$rc_tc" -eq 0 ]
       - uses: actions/upload-artifact@v7
         with:
           name: library
           path: ${{ runner.temp }}/library/library-*.tar.xz
           if-no-files-found: error
-      - name: Cut pinned v2 toolchain shelf
-        run: |
-          set -euo pipefail
-          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
-          shelf="$RUNNER_TEMP/toolchain-shelf"
-          mkdir -p "$shelf" "$RUNNER_TEMP/crate-cache"
-          sources=""
-          if [ -d "$HOME/.blaze/sources" ]; then
-            sources="$HOME/.blaze/sources"
-          fi
-          timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
-          if [ ! -f "$shelf/$pinned" ]; then
-            echo "::error::crates/blaze-toolchain/PINNED ($pinned) does not match toolchain_cut output in $shelf" >&2
-            exit 1
-          fi
-          ls -lh "$shelf/$pinned"
-          du -sh "$shelf"
       - uses: actions/upload-artifact@v7
         with:
           name: toolchain-shelf
@@ -242,30 +269,35 @@ jobs:
               "$@"
             fi
           }
-          if blaze build --help 2>&1 | grep -q -- '--aot-experimental'; then
-            aot_flag="--aot-experimental"
-          else
-            aot_flag="--release"
-          fi
-          # Always optimize all non-cold/non-noreturn functions in released binaries:
-          # guards both bootstrap builds (with older prebuilt blaze lacking the zero-PGO OptAll
-          # default) and any runner with a partial cached PGO profile.
-          opt_args=()
-          if [ "$aot_flag" = "--aot-experimental" ] && blaze build --help 2>&1 | grep -q -- '--opt-all'; then
-            opt_args=(--opt-all)
-          fi
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 12000 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze -o target/release/blaze
           # Stage the freshly cut toolchain shelf and build `blaze-launcher` & `blaze-fact-shim`
-          # with the newly built `target/release/blaze` so `blaze-launcher` immediately inherits
-          # this release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS` for hosted JIT runs)
-          # on the first release cut without requiring a second bootstrap release.
+          # concurrently with the newly built `target/release/blaze` so `blaze-launcher` immediately
+          # inherits this release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
           mkdir -p "$HOME/.blaze/toolchain"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
-          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          launcher_log="$RUNNER_TEMP/blaze-launcher.log"
+          shim_log="$RUNNER_TEMP/blaze-fact-shim.log"
+          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher >"$launcher_log" 2>&1 &
+          pid_launcher=$!
+          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim >"$shim_log" 2>&1 &
+          pid_shim=$!
+          rc_launcher=0
+          rc_shim=0
+          wait "$pid_launcher" || rc_launcher=$?
+          wait "$pid_shim" || rc_shim=$?
+          echo "::group::blaze-launcher build [exit=$rc_launcher]"
+          cat "$launcher_log"
+          echo "::endgroup::"
+          echo "::group::blaze-fact-shim build [exit=$rc_shim]"
+          cat "$shim_log"
+          echo "::endgroup::"
+          if [ "$rc_launcher" -ne 0 ] || [ "$rc_shim" -ne 0 ]; then
+            echo "::error::parallel helper build failed (blaze-launcher exit=$rc_launcher, blaze-fact-shim exit=$rc_shim)" >&2
+            exit 1
+          fi
       - name: Archive and checksum
         run: |
           set -euo pipefail
@@ -295,21 +327,17 @@ jobs:
             fi
           fi
           tar cf - "$NAME" | xz -6 -T0 > "$NAME.tar.xz"
-          tar czf "$NAME.tar.gz" "$NAME"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
-            sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
           else
             shasum -a 256 "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
-            shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
           fi
-          ls -lh "$NAME.tar.xz" "$NAME.tar.gz"
+          ls -lh "$NAME.tar.xz"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.NAME }}
           path: |
             ${{ env.NAME }}.tar.xz*
-            ${{ env.NAME }}.tar.gz*
           if-no-files-found: error
       - name: save incremental blaze store
         if: always() && !matrix.stage0 && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
@@ -330,7 +358,7 @@ jobs:
   publish:
     name: publish release and channels
     needs: [prepare, build]
-    runs-on: ubuntu-26.04-arm
+    runs-on: [self-hosted, arm64, ix, ix-cpu-32]
     timeout-minutes: 20
     permissions:
       contents: write
@@ -365,21 +393,25 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
+          set -euo pipefail
+          if ! command -v aws >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends awscli
+          fi
           python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/blaze-*.tar.gz out/blaze-*.tar.gz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
-          NOTES="Blaze $TAG — self-hosted macOS ARM64 (portable Apple Silicon, fixes M1 SIGILL) and Linux ARM64, Tier-0 JIT worker deadlock fix (#3085), CAS ENOSPC/GC safety (#3074), Batch #16/#17 functional-to-silicon opts & streaming Remote CAS, and #3043/#3075/#3076 fixes."
+          ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
             if [ "$PROMOTE_STABLE" = "true" ]; then
               gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
             fi
           else
-            FLAGS=(--title "blaze $TAG" --target "$GITHUB_SHA" --notes "$NOTES")
+            FLAGS=(--title "blaze $TAG" --target "$GITHUB_SHA" --generate-notes)
             if [ "$PROMOTE_STABLE" = "true" ]; then
               FLAGS+=(--latest)
             else
@@ -391,6 +423,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p channels
           printf '%s\n' "$VERSION" > channels/canary
           if [ "$PROMOTE_STABLE" = "true" ]; then
@@ -405,4 +438,5 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
+          set -euo pipefail
           python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'

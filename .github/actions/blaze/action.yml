@@ -93,9 +93,10 @@ runs:
         printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
 
     # Cache 1: pinned blaze binary + stdlib toolchain packs (excludes clang shelf).
+    # Skipped on self-hosted runners (ix-cpu-32) where ~/.blaze/bin and ~/.blaze/toolchain persist on local NVMe.
     - name: restore pinned blaze binary and toolchain shelf
       id: tools-cache
-      if: inputs.install-pinned == 'true'
+      if: inputs.install-pinned == 'true' && runner.environment != 'self-hosted'
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -104,11 +105,12 @@ runs:
           !~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.tools-key }}
 
-    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (skipped completely on pure-Rust repos!).
+    # Cache 2: pinned clang-23 shelf keyed strictly by pins/clang.json (skipped completely on pure-Rust repos
+    # and on self-hosted runners where ~/.blaze/toolchain/clang persists on local NVMe).
     # Restored before install so a dual tools+clang cache miss overlaps both downloads concurrently.
     - name: restore pinned clang-23 shelf (pins/clang.json)
       id: clang-cache
-      if: steps.resolve.outputs.need-clang == 'true'
+      if: steps.resolve.outputs.need-clang == 'true' && runner.environment != 'self-hosted'
       uses: actions/cache/restore@v6
       with:
         path: ~/.blaze/toolchain/clang
@@ -148,7 +150,7 @@ runs:
 
     # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
     - name: save pinned blaze binary and toolchain shelf
-      if: inputs.install-pinned == 'true' && steps.tools-cache.outputs.cache-hit != 'true'
+      if: inputs.install-pinned == 'true' && runner.environment != 'self-hosted' && steps.tools-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: |
@@ -158,7 +160,7 @@ runs:
         key: ${{ steps.resolve.outputs.tools-key }}
 
     - name: save pinned clang-23 shelf (pins/clang.json)
-      if: steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
+      if: steps.resolve.outputs.need-clang == 'true' && runner.environment != 'self-hosted' && steps.clang-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: ~/.blaze/toolchain/clang
@@ -167,7 +169,7 @@ runs:
     # Cache 3: incremental Blaze home store directories + portable PGO (~/.blaze/pgo).
     - name: restore incremental blaze store
       id: store-cache
-      if: inputs.cache-store == 'true'
+      if: inputs.cache-store == 'true' && runner.environment != 'self-hosted'
       uses: actions/cache/restore@v6
       with:
         path: |
