@@ -448,7 +448,7 @@ impl SockOpt {
             SockOpt::UdpSegment(seg) => (
                 SOL_UDP,
                 crate::linux_net_abi::UDP_SEGMENT as usize,
-                Ok([i32::from(seg), 0]),
+                Ok([seg as i32, 0]),
                 INT,
             ),
             SockOpt::UdpGro(on) => (
