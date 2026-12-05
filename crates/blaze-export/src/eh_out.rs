@@ -1871,76 +1871,85 @@ mod par_tests {
         let personality_sym = Symbol::of_name("rust_eh_personality");
         let main_sym = Symbol::of_name("main");
 
-        let mut records: AVec<'_, (Symbol, AVec<'static, u8>)> = Vec::new_in(alloc);
-        // Personality (no frame)
-        {
-            let mut r = Emitted::new_in(alloc);
-            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            records.push((personality_sym, encode_v2(r, alloc)));
-        }
-        // Mix of plain frames, x-pair + d-pair frames, Cleanup / Catch / Terminate landing pads, and no-frame fns.
         let num_fns = 128usize;
         let mut name_buf = AString::new_in(alloc);
-        for idx in 0..num_fns {
-            let sym = if idx == 0 {
-                main_sym
-            } else {
-                name_buf.clear();
-                let _ = write!(name_buf, "fn_{idx}");
-                Symbol::of_name(name_buf.as_str())
-            };
-            let mut r = Emitted::new_in(alloc);
-            // Unique instruction sequence so records do not fold identically.
-            r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp x29, x30, [sp, #-16]!
-            r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov x29, sp
-            name_buf.clear();
-            let _ = write!(name_buf, "fn_{}", (idx + 1) % num_fns);
-            let next_sym = Symbol::of_name(name_buf.as_str());
-            let target = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(Target { space: Space::Func, symbol: if idx + 1 == num_fns { main_sym } else { next_sym } });
-            r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
-            r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
-            r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());
-            r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-            r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
-            let imm = u32::try_from(idx & 0xFFFF).unwrap();
-            r.code.extend_from_slice(&(0x5280_0000u32 | (imm << 5)).to_le_bytes()); // mov w0, #idx
-            for _ in 0..10 {
-                r.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
-            }
-            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
-            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // landing pad at offset 68
-
-            match idx % 5 {
-                0 => {
-                    r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
-                    r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
-                }
-                1 => {
-                    r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
-                    r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
-                    r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
-                }
-                2 => {
-                    r.unwind_frame = Some(Frame::PLAIN);
-                    r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate });
-                }
-                3 => {
-                    r.unwind_frame = Some(Frame { x_pairs: 0b00011, d_pairs: 0 });
-                }
-                _ => {
-                    // No frame description
-                }
-            }
-            records.push((sym, encode_v2(r, alloc)));
-        }
-
-        let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(records.len(), alloc);
-        for (sym, bytes) in records.iter() {
-            members.push(Member { symbol: *sym, record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
-        }
 
         for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
+            let mut records: AVec<'_, (Symbol, AVec<'static, u8>)> = Vec::new_in(alloc);
+            // Personality (no frame)
+            {
+                let mut r = Emitted::new_in(alloc);
+                if platform == Platform::LinuxX86_64 {
+                    r.code.push(0xC3); // ret
+                } else {
+                    r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+                }
+                records.push((personality_sym, encode_v2(r, alloc)));
+            }
+            // Mix of plain frames, x-pair + d-pair frames, Cleanup / Catch / Terminate landing pads, and no-frame fns.
+            for idx in 0..num_fns {
+                let sym = if idx == 0 {
+                    main_sym
+                } else {
+                    name_buf.clear();
+                    let _ = write!(name_buf, "fn_{idx}");
+                    Symbol::of_name(name_buf.as_str())
+                };
+                let mut r = Emitted::new_in(alloc);
+                // Unique instruction sequence so records do not fold identically.
+                r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp x29, x30, [sp, #-16]!
+                r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov x29, sp
+                name_buf.clear();
+                let _ = write!(name_buf, "fn_{}", (idx + 1) % num_fns);
+                let next_sym = Symbol::of_name(name_buf.as_str());
+                let target = u32::try_from(r.targets.len()).unwrap();
+                r.targets.push(Target { space: Space::Func, symbol: if idx + 1 == num_fns { main_sym } else { next_sym } });
+                r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
+                r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
+                r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());
+                if platform == Platform::LinuxX86_64 {
+                    r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Pc32, target, addend: -4 });
+                } else {
+                    r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+                    r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+                }
+                let imm = u32::try_from(idx & 0xFFFF).unwrap();
+                r.code.extend_from_slice(&(0x5280_0000u32 | (imm << 5)).to_le_bytes()); // mov w0, #idx
+                for _ in 0..10 {
+                    r.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
+                }
+                r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+                r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // landing pad at offset 68
+
+                match idx % 5 {
+                    0 => {
+                        r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                        r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
+                    }
+                    1 => {
+                        r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                        r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
+                        r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
+                    }
+                    2 => {
+                        r.unwind_frame = Some(Frame::PLAIN);
+                        r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate });
+                    }
+                    3 => {
+                        r.unwind_frame = Some(Frame { x_pairs: 0b00011, d_pairs: 0 });
+                    }
+                    _ => {
+                        // No frame description
+                    }
+                }
+                records.push((sym, encode_v2(r, alloc)));
+            }
+
+            let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(records.len(), alloc);
+            for (sym, bytes) in records.iter() {
+                members.push(Member { symbol: *sym, record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
+            }
+
             let plan = match platform {
                 Platform::MacosArm64 => macho::plan(),
                 Platform::LinuxArm64 => elf::plan(),

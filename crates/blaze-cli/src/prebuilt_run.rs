@@ -392,7 +392,11 @@ impl Show for StreamDriverError {
                 out.str("streaming HTTP fetch refused with status ").int(status);
             }
             StreamDriverError::ChunkStoreFailed => {
-                out.str("local ~/.blaze/store chunk cache read/write failed");
+                out.str("local ~/")
+                    .str(blaze_paths::home::ROOT)
+                    .str("/")
+                    .str(blaze_paths::home::STORE)
+                    .str(" chunk cache read/write failed");
             }
             StreamDriverError::BundleIoFailed => {
                 out.str("failed to read built artifact or publish BZST01 stream bundle directory");
@@ -2303,9 +2307,13 @@ mod tests {
         assert_eq!(spec.commit_sha.as_str(), SAMPLE_SHA);
         assert_eq!(spec.bin.as_str(), "demo-cli");
 
-        let checkout_path =
-            "/Users/dev/.blaze/remote-checkouts/0123456789abcdef0123456789abcdef01234567";
-        let extracted = extract_commit_sha_from_checkout_path(checkout_path);
+        let mut checkout_path = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
+        checkout_path.push_str("/Users/dev/");
+        checkout_path.push_str(blaze_paths::home::ROOT);
+        checkout_path.push_str("/");
+        checkout_path.push_str(blaze_paths::home::REMOTE_CHECKOUTS);
+        checkout_path.push_str("/0123456789abcdef0123456789abcdef01234567");
+        let extracted = extract_commit_sha_from_checkout_path(checkout_path.as_str());
         assert_eq!(extracted, Some(SAMPLE_SHA));
         assert_eq!(extract_commit_sha_from_checkout_path("/Users/dev/local-repo"), None);
     }

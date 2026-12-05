@@ -2203,7 +2203,7 @@ fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
 // ---------------------------------------------------------------------------
 
 struct ReplicaTransferBranch {
-    handle: Option<crate::TransferHandle<u64>>,
+    handle: crate::TransferHandle<u64>,
     ready_at_step: u8,
     steps: u8,
     valid_checksum: bool,
@@ -2220,7 +2220,7 @@ impl ReplicaTransferBranch {
         fail_with: Option<u8>,
     ) -> Self {
         Self {
-            handle: Some(crate::TransferHandle::open(handle_id, slot, payload)),
+            handle: crate::TransferHandle::open(handle_id, slot, payload),
             ready_at_step,
             steps: 0,
             valid_checksum,
@@ -2234,27 +2234,24 @@ impl crate::RaceBranch for ReplicaTransferBranch {
     type Error = u8;
     type CancelReceipt = Option<crate::CancelledTransfer<u64>>;
 
-    fn poll_step(&mut self, now_us: u64) -> crate::BranchStep<Self::Output, Self::Error> {
+    #[blaze::consumes]
+    fn poll_step(mut self, now_us: u64) -> crate::BranchStep<Self, Self::Output, Self::Error> {
         self.steps = self.steps.saturating_add(1);
         if self.steps < self.ready_at_step {
-            return crate::BranchStep::Pending;
+            return crate::BranchStep::Pending(self);
         }
-        if let Some(code) = self.fail_with {
-            if let Some(h) = self.handle.take() {
-                let _ = h.cancel(CancelReason::Cancelled, now_us);
-            }
+        let ReplicaTransferBranch { handle, valid_checksum, fail_with, .. } = self;
+        if let Some(code) = fail_with {
+            let _ = handle.cancel(CancelReason::Cancelled, now_us);
             return crate::BranchStep::Failed(code);
         }
-        if let Some(h) = self.handle.take() {
-            let payload = h.commit();
-            crate::BranchStep::Candidate((payload, self.valid_checksum))
-        } else {
-            crate::BranchStep::Failed(0xff)
-        }
+        let payload = handle.commit();
+        crate::BranchStep::Candidate((payload, valid_checksum))
     }
 
+    #[blaze::consumes]
     fn cancel_linear(self, stopped: Stopped, now_us: u64) -> Self::CancelReceipt {
-        self.handle.map(|h| h.cancel(stopped.reason, now_us))
+        Some(self.handle.cancel(stopped.reason, now_us))
     }
 }
 

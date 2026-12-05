@@ -49,7 +49,7 @@ impl HandleSlot {
 }
 
 /// Linear handle effect performed along one transition edge.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum HandleOp {
     /// Transition neither opens nor consumes a tracked linear handle.
     None,

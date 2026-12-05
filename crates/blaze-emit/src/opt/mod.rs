@@ -1166,7 +1166,7 @@ fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
     let held = |ty: blaze_lir::Ty| {
         matches!(ty.form(), blaze_lir::ty::Form::Scalar | blaze_lir::ty::Form::Compound)
             || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
-            || regalloc::is_vec_mask_ty(ty).is_some()
+            || lir_helpers::is_vec_mask_ty(ty).is_some()
     };
     view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
         || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))

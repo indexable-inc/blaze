@@ -197,12 +197,18 @@ impl TargetTriple {
     /// [`TargetTriple::host`]; any unknown triple is refused loudly, Rule 3).
     pub(crate) fn resolve(flag: Option<&str>) -> Result<TargetTriple, CliError> {
         match flag {
-            None | Some("native") => TargetTriple::host().ok_or(CliError::Text {
-                what: "this build's machine has no default target triple; pass `--target <TRIPLE>`",
-            }),
-            Some(raw) => TargetTriple::parse(raw).ok_or(CliError::Usage(
-                "unsupported `--target` triple (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-pc-windows-msvc)",
-            )),
+            None | Some("native") => match TargetTriple::host() {
+                Some(t) => Ok(t),
+                None => Err(CliError::Text {
+                    what: "this build's machine has no default target triple; pass `--target <TRIPLE>`",
+                }),
+            },
+            Some(raw) => match TargetTriple::parse(raw) {
+                Some(t) => Ok(t),
+                None => Err(CliError::Usage(
+                    "unsupported `--target` triple (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-pc-windows-msvc)",
+                )),
+            },
         }
     }
 

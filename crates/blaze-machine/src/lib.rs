@@ -302,7 +302,7 @@ pub struct Race<A, B> {
     pub second: B,
 }
 
-impl<A, B> Race<A, B> {
+impl<#[blaze::linear] A, #[blaze::linear] B> Race<A, B> {
     #[inline]
     pub const fn new(first: A, second: B) -> Self {
         Self { first, second }

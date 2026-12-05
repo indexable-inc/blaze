@@ -21912,7 +21912,7 @@ mod tests {
         // 2. SHA-256: full 64-round FIPS 180-4 compression via `llvm.aarch64.crypto.sha256{h,h2,su0,su1}`.
         {
             let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
-            let mut b: Builder<_, Full> = Builder::new_in(256, alloc);
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,

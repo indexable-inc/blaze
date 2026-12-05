@@ -148,13 +148,15 @@ fn blaze_home_path_str<'a>(env: Option<&Env>, arena: blaze_own::Arena<'a>) -> &'
     if let Some(bh) = read_opt_env(env, blaze_paths::env_vars::BLAZE_HOME) {
         return arena.put_str(bh.trim_end_matches('/'));
     }
-    if let Ok(Some(home)) = crate::user_home(env)
-        && !home.is_empty()
-    {
-        let mut s = FrameString::new();
-        s.push_str(&arena, home.trim_end_matches('/'));
-        s.push_str(&arena, "/.blaze");
-        return s.into_str();
+    match crate::user_home(env) {
+        Ok(Some(home)) if !home.is_empty() => {
+            let mut s = FrameString::new();
+            s.push_str(&arena, home.trim_end_matches('/'));
+            s.push_str(&arena, "/.blaze");
+            return s.into_str();
+        }
+        Ok(_) => {}
+        Err(e) => bstd::error::ignored(e),
     }
     ".blaze"
 }

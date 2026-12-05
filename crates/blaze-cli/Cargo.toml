@@ -89,6 +89,7 @@ blaze-cli-spec.workspace = true
 # Pure deterministic Blaze config (`blaze.rs`/`home.rs`/`system.rs`), `BLZENV01` lockfiles,
 # sub-ms built-in direnv, non-blocking outdated-Blaze detector, and `blazeOS` generations.
 blaze-env.workspace = true
+blaze-sha256.workspace = true
 # Typed LLM/REPL request/response ADT & strict JSON/TAB codec (`blaze --api`).
 blaze-api.workspace = true
 # Causal rebuild provenance, O(E) causal-forest attribution, Parquet & `blaze-tab` queries (`blaze why`).
@@ -197,7 +198,6 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 # and a bare git packfile for cargo's `git/db` adoption (fetch.md piece 14).
 blaze-tar.workspace = true
 blaze-deflate.workspace = true
-blaze-sha256.workspace = true
 blaze-git-fetch.workspace = true
 blaze-sha1.workspace = true
 # The HTTP origin's test publishes a signed origin (`read::publish`, behind `sign`) of segments

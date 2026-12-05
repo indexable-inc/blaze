@@ -103,9 +103,9 @@ pub enum RaceSlot {
 
 /// One stackless polling step of a [`RaceBranch`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BranchStep<Out, Err> {
+pub enum BranchStep<B, Out, Err> {
     /// Branch made bounded progress and is still waiting for its next event.
-    Pending,
+    Pending(B),
     /// Branch produced a candidate output ready for verification predicate evaluation.
     Candidate(Out),
     /// Branch terminated with a typed domain error (having released its own linear handles).
@@ -124,8 +124,8 @@ pub enum BranchFailure<Err> {
 /// Stackless zero-alloc concurrent branch interface driven by [`VerifiedRace`].
 ///
 /// Implementations hold all state inline (no heap allocation, no `Pin`) and consume any owned
-/// `#[blaze::linear]` [`TransferHandle`] inside [`RaceBranch::cancel_linear`] when the peer
-/// branch wins verification.
+/// `#[blaze::linear]` [`TransferHandle`] inside [`RaceBranch::poll_step`] or
+/// [`RaceBranch::cancel_linear`] when the peer branch wins verification.
 pub trait RaceBranch: Sized {
     /// Candidate output evaluated by the race's verification predicate.
     type Output;
@@ -135,7 +135,10 @@ pub trait RaceBranch: Sized {
     type CancelReceipt;
 
     /// Advances this branch by one deterministic step at virtual timestamp `now_us`.
-    fn poll_step(&mut self, now_us: u64) -> BranchStep<Self::Output, Self::Error>;
+    /// Returns [`BranchStep::Pending`] with `self` while still active, or consumes `self`
+    /// linearly on [`BranchStep::Candidate`] / [`BranchStep::Failed`].
+    #[blaze::consumes]
+    fn poll_step(self, now_us: u64) -> BranchStep<Self, Self::Output, Self::Error>;
 
     /// Consumes this branch on linear cancellation at exact timestamp `now_us`, tearing down any
     /// owned [`TransferHandle`]s immediately.
@@ -218,7 +221,7 @@ pub struct VerifiedRace<A: RaceBranch, B: RaceBranch> {
     grace: GraceBudget,
 }
 
-impl<A: RaceBranch, B: RaceBranch> VerifiedRace<A, B> {
+impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRace<A, B> {
     /// Constructs a new stackless [`VerifiedRace`] from two branches and a bounded cleanup
     /// [`GraceBudget`].
     #[inline]
@@ -252,8 +255,14 @@ impl<A: RaceBranch, B: RaceBranch> VerifiedRace<A, B> {
         now_us: u64,
     ) -> (Option<A::CancelReceipt>, Option<B::CancelReceipt>) {
         let VerifiedRace { first, second, .. } = self;
-        let a = first.map(|b| b.cancel_linear(stopped, now_us));
-        let b = second.map(|b| b.cancel_linear(stopped, now_us));
+        let a = match first {
+            Some(b) => Some(b.cancel_linear(stopped, now_us)),
+            None => None,
+        };
+        let b = match second {
+            Some(b) => Some(b.cancel_linear(stopped, now_us)),
+            None => None,
+        };
         (a, b)
     }
 
@@ -291,103 +300,87 @@ impl<A: RaceBranch, B: RaceBranch> VerifiedRace<A, B> {
         VF: FnMut(&A::Output) -> bool,
         VS: FnMut(&B::Output) -> bool,
     {
-        let VerifiedRace { mut first, mut second, mut first_err, mut second_err, grace } = self;
+        let VerifiedRace { first, second, mut first_err, mut second_err, grace } = self;
         let cancel_at_us = if plant.has(RacePlant::DelayLoserCancel) {
             now_us.saturating_add(1)
         } else {
             now_us
         };
 
-        match slot {
-            RaceSlot::First => {
-                if let Some(mut first_branch) = first.take() {
-                    match first_branch.poll_step(now_us) {
-                        BranchStep::Pending => {
-                            first = Some(first_branch);
-                        }
-                        BranchStep::Candidate(out) => {
-                            let verified =
-                                plant.has(RacePlant::SkipPredicate) || verify_first(&out);
-                            if verified {
-                                let (loser_cancel, loser_cancelled_at_us) =
+        let (first, second) = match slot {
+            RaceSlot::First => match first {
+                Some(first_branch) => match first_branch.poll_step(now_us) {
+                    BranchStep::Pending(next_first) => (Some(next_first), second),
+                    BranchStep::Candidate(out) => {
+                        let verified = plant.has(RacePlant::SkipPredicate) || verify_first(&out);
+                        if verified {
+                            let (loser_cancel, loser_cancelled_at_us) = match second {
+                                Some(loser) => {
+                                    let receipt =
+                                        loser.cancel_linear(Stopped::cancelled(grace), cancel_at_us);
                                     if plant.has(RacePlant::SkipLoserCancel) {
                                         (None, None)
                                     } else {
-                                        match second.take() {
-                                            Some(loser) => (
-                                                Some(loser.cancel_linear(
-                                                    Stopped::cancelled(grace),
-                                                    cancel_at_us,
-                                                )),
-                                                Some(cancel_at_us),
-                                            ),
-                                            None => (None, None),
-                                        }
-                                    };
-                                return RaceProgress::Finished(RaceVerdict::FirstWon {
-                                    winner: out,
-                                    loser_cancel,
-                                    verified_at_us: now_us,
-                                    loser_cancelled_at_us,
-                                    other_failure: second_err.take(),
-                                });
-                            }
-                            let _rejected_receipt =
-                                first_branch.cancel_linear(Stopped::cancelled(grace), now_us);
-                            first_err =
-                                Some(BranchFailure::RejectedByPredicate { at_us: now_us });
+                                        (Some(receipt), Some(cancel_at_us))
+                                    }
+                                }
+                                None => (None, None),
+                            };
+                            return RaceProgress::Finished(RaceVerdict::FirstWon {
+                                winner: out,
+                                loser_cancel,
+                                verified_at_us: now_us,
+                                loser_cancelled_at_us,
+                                other_failure: second_err.take(),
+                            });
                         }
-                        BranchStep::Failed(err) => {
-                            first_err = Some(BranchFailure::Domain(err));
-                        }
+                        first_err = Some(BranchFailure::RejectedByPredicate { at_us: now_us });
+                        (None, second)
                     }
-                }
-            }
-            RaceSlot::Second => {
-                if let Some(mut second_branch) = second.take() {
-                    match second_branch.poll_step(now_us) {
-                        BranchStep::Pending => {
-                            second = Some(second_branch);
-                        }
-                        BranchStep::Candidate(out) => {
-                            let verified =
-                                plant.has(RacePlant::SkipPredicate) || verify_second(&out);
-                            if verified {
-                                let (loser_cancel, loser_cancelled_at_us) =
+                    BranchStep::Failed(err) => {
+                        first_err = Some(BranchFailure::Domain(err));
+                        (None, second)
+                    }
+                },
+                None => (None, second),
+            },
+            RaceSlot::Second => match second {
+                Some(second_branch) => match second_branch.poll_step(now_us) {
+                    BranchStep::Pending(next_second) => (first, Some(next_second)),
+                    BranchStep::Candidate(out) => {
+                        let verified = plant.has(RacePlant::SkipPredicate) || verify_second(&out);
+                        if verified {
+                            let (loser_cancel, loser_cancelled_at_us) = match first {
+                                Some(loser) => {
+                                    let receipt =
+                                        loser.cancel_linear(Stopped::cancelled(grace), cancel_at_us);
                                     if plant.has(RacePlant::SkipLoserCancel) {
                                         (None, None)
                                     } else {
-                                        match first.take() {
-                                            Some(loser) => (
-                                                Some(loser.cancel_linear(
-                                                    Stopped::cancelled(grace),
-                                                    cancel_at_us,
-                                                )),
-                                                Some(cancel_at_us),
-                                            ),
-                                            None => (None, None),
-                                        }
-                                    };
-                                return RaceProgress::Finished(RaceVerdict::SecondWon {
-                                    winner: out,
-                                    loser_cancel,
-                                    verified_at_us: now_us,
-                                    loser_cancelled_at_us,
-                                    other_failure: first_err.take(),
-                                });
-                            }
-                            let _rejected_receipt =
-                                second_branch.cancel_linear(Stopped::cancelled(grace), now_us);
-                            second_err =
-                                Some(BranchFailure::RejectedByPredicate { at_us: now_us });
+                                        (Some(receipt), Some(cancel_at_us))
+                                    }
+                                }
+                                None => (None, None),
+                            };
+                            return RaceProgress::Finished(RaceVerdict::SecondWon {
+                                winner: out,
+                                loser_cancel,
+                                verified_at_us: now_us,
+                                loser_cancelled_at_us,
+                                other_failure: first_err.take(),
+                            });
                         }
-                        BranchStep::Failed(err) => {
-                            second_err = Some(BranchFailure::Domain(err));
-                        }
+                        second_err = Some(BranchFailure::RejectedByPredicate { at_us: now_us });
+                        (first, None)
                     }
-                }
-            }
-        }
+                    BranchStep::Failed(err) => {
+                        second_err = Some(BranchFailure::Domain(err));
+                        (first, None)
+                    }
+                },
+                None => (first, None),
+            },
+        };
 
         if first.is_none()
             && second.is_none()
@@ -461,7 +454,7 @@ impl<A: RaceBranch, B: RaceBranch> VerifiedRace<A, B> {
     }
 }
 
-impl<A: RaceBranch, B: RaceBranch> Race<A, B> {
+impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> Race<A, B> {
     /// Converts this [`Race<A, B>`] into a zero-alloc stackless [`VerifiedRace<A, B>`] that
     /// linearly cancels the losing branch the exact microsecond the winning branch passes
     /// verification.

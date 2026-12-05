@@ -1,7 +1,14 @@
 //! Shared LIR operand-traversal, type-classification, and scratch-register-order helpers
 //! used across the AArch64 (`misel`), x86-64 (`x86_64`), and module (`mod`/`module`) backends.
 
+use blaze_code::record::{
+    MOST_PART_ALIGN, OWN_RELRO, PositionField, PositionPart, PositionRow, Space, Symbol, Target,
+    Word,
+};
+use blaze_lir::func::{DataId, RefId, RefKind};
 use blaze_lir::{Ty, View};
+use blaze_own::{Alloc, Vec};
+use blaze_tier::{Emitted, Named, Names, Outside, TierError, TierName};
 
 /// Preferred caller-saved scratch allocation order for interprocedural register-avoidance
 /// coloring (from [`super::abi::CustomCallPlan::scratch_gpr_order`] and
@@ -297,15 +304,13 @@ pub(crate) fn for_each_edge(view: &View<'_>, inst: usize, mut f: impl FnMut(u32,
 
 /// Resolves an external symbol reference into `out.targets` (and `out.text`/`out.names` for C names).
 fn resolve_outside_emitted<'a>(
-    names: &dyn crate::Names,
-    of: crate::Outside,
-    space: blaze_code::record::Space,
+    names: &dyn Names,
+    of: Outside,
+    space: Space,
     allow_c_name: bool,
-    out: &mut crate::Emitted<'a>,
+    out: &mut Emitted<'a>,
     inst: usize,
-) -> Result<u32, crate::TierError> {
-    use blaze_code::record::{Space, Symbol, Target};
-    use crate::{Named, TierError, TierName};
+) -> Result<u32, TierError> {
     const TIER: TierName = TierName::Optimizer;
     let u32_of = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     match names.name(of) {
@@ -355,19 +360,12 @@ fn resolve_outside_emitted<'a>(
 pub(super) fn place_data_row<'a>(
     root_row: u32,
     view: &View<'_>,
-    names: &dyn crate::Names,
+    names: &dyn Names,
     data_relro_off: &mut [Option<u32>],
-    out: &mut crate::Emitted<'a>,
+    out: &mut Emitted<'a>,
     inst: usize,
-    alloc: blaze_own::Alloc<'a>,
-) -> Result<u32, crate::TierError> {
-    use blaze_code::record::{
-        MOST_PART_ALIGN, OWN_RELRO, PositionField, PositionPart, PositionRow, Space, Word,
-    };
-    use blaze_lir::{DataId, RefId, RefKind};
-    use blaze_own::Vec;
-    use crate::{Outside, TierError, TierName};
-
+    alloc: Alloc<'a>,
+) -> Result<u32, TierError> {
     const TIER: TierName = TierName::Optimizer;
     let u32_of = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     let to_idx = |v: u32| usize::try_from(v).unwrap_or(0);
@@ -375,8 +373,8 @@ pub(super) fn place_data_row<'a>(
     if let Some(off) = data_relro_off.get(to_idx(root_row)).copied().flatten() {
         return Ok(off);
     }
-    let mut queue: Vec<u32, blaze_own::Alloc<'a>> = Vec::new_in(alloc);
-    let mut pending_data_words: Vec<(u32, u32, i64), blaze_own::Alloc<'a>> = Vec::new_in(alloc);
+    let mut queue: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut pending_data_words: Vec<(u32, u32, i64), Alloc<'a>> = Vec::new_in(alloc);
     queue.push(root_row);
     let mut q_idx = 0usize;
     while let Some(&row) = queue.get(q_idx) {
