@@ -1063,7 +1063,7 @@ pub struct CommandStore<'m, 'r, D: Driver, S: Sharing = ToolchainCrates> {
     /// in the store's allocator: named by the toolchain's root at the answer's save.
     toolchain_records: std::vec::Vec<Key, StoreAlloc>,
     remote: Option<Remote<'r>>,
-    remote_cas: Option<&'r dyn remote_cas_client::RemoteCasHandle>,
+    remote_cas: Option<remote_cas_client::RemoteCasRef<'r>>,
     mapped_all: bool,
     /// The open's time, for the profile and `--stats`.
     open_ns: u64,
@@ -1356,7 +1356,7 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
     /// hydrate local misses (respecting the `BLZBLM01` Bloom Have-Index) and track delta puts.
     pub(crate) fn set_remote_cas(
         &mut self,
-        remote_cas: Option<&'r dyn remote_cas_client::RemoteCasHandle>,
+        remote_cas: Option<remote_cas_client::RemoteCasRef<'r>>,
     ) {
         self.remote_cas = remote_cas;
     }

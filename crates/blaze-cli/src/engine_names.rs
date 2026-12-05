@@ -379,7 +379,7 @@ pub(crate) struct Handles<'h, 'f> {
     pub(crate) env: &'h FetchEnv<'h>,
     pub(crate) producers: blaze_ids::producer::Producers,
     pub(crate) probes: crate::scripts::CommandProbes<'h>,
-    pub(crate) side: Option<&'h crate::proc_runner::MacroSide<'h, 'h, 'h>>,
+    pub(crate) side: Option<&'h crate::proc_runner::MacroSide<'h, 'h, 'f>>,
     pub(crate) outlined: &'h [Outlined<'h>],
     pub(crate) workers: core::num::NonZeroU32,
     /// Where each crate's resolution says it runs (engine_status.rs).

@@ -2130,7 +2130,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RemoteCasSess
 }
 
 /// Object-safe Rule-74 pull sink bridging generic `CommandStore<'m, 'r, D, S>` into
-/// [`RemoteCasHandle::pull_miss`] and [`RemoteCasHandle::pull_misses`].
+/// [`RemoteCasRef::pull_miss`] and [`RemoteCasRef::pull_misses`].
 pub(crate) trait DynCasSink {
     fn contains_key(&self, key: &[u8; 32]) -> Result<bool, RemoteCasClientError>;
     fn put_verified(&mut self, verified: &VerifiedRemoteRecord<'_>) -> Result<(), RemoteCasClientError>;
@@ -2174,46 +2174,104 @@ impl LocalCasRecordSink for DynSinkAdapter<'_> {
 }
 
 /// Command-thread seam bridging a live [`RemoteCasSession`] into `engine_check::Opts` and
-/// `store::CommandStore` without lifetime contagion or stored allocators.
-pub(crate) trait RemoteCasHandle {
+/// `store::CommandStore` without lifetime contagion, `dyn Trait` invariance, or stored allocators.
+///
+/// Mirrors `blaze_own::Alloc<'a>`: covariant in `'a` (`PhantomData<&'a ()>`) and `Copy`, holding a
+/// non-null pointer to the stack-pinned [`LiveRemoteCas`] created by [`with_remote_cas_session`]
+/// plus a static function-pointer vtable.
+#[derive(Clone, Copy)]
+pub(crate) struct RemoteCasRef<'a> {
+    data: core::ptr::NonNull<()>,
+    vtable: &'static RemoteCasVtable,
+    _lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+#[derive(Clone, Copy)]
+struct RemoteCasVtable {
+    before_plan: unsafe fn(
+        core::ptr::NonNull<()>,
+        &bstd::cx::Cx,
+        &bstd::fs::Fs,
+        &crate::store::CommandLent,
+        &bstd::mem::Frame,
+    ) -> Result<(), CliError>,
+    pull_miss: unsafe fn(
+        core::ptr::NonNull<()>,
+        [u8; 32],
+        &mut dyn DynCasSink,
+        u64,
+    ) -> Result<bool, CliError>,
+    pull_misses: unsafe fn(
+        core::ptr::NonNull<()>,
+        &[[u8; 32]],
+        &mut dyn DynCasSink,
+        u64,
+    ) -> Result<u32, CliError>,
+    note_produced: unsafe fn(core::ptr::NonNull<()>, [u8; 32], u64),
+    finish_green: unsafe fn(
+        core::ptr::NonNull<()>,
+        &bstd::cx::Cx,
+        &bstd::fs::Dir<bstd::fs::ReadWrite>,
+        &crate::store::CommandLent,
+        u64,
+    ) -> Result<(), CliError>,
+}
+
+impl<'a> RemoteCasRef<'a> {
     /// Ingests `BLAZE_BRANCH_SEED_PACK` / `BootSeedPrefetch` and joins `BootBloomPrefetch`
     /// into `lent` before planning.
-    fn before_plan(
-        &self,
+    pub(crate) fn before_plan(
+        self,
         cx: &bstd::cx::Cx,
         fs: &bstd::fs::Fs,
         lent: &crate::store::CommandLent,
         frame: &bstd::mem::Frame,
-    ) -> Result<(), CliError>;
+    ) -> Result<(), CliError> {
+        // SAFETY: `self.data` points to the live `LiveRemoteCas<'id>` pinned on the stack of
+        // `with_remote_cas_session` for at least `'a`, and `self.vtable` matches its concrete type.
+        unsafe { (self.vtable.before_plan)(self.data, cx, fs, lent, frame) }
+    }
 
     /// Hydrates a single local miss from Remote CAS (0 RTTs on Bloom miss).
-    fn pull_miss(
-        &self,
+    pub(crate) fn pull_miss(
+        self,
         key: [u8; 32],
         sink: &mut dyn DynCasSink,
         now_ms: u64,
-    ) -> Result<bool, CliError>;
+    ) -> Result<bool, CliError> {
+        // SAFETY: `self.data` is valid for `'a` and matches `self.vtable`.
+        unsafe { (self.vtable.pull_miss)(self.data, key, sink, now_ms) }
+    }
 
     /// Hydrates a batch of local misses in 1 RTT (`BLZBAT01` / R2 CDN, 0 RTTs on Bloom misses).
-    fn pull_misses(
-        &self,
+    pub(crate) fn pull_misses(
+        self,
         keys: &[[u8; 32]],
         sink: &mut dyn DynCasSink,
         now_ms: u64,
-    ) -> Result<u32, CliError>;
+    ) -> Result<u32, CliError> {
+        // SAFETY: `self.data` is valid for `'a` and matches `self.vtable`.
+        unsafe { (self.vtable.pull_misses)(self.data, keys, sink, now_ms) }
+    }
 
     /// Records a newly produced content-addressed record (`blake3(payload) == key`).
-    fn note_produced(&self, key: [u8; 32], byte_len: u64);
+    pub(crate) fn note_produced(self, key: [u8; 32], byte_len: u64) {
+        // SAFETY: `self.data` is valid for `'a` and matches `self.vtable`.
+        unsafe { (self.vtable.note_produced)(self.data, key, byte_len) }
+    }
 
     /// Runs keyless OIDC delta-only push (`flush_and_push_deltas`) and writes
     /// `~/.blaze/store/branch-seed.blzbat01` when `BLAZE_EMIT_BRANCH_SEED=1`.
-    fn finish_green(
-        &self,
+    pub(crate) fn finish_green(
+        self,
         cx: &bstd::cx::Cx,
         home_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
         lent: &crate::store::CommandLent,
         now_ms: u64,
-    ) -> Result<(), CliError>;
+    ) -> Result<(), CliError> {
+        // SAFETY: `self.data` is valid for `'a` and matches `self.vtable`.
+        unsafe { (self.vtable.finish_green)(self.data, cx, home_dir, lent, now_ms) }
+    }
 }
 
 fn free_remote_cas_session<'id>(
@@ -2234,65 +2292,89 @@ struct LiveRemoteCas<'id> {
     inner: RefCell<SessionGuard<'id>>,
 }
 
-impl<'id> RemoteCasHandle for LiveRemoteCas<'id> {
-    fn before_plan(
-        &self,
-        cx: &bstd::cx::Cx,
-        fs: &bstd::fs::Fs,
-        lent: &crate::store::CommandLent,
-        frame: &bstd::mem::Frame,
-    ) -> Result<(), CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().0.before_plan(cx, fs, lent, frame, &alloc)
-    }
-
-    fn pull_miss(
-        &self,
-        key: [u8; 32],
-        sink: &mut dyn DynCasSink,
-        now_ms: u64,
-    ) -> Result<bool, CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        let mut adapter = DynSinkAdapter(sink);
-        self.inner
-            .borrow_mut()
-            .0
-            .pull_miss(key, &mut adapter, now_ms, &alloc)
-            .map_err(|err| to_cli_error(&err))
-    }
-
-    fn pull_misses(
-        &self,
-        keys: &[[u8; 32]],
-        sink: &mut dyn DynCasSink,
-        now_ms: u64,
-    ) -> Result<u32, CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        let mut adapter = DynSinkAdapter(sink);
-        self.inner
-            .borrow_mut()
-            .0
-            .pull_misses(keys, &mut adapter, now_ms, &alloc)
-            .map_err(|err| to_cli_error(&err))
-    }
-
-    fn note_produced(&self, key: [u8; 32], byte_len: u64) {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().0.note_produced(key, byte_len, &alloc);
-    }
-
-    fn finish_green(
-        &self,
-        cx: &bstd::cx::Cx,
-        home_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-        lent: &crate::store::CommandLent,
-        now_ms: u64,
-    ) -> Result<(), CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner
-            .borrow_mut()
-            .0
-            .finish_green(cx, home_dir, lent, now_ms, &alloc)
+impl<'id> LiveRemoteCas<'id> {
+    fn as_ref(&self) -> RemoteCasRef<'_> {
+        // SAFETY: `LiveRemoteCas<'id>` has identical layout and monomorphized vtable for every
+        // erased `'id` (lifetime-only phantom brand); the returned `RemoteCasRef<'_>` is tied to
+        // `&self`, ensuring `LiveRemoteCas` stays live for every vtable call.
+        unsafe fn v_before_plan<'id>(
+            ptr: core::ptr::NonNull<()>,
+            cx: &bstd::cx::Cx,
+            fs: &bstd::fs::Fs,
+            lent: &crate::store::CommandLent,
+            frame: &bstd::mem::Frame,
+        ) -> Result<(), CliError> {
+            // SAFETY: `ptr` was constructed from `&LiveRemoteCas<'id>` valid for the call lifetime.
+            let this = unsafe { ptr.cast::<LiveRemoteCas<'id>>().as_ref() };
+            let alloc = BrandedAlloc::new(this.heap.alloc(), this.brand);
+            this.inner.borrow_mut().0.before_plan(cx, fs, lent, frame, &alloc)
+        }
+        unsafe fn v_pull_miss<'id>(
+            ptr: core::ptr::NonNull<()>,
+            key: [u8; 32],
+            sink: &mut dyn DynCasSink,
+            now_ms: u64,
+        ) -> Result<bool, CliError> {
+            // SAFETY: `ptr` was constructed from `&LiveRemoteCas<'id>` valid for the call lifetime.
+            let this = unsafe { ptr.cast::<LiveRemoteCas<'id>>().as_ref() };
+            let alloc = BrandedAlloc::new(this.heap.alloc(), this.brand);
+            let mut adapter = DynSinkAdapter(sink);
+            this.inner
+                .borrow_mut()
+                .0
+                .pull_miss(key, &mut adapter, now_ms, &alloc)
+                .map_err(|err| to_cli_error(&err))
+        }
+        unsafe fn v_pull_misses<'id>(
+            ptr: core::ptr::NonNull<()>,
+            keys: &[[u8; 32]],
+            sink: &mut dyn DynCasSink,
+            now_ms: u64,
+        ) -> Result<u32, CliError> {
+            // SAFETY: `ptr` was constructed from `&LiveRemoteCas<'id>` valid for the call lifetime.
+            let this = unsafe { ptr.cast::<LiveRemoteCas<'id>>().as_ref() };
+            let alloc = BrandedAlloc::new(this.heap.alloc(), this.brand);
+            let mut adapter = DynSinkAdapter(sink);
+            this.inner
+                .borrow_mut()
+                .0
+                .pull_misses(keys, &mut adapter, now_ms, &alloc)
+                .map_err(|err| to_cli_error(&err))
+        }
+        unsafe fn v_note_produced<'id>(ptr: core::ptr::NonNull<()>, key: [u8; 32], byte_len: u64) {
+            // SAFETY: `ptr` was constructed from `&LiveRemoteCas<'id>` valid for the call lifetime.
+            let this = unsafe { ptr.cast::<LiveRemoteCas<'id>>().as_ref() };
+            let alloc = BrandedAlloc::new(this.heap.alloc(), this.brand);
+            this.inner.borrow_mut().0.note_produced(key, byte_len, &alloc);
+        }
+        unsafe fn v_finish_green<'id>(
+            ptr: core::ptr::NonNull<()>,
+            cx: &bstd::cx::Cx,
+            home_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+            lent: &crate::store::CommandLent,
+            now_ms: u64,
+        ) -> Result<(), CliError> {
+            // SAFETY: `ptr` was constructed from `&LiveRemoteCas<'id>` valid for the call lifetime.
+            let this = unsafe { ptr.cast::<LiveRemoteCas<'id>>().as_ref() };
+            let alloc = BrandedAlloc::new(this.heap.alloc(), this.brand);
+            this.inner
+                .borrow_mut()
+                .0
+                .finish_green(cx, home_dir, lent, now_ms, &alloc)
+        }
+        // Static vtable using `'static` as the erased phantom brand lifetime (zero-sized `Brand`).
+        static VTABLE: RemoteCasVtable = RemoteCasVtable {
+            before_plan: v_before_plan::<'static>,
+            pull_miss: v_pull_miss::<'static>,
+            pull_misses: v_pull_misses::<'static>,
+            note_produced: v_note_produced::<'static>,
+            finish_green: v_finish_green::<'static>,
+        };
+        RemoteCasRef {
+            data: core::ptr::NonNull::from(self).cast::<()>(),
+            vtable: &VTABLE,
+            _lifetime: core::marker::PhantomData,
+        }
     }
 }
 
@@ -2304,7 +2386,7 @@ pub(crate) fn with_remote_cas_session<R>(
     flag: Option<&str>,
     offline: bool,
     heap: &'static blaze_own::Heap,
-    f: impl for<'s> FnOnce(Option<&'s dyn RemoteCasHandle>) -> Result<R, CliError>,
+    f: impl for<'s> FnOnce(Option<RemoteCasRef<'s>>) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
     let Some(url) = resolve_remote_cache_url(flag, env)? else {
         return f(None);
@@ -2345,7 +2427,7 @@ pub(crate) fn with_remote_cas_session<R>(
         let guard: SessionGuard<'_> =
             LinearGuard::new((session, heap, brand), free_remote_cas_session);
         let live = LiveRemoteCas { heap, brand, inner: RefCell::new(guard) };
-        f(Some(&live))
+        f(Some(live.as_ref()))
     })
 }
 

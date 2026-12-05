@@ -4868,7 +4868,7 @@ pub(crate) struct Opts<'f> {
     /// Live streaming Remote CAS session (`--remote-cache` / `BLAZE_REMOTE_CACHE`), wiring boot
     /// seed/Bloom prefetch, Bloom-filtered 1-RTT pull hydration, and green-build OIDC delta push
     /// + branch seed emission.
-    pub(crate) remote_cas: Option<&'f dyn crate::store::remote_cas_client::RemoteCasHandle>,
+    pub(crate) remote_cas: Option<crate::store::remote_cas_client::RemoteCasRef<'f>>,
     /// `--names-oracle` (engine_names.rs `NamesOracle`, D158 step 1): every crate's names
     /// decided twice and compared, answered in full (as `fresh`) so every crate is entered; a
     /// disagreement fails the command. The command's default is `Off`.
@@ -7858,29 +7858,27 @@ fn checking<'f, 's: 'f>(
         let heap_stored = crate::engine_phase_mem::heap_now();
         // The store's one commit, after the answer, as `check`'s (main.rs).
         crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
-        let remote_cas_green = status == Status::OK && tally.failures == 0 && shown.counts.failures == 0;
-        Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, remote_cas_green), heap.alloc()))
+        // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
+        drop(read);
+        #[cfg(test)]
+        let store_mapped_all = store.did_map_all();
+        drop(store);
+        #[cfg(not(test))]
+        let store_mapped_all = false;
+        if status == Status::OK && tally.failures == 0 && shown.counts.failures == 0
+            && let Some(remote_cas) = remote_cas
+        {
+            remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
+        }
+        Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
     })?;
-    // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
-    drop(view_slot);
-    drop(read);
-    #[cfg(test)]
-    let store_mapped_all = store.did_map_all();
-    #[cfg(not(test))]
-    let store_mapped_all = false;
-    drop(store);
-    if answered.14
-        && let Some(remote_cas) = remote_cas
-    {
-        remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
-    }
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
     let store_segments = opened.lent.mapped_of_named();
     let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
-        let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _remote_cas_green) = blaze_own::Box::into_inner(answered);
+        let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
         #[cfg(test)]
         let (undefined_reads, head_rows, lint_rows) = audited;
         #[cfg(not(test))]
@@ -8025,7 +8023,7 @@ fn checking<'f, 's: 'f>(
             #[cfg(test)]
             store_segments,
             #[cfg(test)]
-            store_mapped_all,
+            store_mapped_all: _store_mapped_all,
             signatures_entered,
             lints: lints.seen(&outlined),
             ownerless: (bodies.ownerless, bodies.ownerless_paths(&outlined)),
