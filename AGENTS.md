@@ -45,7 +45,7 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 - **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main` & ff/branch off
   latest; never read/work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via
   `scripts --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` &
-  `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs:
+  `.agents/LIVE_REALITY.md`; log gaps (`.agents/feature-requests.md`, `docs/philosophy.md`); docs:
   `docs/README.md`, `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit
   seams before/during (callers, wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer
   first; HTML bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline
@@ -100,7 +100,7 @@ The 36 rules below apply to every task; all 90 live in `.agents/skills/<skill>/S
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
 - **34. work-on-the-mac**: Agent builds/tests/smokes/benches run on Mac; Linux/Windows-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Root: ONLY subagents; queue in agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
+- **48. agents-are-a-cost**: Root: ONLY subagents; queue in .agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 
 ### Landing (skill `landing`)

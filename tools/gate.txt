@@ -1,5 +1,5 @@
 # The gate: every check the tree is held to without compiling the workspace, one row a check, in
-# order. Both `just lint` and blaze.yaml's `scripts` job run this exact list via
+# order. blaze.yaml's `scripts` job and a run by hand both go through
 # scripts/src/bin/gate.rs (zero Python).
 #
 # A row:  name | seconds | base | command
@@ -11,10 +11,10 @@
 # The agent rules: scripts/src/bin/rules.rs selftest and AGENTS.md / skills match what it generates.
 agent rules selftest | 120 | - | "$BLAZE_SCRIPTS/rules" selftest
 agent rules | 120 | - | "$BLAZE_SCRIPTS/rules" '{"command": "check"}'
-# Live Reality ledger: scripts/src/bin/reality.rs selftest and agents/LIVE_REALITY.md matches live tree.
+# Live Reality ledger: scripts/src/bin/reality.rs selftest and .agents/LIVE_REALITY.md matches live tree.
 reality selftest | 120 | - | "$BLAZE_SCRIPTS/reality" selftest
 reality check | 120 | - | "$BLAZE_SCRIPTS/reality" '{"command": "check"}'
-# The agent knowledge base: scripts/src/bin/kb.rs selftest and agents/kb/*.jsonl schema + sort + staleness ratchet.
+# The agent knowledge base: scripts/src/bin/kb.rs selftest and .agents/kb/*.jsonl schema + sort + staleness ratchet.
 kb selftest | 120 | - | "$BLAZE_SCRIPTS/kb" selftest
 kb check | 120 | - | "$BLAZE_SCRIPTS/kb" '{"command": "check", "max_stale": 0, "max_facts_bytes": 65536, "strict_crates": true}'
 # Docs front matter, index (docs/README.md), and Python allowlist (only shrinks).

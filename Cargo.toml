@@ -4,7 +4,7 @@ members = [
     # The repository's scripts, built by the pinned released blaze (docs/plan/design/scripts.md).
     "scripts",
     # Release-only scripts (`toolchain_cut`, `library_archive`), kept out of gate builds.
-    "scripts-release",
+    "scripts/release",
 ]
 exclude = [
     # Workspace 2 (`apps/Cargo.toml`): harness, shell, UI, CAD, SQL, site, astlog, and standalone apps.
@@ -49,10 +49,8 @@ exclude = [
     "crates/intern",
     "crates/syntax",
     "crates/syntax-tree",
-    # Parked (docs/plan/parked.md): kept on disk, out of the build until the new item layer
-    # (docs/plan/design/bottom.md) gives what each waits on. The list there says why.
-    "demo",
-    "harness",
+    # Fixture projects blaze builds in tests (tests/smoke, tests/versus), each its own workspace.
+    "tests",
     # The standard library's own workspace (docs/toolchain.md).
     "library",
     # Patched below, without `tracing` (0001-no-tracing); each is its own workspace for its
@@ -554,7 +552,7 @@ ring = "0.17"
 rustc_lexer = { path = "crates/rustc_lexer" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 scripts = { path = "scripts" }
-scripts-release = { path = "scripts-release" }
+scripts-release = { path = "scripts/release" }
 tar = { version = "0.4.46", default-features = false }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }

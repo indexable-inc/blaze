@@ -149,9 +149,8 @@ What is specific to the port:
 
 Debug info is CodeView procedures and line tables: backtraces and breakpoints by line work,
 a debugger shows no types, parameters or locals. The PDB is stale after a splice until the
-next full link. `blaze` builds through the daemon (`[blaze]`) and links with `rust-lld`
-as the repository's cargo configuration names it. That was run by hand on one machine, on a toy
-crate and `demo/life`, not in CI; `harness/blaze_cli.py` and the fuzzer are not run there.
+next full link. `blaze` builds through the daemon (`[blaze]`) and links with `rust-lld`.
+That was run by hand on one machine, on a toy crate and a small demo, not in CI.
 The GNU and ARM64 Windows targets have nothing implemented.
 
 ## macOS arm64

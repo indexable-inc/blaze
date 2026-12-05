@@ -108,7 +108,7 @@ thread or a process, opens a socket, sleeps) is not finished work, whoever wrote
 it has been there. When you meet such code in what you are changing, cut the seam in the same change
 without being asked: the decisions go into a core, the IO into a driver that only performs effects
 and returns completions; when it is too large for the change, record a fact/gotcha in
-`agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record a
+`.agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record a
 decision row if it needs one. One implementation, the real one: the code that ships is the code the
 simulation runs. A fake, mock, stub, test double or second model written because the real code could
 not run in a test (a simulated request loop beside the real one, a toy scheduler in a test, a

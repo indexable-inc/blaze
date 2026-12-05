@@ -1,4 +1,4 @@
-//! tasks: pure-Blaze Kahn DAG task-queue CLI for `agents/tasks.json` (and optional remote
+//! tasks: pure-Blaze Kahn DAG task-queue CLI for `.agents/tasks.json` (and optional remote
 //! Git-attested task coordinator endpoint).
 //!
 //! Replaces the deleted Python `tools/tasks.py` under Rule 101 (`no-python-dogfood-blaze`) and
@@ -44,7 +44,7 @@ const SCRIPT: &str = "tasks";
 const REMOTE_TIMEOUT_SECS: u64 = 20;
 const REMOTE_CURL_MAX_TIME_ARG: &str = "15";
 
-const DOC: &str = r#"scripts/src/bin/tasks.rs: pure-Blaze Kahn DAG task-queue CLI for agents/tasks.json.
+const DOC: &str = r#"scripts/src/bin/tasks.rs: pure-Blaze Kahn DAG task-queue CLI for .agents/tasks.json.
 
     blaze run -q -p scripts --bin tasks -- '{"command": "check"}'
     blaze run -q -p scripts --bin tasks -- '{"command": "ready", "include_staged_deps": false}'
@@ -59,7 +59,7 @@ The input is one strict JSON object (unknown fields refused, Rule 42):
 
     command              check | ready | pop | add | stage | done | status
     root                 checkout root (default ".")
-    file                 explicit path to tasks.json (default "<root>/agents/tasks.json")
+    file                 explicit path to tasks.json (default "<root>/.agents/tasks.json")
     endpoint             optional remote coordinator URL (e.g. "https://tasks.ix.dev";
                          overrides BLAZE_TASKS_URL env var read once in main)
     format               "json" (default) | "text"
@@ -220,7 +220,7 @@ mod dag {
         }
     }
 
-    /// One task node in `agents/tasks.json`. Zero stored allocators.
+    /// One task node in `.agents/tasks.json`. Zero stored allocators.
     pub(super) struct Task<'a> {
         pub(super) id: FrameString<'a>,
         pub(super) title: FrameString<'a>,
@@ -261,7 +261,7 @@ mod dag {
         }
     }
 
-    /// Parsed and validated representation of `agents/tasks.json`.
+    /// Parsed and validated representation of `.agents/tasks.json`.
     pub(super) struct TaskFile<'a> {
         pub(super) version: u64,
         pub(super) tasks: FrameVec<'a, Task<'a>>,
@@ -1070,7 +1070,7 @@ mod dag {
         });
     }
 
-    /// Serializes a task into a canonical [`Value`] with exact field order matching `agents/tasks.json`.
+    /// Serializes a task into a canonical [`Value`] with exact field order matching `.agents/tasks.json`.
     fn task_to_value(task: &Task<'_>) -> Value {
         let mut obj = json::map();
         obj.put("id", json::text(task.id.as_str()));
@@ -2536,8 +2536,8 @@ fn check_paths_conflict_prefix_star_and_boundaries() {
         "dir conflicts with nested stem",
     );
     check_ok(
-        !dag::paths_conflict("scripts/", "scripts-release/"),
-        "scripts/ does not conflict with scripts-release/",
+        !dag::paths_conflict("scripts/", "site/"),
+        "scripts/ does not conflict with site/",
     );
     check_ok(
         !dag::paths_conflict("crates/blaze-cli", "crates/blaze-cli-spec/src/lib.rs"),
@@ -2940,13 +2940,13 @@ mod tests {
     #[test]
     fn repo_live_tasks_json_is_valid_and_canonical() {
         let live = blaze_script::repo_root().join("agents").join("tasks.json");
-        let raw = std::fs::read_to_string(&live).expect("agents/tasks.json exists");
+        let raw = std::fs::read_to_string(&live).expect(".agents/tasks.json exists");
         let frame = make_frame();
         let arena = frame.arena();
-        let mut parsed = dag::parse_task_file(&arena, &raw, "agents/tasks.json")
-            .unwrap_or_else(|e| panic!("live agents/tasks.json invalid: {}", e.message.as_str()));
+        let mut parsed = dag::parse_task_file(&arena, &raw, ".agents/tasks.json")
+            .unwrap_or_else(|e| panic!("live .agents/tasks.json invalid: {}", e.message.as_str()));
         dag::canonicalize(&arena, &mut parsed);
         let canon = dag::task_file_to_json(&arena, &parsed);
-        assert_eq!(raw, canon.as_str(), "agents/tasks.json must be stored in canonical sorted JSON");
+        assert_eq!(raw, canon.as_str(), ".agents/tasks.json must be stored in canonical sorted JSON");
     }
 }

@@ -85,7 +85,7 @@ impl DocStatus {
     }
 }
 
-/// Category of a knowledge-base entry under `agents/kb/`.
+/// Category of a knowledge-base entry under `.agents/kb/`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum NoteKind {
     Invariant,
@@ -293,7 +293,7 @@ impl<'a> DocNode<'a> {
     }
 }
 
-/// Level-1 concept node for an `agents/kb/*.jsonl` knowledge-base entry.
+/// Level-1 concept node for an `.agents/kb/*.jsonl` knowledge-base entry.
 pub struct AgentNoteNode<'a> {
     pub id: AString<'a>,
     pub path: AString<'a>,
@@ -314,7 +314,7 @@ pub struct AgentNoteNode<'a> {
 }
 
 impl<'a> AgentNoteNode<'a> {
-    /// Formats the Level-2 slice pointer `agents/kb/<file>.jsonl#L<line>-L<line>`.
+    /// Formats the Level-2 slice pointer `.agents/kb/<file>.jsonl#L<line>-L<line>`.
     pub fn ptr<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
         format_slice_ptr(self.path.as_str(), self.line, self.line, alloc)
     }
@@ -547,7 +547,7 @@ impl<'a> CtxIndex<'a> {
         }
         docs.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
 
-        // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
+        // 3. KB notes (`.agents/kb/{facts,dead_ends,baselines}.jsonl`).
         let mut anchors: ABTreeMap<'a, AString<'a>, [u8; 32]> = ABTreeMap::new_in(alloc);
         for &(path, digest) in snapshot.anchor_sha256 {
             anchors.insert(AString::from_str_in(path, alloc), digest);
@@ -1580,7 +1580,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> A
 }
 
 /// Parses a KB JSONL file (`facts.jsonl`, `dead_ends.jsonl`, or `baselines.jsonl`) into
-/// [`AgentNoteNode`]s with Level-2 line pointers (`agents/kb/<file>.jsonl#L<line>-L<line>`) and
+/// [`AgentNoteNode`]s with Level-2 line pointers (`.agents/kb/<file>.jsonl#L<line>-L<line>`) and
 /// SHA-256 anchor freshness verification.
 fn parse_kb_jsonl<'a>(
     snap: &FileSnapshot<'_>,

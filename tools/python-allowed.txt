@@ -10,7 +10,7 @@ crates/harness/scripts/cef.py
 crates/harness/vendor/hyperion-ecs-sys/gen-bindings.py
 docs/brand/fire/gen.py
 docs/brand/fire/icon.py
-harness/toolchain_pins.py
+tools/toolchain_pins.py
 library/compiler-builtins/ci/ci-util.py
 library/compiler-builtins/etc/update-api-list.py
 site/flecs/build.py

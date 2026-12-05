@@ -1,11 +1,11 @@
 //! kb: code-anchored, git-tracked knowledge base CLI for agents and contributors.
 //!
-//! Manages three canonical JSONL tables under `agents/kb/`:
-//! - `agents/kb/facts.jsonl` — architectural invariants, non-obvious gotchas, and verified howtos
+//! Manages three canonical JSONL tables under `.agents/kb/`:
+//! - `.agents/kb/facts.jsonl` — architectural invariants, non-obvious gotchas, and verified howtos
 //!   with SHA-256 `path_hashes` staleness anchoring (or `"scope": "host"` for machine-wide facts).
-//! - `agents/kb/dead_ends.jsonl` — tried-and-reverted experiments ("negative knowledge"), with
+//! - `.agents/kb/dead_ends.jsonl` — tried-and-reverted experiments ("negative knowledge"), with
 //!   optional `path_hashes` that surface `[REVIEW: anchored file changed]` in `query`.
-//! - `agents/kb/baselines.jsonl` — measured hardware-floor and Amdahl decompositions.
+//! - `.agents/kb/baselines.jsonl` — measured hardware-floor and Amdahl decompositions.
 //!
 //!     blaze run -q -p scripts --bin kb -- '{"command":"query","paths":["crates/blaze-cli"],"crates":["blaze-cli"]}'
 //!     blaze run -q -p scripts --bin kb -- '{"command":"add","table":"facts","entry":{...}}'
@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-const DOC: &str = r#"scripts/src/bin/kb.rs: code-anchored knowledge base CLI over agents/kb/*.jsonl.
+const DOC: &str = r#"scripts/src/bin/kb.rs: code-anchored knowledge base CLI over .agents/kb/*.jsonl.
 
     blaze run -q -p scripts --bin kb -- '{"command":"query", ...}'
     blaze run -q -p scripts --bin kb -- '{"command":"add", ...}'
@@ -84,7 +84,7 @@ use blaze_script::{
 };
 
 const SCRIPT: &str = "scripts/src/bin/kb.rs";
-const KB_DIR: &str = "agents/kb";
+const KB_DIR: &str = ".agents/kb";
 const WORKSPACE_CRATE_SENTINEL: &str = "workspace";
 
 const ALL_TABLES: [&str; 3] = ["facts", "dead_ends", "baselines"];

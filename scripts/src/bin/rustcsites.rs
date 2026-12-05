@@ -1,5 +1,5 @@
 //! rustcsites: the places in crates/ that start rustc, rustdoc, cargo or rustup, held to
-//! `harness/norustc/sites.json`. The port of `harness/rustcsites.py`, deleted once both were run
+//! `tools/rustc-sites.json`. The port of `harness/rustcsites.py`, deleted once both were run
 //! on the same tree and agreed (docs/plan/design/scripts.md, "Ports and their parity").
 //!
 //!     blaze run -q -p scripts --bin rustcsites [-- --record]
@@ -182,7 +182,7 @@ fn joined(lines: &[usize]) -> String {
 
 pub(crate) fn run_cli(args: &[String]) {
     let root = root();
-    let sites = root.join("harness/norustc/sites.json");
+    let sites = root.join("tools/rustc-sites.json");
     let (found, asks) = places(&root);
     for (path, lines) in &asks {
         println!("{path}: {} place(s) ask blaze as `rustc`, not rustc (lines {})", lines.len(), joined(lines));

@@ -3,11 +3,9 @@
 /target*/
 /apps/target*/
 __pycache__/
-# uv's environment for the workspace's Python (pyproject.toml), and wrangler's state for the
-# Cloudflare Workers (site/, tools/remote-cache/) when run from the root.
-/.venv/
+# wrangler's state for the Cloudflare Workers (site/, tools/remote-cache/) when run from the root.
 .wrangler/
-# The standard library is upstream's file for file (harness/library.py import), `target/` source
+# The standard library is upstream's file for file, `target/` source
 # directories included.
 !/library/**
 /library/target/

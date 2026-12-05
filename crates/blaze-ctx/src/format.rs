@@ -178,7 +178,7 @@ pub fn domain_map_to_value<'a>(
     let mut root = Map::with_capacity_in(7, alloc);
     root.insert(
         AString::from_str_in("reality_ptr", alloc),
-        Value::Text(AString::from_str_in("agents/LIVE_REALITY.md", alloc)),
+        Value::Text(AString::from_str_in(".agents/LIVE_REALITY.md", alloc)),
     );
     root.insert(AString::from_str_in("crates", alloc), Value::Int(Int::from_u64(total_crates as u64)));
     root.insert(AString::from_str_in("docs", alloc), Value::Int(Int::from_u64(total_docs as u64)));
