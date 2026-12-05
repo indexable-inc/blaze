@@ -383,13 +383,30 @@ pub(crate) fn command(
         pgo_profile: flags.pgo_profile,
         args: &flags.program,
     };
+    // Fail fast on nonexistent local positional directories (e.g. `blaze run github` inside a
+    // workspace root) BEFORE printing `Checking <dir>` or walking up to `.` (Rule 3).
+    if let Some(raw) = flags.dir
+        && !blaze_fetch::remote_spec::is_any_remote_spec(raw)
+        && !crate::single_file::is_script_arg(raw)
+    {
+        let checkout = crate::checkout::checkout(Some(raw), cx.frame())?;
+        crate::run_package::validate_checkout_dir(cx, fs, &checkout)?;
+    }
     // Attested minimal-prebuilt resolution for pinned remote `blaze run` targets before checking
     // or compiling: local workspace runs return `LocalWorkspace` with zero warning; `--from-source`
     // skips probes with zero warning; `--require-attested` refuses unattested/missing immediately;
-    // any tampered attestation aborts loudly with `SecurityRefusal`.
+    // any tampered attestation aborts loudly with `SecurityRefusal`; verified prebuilts stream and
+    // launch directly via `BootStreamSession` / `StreamExecDriver` + `--peer` swarm with ZERO
+    // `check_for_start` or local source compile!
+    let prebuilt_origin = crate::env_var(env, crate::prebuilt_run::BLAZE_PREBUILT_ORIGIN_VAR)?;
+    let ix_registry_url = crate::env_var(env, crate::prebuilt_run::BLAZE_IX_REGISTRY_URL_VAR)?;
+    let prebuilt_home = crate::user_home(env)?;
+    let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
+        blaze_own::Vec::new_in(cx.frame());
     let mut prebuilt_resolved_early = false;
     if command == Command::Run {
-        // Validate any configured P2P chunk swarm peers (`--peer` / `BLAZE_PEERS`) up front (Rule 3).
+        // Parse & retain configured P2P chunk swarm peers (`--peer` / `BLAZE_PEERS`) up front
+        // (Rule 3) so they feed directly into `BootStreamSession` / `StreamExecDriver`.
         let env_peers = crate::env_var(env, crate::prebuilt_run::BLAZE_PEERS_VAR)?;
         if !flags.swarm_peers.is_empty() || env_peers.is_some() {
             let erased_peers = blaze_own::Erased::new(cx.frame());
@@ -402,21 +419,104 @@ pub(crate) fn command(
                     &ba,
                 )
                 .map_err(|e| crate::prebuilt_run::stream_error_to_cli(&e))?;
+                for &peer in parsed.as_slice() {
+                    configured_peers.push(peer);
+                }
                 parsed.free(&ba);
                 Ok(())
             })?;
         }
-        let early = crate::prebuilt_run::resolve_for_run(
-            cx,
-            err,
-            flags.dir,
-            None,
-            flags.select.package,
-            flags.select.bin,
-            flags.prebuilt_policy,
-            flags.quiet,
-        )?;
-        prebuilt_resolved_early = !matches!(early, crate::prebuilt_run::PrebuiltRunDecision::LocalWorkspace);
+        if flags.dir.is_some_and(blaze_fetch::github::is_remote_spec) {
+            let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
+            let early_store = if let Some(home_dir) = prebuilt_home {
+                let home = crate::store::Home::of(cx, fs, Some(home_dir))?;
+                let boot = crate::store::boot_or_said(cx, host, err)?;
+                let nonce = crate::store::nonce(rng);
+                let settings = blaze_cas::plain::Settings::default();
+                let lent = home.open_store(&settings, crate::store::Facts { boot, nonce }, heap.alloc())?;
+                Some((home, lent))
+            } else {
+                None
+            };
+            let early_decision = match early_store.as_ref() {
+                Some((_, lent)) => {
+                    let mut chunk_store = crate::prebuilt_run::LocalCasChunkStore::new(lent);
+                    crate::prebuilt_run::resolve_for_run(
+                        cx,
+                        err,
+                        flags.dir,
+                        None,
+                        flags.select.package,
+                        flags.select.bin,
+                        flags.prebuilt_policy,
+                        flags.quiet,
+                        flags.offline,
+                        net,
+                        prebuilt_origin,
+                        ix_registry_url,
+                        &mut transport,
+                        Some(&mut chunk_store),
+                        cx.frame(),
+                    )?
+                }
+                None => crate::prebuilt_run::resolve_for_run::<bstd::io::LentDriver>(
+                    cx,
+                    err,
+                    flags.dir,
+                    None,
+                    flags.select.package,
+                    flags.select.bin,
+                    flags.prebuilt_policy,
+                    flags.quiet,
+                    flags.offline,
+                    net,
+                    prebuilt_origin,
+                    ix_registry_url,
+                    &mut transport,
+                    None,
+                    cx.frame(),
+                )?,
+            };
+            match early_decision {
+                crate::prebuilt_run::LivePrebuiltDecision::RunVerifiedPrebuilt {
+                    source,
+                    artifact,
+                    plan,
+                } => {
+                    let Some((home, lent)) = early_store else {
+                        return Err(crate::prebuilt_run::stream_error_to_cli(
+                            &crate::prebuilt_run::StreamDriverError::LaunchFailed,
+                        ));
+                    };
+                    let mut chunk_store = crate::prebuilt_run::LocalCasChunkStore::new(&lent);
+                    let (status, _report) = crate::prebuilt_run::execute_verified_prebuilt(
+                        cx,
+                        fs,
+                        env,
+                        host,
+                        err,
+                        prebuilt_home,
+                        &flags,
+                        source,
+                        &artifact,
+                        &plan,
+                        configured_peers.as_slice(),
+                        &mut transport,
+                        &mut chunk_store,
+                        cx.frame(),
+                    )?;
+                    let _ = crate::store::after_answer_printed(cx, lent, &home, flags.stats, clock, err)?;
+                    return Ok(status);
+                }
+                crate::prebuilt_run::LivePrebuiltDecision::CompileFromSource { .. } => {
+                    prebuilt_resolved_early = true;
+                }
+                crate::prebuilt_run::LivePrebuiltDecision::LocalWorkspace => {}
+            }
+            if let Some((home, lent)) = early_store {
+                let _ = crate::store::after_answer_printed(cx, lent, &home, false, clock, err)?;
+            }
+        }
     }
     let words = crate::words(command, out, err);
     // `blaze run` / `blaze test`'s live inline TUI on a terminal's stderr (run_line.rs).
@@ -462,13 +562,16 @@ pub(crate) fn command(
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
                 Command::Run => {
+                    let mut prebuilt_status: Option<Status> = None;
                     if standing.is_remote && !prebuilt_resolved_early {
                         let resolved_sha = standing
                             .place
                             .served
                             .root_text()
                             .and_then(crate::prebuilt_run::extract_commit_sha_from_checkout_path);
-                        let _ = crate::prebuilt_run::resolve_for_run(
+                        let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
+                        let mut chunk_store = crate::prebuilt_run::LocalCasChunkStore::new(standing.lent);
+                        match crate::prebuilt_run::resolve_for_run(
                             cx,
                             err,
                             flags.dir,
@@ -477,11 +580,48 @@ pub(crate) fn command(
                             flags.select.bin,
                             flags.prebuilt_policy,
                             flags.quiet,
-                        )?;
+                            flags.offline,
+                            net,
+                            prebuilt_origin,
+                            ix_registry_url,
+                            &mut transport,
+                            Some(&mut chunk_store),
+                            frame,
+                        )? {
+                            crate::prebuilt_run::LivePrebuiltDecision::RunVerifiedPrebuilt {
+                                source,
+                                artifact,
+                                plan,
+                            } => {
+                                watch.see(blaze_screen::Step::Started);
+                                let (status, _report) = crate::prebuilt_run::execute_verified_prebuilt(
+                                    cx,
+                                    fs,
+                                    env,
+                                    host,
+                                    err,
+                                    prebuilt_home,
+                                    &flags,
+                                    source,
+                                    &artifact,
+                                    &plan,
+                                    configured_peers.as_slice(),
+                                    &mut transport,
+                                    &mut chunk_store,
+                                    frame,
+                                )?;
+                                prebuilt_status = Some(status);
+                            }
+                            crate::prebuilt_run::LivePrebuiltDecision::LocalWorkspace
+                            | crate::prebuilt_run::LivePrebuiltDecision::CompileFromSource { .. } => {}
+                        }
                     }
-                    match standing.picked {
-                        Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
-                        None => run_package::pick(cx, root, select, frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
+                    match prebuilt_status {
+                        Some(status) => Ok(status),
+                        None => match standing.picked {
+                            Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
+                            None => run_package::pick(cx, root, select, frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
+                        },
                     }
                 }
                 Command::Test => {

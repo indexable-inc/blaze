@@ -54,6 +54,7 @@ pub mod p2p_swarm;
 pub mod peer;
 pub mod plan;
 pub mod remote_cas;
+pub mod remote_spec;
 pub mod stream_exec;
 pub mod submodule;
 pub mod tree;
