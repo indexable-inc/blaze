@@ -2345,10 +2345,13 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
+ "blaze-code-db",
+ "blaze-formal",
  "blaze-format-core",
  "blaze-hash",
  "blaze-id",
  "blaze-ids",
+ "blaze-machine",
  "blaze-own",
  "blaze-sim",
  "blaze-solve",

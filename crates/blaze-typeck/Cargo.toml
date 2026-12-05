@@ -28,6 +28,9 @@ blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
 blaze-format-core.workspace = true
+blaze-machine.workspace = true
+blaze-formal.workspace = true
+blaze-code-db.workspace = true
 edition.workspace = true
 
 [features]

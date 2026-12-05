@@ -47,6 +47,8 @@ pub enum MinimizeError {
     InvalidEdgeSource(StateId),
     InvalidEdgeTarget { from: StateId, to: StateId },
     InvalidHandleSlot { from: StateId, slot: HandleSlot },
+    InvalidTerminalState(StateId),
+    TransitionFromTerminalState(StateId),
     QuotientVerificationFailed(QuotientError),
 }
 
@@ -403,19 +405,58 @@ fn same_enabled_symbols(edges: &[DenseEdge], u: u16, v: u16) -> bool {
 /// resulting quotient via [`verify_minimality`], minting a [`MinimalityProof`].
 #[inline]
 pub fn minimize_graph(graph: &MachineGraph<'_>) -> Result<MinimizedMachine, MinimizeError> {
-    let candidate = minimize_graph_unverified_with(graph, NoPlant)?;
-    let proof = verify_minimality(graph, &candidate)
+    minimize_graph_with_terminals(graph, &[])
+}
+
+/// Runs Hopcroft `O(n log n)` partition refinement on `graph` with explicit absorbing
+/// `terminal_states` (refusing any outgoing edge from a terminal state and keeping terminal
+/// states separated from non-terminal states in `P_0`), then independently verifies the quotient.
+#[inline]
+pub fn minimize_graph_with_terminals(
+    graph: &MachineGraph<'_>,
+    terminal_states: &[StateId],
+) -> Result<MinimizedMachine, MinimizeError> {
+    let candidate = minimize_graph_with_terminals_unverified_with(graph, terminal_states, NoPlant)?;
+    let proof = verify_minimality_with_terminals(graph, &candidate, terminal_states)
         .map_err(MinimizeError::QuotientVerificationFailed)?;
     Ok(MinimizedMachine { graph: candidate.graph, map: candidate.map, proof })
 }
 
 /// Runs Hopcroft partition refinement through the [`Planted`] seam without running the
 /// [`verify_minimality`] oracle (for planted-bug control tests).
+#[inline]
 pub fn minimize_graph_unverified_with<P: Planted<MinimizePlant>>(
     graph: &MachineGraph<'_>,
     plant: P,
 ) -> Result<UnverifiedMinimization, MinimizeError> {
+    minimize_graph_with_terminals_unverified_with(graph, &[], plant)
+}
+
+/// Runs Hopcroft partition refinement with explicit absorbing `terminal_states` through the
+/// [`Planted`] seam without running the minimality oracle.
+pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
+    graph: &MachineGraph<'_>,
+    terminal_states: &[StateId],
+    plant: P,
+) -> Result<UnverifiedMinimization, MinimizeError> {
     let entry_orig = validate_graph(graph)?;
+
+    let mut is_terminal = [false; MAX_GRAPH_STATES];
+    for &tid in terminal_states {
+        let Some(idx) = find_state_idx(graph.states, tid) else {
+            return Err(MinimizeError::InvalidTerminalState(tid));
+        };
+        is_terminal[idx] = true;
+    }
+    if !terminal_states.is_empty() {
+        for edge in graph.edges {
+            if let Some(src_idx) = find_state_idx(graph.states, edge.from)
+                && is_terminal[src_idx]
+            {
+                return Err(MinimizeError::TransitionFromTerminalState(edge.from));
+            }
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Pass 1: Iterative BFS reachability from `entry` (dense `0..r` numbering).
@@ -543,6 +584,7 @@ pub fn minimize_graph_unverified_with<P: Planted<MinimizePlant>>(
             let rep_orig = usize::from(reach_to_orig[rep_reach]);
             let rep_node = graph.states[rep_orig];
             if u_node.loop_state == rep_node.loop_state
+                && is_terminal[u_orig] == is_terminal[rep_orig]
                 && same_terminal_signature(graph, u_node.id, rep_node.id)
                 && same_enabled_symbols(
                     dense_edges.as_slice(),
@@ -1003,14 +1045,31 @@ fn same_quotient_transitions(
 /// Independent quotient & minimality oracle: verifies that `candidate` is (1) a sound strong
 /// bisimulation quotient of `original` and (2) Myhill-Nerode minimal (every pair of distinct
 /// classes is finitely distinguishable), minting a [`MinimalityProof`].
+#[inline]
 pub fn verify_minimality(
     original: &MachineGraph<'_>,
     candidate: &UnverifiedMinimization,
+) -> Result<MinimalityProof, QuotientError> {
+    verify_minimality_with_terminals(original, candidate, &[])
+}
+
+/// Independent quotient & minimality oracle accounting for explicit absorbing `terminal_states`.
+pub fn verify_minimality_with_terminals(
+    original: &MachineGraph<'_>,
+    candidate: &UnverifiedMinimization,
+    terminal_states: &[StateId],
 ) -> Result<MinimalityProof, QuotientError> {
     let map = &candidate.map;
     let min = &candidate.graph;
     let class_count = min.states.len();
     let class_count_u16 = to_u16(class_count).unwrap_or(0);
+
+    let mut is_terminal = [false; MAX_GRAPH_STATES];
+    for &tid in terminal_states {
+        if let Some(idx) = find_state_idx(original.states, tid) {
+            is_terminal[idx] = true;
+        }
+    }
 
     // 1. Entry mapping check.
     let actual_entry = map.map_state(original.entry);
@@ -1070,6 +1129,7 @@ pub fn verify_minimality(
             let rep_idx = usize::from(class_first_orig[c_idx]);
             let rep = original.states[rep_idx];
             if rep.loop_state != state.loop_state
+                || is_terminal[rep_idx] != is_terminal[orig_idx]
                 || !same_terminal_signature(original, rep.id, state.id)
             {
                 return Err(QuotientError::ObservableMismatch {
@@ -1141,10 +1201,13 @@ pub fn verify_minimality(
     let min_graph = min.as_machine_graph();
 
     for i in 0..class_count {
+        let rep_i_term = is_terminal[usize::from(class_first_orig[i])];
         for j in (i + 1)..class_count {
             let si = min.states.as_slice()[i];
             let sj = min.states.as_slice()[j];
+            let rep_j_term = is_terminal[usize::from(class_first_orig[j])];
             if si.loop_state != sj.loop_state
+                || rep_i_term != rep_j_term
                 || !same_terminal_signature(&min_graph, si.id, sj.id)
             {
                 set_dist(&mut dist, i, j);

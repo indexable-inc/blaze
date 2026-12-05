@@ -2196,3 +2196,310 @@ fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
     assert!(lasso.cycle.as_slice().contains(&DETOUR));
     assert!(lasso.verify(&graph, &spec));
 }
+
+// ---------------------------------------------------------------------------
+// 11. Zero-alloc stackless `VerifiedRace` + linear `TransferHandle` DST &
+//     absorbing `terminal state` checks across `graph`, `myhill_nerode`, `buchi`
+// ---------------------------------------------------------------------------
+
+struct ReplicaTransferBranch {
+    handle: Option<crate::TransferHandle<u64>>,
+    ready_at_step: u8,
+    steps: u8,
+    valid_checksum: bool,
+    fail_with: Option<u8>,
+}
+
+impl ReplicaTransferBranch {
+    const fn new(
+        handle_id: u32,
+        slot: HandleSlot,
+        payload: u64,
+        ready_at_step: u8,
+        valid_checksum: bool,
+        fail_with: Option<u8>,
+    ) -> Self {
+        Self {
+            handle: Some(crate::TransferHandle::open(handle_id, slot, payload)),
+            ready_at_step,
+            steps: 0,
+            valid_checksum,
+            fail_with,
+        }
+    }
+}
+
+impl crate::RaceBranch for ReplicaTransferBranch {
+    type Output = (u64, bool);
+    type Error = u8;
+    type CancelReceipt = Option<crate::CancelledTransfer<u64>>;
+
+    fn poll_step(&mut self, now_us: u64) -> crate::BranchStep<Self::Output, Self::Error> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps < self.ready_at_step {
+            return crate::BranchStep::Pending;
+        }
+        if let Some(code) = self.fail_with {
+            if let Some(h) = self.handle.take() {
+                let _ = h.cancel(CancelReason::Cancelled, now_us);
+            }
+            return crate::BranchStep::Failed(code);
+        }
+        if let Some(h) = self.handle.take() {
+            let payload = h.commit();
+            crate::BranchStep::Candidate((payload, self.valid_checksum))
+        } else {
+            crate::BranchStep::Failed(0xff)
+        }
+    }
+
+    fn cancel_linear(self, stopped: Stopped, now_us: u64) -> Self::CancelReceipt {
+        self.handle.map(|h| h.cancel(stopped.reason, now_us))
+    }
+}
+
+fn run_verified_race_dst<P: crate::Planted<crate::RacePlant>>(plant: P) {
+    blaze_sim::check(Config::cases(200), |tape| {
+        let ready_a = u8::try_from(tape.below(5, "ready_a") + 1).unwrap_or(1);
+        let ready_b = u8::try_from(tape.below(5, "ready_b") + 1).unwrap_or(1);
+        let valid_a = tape.below(3, "valid_a") != 0;
+        let valid_b = tape.below(3, "valid_b") != 0;
+
+        let branch_a = ReplicaTransferBranch::new(10, HandleSlot(0), 0xAA, ready_a, valid_a, None);
+        let branch_b = ReplicaTransferBranch::new(20, HandleSlot(1), 0xBB, ready_b, valid_b, None);
+
+        let mut schedule: FixedVec<(crate::RaceSlot, u64), 32> = FixedVec::new();
+        let mut clock_us: u64 = 100;
+        for _ in 0..32 {
+            let slot = if tape.below(2, "slot") == 0 {
+                crate::RaceSlot::First
+            } else {
+                crate::RaceSlot::Second
+            };
+            let delta = u64::try_from(tape.below(50, "delta_us") + 1).unwrap_or(1);
+            clock_us = clock_us.saturating_add(delta);
+            let _ = schedule.push((slot, clock_us));
+        }
+
+        let verdict = Race::new(branch_a, branch_b)
+            .into_verified(GraceBudget::DEFAULT)
+            .drive_schedule_with(
+                schedule.as_slice(),
+                |&(_payload, ok)| ok,
+                |&(_payload, ok)| ok,
+                64,
+                plant,
+            );
+
+        match verdict {
+            crate::RaceVerdict::FirstWon {
+                winner: (payload, ok),
+                loser_cancel,
+                verified_at_us,
+                loser_cancelled_at_us,
+                other_failure,
+            } => {
+                if !ok || payload != 0xAA {
+                    return Err(Broke::Oracle("verified race accepted unverified first candidate".into()));
+                }
+                if other_failure.is_none() {
+                    if loser_cancelled_at_us != Some(verified_at_us) {
+                        return Err(Broke::Oracle("loser cancellation timestamp lagged winner verification".into()));
+                    }
+                    let Some(Some(receipt)) = loser_cancel else {
+                        return Err(Broke::Oracle("losing TransferHandle was not linearly cancelled".into()));
+                    };
+                    if receipt.handle_id != 20
+                        || receipt.reason != CancelReason::Cancelled
+                        || receipt.cancelled_at_us != verified_at_us
+                    {
+                        return Err(Broke::Oracle("loser TransferHandle receipt mismatch".into()));
+                    }
+                }
+            }
+            crate::RaceVerdict::SecondWon {
+                winner: (payload, ok),
+                loser_cancel,
+                verified_at_us,
+                loser_cancelled_at_us,
+                other_failure,
+            } => {
+                if !ok || payload != 0xBB {
+                    return Err(Broke::Oracle("verified race accepted unverified second candidate".into()));
+                }
+                if other_failure.is_none() {
+                    if loser_cancelled_at_us != Some(verified_at_us) {
+                        return Err(Broke::Oracle("loser cancellation timestamp lagged winner verification".into()));
+                    }
+                    let Some(Some(receipt)) = loser_cancel else {
+                        return Err(Broke::Oracle("losing TransferHandle was not linearly cancelled".into()));
+                    };
+                    if receipt.handle_id != 10
+                        || receipt.reason != CancelReason::Cancelled
+                        || receipt.cancelled_at_us != verified_at_us
+                    {
+                        return Err(Broke::Oracle("loser TransferHandle receipt mismatch".into()));
+                    }
+                }
+            }
+            crate::RaceVerdict::BothFailed { .. } => {
+                if valid_a || valid_b {
+                    return Err(Broke::Oracle("both failed despite a valid branch".into()));
+                }
+            }
+            crate::RaceVerdict::StepBudgetExhausted { .. } => {}
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn verified_race_exact_microsecond_linear_cancel_dst() {
+    run_verified_race_dst(crate::NoPlant);
+}
+
+#[test]
+#[should_panic(expected = "lagged winner verification")]
+fn verified_race_planted_skip_loser_cancel_caught() {
+    run_verified_race_dst(crate::RacePlant::SkipLoserCancel);
+}
+
+#[test]
+#[should_panic(expected = "lagged winner verification")]
+fn verified_race_planted_delay_loser_cancel_caught() {
+    run_verified_race_dst(crate::RacePlant::DelayLoserCancel);
+}
+
+#[test]
+#[should_panic(expected = "accepted unverified")]
+fn verified_race_planted_skip_predicate_caught() {
+    run_verified_race_dst(crate::RacePlant::SkipPredicate);
+}
+
+#[test]
+fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
+    use crate::{
+        BuchiError, LivenessSpec, MinimizeError, minimize_graph_with_terminals,
+        verify_buchi_liveness_with_terminals, verify_graph_with_terminals,
+        verify_graph_with_terminals_planted,
+    };
+
+    const INIT: StateId = StateId(0);
+    const OPEN: StateId = StateId(1);
+    const CLOSED_A: StateId = StateId(2);
+    const CLOSED_B: StateId = StateId(3);
+    const TERMINALS: [StateId; 2] = [CLOSED_A, CLOSED_B];
+
+    const VALID_STATES: [StateNode; 4] = [
+        StateNode { id: INIT, name: "Init", loop_state: false, initial_handles: 0 },
+        StateNode { id: OPEN, name: "Open", loop_state: false, initial_handles: 0 },
+        StateNode { id: CLOSED_A, name: "ClosedA", loop_state: false, initial_handles: 0 },
+        StateNode { id: CLOSED_B, name: "ClosedB", loop_state: false, initial_handles: 0 },
+    ];
+    const VALID_EDGES: [GraphEdge; 3] = [
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: OPEN }, handle_op: HandleOp::Open(HandleSlot(0)), label: "connect" },
+        GraphEdge { from: OPEN, kind: EdgeKind::Ask { to: CLOSED_A }, handle_op: HandleOp::Close(HandleSlot(0)), label: "close_ok" },
+        GraphEdge { from: OPEN, kind: EdgeKind::Ask { to: CLOSED_B }, handle_op: HandleOp::Close(HandleSlot(0)), label: "close_err" },
+    ];
+    let valid_graph = MachineGraph {
+        name: "TerminalConn",
+        entry: INIT,
+        grace_max_steps: 2,
+        states: &VALID_STATES,
+        edges: &VALID_EDGES,
+    };
+
+    assert_eq!(verify_graph_with_terminals(&valid_graph, &TERMINALS), Ok(()));
+    let minimized = minimize_graph_with_terminals(&valid_graph, &TERMINALS)
+        .expect("valid terminal machine must minimize cleanly");
+    // Equivalent absorbing terminal states CLOSED_A and CLOSED_B collapse into one class,
+    // while never merging with non-terminal states INIT or OPEN.
+    assert!(minimized.map.are_equivalent(CLOSED_A, CLOSED_B));
+    assert!(!minimized.map.are_equivalent(OPEN, CLOSED_A));
+    assert_eq!(minimized.proof.minimized_states(), 3);
+
+    let spec = LivenessSpec::new(&[INIT, OPEN], &[]);
+    let live_proof = verify_buchi_liveness_with_terminals(&valid_graph, &spec, &TERMINALS)
+        .expect("all non-terminal states reach absorbing terminal states");
+    assert_eq!(live_proof.states_explored(), 4);
+
+    // Negative control 1: transition leaving a declared `terminal state` is refused by all 3 verifiers.
+    const ESCAPE_EDGES: [GraphEdge; 4] = [
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: OPEN }, handle_op: HandleOp::None, label: "connect" },
+        GraphEdge { from: OPEN, kind: EdgeKind::Ask { to: CLOSED_A }, handle_op: HandleOp::None, label: "close_ok" },
+        GraphEdge { from: OPEN, kind: EdgeKind::Ask { to: CLOSED_B }, handle_op: HandleOp::None, label: "close_err" },
+        GraphEdge { from: CLOSED_A, kind: EdgeKind::Ask { to: INIT }, handle_op: HandleOp::None, label: "reopen" },
+    ];
+    let escape_graph = MachineGraph {
+        name: "EscapingTerminal",
+        entry: INIT,
+        grace_max_steps: 2,
+        states: &VALID_STATES,
+        edges: &ESCAPE_EDGES,
+    };
+    assert_eq!(
+        verify_graph_with_terminals(&escape_graph, &TERMINALS),
+        Err(GraphError::TransitionFromTerminalState { from: CLOSED_A })
+    );
+    assert_eq!(
+        verify_graph_with_terminals_planted(&escape_graph, &TERMINALS, GraphPlant::SkipTerminalCheck),
+        Ok(())
+    );
+    assert_eq!(
+        minimize_graph_with_terminals(&escape_graph, &TERMINALS),
+        Err(MinimizeError::TransitionFromTerminalState(CLOSED_A))
+    );
+    assert_eq!(
+        verify_buchi_liveness_with_terminals(&escape_graph, &spec, &TERMINALS),
+        Err(BuchiError::TransitionFromTerminalState(CLOSED_A))
+    );
+
+    // Negative control 2: non-terminal dead state with no outgoing edges is refused.
+    const DEAD: StateId = StateId(4);
+    const DEAD_STATES: [StateNode; 3] = [
+        StateNode { id: INIT, name: "Init", loop_state: false, initial_handles: 0 },
+        StateNode { id: DEAD, name: "Stuck", loop_state: false, initial_handles: 0 },
+        StateNode { id: CLOSED_A, name: "Closed", loop_state: false, initial_handles: 0 },
+    ];
+    const DEAD_EDGES: [GraphEdge; 2] = [
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: DEAD }, handle_op: HandleOp::None, label: "stall" },
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: CLOSED_A }, handle_op: HandleOp::None, label: "finish" },
+    ];
+    let dead_graph = MachineGraph {
+        name: "DeadState",
+        entry: INIT,
+        grace_max_steps: 2,
+        states: &DEAD_STATES,
+        edges: &DEAD_EDGES,
+    };
+    assert_eq!(
+        verify_graph_with_terminals(&dead_graph, &[CLOSED_A]),
+        Err(GraphError::DeadEnd(DEAD))
+    );
+    assert_eq!(
+        verify_buchi_liveness_with_terminals(&dead_graph, &LivenessSpec::new(&[INIT], &[]), &[CLOSED_A]),
+        Err(BuchiError::DeadNonTerminalState(DEAD))
+    );
+
+    // Negative control 3: leaking a linear handle into a `terminal state` is refused.
+    const LEAK_EDGES: [GraphEdge; 2] = [
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: OPEN }, handle_op: HandleOp::Open(HandleSlot(0)), label: "open" },
+        GraphEdge { from: OPEN, kind: EdgeKind::Ask { to: CLOSED_A }, handle_op: HandleOp::None, label: "leak_close" },
+    ];
+    const LEAK_STATES: [StateNode; 3] = [
+        StateNode { id: INIT, name: "Init", loop_state: false, initial_handles: 0 },
+        StateNode { id: OPEN, name: "Open", loop_state: false, initial_handles: 0 },
+        StateNode { id: CLOSED_A, name: "Closed", loop_state: false, initial_handles: 0 },
+    ];
+    let leak_graph = MachineGraph {
+        name: "LeakTerminal",
+        entry: INIT,
+        grace_max_steps: 2,
+        states: &LEAK_STATES,
+        edges: &LEAK_EDGES,
+    };
+    assert_eq!(
+        verify_graph_with_terminals(&leak_graph, &[CLOSED_A]),
+        Err(GraphError::HandleLeakedOnTerminal { state: CLOSED_A, live_mask: 1 })
+    );
+}

@@ -289,6 +289,16 @@ pub enum DiagCode {
     /// Extending or forwarding an open row variable `..R` with field `name` requires a
     /// `where R: Lacks<name>` bound in scope (`name`; `rules/row_poly.rs`).
     RowMissingLacksBound,
+    /// F7b `machine` state-machine verification failure (`rules/machine_check.rs`): transition
+    /// leaving an absorbing `terminal state`, dead non-terminal state, unmarked cycle, or Büchi
+    /// liveness violation.
+    MachineVerificationFailed,
+    /// F2 refinement contract (`requires` / `ensures`) or wire-offset bounds violation proved by
+    /// `blaze-formal`'s Octagon DBM solver (`rules/contracts.rs`).
+    ContractViolated,
+    /// Rule-74 `#[blaze::verified_by(verifier_fn)]` proof-token violation (`rules/verified_by.rs`):
+    /// constructing a verified proof struct outside its sole authorized `verifier_fn`.
+    VerifiedByViolation,
 }
 
 impl DiagCode {
@@ -402,6 +412,9 @@ impl DiagCode {
             DiagCode::RowMissingField => "E0609",
             DiagCode::RowLacksViolated => "E0308",
             DiagCode::RowMissingLacksBound => "E0277",
+            DiagCode::MachineVerificationFailed
+            | DiagCode::ContractViolated
+            | DiagCode::VerifiedByViolation => "E0000",
         }
     }
 }

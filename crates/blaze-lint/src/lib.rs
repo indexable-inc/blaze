@@ -74,7 +74,8 @@ mod tests;
 use blaze_own::{AVec, Alloc};
 
 pub use allowed::{
-    ALLOWED_STATICS, Allowed, AllowedStatic, is_fmt_impl_path, is_hermetic_path, statics_of_path,
+    ALLOWED_STATICS, Allowed, AllowedStatic, is_fmt_impl_path, is_format_core_path,
+    is_hermetic_path, statics_of_path,
 };
 pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
@@ -480,6 +481,26 @@ pub enum Rule {
     /// (`requires`/`ensures`/`where`), or a local `#[blaze::trust(unsafe, reason = "..")]`
     /// hardware/FFI boundary. The lint `blaze::unproven_unsafe`.
     UnprovenUnsafe = 86,
+    /// Rule-74 `#[blaze::verified_by(verifier_fn)]` proof-token enforcement (deny-by-default):
+    /// refuses malformed attributes, `pub` fields on proof structs, and direct `Verified*`
+    /// construction outside verifier functions: `blaze::verified_by_construction`,
+    /// rules/verified_by_construction.rs.
+    VerifiedByConstruction = 87,
+    /// Hand-rolled `u16/u32/u64/u128::from_le_bytes` / `from_be_bytes` wire-header parsers
+    /// outside `blaze-format-core` (deny-by-default), pointing to `#[repr(wire(v1))]` +
+    /// `Verified<T>`: `blaze::manual_wire_codec`, rules/manual_wire_codec.rs.
+    ManualWireCodec = 88,
+    /// Hand-rolled `enum *State` + `match (self.state, ...)` protocol loops in `#![blaze::sans_io]`
+    /// crates (deny-by-default), pointing to `machine` + `terminal state`:
+    /// `blaze::manual_state_machine`, rules/manual_state_machine.rs.
+    ManualStateMachine = 89,
+    /// Threading `alloc: &A` / `clock: &C` parameters through `#![blaze::sans_io]` functions when
+    /// Blaze `using (...)` lexical capabilities apply (deny-by-default):
+    /// `blaze::manual_cap_threading`, rules/manual_cap_threading.rs.
+    ManualCapThreading = 90,
+    /// Raw transfer/stream/connection handle structs declared without `#[blaze::linear]`
+    /// (deny-by-default): `blaze::non_linear_transfer`, rules/non_linear_transfer.rs.
+    NonLinearTransfer = 91,
 }
 
 impl Rule {
@@ -1043,6 +1064,11 @@ pub enum Template {
     BranchDivergentInnerLoop = 1083,
     DynDispatchInHotLoop = 1084,
     AosHotTraversal = 1085,
+    VerifiedByConstruction = 1087,
+    ManualWireCodec = 1088,
+    ManualStateMachine = 1089,
+    ManualCapThreading = 1090,
+    NonLinearTransfer = 1091,
 }
 
 impl Template {
@@ -1914,7 +1940,7 @@ impl Step {
         Rule::PreferBstdBattery,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 24] = [
+    pub const EDITION: [Rule; 29] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1939,6 +1965,11 @@ impl Step {
         Rule::TestAmbientLeak,
         Rule::MutForUniqBorrow,
         Rule::UnprovenUnsafe,
+        Rule::VerifiedByConstruction,
+        Rule::ManualWireCodec,
+        Rule::ManualStateMachine,
+        Rule::ManualCapThreading,
+        Rule::NonLinearTransfer,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -1978,7 +2009,12 @@ impl Step {
                 .with(Rule::ZipTruncating)
                 .with(Rule::CompileInLoop)
                 .with(Rule::CollectThenIter)
-                .with(Rule::PreferBstdBattery),
+                .with(Rule::PreferBstdBattery)
+                .with(Rule::VerifiedByConstruction)
+                .with(Rule::ManualWireCodec)
+                .with(Rule::ManualStateMachine)
+                .with(Rule::ManualCapThreading)
+                .with(Rule::NonLinearTransfer),
         }
     }
 
@@ -2004,6 +2040,11 @@ impl Step {
             .with(Rule::UnsafeDisallowed, Level::Error)
             .with(Rule::PodInvariant, Level::Error)
             .with(Rule::ZeroableInvariant, Level::Error)
+            .with(Rule::VerifiedByConstruction, Level::Error)
+            .with(Rule::ManualWireCodec, Level::Error)
+            .with(Rule::ManualStateMachine, Level::Error)
+            .with(Rule::ManualCapThreading, Level::Error)
+            .with(Rule::NonLinearTransfer, Level::Error)
     }
 }
 

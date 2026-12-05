@@ -1892,6 +1892,20 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
             Some(f) => concat(&["abstract row tail `", f.as_str(), "` is not proven to lack this field; add a `Lacks` bound to the `where` clause"]),
             None => "abstract row tail is not proven to lack this field; add a `Lacks` bound to the `where` clause".into(),
         },
+        None if d.code == tc::DiagCode::MachineVerificationFailed => {
+            "state `machine` failed compile-time graph/terminal-state/Büchi liveness verification".into()
+        }
+        None if d.code == tc::DiagCode::ContractViolated => {
+            "refinement contract (`requires`/`ensures`) or wire-offset bound violated (Octagon DBM)".into()
+        }
+        None if d.code == tc::DiagCode::VerifiedByViolation => match spell_name(d.name) {
+            Some(v) => concat(&[
+                "`#[blaze::verified_by]` proof struct may only be constructed inside `",
+                v,
+                "` (Rule 74 verify-once)",
+            ]),
+            None => "`#[blaze::verified_by]` proof struct constructed outside its authorized verifier function (Rule 74)".into(),
+        },
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
         Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {

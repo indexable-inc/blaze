@@ -124,6 +124,9 @@ pub enum GraphError {
     DoubleOpen { from: StateId, slot: HandleSlot },
     HandleMaskConflict { state: StateId, a: u32, b: u32 },
     UnboundedCancelCleanup { start: StateId, steps: u32, max_steps: u32 },
+    InvalidTerminalState(StateId),
+    TransitionFromTerminalState { from: StateId },
+    HandleLeakedOnTerminal { state: StateId, live_mask: u32 },
 }
 
 impl fmt::Display for GraphError {
@@ -200,6 +203,23 @@ impl fmt::Display for GraphError {
                     start.0
                 )
             }
+            GraphError::InvalidTerminalState(id) => {
+                write!(f, "declared terminal state {} is not in machine graph", id.0)
+            }
+            GraphError::TransitionFromTerminalState { from } => {
+                write!(
+                    f,
+                    "terminal state {} is absorbing and may not have outgoing transitions",
+                    from.0
+                )
+            }
+            GraphError::HandleLeakedOnTerminal { state, live_mask } => {
+                write!(
+                    f,
+                    "terminal state {} reached with leaked linear handle mask {live_mask:#x}",
+                    state.0
+                )
+            }
         }
     }
 }
@@ -209,10 +229,12 @@ impl fmt::Display for GraphError {
 pub enum GraphPlant {
     /// Planted bug: skip the unmarked-cycle / reachability-to-terminal check.
     SkipCycleCheck,
-    /// Planted bug: skip checking `live_mask == 0` on `Done` and `Fail` edges.
+    /// Planted bug: skip checking `live_mask == 0` on `Done`, `Fail`, and terminal states.
     SkipLeakCheck,
     /// Planted bug: skip checking that `CancelCleanup` chains terminate within `grace_max_steps`.
     SkipCancelBoundCheck,
+    /// Planted bug: skip enforcing that `terminal state`s have zero outgoing transitions.
+    SkipTerminalCheck,
 }
 
 impl Plants for GraphPlant {}
@@ -251,12 +273,33 @@ fn apply_handle_op(from: StateId, mask: u32, op: HandleOp) -> Result<u32, GraphE
 /// invariants with zero planted bugs.
 #[inline]
 pub fn verify_graph(graph: &MachineGraph<'_>) -> Result<(), GraphError> {
-    verify_graph_with(graph, NoPlant)
+    verify_graph_with_terminals_planted(graph, &[], NoPlant)
 }
 
 /// Verifies `graph` through the [`Planted`] seam for planted-bug controls.
+#[inline]
 pub fn verify_graph_with<P: Planted<GraphPlant>>(
     graph: &MachineGraph<'_>,
+    plant: P,
+) -> Result<(), GraphError> {
+    verify_graph_with_terminals_planted(graph, &[], plant)
+}
+
+/// Verifies `graph` with explicit absorbing `terminal_states` (no transition may leave a terminal
+/// state, no non-terminal state may dead-end or trap in an unmarked cycle, and linear handles must
+/// be zero on entry into any terminal state).
+#[inline]
+pub fn verify_graph_with_terminals(
+    graph: &MachineGraph<'_>,
+    terminal_states: &[StateId],
+) -> Result<(), GraphError> {
+    verify_graph_with_terminals_planted(graph, terminal_states, NoPlant)
+}
+
+/// Verifies `graph` with absorbing `terminal_states` through the [`Planted`] seam.
+pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
+    graph: &MachineGraph<'_>,
+    terminal_states: &[StateId],
     plant: P,
 ) -> Result<(), GraphError> {
     let n = graph.states.len();
@@ -277,10 +320,26 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
         return Err(GraphError::InvalidEntry(graph.entry));
     };
 
-    // Validate all edge sources, targets, and handle slot bounds upfront.
+    // Validate declared absorbing `terminal state`s.
+    let mut is_terminal = [false; MAX_GRAPH_STATES];
+    for &tid in terminal_states {
+        let Some(idx) = find_state_idx(graph.states, tid) else {
+            return Err(GraphError::InvalidTerminalState(tid));
+        };
+        if let Some(slot) = is_terminal.get_mut(idx) {
+            *slot = true;
+        }
+    }
+
+    // Validate all edge sources, targets, absorbing-terminal invariant, and handle slot bounds upfront.
     for edge in graph.edges {
-        if find_state_idx(graph.states, edge.from).is_none() {
+        let Some(src_idx) = find_state_idx(graph.states, edge.from) else {
             return Err(GraphError::InvalidEdgeSource(edge.from));
+        };
+        if !plant.has(GraphPlant::SkipTerminalCheck)
+            && is_terminal.get(src_idx).copied().unwrap_or(false)
+        {
+            return Err(GraphError::TransitionFromTerminalState { from: edge.from });
         }
         match edge.kind {
             EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
@@ -355,8 +414,13 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
     let mut can_escape = [false; MAX_GRAPH_STATES];
 
     for (idx, state) in graph.states.iter().enumerate() {
-        if state.loop_state
+        if (state.loop_state || is_terminal.get(idx).copied().unwrap_or(false))
             && let Some(slot) = can_escape.get_mut(idx)
+        {
+            *slot = true;
+        }
+        if is_terminal.get(idx).copied().unwrap_or(false)
+            && let Some(slot) = has_outgoing.get_mut(idx)
         {
             *slot = true;
         }
@@ -490,6 +554,15 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
                     let Some(v) = find_state_idx(graph.states, to) else {
                         return Err(GraphError::InvalidEdgeTarget { from: u_id, to });
                     };
+                    if !plant.has(GraphPlant::SkipLeakCheck)
+                        && is_terminal.get(v).copied().unwrap_or(false)
+                        && next_mask != 0
+                    {
+                        return Err(GraphError::HandleLeakedOnTerminal {
+                            state: to,
+                            live_mask: next_mask,
+                        });
+                    }
                     let Some(slot) = known_mask.get_mut(v) else {
                         return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
                     };
