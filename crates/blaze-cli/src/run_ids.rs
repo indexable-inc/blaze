@@ -2498,7 +2498,10 @@ impl fmt::Display for RunIdsError<'_> {
             ),
             RunIdsError::TableStore { cert, why } => write!(f, "the store, at the body id table of certificate {:?}: {why} {rule}", cert.0),
             RunIdsError::AnswerStore { name, why } => write!(f, "the store, reading the answer's record of {name}: {why} (blaze-cli run_ids.rs `workspace_of`)"),
-            RunIdsError::AnswerGone { name } => write!(f, "the answer has a row for {name} whose record the store does not hold (blaze-cli run_ids.rs `workspace_of`)"),
+            RunIdsError::AnswerGone { name } => write!(
+                f,
+                "the answer has a row for {name} whose record the store does not hold (blaze-cli run_ids.rs `workspace_of`); run `blaze clean` to discard and rebuild this checkout's cached answer"
+            ),
             RunIdsError::AnswerRecord { name, why } => write!(f, "the answer's record of {name}: {why} (blaze-cli run_ids.rs `workspace_of`)"),
             RunIdsError::AnswerShape { name } => write!(f, "the answer's row of {name} stands at a shape, not a record (blaze-cli run_ids.rs `workspace_of`)"),
             RunIdsError::NotWalked { name } => write!(

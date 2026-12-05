@@ -260,3 +260,54 @@ fn a_pin_keeps_a_programs_records_through_compaction_past_the_cap() {
     assert!(!missing.is_empty(), "the planted pin that does nothing went unseen");
     println!("plain place, planted ForgetsPin: caught ({} pinned records lost)", missing.len());
 }
+
+/// Issue #3074: once root edits are staged (`has_pending_roots`), `PlainPlace::put` MUST NOT
+/// trigger an intermediate auto-flush past `COMMIT_BYTES` that would split an answer fate group
+/// (`engine.ws.reach` overwritten without `engine.ws`) if ENOSPC kills the closing commit.
+#[test]
+fn pending_roots_suppress_mid_transaction_auto_flush_under_enospc() {
+    let lent = process(Sim::new(3074, Faults::default()), 1, u64::MAX);
+    let mut place = PlainPlace::new(&lent, false);
+    // Seed V1 answer fate group (`engine.ws` + `engine.ws.reach`).
+    let ptr_v1 = key(1);
+    let rec_v1 = key(2);
+    place.put(ptr_v1, false, &value(1)).expect("put ptr v1");
+    place.put(rec_v1, false, &value(2)).expect("put rec v1");
+    place.pin("engine.ws.reach", &[rec_v1]).expect("pin reach v1");
+    place.pin("engine.ws", &[ptr_v1]).expect("pin head v1");
+    drop(place);
+    after_answer(&test_cx(), &lent, 0).expect("commit v1");
+
+    // V2: stage `engine.ws.reach` first, then push > COMMIT_BYTES (32 MiB) of additional puts
+    // (as `keep_toolchain_base` / `keep_base` / `script_sweep` can do), then hit ENOSPC before
+    // `after_answer` commits. V1's `engine.ws.reach` MUST NOT be overwritten prematurely!
+    let mut sim = back(lent);
+    sim.fill(FileName::new("store").expect("dir"), 4096);
+    let lent = process(sim, 2, u64::MAX);
+    let mut place = PlainPlace::new(&lent, false);
+    let rec_v2 = key(3);
+    place.put(rec_v2, false, &value(3)).expect("put rec v2");
+    place.pin("engine.ws.reach", &[rec_v2]).expect("stage reach v2");
+    assert!(lent.has_pending_roots(), "staged root must set has_pending_roots");
+    let big = vec![0xabu8; 1 << 20];
+    for i in 0..34u32 {
+        place.put(key(100 + i), false, &big).expect("staged put past COMMIT_BYTES");
+    }
+    assert_eq!(place.commits(), 0, "auto-flush must not split pending root transaction");
+    let ptr_v2 = key(4);
+    place.put(ptr_v2, false, &value(4)).expect("put ptr v2");
+    place.pin("engine.ws", &[ptr_v2]).expect("stage head v2");
+    drop(place);
+    assert!(after_answer(&test_cx(), &lent, 0).is_err(), "closing commit must fail on ENOSPC");
+
+    // Free space and reopen: V1's head AND V1's reach root must BOTH still match V1 atomically!
+    let mut sim = back(lent);
+    sim.fill(FileName::new("store").expect("dir"), u64::MAX);
+    let reopened = process(sim, 3, u64::MAX);
+    let place = PlainPlace::new(&reopened, false);
+    let head_root = place.root("engine.ws").expect("read head").expect("v1 head intact");
+    let reach_root = place.root("engine.ws.reach").expect("read reach").expect("v1 reach intact");
+    assert_eq!(head_root.bytes, ptr_v1.0.0.as_slice(), "head must stay at V1");
+    assert_eq!(reach_root.bytes, rec_v1.0.0.as_slice(), "reach must stay at V1 (never split to V2)");
+    assert_eq!(read(&place, 2), Some(value(2)), "V1 record intact");
+}

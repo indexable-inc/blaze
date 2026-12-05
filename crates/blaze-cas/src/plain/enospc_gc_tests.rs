@@ -1,0 +1,992 @@
+//! Issue #3074 DST: ENOSPC mid-commit atomicity + concurrent & cross-version GC safety (Rule 43).
+//!
+//! Proves the two durability invariants behind Issue #3074 (`store: a cached answer can name a
+//! record the store does not hold`) under `blaze_sim::check` + `blaze_core::sim::Sim`:
+//!
+//! 1. **ENOSPC mid-commit & power-cut crash atomicity:** injecting `Sim::fill` (ENOSPC) and
+//!    `Sim::crash` across every step of commit (small coalesced segments, large multi-piece staged
+//!    segments, manifest log append, head slot flip) NEVER leaves an answer root or fate group
+//!    naming a record the store does not hold, and reboot recovery (`Driven::unroot_holed_par`)
+//!    drops any holed fate group atomically whole.
+//! 2. **Concurrent & cross-version `blaze gc --background` safety:**
+//!    - A lazy or eager writer renewing unchanged answer shards via `renew_root` (`Renewed::Fresh`
+//!      or `Renewed::Extended` / `renew_only: true`) or `set_root` (`fresh`) while concurrent
+//!      over-budget GC evicts the fate group and sweeps its segments NEVER publishes a half-rooted
+//!      answer missing its renewed shards or their swept records.
+//!    - When another blaze version sharing one home writes a live manifest root whose record carries
+//!      an unknown/foreign tag outside `{TagReach::RootKeys, TagReach::Indexes}`, GC protects that
+//!      root and disables pruning/sweeping so ZERO records reachable from the foreign version's root
+//!      are ever deleted.
+//!
+//! Planted-bug controls (Rule 23, Rule 43, Rule 53):
+//! - [`the_oracle_catches_enospc_writing_root_before_segment`] (`EnospcPlant::RootBeforeSegment`)
+//! - [`the_oracle_catches_renew_dropping_evicted_root`] (`Plant::RenewDropsEvictedRoot`)
+//! - [`the_oracle_catches_gc_ignoring_foreign_root`] (`Plant::GcIgnoresForeignRoot`)
+//! - [`the_oracle_catches_holed_roots_splitting_fate_group`] (`Plant::HoledRootsSplitFate`)
+
+use core::fmt;
+use core::time::Duration;
+use std::alloc::Global;
+use std::collections::{BTreeMap, BTreeSet};
+
+use blaze_core::sim::{Faults, Sim};
+use blaze_core::wait::Deadline;
+use blaze_core::{Driver, Effect, FileName};
+use blaze_ids::ContentId;
+use blaze_keyed::kind::{Namespace, Tag, TagReach, reach_of};
+use blaze_keyed::store::StoreError;
+use blaze_mem::Frame;
+use blaze_sim::{Broken, Config as SimConfig, Tape};
+
+use super::core::{
+    CommitRootMap, GRACE_NS, LEASE_NS, Liveness, LockStep, Plain, PlainConfig, Plant, ROOT_LIFE_NS,
+    Renewed, TAGS, TOUCH_NS,
+};
+use super::settings::Settings;
+use super::test_root;
+use crate::Key;
+
+const PAYLOAD_TAG: Tag = Tag(1);
+/// A future/foreign blaze version's reserved root tag outside `ReservedTag::ALL` (`reach_of` == `Opaque`).
+const FOREIGN_ROOT_TAG: Tag = Tag(u16::MAX - 20);
+const DIR_NAME: &str = "enospc_gc";
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Why `enospc_gc_tests` intentionally ignores expected ENOSPC / power-cut errors.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// Expected ENOSPC or power-cut failure during the fault-injected commit step; the recovery
+    /// oracle verifies disk integrity right after.
+    FaultedCommit,
+    /// Expected commit refusal (e.g. `SweptUnder`) when concurrent GC swept a record that cannot
+    /// be carried; refusing a commit is sound and the oracle verifies disk integrity right after.
+    RefusedCommit,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::FaultedCommit => "faulted-commit: ENOSPC or simulated power cut expected during fault-injected commit; oracle checks recovery next",
+            Ignore::RefusedCommit => "refused-commit: safe commit refusal under concurrent GC; oracle verifies zero dangling roots next",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum IssueBroken {
+    Store { doing: &'static str, why: StoreError },
+    Stalled { doing: &'static str, phase: &'static str },
+    DanglingRoot { step: &'static str, root: String, key: ContentId },
+    DanglingIndex { step: &'static str, root: String, index: ContentId },
+    BadIndexTag { step: &'static str, root: String, index: ContentId, tag: Tag },
+    DanglingRecord { step: &'static str, root: String, key: ContentId },
+    CorruptPayload { step: &'static str, root: String, id: u32 },
+    SplitFateGroup { step: &'static str, head: String, missing_member: String },
+    ForeignRootEvicted { step: &'static str, root: String },
+    ForeignRecordDeleted { step: &'static str, root: String, key: ContentId },
+}
+
+impl fmt::Display for IssueBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IssueBroken::Store { doing, why } => write!(f, "{doing}: {why}"),
+            IssueBroken::Stalled { doing, phase } => write!(f, "{doing}: stalled in phase {phase}"),
+            IssueBroken::DanglingRoot { step, root, key } => write!(f, "{step}: root {root} names missing record {key:?}"),
+            IssueBroken::DanglingIndex { step, root, index } => write!(f, "{step}: root {root} names missing index {index:?}"),
+            IssueBroken::BadIndexTag { step, root, index, tag } => write!(f, "{step}: root {root} index {index:?} has non-index tag {tag:?}"),
+            IssueBroken::DanglingRecord { step, root, key } => write!(f, "{step}: root {root} reaches missing record {key:?}"),
+            IssueBroken::CorruptPayload { step, root, id } => write!(f, "{step}: root {root} record {id} bytes disagreed"),
+            IssueBroken::SplitFateGroup { step, head, missing_member } => write!(f, "{step}: fate head {head} live while sibling {missing_member} is missing"),
+            IssueBroken::ForeignRootEvicted { step, root } => write!(f, "{step}: foreign root {root} evicted"),
+            IssueBroken::ForeignRecordDeleted { step, root, key } => write!(f, "{step}: foreign root {root} record {key:?} deleted"),
+        }
+    }
+}
+
+type SimResult<T> = Result<T, Broken<IssueBroken>>;
+
+fn broke(why: IssueBroken) -> Broken<IssueBroken> {
+    Broken::Oracle(why)
+}
+
+fn dir() -> FileName {
+    FileName::new(DIR_NAME).expect("dir name")
+}
+
+fn key_of(id: u32) -> Key {
+    Key(ContentId::of("issue-3074-dst-key", &id.to_le_bytes()))
+}
+
+fn payload_of(id: u32, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let seed = id.wrapping_mul(2654435761);
+    for i in 0..len {
+        out.push(((seed.wrapping_add(i as u32 * 31)) & 0xff) as u8);
+    }
+    out
+}
+
+fn cfg<A: core::alloc::Allocator + Clone>(n: u64, boot: u64, durable: bool, cap_bytes: u64, alloc: A) -> PlainConfig<A> {
+    let settings = Settings::default();
+    PlainConfig {
+        dir: dir(),
+        tags: (n + 1) * TAGS,
+        cap_bytes,
+        boot,
+        nonce: 70_000 + n,
+        durable,
+        machine: PlainConfig::empty_machine(alloc.clone()),
+        writes: settings.writes(alloc.clone()),
+        reads: settings.reads(alloc),
+        liveness: Liveness::Reached,
+        lock_step: LockStep::Backoff,
+    }
+}
+
+fn settle_one(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut Vec<Effect>, doing: &'static str) -> SimResult<bool> {
+    let mut done = Vec::new_in(Global);
+    for _ in 0..200_000u32 {
+        if !effects.is_empty() {
+            sim.submit(effects);
+        }
+        if store.broken().is_some() {
+            return Ok(false);
+        }
+        if store.ready() && effects.is_empty() {
+            return Ok(true);
+        }
+        let now = sim.now();
+        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(3600)));
+        let wall = sim.wall_ns();
+        for c in done.drain(..) {
+            if store.owns(c.tag) {
+                store.complete(c, wall, effects);
+            }
+        }
+    }
+    Err(broke(IssueBroken::Stalled { doing, phase: store.what() }))
+}
+
+fn open_proc<'f>(
+    sim: &mut Sim,
+    next_id: &mut u64,
+    boot: u64,
+    durable: bool,
+    cap_bytes: u64,
+    eager: bool,
+    plant: Plant,
+    root: &'f Frame,
+) -> SimResult<Plain<&'f Frame>> {
+    let n = *next_id;
+    *next_id += 1;
+    let mut store = Plain::planted(cfg(n, boot, durable, cap_bytes, root), root, plant);
+    let mut effects = Vec::new_in(Global);
+    if eager {
+        store.open_whole(&mut effects);
+    } else {
+        store.open(&mut effects);
+    }
+    let ok = settle_one(sim, &mut store, &mut effects, "open")?;
+    if !ok {
+        let why = store.broken().cloned().unwrap_or(StoreError::Unfinished { what: "open" });
+        return Err(broke(IssueBroken::Store { doing: "open", why }));
+    }
+    store.handed();
+    Ok(store)
+}
+
+fn put_tracked(
+    store: &mut Plain<&Frame>,
+    id: u32,
+    len: usize,
+    model: &mut BTreeMap<[u8; 32], (u32, Vec<u8>)>,
+) -> SimResult<Key> {
+    let k = key_of(id);
+    let bytes = payload_of(id, len);
+    model.entry(k.0.0).or_insert_with(|| (id, bytes.clone()));
+    if let Err(why) = store.put(k, Namespace::LOCAL, PAYLOAD_TAG, &bytes) {
+        return Err(broke(IssueBroken::Store { doing: "put_tracked", why: why.into_store(PAYLOAD_TAG) }));
+    }
+    Ok(k)
+}
+
+fn commit_ok(sim: &mut Sim, store: &mut Plain<&Frame>, doing: &'static str) -> SimResult<()> {
+    let mut effects = Vec::new_in(Global);
+    let wall = sim.wall_ns();
+    if let Err(why) = store.commit(&[], wall, &mut effects) {
+        return Err(broke(IssueBroken::Store { doing, why }));
+    }
+    let settled = settle_one(sim, store, &mut effects, doing)?;
+    if !settled {
+        let why = store.broken().cloned().unwrap_or(StoreError::Unfinished { what: doing });
+        return Err(broke(IssueBroken::Store { doing, why }));
+    }
+    match store.take_committed() {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(why)) => Err(broke(IssueBroken::Store { doing, why })),
+        None => Err(broke(IssueBroken::Stalled { doing, phase: "no commit outcome" })),
+    }
+}
+
+/// Strict transitive manifest + fate-group + foreign-root oracle.
+/// Opens a fresh whole reader (`Plant::None`) on disk and asserts:
+/// 1. Every unexpired root, every index it names, and every leaf record it reaches is readable
+///    with exact payload equality against `model` (ZERO `AnswerGone` / `InputWhy::Absent`).
+/// 2. For every expected answer fate group `(head, members)`: either ALL members are live or
+///    NONE are live (never a half-rooted answer missing a `.reach.*` or `.answer` sibling).
+/// 3. Every live foreign-version root `(name, target_keys)` is still present and ALL of its
+///    referenced records are still readable.
+fn verify_oracle(
+    sim: &mut Sim,
+    next_id: &mut u64,
+    boot: u64,
+    model: &BTreeMap<[u8; 32], (u32, Vec<u8>)>,
+    fate_groups: &[(&str, &[&str])],
+    foreign_roots: &[(&str, &[Key])],
+    step: &'static str,
+    root: &Frame,
+) -> SimResult<()> {
+    let reader = open_proc(sim, next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+    let now = sim.wall_ns();
+    let mut live_names: BTreeSet<String> = BTreeSet::new();
+
+    for (name, root_key, exp) in reader.roots_expiring() {
+        if exp <= now {
+            continue;
+        }
+        live_names.insert(name.clone());
+        let Some(got_root) = reader.get(&root_key) else {
+            return Err(broke(IssueBroken::DanglingRoot { step, root: name, key: root_key.0 }));
+        };
+        match reach_of(got_root.tag) {
+            TagReach::Indexes => {
+                for idx_chunk in got_root.bytes.chunks_exact(32) {
+                    let Some(&raw) = idx_chunk.first_chunk::<32>() else { continue };
+                    let idx_key = Key(ContentId(raw));
+                    let Some(got_idx) = reader.get(&idx_key) else {
+                        return Err(broke(IssueBroken::DanglingIndex { step, root: name, index: idx_key.0 }));
+                    };
+                    if reach_of(got_idx.tag) != TagReach::IndexKeys {
+                        return Err(broke(IssueBroken::BadIndexTag { step, root: name, index: idx_key.0, tag: got_idx.tag }));
+                    }
+                    for rec_chunk in got_idx.bytes.chunks_exact(32) {
+                        let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                        let rec_key = Key(ContentId(rec_raw));
+                        let Some(got_rec) = reader.get(&rec_key) else {
+                            return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
+                        };
+                        if let Some((id, expected)) = model.get(&rec_raw)
+                            && got_rec.bytes != expected.as_slice()
+                        {
+                            return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                        }
+                    }
+                }
+            }
+            TagReach::RootKeys => {
+                for rec_chunk in got_root.bytes.chunks_exact(32) {
+                    let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                    let rec_key = Key(ContentId(rec_raw));
+                    let Some(got_rec) = reader.get(&rec_key) else {
+                        return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
+                    };
+                    if let Some((id, expected)) = model.get(&rec_raw)
+                        && got_rec.bytes != expected.as_slice()
+                    {
+                        return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                    }
+                }
+            }
+            TagReach::Opaque | TagReach::IndexKeys | TagReach::Target => {}
+        }
+    }
+
+    for &(head, members) in fate_groups {
+        if live_names.contains(head) {
+            for &member in members {
+                if !live_names.contains(member) {
+                    return Err(broke(IssueBroken::SplitFateGroup {
+                        step,
+                        head: head.to_owned(),
+                        missing_member: member.to_owned(),
+                    }));
+                }
+            }
+        }
+    }
+
+    for &(fname, keys) in foreign_roots {
+        if !live_names.contains(fname) {
+            return Err(broke(IssueBroken::ForeignRootEvicted { step, root: fname.to_owned() }));
+        }
+        for k in keys {
+            if reader.get(k).is_none() {
+                return Err(broke(IssueBroken::ForeignRecordDeleted {
+                    step,
+                    root: fname.to_owned(),
+                    key: k.0,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drives `store` through `sim` stopping early after `cut_after` completions when `Some`.
+/// Returns `Ok(true)` if `store` settled cleanly, `Ok(false)` if it broke or was cut.
+fn settle_cut(
+    sim: &mut Sim,
+    store: &mut Plain<&Frame>,
+    effects: &mut Vec<Effect>,
+    cut_after: Option<u32>,
+    doing: &'static str,
+) -> SimResult<bool> {
+    let mut done = Vec::new_in(Global);
+    let mut seen = 0u32;
+    for _ in 0..200_000u32 {
+        if !effects.is_empty() {
+            sim.submit(effects);
+        }
+        if store.broken().is_some() {
+            return Ok(false);
+        }
+        if store.ready() && effects.is_empty() {
+            return Ok(true);
+        }
+        let now = sim.now();
+        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(3600)));
+        let wall = sim.wall_ns();
+        for c in done.drain(..) {
+            if store.owns(c.tag) {
+                store.complete(c, wall, effects);
+                seen = seen.saturating_add(1);
+                if let Some(limit) = cut_after
+                    && seen >= limit
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Err(broke(IssueBroken::Stalled { doing, phase: store.what() }))
+}
+
+/// Runs post-reboot recovery matching `Driven::unroot_holed_par`: opens the store whole,
+/// unroots any `holed_roots()` (entire fate group atomically unless `Plant::HoledRootsSplitFate`),
+/// and commits the cleanup. Returns whether any unsealed segments were lost on open.
+fn recover_unroot_holed(
+    sim: &mut Sim,
+    next_id: &mut u64,
+    boot: u64,
+    durable: bool,
+    plant: Plant,
+    root: &Frame,
+) -> SimResult<bool> {
+    let mut recovered = open_proc(sim, next_id, boot, durable, u64::MAX, true, plant, root)?;
+    let had_lost = !recovered.report().lost.is_empty();
+    if had_lost {
+        let holed = recovered.holed_roots();
+        if !holed.is_empty() {
+            for name in holed.iter() {
+                recovered.unroot(name);
+            }
+            commit_ok(sim, &mut recovered, "unroot holed fate groups")?;
+        }
+    }
+    Ok(had_lost)
+}
+
+// =================================================================================================
+// DST 1: ENOSPC mid-commit + crash tears across every commit step (small & large segments)
+// =================================================================================================
+
+fn run_enospc_commit_case(tape: &Tape, root_before_segment: bool, core_plant: Plant, root: &Frame) -> SimResult<()> {
+    let seed = tape.next_u64("sim seed");
+    let durable = tape.coin("durable");
+    let large_seg = tape.coin("large multi-piece segment");
+    let crash_mid_enospc = tape.coin("power cut during enospc commit");
+    let room_choice = tape.below(6, "disk room bucket");
+    let cut_after = tape.int_in(1..=12, "cut completion");
+
+    let mut sim = Sim::new(seed, Faults::default());
+    let mut boot = 1u64;
+    let mut next_id = 1u64;
+    let mut model: BTreeMap<[u8; 32], (u32, Vec<u8>)> = BTreeMap::new();
+
+    let head = "engine.ws0";
+    let answer = "engine.ws0.answer";
+    let r0 = "engine.ws0.reach.00";
+    let r1 = "engine.ws0.reach.01";
+    let rdelta = "engine.ws0.reach.delta";
+    let members: [&str; 4] = [answer, r0, r1, rdelta];
+    let groups: [(&str, &[&str]); 1] = [(head, &members)];
+
+    // Step 1: Seed a valid V1 answer fate group with space available.
+    {
+        let mut s = open_proc(&mut sim, &mut next_id, boot, durable, u64::MAX, true, Plant::None, root)?;
+        let ptr_v1 = put_tracked(&mut s, 1, 256, &mut model)?;
+        let ans_v1 = put_tracked(&mut s, 2, 256, &mut model)?;
+        let f0 = put_tracked(&mut s, 10, 512, &mut model)?;
+        let f1 = put_tracked(&mut s, 11, 512, &mut model)?;
+        let idx_ans = s.index(&[ans_v1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_ans v1", why }))?;
+        let idx_0 = s.index(&[f0]).map_err(|why| broke(IssueBroken::Store { doing: "idx_0 v1", why }))?;
+        let idx_1 = s.index(&[f1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_1 v1", why }))?;
+        s.root_for(head, &[ptr_v1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root head v1", why }))?;
+        s.root_through(answer, &[idx_ans], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root ans v1", why }))?;
+        s.root_through(r0, &[idx_0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root r0 v1", why }))?;
+        s.root_through(r1, &[idx_1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root r1 v1", why }))?;
+        s.root_through(rdelta, &[], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root rdelta v1", why }))?;
+        s.release_lease();
+        commit_ok(&mut sim, &mut s, "seed v1")?;
+    }
+
+    // Step 2: Fill disk to a tight byte room so V2 commit hits ENOSPC mid-segment, mid-log, or mid-slot!
+    let rec_len = if large_seg { 48 * 1024 } else { 1024 };
+    let room: u64 = match room_choice {
+        0 => 0,
+        1 => 256,
+        2 => 2_048,
+        3 => 16_384,
+        4 => 64_000,
+        _ => 128_000,
+    };
+    sim.fill(dir(), room);
+
+    {
+        let mut s = open_proc(&mut sim, &mut next_id, boot, durable, u64::MAX, true, core_plant, root)?;
+        if large_seg {
+            // Force multi-piece temp+rename path cleanly within the test's small buffers.
+            s.set_commit_piece_bytes(8 * 1024);
+        }
+        let ptr_v2 = key_of(100);
+        let ans_v2 = key_of(101);
+        let f2 = key_of(102);
+        let f3 = key_of(103);
+        let put_all_payloads = |s: &mut Plain<&Frame>, model: &mut BTreeMap<[u8; 32], (u32, Vec<u8>)>| {
+            for (id, k, sz) in [(100, ptr_v2, 256), (101, ans_v2, 256), (102, f2, rec_len), (103, f3, rec_len)] {
+                let bytes = payload_of(id, sz);
+                model.entry(k.0.0).or_insert_with(|| (id, bytes.clone()));
+                if let Err(why) = s.put(k, Namespace::LOCAL, PAYLOAD_TAG, &bytes) {
+                    bstd::error::ignored(why, Ignore::FaultedCommit);
+                }
+            }
+        };
+        if root_before_segment {
+            // Planted-bug control: commit roots + index records FIRST (before payload segment) so
+            // hitting ENOSPC on the payload commit leaves dangling answer records on disk!
+            match (s.index(&[ans_v2]), s.index(&[f2, f3])) {
+                (Ok(idx_ans), Ok(idx_d)) => {
+                    if let Err(why) = s.root_for(head, &[ptr_v2], ROOT_LIFE_NS) {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                    if let Err(why) = s.root_through(answer, &[idx_ans], ROOT_LIFE_NS) {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                    if let Err(why) = s.root_through(rdelta, &[idx_d], ROOT_LIFE_NS) {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                }
+                (Err(e), Ok(_)) | (Ok(_), Err(e)) => bstd::error::ignored(e, Ignore::FaultedCommit),
+                (Err(e1), Err(e2)) => {
+                    bstd::error::ignored(e1, Ignore::FaultedCommit);
+                    bstd::error::ignored(e2, Ignore::FaultedCommit);
+                }
+            }
+            let mut effects = Vec::new_in(Global);
+            let wall = sim.wall_ns();
+            if let Err(why) = s.commit(&[], wall, &mut effects) {
+                bstd::error::ignored(why, Ignore::FaultedCommit);
+            } else {
+                let ok = settle_cut(&mut sim, &mut s, &mut effects, None, "planted root-first commit")?;
+                if ok {
+                    if let Some(Err(why)) = s.take_committed() {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                }
+            }
+            // Now try to write the payload records in a second commit under the tight ENOSPC room.
+            if s.broken().is_none() {
+                put_all_payloads(&mut s, &mut model);
+                s.release_lease();
+                let mut effects = Vec::new_in(Global);
+                let wall = sim.wall_ns();
+                if let Err(why) = s.commit(&[], wall, &mut effects) {
+                    bstd::error::ignored(why, Ignore::FaultedCommit);
+                    tape.reached("enospc hit during commit");
+                } else {
+                    let cut = if crash_mid_enospc { Some(cut_after) } else { None };
+                    let ok = settle_cut(&mut sim, &mut s, &mut effects, cut, "planted payload commit")?;
+                    if !ok || matches!(s.take_committed(), Some(Err(_))) {
+                        tape.reached("enospc hit during commit");
+                    }
+                }
+            }
+        } else {
+            // Production path: payload records + index records + ALL root updates staged into ONE
+            // atomic commit (segments written & synced BEFORE manifest/head flip).
+            put_all_payloads(&mut s, &mut model);
+            match (s.index(&[ans_v2]), s.index(&[f2, f3])) {
+                (Ok(idx_ans), Ok(idx_d)) => {
+                    if let Err(why) = s.root_for(head, &[ptr_v2], ROOT_LIFE_NS) {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                    if let Err(why) = s.root_through(answer, &[idx_ans], ROOT_LIFE_NS) {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                    if let Err(why) = s.root_through(rdelta, &[idx_d], ROOT_LIFE_NS) {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
+                    }
+                }
+                (Err(e), Ok(_)) | (Ok(_), Err(e)) => bstd::error::ignored(e, Ignore::FaultedCommit),
+                (Err(e1), Err(e2)) => {
+                    bstd::error::ignored(e1, Ignore::FaultedCommit);
+                    bstd::error::ignored(e2, Ignore::FaultedCommit);
+                }
+            }
+            s.release_lease();
+            let mut effects = Vec::new_in(Global);
+            let wall = sim.wall_ns();
+            if let Err(why) = s.commit(&[], wall, &mut effects) {
+                bstd::error::ignored(why, Ignore::FaultedCommit);
+                tape.reached("enospc hit during commit");
+            } else {
+                let cut = if crash_mid_enospc { Some(cut_after) } else { None };
+                let ok = settle_cut(&mut sim, &mut s, &mut effects, cut, "enospc v2 commit")?;
+                if !ok {
+                    tape.reached("enospc hit during commit");
+                } else if let Some(Err(why)) = s.take_committed() {
+                    bstd::error::ignored(why, Ignore::FaultedCommit);
+                    tape.reached("enospc hit during commit");
+                }
+            }
+        }
+    }
+    if crash_mid_enospc {
+        sim.crash();
+        boot += 1;
+        tape.reached("crashed after enospc");
+    }
+
+    // Step 3: Free disk space (`Sim::fill` with unlimited room) and run reboot recovery (`holed_roots`).
+    sim.fill(dir(), u64::MAX);
+    let _ = recover_unroot_holed(&mut sim, &mut next_id, boot, durable, Plant::None, root)?;
+
+    verify_oracle(&mut sim, &mut next_id, boot, &model, &groups, &[], "after enospc recovery", root)?;
+    Ok(())
+}
+
+/// The invariant: ENOSPC (`Sim::fill`) and power cuts at any commit step never leave a dangling
+/// answer root, dangling index, missing record, or split fate group after recovery.
+#[test]
+fn enospc_mid_commit_and_crashes_never_leave_dangling_answer_roots() {
+    let root = test_root();
+    blaze_sim::check(
+        SimConfig::cases(128).must_reach(&["enospc hit during commit", "crashed after enospc"]),
+        |tape| run_enospc_commit_case(tape, false, Plant::None, &root),
+    );
+}
+
+blaze_sim::plants! {
+    enum EnospcPlant breaks IssueBroken {
+        None,
+        /// Writing the root before the segment payload under ENOSPC leaves a dangling root/index/record.
+        RootBeforeSegment => IssueBroken::DanglingRoot { .. }
+            | IssueBroken::DanglingIndex { .. }
+            | IssueBroken::DanglingRecord { .. },
+    }
+}
+
+/// Control (Rule 23, Rule 43): writing the root in a separate commit before the segment payload
+/// and hitting ENOSPC on the payload commit leaves a dangling answer root that the oracle catches
+/// immediately.
+#[test]
+fn the_oracle_catches_enospc_writing_root_before_segment() {
+    let root = test_root();
+    blaze_sim::controls(SimConfig::cases(128), |tape, plant: EnospcPlant| match plant {
+        EnospcPlant::None => run_enospc_commit_case(tape, false, Plant::None, &root),
+        EnospcPlant::RootBeforeSegment => run_enospc_commit_case(tape, true, Plant::None, &root),
+    });
+}
+
+// =================================================================================================
+// DST 2: Concurrent over-budget GC + renewed/fresh answer shards + cross-version foreign roots
+// =================================================================================================
+
+fn run_concurrent_and_cross_version_gc_case(
+    tape: &Tape,
+    writer_plant: Plant,
+    gc_plant: Plant,
+    root: &Frame,
+) -> SimResult<()> {
+    let seed = tape.next_u64("sim seed");
+    let writer_eager = tape.coin("writer eager open");
+    let use_renew_extended = tape.coin("renew past TOUCH_NS (renew_only)");
+    let use_fresh_set_root = tape.coin("fresh set_root shortcut on r1");
+    let add_foreign_root = tape.coin("cross-version foreign root present");
+    let gc_over_budget = tape.coin("gc over tight budget");
+    let gc_past_grace = tape.coin("gc advances past grace before writer commits");
+
+    let mut sim = Sim::new(seed, Faults::default());
+    let boot = 1u64;
+    let mut next_id = 1u64;
+    let mut model: BTreeMap<[u8; 32], (u32, Vec<u8>)> = BTreeMap::new();
+
+    let head = "engine.wt2";
+    let answer = "engine.wt2.answer";
+    let r0 = "engine.wt2.reach.00";
+    let r1 = "engine.wt2.reach.01";
+    let rdelta = "engine.wt2.reach.delta";
+    let members: [&str; 4] = [answer, r0, r1, rdelta];
+    let groups: [(&str, &[&str]); 1] = [(head, &members)];
+
+    // Step 1: Seed Checkout `wt2` with a sharded answer fate group (`head`, `.answer`, `.reach.00`, `.reach.01`, `.reach.delta`).
+    let (k_r0_leaf, k_r1_leaf, idx_r1_saved) = {
+        let mut s = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let ptr_v1 = put_tracked(&mut s, 1, 256, &mut model)?;
+        let ans_v1 = put_tracked(&mut s, 2, 256, &mut model)?;
+        // Large enough records so tight budget triggers LRU eviction of `engine.wt2`!
+        let f_r0 = put_tracked(&mut s, 10, 4096, &mut model)?;
+        let f_r1 = put_tracked(&mut s, 11, 4096, &mut model)?;
+        let idx_ans = s.index(&[ans_v1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_ans", why }))?;
+        let idx_r0 = s.index(&[f_r0]).map_err(|why| broke(IssueBroken::Store { doing: "idx_r0", why }))?;
+        let idx_r1 = s.index(&[f_r1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_r1", why }))?;
+        s.root_for(head, &[ptr_v1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root head", why }))?;
+        s.root_through(answer, &[idx_ans], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root answer", why }))?;
+        s.root_through(r0, &[idx_r0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root r0", why }))?;
+        s.root_through(r1, &[idx_r1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root r1", why }))?;
+        s.root_through(rdelta, &[], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root rdelta", why }))?;
+        s.release_lease();
+        commit_ok(&mut sim, &mut s, "seed wt2")?;
+        (f_r0, f_r1, idx_r1)
+    };
+
+    // Optional cross-version foreign root (written by a newer/other blaze binary sharing `~/.blaze`).
+    let mut foreign_keys: Vec<Key> = Vec::new();
+    let mut foreign_root_list: Vec<(&str, &[Key])> = Vec::new();
+    if add_foreign_root {
+        sim.advance(MINUTE);
+        let mut foreign = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let fk0 = put_tracked(&mut foreign, 500, 2048, &mut model)?;
+        let fk1 = put_tracked(&mut foreign, 501, 2048, &mut model)?;
+        foreign_keys.push(fk0);
+        foreign_keys.push(fk1);
+        // Simulate another blaze version writing a root whose record has an unknown reserved tag
+        // (`FOREIGN_ROOT_TAG`) whose payload encodes its referenced keys in its own format.
+        let mut foreign_rec_bytes = Vec::with_capacity(64);
+        foreign_rec_bytes.extend_from_slice(&fk0.0.0);
+        foreign_rec_bytes.extend_from_slice(&fk1.0.0);
+        let foreign_root_key = Key(ContentId::of("foreign-v9-root", &foreign_rec_bytes));
+        foreign
+            .put(foreign_root_key, Namespace::LOCAL, FOREIGN_ROOT_TAG, &foreign_rec_bytes)
+            .map_err(|why| broke(IssueBroken::Store { doing: "put foreign root rec", why: why.into_store(FOREIGN_ROOT_TAG) }))?;
+        // Register the manifest root pointing at `foreign_root_key` directly via a plain root, OR
+        // write a raw foreign-tagged root record directly under `foreign.v9`!
+        // Note: `Plain::root_for` uses `ReservedTag::Root`; to simulate a foreign binary that wrote
+        // a manifest root pointing directly at a `FOREIGN_ROOT_TAG` record, use the test helper.
+        foreign.set_foreign_root_for_test("foreign.v9", foreign_root_key, ROOT_LIFE_NS);
+        foreign.release_lease();
+        commit_ok(&mut sim, &mut foreign, "seed foreign root")?;
+        tape.reached("foreign root seeded");
+    }
+    if add_foreign_root {
+        foreign_root_list.push(("foreign.v9", foreign_keys.as_slice()));
+    }
+
+    // Step 2: Advance time and add a newer checkout `engine.wt1` so `engine.wt2` is the oldest LRU group.
+    sim.advance(if use_renew_extended { Duration::from_nanos(TOUCH_NS) + HOUR } else { HOUR });
+    {
+        let mut s = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let k_other = put_tracked(&mut s, 200, 8192, &mut model)?;
+        s.root_for("engine.wt1", &[k_other], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root wt1", why }))?;
+        s.release_lease();
+        commit_ok(&mut sim, &mut s, "seed wt1")?;
+    }
+
+    // Step 3: Writer A opens on `wt2` (lazily or eagerly) BEFORE concurrent GC runs!
+    // No lease yet (just like `engine_check` opening the store before its check finishes).
+    let mut writer_a = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, writer_eager, writer_plant, root)?;
+
+    // Step 4: Concurrent `blaze gc --background` runs!
+    // Under a tight cap (e.g. 14 KiB), `engine.wt2` is the oldest non-protected fate group:
+    // GC evicts `engine.wt2` + `.answer` + `.reach.00` + `.reach.01` + `.reach.delta` and sweeps
+    // its old segment! (Unless a foreign root is live, which disables pruning!)
+    if gc_past_grace {
+        sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
+    } else {
+        sim.advance(MINUTE);
+    }
+    {
+        let gc_cap = if gc_over_budget { 14 * 1024 } else { u64::MAX };
+        let mut gc = open_proc(&mut sim, &mut next_id, boot, false, gc_cap, true, gc_plant, root)?;
+        let slices = if gc_past_grace { 6u32 } else { 2u32 };
+        for slice_i in 0..slices {
+            let mut effects = Vec::new_in(Global);
+            if !gc.compact(&mut effects) {
+                break;
+            }
+            let ok = settle_one(&mut sim, &mut gc, &mut effects, "gc compact")?;
+            if !ok {
+                let why = gc.broken().cloned().unwrap_or(StoreError::Unfinished { what: "gc compact" });
+                return Err(broke(IssueBroken::Store { doing: "gc compact", why }));
+            }
+            let Some(sliced) = gc.take_sliced() else { break };
+            if sliced.evicted_roots > 0 {
+                tape.reached("gc evicted wt2 fate group");
+            }
+            if !sliced.more || sliced.aborted || (sliced.segments == 0 && sliced.evicted_roots == 0 && sliced.removed == 0 && slice_i > 1) {
+                break;
+            }
+            if gc_past_grace {
+                sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
+            } else {
+                sim.advance(MINUTE);
+            }
+        }
+    }
+
+    // Step 5: Writer A finishes its small incremental edit on `wt2`:
+    // - Renews `r0` via `renew_root` (either `Renewed::Fresh` or `Renewed::Extended`!)
+    // - Renews `r1` via `renew_root` OR via `root_through(r1, &[idx_r1_saved])` (`fresh` shortcut!)
+    // - Updates `head`, `answer`, and `rdelta` with new keys!
+    let now = sim.wall_ns();
+    let r0_res = writer_a.renew_root(r0, ROOT_LIFE_NS, now);
+    match r0_res {
+        Renewed::Fresh(_) => tape.reached("writer renewed r0 fresh"),
+        Renewed::Extended(_) => tape.reached("writer renewed r0 extended"),
+        Renewed::Missing => {}
+    }
+    if use_fresh_set_root {
+        writer_a
+            .root_through(r1, &[idx_r1_saved], ROOT_LIFE_NS)
+            .map_err(|why| broke(IssueBroken::Store { doing: "fresh root_through r1", why }))?;
+    } else {
+        let _ = writer_a.renew_root(r1, ROOT_LIFE_NS, now);
+    }
+    let ptr_v2 = put_tracked(&mut writer_a, 300, 256, &mut model)?;
+    let ans_v2 = put_tracked(&mut writer_a, 301, 256, &mut model)?;
+    let f_delta = put_tracked(&mut writer_a, 302, 512, &mut model)?;
+    let idx_ans_v2 = writer_a.index(&[ans_v2]).map_err(|why| broke(IssueBroken::Store { doing: "idx_ans v2", why }))?;
+    let idx_delta = writer_a.index(&[f_delta]).map_err(|why| broke(IssueBroken::Store { doing: "idx_delta", why }))?;
+    writer_a.root_for(head, &[ptr_v2], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root head v2", why }))?;
+    writer_a.root_through(answer, &[idx_ans_v2], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root ans v2", why }))?;
+    writer_a.root_through(rdelta, &[idx_delta], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "root rdelta v2", why }))?;
+    writer_a.release_lease();
+
+    // Map commit roots (just like `Driven::commit_records_par` does for lazy stores!).
+    let mut map_refused = false;
+    if !writer_eager {
+        for _ in 0..4 {
+            let mut effects = Vec::new_in(Global);
+            let w = sim.wall_ns();
+            match writer_a.map_for_commit_roots(w, &mut effects) {
+                Ok(CommitRootMap::Ready) => break,
+                Ok(CommitRootMap::Mapped) => {
+                    if !effects.is_empty() {
+                        settle_one(&mut sim, &mut writer_a, &mut effects, "map commit roots")?;
+                    }
+                }
+                Ok(CommitRootMap::NeedAll) => {
+                    writer_a.map_all(w, &mut effects);
+                    settle_one(&mut sim, &mut writer_a, &mut effects, "map all commit roots")?;
+                    break;
+                }
+                Err(why) => {
+                    // Clean pre-commit refusal when a segment was unlinked past `GRACE_NS` is sound.
+                    bstd::error::ignored(why, Ignore::RefusedCommit);
+                    map_refused = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !map_refused
+        && let Err(why) = commit_ok(&mut sim, &mut writer_a, "writer_a commit v2")
+    {
+        // A clean commit refusal (e.g. `SweptUnder` / `RootGone`) is sound; a dangling root is not.
+        bstd::error::ignored(why, Ignore::RefusedCommit);
+    }
+    let _ = (k_r0_leaf, k_r1_leaf);
+
+    // Step 6: Run one more GC pass past grace period to expose any unrooted/swept records immediately!
+    sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + MINUTE);
+    {
+        let mut gc2 = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, gc_plant, root)?;
+        for _ in 0..4u32 {
+            let mut effects = Vec::new_in(Global);
+            if !gc2.compact(&mut effects) {
+                break;
+            }
+            let ok = settle_one(&mut sim, &mut gc2, &mut effects, "gc2 compact")?;
+            if !ok {
+                let why = gc2.broken().cloned().unwrap_or(StoreError::Unfinished { what: "gc2 compact" });
+                return Err(broke(IssueBroken::Store { doing: "gc2 compact", why }));
+            }
+            let Some(sliced) = gc2.take_sliced() else { break };
+            if !sliced.more || sliced.aborted || (sliced.segments == 0 && sliced.removed == 0) {
+                break;
+            }
+            sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
+        }
+    }
+
+    // Oracle: ZERO dangling roots/indexes/records, ZERO split fate groups, ZERO deleted foreign records!
+    verify_oracle(&mut sim, &mut next_id, boot, &model, &groups, &foreign_root_list, "after concurrent & cross-version gc", root)?;
+    Ok(())
+}
+
+/// The invariant: concurrent over-budget GC evicting a fate group while a lazy/eager writer renews
+/// unchanged shards via `renew_root` / `set_root`, and cross-version GC encountering foreign-tagged
+/// roots, NEVER leaves a dangling answer root, split fate group, or deleted foreign record.
+#[test]
+fn concurrent_and_cross_version_gc_never_leaves_dangling_answer_roots() {
+    let root = test_root();
+    blaze_sim::check(
+        SimConfig::cases(128).must_reach(&[
+            "gc evicted wt2 fate group",
+            "writer renewed r0 fresh",
+            "writer renewed r0 extended",
+            "foreign root seeded",
+        ]),
+        |tape| run_concurrent_and_cross_version_gc_case(tape, Plant::None, Plant::None, &root),
+    );
+}
+
+blaze_sim::plants! {
+    enum ConcurrentGcPlant breaks IssueBroken {
+        None,
+        /// `renew_root` / `set_root(fresh)` silently drops evicted reach shard while publishing head.
+        RenewDropsEvicted => IssueBroken::SplitFateGroup { .. }
+            | IssueBroken::DanglingRoot { .. }
+            | IssueBroken::DanglingIndex { .. }
+            | IssueBroken::DanglingRecord { .. },
+    }
+}
+
+/// Control (Rule 23, Rule 43): when `Plant::RenewDropsEvictedRoot` restores the pre-fix behavior,
+/// concurrent GC evicting `engine.wt2` causes Writer A to publish `engine.wt2` without `.reach.00`
+/// (splitting the fate group), and the DST oracle catches it immediately.
+#[test]
+fn the_oracle_catches_renew_dropping_evicted_root() {
+    let root = test_root();
+    blaze_sim::controls(SimConfig::cases(128), |tape, plant: ConcurrentGcPlant| match plant {
+        ConcurrentGcPlant::None => {
+            run_concurrent_and_cross_version_gc_case(tape, Plant::None, Plant::None, &root)
+        }
+        ConcurrentGcPlant::RenewDropsEvicted => {
+            run_concurrent_and_cross_version_gc_case(tape, Plant::RenewDropsEvictedRoot, Plant::None, &root)
+        }
+    });
+}
+
+blaze_sim::plants! {
+    enum ForeignGcPlant breaks IssueBroken {
+        None,
+        /// GC ignores a foreign-tagged root and sweeps its referenced records.
+        IgnoresForeignRoot => IssueBroken::ForeignRecordDeleted { .. } | IssueBroken::ForeignRootEvicted { .. },
+    }
+}
+
+/// Control (Rule 23, Rule 43): when `Plant::GcIgnoresForeignRoot` treats an unknown/foreign root
+/// tag as `Opaque` reaching nothing, GC deletes the foreign version's records and the oracle
+/// catches `ForeignRecordDeleted` / `ForeignRootEvicted`.
+#[test]
+fn the_oracle_catches_gc_ignoring_foreign_root() {
+    let root = test_root();
+    blaze_sim::controls(SimConfig::cases(128), |tape, plant: ForeignGcPlant| match plant {
+        ForeignGcPlant::None => {
+            run_concurrent_and_cross_version_gc_case(tape, Plant::None, Plant::None, &root)
+        }
+        ForeignGcPlant::IgnoresForeignRoot => {
+            run_concurrent_and_cross_version_gc_case(tape, Plant::None, Plant::GcIgnoresForeignRoot, &root)
+        }
+    });
+}
+
+// =================================================================================================
+// DST 3: Power-cut recovery (`holed_roots`) drops holed fate groups atomically whole
+// =================================================================================================
+
+fn run_holed_fate_group_case(tape: &Tape, recovery_plant: Plant, root: &Frame) -> SimResult<()> {
+    let seed = tape.next_u64("sim seed");
+    let mut sim = Sim::new(seed, Faults::default());
+    let mut next_id = 1u64;
+    let mut model: BTreeMap<[u8; 32], (u32, Vec<u8>)> = BTreeMap::new();
+
+    let head = "engine.power";
+    let answer = "engine.power.answer";
+    let r0 = "engine.power.reach.00";
+    let r1 = "engine.power.reach.01";
+    let members: [&str; 3] = [answer, r0, r1];
+    let groups: [(&str, &[&str]); 1] = [(head, &members)];
+
+    // Commit 1 (unsynced): puts `f1` + `idx_1` into an unsealed segment (data sits in unsynced OS
+    // page cache so `Sim::crash()` can tear or drop it on power cut!).
+    let idx_1 = {
+        let mut s = open_proc(&mut sim, &mut next_id, 1, false, u64::MAX, true, Plant::None, root)?;
+        let f1 = put_tracked(&mut s, 4, 8192, &mut model)?;
+        let idx_1 = s.index(&[f1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_1", why }))?;
+        s.release_lease();
+        commit_ok(&mut sim, &mut s, "commit unsynced f1+idx_1")?;
+        idx_1
+    };
+
+    // Commit 2 (durable): puts `ptr`, `ans`, `f0`, `idx_a`, `idx_0` and commits ALL 4 roots
+    // (`head`, `answer`, `r0`, `r1`) durably so the manifest and Commit 2's own segment survive
+    // power cut intact while `r1` reaches Commit 1's unsealed segment.
+    {
+        let mut s = open_proc(&mut sim, &mut next_id, 1, true, u64::MAX, true, Plant::None, root)?;
+        let ptr = put_tracked(&mut s, 1, 256, &mut model)?;
+        let ans = put_tracked(&mut s, 2, 256, &mut model)?;
+        let f0 = put_tracked(&mut s, 3, 512, &mut model)?;
+        let idx_a = s.index(&[ans]).map_err(|why| broke(IssueBroken::Store { doing: "idx_a", why }))?;
+        let idx_0 = s.index(&[f0]).map_err(|why| broke(IssueBroken::Store { doing: "idx_0", why }))?;
+        s.root_for(head, &[ptr], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "head", why }))?;
+        s.root_through(answer, &[idx_a], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "ans", why }))?;
+        s.root_through(r0, &[idx_0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "r0", why }))?;
+        s.root_through(r1, &[idx_1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "r1", why }))?;
+        s.release_lease();
+        commit_ok(&mut sim, &mut s, "commit durable fate group")?;
+    }
+
+    // Power cut + reboot (boot 2): Commit 1's unsealed segment may be torn while Commit 2's durable
+    // manifest and segment survive intact!
+    sim.crash();
+    if recover_unroot_holed(&mut sim, &mut next_id, 2, false, recovery_plant, root)? {
+        tape.reached("reboot lost unsealed segment");
+    }
+
+    verify_oracle(&mut sim, &mut next_id, 2, &model, &groups, &[], "after boot 2 recovery", root)?;
+    Ok(())
+}
+
+/// The invariant: when a power cut tears a segment reached by a child shard of a fate group
+/// (`engine.power.reach.01`), reboot recovery drops the ENTIRE fate group atomically so no sibling
+/// head (`engine.power`) survives with missing reach shards.
+#[test]
+fn power_cut_holed_roots_drops_entire_fate_group() {
+    let root = test_root();
+    blaze_sim::check(
+        SimConfig::cases(128).must_reach(&["reboot lost unsealed segment"]),
+        |tape| run_holed_fate_group_case(tape, Plant::None, &root),
+    );
+}
+
+blaze_sim::plants! {
+    enum HoledFatePlant breaks IssueBroken {
+        None,
+        /// `holed_roots()` drops only the directly holed child shard, leaving fate head dangling.
+        SplitFate => IssueBroken::SplitFateGroup { .. },
+    }
+}
+
+/// Control (Rule 23, Rule 43): `Plant::HoledRootsSplitFate` drops only `engine.power.reach.01`
+/// and leaves `engine.power` alive, which the fate-group oracle catches immediately.
+#[test]
+fn the_oracle_catches_holed_roots_splitting_fate_group() {
+    let root = test_root();
+    blaze_sim::controls(SimConfig::cases(128), |tape, plant: HoledFatePlant| match plant {
+        HoledFatePlant::None => run_holed_fate_group_case(tape, Plant::None, &root),
+        HoledFatePlant::SplitFate => run_holed_fate_group_case(tape, Plant::HoledRootsSplitFate, &root),
+    });
+}

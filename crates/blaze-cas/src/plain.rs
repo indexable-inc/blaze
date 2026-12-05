@@ -206,6 +206,8 @@ mod cleanup_tests;
 #[cfg(test)]
 mod concurrent_compact_tests;
 #[cfg(test)]
+mod enospc_gc_tests;
+#[cfg(test)]
 mod index_tests;
 #[cfg(test)]
 mod beside_tests;

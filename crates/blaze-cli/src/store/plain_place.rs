@@ -377,7 +377,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             self.commit()?;
             return Ok(true);
         }
-        if uncommitted == 0 {
+        if uncommitted == 0 || self.lent.has_pending_roots() {
             return Ok(false);
         }
         let now = self.lent.wall_ns();
@@ -497,9 +497,10 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         self.put_parts_par(key, all_names_public, parts, &Serial)
     }
 
-    /// Parallel twin of [`PlainPlace::put_parts`]: commits past [`COMMIT_BYTES`] through `par`.
+    /// Parallel twin of [`PlainPlace::put_parts`]: commits past [`COMMIT_BYTES`] through `par`,
+    /// never splitting a root-staging transaction once root edits are pending.
     pub fn put_parts_par<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P) -> Result<(), PlaceError> {
-        if self.lent.uncommitted_bytes() > COMMIT_BYTES {
+        if self.lent.uncommitted_bytes() > COMMIT_BYTES && !self.lent.has_pending_roots() {
             self.commit_par(par)?;
         }
         self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), ReservedTag::Drive.tag(), parts)?;
@@ -559,7 +560,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if items.is_empty() {
             return Ok(0);
         }
-        if lent.uncommitted_bytes() > ANSWER_BATCH_COMMIT_BYTES {
+        if lent.uncommitted_bytes() > ANSWER_BATCH_COMMIT_BYTES && !lent.has_pending_roots() {
             lent.commit_par(par).map_err(|err| (0, PlaceError::from(err)))?;
         }
         lent.put_batch_with_crc(Namespace::LOCAL, items, par)
@@ -585,7 +586,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if self.lent.holds(&CasKey(key.0), bytes)? {
             return Ok(blaze_keyed::store::Put::Same);
         }
-        if self.lent.uncommitted_bytes() > COMMIT_BYTES {
+        if self.lent.uncommitted_bytes() > COMMIT_BYTES && !self.lent.has_pending_roots() {
             self.commit_par(par)?;
         }
         Ok(self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), tag, &[bytes])?)
