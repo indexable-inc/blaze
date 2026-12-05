@@ -19,19 +19,21 @@ concurrency:
 
 permissions:
   contents: read
+  id-token: write
 
 env:
   BLAZE_CORES: all
 
 jobs:
-  # Fast shell path filter: decides whether `blaze` and `lean` jobs need to run.
+  # Fast shell path filter: decides whether `blaze`, `lean`, and `workflows` jobs need to run.
   changes:
     name: changes
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       tier: ${{ steps.files.outputs.tier }}
       lean: ${{ steps.files.outputs.lean }}
+      workflows: ${{ steps.files.outputs.workflows }}
     steps:
       - id: files
         env:
@@ -44,25 +46,32 @@ jobs:
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             echo "tier=$EVENT_TIER" >> "$GITHUB_OUTPUT"
             echo "lean=true" >> "$GITHUB_OUTPUT"
+            echo "workflows=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename' 2>/dev/null || echo "__code__")
-          if printf '%s\n' "$files" | grep -qE '^(__code__|crates/|apps/|vendor/|library/|pins/|scripts/|scripts-release/|tools/astlog/|\.cargo/|\.github/|Cargo\.toml$|Cargo\.lock$|\.rustfmt\.toml$)'; then
+          if printf '%s\n' "$files" | grep -qE '^(__code__|crates/|apps/|vendor/|library/|pins/|scripts/|tools/astlog/|\.cargo/|\.github/|Cargo\.toml$|Cargo\.lock$|\.rustfmt\.toml$)'; then
             echo "tier=$EVENT_TIER" >> "$GITHUB_OUTPUT"
           else
             echo "tier=none" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$files" | grep -qE '^(__code__|lean/|crates/.*/lean/|scripts/src/bin/lean_gate\.rs$|\.github/workflows/blaze\.yaml$|\.github/actions/script/)'; then
+          if printf '%s\n' "$files" | grep -qE '^(__code__|lean/|crates/.*/lean/|scripts/src/bin/lean_gate\.rs$)'; then
             echo "lean=true" >> "$GITHUB_OUTPUT"
           else
             echo "lean=false" >> "$GITHUB_OUTPUT"
           fi
+          if printf '%s\n' "$files" | grep -qE '^(__code__|\.github/)'; then
+            echo "workflows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflows=false" >> "$GITHUB_OUTPUT"
+          fi
 
   # All repository gate checks (tools/gate.txt, identical to `just lint`, built by blaze).
+  # Same-repo pushes/PRs run on our 32-core ARM64 ix runners; forked PRs stay on GitHub-hosted.
   scripts:
     name: gate
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 60
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/script
@@ -141,10 +150,12 @@ jobs:
           path: lean/.lake
           key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
 
-  # Workflow YAML validation (actionlint only; zero shellcheck / Python linters).
+  # Workflow YAML validation (actionlint only; path-gated on .github/** changes).
   workflows:
     name: actionlint
-    runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -163,13 +174,13 @@ jobs:
           tar -xzf "$tgz" -C "$RUNNER_TEMP" actionlint
       - run: '"$RUNNER_TEMP/actionlint" -color -shellcheck='
 
-  # Incremental workspace check and parallel sandboxed unit tests via prebuilt AOT blaze
+  # Single-pass incremental workspace check + parallel sandboxed unit tests via prebuilt AOT blaze
   # (zero cargo/rustc, non-LLVM opt/JIT path; reverse-dependency scoped on PRs).
+  # Starts immediately at t=0 (no serial `needs: changes` VM barrier; docs-only PRs exit 0 in <2s).
+  # Same-repo pushes/PRs run on our 32-core ARM64 ix runners; forked PRs stay on GitHub-hosted.
   blaze:
     name: check and test, linux arm64
-    needs: changes
-    if: needs.changes.outputs.tier != 'none'
-    runs-on: ubuntu-26.04-arm
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -184,15 +195,15 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-              out=$(git diff --name-only HEAD^1 HEAD | .github/scripts/affected-crates.sh --files-stdin --format github-output)
+              out=$(git diff --name-only HEAD^1 HEAD | .github/scripts/affected-crates.sh --threshold-pct 50 --files-stdin --format github-output)
             elif [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
               git fetch -q --depth=1 origin "$BASE"
-              out=$(.github/scripts/affected-crates.sh --base "$BASE" --direct --format github-output)
+              out=$(.github/scripts/affected-crates.sh --threshold-pct 50 --base "$BASE" --direct --format github-output)
             else
-              out=$(.github/scripts/affected-crates.sh --force-full "pull_request missing base commit" --format github-output)
+              out=$(.github/scripts/affected-crates.sh --threshold-pct 50 --force-full "pull_request missing base commit" --format github-output)
             fi
           else
-            out=$(.github/scripts/affected-crates.sh --force-full "event=$EVENT_NAME" --format github-output)
+            out=$(.github/scripts/affected-crates.sh --threshold-pct 50 --force-full "event=$EVENT_NAME" --format github-output)
           fi
           printf '%s\n' "$out"
           printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
@@ -215,20 +226,19 @@ jobs:
         id: blaze-setup
         if: steps.scope.outputs.mode != 'none'
         uses: ./.github/actions/blaze
-      - name: blaze check (full workspace)
-        if: steps.scope.outputs.mode == 'full'
-        run: timeout -k 30 1800 blaze check . --stats --status-every 60
+        with:
+          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+          affected-packages: ${{ steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.packages || '' }}
       - name: blaze test (full workspace)
         if: steps.scope.outputs.mode == 'full'
-        run: timeout -k 30 1800 blaze test . --stats
-      - name: blaze check (affected crates)
-        if: steps.scope.outputs.mode == 'scoped'
-        env:
-          SCOPE_ARGS: ${{ steps.scope.outputs.args }}
         run: |
           set -euo pipefail
-          read -r -a pkg_args <<< "$SCOPE_ARGS"
-          timeout -k 30 1800 blaze check "${pkg_args[@]}" --stats --status-every 60
+          remote_args=()
+          if blaze check --help 2>&1 | grep -q -- '--remote-cache'; then
+            remote_args=(--remote-cache https://pkg.ix.dev)
+          fi
+          timeout -k 30 1800 blaze test . ${remote_args[@]+"${remote_args[@]}"} --stats
       - name: blaze test (affected crates)
         if: steps.scope.outputs.mode == 'scoped'
         env:
@@ -236,9 +246,13 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a pkg_args <<< "$SCOPE_ARGS"
-          timeout -k 30 1800 blaze test "${pkg_args[@]}" --stats
+          remote_args=()
+          if blaze check --help 2>&1 | grep -q -- '--remote-cache'; then
+            remote_args=(--remote-cache https://pkg.ix.dev)
+          fi
+          timeout -k 30 1800 blaze test "${pkg_args[@]}" ${remote_args[@]+"${remote_args[@]}"} --stats
       - name: save incremental blaze store
-        if: always() && steps.scope.outputs.mode != 'none' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        if: always() && runner.environment != 'self-hosted' && steps.scope.outputs.mode != 'none' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
         uses: actions/cache/save@v6
         with:
           path: |
@@ -259,12 +273,13 @@ jobs:
     name: ci
     needs: [changes, scripts, workflows, lean, blaze]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04' }}
     timeout-minutes: 5
     steps:
       - env:
           TIER: ${{ needs.changes.outputs.tier }}
           RUN_LEAN: ${{ needs.changes.outputs.lean }}
+          RUN_WORKFLOWS: ${{ needs.changes.outputs.workflows }}
           R_CHANGES: ${{ needs.changes.result }}
           R_SCRIPTS: ${{ needs.scripts.result }}
           R_WORKFLOWS: ${{ needs.workflows.result }}
@@ -279,9 +294,13 @@ jobs:
             "$R_LEAN" lean \
             "$R_BLAZE" blaze
           case "$TIER" in
-            none) expected="changes scripts workflows" ;;
-            gate|warm) expected="changes scripts workflows blaze" ;;
+            none|gate|warm) expected="changes scripts blaze" ;;
             *) echo "::error::unexpected tier '$TIER'"; exit 1 ;;
+          esac
+          case "$RUN_WORKFLOWS" in
+            true) expected="$expected workflows" ;;
+            false) ;;
+            *) echo "::error::unexpected workflows flag '$RUN_WORKFLOWS'"; exit 1 ;;
           esac
           case "$RUN_LEAN" in
             true) expected="$expected lean" ;;
@@ -308,11 +327,11 @@ jobs:
             fi
           done
           if [ -n "$missed" ]; then
-            echo "::error::tier $TIER (lean=$RUN_LEAN) expected these jobs to succeed: $missed"
+            echo "::error::tier $TIER (lean=$RUN_LEAN, workflows=$RUN_WORKFLOWS) expected these jobs to succeed: $missed"
             exit 1
           fi
           if [ "$failed" -ne 0 ]; then
             echo "::error::one or more jobs failed or were cancelled"
             exit 1
           fi
-          echo "tier $TIER (lean=$RUN_LEAN): all [$expected] succeeded"
+          echo "tier $TIER (lean=$RUN_LEAN, workflows=$RUN_WORKFLOWS): all [$expected] succeeded"
