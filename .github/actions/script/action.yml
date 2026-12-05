@@ -45,7 +45,8 @@ runs:
       with:
         version: ${{ inputs.version }}
         need-clang: "true"
-        save-store: "true"
+        cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+        save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
         cache-scope: ${{ steps.key.outputs.pkg }}
     - if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
@@ -56,7 +57,7 @@ runs:
         path: ${{ steps.key.outputs.dir }}
         key: ${{ steps.key.outputs.key }}
     - name: save incremental blaze store for scripts
-      if: always() && steps.restore.outputs.cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+      if: always() && runner.environment != 'self-hosted' && steps.restore.outputs.cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
       uses: actions/cache/save@v6
       with:
         path: |
