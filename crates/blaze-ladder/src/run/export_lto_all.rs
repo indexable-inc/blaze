@@ -24,8 +24,9 @@
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{CodeView, SiteKind, Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
-    AbiFnInput, CallConvKind, InternalFastRole, Named, Names, Outside, RoutinePlaces, ScratchOrder,
-    OptRecordAbiOpts, ZeroAbiOpts, can_use_internal_fast_a64, plan_module_abi,
+    AbiFnInput, CallConvKind, CallMode, EmitError, InternalFastRole, Named, Names,
+    OptRecordAbiOpts, Optimizer, Outside, RecordEmitError, RoutinePlaces, ScratchOrder,
+    ZeroAbiOpts, can_use_internal_fast_a64, plan_module_abi,
 };
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_lir::{
@@ -52,7 +53,12 @@ use blaze_lir::{
     verify,
 };
 use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, SharedAlloc, Vec, with_brand};
-use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet};
+use blaze_tier::record::{
+    Declare as TierDeclare, DeclaredKind as TierDeclaredKind, Declares as TierDeclares,
+    MAGIC as BZCODE10_MAGIC, RelocKind, declare as declare_bzcode10, encode as encode_bzcode10,
+    read as read_bzcode10, seal_x86_64,
+};
+use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet, Tier as TierTrait, TierError};
 use blaze_typeck::ItemKey;
 
 use super::{
@@ -66,7 +72,7 @@ use super::{
     MAX_LOOP_DEPTH_EXP, PGO_DECAY_DEN, PGO_DECAY_NUM, STATIC_STRAIGHT_LINE_WEIGHT,
 };
 use crate::body_ids::{Grant, Walk};
-use crate::code_records::{Callee, CodeRecordError, InstanceNames, emit_code_record_for_machine_with_abi};
+use crate::code_records::{Callee, CodeRecordError, InstanceNames, Routed, emit_code_record_for_machine_with_abi};
 use crate::front2::builtins_shim::{BoundRef, Routines};
 use crate::run::make_one::func_needs_soft_float;
 use crate::symbols::{static_symbol, tls_symbol};
@@ -209,8 +215,51 @@ fn is_arm64_br_x16(code: &[u8], off: u32) -> bool {
     u32::from_le_bytes(arr) == blaze_code::a64::BR_X16
 }
 
-/// Extracts sorted, deduplicated direct-call target node indices from a sealed `CodeRecord` slice
-/// without decoding `BuiltLir` or introducing false vtable/`FuncAddr` cycles.
+/// Checks whether the 4-byte AArch64 instruction at `off` in `code` is `blr x16` (`0xd63f_0200`),
+/// identifying GOT-slot direct calls (`GotPage21` + `GotPageOff12` followed by `blr x16`).
+#[inline]
+fn is_arm64_blr_x16(code: &[u8], off: u32) -> bool {
+    let Ok(at) = usize::try_from(off) else {
+        return false;
+    };
+    let Some(bytes) = code.get(at..at.saturating_add(4)) else {
+        return false;
+    };
+    let Ok(arr) = <[u8; 4]>::try_from(bytes) else {
+        return false;
+    };
+    u32::from_le_bytes(arr) == blaze_code::a64::BLR_X16
+}
+
+/// Checks whether the byte immediately preceding an x86-64 `Pc32` displacement at `disp_at` is
+/// direct `call rel32` (`0xe8`) or direct tail `jmp rel32` (`0xe9`).
+#[inline]
+fn is_x64_call_or_jmp_rel32(code: &[u8], disp_at: u32) -> bool {
+    let Ok(at) = usize::try_from(disp_at) else {
+        return false;
+    };
+    let Some(op_at) = at.checked_sub(1) else {
+        return false;
+    };
+    matches!(code.get(op_at).copied(), Some(0xe8 | 0xe9))
+}
+
+/// Checks whether the two bytes immediately preceding an x86-64 `GotPc32` displacement at `disp_at`
+/// are `call [rip+disp32]` (`0xff 0x15`) or tail `jmp [rip+disp32]` (`0xff 0x25`), excluding
+/// `mov r64, [rip+disp32]` (`FuncAddr`) loads so function pointers do not introduce false cycles.
+#[inline]
+fn is_x64_call_or_jmp_rip_got(code: &[u8], disp_at: u32) -> bool {
+    let Ok(at) = usize::try_from(disp_at) else {
+        return false;
+    };
+    let Some(op_at) = at.checked_sub(2) else {
+        return false;
+    };
+    matches!(code.get(op_at..at), Some([0xff, 0x15] | [0xff, 0x25]))
+}
+
+/// Extracts sorted, deduplicated direct-call target node indices from a sealed `bzcode10` or
+/// `CodeRecord` slice without decoding `BuiltLir` or introducing false vtable/`FuncAddr` cycles.
 pub fn extract_direct_calls(
     code_record_bytes: &[u8],
     arch: Arch,
@@ -218,6 +267,51 @@ pub fn extract_direct_calls(
     out: &mut AVec<'_, u32>,
 ) {
     out.clear();
+    if code_record_bytes.starts_with(&BZCODE10_MAGIC) {
+        let Ok(view) = read_bzcode10(code_record_bytes) else {
+            return;
+        };
+        let code = view.code();
+        let targets_len = view.targets();
+        for i in 0..view.relocs() {
+            let reloc = view.reloc(i);
+            if reloc.in_relro {
+                continue;
+            }
+            let is_direct_call = match reloc.kind {
+                RelocKind::Branch26 => true,
+                RelocKind::GotPage21 => {
+                    arch != Arch::Arm64
+                        || is_arm64_blr_x16(code, reloc.at.saturating_add(8))
+                        || is_arm64_br_x16(code, reloc.at.saturating_add(8))
+                }
+                RelocKind::Pc32 => is_x64_call_or_jmp_rel32(code, reloc.at),
+                RelocKind::GotPc32 => is_x64_call_or_jmp_rip_got(code, reloc.at),
+                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPageOff12 | RelocKind::Abs64 => false,
+            };
+            if !is_direct_call {
+                continue;
+            }
+            let Ok(t_idx) = usize::try_from(reloc.target) else {
+                continue;
+            };
+            if t_idx >= targets_len {
+                continue;
+            }
+            let target = view.target(t_idx);
+            if target.space != Space::Func {
+                continue;
+            }
+            if let Some(&node_idx) = node_by_sym.get(&target.symbol.0)
+                && let Ok(node_u32) = u32::try_from(node_idx)
+            {
+                out.push(node_u32);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        return;
+    }
     let Ok(view) = CodeView::read(code_record_bytes) else {
         return;
     };
@@ -251,6 +345,85 @@ pub fn extract_direct_calls(
     }
     out.sort_unstable();
     out.dedup();
+}
+
+/// Target declarer for sealing native `bzcode10` records emitted by `Optimizer::for_export()`
+/// inside all-crate LTO (e.g. `Arch::X86_64` direct `Pc32` AOT export).
+struct ExportLtoDeclares<'m, 'd, 'f> {
+    decl_map: &'m Map<Symbol, (ItemKey, &'d [u8]), FixedState, Alloc<'f>>,
+    static_by_sym: &'m Map<Symbol, ItemKey, FixedState, Alloc<'f>>,
+    tls_by_sym: &'m Map<Symbol, ItemKey, FixedState, Alloc<'f>>,
+    tls_getter: Symbol,
+    tls_desc: Symbol,
+}
+
+impl TierDeclares for ExportLtoDeclares<'_, '_, '_> {
+    fn declared(&self, t: CodeTarget) -> Option<TierDeclare<'_>> {
+        match t.space {
+            Space::Func => {
+                if t.symbol == self.tls_getter {
+                    Some(TierDeclare { kind: TierDeclaredKind::TlsGetter, item: 0, name: &[] })
+                } else if let Some(&(item, name)) = self.decl_map.get(&t.symbol)
+                    && !name.is_empty()
+                {
+                    Some(TierDeclare { kind: TierDeclaredKind::Instance, item: item.0, name })
+                } else {
+                    Some(TierDeclare { kind: TierDeclaredKind::Instance, item: 0, name: b"fn" })
+                }
+            }
+            Space::Static => {
+                if t.symbol == self.tls_desc {
+                    Some(TierDeclare { kind: TierDeclaredKind::TlsDescriptor, item: 0, name: &[] })
+                } else {
+                    let item = self.static_by_sym.get(&t.symbol).map_or(0, |k| k.0);
+                    Some(TierDeclare { kind: TierDeclaredKind::Static, item, name: &[] })
+                }
+            }
+            Space::Vtable => Some(TierDeclare { kind: TierDeclaredKind::Vtable, item: 0, name: b"vt" }),
+            Space::Tls => {
+                let item = self.tls_by_sym.get(&t.symbol).map_or(0, |k| k.0);
+                Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item, name: &[] })
+            }
+            Space::Outside | Space::WeakOutside => None,
+        }
+    }
+}
+
+fn tier_err_to_code_record(err: TierError) -> CodeRecordError {
+    match err {
+        TierError::NoName { of, .. } => CodeRecordError::Emit(RecordEmitError::NoSymbol { of }),
+        TierError::TooLarge { what, .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what }))
+        }
+        TierError::Refused { what, .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record { why: what }))
+        }
+        TierError::Machine { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "target machine not supported by optimizer tier",
+            }))
+        }
+        TierError::Table { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer tier table error",
+            }))
+        }
+        TierError::Record { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer tier produced invalid bzcode10 record",
+            }))
+        }
+        TierError::Pass { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer mid-end pass failed",
+            }))
+        }
+        TierError::PassBrokeVerify { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer mid-end pass broke LIR verification",
+            }))
+        }
+    }
 }
 
 /// Outcome of one optimized row returned by [`optimize_export_all_par_cached`].
@@ -4932,15 +5105,6 @@ where
                         }
                     }
 
-                    let abi_opts = OptRecordAbiOpts {
-                        machine,
-                        is_hot,
-                        scratch_order: fn_abi.scratch_order,
-                        preserve_all_cold: fn_abi.preserve_all_cold,
-                        callee_clobbers: callee_clobbers_buf.as_slice(),
-                        internal_fast: fn_abi.internal_fast,
-                        internal_fast_callees: internal_fast_callees_buf.as_slice(),
-                    };
                     let names = InstanceNames {
                         funcs: funcs_ref.as_slice(),
                         statics: statics.as_slice(),
@@ -4949,33 +5113,6 @@ where
                         tls: tls.as_slice(),
                     };
 
-                    let (record_tmp, called_declared, clobbers) = emit_code_record_for_machine_with_abi(
-                        verified,
-                        &names,
-                        routines,
-                        traps,
-                        abi_opts,
-                        fn_alloc,
-                    )
-                    .map_err(|error| ParLtoErr::Record { symbol: orig.symbol.0, error })?;
-
-                    let mut record: Vec<u8, SharedAlloc<'static>> =
-                        Vec::with_capacity_in(record_tmp.len(), shared);
-                    record.extend_from_slice(record_tmp.as_slice());
-
-                    let mut extra_declared: Vec<(ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                        Vec::with_capacity_in(called_declared.len(), shared);
-                    let mut soft_float_set: Set<Symbol, FixedState, Alloc<'_>> =
-                        Set::new(SetOpts { hasher: FixedState, alloc: fn_alloc, capacity: Some(4) });
-                    for d in called_declared.iter() {
-                        let mut name_buf: Vec<u8, SharedAlloc<'static>> =
-                            Vec::with_capacity_in(d.name.len(), shared);
-                        name_buf.extend_from_slice(d.name);
-                        soft_float_set.insert(crate::symbols::fn_symbol_of_name(d.name));
-                        extra_declared.push((d.tabled, name_buf));
-                    }
-
-                    // Extract minimal binary-independent target declarations for `record` + `vtable_data`.
                     let mut static_by_sym: Map<Symbol, ItemKey, FixedState, Alloc<'_>> = Map::new(MapOpts {
                         hasher: FixedState,
                         alloc: fn_alloc,
@@ -4995,6 +5132,95 @@ where
                         tls_by_sym.entry(tls_symbol(item)).or_insert(item);
                     }
 
+                    let (record_tmp, called_declared, clobbers) = if machine.arch == Arch::X86_64 {
+                        let tier = if is_hot {
+                            Optimizer::for_export()
+                        } else {
+                            Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::fast() }
+                        };
+                        let routed = Routed { names: &names, routines: *routines.places() };
+                        let mut emitted = tier
+                            .emit(verified, &routed, machine, fn_alloc)
+                            .map_err(|err| ParLtoErr::Record {
+                                symbol: orig.symbol.0,
+                                error: tier_err_to_code_record(err),
+                            })?;
+                        let mut x64_called: AVec<'_, crate::code_records::Declared<'_>> =
+                            Vec::new_in(fn_alloc);
+                        for r in blaze_lir::legalize::SoftFloat::ALL {
+                            if let Some(place) = routines.places().place(r)
+                                && let Ok(p) = usize::try_from(place)
+                                && let Some(&Callee::Symbol(rsym)) = funcs_ref.get(p)
+                                && emitted
+                                    .targets
+                                    .iter()
+                                    .any(|t| t.space == Space::Func && t.symbol == rsym)
+                            {
+                                x64_called.push(routines.declared(r).map_err(|error| {
+                                    ParLtoErr::Record { symbol: orig.symbol.0, error }
+                                })?);
+                            }
+                        }
+                        let declares = ExportLtoDeclares {
+                            decl_map: &decl_map,
+                            static_by_sym: &static_by_sym,
+                            tls_by_sym: &tls_by_sym,
+                            tls_getter,
+                            tls_desc,
+                        };
+                        declare_bzcode10(&mut emitted, &declares).map_err(|_| ParLtoErr::Record {
+                            symbol: orig.symbol.0,
+                            error: CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                                why: "x86-64 bzcode10 record failed declare",
+                            })),
+                        })?;
+                        let sealed = seal_x86_64(emitted).map_err(|_| ParLtoErr::Record {
+                            symbol: orig.symbol.0,
+                            error: CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                                why: "x86-64 bzcode10 record failed seal",
+                            })),
+                        })?;
+                        let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
+                        encode_bzcode10(&sealed, &mut encoded);
+                        (encoded, x64_called, CallClobbers::C_ABI_X64)
+                    } else {
+                        let abi_opts = OptRecordAbiOpts {
+                            machine,
+                            is_hot,
+                            scratch_order: fn_abi.scratch_order,
+                            preserve_all_cold: fn_abi.preserve_all_cold,
+                            callee_clobbers: callee_clobbers_buf.as_slice(),
+                            internal_fast: fn_abi.internal_fast,
+                            internal_fast_callees: internal_fast_callees_buf.as_slice(),
+                        };
+                        emit_code_record_for_machine_with_abi(
+                            verified,
+                            &names,
+                            routines,
+                            traps,
+                            abi_opts,
+                            fn_alloc,
+                        )
+                        .map_err(|error| ParLtoErr::Record { symbol: orig.symbol.0, error })?
+                    };
+
+                    let mut record: Vec<u8, SharedAlloc<'static>> =
+                        Vec::with_capacity_in(record_tmp.len(), shared);
+                    record.extend_from_slice(record_tmp.as_slice());
+
+                    let mut extra_declared: Vec<(ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
+                        Vec::with_capacity_in(called_declared.len(), shared);
+                    let mut soft_float_set: Set<Symbol, FixedState, Alloc<'_>> =
+                        Set::new(SetOpts { hasher: FixedState, alloc: fn_alloc, capacity: Some(4) });
+                    for d in called_declared.iter() {
+                        let mut name_buf: Vec<u8, SharedAlloc<'static>> =
+                            Vec::with_capacity_in(d.name.len(), shared);
+                        name_buf.extend_from_slice(d.name);
+                        soft_float_set.insert(crate::symbols::fn_symbol_of_name(d.name));
+                        extra_declared.push((d.tabled, name_buf));
+                    }
+
+                    // Extract minimal binary-independent target declarations for `record` + `vtable_data`.
                     let mut target_func_decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
                     let mut seen_tf: Set<Symbol, FixedState, Alloc<'_>> =
                         Set::new(SetOpts { hasher: FixedState, alloc: fn_alloc, capacity: Some(16) });
@@ -5039,7 +5265,13 @@ where
                         }
                     };
 
-                    if let Ok(cv) = CodeView::read(record.as_slice()) {
+                    if record.as_slice().starts_with(&BZCODE10_MAGIC) {
+                        if let Ok(rv) = read_bzcode10(record.as_slice()) {
+                            for ti in 0..rv.targets() {
+                                record_target(rv.target(ti));
+                            }
+                        }
+                    } else if let Ok(cv) = CodeView::read(record.as_slice()) {
                         for ti in 0..cv.targets() {
                             record_target(cv.target(ti));
                         }
@@ -5103,7 +5335,10 @@ where
                     };
 
                     let clobbers = if orig.force_emitted {
-                        CallClobbers::C_ABI_ARM64
+                        match machine.arch {
+                            Arch::X86_64 => CallClobbers::C_ABI_X64,
+                            _ => CallClobbers::C_ABI_ARM64,
+                        }
                     } else {
                         clobbers
                     };
@@ -5331,10 +5566,18 @@ where
                         Space::Vtable | Space::Outside | Space::WeakOutside => Ok(()),
                     }
                 };
-                let cv = CodeView::read(item.record.as_slice())
-                    .map_err(|_| ExportLtoError::DecodeRecord { symbol: item.symbol.0, what: "code record" })?;
-                for ti in 0..cv.targets() {
-                    verify_target(cv.target(ti))?;
+                if item.record.as_slice().starts_with(&BZCODE10_MAGIC) {
+                    let rv = read_bzcode10(item.record.as_slice())
+                        .map_err(|_| ExportLtoError::DecodeRecord { symbol: item.symbol.0, what: "bzcode10 code record" })?;
+                    for ti in 0..rv.targets() {
+                        verify_target(rv.target(ti))?;
+                    }
+                } else {
+                    let cv = CodeView::read(item.record.as_slice())
+                        .map_err(|_| ExportLtoError::DecodeRecord { symbol: item.symbol.0, what: "code record" })?;
+                    for ti in 0..cv.targets() {
+                        verify_target(cv.target(ti))?;
+                    }
                 }
                 for (_, vt_bytes) in item.vtable_data.iter() {
                     let dv = DatumView::read(vt_bytes.as_slice())
@@ -7296,5 +7539,208 @@ mod tests {
         assert_eq!(decoded.clobbers, union_clob);
         assert_eq!(decoded.inlined_bodies, 2);
         assert_eq!(decoded.record, b"rec-bytes");
+    }
+
+    #[test]
+    fn extract_direct_calls_reads_bzcode10_arm64_and_x86_64_ignoring_func_addr() {
+        use blaze_tier::record::{Emitted, Reloc, seal};
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        struct AllInstanceDeclares;
+        impl TierDeclares for AllInstanceDeclares {
+            fn declared(&self, t: CodeTarget) -> Option<TierDeclare<'_>> {
+                match t.space {
+                    Space::Func => Some(TierDeclare { kind: TierDeclaredKind::Instance, item: 1, name: b"fn" }),
+                    Space::Static => Some(TierDeclare { kind: TierDeclaredKind::Static, item: 1, name: &[] }),
+                    Space::Vtable => Some(TierDeclare { kind: TierDeclaredKind::Vtable, item: 1, name: b"vt" }),
+                    Space::Tls => Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item: 1, name: &[] }),
+                    Space::Outside | Space::WeakOutside => None,
+                }
+            }
+        }
+
+        let s_direct = Symbol::of_name("direct_callee");
+        let s_tail = Symbol::of_name("tail_callee");
+        let s_got_call = Symbol::of_name("got_call_callee");
+        let s_func_addr = Symbol::of_name("addr_only_callee");
+
+        let mut node_by_sym: Map<[u8; 32], usize, FixedState, SharedAlloc<'static>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(8) });
+        node_by_sym.insert(s_direct.0, 1);
+        node_by_sym.insert(s_tail.0, 2);
+        node_by_sym.insert(s_got_call.0, 3);
+        node_by_sym.insert(s_func_addr.0, 4);
+
+        // 1. x86-64 `bzcode10`: `call rel32` (Pc32), `jmp rel32` (Pc32), `call [rip+disp32]` (GotPc32),
+        //    and `mov rax, [rip+disp32]` (GotPc32 FuncAddr, must be ignored).
+        let mut x64_e = Emitted::new_in(alloc);
+        x64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_direct });
+        x64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_tail });
+        x64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_got_call });
+        x64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_func_addr });
+
+        x64_e.code.push(0xe8);
+        let at_call = u32::try_from(x64_e.code.len()).unwrap();
+        x64_e.code.extend_from_slice(&0i32.to_le_bytes());
+        x64_e.relocs.push(Reloc { at: at_call, in_relro: false, kind: RelocKind::Pc32, target: 0, addend: -4 });
+
+        x64_e.code.extend_from_slice(&[0xff, 0x15]);
+        let at_got = u32::try_from(x64_e.code.len()).unwrap();
+        x64_e.code.extend_from_slice(&0i32.to_le_bytes());
+        x64_e.relocs.push(Reloc { at: at_got, in_relro: false, kind: RelocKind::GotPc32, target: 2, addend: -4 });
+
+        x64_e.code.extend_from_slice(&[0x48, 0x8b, 0x05]);
+        let at_addr = u32::try_from(x64_e.code.len()).unwrap();
+        x64_e.code.extend_from_slice(&0i32.to_le_bytes());
+        x64_e.relocs.push(Reloc { at: at_addr, in_relro: false, kind: RelocKind::GotPc32, target: 3, addend: -4 });
+
+        x64_e.code.push(0xe9);
+        let at_jmp = u32::try_from(x64_e.code.len()).unwrap();
+        x64_e.code.extend_from_slice(&0i32.to_le_bytes());
+        x64_e.relocs.push(Reloc { at: at_jmp, in_relro: false, kind: RelocKind::Pc32, target: 1, addend: -4 });
+
+        declare_bzcode10(&mut x64_e, &AllInstanceDeclares).expect("declare x64");
+        let mut x64_bytes = Vec::new_in(alloc);
+        encode_bzcode10(&seal_x86_64(x64_e).expect("seal x64"), &mut x64_bytes);
+
+        let mut out = Vec::new_in(alloc);
+        extract_direct_calls(x64_bytes.as_slice(), Arch::X86_64, &node_by_sym, &mut out);
+        assert_eq!(out.as_slice(), &[1, 2, 3], "x86-64 direct calls & tail jmps found; FuncAddr excluded");
+
+        // 2. ARM64 `bzcode10`: `Branch26` (`bl`) + `GotPage21`/`GotPageOff12` + `br x16` (tail) +
+        //    `GotPage21`/`GotPageOff12` + `nop` (`FuncAddr`, must be ignored).
+        let mut a64_e = Emitted::new_in(alloc);
+        a64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_direct });
+        a64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_tail });
+        a64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_func_addr });
+
+        // `bl #0` (Branch26)
+        a64_e.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+        a64_e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
+        // `adrp x16; ldr x16; nop` (FuncAddr - ignored)
+        let addr_at = u32::try_from(a64_e.code.len()).unwrap();
+        a64_e.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
+        a64_e.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
+        a64_e.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+        a64_e.relocs.push(Reloc { at: addr_at, in_relro: false, kind: RelocKind::GotPage21, target: 2, addend: 0 });
+        a64_e.relocs.push(Reloc { at: addr_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: 2, addend: 0 });
+        // `adrp x16; ldr x16; br x16` (tail call)
+        let tail_at = u32::try_from(a64_e.code.len()).unwrap();
+        a64_e.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
+        a64_e.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
+        a64_e.code.extend_from_slice(&blaze_code::a64::BR_X16.to_le_bytes());
+        a64_e.relocs.push(Reloc { at: tail_at, in_relro: false, kind: RelocKind::GotPage21, target: 1, addend: 0 });
+        a64_e.relocs.push(Reloc { at: tail_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: 1, addend: 0 });
+
+        declare_bzcode10(&mut a64_e, &AllInstanceDeclares).expect("declare a64");
+        let mut a64_bytes = Vec::new_in(alloc);
+        encode_bzcode10(&seal(a64_e).expect("seal a64"), &mut a64_bytes);
+
+        extract_direct_calls(a64_bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out);
+        assert_eq!(out.as_slice(), &[1, 2], "ARM64 Branch26 & br x16 tail found; FuncAddr excluded");
+    }
+
+    #[test]
+    fn optimize_export_all_emits_x86_64_bzcode10_direct_bl_records() {
+        use blaze_lir::lto::SequentialLtoRunner;
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mut walk = Walk::new_in(alloc);
+        let r0 = walk.root::<()>((ItemKey(800), b"x64_main"), 16).unwrap();
+        let sym0 = walk.symbol(r0);
+
+        // `extern "C" fn x64_main(x: i32) -> i32 { exit(x); x }` calling external C `exit` via `Pc32`.
+        let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        let exit_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
+        b.set_signature(sig);
+        let ref_exit = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let _ = b.call(Flags::NONE, ref_exit, exit_sig, &[x]);
+        b.ret(&[x]);
+        let func = b.finish_checked().expect("valid x64 func");
+
+        let mut c_text: Vec<u8, SharedAlloc<'static>> = Vec::new_in(shared);
+        c_text.extend_from_slice(b"exit");
+        let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
+        funcs.push(BuiltCallee::C { start: 0, len: 4 });
+        let built = BuiltLir {
+            func,
+            funcs,
+            statics: Vec::new_in(shared),
+            c_statics: Vec::new_in(shared),
+            vtables: Vec::new_in(shared),
+            vtable_data: Vec::new_in(shared),
+            tls: Vec::new_in(shared),
+            traps: Vec::new_in(shared),
+            c_text,
+        };
+        let encoded_r0 = encode_built_lir(&built, &[], shared).expect("encode BLZLIR02");
+
+        struct UnusedBuilder;
+        impl ExportLirBuilder for UnusedBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<
+                Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>,
+                ExportLtoError,
+            > {
+                panic!("unkeyed_lir must supply BLZLIR02 without invoking ExportLirBuilder");
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> {
+                Ok(None)
+            }
+        }
+
+        struct SingleCache<'a>(&'a [u8]);
+        impl ExportLtoCache for SingleCache<'_> {
+            fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
+                if row == 0 { Some(self.0) } else { None }
+            }
+        }
+
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: false, os: blaze_emit::Os::Linux });
+        opts.machine = Machine { arch: Arch::X86_64, os: TierOs::Linux, features: 0 };
+        let cache = SingleCache(encoded_r0.as_slice());
+        let mut builder = UnusedBuilder;
+
+        let out = optimize_export_all_par_with_calls(
+            &walk,
+            &[r0],
+            |_| true,
+            |_| false,
+            |_| true,
+            |_, _, calls| calls.clear(),
+            &mut builder,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &cache,
+        )
+        .expect("x86-64 export_lto_all must succeed");
+
+        assert_eq!(out.optimized_bodies, 1);
+        let Some(LtoRowResult::Inline(body)) = out.rows.first() else {
+            panic!("expected inline x86-64 LTO body");
+        };
+        assert_eq!(body.symbol, sym0);
+        assert!(body.record.as_slice().starts_with(&BZCODE10_MAGIC), "x86-64 LTO must emit native bzcode10");
+        let view = read_bzcode10(body.record.as_slice()).expect("decode x86-64 bzcode10");
+        assert!(view.is_x86_64(), "x86-64 bzcode10 must set FLAG_X86_64");
+        assert!(
+            (0..view.relocs()).any(|i| view.reloc(i).kind == RelocKind::Pc32),
+            "x86-64 export_lto_all must emit CallMode::DirectBl Pc32 calls"
+        );
     }
 }

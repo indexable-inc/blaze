@@ -1,10 +1,13 @@
 //! Phase 3 (`assemble`) of `blaze build --aot-experimental`: symbol formatting, position-free
-//! `CodeRecord` materialization, `DatumView` conversion, TLS detection/special emission, and
-//! parallel/serial row assembly into `ProgramIn` slices.
+//! `bzcode10` [`RecordView`] materialization, `DatumView` conversion, TLS detection/special
+//! emission, and parallel/serial row assembly into `RecordsProgramIn` slices.
 
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
-use blaze_code::record::{CodeRecord, CodeView, PositionPart, Space, Symbol as CodeSymbol, Target};
-use blaze_export::{Data, DataPlace, DataWord, Function, Tier, TlsRuntime};
+use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol, Target};
+use blaze_export::{
+    Data, DataPlace, DataWord, MaterializeRecordError, MaterializedRecord, RECORD_MAGIC,
+    RecordFunction, RecordView, Tier, TlsRuntime, materialize_record_bytes, read_record,
+};
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{RowKind, Walk};
 use blaze_ladder::code_records::{CodeKey, entry_of, statics};
@@ -161,117 +164,65 @@ pub(super) fn datum_to_export<'a>(target: Target, view: &DatumView<'a>, bump: Bu
     })
 }
 
-/// Materializes a `CodeView` into a position-free `CodeView`. When `view.positions() == 0`,
-/// returns `view` directly with zero copies. Otherwise resolves every item-relative position row
-/// against `source` and encodes a fresh canonical position-free `CodeRecord` in `bump`.
-pub(super) fn materialize_positionless<'a>(
+/// Materializes stored code record bytes (native `bzcode10`, or temporary `bzcode09` store bridge)
+/// into a canonical position-free `bzcode10` [`RecordView`]. Native position-free `bzcode10`
+/// records return zero-copy directly; otherwise position slots are resolved via `source` and fresh
+/// canonical `bzcode10` bytes are copied into `bump`.
+pub(super) fn materialize_positionless<'a, E: core::fmt::Display>(
     symbol: CodeSymbol,
-    view: CodeView<'a>,
-    mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
+    bytes: &'a [u8],
+    what: &'static str,
+    mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), E>,
     frame: &Frame,
     bump: Bump<'a>,
     heap: &'static blaze_own::Heap,
-) -> Result<CodeView<'a>, ExportCliError> {
-    let pos_count = view.positions();
-    if pos_count == 0 {
-        return Ok(view);
-    }
-    // Keep temporary `CodeRecord` builder and staging encode buffer in `heap.alloc()` so only the
-    // exact final sealed bytes enter `bump` (never leaking 3x-4x scratch into `export_frame`).
+) -> Result<RecordView<'a>, ExportCliError> {
     let scratch = heap.alloc();
-    let mut rec = CodeRecord::new_in(scratch);
-    rec.code.extend_from_slice(view.code());
-    rec.relro.extend_from_slice(view.relro());
-    rec.frame = view.frame();
-    rec.code_align = view.code_align();
-    rec.relro_align = view.relro_align();
-
-    let mut previous: Option<((ItemKey, u32), (u32, u32))> = None;
-    for i in 0..pos_count {
-        let row = view.position(i);
-        let site = (ItemKey(row.item), row.site);
-        let answer = match previous {
-            Some((last, answer)) if last == site => answer,
-            _ => {
-                let answer = source(site.0, site.1).map_err(|why| ExportCliError::Position {
-                    symbol: symbol.0,
-                    shown: owned_fmt(format_args!("{row:?}: {why}"), frame, heap.alloc()),
-                })?;
-                previous = Some((site, answer));
-                answer
-            }
-        };
-        let resolved = row.field.value(answer);
-        if resolved == 0 {
-            return Err(ExportCliError::Position {
-                symbol: symbol.0,
-                shown: owned_fmt(format_args!("{row:?}: resolved to 0"), frame, heap.alloc()),
-            });
-        }
-        let dst = match row.part {
-            PositionPart::Code => rec.code.as_mut_slice(),
-            PositionPart::Relro => rec.relro.as_mut_slice(),
-        };
-        let start = usize::try_from(row.at).map_err(|_| ExportCliError::Position {
-            symbol: symbol.0,
-            shown: owned_str("position offset exceeds usize", heap.alloc()),
-        })?;
-        let Some(end) = start.checked_add(4) else {
-            return Err(ExportCliError::Position {
-                symbol: symbol.0,
-                shown: owned_str("position offset overflow", heap.alloc()),
-            });
-        };
-        let Some(slot) = dst.get_mut(start..end) else {
-            return Err(ExportCliError::Position {
-                symbol: symbol.0,
-                shown: owned_fmt(format_args!("position offset {start} out of bounds"), frame, heap.alloc()),
-            });
-        };
-        slot.copy_from_slice(&resolved.to_le_bytes());
-    }
-
-    for i in 0..view.targets() {
-        let t = view.target(i);
-        if t.space.is_outside() {
-            let Some(name) = view.name(t.symbol) else {
-                return Err(ExportCliError::Materialize {
-                    symbol: symbol.0,
-                    shown: owned_fmt(format_args!("missing outside name for {}", t.symbol), frame, heap.alloc()),
-                });
-            };
-            if t.space == Space::WeakOutside {
-                rec.weak_outside(name);
-            } else {
-                rec.outside(name);
-            }
-        } else {
-            rec.target(t);
-        }
-    }
-    for i in 0..view.sites() {
-        rec.sites.push(view.site(i));
-    }
-    for i in 0..view.words() {
-        rec.words.push(view.word(i));
-    }
-    for i in 0..view.pads() {
-        rec.pads.push(view.pad(i));
-    }
-    for i in 0..view.traps() {
-        rec.traps.push(view.trap(i));
-    }
-    let sealed = rec.seal().map_err(|why| ExportCliError::Materialize {
-        symbol: symbol.0,
-        shown: owned_fmt(format_args!("seal: {why}"), frame, heap.alloc()),
-    })?;
     let mut encoded: AVec<'_, u8> = Vec::new_in(scratch);
-    sealed.encode(&mut encoded);
-    let bytes: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
-    CodeView::read(bytes).map_err(|why| ExportCliError::Materialize {
-        symbol: symbol.0,
-        shown: owned_fmt(format_args!("read back: {why}"), frame, heap.alloc()),
-    })
+    let out = materialize_record_bytes(
+        bytes,
+        |item, site| source(ItemKey(item), site),
+        &mut encoded,
+        scratch,
+    )
+    .map_err(|err| match err {
+        MaterializeRecordError::DecodeV1(why) => ExportCliError::Decode {
+            symbol: symbol.0,
+            what,
+            shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
+        },
+        MaterializeRecordError::DecodeV2(why) => ExportCliError::Decode {
+            symbol: symbol.0,
+            what,
+            shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
+        },
+        MaterializeRecordError::Source { row, error } => ExportCliError::Position {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("{row:?}: {error}"), frame, heap.alloc()),
+        },
+        MaterializeRecordError::ZeroPosition { row } => ExportCliError::Position {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("{row:?}: resolved to 0"), frame, heap.alloc()),
+        },
+        MaterializeRecordError::PositionOutOfBounds { at } => ExportCliError::Position {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("position offset {at} out of bounds"), frame, heap.alloc()),
+        },
+        MaterializeRecordError::Seal(why) => ExportCliError::Materialize {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("seal: {why}"), frame, heap.alloc()),
+        },
+    })?;
+    match out {
+        MaterializedRecord::Borrowed(view) => Ok(view),
+        MaterializedRecord::Encoded => {
+            let copied: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
+            read_record(copied).map_err(|why| ExportCliError::Materialize {
+                symbol: symbol.0,
+                shown: owned_fmt(format_args!("read back: {why}"), frame, heap.alloc()),
+            })
+        }
+    }
 }
 
 /// Decodes `datum_bytes` and appends it to `data` if `target` has not been seen yet (O(1) set
@@ -385,10 +336,11 @@ pub(super) struct AssembleRowInput<'a> {
     pub(super) payload: AssemblePayload<'a>,
 }
 
-/// Decoded/materialized code record produced by one `assemble` worker: zero-copy when
-/// `positions() == 0`, otherwise freshly encoded canonical positionless bytes in `SharedAlloc`.
+/// Decoded/materialized `bzcode10` code record produced by one `assemble` worker: zero-copy when
+/// already a position-free `bzcode10` record, otherwise freshly encoded canonical `bzcode10` bytes
+/// in `SharedAlloc`.
 pub(super) enum AssembledRecord<'a> {
-    Borrowed(CodeView<'a>),
+    Borrowed(RecordView<'a>),
     Materialized(Vec<u8, SharedAlloc<'static>>),
 }
 
@@ -498,111 +450,61 @@ pub(super) fn datum_to_export_shared<'a>(
     })
 }
 
-/// Parallel worker counterpart to [`materialize_positionless`]: zero-copy when `view.positions() == 0`,
-/// otherwise resolves item-relative source positions using `source` inside `scratch` and returns
-/// the canonical sealed position-free record bytes in `shared` (bit-identical to serial).
-pub(super) fn materialize_positionless_shared<'a>(
+/// Parallel worker counterpart to [`materialize_positionless`]: zero-copy when `bytes` is already
+/// a position-free `bzcode10` record, otherwise resolves item-relative source positions using
+/// `source` inside `scratch` and returns canonical position-free `bzcode10` bytes in `shared`
+/// (bit-identical to serial).
+pub(super) fn materialize_positionless_shared<'a, E: core::fmt::Display>(
     symbol: CodeSymbol,
-    view: CodeView<'a>,
-    mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
+    bytes: &'a [u8],
+    what: &'static str,
+    mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), E>,
     scratch: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<AssembledRecord<'a>, AssembleWorkerError> {
-    let pos_count = view.positions();
-    if pos_count == 0 {
-        return Ok(AssembledRecord::Borrowed(view));
-    }
-    let mut rec = CodeRecord::new_in(scratch);
-    rec.code.extend_from_slice(view.code());
-    rec.relro.extend_from_slice(view.relro());
-    rec.frame = view.frame();
-    rec.code_align = view.code_align();
-    rec.relro_align = view.relro_align();
-
-    let mut previous: Option<((ItemKey, u32), (u32, u32))> = None;
-    for i in 0..pos_count {
-        let row = view.position(i);
-        let site = (ItemKey(row.item), row.site);
-        let answer = match previous {
-            Some((last, answer)) if last == site => answer,
-            _ => {
-                let answer = source(site.0, site.1).map_err(|why| AssembleWorkerError::Position {
-                    symbol: symbol.0,
-                    shown: export_err_string(format_args!("{row:?}: {why}"), shared),
-                })?;
-                previous = Some((site, answer));
-                answer
-            }
-        };
-        let resolved = row.field.value(answer);
-        if resolved == 0 {
-            return Err(AssembleWorkerError::Position {
-                symbol: symbol.0,
-                shown: export_err_string(format_args!("{row:?}: resolved to 0"), shared),
-            });
-        }
-        let dst = match row.part {
-            PositionPart::Code => rec.code.as_mut_slice(),
-            PositionPart::Relro => rec.relro.as_mut_slice(),
-        };
-        let start = usize::try_from(row.at).map_err(|_| AssembleWorkerError::Position {
-            symbol: symbol.0,
-            shown: export_err_string(format_args!("position offset exceeds usize"), shared),
-        })?;
-        let Some(end) = start.checked_add(4) else {
-            return Err(AssembleWorkerError::Position {
-                symbol: symbol.0,
-                shown: export_err_string(format_args!("position offset overflow"), shared),
-            });
-        };
-        let Some(slot) = dst.get_mut(start..end) else {
-            return Err(AssembleWorkerError::Position {
-                symbol: symbol.0,
-                shown: export_err_string(format_args!("position offset {start} out of bounds"), shared),
-            });
-        };
-        slot.copy_from_slice(&resolved.to_le_bytes());
-    }
-
-    for i in 0..view.targets() {
-        let t = view.target(i);
-        if t.space.is_outside() {
-            let Some(name) = view.name(t.symbol) else {
-                return Err(AssembleWorkerError::Materialize {
-                    symbol: symbol.0,
-                    shown: export_err_string(format_args!("missing outside name for {}", t.symbol), shared),
-                });
-            };
-            if t.space == Space::WeakOutside {
-                rec.weak_outside(name);
-            } else {
-                rec.outside(name);
-            }
-        } else {
-            rec.target(t);
-        }
-    }
-    for i in 0..view.sites() {
-        rec.sites.push(view.site(i));
-    }
-    for i in 0..view.words() {
-        rec.words.push(view.word(i));
-    }
-    for i in 0..view.pads() {
-        rec.pads.push(view.pad(i));
-    }
-    for i in 0..view.traps() {
-        rec.traps.push(view.trap(i));
-    }
-    let sealed = rec.seal().map_err(|why| AssembleWorkerError::Materialize {
-        symbol: symbol.0,
-        shown: export_err_string(format_args!("seal: {why}"), shared),
-    })?;
     let mut encoded_tmp: AVec<'_, u8> = Vec::new_in(scratch);
-    sealed.encode(&mut encoded_tmp);
-    let mut encoded: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(encoded_tmp.len(), shared);
-    encoded.extend_from_slice(encoded_tmp.as_slice());
-    Ok(AssembledRecord::Materialized(encoded))
+    let out = materialize_record_bytes(
+        bytes,
+        |item, site| source(ItemKey(item), site),
+        &mut encoded_tmp,
+        scratch,
+    )
+    .map_err(|err| match err {
+        MaterializeRecordError::DecodeV1(why) => AssembleWorkerError::Decode {
+            symbol: symbol.0,
+            what,
+            shown: export_err_string(format_args!("{why}"), shared),
+        },
+        MaterializeRecordError::DecodeV2(why) => AssembleWorkerError::Decode {
+            symbol: symbol.0,
+            what,
+            shown: export_err_string(format_args!("{why}"), shared),
+        },
+        MaterializeRecordError::Source { row, error } => AssembleWorkerError::Position {
+            symbol: symbol.0,
+            shown: export_err_string(format_args!("{row:?}: {error}"), shared),
+        },
+        MaterializeRecordError::ZeroPosition { row } => AssembleWorkerError::Position {
+            symbol: symbol.0,
+            shown: export_err_string(format_args!("{row:?}: resolved to 0"), shared),
+        },
+        MaterializeRecordError::PositionOutOfBounds { at } => AssembleWorkerError::Position {
+            symbol: symbol.0,
+            shown: export_err_string(format_args!("position offset {at} out of bounds"), shared),
+        },
+        MaterializeRecordError::Seal(why) => AssembleWorkerError::Materialize {
+            symbol: symbol.0,
+            shown: export_err_string(format_args!("seal: {why}"), shared),
+        },
+    })?;
+    match out {
+        MaterializedRecord::Borrowed(view) => Ok(AssembledRecord::Borrowed(view)),
+        MaterializedRecord::Encoded => {
+            let mut encoded: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(encoded_tmp.len(), shared);
+            encoded.extend_from_slice(encoded_tmp.as_slice());
+            Ok(AssembledRecord::Materialized(encoded))
+        }
+    }
 }
 
 /// Worker-local symbol formatter used when `maker.program()` is `None` (warm incremental builds):
@@ -689,36 +591,43 @@ pub(super) fn assemble_one_row<'a, 'n>(
                 what: "BLZOLT01 header",
                 shown: export_err_string(format_args!("corrupt BLZOLT01 record"), shared),
             })?;
-            let raw_view = CodeView::read(hdr.record).map_err(|why| AssembleWorkerError::Decode {
-                symbol: symbol.0,
-                what: "LTO code record",
-                shown: export_err_string(format_args!("{why}"), shared),
-            })?;
-            let rec = materialize_positionless_shared(symbol, raw_view, &mut resolve_pos, row_alloc, shared)?;
+            let rec = materialize_positionless_shared(
+                symbol,
+                hdr.record,
+                "LTO code record",
+                &mut resolve_pos,
+                row_alloc,
+                shared,
+            )?;
             hdr.each_vtable(|vtable_sym, datum_bytes| {
                 decode_datum(Target { space: Space::Vtable, symbol: vtable_sym }, datum_bytes, &mut datums)
             })?;
             Some((symbol, rec, Tier::Optimized))
         }
         AssemblePayload::LtoInline { record, vtable_data } => {
-            let raw_view = CodeView::read(record).map_err(|why| AssembleWorkerError::Decode {
-                symbol: symbol.0,
-                what: "LTO code record",
-                shown: export_err_string(format_args!("{why}"), shared),
-            })?;
-            let rec = materialize_positionless_shared(symbol, raw_view, &mut resolve_pos, row_alloc, shared)?;
+            let rec = materialize_positionless_shared(
+                symbol,
+                record,
+                "LTO code record",
+                &mut resolve_pos,
+                row_alloc,
+                shared,
+            )?;
             for (vtable_sym, datum_bytes) in vtable_data.iter() {
                 decode_datum(Target { space: Space::Vtable, symbol: *vtable_sym }, datum_bytes.as_slice(), &mut datums)?;
             }
             Some((symbol, rec, Tier::Optimized))
         }
         AssemblePayload::UnbuiltStub { stub_bytes } => {
-            let view = CodeView::read(stub_bytes).map_err(|why| AssembleWorkerError::Decode {
-                symbol: symbol.0,
-                what: "stub code record",
-                shown: export_err_string(format_args!("{why}"), shared),
-            })?;
-            Some((symbol, AssembledRecord::Borrowed(view), Tier::Fast))
+            let rec = materialize_positionless_shared(
+                symbol,
+                stub_bytes,
+                "stub code record",
+                &mut resolve_pos,
+                row_alloc,
+                shared,
+            )?;
+            Some((symbol, rec, Tier::Fast))
         }
         AssemblePayload::Entry { entry_bytes } => {
             let rec_bytes = statics::entry_record(entry_bytes).map_err(|why| AssembleWorkerError::Decode {
@@ -728,12 +637,14 @@ pub(super) fn assemble_one_row<'a, 'n>(
             })?;
             let func_opt = match input.kind {
                 RowKind::Instance => {
-                    let raw_view = CodeView::read(rec_bytes).map_err(|why| AssembleWorkerError::Decode {
-                        symbol: symbol.0,
-                        what: "code record",
-                        shown: export_err_string(format_args!("{why}"), shared),
-                    })?;
-                    let rec = materialize_positionless_shared(symbol, raw_view, &mut resolve_pos, row_alloc, shared)?;
+                    let rec = materialize_positionless_shared(
+                        symbol,
+                        rec_bytes,
+                        "code record",
+                        &mut resolve_pos,
+                        row_alloc,
+                        shared,
+                    )?;
                     Some((symbol, rec, Tier::Fast))
                 }
                 RowKind::Static => {
@@ -762,9 +673,9 @@ pub(super) fn assemble_one_row<'a, 'n>(
     Ok(AssembledRow { func, datums, sym_name })
 }
 
-/// Checks whether a `CodeView` references any Rust thread-local symbol (`Space::Tls`,
-/// `tls_getter_symbol`, or `tls_desc_symbol`).
-pub(super) fn code_touches_tls(view: &CodeView<'_>, getter: CodeSymbol, descriptor: CodeSymbol) -> bool {
+/// Checks whether a `bzcode10` [`RecordView`] references any Rust thread-local symbol
+/// (`Space::Tls`, `tls_getter_symbol`, or `tls_desc_symbol`).
+pub(super) fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descriptor: CodeSymbol) -> bool {
     for i in 0..view.targets() {
         let t = view.target(i);
         match t.space {
@@ -777,9 +688,38 @@ pub(super) fn code_touches_tls(view: &CodeView<'_>, getter: CodeSymbol, descript
     false
 }
 
-/// Assembled `ProgramIn` slices produced by [`assemble_export_rows`].
+/// Checks whether raw stored code record bytes (native `bzcode10`, or temporary `bzcode09` store
+/// bridge) reference any Rust thread-local symbol.
+fn code_bytes_touches_tls(
+    rec_bytes: &[u8],
+    symbol: CodeSymbol,
+    getter: CodeSymbol,
+    descriptor: CodeSymbol,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<bool, CliError> {
+    if rec_bytes.starts_with(&RECORD_MAGIC) {
+        let view = read_record(rec_bytes)
+            .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+        return Ok(code_touches_tls(&view, getter, descriptor));
+    }
+    let view = CodeView::read(rec_bytes)
+        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+    for i in 0..view.targets() {
+        let t = view.target(i);
+        match t.space {
+            Space::Tls => return Ok(true),
+            Space::Func if t.symbol == getter => return Ok(true),
+            Space::Static if t.symbol == descriptor => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Assembled `RecordsProgramIn` slices produced by [`assemble_export_rows`].
 pub(super) struct AssembledProgram<'p> {
-    pub(super) functions: AVec<'static, Function<'p>>,
+    pub(super) functions: AVec<'static, RecordFunction<'p>>,
     pub(super) symbol_names: AVec<'static, (CodeSymbol, &'p str)>,
     pub(super) data: AVec<'static, Data<'p>>,
     pub(super) tls_count: usize,
@@ -840,9 +780,7 @@ pub(super) fn detect_and_emit_tls_specials<D: blaze_core::Driver>(
                 }
                 RowOutcome::UnbuiltStub(bytes) => bytes.as_slice(),
             };
-            let view = CodeView::read(rec_bytes)
-                .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-            if code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+            if code_bytes_touches_tls(rec_bytes, symbol, tls_getter_sym, tls_desc_sym, frame, heap)? {
                 has_tls = true;
                 break;
             }
@@ -889,7 +827,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     assemble_began: bstd::clock::Instant,
     watch: &(dyn blaze_screen::Watch + Sync),
     bin_label: &str,
-    functions: &mut AVec<'static, Function<'p>>,
+    functions: &mut AVec<'static, RecordFunction<'p>>,
     symbol_names: &mut AVec<'static, (CodeSymbol, &'p str)>,
     data: &mut AVec<'static, Data<'p>>,
     seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
@@ -1110,7 +1048,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                 AssembledRecord::Borrowed(v) => v,
                 AssembledRecord::Materialized(bytes) => {
                     let copied: &'p [u8] = export_bump.alloc_slice_copy(bytes.as_slice());
-                    CodeView::read(copied).map_err(|why| {
+                    read_record(copied).map_err(|why| {
                         box_err(
                             ExportCliError::Materialize {
                                 symbol: sym.0,
@@ -1121,7 +1059,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     })?
                 }
             };
-            functions.push(Function { symbol: sym, record: view, tier });
+            functions.push(RecordFunction { symbol: sym, record: view, tier });
         }
         for d in assembled.datums {
             if seen_data.insert(d.target) {
@@ -1157,7 +1095,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     phases: &Phases,
     watch: &dyn blaze_screen::Watch,
     bin_label: &str,
-    functions: &mut AVec<'static, Function<'p>>,
+    functions: &mut AVec<'static, RecordFunction<'p>>,
     symbol_names: &mut AVec<'static, (CodeSymbol, &'p str)>,
     data: &mut AVec<'static, Data<'p>>,
     seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
@@ -1208,18 +1146,17 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
             AssemblePayload::LtoCached { raw_lto_bytes } => {
                 let hdr = decode_lto_scc_header(raw_lto_bytes)
                     .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
-                let raw_view = CodeView::read(hdr.record)
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "LTO code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
                 let view = materialize_positionless(
                     symbol,
-                    raw_view,
+                    hdr.record,
+                    "LTO code record",
                     |item, site| records.source_position(item, site, heap.alloc()),
                     frame,
                     export_bump,
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
-                functions.push(Function { symbol, record: view, tier: Tier::Optimized });
+                functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized });
                 hdr.each_vtable(|vtable_sym, datum_bytes| {
                     push_datum(
                         data,
@@ -1234,18 +1171,17 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 })?;
             }
             AssemblePayload::LtoInline { record, vtable_data } => {
-                let raw_view = CodeView::read(record)
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "LTO code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
                 let view = materialize_positionless(
                     symbol,
-                    raw_view,
+                    record,
+                    "LTO code record",
                     |item, site| records.source_position(item, site, heap.alloc()),
                     frame,
                     export_bump,
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
-                functions.push(Function { symbol, record: view, tier: Tier::Optimized });
+                functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized });
                 for (vtable_sym, datum_bytes) in vtable_data.iter() {
                     push_datum(
                         data,
@@ -1260,27 +1196,34 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                 }
             }
             AssemblePayload::UnbuiltStub { stub_bytes } => {
-                let view = CodeView::read(stub_bytes)
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "stub code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                functions.push(Function { symbol, record: view, tier: Tier::Fast });
+                let view = materialize_positionless(
+                    symbol,
+                    stub_bytes,
+                    "stub code record",
+                    |item, site| records.source_position(item, site, heap.alloc()),
+                    frame,
+                    export_bump,
+                    heap,
+                )
+                .map_err(|e| box_err(e, heap))?;
+                functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
             }
             AssemblePayload::Entry { entry_bytes } => {
                 let rec_bytes = statics::entry_record(entry_bytes)
                     .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
                 match input.kind {
                     RowKind::Instance => {
-                        let raw_view = CodeView::read(rec_bytes)
-                            .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
                         let view = materialize_positionless(
                             symbol,
-                            raw_view,
+                            rec_bytes,
+                            "code record",
                             |item, site| records.source_position(item, site, heap.alloc()),
                             frame,
                             export_bump,
                             heap,
                         )
                         .map_err(|e| box_err(e, heap))?;
-                        functions.push(Function { symbol, record: view, tier: Tier::Fast });
+                        functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
                         statics::each_vtable_datum(
                             entry_bytes,
                             |vtable_sym, datum_bytes| {
@@ -1389,7 +1332,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<AssembledProgram<'p>, CliError> {
-    let mut functions: AVec<'static, Function<'p>> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
+    let mut functions: AVec<'static, RecordFunction<'p>> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
     let mut symbol_names: AVec<'static, (CodeSymbol, &'p str)> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
     let crate_names = build_crate_name_map(list, heap.shared());
     let mut data: AVec<'static, Data<'p>> = Vec::new_in(heap.alloc());
@@ -1501,9 +1444,17 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                     .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: sym.0 }, heap))?;
                 let rec_bytes = statics::entry_record(entry_bytes)
                     .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                let view = CodeView::read(rec_bytes)
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                functions.push(Function { symbol: sym, record: view, tier: Tier::Fast });
+                let view = materialize_positionless(
+                    sym,
+                    rec_bytes,
+                    what,
+                    |_, _| Err("TLS runtime record must not carry source positions"),
+                    frame,
+                    export_bump,
+                    heap,
+                )
+                .map_err(|e| box_err(e, heap))?;
+                functions.push(RecordFunction { symbol: sym, record: view, tier: Tier::Fast });
                 symbol_names.push((sym, sym_name));
             }
             Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })

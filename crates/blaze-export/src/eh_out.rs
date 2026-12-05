@@ -1699,9 +1699,12 @@ mod tests;
 #[cfg(test)]
 mod par_tests {
     use super::*;
-    use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Target};
+    use blaze_code::record::{Space, Target};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
-    use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
+    use blaze_tier::record::{
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        read as read_v2, seal,
+    };
     use crate::input::Tier;
     use crate::layout::lay_out;
     use core::fmt::Write as _;
@@ -1709,7 +1712,7 @@ mod par_tests {
     use blaze_own::AString;
 
     use crate::tests::ThreadExportRunner;
-    use crate::{elf, macho, v1_to_v2};
+    use crate::{elf, macho};
 
     struct TestDeclares;
     impl Declares for TestDeclares {
@@ -1724,11 +1727,10 @@ mod par_tests {
         }
     }
 
-    fn encode_v2<'a>(r: CodeRecord<'a>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let mut v1 = Vec::new_in(alloc);
-        r.seal().unwrap().encode(&mut v1);
+    fn encode_v2<'a>(mut r: Emitted<'a>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        declare(&mut r, &TestDeclares).unwrap();
         let mut v2 = Vec::new_in(alloc);
-        v1_to_v2(CodeView::read(&v1).unwrap(), &TestDeclares, &mut v2, alloc).unwrap();
+        encode(&seal(r).unwrap(), &mut v2);
         v2
     }
 
@@ -1741,7 +1743,7 @@ mod par_tests {
         let mut records: AVec<'_, (Symbol, AVec<'static, u8>)> = Vec::new_in(alloc);
         // Personality (no frame)
         {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             records.push((personality_sym, encode_v2(r, alloc)));
         }
@@ -1756,18 +1758,20 @@ mod par_tests {
                 let _ = write!(name_buf, "fn_{idx}");
                 Symbol::of_name(name_buf.as_str())
             };
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             // Unique instruction sequence so records do not fold identically.
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp x29, x30, [sp, #-16]!
             r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov x29, sp
             name_buf.clear();
             let _ = write!(name_buf, "fn_{}", (idx + 1) % num_fns);
             let next_sym = Symbol::of_name(name_buf.as_str());
-            let target = r.target(Target { space: Space::Func, symbol: if idx + 1 == num_fns { main_sym } else { next_sym } });
+            let target = u32::try_from(r.targets.len()).unwrap();
+            r.targets.push(Target { space: Space::Func, symbol: if idx + 1 == num_fns { main_sym } else { next_sym } });
             r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
             r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
             r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());
-            r.sites.push(Site { at: 8, kind: SiteKind::Call, target, addend: 0 });
+            r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
             let imm = u32::try_from(idx & 0xFFFF).unwrap();
             r.code.extend_from_slice(&(0x5280_0000u32 | (imm << 5)).to_le_bytes()); // mov w0, #idx
             for _ in 0..10 {
@@ -1778,26 +1782,20 @@ mod par_tests {
 
             match idx % 5 {
                 0 => {
-                    let frame = Frame { x_pairs: 0b00101, d_pairs: 0b0011 };
-                    unwind::fill(&mut r, frame, &[UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup }]).unwrap();
+                    r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                    r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
                 }
                 1 => {
-                    let frame = Frame { x_pairs: 0b11111, d_pairs: 0b1111 };
-                    unwind::fill(
-                        &mut r,
-                        frame,
-                        &[
-                            UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch },
-                            UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate },
-                        ],
-                    )
-                    .unwrap();
+                    r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                    r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
+                    r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
                 }
                 2 => {
-                    unwind::fill(&mut r, Frame::PLAIN, &[UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate }]).unwrap();
+                    r.unwind_frame = Some(Frame::PLAIN);
+                    r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate });
                 }
                 3 => {
-                    unwind::fill(&mut r, Frame { x_pairs: 0b00011, d_pairs: 0 }, &[]).unwrap();
+                    r.unwind_frame = Some(Frame { x_pairs: 0b00011, d_pairs: 0 });
                 }
                 _ => {
                     // No frame description
@@ -1913,7 +1911,7 @@ mod par_tests {
 
         let mut records: AVec<'_, (Symbol, AVec<'static, u8>)> = Vec::new_in(alloc);
         {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             records.push((personality_sym, encode_v2(r, alloc)));
         }
@@ -1927,7 +1925,7 @@ mod par_tests {
                 let _ = write!(name_buf, "room_fn_{idx}");
                 Symbol::of_name(name_buf.as_str())
             };
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
             r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes());
             let imm = u32::try_from(idx & 0xFFFF).unwrap();
@@ -1939,26 +1937,20 @@ mod par_tests {
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             match idx % 5 {
                 0 => {
-                    let frame = Frame { x_pairs: 0b00101, d_pairs: 0b0011 };
-                    unwind::fill(&mut r, frame, &[UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup }]).unwrap();
+                    r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                    r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
                 }
                 1 => {
-                    let frame = Frame { x_pairs: 0b11111, d_pairs: 0b1111 };
-                    unwind::fill(
-                        &mut r,
-                        frame,
-                        &[
-                            UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch },
-                            UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate },
-                        ],
-                    )
-                    .unwrap();
+                    r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                    r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
+                    r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
                 }
                 2 => {
-                    unwind::fill(&mut r, Frame::PLAIN, &[UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate }]).unwrap();
+                    r.unwind_frame = Some(Frame::PLAIN);
+                    r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Terminate });
                 }
                 3 => {
-                    unwind::fill(&mut r, Frame { x_pairs: 0b00011, d_pairs: 0 }, &[]).unwrap();
+                    r.unwind_frame = Some(Frame { x_pairs: 0b00011, d_pairs: 0 });
                 }
                 _ => {}
             }

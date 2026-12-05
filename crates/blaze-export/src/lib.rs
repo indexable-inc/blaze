@@ -45,18 +45,25 @@ mod plant;
 pub mod sign;
 pub mod start;
 
+pub use blaze_tier::record::{
+    Declare as RecordDeclare, DeclaredKind as RecordDeclaredKind, Declares as RecordDeclares,
+    Emitted as TierEmitted, FormError, MAGIC as RECORD_MAGIC, RecordView, Reloc as TierReloc,
+    RelocKind as TierRelocKind, declare as declare_record, encode as encode_record,
+    read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
+};
 pub use error::ExportError;
 pub use export::{
-    DeltaRefusal, DeltaResult, Exported, Panics, export, export_dylib, export_dylib_par,
-    export_dylib_par_with_sections, export_dylib_with_sections, export_macho_delta, export_par,
-    export_par_macho_delta, export_par_with_sections, export_par_with_slots, export_records,
-    export_records_dylib, export_records_dylib_par, export_records_dylib_par_with_sections,
+    DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
+    export, export_dylib, export_dylib_par, export_dylib_par_with_sections,
+    export_dylib_with_sections, export_macho_delta, export_par, export_par_macho_delta,
+    export_par_with_sections, export_par_with_slots, export_records, export_records_dylib,
+    export_records_dylib_par, export_records_dylib_par_with_sections,
     export_records_dylib_with_sections, export_records_macho_delta, export_records_par,
     export_records_par_macho_delta, export_records_par_with_sections,
     export_records_par_with_slots, export_records_with_sections, export_records_with_slots,
-    export_with_sections, export_with_slots, program_delta_inputs_digest, raw_record_digest,
-    read_macho_uuid, read_producer, records_delta_inputs_digest, summarize_macho_delta,
-    summarize_records_macho_delta, v1_to_v2,
+    export_with_sections, export_with_slots, materialize_record_bytes,
+    program_delta_inputs_digest, raw_record_digest, read_macho_uuid, read_producer,
+    records_delta_inputs_digest, summarize_macho_delta, summarize_records_macho_delta, v1_to_v2,
 };
 pub use layout::{
     DeltaPlan, GotSlot, PatchOutcome, PatchSkipReason, PatchedSlot, PlacedSection,

@@ -39,7 +39,7 @@ pub(crate) use walk_cache::build_program_shape;
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_export::{ExportLinkTimes, Exported, Panic, Profile, ProgramIn};
+use blaze_export::{ExportLinkTimes, Exported, Panic, Profile, RecordsProgramIn};
 use blaze_ladder::body_ids::Scratch;
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle, SharedLazyFrontStats};
 use blaze_ladder::run::closure::SharedTyping;
@@ -903,7 +903,7 @@ fn export_program<'f>(
     });
     let data_count = assembled.data.len();
     let tls_count = assembled.tls_count;
-    let program_in = ProgramIn {
+    let program_in = RecordsProgramIn {
         name: picked.bin,
         functions: assembled.functions.as_slice(),
         data: assembled.data.as_slice(),
