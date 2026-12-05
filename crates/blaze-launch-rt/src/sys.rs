@@ -222,7 +222,8 @@ impl<'a> WxWriteGuard<'a> {
 }
 
 /// Invalidates instruction caches over `exec..exec + len` without a core-sync barrier.
-fn flush_exec_icache(exec: NonNull<u8>, len: usize) -> Result<(), SysError> {
+/// Flushes the instruction cache for `exec..exec + len` without a cross-thread membarrier.
+pub(crate) fn flush_exec_icache(exec: NonNull<u8>, len: usize) -> Result<(), SysError> {
     if len == 0 {
         return Ok(());
     }

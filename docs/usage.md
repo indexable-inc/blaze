@@ -42,8 +42,7 @@ Plain cargo does not build through blaze: `blaze` is the only way in.
   (`pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
   `#![feature(...)]` code both build; code that needs what that nightly lacks, such as a feature
   it removed, fails with blaze's error (see [install.md](install.md#what-you-need) and
-  [support.md](support.md#toolchain)).
+  the pinned toolchain).
 - **Correctness.** If a program behaves differently under blaze, that's a bug, and an
   [issue](https://github.com/indexable-inc/blaze/issues) is welcome.
 
-What blaze v1 supported in detail: [support.md](support.md).

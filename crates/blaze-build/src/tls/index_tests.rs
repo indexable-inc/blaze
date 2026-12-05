@@ -21,7 +21,7 @@ use std::alloc::Global;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_emit::{Code, Isa, Os, RelocTo, Via, emit};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Func, RefKind};
 use blaze_lir::{Block, Builder, Flags, Full, Op, Ty, Value};

@@ -213,7 +213,7 @@ blaze's own language features are libraries on the language where they can be, a
 smallest general primitive, checked on MIR in one shared walk. They build on each other in this
 order: pure, then [effects](plan/design/effects.md) (purity is its first part) and
 may-suspend ([extensions](plan/design/extensions.md)), then [linear](plan/design/linear.md) and
-[contracts](plan/design/contracts.md), then verification ([verus](plan/design/verus.md),
+[contracts](plan/design/contracts.md), then verification (historical Verus/Z3 syntax,
 [formal-verification](plan/design/formal-verification.md)). Beside them:
 [comptime](plan/design/comptime.md), [arbitrary-ints](plan/design/arbitrary-ints.md),
 [bits](plan/design/bits.md), [sealed-orphan](plan/design/sealed-orphan.md),

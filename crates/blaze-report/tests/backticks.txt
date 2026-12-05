@@ -42,7 +42,6 @@ blaze-launcher 8
 blaze-lint-defs 9
 blaze-lir 11
 blaze-lower 18
-blaze-macro-run 6
 blaze-manifest 267
 blaze-memo 1
 blaze-memo-macros 6
@@ -69,7 +68,6 @@ blaze-spawn 15
 blaze-sql 46
 blaze-sqlite 38
 blaze-std 44
-blaze-store-check 2
 blaze-surface 3
 blaze-sys 6
 blaze-term-api 17

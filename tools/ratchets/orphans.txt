@@ -17,7 +17,6 @@ crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; 
 crates/blaze-formal	library product (2040 Formal): `#![no_std]` zero-unsafe sans-IO formal verification & abstract interpretation engine (Octagon, SCT, TV, CEGAR, Rely-Guarantee, Stuttering), pending CLI/typeck wiring
 crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring
 crates/blaze-layout-table	library product (unified-compute-pl): `#![no_std]` sans-IO layout-polymorphic table storage (AoS/SoA/AoSoA/Swizzled2D/AneNchw64), pending kernel driver wiring
-crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-mcp	library product: thin `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector (`blaze_eval` + `blaze_rpc`), pending `blaze mcp` CLI wiring
 crates/blaze-native-macro	library product (Arch-2): `#![no_std]` sans-IO 2-tier native macro and build-script ABI (`BZNM01`), verified by in-crate tests pending driver wiring
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
@@ -25,12 +24,9 @@ crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engin
 crates/blaze-project-ruby	library product (Code DB PR-2): `#![no_std]` sans-IO Ruby projection and self-contained interactive HTML5 semantic diff viewer over `blaze-project` and `blaze-code-db`, pending CLI wiring
 crates/blaze-project-rust	library product (Code DB PR-2): `#![no_std]` sans-IO deterministic Rust `.rs` projection (`--preserve-untouched`) and `parse_back` delta mapper over `blaze-project` and `blaze-code-db`, pending CLI wiring
 crates/blaze-real	harness: its examples/stages.rs runs blaze's stages on a real checkout (tempo.md); its library is the macro census those runs print
-crates/blaze-rung-tiers	test crate with no library code: every ladder rung at the Reference and Fast tiers compared (D97, D197); its tests are its product
-crates/blaze-rungs	test data: the ladder's rungs as data, named only by blaze-rung-tiers's dev-dependencies
 crates/blaze-sfi-verify	library product: zero-TCB Lean-4-verified AArch64 SFI binary verifier (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`), verified by `blaze-emit` dev-dependency tests pending runtime loader wiring
 crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
-crates/blaze-store-check	library product: BLAZE_VERIFY_STORE sampled store-hit verifier (`no_std`); sole former dep `blaze-v2-proof` deleted in Wave 3
 crates/blaze-tts	library product (Batch 14B): `#![no_std]` sans-IO Text-to-Speech engine dogfooding `bstd::gpu` & `blaze-gpu-emit` (text normalizer, Klatt formant synth, verified GPU vocoder, WAV encoder)
 crates/blaze-verify	library product: `#![no_std]` `#![forbid(unsafe_code)]` `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, SMT-LIB2 emitter) for `requires`/`ensures`/`invariant` contracts, pending typeck/CLI wiring
 crates/harness/harness-native-shaders	shader module leaf: harness renderer shaders in Rust (`docs/future/gpu/shaders.md`), compiled separately from host binary via `harness-native-render`

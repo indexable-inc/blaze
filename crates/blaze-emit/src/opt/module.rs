@@ -1559,7 +1559,7 @@ mod tests {
                 "emitted code must embed hardware SMOPA instructions (with_zero_init={with_zero_init})"
             );
 
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                 .expect("W^X mapping for end-to-end Optimizer SME2 i8->i32 GEMM succeeds");
             type MatmulI8Fn = extern "C" fn(*mut i32, *const i8, *const i8, i64);
             // SAFETY: `emitted.code` is valid AArch64+SME2 machine code matching `MatmulI8Fn`'s C ABI.

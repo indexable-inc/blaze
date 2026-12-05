@@ -42,7 +42,6 @@ blaze-h1	1
 blaze-hash	48
 blaze-http	39
 blaze-ids	18
-blaze-inproc	3
 blaze-json	9
 blaze-keyed	4
 blaze-kit	15
@@ -79,7 +78,6 @@ blaze-sort	3
 blaze-sql	3
 blaze-state	76
 blaze-std	431
-blaze-store-check	1
 blaze-surface	1
 blaze-swiss	3
 blaze-tar	13

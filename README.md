@@ -68,8 +68,7 @@ linting to its native Optimizer (`opt`) AArch64 backend — blaze targets Apple 
 
 ## Good to know
 
-- **macOS on Apple silicon and Linux.** Windows has no installer, and v2 has not been run there
-  ([v1 on Windows](docs/platforms.md#windows-x86-64-msvc)).
+- **macOS on Apple silicon and Linux.** Windows has no installer, and v2 has not been run there yet.
 - **blaze is its own toolchain.** It builds every project with its own Rust, `blaze-2026-10-27`
   (today the nightly of that date), whatever the project pins; stable code and
   `#![feature(...)]` code build. Your toolchain and CI stay the final word

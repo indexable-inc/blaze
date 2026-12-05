@@ -2852,7 +2852,7 @@ impl Tables<'_> {
 }
 
 #[cfg(target_arch = "aarch64")]
-type PlacedFns<A> = blaze_own::Vec<(ItemKey, Option<List>, blaze_inproc::exec::Executable), A>;
+type PlacedFns<A> = blaze_own::Vec<(ItemKey, Option<List>, blaze_launch_rt::exec::Executable), A>;
 
 /// [`run_native_with`], placing the vtables each fn names from `tables`.
 #[cfg(target_arch = "aarch64")]
@@ -2880,7 +2880,7 @@ fn place_native_vt<A: core::alloc::Allocator + Copy>(
     alloc: A,
 ) -> PlacedFns<A> {
     use blaze_emit::RelocTo;
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
     let mut placed: PlacedFns<A> = PlacedFns::new_in(alloc);
     for &(key, key_args, built) in fns {
         let mut vias = Vec::new_in(alloc);

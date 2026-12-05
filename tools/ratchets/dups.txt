@@ -87,7 +87,6 @@ blaze-html	7
 blaze-http	347
 blaze-ids	54
 blaze-impls	4
-blaze-inproc	10
 blaze-int	6
 blaze-item-merkle	18
 blaze-json	22
@@ -104,7 +103,6 @@ blaze-lint-defs	2239
 blaze-lir	1232
 blaze-lower	250
 blaze-machine	24
-blaze-macro-run	149
 blaze-manifest	178
 blaze-math	10
 blaze-mem	251
@@ -134,7 +132,6 @@ blaze-report	162
 blaze-rng	1
 blaze-roots	22
 blaze-run	122
-blaze-rungs	78
 blaze-scope	1563
 blaze-screen	8
 blaze-script	159
@@ -157,7 +154,6 @@ blaze-sqlite	17
 blaze-squeeze	19
 blaze-ssh	2
 blaze-std	1916
-blaze-store-check	8
 blaze-surface	1177
 blaze-swiss	7
 blaze-sys	541

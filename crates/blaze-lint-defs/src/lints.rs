@@ -15,7 +15,7 @@ const fn l(name: &'static str, level: super::Level, desc: &'static str) -> Lint 
 }
 
 /// The lints of the tool `blaze`, blaze's own, always registered: rustc has none of them. The
-/// front end's (docs/fn-cache.md), then blaze-lints' in the order of its `blaze::Lint::ALL`,
+/// front end's, then blaze-lints' in the order of its `blaze::Lint::ALL`,
 /// which its tests hold to this table; those run under `blaze check` and are allowed unless a
 /// level is set (`[workspace.metadata.blaze.lints]`).
 pub(super) const BLAZE: &[Lint] = &[

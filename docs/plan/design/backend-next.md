@@ -3,7 +3,7 @@ status: plan
 summary: Code generation on the item layer (D97, amended by D98 and D100, built straight at the end state by D99; the fast tier as the real lowest tier by D195) and the one lowering (D119). One `Tier` seam with three tiers tested equal; the fast tier as a template composer with registers; the optimizing tier as LLVM over an offer set blaze chooses; heat by sampling; loops tier up above their frame; one typed body that the check, the evaluator and the builder all read. What is built, what is built but not wired, and what is not built.
 date: 2026-11-15
 phase: partial
-built: [crates/blaze-tier, crates/blaze-emit, crates/blaze-rung-tiers, crates/blaze-lir/src/eval.rs, crates/blaze-run/src/offer.rs, crates/blaze-launch-rt/src/sample.rs, crates/blaze-lir/src/loop_entry.rs, crates/blaze-code/src/unwind.rs, crates/blaze-body, crates/blaze-body-lower, crates/blaze-body-flow, crates/blaze-body-drops, crates/blaze-body-eval, crates/blaze-body-build]
+built: [crates/blaze-tier, crates/blaze-emit, crates/blaze-lir/src/eval.rs, crates/blaze-run/src/offer.rs, crates/blaze-launch-rt/src/sample.rs, crates/blaze-lir/src/loop_entry.rs, crates/blaze-code/src/unwind.rs, crates/blaze-body, crates/blaze-body-lower, crates/blaze-body-flow, crates/blaze-body-drops, crates/blaze-body-eval, crates/blaze-body-build]
 switches: [crates/blaze-build/src/walk.rs -> crates/blaze-body-build, crates/blaze-build/src/walk.rs -> crates/blaze-body-drops, crates/blaze-build/src/walk.rs -> crates/blaze-body-lower, crates/blaze-consteval/src/machine -> crates/blaze-body-eval, crates/blaze-flow-lower -> crates/blaze-body-flow, crates/blaze-flow-lower -> crates/blaze-body-lower]
 ---
 # Backend: code generation and the one lowering
@@ -15,11 +15,8 @@ switches: [crates/blaze-build/src/walk.rs -> crates/blaze-body-build, crates/bla
   profile records, `route.rs`'s tier choice).
 - Built: the Reference tier, `crates/blaze-emit` (every value in a stack cell), which is what the
   commands emit today (`blaze-ladder` code_records.rs `EMITTING`, `blaze-cli` run_parent.rs).
-- Built, not wired: the Fast tier's composer and the table generators
-  (`crates/blaze-emit/src/compose/`, `crates/blaze-emit/src/table_gen/`). No command emits at
-  `TierName::Fast`, so D195's switch to it as the lowest tier used for real work is not done.
-- Built: tier equality on every ladder rung (`crates/blaze-rung-tiers`), and the LIR evaluator
-  that is its reference (`crates/blaze-lir/src/eval.rs`, `eval/`).
+- Built: the LIR evaluator that is its reference (`crates/blaze-lir/src/eval.rs`, `eval/`).
+  The experimental copy-and-patch Fast tier and its rung-tier harness were deleted unused in Wave 1A.
 - Built: the offer set (`crates/blaze-run/src/offer.rs`), the sampler
   (`crates/blaze-launch-rt/src/sample.rs`, macOS and Linux halves), the loop-entry form
   (`crates/blaze-lir/src/loop_entry.rs`).

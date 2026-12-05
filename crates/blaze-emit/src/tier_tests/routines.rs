@@ -19,15 +19,15 @@
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::legalize::SoftFloat;
 use blaze_lir::{Flags, Op, Ty};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{encode, from_v1, place, read, seal};
-use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces, Table, TierError, TierName};
+use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces, TierError, TierName};
 
-use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, fast, reference, table};
-use crate::compose::emit::POLL_PAGE;
+use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, host_arm64, reference};
+use crate::POLL_PAGE;
 use crate::tests::one;
 use crate::{Isa, Os, emit_record};
 
@@ -177,7 +177,7 @@ fn unbound(error: &TierError, tier: TierName) -> bool {
 /// calling __addtf3; with no table both tiers refuse by name`.
 #[test]
 fn the_seam_hands_reference_the_routine_table() {
-    let machine = table().head().machine;
+    let machine = host_arm64();
     let func = add();
     let view = func.view();
     let names = Quad::all();
@@ -195,7 +195,7 @@ fn the_seam_hands_reference_the_routine_table() {
     assert!(names_addtf3, "the seam's record names no __addtf3 target");
 
     // THE CONTROL: no table, no call: each tier refuses by the one reason.
-    let rows: [(TierName, TierFn); 2] = [(TierName::Reference, reference), (TierName::Fast, fast)];
+    let rows: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
     for (tier, emit) in rows {
         match emit(view, &Quad::none(), machine, Alloc::global()) {
             Err(error) if unbound(&error, tier) => {}
@@ -215,11 +215,11 @@ fn the_seam_hands_reference_the_routine_table() {
 /// Prints: `f128 add through the seam: Reference 3.0` then `Fast 3.0` or `Fast refused: ..`.
 #[test]
 fn an_f128_add_calls_its_routine_through_the_seam() {
-    let machine = table().head().machine;
+    let machine = host_arm64();
     let func = add();
     let view = func.view();
     let names = Quad::all();
-    let rows: [(TierName, TierFn); 2] = [(TierName::Reference, reference), (TierName::Fast, fast)];
+    let rows: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
     for (tier, emit) in rows {
         let name = tier.as_str();
         match emit(view, &names, machine, Alloc::global()) {

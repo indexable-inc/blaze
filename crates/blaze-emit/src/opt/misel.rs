@@ -16530,7 +16530,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function with signature `extern "C" fn(u64, u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -16610,7 +16610,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function with signature `extern "C" fn(u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -16984,7 +16984,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `(u64, u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -17080,7 +17080,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `(f64, f64, i64) -> i64`.
                 let f: extern "C" fn(f64, f64, i64) -> i64 = unsafe { exec.as_fn() };
@@ -17143,7 +17143,7 @@ mod tests {
                     f1: u64,
                     f2: u64,
                 }
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function returning a 24-byte composite via `X8` (`sret`).
                 let f: extern "C" fn(u64, u64) -> Out24 = unsafe { exec.as_fn() };
@@ -17263,7 +17263,7 @@ mod tests {
 
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 {
-                    let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                    let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                         .expect("W^X exec mapping must succeed");
                     // SAFETY: Valid AAPCS64 function `(u64, u64) -> u64`.
                     let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -17375,7 +17375,7 @@ mod tests {
 
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 {
-                    let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                    let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                         .expect("W^X exec mapping must succeed");
                     // SAFETY: Valid AAPCS64 function `(u64, u64) -> u64`.
                     let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -17479,7 +17479,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -17620,7 +17620,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*const u64) -> u64`.
                 let f: extern "C" fn(*const u64) -> u64 = unsafe { exec.as_fn() };
@@ -17658,7 +17658,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64) -> u32`.
                 let f: extern "C" fn(u64) -> u32 = unsafe { exec.as_fn() };
@@ -17812,7 +17812,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -17870,7 +17870,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*const u8, *mut u8)`.
                 let f: extern "C" fn(*const u8, *mut u8) = unsafe { exec.as_fn() };
@@ -17922,7 +17922,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, *const u8, *const u8, *mut u8)`.
                 let f: extern "C" fn(u64, *const u8, *const u8, *mut u8) = unsafe { exec.as_fn() };
@@ -17983,7 +17983,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u8, u32, u64, f32, *mut u8)`.
                 let f: extern "C" fn(u8, u32, u64, f32, *mut u8) = unsafe { exec.as_fn() };
@@ -18105,7 +18105,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -18166,7 +18166,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u32) -> u64`.
                 let f: extern "C" fn(u64, u32) -> u64 = unsafe { exec.as_fn() };
@@ -18233,7 +18233,7 @@ mod tests {
                     .expect("misel must emit shl+and31 cleanly");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -18296,7 +18296,7 @@ mod tests {
                     .expect("misel must emit shared-icmp selects cleanly");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -18358,7 +18358,7 @@ mod tests {
                     .expect("misel must emit sibling-icmp selects cleanly");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u32, u64, u64) -> u64`.
                 let f: extern "C" fn(u32, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -18450,7 +18450,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -18659,7 +18659,7 @@ mod tests {
             let bl_word = crate::enc::bl(delta_words).to_le_bytes();
             combined[reloc_at..reloc_at + 4].copy_from_slice(&bl_word);
 
-            let exec = blaze_inproc::exec::Executable::new(&combined, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&combined, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 caller invoking our linked `InternalFast` callee.
             let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -18786,7 +18786,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*mut u32, u64, u32) -> u32`.
                 let f: extern "C" fn(*mut u32, u64, u32) -> u32 = unsafe { exec.as_fn() };
@@ -18887,7 +18887,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*mut u32, u32) -> u32`.
                 let f: extern "C" fn(*mut u32, u32) -> u32 = unsafe { exec.as_fn() };
@@ -18933,7 +18933,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*mut u32, u64, u32, *mut *mut u32) -> u32`.
                 let f: extern "C" fn(*mut u32, u64, u32, *mut *mut u32) -> u32 =
@@ -19026,7 +19026,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                     .expect("W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -19103,7 +19103,7 @@ mod tests {
             }
 
             type HostCb = extern "C" fn(u64, u64, u64) -> u64;
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function taking `(HostCb, u64, u64, u64) -> u64`.
             let f: extern "C" fn(HostCb, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -19242,7 +19242,7 @@ mod tests {
             let bl_word = crate::enc::bl(delta_words).to_le_bytes();
             combined[reloc_at..reloc_at + 4].copy_from_slice(&bl_word);
 
-            let exec = blaze_inproc::exec::Executable::new(&combined, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&combined, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 caller invoking linked 4-GPR-return callee.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -19387,9 +19387,9 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let callee_exec = blaze_inproc::exec::Executable::new(&callee_emitted.code, 0)
+            let callee_exec = blaze_launch_rt::exec::Executable::new(&callee_emitted.code, 0)
                 .expect("4-f64 callee exec maps");
-            let caller_exec = blaze_inproc::exec::Executable::new(&caller_emitted.code, 0)
+            let caller_exec = blaze_launch_rt::exec::Executable::new(&caller_emitted.code, 0)
                 .expect("4-f64 caller exec maps");
             // SAFETY: Valid AAPCS64 indirect caller invoking valid AAPCS64 4-f64 HFA callee.
             let run_f64: extern "C" fn(usize, *const f64, *mut f64) = unsafe { caller_exec.as_fn() };
@@ -19398,9 +19398,9 @@ mod tests {
             run_f64(callee_exec.code_address() as usize, src.as_ptr(), dst.as_mut_ptr());
             assert_eq!(dst, [11.0, 22.0, 6.0, 12.0], "misel 4-f64 HFA call_indirect mismatch");
 
-            let c32_exec = blaze_inproc::exec::Executable::new(&c32_emitted.code, 0)
+            let c32_exec = blaze_launch_rt::exec::Executable::new(&c32_emitted.code, 0)
                 .expect("4-f32 callee exec maps");
-            let caller32_exec = blaze_inproc::exec::Executable::new(&caller32_emitted.code, 0)
+            let caller32_exec = blaze_launch_rt::exec::Executable::new(&caller32_emitted.code, 0)
                 .expect("4-f32 caller exec maps");
             // SAFETY: Valid AAPCS64 indirect caller invoking valid AAPCS64 4-f32 HFA callee.
             let run_f32: extern "C" fn(usize, *const f32, *mut f32) = unsafe { caller32_exec.as_fn() };
@@ -19568,7 +19568,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let exec =
-                blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function matching `(ptr, ptr, u32) -> ()`.
             let f: extern "C" fn(*const u32, *mut u32, u32) = unsafe { exec.as_fn() };
             let inp = [1u32, 10, 100, 0xffff_fffe];
@@ -19642,9 +19642,9 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let callee_exec =
-                blaze_inproc::exec::Executable::new(&callee_emitted.code, 0).expect("callee map");
+                blaze_launch_rt::exec::Executable::new(&callee_emitted.code, 0).expect("callee map");
             let caller_exec =
-                blaze_inproc::exec::Executable::new(&caller_emitted.code, 0).expect("caller map");
+                blaze_launch_rt::exec::Executable::new(&caller_emitted.code, 0).expect("caller map");
             // SAFETY: Valid AAPCS64 functions matching our LIR signatures.
             let callee_f: extern "C" fn(*mut u64) -> u64 = unsafe { callee_exec.as_fn() };
             let caller: extern "C" fn(extern "C" fn(*mut u64) -> u64, *const u64) -> u64 =
@@ -19729,7 +19729,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function matching `(ptr, ptr, ptr, u32) -> u64`.
             let f: extern "C" fn(*const u128, *const u128, *mut u128, u32) -> u64 =
                 unsafe { exec.as_fn() };
@@ -19833,7 +19833,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(10 x i64) -> i64`.
                 let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
                     unsafe { exec.as_fn() };
@@ -19900,7 +19900,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(i64) -> i64`.
                 let f: extern "C" fn(i64) -> i64 = unsafe { exec.as_fn() };
                 assert_eq!(f(20), 47, "slot_bytes={slot_bytes} mismatch");
@@ -19976,7 +19976,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&rec.code, 0).expect("exec map");
+            let exec = blaze_launch_rt::exec::Executable::new(&rec.code, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 function matching `(*const u8) -> i64`.
             let f: extern "C" fn(*const u8) -> i64 = unsafe { exec.as_fn() };
             let mut buf = [0u8; 64];
@@ -20036,7 +20036,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, u8, u8) -> u16`.
                 let f: extern "C" fn(*const u8, *const u8, u8, u8) -> u16 = unsafe { exec.as_fn() };
                 for bit in 0..16u32 {
@@ -20093,7 +20093,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, *mut u8) -> u64`.
                 let f: extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
                 let mut a_bytes = [0u8; 16];
@@ -20184,7 +20184,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8) -> u64`.
                 let f: extern "C" fn(*const u8) -> u64 = unsafe { exec.as_fn() };
                 let data: [u8; 16] = [
@@ -20243,7 +20243,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, *mut u8)`.
                 let f: extern "C" fn(*const u8, *const u8, *mut u8) = unsafe { exec.as_fn() };
                 let a: [u8; 16] = core::array::from_fn(|i| 10 + i as u8);
@@ -20329,7 +20329,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&rec.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&rec.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, u8, u8) -> u16`.
                 let f: extern "C" fn(*const u8, *const u8, u8, u8) -> u16 = unsafe { exec.as_fn() };
                 let mut a = [b'.'; 16];
@@ -20418,7 +20418,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u32, *const u32, *mut u32)`.
                 let f: extern "C" fn(*const u32, *const u32, *mut u32) = unsafe { exec.as_fn() };
                 let input: [u32; 4] = [0x8000_1234, 0x7fff_abcd, 0x0000_0001, 0xffff_fffe];
@@ -20473,7 +20473,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*mut u8, *const u8)`.
                 let f: extern "C" fn(*mut u8, *const u8) = unsafe { exec.as_fn() };
                 let n = len as usize;
@@ -20698,7 +20698,7 @@ mod tests {
                 alloc,
             )
             .expect("misel must spill vec128 across calls rather than using v8..=v15");
-            let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32, extern "C" fn())`.
             let f: extern "C" fn(*const u32, *mut u32, extern "C" fn()) = unsafe { exec.as_fn() };
             let mut input = [0u32; 16];
@@ -20820,7 +20820,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32)`.
                 let f: extern "C" fn(*const u32, *mut u32) = unsafe { exec.as_fn() };
                 let input = [0x0102_0304u32, 0x1122_3344, 0xaabb_ccdd, 0xfeed_face];
@@ -21056,7 +21056,7 @@ mod tests {
                 combined[reloc_at..reloc_at + 4].copy_from_slice(&bl_word);
             }
 
-            let exec = blaze_inproc::exec::Executable::new(&combined, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&combined, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 caller linked with both callees.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -21113,7 +21113,7 @@ mod tests {
                 .expect("misel must emit FP Extract + ReduceFadd + vector FMA");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&fp_em.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&fp_em.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(ptr) -> f32`.
             let f: extern "C" fn(*const f32) -> f32 = unsafe { exec.as_fn() };
@@ -21165,7 +21165,7 @@ mod tests {
                 .expect("misel must emit vector Zext/Sext/Trunc + mask combinators");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_inproc::exec::Executable::new(&cast_em.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&cast_em.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(ptr, ptr) -> i32`.
             let f: extern "C" fn(*const u8, *mut u8) -> i32 = unsafe { exec.as_fn() };
@@ -21213,7 +21213,7 @@ mod tests {
             extern "C" fn add_mul(a: u64, b: u64) -> u64 {
                 a.wrapping_mul(3).wrapping_add(b)
             }
-            let exec = blaze_inproc::exec::Executable::new(&tc_em.code, 0)
+            let exec = blaze_launch_rt::exec::Executable::new(&tc_em.code, 0)
                 .expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(fn_ptr, u64, u64) -> u64`.
             let f: extern "C" fn(extern "C" fn(u64, u64) -> u64, u64, u64) -> u64 =
@@ -21300,7 +21300,7 @@ mod tests {
             std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn_scoped(s, || {
-                    let exec = blaze_inproc::exec::Executable::new(code, 0).expect("exec map");
+                    let exec = blaze_launch_rt::exec::Executable::new(code, 0).expect("exec map");
                     // SAFETY: an AAPCS64 leaf `(u64, u64) -> u64` with no relocation or data.
                     let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
                     f(a, b)
@@ -21460,7 +21460,7 @@ mod tests {
                         for w in encoded.words.iter() {
                             code.extend_from_slice(&w.to_le_bytes());
                         }
-                        let exec = blaze_inproc::exec::Executable::new(&code[..], 0).expect("exec map");
+                        let exec = blaze_launch_rt::exec::Executable::new(&code[..], 0).expect("exec map");
                         // SAFETY: an AAPCS64 leaf `() -> u64` touching no memory.
                         let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
                         assert_eq!(run(), u64::from(off), "{off:#x} from_sp {from_sp} is_sub {is_sub}: computes off");
@@ -21886,7 +21886,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(u32, u64, u32, u32, u32) -> u32`.
                 let f: extern "C" fn(u32, u64, u32, u32, u32) -> u32 = unsafe { exec.as_fn() };
                 // Check 15 bytes: b"12345678" (8B) + b"9abc" (4B) + b"de" (2B) + b"f" (1B).
@@ -21996,7 +21996,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*mut u32, *const u32, *const u32) -> ()`.
                 let f: extern "C" fn(*mut u32, *const u32, *const u32) = unsafe { exec.as_fn() };
                 let mut state: [u32; 8] = [

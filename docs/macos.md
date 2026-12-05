@@ -97,7 +97,7 @@ is; "measure" rows name the measurement that decides them, below the tables.
 
 | Today | Better call | Buys | Risk | Decision |
 |---|---|---|---|---|
-| The dev run's code memory is `MAP_JIT` with `pthread_jit_write_protect_np` per thread and `sys_icache_invalidate` after a write (`crates/blaze-inproc/src/exec.rs`) | the same | The only way to write and run pages on Apple silicon without a signature | Hardened runtime needs the JIT entitlement | In use: right |
+| The dev run's code memory uses W^X `mmap`/`mprotect` and `sys_icache_invalidate` after a write (`crates/blaze-launch-rt/src/exec.rs`) | the same | The only way to write and run pages on Apple silicon without a signature | Hardened runtime needs the JIT entitlement | In use: right |
 
 ## To measure
 

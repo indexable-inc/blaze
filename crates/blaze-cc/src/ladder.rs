@@ -8,7 +8,7 @@
 //! ambient at run time:
 //!
 //! ```text
-//! <dir>/blaze-cfront           the helper (llvm.py `"cfront": true`, or toolchain_cut's shelf copy)
+//! <dir>/blaze-cfront           the helper (built against the pinned clang prefix or toolchain_cut's shelf copy)
 //! <dir>/shelf/clang/           the pinned clang prefix (bin/clang, lib/clang/23/include)
 //! <dir>/shelf/sdk/             the macOS SDK (c.md decision 1) or the pinned Linux sysroot (3)
 //! <dir>/ref-c-corpus/          -> /Volumes/Projects/ref-c-corpus (numpy, CPython)
