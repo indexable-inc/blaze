@@ -20,14 +20,11 @@
 #   --no-toolchain     download Rust at the first build instead (BLAZE_NO_TOOLCHAIN=1)
 #   --no-completions   do not install shell completions (BLAZE_NO_COMPLETIONS=1)
 #   --no-man           do not install manual pages (BLAZE_NO_MAN=1)
-#   --no-progressive   wait for the full release archive instead of fast blaze-boot hydration
-#                      (BLAZE_PROGRESSIVE=0)
 #   --verbose          say each step
 #   --yes, -y          accepted; nothing is asked anyway
 #
 # BLAZE_RELEASES=https://... installs from another place laid out as blaze's (what blaze reads
-# too: <it>/v<version>/<asset>, <it>/channels/<channel>). BLAZE_CAS_URL=https://... sets the CAS
-# seed & Bloom endpoint used by background hydration (default https://pkg.ix.dev).
+# too: <it>/v<version>/<asset>, <it>/channels/<channel>).
 # BLAZE_ARCHIVE=file installs that archive, a build of blaze laid out as a release's, instead of
 # downloading one.
 
@@ -49,19 +46,11 @@ case "$RELEASES" in
     https://*) ;;
     *) fail "BLAZE_RELEASES is $RELEASES, which is not an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
 esac
-CAS_URL="${BLAZE_CAS_URL:-https://pkg.ix.dev}"
-CAS_URL="${CAS_URL%/}"
-case "$CAS_URL" in
-    https://*) ;;
-    *) fail "BLAZE_CAS_URL is $CAS_URL, which is not an https:// address." "CAS seeds and Bloom filters are fetched over HTTPS only." ;;
-esac
 VERSION="${BLAZE_VERSION:-}"
 CHANNEL="${BLAZE_CHANNEL:-}"
 NO_TOOLCHAIN="${BLAZE_NO_TOOLCHAIN:-}"
 NO_COMPLETIONS="${BLAZE_NO_COMPLETIONS:-}"
 NO_MAN="${BLAZE_NO_MAN:-}"
-NO_MODIFY_PATH="${BLAZE_NO_MODIFY_PATH:-}"
-PROGRESSIVE="${BLAZE_PROGRESSIVE:-1}"
 ARCHIVE="${BLAZE_ARCHIVE:-}"
 VERBOSE=""
 
@@ -82,14 +71,13 @@ while [ $# -gt 0 ]; do
         --no-toolchain) NO_TOOLCHAIN=1; shift ;;
         --no-completions) NO_COMPLETIONS=1; shift ;;
         --no-man) NO_MAN=1; shift ;;
-        --no-progressive) PROGRESSIVE=0; shift ;;
         --verbose | -v) VERBOSE=1; shift ;;
         --yes | -y) shift ;;
         --help | -h)
             sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://ix.dev/blaze"
             exit 0
             ;;
-        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --no-completions, --no-man, --no-progressive, --verbose and --yes." ;;
+        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --no-completions, --no-man, --verbose and --yes." ;;
     esac
 done
 
@@ -213,96 +201,6 @@ $releases/channels/$CHANNEL"
 $releases/$tag/SHA256SUMS"
     fi
 
-    # -----------------------------------------------------------------------------------------
-    # Fast Progressive Path (~250 ms foreground):
-    # When this release publishes a tiny `blaze-boot-<target>` binary in SHA256SUMS and
-    # progressive mode is enabled (default; disable with --no-progressive / BLAZE_PROGRESSIVE=0),
-    # download and SHA-256-verify ONLY `blaze-boot`, install it at `~/.blaze/bin/blaze`, spawn
-    # the detached background hydrator, wire PATH into the shell profile, and return exit 0
-    # immediately! Running `blaze run` or `blaze check` at t = 0.2s preempts P0/P1 directly over
-    # `~/.blaze/hydrate.sock`; once P0 verifies, `blaze-boot` atomically renames real `blaze`
-    # over `~/.blaze/bin/blaze` (0.00 ms overhead forever after).
-    # Older release tags (e.g. v0.20261202.1) without `blaze-boot` in SHA256SUMS cleanly use
-    # the verified streaming release archive install below.
-    boot_asset=""
-    if [ "$PROGRESSIVE" != "0" ]; then
-        for cand in "blaze-boot-$target" "blaze-boot-$tag-$target"; do
-            if awk -v n="$cand" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then
-                boot_asset="$cand"
-                break
-            fi
-        done
-    fi
-
-    if [ -n "$boot_asset" ]; then
-        boot_want=$(awk -v n="$boot_asset" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
-        step "progressive install via $boot_asset"
-        fetch "$releases/$tag/$boot_asset" "$tmp/$boot_asset" 2>"$tmp/error" ||
-            fail "the download of blaze-boot stopped before it finished; running this again retries it." \
-                "$(cat "$tmp/error")
-$releases/$tag/$boot_asset"
-        boot_got=$(sha256 "$tmp/$boot_asset")
-        [ "$boot_got" = "$boot_want" ] ||
-            fail "the downloaded blaze-boot does not match SHA256SUMS, so it was not installed." \
-                "$boot_asset: sha256 $boot_got, SHA256SUMS says $boot_want"
-
-        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
-        bin="$blaze_home/bin"
-        mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
-        cp "$tmp/$boot_asset" "$bin/.blaze.boot-new"
-        chmod 755 "$bin/.blaze.boot-new"
-        mv -f "$bin/.blaze.boot-new" "$bin/blaze"
-        rm -f "$blaze_home/default"
-
-        if [ "$CHANNEL" = canary ] && [ -z "$VERSION" ]; then
-            mkdir -p "$blaze_home"
-            if [ ! -f "$blaze_home/config.toml" ] || ! grep -q '^[ 	]*channel[ 	]*=' "$blaze_home/config.toml"; then
-                printf '\n[update]\nchannel = "canary"\n' >> "$blaze_home/config.toml"
-            fi
-        fi
-
-        # Spawn detached background hydrator (P0 compiler -> P1 std/bstd seed -> P2 Bloom -> exit).
-        nohup "$bin/blaze" --hydrate-daemon \
-            --version "${tag#v}" \
-            --origin "$releases" \
-            --cas-url "$CAS_URL" \
-            --target "$target" \
-            >/dev/null 2>&1 </dev/null &
-
-        # Add `~/.blaze/bin` to the user's shell profile if not already on PATH (unless opted out).
-        if [ -z "$NO_MODIFY_PATH" ]; then
-            case ":${PATH}:" in
-                *":$bin:"*) ;;
-                *)
-                    case "$bin" in
-                        "$HOME"/*) export_bin="\$HOME/${bin#"$HOME"/}" ;;
-                        *) export_bin="$bin" ;;
-                    esac
-                    shell_name=$(basename "${SHELL:-sh}")
-                    case "$shell_name" in
-                        zsh)  profile="$HOME/.zshrc" ;;
-                        bash) profile="$HOME/.bashrc" ;;
-                        fish) profile="$HOME/.config/fish/config.fish" ;;
-                        *)    profile="$HOME/.profile" ;;
-                    esac
-                    if [ "$shell_name" = fish ]; then
-                        mkdir -p "$(dirname "$profile")" 2>/dev/null || true
-                        if [ ! -f "$profile" ] || ! grep -q "$export_bin" "$profile" 2>/dev/null; then
-                            printf '\nfish_add_path %s\n' "$export_bin" >> "$profile" 2>/dev/null || true
-                        fi
-                    else
-                        if [ ! -f "$profile" ] || ! grep -q "$export_bin" "$profile" 2>/dev/null; then
-                            printf '\nexport PATH="%s:$PATH"\n' "$export_bin" >> "$profile" 2>/dev/null || true
-                        fi
-                    fi
-                    ;;
-            esac
-        fi
-
-        say "✓ blaze ready — hydrating compiler, std & bstd in background (run 'blaze run' or 'blaze check' now!)"
-        exit 0
-    fi
-
     # The .tar.xz, a third of the size, where the release has one and this tar reads xz (bsdtar
     # does itself, GNU tar through xz); else the .tar.gz every release has.
     asset="blaze-$tag-$target.tar.gz"
@@ -343,16 +241,9 @@ if [ $# -ne 1 ] || [ ! -d "$1" ]; then
         "Download blaze-<version>-$target.tar.gz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
 fi
 unpacked="${1%/}"
-[ -x "$unpacked/blaze" ] || [ -x "$unpacked/ra-jit" ] || # rename: old name
+[ -x "$unpacked/blaze" ] ||
     fail "$asset is not a blaze release's archive: it has no blaze in $(basename "$unpacked")." \
         "Download blaze-<version>-$target.tar.gz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
-# A release from before the rename (#270) has its programs' old names, by which they find each
-# other: they keep them, but for the launchers of `blaze`, which is gone.
-old_release=""
-if [ ! -e "$unpacked/blaze" ] && [ -x "$unpacked/ra-jit" ]; then # rename: old name
-    old_release=1
-    rm -f "$unpacked/cargo-blaze" "$unpacked/cargo-ra-jit" # rename: old name
-fi
 
 # ---------------------------------------------------------------------------------------------
 # Installing
@@ -360,47 +251,6 @@ fi
 blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
 bin="$blaze_home/bin"
 mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
-
-# A blaze from before its rename (#270) left its programs in CARGO_HOME/bin under their old names.
-# When it was enabled, cargo's configuration names its wrapper: it is disabled with its own program.
-# Plain cargo builds through no blaze since; `blaze` takes back what a later `blaze enable` wrote.
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-old_bin="$cargo_home/bin"
-old_enabled="$cargo_home/ra-jit-enabled.json" # rename: old name
-old_engine="$old_bin/ra-jit" # rename: old name
-if [ -f "$old_enabled" ] && [ -x "$old_engine" ]; then
-    step "disabling the blaze from before its rename: plain cargo no longer builds through blaze"
-    "$old_engine" disable >/dev/null 2>&1 || true
-fi
-# `cargo blaze` (before it `cargo ra-jit`) is now `blaze`: the program cargo ran for it goes. # rename: old name
-old_launcher=""
-for old in cargo-ra-jit cargo-blaze; do # rename: old name
-    if [ -e "$old_bin/$old" ] || [ -e "$bin/$old" ]; then old_launcher="$old"; fi
-done
-# What `cargo install` put there before, which cargo should no longer think its own.
-for old in ra-jit cargo-blaze; do # rename: old name
-    if [ -f "$cargo_home/.crates.toml" ] && grep -q "^\"$old " "$cargo_home/.crates.toml" && command -v cargo >/dev/null 2>&1; then
-        CARGO_HOME="$cargo_home" cargo uninstall --quiet "$old" >/dev/null 2>&1 || true
-    fi
-done
-for old in ra-jit cargo-ra-jit ra-jit-rustc ra-jit-rustc-first; do # rename: old name
-    if [ -z "$old_release" ]; then
-        for dir in "$old_bin" "$bin"; do
-            if [ -e "$dir/$old" ]; then
-                step "removing $dir/$old, a program of the blaze from before its rename"
-                rm -f "$dir/$old"
-            fi
-        done
-    fi
-done
-rm -f "$old_bin/cargo-blaze" "$bin/cargo-blaze" # rename: old name
-if [ -n "$old_launcher" ]; then
-    say "removed $old_launcher: \`cargo blaze\` is now \`blaze\`, with the same commands" # rename: old name
-fi
-old_cargo_blaze_note=""
-if [ "$old_bin" != "$bin" ] && [ -e "$old_bin/blaze" ]; then
-    old_cargo_blaze_note="Note: an earlier blaze binary still exists at $old_bin/blaze. Remove it (or put $bin ahead of it in PATH) so the newly installed $bin/blaze is used."
-fi
 
 # Each program is copied beside its place and renamed into it, so that a daemon running the
 # one before goes on running it, and is replaced by the next command.
@@ -581,7 +431,6 @@ case "$tag" in
     "") say "blaze is installed." ;;
     *) say "$shown is installed." ;;
 esac
-if [ -n "$old_cargo_blaze_note" ]; then say ""; say "$old_cargo_blaze_note"; fi
 if [ -n "$linker_note" ]; then say ""; say "$linker_note"; fi
 if [ -n "$path_note" ]; then say ""; say "$path_note"; fi
 say ""

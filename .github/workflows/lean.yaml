@@ -1,0 +1,87 @@
+# Lean formal verification proofs (pure Rust `lean_gate` runner, built by blaze).
+# Standalone path-gated workflow so Lean never spawns on normal PRs.
+name: lean
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "lean/**"
+      - "crates/**/lean/**"
+      - "scripts/src/bin/lean_gate.rs"
+      - ".github/workflows/lean.yaml"
+  pull_request:
+    paths:
+      - "lean/**"
+      - "crates/**/lean/**"
+      - "scripts/src/bin/lean_gate.rs"
+      - ".github/workflows/lean.yaml"
+  workflow_dispatch:
+
+concurrency:
+  group: lean-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BLAZE_CORES: all
+
+jobs:
+  lean:
+    name: lean proofs
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/script
+        with:
+          job: lean
+      - name: restore elan and Mathlib cache
+        id: lean-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.elan
+            lean/analysis/.lake
+          key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
+      - name: restore lean core .lake cache
+        id: lean-core-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: lean/.lake
+          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
+          restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
+      - name: elan 4.2.4 and the pinned Lean
+        run: |
+          pin=$(cat lean/lean-toolchain)
+          lake="$HOME/.elan/toolchains/$(echo "$pin" | sed 's|/|--|g; s|:|---|g')/bin/lake"
+          if [ ! -x "$lake" ]; then
+            case "$RUNNER_ARCH" in
+              ARM64) arch=aarch64 sum=05febd124d84ebf994b2e7479922a5650b1e950c17ae3bd1ddd776b65bb72bf9 ;;
+              *) echo "::error::no pinned elan for $RUNNER_ARCH"; exit 1 ;;
+            esac
+            tgz="$RUNNER_TEMP/elan.tar.gz"
+            curl -fsSL --retry 3 -o "$tgz" "https://github.com/leanprover/elan/releases/download/v4.2.4/elan-$arch-unknown-linux-gnu.tar.gz"
+            echo "$sum  $tgz" | sha256sum -c -
+            tar -xzf "$tgz" -C "$RUNNER_TEMP" elan-init
+            "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain none
+            "$HOME/.elan/bin/elan" toolchain install "$pin"
+          fi
+          "$lake" --version
+      - name: verify Lean proofs
+        run: '"$BLAZE_SCRIPTS/lean_gate" ''{"command": "check"}'''
+      - name: save elan and Mathlib cache
+        if: always() && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.elan
+            lean/analysis/.lake
+          key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
+      - name: save lean core .lake cache
+        if: always() && steps.lean-core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: lean/.lake
+          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
