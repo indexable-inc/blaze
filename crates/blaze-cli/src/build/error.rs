@@ -59,8 +59,10 @@ impl bstd::error::Why for Ignore {
 /// Why `blaze export` stopped before writing a valid executable, naming the thing (rule 19).
 #[derive(Debug)]
 pub enum ExportCliError {
-    /// This host architecture/OS has no native executable writer in `blaze-export`.
-    UnsupportedHost,
+    /// The requested target triple's object format is not yet wired in `blaze-export`.
+    UnsupportedTarget { triple: &'static str, format: &'static str },
+    /// The requested target triple's codegen backend is not yet wired in `blaze build`.
+    UnsupportedTargetCodegen { triple: &'static str, abi: &'static str },
     /// Could not reserve the export scratch frame.
     Frame,
     /// Native C image layout or export resolution failed.
@@ -188,13 +190,20 @@ impl fmt::Display for Hex<'_> {
 impl fmt::Display for ExportCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ExportCliError::UnsupportedHost => write!(
-                f,
-                "blaze build --aot-experimental: standalone native executable export is not yet supported on `{}` \
-                 (currently arm64 macOS and arm64 Linux; track Windows PE/COFF support at \
-                 https://github.com/indexable-inc/blaze/issues/1389 or https://discord.gg/KWnzdyJpZ3) (build/mod.rs)",
-                crate::graph::TRIPLE
-            ),
+            ExportCliError::UnsupportedTarget { triple, format } => {
+                f.write_str("blaze build: standalone native executable export is not yet supported for `")?;
+                f.write_str(triple)?;
+                f.write_str("` (format `")?;
+                f.write_str(format)?;
+                f.write_str("`; currently Mach-O arm64 and ELF64 arm64/x86_64 are wired in blaze-export) (build/mod.rs)")
+            }
+            ExportCliError::UnsupportedTargetCodegen { triple, abi } => {
+                f.write_str("blaze build: AOT codegen is not yet wired for `")?;
+                f.write_str(triple)?;
+                f.write_str("` (ABI `")?;
+                f.write_str(abi)?;
+                f.write_str("`; currently AArch64 Darwin/Linux codegen is wired) (build/mod.rs)")
+            }
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),

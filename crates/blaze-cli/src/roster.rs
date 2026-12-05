@@ -34,7 +34,7 @@
     reason = "wave 2: the DRIVER lane's main.rs call writes the entry and the collector (piece 10) reads `live` and `Row::day`; remove with those calls"
 )]
 
-use blaze_own::{Alloc, Texts, Vec};
+use blaze_own::{Alloc, Vec};
 use bstd::cx::Cx;
 use bstd::digest::blake3;
 use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, HomeError, HomeWhy, ReadWrite, SizedError};
@@ -114,7 +114,8 @@ pub struct Row {
 /// Every roster entry, sorted by file name (the listing's order: deterministic), with its
 /// path and state.
 pub struct Live<'a> {
-    paths: Texts<Alloc<'a>>,
+    path_bytes: Vec<u8, Alloc<'a>>,
+    path_ends: Vec<u32, Alloc<'a>>,
     rows: Vec<Row, Alloc<'a>>,
 }
 
@@ -138,7 +139,13 @@ impl<'a> Live<'a> {
     /// Entry `i`'s binary path.
     #[must_use]
     pub fn path(&self, i: usize) -> &str {
-        self.paths.text(i)
+        let start = if i == 0 {
+            0
+        } else {
+            usize::try_from(self.path_ends[i - 1]).expect("roster path start fits in usize")
+        };
+        let end = usize::try_from(self.path_ends[i]).expect("roster path end fits in usize");
+        core::str::from_utf8(&self.path_bytes[start..end]).expect("roster paths are UTF-8")
     }
 
     /// The build ids of the live entries, in the roster's order (an id twice when two live
@@ -273,7 +280,11 @@ pub(crate) fn live_with<'a>(
     alloc: Alloc<'a>,
     plant: RosterPlant,
 ) -> Result<Live<'a>, RosterError> {
-    let mut out = Live { paths: Texts::new_in(alloc), rows: Vec::new_in(alloc) };
+    let mut out = Live {
+        path_bytes: Vec::new_in(alloc),
+        path_ends: Vec::new_in(alloc),
+        rows: Vec::new_in(alloc),
+    };
     let folder = Path::new(ROSTER)?;
     let Some(entries) = home.entries(cx, &folder).map_err(RosterError::Fs)? else {
         return Ok(out);
@@ -316,7 +327,11 @@ pub(crate) fn live_with<'a>(
                 },
             }
         };
-        out.paths.try_push(entry.path).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_ends.try_reserve(1).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_bytes.try_reserve(entry.path.len()).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_bytes.extend_from_slice(entry.path.as_bytes());
+        let end = u32::try_from(out.path_bytes.len()).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_ends.push(end);
         out.rows.push(Row { name, build_id: entry.id, day: entry.day, state });
     }
     Ok(out)

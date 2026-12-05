@@ -77,7 +77,7 @@ const WITH_BODY: &str = "const fn is_val_statically_known<T: Copy>(_arg: T) -> b
 const NO_BODY: &str = "const fn is_val_statically_known<T: Copy>(_arg: T) -> bool;";
 
 fn isa() -> Isa {
-    Isa { lse: true, os: Os::MacOs }
+    Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }
 }
 
 fn builder() -> Builder {

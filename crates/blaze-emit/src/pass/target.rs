@@ -108,6 +108,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.put(enc::stp_w_off(X9, X10, X11, 24));
             return Ok(());
         }
+        let crc_spec = match name {
+            b"llvm.aarch64.crc32b" | b"blaze.a64.crc32b" => Some((false, 0u32)),
+            b"llvm.aarch64.crc32h" | b"blaze.a64.crc32h" => Some((false, 1u32)),
+            b"llvm.aarch64.crc32w" | b"blaze.a64.crc32w" => Some((false, 2u32)),
+            b"llvm.aarch64.crc32x" | b"blaze.a64.crc32x" => Some((false, 3u32)),
+            b"llvm.aarch64.crc32cb" | b"blaze.a64.crc32cb" => Some((true, 0u32)),
+            b"llvm.aarch64.crc32ch" | b"blaze.a64.crc32ch" => Some((true, 1u32)),
+            b"llvm.aarch64.crc32cw" | b"blaze.a64.crc32cw" => Some((true, 2u32)),
+            b"llvm.aarch64.crc32cx" | b"blaze.a64.crc32cx" => Some((true, 3u32)),
+            _ => None,
+        };
+        if let Some((castagnoli, sz)) = crc_spec {
+            if args.len() != 2 {
+                return Err(unsupported(inst, op, "a CRC32 target intrinsic without two operands"));
+            }
+            self.ld(X9, args.get(0));
+            self.ld(X10, args.get(1));
+            self.put(enc::crc32(castagnoli, sz, X9, X9, X10));
+            // `crc32{,c}{b,h,w,x}` writes `w9`, zero-extending bits 32..63 (the `i32` cell invariant).
+            self.st(X9, inst);
+            return Ok(());
+        }
         if args.len() != 1 {
             return Err(unsupported(inst, op, "a target intrinsic of other than one immediate operand"));
         }

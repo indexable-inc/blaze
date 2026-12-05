@@ -18,7 +18,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name, Part, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, Heap4, Lists, Share, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, FrameLists, Heap4, Share, SharedAlloc, Vec};
 use blaze_scope::crate_env::EnvLent;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, SourceTexts};
@@ -121,9 +121,9 @@ struct NamePlan {
 pub(crate) struct NamesDag<'f> {
     entries: Vec<NamePlan, &'f Frame>,
     /// Direct dependencies of crate `at` (deduplicated, sorted by crate index).
-    deps: Lists<u32, &'f Frame>,
+    deps: FrameLists<'f, u32>,
     /// Direct dependents of crate `g` (deduplicated, sorted by crate index).
-    dependents: Lists<u32, &'f Frame>,
+    dependents: FrameLists<'f, u32>,
     /// Crate indices in topological order (`deps` before `dependents`).
     topo: Vec<u32, &'f Frame>,
 }
@@ -167,14 +167,15 @@ pub(crate) fn build_names_dag<'a, I>(
 where
     I: IntoIterator<Item = usize>,
 {
-    let mut deps: Lists<u32, &'a Frame> = Lists::with_capacity_in(count, count.saturating_mul(4), frame);
+    let arena = frame.arena();
+    let mut deps: FrameLists<'a, u32> = FrameLists::with_capacity_in(&arena, count, count.saturating_mul(4));
     let mut in_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut rev_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut row_buf: Vec<u32, &'a Frame> = Vec::new_in(frame);
     let mut total_edges = 0usize;
     for at in 0..count {
         if !allowed(at) {
-            deps.push_slice(&[]);
+            deps.push_slice(&arena, &[]);
             continue;
         }
         row_buf.clear();
@@ -185,7 +186,7 @@ where
         }
         row_buf.sort_unstable();
         row_buf.dedup();
-        deps.push_slice(&row_buf);
+        deps.push_slice(&arena, &row_buf);
         if let Some(slot) = in_deg.get_mut(at) {
             *slot = u32::try_from(row_buf.len()).unwrap_or(u32::MAX);
         }
@@ -224,11 +225,11 @@ where
             }
         }
     }
-    let mut dependents: Lists<u32, &'a Frame> = Lists::with_capacity_in(count, total_edges, frame);
+    let mut dependents: FrameLists<'a, u32> = FrameLists::with_capacity_in(&arena, count, total_edges);
     for g in 0..count {
         let start = offsets.get(g).copied().unwrap_or(0);
         let end = offsets.get(g.saturating_add(1)).copied().unwrap_or(start);
-        dependents.push_slice(flat.get(start..end).unwrap_or(&[]));
+        dependents.push_slice(&arena, flat.get(start..end).unwrap_or(&[]));
     }
 
     // Kahn topological sort + longest-path depth relaxation + transitive proc-macro usage in O(V + E).
@@ -378,7 +379,7 @@ pub(crate) struct Handles<'h, 'f> {
     pub(crate) env: &'h FetchEnv<'h>,
     pub(crate) producers: blaze_ids::producer::Producers,
     pub(crate) probes: crate::scripts::CommandProbes<'h>,
-    pub(crate) side: Option<&'h crate::proc_runner::MacroSide<'h, 'h, 'h>>,
+    pub(crate) side: Option<&'h crate::proc_runner::MacroSide<'h, 'h, 'f>>,
     pub(crate) outlined: &'h [Outlined<'h>],
     pub(crate) workers: core::num::NonZeroU32,
     /// Where each crate's resolution says it runs (engine_status.rs).

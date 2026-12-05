@@ -241,20 +241,50 @@ mod aarch64 {
         let mut efgh = words(&state[4..]);
         for block in blocks.chunks_exact(64) {
             let (abcd_was, efgh_was) = (abcd, efgh);
-            let mut words: [uint32x4_t; 4] = core::array::from_fn(|nth| {
-                vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[nth * 16..])))
-            });
-            for group in 0..16 {
-                let at = group % 4;
-                if group >= 4 {
-                    let early = vsha256su0q_u32(words[at], words[(at + 1) % 4]);
-                    words[at] = vsha256su1q_u32(early, words[(at + 2) % 4], words[(at + 3) % 4]);
-                }
-                let mixed = vaddq_u32(words[at], self::words(&K[group * 4..]));
-                let was = abcd;
-                abcd = vsha256hq_u32(abcd, efgh, mixed);
-                efgh = vsha256h2q_u32(efgh, was, mixed);
+            // Keep all four message-schedule vectors in SSA NEON registers (`v0..v31`) with
+            // unrolled round groups so the 64-round block loop never spills `w[0..4]` to stack.
+            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[..16])));
+            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[16..32])));
+            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[32..48])));
+            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[48..64])));
+
+            macro_rules! round4 {
+                ($w:expr, $k_off:expr) => {{
+                    let mixed = vaddq_u32($w, self::words(&K[$k_off..]));
+                    let was = abcd;
+                    abcd = vsha256hq_u32(abcd, efgh, mixed);
+                    efgh = vsha256h2q_u32(efgh, was, mixed);
+                }};
             }
+            macro_rules! step4 {
+                ($dst:ident, $a:expr, $b:expr, $c:expr, $k_off:expr) => {{
+                    let early = vsha256su0q_u32($dst, $a);
+                    $dst = vsha256su1q_u32(early, $b, $c);
+                    round4!($dst, $k_off);
+                }};
+            }
+
+            // Rounds 0..16
+            round4!(w0, 0);
+            round4!(w1, 4);
+            round4!(w2, 8);
+            round4!(w3, 12);
+            // Rounds 16..32
+            step4!(w0, w1, w2, w3, 16);
+            step4!(w1, w2, w3, w0, 20);
+            step4!(w2, w3, w0, w1, 24);
+            step4!(w3, w0, w1, w2, 28);
+            // Rounds 32..48
+            step4!(w0, w1, w2, w3, 32);
+            step4!(w1, w2, w3, w0, 36);
+            step4!(w2, w3, w0, w1, 40);
+            step4!(w3, w0, w1, w2, 44);
+            // Rounds 48..64
+            step4!(w0, w1, w2, w3, 48);
+            step4!(w1, w2, w3, w0, 52);
+            step4!(w2, w3, w0, w1, 56);
+            step4!(w3, w0, w1, w2, 60);
+
             abcd = vaddq_u32(abcd, abcd_was);
             efgh = vaddq_u32(efgh, efgh_was);
         }

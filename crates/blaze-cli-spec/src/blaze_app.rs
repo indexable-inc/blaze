@@ -85,6 +85,15 @@ const TOP_SORT_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "uptime", help: "Sort by command uptime", .. },
 ];
 
+const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "aarch64-apple-darwin", help: "Apple Silicon macOS (Mach-O)", .. },
+    PossibleValue { name: "aarch64-unknown-linux-gnu", help: "ARM64 Linux glibc (ELF64)", .. },
+    PossibleValue { name: "x86_64-unknown-linux-gnu", help: "x86-64 Linux glibc (ELF64)", .. },
+    PossibleValue { name: "aarch64-pc-windows-msvc", help: "ARM64 Windows MSVC (COFF-PE32+)", .. },
+    PossibleValue { name: "x86_64-pc-windows-msvc", help: "x86-64 Windows MSVC (COFF-PE32+)", .. },
+    PossibleValue { name: "native", help: "Host target triple alias", hidden: true },
+];
+
 const GITHUB_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Prefixed { prefix: "github:", kind: "github-repo" },
 ];
@@ -180,6 +189,13 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Package or query selector to check (e.g. `blaze-*`, `deps(foo)`, `changed()`)",
         completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "target",
+        value_name: "TRIPLE",
+        help: "Target triple to check for (defaults to host)",
+        possible_values: TARGET_TRIPLE_VALUES,
         ..
     },
     OptSpec {
@@ -343,7 +359,13 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         completers: GRANT_SHORTHAND_COMPLETERS,
         ..
     },
-    OptSpec { long: "target", value_name: "TRIPLE", help: "Build target triple (native)", .. },
+    OptSpec {
+        long: "target",
+        value_name: "TRIPLE",
+        help: "Target triple to build for (defaults to host)",
+        possible_values: TARGET_TRIPLE_VALUES,
+        ..
+    },
     OptSpec {
         long: "output",
         short: Some('o'),
@@ -1544,6 +1566,183 @@ const TOP_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const ENV_ACTION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "init", help: "Create a starter pure `blaze.rs` environment file", .. },
+    PossibleValue { name: "lock", help: "Evaluate `blaze.rs` and write a verified `BLZENV01` `blaze.lock`", .. },
+    PossibleValue { name: "update", help: "Re-pin `blaze.lock` (or `~/.blaze/env.lock`) from verified artifacts", .. },
+    PossibleValue { name: "status", help: "Validate `blaze.rs` + `blaze.lock` and report active toolchain/env pins", .. },
+    PossibleValue { name: "hook", help: "Emit sub-ms built-in `direnv` shell hook (`bash`, `zsh`, or `fish`)", .. },
+    PossibleValue { name: "apply", help: "Emit exact minimal shell delta commands for the current directory", .. },
+];
+
+const ENV_SHELL_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "bash", help: "GNU Bash hook / delta", .. },
+    PossibleValue { name: "zsh", help: "Zsh hook / delta", .. },
+    PossibleValue { name: "fish", help: "Fish shell hook / delta", .. },
+];
+
+const HOME_ACTION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "init", help: "Create a starter `~/.blaze/home.rs` standalone HomeSpec", .. },
+    PossibleValue { name: "lock", help: "Evaluate `~/.blaze/home.rs` and seal `~/.blaze/home.lock`", .. },
+    PossibleValue { name: "update", help: "Update `~/.blaze/home.lock` from verified artifacts", .. },
+    PossibleValue { name: "diff", help: "Show minimal declarative dotfile/package/service diff without applying", .. },
+    PossibleValue { name: "switch", help: "Atomically commit a verified `HomeSpec` generation", .. },
+    PossibleValue { name: "rollback", help: "Instant O(1) rollback to a previous `HomeSpec` generation", .. },
+    PossibleValue { name: "status", help: "Show active standalone `HomeSpec` generation and lock digest", .. },
+];
+
+const OS_ACTION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "init", help: "Create a starter pure `system.rs` (`DarwinAarch64` / `LinuxAarch64` / `blazeOS`)", .. },
+    PossibleValue { name: "diff", help: "Show minimal declarative system + embedded home state diff", .. },
+    PossibleValue { name: "switch", help: "Verify `system.lock` and atomically switch to a new `blazeOS` generation", .. },
+    PossibleValue { name: "rollback", help: "Instant O(1) rollback to parent or specified generation ID", .. },
+    PossibleValue { name: "generations", help: "List all immutable generations in the `BLZGEN01` ledger", .. },
+    PossibleValue { name: "status", help: "Show active `blazeOS` generation, platform, and closure digest", .. },
+];
+
+const OS_PLATFORM_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "darwin", help: "Apple Silicon macOS (`DarwinAarch64`, replaces nix-darwin)", .. },
+    PossibleValue { name: "linux", help: "ARM64 Linux (`LinuxAarch64`, replaces NixOS)", .. },
+    PossibleValue { name: "bare-metal", help: "Bare-metal content-addressed `blazeOS` AArch64 image", .. },
+];
+
+const UPDATE_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "check", help: "Check Blaze and lockfile freshness without modifying files", .. },
+    FlagSpec { long: "offline", help: "Validate against local store and lockfiles only without network access", .. },
+];
+
+const UPDATE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "update",
+    about: "Update Blaze binary and re-pin repo `blaze.lock` or global `~/.blaze/env.lock` with SLSA verification",
+    usage_args: "[--check] [--offline]",
+    flags: UPDATE_FLAGS,
+    examples: &[
+        "blaze update",
+        "blaze update --check",
+        "blaze update --offline",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const ENV_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "home", help: "Target `~/.blaze/home.rs` + `~/.blaze/home.lock` instead of repo `blaze.rs`", .. },
+    FlagSpec { long: "json", help: "Emit deterministic machine-readable status output", .. },
+];
+
+const ENV_POSITIONALS: &[PositionalSpec<'static>] = &[
+    PositionalSpec {
+        name: "ACTION",
+        required: true,
+        possible_values: ENV_ACTION_VALUES,
+        help: "Environment action (`init`, `lock`, `update`, `status`, `hook`, `apply`)",
+        ..
+    },
+    PositionalSpec {
+        name: "SHELL",
+        possible_values: ENV_SHELL_VALUES,
+        help: "Target shell for `hook` or `apply` (`bash`, `zsh`, `fish`)",
+        ..
+    },
+];
+
+const ENV_CMD: CommandSpec<'static> = CommandSpec {
+    name: "env",
+    about: "Deterministic pure-Blaze repo environments (`blaze.rs` + required `blaze.lock`) and sub-ms built-in direnv",
+    usage_args: "<init|lock|update|status|hook|apply> [bash|zsh|fish] [--home] [--json]",
+    flags: ENV_FLAGS,
+    positionals: ENV_POSITIONALS,
+    examples: &[
+        "blaze env init",
+        "blaze env lock",
+        "blaze env status",
+        "eval \"$(blaze env hook zsh)\"",
+        "blaze env apply zsh",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const HOME_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "dry-run", help: "Compute minimal declarative diff without modifying generation ledger", .. },
+];
+
+const HOME_POSITIONALS: &[PositionalSpec<'static>] = &[
+    PositionalSpec {
+        name: "ACTION",
+        required: true,
+        possible_values: HOME_ACTION_VALUES,
+        help: "Home environment action (`init`, `lock`, `update`, `diff`, `switch`, `rollback`, `status`)",
+        ..
+    },
+    PositionalSpec {
+        name: "GEN_ID",
+        help: "Optional target generation ID for `rollback`",
+        ..
+    },
+];
+
+const HOME_CMD: CommandSpec<'static> = CommandSpec {
+    name: "home",
+    about: "Standalone declarative user environment (`~/.blaze/home.rs`, replaces Home Manager on macOS & Linux)",
+    usage_args: "<init|lock|update|diff|switch|rollback|status> [gen-id] [--dry-run]",
+    flags: HOME_FLAGS,
+    positionals: HOME_POSITIONALS,
+    examples: &[
+        "blaze home init",
+        "blaze home diff",
+        "blaze home switch",
+        "blaze home rollback",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const OS_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "dry-run", help: "Compute minimal declarative switch plan without flipping active generation", .. },
+];
+
+const OS_OPTS: &[OptSpec<'static>] = &[OptSpec {
+    long: "platform",
+    value_name: "PLATFORM",
+    possible_values: OS_PLATFORM_VALUES,
+    help: "Target host platform (`darwin`, `linux`, or `bare-metal`)",
+    ..
+}];
+
+const OS_POSITIONALS: &[PositionalSpec<'static>] = &[
+    PositionalSpec {
+        name: "ACTION",
+        required: true,
+        possible_values: OS_ACTION_VALUES,
+        help: "System generation action (`init`, `diff`, `switch`, `rollback`, `generations`, `status`)",
+        ..
+    },
+    PositionalSpec {
+        name: "GEN_ID",
+        help: "Optional target generation ID for `rollback`",
+        ..
+    },
+];
+
+const OS_CMD: CommandSpec<'static> = CommandSpec {
+    name: "os",
+    about: "Unified `blazeOS` declarative system generations & O(1) rollback (macOS, Linux, bare-metal)",
+    usage_args: "<init|diff|switch|rollback|generations|status> [gen-id] [--dry-run] [--platform <darwin|linux|bare-metal>]",
+    flags: OS_FLAGS,
+    opts: OS_OPTS,
+    positionals: OS_POSITIONALS,
+    examples: &[
+        "blaze os init --platform darwin",
+        "blaze os diff",
+        "blaze os switch",
+        "blaze os rollback",
+        "blaze os generations",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const VERSION_CMD: CommandSpec<'static> = CommandSpec {
     name: "version",
     about: "Print blaze and toolchain versions",
@@ -1757,6 +1956,10 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "codemod", about: CODEMOD_CMD.about, spec: &CODEMOD_CMD, .. },
     SubcommandSpec { name: "rpc", about: RPC_CMD.about, spec: &RPC_CMD, .. },
     SubcommandSpec { name: "deploy", about: DEPLOY_CMD.about, spec: &DEPLOY_CMD, .. },
+    SubcommandSpec { name: "update", about: UPDATE_CMD.about, spec: &UPDATE_CMD, .. },
+    SubcommandSpec { name: "env", about: ENV_CMD.about, spec: &ENV_CMD, .. },
+    SubcommandSpec { name: "home", about: HOME_CMD.about, spec: &HOME_CMD, .. },
+    SubcommandSpec { name: "os", about: OS_CMD.about, spec: &OS_CMD, .. },
     SubcommandSpec { name: "version", about: VERSION_CMD.about, spec: &VERSION_CMD, .. },
     // Hidden internal commands
     SubcommandSpec {
@@ -2447,7 +2650,7 @@ mod tests {
             "\n",
             "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc,\n",
             "            peer, toolchain, warm-toolchain, store, completions, man, prof, top,\n",
-            "            query, codemod, rpc, deploy, version\n",
+            "            query, codemod, rpc, deploy, update, env, home, os, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2468,7 +2671,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, deploy, version\n",
+            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, deploy, update, env, home, os, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
@@ -2701,5 +2904,37 @@ mod tests {
         let peers = run_peers.opt_all("peer", alloc).expect("opt_all peer");
         assert_eq!(peers.as_slice(), &["http://10.0.0.5:41729", "https://peer.example.com"]);
         assert!(parse_in(&BLAZE_APP, &["check", "--peer", "http://10.0.0.5:41729"], alloc).is_err());
+    }
+
+    #[test]
+    fn update_env_home_and_os_subcommands_parse_actions_and_flags() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Matched(upd)) = parse_in(&BLAZE_APP, &["update", "--check", "--offline"], alloc) else {
+            panic!("expected Matched for `blaze update --check --offline`");
+        };
+        assert!(upd.flag("check"));
+        assert!(upd.flag("offline"));
+
+        let Ok(ParseOutcome::Matched(env_hook)) = parse_in(&BLAZE_APP, &["env", "hook", "zsh"], alloc) else {
+            panic!("expected Matched for `blaze env hook zsh`");
+        };
+        assert_eq!(env_hook.positional(0), Some("hook"));
+        assert_eq!(env_hook.positional(1), Some("zsh"));
+
+        let Ok(ParseOutcome::Matched(home_sw)) = parse_in(&BLAZE_APP, &["home", "switch", "--dry-run"], alloc) else {
+            panic!("expected Matched for `blaze home switch --dry-run`");
+        };
+        assert_eq!(home_sw.positional(0), Some("switch"));
+        assert!(home_sw.flag("dry-run"));
+
+        let Ok(ParseOutcome::Matched(os_rb)) =
+            parse_in(&BLAZE_APP, &["os", "rollback", "3", "--platform", "darwin"], alloc)
+        else {
+            panic!("expected Matched for `blaze os rollback 3 --platform darwin`");
+        };
+        assert_eq!(os_rb.positional(0), Some("rollback"));
+        assert_eq!(os_rb.positional(1), Some("3"));
+        assert_eq!(os_rb.opt("platform"), Some("darwin"));
     }
 }

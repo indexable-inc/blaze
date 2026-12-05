@@ -5655,8 +5655,9 @@ mod reach_shard_tests {
 
         let mut rows = Rows::new_in(frame);
         rows.workspace = Workspace::of_lock(lock_bytes, frame);
-        let manifest_path = u32::try_from(rows.names.push("Cargo.toml")).expect("path idx");
-        let lock_path = u32::try_from(rows.names.push("Cargo.lock")).expect("path idx");
+        let arena = frame.arena();
+        let manifest_path = u32::try_from(rows.names.push(&arena, "Cargo.toml")).expect("path idx");
+        let lock_path = u32::try_from(rows.names.push(&arena, "Cargo.lock")).expect("path idx");
         rows.rows.push(crate::sweep::Leaf {
             kind: crate::sweep::LeafKind::Manifest,
             flags: 0,
@@ -6316,8 +6317,9 @@ mod reach_shard_tests {
 
         let mut rows = Rows::new_in(frame);
         rows.workspace = Workspace::of_lock(lock_bytes, frame);
-        let manifest_path = u32::try_from(rows.names.push("Cargo.toml")).expect("path idx");
-        let lock_path = u32::try_from(rows.names.push("Cargo.lock")).expect("path idx");
+        let arena = frame.arena();
+        let manifest_path = u32::try_from(rows.names.push(&arena, "Cargo.toml")).expect("path idx");
+        let lock_path = u32::try_from(rows.names.push(&arena, "Cargo.lock")).expect("path idx");
         rows.rows.push(crate::sweep::Leaf {
             kind: crate::sweep::LeafKind::Manifest,
             flags: 0,

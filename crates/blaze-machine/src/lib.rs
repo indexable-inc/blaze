@@ -42,6 +42,7 @@ pub mod graph;
 pub mod lease;
 pub mod myhill_nerode;
 pub use blaze_fixed::planted;
+pub mod race;
 pub mod record;
 pub mod script;
 pub mod task_frame;
@@ -53,7 +54,8 @@ use core::fmt;
 
 pub use buchi::{
     BuchiError, BuchiPlant, FairnessRule, LassoCounterexample, LivenessProof, LivenessSpec,
-    verify_buchi_liveness, verify_buchi_liveness_with,
+    verify_buchi_liveness, verify_buchi_liveness_with, verify_buchi_liveness_with_terminals,
+    verify_buchi_liveness_with_terminals_planted,
 };
 pub use durable::{
     DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurableHandlerError,
@@ -65,6 +67,7 @@ pub use fixed::{FixedIntoIter, FixedIter, FixedVec, Full};
 pub use graph::{
     EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
     MachineGraph, StateId, StateNode, emit_lean, verify_graph, verify_graph_with,
+    verify_graph_with_terminals, verify_graph_with_terminals_planted,
 };
 pub use lease::{
     Brand, BufferRing, DEFAULT_RING_WORDS, LeaseError, LeasePlant, LeasedBuf, ReturnBuf, RingBufId,
@@ -73,9 +76,15 @@ pub use lease::{
 pub use myhill_nerode::{
     MAX_MINIMIZE_EDGES, MinimalityProof, MinimizeError, MinimizePlant, MinimizedMachine,
     MinimizedMachineGraph, QuotientError, StateEquivalenceMap, StateMappingEntry,
-    UnverifiedMinimization, minimize_graph, minimize_graph_unverified_with, verify_minimality,
+    UnverifiedMinimization, minimize_graph, minimize_graph_unverified_with,
+    minimize_graph_with_terminals, minimize_graph_with_terminals_unverified_with,
+    verify_minimality, verify_minimality_with_terminals,
 };
 pub use planted::{NoPlant, Plant, Planted, Plants};
+pub use race::{
+    BranchFailure, BranchStep, CancelledTransfer, RaceBranch, RacePlant, RaceProgress, RaceSlot,
+    RaceVerdict, TransferHandle, VerifiedRace,
+};
 pub use record::{RecordHandler, RecordableRequest, StepCopy, TranscriptEntry};
 pub use script::{DEFAULT_SCRIPT_CAP, Expect, Script, ScriptError};
 pub use task_frame::{DmaTicket, FrameBusy, TaskFrame, TaskFramePlant};
@@ -293,7 +302,7 @@ pub struct Race<A, B> {
     pub second: B,
 }
 
-impl<A, B> Race<A, B> {
+impl<#[blaze::linear] A, #[blaze::linear] B> Race<A, B> {
     #[inline]
     pub const fn new(first: A, second: B) -> Self {
         Self { first, second }

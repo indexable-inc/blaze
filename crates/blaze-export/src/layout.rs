@@ -4765,12 +4765,14 @@ impl PatchedSlot {
 
 #[cfg(test)]
 mod bolt_tests {
-    use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target, Word};
+    use blaze_code::record::{Space, Symbol, Target, Word};
     use blaze_own::{AVec, Alloc, Vec};
-    use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
+    use blaze_tier::record::{
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        read as read_v2, seal,
+    };
 
     use super::{APPLE_PAGE_BYTES, Member, lay_out};
-    use crate::export::v1_to_v2;
     use crate::input::{Profile, Tier};
     use crate::{elf, macho};
 
@@ -4808,7 +4810,7 @@ mod bolt_tests {
         }
     }
 
-    /// Builds a distinct sealed `bzcode01` record with direct calls, code loads, relro function
+    /// Builds a distinct sealed `bzcode10` record with direct calls, code loads, relro function
     /// pointer words, optional noreturn `brk` trap epilogue, and `NOP` padding to `target_bytes`.
     #[allow(clippy::too_many_arguments)]
     fn make_fn<'a>(
@@ -4820,7 +4822,7 @@ mod bolt_tests {
         target_bytes: usize,
         alloc: Alloc<'a>,
     ) -> AVec<'a, u8> {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = Emitted::new_in(alloc);
         let push_inst = |code: &mut AVec<'a, u8>, inst: u32| {
             code.extend_from_slice(&inst.to_le_bytes());
         };
@@ -4832,15 +4834,19 @@ mod bolt_tests {
             push_inst(&mut r.code, ADRP_X16);
             push_inst(&mut r.code, LDR_X16);
             push_inst(&mut r.code, BLR_X16);
-            let target = r.target(func(callee));
-            r.sites.push(Site { at, kind: SiteKind::Call, target, addend: 0 });
+            let target = u32::try_from(r.targets.len()).unwrap();
+            r.targets.push(func(callee));
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
         for &loaded in loads {
             let at = u32::try_from(r.code.len()).unwrap();
             push_inst(&mut r.code, ADRP_X0);
             push_inst(&mut r.code, LDR_X0);
-            let target = r.target(func(loaded));
-            r.sites.push(Site { at, kind: SiteKind::Load, target, addend: 0 });
+            let target = u32::try_from(r.targets.len()).unwrap();
+            r.targets.push(func(loaded));
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
         let epilogue_bytes = if trap_stub { 4 } else { 8 };
         while r.code.len() + epilogue_bytes < target_bytes {
@@ -4855,14 +4861,14 @@ mod bolt_tests {
         if !relro_refs.is_empty() {
             r.relro.resize(relro_refs.len() * 8, 0);
             for (k, &name) in relro_refs.iter().enumerate() {
-                let target = r.target(func(name));
+                let target = u32::try_from(r.targets.len()).unwrap();
+                r.targets.push(func(name));
                 r.words.push(Word { at: u32::try_from(k * 8).unwrap(), target, addend: 0 });
             }
         }
-        let mut v1 = Vec::new_in(alloc);
-        r.seal().unwrap().encode(&mut v1);
+        declare(&mut r, &TestDeclares).unwrap();
         let mut out = Vec::new_in(alloc);
-        v1_to_v2(CodeView::read(&v1).unwrap(), &TestDeclares, &mut out, alloc).unwrap();
+        encode(&seal(r).unwrap(), &mut out);
         out
     }
 

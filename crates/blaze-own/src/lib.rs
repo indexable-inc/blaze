@@ -28,16 +28,13 @@
 //! | [`Arc`], [`arc::Weak`] | an atomically counted shared value |
 //! | [`Rc`], [`rc::Weak`] | the same, counted on one thread |
 //! | [`VecDeque`] | a ring buffer |
-//! | [`SortedMap`], [`SortedSet`] | ordered by key, a sorted vector searched by halving: for small or read-mostly maps |
 //! | [`SortedSlice`] | a zero-allocation borrowed proof wrapper over `&[(K, V)]` sorted ascending by key for O(log N) lookup |
 //! | [`DisjointRanges`] | a zero-allocation borrowed proof wrapper over sorted disjoint inclusive `(u32, u32)` intervals with O(\|small\| log \|large\|) overlap |
 //! | [`BTreeMap`], [`BTreeSet`] | ordered by key, a B-tree of 15-entry nodes, keys and values in separate columns: for large or insert-heavy maps |
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
-//! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`] | std's `Clone`, `Default`, `From`, `Into` and `FromStr` with the allocator named; `Share` the copy that is another handle ([`make`]) |
-//! | [`Cow`] | borrowed or owned, copied into the allocator the caller names when it must own |
+//! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
 //! | [`UnmanagedBitCol`], [`FrameBitCol`], [`UnmanagedSmallTagCol`], [`FrameSmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | zero-stored-allocator bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
-//! | [`Lists`] | ragged rows (CSR) in two flat arrays: `items: Vec<T, A>` + `ends: Vec<u32, A>` (4 bytes per row) |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
@@ -202,7 +199,6 @@ pub mod testing;
 pub mod text;
 pub mod texts;
 pub mod thin_arc;
-pub mod thin_vec;
 pub mod unmanaged_lists;
 pub mod unmanaged_soa;
 pub mod unmanaged_str;
@@ -214,16 +210,14 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ALists, APaths, ARc, ASortedMap, ASortedSet, AString, ATexts,
-    AThinArc, AThinArcSlice, AThinStr, AThinVec, AVec, Alloc, BBox, BString, BVec, Bump, BumpAlloc, Erased, ExtendTop,
+    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AString,
+    AThinArc, AThinArcSlice, AThinStr, AVec, Alloc, BBox, BString, BVec, Bump, BumpAlloc, Erased, ExtendTop,
     Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
 pub use alloc_ref::Heap;
-pub use lists::Lists;
-pub use paths::{DirId, PathId, PathsView, Paths, SealedPaths};
-pub use segs::{Appender, Segs, SharedSegs};
-pub use texts::{SortedTexts, Texts};
+pub use paths::{DirId, PathId, PathsView};
+pub use segs::{Appender, SharedSegs};
 pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
@@ -264,7 +258,7 @@ pub use lz77::{
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,
     lz77_preload_default, lz77_preload_fast, lz77_scan_default, lz77_scan_fast,
 };
-pub use cow::{Cow, ToOwnedIn};
+pub use cow::ToOwnedIn;
 pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;
 pub use error::AllocFailure;
@@ -284,16 +278,14 @@ pub use pod::{
     AnyBitPattern, BitValid, CastError, CheckedBitPattern, NoUninit, Pod, PodCastError,
     TransparentWrapper, Zeroable,
 };
-pub use pow2_table::{FixedTable, Pow2Array, Pow2Table, SlackSlice, low_u32, top_bits};
+pub use pow2_table::{FixedTable, Pow2Array, SlackSlice, low_u32, top_bits};
 pub use raw::RawBuf;
 pub use rc::Rc;
 pub use soa::Soa;
 pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, SpinMutexOpts, Stuck, Yield};
-pub use sorted::{SortedMap, SortedSet};
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
-pub use thin_vec::ThinVec;
 pub use unmanaged_lists::{UnmanagedLists, UnmanagedOpenRow};
 pub use unmanaged_soa::{FrameSoa, UnmanagedSoa};
 pub use unmanaged_str::{

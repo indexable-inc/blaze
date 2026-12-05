@@ -1186,6 +1186,63 @@ fn check_sig_c_abi(
     Ok(())
 }
 
+/// Decodes an AArch64 hardware CRC32 / CRC32C target intrinsic name into
+/// `(castagnoli, size_log2, requires_machine_crc32_flag)`.
+///
+/// `blaze.a64.crc32*` intrinsics synthesized by mid-end passes require `Machine::CRC32`, whereas
+/// `llvm.aarch64.crc32*` intrinsics come from `core::arch::aarch64::__crc32*` calls already gated
+/// by `#[target_feature(enable = "crc")]` (supporting both Apple Silicon and runtime-dispatched
+/// ARM64 Linux `+crc`).
+const fn crc32_intrinsic_spec(name: &[u8]) -> Option<(bool, u8, bool)> {
+    match name {
+        b"blaze.a64.crc32b" => Some((false, 0, true)),
+        b"blaze.a64.crc32h" => Some((false, 1, true)),
+        b"blaze.a64.crc32w" => Some((false, 2, true)),
+        b"blaze.a64.crc32x" => Some((false, 3, true)),
+        b"blaze.a64.crc32cb" => Some((true, 0, true)),
+        b"blaze.a64.crc32ch" => Some((true, 1, true)),
+        b"blaze.a64.crc32cw" => Some((true, 2, true)),
+        b"blaze.a64.crc32cx" => Some((true, 3, true)),
+        b"llvm.aarch64.crc32b" => Some((false, 0, false)),
+        b"llvm.aarch64.crc32h" => Some((false, 1, false)),
+        b"llvm.aarch64.crc32w" => Some((false, 2, false)),
+        b"llvm.aarch64.crc32x" => Some((false, 3, false)),
+        b"llvm.aarch64.crc32cb" => Some((true, 0, false)),
+        b"llvm.aarch64.crc32ch" => Some((true, 1, false)),
+        b"llvm.aarch64.crc32cw" => Some((true, 2, false)),
+        b"llvm.aarch64.crc32cx" => Some((true, 3, false)),
+        _ => None,
+    }
+}
+
+/// ARMv8-A Cryptographic Extension SHA-256 instruction selector for `Op::TargetIntrinsic`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sha256Intrinsic {
+    H,
+    H2,
+    Su0,
+    Su1,
+}
+
+/// Decodes an AArch64 hardware SHA-256 target intrinsic name into
+/// `(kind, requires_machine_sha2_flag)`.
+///
+/// `blaze.a64.sha256*` requires `Machine::SHA2`, whereas `llvm.aarch64.crypto.sha256*` comes from
+/// `core::arch::aarch64::vsha256*` calls already gated by `#[target_feature(enable = "sha2")]`.
+const fn sha256_intrinsic_spec(name: &[u8]) -> Option<(Sha256Intrinsic, bool)> {
+    match name {
+        b"blaze.a64.sha256h" => Some((Sha256Intrinsic::H, true)),
+        b"blaze.a64.sha256h2" => Some((Sha256Intrinsic::H2, true)),
+        b"blaze.a64.sha256su0" => Some((Sha256Intrinsic::Su0, true)),
+        b"blaze.a64.sha256su1" => Some((Sha256Intrinsic::Su1, true)),
+        b"llvm.aarch64.crypto.sha256h" => Some((Sha256Intrinsic::H, false)),
+        b"llvm.aarch64.crypto.sha256h2" => Some((Sha256Intrinsic::H2, false)),
+        b"llvm.aarch64.crypto.sha256su0" => Some((Sha256Intrinsic::Su0, false)),
+        b"llvm.aarch64.crypto.sha256su1" => Some((Sha256Intrinsic::Su1, false)),
+        _ => None,
+    }
+}
+
 /// Validates that every op, type, signature, slot, and external reference in `view` is within
 /// `misel`'s supported subset. Returns a typed [`TierError`] for anything unsupported.
 pub(crate) fn check_misel_subset(
@@ -1247,6 +1304,7 @@ pub(crate) fn check_misel_subset(
     }
 
     let has_crc32 = (machine.features & Machine::CRC32) != 0;
+    let has_sha2 = (machine.features & Machine::SHA2) != 0;
     for inst in 0..view.len() {
         let op = view.op(inst);
         let res_ty = ty_at(view, inst);
@@ -1570,17 +1628,30 @@ pub(crate) fn check_misel_subset(
                 let intr_id = o.intrinsic();
                 let args = o.values();
                 let name = view.intrinsic_name(intr_id);
-                let is_crc32_b = name == b"blaze.a64.crc32b" || name == b"blaze.a64.crc32cb";
-                let is_crc32_x = name == b"blaze.a64.crc32x" || name == b"blaze.a64.crc32cx";
-                let crc32_ok = has_crc32
-                    && (is_crc32_b || is_crc32_x)
-                    && args.len() == 2
-                    && res_ty == Ty::I32
-                    && args.iter().next().is_some_and(|a0| view.ty(a0) == Ty::I32)
-                    && args.iter().nth(1).is_some_and(|a1| {
-                        let dt = view.ty(a1);
-                        if is_crc32_b { dt == Ty::I32 || dt == Ty::I8 } else { dt == Ty::I64 }
-                    });
+                let crc32_ok = crc32_intrinsic_spec(name).is_some_and(|(_, size, needs_flag)| {
+                    (!needs_flag || has_crc32)
+                        && args.len() == 2
+                        && res_ty == Ty::I32
+                        && args.iter().next().is_some_and(|a0| view.ty(a0) == Ty::I32)
+                        && args.iter().nth(1).is_some_and(|a1| {
+                            let dt = view.ty(a1);
+                            match size {
+                                0 => dt == Ty::I32 || dt == Ty::I8,
+                                1 => dt == Ty::I32 || dt == Ty::I16,
+                                2 => dt == Ty::I32,
+                                _ => dt == Ty::I64,
+                            }
+                        })
+                });
+                let sha256_ok = sha256_intrinsic_spec(name).is_some_and(|(kind, needs_flag)| {
+                    let arity = if kind == Sha256Intrinsic::Su0 { 2 } else { 3 };
+                    (!needs_flag || has_sha2)
+                        && args.len() == arity
+                        && matches!(splat_kind_for_ty(res_ty), Some(SplatKind::Int { elem_size: 2 }))
+                        && args
+                            .iter()
+                            .all(|a| matches!(splat_kind_for_ty(view.ty(a)), Some(SplatKind::Int { elem_size: 2 })))
+                });
                 let sme2_ok = matches!(
                     name,
                     b"blaze.sme2.gemm_f32"
@@ -1625,6 +1696,7 @@ pub(crate) fn check_misel_subset(
                     && res_ty == Ty::NONE
                     && args.iter().next().is_some_and(|ptr| view.ty(ptr) == Ty::PTR))
                     || crc32_ok
+                    || sha256_ok
                     || sme2_ok
                     || neon_ok;
                 if !ok {
@@ -11482,22 +11554,68 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
             return Ok(());
         }
-        if matches!(
-            name,
-            b"blaze.a64.crc32b" | b"blaze.a64.crc32x" | b"blaze.a64.crc32cb" | b"blaze.a64.crc32cx"
-        ) {
+        if let Some((castagnoli, size, _)) = crc32_intrinsic_spec(name) {
             let (Some(a0), Some(a1)) = (it.next(), it.next()) else {
                 return Err(refuse(Some(inst), "crc32 missing args"));
             };
             let rn = self.get_val(a0, true);
             let rm = self.get_val(a1, true);
             let dst = self.alloc_res_vreg(inst, Ty::I32);
-            let castagnoli = name == b"blaze.a64.crc32cb" || name == b"blaze.a64.crc32cx";
-            let wide = name == b"blaze.a64.crc32x" || name == b"blaze.a64.crc32cx";
             self.push_op(
-                MOp::Crc32 { dst: MReg::V(dst), rn, rm, castagnoli, wide },
+                MOp::Crc32 { dst: MReg::V(dst), rn, rm, castagnoli, size },
                 MInstFlags::NONE,
             );
+            return Ok(());
+        }
+        if let Some((kind, _)) = sha256_intrinsic_spec(name) {
+            let dst = self.alloc_res_vreg(inst, res_ty);
+            match kind {
+                Sha256Intrinsic::Su0 => {
+                    let (Some(a0), Some(a1)) = (it.next(), it.next()) else {
+                        return Err(refuse(Some(inst), "sha256su0 missing args"));
+                    };
+                    let rd_in = self.get_val(a0, false);
+                    let rn = self.get_val(a1, false);
+                    self.push_op(
+                        MOp::VecAlu {
+                            op: VecAluOp::Mov,
+                            dst: MReg::V(dst),
+                            rn: rd_in,
+                            rm: None,
+                            elem_size: 0,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    self.push_op(MOp::Sha256Su0 { dst: MReg::V(dst), rn }, MInstFlags::NONE);
+                }
+                Sha256Intrinsic::H | Sha256Intrinsic::H2 | Sha256Intrinsic::Su1 => {
+                    let (Some(a0), Some(a1), Some(a2)) = (it.next(), it.next(), it.next()) else {
+                        return Err(refuse(Some(inst), "sha256 missing args"));
+                    };
+                    let rd_in = self.get_val(a0, false);
+                    let rn = self.get_val(a1, false);
+                    let rm = self.get_val(a2, false);
+                    self.push_op(
+                        MOp::VecAlu {
+                            op: VecAluOp::Mov,
+                            dst: MReg::V(dst),
+                            rn: rd_in,
+                            rm: None,
+                            elem_size: 0,
+                        },
+                        MInstFlags::NONE,
+                    );
+                    let op = match kind {
+                        Sha256Intrinsic::H => MOp::Sha256H { dst: MReg::V(dst), rn, rm },
+                        Sha256Intrinsic::H2 => MOp::Sha256H2 { dst: MReg::V(dst), rn, rm },
+                        Sha256Intrinsic::Su1 => MOp::Sha256Su1 { dst: MReg::V(dst), rn, rm },
+                        Sha256Intrinsic::Su0 => {
+                            return Err(refuse(Some(inst), "sha256su0 arity"));
+                        }
+                    };
+                    self.push_op(op, MInstFlags::NONE);
+                }
+            }
             return Ok(());
         }
         if let Some(stub_kind) = match name {
@@ -21716,5 +21834,238 @@ mod tests {
             plain_words.iter().all(|&w| w != crate::aarch64_spectre::BTI_C && w != crate::aarch64_spectre::MSR_SSBS_0),
             "default non-SFI mode must not emit BTI c or MSR SSBS #0"
         );
+    }
+
+    #[test]
+    fn arm64_hw_crc32c_and_sha256_emit_real_crypto_instructions_and_match_vectors() {
+        let alloc = test_alloc();
+
+        // 1. CRC32C: exercise all 4 Castagnoli widths (`crc32cx`, `crc32cw`, `crc32ch`, `crc32cb`)
+        //    through `llvm.aarch64.crc32c*` intrinsics (available even without `Machine::CRC32`
+        //    for runtime-dispatched `#[target_feature(enable = "crc")]` functions!).
+        {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I64), Param::of(Ty::I32), Param::of(Ty::I32), Param::of(Ty::I32)],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let init = b.param(Ty::I32);
+            let d64 = b.param(Ty::I64);
+            let d32 = b.param(Ty::I32);
+            let d16 = b.param(Ty::I32);
+            let d8 = b.param(Ty::I32);
+            let sig_x = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
+            let sig_w = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+            let cx = b.intrinsic("llvm.aarch64.crc32cx", sig_x);
+            let cw = b.intrinsic("llvm.aarch64.crc32cw", sig_w);
+            let ch = b.intrinsic("llvm.aarch64.crc32ch", sig_w);
+            let cb = b.intrinsic("llvm.aarch64.crc32cb", sig_w);
+            let c1 = b.target_intrinsic(cx, &[init, d64]);
+            let c2 = b.target_intrinsic(cw, &[c1, d32]);
+            let c3 = b.target_intrinsic(ch, &[c2, d16]);
+            let c4 = b.target_intrinsic(cb, &[c3, d8]);
+            b.ret(&[c4]);
+
+            let func = b.finish_checked().expect("crc32c LIR finish");
+            let verified = verify(func.view()).expect("crc32c LIR verify");
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .expect("misel must emit ARM64 HW crc32cx/cw/ch/cb");
+            let mut words = Vec::with_capacity_in(emitted.code.len() / 4, alloc);
+            for chunk in emitted.code.chunks_exact(4) {
+                words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            assert!(words.iter().any(|&w| (w & 0xffe0_fc00) == 0x9ac0_5c00), "missing crc32cx word");
+            assert!(words.iter().any(|&w| (w & 0xffe0_fc00) == 0x1ac0_5800), "missing crc32cw word");
+            assert!(words.iter().any(|&w| (w & 0xffe0_fc00) == 0x1ac0_5400), "missing crc32ch word");
+            assert!(words.iter().any(|&w| (w & 0xffe0_fc00) == 0x1ac0_5000), "missing crc32cb word");
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            {
+                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                // SAFETY: Valid AAPCS64 function matching `(u32, u64, u32, u32, u32) -> u32`.
+                let f: extern "C" fn(u32, u64, u32, u32, u32) -> u32 = unsafe { exec.as_fn() };
+                // Check 15 bytes: b"12345678" (8B) + b"9abc" (4B) + b"de" (2B) + b"f" (1B).
+                let payload = b"123456789abcdef";
+                let w8 = u64::from_le_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7],
+                ]);
+                let w4 = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let w2 = u32::from(u16::from_le_bytes([payload[12], payload[13]]));
+                let w1 = u32::from(payload[14]);
+                let got = !f(!0u32, w8, w4, w2, w1);
+                // Reference Castagnoli CRC-32C of b"123456789abcdef".
+                let mut want = !0u32;
+                for &byte in payload {
+                    want ^= u32::from(byte);
+                    for _ in 0..8 {
+                        want = if (want & 1) != 0 { (want >> 1) ^ 0x82F6_3B78 } else { want >> 1 };
+                    }
+                }
+                assert_eq!(got, !want, "hardware crc32cx+cw+ch+cb must match Castagnoli reference");
+            }
+        }
+
+        // 2. SHA-256: full 64-round FIPS 180-4 compression via `llvm.aarch64.crypto.sha256{h,h2,su0,su1}`.
+        {
+            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                &[],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let state_ptr = b.param(Ty::PTR);
+            let block_ptr = b.param(Ty::PTR);
+            let k_ptr = b.param(Ty::PTR);
+
+            let sig3 = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(v4), Param::of(v4), Param::of(v4)],
+                &[Param::of(v4)],
+            );
+            let sig2 = b.sig(Conv::C, Variadic::No, &[Param::of(v4), Param::of(v4)], &[Param::of(v4)]);
+            let i_h = b.intrinsic("llvm.aarch64.crypto.sha256h", sig3);
+            let i_h2 = b.intrinsic("llvm.aarch64.crypto.sha256h2", sig3);
+            let i_su0 = b.intrinsic("llvm.aarch64.crypto.sha256su0", sig2);
+            let i_su1 = b.intrinsic("llvm.aarch64.crypto.sha256su1", sig3);
+
+            let abcd0 = b.load(v4, Flags::NONE, state_ptr, 0, MemAttrs::aligned(2));
+            let efgh0 = b.load(v4, Flags::NONE, state_ptr, 16, MemAttrs::aligned(2));
+            let mut w = [
+                b.load(v4, Flags::NONE, block_ptr, 0, MemAttrs::aligned(2)),
+                b.load(v4, Flags::NONE, block_ptr, 16, MemAttrs::aligned(2)),
+                b.load(v4, Flags::NONE, block_ptr, 32, MemAttrs::aligned(2)),
+                b.load(v4, Flags::NONE, block_ptr, 48, MemAttrs::aligned(2)),
+            ];
+            let mut abcd = abcd0;
+            let mut efgh = efgh0;
+            for group in 0usize..16 {
+                let at = group % 4;
+                if group >= 4 {
+                    let early = b.target_intrinsic(i_su0, &[w[at], w[(at + 1) % 4]]);
+                    w[at] = b.target_intrinsic(i_su1, &[early, w[(at + 2) % 4], w[(at + 3) % 4]]);
+                }
+                let k_off = i32::try_from(group * 16).expect("k_off fits i32");
+                let kv = b.load(v4, Flags::NONE, k_ptr, k_off, MemAttrs::aligned(2));
+                let wk = b.binary(Op::Add, Flags::NONE, w[at], kv);
+                let abcd_prev = abcd;
+                abcd = b.target_intrinsic(i_h, &[abcd, efgh, wk]);
+                efgh = b.target_intrinsic(i_h2, &[efgh, abcd_prev, wk]);
+            }
+            let abcd_out = b.binary(Op::Add, Flags::NONE, abcd, abcd0);
+            let efgh_out = b.binary(Op::Add, Flags::NONE, efgh, efgh0);
+            b.store(Flags::NONE, abcd_out, state_ptr, 0, MemAttrs::aligned(2));
+            b.store(Flags::NONE, efgh_out, state_ptr, 16, MemAttrs::aligned(2));
+            b.ret(&[]);
+
+            let func = b.finish_checked().expect("sha256 LIR finish");
+            let verified = verify(func.view()).expect("sha256 LIR verify");
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .expect("misel must emit ARM64 HW sha256h/h2/su0/su1");
+
+            let mut n_h = 0u32;
+            let mut n_h2 = 0u32;
+            let mut n_su0 = 0u32;
+            let mut n_su1 = 0u32;
+            for chunk in emitted.code.chunks_exact(4) {
+                let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if (w & 0xffe0_fc00) == 0x5e00_4000 {
+                    n_h += 1;
+                } else if (w & 0xffe0_fc00) == 0x5e00_5000 {
+                    n_h2 += 1;
+                } else if (w & 0xffff_fc00) == 0x5e28_2800 {
+                    n_su0 += 1;
+                } else if (w & 0xffe0_fc00) == 0x5e00_6000 {
+                    n_su1 += 1;
+                }
+            }
+            assert_eq!(n_h, 16, "must emit 16 sha256h instructions");
+            assert_eq!(n_h2, 16, "must emit 16 sha256h2 instructions");
+            assert_eq!(n_su0, 12, "must emit 12 sha256su0 instructions");
+            assert_eq!(n_su1, 12, "must emit 12 sha256su1 instructions");
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            {
+                let exec = blaze_inproc::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                // SAFETY: Valid AAPCS64 function matching `(*mut u32, *const u32, *const u32) -> ()`.
+                let f: extern "C" fn(*mut u32, *const u32, *const u32) = unsafe { exec.as_fn() };
+                let mut state: [u32; 8] = [
+                    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                ];
+                let k: [u32; 64] = [
+                    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+                    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+                    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+                    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+                    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+                    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+                    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+                    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+                ];
+                // Padded FIPS 180-4 B.1 block for b"abc": 0x61 0x62 0x63 0x80, zeros, 24 bits.
+                let mut block = [0u32; 16];
+                block[0] = 0x6162_6380;
+                block[15] = 24;
+                f(state.as_mut_ptr(), block.as_ptr(), k.as_ptr());
+                assert_eq!(
+                    state,
+                    [
+                        0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223,
+                        0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad,
+                    ],
+                    "hardware SHA-256 block must match NIST FIPS 180-4 B.1 bit-for-bit"
+                );
+            }
+        }
+
+        // 3. `blaze.a64.sha256h` requires `Machine::SHA2` (refused without, accepted with).
+        {
+            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let a = b.load(v4, Flags::NONE, p, 0, MemAttrs::aligned(2));
+            let c = b.load(v4, Flags::NONE, p, 16, MemAttrs::aligned(2));
+            let w = b.load(v4, Flags::NONE, p, 32, MemAttrs::aligned(2));
+            let sig3 = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(v4), Param::of(v4), Param::of(v4)],
+                &[Param::of(v4)],
+            );
+            let i_h = b.intrinsic("blaze.a64.sha256h", sig3);
+            let out = b.target_intrinsic(i_h, &[a, c, w]);
+            b.store(Flags::NONE, out, p, 0, MemAttrs::aligned(2));
+            b.ret(&[]);
+            let func = b.finish_checked().expect("blaze.a64.sha256h LIR finish");
+            let verified = verify(func.view()).expect("blaze.a64.sha256h LIR verify");
+
+            assert!(
+                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc).is_err(),
+                "blaze.a64.sha256h must be refused when Machine::SHA2 is unset"
+            );
+            let mut sha2_opts = default_opts();
+            sha2_opts.machine.features |= Machine::SHA2;
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, sha2_opts, alloc)
+                .expect("blaze.a64.sha256h must emit when Machine::SHA2 is set");
+            let has_sha256h = emitted.code.chunks_exact(4).any(|ch| {
+                (u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) & 0xffe0_fc00) == 0x5e00_4000
+            });
+            assert!(has_sha256h, "blaze.a64.sha256h must emit real sha256h instruction");
+        }
     }
 }

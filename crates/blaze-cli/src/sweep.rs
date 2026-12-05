@@ -19,7 +19,7 @@
 
 use blaze_drive::{WireError, WireWhy};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, Texts, Vec};
+use blaze_own::{BTreeMap, FrameTexts, Vec};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, FsKind, Meta, ReadWrite};
@@ -538,7 +538,7 @@ pub enum Plant {
 
 /// Rows in a frame: the paths in one buffer.
 pub struct Rows<'f> {
-    pub names: Texts<&'f Frame>,
+    pub names: FrameTexts<'f>,
     pub rows: Vec<Leaf, &'f Frame>,
     /// The checkout's workspace, when this request read its lock's bytes (the layout's
     /// [`read_manifest`] of it, or the follow of its row when its stamp did not prove it): what
@@ -552,7 +552,7 @@ const LOCK_ROW: &str = "Cargo.lock";
 
 impl<'f> Rows<'f> {
     pub fn new_in(frame: &'f Frame) -> Rows<'f> {
-        Rows { names: Texts::new_in(frame), rows: Vec::new_in(frame), workspace: None }
+        Rows { names: FrameTexts::new(), rows: Vec::new_in(frame), workspace: None }
     }
 
     /// The workspace of the lock read as `text`, when `path` is the checkout's lock.
@@ -578,7 +578,8 @@ impl<'f> Rows<'f> {
     }
 
     pub fn push(&mut self, kind: LeafKind, flags: u8, path: &str, stamp: Option<Stamp>, id: ContentId) {
-        let path = self.names.push(path) as u32;
+        let arena = (*self.rows.allocator()).arena();
+        let path = u32::try_from(self.names.push(&arena, path)).expect("sweep path idx fits in u32");
         self.rows.push(Leaf { kind, flags, path, stamp, id });
     }
 
@@ -992,7 +993,8 @@ pub(crate) fn cargo_target_tagged(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame)
 }
 
 pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame) -> Result<Option<Listing<'f>>, CliError> {
-    let mut names: Texts<&'f Frame> = Texts::new_in(frame);
+    let arena = frame.arena();
+    let mut names: FrameTexts<'f> = FrameTexts::new();
     let mut kinds: Vec<bool, &Frame> = Vec::new_in(frame);
     // The checkout's root is the `Dir` itself: always there (the command opened it).
     let listed = match dir.is_empty() {
@@ -1013,7 +1015,7 @@ pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame)
             bstd::fs::EntryKind::Other | bstd::fs::EntryKind::Gone => continue,
         };
         if wanted(last, first, is_dir, target_tagged) {
-            names.push(first);
+            names.push(&arena, first);
             kinds.push(is_dir);
         }
     }
@@ -1059,7 +1061,7 @@ pub(crate) fn wanted(last: &str, name: &str, is_dir: bool, target_tagged: bool) 
 
 /// A directory's entries as the layout is handed them, in name order.
 pub struct Listing<'f> {
-    pub names: Texts<&'f Frame>,
+    pub names: FrameTexts<'f>,
     /// Whether entry `i` is a directory.
     pub dirs: Vec<bool, &'f Frame>,
 }

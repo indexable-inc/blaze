@@ -7849,7 +7849,7 @@ fn main() -> i32 {
         let mut state = MakerState::new(
             &lazy,
             main_key,
-            Isa { lse: true, os: Os::MacOs },
+            Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
             OverflowChecks::Off,
             blaze_build::UbChecks::Off,
             blaze_build::Panic::Unwind,
@@ -8186,7 +8186,7 @@ pub extern "C" fn main() -> i32 {
         let mut state = MakerState::new(
             &lazy,
             main_key,
-            Isa { lse: true, os: Os::MacOs },
+            Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
             OverflowChecks::Off,
             blaze_build::UbChecks::Off,
             blaze_build::Panic::Unwind,
@@ -8444,7 +8444,7 @@ fn main() -> i32 {
 
         let shared: SharedLazyFrontHandle =
             std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
-        let isa = Isa { lse: true, os: Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 
         // Worker A: compiles `caller` BEFORE `ptr_addr`. Must NOT trigger `NeedPoly`,
         // `SharedLazyFront::poly_usage` misses, or speculative `check_one` on `ptr_addr`,
@@ -8753,7 +8753,7 @@ fn main() -> i32 {
 
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
-        let isa = Isa { lse: true, os: Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
         let mut state = MakerState::new(
             &lazy,
             main_key,
@@ -8909,7 +8909,7 @@ fn main() -> i32 {
         let ground = PortableTys::new_in(alloc);
         let mut work_name = blaze_own::Vec::new_in(alloc);
         encode_instance(work_key, List::EMPTY, ground.view(), alloc, &mut work_name).expect("work name");
-        let isa = Isa { lse: true, os: Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 
         // Worker A: populates `fn_row_facts`, `resolve_cache`, `drop_impl_cache`, and `track_caller_cache`.
         let frame_a = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_a");

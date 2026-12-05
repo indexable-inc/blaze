@@ -1756,7 +1756,7 @@ pub extern "C" fn __rust_enable_lse() {}
         }
         let producer = blaze_ids::producer::Producers::for_tests(b"cb weak elf").get::<blaze_ids::producer::CodeBuilder>();
         let builder = blaze_ladder::code_records::Builder {
-            isa: blaze_emit::Isa { lse: false, os: blaze_emit::Os::Linux },
+            isa: blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: false, os: blaze_emit::Os::Linux },
             tier: blaze_ladder::code_records::TierName::Reference,
             settings: blaze_ladder::code_records::Settings::baseline(OverflowChecks::Off, Panic::Abort),
             toolchain: blaze_toolchain::ToolchainId([9; 32]),

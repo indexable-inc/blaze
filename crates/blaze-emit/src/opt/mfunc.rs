@@ -761,8 +761,16 @@ pub enum MOp {
     Ret,
     Brk { imm: u16 },
     Prfm { base: MReg, imm12: u16 },
-    /// Hardware CRC32 / CRC32C (`crc32b`/`crc32x`/`crc32cb`/`crc32cx`).
-    Crc32 { dst: MReg, rn: MReg, rm: MReg, castagnoli: bool, wide: bool },
+    /// Hardware CRC32 / CRC32C (`crc32{,c}{b,h,w,x}`): `size` is log2 bytes (`0`=b, `1`=h, `2`=w, `3`=x).
+    Crc32 { dst: MReg, rn: MReg, rm: MReg, castagnoli: bool, size: u8 },
+    /// ARMv8-A Cryptographic Extension `sha256h qd, qn, vm.4s` (`dst` is read and overwritten).
+    Sha256H { dst: MReg, rn: MReg, rm: MReg },
+    /// ARMv8-A Cryptographic Extension `sha256h2 qd, qn, vm.4s` (`dst` is read and overwritten).
+    Sha256H2 { dst: MReg, rn: MReg, rm: MReg },
+    /// ARMv8-A Cryptographic Extension `sha256su0 vd.4s, vn.4s` (`dst` is read and overwritten).
+    Sha256Su0 { dst: MReg, rn: MReg },
+    /// ARMv8-A Cryptographic Extension `sha256su1 vd.4s, vn.4s, vm.4s` (`dst` is read and overwritten).
+    Sha256Su1 { dst: MReg, rn: MReg, rm: MReg },
     /// Load-acquire (`ldarb`/`ldarh`/`ldar`).
     Ldar { dst: MReg, base: MReg, size: MemSize },
     /// Store-release (`stlrb`/`stlrh`/`stlr`).
@@ -866,6 +874,10 @@ impl MOp {
             | Self::Brk { .. }
             | Self::Prfm { .. }
             | Self::Crc32 { .. }
+            | Self::Sha256H { .. }
+            | Self::Sha256H2 { .. }
+            | Self::Sha256Su0 { .. }
+            | Self::Sha256Su1 { .. }
             | Self::Ldar { .. }
             | Self::Stlr { .. }
             | Self::LseRmw { .. }
@@ -950,6 +962,10 @@ impl MOp {
             | Self::Brk { .. }
             | Self::Prfm { .. }
             | Self::Crc32 { .. }
+            | Self::Sha256H { .. }
+            | Self::Sha256H2 { .. }
+            | Self::Sha256Su0 { .. }
+            | Self::Sha256Su1 { .. }
             | Self::Ldar { .. }
             | Self::Stlr { .. }
             | Self::LseRmw { .. }
@@ -1030,6 +1046,10 @@ impl MOp {
             | Self::Tbnz { .. }
             | Self::Prfm { .. }
             | Self::Crc32 { .. }
+            | Self::Sha256H { .. }
+            | Self::Sha256H2 { .. }
+            | Self::Sha256Su0 { .. }
+            | Self::Sha256Su1 { .. }
             | Self::Ldar { .. }
             | Self::Stlr { .. }
             | Self::LseRmw { .. }
@@ -2074,10 +2094,24 @@ fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
         }
-        MOp::Crc32 { dst, rn, rm, .. } => {
+        MOp::Crc32 { dst, rn, rm, size, .. } => {
+            if size > 3 {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
             verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
             verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
             verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
+        }
+        MOp::Sha256H { dst, rn, rm }
+        | MOp::Sha256H2 { dst, rn, rm }
+        | MOp::Sha256Su1 { dst, rn, rm } => {
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
+            verify_reg(func, inst, rm, OperandRole::Vec128)?;
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
         }
         MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
             if size.is_fp_or_vec() {
@@ -4097,11 +4131,37 @@ fn encode_inst(
             let b = req_gpr_or_sp(inst, base)?;
             out.push(enc::prfm_pldl1keep(b, u16_to_u32(imm12)));
         }
-        MOp::Crc32 { dst, rn, rm, castagnoli, wide } => {
+        MOp::Crc32 { dst, rn, rm, castagnoli, size } => {
+            if size > 3 {
+                return Err(MEncodeError::InvalidOperand { inst });
+            }
             let rd = req_gpr_or_zr(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
             let m = req_gpr_or_zr(inst, rm)?;
-            out.push(enc::crc32(castagnoli, if wide { 3 } else { 0 }, rd, n, m));
+            out.push(enc::crc32(castagnoli, u32::from(size), rd, n, m));
+        }
+        MOp::Sha256H { dst, rn, rm } => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm)?;
+            out.push(enc::sha256h_v(rd, n, m));
+        }
+        MOp::Sha256H2 { dst, rn, rm } => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm)?;
+            out.push(enc::sha256h2_v(rd, n, m));
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            out.push(enc::sha256su0_v(rd, n));
+        }
+        MOp::Sha256Su1 { dst, rn, rm } => {
+            let rd = req_vec(inst, dst)?;
+            let n = req_vec(inst, rn)?;
+            let m = req_vec(inst, rm)?;
+            out.push(enc::sha256su1_v(rd, n, m));
         }
         MOp::Ldar { dst, base, size } => {
             let sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
@@ -5016,5 +5076,75 @@ mod tests {
         assert_eq!(MInst(7).0, 7);
         assert_eq!(MCond::from_enc(MCond::Hs.to_enc()), MCond::Hs);
         assert_eq!(MCond::Lt.invert(), MCond::Ge);
+    }
+
+    #[test]
+    fn mencode_arm64_hw_crc32_and_sha256_exact_words_and_format() {
+        let alloc = test_alloc();
+        let mut func = new_post_ra(Os::MacOs);
+        let b0 = func.new_block(false);
+        func.begin_block(b0);
+        // All 4 Castagnoli CRC32C widths (b/h/w/x) + IEEE CRC32x.
+        func.push_inst(
+            MOp::Crc32 { dst: MReg::gpr(0), rn: MReg::gpr(1), rm: MReg::gpr(2), castagnoli: true, size: 0 },
+            MInstFlags::NONE,
+        );
+        func.push_inst(
+            MOp::Crc32 { dst: MReg::gpr(0), rn: MReg::gpr(1), rm: MReg::gpr(2), castagnoli: true, size: 1 },
+            MInstFlags::NONE,
+        );
+        func.push_inst(
+            MOp::Crc32 { dst: MReg::gpr(0), rn: MReg::gpr(1), rm: MReg::gpr(2), castagnoli: true, size: 2 },
+            MInstFlags::NONE,
+        );
+        func.push_inst(
+            MOp::Crc32 { dst: MReg::gpr(0), rn: MReg::gpr(1), rm: MReg::gpr(2), castagnoli: true, size: 3 },
+            MInstFlags::NONE,
+        );
+        func.push_inst(
+            MOp::Crc32 { dst: MReg::gpr(0), rn: MReg::gpr(1), rm: MReg::gpr(2), castagnoli: false, size: 3 },
+            MInstFlags::NONE,
+        );
+        // All 4 ARMv8-A SHA-256 instructions (`sha256h`, `sha256h2`, `sha256su0`, `sha256su1`).
+        func.push_inst(
+            MOp::Sha256H { dst: MReg::vec(0), rn: MReg::vec(1), rm: MReg::vec(2) },
+            MInstFlags::NONE,
+        );
+        func.push_inst(
+            MOp::Sha256H2 { dst: MReg::vec(3), rn: MReg::vec(4), rm: MReg::vec(5) },
+            MInstFlags::NONE,
+        );
+        func.push_inst(MOp::Sha256Su0 { dst: MReg::vec(6), rn: MReg::vec(7) }, MInstFlags::NONE);
+        func.push_inst(
+            MOp::Sha256Su1 { dst: MReg::vec(8), rn: MReg::vec(9), rm: MReg::vec(10) },
+            MInstFlags::NONE,
+        );
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(b0);
+
+        assert_eq!(mverify(&func), Ok(()));
+        let encoded = mencode(&func, alloc).expect("ARM64 HW crypto mencode must succeed");
+        assert_eq!(encoded.words.len(), 10);
+        // Exact ARM Architecture Reference Manual 32-bit encodings:
+        assert_eq!(encoded.words[0], 0x1ac2_5020, "crc32cb w0, w1, w2");
+        assert_eq!(encoded.words[1], 0x1ac2_5420, "crc32ch w0, w1, w2");
+        assert_eq!(encoded.words[2], 0x1ac2_5820, "crc32cw w0, w1, w2");
+        assert_eq!(encoded.words[3], 0x9ac2_5c20, "crc32cx w0, w1, x2");
+        assert_eq!(encoded.words[4], 0x9ac2_4c20, "crc32x w0, w1, x2");
+        assert_eq!(encoded.words[5], 0x5e02_4020, "sha256h q0, q1, v2.4s");
+        assert_eq!(encoded.words[6], 0x5e05_5083, "sha256h2 q3, q4, v5.4s");
+        assert_eq!(encoded.words[7], 0x5e28_28e6, "sha256su0 v6.4s, v7.4s");
+        assert_eq!(encoded.words[8], 0x5e0a_6128, "sha256su1 v8.4s, v9.4s, v10.4s");
+        assert_eq!(encoded.words[9], enc::ret());
+
+        let asm = super::super::mfmt::format_mfunc_string(&func, alloc);
+        assert!(asm.contains("crc32cb w0, w1, w2"), "mfmt crc32cb:\n{asm}");
+        assert!(asm.contains("crc32ch w0, w1, w2"), "mfmt crc32ch:\n{asm}");
+        assert!(asm.contains("crc32cw w0, w1, w2"), "mfmt crc32cw:\n{asm}");
+        assert!(asm.contains("crc32cx w0, w1, x2"), "mfmt crc32cx:\n{asm}");
+        assert!(asm.contains("sha256h q0, q1, v2.4s"), "mfmt sha256h:\n{asm}");
+        assert!(asm.contains("sha256h2 q3, q4, v5.4s"), "mfmt sha256h2:\n{asm}");
+        assert!(asm.contains("sha256su0 v6.4s, v7.4s"), "mfmt sha256su0:\n{asm}");
+        assert!(asm.contains("sha256su1 v8.4s, v9.4s, v10.4s"), "mfmt sha256su1:\n{asm}");
     }
 }

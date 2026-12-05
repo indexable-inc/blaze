@@ -44,7 +44,7 @@ const LANG_CRATES: [usize; 1] = [0];
 const READS: [Read; 1] = [Read { fact: [3; 32], digest: [4; 32] }];
 
 fn isa() -> Isa {
-    Isa { lse: true, os: Os::MacOs }
+    Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }
 }
 
 fn builder() -> Builder {

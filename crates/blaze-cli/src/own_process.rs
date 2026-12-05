@@ -2759,6 +2759,10 @@ fn load_blzlir_by_base_key<'m, D: Driver>(
 /// target OS/ISA without SIGILL, while developer machines still hit them via [`load_opt_cas_for_machine`].
 pub(crate) fn portable_opt_machine(isa: Isa) -> ExportLtoMachine {
     let mut machine = export_machine(isa);
+    if isa.arch == blaze_emit::Arch::X86_64 {
+        machine.features = ExportLtoMachine::X64_LEVEL;
+        return machine;
+    }
     machine.features = (if isa.lse { ExportLtoMachine::LSE } else { 0 })
         | (if isa.os == Os::MacOs { ExportLtoMachine::DOTPROD | ExportLtoMachine::CRC32 } else { 0 });
     machine
@@ -3498,6 +3502,9 @@ pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, f
     h.part(&symbol);
     h.part(&base_code_key);
     h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+    if isa.arch == blaze_emit::Arch::X86_64 {
+        h.part(b"x86_64");
+    }
     h.part(&features.to_le_bytes());
     CasKey(h.finish())
 }
@@ -3534,6 +3541,9 @@ pub(crate) fn opt_ptr_key_with_inlined(
     h.part(&symbol);
     h.part(&base_code_key);
     h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+    if isa.arch == blaze_emit::Arch::X86_64 {
+        h.part(b"x86_64");
+    }
     h.part(&features.to_le_bytes());
     let count_u32 = u32::try_from(inlined_callees.len()).unwrap_or(u32::MAX);
     h.part(&count_u32.to_le_bytes());
@@ -6507,14 +6517,15 @@ mod tests {
     fn opt_ptr_key_is_deterministic_and_sensitive_to_every_input() {
         let sym = [0x11u8; 32];
         let base = [0x22u8; 32];
-        let mac_lse = Isa { os: Os::MacOs, lse: true };
+        let mac_lse = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let k1 = opt_ptr_key(sym, base, mac_lse, 0x03);
         let k2 = opt_ptr_key(sym, base, mac_lse, 0x03);
         assert_eq!(k1, k2, "opt_ptr_key must be deterministic");
         assert_ne!(k1, opt_ptr_key([0x12u8; 32], base, mac_lse, 0x03), "symbol must affect key");
         assert_ne!(k1, opt_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03), "base_code_key must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { os: Os::Linux, lse: true }, 0x03), "os must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::Linux, lse: true }, 0x03), "os must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, os: Os::Linux, lse: false }, 0x03), "arch must affect key");
         assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x07), "host features must affect key");
     }
 
@@ -6536,7 +6547,7 @@ mod tests {
             Err(err) => panic!("open store: {err:?}"),
         };
 
-        let ptr = opt_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
+        let ptr = opt_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, 0x01);
         assert!(load_opt_cas(&lent, ptr).expect("miss").is_none());
 
         let mut rec = CodeRecord::new_in(alloc);
@@ -6554,7 +6565,7 @@ mod tests {
 
         // Direct `Namespace::PUBLIC` opt persistence (used by TRUSTED_BUILDER / R2 publish)
         // must hit via `load_opt_cas` AND `load_opt_cas_for_machine` portable fallback!
-        let mac_isa = Isa { os: Os::MacOs, lse: true };
+        let mac_isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let portable_features = portable_opt_machine(mac_isa).features;
         let pub_ptr = opt_ptr_key([0x66u8; 32], [0x77u8; 32], mac_isa, portable_features);
         let (pp, pr) = save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
@@ -6571,7 +6582,7 @@ mod tests {
         assert_eq!(hbytes, code_bytes.as_slice());
 
         // Corrupt bytes stored under a separate pointer must be rejected by `CodeView::read`.
-        let bad_ptr = opt_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
+        let bad_ptr = opt_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, 0x01);
         let _ = save_opt_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad");
         assert!(load_opt_cas(&lent, bad_ptr).expect("load bad").is_none());
     }
@@ -6687,7 +6698,7 @@ mod tests {
         assert_eq!(symbol, sym);
         assert_eq!(got_base, base_key);
 
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let mut worker_frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
         let worker_out = tier_arena.local();
@@ -6863,7 +6874,7 @@ mod tests {
         root_name[..16].copy_from_slice(&ROOT_ITEM.to_le_bytes());
         let root_sym = blaze_ladder::symbols::fn_symbol_of_name(&root_name).0;
 
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"tier-up-blzlir-test").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
@@ -7305,7 +7316,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"drive-tiered-dst").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
@@ -8083,7 +8094,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"finish-spec-push-dst").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
@@ -8447,7 +8458,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"cold-wavefront-dst").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
@@ -8768,7 +8779,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"opt-identical-test").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
@@ -9018,7 +9029,7 @@ mod tests {
             Err(err) => panic!("open store: {err:?}"),
         };
 
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let features = ExportLtoMachine::LSE;
         let sym_caller = [0x11u8; 32];
         let base_caller = [0x22u8; 32];
@@ -9393,7 +9404,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"warm-proactive-cold-front").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
@@ -9615,7 +9626,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { os: Os::MacOs, lse: true };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_machine(isa);
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);

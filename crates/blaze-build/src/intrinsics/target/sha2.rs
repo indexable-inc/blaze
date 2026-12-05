@@ -53,6 +53,8 @@
 
 use core::alloc::Allocator;
 
+use blaze_lir::builder::{Param, Variadic};
+use blaze_lir::func::Conv;
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 
 use super::neon::IntShape;
@@ -194,60 +196,16 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: Sha2Fn, ops: &[V
     if ops.len() != f.vectors() {
         return None;
     }
+    if matches!(f, Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su0 | Sha2Fn::Sha256su1) {
+        let vty = f.shape().ty();
+        let params = [Param::of(vty); 3];
+        let sig = b.sig(Conv::C, Variadic::No, &params[..f.vectors()], &[Param::of(vty)]);
+        let id = b.intrinsic(f.link_name(), sig);
+        return Some(b.target_intrinsic(id, ops));
+    }
     let ty = Ty::scalar(f.shape().elem());
     let mut l = Lanes { b, ty };
     Some(match (f, ops) {
-        (Sha2Fn::Sha256h | Sha2Fn::Sha256h2, &[d, n, m]) => {
-            let (x, y) = if f == Sha2Fn::Sha256h { (d, n) } else { (n, d) };
-            let [mut a, mut bb, mut c, mut dd] = l.lanes::<4>(x);
-            let [mut e, mut ff, mut g, mut h] = l.lanes::<4>(y);
-            let w = l.lanes::<4>(m);
-            for &wk in &w {
-                // choose(e, f, g) = ((f ^ g) & e) ^ g
-                let fg = l.xor(ff, g);
-                let fge = l.and(fg, e);
-                let ch = l.xor(fge, g);
-                // majority(a, b, c) = (a & b) | ((a | b) & c)
-                let ab = l.and(a, bb);
-                let a_or_b = l.op(Op::Or, a, bb);
-                let abc = l.and(a_or_b, c);
-                let maj = l.op(Op::Or, ab, abc);
-                let s1 = l.three_rotations(e, [6, 11, 25]);
-                let hs1 = l.add(h, s1);
-                let t = l.add3(hs1, ch, wk);
-                let s0 = l.three_rotations(a, [2, 13, 22]);
-                let s0maj = l.add(s0, maj);
-                let new_a = l.add(t, s0maj);
-                let new_e = l.add(t, dd);
-                (h, g, ff, e) = (g, ff, e, new_e);
-                (dd, c, bb, a) = (c, bb, a, new_a);
-            }
-            if f == Sha2Fn::Sha256h { l.vector(d, [a, bb, c, dd]) } else { l.vector(d, [e, ff, g, h]) }
-        }
-        (Sha2Fn::Sha256su0, &[d, n]) => {
-            let dv = l.lanes::<4>(d);
-            let [n0, ..] = l.lanes::<4>(n);
-            let t = [dv[1], dv[2], dv[3], n0];
-            let mut out = dv;
-            for (o, (&te, &de)) in out.iter_mut().zip(t.iter().zip(&dv)) {
-                let s = l.small_sigma(te, 7, 18, 3);
-                *o = l.add(s, de);
-            }
-            l.vector(d, out)
-        }
-        (Sha2Fn::Sha256su1, &[d, n, m]) => {
-            let dv = l.lanes::<4>(d);
-            let nv = l.lanes::<4>(n);
-            let mv = l.lanes::<4>(m);
-            let t0 = [nv[1], nv[2], nv[3], mv[0]];
-            let mut out = dv;
-            for e in 0..4 {
-                let from = if e < 2 { mv[e + 2] } else { out[e - 2] };
-                let s = l.small_sigma(from, 17, 19, 10);
-                out[e] = l.add3(s, dv[e], t0[e]);
-            }
-            l.vector(d, out)
-        }
         (Sha2Fn::Sha512h, &[w, x, y]) => {
             let [w0, w1] = l.lanes::<2>(w);
             let [x0, x1] = l.lanes::<2>(x);

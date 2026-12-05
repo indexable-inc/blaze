@@ -30,7 +30,7 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, each_value, filled, successors};
+use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, filled, successors};
 use crate::func::{NONE, SlotId};
 use crate::{Block, Op, Ty};
 
@@ -96,7 +96,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
         for at in view.block(Block(b as u32)) {
             let op = view.op(at);
             let mut k = 0usize;
-            each_value(view, at, |v| {
+            view.each_value(at, |v| {
                 let through = (op == Op::Load && k == 0)
                     || (op == Op::Store && k == 1)
                     || (matches!(op, Op::Memcpy | Op::Memmove | Op::Memcmp) && (k == 0 || k == 1))

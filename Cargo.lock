@@ -603,6 +603,7 @@ dependencies = [
  "blaze-drive",
  "blaze-emit",
  "blaze-engine",
+ "blaze-env",
  "blaze-expand",
  "blaze-export",
  "blaze-fetch",
@@ -906,6 +907,20 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-sort",
+]
+
+[[package]]
+name = "blaze-env"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-hex",
+ "blaze-lex",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-sha256",
+ "blaze-sim",
+ "blaze-text",
 ]
 
 [[package]]
@@ -2345,10 +2360,13 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
+ "blaze-code-db",
+ "blaze-formal",
  "blaze-format-core",
  "blaze-hash",
  "blaze-id",
  "blaze-ids",
+ "blaze-machine",
  "blaze-own",
  "blaze-sim",
  "blaze-solve",

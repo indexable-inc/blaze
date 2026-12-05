@@ -4,10 +4,14 @@ use core::fmt;
 
 use blaze_code::datum::{Datum, DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{
-    CodeRecord, CodeView, PositionField, PositionPart, PositionRow, Site, SiteKind, Space,
-    Symbol as CodeSymbol, Target,
+    CodeRecord, CodeView, PositionField, PositionPart, PositionRow, Space, Symbol as CodeSymbol,
+    Target,
 };
-use blaze_export::{DataPlace, DataWord, Entry, ExportLinkTimes, Function, Panic, Platform, ProgramIn, Tier};
+use blaze_export::{
+    DataPlace, DataWord, Entry, ExportLinkTimes, Panic, Platform, RecordDeclare,
+    RecordDeclaredKind, RecordDeclares, RecordFunction, RecordsProgramIn, Tier, TierEmitted,
+    TierReloc, TierRelocKind, declare_record, encode_record, read_record, seal_record,
+};
 use blaze_ladder::body_ids::{LIR_STUB_MAGIC, RowKind};
 use blaze_ladder::code_records::{CodeKey, entry_of};
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
@@ -31,18 +35,71 @@ use super::walk_cache::*;
 
 #[test]
 fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_conflicts() {
-    assert_eq!(select_build_mode(BuildTarget::Native, false, false, false).expect("default"), BuildMode::JitOnCall);
-    assert_eq!(select_build_mode(BuildTarget::Native, true, false, false).expect("--jit"), BuildMode::JitOnCall);
-    assert_eq!(select_build_mode(BuildTarget::Native, false, true, false).expect("--aot-experimental"), BuildMode::StandaloneAot);
-    assert_eq!(select_build_mode(BuildTarget::Native, false, true, true).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
+    let host = TargetTriple::host().expect("supported host target");
+    assert_eq!(select_build_mode(host, false, false, false).expect("default"), BuildMode::JitOnCall);
+    assert_eq!(select_build_mode(host, true, false, false).expect("--jit"), BuildMode::JitOnCall);
+    assert_eq!(select_build_mode(host, false, true, false).expect("--aot-experimental"), BuildMode::StandaloneAot);
+    assert_eq!(select_build_mode(host, false, true, true).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
     assert!(matches!(
-        select_build_mode(BuildTarget::Native, true, true, false),
+        select_build_mode(host, true, true, false),
         Err(CliError::Usage(msg)) if msg.contains("not both")
     ));
     assert!(matches!(
-        select_build_mode(BuildTarget::Native, false, false, true),
+        select_build_mode(host, false, false, true),
         Err(CliError::Usage(msg)) if msg.contains("--release") && msg.contains("--aot-experimental")
     ));
+
+    // Cross-target builds default to StandaloneAot and loudly refuse `--jit`.
+    let cross = if host == TargetTriple::Aarch64AppleDarwin {
+        TargetTriple::Aarch64UnknownLinuxGnu
+    } else {
+        TargetTriple::Aarch64AppleDarwin
+    };
+    assert!(!cross.is_host());
+    assert_eq!(select_build_mode(cross, false, false, false).expect("cross default"), BuildMode::StandaloneAot);
+    assert_eq!(select_build_mode(cross, false, true, false).expect("cross --aot-experimental"), BuildMode::StandaloneAot);
+    assert!(matches!(
+        select_build_mode(cross, true, false, false),
+        Err(CliError::Usage(msg)) if msg.contains("--jit") && msg.contains("cross-compile")
+    ));
+}
+
+#[test]
+fn parse_build_target_and_shape_separate_all_five_targets() {
+    for target in TargetTriple::ALL {
+        let parsed = TargetTriple::resolve(Some(target.as_str())).expect("parse target");
+        assert!(parsed == target);
+    }
+    assert!(TargetTriple::resolve(Some("unknown-target-triple")).is_err());
+
+    let picked = run_package::Program {
+        package: "demo",
+        bin: "app",
+        manifest: "Cargo.toml",
+        root: "src/main.rs",
+        edition: "2024",
+    };
+    let ws = Some(blaze_ids::ContentId::of("test ws", b"ws"));
+    let crate_key = blaze_id::CrateItemKey(blaze_ids::ContentId::of("test crate", b"app"));
+    let shapes = TargetTriple::ALL.map(|target| build_program_shape_for_target(&picked, ws, crate_key, target));
+    for i in 0..shapes.len() {
+        for j in (i + 1)..shapes.len() {
+            assert_ne!(
+                shapes[i],
+                shapes[j],
+                "build shapes for {} and {} must not collide",
+                TargetTriple::ALL[i].as_str(),
+                TargetTriple::ALL[j].as_str(),
+            );
+        }
+    }
+    if let Some(host) = TargetTriple::host() {
+        assert_eq!(
+            build_program_shape_for_target(&picked, ws, crate_key, host),
+            build_program_shape(&picked, ws, crate_key),
+            "host target shape must match build_program_shape for PGO reuse",
+        );
+    }
 }
 
 #[test]
@@ -189,8 +246,9 @@ fn materialize_positionless_patches_line_and_column_slots() {
     let sym = CodeSymbol::of_name("test_pos");
     let materialized = materialize_positionless(
         sym,
-        raw_view,
-        |item, site| {
+        encoded.as_slice(),
+        "test code record",
+        |item, site| -> Result<(u32, u32), &'static str> {
             calls += 1;
             assert_eq!(item, ItemKey(0x1234));
             assert_eq!(site, 10);
@@ -203,9 +261,50 @@ fn materialize_positionless_patches_line_and_column_slots() {
     .expect("materialize");
 
     assert_eq!(calls, 1, "adjacent position rows at the same site reuse the lookup");
-    assert_eq!(materialized.positions(), 0);
+    assert_eq!(materialized.position_slots(), 0);
     assert_eq!(&materialized.relro()[0..4], &42u32.to_le_bytes());
     assert_eq!(&materialized.relro()[4..8], &7u32.to_le_bytes());
+
+    // Native `bzcode10` record with position slots also patches and strips slots cleanly.
+    let mut e10 = TierEmitted::new_in(alloc);
+    e10.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    e10.relro.extend_from_slice(&[0u8; 8]);
+    e10.position_slots.push(PositionRow {
+        part: PositionPart::Relro,
+        at: 0,
+        field: PositionField::Line,
+        item: 0x5678,
+        site: 30,
+    });
+    e10.position_slots.push(PositionRow {
+        part: PositionPart::Relro,
+        at: 4,
+        field: PositionField::Col,
+        item: 0x5678,
+        site: 30,
+    });
+    let mut enc10 = Vec::new_in(alloc);
+    encode_record(&seal_record(e10).expect("seal bzcode10"), &mut enc10);
+    let mut calls10 = 0usize;
+    let mat10 = materialize_positionless(
+        sym,
+        enc10.as_slice(),
+        "test bzcode10 record",
+        |item, site| -> Result<(u32, u32), &'static str> {
+            calls10 += 1;
+            assert_eq!(item, ItemKey(0x5678));
+            assert_eq!(site, 30);
+            Ok((88, 9))
+        },
+        &frame,
+        bump,
+        heap,
+    )
+    .expect("materialize bzcode10");
+    assert_eq!(calls10, 1);
+    assert_eq!(mat10.position_slots(), 0);
+    assert_eq!(&mat10.relro()[0..4], &88u32.to_le_bytes());
+    assert_eq!(&mat10.relro()[4..8], &9u32.to_le_bytes());
 }
 
 #[test]
@@ -237,6 +336,20 @@ fn datum_to_export_converts_words_and_places() {
     assert_eq!(exported.words[1], DataWord { at: 8, target: Some(func_target), addend: 0 });
 }
 
+struct TestBuildDeclares;
+
+impl RecordDeclares for TestBuildDeclares {
+    fn declared(&self, t: Target) -> Option<RecordDeclare<'_>> {
+        match t.space {
+            Space::Func => Some(RecordDeclare { kind: RecordDeclaredKind::Instance, item: 1, name: b"fn" }),
+            Space::Static => Some(RecordDeclare { kind: RecordDeclaredKind::Static, item: 1, name: &[] }),
+            Space::Vtable => Some(RecordDeclare { kind: RecordDeclaredKind::Vtable, item: 1, name: b"vt" }),
+            Space::Tls => Some(RecordDeclare { kind: RecordDeclaredKind::ThreadLocal, item: 1, name: &[] }),
+            Space::Outside | Space::WeakOutside => None,
+        }
+    }
+}
+
 #[test]
 fn code_touches_tls_detects_space_tls_and_getter() {
     let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
@@ -245,19 +358,20 @@ fn code_touches_tls_detects_space_tls_and_getter() {
     let getter = CodeSymbol::of_name("tls_getter");
     let desc = CodeSymbol::of_name("tls_desc");
 
-    let mut plain = CodeRecord::new_in(alloc);
+    let mut plain = TierEmitted::new_in(alloc);
     plain.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
     let mut plain_bytes = Vec::new_in(alloc);
-    plain.seal().expect("seal").encode(&mut plain_bytes);
-    let plain_view = CodeView::read(plain_bytes.as_slice()).expect("read");
+    encode_record(&seal_record(plain).expect("seal"), &mut plain_bytes);
+    let plain_view = read_record(plain_bytes.as_slice()).expect("read");
     assert!(!code_touches_tls(&plain_view, getter, desc));
 
-    let mut with_tls = CodeRecord::new_in(alloc);
+    let mut with_tls = TierEmitted::new_in(alloc);
     with_tls.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-    with_tls.target(Target { space: Space::Tls, symbol: CodeSymbol::of_name("var") });
+    with_tls.targets.push(Target { space: Space::Tls, symbol: CodeSymbol::of_name("var") });
+    declare_record(&mut with_tls, &TestBuildDeclares).expect("declare");
     let mut tls_bytes = Vec::new_in(alloc);
-    with_tls.seal().expect("seal").encode(&mut tls_bytes);
-    let tls_view = CodeView::read(tls_bytes.as_slice()).expect("read");
+    encode_record(&seal_record(with_tls).expect("seal"), &mut tls_bytes);
+    let tls_view = read_record(tls_bytes.as_slice()).expect("read");
     assert!(code_touches_tls(&tls_view, getter, desc));
 }
 
@@ -461,7 +575,7 @@ fn lir_only_code_store_intercepts_stubs_and_forwards_real_entries() {
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
     let ctx = LirKeyCtx {
         producer_digest: [0x33; 32],
-        machine: export_lto_machine(Isa { os: Os::MacOs, lse: true }),
+        machine: export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }),
         symbol: CodeSymbol::of_name("stub_fn"),
         body_key: [0x44; 32],
         reads: &reads,
@@ -574,21 +688,45 @@ fn parallel_assemble_helpers_match_serial_materialize_and_datum_bit_identically(
     });
     let mut encoded = Vec::new_in(alloc);
     rec.seal().expect("seal").encode(&mut encoded);
-    let raw_view = CodeView::read(encoded.as_slice()).expect("read");
     let sym = CodeSymbol::of_name("par_assemble_pos");
 
-    let serial_view = materialize_positionless(sym, raw_view, |_, _| Ok((99, 13)), &frame, bump, heap).expect("serial");
-    let par_rec = materialize_positionless_shared(sym, raw_view, |_, _| Ok((99, 13)), alloc, shared).expect("par");
+    let serial_view = materialize_positionless(
+        sym,
+        encoded.as_slice(),
+        "test",
+        |_, _| -> Result<(u32, u32), &'static str> { Ok((99, 13)) },
+        &frame,
+        bump,
+        heap,
+    )
+    .expect("serial");
+    let par_rec = materialize_positionless_shared(
+        sym,
+        encoded.as_slice(),
+        "test",
+        |_, _| -> Result<(u32, u32), &'static str> { Ok((99, 13)) },
+        alloc,
+        shared,
+    )
+    .expect("par");
     let AssembledRecord::Materialized(par_bytes) = par_rec else {
         panic!("position-bearing record must materialize");
     };
-    let par_view = CodeView::read(par_bytes.as_slice()).expect("read par");
+    let par_view = read_record(par_bytes.as_slice()).expect("read par");
     assert_eq!(par_view.code(), serial_view.code());
     assert_eq!(par_view.relro(), serial_view.relro());
-    assert_eq!(par_view.positions(), 0);
+    assert_eq!(par_view.position_slots(), 0);
 
-    // Zero-position record must stay zero-copy `Borrowed`.
-    let zero_rec = materialize_positionless_shared(sym, serial_view, |_, _| Ok((1, 1)), alloc, shared).expect("zero");
+    // Zero-position native `bzcode10` record must stay zero-copy `Borrowed`.
+    let zero_rec = materialize_positionless_shared(
+        sym,
+        serial_view.bytes(),
+        "test",
+        |_, _| -> Result<(u32, u32), &'static str> { Ok((1, 1)) },
+        alloc,
+        shared,
+    )
+    .expect("zero");
     assert!(matches!(zero_rec, AssembledRecord::Borrowed(_)));
 
     // 2. `datum_to_export_shared` matches `datum_to_export` identically.
@@ -1715,42 +1853,51 @@ fn cli_export_runner_parallel_matches_sequential_macho_and_elf() {
         .collect();
     let mut encoded: std::vec::Vec<AVec<'static, u8>> = std::vec::Vec::with_capacity(num_fns);
     for i in 0..num_fns {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = TierEmitted::new_in(alloc);
         r.code.extend_from_slice(&stp.to_le_bytes());
         r.code.extend_from_slice(&mov_fp.to_le_bytes());
         let call_at = u32::try_from(r.code.len()).unwrap();
-        let t = r.target(Target { space: Space::Func, symbol: syms[(i + 1) % num_fns] });
+        let t = u32::try_from(r.targets.len()).unwrap();
+        r.targets.push(Target { space: Space::Func, symbol: syms[(i + 1) % num_fns] });
         r.code.extend_from_slice(&adrp_x16.to_le_bytes());
         r.code.extend_from_slice(&ldr_x16.to_le_bytes());
         r.code.extend_from_slice(&blr_x16.to_le_bytes());
-        r.sites.push(Site { at: call_at, kind: SiteKind::Call, target: t, addend: 0 });
+        r.relocs.push(TierReloc { at: call_at, in_relro: false, kind: TierRelocKind::GotPage21, target: t, addend: 0 });
+        r.relocs.push(TierReloc { at: call_at + 4, in_relro: false, kind: TierRelocKind::GotPageOff12, target: t, addend: 0 });
         if i == 0 {
             let exit_at = u32::try_from(r.code.len()).unwrap();
-            let te = r.outside("exit");
+            let exit_sym = CodeSymbol::of_name("exit");
+            let te = u32::try_from(r.targets.len()).unwrap();
+            r.targets.push(Target { space: Space::Outside, symbol: exit_sym });
+            let name_at = u32::try_from(r.text.len()).unwrap();
+            r.text.extend_from_slice(b"exit");
+            r.names.push((exit_sym, name_at, 4));
             r.code.extend_from_slice(&adrp_x16.to_le_bytes());
             r.code.extend_from_slice(&ldr_x16.to_le_bytes());
             r.code.extend_from_slice(&blr_x16.to_le_bytes());
-            r.sites.push(Site { at: exit_at, kind: SiteKind::Call, target: te, addend: 0 });
+            r.relocs.push(TierReloc { at: exit_at, in_relro: false, kind: TierRelocKind::GotPage21, target: te, addend: 0 });
+            r.relocs.push(TierReloc { at: exit_at + 4, in_relro: false, kind: TierRelocKind::GotPageOff12, target: te, addend: 0 });
         }
         for _ in 0..1024 {
             r.code.extend_from_slice(&nop.to_le_bytes());
         }
         r.code.extend_from_slice(&ldp.to_le_bytes());
         r.code.extend_from_slice(&ret.to_le_bytes());
+        declare_record(&mut r, &TestBuildDeclares).expect("declare");
         let mut buf = Vec::new_in(alloc);
-        r.seal().expect("seal").encode(&mut buf);
+        encode_record(&seal_record(r).expect("seal"), &mut buf);
         encoded.push(buf);
     }
-    let funcs: std::vec::Vec<Function<'_>> = syms
+    let funcs: std::vec::Vec<RecordFunction<'_>> = syms
         .iter()
         .zip(encoded.iter())
-        .map(|(&symbol, bytes)| Function {
+        .map(|(&symbol, bytes)| RecordFunction {
             symbol,
-            record: CodeView::read(bytes.as_slice()).expect("view"),
+            record: read_record(bytes.as_slice()).expect("view"),
             tier: Tier::Fast,
         })
         .collect();
-    let prog = ProgramIn {
+    let prog = RecordsProgramIn {
         name: "cli_export_runner_test",
         functions: &funcs,
         data: &[],
@@ -1793,10 +1940,10 @@ fn cli_export_runner_parallel_matches_sequential_macho_and_elf() {
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
             let mut out_1 = Vec::new_in(alloc);
             let mut out_4 = Vec::new_in(alloc);
-            let (exp_1, _) = blaze_export::export_par(&prog, platform, &mut out_1, alloc, &runner_1)
-                .expect("1-worker export_par");
-            let (exp_4, _) = blaze_export::export_par(&prog, platform, &mut out_4, alloc, &runner_4)
-                .expect("4-worker export_par");
+            let (exp_1, _) = blaze_export::export_records_par(&prog, platform, &mut out_1, alloc, &runner_1)
+                .expect("1-worker export_records_par");
+            let (exp_4, _) = blaze_export::export_records_par(&prog, platform, &mut out_4, alloc, &runner_4)
+                .expect("4-worker export_records_par");
             assert_eq!(exp_1, exp_4);
             assert_eq!(out_1.as_slice(), out_4.as_slice(), "CliExportRunner must be byte-identical across worker counts");
         }
@@ -1848,7 +1995,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let machine = export_lto_machine(Isa { os: Os::MacOs, lse: true });
+    let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
     let producer = [0xA5u8; 32];
     let reads = [Read { fact: [0x17; 32], digest: [0x29; 32] }];
 
@@ -2671,7 +2818,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let machine = export_lto_machine(Isa { os: Os::MacOs, lse: true });
+    let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
     let producer = [0x5Au8; 32];
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
 

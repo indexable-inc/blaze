@@ -55,10 +55,14 @@ impl<A: Allocator + Clone> Run<'_, A> {
         }
 
         let crc_spec = match name {
-            b"blaze.a64.crc32b" => Some((8u32, CRC32_IEEE_POLY)),
-            b"blaze.a64.crc32x" => Some((64u32, CRC32_IEEE_POLY)),
-            b"blaze.a64.crc32cb" => Some((8u32, CRC32_CASTAGNOLI_POLY)),
-            b"blaze.a64.crc32cx" => Some((64u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32b" | b"llvm.aarch64.crc32b" => Some((8u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32h" | b"llvm.aarch64.crc32h" => Some((16u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32w" | b"llvm.aarch64.crc32w" => Some((32u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32x" | b"llvm.aarch64.crc32x" => Some((64u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32cb" | b"llvm.aarch64.crc32cb" => Some((8u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32ch" | b"llvm.aarch64.crc32ch" => Some((16u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32cw" | b"llvm.aarch64.crc32cw" => Some((32u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32cx" | b"llvm.aarch64.crc32cx" => Some((64u32, CRC32_CASTAGNOLI_POLY)),
             _ => None,
         };
         if let Some((bits, poly)) = crc_spec {
@@ -67,22 +71,32 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 return Err(EvalError::Unsupported {
                     inst,
                     op: Op::TargetIntrinsic,
-                    what: "a `blaze.a64.crc32*` intrinsic without exactly 2 integer arguments",
+                    what: "a CRC32 target intrinsic without exactly 2 integer arguments",
                 });
             };
             let (crc_raw, crc_bits) = self.int(inst, crc_v)?;
             let (data_raw, data_bits) = self.int(inst, data_v)?;
-            let data_ok = if bits == 8 { data_bits == 8 || data_bits == 32 } else { data_bits == 64 };
+            let data_ok = match bits {
+                8 => data_bits == 8 || data_bits == 32,
+                16 => data_bits == 16 || data_bits == 32,
+                32 => data_bits == 32,
+                _ => data_bits == 64,
+            };
             let res_ok = self.width(inst)? == 32;
             if crc_bits != 32 || !data_ok || !res_ok {
                 return Err(EvalError::Unsupported {
                     inst,
                     op: Op::TargetIntrinsic,
-                    what: "a `blaze.a64.crc32*` intrinsic with unsupported operand or result width",
+                    what: "a CRC32 target intrinsic with unsupported operand or result width",
                 });
             }
             let acc = u32::try_from(crc_raw & u128::from(u32::MAX)).unwrap_or(0);
-            let data_mask = if bits == 8 { 0xffu128 } else { u128::from(u64::MAX) };
+            let data_mask = match bits {
+                8 => 0xffu128,
+                16 => 0xffffu128,
+                32 => u128::from(u32::MAX),
+                _ => u128::from(u64::MAX),
+            };
             let data = u64::try_from(data_raw & data_mask).unwrap_or(0);
             let res = crc32_step(acc, data, bits, poly);
             return Ok(Ok(Some(Val::Int(u128::from(res)))));

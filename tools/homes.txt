@@ -29,7 +29,7 @@ memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
 phf	crates/blaze-phf	blaze_phf::Phf
 query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix
-ragged rows (CSR)	crates/blaze-own	blaze_own::Lists
+ragged rows (CSR)	crates/blaze-own	blaze_own::FrameLists / blaze_own::UnmanagedLists
 semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256

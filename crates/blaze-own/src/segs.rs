@@ -1,6 +1,4 @@
-//! An append-only vector of doubling segments: in place of one `Vec` grown to a gigabyte, which
-//! copies every value at each doubling and holds the old and the new buffer at once at the
-//! last one (docs/plan/design/std.md, "What std makes easy to get slow").
+//! An append-only vector of doubling segments: [`SharedSegs`] and its one [`Appender`].
 //!
 //! Segment `s` holds `FIRST << s` values; a segment is allocated when the first value lands in
 //! it and never moves, so nothing is copied on growth, the peak is the values plus the unfilled
@@ -8,8 +6,7 @@
 //! by a leading-zeros count and a shift: for `j = i + FIRST`, the segment is
 //! `log2(j) - log2(FIRST)` and the offset `j - (FIRST << segment)`.
 //!
-//! [`Segs`] is the owned form, appended through `&mut self`. [`SharedSegs`] is the shared one:
-//! one [`Appender`] at a time pushes, and any thread reads below the published length
+//! One [`Appender`] at a time pushes, and any thread reads below the published length
 //! ([`SharedSegs::get`]), with no lock: the appender writes the value (and, at a segment's
 //! first value, the segment's pointer) and then publishes the length with a release store; a
 //! reader's acquire load of the length makes everything below it visible. Its interleavings
@@ -18,15 +15,13 @@
 
 use core::{
     alloc::{Allocator, Layout},
-    fmt,
     marker::PhantomData,
-    ops::{Index, IndexMut},
     ptr::{self, NonNull},
 };
 
 use crate::{
     error::{AllocFailure, fail},
-    vec::{Refused, out_of_bounds},
+    vec::Refused,
 };
 
 /// The atomics of [`SharedSegs`]: `core`'s, or the model checker's in a model build.
@@ -102,175 +97,6 @@ unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *mut T>, len
             // SAFETY: allocated by `alloc` with this layout, freed once.
             unsafe { alloc.deallocate(NonNull::new_unchecked(seg.cast::<u8>()), layout) };
         }
-    }
-}
-
-/// An append-only vector of doubling segments ([module](self)): a push never moves a value, an index is two shifts and one load.
-pub struct Segs<T, A: Allocator> {
-    /// Segment `s`'s first slot, or null before a value lands in it.
-    segs: [*mut T; SEGMENTS],
-    len: usize,
-    alloc: A,
-    owns: PhantomData<T>,
-}
-
-// SAFETY: a `Segs` owns its values as a `Vec` does.
-unsafe impl<T: Send, A: Allocator + Send> Send for Segs<T, A> {}
-// SAFETY: `&Segs` gives only `&T`.
-unsafe impl<T: Sync, A: Allocator + Sync> Sync for Segs<T, A> {}
-
-impl<T, A: Allocator> Segs<T, A> {
-    pub const fn new_in(alloc: A) -> Segs<T, A> {
-        Segs { segs: [ptr::null_mut(); SEGMENTS], len: 0, alloc, owns: PhantomData }
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Appends `value`; its index. Nothing already in moves.
-    #[track_caller]
-    #[inline]
-    pub fn push(&mut self, value: T) -> usize {
-        match self.try_push(value) {
-            Ok(i) => i,
-            Err(refused) => fail(refused.why),
-        }
-    }
-
-    /// [`Segs::push`], or the value handed back with the [`AllocFailure`] when a new segment
-    /// could not be had.
-    #[inline]
-    pub fn try_push(&mut self, value: T) -> Result<usize, Refused<T>> {
-        let i = self.len;
-        let (s, at) = locate(i);
-        if at == 0 && self.segs[s].is_null() {
-            match allocate_segment::<T, A>(&self.alloc, s, i) {
-                Ok(seg) => self.segs[s] = seg.as_ptr(),
-                Err(why) => return Err(Refused { value, why }),
-            }
-        }
-        // SAFETY: segment `s` is allocated and `at` is inside it; the slot is past the length,
-        // so empty.
-        unsafe { self.segs[s].add(at).write(value) };
-        self.len = i + 1;
-        Ok(i)
-    }
-
-    #[inline]
-    pub fn get(&self, i: usize) -> Option<&T> {
-        if i >= self.len {
-            return None;
-        }
-        let (s, at) = locate(i);
-        // SAFETY: below the length, so its segment is allocated and the slot holds a value.
-        Some(unsafe { &*self.segs[s].add(at) })
-    }
-
-    #[inline]
-    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
-        if i >= self.len {
-            return None;
-        }
-        let (s, at) = locate(i);
-        // SAFETY: as `get`, borrowed mutably with the vector.
-        Some(unsafe { &mut *self.segs[s].add(at) })
-    }
-
-    /// The values as slices, one a segment, in order.
-    pub fn segments(&self) -> Segments<'_, T> {
-        Segments { segs: &self.segs, next: 0, left: self.len }
-    }
-
-    /// Every value, in order.
-    pub fn iter(&self) -> impl Iterator<Item = &T> + '_ {
-        self.segments().flatten()
-    }
-
-    /// Drops every value; the segments are kept for the next pushes.
-    pub fn clear(&mut self) {
-        let len = core::mem::replace(&mut self.len, 0);
-        let mut left = len;
-        for (s, &seg) in self.segs.iter().enumerate() {
-            if left == 0 {
-                break;
-            }
-            let here = left.min(segment_len(s));
-            left -= here;
-            // SAFETY: the first `here` slots hold values; the length is already 0, so a
-            // panicking drop leaks the rest rather than dropping one twice.
-            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
-        }
-    }
-
-    /// The bytes of the segments allocated: the values plus the newest segment's unfilled part.
-    pub fn heap_bytes(&self) -> usize {
-        self.segs.iter().enumerate().filter(|(_, seg)| !seg.is_null()).map(|(s, _)| segment_len(s) * size_of::<T>()).sum()
-    }
-}
-
-impl<T, A: Allocator> Drop for Segs<T, A> {
-    fn drop(&mut self) {
-        // SAFETY: the first `len` slots hold values; the segments were made by `alloc`.
-        unsafe { drop_and_free(self.segs.iter().copied(), self.len, &self.alloc) };
-    }
-}
-
-impl<T, A: Allocator> Index<usize> for Segs<T, A> {
-    type Output = T;
-
-    #[track_caller]
-    #[inline]
-    fn index(&self, i: usize) -> &T {
-        match self.get(i) {
-            Some(value) => value,
-            None => out_of_bounds("Segs::index", i, self.len),
-        }
-    }
-}
-
-impl<T, A: Allocator> IndexMut<usize> for Segs<T, A> {
-    #[track_caller]
-    #[inline]
-    fn index_mut(&mut self, i: usize) -> &mut T {
-        let len = self.len;
-        match self.get_mut(i) {
-            Some(value) => value,
-            None => out_of_bounds("Segs::index_mut", i, len),
-        }
-    }
-}
-
-impl<T: fmt::Debug, A: Allocator> fmt::Debug for Segs<T, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
-/// The values of a [`Segs`] as one slice a segment.
-pub struct Segments<'a, T> {
-    segs: &'a [*mut T; SEGMENTS],
-    next: usize,
-    left: usize,
-}
-
-impl<'a, T> Iterator for Segments<'a, T> {
-    type Item = &'a [T];
-
-    fn next(&mut self) -> Option<&'a [T]> {
-        if self.left == 0 {
-            return None;
-        }
-        let s = self.next;
-        let here = self.left.min(segment_len(s));
-        self.next += 1;
-        self.left -= here;
-        // SAFETY: values below the length: their segment is allocated and holds `here` of them.
-        Some(unsafe { core::slice::from_raw_parts(self.segs[s], here) })
     }
 }
 

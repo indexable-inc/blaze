@@ -2091,11 +2091,41 @@ mod par_tests {
     use core::fmt::Write as _;
 
     use super::*;
-    use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Target};
-    use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow};
-    use crate::input::{Data, DataPlace, DataWord, Entry, Function, Panic, Platform, ProgramIn, Tier};
+    use blaze_code::record::{Space, Target};
+    use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
+    use blaze_tier::record::{
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        read as read_v2, seal,
+    };
+    use crate::input::{
+        Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
+    };
     use crate::tests::ThreadExportRunner;
-    use crate::{check, export_par};
+    use crate::{check, export_records_par};
+
+    struct MachoTestDeclares;
+    impl Declares for MachoTestDeclares {
+        fn declared(&self, t: Target) -> Option<Declare<'_>> {
+            match t.space {
+                Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+                Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+                Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+                Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+                Space::Outside | Space::WeakOutside => None,
+            }
+        }
+    }
+
+    fn push_outside(r: &mut Emitted<'_>, name: &str) -> u32 {
+        let sym = Symbol::of_name(name);
+        let idx = u32::try_from(r.targets.len()).unwrap();
+        r.targets.push(Target { space: Space::Outside, symbol: sym });
+        let at = u32::try_from(r.text.len()).unwrap();
+        let len = u32::try_from(name.len()).unwrap();
+        r.text.extend_from_slice(name.as_bytes());
+        r.names.push((sym, at, len));
+        idx
+    }
 
     #[test]
     fn macho_write_native_par_is_byte_identical_across_worker_counts_with_fixups_eh_and_symtab() {
@@ -2110,10 +2140,10 @@ mod par_tests {
 
         // Personality (no frame)
         {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
+            encode(&seal(r).unwrap(), &mut enc);
             records.push((pers_sym, enc));
             let mut name = AString::new_in(alloc);
             name.push_str("rust_eh_personality");
@@ -2132,14 +2162,15 @@ mod par_tests {
                 let _ = write!(sym_buf, "m_fn_{idx}");
                 Symbol::of_name(sym_buf.as_str())
             };
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
             r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes());
-            let ext = r.outside(if idx % 2 == 0 { "puts" } else { "exit" });
+            let ext = push_outside(&mut r, if idx % 2 == 0 { "puts" } else { "exit" });
             r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
             r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
             r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());
-            r.sites.push(Site { at: 8, kind: SiteKind::Call, target: ext, addend: 0 });
+            r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: ext, addend: 0 });
+            r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: ext, addend: 0 });
             let imm = u32::try_from(idx & 0xFFFF).unwrap();
             r.code.extend_from_slice(&(0x5280_0000u32 | (imm << 5)).to_le_bytes());
             for _ in 0..6 {
@@ -2148,17 +2179,14 @@ mod par_tests {
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             if idx % 3 == 0 {
-                unwind::fill(
-                    &mut r,
-                    Frame { x_pairs: 0b00101, d_pairs: 0b0001 },
-                    &[UnwindRow { start: 24, len: 12, landing: 52, action: Action::Cleanup }],
-                )
-                .unwrap();
+                r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0001 });
+                r.unwind.push(UnwindRow { start: 24, len: 12, landing: 52, action: Action::Cleanup });
             } else {
-                unwind::fill(&mut r, Frame::PLAIN, &[]).unwrap();
+                r.unwind_frame = Some(Frame::PLAIN);
             }
+            declare(&mut r, &MachoTestDeclares).unwrap();
             let mut enc = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut enc);
+            encode(&seal(r).unwrap(), &mut enc);
             records.push((sym, enc));
             let mut owned = AString::new_in(alloc);
             if idx % 17 == 0 {
@@ -2210,16 +2238,16 @@ mod par_tests {
             },
         ];
 
-        let mut funcs: AVec<'_, Function<'_>> = Vec::with_capacity_in(records.len(), alloc);
+        let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(records.len(), alloc);
         for (s, b) in records.iter() {
-            funcs.push(Function { symbol: *s, record: CodeView::read(b.as_slice()).unwrap(), tier: Tier::Fast });
+            funcs.push(RecordFunction { symbol: *s, record: read_v2(b.as_slice()).unwrap(), tier: Tier::Fast });
         }
         let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
         for (s, n) in owned_names.iter() {
             sym_names.push((*s, n.as_str()));
         }
 
-        let prog = ProgramIn {
+        let prog = RecordsProgramIn {
             name: "macho_par_det",
             functions: &funcs,
             data: &data_items,
@@ -2237,14 +2265,14 @@ mod par_tests {
         };
 
         let mut seq_out = Vec::new_in(alloc);
-        let (seq_exp, _) = export_par(&prog, Platform::MacosArm64, &mut seq_out, alloc, &SequentialExportRunner)
+        let (seq_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut seq_out, alloc, &SequentialExportRunner)
             .expect("sequential Mach-O export");
         check::macho(&seq_out).expect("sequential Mach-O validates");
 
         for workers in [2usize, 4, 8] {
             let mut par_out = Vec::new_in(alloc);
             let runner = ThreadExportRunner::new_forced(workers);
-            let (par_exp, _) = export_par(&prog, Platform::MacosArm64, &mut par_out, alloc, &runner)
+            let (par_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut par_out, alloc, &runner)
                 .expect("parallel Mach-O export");
             assert_eq!(par_exp, seq_exp, "Mach-O Exported metadata mismatch at {workers} workers");
             assert_eq!(
@@ -2258,26 +2286,11 @@ mod par_tests {
 
     #[test]
     fn macho_delta_patch_link_matches_full_rebuild_bit_for_bit_and_rejects_every_skip_reason() {
-        use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
         use crate::eh_out::{eh_room, eh_sections};
-        use crate::export::v1_to_v2;
         use crate::layout::{Member, lay_out};
 
-        struct DeltaDeclares;
-        impl Declares for DeltaDeclares {
-            fn declared(&self, t: Target) -> Option<Declare<'_>> {
-                match t.space {
-                    Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
-                    Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
-                    Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
-                    Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
-                    Space::Outside | Space::WeakOutside => None,
-                }
-            }
-        }
-
         fn make_fn_record<'a>(imm: u16, extra_nops: usize, call_target: Option<Symbol>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp fp, lr, [sp, #-16]!
             r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov fp, sp
             r.code.extend_from_slice(&(0x5280_0000u32 | (u32::from(imm) << 5)).to_le_bytes()); // mov w0, #imm
@@ -2286,19 +2299,20 @@ mod par_tests {
                 r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16
                 r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes()); // ldr x16
                 r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes()); // blr x16
-                let t = r.target(Target { space: Space::Func, symbol: target_sym });
-                r.sites.push(Site { at, kind: SiteKind::Call, target: t, addend: 0 });
+                let t = u32::try_from(r.targets.len()).unwrap();
+                r.targets.push(Target { space: Space::Func, symbol: target_sym });
+                r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
+                r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
             }
             for _ in 0..extra_nops {
                 r.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
             }
             r.code.extend_from_slice(&0xA8C1_7BFDu32.to_le_bytes()); // ldp fp, lr, [sp], #16
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
-            unwind::fill(&mut r, Frame::PLAIN, &[]).unwrap();
-            let mut v1 = Vec::new_in(alloc);
-            r.seal().unwrap().encode(&mut v1);
+            r.unwind_frame = Some(Frame::PLAIN);
+            declare(&mut r, &MachoTestDeclares).unwrap();
             let mut enc = Vec::new_in(alloc);
-            v1_to_v2(CodeView::read(&v1).unwrap(), &DeltaDeclares, &mut enc, alloc).unwrap();
+            encode(&seal(r).unwrap(), &mut enc);
             enc
         }
 

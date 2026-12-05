@@ -66,7 +66,7 @@ struct Side<'n> {
 
 impl<'n> Side<'n> {
     fn new(program: LazyProgram<'n>, entry: ItemKey, alloc: Alloc<'static>) -> Self {
-        let state = MakerState::new(&program, entry, Isa { lse: true, os: Os::MacOs }, OverflowChecks::Off, UbChecks::Off, Panic::Abort, alloc).unwrap();
+        let state = MakerState::new(&program, entry, Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, OverflowChecks::Off, UbChecks::Off, Panic::Abort, alloc).unwrap();
         Self { program, state, checks: CheckCount::default() }
     }
 

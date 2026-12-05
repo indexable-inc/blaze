@@ -715,8 +715,8 @@ fn is_link_only_manifest(dep: &layout::Dependency<'_>, members: &[layout::Member
 /// Extract candidate declared dependencies for every workspace member from `units`.
 pub(crate) fn extract_from_layout<'f>(
     units: &layout::Units<'_>,
-    paths: &blaze_own::Texts<&Frame>,
-    texts: &blaze_own::Texts<&Frame>,
+    paths: &blaze_own::FrameTexts<'_>,
+    texts: &blaze_own::FrameTexts<'_>,
     root_manifest_text: &str,
     frame: &'f Frame,
 ) -> Vec<MemberDeps<'f>, &'f Frame> {

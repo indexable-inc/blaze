@@ -78,7 +78,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::time::Duration;
 
-use blaze_own::{Texts, Vec};
+use blaze_own::{FrameTexts, Vec};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Changes, Cursor, Dir, Fs, FsKind, JournalError, Lost, ReadWrite, ReplayTimes};
@@ -461,7 +461,7 @@ impl<'f> Heard<'f> {
 
 /// A request's replays, taken before any file of the checkout is read.
 pub(crate) struct Taken<'f> {
-    names: Texts<&'f Frame>,
+    names: FrameTexts<'f>,
     units: Vec<Unit<'f>, &'f Frame>,
     pub(crate) journal: JournalUse,
     pub(crate) events: u64,
@@ -841,7 +841,7 @@ impl<'t> Taken<'t> {
         let taken_wall_ns = clock.wall().as_ns();
         let git = worktree_git_needs_check(cx, fs, root, stored.taken_wall_ns(), taken_wall_ns, frame)?;
         Ok(Taken {
-            names: Texts::new_in(frame),
+            names: FrameTexts::new(),
             units: Vec::new_in(frame),
             journal: JournalUse::Used,
             events: 0,
@@ -868,7 +868,8 @@ impl<'t> Taken<'t> {
     /// new place is one moment with the journal's `journal`. Judged as a replay's answer is
     /// ([`judge`]: the unit's stored place and `journal` must be one journal, in order).
     pub(crate) fn vouched(&mut self, stored: Stored<'_>, names: &'t [&'t str], journal: Cursor) {
-        let name_at = self.names.push("");
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, "");
         let since = stored.cursor_of(Where::Checkout, "");
         let heard = Heard { replayed: None, asked: names };
         self.heard(Where::Checkout, "", name_at, since, journal, None, heard);
@@ -891,7 +892,8 @@ impl<'t> Taken<'t> {
     /// when no prior checkout cursor was stored: equivalent to replaying from `Cursor::None` and
     /// then calling [`Taken::pair_with_helper`], without opening a redundant OS journal stream.
     pub(crate) fn refused_with_helper_place(&mut self, journal: Cursor, helper: [u8; HELPER_PLACE]) {
-        let name_at = self.names.push("");
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, "");
         self.refuse(Refused::NoCursor);
         self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: Some(journal), since: None, heard: None });
         self.helper_place = Some(helper);
@@ -902,7 +904,8 @@ impl<'t> Taken<'t> {
     /// faster than paying FSEvents stream setup). Leaves `cursor: None` so no stale cursor is
     /// written; every leaf of the checkout is statted.
     pub(crate) fn refused_without_replay(&mut self) {
-        let name_at = self.names.push("");
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, "");
         self.refuse(Refused::NoCursor);
         self.direct_sweep = true;
         self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None });
@@ -947,7 +950,8 @@ impl<'t> Taken<'t> {
     /// One unit replayed; where the system keeps no journal, none and every row statted.
     fn replay(&mut self, cx: &Cx, clock: &Clock, dir: &Dir<ReadWrite>, at: Where, name: &str, stored: Stored<'_>) {
         let cx = cx.span("sweep: one folder's journal replayed");
-        let name_at = self.names.push(name);
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, name);
         let since = stored.cursor_of(at, name);
         let started = clock.now();
         let asked = dir.changes_since(&cx, since.unwrap_or(Cursor::None));

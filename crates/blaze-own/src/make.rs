@@ -59,7 +59,6 @@ use crate::{
     packed::Pack,
     rc::{self, Rc},
     soa::{CloneColumns, Columns, Soa},
-    sorted::{SortedMap, SortedSet},
     thin_arc::{ThinArc, ThinStr},
     vec::{Refused, Vec},
 };
@@ -247,22 +246,6 @@ impl<A: Allocator, B: Allocator> CloneIn<B> for String<A> {
     }
 }
 
-impl<K: CloneIn<B>, V: CloneIn<B>, A: Allocator, B: Allocator + Clone> CloneIn<B> for SortedMap<K, V, A> {
-    type In = SortedMap<K::In, V::In, B>;
-
-    fn try_clone_in(&self, alloc: B) -> Result<SortedMap<K::In, V::In, B>, AllocFailure> {
-        SortedMap::<K, V, A>::try_clone_in(self, alloc)
-    }
-}
-
-impl<T: CloneIn<B>, A: Allocator, B: Allocator + Clone> CloneIn<B> for SortedSet<T, A> {
-    type In = SortedSet<T::In, B>;
-
-    fn try_clone_in(&self, alloc: B) -> Result<SortedSet<T::In, B>, AllocFailure> {
-        SortedSet::<T, A>::try_clone_in(self, alloc)
-    }
-}
-
 impl<K: CloneIn<B>, V: CloneIn<B>, A: Allocator, B: Allocator + Clone> CloneIn<B> for BTreeMap<K, V, A> {
     type In = BTreeMap<K::In, V::In, B>;
 
@@ -355,18 +338,6 @@ impl<T, A: Allocator> DefaultIn<A> for VecDeque<T, A> {
 impl<A: Allocator> DefaultIn<A> for String<A> {
     fn try_default_in(alloc: A) -> Result<String<A>, AllocFailure> {
         Ok(String::new_in(alloc))
-    }
-}
-
-impl<K: Ord, V, A: Allocator> DefaultIn<A> for SortedMap<K, V, A> {
-    fn try_default_in(alloc: A) -> Result<SortedMap<K, V, A>, AllocFailure> {
-        Ok(SortedMap::new_in(alloc))
-    }
-}
-
-impl<T: Ord, A: Allocator> DefaultIn<A> for SortedSet<T, A> {
-    fn try_default_in(alloc: A) -> Result<SortedSet<T, A>, AllocFailure> {
-        Ok(SortedSet::new_in(alloc))
     }
 }
 

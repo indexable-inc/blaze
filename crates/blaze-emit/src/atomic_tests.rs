@@ -22,7 +22,7 @@ use crate::{
 const SIZES: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
 
 fn isa(lse: bool) -> Isa {
-    Isa { lse, os: crate::tests::HOST_OS }
+    Isa { arch: crate::Arch::Arm64, lse, os: crate::tests::HOST_OS }
 }
 
 /// Whether the host AArch64 CPU implements FEAT_LSE (`cas`/`ldadd`/`swp`/etc.). Emitting LSE

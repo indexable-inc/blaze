@@ -1722,6 +1722,7 @@ mod tests {
         let shared = heap().shared();
         let alloc = heap().alloc();
         let machine = crate::own_process::portable_opt_machine(blaze_emit::Isa {
+            arch: blaze_emit::Arch::Arm64,
             os: blaze_emit::Os::MacOs,
             lse: true,
         });

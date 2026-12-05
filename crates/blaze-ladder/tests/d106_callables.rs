@@ -147,7 +147,7 @@ fn program(tail: &str) -> String {
 }
 
 fn isa() -> Isa {
-    Isa { lse: true, os: Os::MacOs }
+    Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }
 }
 
 fn builder() -> Builder {

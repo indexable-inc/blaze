@@ -1160,20 +1160,15 @@ fn edge_at<'l, R>(
     // Declared before `shown`: the request's options and what it prints share one lifetime
     // (`checking` takes `&mut Shown<'f>`), so the origin must outlive the printer's state.
     let origin = crate::store::NamedOrigin::of(cx, fs, net, flags.origin, flags.origin_key, heap)?;
-    // Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`): validate URL
-    // and launch non-blocking 64 KiB `BLZBLM01` Bloom Have-Index boot prefetch in parallel with
-    // workspace `locate` / `Units` scan (Rule 100: zero phase barrier).
-    let _remote_cas_boot = match crate::store::remote_cas_client::resolve_remote_cache_url(flags.remote_cache, env)? {
-        Some(url) => {
-            let endpoint = crate::store::remote_cas_client::RemoteCasEndpoint::parse(url)
-                .map_err(|err| crate::store::remote_cas_client::to_cli_error(&err))?;
-            Some(
-                crate::store::remote_cas_client::BootBloomPrefetch::start(endpoint, flags.offline, heap)
-                    .map_err(|err| crate::store::remote_cas_client::to_cli_error(&err))?,
-            )
-        }
-        None => None,
-    };
+    // Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`): validate URL,
+    // acquire keyless GitHub OIDC JWT (for OrgPrivate), and launch non-blocking `BootBloomPrefetch`
+    // + `BootSeedPrefetch` in parallel with workspace `locate` / `Units` scan (Rule 100).
+    crate::store::remote_cas_client::with_remote_cas_session(
+        env,
+        flags.remote_cache,
+        flags.offline || cx.is_simulated(),
+        heap,
+        |remote_cas| {
     // The open checkout's parts, each a phase (rule 17): its 22 ms on tempo (score-c1725wave42)
     // was one phase until 2026-11-20. Its floor is a few opens: one manifest read and the
     // pointer. `locate` reads one manifest where the start folder's has `[workspace]`, else the
@@ -1405,6 +1400,7 @@ fn edge_at<'l, R>(
         unreadable: None,
         body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
         origin: origin.as_ref(),
+        remote_cas,
         names_oracle: flags.names_oracle,
         driver: flags.driver,
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
@@ -1414,6 +1410,8 @@ fn edge_at<'l, R>(
         root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member, is_remote, unsafe_policy,
     };
     then(edge, phases)
+        },
+    )
 }
 
 /// The one `edge` for `check_command`, `engine_start`, `build`, and `ci_command`!
@@ -4867,6 +4865,10 @@ pub(crate) struct Opts<'f> {
     /// The named origin a miss is read from (`--origin <folder or http base> --origin-key
     /// <hex>`, store.rs `NamedOrigin`), as `check-old` opens its store; `None`: the home alone.
     pub(crate) origin: Option<&'f crate::store::NamedOrigin>,
+    /// Live streaming Remote CAS session (`--remote-cache` / `BLAZE_REMOTE_CACHE`), wiring boot
+    /// seed/Bloom prefetch, Bloom-filtered 1-RTT pull hydration, and green-build OIDC delta push
+    /// + branch seed emission.
+    pub(crate) remote_cas: Option<crate::store::remote_cas_client::RemoteCasRef<'f>>,
     /// `--names-oracle` (engine_names.rs `NamesOracle`, D158 step 1): every crate's names
     /// decided twice and compared, answered in full (as `fresh`) so every crate is entered; a
     /// disagreement fails the command. The command's default is `Off`.
@@ -5528,7 +5530,7 @@ fn checking<'f, 's: 'f>(
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, remote_cas, names_oracle, driver, ready_plant, scope: check_scope } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -5542,7 +5544,12 @@ fn checking<'f, 's: 'f>(
         ),
     };
     crate::store::take::before_first_phase(cx, args, fs, net, &opened, toolchain, phases, err, heap)?;
+    if let Some(remote_cas) = remote_cas {
+        remote_cas.before_plan(cx, fs, &opened.lent, frame)?;
+        phases.mark_cx(cx, "remote CAS boot seed & bloom", frame);
+    }
     let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, origin, phases.clock().clone(), err, erased.handle())?;
+    store.set_remote_cas(remote_cas);
     if !store_reused {
         phases.mark_cx(cx, "store open", frame);
     }
@@ -6065,6 +6072,11 @@ fn checking<'f, 's: 'f>(
                 #[cfg(test)]
                 let store_mapped_all = store.did_map_all();
                 drop(store);
+                if stood.0 == Status::OK && stood.2 == 0
+                    && let Some(remote_cas) = remote_cas
+                {
+                    remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
+                }
                 let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
                 phases.mark_cx(cx, "store committed", frame);
                 let ignore = if adopted.is_some() { CheckoutIgnore::Ensure } else { CheckoutIgnore::AlreadyPresent };
@@ -6174,6 +6186,11 @@ fn checking<'f, 's: 'f>(
                 #[cfg(test)]
                 let store_mapped_all = store.did_map_all();
                 drop(store);
+                if stood.0 == Status::OK && stood.2 == 0
+                    && let Some(remote_cas) = remote_cas
+                {
+                    remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
+                }
                 let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
                 phases.mark_cx(cx, "store committed", frame);
                 let mut checked = certificate_checked(cx, root, stood, whole_sweep_counts, &whole_journal_counts, &cleanup, phases, heap, frame, true, CheckoutIgnore::AlreadyPresent)?;
@@ -7848,6 +7865,11 @@ fn checking<'f, 's: 'f>(
         drop(store);
         #[cfg(not(test))]
         let store_mapped_all = false;
+        if status == Status::OK && tally.failures == 0 && shown.counts.failures == 0
+            && let Some(remote_cas) = remote_cas
+        {
+            remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
+        }
         Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
     })?;
     // The whole cleanup line: this profile is written after the commit (store.rs).
@@ -10499,6 +10521,16 @@ where
     let (cx, alloc, frame) = (rq.cx, rq.alloc, rq.frame);
     let env = rq.env;
     let clock = &env.clock;
+    if store.has_remote_cas()
+        && !entered.is_empty()
+        && matches!(phase.stage, Stage::Units | Stage::Outlines)
+    {
+        let mut prefetch_keys: blaze_own::Vec<blaze_drive::Key, &Frame> = blaze_own::Vec::with_capacity_in(entered.len(), frame);
+        for task in entered.iter() {
+            prefetch_keys.push(task.key);
+        }
+        let _ = crate::store::Store::prefetch(store, cx, prefetch_keys.as_slice())?;
+    }
     match (mixed, phase.stage) {
         (Some(first), _) => {
             let stage = rq.names.as_mut().ok_or(EngineCheckError::MissingEntry { task: first.planned.name, table: Table::NamesWorld, key: first.planned.name })?;
@@ -16327,6 +16359,7 @@ mod r4_tests {
             body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
             status: crate::engine_status::Asking::NONE,
             origin: None,
+            remote_cas: None,
             names_oracle: crate::engine_names::NamesOracle::Off,
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,

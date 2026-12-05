@@ -429,7 +429,7 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
     let overflow = blaze_build::OverflowChecks::On;
     let new = NewFront { package, edition, shelf, overflow };
     let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
-    let isa = Isa { lse: true, os };
+    let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os };
     let builder = Builder {
         isa,
         tier: blaze_ladder::code_records::TierName::Reference,

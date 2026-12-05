@@ -851,6 +851,7 @@ fn hosted_hello_constants() {
 /// `repr(u8)` enum with explicit and implicit discriminants (the tag's raw bits), and a
 /// reference to a tuple holding a slice (two relocations).
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn emitted_code_reads_constants_back() {
     let mut w = world();
     w.strukt("Mixed", &[("a", "u8"), ("b", "u64"), ("c", "u16"), ("s", "&str")]);

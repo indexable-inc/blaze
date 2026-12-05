@@ -30,7 +30,7 @@
 
 use core::fmt;
 
-use blaze_own::{ASortedMap, AVec, Alloc, SortedMap, Vec};
+use blaze_own::{ABTreeMap, AVec, Alloc, BTreeMap, Vec};
 
 use crate::heat::{self, Heat};
 use crate::{CodeRef, Plant, SlotId};
@@ -125,7 +125,7 @@ pub struct Promote<'a> {
     /// Samples a slot, summed over the run.
     samples: AVec<'a, u64>,
     /// Sampled edges summed over the run, keyed (callee, caller): a callee's callers are one range.
-    edges: ASortedMap<'a, (SlotId, SlotId), u64>,
+    edges: ABTreeMap<'a, (SlotId, SlotId), u64>,
     ready: AVec<'a, Ready>,
     /// A flag a slot: laid out in the hot region (once, for the run).
     placed: AVec<'a, bool>,
@@ -150,7 +150,7 @@ impl<'a> Promote<'a> {
             config,
             heat: Heat::new(slots, heat, alloc)?,
             samples: Vec::from_elem_in(0, slots as usize, alloc),
-            edges: SortedMap::new_in(alloc),
+            edges: BTreeMap::new_in(alloc),
             ready: Vec::new_in(alloc),
             placed: Vec::from_elem_in(false, slots as usize, alloc),
             next: 0,

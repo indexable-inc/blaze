@@ -42,6 +42,8 @@ pub enum ReadBackError {
     Record { why: &'static str },
     Build(blaze_lir::BuildError),
     Emit(blaze_emit::EmitError),
+    /// The harness emits arm64 code and runs it here: this host is not arm64.
+    NotArm64Host,
 }
 
 impl core::fmt::Display for ReadBackError {
@@ -52,6 +54,7 @@ impl core::fmt::Display for ReadBackError {
             ReadBackError::Record { why } => write!(f, "the record: {why}"),
             ReadBackError::Build(e) => write!(f, "the read-back function: {e}"),
             ReadBackError::Emit(e) => write!(f, "emitting the read-back function: {e}"),
+            ReadBackError::NotArm64Host => f.write_str("the read-back harness runs arm64 code, and this host is not arm64"),
         }
     }
 }
@@ -249,9 +252,13 @@ pub fn read_back<A: Allocator + Clone>(
     let func = b.finish_verified().map_err(ReadBackError::Build)?;
     let mut code = Code::new_in(alloc.clone());
     // Every Apple M-series core implements FEAT_LSE; the function has no atomics anyway.
-    emit(func.verified(), &[], Isa { lse: true, os: Os::MacOs }, &mut code).map_err(ReadBackError::Emit)?;
+    emit(func.verified(), &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code)
+        .map_err(ReadBackError::Emit)?;
     if !code.fixups.is_empty() || !code.relocs.is_empty() {
         return Err(ReadBackError::Record { why: "a read-back function with words to place (it calls nothing)" });
+    }
+    if !cfg!(target_arch = "aarch64") {
+        return Err(ReadBackError::NotArm64Host);
     }
     let exec = Executable::written(code.bytes.len(), 0, |o, _| o.copy_from_slice(&code.bytes))
         .map_err(|_| ReadBackError::Record { why: "the code did not map" })?;
@@ -279,5 +286,6 @@ fn variant_first<A: Allocator + Clone>(layouts: &Layouts<A>, id: crate::layout::
     first
 }
 
-#[cfg(test)]
+// The harness runs the arm64 code it emits.
+#[cfg(all(test, target_arch = "aarch64"))]
 mod tests;

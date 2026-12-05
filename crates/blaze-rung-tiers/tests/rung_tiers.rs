@@ -186,7 +186,7 @@ fn walked(rung: &Rung) -> Result<AVec<'static, Body>, AString<'static>> {
     let new = NewFront { package: "ladder", edition: rung.edition, shelf: None, overflow };
     let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
     let builder = Builder {
-        isa: Isa { lse: true, os },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os },
         tier: TierName::Reference,
         // The corpus's strategy, as the ladder builds the rungs (blaze-rungs `CODE_PANIC`).
         settings: Settings::baseline(overflow, match blaze_rungs::CODE_PANIC {

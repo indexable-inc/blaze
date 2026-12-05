@@ -446,6 +446,298 @@ pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'
     }
 }
 
+/// Environment variable prefix for explicit pinned cross-sysroot overrides:
+/// `BLAZE_SYSROOT_<UPPER_TRIPLE>` (with `-` replaced by `_`).
+pub const PINNED_SYSROOT_ENV_PREFIX: &str = "BLAZE_SYSROOT_";
+
+/// Default home-relative folder holding installed pinned cross-sysroots (`~/.blaze/sysroots/<triple>`).
+pub const PINNED_SYSROOT_HOME_SUBDIR: &str = ".blaze/sysroots";
+
+/// One target's cross-compilation sysroot schema entry in `pins/clang.json` (`"cross_sysroots"`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CrossSysrootPin<'t> {
+    pub target: &'t str,
+    pub env_var: &'t str,
+    pub rel_dir: &'t str,
+    pub format: &'t str,
+    pub marker: &'t str,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// Reads `target`'s `"cross_sysroots"` row from `text` ([`blaze_pins::CLANG_JSON`]).
+pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysrootPin<'t>, PinError<'t>> {
+    let malformed = |field| PinError::Malformed { target, field };
+    let (rows, _) = object(text, "cross_sysroots", 0).ok_or(PinError::NoSysroot { target })?;
+    let (row, _) = object(rows, target, 0).ok_or(PinError::NoSysroot { target })?;
+    if !row.starts_with('{') {
+        return Err(PinError::NoSysroot { target });
+    }
+    let env_var = scalar(row, "env_var").ok_or(malformed("env_var"))?;
+    let rel_dir = scalar(row, "rel_dir").ok_or(malformed("rel_dir"))?;
+    let format = scalar(row, "format").ok_or(malformed("format"))?;
+    let marker = scalar(row, "marker").ok_or(malformed("marker"))?;
+    let sha256 = match scalar(row, "sha256") {
+        None | Some("null") => None,
+        Some(hex) => Some(
+            blaze_hex::decode_array::<32>(hex.as_bytes())
+                .map_err(|_| malformed("sha256"))?,
+        ),
+    };
+    Ok(CrossSysrootPin { target, env_var, rel_dir, format, marker, sha256 })
+}
+
+/// Computes the canonical environment variable name `BLAZE_SYSROOT_<TRIPLE>` for `target`
+/// (ASCII upper-cased with `-` mapped to `_`). Sans-IO.
+pub fn pinned_sysroot_env_var<'a>(target: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let mut out: AString<'a> = String::with_capacity_in(
+        PINNED_SYSROOT_ENV_PREFIX.len().saturating_add(target.len()),
+        alloc,
+    );
+    out.push_str(PINNED_SYSROOT_ENV_PREFIX);
+    for ch in target.chars() {
+        if ch == '-' {
+            out.push('_');
+        } else {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    out
+}
+
+/// Computes the default pinned sysroot path `<home>/.blaze/sysroots/<target>`. Sans-IO.
+pub fn default_pinned_sysroot_dir<'a>(home: &str, target: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let base = home.trim_end_matches('/');
+    let mut out: AString<'a> = String::with_capacity_in(
+        base.len()
+            .saturating_add(PINNED_SYSROOT_HOME_SUBDIR.len())
+            .saturating_add(target.len())
+            .saturating_add(2),
+        alloc,
+    );
+    out.push_str(base);
+    out.push('/');
+    out.push_str(PINNED_SYSROOT_HOME_SUBDIR);
+    out.push('/');
+    out.push_str(target);
+    out
+}
+
+/// Where a [`Sysroot::Pinned`] directory candidate was resolved from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinnedSysrootSource {
+    /// Explicit `BLAZE_SYSROOT_<TRIPLE>` environment override.
+    EnvVar,
+    /// Default `~/.blaze/sysroots/<triple>` location.
+    HomeDefault,
+}
+
+impl PinnedSysrootSource {
+    /// Short human-readable description of the lookup source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PinnedSysrootSource::EnvVar => "from BLAZE_SYSROOT_<TRIPLE>",
+            PinnedSysrootSource::HomeDefault => "default ~/.blaze/sysroots/<triple>",
+        }
+    }
+}
+
+/// Proof (Rule 74) that a [`Sysroot::Pinned`] directory exists and matches its pinned SHA-256.
+/// Constructed ONLY by [`verify_pinned_sysroot`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedPinnedSysroot<'a> {
+    target: &'a str,
+    path: &'a str,
+    source: PinnedSysrootSource,
+    sha256: [u8; 32],
+}
+
+impl<'a> VerifiedPinnedSysroot<'a> {
+    pub const fn target(&self) -> &'a str {
+        self.target
+    }
+
+    pub const fn path(&self) -> &'a str {
+        self.path
+    }
+
+    pub const fn source(&self) -> PinnedSysrootSource {
+        self.source
+    }
+
+    pub const fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    pub const fn as_sysroot(&self) -> Sysroot {
+        Sysroot::Pinned { sha256: self.sha256 }
+    }
+}
+
+/// Typed refusal when resolving or verifying a [`Sysroot::Pinned`] (Rule 3: never fall back silently).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinnedSysrootError<'a> {
+    /// Neither `BLAZE_SYSROOT_<TRIPLE>` nor `HOME` was set.
+    NoLocation { target: &'a str },
+    /// The resolved sysroot path does not exist or lacks its expected marker.
+    Missing { target: &'a str, path: &'a str, source: PinnedSysrootSource },
+    /// The sysroot exists at `path`, but its computed SHA-256 differs from the pinned digest.
+    DigestMismatch { target: &'a str, path: &'a str, want: [u8; 32], got: [u8; 32] },
+    /// `pins/clang.json` has no pinned SHA-256 digest yet for `target`.
+    Unpinned { target: &'a str },
+}
+
+impl PinnedSysrootError<'_> {
+    /// Formats an exact, actionable error message naming the missing/mismatched sysroot,
+    /// `BLAZE_SYSROOT_<TRIPLE>`, and `~/.blaze/sysroots/<triple>` without `core::fmt` (Rule 3, Rule 19).
+    pub fn format_message<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
+        let mut out: AString<'a> = String::new_in(alloc);
+        match *self {
+            PinnedSysrootError::NoLocation { target } => {
+                let env_name = pinned_sysroot_env_var(target, alloc);
+                out.push_str("missing pinned sysroot for `");
+                out.push_str(target);
+                out.push_str("`: neither `");
+                out.push_str(env_name.as_str());
+                out.push_str("` nor `HOME` is set; install the verified sysroot at `~/.blaze/sysroots/");
+                out.push_str(target);
+                out.push_str("` or set `");
+                out.push_str(env_name.as_str());
+                out.push_str("` (");
+                out.push_str(CLANG_PATH);
+                out.push(')');
+            }
+            PinnedSysrootError::Missing { target, path, source } => {
+                let env_name = pinned_sysroot_env_var(target, alloc);
+                out.push_str("missing pinned sysroot for `");
+                out.push_str(target);
+                out.push_str("` at `");
+                out.push_str(path);
+                out.push_str("` (");
+                out.push_str(source.as_str());
+                out.push_str("): install the verified sysroot at `~/.blaze/sysroots/");
+                out.push_str(target);
+                out.push_str("` or set `");
+                out.push_str(env_name.as_str());
+                out.push_str("` (");
+                out.push_str(CLANG_PATH);
+                out.push(')');
+            }
+            PinnedSysrootError::DigestMismatch { target, path, want, got } => {
+                let mut got_buf = [0u8; 64];
+                let mut want_buf = [0u8; 64];
+                let got_hex = blaze_hex::encode_array_str::<32, 64>(&got, &mut got_buf);
+                let want_hex = blaze_hex::encode_array_str::<32, 64>(&want, &mut want_buf);
+                out.push_str("pinned sysroot SHA-256 mismatch for `");
+                out.push_str(target);
+                out.push_str("` at `");
+                out.push_str(path);
+                out.push_str("`: got ");
+                out.push_str(got_hex);
+                out.push_str(", expected ");
+                out.push_str(want_hex);
+                out.push_str(" (");
+                out.push_str(CLANG_PATH);
+                out.push_str("); reinstall the verified sysroot");
+            }
+            PinnedSysrootError::Unpinned { target } => {
+                let env_name = pinned_sysroot_env_var(target, alloc);
+                out.push_str("no pinned sysroot SHA-256 in ");
+                out.push_str(CLANG_PATH);
+                out.push_str(" for `");
+                out.push_str(target);
+                out.push_str("`: pin its `sha256` under `cross_sysroots` and install the sysroot at `~/.blaze/sysroots/");
+                out.push_str(target);
+                out.push_str("` (or point `");
+                out.push_str(env_name.as_str());
+                out.push_str("` at it)");
+            }
+        }
+        out
+    }
+}
+
+/// Resolves the candidate path for a [`Sysroot::Pinned`] target without performing IO:
+/// prefers a non-empty `env_override` (`BLAZE_SYSROOT_<TRIPLE>`), otherwise
+/// `<home>/.blaze/sysroots/<target>`. Refuses loudly with [`PinnedSysrootError::NoLocation`] when
+/// neither is provided.
+pub fn resolve_pinned_sysroot_path<'t, 'a>(
+    target: &'t str,
+    env_override: Option<&str>,
+    home: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, PinnedSysrootSource), PinnedSysrootError<'t>> {
+    if let Some(dir) = env_override {
+        let trimmed = dir.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Ok((String::from_str_in(trimmed, alloc), PinnedSysrootSource::EnvVar));
+        }
+    }
+    let Some(home) = home else {
+        return Err(PinnedSysrootError::NoLocation { target });
+    };
+    let trimmed_home = home.trim_end_matches('/');
+    if trimmed_home.is_empty() {
+        return Err(PinnedSysrootError::NoLocation { target });
+    }
+    Ok((default_pinned_sysroot_dir(trimmed_home, target, alloc), PinnedSysrootSource::HomeDefault))
+}
+
+/// Verifies a resolved [`Sysroot::Pinned`] directory once against `expected_sha256` (Rule 74),
+/// returning a [`VerifiedPinnedSysroot`] proof token or a loud [`PinnedSysrootError`].
+///
+/// Sans-IO: `probe_sha256(path)` returns `Some([u8; 32])` when the directory exists and has been
+/// digested by the caller, or `None` when absent.
+pub fn verify_pinned_sysroot<'a>(
+    target: &'a str,
+    path: &'a str,
+    source: PinnedSysrootSource,
+    expected_sha256: [u8; 32],
+    mut probe_sha256: impl FnMut(&str) -> Option<[u8; 32]>,
+) -> Result<VerifiedPinnedSysroot<'a>, PinnedSysrootError<'a>> {
+    let Some(got) = probe_sha256(path) else {
+        return Err(PinnedSysrootError::Missing { target, path, source });
+    };
+    if got != expected_sha256 {
+        return Err(PinnedSysrootError::DigestMismatch { target, path, want: expected_sha256, got });
+    }
+    Ok(VerifiedPinnedSysroot { target, path, source, sha256: expected_sha256 })
+}
+
+/// Formats a Clang `--config=<path>` file for cross-compilation using a verified
+/// [`VerifiedPinnedSysroot`] proof token (Rule 74: cannot emit cross-compile flags without prior
+/// SHA-256 verification). Sans-IO.
+pub fn format_pinned_cross_clang_cfg<'a>(
+    verified: &VerifiedPinnedSysroot<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let mut cfg: AString<'a> = String::new_in(alloc);
+
+    let mut target_arg = String::from_str_in("--target=", alloc);
+    target_arg.push_str(verified.target());
+    push_cfg_quoted(&mut cfg, target_arg.as_str());
+
+    cfg.push_str("-resource-dir\n");
+    let resource_dir = shelf.resource_dir(alloc);
+    push_cfg_quoted(&mut cfg, resource_dir.as_str());
+
+    let mut sysroot_arg = String::from_str_in("--sysroot=", alloc);
+    sysroot_arg.push_str(linux_sysroot_prefix(verified.path()));
+    push_cfg_quoted(&mut cfg, sysroot_arg.as_str());
+
+    for (guest, host) in shown.iter() {
+        let mut map = String::from_str_in("-ffile-prefix-map=", alloc);
+        map.push_str(host);
+        map.push('=');
+        map.push_str(guest);
+        push_cfg_quoted(&mut cfg, map.as_str());
+    }
+
+    cfg.push_str("-Wno-unused-command-line-argument\n");
+    cfg
+}
+
 /// The major of the pinned clang (`version` in the table `text`, [`blaze_pins::CLANG_JSON`]): the name of its
 /// resource dir under the shelf's `lib/clang/`. Refused by name when absent or not numeric.
 pub fn clang_major<'t>(text: &'t str) -> Result<&'t str, PinError<'t>> {

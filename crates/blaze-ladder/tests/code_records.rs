@@ -97,7 +97,7 @@ fn builder(tier: TierName, overflow: OverflowChecks) -> Builder {
 /// As [`builder`], for a package of `edition`, with a fixed code builder's identity.
 fn builder_of(tier: TierName, overflow: OverflowChecks, edition: &str) -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
         tier,
         // `panic = abort`, as the ladder's rungs are built and run (run.rs `build_survey`,
         // `build_from(.., Panic::Abort, ..)`) and as tests/d106_records.rs builds its rungs:

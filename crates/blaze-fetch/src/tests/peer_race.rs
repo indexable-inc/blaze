@@ -17,7 +17,7 @@ use core::time::Duration;
 
 use blaze_ids::ContentId;
 use blaze_manifest::lock::LockId;
-use blaze_own::{Alloc, SortedMap, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, BTreeMap, String as OwnString, Vec as OwnVec};
 use blaze_tar::{Make, Writer};
 use blaze_text::Writes as _;
 
@@ -96,7 +96,7 @@ fn run_race<'p, 'l>(
     wan_latency_ns: u64,
 ) -> (
     Machine<'p, 'l, 'static>,
-    SortedMap<ContentId, Bytes, Alloc<'static>>,
+    BTreeMap<ContentId, Bytes, Alloc<'static>>,
     OwnVec<Ask, Alloc<'static>>,
     u64,
 ) {
@@ -104,7 +104,7 @@ fn run_race<'p, 'l>(
     let mut limits = Limits::REAL;
     limits.reserve_from = u64::MAX; // keep in-heap Put simple for inspection
     let mut machine = Machine::new(units, limits, alloc);
-    let mut store = SortedMap::<ContentId, Bytes, Alloc<'static>>::new_in(alloc);
+    let mut store = BTreeMap::<ContentId, Bytes, Alloc<'static>>::new_in(alloc);
     let mut events = OwnVec::<SimEvent, Alloc<'static>>::new_in(alloc);
     let mut cancelled = OwnVec::<Ask, Alloc<'static>>::new_in(alloc);
     let mut now = 0u64;

@@ -48,3 +48,6 @@ crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	type
 # crates/blaze-sim/src/text.rs: parse -> parse_in; print -> write_tape
 # crates/blaze-std/src/io/native_in.rs: Io::native_in (and until_switched) -> Io::native_in_heap; blocked on blaze-launcher's main taking a Heap grant
 # crates/blaze-surface/src/column.rs: RecordBytes -> blaze_own::AVec (crates/blaze-own)
+# Option A legacy `A: Allocator` container deletion (docs/plan/design/using-alloc-unification.md):
+# Wave 1 DELETED (13/29): blaze-own `{Pow2Table, ThinVec/AThinVec, Paths/Remap/APaths, SealedPaths, Segs, Cow, Lists/OpenRow/ALists, SortedSet/ASortedSet/bstd::set::FlatSet, SortedMap/ASortedMap/bstd::map::FlatMap, SortedTexts, Texts/ATexts}` + blaze-std `{SmallVec, GenMap}`.
+# Wave 2 REMAINING (16/29): blaze-own `{SharedSegs/Appender, Heap4, ByteCursor/SeqExecCtx, ThinArc/ThinArcSlice/AThinArc/AThinArcSlice, ThinStr/AThinStr, Packed, Soa, VecDeque/ADeque, BTreeSet/ABTreeSet, BTreeMap/ABTreeMap, Rc/ARc, Arc/AArc, Box/ABox/BBox, String/AString/BString, Vec/AVec/BVec, RawBuf}` -> zero-stored-allocator `using alloc: Alloc<'_>` / `Frame*` / `Unmanaged*` (crates/blaze-own/src/cap.rs).

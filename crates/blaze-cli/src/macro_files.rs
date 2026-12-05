@@ -35,7 +35,7 @@ use bstd::fs::{Dir, EntryKind, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
-use blaze_own::{Texts, Vec};
+use blaze_own::{FrameTexts, Vec};
 
 use crate::CliError;
 use crate::sweep::{ABSENT, Leaf, LeafKind, Listing, Plant, Rows, Stamp, Stamps, dir_stamp, listing_id, look};
@@ -86,7 +86,8 @@ pub(crate) fn walked<'f>(cx: &Cx, root: &Dir<ReadWrite>, at: &str, place: InPack
             None => return Ok(None),
         },
     };
-    let mut names: Texts<&'f Frame> = Texts::new_in(frame);
+    let arena = frame.arena();
+    let mut names: FrameTexts<'f> = FrameTexts::new();
     let mut dirs: Vec<bool, &'f Frame> = Vec::new_in(frame);
     for i in 0..listed.len() {
         let name = listed.name(i);
@@ -99,7 +100,7 @@ pub(crate) fn walked<'f>(cx: &Cx, root: &Dir<ReadWrite>, at: &str, place: InPack
         if !in_package(name.as_bytes(), is_dir, place) {
             continue;
         }
-        names.push(name);
+        names.push(&arena, name);
         dirs.push(is_dir);
     }
     Ok(Some(Listing { names, dirs }))

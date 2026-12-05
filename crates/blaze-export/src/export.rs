@@ -5,7 +5,7 @@
 use core::fmt;
 
 use blaze_code::image::ImageError;
-use blaze_code::record::{CodeView, OWN_RELRO, SiteKind, Space, Symbol, Target};
+use blaze_code::record::{CodeView, DecodeError, OWN_RELRO, PositionPart, PositionRow, SiteKind, Space, Symbol, Target};
 use blaze_code::unwind;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
@@ -13,7 +13,8 @@ use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_tier::record::{
-    Declare, DeclaredKind, Declares, Emitted, FormError, RecordView, Reloc, RelocKind, declare, encode, read as read_record, seal,
+    Declare, DeclaredKind, Declares, Emitted, FormError, MAGIC as RECORD_MAGIC, RecordView, Reloc,
+    RelocKind, declare, encode, read as read_record, seal, seal_x86_64,
 };
 
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
@@ -105,10 +106,7 @@ impl Exported {
     }
 }
 
-/// Converts a sealed `bzcode01` [`CodeView`] into the unified `bzcode10` form, declared by `by`
-/// and encoded into `out`. Temporary bridge kept until PR 2 deletes `CodeView` completely.
-pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), FormError> {
-    view.require_positionless("export").map_err(FormError::V1Record)?;
+fn v1_to_emitted<'a>(view: CodeView<'_>, copy_positions: bool, alloc: Alloc<'a>) -> Result<Emitted<'a>, FormError> {
     let rows = unwind::read(view).map_err(FormError::Unwind)?;
     let mut e = Emitted::new_in(alloc);
     e.code.extend_from_slice(view.code());
@@ -118,8 +116,10 @@ pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8
     for i in 0..view.traps() {
         e.traps.push(view.trap(i));
     }
-    for i in 0..view.positions() {
-        e.position_slots.push(view.position(i));
+    if copy_positions {
+        for i in 0..view.positions() {
+            e.position_slots.push(view.position(i));
+        }
     }
     for i in 0..view.targets() {
         e.targets.push(view.target(i));
@@ -159,10 +159,135 @@ pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8
         e.text.extend_from_slice(name.as_bytes());
         e.names.push((target.symbol, at, len));
     }
+    Ok(e)
+}
+
+/// Converts a sealed `bzcode09` [`CodeView`] into the unified `bzcode10` form, declared by `by`
+/// and encoded into `out`. Temporary bridge kept until PR 2B deletes `CodeView` completely.
+pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), FormError> {
+    view.require_positionless("export").map_err(FormError::V1Record)?;
+    let mut e = v1_to_emitted(view, true, alloc)?;
     declare(&mut e, by)?;
     let sealed = seal(e)?;
     encode(&sealed, out);
     Ok(())
+}
+
+/// Error from [`materialize_record_bytes`] when decoding or materializing a code record into a
+/// canonical position-free `bzcode10` [`RecordView`].
+#[derive(Debug)]
+pub enum MaterializeRecordError<E> {
+    DecodeV1(DecodeError),
+    DecodeV2(FormError),
+    Source { row: PositionRow, error: E },
+    ZeroPosition { row: PositionRow },
+    PositionOutOfBounds { at: u32 },
+    Seal(FormError),
+}
+
+/// Outcome of [`materialize_record_bytes`]: zero-copy [`MaterializedRecord::Borrowed`] when the
+/// input is already a position-free `bzcode10` record, or [`MaterializedRecord::Encoded`] when
+/// canonical position-free `bzcode10` bytes were written into `out`.
+pub enum MaterializedRecord<'a> {
+    Borrowed(RecordView<'a>),
+    Encoded,
+}
+
+fn patch_position_rows<E>(
+    count: usize,
+    row_at: impl Fn(usize) -> PositionRow,
+    code: &mut [u8],
+    relro: &mut [u8],
+    source: &mut impl FnMut(u128, u32) -> Result<(u32, u32), E>,
+) -> Result<(), MaterializeRecordError<E>> {
+    let mut previous: Option<((u128, u32), (u32, u32))> = None;
+    for i in 0..count {
+        let row = row_at(i);
+        let site = (row.item, row.site);
+        let answer = match previous {
+            Some((last, answer)) if last == site => answer,
+            _ => {
+                let answer = source(row.item, row.site)
+                    .map_err(|error| MaterializeRecordError::Source { row, error })?;
+                previous = Some((site, answer));
+                answer
+            }
+        };
+        let resolved = row.field.value(answer);
+        if resolved == 0 {
+            return Err(MaterializeRecordError::ZeroPosition { row });
+        }
+        let dst = match row.part {
+            PositionPart::Code => &mut *code,
+            PositionPart::Relro => &mut *relro,
+        };
+        let Ok(start) = usize::try_from(row.at) else {
+            return Err(MaterializeRecordError::PositionOutOfBounds { at: row.at });
+        };
+        let Some(end) = start.checked_add(4) else {
+            return Err(MaterializeRecordError::PositionOutOfBounds { at: row.at });
+        };
+        let Some(slot) = dst.get_mut(start..end) else {
+            return Err(MaterializeRecordError::PositionOutOfBounds { at: row.at });
+        };
+        slot.copy_from_slice(&resolved.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Decodes `bytes` (native `bzcode10`, or temporary `bzcode09` store bridge until PR 2B) into a
+/// canonical position-free `bzcode10` record.
+///
+/// - Native `bzcode10` with zero position slots returns [`MaterializedRecord::Borrowed`] with zero
+///   copies and zero allocations.
+/// - Native `bzcode10` with position slots resolves every slot via `source`, re-seals preserving
+///   `FLAG_X86_64`, and encodes canonical `bzcode10` bytes into `out`.
+/// - Legacy `bzcode09` resolves any position slots inline and encodes canonical `bzcode10` bytes
+///   into `out` in a single pass.
+pub fn materialize_record_bytes<'a, E>(
+    bytes: &'a [u8],
+    mut source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
+    out: &mut AVec<'_, u8>,
+    scratch: Alloc<'_>,
+) -> Result<MaterializedRecord<'a>, MaterializeRecordError<E>> {
+    if bytes.starts_with(&RECORD_MAGIC) {
+        let view = read_record(bytes).map_err(MaterializeRecordError::DecodeV2)?;
+        let pos_count = view.position_slots();
+        if pos_count == 0 {
+            return Ok(MaterializedRecord::Borrowed(view));
+        }
+        let mut e = view.to_emitted(scratch);
+        patch_position_rows(
+            pos_count,
+            |i| view.position_slot(i),
+            e.code.as_mut_slice(),
+            e.relro.as_mut_slice(),
+            &mut source,
+        )?;
+        e.position_slots.clear();
+        let sealed = if view.is_x86_64() { seal_x86_64(e) } else { seal(e) }
+            .map_err(MaterializeRecordError::Seal)?;
+        out.clear();
+        encode(&sealed, out);
+        return Ok(MaterializedRecord::Encoded);
+    }
+    let view = CodeView::read(bytes).map_err(MaterializeRecordError::DecodeV1)?;
+    let mut e = v1_to_emitted(view, false, scratch).map_err(MaterializeRecordError::Seal)?;
+    let pos_count = view.positions();
+    if pos_count > 0 {
+        patch_position_rows(
+            pos_count,
+            |i| view.position(i),
+            e.code.as_mut_slice(),
+            e.relro.as_mut_slice(),
+            &mut source,
+        )?;
+    }
+    declare(&mut e, &BoundaryDeclares).map_err(MaterializeRecordError::Seal)?;
+    let sealed = seal(e).map_err(MaterializeRecordError::Seal)?;
+    out.clear();
+    encode(&sealed, out);
+    Ok(MaterializedRecord::Encoded)
 }
 
 /// Default declarer used by the temporary [`ProgramIn`] (`CodeView`) boundary adapter.

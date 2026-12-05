@@ -845,6 +845,17 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
             f(new_val);
             f(base);
         }
+        MOp::Sha256H { dst, rn, rm }
+        | MOp::Sha256H2 { dst, rn, rm }
+        | MOp::Sha256Su1 { dst, rn, rm } => {
+            f(dst);
+            f(rn);
+            f(rm);
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            f(dst);
+            f(rn);
+        }
         MOp::Bfxil { dst, rn, .. } => {
             f(dst);
             f(rn);
@@ -998,6 +1009,10 @@ fn visit_op_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
         | MOp::AddLo12 { dst, .. }
         | MOp::AdrTable { dst, .. }
         | MOp::Crc32 { dst, .. }
+        | MOp::Sha256H { dst, .. }
+        | MOp::Sha256H2 { dst, .. }
+        | MOp::Sha256Su0 { dst, .. }
+        | MOp::Sha256Su1 { dst, .. }
         | MOp::Ldar { dst, .. }
         | MOp::LseRmw { dst, .. }
         | MOp::LseCas { dst_expected: dst, .. }
@@ -1378,12 +1393,31 @@ fn remap_op_regs(
         MOp::Tbz { rt, bit, target } => MOp::Tbz { rt: map_use(rt), bit, target },
         MOp::Tbnz { rt, bit, target } => MOp::Tbnz { rt: map_use(rt), bit, target },
         MOp::Prfm { base, imm12 } => MOp::Prfm { base: map_use(base), imm12 },
-        MOp::Crc32 { dst, rn, rm, castagnoli, wide } => MOp::Crc32 {
+        MOp::Crc32 { dst, rn, rm, castagnoli, size } => MOp::Crc32 {
             dst: map_write(dst, false),
             rn: map_use(rn),
             rm: map_use(rm),
             castagnoli,
-            wide,
+            size,
+        },
+        MOp::Sha256H { dst, rn, rm } => MOp::Sha256H {
+            dst: map_write(dst, true),
+            rn: map_use(rn),
+            rm: map_use(rm),
+        },
+        MOp::Sha256H2 { dst, rn, rm } => MOp::Sha256H2 {
+            dst: map_write(dst, true),
+            rn: map_use(rn),
+            rm: map_use(rm),
+        },
+        MOp::Sha256Su0 { dst, rn } => MOp::Sha256Su0 {
+            dst: map_write(dst, true),
+            rn: map_use(rn),
+        },
+        MOp::Sha256Su1 { dst, rn, rm } => MOp::Sha256Su1 {
+            dst: map_write(dst, true),
+            rn: map_use(rn),
+            rm: map_use(rm),
         },
         MOp::Ldar { dst, base, size } => MOp::Ldar { dst: map_write(dst, false), base: map_use(base), size },
         MOp::Stlr { src, base, size } => MOp::Stlr { src: map_use(src), base: map_use(base), size },

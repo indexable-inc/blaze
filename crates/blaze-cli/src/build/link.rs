@@ -3,10 +3,10 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeView, Symbol as CodeSymbol};
+use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{
-    DeltaRefusal, DeltaResult, ExportLinkTimes, ExportRunner, Exported, Platform, ProgramIn,
-    SequentialExportRunner, SlotTable, SlotTableCodecError,
+    DeltaRefusal, DeltaResult, ExportLinkTimes, ExportRunner, Exported, Platform, RecordView,
+    RecordsProgramIn, SequentialExportRunner, SlotTable, SlotTableCodecError,
 };
 use blaze_own::{AString, AVec, SharedAlloc, String, Vec};
 use bstd::Cx;
@@ -356,7 +356,7 @@ pub(super) fn link_export_program(
     clock: &bstd::clock::Clock,
     platform: Platform,
     output_path: &str,
-    program_in: &ProgramIn<'_>,
+    program_in: &RecordsProgramIn<'_>,
     export_workers: usize,
     link_began: bstd::clock::Instant,
     phases: &Phases,
@@ -423,8 +423,8 @@ pub(super) fn link_export_program(
                 )
             }
             MachoDeltaAttempt::NeedFullLink { reason } => {
-                let _link_span = cx.span("export: blaze_export::export_par");
-                let (exported, link_times, maybe_slots) = blaze_export::export_par_with_slots(
+                let _link_span = cx.span("export: blaze_export::export_records_par");
+                let (exported, link_times, maybe_slots) = blaze_export::export_records_par_with_slots(
                     program_in,
                     platform,
                     &mut exe_bytes,
@@ -449,9 +449,9 @@ pub(super) fn link_export_program(
             }
         }
     } else {
-        let _link_span = cx.span("export: blaze_export::export_par");
+        let _link_span = cx.span("export: blaze_export::export_records_par");
         let (exported, link_times) =
-            blaze_export::export_par(program_in, platform, &mut exe_bytes, heap.alloc(), &export_runner)
+            blaze_export::export_records_par(program_in, platform, &mut exe_bytes, heap.alloc(), &export_runner)
                 .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
         (exported, link_times, DeltaLinkReport::NotApplicable)
     };
@@ -661,7 +661,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
     fs: &Fs,
     output_path: &str,
     slot_path: &str,
-    program_in: &ProgramIn<'_>,
+    program_in: &RecordsProgramIn<'_>,
     err_frame: &Frame,
     heap: &'static blaze_own::Heap,
     runner: &R,
@@ -693,7 +693,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
         return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
     }
 
-    let inputs_digest = blaze_export::program_delta_inputs_digest(program_in, alloc);
+    let inputs_digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
     if inputs_digest != prev_slots.inputs_digest() {
         return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged });
     }
@@ -704,7 +704,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
     }
 
     let mut seen_slots: AVec<'_, bool> = Vec::from_elem_in(false, prev_slots.slots().len(), alloc);
-    let mut changed: AVec<'_, (CodeSymbol, CodeView<'_>)> = Vec::new_in(alloc);
+    let mut changed: AVec<'_, (CodeSymbol, RecordView<'_>)> = Vec::new_in(alloc);
     for f in program_in.functions {
         let Some(slot_idx) = prev_slots.slot_index(f.symbol) else {
             return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
@@ -735,7 +735,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
         });
     }
 
-    match blaze_export::export_par_macho_delta(
+    match blaze_export::export_records_par_macho_delta(
         prev_binary.as_slice(),
         &prev_slots,
         changed.as_slice(),
@@ -748,7 +748,7 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
             Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(refusal) })
         }
         DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
-            let exported = blaze_export::summarize_macho_delta(program_in, &updated_slots, bytes.as_slice())
+            let exported = blaze_export::summarize_records_macho_delta(program_in, &updated_slots, bytes.as_slice())
                 .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
             if changed_len == 0 && touched_pages == 0 {
                 // Zero-change warm hit: skip redundant sidecar encoding and release `bytes` immediately.
