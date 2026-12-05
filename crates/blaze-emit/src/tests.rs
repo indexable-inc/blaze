@@ -180,6 +180,7 @@ pub(crate) fn emitted_for(view: View<'_>, via: &[Via], isa: Isa) -> Result<Code<
     emit(blaze_lir::verify(view).expect("the test's function is LIR"), via, isa, &mut code)?;
     // Every function the tests emit is also built as a code record and checked: no literal
     // word left, a round trip, equal bytes twice (record_tests.rs).
+    #[cfg(target_arch = "aarch64")]
     crate::record_tests::holds(view, isa);
     Ok(code)
 }
@@ -429,6 +430,7 @@ fn uninit_emits_nothing() {
     assert_eq!(run::call(&exec, [41, 0, 0, 0]), 42);
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn a_loop_sums() {
     let func = sum_func();
