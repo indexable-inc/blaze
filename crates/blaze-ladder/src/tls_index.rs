@@ -25,8 +25,6 @@
 //! places every body before the entry runs, so no thread-local is numbered after the image is
 //! written. The lazily placing run (D2's control thread) reserves `tls::index::CAP` rows instead.
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use core::cell::Cell;
 use std::alloc::Global;
 
 use blaze_build::data::{DataAlloc, DataError, DataRecord, DataReloc, DataTarget};
@@ -194,13 +192,6 @@ fn template_of(key: ItemKey, record: &DataRecord<Global>) -> Result<DataRecord<G
     Ok(out)
 }
 
-/// Linux's root: this launcher's own thread-local, at the same offset from `tpidr_el0` on every
-/// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
-/// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[thread_local]
-static ROOT: Cell<*mut u8> = Cell::new(core::ptr::null_mut());
-
 /// The descriptor's `root` word: macOS `key * 8` (the key's TSD slot from `tpidrro_el0 & !7`,
 /// rule 45, pinned by blaze-emit's `the_direct_tsd_read_equals_pthread_getspecific`).
 #[cfg(target_os = "macos")]
@@ -211,20 +202,11 @@ fn root_word(key: u64) -> Result<u64, PlaceError> {
     }
 }
 
-/// The descriptor's `root` word: Linux `&ROOT - tpidr_el0`, with `ROOT_OWN` set (the getter
-/// stores the root itself).
+/// The descriptor's `root` word: Linux AArch64 static `PT_TLS` hosted-run slot offset from
+/// `tpidr_el0` with `ROOT_OWN` set (shared with `blaze-launch-rt`).
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn root_word(_key: u64) -> Result<u64, PlaceError> {
-    let tp: u64;
-    // SAFETY: reading `tpidr_el0` has no effect; EL0 may read it on Linux, where it is the
-    // thread pointer the static TLS block is addressed from.
-    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
-    let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp);
-    // The access sequence clears bit 63 to read the offset: an offset using it cannot be said.
-    if offset & index::ROOT_OWN != 0 {
-        return Err(PlaceError::TlsRoot { offset });
-    }
-    Ok(offset | index::ROOT_OWN)
+    blaze_launch_rt::run_mode::linux_aarch64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
 }
 
 /// Any other system: the access sequence is AArch64's on macOS or Linux only.

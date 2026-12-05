@@ -442,7 +442,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
     export(&prog_b, Platform::LinuxArm64, &mut elf_b, alloc).unwrap();
     assert_eq!(&elf_a[..], &elf_b[..], "ELF TLS export must be deterministic");
     let elf_facts = check::elf(&elf_a).unwrap();
-    assert_eq!(elf_facts.tls, Some((0, 8, 16)), "ELF TLS export must emit PT_TLS (filesz=0, memsz=8, align=16)");
+    assert_eq!(elf_facts.tls, Some((0, 16, 16)), "ELF TLS export must emit PT_TLS (filesz=0, memsz=16 for own+hosted slots, align=16)");
     assert_eq!(elf_facts.binds, 2, "ELF TLS export binds __libc_start_main and pthread_key_create");
     // Rebases: DESC.vars (1) + 3 VarRow.init (3) + TLS_PTR DataWord (1) = 5.
     assert_eq!(elf_facts.relative, 5);
@@ -1029,9 +1029,10 @@ fn elf_native_merge_coexists_with_rust_tls() {
     let mut elf1 = Vec::new_in(alloc);
     export(&prog1, Platform::LinuxArm64, &mut elf1, alloc).unwrap();
     let facts1 = check::elf(&elf1).unwrap();
-    assert_eq!(facts1.tls, Some((8, 24, 16)), "PT_TLS: 8B .tdata, 16B C TLS + 8B Rust ROOT = 24B, align 16");
+    assert_eq!(facts1.tls, Some((8, 32, 16)), "PT_TLS: 8B .tdata, 16B C TLS + 16B Rust own+hosted slots = 32B, align 16");
     let (_, _, _, _, root1) = inspect_root(&elf1);
     assert_eq!(root1, (16 + 16) | blaze_code::tls::ROOT_OWN, "DESC.root = (p_align 16 + c_memsz 16) | ROOT_OWN");
+    assert_eq!(blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(32, 16), Some(16 + 16 + 8));
 
     // Case 2: 8B .tdata + 8B .tbss with 32-byte alignment (log2 = 5 -> p_align = 32, DESC.root = 32 + 16 = 48).
     let img_align32 = linux_native_image(alloc, true, 0x3_0080, 5);
@@ -1039,19 +1040,21 @@ fn elf_native_merge_coexists_with_rust_tls() {
     let mut elf2 = Vec::new_in(alloc);
     export(&prog2, Platform::LinuxArm64, &mut elf2, alloc).unwrap();
     let facts2 = check::elf(&elf2).unwrap();
-    assert_eq!(facts2.tls, Some((8, 24, 32)), "PT_TLS honors C's 32-byte alignment");
+    assert_eq!(facts2.tls, Some((8, 32, 32)), "PT_TLS honors C's 32-byte alignment");
     let (_, _, _, _, root2) = inspect_root(&elf2);
     assert_eq!(root2, (32 + 16) | blaze_code::tls::ROOT_OWN, "DESC.root = (p_align 32 + c_memsz 16) | ROOT_OWN");
+    assert_eq!(blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(32, 32), Some(32 + 16 + 8));
 
-    // Control: native image with NO C TLS + Rust Space::Tls stays (0, 8, 16) with DESC.root = 16 | ROOT_OWN.
+    // Control: native image with NO C TLS + Rust Space::Tls stays (0, 16, 16) with DESC.root = 16 | ROOT_OWN.
     let img_no_tls = linux_native_image(alloc, false, 0x3_0078, 0);
     let prog3 = ProgramIn { natives: Some(&img_no_tls), ..prog1 };
     let mut elf3 = Vec::new_in(alloc);
     export(&prog3, Platform::LinuxArm64, &mut elf3, alloc).unwrap();
     let facts3 = check::elf(&elf3).unwrap();
-    assert_eq!(facts3.tls, Some((0, 8, 16)));
+    assert_eq!(facts3.tls, Some((0, 16, 16)));
     let (_, _, _, _, root3) = inspect_root(&elf3);
     assert_eq!(root3, 16 | blaze_code::tls::ROOT_OWN);
+    assert_eq!(blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(16, 16), Some(16 + 8));
 }
 
 /// ELF native merge refusals name the exact cause: platform mismatch, missing Rust word, and

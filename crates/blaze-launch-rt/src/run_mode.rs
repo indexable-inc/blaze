@@ -652,7 +652,10 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::ThreadKey { errno } => write!(f, "the run's thread-local key: pthread_key_create failed with errno {errno}"),
             RunModeError::TlsRoot { offset } => {
-                write!(f, "the run's thread-local root is at offset {offset:#x}, which bit 63 of the descriptor's root cannot say")
+                write!(
+                    f,
+                    "the run's thread-local root slot is unavailable or invalid (offset/memsz {offset:#x}; Linux AArch64 requires a 2-slot PT_TLS segment with memsz >= 16)"
+                )
             }
             RunModeError::Sent { record, why } => {
                 write!(f, "the parent's bytes for record {} (run wire `Bytes`): {why}", Short(&record.0))
@@ -4241,6 +4244,8 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
 pub use bind::{Bind, BindError, Dlsym, LauncherOwn, ObservedBind, Table, TableError};
 pub use received::SentRefused;
 pub use thread_locals::ThreadKey;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use thread_locals::linux_aarch64_hosted_tls_root;
 
 #[cfg(test)]
 mod bind_tests;

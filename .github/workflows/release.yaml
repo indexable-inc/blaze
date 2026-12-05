@@ -290,8 +290,14 @@ jobs:
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
           run_bounded 12000 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
-          run_bounded 3600 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-          run_bounded 3600 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          # Stage the freshly cut toolchain shelf and build `blaze-launcher` & `blaze-fact-shim`
+          # with the newly built `target/release/blaze` so `blaze-launcher` immediately inherits
+          # this release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS` for hosted JIT runs)
+          # on the first release cut without requiring a second bootstrap release.
+          mkdir -p "$HOME/.blaze/toolchain"
+          cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
+          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
         run: |
           set -euo pipefail

@@ -188,12 +188,50 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
     }
 }
 
-/// Linux's root: this launcher's own thread-local, at one offset from `tpidr_el0` on every
-/// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
-/// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+/// Stage-0 rustc bootstrap only: under rustc, `#[thread_local] static ROOT` lives directly in the
+/// executable's static `PT_TLS` block at a constant offset from `tpidr_el0` on every thread.
+/// Under self-hosted blaze, `#[thread_local]` lives on the heap inside the executable's own
+/// indexed-TLS table (NOT in `PT_TLS`), so `linux_aarch64_hosted_tls_root` instead uses slot 1 of
+/// `blaze-export`'s static `PT_TLS` segment (`ELF_TLS_ROOT_SLOTS = 2`), read from `AT_PHDR`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", blaze_stage0_rustc))]
 #[thread_local]
 static ROOT: core::cell::Cell<*mut u8> = core::cell::Cell::new(core::ptr::null_mut());
+
+/// Computes the Linux AArch64 descriptor `root` word (slot offset from `tpidr_el0` with
+/// [`blaze_code::tls::ROOT_OWN`] set) for a hosted JIT run. One home shared by `blaze-launch-rt`
+/// and `blaze-ladder`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn linux_aarch64_hosted_tls_root() -> Result<u64, u64> {
+    #[cfg(blaze_stage0_rustc)]
+    {
+        let tp: u64;
+        // SAFETY: reading `tpidr_el0` has no effect; EL0 may read it on Linux, where it is the
+        // thread pointer the static TLS block is addressed from.
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
+        let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp);
+        if offset & blaze_code::tls::ROOT_OWN != 0 {
+            return Err(offset);
+        }
+        Ok(offset | blaze_code::tls::ROOT_OWN)
+    }
+    #[cfg(not(blaze_stage0_rustc))]
+    {
+        use blaze_sys::facts::Aux;
+        let aux = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
+            Ok(_) => Aux::from_prctl(),
+            Err(blaze_sys::Errno::Inval) => Aux::from_proc(),
+            Err(_) => return Err(0),
+        }
+        .map_err(|_| 0u64)?;
+        let Some((p_memsz, p_align)) = aux.pt_tls() else {
+            return Err(0);
+        };
+        let Some(offset) = blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
+            return Err(p_memsz);
+        };
+        Ok(offset | blaze_code::tls::ROOT_OWN)
+    }
+}
 
 /// The descriptor's `root` word on macOS: `key * 8`, the key's TSD slot from `tpidrro_el0 & !7`
 /// (rule 45: the private layout pthread_getspecific itself reads, pinned by blaze-emit's
@@ -206,19 +244,11 @@ fn root_word(key: u64) -> Result<u64, RunModeError> {
     }
 }
 
-/// The descriptor's `root` word on Linux: `&ROOT - tpidr_el0`, with `ROOT_OWN` set.
+/// The descriptor's `root` word on Linux AArch64: the static `PT_TLS` hosted-run slot offset from
+/// `tpidr_el0`, with `ROOT_OWN` set.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    let tp: u64;
-    // SAFETY: reading `tpidr_el0` has no effect; EL0 may read it on Linux, where it is the
-    // thread pointer the static TLS block is addressed from.
-    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
-    let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp);
-    // The access sequence clears bit 63 to read the offset: an offset using it cannot be said.
-    if offset & blaze_code::tls::ROOT_OWN != 0 {
-        return Err(RunModeError::TlsRoot { offset });
-    }
-    Ok(offset | blaze_code::tls::ROOT_OWN)
+    linux_aarch64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
 }
 
 /// Any other system: the access sequence is AArch64's on macOS or Linux only.

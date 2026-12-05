@@ -12,7 +12,6 @@
 //! | `run` | the straight line: check, build, emit, place, call | the request machine's tasks |
 
 #![feature(allocator_api)]
-#![feature(thread_local)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
